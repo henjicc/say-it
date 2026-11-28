@@ -32,6 +32,8 @@ export function localPolishModelOptions(profiles: ProviderProfile[]): ModelPicke
       triggerLabel: profile.displayName,
       providerId: profile.id,
       providerLabel: "本地",
+      filterProviderId: "local",
+      filterProviderLabel: "本地",
     }));
 }
 
