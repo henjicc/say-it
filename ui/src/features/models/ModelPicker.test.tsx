@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelPicker, type ModelPickerOption } from "./ModelPicker";
+import { localPolishModelOptions } from "./llmModelOptions";
+import type { ProviderProfile } from "@/store/useProviderStore";
 
 const asrOptions: ModelPickerOption[] = [
   { value: "apple", label: "Apple 系统本地识别", providerId: "apple", providerLabel: "Apple", filterProviderId: "local", filterProviderLabel: "本地", mode: "realtime" },
@@ -122,5 +124,41 @@ describe("ModelPicker", () => {
     });
     expect(within(dialog).getByRole("option", { name: "qwen-max" })).toBeInTheDocument();
     expect(within(dialog).queryByRole("option", { name: "gpt-5" })).not.toBeInTheDocument();
+  });
+
+  it("merges multiple local polish model packs into a single 本地 supplier group", async () => {
+    const makeLocalPolish = (id: string, displayName: string): ProviderProfile => ({
+      id,
+      kind: `model-pack:${id}`,
+      displayName,
+      authKind: "none",
+      capabilities: ["polish"],
+      enabled: true,
+      configFields: [],
+      config: {},
+      status: { configured: true, hasApiKey: false },
+    });
+    const options = localPolishModelOptions([
+      makeLocalPolish("local-polish-1.7b", "本地 Qwen3-1.7B 听写微调"),
+      makeLocalPolish("local-polish-4b", "本地 Qwen3.5-4B 听写微调"),
+    ]);
+
+    render(
+      <ModelPicker
+        value={options[0].value}
+        options={options}
+        aria-label="智能模型"
+        panelLabel="选择智能模型"
+        onChange={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("combobox", { name: "智能模型" }));
+    const dialog = await screen.findByRole("dialog", { name: "选择智能模型" });
+    const rail = within(dialog).getByRole("group", { name: "按供应商筛选" });
+    expect(within(rail).getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+      .toEqual(["全部，2 个模型", "本地，2 个模型"]);
+    expect(within(dialog).getByRole("option", { name: "Qwen3-1.7B 听写微调" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("option", { name: "Qwen3.5-4B 听写微调" })).toBeInTheDocument();
   });
 });
