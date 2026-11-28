@@ -230,12 +230,14 @@ impl OfflineEngine {
         samples: &[f32],
         cancel: Option<&CancellationFlag>,
     ) -> Result<String, String> {
-        self.recognize_timed(samples, cancel).map(|result| result.text)
+        self.recognize_timed(samples, "", cancel)
+            .map(|result| result.text)
     }
 
     fn recognize_timed(
         &self,
         samples: &[f32],
+        rolling_context: &str,
         cancel: Option<&CancellationFlag>,
     ) -> Result<Recognized, String> {
         if samples.is_empty() {
@@ -259,7 +261,7 @@ impl OfflineEngine {
                 Ok(Recognized { text: result.text.trim().to_string(), tokens })
             }
             SegmentRecognizer::Transcribe(recognizer) => Ok(Recognized {
-                text: recognizer.recognize(samples, &self.customization, cancel)?,
+                text: recognizer.recognize(samples, &self.customization, rolling_context, cancel)?,
                 tokens: Vec::new(),
             }),
         }
@@ -302,6 +304,8 @@ pub struct OfflineVadSession {
     /// 之前各轮 VAD 累计的样本数。`SpeechSegment::start` 只在本轮内计数，
     /// reset 会清零，因此句段的绝对位置必须由这里补齐。
     base_samples: u64,
+    /// 本次会话近期已定稿文本的尾部窗口，作为下一句的上下文提示传给支持 prompt 的引擎。
+    recent_context: String,
     preview: Option<Preview>,
 }
 
@@ -353,11 +357,13 @@ impl Preview {
     }
 }
 
-/// 实时听写与字幕里，停顿这么久就算一句说完。模型包为整段文件识别配的停顿（1.2 秒）在实时场景下太长：
-/// 一口气说二三十秒都只算一段，预览每次要把整段重识别、越来越慢，松手后还要再整段识别一遍（实测 2～3 秒），
-/// 边说边整理的草稿也跟不上。按句断开后，前面的句子说话时就定稿，松手后只剩最后一句。
-/// 0.5 秒会把「嗯…」「就是…」这类犹豫也切成单独一段，识别模型在每段末尾加句号、上下文变短，所以取 0.7 秒。
-const REALTIME_MIN_SILENCE_SECONDS: f32 = 0.7;
+/// 实时听写与字幕里，停顿这么久就算一句说完。模型包为整段文件识别配的停顿（1.2 秒）在实时场景下偏长，
+/// 按句断开能让前面的句子说话时就定稿、松手后只剩最后一句；而短于 1 秒会把句中正常思考停顿切碎成孤立短段，
+/// 导致识别模型在半截话末尾补句号/问号且丢失上下文（实测 1.0 秒兼顾断句完整度与响应速度）。
+const REALTIME_MIN_SILENCE_SECONDS: f32 = 1.0;
+
+/// 跨句段传递给本地识别模型的近期文本窗口上限（按字符数截断），保持术语与语境连贯同时控制提示长度。
+const MAX_ROLLING_CONTEXT_CHARS: usize = 80;
 
 impl OfflineVadSession {
     pub fn create_realtime(
@@ -406,6 +412,7 @@ impl OfflineVadSession {
             window_size: window_size as usize,
             fed_samples: 0,
             base_samples: 0,
+            recent_context: String::new(),
             preview: None,
         })
     }
@@ -452,7 +459,10 @@ impl OfflineVadSession {
             return Ok(());
         }
         let started = std::time::Instant::now();
-        let text = self.engine.recognize(&preview.speech, cancel)?;
+        let text = self
+            .engine
+            .recognize_timed(&preview.speech, &self.recent_context, cancel)?
+            .text;
         preview.last_cost = started.elapsed();
         trace_recognition("localAsr.preview", preview.speech.len(), preview.last_cost);
         preview.previewed_samples = preview.speech.len();
@@ -489,12 +499,15 @@ impl OfflineVadSession {
         let mut results = Vec::new();
         while let Some(segment) = self.vad.front() {
             let started = std::time::Instant::now();
-            let Recognized { text, tokens } = self.engine.recognize_timed(segment.samples(), cancel)?;
+            let Recognized { text, tokens } =
+                self.engine
+                    .recognize_timed(segment.samples(), &self.recent_context, cancel)?;
             trace_recognition("localAsr.segment", segment.samples().len(), started.elapsed());
             if let Some(preview) = &mut self.preview {
                 preview.sentence_finished(!text.is_empty());
             }
             if !text.is_empty() {
+                append_rolling_context(&mut self.recent_context, &text, MAX_ROLLING_CONTEXT_CHARS);
                 let start = self.base_samples + segment.start().max(0) as u64;
                 let end = start + segment.n().max(0) as u64;
                 let (begin_ms, end_ms) = (samples_to_ms(start), samples_to_ms(end));
@@ -543,6 +556,25 @@ fn recognize_file_segments(
     }
     results.extend(session.finish(None)?);
     Ok(results)
+}
+
+fn append_rolling_context(buf: &mut String, segment_text: &str, max_chars: usize) {
+    let text = segment_text.trim();
+    if text.is_empty() || max_chars == 0 {
+        return;
+    }
+    if buf.chars().last().is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && text.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        buf.push(' ');
+    }
+    buf.push_str(text);
+    let total = buf.chars().count();
+    if total > max_chars {
+        if let Some((byte_idx, _)) = buf.char_indices().nth(total - max_chars) {
+            buf.drain(..byte_idx);
+        }
+    }
 }
 
 fn samples_to_ms(samples: u64) -> u64 {
@@ -664,6 +696,39 @@ mod tests {
         preview.shown = true;
         preview.sentence_finished(true);
         assert_eq!(preview.text, None);
+    }
+
+    #[test]
+    fn rolling_context_keeps_tail_on_utf8_boundary_and_separates_ascii() {
+        let mut buf = String::new();
+        append_rolling_context(&mut buf, "  Qwen3 ", 16);
+        append_rolling_context(&mut buf, "ASR模型", 16);
+        assert_eq!(buf, "Qwen3 ASR模型");
+
+        append_rolling_context(&mut buf, "本地语音识别跨段上下文测试", 10);
+        assert_eq!(buf.chars().count(), 10);
+        assert_eq!(buf, "语音识别跨段上下文测试".chars().skip(1).collect::<String>());
+
+        let before = buf.clone();
+        append_rolling_context(&mut buf, "   ", 10);
+        assert_eq!(buf, before);
+    }
+
+    #[test]
+    fn merge_prompt_context_combines_base_and_rolling_cleanly() {
+        assert_eq!(transcribe::merge_prompt_context("", ""), None);
+        assert_eq!(
+            transcribe::merge_prompt_context("项目背景", ""),
+            Some("项目背景".into())
+        );
+        assert_eq!(
+            transcribe::merge_prompt_context("  ", "上一句上下文"),
+            Some("上一句上下文".into())
+        );
+        assert_eq!(
+            transcribe::merge_prompt_context("项目背景", "上一句上下文"),
+            Some("项目背景\n上一句上下文".into())
+        );
     }
 
     #[test]

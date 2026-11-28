@@ -80,6 +80,7 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
     recognizer.recognize(
         &vec![0.0; SAMPLE_RATE as usize],
         &RequestCustomization::default(),
+        "",
         None,
     )?;
     Ok(recognizer)
@@ -95,6 +96,7 @@ impl TranscribeRecognizer {
         &self,
         samples: &[f32],
         customization: &RequestCustomization,
+        rolling_context: &str,
         cancel: Option<&CancellationFlag>,
     ) -> Result<String, String> {
         let mut session = self.session.lock().map_err(|_| "本地识别器锁失败")?;
@@ -107,7 +109,7 @@ impl TranscribeRecognizer {
                 .iter()
                 .map(|item| item.text.clone())
                 .collect(),
-            prompt: Some(customization.context.clone()).filter(|text| !text.is_empty()),
+            prompt: merge_prompt_context(&customization.context, rolling_context),
             ..Default::default()
         };
         let done = AtomicBool::new(false);
@@ -148,5 +150,16 @@ impl TranscribeRecognizer {
             }
             Err(error) => Err(format!("本地语音识别失败：{error}")),
         }
+    }
+}
+
+pub(super) fn merge_prompt_context(base: &str, rolling: &str) -> Option<String> {
+    let base = base.trim();
+    let rolling = rolling.trim();
+    match (base.is_empty(), rolling.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(base.to_string()),
+        (true, false) => Some(rolling.to_string()),
+        (false, false) => Some(format!("{base}\n{rolling}")),
     }
 }
