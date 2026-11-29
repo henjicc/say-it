@@ -113,11 +113,11 @@ export function PermissionStep({
 
   return (
     <div className="space-y-6" aria-label="权限与目录准备">
-      <div className="space-y-2 text-center">
-        <h1 className="text-[24px] font-semibold tracking-tight text-[var(--color-fg)]">
+      <div className="space-y-1.5 text-center">
+        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">
           你好，欢迎使用说吧！
         </h1>
-        <p className="text-[14px] text-[var(--color-fg-muted)]">
+        <p className="text-[13.5px] text-[var(--color-fg-muted)]">
           {permissions.needed
             ? "先完成基础权限与目录设置，很快就能开始语音输入。"
             : "先确认麦克风与文件存放位置，很快就能开始语音输入。"}
@@ -125,24 +125,24 @@ export function PermissionStep({
       </div>
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {/* 麦克风实时测音卡 */}
-        <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-xl)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5 shadow-[var(--shadow-raise)]">
+        {/* 麦克风实时测音面板（单层去套娃） */}
+        <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-lg)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]">
                 <Mic className="h-[18px] w-[18px]" aria-hidden />
               </div>
               <div>
-                <div className="text-[15px] font-semibold text-[var(--color-fg)]">麦克风</div>
+                <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">麦克风</div>
                 <div className="text-xs text-[var(--color-fg-muted)]">说句话确认正常收音</div>
               </div>
             </div>
             {mic.denied ? (
-              <span className="rounded-full bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-2.5 py-0.5 text-xs font-medium text-[var(--color-err)]">
+              <span className="rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-2 py-0.5 text-xs font-medium text-[var(--color-err)]">
                 未授权
               </span>
             ) : micReady ? (
-              <span className="rounded-full bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] px-2.5 py-0.5 text-xs font-medium text-[var(--color-ok)]">
+              <span className="rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] px-2 py-0.5 text-xs font-medium text-[var(--color-ok)]">
                 已就绪
               </span>
             ) : (
@@ -151,7 +151,7 @@ export function PermissionStep({
           </div>
 
           {mic.denied ? (
-            <div className="flex items-center justify-between gap-3 rounded-[var(--radius-lg)] bg-[var(--color-surface-hover)] px-3.5 py-3">
+            <div className="flex items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3.5">
               <span role="alert" className="text-xs text-[var(--color-err)]">
                 麦克风权限已被拒绝{mic.error && `：${mic.error}`}
               </span>
@@ -160,9 +160,9 @@ export function PermissionStep({
               </Button>
             </div>
           ) : (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-3 rounded-[var(--radius-lg)] bg-[var(--color-surface-hover)] px-3.5 py-3">
-                <div className="flex h-6 items-end gap-1.5" aria-label="麦克风实时音量">
+            <div className="space-y-2 border-t border-[var(--color-line)] pt-3.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex h-5 items-end gap-1.5" aria-label="麦克风实时音量">
                   {WAVE_WEIGHTS.map((weight, index) => {
                     const pct = Math.max(18, Math.min(100, Math.round(18 + fraction * 82 * weight)));
                     return (
@@ -187,29 +187,29 @@ export function PermissionStep({
           )}
         </div>
 
-        {/* 数据与模型存放目录卡 */}
-        <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-xl)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5 shadow-[var(--shadow-raise)]">
+        {/* 数据与模型存放目录面板（单层去套娃） */}
+        <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-lg)] bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] text-[var(--color-ok)]">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] text-[var(--color-ok)]">
                 <Folder className="h-[18px] w-[18px]" aria-hidden />
               </div>
               <div>
-                <div className="text-[15px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
-                <div className="text-xs text-[var(--color-fg-muted)]">模型与历史记录均存于此</div>
+                <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
+                <div className="text-xs text-[var(--color-fg-muted)]">模型与记录均存于此</div>
               </div>
             </div>
             <button
               type="button"
               disabled={!dataRoot || dataRoot.restartRequired}
               onClick={onOpenDirPicker}
-              className="text-xs font-medium text-[var(--color-accent-text)] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+              className="cursor-pointer rounded-[var(--radius-xs)] px-2 py-1 text-xs font-medium text-[var(--color-accent-text)] transition-colors hover:bg-[var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-45"
             >
               更改
             </button>
           </div>
 
-          <div className="space-y-1.5 rounded-[var(--radius-lg)] bg-[var(--color-surface-hover)] px-3.5 py-2.5">
+          <div className="space-y-1 border-t border-[var(--color-line)] pt-3.5">
             <div className="truncate font-mono text-xs text-[var(--color-fg)]" title={activeDir}>
               {activeDir}
             </div>
@@ -234,16 +234,16 @@ export function PermissionStep({
       </div>
 
       {permissions.needed ? (
-        <div className="space-y-3 rounded-[var(--radius-xl)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5 shadow-[var(--shadow-raise)]">
+        <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
           <div className="flex items-center justify-between gap-2">
-            <div className="text-[14px] font-semibold text-[var(--color-fg)]">macOS 系统权限</div>
+            <div className="text-[13.5px] font-semibold text-[var(--color-fg)]">macOS 系统权限</div>
             <span className="text-xs text-[var(--color-fg-muted)]">授权后回到窗口将自动刷新</span>
           </div>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             {macPermCards.map((item) => (
               <div
                 key={item.id}
-                className="flex flex-col justify-between gap-3 rounded-[var(--radius-lg)] bg-[var(--color-surface-hover)] p-3.5"
+                className="flex flex-col justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4"
               >
                 <div>
                   <div className="text-[13px] font-medium text-[var(--color-fg)]">{item.title}</div>

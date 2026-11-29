@@ -26,7 +26,7 @@ import { LexiconPage } from "@/views/lexicon/LexiconPage";
 import { HistoryPage } from "@/views/history/HistoryPage";
 import { SettingsPage } from "@/views/settings/SettingsPage";
 import { DeveloperPage } from "@/views/developer/DeveloperPage";
-import { SimpleDictation, SimpleHistory, SimpleSettings, SimpleSubtitles, SimpleTranscription } from "@/views/simple/SimplePages";
+import { SimpleDictation, SimpleSettings, SimpleSubtitles, SimpleTranscription } from "@/views/simple/SimplePages";
 import { useLayoutMode } from "@/hooks/useLayoutMode";
 import { AboutDialog } from "@/views/AboutView";
 import { PluginDropInstaller } from "@/components/PluginDropInstaller";
@@ -46,12 +46,11 @@ const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
   developer: <DeveloperPage />,
 };
 
-/** 简单模式只有这几页；停在专业模式独有的页面时，窄窗口先显示听写。 */
+/** 简单模式仅暴露 3 个核心任务与精简设置；停在专业模式独有的页面时先显示语音输入。 */
 const SIMPLE_VIEWS: Partial<Record<ViewKey, React.ReactNode>> = {
   dictation: <SimpleDictation />,
   subtitles: <SimpleSubtitles />,
   transcription: <SimpleTranscription />,
-  history: <SimpleHistory />,
   settings: <SimpleSettings />,
 };
 
@@ -149,9 +148,8 @@ export default function App() {
       <div className="relative flex min-h-0 flex-1">
         {layoutMode === "pro" && <Sidebar />}
         <div className={cn(
-          "app-main-canvas flex min-h-0 min-w-0 flex-1 overflow-hidden border-t border-[var(--color-line)] bg-[var(--color-bg)]",
-          // macOS 专业模式各栏直通窗口顶部，内容层只靠左侧细线与导航分开。
-          macPro ? "border-t-0 border-l" : layoutMode === "pro" ? "rounded-tl-[16px] border-l" : "flex-col rounded-t-[14px]",
+          "flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--color-bg)]",
+          layoutMode === "simple" && "flex-col",
         )}>
           <PageErrorBoundary key={`${layoutMode}:${view}`}>
             {layoutMode === "pro" ? PRO_VIEWS[view] : SIMPLE_VIEWS[view] ?? SIMPLE_VIEWS.dictation}

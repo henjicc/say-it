@@ -29,7 +29,7 @@ export function Collapse({
   const [open, setOpen] = useState(defaultOpen);
 
   return (
-    <div className={cn("rounded-[var(--radius-lg)] border border-[var(--color-line)] bg-[var(--color-surface)]", className)}>
+    <div className={cn("rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)]", className)}>
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}

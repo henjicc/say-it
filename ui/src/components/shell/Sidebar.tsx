@@ -11,14 +11,14 @@ function RailButton({ item, active, onClick }: { item: NavItem; active: boolean;
       aria-current={active ? "page" : undefined}
       onClick={onClick}
       className={cn(
-        "flex h-[52px] w-[54px] flex-col items-center justify-center gap-1 rounded-xl text-xs transition-all duration-[var(--dur-fast)]",
+        "flex h-[46px] w-[48px] cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[var(--radius-sm)] border text-[11px] transition-colors duration-[var(--dur-fast)]",
         "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
         active
-          ? "bg-[var(--accent-soft)] font-medium text-[var(--color-accent-text)]"
-          : "text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
+          ? "border-[var(--accent-soft-border)] bg-[var(--accent-soft)] font-semibold text-[var(--color-accent-text)]"
+          : "border-transparent text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
       )}
     >
-      <span className="h-[18px] w-[18px]">{item.icon}</span>
+      <span className="h-[17px] w-[17px]">{item.icon}</span>
       {item.label}
     </button>
   );
@@ -31,7 +31,7 @@ export function Sidebar() {
   const developer = useDeveloperStore((s) => s.enabled);
 
   return (
-    <nav aria-label="主导航" className="flex w-[var(--rail-w)] flex-none flex-col items-center gap-1.5 bg-[var(--color-bg-sidebar)] pt-2 pb-4">
+    <nav aria-label="主导航" className="flex w-[var(--rail-w)] flex-none flex-col items-center gap-1 border-r border-[var(--color-line)] bg-[var(--color-bg-sidebar)] pt-2.5 pb-3">
       <WindowDragStrip />
       {proNavGroups(developer).map((group, index) => (
         <div key={index} className="flex flex-col items-center gap-1">

@@ -1,28 +1,34 @@
 @import "tailwindcss";
 
-/* ============ 设计令牌（清亮通透现代亮色体系：冷白底 + 纯白轻盈浮卡 + 品牌蓝） ============
- * 亮色为主方向，暗色同样干净现代；运行时 App.tsx 会按当前主题覆写同名变量。
+/* ============ 设计令牌（通体一体底色 + 精工同心圆角 + 高对比度） ============
+ * 暗色通体深黑纯灰（#121212），亮色纯净一体（#F8F9FB）；运行时 App.tsx 会按当前主题覆写同名变量。
  * @theme 内为可生成 Tailwind 工具类的令牌；布局尺寸/层级等见其后的 :root。
  */
 @theme {
-  /* 明度层级：外框（标题栏/导航）→ 内容层（中栏与检查器同色）→ 分组面 → 浮层 */
-  --color-bg: #f6f8fb;
-  --color-bg-sidebar: #eef1f5;
-  --color-bg-titlebar: #eef1f5;
+  /* 通体一体底色：外框与主画布同色，靠 1px 细线分区；仅交互表面与浮层微抬 */
+  --color-bg: #f8f9fb;
+  --color-bg-sidebar: #f8f9fb;
+  --color-bg-titlebar: #f8f9fb;
   --color-surface: #ffffff;
-  --color-surface-hover: #edf1f6;
-  --color-surface-strong: #e3e8f0;
+  --color-surface-hover: #edf0f5;
+  --color-surface-strong: #e2e7ef;
   --color-overlay: #ffffff;
+  --color-track: #ebeff5;
+  --color-seg-active: #ffffff;
+  --color-seg-active-fg: #1d4ed8;
+  --color-switch-off: #c2cbd6;
 
   /* 边框/分割线 */
-  --color-line: rgba(15, 23, 42, 0.08);
-  --color-line-strong: rgba(15, 23, 42, 0.14);
+  --color-line: rgba(15, 23, 42, 0.09);
+  --color-line-soft: rgba(15, 23, 42, 0.06);
+  --color-line-strong: rgba(15, 23, 42, 0.17);
+  --color-line-hover: rgba(15, 23, 42, 0.28);
 
   /* 文字层级 */
   --color-fg: #0f172a;
-  --color-fg-muted: #475569;
-  --color-fg-subtle: #526074;
-  --color-fg-faint: #94a3b8;
+  --color-fg-muted: #3b495e;
+  --color-fg-subtle: #526175;
+  --color-fg-faint: #8b98ab;
 
   /* 状态色 */
   --color-ok: #059669;
@@ -42,19 +48,21 @@
   --color-accent-text: #1d4ed8;
 
   /* 对话框背后的遮罩 */
-  --color-scrim: rgba(15, 23, 42, 0.28);
+  --color-scrim: rgba(15, 23, 42, 0.30);
 
-  /* 圆角 */
+  /* 精工同心圆角（R外 = R内 + Padding）：
+   * xs=4（键帽/徽标/下拉选项） / sm=6（按钮/输入/列表项/侧栏） / md=8（下拉弹层 4+4 / 单层面板） / lg=10（弹窗/大浮层） */
+  --radius-xs: 4px;
   --radius-sm: 6px;
-  --radius-md: 9px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 10px;
   --radius-pill: 9999px;
 
-  /* 阴影：raise 是浮卡轻柔落影，popover 用于浮层与弹窗 */
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-raise: 0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px -10px rgba(15, 23, 42, 0.08);
-  --shadow-popover: 0 12px 32px -8px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+  /* 阴影：贴地微影，仅浮层与弹窗使用明显投影 */
+  --shadow-sm: 0 1px 1px rgba(15, 23, 42, 0.045);
+  --shadow-raise: 0 1px 2px rgba(15, 23, 42, 0.045);
+  --shadow-popover: 0 12px 32px -6px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
 
   /* 动效 */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
@@ -75,13 +83,13 @@
 
 /* 布局尺寸、交互态与层级：不需要生成工具类，直接作为 CSS 变量使用 */
 :root {
-  --theme-bg: #f6f8fb;
-  --theme-bg-sidebar: #eef1f5;
-  --theme-bg-titlebar: #eef1f5;
+  --theme-bg: #f8f9fb;
+  --theme-bg-sidebar: #f8f9fb;
+  --theme-bg-titlebar: #f8f9fb;
   --theme-overlay: #ffffff;
   --theme-surface: #ffffff;
-  --theme-surface-hover: #edf1f6;
-  --theme-surface-strong: #e3e8f0;
+  --theme-surface-hover: #edf0f5;
+  --theme-surface-strong: #e2e7ef;
   --system-glass-color: #f8fafc;
   --system-glass-tint: 8%;
 
@@ -93,16 +101,16 @@
   --color-surface-hover: var(--theme-surface-hover);
   --color-surface-strong: var(--theme-surface-strong);
 
-  --titlebar-h: 40px;
-  --rail-w: 68px;
-  --list-col-w: 272px;
+  --titlebar-h: 38px;
+  --rail-w: 60px;
+  --list-col-w: 216px;
   /** 检查器内容的最大宽度：窗口再宽，名称与右侧控件也不会被拉开。 */
   --inspector-max-w: 740px;
-  --row-h: 52px;
-  --control-h: 34px;
-  --control-h-sm: 28px;
+  --row-h: 46px;
+  --control-h: 30px;
+  --control-h-sm: 26px;
   /* 分段按钮每段的最小宽度：短选项也给足点击面积 */
-  --segment-min-w: 76px;
+  --segment-min-w: 64px;
   --onboarding-dialog-w: 680px;
   --onboarding-dialog-h: 680px;
 
@@ -116,35 +124,27 @@
   --z-tooltip: 220;
   --tooltip-max-w: 360px;
 
-  /* 强调色柔和底：soft 用于悬停、多选行与大面积提示，strong 用于标签与时间轴高亮。
+  /* 强调色柔和底：soft 用于导航选中、多选行与轻提示，strong 用于标签与时间轴高亮。
    * 浓度以 useThemeStore 的 ACCENT_SOFT* 为准（强调色文字色的 AA 计算依赖它），这里是首帧默认值。
    * 焦点环与选中边框直接用强调色文字色，保证在各层上清晰可见。 */
-  --accent-soft: color-mix(in srgb, var(--color-accent) 14%, transparent);
-  --accent-soft-strong: color-mix(in srgb, var(--color-accent) 20%, transparent);
+  --accent-soft: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  --accent-soft-strong: color-mix(in srgb, var(--color-accent) 18%, transparent);
+  --accent-soft-border: color-mix(in srgb, var(--color-accent-text) 28%, transparent);
   --accent-ring: var(--color-accent-text);
-}
-
-/* 主工作台画布在亮色调下增加极克制的顶部柔和天光，与引导页视觉一脉相承 */
-.app-main-canvas {
-  background-image: radial-gradient(
-    780px 300px at 60% -60px,
-    color-mix(in srgb, var(--color-accent) 6%, transparent),
-    transparent 70%
-  );
 }
 
 .ui-help-label {
   display: inline-flex;
   align-items: center;
   max-width: 100%;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
 }
 .ui-help-label:focus-visible {
   outline: 2px solid var(--accent-ring);
   outline-offset: 3px;
 }
 /*
- * 设置行右侧的下拉框和快捷键录制按「值」显示：不画框、文字靠右，悬停、展开或键盘聚焦时才出底色，底色只包住值本身。
+ * 设置行右侧的下拉框和快捷键录制按「值」显示：不画框、文字靠右，悬停、展开或键盘聚焦时才出底色与轻边框，底色只包住值本身。
  * 只认 Row 的控件区，弹窗、筛选栏里的同一个组件仍是带框的表单控件。
  */
 [data-row-controls] .ui-value-control {
@@ -158,12 +158,12 @@
   background: transparent;
   box-shadow: none;
   justify-content: flex-end;
-  color: var(--color-fg-muted);
+  color: var(--color-fg);
 }
 [data-row-controls] .ui-value-control:hover:not(:disabled),
 [data-row-controls] .ui-value-control[aria-expanded="true"],
 [data-row-controls] .ui-value-control[aria-pressed="true"] {
-  border-color: transparent;
+  border-color: var(--color-line);
   background: var(--color-surface-hover);
   color: var(--color-fg);
 }

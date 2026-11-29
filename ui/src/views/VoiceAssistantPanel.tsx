@@ -341,7 +341,7 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
     <Group title="试运行" description="只在这里显示结果，不会输入到其他软件，也不保存到历史。">
       {action !== "translateSpeech" && <TextBlock label={action === "ask" ? "模拟选区（可留空）" : "模拟选中文本"}><Textarea rows={4} value={previewSelection} onChange={(event) => setPreviewSelection(event.target.value)} /></TextBlock>}
       <TextBlock label={action === "translateSpeech" ? "模拟口述内容" : action === "ask" ? "模拟问题" : "模拟语音指令"}><Textarea rows={3} value={previewInstruction} onChange={(event) => setPreviewInstruction(event.target.value)} /></TextBlock>
-      <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4 px-3.5">
+      <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4">
         <span className="text-xs text-[var(--color-fg-subtle)]">试运行可能产生服务费用。</span>
         <Button size="sm" variant="primary" disabled={previewing || !previewInstruction.trim()} onClick={() => void runPreview()}>{previewing ? "正在调用模型…" : "运行测试"}</Button>
       </div>

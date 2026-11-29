@@ -1,16 +1,11 @@
 /* 全窗口引导专属动效、键帽与胶囊演示样式（与全局主题令牌联动） */
 .ob-shell {
   background-color: var(--color-bg);
-  background-image: radial-gradient(
-    720px 320px at 50% 0px,
-    color-mix(in srgb, var(--color-accent) 8%, transparent),
-    transparent 72%
-  );
   color: var(--color-fg);
 }
 
 .ob-step-enter {
-  animation: ob-rise-in 220ms var(--ease-out);
+  animation: ob-rise-in 200ms var(--ease-out);
 }
 
 @keyframes ob-rise-in {
@@ -24,7 +19,7 @@
   }
 }
 
-/* 逼真现代键帽（轻立体微阴影，跟随亮/暗色调） */
+/* 精工键帽（克制 6px 圆角与纯灰暗色材质，跟随亮/暗色调） */
 .ob-keycap {
   --ob-key-top: var(--color-surface);
   --ob-key-side: color-mix(in srgb, var(--color-fg) 22%, var(--color-bg));
@@ -35,19 +30,17 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-width: 92px;
-  height: 44px;
-  padding: 0 16px;
-  border-radius: 11px;
+  min-width: 90px;
+  height: 40px;
+  padding: 0 15px;
+  border-radius: var(--radius-sm);
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.01em;
   background: var(--ob-key-top);
   color: var(--color-fg);
   border: 1px solid var(--color-line-strong);
-  box-shadow:
-    0 4px 0 0 var(--ob-key-side),
-    0 7px 14px -4px rgba(15, 23, 42, 0.12);
+  box-shadow: 0 3px 0 0 var(--ob-key-side);
   transform: translateY(0);
   transition:
     transform 140ms ease,
@@ -59,20 +52,18 @@
 }
 
 [data-ui-tone="dark"] .ob-keycap {
-  --ob-key-top: #262b36;
-  --ob-key-side: #0b0d12;
-  box-shadow:
-    0 4px 0 0 var(--ob-key-side),
-    0 8px 18px -4px rgba(0, 0, 0, 0.45);
+  --ob-key-top: #1b1b1b;
+  --ob-key-side: #080808;
+  box-shadow: 0 3px 0 0 var(--ob-key-side);
 }
 
 .ob-keycap-sm {
   min-width: auto;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 8px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-xs);
   font-size: 12px;
-  box-shadow: 0 2.5px 0 0 var(--ob-key-side);
+  box-shadow: 0 2px 0 0 var(--ob-key-side);
 }
 
 .ob-keycap.is-pressed {
@@ -81,12 +72,12 @@
   border-color: var(--ob-key-active);
   box-shadow:
     0 1px 0 0 var(--ob-key-active-side),
-    0 0 0 4px color-mix(in srgb, var(--color-accent) 18%, transparent);
-  transform: translateY(3px);
+    0 0 0 3px color-mix(in srgb, var(--color-accent) 18%, transparent);
+  transform: translateY(2px);
 }
 
 .ob-keycap-sm.is-pressed {
-  transform: translateY(2px);
+  transform: translateY(1.5px);
 }
 
 .ob-keycap-led {

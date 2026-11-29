@@ -241,9 +241,9 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
               readOnly
               aria-label="识别文本"
               value={textResult}
-              className="block min-h-72 w-full resize-y bg-transparent px-3.5 py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none"
+              className="block min-h-72 w-full resize-y bg-transparent py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none"
             />
-            <div className="flex min-h-[var(--row-h)] items-center justify-between gap-3 px-3.5">
+            <div className="flex min-h-[var(--row-h)] items-center justify-between gap-3">
               <span className="min-w-0 truncate text-xs text-[var(--color-fg-subtle)]" role="status">{saveMessage}</span>
               <Button size="sm" onClick={() => copyText(textResult)}>
                 复制文本
@@ -374,9 +374,9 @@ function SummarySection({
             readOnly
             aria-label="会议纪要"
             value={mine.text}
-            className="block min-h-48 w-full resize-y bg-transparent px-3.5 py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none"
+            className="block min-h-48 w-full resize-y bg-transparent py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none"
           />
-          <div className="flex min-h-[var(--row-h)] items-center justify-end px-3.5">
+          <div className="flex min-h-[var(--row-h)] items-center justify-end">
             <Button size="sm" onClick={() => copyText(mine.text)}>复制纪要</Button>
           </div>
         </Group>

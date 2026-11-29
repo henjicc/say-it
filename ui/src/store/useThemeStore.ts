@@ -18,10 +18,10 @@ const THEME_KEY = "sayItAccentTheme";
 
 type Tone = AccentTheme["tone"];
 
-/** 每种色调的默认背景基色：亮色用清亮冷白，暗色用通透深灰蓝；自定义背景不适合当前色调时也回落到这里。 */
+/** 每种色调的默认背景基色：亮色纯净冷白、暗色沉稳纯黑深灰；自定义背景不适合当前色调时也回落到这里。 */
 const TONE_BACKGROUND: Record<Tone, string> = {
-  light: "#F6F8FB",
-  dark: "#111318",
+  light: "#F8F9FB",
+  dark: "#121212",
 };
 
 export const defaultAccentTheme: AccentTheme = {
@@ -34,41 +34,52 @@ export const defaultAccentTheme: AccentTheme = {
 /** 只随色调变化、不随用户颜色变化的令牌。--color-fg-subtle 是需要阅读的文字的下限。 */
 const TONE_PALETTE: Record<Tone, Record<string, string>> = {
   dark: {
-    "--color-fg": "#F1F5F9",
-    "--color-fg-muted": "#B4BDCC",
-    "--color-fg-subtle": "#94A3B8",
-    "--color-fg-faint": "#64748B",
+    "--color-fg": "#F0F0F0",
+    "--color-fg-muted": "#B8B8B8",
+    "--color-fg-subtle": "#8C8C8C",
+    "--color-fg-faint": "#5E5E5E",
     "--color-ok": "#34D399",
     "--color-err": "#F87171",
     "--color-warn": "#FBBF24",
-    "--color-line": "rgba(255, 255, 255, 0.08)",
-    "--color-line-strong": "rgba(255, 255, 255, 0.15)",
-    "--color-scrim": "rgba(0, 0, 0, 0.65)",
-    "--shadow-sm": "0 1px 2px rgba(0, 0, 0, 0.35)",
-    "--shadow-raise": "0 4px 16px -8px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.035)",
-    "--shadow-popover": "0 16px 40px -8px rgba(0, 0, 0, 0.58)",
+    "--color-line": "rgba(255, 255, 255, 0.085)",
+    "--color-line-soft": "rgba(255, 255, 255, 0.06)",
+    "--color-line-strong": "rgba(255, 255, 255, 0.16)",
+    "--color-line-hover": "rgba(255, 255, 255, 0.28)",
+    "--color-track": "#1A1A1A",
+    "--color-seg-active": "#272727",
+    "--color-seg-active-fg": "#F0F0F0",
+    "--color-switch-off": "#383838",
+    "--color-scrim": "rgba(0, 0, 0, 0.68)",
+    "--shadow-sm": "0 1px 2px rgba(0, 0, 0, 0.4)",
+    "--shadow-raise": "0 1px 2px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.04)",
+    "--shadow-popover": "0 18px 44px -8px rgba(0, 0, 0, 0.8)",
   },
   light: {
     "--color-fg": "#0F172A",
-    "--color-fg-muted": "#475569",
-    "--color-fg-subtle": "#526074",
-    "--color-fg-faint": "#94A3B8",
+    "--color-fg-muted": "#3B495E",
+    "--color-fg-subtle": "#526175",
+    "--color-fg-faint": "#8B98AB",
     "--color-ok": "#059669",
     "--color-err": "#DC2626",
     "--color-warn": "#D97706",
-    "--color-line": "rgba(15, 23, 42, 0.08)",
-    "--color-line-strong": "rgba(15, 23, 42, 0.14)",
-    "--color-scrim": "rgba(15, 23, 42, 0.28)",
-    "--shadow-sm": "0 1px 2px rgba(15, 23, 42, 0.04)",
-    // 亮色分组面用纯白浮卡 + 柔和轻影抬起，避免厚重灰框。
-    "--shadow-raise": "0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px -10px rgba(15, 23, 42, 0.08)",
-    "--shadow-popover": "0 12px 32px -8px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06)",
+    "--color-line": "rgba(15, 23, 42, 0.09)",
+    "--color-line-soft": "rgba(15, 23, 42, 0.06)",
+    "--color-line-strong": "rgba(15, 23, 42, 0.17)",
+    "--color-line-hover": "rgba(15, 23, 42, 0.28)",
+    "--color-track": "#EBEFF5",
+    "--color-seg-active": "#FFFFFF",
+    "--color-seg-active-fg": "#1D4ED8",
+    "--color-switch-off": "#C2CBD6",
+    "--color-scrim": "rgba(15, 23, 42, 0.30)",
+    "--shadow-sm": "0 1px 1px rgba(15, 23, 42, 0.045)",
+    "--shadow-raise": "0 1px 2px rgba(15, 23, 42, 0.045)",
+    "--shadow-popover": "0 12px 32px -6px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06)",
   },
 };
 
-/** 强调色柔和底的浓度（%）：soft 用于悬停、多选行与大面积提示，strong 用于标签与时间轴高亮。 */
-const ACCENT_SOFT = 14;
-const ACCENT_SOFT_STRONG = 20;
+/** 强调色柔和底的浓度（%）：soft 用于导航选中、多选行与轻提示，strong 用于标签与时间轴高亮。 */
+const ACCENT_SOFT = 12;
+const ACCENT_SOFT_STRONG = 18;
 
 function normalizeHex(value: string, fallback: string) {
   const raw = value.trim();
@@ -227,28 +238,27 @@ interface ThemeLayers {
 }
 
 /**
- * 明度层级都从背景色推导：外框比内容层更沉，分组面、浮层依次抬起；悬停与按下
- * 在暗色里更亮、在亮色里更深。用户换背景色时层级关系保持不变。
+ * 通体一体底色：外框（标题栏、侧栏）与主画布保持同一基色，靠 1px 细线分区；
+ * 仅交互表面、悬停态与浮层按需微抬，避免多层深浅灰拼块。
  */
 function themeLayers(background: string, tone: Tone): ThemeLayers {
   if (tone === "light") {
     return {
-      frame: mix(background, "#0F172A", 0.032),
+      frame: background,
       background,
-      overlay: mix(background, "#FFFFFF", 1),
-      surface: mix(background, "#FFFFFF", 0.98),
-      surfaceHover: mix(background, "#0F172A", 0.035),
-      surfaceStrong: mix(background, "#0F172A", 0.075),
+      overlay: "#FFFFFF",
+      surface: "#FFFFFF",
+      surfaceHover: mix(background, "#0F172A", 0.045),
+      surfaceStrong: mix(background, "#0F172A", 0.085),
     };
   }
   return {
-    frame: mix(background, "#000000", 0.24),
+    frame: background,
     background,
-    // 浮层要明显亮过分组面，叠在分组上的下拉和弹层才分得出来。
-    overlay: mix(background, "#FFFFFF", 0.1),
-    surface: mix(background, "#FFFFFF", 0.055),
-    surfaceHover: mix(background, "#FFFFFF", 0.085),
-    surfaceStrong: mix(background, "#FFFFFF", 0.13),
+    overlay: mix(background, "#FFFFFF", 0.056),
+    surface: mix(background, "#FFFFFF", 0.038),
+    surfaceHover: mix(background, "#FFFFFF", 0.078),
+    surfaceStrong: mix(background, "#FFFFFF", 0.12),
   };
 }
 
@@ -282,7 +292,7 @@ function accentTextColor(accent: string, tone: Tone, layers: ThemeLayers) {
 export function themeBackground(themeValue: Partial<AccentTheme>) {
   const theme = normalizeTheme(themeValue);
   if (theme.backgroundMode === "custom") return theme.background;
-  return mix(theme.accent, theme.tone === "light" ? "#F4F7FB" : "#070A10", 0.98);
+  return mix(theme.accent, theme.tone === "light" ? "#F8F9FB" : "#121212", 0.98);
 }
 
 export function applyThemeToDocument(themeValue: Partial<AccentTheme>, target = document) {
@@ -307,8 +317,10 @@ export function applyThemeToDocument(themeValue: Partial<AccentTheme>, target = 
   set("--color-accent-control-active", control.active);
   set("--color-accent-control-contrast", control.foreground);
   set("--color-accent-text", accentTextColor(theme.accent, theme.tone, layers));
+  set("--color-seg-active-fg", light ? "var(--color-accent-text)" : "var(--color-fg)");
   set("--accent-soft", `color-mix(in srgb, var(--color-accent) ${ACCENT_SOFT}%, transparent)`);
   set("--accent-soft-strong", `color-mix(in srgb, var(--color-accent) ${ACCENT_SOFT_STRONG}%, transparent)`);
+  set("--accent-soft-border", `color-mix(in srgb, var(--color-accent-text) ${light ? 28 : 34}%, transparent)`);
 
   set("--theme-bg", layers.background);
   set("--theme-bg-sidebar", layers.frame);

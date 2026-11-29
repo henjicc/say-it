@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { AppWindow, CircleDot, Keyboard, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
+import { AppWindow, Keyboard, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
+import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Switch } from "@/components/ui/Switch";
 import { HelpLabel } from "@/components/ui/Tooltip";
 import { InspectorBody, InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
@@ -43,7 +44,7 @@ export function DictationPage() {
     // 顺序即流程：怎么开始说话 → 说完默认怎么处理 → 哪些情况换一种处理。
     // 后两项都是对默认处理的例外：快捷键方案选「跟随场景」时用按软件区分的规则，否则以快捷键方案为准。
     { key: "basics", label: NODE_TITLES.basics, icon: <SlidersHorizontal {...iconProps} /> },
-    { key: "orb", label: NODE_TITLES.orb, icon: <CircleDot {...iconProps} /> },
+    { key: "orb", label: NODE_TITLES.orb, icon: <FloatingOrbIcon strokeWidth={1.7} /> },
     { key: "gesture", label: NODE_TITLES.gesture, icon: <MousePointer2 {...iconProps} /> },
     { key: "smart", label: NODE_TITLES.smart, icon: <Sparkles {...iconProps} />, off: !prefs.smartProcessingEnabled, dividerBefore: true },
     { key: "rules", label: NODE_TITLES.rules, icon: <ListChecks {...iconProps} />, off: !prefs.localRulesEnabled },

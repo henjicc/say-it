@@ -37,19 +37,20 @@ describe("theme store", () => {
       tone: "light",
       accent: "#2563EB",
       backgroundMode: "custom",
-      background: "#F6F8FB",
+      background: "#F8F9FB",
     });
     applyThemeToDocument(defaultAccentTheme);
-    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#F6F8FB");
+    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#F8F9FB");
     expect(document.documentElement.style.getPropertyValue("--color-accent")).toBe("#2563EB");
   });
 
   it("switches a light custom background to the dark default when the tone turns dark", () => {
-    expect(backgroundTone("#F6F8FB")).toBe("light");
+    expect(backgroundTone("#F8F9FB")).toBe("light");
     useThemeStore.getState().patch({ tone: "dark" });
-    expect(useThemeStore.getState().theme.background).toBe("#111318");
+    expect(useThemeStore.getState().theme.background).toBe("#121212");
     applyThemeToDocument(useThemeStore.getState().theme);
-    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#111318");
+    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#121212");
+    expect(document.documentElement.style.getPropertyValue("--theme-bg-titlebar")).toBe("#121212");
   });
 
   it("preserves a legacy dark theme when hydrated", () => {
@@ -67,7 +68,7 @@ describe("theme store", () => {
     hydrateTheme({ tone: "light", accent: "#2563EB", backgroundMode: "custom", background: "#0F0F0F" });
     await vi.waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", {
       domain: "theme",
-      value: { tone: "light", accent: "#2563EB", backgroundMode: "custom", background: "#F6F8FB" },
+      value: { tone: "light", accent: "#2563EB", backgroundMode: "custom", background: "#F8F9FB" },
     }));
   });
 
@@ -110,7 +111,7 @@ describe("theme store", () => {
     expect(document.documentElement.style.getPropertyValue("--color-accent")).toBe("#E36B2C");
     expect(document.documentElement.style.getPropertyValue("--color-accent-contrast")).toBe("#000000");
     expect(document.documentElement.style.getPropertyValue("--color-accent-control-contrast")).toBe("#FFFFFF");
-    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#F4F4F7");
+    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#F8F6F7");
     expect(document.documentElement.style.getPropertyValue("--system-glass-color")).toBe("#F8F7F8");
   });
 

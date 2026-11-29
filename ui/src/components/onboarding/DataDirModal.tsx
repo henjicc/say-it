@@ -127,7 +127,7 @@ export function DataDirModal({
           />
         </div>
 
-        <div className="rounded-[var(--radius-lg)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs">
+        <div className="rounded-[var(--radius-sm)] border border-[var(--accent-soft-border)] bg-[var(--accent-soft)] px-3 py-2.5 text-xs">
           <div className="font-medium text-[var(--color-accent-text)]">实际将存放在：</div>
           <div className="mt-1 break-all font-mono text-[var(--color-fg)]">{preview || "—"}</div>
         </div>

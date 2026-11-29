@@ -15,6 +15,7 @@ const appWindow = getCurrentWindow();
  */
 export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean }) {
   const mode = useUiStore((s) => s.layoutMode);
+  const switchLayoutMode = useUiStore((s) => s.switchLayoutMode);
   const view = useUiStore((s) => s.view);
   const setView = useUiStore((s) => s.setView);
   const [maximized, setMaximized] = useState(false);
@@ -49,15 +50,14 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
     <div
       data-tauri-drag-region
       className={cn(
-        "relative z-[var(--z-titlebar)] flex h-[var(--titlebar-h)] flex-none items-center select-none transition-colors duration-[var(--dur-fast)]",
-        onboardingOpen ? "bg-[var(--color-bg)]" : "bg-[var(--color-bg-titlebar)]",
+        "relative z-[var(--z-titlebar)] flex h-[var(--titlebar-h)] flex-none items-center border-b border-[var(--color-line)] bg-[var(--color-bg-titlebar)] select-none transition-colors duration-[var(--dur-fast)]",
         isMacOS ? "pl-[78px]" : "pl-4",
       )}
     >
       {!isMacOS && (
-        <div data-tauri-drag-region className="flex items-center gap-2 pr-1.5">
+        <div data-tauri-drag-region className="flex items-center gap-2 pr-2">
           <AppMark />
-          {(!simple || onboardingOpen) && <span data-tauri-drag-region className="text-[13px] font-semibold tracking-tight text-[var(--color-fg)]">说吧！</span>}
+          <span data-tauri-drag-region className="hidden text-[12.5px] font-semibold tracking-tight text-[var(--color-fg)] sm:inline">说吧！</span>
         </div>
       )}
 
@@ -70,11 +70,11 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
               aria-current={view === item.view ? "page" : undefined}
               onClick={() => setView(item.view)}
               className={cn(
-                "h-7 rounded-full px-3 text-[13px] transition-all duration-[var(--dur-fast)]",
+                "h-[26px] cursor-pointer rounded-[var(--radius-sm)] border px-3 text-[12.5px] transition-colors duration-[var(--dur-fast)]",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 view === item.view
-                  ? "bg-[var(--color-surface)] font-medium text-[var(--color-accent-text)] shadow-[var(--shadow-sm)] border border-[var(--color-line)]"
-                  : "border border-transparent text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
+                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-semibold text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
+                  : "border-transparent text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
               )}
             >
               {item.label}
@@ -85,21 +85,31 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
         <div data-tauri-drag-region className="flex-1 self-stretch" />
       )}
 
+      {!onboardingOpen && (
+        <button
+          type="button"
+          onClick={() => switchLayoutMode(simple ? "pro" : "simple")}
+          className="no-drag mr-1.5 hidden h-[26px] cursor-pointer items-center rounded-[var(--radius-sm)] px-2.5 text-xs text-[var(--color-fg-muted)] transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] sm:inline-flex"
+        >
+          {simple ? "专业模式" : "简单模式"}
+        </button>
+      )}
+
       {simple && (
         <button
           type="button"
           aria-label={SETTINGS_NAV.label}
           aria-current={view === "settings" ? "page" : undefined}
-          onClick={() => setView("settings")}
+          onClick={() => setView(view === "settings" ? "dictation" : "settings")}
           className={cn(
-            "no-drag mr-1.5 grid h-7 w-8 place-items-center rounded-full transition-all duration-[var(--dur-fast)]",
+            "no-drag mr-1.5 grid h-[26px] w-[26px] cursor-pointer place-items-center rounded-[var(--radius-sm)] border transition-colors duration-[var(--dur-fast)]",
             "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
             view === "settings"
-              ? "bg-[var(--color-surface)] text-[var(--color-accent-text)] shadow-[var(--shadow-sm)] border border-[var(--color-line)]"
-              : "border border-transparent text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
+              ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
+              : "border-transparent text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
           )}
         >
-          <span className="h-[15px] w-[15px]">{SETTINGS_NAV.icon}</span>
+          <span className="h-[14px] w-[14px]">{SETTINGS_NAV.icon}</span>
         </button>
       )}
 
@@ -160,7 +170,7 @@ function TitleBtn({
       aria-label={label}
       onClick={onClick}
       className={cn(
-        "no-drag grid h-full w-[46px] place-items-center text-[var(--color-fg-muted)] transition-colors duration-[var(--dur-fast)]",
+        "no-drag grid h-full w-[40px] place-items-center text-[var(--color-fg-muted)] transition-colors duration-[var(--dur-fast)]",
         !hoverMuted &&
           (close
             ? "hover:bg-[#e1394b] hover:text-white"

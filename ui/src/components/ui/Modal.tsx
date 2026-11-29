@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { X } from "lucide-react";
 import { cn } from "@/lib/cn";
-import { Button } from "./Button";
+import { IconButton } from "./IconButton";
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]';
 
@@ -144,7 +145,7 @@ export function Modal({
         tabIndex={-1}
         aria-label={visuals.ariaLabel}
         className={cn(
-          "flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] shadow-[var(--shadow-popover)]",
+          "flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] shadow-[var(--shadow-popover)]",
           open ? "animate-[modal-panel-in_180ms_var(--ease-out)_both]" : "animate-[modal-panel-out_140ms_ease-in_both]",
           "outline-none",
           visuals.className,
@@ -153,12 +154,12 @@ export function Modal({
         onKeyDown={onDialogKeyDown}
       >
         {shouldShowHeader && (
-          <div className="flex shrink-0 items-center justify-between border-b border-[var(--color-line)] px-5 py-4">
-            <h3 className="text-base font-semibold text-[var(--color-fg)]">{visuals.title}</h3>
+          <div className="flex shrink-0 items-center justify-between border-b border-[var(--color-line)] px-4 py-3">
+            <h3 className="text-[15px] font-semibold text-[var(--color-fg)]">{visuals.title}</h3>
             {visuals.showCloseButton && onClose && (
-              <Button size="sm" onClick={onClose}>
-                关闭
-              </Button>
+              <IconButton size="sm" label="关闭" onClick={onClose}>
+                <X className="h-4 w-4" strokeWidth={1.8} aria-hidden />
+              </IconButton>
             )}
           </div>
         )}

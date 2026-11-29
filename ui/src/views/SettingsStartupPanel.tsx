@@ -116,7 +116,7 @@ function DataRootSection() {
         )}
       </Row>
       {(migrating || message) && (
-        <div className="flex flex-col gap-2 px-3.5 py-3">
+        <div className="flex flex-col gap-2 py-3">
           {migrating && (
             <div className="flex items-center gap-3">
               <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--color-surface-strong)]">
@@ -194,7 +194,7 @@ export function SettingsStartupPanel() {
             }
           />
         </Row>
-        {startupMsg && <p role="status" className="px-3.5 py-3 text-xs text-[var(--color-fg-subtle)]">{startupMsg}</p>}
+        {startupMsg && <p role="status" className="py-3 text-xs text-[var(--color-fg-subtle)]">{startupMsg}</p>}
       </Group>
       <DataRootSection />
     </InspectorBody>

@@ -124,23 +124,23 @@ export function TriggerStep({ error }: { error: string }) {
   const step2Text = pressHoldMode ? "说话，松开结束" : "说话，再按一下结束";
 
   return (
-    <div className="space-y-5" aria-label="设置唤起快捷键">
+    <div className="space-y-6" aria-label="设置唤起快捷键">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[24px] font-semibold tracking-tight text-[var(--color-fg)]">设置你的唤起快捷键</h1>
-        <p className="text-[14px] text-[var(--color-fg-muted)]">
+        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">设置你的唤起快捷键</h1>
+        <p className="text-[13.5px] text-[var(--color-fg-muted)]">
           默认单击 <span className="font-medium text-[var(--color-fg)]">CapsLock</span> 即可开始说话，也可随时录成其他键。
         </p>
       </div>
 
-      {/* 键帽 + 新版清亮听写胶囊 + 模拟输入框联动舞台 */}
-      <div className="space-y-4 rounded-[var(--radius-xl)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5 shadow-[var(--shadow-raise)]">
+      {/* 键帽 + 听写胶囊 + 模拟输入框直接平铺在画布上，去掉双层卡片套娃 */}
+      <div className="space-y-5 py-2">
         <div
           role="img"
           aria-label={`${step1Text}，${step2Text}，文字直接输入`}
-          className="relative flex flex-col items-center gap-4 overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line)] bg-[var(--color-bg)] p-5"
+          className="relative flex flex-col items-center gap-5"
         >
-          {/* 模拟目标软件输入框 */}
-          <div className="flex h-10 w-full max-w-[440px] items-center justify-between gap-2 rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3.5 text-[13px]">
+          {/* 模拟目标软件输入框（同心圆：外 7px = 内发送键 4px + 3px 内边距） */}
+          <div className="flex h-10 w-full max-w-[440px] items-center justify-between gap-2 rounded-[7px] border border-[var(--color-line-strong)] bg-[var(--color-surface)] py-[3px] pr-[3px] pl-3.5 text-[13px]">
             <div className="truncate">
               {demoPhase === 0 || demoPhase === 1 ? (
                 <span className="text-[var(--color-fg-faint)]">光标所在输入框…</span>
@@ -154,7 +154,7 @@ export function TriggerStep({ error }: { error: string }) {
             <span
               aria-hidden
               className={cn(
-                "flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-colors",
+                "flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-xs)] transition-colors",
                 demoPhase === 3
                   ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
                   : "bg-[var(--color-surface-hover)] text-[var(--color-fg-faint)]",
@@ -164,7 +164,7 @@ export function TriggerStep({ error }: { error: string }) {
             </span>
           </div>
 
-          {/* 逼真动态键帽 + 新版清亮听写胶囊同框联动 */}
+          {/* 精工动态键帽 + 听写胶囊同框联动 */}
           <div className="flex flex-wrap items-center justify-center gap-6 py-1" aria-hidden>
             <div className={cn("ob-keycap", isPressed && "is-pressed", isLit && "is-lit")}>
               {isCaps && <span className="ob-keycap-led" />}
@@ -172,7 +172,7 @@ export function TriggerStep({ error }: { error: string }) {
             </div>
 
             <div
-              className="flex h-9 items-center gap-2.5 rounded-full border border-[var(--color-line)] bg-[var(--color-overlay)] px-3.5 shadow-[var(--shadow-popover)] transition-all duration-200"
+              className="flex h-9 items-center gap-2.5 rounded-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3.5 transition-all duration-200"
               style={{
                 opacity: capsuleVisible ? 1 : 0,
                 transform: capsuleVisible ? "translateY(0) scale(1)" : "translateY(6px) scale(0.96)",
@@ -221,8 +221,8 @@ export function TriggerStep({ error }: { error: string }) {
         </div>
       </div>
 
-      {/* 快捷键预设 + 自定义录制 + 触发方式 */}
-      <div className="flex flex-col gap-3.5 rounded-[var(--radius-xl)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4 shadow-[var(--shadow-raise)]">
+      {/* 快捷键预设 + 自定义录制 + 触发方式（平铺分隔，无外框套盒） */}
+      <div className="flex flex-col gap-3.5 border-y border-[var(--color-line)] py-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className="text-[13px] font-medium text-[var(--color-fg)]">选择或自定义按键</span>
           <div className="flex flex-wrap items-center gap-2">
@@ -246,13 +246,13 @@ export function TriggerStep({ error }: { error: string }) {
               aria-pressed={capturing || !activePreset}
               onClick={toggleCapture}
               className={cn(
-                "h-[30px] cursor-pointer rounded-[8px] px-3 text-xs font-medium transition-colors",
+                "h-[28px] cursor-pointer rounded-[var(--radius-sm)] px-3 text-xs font-medium transition-colors",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 capturing
                   ? "border border-dashed border-[var(--color-accent)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
                   : !activePreset
                     ? "border border-[var(--color-accent)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
-                    : "border border-[var(--color-line-strong)] bg-[var(--color-surface-hover)] text-[var(--color-fg)] hover:bg-[var(--color-surface-strong)]",
+                    : "border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-fg)] hover:bg-[var(--color-surface-hover)]",
               )}
             >
               {capturing
@@ -264,19 +264,19 @@ export function TriggerStep({ error }: { error: string }) {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line-soft)] pt-3.5">
           <span className="text-[13px] font-medium text-[var(--color-fg)]">触发方式</span>
-          <div role="radiogroup" aria-label="触发方式" className="inline-flex rounded-[var(--radius-lg)] bg-[var(--color-surface-hover)] p-0.5 text-xs">
+          <div role="radiogroup" aria-label="触发方式" className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs">
             <button
               type="button"
               role="radio"
               aria-checked={!pressHoldMode}
               onClick={() => void applyTriggerMode(false)}
               className={cn(
-                "cursor-pointer rounded-[8px] px-3.5 py-1.5 transition-colors",
+                "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
                 !pressHoldMode
-                  ? "bg-[var(--color-accent-control)] font-medium text-[var(--color-accent-control-contrast)]"
-                  : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
               按一下（默认）
@@ -287,10 +287,10 @@ export function TriggerStep({ error }: { error: string }) {
               aria-checked={pressHoldMode}
               onClick={() => void applyTriggerMode(true)}
               className={cn(
-                "cursor-pointer rounded-[8px] px-3.5 py-1.5 transition-colors",
+                "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
                 pressHoldMode
-                  ? "bg-[var(--color-accent-control)] font-medium text-[var(--color-accent-control-contrast)]"
-                  : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
               按住说话

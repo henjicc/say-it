@@ -9,7 +9,7 @@ export function Pill({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-2 rounded-full border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1 text-xs text-[var(--color-fg-muted)]",
+        "inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 text-xs text-[var(--color-fg-muted)]",
         className,
       )}
       {...props}

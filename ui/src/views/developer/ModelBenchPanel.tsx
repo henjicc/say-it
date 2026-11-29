@@ -382,7 +382,7 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
                   label={(
                     <span className="flex items-center gap-2">
                       {option.label}
-                      {option.current && <span className="rounded-full border border-[var(--color-line)] px-2 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">当前</span>}
+                      {option.current && <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">当前</span>}
                     </span>
                   )}
                 >

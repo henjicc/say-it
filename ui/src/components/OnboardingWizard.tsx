@@ -264,7 +264,7 @@ export function OnboardingWizard({
 
         <div className="no-drag flex items-center justify-end gap-2">
           {envBadge && (
-            <span className="hidden items-center gap-1.5 rounded-full border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-fg-muted)] shadow-[var(--shadow-sm)] sm:inline-flex">
+            <span className="hidden items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 text-xs text-[var(--color-fg-muted)] sm:inline-flex">
               <span
                 className="h-1.5 w-1.5 rounded-full"
                 style={{
@@ -275,16 +275,16 @@ export function OnboardingWizard({
             </span>
           )}
           {!required && (
-            <Button variant="text" size="sm" className="rounded-full" onClick={onClose}>
+            <Button variant="text" size="sm" onClick={onClose}>
               关闭
             </Button>
           )}
         </div>
       </header>
 
-      {/* 主内容与底部操作作为一个完整居中组合，紧贴卡片下方，绝不在最大化窗口里孤立飘到底部 */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-6">
-        <div className="mx-auto my-auto flex w-full max-w-[740px] flex-col">
+      {/* 主内容与底部操作作为一个完整居中组合，紧贴内容下方，绝不在最大化窗口里孤立飘到底部 */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-8 py-6">
+        <div className="mx-auto my-auto flex w-full max-w-[780px] flex-col">
           <div key={`${step}-${mode}`} className="ob-step-enter w-full">
             {step === 0 && (
               <PermissionStep
@@ -349,10 +349,10 @@ export function OnboardingWizard({
           </div>
 
           {/* 紧贴内容下方的操作行，与上方卡片左右边缘严格对齐 */}
-          <footer className="mt-8 flex w-full flex-none items-center justify-between gap-4">
+          <footer className="mt-7 flex w-full flex-none items-center justify-between gap-4">
             <div>
               {step > 0 ? (
-                <Button variant="text" onClick={handleBack} disabled={saving} className="rounded-full px-4">
+                <Button variant="text" onClick={handleBack} disabled={saving}>
                   ← 上一步
                 </Button>
               ) : (
@@ -367,7 +367,7 @@ export function OnboardingWizard({
                 variant="primary"
                 disabled={!canNext}
                 onClick={() => void handleNext()}
-                className="h-10 rounded-full px-7 text-[13.5px]"
+                className="h-9 px-5 text-[13.5px]"
               >
                 {nextLabel}
               </Button>
