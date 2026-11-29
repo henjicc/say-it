@@ -98,6 +98,7 @@ export const CMD = {
   floatingOrbDismissError: "floating_orb_dismiss_error",
   setMouseGestureSettings: "set_mouse_gesture_settings",
   listRunningApps: "list_running_apps",
+  getDefaultSceneApps: "get_default_scene_apps",
   resolveApplicationIdentity: "resolve_application_identity",
   openActiveAppContextDebug: "open_active_app_context_debug",
   closeActiveAppContextDebug: "close_active_app_context_debug",

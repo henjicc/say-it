@@ -135,4 +135,19 @@ describe("内置模板升级", () => {
     hydrateDictPrefs({ smartTemplateCatalogVersion: 5, smartTemplates: defaultSmartTextTemplates(), smartTemplateId: "polish" });
     expect(useDictPrefs.getState().prefs.smartTemplateId).toBe("polish");
   });
+
+  it("场景软件覆盖键名规范化为去 .exe 小写并丢弃非法分组", async () => {
+    const { hydrateDictPrefs } = await import("./useDictPrefs");
+    hydrateDictPrefs({
+      smartSceneAppOverrides: {
+        "Antigravity.exe": "dev",
+        " Weixin ": "general",
+        "bad-app": "invalid",
+      },
+    });
+    expect(useDictPrefs.getState().prefs.smartSceneAppOverrides).toEqual({
+      antigravity: "dev",
+      weixin: "general",
+    });
+  });
 });

@@ -3,6 +3,11 @@ use crate::prelude::*;
 use crate::state::*;
 
 #[tauri::command]
+pub(crate) fn get_default_scene_apps() -> Vec<crate::application::smart_text::DefaultSceneApp> {
+    crate::application::smart_text::default_scene_apps()
+}
+
+#[tauri::command]
 pub(crate) fn get_dictation_settings(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<DictationSettings, String> {

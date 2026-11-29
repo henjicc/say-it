@@ -693,6 +693,7 @@ fn main() {
             microphone_permission_denied,
             open_privacy_settings,
             get_dictation_settings,
+            get_default_scene_apps,
             get_dictation_runtime,
             resolve_application_identity,
             list_running_apps,
