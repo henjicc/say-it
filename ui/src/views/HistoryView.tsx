@@ -317,12 +317,12 @@ export function HistoryView() {
       />
       <UsageSummaryLine />
       {page.recoveryNotice && (
-        <p role="alert" className="rounded-[var(--radius-lg)] border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-3.5 py-3 text-[13px] text-[var(--color-fg)]">
+        <p role="alert" className="rounded-[var(--radius-md)] border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 px-3.5 py-3 text-[13px] text-[var(--color-fg)]">
           {page.recoveryNotice}
         </p>
       )}
       <Group title="个性化学习">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3.5 py-3 text-xs text-[var(--color-fg-subtle)]">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-3 text-xs text-[var(--color-fg-subtle)]">
           <Brain className="h-3.5 w-3.5" aria-hidden />
           <span>{overview.activeRuleCount} 条生效规则</span>
           <span>·</span>
@@ -330,9 +330,9 @@ export function HistoryView() {
           <span>·</span>
           <span>{overview.eligibleSampleCount} 条有效证据 / {overview.eligibleEntryCount} 次语音输入</span>
         </div>
-        {overview.activeProfile && <p className="px-3.5 py-3 text-[13px] text-[var(--color-fg)]">当前表达偏好：{overview.activeProfile.summaryText}</p>}
+        {overview.activeProfile && <p className="py-3 text-[13px] text-[var(--color-fg)]">当前表达偏好：{overview.activeProfile.summaryText}</p>}
         {overview.draftProfile && (
-          <div className="flex flex-wrap items-center gap-3 px-3.5 py-3 text-[13px] text-[var(--color-fg)]">
+          <div className="flex flex-wrap items-center gap-3 py-3 text-[13px] text-[var(--color-fg)]">
             <span className="min-w-0 flex-1">待确认偏好：{overview.draftProfile.summaryText}</span>
             <Button size="sm" variant="primary" onClick={() => void confirmSummary()}>确认生效</Button>
           </div>
@@ -344,7 +344,7 @@ export function HistoryView() {
           <Button size="sm" disabled={!overview.summaryAvailable || generating} onClick={() => void generateSummary()}>{generating ? "正在生成…" : "生成表达偏好"}</Button>
         </Row>
         {rules.map((rule) => (
-          <div key={rule.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-2.5 text-[13px]">
+          <div key={rule.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5 text-[13px]">
             <span className="min-w-0 flex-1 basis-40 break-words text-[var(--color-fg)]"><span className="text-[var(--color-fg-subtle)]">{rule.beforeText}</span> → {rule.afterText}</span>
             <span className="text-xs text-[var(--color-fg-subtle)]">{rule.scope === "global" ? "全局" : rule.appName || "当前应用"} · {rule.evidenceCount} 次证据 · {rule.status === "active" ? "生效中" : rule.status === "disabled" ? "已停用" : "候选"}</span>
             <div className="flex flex-wrap gap-1.5">
@@ -374,7 +374,7 @@ export function HistoryView() {
         {page.items.length > 0 && (
           <Group>
             {page.items.map((entry) => (
-              <article key={entry.id} className="px-3.5 py-3">
+              <article key={entry.id} className="py-3">
                 <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--color-fg-subtle)]">
                   <span>{taskLabel(entry.taskKind)}</span><span>·</span><span>{statusLabel(entry.status)}</span>
                   {entry.smartProcessingApplied && <><span>·</span><span>经过智能处理</span></>}

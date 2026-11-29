@@ -105,7 +105,7 @@ export function HotwordsTab() {
     />
     <InspectorBody>
       <Group>
-        <label className="flex min-h-[var(--row-h)] items-center gap-2 px-3.5">
+        <label className="flex min-h-[var(--row-h)] items-center gap-2">
           <Plus className="h-4 w-4 flex-none text-[var(--color-fg-subtle)]" strokeWidth={1.8} aria-hidden />
           <Input
             value={newWord}
@@ -125,7 +125,7 @@ export function HotwordsTab() {
         {prefs.hotwords.length > 0 && (
           <div className="max-h-[26rem] overflow-y-auto [&>*+*]:border-t [&>*+*]:border-[var(--color-line)]">
             {prefs.hotwords.map((hotword, index) => (
-              <div key={index} className="group flex min-h-10 items-center gap-2 px-3.5 py-1">
+              <div key={index} className="group flex min-h-10 items-center gap-2 py-1">
                 <Input
                   value={hotword.text}
                   placeholder="热词"
@@ -196,7 +196,7 @@ export function HotwordsTab() {
             </Button>
           </Row>
         {syncResults.length > 0 && (
-          <ul className="flex flex-col gap-1 px-3.5 py-3 text-xs">
+          <ul className="flex flex-col gap-1 py-3 text-xs">
             {syncResults.map((result) => (
               <li
                 key={result.providerId}
@@ -281,7 +281,7 @@ export function ContextTab() {
         description="在这里写下录音中可能出现的人名、术语和背景信息，帮助支持此功能的模型识别。请写出具体人名或术语，只有笼统描述无法帮助纠正这些词。留空则不使用；点击“插入热词”可带上热词表。"
         right={<Button size="sm" variant="text" onClick={insertHotwordsVariable}>插入热词</Button>}
       >
-        <div className="p-3.5">
+        <div className="py-3">
           <Textarea
             rows={8}
             spellCheck={false}
@@ -298,7 +298,7 @@ export function ContextTab() {
         description={`这里是识别时会使用的背景文字，最多保留 ${MAX_CONTEXT_CHARS} 个字符。`}
         right={<span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{preview.length} / {MAX_CONTEXT_CHARS} 字符</span>}
       >
-        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words px-3.5 py-3 text-xs text-[var(--color-fg-muted)]">
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words py-3 text-xs text-[var(--color-fg-muted)]">
           {preview || "（未填写，识别时不使用背景文字）"}
         </pre>
       </Group>

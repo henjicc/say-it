@@ -55,9 +55,9 @@ export function ModeStep({
 
   return (
     <div className="space-y-6" aria-label="选择使用方式">
-      <div className="space-y-2 text-center">
-        <h1 className="text-[24px] font-semibold tracking-tight text-[var(--color-fg)]">选择使用方式</h1>
-        <p className="text-[14px] text-[var(--color-fg-muted)]">
+      <div className="space-y-1.5 text-center">
+        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">选择使用方式</h1>
+        <p className="text-[13.5px] text-[var(--color-fg-muted)]">
           以后随时可以在设置里自由切换，也可以混合使用。
         </p>
       </div>
@@ -73,24 +73,24 @@ export function ModeStep({
               aria-checked={selected}
               onClick={() => onMode(card.key)}
               className={cn(
-                "flex cursor-pointer flex-col justify-between gap-5 rounded-[var(--radius-xl)] bg-[var(--color-surface)] p-6 text-left transition-all",
+                "flex cursor-pointer flex-col justify-between gap-5 rounded-[var(--radius-md)] bg-[var(--color-surface)] p-6 text-left transition-colors",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 selected
-                  ? "border-[1.5px] border-[var(--color-accent)] shadow-[0_0_0_4px_var(--accent-soft),var(--shadow-raise)]"
-                  : "border-[1.5px] border-[var(--color-line)] shadow-[var(--shadow-raise)] hover:border-[var(--color-line-strong)]",
+                  ? "border border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]"
+                  : "border border-[var(--color-line)] hover:border-[var(--color-line-hover)]",
               )}
             >
               <div className="space-y-5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3">
-                    <div className={cn("flex h-11 w-11 shrink-0 items-center justify-center rounded-[14px]", card.iconBg)}>
+                    <div className={cn("flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-sm)]", card.iconBg)}>
                       {card.icon}
                     </div>
                     <div>
                       <div className="flex items-center gap-2">
-                        <span className="text-[17px] font-semibold text-[var(--color-fg)]">{card.title}</span>
+                        <span className="text-[16px] font-semibold text-[var(--color-fg)]">{card.title}</span>
                         {card.recommended && (
-                          <span className="rounded-full bg-[var(--color-accent-control)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-accent-control-contrast)]">
+                          <span className="rounded-[var(--radius-xs)] border border-[var(--accent-soft-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-accent-text)]">
                             推荐
                           </span>
                         )}
@@ -101,13 +101,13 @@ export function ModeStep({
                   <span
                     aria-hidden
                     className={cn(
-                      "mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-[1.5px]",
+                      "mt-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-[1.5px]",
                       selected
                         ? "border-[var(--color-accent)] bg-[var(--color-accent)]"
                         : "border-[var(--color-line-strong)] bg-transparent",
                     )}
                   >
-                    {selected && <span className="h-2 w-2 rounded-full bg-white" />}
+                    {selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
                   </span>
                 </div>
 

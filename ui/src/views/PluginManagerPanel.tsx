@@ -247,7 +247,7 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
   const progress = pack && manager.downloadProgress(plugin.id, totalBytes);
   const downloadLabel = pack?.state === "partial" ? "继续下载" : "下载模型";
   return (
-    <div className="px-3.5 py-3">
+    <div className="py-3">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -344,7 +344,7 @@ function AvailableRow({ pack, manager, hardware, description }: {
 }) {
   const progress = manager.downloadProgress(pack.id, pack.sizeBytes);
   return (
-    <div className="px-3.5 py-3">
+    <div className="py-3">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -489,7 +489,7 @@ export function LocalModelsPanel() {
         {available.length > 0 && <Group title="可下载">{available.map(renderEntry)}</Group>}
         {snapshot && (!officialPacks || officialError) && (
           <Group>
-            <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+            <div className="flex items-center justify-between gap-4 py-3">
               <p role={officialError ? "alert" : "status"} className={`text-xs ${officialError ? "text-[var(--color-err)]" : "text-[var(--color-fg-subtle)]"}`}>
                 {officialError || "正在读取官方模型列表…"}
               </p>

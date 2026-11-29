@@ -131,13 +131,13 @@ export function SettingsAppearancePanel() {
                 : "暗色调需要足够深的背景，这个颜色下文字会看不清。"}
           />
         )}
-        <div className="flex flex-wrap items-center gap-3 px-3.5 py-3" aria-label="外观预览">
+        <div className="flex flex-wrap items-center gap-3 py-3" aria-label="外观预览">
           <Button size="sm" variant="primary">主要操作</Button>
           <Button size="sm">次要操作</Button>
           <div className="h-1.5 w-24 rounded-full bg-[var(--color-surface-strong)]">
             <div className="h-full w-2/3 rounded-full bg-[var(--color-accent)]" />
           </div>
-          <div className="rounded-[var(--radius-md)] bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)] px-2.5 py-1 text-xs">
+          <div className="rounded-[var(--radius-sm)] bg-[var(--color-accent-control)] px-2.5 py-1 text-xs text-[var(--color-accent-control-contrast)]">
             当前选中状态
           </div>
         </div>
@@ -154,29 +154,31 @@ export function SettingsAppearancePanel() {
             label="启用全局系统毛玻璃"
           />
         </Row>
-        <Row label="材质" disabled={glassOff}>
-          <span className="text-[13px] text-[var(--color-fg-muted)]">简单材质系统</span>
-        </Row>
-        <SliderRow
-          label="底色强度"
-          value={floatingOrb.glassTint}
-          min={FLOATING_ORB_GLASS_TINT_RANGE.min}
-          max={FLOATING_ORB_GLASS_TINT_RANGE.max}
-          step={1}
-          format={(v) => `${v}%`}
-          disabled={glassOff}
-          onChange={(glassTint) => void updateFloatingOrbAppearance({ glassTint }).catch(() => undefined)}
-        />
-        <SliderRow
-          label="边框强度"
-          value={floatingOrb.glassBorder}
-          min={FLOATING_ORB_GLASS_BORDER_RANGE.min}
-          max={FLOATING_ORB_GLASS_BORDER_RANGE.max}
-          step={1}
-          format={(v) => `${v}%`}
-          disabled={glassOff}
-          onChange={(glassBorder) => void updateFloatingOrbAppearance({ glassBorder }).catch(() => undefined)}
-        />
+        {!glassOff && (
+          <>
+            <Row label="材质">
+              <span className="text-[13px] text-[var(--color-fg-muted)]">简单材质系统</span>
+            </Row>
+            <SliderRow
+              label="底色强度"
+              value={floatingOrb.glassTint}
+              min={FLOATING_ORB_GLASS_TINT_RANGE.min}
+              max={FLOATING_ORB_GLASS_TINT_RANGE.max}
+              step={1}
+              format={(v) => `${v}%`}
+              onChange={(glassTint) => void updateFloatingOrbAppearance({ glassTint }).catch(() => undefined)}
+            />
+            <SliderRow
+              label="边框强度"
+              value={floatingOrb.glassBorder}
+              min={FLOATING_ORB_GLASS_BORDER_RANGE.min}
+              max={FLOATING_ORB_GLASS_BORDER_RANGE.max}
+              step={1}
+              format={(v) => `${v}%`}
+              onChange={(glassBorder) => void updateFloatingOrbAppearance({ glassBorder }).catch(() => undefined)}
+            />
+          </>
+        )}
       </Group>
     </InspectorBody>
   );

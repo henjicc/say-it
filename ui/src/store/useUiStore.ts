@@ -25,11 +25,33 @@ export interface SessionStatus {
   [key: string]: unknown;
 }
 
+const LAYOUT_PREF_KEY = "sayItLayoutMode";
+
+function readPreferredLayoutMode(): LayoutMode {
+  try {
+    const raw = localStorage.getItem(LAYOUT_PREF_KEY);
+    if (raw === "simple" || raw === "pro") return raw;
+  } catch {
+    /* noop */
+  }
+  return "pro";
+}
+
+function persistLayoutMode(mode: LayoutMode) {
+  try {
+    localStorage.setItem(LAYOUT_PREF_KEY, mode);
+  } catch {
+    /* noop */
+  }
+}
+
 interface UiState {
   view: ViewKey;
   setView: (view: ViewKey) => void;
   layoutMode: LayoutMode;
+  preferredLayoutMode: LayoutMode;
   setLayoutMode: (mode: LayoutMode) => void;
+  switchLayoutMode: (mode: LayoutMode) => void;
   dictationNode: DictationNodeKey;
   setDictationNode: (node: DictationNodeKey) => void;
   subtitleNode: SubtitleNodeKey;
@@ -54,11 +76,18 @@ interface UiState {
   setSession: (status: SessionStatus | null) => void;
 }
 
-export const useUiStore = create<UiState>((set) => ({
+export const useUiStore = create<UiState>((set) => {
+  const initialMode = readPreferredLayoutMode();
+  return {
   view: "dictation",
   setView: (view) => set({ view }),
-  layoutMode: "pro",
+  layoutMode: initialMode,
+  preferredLayoutMode: initialMode,
   setLayoutMode: (layoutMode) => set({ layoutMode }),
+  switchLayoutMode: (mode) => {
+    persistLayoutMode(mode);
+    set({ preferredLayoutMode: mode, layoutMode: mode });
+  },
   dictationNode: "basics",
   setDictationNode: (dictationNode) => set({ dictationNode }),
   subtitleNode: "basics",
@@ -85,4 +114,5 @@ export const useUiStore = create<UiState>((set) => ({
   closeAbout: () => set({ aboutOpen: false }),
   session: null,
   setSession: (session) => set({ session }),
-}));
+  };
+});

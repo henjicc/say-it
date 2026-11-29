@@ -450,7 +450,7 @@ function AudioLabSections() {
           hint="停顿时仍有明显噪声，再适当提高“静音抑制”。"
           min={0} max={0.9} step={0.05} value={prefs.vadGate} format={fmt.vadGate} onChange={(v) => onParam("vadGate", v)}
         />
-        {labStatus && <p role="status" className={cn("px-3.5 py-3 text-xs", toneClass[labStatusTone])}>{labStatus}</p>}
+        {labStatus && <p role="status" className={cn("py-3 text-xs", toneClass[labStatusTone])}>{labStatus}</p>}
       </Group>
 
       <Group title="均衡器（高低频）" description="低频影响声音的厚实程度，高频影响明亮程度。数值为 0 时保持原样。">

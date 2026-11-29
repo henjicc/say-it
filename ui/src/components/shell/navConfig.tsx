@@ -37,12 +37,11 @@ export const PRO_BOTTOM_NAV: NavItem[] = [
   SETTINGS_NAV,
 ];
 
-/** 简单模式标题栏里的功能切换。 */
+/** 简单模式标题栏里的 3 个核心任务切换。 */
 export const SIMPLE_NAV: NavItem[] = [
-  { view: "dictation", label: "输入", icon: null },
-  { view: "subtitles", label: "字幕", icon: null },
-  { view: "transcription", label: "转写", icon: null },
-  { view: "history", label: "历史", icon: null },
+  { view: "dictation", label: "语音输入", icon: null },
+  { view: "subtitles", label: "实时字幕", icon: null },
+  { view: "transcription", label: "录音转写", icon: null },
 ];
 
 export const SIMPLE_VIEWS: ReadonlySet<ViewKey> = new Set([...SIMPLE_NAV.map((item) => item.view), "settings"]);

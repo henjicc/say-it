@@ -142,7 +142,7 @@ export function AppProfilesPanel() {
           const triggerMode = smartTriggerMode(profile.smartProcessingMinChars);
           return (
             <div key={profile.id}>
-              <div className="flex min-h-[var(--row-h)] items-center gap-2.5 px-3.5 py-2">
+              <div className="flex min-h-[var(--row-h)] items-center gap-2.5 py-2">
                 <Checkbox
                   checked={profile.enabled}
                   onChange={(e) => updateProfile(profile.id, { enabled: e.target.checked })}
@@ -336,7 +336,7 @@ export function AppProfilesPanel() {
             </div>
           );
         })}
-        <div className="flex items-center px-3.5 py-2.5">
+        <div className="flex items-center py-2.5">
           <Button size="sm" disabled={profiles.length >= MAX_APP_PROFILES} onClick={addProfile}>
             <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
             添加软件规则

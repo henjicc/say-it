@@ -29,22 +29,22 @@ const VARIANT_STYLES: Record<TabsVariant, {
   inactive: string;
 }> = {
   page: {
-    list: "inline-flex h-[var(--control-h)] w-fit items-center gap-1 rounded-xl bg-[var(--color-surface-hover)] p-1",
-    button: "h-full min-w-[var(--segment-min-w)] rounded-[8px] px-3.5 text-[13px]",
-    active: "bg-[var(--color-surface)] font-medium text-[var(--color-fg)] shadow-[var(--shadow-sm)]",
-    inactive: "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+    list: "inline-flex h-[var(--control-h)] w-fit items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]",
+    button: "h-full min-w-[var(--segment-min-w)] cursor-pointer rounded-[5px] border px-3 text-[12.5px]",
+    active: "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]",
+    inactive: "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
   },
   subpage: {
     list: "flex h-[var(--control-h)] w-full items-end gap-5 border-b border-[var(--color-line)]",
-    button: "-mb-px h-[var(--control-h-sm)] border-b-2 border-transparent px-1 text-sm",
+    button: "-mb-px h-[var(--control-h-sm)] cursor-pointer border-b-2 border-transparent px-1 text-[13px]",
     active: "border-[var(--color-accent)] font-medium text-[var(--color-fg)]",
     inactive: "text-[var(--color-fg-subtle)] hover:text-[var(--color-fg-muted)]",
   },
   view: {
-    list: "inline-flex h-[var(--control-h)] w-fit items-center gap-1 rounded-xl bg-[var(--color-surface-hover)] p-1",
-    button: "h-full min-w-[var(--segment-min-w)] rounded-[8px] px-3.5 text-[13px]",
-    active: "bg-[var(--color-surface)] font-medium text-[var(--color-fg)] shadow-[var(--shadow-sm)]",
-    inactive: "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+    list: "inline-flex h-[var(--control-h)] w-fit items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]",
+    button: "h-full min-w-[var(--segment-min-w)] cursor-pointer rounded-[5px] border px-3 text-[12.5px]",
+    active: "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]",
+    inactive: "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
   },
 };
 

@@ -14,8 +14,8 @@ export function SectionHeader({
   className?: string;
 }) {
   return (
-    <div className={cn("flex min-h-7 items-center gap-3 px-0.5", className)}>
-      <h2 className="flex-1 text-xs font-normal text-[var(--color-fg-subtle)]"><HelpLabel content={description}>{title}</HelpLabel></h2>
+    <div className={cn("flex min-h-6 items-center gap-3", className)}>
+      <h2 className="flex-1 text-xs font-semibold text-[var(--color-fg-subtle)]"><HelpLabel content={description}>{title}</HelpLabel></h2>
       {right && <div className="flex flex-none items-center gap-2">{right}</div>}
     </div>
   );

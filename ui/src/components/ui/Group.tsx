@@ -7,8 +7,8 @@ import { HelpLabel } from "./Tooltip";
 export const ROW_CONTROL_W = "w-64";
 
 /**
- * 设置分组：可选的小号标题 + 一块抬起的分组面，组内各行之间自动加分隔线。
- * 组内只放 Row，或与 Row 同样左右分布的整行内容。分组面是这里唯一的一层框，组内控件尽量不再画框。
+ * 设置分组：直接平铺在通体一体画布上的清爽分区，不包多余卡片框；
+ * 组内各行之间用极细横线分隔，避免卡片套卡片。
  */
 export function Group({
   title,
@@ -24,9 +24,9 @@ export function Group({
   children: React.ReactNode;
 }) {
   return (
-    <section className={cn("flex flex-col gap-2.5", className)}>
+    <section className={cn("flex flex-col gap-1", className)}>
       {title && <SectionHeader title={title} description={description} right={right} />}
-      <div className="rounded-2xl border border-[var(--color-line)] bg-[var(--color-surface)] shadow-[var(--shadow-raise)] [&>*+*]:border-t [&>*+*]:border-[color-mix(in_srgb,var(--color-line)_75%,transparent)]">
+      <div className="border-t border-[var(--color-line)] [&>*+*]:border-t [&>*+*]:border-[var(--color-line-soft)]">
         {children}
       </div>
     </section>
@@ -57,8 +57,8 @@ export function Row({
 }) {
   const text = <HelpLabel content={hint}>{label}</HelpLabel>;
   return (
-    <div className={cn("flex flex-col justify-center px-5", disabled && "opacity-50", className)}>
-      <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4">
+    <div className={cn("flex flex-col justify-center", disabled && "opacity-50", className)}>
+      <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4 py-1">
         <div className="flex min-w-0 items-center gap-3">
           {controlId ? (
             <label htmlFor={controlId} className="min-w-0 text-[13.5px] text-[var(--color-fg)]">{text}</label>
@@ -70,7 +70,7 @@ export function Row({
         {/* data-row-controls：行内的下拉框与快捷键录制按「值」显示，不画框，见 index.css。 */}
         {children && <div data-row-controls className="flex min-w-0 flex-none items-center justify-end gap-2">{children}</div>}
       </div>
-      {message && <div className="pb-3 text-xs text-[var(--color-fg-subtle)]">{message}</div>}
+      {message && <div className="pb-2.5 text-xs text-[var(--color-fg-subtle)]">{message}</div>}
     </div>
   );
 }

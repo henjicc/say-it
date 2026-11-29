@@ -33,7 +33,7 @@ export function PackDownloadPanel({
   const error = installError || loadError || packsError;
 
   return (
-    <div className="space-y-3 rounded-[var(--radius-xl)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4 shadow-[var(--shadow-raise)]">
+    <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
       <div className="flex items-center justify-between gap-3">
         <div className="text-[13px] font-medium text-[var(--color-fg)]">
           {ready ? titleDone : downloading ? "正在自动下载模型…" : titleIdle}
@@ -51,7 +51,7 @@ export function PackDownloadPanel({
             variant="primary"
             disabled={busyElsewhere || unavailable}
             onClick={() => void install(ids)}
-            className="h-8 rounded-full px-4 text-xs"
+            className="h-7 px-3.5 text-xs"
           >
             <Download className="h-3.5 w-3.5" aria-hidden />
             {installError ? "重新下载" : "开始下载"}
@@ -74,7 +74,7 @@ export function PackDownloadPanel({
           const sizeLabel = totalBytes > 0 ? formatBytes(totalBytes) : item.fallbackSize;
 
           return (
-            <div key={item.id} className="space-y-1.5 rounded-[var(--radius-lg)] bg-[var(--color-surface-hover)] px-3 py-2.5">
+            <div key={item.id} className="space-y-1.5 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="truncate text-[var(--color-fg)]">{item.name}</span>
                 <span

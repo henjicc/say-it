@@ -371,7 +371,7 @@ export function SceneAppsModal({
                 if (key) void assignGroup(key, col.key);
               }}
               className={cn(
-                "flex min-h-0 flex-col rounded-xl border border-[var(--color-line)] bg-[var(--color-bg-content)]/70 transition-colors",
+                "flex min-h-0 flex-col rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-bg-content)]/70 transition-colors",
                 isDropTarget && "border-[var(--color-accent)] bg-[var(--accent-soft)]",
               )}
             >
@@ -404,7 +404,7 @@ export function SceneAppsModal({
                           setDropCol(null);
                         }}
                         title={item.key}
-                        className="group flex cursor-grab items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs transition-colors hover:border-[var(--color-line-strong)] active:cursor-grabbing"
+                        className="group flex cursor-grab items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs transition-colors hover:border-[var(--color-line-strong)] active:cursor-grabbing"
                       >
                         <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--color-fg-faint)]" strokeWidth={1.8} aria-hidden />
                         <span className="min-w-0 flex-1 truncate text-[var(--color-fg)]">{item.label}</span>

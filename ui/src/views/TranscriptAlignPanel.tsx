@@ -144,7 +144,7 @@ export function TranscriptAlignPanel() {
           onChange={(event) => setScriptText(event.target.value)}
           disabled={running}
           placeholder={"把文稿粘贴到这里，一行一句，字幕文本将完全按照文稿输出。\n空行会被自动忽略。"}
-          className="block min-h-44 w-full resize-y rounded-[var(--radius-lg)] bg-transparent px-3.5 py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] disabled:opacity-60"
+          className="block min-h-44 w-full resize-y rounded-[var(--radius-sm)] bg-transparent py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] disabled:opacity-60"
         />
       </Group>
 

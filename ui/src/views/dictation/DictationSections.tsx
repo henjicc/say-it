@@ -208,15 +208,13 @@ function ReadinessGroup() {
   if ((pending === null && !failed) || ready) return null;
   return (
     <>
-      <Group>
-        <div className="flex min-h-[var(--row-h)] items-center gap-2.5 px-3.5">
-          <CircleAlert aria-hidden className="h-4 w-4 flex-none text-[var(--color-warn)]" />
-          <p role="status" className="min-w-0 flex-1 text-[13px] text-[var(--color-fg)]">
-            {failed ? "环境检查失败" : pending ? `${pending} 项需要处理` : modelIssue}
-          </p>
-          {(failed || Boolean(pending)) && <Button size="sm" aria-haspopup="dialog" aria-label="查看环境状态" onClick={() => setDetailOpen(true)}>查看</Button>}
-        </div>
-      </Group>
+      <div className="flex min-h-[var(--row-h)] items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3.5">
+        <CircleAlert aria-hidden className="h-4 w-4 flex-none text-[var(--color-warn)]" />
+        <p role="status" className="min-w-0 flex-1 text-[13px] text-[var(--color-fg)]">
+          {failed ? "环境检查失败" : pending ? `${pending} 项需要处理` : modelIssue}
+        </p>
+        {(failed || Boolean(pending)) && <Button size="sm" aria-haspopup="dialog" aria-label="查看环境状态" onClick={() => setDetailOpen(true)}>查看</Button>}
+      </div>
       <Modal open={detailOpen} onClose={() => setDetailOpen(false)} title="环境状态" className="max-w-xl" bodyClassName="py-1">
         <EnvironmentStatus />
       </Modal>
@@ -232,7 +230,6 @@ export function OrbSection({ page = false }: { page?: boolean }) {
   const setFloatingOrbEnabled = useFloatingOrbStore((state) => state.setEnabled);
   const setFloatingOrbAutoEnter = useFloatingOrbStore((state) => state.setAutoEnter);
   const updateFloatingOrbAppearance = useFloatingOrbStore((state) => state.updateAppearance);
-  const orbOff = !floatingOrb.enabled;
 
   return (
     <Group title={page ? undefined : "悬浮球"}>
@@ -249,14 +246,13 @@ export function OrbSection({ page = false }: { page?: boolean }) {
           label="启用悬浮球"
         />
       </Row>
-      {page && <>
+      {page && floatingOrb.enabled && <>
       <SliderRow
         label="大小"
         min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
         max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
         step={1}
         value={floatingOrb.sizePercent}
-        disabled={orbOff}
         format={(value) => `${(value / 10).toFixed(1)}%`}
         onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
       />
@@ -266,14 +262,13 @@ export function OrbSection({ page = false }: { page?: boolean }) {
         max={FLOATING_ORB_OPACITY_RANGE.max}
         step={1}
         value={floatingOrb.opacity}
-        disabled={orbOff}
         format={(value) => `${value}%`}
         onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
       />
-      <Row label="自动回车" hint="识别完成后自动发送，悬浮球上不再显示回车图标。" disabled={orbOff}>
+      <Row label="自动回车" hint="识别完成后自动发送，悬浮球上不再显示回车图标。">
         <Switch
           checked={floatingOrb.autoEnter}
-          disabled={orbOff || floatingOrbBusy}
+          disabled={floatingOrbBusy}
           onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
           label="自动回车"
         />
@@ -289,8 +284,6 @@ export function GestureSection({ page = false }: { page?: boolean }) {
   const mouseGestureBusy = useMouseGestureStore((state) => state.busy);
   const mouseGestureError = useMouseGestureStore((state) => state.error);
   const updateMouseGesture = useMouseGestureStore((state) => state.update);
-  const gestureOff = !mouseGesture.enabled;
-
 
   return (
     <Group title={page ? undefined : "鼠标手势"}>
@@ -306,12 +299,12 @@ export function GestureSection({ page = false }: { page?: boolean }) {
           label="启用鼠标手势"
         />
       </Row>
-      <Row label="晃动后" disabled={gestureOff}>
+      {mouseGesture.enabled && <>
+      <Row label="晃动后">
         <Select
           className={ROW_CONTROL_W}
           aria-label="晃动后"
           value={mouseGesture.mode}
-          disabled={gestureOff}
           onChange={(event) => void updateMouseGesture({ mode: event.target.value as "confirm" | "direct" }).catch(() => undefined)}
         >
           <option value="confirm">显示悬浮球，点击后开始</option>
@@ -325,27 +318,27 @@ export function GestureSection({ page = false }: { page?: boolean }) {
         max={100}
         step={5}
         value={mouseGesture.sensitivity}
-        disabled={gestureOff}
         format={(value) => `${value}%`}
         onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
       />
-      <Row label="左键快速连击" disabled={gestureOff}>
-        <Select
-          className="w-32"
-          aria-label="连击次数"
-          value={String(mouseGesture.rapidClickCount)}
-          disabled={gestureOff || !mouseGesture.rapidClickEnabled}
-          onChange={(event) => void updateMouseGesture({ rapidClickCount: Number(event.target.value) }).catch(() => undefined)}
-        >
-          {[3, 4, 5, 6, 7, 8, 9, 10].map((count) => <option key={count} value={String(count)}>{`连击 ${count} 次`}</option>)}
-        </Select>
+      <Row label="左键快速连击">
+        {mouseGesture.rapidClickEnabled && (
+          <Select
+            className="w-32"
+            aria-label="连击次数"
+            value={String(mouseGesture.rapidClickCount)}
+            onChange={(event) => void updateMouseGesture({ rapidClickCount: Number(event.target.value) }).catch(() => undefined)}
+          >
+            {[3, 4, 5, 6, 7, 8, 9, 10].map((count) => <option key={count} value={String(count)}>{`连击 ${count} 次`}</option>)}
+          </Select>
+        )}
         <Switch
           checked={mouseGesture.rapidClickEnabled}
-          disabled={gestureOff}
           onChange={(rapidClickEnabled) => void updateMouseGesture({ rapidClickEnabled }).catch(() => undefined)}
           label="启用左键快速连击"
         />
       </Row>
+      </>}
     </Group>
   );
 }

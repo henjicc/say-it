@@ -234,8 +234,8 @@ export function ModelPicker({
           } else if (event.key === "Escape") closeAndFocus();
         }}
         className={cn(
-          "ui-value-control flex h-[var(--control-h)] w-full items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-4 py-2.5 text-left text-sm text-[var(--color-fg)] transition-colors duration-[var(--dur-fast)]",
-          "hover:border-[var(--color-line-strong)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus:border-[var(--accent-ring)]",
+          "ui-value-control flex h-[var(--control-h)] w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3 py-1.5 text-left text-[13px] text-[var(--color-fg)] transition-colors duration-[var(--dur-fast)]",
+          "hover:border-[var(--color-line-hover)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus:border-[var(--accent-ring)]",
           open && "border-[var(--accent-ring)] bg-[var(--color-surface-hover)]",
           disabled && "cursor-not-allowed opacity-50",
         )}
@@ -308,9 +308,9 @@ export function ModelPicker({
                       if (listboxRef.current) listboxRef.current.scrollTop = 0;
                     }}
                     className={cn(
-                      "flex h-[var(--control-h)] w-full items-center justify-between gap-2 rounded-[var(--radius-md)] px-3 text-left text-sm transition-colors duration-[var(--dur-fast)]",
+                      "flex h-[var(--control-h)] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] transition-colors duration-[var(--dur-fast)]",
                       providerId === item.id
-                        ? "bg-[var(--color-surface-hover)] text-[var(--color-fg)]"
+                        ? "bg-[var(--color-surface-hover)] font-medium text-[var(--color-fg)]"
                         : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
                       item.count === 0 && providerId !== item.id && "opacity-50",
                     )}
@@ -360,7 +360,7 @@ export function ModelPicker({
                         title={option.label}
                         onClick={() => commit(option.value)}
                         className={cn(
-                          "flex h-9 w-full items-center gap-3 rounded-[var(--radius-md)] px-3 text-left text-sm transition-colors duration-[var(--dur-fast)]",
+                          "flex h-9 w-full cursor-pointer items-center gap-3 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] transition-colors duration-[var(--dur-fast)]",
                           isSelected
                             ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
                             : "text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
@@ -373,7 +373,7 @@ export function ModelPicker({
                           </span>
                         )}
                         {option.mode && (
-                          <span className={cn("shrink-0 rounded-full border px-2 py-0.5 text-[11px]", isSelected ? "border-current" : "border-[var(--color-line)] text-[var(--color-fg-subtle)]")}>
+                          <span className={cn("shrink-0 rounded-[var(--radius-xs)] border px-1.5 py-0.5 text-[11px]", isSelected ? "border-current" : "border-[var(--color-line)] text-[var(--color-fg-subtle)]")}>
                             {asrModelModeLabel(option.mode)}
                           </span>
                         )}

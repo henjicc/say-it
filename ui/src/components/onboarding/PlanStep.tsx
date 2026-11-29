@@ -153,10 +153,10 @@ function LocalPlanSection({
   return (
     <div className="space-y-5" aria-label="选择离线方案">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[24px] font-semibold tracking-tight text-[var(--color-fg)]">选择离线方案</h1>
+        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">选择离线方案</h1>
         <p className="text-[13px] text-[var(--color-fg-muted)]">
           将自动下载到{" "}
-          <span className="inline-block max-w-[340px] truncate rounded-md bg-[var(--color-surface-hover)] px-1.5 py-0.5 align-bottom font-mono text-xs text-[var(--color-fg)]" title={activeDir}>
+          <span className="inline-block max-w-[340px] truncate rounded-[var(--radius-xs)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 align-bottom font-mono text-xs text-[var(--color-fg)]" title={activeDir}>
             {activeDir}
           </span>
           <button
@@ -171,7 +171,7 @@ function LocalPlanSection({
       </div>
 
       {fullDisabled && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-lg)] bg-[color-mix(in_srgb,var(--color-warn)_12%,transparent)] px-4 py-3 text-xs text-[var(--color-warn)]">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-sm)] bg-[color-mix(in_srgb,var(--color-warn)_12%,transparent)] px-4 py-3 text-xs text-[var(--color-warn)]">
           <span>{localPolishVramHint(hardware)}</span>
           <button
             type="button"
@@ -204,21 +204,21 @@ function LocalPlanSection({
                 }
               }}
               className={cn(
-                "flex flex-col justify-between gap-4 rounded-[var(--radius-xl)] bg-[var(--color-surface)] p-5 transition-all",
+                "flex flex-col justify-between gap-4 rounded-[var(--radius-md)] bg-[var(--color-surface)] p-5 transition-colors",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 plan.disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
                 selected && !plan.disabled
-                  ? "border-[1.5px] border-[var(--color-accent)] shadow-[0_0_0_4px_var(--accent-soft),var(--shadow-raise)]"
-                  : "border-[1.5px] border-[var(--color-line)] shadow-[var(--shadow-raise)] hover:border-[var(--color-line-strong)]",
+                  ? "border border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]"
+                  : "border border-[var(--color-line)] hover:border-[var(--color-line-hover)]",
               )}
             >
               <div className="space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="text-[16px] font-semibold text-[var(--color-fg)]">{plan.title}</span>
+                    <span className="text-[15.5px] font-semibold text-[var(--color-fg)]">{plan.title}</span>
                     <span
                       className={cn(
-                        "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                        "rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
                         selected && !plan.disabled
                           ? "bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
                           : "bg-[var(--color-surface-hover)] text-[var(--color-fg-muted)]",
@@ -245,7 +245,7 @@ function LocalPlanSection({
                   onClick={(event) => event.stopPropagation()}
                 >
                   <span className="text-[var(--color-fg-muted)]">听写底座</span>
-                  <div className="inline-flex rounded-[var(--radius-md)] bg-[var(--color-surface-hover)] p-0.5">
+                  <div className="inline-flex rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]">
                     {(["0.6b", "1.7b"] as const).map((tier) => {
                       const active = asrTier === tier;
                       return (
@@ -254,10 +254,10 @@ function LocalPlanSection({
                           type="button"
                           onClick={() => onAsrTier(tier)}
                           className={cn(
-                            "cursor-pointer rounded-[6px] px-2.5 py-1 transition-colors",
+                            "cursor-pointer rounded-[5px] border px-2.5 py-1 transition-colors",
                             active
-                              ? "bg-[var(--color-accent-control)] font-medium text-[var(--color-accent-control-contrast)]"
-                              : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                              ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                              : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
                           )}
                         >
                           {LOCAL_FULL_ASR_TIERS[tier].label}
@@ -320,8 +320,8 @@ function OnlinePlanSection({
   return (
     <div className="space-y-4" aria-label="选择在线服务商">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[24px] font-semibold tracking-tight text-[var(--color-fg)]">选择在线服务商</h1>
-        <p className="text-[14px] text-[var(--color-fg-muted)]">
+        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">选择在线服务商</h1>
+        <p className="text-[13.5px] text-[var(--color-fg-muted)]">
           优先推荐同时提供「语音识别 + 大模型润色」的一站式平台。
         </p>
       </div>
@@ -341,18 +341,18 @@ function OnlinePlanSection({
                 onOnlineId(bundle.id);
               }}
               className={cn(
-                "cursor-pointer space-y-2 rounded-[var(--radius-xl)] bg-[var(--color-surface)] p-4 text-left transition-all",
+                "cursor-pointer space-y-2 rounded-[var(--radius-md)] bg-[var(--color-surface)] p-4 text-left transition-colors",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 selected
-                  ? "border-[1.5px] border-[var(--color-accent)] shadow-[0_0_0_4px_var(--accent-soft),var(--shadow-raise)]"
-                  : "border-[1.5px] border-[var(--color-line)] shadow-[var(--shadow-raise)] hover:border-[var(--color-line-strong)]",
+                  ? "border border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]"
+                  : "border border-[var(--color-line)] hover:border-[var(--color-line-hover)]",
               )}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[15px] font-semibold text-[var(--color-fg)]">{bundle.name}</span>
                 <span
                   className={cn(
-                    "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                    "rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
                     configured
                       ? "bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] text-[var(--color-ok)]"
                       : bundle.accent
@@ -371,7 +371,7 @@ function OnlinePlanSection({
       </div>
 
       {/* 密钥输入与配置区 */}
-      <div className="space-y-3 rounded-[var(--radius-xl)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4 shadow-[var(--shadow-raise)]">
+      <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
         {mixActive ? (
           <>
             <div className="flex items-center justify-between gap-3 text-xs">

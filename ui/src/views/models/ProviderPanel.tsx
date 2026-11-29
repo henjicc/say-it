@@ -56,7 +56,7 @@ const PLUGIN_ACTION_LABELS: Record<string, string> = {
 const ENDPOINT_FIELD: ConfigField = { key: "endpoint", label: "接口地址", fieldType: "text", secret: false };
 
 function ErrorLine({ text }: { text: string }) {
-  return text ? <p role="alert" className="px-3.5 py-3 text-xs text-[var(--color-err)]">{text}</p> : null;
+  return text ? <p role="alert" className="py-3 text-xs text-[var(--color-err)]">{text}</p> : null;
 }
 
 /** 密钥与连接设置：停止输入或失焦后自动保存，密钥保存后立即清掉页面里的明文。 */
@@ -178,7 +178,7 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
         );
       })}
       {actions.length > 0 && (
-        <div className="flex flex-wrap gap-2 px-3.5 py-3">
+        <div className="flex flex-wrap gap-2 py-3">
           {actions.map((action) => (
             <Button key={action} size="sm" onClick={() => void runAction(action)}>{PLUGIN_ACTION_LABELS[action] || action}</Button>
           ))}
@@ -224,7 +224,7 @@ function ModelMeta({ price, mode }: { price?: ModelPrice; mode?: AsrModelMode })
         </span>
       )}
       {mode && (
-        <span className="rounded-full border border-[var(--color-line)] px-2 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
+        <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
           {asrModelModeLabel(mode)}
         </span>
       )}
@@ -403,7 +403,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
           defaultOpen={Boolean(query.trim())}
           title={`未显示的模型（${hidden.length}）`}
           className="rounded-none border-0 bg-transparent"
-          headerClassName="min-h-[var(--row-h)] px-3.5 py-2.5 text-[13px] text-[var(--color-fg-muted)]"
+          headerClassName="min-h-[var(--row-h)] px-0 py-2.5 text-[13px] text-[var(--color-fg-muted)]"
           bodyClassName="px-0 py-0 [&>*+*]:border-t [&>*+*]:border-[var(--color-line)]"
         >
           {hidden.map((model) => renderRow(model, false))}
@@ -505,8 +505,9 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
   return (
     <Collapse
       title="识别高级设置"
-      headerClassName="min-h-[var(--row-h)] px-3.5 py-2.5 text-[13px]"
-      bodyClassName="px-0 py-0 [&>*+*]:border-t [&>*+*]:border-[var(--color-line)]"
+      className="rounded-none border-x-0 bg-transparent"
+      headerClassName="min-h-[var(--row-h)] px-0 py-2.5 text-[13px]"
+      bodyClassName="px-0 py-0 [&>*+*]:border-t [&>*+*]:border-[var(--color-line-soft)]"
     >
       <Row label="语种提示">
         {[{ value: "zh", label: "中文" }, { value: "en", label: "英文" }, { value: "ja", label: "日语" }].map((lang) => (

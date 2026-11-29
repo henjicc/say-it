@@ -209,7 +209,7 @@ const SortableTemplateItem = memo(function SortableTemplateItem({
       {isCurrent && (
         <span
           className={cn(
-            "shrink-0 rounded-full px-1.5 py-0.5 text-[11px]",
+            "shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px]",
             selected
               ? "bg-white/20 text-[var(--color-accent-control-contrast)]"
               : "bg-[var(--accent-soft-strong)] text-[var(--color-accent-text)]",
@@ -785,7 +785,7 @@ export function SmartTemplateManager({
                   })}
                 </div>
 
-                <div className="relative min-h-0 flex-1 overflow-hidden rounded-[10px] border border-[var(--color-line-strong)] bg-[var(--color-surface)] shadow-[var(--shadow-sm)] transition-all duration-[var(--dur-fast)] focus-within:border-[var(--color-accent)] focus-within:ring-[3px] focus-within:ring-[var(--accent-soft)]">
+                <div className="relative min-h-0 flex-1 overflow-hidden rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] shadow-[var(--shadow-sm)] transition-all duration-[var(--dur-fast)] focus-within:border-[var(--color-accent)] focus-within:ring-[3px] focus-within:ring-[var(--accent-soft)]">
                   <div
                     ref={backdropRef}
                     aria-hidden
@@ -855,7 +855,7 @@ export function SmartTemplateManager({
                     </Button>
                   </div>
                 </div>
-                <pre className="mt-3 min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words rounded-[10px] border border-[var(--color-line)] bg-[var(--color-bg-content)] p-3 font-sans text-[13px] leading-relaxed text-[var(--color-fg-subtle)]">
+                <pre className="mt-3 min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-bg-content)] p-3 font-sans text-[13px] leading-relaxed text-[var(--color-fg-subtle)]">
                   {renderHighlightedPrompt(selectedTrash.template.prompt, isDark)}
                 </pre>
               </>

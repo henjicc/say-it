@@ -43,7 +43,7 @@ export function SettingsPage() {
         <button
           type="button"
           onClick={openAbout}
-          className="flex h-10 items-center gap-2.5 rounded-[var(--radius-md)] px-4 text-sm text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
+          className="flex h-[34px] items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 text-[13px] text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
         >
           <Info className="h-4 w-4" {...iconProps} />关于
         </button>

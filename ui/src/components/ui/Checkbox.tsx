@@ -23,7 +23,7 @@ export function Checkbox({ className, size = "md", ...props }: CheckboxProps) {
       <span
         aria-hidden
         className={cn(
-          "pointer-events-none flex h-full w-full items-center justify-center rounded-[var(--radius-sm)]",
+          "pointer-events-none flex h-full w-full items-center justify-center rounded-[var(--radius-xs)]",
           "border border-[var(--color-line-strong)] bg-[var(--color-surface)] transition-colors duration-[var(--dur-fast)]",
           "peer-hover:border-[var(--color-fg-subtle)]",
           "peer-checked:border-transparent peer-checked:bg-[var(--color-accent-control)]",

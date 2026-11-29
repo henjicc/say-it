@@ -148,7 +148,7 @@ export function LocalRulesPanel() {
     >
       <Group title="查找替换" description="查找完整单词时，英文紧贴中文或两侧有空格、标点都能匹配。">
         {findRules.map((rule) => (
-          <div key={rule.id} className="flex min-h-[var(--row-h)] items-center gap-2 px-3.5">
+          <div key={rule.id} className="flex min-h-[var(--row-h)] items-center gap-2">
             <Checkbox
               checked={rule.enabled}
               onChange={(e) => updateRule(rule.id, { enabled: e.target.checked })}
@@ -191,7 +191,7 @@ export function LocalRulesPanel() {
             </IconButton>
           </div>
         ))}
-        <div className="flex items-center px-3.5 py-2.5">
+        <div className="flex items-center py-2.5">
           <Button size="sm" onClick={addFindRule}>
             <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
             添加查找替换
@@ -205,7 +205,7 @@ export function LocalRulesPanel() {
           const open = editingId === rule.id;
           return (
             <div key={rule.id}>
-              <div className="flex min-h-[var(--row-h)] items-center gap-2.5 px-3.5">
+              <div className="flex min-h-[var(--row-h)] items-center gap-2.5">
                 <Checkbox
                   checked={rule.enabled}
                   onChange={(e) => updateRule(rule.id, { enabled: e.target.checked })}
@@ -316,7 +316,7 @@ export function LocalRulesPanel() {
             </div>
           );
         })}
-        <div className="flex flex-wrap items-center gap-2 px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2 py-2.5">
           <Button size="sm" onClick={addRule}>
             <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
             添加正则规则

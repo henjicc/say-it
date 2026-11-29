@@ -16,9 +16,9 @@ type FieldSize = ControlSize | "auto";
 // 谁要是拿得到不带尺寸的 base，就能拼出一个没有高度的控件——
 // 这种错误不报错、不失败，只有截图能发现，所以干脆不给这个入口。
 const fieldBase =
-  "w-full rounded-[10px] border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-fg)] shadow-[var(--shadow-sm)] " +
-  "placeholder:text-[var(--color-fg-faint)] transition-all duration-[var(--dur-fast)] " +
-  "focus:outline-none focus:border-[var(--color-accent)] focus:ring-[3px] focus:ring-[var(--accent-soft)] disabled:opacity-50";
+  "w-full rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-fg)] shadow-[var(--shadow-sm)] " +
+  "placeholder:text-[var(--color-fg-faint)] transition-colors duration-[var(--dur-fast)] " +
+  "hover:border-[var(--color-line-hover)] focus:outline-none focus:border-[var(--color-accent)] focus:ring-2 focus:ring-[var(--accent-soft)] disabled:opacity-50";
 
 const fieldSizes: Record<FieldSize, string> = {
   sm: "h-[var(--control-h-sm)] px-2.5 py-1 text-xs",
@@ -99,7 +99,7 @@ export function NumberInput({
             disabled={disabled}
             onClick={() => commit(value + item.delta)}
             className={cn(
-              "pointer-events-auto flex flex-1 items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-fg-faint)]",
+              "pointer-events-auto flex flex-1 items-center justify-center rounded-[var(--radius-xs)] text-[var(--color-fg-faint)]",
               "transition-colors duration-[var(--dur-fast)] hover:bg-[var(--accent-soft)] hover:text-[var(--color-fg)]",
               "disabled:pointer-events-none disabled:opacity-40",
             )}
@@ -396,7 +396,7 @@ export function Select({
             transformOrigin: popoverLayout.openUpward ? "bottom" : "top",
           }}
           className={cn(
-            "fixed z-[var(--z-portal-popover)] flex overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] shadow-[var(--shadow-popover)]",
+            "fixed z-[var(--z-portal-popover)] flex overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] shadow-[var(--shadow-popover)]",
             popoverLayout.openUpward ? "flex-col-reverse" : "flex-col",
             open
               ? "animate-[dropdown-in_140ms_var(--ease-out)]"
@@ -405,7 +405,7 @@ export function Select({
         >
           {searchable && (
             <div className={cn(
-              "shrink-0 p-1.5",
+              "shrink-0 p-1",
               popoverLayout.openUpward
                 ? "border-t border-[var(--color-line)]"
                 : "border-b border-[var(--color-line)]",
@@ -417,13 +417,13 @@ export function Select({
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={handleListKeyDown}
                 placeholder={searchPlaceholder}
-                className="w-full rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] focus:outline-none focus:border-[var(--accent-ring)]"
+                className="w-full rounded-[var(--radius-xs)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 text-[13px] text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] focus:outline-none focus:border-[var(--accent-ring)]"
               />
             </div>
           )}
-          <div className="min-h-0 flex-1 overflow-auto p-1.5">
+          <div className="min-h-0 flex-1 overflow-auto p-1">
             {visibleOptions.length === 0 && (
-              <div className="px-3 py-2 text-sm text-[var(--color-fg-subtle)]">无匹配结果</div>
+              <div className="px-3 py-2 text-[13px] text-[var(--color-fg-subtle)]">无匹配结果</div>
             )}
             {visibleOptions.map((option) => {
               const selected = option.value === selectedOption?.value;
@@ -437,7 +437,7 @@ export function Select({
                   disabled={option.disabled}
                   onClick={() => commitValue(option.value)}
                   className={cn(
-                    "flex min-h-9 w-full items-center justify-between gap-3 rounded-[var(--radius-sm)] px-3 py-2 text-left text-sm transition-colors",
+                    "flex min-h-8 w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-xs)] px-2.5 py-1.5 text-left text-[13px] transition-colors",
                     selected
                       ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
                       : "text-[var(--color-fg-muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--color-fg)]",

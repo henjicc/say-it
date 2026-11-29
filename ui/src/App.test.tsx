@@ -37,7 +37,7 @@ vi.mock("@/views/lexicon/LexiconPage", () => ({ LexiconPage: () => null }));
 vi.mock("@/views/history/HistoryPage", () => ({ HistoryPage: () => null }));
 vi.mock("@/views/settings/SettingsPage", () => ({ SettingsPage: () => null }));
 vi.mock("@/views/simple/SimplePages", () => ({
-  SimpleDictation: () => null, SimpleSubtitles: () => null, SimpleTranscription: () => null, SimpleHistory: () => null, SimpleSettings: () => null,
+  SimpleDictation: () => null, SimpleSubtitles: () => null, SimpleTranscription: () => null, SimpleSettings: () => null,
 }));
 vi.mock("@/views/AboutView", () => ({ AboutDialog: () => null }));
 vi.mock("@/components/PluginDropInstaller", () => ({ PluginDropInstaller: () => null }));

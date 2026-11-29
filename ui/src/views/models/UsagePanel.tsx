@@ -84,7 +84,7 @@ export function UsagePanel() {
           {assistantRow("editSelection")}
           {assistantRow("ask")}
           <TranslationModelRow label="翻译" hint="字幕翻译和助手的翻译输入共用。可以选专用翻译模型，也可以选大模型。" />
-          {assistant.message && <p role="alert" className="px-3.5 py-3 text-xs text-[var(--color-err)]">{assistant.message}</p>}
+          {assistant.message && <p role="alert" className="py-3 text-xs text-[var(--color-err)]">{assistant.message}</p>}
         </Group>
       </InspectorBody>
     </UsageEditScope>
