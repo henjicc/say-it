@@ -24,6 +24,12 @@ const TONE_BACKGROUND: Record<Tone, string> = {
   dark: "#121212",
 };
 
+/** 历史内置默认底色，升级后自动迁移到新版默认中性色，不影响用户自行挑选的其他颜色。 */
+const LEGACY_DEFAULT_BACKGROUNDS: Record<Tone, ReadonlySet<string>> = {
+  light: new Set(["#F6F8FB"]),
+  dark: new Set(["#111318"]),
+};
+
 export const defaultAccentTheme: AccentTheme = {
   tone: "light",
   accent: "#2563EB",
@@ -98,7 +104,8 @@ function normalizeHex(value: string, fallback: string) {
 
 function normalizeTheme(theme: Partial<AccentTheme>): AccentTheme {
   const tone: Tone = theme.tone === "dark" ? "dark" : "light";
-  const background = normalizeHex(theme.background || "", TONE_BACKGROUND[tone]);
+  const rawBackground = normalizeHex(theme.background || "", TONE_BACKGROUND[tone]);
+  const background = LEGACY_DEFAULT_BACKGROUNDS[tone].has(rawBackground) ? TONE_BACKGROUND[tone] : rawBackground;
   return {
     tone,
     accent: normalizeHex(theme.accent || "", defaultAccentTheme.accent),

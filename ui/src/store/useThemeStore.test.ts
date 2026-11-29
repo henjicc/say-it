@@ -70,6 +70,13 @@ describe("theme store", () => {
       domain: "theme",
       value: { tone: "light", accent: "#2563EB", backgroundMode: "custom", background: "#F8F9FB" },
     }));
+
+    cmd.mockClear();
+    hydrateTheme({ tone: "dark", accent: "#2563EB", backgroundMode: "custom", background: "#111318" });
+    await vi.waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", {
+      domain: "theme",
+      value: { tone: "dark", accent: "#2563EB", backgroundMode: "custom", background: "#121212" },
+    }));
   });
 
   it("keeps readable and accent text at AA on every text layer in both tones", () => {
