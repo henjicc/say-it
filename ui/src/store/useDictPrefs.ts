@@ -66,16 +66,36 @@ export const ACTIVE_APP_CONTEXT_PLACEHOLDER = "{{active_app_context}}";
 export const APP_SCENE_PLACEHOLDER = "{{app_scene}}";
 /** 整理程度：轻只做清理，中是模板本来的尺度，高会重新组织语言。 */
 export type PolishLevel = "light" | "medium" | "high";
-/** 可以单独选整理程度的场景，名称与后端 `smart_text::APP_SCENES` 加「通用」一致。 */
+/** 可以单独选整理程度的场景，名称与后端 `smart_text::BUILTIN_SCENE_APPS` 加「通用」一致。 */
 export const POLISH_SCENES = ["AI 对话", "终端", "代码编辑器", "聊天", "写作", "浏览器", "通用"] as const;
+/** 设置页归并后的三大场景分组，与 `smartSceneAppOverrides` 的值对应。 */
+export type SceneGroup = "dev" | "chat" | "general";
 /** 设置页把场景合成三类显示，改一类就同时改它包含的场景；存储和模型仍按上面的场景区分。 */
-export const POLISH_SCENE_GROUPS: { label: string; scenes: (typeof POLISH_SCENES)[number][] }[] = [
-  { label: "开发", scenes: ["AI 对话", "终端", "代码编辑器"] },
-  { label: "聊天", scenes: ["聊天"] },
-  { label: "通用", scenes: ["写作", "浏览器", "通用"] },
+export const POLISH_SCENE_GROUPS: { key: SceneGroup; label: string; scenes: (typeof POLISH_SCENES)[number][] }[] = [
+  { key: "dev", label: "开发", scenes: ["AI 对话", "终端", "代码编辑器"] },
+  { key: "chat", label: "聊天", scenes: ["聊天"] },
+  { key: "general", label: "通用", scenes: ["写作", "浏览器", "通用"] },
 ];
 /** 聊天要保留说话习惯，默认轻；其余默认中。 */
 const DEFAULT_POLISH_LEVELS: Record<string, PolishLevel> = { 聊天: "light" };
+
+export function normalizeSceneAppKey(appName: string): string {
+  const lower = appName.trim().toLowerCase();
+  return lower.endsWith(".exe") ? lower.slice(0, -4) : lower;
+}
+
+function normalizeSceneAppOverrides(value: unknown): Record<string, SceneGroup> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const result: Record<string, SceneGroup> = {};
+  for (const [rawKey, rawGroup] of Object.entries(value as Record<string, unknown>)) {
+    const key = normalizeSceneAppKey(rawKey);
+    if (!key) continue;
+    if (rawGroup === "dev" || rawGroup === "chat" || rawGroup === "general") {
+      result[key] = rawGroup;
+    }
+  }
+  return result;
+}
 
 function normalizePolishLevels(value: unknown): Record<string, PolishLevel> {
   const stored = value && typeof value === "object" ? value as Record<string, unknown> : {};
@@ -607,6 +627,8 @@ export interface DictPrefs extends DspParams {
   smartProcessingMinChars: number;
   /** 各场景的整理程度，键见 `POLISH_SCENES`；只对内置的两个润色模板和本地整理模型生效。 */
   smartPolishLevels: Record<string, PolishLevel>;
+  /** 用户对软件所属场景的自定义覆盖（键为去 .exe 小写名，值为 dev / chat / general）。 */
+  smartSceneAppOverrides: Record<string, SceneGroup>;
   smartTemplateId: string;
   smartTemplates: SmartTextTemplate[];
   smartTemplateTrash: DeletedSmartTextTemplate[];
@@ -653,6 +675,7 @@ function defaults(): DictPrefs {
     smartLlmModel: "",
     smartProcessingMinChars: DEFAULT_SMART_PROCESSING_MIN_CHARS,
     smartPolishLevels: normalizePolishLevels(undefined),
+    smartSceneAppOverrides: {},
     smartTemplateId: DEFAULT_SMART_TEMPLATE_ID,
     smartTemplates: defaultSmartTextTemplates(),
     smartTemplateTrash: [],
@@ -724,6 +747,8 @@ function readStored(): DictPrefs {
     base.asrModel = DEFAULT_REALTIME_ASR_MODEL;
   }
   base.localRules = mergeLocalRules(base.localRules);
+  base.smartPolishLevels = normalizePolishLevels(base.smartPolishLevels);
+  base.smartSceneAppOverrides = normalizeSceneAppOverrides(base.smartSceneAppOverrides);
   base.smartTemplates = mergeSmartTextTemplates(base.smartTemplates);
   base.smartTemplates = migrateSmartTemplateCatalog(base.smartTemplates, storedCatalogVersion);
   base.smartTemplateId = migrateSmartTemplateSelection(
@@ -888,6 +913,7 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     : 0;
   next.localRules = mergeLocalRules(next.localRules);
   next.smartPolishLevels = normalizePolishLevels(value.smartPolishLevels);
+  next.smartSceneAppOverrides = normalizeSceneAppOverrides(value.smartSceneAppOverrides);
   next.smartTemplates = mergeSmartTextTemplates(next.smartTemplates);
   next.smartTemplates = migrateSmartTemplateCatalog(next.smartTemplates, storedCatalogVersion);
   next.smartTemplateId = migrateSmartTemplateSelection(
@@ -934,6 +960,7 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     storedCatalogVersion !== next.smartTemplateCatalogVersion ||
     storedSmartProcessingMinChars !== next.smartProcessingMinChars ||
     JSON.stringify(value.smartPolishLevels) !== JSON.stringify(next.smartPolishLevels) ||
+    JSON.stringify(value.smartSceneAppOverrides ?? {}) !== JSON.stringify(next.smartSceneAppOverrides) ||
     storedOcrEngine !== next.activeAppContextOcrEngine ||
     storedOcrModel !== next.activeAppContextOcrModel ||
     JSON.stringify(storedOcrApprovals ?? []) !== JSON.stringify(next.activeAppContextOcrApprovedProviders) ||

@@ -3016,7 +3016,10 @@ async fn finalize(app: AppHandle, epoch: u64) {
     // 对 AI 说话时对面看不到用户的屏幕，给“这个”“这里”补上说话时选中或鼠标指着的内容；
     // 发给人的话不动。补注在本地规则之前，规则仍作用在最终文本上。
     let talks_to_ai = app_identity.as_ref().is_some_and(|identity| {
-        matches!(crate::application::smart_text::app_scene(&identity.app_name), "AI 对话" | "终端")
+        matches!(
+            crate::application::smart_text::app_scene_for_state(&state, &identity.app_name),
+            "AI 对话" | "终端"
+        )
     });
     let smart_processed = match &referents {
         Some(context) if assistant_request.is_none() && talks_to_ai => {
