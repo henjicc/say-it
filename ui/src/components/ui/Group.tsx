@@ -7,8 +7,8 @@ import { HelpLabel } from "./Tooltip";
 export const ROW_CONTROL_W = "w-64";
 
 /**
- * 设置分组：直接平铺在通体一体画布上的清爽分区，不包多余卡片框；
- * 组内各行之间用极细横线分隔，避免卡片套卡片。
+ * 设置分组：纯留白无线排布，不包卡片框、不画行间横线；
+ * 同组选项靠稳定行高与悬停微亮行条对齐，分组之间靠呼吸留白与小标题区分。
  */
 export function Group({
   title,
@@ -24,12 +24,21 @@ export function Group({
   children: React.ReactNode;
 }) {
   return (
-    <section className={cn("flex flex-col gap-1", className)}>
+    <section className={cn("flex flex-col gap-1.5", className)}>
       {title && <SectionHeader title={title} description={description} right={right} />}
-      <div className="border-t border-[var(--color-line)] [&>*+*]:border-t [&>*+*]:border-[var(--color-line-soft)]">
+      <div className="flex flex-col gap-0.5">
         {children}
       </div>
     </section>
+  );
+}
+
+/** 渐进式披露子选项容器：挂在父开关下方，以极细左竖线表达从属层级。 */
+export function SubRows({ className, children }: { className?: string; children: React.ReactNode }) {
+  return (
+    <div className={cn("mb-1 ml-2.5 mt-0.5 flex flex-col gap-0.5 border-l-2 border-[var(--color-line)] pl-3.5", className)}>
+      {children}
+    </div>
   );
 }
 
@@ -57,8 +66,8 @@ export function Row({
 }) {
   const text = <HelpLabel content={hint}>{label}</HelpLabel>;
   return (
-    <div className={cn("flex flex-col justify-center", disabled && "opacity-50", className)}>
-      <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4 py-1">
+    <div className={cn("-mx-2 flex flex-col justify-center rounded-[var(--radius-sm)] px-2 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]", disabled && "opacity-50", className)}>
+      <div className="flex min-h-[42px] items-center justify-between gap-4 py-1">
         <div className="flex min-w-0 items-center gap-3">
           {controlId ? (
             <label htmlFor={controlId} className="min-w-0 text-[13.5px] text-[var(--color-fg)]">{text}</label>
@@ -70,7 +79,7 @@ export function Row({
         {/* data-row-controls：行内的下拉框与快捷键录制按「值」显示，不画框，见 index.css。 */}
         {children && <div data-row-controls className="flex min-w-0 flex-none items-center justify-end gap-2">{children}</div>}
       </div>
-      {message && <div className="pb-2.5 text-xs text-[var(--color-fg-subtle)]">{message}</div>}
+      {message && <div className="pb-2 text-xs text-[var(--color-fg-subtle)]">{message}</div>}
     </div>
   );
 }
