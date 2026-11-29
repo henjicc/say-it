@@ -68,12 +68,14 @@ describe("SmartTextPanel", () => {
     expect(screen.getByRole("button", { name: "编辑软件名单" })).toBeTruthy();
   });
 
-  it("在管理模板弹窗中可新建模板并编辑标题与提示词", async () => {
+  it("在管理模板弹窗中可新建模板、高亮占位符、编辑标题并显示回收站", async () => {
     render(<SmartTextPanel />);
     fireEvent.click(screen.getByRole("button", { name: "管理模板" }));
 
     const titleInput = await screen.findByRole("textbox", { name: "模板名称" });
     expect((titleInput as HTMLInputElement).value).toBe("场景感知润色");
+    expect(screen.getByText("回收站")).toBeTruthy();
+    expect(document.querySelectorAll("mark").length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole("button", { name: "新建模板" }));
     await waitFor(() => {

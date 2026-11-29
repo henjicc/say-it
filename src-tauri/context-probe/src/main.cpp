@@ -757,15 +757,15 @@ AccessibleSelectionResult readMsaaSelection(HWND target, Result& result) {
     return readMsaaSelectionAccessible(root.get(), result);
 }
 
-bool readUiaWithAncestors(IUIAutomationElement* focused, Result& result, size_t maxChars) {
-    if (!focused || !gAutomation) return false;
+bool readUiaWithAncestors(IUIAutomationElement* focused, Result& result, size_t maxChars, Clock::time_point deadline) {
+    if (!focused || !gAutomation || Clock::now() >= deadline) return false;
     if (readTextPattern(focused, result, maxChars, true) && textSize(result) >= kMinimumUsefulChars) return true;
 
     ComPtr<IUIAutomationTreeWalker> walker;
     if (FAILED(gAutomation->get_ControlViewWalker(walker.put())) || !walker) return textSize(result) > 0;
     focused->AddRef();
     ComPtr<IUIAutomationElement> current(focused);
-    for (int depth = 0; depth < kMaxAncestorDepth; ++depth) {
+    for (int depth = 0; depth < kMaxAncestorDepth && Clock::now() < deadline; ++depth) {
         ComPtr<IUIAutomationElement> parent;
         if (FAILED(walker->GetParentElement(current.get(), parent.put())) || !parent) break;
         current = std::move(parent);
@@ -1174,8 +1174,6 @@ bool readClipboardDeep(HWND target, IUIAutomationElement* focused, Result& resul
         result.diagnostics.push_back(L"无法检查剪贴板状态，已跳过深度读取。 ");
         return false;
     }
-    // 先让延迟渲染的格式落地，这样快照才拿得到真实数据（即使原属主随后退出）。
-    OleFlushClipboard();
     ClipboardSnapshot backup;
     if (!backup.capture() && !clipboardWasEmpty) {
         result.diagnostics.push_back(L"无法完整备份剪贴板，已跳过深度读取。 ");
@@ -1250,8 +1248,6 @@ bool readClipboardSelection(HWND target, Result& result) {
         result.diagnostics.push_back(L"无法检查剪贴板状态，已停止选区复制回退。 ");
         return false;
     }
-    // 同上：快照必须是独立副本，不能保存 OleGetClipboard 返回的剪贴板代理。
-    OleFlushClipboard();
     ClipboardSnapshot backup;
     if (!backup.capture() && !clipboardWasEmpty) {
         result.diagnostics.push_back(L"无法完整备份剪贴板，已停止选区复制回退。 ");
@@ -1292,8 +1288,11 @@ bool readClipboardSelection(HWND target, Result& result) {
 
 bool isBrowserOrElectron(const std::wstring& process) {
     static const std::vector<std::wstring> names = {
-        L"chrome.exe", L"msedge.exe", L"firefox.exe", L"code.exe", L"cursor.exe",
-        L"discord.exe", L"slack.exe", L"obsidian.exe", L"chatgpt.exe"
+        L"chrome.exe", L"msedge.exe", L"firefox.exe", L"arc.exe", L"brave.exe",
+        L"code.exe", L"cursor.exe", L"antigravity.exe", L"windsurf.exe", L"trae.exe",
+        L"kiro.exe", L"codex.exe", L"qoder.exe", L"claude.exe", L"chatgpt.exe",
+        L"discord.exe", L"slack.exe", L"obsidian.exe", L"feishu.exe", L"lark.exe",
+        L"weixin.exe", L"qq.exe", L"dingtalk.exe", L"notion.exe"
     };
     return std::find(names.begin(), names.end(), process) != names.end();
 }
@@ -1339,9 +1338,9 @@ Result capture(const Request& request) {
     Result result;
     result.requestId = request.requestId;
     HWND target = reinterpret_cast<HWND>(request.hwnd);
-    if (!IsWindow(target) || IsIconic(target)) {
+    if (!IsWindow(target) || IsIconic(target) || IsHungAppWindow(target)) {
         result.status = "failed";
-        result.diagnostics.push_back(L"目标窗口已关闭或最小化。 ");
+        result.diagnostics.push_back(L"目标窗口已关闭、最小化或无响应。 ");
         return result;
     }
     DWORD actualPid = 0;
@@ -1501,7 +1500,7 @@ Result capture(const Request& request) {
         if (reader == "officeNative" && office) readOffice(target, result);
         else if (reader == "ia2Text") readIa2(focused.get(), result, request.maxChars);
         else if (reader == "win32Message" && !office) readWin32(target, result, request.maxChars, sensitive);
-        else if (reader == "uiaTextPattern") readUiaWithAncestors(focused.get(), result, request.maxChars);
+        else if (reader == "uiaTextPattern") readUiaWithAncestors(focused.get(), result, request.maxChars, readerDeadline);
         else if (reader == "msaa") readMsaa(target, result);
         const size_t after = textSize(result);
         const auto elapsedMicros = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - readerStarted).count();
@@ -1549,9 +1548,10 @@ Result capture(const Request& request) {
             result.diagnostics.push_back(L"复用了 2 秒内的限长文档正文缓存。 ");
         }
     }
-    if (request.deepClipboard && textSize(result) < kMinimumUsefulChars && Clock::now() < readerDeadline) {
+    // Chromium/Electron 窗口禁止模拟 Ctrl+A / Ctrl+C 深度复制，避免切窗或大 DOM 下干扰焦点与状态。
+    if (request.deepClipboard && !browser && textSize(result) < kMinimumUsefulChars && Clock::now() < readerDeadline) {
         readClipboardDeep(target, focused ? focused.get() : pointed.get(), result);
-    } else if (request.deepClipboard && textSize(result) < kMinimumUsefulChars) {
+    } else if (request.deepClipboard && !browser && textSize(result) < kMinimumUsefulChars) {
         result.diagnostics.push_back(L"原生读取预算已用尽，跳过深度剪贴板读取。 ");
     }
 
@@ -1639,17 +1639,31 @@ int runSelfTests() {
 
 }  // namespace
 
+void initAutomation() {
+    // UIA 客户端必须运行在 MTA 线程并设置短超时：无消息循环的 STA 线程调用跨进程 UIA
+    // 容易在目标窗口（尤其是 Chromium/Electron）切换焦点时引发 COM 死锁导致对方无响应。
+    ComPtr<IUIAutomation2> automation2;
+    if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(automation2.put())))
+        && automation2) {
+        automation2->put_TransactionTimeout(400);
+        automation2->put_ConnectionTimeout(400);
+        automation2->QueryInterface(IID_PPV_ARGS(gAutomation.put()));
+        if (gAutomation) return;
+    }
+    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(gAutomation.put()));
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (selfTestRequested()) return runSelfTests();
     const std::wstring pipeName = pipeArgument();
     if (pipeName.empty()) return 2;
-    if (FAILED(OleInitialize(nullptr))) return 3;
-    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(gAutomation.put()));
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
+    initAutomation();
 
     PSECURITY_DESCRIPTOR descriptor = currentUserPipeSecurity();
     if (!descriptor) {
         gAutomation.reset();
-        OleUninitialize();
+        CoUninitialize();
         return 6;
     }
     SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
@@ -1664,13 +1678,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         &security);
     LocalFree(descriptor);
     if (pipe == INVALID_HANDLE_VALUE) {
-        OleUninitialize();
+        gAutomation.reset();
+        CoUninitialize();
         return 4;
     }
     const BOOL connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
     if (!connected) {
         CloseHandle(pipe);
-        OleUninitialize();
+        gAutomation.reset();
+        CoUninitialize();
         return 5;
     }
 
@@ -1705,6 +1721,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     DisconnectNamedPipe(pipe);
     CloseHandle(pipe);
     gAutomation.reset();
-    OleUninitialize();
+    CoUninitialize();
     return 0;
 }
