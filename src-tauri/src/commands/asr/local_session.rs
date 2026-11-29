@@ -18,6 +18,7 @@ pub(super) async fn start_local_asr_stream(
     let customization = crate::application::customization::resolve_for_model(state, &model);
     let session_id = Uuid::new_v4().to_string();
     let (handle, rx) = AsrStreamHandle::channel();
+    let dynamic_vocab = handle.dynamic_vocabulary();
     state
         .asr_streams
         .lock()
@@ -42,6 +43,7 @@ pub(super) async fn start_local_asr_stream(
                     model,
                     spec,
                     customization,
+                    dynamic_vocab,
                     opening,
                 );
             });
@@ -64,6 +66,7 @@ fn run_local_session(
     model: String,
     spec: LocalModelSpec,
     customization: crate::providers::RequestCustomization,
+    dynamic_vocab: Arc<Mutex<Vec<String>>>,
     opening: crate::providers::local_asr::opening::Opening,
 ) {
     if rx.is_cancelled() {
@@ -83,7 +86,10 @@ fn run_local_session(
     let session = match spec.engine.as_str() {
         "sherpa-onnx-online" => OnlineSession::create_realtime(&spec, Some(&cancel)).map(Session::Online),
         "sherpa-onnx-offline" | "transcribe-cpp" => {
-            OfflineVadSession::create_realtime(&spec, customization).map(Session::Offline)
+            OfflineVadSession::create_realtime(&spec, customization).map(|mut session| {
+                session.set_dynamic_vocabulary(dynamic_vocab);
+                Session::Offline(session)
+            })
         }
         engine => Err(format!("模型引擎 {engine} 不支持本地 ASR 会话")),
     };
