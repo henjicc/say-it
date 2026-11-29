@@ -757,9 +757,18 @@ AccessibleSelectionResult readMsaaSelection(HWND target, Result& result) {
     return readMsaaSelectionAccessible(root.get(), result);
 }
 
-bool readUiaWithAncestors(IUIAutomationElement* focused, Result& result, size_t maxChars, Clock::time_point deadline) {
+bool readUiaWithAncestors(
+    IUIAutomationElement* focused,
+    Result& result,
+    size_t maxChars,
+    Clock::time_point deadline,
+    bool documentFallback
+) {
     if (!focused || !gAutomation || Clock::now() >= deadline) return false;
-    if (readTextPattern(focused, result, maxChars, true) && textSize(result) >= kMinimumUsefulChars) return true;
+    if (readTextPattern(focused, result, maxChars, documentFallback) && textSize(result) >= kMinimumUsefulChars) return true;
+    // Chromium/Electron 的根 Document 遍历 GetVisibleRanges/DocumentRange 会锁住对方 UI 线程数百毫秒，
+    // 在切窗时易触发跨进程挂起；不扫描整页文档时只读焦点本身即可，整窗正文交给 GDI 截图 OCR。
+    if (!documentFallback) return textSize(result) > 0;
 
     ComPtr<IUIAutomationTreeWalker> walker;
     if (FAILED(gAutomation->get_ControlViewWalker(walker.put())) || !walker) return textSize(result) > 0;
@@ -770,7 +779,7 @@ bool readUiaWithAncestors(IUIAutomationElement* focused, Result& result, size_t 
         if (FAILED(walker->GetParentElement(current.get(), parent.put())) || !parent) break;
         current = std::move(parent);
         if (elementIsPassword(current.get())) break;
-        readTextPattern(current.get(), result, maxChars, true);
+        readTextPattern(current.get(), result, maxChars, documentFallback);
         if (textSize(result) >= kMinimumUsefulChars) break;
     }
     return textSize(result) > 0;
@@ -1468,7 +1477,7 @@ Result capture(const Request& request) {
             const size_t before = textSize(result);
             const auto pointStarted = Clock::now();
             if (browser) readIa2(pointed.get(), result, request.maxChars);
-            if (textSize(result) < kMinimumUsefulChars) readTextPattern(pointed.get(), result, request.maxChars, true);
+            if (textSize(result) < kMinimumUsefulChars) readTextPattern(pointed.get(), result, request.maxChars, !browser);
             const auto pointMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - pointStarted).count();
             std::wostringstream diagnostic;
             diagnostic << L"鼠标定点 UIA："
@@ -1500,8 +1509,8 @@ Result capture(const Request& request) {
         if (reader == "officeNative" && office) readOffice(target, result);
         else if (reader == "ia2Text") readIa2(focused.get(), result, request.maxChars);
         else if (reader == "win32Message" && !office) readWin32(target, result, request.maxChars, sensitive);
-        else if (reader == "uiaTextPattern") readUiaWithAncestors(focused.get(), result, request.maxChars, readerDeadline);
-        else if (reader == "msaa") readMsaa(target, result);
+        else if (reader == "uiaTextPattern") readUiaWithAncestors(focused.get(), result, request.maxChars, readerDeadline, !browser);
+        else if (reader == "msaa" && !browser) readMsaa(target, result);
         const size_t after = textSize(result);
         const auto elapsedMicros = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - readerStarted).count();
         std::wostringstream diagnostic;
