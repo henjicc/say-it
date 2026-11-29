@@ -87,17 +87,26 @@ describe("SmartTextPanel", () => {
     });
   });
 
-  it("在软件场景名单弹窗中可将运行中的软件归入开发场景", async () => {
+  it("在软件场景名单弹窗中只管理开发与聊天两列，并可将软件归入开发或移出归入通用", async () => {
     render(<SmartTextPanel />);
     fireEvent.click(screen.getByRole("button", { name: "编辑软件名单" }));
 
     const runningChip = await screen.findByRole("button", { name: /Blender/ });
+    expect(screen.queryByRole("textbox", { name: "添加软件到通用" })).toBeNull();
     fireEvent.click(runningChip);
     const devButtons = screen.getAllByRole("button", { name: "开发" });
     fireEvent.click(devButtons[0]);
 
     await waitFor(() => {
       expect(useDictPrefs.getState().prefs.smartSceneAppOverrides).toEqual({ blender: "dev" });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "将 Antigravity 移出开发" }));
+    await waitFor(() => {
+      expect(useDictPrefs.getState().prefs.smartSceneAppOverrides).toEqual({
+        blender: "dev",
+        antigravity: "general",
+      });
     });
   });
 });
