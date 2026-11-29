@@ -31,7 +31,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { Input, Textarea } from "@/components/ui/Input";
+import { Input } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Tabs } from "@/components/ui/Tabs";
 import { LOCAL_POLISH_TEMPLATES } from "@/features/onboarding/setup";
@@ -51,17 +51,65 @@ import {
   type SmartTextTemplate,
 } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
+import { useThemeStore } from "@/store/useThemeStore";
 
 type ManagerTab = "templates" | "trash";
 type Notice = { tone: "ok" | "err"; text: string };
 
-const PLACEHOLDERS = [
-  { token: SMART_TEXT_PLACEHOLDER, label: "识别文本" },
-  { token: ACTIVE_APP_CONTEXT_PLACEHOLDER, label: "软件上下文" },
-  { token: GLOBAL_CONTEXT_PLACEHOLDER, label: "全局上下文" },
-  { token: HOTWORDS_PLACEHOLDER, label: "全局热词" },
-  { token: APP_SCENE_PLACEHOLDER, label: "使用场景" },
-] as const;
+interface PlaceholderMeta {
+  token: string;
+  label: string;
+  lightColor: string;
+  darkColor: string;
+}
+
+const PLACEHOLDERS: readonly PlaceholderMeta[] = [
+  { token: SMART_TEXT_PLACEHOLDER, label: "识别文本", lightColor: "#2563EB", darkColor: "#60A5FA" },
+  { token: ACTIVE_APP_CONTEXT_PLACEHOLDER, label: "软件上下文", lightColor: "#059669", darkColor: "#34D399" },
+  { token: GLOBAL_CONTEXT_PLACEHOLDER, label: "全局上下文", lightColor: "#7C3AED", darkColor: "#A78BFA" },
+  { token: HOTWORDS_PLACEHOLDER, label: "全局热词", lightColor: "#D97706", darkColor: "#FBBF24" },
+  { token: APP_SCENE_PLACEHOLDER, label: "使用场景", lightColor: "#0891B2", darkColor: "#22D3EE" },
+];
+
+const PLACEHOLDER_MAP = new Map<string, PlaceholderMeta>(
+  PLACEHOLDERS.map((item) => [item.token, item]),
+);
+
+const PLACEHOLDER_REGEX = new RegExp(
+  `(${PLACEHOLDERS.map((item) => item.token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`,
+  "g",
+);
+
+function placeholderColor(meta: PlaceholderMeta, dark: boolean): string {
+  return dark ? meta.darkColor : meta.lightColor;
+}
+
+/** 拆出占位符分段渲染，保持字宽与原始文本完全一致（不加横向 padding/加粗），避免与光标错位。 */
+function renderHighlightedPrompt(text: string, dark: boolean) {
+  const parts = text.split(PLACEHOLDER_REGEX);
+  return (
+    <>
+      {parts.map((part, index) => {
+        const meta = PLACEHOLDER_MAP.get(part);
+        if (!meta) return <span key={index}>{part}</span>;
+        const color = placeholderColor(meta, dark);
+        return (
+          <mark
+            key={index}
+            style={{
+              color,
+              backgroundColor: `color-mix(in srgb, ${color} ${dark ? "18%" : "12%"}, transparent)`,
+            }}
+            className="rounded-[4px]"
+          >
+            {part}
+          </mark>
+        );
+      })}
+      {text.endsWith("\n") ? "\u200b" : null}
+    </>
+  );
+}
 
 const deletedAtFormatter = new Intl.DateTimeFormat("zh-CN", {
   month: "numeric",
@@ -186,6 +234,7 @@ export function SmartTemplateManager({
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const profiles = useProviderStore((state) => state.profiles);
+  const isDark = useThemeStore((state) => state.theme.tone === "dark");
   const templates = prefs.smartTemplates;
   const trash = prefs.smartTemplateTrash;
 
@@ -203,6 +252,7 @@ export function SmartTemplateManager({
 
   const draftIdRef = useRef("");
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
 
   const sensors = useSensors(
@@ -424,7 +474,7 @@ export function SmartTemplateManager({
       setDraftPrompt(nextTarget.prompt);
       setSelectedTrashId(deletedEntry.recoveryId);
       setPendingDelete(undefined);
-      report({ tone: "ok", text: `已移入恢复列表：“${pendingDelete.name}”。` }, true);
+      report({ tone: "ok", text: `已移入回收站：“${pendingDelete.name}”。` }, true);
     } catch (error) {
       report({ tone: "err", text: `删除失败：${String(error)}` });
     } finally {
@@ -555,7 +605,7 @@ export function SmartTemplateManager({
             ariaLabel="模板管理视图"
             tabs={[
               { key: "templates", label: `模板 (${templates.length})` },
-              { key: "trash", label: trash.length > 0 ? `恢复列表 (${trash.length})` : "恢复列表" },
+              { key: "trash", label: trash.length > 0 ? `回收站 (${trash.length})` : "回收站" },
             ]}
             active={tab}
             onChange={(nextTab) => {
@@ -629,7 +679,7 @@ export function SmartTemplateManager({
               <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
                 {trash.length === 0 ? (
                   <div className="py-12 text-center text-xs text-[var(--color-fg-faint)]">
-                    恢复列表为空
+                    回收站为空
                   </div>
                 ) : (
                   trash.map((entry) => {
@@ -715,27 +765,49 @@ export function SmartTemplateManager({
                 )}
 
                 <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                  {PLACEHOLDERS.map((item) => (
-                    <Button
-                      key={item.token}
-                      size="sm"
-                      title={`插入 ${item.token}`}
-                      onClick={() => insertPlaceholder(item.token)}
-                    >
-                      {item.label}
-                    </Button>
-                  ))}
+                  {PLACEHOLDERS.map((item) => {
+                    const color = placeholderColor(item, isDark);
+                    return (
+                      <Button
+                        key={item.token}
+                        size="sm"
+                        title={`插入 ${item.token}`}
+                        onClick={() => insertPlaceholder(item.token)}
+                      >
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: color }}
+                          aria-hidden
+                        />
+                        {item.label}
+                      </Button>
+                    );
+                  })}
                 </div>
 
-                <Textarea
-                  ref={promptRef}
-                  aria-label="提示词"
-                  value={draftPrompt}
-                  spellCheck={false}
-                  className="min-h-0 flex-1 resize-none leading-relaxed"
-                  onChange={(event) => setDraftPrompt(event.target.value)}
-                  onBlur={() => void commitDraft()}
-                />
+                <div className="relative min-h-0 flex-1 overflow-hidden rounded-[10px] border border-[var(--color-line-strong)] bg-[var(--color-surface)] shadow-[var(--shadow-sm)] transition-all duration-[var(--dur-fast)] focus-within:border-[var(--color-accent)] focus-within:ring-[3px] focus-within:ring-[var(--accent-soft)]">
+                  <div
+                    ref={backdropRef}
+                    aria-hidden
+                    className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-3 py-2 text-[13px] leading-relaxed text-[var(--color-fg)]"
+                  >
+                    {renderHighlightedPrompt(draftPrompt, isDark)}
+                  </div>
+                  <textarea
+                    ref={promptRef}
+                    aria-label="提示词"
+                    value={draftPrompt}
+                    spellCheck={false}
+                    onScroll={(event) => {
+                      if (!backdropRef.current) return;
+                      backdropRef.current.scrollTop = event.currentTarget.scrollTop;
+                      backdropRef.current.scrollLeft = event.currentTarget.scrollLeft;
+                    }}
+                    onChange={(event) => setDraftPrompt(event.target.value)}
+                    onBlur={() => void commitDraft()}
+                    className="relative z-[1] h-full w-full resize-none bg-transparent px-3 py-2 text-[13px] leading-relaxed text-transparent caret-[var(--color-fg)] selection:bg-[var(--accent-soft-strong)] focus:outline-none"
+                  />
+                </div>
 
                 {(missingTextToken || notice) && (
                   <div className="mt-2 flex items-center justify-between gap-2 text-xs">
@@ -783,8 +855,8 @@ export function SmartTemplateManager({
                     </Button>
                   </div>
                 </div>
-                <pre className="mt-3 min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap rounded-[10px] border border-[var(--color-line)] bg-[var(--color-bg-content)] p-3 font-sans text-xs leading-relaxed text-[var(--color-fg-subtle)]">
-                  {selectedTrash.template.prompt}
+                <pre className="mt-3 min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words rounded-[10px] border border-[var(--color-line)] bg-[var(--color-bg-content)] p-3 font-sans text-[13px] leading-relaxed text-[var(--color-fg-subtle)]">
+                  {renderHighlightedPrompt(selectedTrash.template.prompt, isDark)}
                 </pre>
               </>
             ) : (
@@ -806,7 +878,7 @@ export function SmartTemplateManager({
       >
         <div className="p-5">
           <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-            确认删除“{pendingDelete?.name}”吗？移入恢复列表后仍可找回。
+            确认删除“{pendingDelete?.name}”吗？移入回收站后仍可找回。
           </p>
           <div className="mt-5 flex justify-end gap-2">
             <Button size="sm" autoFocus disabled={busy} onClick={() => setPendingDelete(undefined)}>

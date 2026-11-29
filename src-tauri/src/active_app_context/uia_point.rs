@@ -5,14 +5,13 @@ use std::ffi::c_void;
 use serde::Serialize;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, SAFEARRAY, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED,
+    CoInitializeEx, CoUninitialize, SAFEARRAY, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
     TextUnit_Line, UIA_TextPatternId,
 };
@@ -86,8 +85,7 @@ impl Drop for ComScope {
 }
 
 pub(crate) fn automation() -> Result<IUIAutomation, String> {
-    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-        .map_err(|error| format!("无法初始化 UI Automation：{error}"))
+    super::windows::create_uia_automation("UI Automation")
 }
 
 pub(crate) fn info(element: &IUIAutomationElement) -> Result<ElementInfo, String> {

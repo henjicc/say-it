@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use image::DynamicImage;
-use windows::core::PWSTR;
+use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -13,7 +13,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ButtonControlTypeId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationValuePattern,
+    UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
     UIA_EditControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
     UIA_ImageControlTypeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
@@ -25,8 +26,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
 };
 
 use super::model::{
@@ -127,13 +128,39 @@ const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 21] = [
     UIA_TreeItemControlTypeId,
 ];
 
+/// 限制每次 UIA 跨进程调用的事务与连接超时（毫秒），防止目标窗口（尤其是 Electron/Chromium）
+/// 繁忙或切换焦点时让调用方和目标 UI 线程长时间互相卡死（Windows 默认 10～20 秒）。
+const UIA_TIMEOUT_MS: u32 = 400;
+
+pub(super) fn create_uia_automation(context: &str) -> Result<IUIAutomation, String> {
+    unsafe {
+        if let Ok(automation2) =
+            CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        {
+            let _ = automation2.SetTransactionTimeout(UIA_TIMEOUT_MS);
+            let _ = automation2.SetConnectionTimeout(UIA_TIMEOUT_MS);
+            if let Ok(automation) = automation2.cast::<IUIAutomation>() {
+                return Ok(automation);
+            }
+        }
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("无法初始化 {context}：{error}"))
+    }
+}
+
+fn target_is_hung(target: ActivationTarget) -> bool {
+    let window = HWND(target.window_handle as *mut std::ffi::c_void);
+    !window.0.is_null() && unsafe { IsHungAppWindow(window).as_bool() }
+}
+
 pub(crate) fn focused_target_editability(target: ActivationTarget) -> Result<Option<bool>, String> {
+    if target_is_hung(target) {
+        return Err("目标窗口无响应，已跳过焦点可编辑检查".into());
+    }
     unsafe {
         let initialized_here = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let result = (|| {
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|error| format!("无法初始化 UI Automation 焦点检查：{error}"))?;
+            let automation = create_uia_automation("UI Automation 焦点检查")?;
             let focused = automation
                 .GetFocusedElement()
                 .map_err(|error| format!("无法读取当前焦点控件：{error}"))?;
@@ -236,6 +263,12 @@ impl ActiveAppContextProvider for WindowsActiveAppContextProvider {
         }
         if expired(options.deadline) {
             context.status = CaptureStatus::TimedOut;
+            context.elapsed_ms = started.elapsed().as_millis() as u64;
+            return context;
+        }
+        if target_is_hung(target) {
+            context.diagnostics.push("目标窗口无响应，已跳过上下文读取。".into());
+            context.status = CaptureStatus::Failed;
             context.elapsed_ms = started.elapsed().as_millis() as u64;
             return context;
         }
@@ -581,12 +614,13 @@ fn focused_process_matches(target: ActivationTarget, focused_process_id: i32) ->
 }
 
 pub(super) fn focused_target_is_password(target: ActivationTarget) -> Result<bool, String> {
+    if target_is_hung(target) {
+        return Err("目标窗口无响应，已跳过密码检查".into());
+    }
     unsafe {
         let initialized_here = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let result = (|| {
-            let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|error| format!("无法初始化 UI Automation 密码检查：{error}"))?;
+            let automation = create_uia_automation("UI Automation 密码检查")?;
             let focused = automation
                 .GetFocusedElement()
                 .map_err(|error| format!("无法读取焦点控件用于密码检查：{error}"))?;
