@@ -449,6 +449,8 @@ struct Session {
     raw_done: Option<tokio::sync::oneshot::Receiver<RawRecordingResult>>,
     temp_audio_path: Option<PathBuf>,
     active_app_context: Option<crate::active_app_context::DictationContextCaptureHandle>,
+    /// 最近一次同步到本地 ASR 动态热词时的屏幕上下文指纹，避免相同文本重复提取。
+    last_screen_vocab_hash: Option<u64>,
     /// finalize 会把捕获句柄移出会话；保留独立令牌，让取消/会话替换仍能中断 OCR。
     active_app_context_cancellation: Option<crate::active_app_context::ContextCaptureCancellation>,
     /// 智能处理进行中时存在；用户点胶囊跳过时取消它，改为直接输出识别原文。
@@ -1511,6 +1513,7 @@ fn spawn_raw_consumer(
         let mut noise_floor = NoiseFloor::new();
         let mut stop_requested = false;
         let mut last_chunk_at: Option<Instant> = None;
+        let mut last_vocab_sync: Option<Instant> = None;
         loop {
             if done.is_closed() {
                 return;
@@ -1658,6 +1661,12 @@ fn spawn_raw_consumer(
                 publish_state(&app, Some(FILE_MODE_LIMIT_NOTICE.to_string()));
                 request_stop(app.clone());
             }
+            if mode == DictationMode::Realtime
+                && last_vocab_sync.is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+            {
+                last_vocab_sync = Some(received_at);
+                sync_local_asr_screen_vocab(&app.state::<RuntimeState>(), epoch);
+            }
             if idle_expired && !stop_requested {
                 stop_requested = true;
                 tauri::async_runtime::spawn(auto_stop_idle(app.clone(), epoch));
@@ -1802,12 +1811,14 @@ async fn open_asr(app: AppHandle, epoch: u64) -> Result<(), String> {
         return Ok(());
     }
     s.asr_session_id = Some(response.session_id.clone());
+    s.last_screen_vocab_hash = None;
     let prewarm = (!s.smart_prewarmed
         && s.assistant_request.is_none()
         && s.effective.as_ref().is_some_and(|effective| effective.smart_processing_enabled))
     .then(|| s.prefs.clone());
     s.smart_prewarmed |= prewarm.is_some();
     drop(s);
+    sync_local_asr_screen_vocab(&state, epoch);
     response.start()?;
     // 排在识别会话开始建立之后：本地整理模型的预载要等识别模型加载完。
     if let Some(prefs) = prewarm {
@@ -1952,6 +1963,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     let result = match mode {
         Some(DictationMode::Realtime) => {
             if let Some(id) = session_id {
+                sync_local_asr_screen_vocab(&state, epoch);
                 asr_stream_finish_inner(&id, &state)
                     .map(|_| spawn_finalize_timeout(app.clone(), epoch))
             } else {
@@ -2211,6 +2223,53 @@ fn publish_recognition_state(app: &AppHandle) {
     if let Some((active, text)) = follow_up_voice {
         crate::application::assistant::publish_follow_up_voice_input(app, active, &text);
     }
+}
+
+fn sync_local_asr_screen_vocab(state: &RuntimeState, epoch: u64) {
+    use std::hash::{Hash, Hasher};
+
+    let (session_id, screen_context) = {
+        let Ok(mut session) = state.dictation_runtime.session.lock() else {
+            return;
+        };
+        if session.epoch != epoch {
+            return;
+        }
+        let Some(session_id) = session.asr_session_id.clone() else {
+            return;
+        };
+        let Some(ctx) = session
+            .active_app_context
+            .as_mut()
+            .and_then(|handle| handle.ready_for_prompt())
+        else {
+            return;
+        };
+        if ctx.trim().is_empty() {
+            return;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ctx.hash(&mut hasher);
+        let hash = hasher.finish();
+        if session.last_screen_vocab_hash == Some(hash) {
+            return;
+        }
+        session.last_screen_vocab_hash = Some(hash);
+        (session_id, ctx)
+    };
+
+    let terms = crate::providers::local_asr::screen_vocab::extract_screen_hotwords(&screen_context);
+    let count = terms.len();
+    if let Ok(streams) = state.asr_streams.lock() {
+        if let Some(handle) = streams.get(&session_id) {
+            handle.set_dynamic_vocabulary(terms);
+        }
+    }
+    crate::application::diagnostics::event(
+        "debug",
+        "localAsr.screenVocabUpdated",
+        serde_json::json!({ "count": count }),
+    );
 }
 
 /// 录音还在继续时，把已经识别出的文字先交给本地整理模型（选的是云端模型时不做任何事）。

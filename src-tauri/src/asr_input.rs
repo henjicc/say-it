@@ -15,6 +15,7 @@ pub(crate) enum AsrStreamInput {
 pub(crate) struct AsrStreamHandle {
     pub(crate) tx: AsrInputSender,
     cancellation: Arc<AsrCancellation>,
+    dynamic_vocab: Arc<Mutex<Vec<String>>>,
 }
 // 文件可暂停投喂；设备输入不能等待消费者，超出短队列后交给独立写盘线程。
 const PACED_QUEUE_BYTES: usize = 64 * 1024;
@@ -321,6 +322,14 @@ impl AsrStreamHandle {
     pub(crate) fn channel() -> (Self, AsrStreamReceiver) {
         Self::with_limits(Limits::default())
     }
+    pub(crate) fn dynamic_vocabulary(&self) -> Arc<Mutex<Vec<String>>> {
+        self.dynamic_vocab.clone()
+    }
+    pub(crate) fn set_dynamic_vocabulary(&self, terms: Vec<String>) {
+        if let Ok(mut slot) = self.dynamic_vocab.lock() {
+            *slot = terms;
+        }
+    }
     fn with_limits(limits: Limits) -> (Self, AsrStreamReceiver) {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancellation = Arc::new(AsrCancellation::default());
@@ -338,6 +347,7 @@ impl AsrStreamHandle {
                     spool: spool.clone(),
                 },
                 cancellation: cancellation.clone(),
+                dynamic_vocab: Arc::new(Mutex::new(Vec::new())),
             },
             AsrStreamReceiver {
                 inner: Some(rx),

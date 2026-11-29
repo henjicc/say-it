@@ -21,6 +21,7 @@ pub mod cache;
 mod file;
 pub(crate) mod opening;
 mod punctuation;
+pub(crate) mod screen_vocab;
 mod transcribe;
 mod words;
 pub(crate) use file::recognize_audio_file;
@@ -190,6 +191,7 @@ pub(super) enum SegmentRecognizer {
 pub struct OfflineEngine {
     recognizer: SegmentRecognizer,
     customization: RequestCustomization,
+    dynamic_vocab: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl OfflineEngine {
@@ -204,6 +206,7 @@ impl OfflineEngine {
         Ok(Self {
             recognizer: recognizer.clone(),
             customization,
+            dynamic_vocab: None,
         })
     }
 
@@ -222,6 +225,7 @@ impl OfflineEngine {
         Ok(Self {
             recognizer: create_segment_recognizer(spec)?,
             customization,
+            dynamic_vocab: None,
         })
     }
 
@@ -260,10 +264,23 @@ impl OfflineEngine {
                 };
                 Ok(Recognized { text: result.text.trim().to_string(), tokens })
             }
-            SegmentRecognizer::Transcribe(recognizer) => Ok(Recognized {
-                text: recognizer.recognize(samples, &self.customization, rolling_context, cancel)?,
-                tokens: Vec::new(),
-            }),
+            SegmentRecognizer::Transcribe(recognizer) => {
+                let dynamic_terms = self
+                    .dynamic_vocab
+                    .as_ref()
+                    .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()))
+                    .unwrap_or_default();
+                Ok(Recognized {
+                    text: recognizer.recognize(
+                        samples,
+                        &self.customization,
+                        &dynamic_terms,
+                        rolling_context,
+                        cancel,
+                    )?,
+                    tokens: Vec::new(),
+                })
+            }
         }
     }
 }
@@ -382,6 +399,11 @@ impl OfflineVadSession {
         customization: RequestCustomization,
     ) -> Result<Self, String> {
         Self::with_engine(spec, OfflineEngine::create_temporary(spec, customization)?, None)
+    }
+
+    /// 绑定随当前听写屏幕上下文刷新的动态热词槽位；仅对支持热词的引擎生效。
+    pub fn set_dynamic_vocabulary(&mut self, vocab: Arc<Mutex<Vec<String>>>) {
+        self.engine.dynamic_vocab = Some(vocab);
     }
 
     /// `max_silence`：断句停顿不超过它（实时场景用）；模型包配得更短时照模型包。

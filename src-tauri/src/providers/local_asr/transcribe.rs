@@ -1,4 +1,5 @@
 //! transcribe.cpp（ggml）整句识别：GGUF 权重，有可用 GPU 时走 Vulkan/Metal，否则用 CPU。
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -80,6 +81,7 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
     recognizer.recognize(
         &vec![0.0; SAMPLE_RATE as usize],
         &RequestCustomization::default(),
+        &[],
         "",
         None,
     )?;
@@ -96,6 +98,7 @@ impl TranscribeRecognizer {
         &self,
         samples: &[f32],
         customization: &RequestCustomization,
+        dynamic_vocab: &[String],
         rolling_context: &str,
         cancel: Option<&CancellationFlag>,
     ) -> Result<String, String> {
@@ -104,11 +107,10 @@ impl TranscribeRecognizer {
         self.cancel.reset();
         let options = RunOptions {
             language: self.language.clone(),
-            vocabulary: customization
-                .hotwords
-                .iter()
-                .map(|item| item.text.clone())
-                .collect(),
+            vocabulary: merge_vocabulary(
+                customization.hotwords.iter().map(|item| item.text.as_str()),
+                dynamic_vocab,
+            ),
             prompt: merge_prompt_context(&customization.context, rolling_context),
             ..Default::default()
         };
@@ -161,5 +163,48 @@ pub(super) fn merge_prompt_context(base: &str, rolling: &str) -> Option<String> 
         (false, true) => Some(base.to_string()),
         (true, false) => Some(rolling.to_string()),
         (false, false) => Some(format!("{base}\n{rolling}")),
+    }
+}
+
+/// 合并用户全局热词与本次听写的屏幕动态热词：用户热词优先，按不区分大小写去重。
+pub(super) fn merge_vocabulary<'a>(
+    globals: impl IntoIterator<Item = &'a str>,
+    dynamic_vocab: &[String],
+) -> Vec<String> {
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    for text in globals {
+        let text = text.trim();
+        if !text.is_empty() && seen.insert(text.to_lowercase()) {
+            merged.push(text.to_string());
+        }
+    }
+    for term in dynamic_vocab {
+        let text = term.trim();
+        if !text.is_empty() && seen.insert(text.to_lowercase()) {
+            merged.push(text.to_string());
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_global_hotwords_before_dynamic_terms_without_case_duplicates() {
+        let globals = ["Claude", "子代理"];
+        let dynamic = vec![
+            "claude".into(),
+            "Neon".into(),
+            "Hydrogen".into(),
+            "子代理".into(),
+            "星辰AI".into(),
+        ];
+        assert_eq!(
+            merge_vocabulary(globals, &dynamic),
+            vec!["Claude", "子代理", "Neon", "Hydrogen", "星辰AI"]
+        );
     }
 }
