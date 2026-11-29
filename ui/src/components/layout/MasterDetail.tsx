@@ -47,16 +47,16 @@ export function MasterDetail({
 /** 检查器标题行：标题 + 右侧开关或操作。 */
 export function InspectorHeader({ title, right, className }: { title: React.ReactNode; right?: React.ReactNode; className?: string }) {
   return (
-    <div className={cn("mb-5 flex min-h-9 items-center justify-between gap-3 border-b border-[var(--color-line)] pb-3.5", className)}>
+    <div className={cn("mb-5 flex min-h-8 items-center justify-between gap-3", className)}>
       <h2 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">{title}</h2>
       {right && <div className="flex items-center gap-2">{right}</div>}
     </div>
   );
 }
 
-/** 检查器内容：分组之间统一 24px 间距，保持通透平铺节奏。 */
+/** 检查器内容：分组之间统一 28px 呼吸留白，保持纯留白无线节奏。 */
 export function InspectorBody({ children, className }: { children: React.ReactNode; className?: string }) {
-  return <div className={cn("flex flex-col gap-6", className)}>{children}</div>;
+  return <div className={cn("flex flex-col gap-7", className)}>{children}</div>;
 }
 
 export interface NodeItem<K extends string> {

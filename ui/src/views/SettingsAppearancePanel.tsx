@@ -10,6 +10,7 @@ import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
 import { backgroundSupportsText, useThemeStore } from "@/store/useThemeStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
+import { useUiStore } from "@/store/useUiStore";
 import {
   FLOATING_ORB_GLASS_BORDER_RANGE,
   FLOATING_ORB_GLASS_TINT_RANGE,
@@ -83,6 +84,8 @@ function ThemeColorRow({
 }
 
 export function SettingsAppearancePanel() {
+  const layoutMode = useUiStore((s) => s.layoutMode);
+  const switchLayoutMode = useUiStore((s) => s.switchLayoutMode);
   const theme = useThemeStore((s) => s.theme);
   const patch = useThemeStore((s) => s.patch);
   const reset = useThemeStore((s) => s.reset);
@@ -94,6 +97,15 @@ export function SettingsAppearancePanel() {
   return (
     <InspectorBody>
       <Group title="外观" right={<Button size="sm" variant="text" onClick={reset}>恢复默认</Button>}>
+        <Row label="界面模式" hint="简易模式聚焦常用听写、字幕与转写，专业模式展示全部高级能力。">
+          <Tabs<"simple" | "pro">
+            variant="view"
+            ariaLabel="界面模式"
+            tabs={[{ key: "simple", label: "简易模式" }, { key: "pro", label: "专业模式" }]}
+            active={layoutMode}
+            onChange={(mode) => switchLayoutMode(mode)}
+          />
+        </Row>
         <Row label="整体色调" hint="选择深色或浅色界面。">
           <Tabs
             variant="view"

@@ -30,7 +30,7 @@ export const startupSettingsQuery: Query<StartupStatus> = {
   load: () => cmd<StartupStatus>(CMD.getStartupSettings),
 };
 
-function DataRootSection() {
+export function DataRootSection() {
   const { data: status, error: statusError, refresh } = useCachedQuery(dataRootQuery);
   const setStatus = (next: DataRootStatus) => setQueryData(dataRootQuery, next);
   const [migrating, setMigrating] = useState(false);

@@ -1,17 +1,33 @@
-import { useEffect, useRef, useState } from "react";
-import { ChevronRight, CircleAlert, Mic, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { CircleAlert, Copy, Download, FileAudio, Mic, Play, Sparkles, Square, Upload } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { Button } from "@/components/ui/Button";
-import { Group, Row, ROW_CONTROL_W, SliderRow } from "@/components/ui/Group";
+import { Group, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Input, Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
+import { copyText } from "@/lib/clipboard";
+import { CMD, cmd } from "@/lib/tauri";
 import { FLOATING_ORB_OPACITY_RANGE, FLOATING_ORB_SIZE_PERCENT_RANGE } from "@/floating-orb/interaction";
+import { isVolcengineFileModel, useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import { useAsrUsageIssue } from "@/features/models/usage";
-import { isManagedProvider, providerReady } from "@/features/models/providerModels";
+import {
+  cancelTranscription,
+  openProviderSettings,
+  startTranscription,
+} from "@/features/transcription/controller";
+import {
+  defaultSrtName,
+  fileRecognitionIssue,
+  formatSize,
+  useFileDrop,
+  useFilePick,
+} from "@/features/transcription/filePicker";
+import { editablePlainText, plainText, speakerText } from "@/features/transcription/subtitles";
 import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
 import { useTranslationLanguageOptions } from "@/features/translation/languages";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
@@ -19,19 +35,16 @@ import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/use
 import { useDictationStore } from "@/store/useDictationStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
-import { useProviderStore } from "@/store/useProviderStore";
-import { useSubtitleStore } from "@/store/useSubtitleStore";
-import { useThemeStore } from "@/store/useThemeStore";
+import { useSubtitleStore, type SubtitleAnchor } from "@/store/useSubtitleStore";
 import { useTranscriptionStore } from "@/store/useTranscriptionStore";
-import { useUiStore } from "@/store/useUiStore";
 import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
-import { useStartupSettings } from "@/views/SettingsStartupPanel";
 import { SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SubtitleAsrRow, SubtitleOutputRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
 import { SubtitleRunButton, useSubtitlePreviewLifecycle } from "@/views/subtitles/SubtitlesPage";
-import { MeetingPanel } from "@/views/transcription/MeetingPanel";
-import { TranscriptionView } from "@/views/TranscriptionView";
+import { TranscriptionModelRow, useTranscriptionSettings } from "@/views/TranscriptionView";
+
+export { SimpleSettings } from "./SimpleSettings";
 
 type SimpleDictFeature = "dictate" | "polish" | "orb";
 
@@ -43,13 +56,67 @@ const POLISH_LEVEL_OPTIONS: TabItem<PolishLevel>[] = [
   { key: "high", label: "高" },
 ];
 
-const SIMPLE_DICT_FEATURES: Array<{ key: SimpleDictFeature; label: string; icon: React.ReactNode }> = [
-  { key: "dictate", label: "按键听写", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "polish", label: "智能润色", icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "orb", label: "悬浮球", icon: <FloatingOrbIcon className="h-3.5 w-3.5" strokeWidth={1.8} /> },
+const SIMPLE_DICT_FEATURES: Array<{ key: SimpleDictFeature; label: string; hint: string; icon: React.ReactNode }> = [
+  { key: "dictate", label: "按键听写", hint: "按键听写演示", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+  { key: "polish", label: "智能润色", hint: "智能润色演示", icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+  { key: "orb", label: "悬浮球", hint: "悬浮球与晃动鼠标演示", icon: <FloatingOrbIcon className="h-3.5 w-3.5" strokeWidth={1.8} /> },
 ];
 
-function SimpleReadinessBadge() {
+const SUBTITLE_SWATCHES = [
+  { id: "obsidian", label: "纯黑高对比", bg: "#0C0C0E", fg: "#FFFFFF" },
+  { id: "slate", label: "深蓝灰", bg: "#0F172A", fg: "#F8FAFC" },
+  { id: "light", label: "浅色底", bg: "#FFFFFF", fg: "#0F172A" },
+  { id: "cinema", label: "黑底黄字", bg: "#0C0C0E", fg: "#FDE047" },
+] as const;
+
+const SAMPLE_TRANSLATIONS: Record<string, string> = {
+  zh: "让我们一起看看更新后的设计规范与实时预览效果。",
+  "zh-Hant": "讓我們一起看看更新後的設計規範與即時預覽效果。",
+  en: "Let’s walk through the updated design system and live preview.",
+  ja: "更新されたデザインとリアルタイムプレビューを見てみましょう。",
+  ko: "업데이트된 디자인과 실시간 미리보기를 함께 살펴보겠습니다.",
+};
+
+function hexToRgba(hex: string, opacityPercent: number) {
+  const clean = hex.replace("#", "").trim();
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return `rgba(12, 12, 14, ${opacityPercent / 100})`;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(100, opacityPercent)) / 100})`;
+}
+
+function formatCueTime(ms: number) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+/** 简单模式统一「左配置顶对齐 + 右实时预览舞台」双栏容器。 */
+function SimpleSplit({
+  controls,
+  stage,
+}: {
+  controls: React.ReactNode;
+  stage: React.ReactNode;
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
+      <div className="flex w-full flex-none flex-col justify-start gap-6 border-b border-[var(--color-line)] px-6 py-5 md:w-[440px] md:overflow-y-auto md:border-r md:border-b-0">
+        {controls}
+      </div>
+      <div className="flex min-w-0 flex-1 flex-col justify-between bg-[var(--color-bg-stage)] px-7 py-5 md:overflow-hidden">
+        {stage}
+      </div>
+    </div>
+  );
+}
+
+function SimpleReadinessBadge({ shortcutLabel }: { shortcutLabel?: string }) {
   const { data: setupStatus, error, refresh } = useCachedQuery(setupStatusQuery);
   const [detailOpen, setDetailOpen] = useState(false);
   const asrModel = useDictPrefs((s) => s.prefs.asrModel);
@@ -71,17 +138,17 @@ function SimpleReadinessBadge() {
   const hasIssue = failed || pending > 0 || Boolean(modelIssue);
   if (!hasIssue) {
     return (
-      <span className="inline-flex items-center gap-2 text-[13px] font-medium text-[var(--color-fg)]">
+      <span className="inline-flex items-center gap-2 text-xs text-[var(--color-fg-muted)]">
         <span className="h-2 w-2 rounded-full bg-[var(--color-ok)]" aria-hidden />
-        已就绪
+        {shortcutLabel ? `已就绪 · 按 ${shortcutLabel} 说话` : "已就绪"}
       </span>
     );
   }
 
   return (
     <>
-      <div className="flex items-center gap-2 text-[13px] text-[var(--color-fg)]">
-        <CircleAlert className="h-4 w-4 flex-none text-[var(--color-warn)]" aria-hidden />
+      <div className="flex items-center gap-2 text-xs text-[var(--color-fg)]">
+        <CircleAlert className="h-3.5 w-3.5 flex-none text-[var(--color-warn)]" aria-hidden />
         <span role="status" className="truncate">
           {failed ? "环境检查失败" : pending > 0 ? `${pending} 项需要处理` : modelIssue}
         </span>
@@ -96,6 +163,7 @@ function SimpleReadinessBadge() {
   );
 }
 
+/** 1. 语音输入：左配置顶对齐（按键听写 / 智能润色 / 悬浮球）| 右单一同步动画 + 底部试说框。 */
 export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
   const [tryText, setTryText] = useState("");
@@ -141,310 +209,615 @@ export function SimpleDictation() {
     ? (mouseGesture.enabled ? "点这里，晃动鼠标或点悬浮球试说一句…" : "点这里，点悬浮球试说一句…")
     : `点这里，按 ${shortcutLabel || "快捷键"} 试说一句…`;
 
+  const currentMeta = SIMPLE_DICT_FEATURES.find((item) => item.key === feature)!;
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
-      {/* 左主区：纯净单一演示动画 + 就地试说输入框 */}
-      <div className="flex min-w-0 flex-[1.24] flex-col justify-between border-b border-[var(--color-line)] px-8 py-6 md:border-r md:border-b-0">
-        <div className="flex min-h-7 items-center justify-between gap-3">
-          <SimpleReadinessBadge />
-        </div>
+    <SimpleSplit
+      controls={
+        <>
+          <div
+            role="tablist"
+            aria-label="语音输入功能"
+            className="grid h-[34px] w-full grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
+          >
+            {SIMPLE_DICT_FEATURES.map((item) => {
+              const active = feature === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setFeature(item.key)}
+                  className={cn(
+                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12.5px] transition-colors duration-[var(--dur-fast)]",
+                    "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                    active
+                      ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-semibold text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
+                      : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                  )}
+                >
+                  {item.icon}
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
 
-        <div className="my-auto py-4">
-          <FeatureDemo
-            key={demoKind}
-            kind={demoKind}
-            keyLabel={shortcutLabel || undefined}
-            hold={pressHoldMode}
-          />
-        </div>
+          {feature === "dictate" && (
+            <Group>
+              <ShortcutRows />
+              <AsrModelRow />
+              <MicRow />
+            </Group>
+          )}
 
-        <div className="border-t border-[var(--color-line)] pt-4">
-          <Input
-            aria-label="现场试说"
-            value={tryText}
-            onChange={(event) => setTryText(event.target.value)}
-            placeholder={tryPlaceholder}
-            className="h-9"
-          />
-        </div>
-      </div>
-
-      {/* 右主区：功能切换入口 + 对应精简设置流（与左侧动画严格 1:1 联动） */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-y-auto px-8 py-6">
-        <div
-          role="tablist"
-          aria-label="语音输入功能"
-          className="mb-6 grid h-[34px] w-full grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
-        >
-          {SIMPLE_DICT_FEATURES.map((item) => {
-            const active = feature === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setFeature(item.key)}
-                className={cn(
-                  "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12.5px] transition-colors duration-[var(--dur-fast)]",
-                  "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
-                  active
-                    ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-semibold text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
-                    : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
-                )}
-              >
-                {item.icon}
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        {feature === "dictate" && (
-          <Group>
-            <ShortcutRows />
-            <AsrModelRow />
-            <MicRow />
-          </Group>
-        )}
-
-        {feature === "polish" && (
-          <Group>
-            <Row label="启用智能润色" hint="识别结束后自动去口头禅、纠正改口并补全标点。">
-              <Switch
-                checked={prefs.smartProcessingEnabled}
-                onChange={(value) => void patchDict({ smartProcessingEnabled: value })}
-                label="启用智能润色"
-              />
-            </Row>
-            {prefs.smartProcessingEnabled && (
-              <>
-                <SmartLlmRow label="润色模型" />
-                <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
-                  <Tabs<PolishLevel>
-                    variant="view"
-                    ariaLabel="整理程度"
-                    tabs={POLISH_LEVEL_OPTIONS}
-                    active={activePolishLevel}
-                    onChange={setAllPolishLevel}
-                  />
-                </Row>
-              </>
-            )}
-          </Group>
-        )}
-
-        {feature === "orb" && (
-          <Group>
-            <Row
-              label="晃动鼠标唤出"
-              hint="快速左右晃动鼠标，立即在光标旁唤出悬浮球或直接开始说话。"
-              message={mouseGestureError && <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>}
-            >
-              <Switch
-                checked={mouseGesture.enabled}
-                disabled={mouseGestureBusy}
-                onChange={(enabled) => void updateMouseGesture({ enabled }).catch(() => undefined)}
-                label="晃动鼠标唤出"
-              />
-            </Row>
-            {mouseGesture.enabled && (
-              <Row label="晃动后">
-                <Tabs<"confirm" | "direct">
-                  variant="view"
-                  ariaLabel="晃动后"
-                  tabs={[
-                    { key: "confirm", label: "弹出悬浮球" },
-                    { key: "direct", label: "直接开始" },
-                  ]}
-                  active={mouseGesture.mode}
-                  onChange={(mode) => void updateMouseGesture({ mode }).catch(() => undefined)}
+          {feature === "polish" && (
+            <Group>
+              <Row label="启用智能润色" hint="识别结束后自动去口头禅、纠正改口并补全标点。">
+                <Switch
+                  checked={prefs.smartProcessingEnabled}
+                  onChange={(value) => void patchDict({ smartProcessingEnabled: value })}
+                  label="启用智能润色"
                 />
               </Row>
-            )}
-            <Row label="说完自动回车" hint="识别完成后自动发送。">
-              <Switch
-                checked={floatingOrb.autoEnter}
-                disabled={floatingOrbBusy}
-                onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
-                label="说完自动回车"
-              />
-            </Row>
-            <Row
-              label="常驻桌面悬浮球"
-              hint="在桌面显示一个可随时点击开始说话的悬浮球；同时开启晃动唤出时，晃动会把悬浮球召到光标旁。"
-              message={floatingOrbError && <span role="alert" className="text-[var(--color-err)]">保存悬浮球设置失败：{floatingOrbError}</span>}
-            >
-              <Switch
-                checked={floatingOrb.enabled}
-                disabled={floatingOrbBusy}
-                onChange={(enabled) => void setFloatingOrbEnabled(enabled).catch(() => undefined)}
+              {prefs.smartProcessingEnabled && (
+                <SubRows>
+                  <SmartLlmRow label="润色模型" />
+                  <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
+                    <Tabs<PolishLevel>
+                      variant="view"
+                      ariaLabel="整理程度"
+                      tabs={POLISH_LEVEL_OPTIONS}
+                      active={activePolishLevel}
+                      onChange={setAllPolishLevel}
+                    />
+                  </Row>
+                </SubRows>
+              )}
+            </Group>
+          )}
+
+          {feature === "orb" && (
+            <Group>
+              <Row
+                label="晃动鼠标唤出"
+                hint="快速左右晃动鼠标，立即在光标旁唤出悬浮球或直接开始说话。"
+                message={mouseGestureError && <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>}
+              >
+                <Switch
+                  checked={mouseGesture.enabled}
+                  disabled={mouseGestureBusy}
+                  onChange={(enabled) => void updateMouseGesture({ enabled }).catch(() => undefined)}
+                  label="晃动鼠标唤出"
+                />
+              </Row>
+              {mouseGesture.enabled && (
+                <SubRows>
+                  <Row label="晃动后">
+                    <Tabs<"confirm" | "direct">
+                      variant="view"
+                      ariaLabel="晃动后"
+                      tabs={[
+                        { key: "confirm", label: "弹出悬浮球" },
+                        { key: "direct", label: "直接开始" },
+                      ]}
+                      active={mouseGesture.mode}
+                      onChange={(mode) => void updateMouseGesture({ mode }).catch(() => undefined)}
+                    />
+                  </Row>
+                </SubRows>
+              )}
+              <Row label="说完自动回车" hint="识别完成后自动发送。">
+                <Switch
+                  checked={floatingOrb.autoEnter}
+                  disabled={floatingOrbBusy}
+                  onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
+                  label="说完自动回车"
+                />
+              </Row>
+              <Row
                 label="常驻桌面悬浮球"
-              />
-            </Row>
-            {floatingOrb.enabled && (
-              <>
-                <SliderRow
-                  label="大小"
-                  min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
-                  max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
-                  step={1}
-                  value={floatingOrb.sizePercent}
-                  format={(value) => `${(value / 10).toFixed(1)}%`}
-                  onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
+                hint="在桌面显示一个可随时点击开始说话的悬浮球；同时开启晃动唤出时，晃动会把悬浮球召到光标旁。"
+                message={floatingOrbError && <span role="alert" className="text-[var(--color-err)]">保存悬浮球设置失败：{floatingOrbError}</span>}
+              >
+                <Switch
+                  checked={floatingOrb.enabled}
+                  disabled={floatingOrbBusy}
+                  onChange={(enabled) => void setFloatingOrbEnabled(enabled).catch(() => undefined)}
+                  label="常驻桌面悬浮球"
                 />
-                <SliderRow
-                  label="不透明度"
-                  min={FLOATING_ORB_OPACITY_RANGE.min}
-                  max={FLOATING_ORB_OPACITY_RANGE.max}
-                  step={1}
-                  value={floatingOrb.opacity}
-                  format={(value) => `${value}%`}
-                  onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
-                />
-              </>
-            )}
-          </Group>
-        )}
-      </div>
-    </div>
+              </Row>
+              {floatingOrb.enabled && (
+                <SubRows>
+                  <SliderRow
+                    label="大小"
+                    min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
+                    max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
+                    step={1}
+                    value={floatingOrb.sizePercent}
+                    format={(value) => `${(value / 10).toFixed(1)}%`}
+                    onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
+                  />
+                  <SliderRow
+                    label="不透明度"
+                    min={FLOATING_ORB_OPACITY_RANGE.min}
+                    max={FLOATING_ORB_OPACITY_RANGE.max}
+                    step={1}
+                    value={floatingOrb.opacity}
+                    format={(value) => `${value}%`}
+                    onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
+                  />
+                </SubRows>
+              )}
+            </Group>
+          )}
+        </>
+      }
+      stage={
+        <>
+          <div className="flex min-h-6 items-center justify-between gap-3">
+            <SimpleReadinessBadge shortcutLabel={shortcutLabel || undefined} />
+            <span className="text-xs text-[var(--color-fg-subtle)]">{currentMeta.hint}</span>
+          </div>
+
+          <div className="my-auto py-4">
+            <FeatureDemo
+              key={demoKind}
+              kind={demoKind}
+              keyLabel={shortcutLabel || undefined}
+              hold={pressHoldMode}
+            />
+          </div>
+
+          <div>
+            <Input
+              aria-label="现场试说"
+              value={tryText}
+              onChange={(event) => setTryText(event.target.value)}
+              placeholder={tryPlaceholder}
+              className="h-9"
+            />
+          </div>
+        </>
+      }
+    />
   );
 }
 
+/** 2. 实时字幕：左配置顶对齐（启停 + 识别翻译 + 样式）| 右所见即所得桌面字幕预览。 */
 export function SimpleSubtitles() {
   useSubtitlePreviewLifecycle();
-  const { prefs, running, patch } = useSubtitleStore();
+  const { prefs, running, latestText, shortcutLabel, patch } = useSubtitleStore();
   const { targetOptions } = useTranslationLanguageOptions(prefs.translationSourceLang, prefs.translationTargetLang);
 
+  const previewFontPx = Math.round(Math.max(12, Math.min(26, prefs.fontSizePercent * 5.2)));
+  const previewBg = hexToRgba(prefs.backgroundColor, prefs.backgroundOpacity);
+  const previewSource = running && latestText.trim()
+    ? latestText.trim()
+    : "Let’s walk through the updated design system and live preview.";
+  const previewTranslation = SAMPLE_TRANSLATIONS[prefs.translationTargetLang] ?? SAMPLE_TRANSLATIONS.zh;
+  const showSource = !prefs.translationEnabled || prefs.translationLayout !== "translationOnly";
+  const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
-      <div className="flex min-w-0 flex-[1.24] flex-col items-center justify-center gap-6 border-b border-[var(--color-line)] px-8 py-8 md:border-r md:border-b-0">
-        <div className="w-full max-w-[440px] space-y-1.5 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-5 py-4 text-center">
-          <div className="text-[15px] font-medium text-[var(--color-fg)]">
-            {running ? "实时字幕运行中…" : "实时字幕将浮在屏幕上方显示"}
+    <SimpleSplit
+      controls={
+        <>
+          <div className="flex items-center gap-2.5">
+            <SubtitleRunButton className="h-9 flex-1" />
+            {shortcutLabel && (
+              <span
+                title="实时字幕快捷开关"
+                className="inline-flex h-9 flex-none items-center rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 font-mono text-xs text-[var(--color-fg-muted)]"
+              >
+                {shortcutLabel}
+              </span>
+            )}
           </div>
-          {prefs.translationEnabled && (
-            <div className="text-[13px] text-[var(--color-fg-muted)]">
-              Real-time captions appear above your active window.
-            </div>
-          )}
-        </div>
-        <SubtitleRunButton className="h-9 min-w-[160px]" />
-      </div>
 
-      <div className="flex min-w-0 flex-1 flex-col justify-center overflow-y-auto px-8 py-6">
-        <Group>
-          <SubtitleSourceRow />
-          <SubtitleAsrRow />
-          <Row label="双语翻译">
-            <Switch
-              checked={prefs.translationEnabled}
-              onChange={(translationEnabled) => patch({ translationEnabled })}
-              label="双语翻译"
+          <Group title="识别与翻译">
+            <SubtitleSourceRow />
+            <SubtitleAsrRow />
+            <Row label="双语翻译">
+              <Switch
+                checked={prefs.translationEnabled}
+                onChange={(translationEnabled) => patch({ translationEnabled })}
+                label="双语翻译"
+              />
+            </Row>
+            {prefs.translationEnabled && (
+              <SubRows>
+                <TranslationModelRow />
+                <Row label="目标语言">
+                  <Select
+                    className={ROW_CONTROL_W}
+                    aria-label="目标语言"
+                    value={prefs.translationTargetLang}
+                    onChange={(event) => patch({ translationTargetLang: event.target.value })}
+                  >
+                    {targetOptions.map((option) => (
+                      <option key={option.value} value={option.value} disabled={option.disabled}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </Select>
+                </Row>
+              </SubRows>
+            )}
+            <SubtitleOutputRow />
+          </Group>
+
+          <Group title="字幕样式">
+            <Row label="显示位置">
+              <Tabs<SubtitleAnchor>
+                variant="view"
+                ariaLabel="显示位置"
+                tabs={[
+                  { key: "bottom", label: "底部" },
+                  { key: "top", label: "顶部" },
+                ]}
+                active={prefs.anchor === "top" ? "top" : "bottom"}
+                onChange={(anchor) => patch({ anchor })}
+              />
+            </Row>
+            <SliderRow
+              label="字号"
+              min={1.5}
+              max={6}
+              step={0.1}
+              value={prefs.fontSizePercent}
+              format={(v) => `${v.toFixed(1)}%`}
+              onChange={(fontSizePercent) => patch({ fontSizePercent })}
             />
-          </Row>
-          {prefs.translationEnabled && (
-            <>
-              <TranslationModelRow />
-              <Row label="目标语言">
-                <Select
-                  className={ROW_CONTROL_W}
-                  aria-label="目标语言"
-                  value={prefs.translationTargetLang}
-                  onChange={(event) => patch({ translationTargetLang: event.target.value })}
-                >
-                  {targetOptions.map((option) => (
-                    <option key={option.value} value={option.value} disabled={option.disabled}>
-                      {option.label}
-                    </option>
-                  ))}
-                </Select>
-              </Row>
-            </>
-          )}
-          <SubtitleOutputRow />
-        </Group>
-      </div>
-    </div>
+            <SliderRow
+              label="背景不透明"
+              min={0}
+              max={100}
+              step={1}
+              value={prefs.backgroundOpacity}
+              format={(v) => `${v}%`}
+              onChange={(backgroundOpacity) => patch({ backgroundOpacity })}
+            />
+            <SliderRow
+              label="字幕圆角"
+              min={0}
+              max={36}
+              step={1}
+              value={prefs.rounded}
+              format={(v) => `${v}px`}
+              onChange={(rounded) => patch({ rounded })}
+            />
+            <Row label="配色">
+              <div className="flex items-center gap-2">
+                {SUBTITLE_SWATCHES.map((swatch) => {
+                  const selected =
+                    prefs.backgroundColor.toLowerCase() === swatch.bg.toLowerCase() &&
+                    prefs.textColor.toLowerCase() === swatch.fg.toLowerCase();
+                  return (
+                    <button
+                      key={swatch.id}
+                      type="button"
+                      title={swatch.label}
+                      aria-label={swatch.label}
+                      aria-pressed={selected}
+                      onClick={() => patch({ backgroundColor: swatch.bg, textColor: swatch.fg })}
+                      className={cn(
+                        "h-[22px] w-[22px] cursor-pointer rounded-[5px] border transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                        selected ? "border-[var(--color-accent)] ring-2 ring-[var(--accent-soft)]" : "border-[var(--color-line-strong)]",
+                      )}
+                      style={{
+                        background:
+                          swatch.id === "cinema"
+                            ? "linear-gradient(135deg, #141416 55%, #FDE047 55%)"
+                            : swatch.bg,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            </Row>
+          </Group>
+        </>
+      }
+      stage={
+        <>
+          <div className="flex min-h-6 items-center justify-between gap-3">
+            <span className="inline-flex items-center gap-2 text-xs text-[var(--color-fg-muted)]">
+              <span
+                className={cn("h-2 w-2 rounded-full", running ? "animate-pulse bg-[var(--color-rec)]" : "bg-[var(--color-ok)]")}
+                aria-hidden
+              />
+              {running ? "字幕运行中 · 正在同步桌面悬浮字幕" : "所见即所得预览 · 左侧调样式即刻同步"}
+            </span>
+            <span className="text-xs text-[var(--color-fg-subtle)]">模拟桌面悬浮字幕</span>
+          </div>
+
+          <div
+            className="relative mt-3 flex min-h-[340px] flex-1 flex-col justify-between overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-line)] p-5"
+            style={{
+              background:
+                "radial-gradient(circle at 20% 24%, rgba(59, 130, 246, 0.14), transparent 55%), radial-gradient(circle at 82% 74%, rgba(16, 185, 129, 0.1), transparent 50%), linear-gradient(160deg, #171A22 0%, #0E1016 100%)",
+            }}
+          >
+            <div className="flex items-center justify-between text-[11px] text-slate-300/50">
+              <span>▶  模拟视频 / 会议窗口</span>
+              <span>1080p</span>
+            </div>
+
+            <div className="pointer-events-none absolute inset-x-6 top-12 bottom-14 grid grid-cols-2 gap-3 opacity-25" aria-hidden>
+              <div className="flex items-center justify-center rounded-[var(--radius-md)] border border-white/15 bg-white/[0.04]">
+                <div className="h-11 w-11 rounded-full bg-white/15" />
+              </div>
+              <div className="flex items-center justify-center rounded-[var(--radius-md)] border border-white/15 bg-white/[0.04]">
+                <div className="h-11 w-11 rounded-full bg-white/15" />
+              </div>
+            </div>
+
+            <div
+              className={cn(
+                "relative z-10 flex flex-1 flex-col items-center px-2 py-4 transition-all",
+                prefs.anchor === "top" ? "justify-start" : "justify-end",
+              )}
+            >
+              <div
+                aria-label="字幕效果预览"
+                className="max-w-[92%] px-4 py-2.5 text-center leading-snug shadow-[0_8px_28px_rgba(0,0,0,0.38)] backdrop-blur-md transition-all duration-150"
+                style={{
+                  backgroundColor: previewBg,
+                  color: prefs.textColor,
+                  fontSize: `${previewFontPx}px`,
+                  borderRadius: `${Math.min(24, prefs.rounded)}px`,
+                  border: prefs.backgroundOpacity > 0 ? "1px solid rgba(255, 255, 255, 0.12)" : "1px solid transparent",
+                  fontFamily: prefs.fontFamily || undefined,
+                }}
+              >
+                {translationFirst && prefs.translationEnabled && (
+                  <div className="font-medium">{previewTranslation}</div>
+                )}
+                {showSource && (
+                  <div className={cn(translationFirst ? "mt-1 text-[0.9em] opacity-85" : "font-medium")}>
+                    {previewSource}
+                  </div>
+                )}
+                {!translationFirst && prefs.translationEnabled && (
+                  <div className="mt-1 text-[0.9em] opacity-85">{previewTranslation}</div>
+                )}
+              </div>
+            </div>
+          </div>
+        </>
+      }
+    />
   );
 }
 
+type SimpleTransOutput = "text" | "subtitles";
+
+/** 3. 录音转写：左文件与参数顶对齐 | 右转写结果实时舞台（纯文本 / SRT 字幕预览）。 */
 export function SimpleTranscription() {
-  const setTab = useTranscriptionStore((s) => s.setTab);
-  useEffect(() => setTab("transcribe"), [setTab]);
-  return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
-      <div className="mx-auto flex w-full max-w-[920px] flex-col gap-5">
-        <MeetingPanel simple />
-        <TranscriptionView />
-      </div>
-    </div>
-  );
-}
+  useModelCatalogRevision();
+  const { hasApiKey } = useTranscriptionSettings();
+  const {
+    params,
+    selectedFile,
+    stage,
+    statusText,
+    errorMessage,
+    result,
+    editorCues,
+    saveMessage,
+    setParams,
+    setSelectedFile,
+    setRuntime,
+  } = useTranscriptionStore();
+  const [output, setOutput] = useState<SimpleTransOutput>("text");
+  const [copied, setCopied] = useState(false);
 
-export function SimpleSettings() {
-  const { startup, startupMsg, saveStartup } = useStartupSettings();
-  const cueEnabled = useDictPrefs((s) => s.prefs.cueEnabled);
-  const patchDict = useDictPrefs((s) => s.patch);
-  const tone = useThemeStore((s) => s.theme.tone);
-  const patchTheme = useThemeStore((s) => s.patch);
-  const setView = useUiStore((s) => s.setView);
-  const switchLayoutMode = useUiStore((s) => s.switchLayoutMode);
-  const configured = useProviderStore((s) => s.profiles)
-    .filter((profile) => profile.enabled && profile.status?.hasApiKey)
-    .map((profile) => profile.displayName);
-  const managed = useProviderStore((s) => s.profiles).filter(isManagedProvider);
+  const running = stage === "uploading" || stage === "recognizing";
+  const { pickState, message, loadFileInfo, pickFile } = useFilePick(setSelectedFile, params.model);
+  const fileIssue = fileRecognitionIssue(selectedFile, params.model);
+  const dragActive = useFileDrop(loadFileInfo);
+  const usesVolcengine = isVolcengineFileModel(params.model);
 
-  const manageKeys = () => {
-    const target = managed.find((profile) => !providerReady(profile)) ?? managed[0];
-    switchLayoutMode("pro");
-    useUiStore.getState().openModels(target ? `provider:${target.id}` : "usage");
+  const textOutput = useMemo(() => {
+    if (!result) return "";
+    return params.diarizationEnabled ? speakerText(result) : plainText(result);
+  }, [result, params.diarizationEnabled]);
+
+  const copyResult = async () => {
+    const content = output === "subtitles" ? editablePlainText(editorCues ?? []) : textOutput;
+    if (!content) return;
+    await copyText(content);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   };
 
-  return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
-      <div className="mx-auto w-full max-w-[560px]">
-        <div className="mb-5 flex items-center justify-between border-b border-[var(--color-line)] pb-3.5">
-          <h2 className="text-[17px] font-semibold tracking-tight text-[var(--color-fg)]">设置</h2>
-          <Button size="sm" variant="text" onClick={() => setView("dictation")}>返回</Button>
-        </div>
+  const exportSrt = async () => {
+    if (!editorCues || editorCues.length === 0) return;
+    try {
+      const path = await save({
+        defaultPath: defaultSrtName(selectedFile),
+        filters: [{ name: "SRT 字幕", extensions: ["srt"] }],
+      });
+      if (!path) return;
+      await cmd(CMD.saveSubtitleSrt, { path, cues: editorCues });
+      setRuntime({ saveMessage: `已导出：${path}` });
+    } catch (error) {
+      setRuntime({ saveMessage: `导出失败：${String(error)}` });
+    }
+  };
 
-        <Group>
-          <Row label="外观">
-            <Tabs
-              variant="view"
-              ariaLabel="外观"
-              tabs={[{ key: "dark", label: "深色" }, { key: "light", label: "浅色" }]}
-              active={tone}
-              onChange={(value) => patchTheme({ tone: value as "dark" | "light" })}
-            />
-          </Row>
-          <Row label="开机自启" message={startupMsg && <span>{startupMsg}</span>}>
-            <Switch
-              checked={!!startup.autostart}
-              onChange={(value) => void saveStartup({ autostart: value, silentStart: startup.silentStart })}
-              label="开机自启"
-            />
-          </Row>
-          <Row label="提示音">
-            <Switch
-              checked={cueEnabled}
-              onChange={(value) => void patchDict({ cueEnabled: value })}
-              label="提示音"
-            />
-          </Row>
-          <Row label="服务密钥">
-            <button
-              type="button"
-              onClick={manageKeys}
-              className="inline-flex max-w-52 cursor-pointer items-center gap-1 truncate rounded-[var(--radius-sm)] px-2 py-1 text-[13px] text-[var(--color-accent-text)] transition-colors hover:bg-[var(--accent-soft)]"
-            >
-              <span className="truncate">{configured.length ? configured.join("、") : "去配置"}</span>
-              <ChevronRight className="h-3.5 w-3.5 flex-none" aria-hidden />
-            </button>
-          </Row>
-        </Group>
-      </div>
-    </div>
+  const hasResult = output === "subtitles" ? Boolean(editorCues && editorCues.length > 0) : Boolean(textOutput);
+
+  return (
+    <SimpleSplit
+      controls={
+        <>
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => !running && pickState !== "loading" && void pickFile()}
+            onKeyDown={(event) => {
+              if ((event.key === "Enter" || event.key === " ") && !running && pickState !== "loading") {
+                event.preventDefault();
+                void pickFile();
+              }
+            }}
+            className={cn(
+              "cursor-pointer rounded-[var(--radius-md)] border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+              dragActive
+                ? "border-[var(--color-accent)] bg-[var(--accent-soft)]"
+                : selectedFile
+                  ? "border-[var(--color-line-strong)] bg-[var(--color-surface)] hover:border-[var(--color-line-hover)]"
+                  : "border-dashed border-[var(--color-line-strong)] bg-[var(--color-surface)]/60 hover:border-[var(--color-accent)] hover:bg-[var(--accent-soft)]",
+              selectedFile ? "flex items-center justify-between gap-3 px-3.5 py-3" : "flex flex-col items-center gap-2 px-4 py-5 text-center",
+            )}
+          >
+            {selectedFile ? (
+              <>
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <FileAudio className="h-4 w-4 flex-none text-[var(--color-accent-text)]" strokeWidth={1.8} aria-hidden />
+                  <div className="min-w-0">
+                    <div className="truncate text-[13px] font-medium text-[var(--color-fg)]">{selectedFile.name}</div>
+                    <div className="text-[11.5px] text-[var(--color-fg-subtle)]">{formatSize(selectedFile.size)}</div>
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  disabled={running || pickState === "loading"}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void pickFile();
+                  }}
+                >
+                  更换文件
+                </Button>
+              </>
+            ) : (
+              <>
+                <Upload className="h-4 w-4 text-[var(--color-fg-muted)]" strokeWidth={1.8} aria-hidden />
+                <div className="text-[13px] font-medium text-[var(--color-fg)]">点击选择或拖入音视频文件</div>
+                <div className="text-xs text-[var(--color-fg-subtle)]">支持 MP3、WAV、M4A、MP4 等常见格式</div>
+              </>
+            )}
+          </div>
+
+          <Group title="转写设置">
+            <Row label="输出格式">
+              <Tabs<SimpleTransOutput>
+                variant="view"
+                ariaLabel="输出格式"
+                tabs={[
+                  { key: "text", label: "纯文本" },
+                  { key: "subtitles", label: "字幕 SRT" },
+                ]}
+                active={output}
+                onChange={setOutput}
+              />
+            </Row>
+            <TranscriptionModelRow forSubtitles={output === "subtitles"} />
+            {!usesVolcengine && (
+              <Row label="区分说话人">
+                <Switch
+                  checked={params.diarizationEnabled}
+                  onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
+                  label="区分说话人"
+                />
+              </Row>
+            )}
+          </Group>
+
+          <div className="flex flex-col gap-2">
+            {running ? (
+              <Button variant="danger" className="h-9 w-full" onClick={cancelTranscription}>
+                <Square className="h-3.5 w-3.5" aria-hidden />
+                取消转写
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                className="h-9 w-full"
+                disabled={!selectedFile || Boolean(fileIssue)}
+                onClick={startTranscription}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden />
+                开始转写
+              </Button>
+            )}
+            {!hasApiKey && (
+              <Button size="sm" onClick={openProviderSettings}>
+                去配置语音服务密钥
+              </Button>
+            )}
+            {(errorMessage || fileIssue || message) && (
+              <p role="alert" className="text-xs leading-relaxed text-[var(--color-err)]">
+                {errorMessage || fileIssue || message}
+              </p>
+            )}
+          </div>
+        </>
+      }
+      stage={
+        <>
+          <div className="mb-3 flex min-h-7 items-center justify-between gap-3">
+            <span className="inline-flex items-center gap-2 text-xs text-[var(--color-fg-muted)]">
+              <span
+                className={cn(
+                  "h-2 w-2 rounded-full",
+                  running ? "animate-pulse bg-[var(--color-accent)]" : hasResult ? "bg-[var(--color-ok)]" : "bg-[var(--color-fg-faint)]",
+                )}
+                aria-hidden
+              />
+              {running ? (statusText || "正在转写…") : output === "subtitles" ? "SRT 字幕预览" : "纯文本结果"}
+            </span>
+            <div className="flex items-center gap-2">
+              {saveMessage && <span className="max-w-[200px] truncate text-xs text-[var(--color-fg-subtle)]">{saveMessage}</span>}
+              <Button size="sm" disabled={!hasResult} onClick={() => void copyResult()}>
+                <Copy className="h-3.5 w-3.5" aria-hidden />
+                {copied ? "已复制" : "复制全文"}
+              </Button>
+              {output === "subtitles" && (
+                <Button size="sm" disabled={!hasResult} onClick={() => void exportSrt()}>
+                  <Download className="h-3.5 w-3.5" aria-hidden />
+                  导出 .srt
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
+            {!hasResult ? (
+              <div className="flex h-full min-h-[280px] flex-col items-center justify-center gap-2 text-center">
+                <FileAudio className="h-6 w-6 text-[var(--color-fg-faint)]" strokeWidth={1.6} aria-hidden />
+                <p className="text-[13px] text-[var(--color-fg-muted)]">
+                  {running ? (statusText || "正在识别音频内容…") : "转写完成后在这里查看与复制结果"}
+                </p>
+              </div>
+            ) : output === "subtitles" ? (
+              <div className="flex flex-col gap-3">
+                {(editorCues ?? []).map((cue) => (
+                  <div key={cue.id} className="flex items-start gap-3 text-[13px] leading-relaxed">
+                    <span className="mt-0.5 flex-none rounded-[var(--radius-xs)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-accent-text)]">
+                      {formatCueTime(cue.beginMs)}
+                    </span>
+                    <span className="min-w-0 flex-1 text-[var(--color-fg)]">
+                      {cue.speakerId && (
+                        <span className="mr-1.5 text-xs font-medium text-[var(--color-fg-subtle)]">说话人 {cue.speakerId}</span>
+                      )}
+                      {cue.text}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="select-text whitespace-pre-wrap break-words text-[13.5px] leading-7 text-[var(--color-fg)]">
+                {textOutput}
+              </p>
+            )}
+          </div>
+        </>
+      }
+    />
   );
 }

@@ -55,6 +55,7 @@ const TONE_PALETTE: Record<Tone, Record<string, string>> = {
     "--color-seg-active": "#272727",
     "--color-seg-active-fg": "#F0F0F0",
     "--color-switch-off": "#383838",
+    "--color-row-hover": "rgba(255, 255, 255, 0.038)",
     "--color-scrim": "rgba(0, 0, 0, 0.68)",
     "--shadow-sm": "0 1px 2px rgba(0, 0, 0, 0.4)",
     "--shadow-raise": "0 1px 2px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.04)",
@@ -76,6 +77,7 @@ const TONE_PALETTE: Record<Tone, Record<string, string>> = {
     "--color-seg-active": "#FFFFFF",
     "--color-seg-active-fg": "#1D4ED8",
     "--color-switch-off": "#C2CBD6",
+    "--color-row-hover": "rgba(15, 23, 42, 0.036)",
     "--color-scrim": "rgba(15, 23, 42, 0.30)",
     "--shadow-sm": "0 1px 1px rgba(15, 23, 42, 0.045)",
     "--shadow-raise": "0 1px 2px rgba(15, 23, 42, 0.045)",
@@ -332,6 +334,7 @@ export function applyThemeToDocument(themeValue: Partial<AccentTheme>, target = 
   set("--theme-bg", layers.background);
   set("--theme-bg-sidebar", layers.frame);
   set("--theme-bg-titlebar", layers.frame);
+  set("--color-bg-stage", mix(layers.background, "#000000", light ? 0.022 : 0.16));
   set("--theme-overlay", layers.overlay);
   set("--theme-surface", layers.surface);
   set("--theme-surface-hover", layers.surfaceHover);

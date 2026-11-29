@@ -9,6 +9,7 @@
   --color-bg: #f8f9fb;
   --color-bg-sidebar: #f8f9fb;
   --color-bg-titlebar: #f8f9fb;
+  --color-bg-stage: #f2f4f8;
   --color-surface: #ffffff;
   --color-surface-hover: #edf0f5;
   --color-surface-strong: #e2e7ef;
@@ -17,6 +18,7 @@
   --color-seg-active: #ffffff;
   --color-seg-active-fg: #1d4ed8;
   --color-switch-off: #c2cbd6;
+  --color-row-hover: rgba(15, 23, 42, 0.036);
 
   /* 边框/分割线 */
   --color-line: rgba(15, 23, 42, 0.09);
