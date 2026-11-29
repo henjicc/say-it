@@ -545,8 +545,8 @@ export function SmartTemplateManager({
         open={open}
         onClose={() => void handleClose()}
         title="管理模板"
-        className="max-w-[880px]"
-        bodyClassName="flex h-[580px] max-h-[80vh] flex-col overflow-hidden"
+        className="h-[82vh] w-[86vw] max-w-[980px]"
+        bodyClassName="flex flex-col overflow-hidden"
       >
         {/* 顶部栏 */}
         <div className="flex items-center justify-between gap-3 border-b border-[var(--color-line)] px-5 py-2.5">

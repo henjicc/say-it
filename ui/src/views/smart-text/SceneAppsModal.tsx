@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, GripVertical, Plus, RefreshCw, RotateCcw, Search, Trash2 } from "lucide-react";
+import { FolderOpen, GripVertical, Plus, RefreshCw, RotateCcw, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { IconButton } from "@/components/ui/IconButton";
 import { Input } from "@/components/ui/Input";
@@ -22,6 +22,8 @@ export interface DefaultSceneApp {
   aliases: string[];
 }
 
+type ManagedSceneGroup = "dev" | "chat";
+
 interface SceneAppItem {
   key: string;
   label: string;
@@ -30,10 +32,15 @@ interface SceneAppItem {
   aliases: string[];
 }
 
-const SCENE_COLUMNS: { key: SceneGroup; label: string; note?: string }[] = [
+const MANAGED_COLUMNS: { key: ManagedSceneGroup; label: string; other: ManagedSceneGroup; otherLabel: string }[] = [
+  { key: "dev", label: "开发", other: "chat", otherLabel: "聊天" },
+  { key: "chat", label: "聊天", other: "dev", otherLabel: "开发" },
+];
+
+const ALL_GROUPS: { key: SceneGroup; label: string }[] = [
   { key: "dev", label: "开发" },
   { key: "chat", label: "聊天" },
-  { key: "general", label: "通用", note: "其余未归类软件均走通用" },
+  { key: "general", label: "通用" },
 ];
 
 const GROUP_LABEL: Record<SceneGroup, string> = {
@@ -76,13 +83,12 @@ export function SceneAppsModal({
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
   const [loadingRunning, setLoadingRunning] = useState(false);
   const [search, setSearch] = useState("");
-  const [draftByCol, setDraftByCol] = useState<Record<SceneGroup, string>>({
+  const [draftByCol, setDraftByCol] = useState<Record<ManagedSceneGroup, string>>({
     dev: "",
     chat: "",
-    general: "",
   });
   const [dragKey, setDragKey] = useState("");
-  const [dropCol, setDropCol] = useState<SceneGroup | null>(null);
+  const [dropCol, setDropCol] = useState<ManagedSceneGroup | null>(null);
   const [pickerKey, setPickerKey] = useState("");
   const [error, setError] = useState("");
 
@@ -167,7 +173,10 @@ export function SceneAppsModal({
     if (!key) return;
     setError("");
     const next = { ...useDictPrefs.getState().prefs.smartSceneAppOverrides };
-    if (matched && matched.group === target) {
+    // 移回「通用」：非内置开发/聊天项直接删掉覆盖即可兜底通用；内置开发/聊天项写入 general 覆盖。
+    if (target === "general" && (!matched || matched.group === "general")) {
+      delete next[key];
+    } else if (matched && matched.group === target) {
       delete next[key];
     } else {
       next[key] = target;
@@ -178,18 +187,6 @@ export function SceneAppsModal({
       setError(`保存失败：${String(reason)}`);
     }
   }, [defaultApps, patch]);
-
-  const removeCustom = useCallback(async (key: string) => {
-    const next = { ...useDictPrefs.getState().prefs.smartSceneAppOverrides };
-    if (!(key in next)) return;
-    delete next[key];
-    setError("");
-    try {
-      await patch({ smartSceneAppOverrides: next });
-    } catch (reason) {
-      setError(`移除失败：${String(reason)}`);
-    }
-  }, [patch]);
 
   const resetAll = async () => {
     setError("");
@@ -221,7 +218,7 @@ export function SceneAppsModal({
     }
   };
 
-  const addManual = (group: SceneGroup) => {
+  const addManual = (group: ManagedSceneGroup) => {
     const raw = draftByCol[group].trim();
     if (!raw) return;
     void assignGroup(raw, group);
@@ -236,11 +233,11 @@ export function SceneAppsModal({
       open={open}
       onClose={onClose}
       title="软件场景名单"
-      className="max-w-[860px]"
-      bodyClassName="flex max-h-[78vh] flex-col overflow-hidden"
+      className="h-[80vh] w-[80vw] max-w-[820px]"
+      bodyClassName="flex flex-col overflow-hidden"
     >
       {/* 顶部工具栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] px-5 py-3">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] px-5 py-3">
         <div className="relative w-56">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--color-fg-faint)]" strokeWidth={1.8} aria-hidden />
           <Input
@@ -278,7 +275,7 @@ export function SceneAppsModal({
 
       {/* 正在运行的软件快速归类条 */}
       {uniqueRunning.length > 0 && (
-        <div className="border-b border-[var(--color-line)] bg-[var(--color-bg-content)]/60 px-5 py-2.5">
+        <div className="shrink-0 border-b border-[var(--color-line)] bg-[var(--color-bg-content)]/60 px-5 py-2.5">
           <div className="mb-1.5 text-xs text-[var(--color-fg-subtle)]">正在运行</div>
           <div className="flex flex-wrap gap-1.5">
             {uniqueRunning.map((app) => {
@@ -308,22 +305,22 @@ export function SceneAppsModal({
                   </button>
                   {expanded && (
                     <div className="ml-1 inline-flex items-center gap-0.5 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-0.5 shadow-[var(--shadow-sm)]">
-                      {SCENE_COLUMNS.map((col) => (
+                      {ALL_GROUPS.map((group) => (
                         <button
-                          key={col.key}
+                          key={group.key}
                           type="button"
                           onClick={() => {
-                            void assignGroup(app.key, col.key);
+                            void assignGroup(app.key, group.key);
                             setPickerKey("");
                           }}
                           className={cn(
                             "rounded-[var(--radius-sm)] px-2 py-0.5 text-[11px] transition-colors",
-                            app.group === col.key
+                            app.group === group.key
                               ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
                               : "text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
                           )}
                         >
-                          {col.label}
+                          {group.label}
                         </button>
                       ))}
                     </div>
@@ -336,14 +333,14 @@ export function SceneAppsModal({
       )}
 
       {error && (
-        <div role="alert" className="border-b border-[var(--color-line)] px-5 py-2 text-xs text-[var(--color-err)]">
+        <div role="alert" className="shrink-0 border-b border-[var(--color-line)] px-5 py-2 text-xs text-[var(--color-err)]">
           {error}
         </div>
       )}
 
-      {/* 三列拖拽归类 */}
-      <div className="grid min-h-0 flex-1 grid-cols-3 gap-3 overflow-hidden p-4">
-        {SCENE_COLUMNS.map((col) => {
+      {/* 两列拖拽归类（开发 | 聊天）；未命中的软件均自动归入通用 */}
+      <div className="grid min-h-0 flex-1 grid-cols-2 gap-4 overflow-hidden p-4">
+        {MANAGED_COLUMNS.map((col) => {
           const list = items.filter((item) => {
             if (item.group !== col.key) return false;
             if (!query) return true;
@@ -378,27 +375,21 @@ export function SceneAppsModal({
                 isDropTarget && "border-[var(--color-accent)] bg-[var(--accent-soft)]",
               )}
             >
-              <div className="flex items-center justify-between border-b border-[var(--color-line)] px-3 py-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[13px] font-medium text-[var(--color-fg)]">{col.label}</span>
-                    <span className="text-xs tabular-nums text-[var(--color-fg-faint)]">{list.length}</span>
-                  </div>
-                  {col.note && (
-                    <div className="text-[11px] text-[var(--color-fg-subtle)]">{col.note}</div>
-                  )}
+              <div className="flex shrink-0 items-center justify-between border-b border-[var(--color-line)] px-3.5 py-2.5">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-medium text-[var(--color-fg)]">{col.label}</span>
+                  <span className="text-xs tabular-nums text-[var(--color-fg-faint)]">{list.length}</span>
                 </div>
               </div>
 
-              <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+              <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2.5">
                 {list.length === 0 ? (
-                  <div className="py-8 text-center text-xs text-[var(--color-fg-faint)]">
-                    {query ? "无匹配软件" : "拖入软件"}
+                  <div className="py-10 text-center text-xs text-[var(--color-fg-faint)]">
+                    {query ? "无匹配软件" : "拖入软件或下方添加"}
                   </div>
                 ) : (
                   list.map((item) => {
-                    const isCustom = !item.builtinGroup;
-                    const isMoved = Boolean(item.builtinGroup && item.builtinGroup !== item.group);
+                    const isModified = !item.builtinGroup || item.builtinGroup !== item.group;
                     return (
                       <div
                         key={item.key}
@@ -413,35 +404,31 @@ export function SceneAppsModal({
                           setDropCol(null);
                         }}
                         title={item.key}
-                        className="group flex cursor-grab items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1.5 text-xs transition-colors hover:border-[var(--color-line-strong)] active:cursor-grabbing"
+                        className="group flex cursor-grab items-center gap-2 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs transition-colors hover:border-[var(--color-line-strong)] active:cursor-grabbing"
                       >
                         <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--color-fg-faint)]" strokeWidth={1.8} aria-hidden />
                         <span className="min-w-0 flex-1 truncate text-[var(--color-fg)]">{item.label}</span>
-                        {(isCustom || isMoved) && (
+                        {isModified && (
                           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-accent)]" title="已自定义" />
                         )}
                         <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-                          {SCENE_COLUMNS.filter((other) => other.key !== col.key).map((other) => (
-                            <button
-                              key={other.key}
-                              type="button"
-                              title={`移至${other.label}`}
-                              onClick={() => void assignGroup(item.key, other.key)}
-                              className="rounded px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
-                            >
-                              {other.label}
-                            </button>
-                          ))}
-                          {isCustom && (
-                            <IconButton
-                              size="sm"
-                              variant="dangerText"
-                              label={`移除 ${item.label}`}
-                              onClick={() => void removeCustom(item.key)}
-                            >
-                              <Trash2 className="h-3 w-3" strokeWidth={1.8} aria-hidden />
-                            </IconButton>
-                          )}
+                          <button
+                            type="button"
+                            title={`移至${col.otherLabel}`}
+                            onClick={() => void assignGroup(item.key, col.other)}
+                            className="rounded px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
+                          >
+                            {col.otherLabel}
+                          </button>
+                          <IconButton
+                            size="sm"
+                            variant="dangerText"
+                            label={`将 ${item.label} 移出${col.label}`}
+                            title="移出名单（归入通用）"
+                            onClick={() => void assignGroup(item.key, "general")}
+                          >
+                            <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                          </IconButton>
                         </div>
                       </div>
                     );
@@ -449,7 +436,7 @@ export function SceneAppsModal({
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5 border-t border-[var(--color-line)] p-2">
+              <div className="flex shrink-0 items-center gap-1.5 border-t border-[var(--color-line)] p-2.5">
                 <Input
                   size="sm"
                   value={draftByCol[col.key]}
@@ -475,6 +462,10 @@ export function SceneAppsModal({
             </div>
           );
         })}
+      </div>
+
+      <div className="shrink-0 border-t border-[var(--color-line)] px-5 py-2 text-xs text-[var(--color-fg-subtle)]">
+        未在「开发 / 聊天」中的软件自动归入「通用」。
       </div>
     </Modal>
   );
