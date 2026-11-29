@@ -105,7 +105,17 @@ fn wait_for_bytes(
 }
 
 impl ProbeClient {
+    /// 关闭管道并优雅回收探针进程：不要在跨进程 UIA/COM 调用中途立即 TerminateProcess，
+    /// 否则目标 Chromium/Electron 窗口的 UI 线程正在回复 RPC 时可能陷入跨进程挂起（AppHangB1）。
     fn reset(&mut self) {
+        self.pipe.take();
+        if let Some(child) = self.child.take() {
+            retire_child(child);
+        }
+    }
+
+    /// 进程退出阶段同步终止探针，避免留下孤儿进程。
+    fn terminate_now(&mut self) {
         self.pipe.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -308,12 +318,28 @@ pub(crate) fn capture(
     })
 }
 
+fn retire_child(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("context-probe-reaper".into())
+        .spawn(move || {
+            let grace = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < grace {
+                if child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+}
+
 pub(crate) fn shutdown() {
     if let Some(client) = CLIENT.get() {
         client
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .reset();
+            .terminate_now();
     }
 }
 
