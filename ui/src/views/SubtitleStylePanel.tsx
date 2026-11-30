@@ -118,18 +118,18 @@ export function SubtitleStylePanel() {
             ))}
           </Select>
         </Row>
-        <SliderRow label="字号" min={1.5} max={6} step={0.1} value={prefs.fontSizePercent} onChange={(fontSizePercent) => patch({ fontSizePercent })} format={(v) => `${v.toFixed(1)}%`} />
+        <SliderRow label="字号" min={1.5} max={6} step={0.1} defaultValue={2.6} value={prefs.fontSizePercent} onChange={(fontSizePercent) => patch({ fontSizePercent })} format={(v) => `${v.toFixed(1)}%`} />
         <ColorRow label="字体颜色" value={prefs.textColor} onChange={(textColor) => patch({ textColor })} />
       </Group>
 
       <Group title="字幕框">
-        <SliderRow label="字幕宽度" min={20} max={70} step={1} value={prefs.widthPercent} onChange={(widthPercent) => patch({ widthPercent })} format={(v) => `${v}%`} />
+        <SliderRow label="字幕宽度" min={20} max={70} step={1} defaultValue={46} value={prefs.widthPercent} onChange={(widthPercent) => patch({ widthPercent })} format={(v) => `${v}%`} />
         {prefs.mode === "scroll" && (
-          <SliderRow label="显示行数" min={1} max={4} step={1} value={prefs.lineCount} onChange={(lineCount) => patch({ lineCount })} format={(v) => `${v} 行`} />
+          <SliderRow label="显示行数" min={1} max={4} step={1} defaultValue={2} value={prefs.lineCount} onChange={(lineCount) => patch({ lineCount })} format={(v) => `${v} 行`} />
         )}
         <ColorRow label="背景颜色" value={prefs.backgroundColor} onChange={(backgroundColor) => patch({ backgroundColor })} />
-        <SliderRow label="背景不透明" min={0} max={100} step={1} value={prefs.backgroundOpacity} onChange={(backgroundOpacity) => patch({ backgroundOpacity })} format={(v) => `${v}%`} />
-        <SliderRow label="圆角" min={0} max={36} step={1} value={prefs.rounded} onChange={(rounded) => patch({ rounded })} format={(v) => `${v}px`} />
+        <SliderRow label="背景不透明" min={0} max={100} step={1} defaultValue={72} value={prefs.backgroundOpacity} onChange={(backgroundOpacity) => patch({ backgroundOpacity })} format={(v) => `${v}%`} />
+        <SliderRow label="圆角" min={0} max={36} step={1} defaultValue={18} value={prefs.rounded} onChange={(rounded) => patch({ rounded })} format={(v) => `${v}px`} />
       </Group>
 
       <Group title="位置">
@@ -152,7 +152,7 @@ export function SubtitleStylePanel() {
           </div>
         </Row>
         <div className="relative">
-          <SliderRow disabled={outputToObs} label="位置偏移" min={-17} max={20} step={0.5} value={prefs.offsetYPercent} onChange={(offsetYPercent) => patch({ offsetYPercent })} format={(v) => `${v.toFixed(1)}%`} />
+          <SliderRow disabled={outputToObs} label="位置偏移" min={-17} max={20} step={0.5} defaultValue={6} value={prefs.offsetYPercent} onChange={(offsetYPercent) => patch({ offsetYPercent })} format={(v) => `${v.toFixed(1)}%`} />
           {obsPositionGuard}
         </div>
       </Group>
@@ -161,12 +161,12 @@ export function SubtitleStylePanel() {
         <Row label="位移动画">
           <Switch checked={prefs.motionEnabled} onChange={(motionEnabled) => patch({ motionEnabled })} label="位移动画" />
         </Row>
-        <SliderRow label="位移时长" min={60} max={400} step={10} value={prefs.motionDurationMs} onChange={(motionDurationMs) => patch({ motionDurationMs })} format={(v) => `${v}ms`} />
+        <SliderRow label="位移时长" min={60} max={400} step={10} defaultValue={120} value={prefs.motionDurationMs} onChange={(motionDurationMs) => patch({ motionDurationMs })} format={(v) => `${v}ms`} />
         <EasingRow label="位移曲线" value={prefs.motionEasing} onChange={(motionEasing) => patch({ motionEasing })} />
         <Row label="淡入动画">
           <Switch checked={prefs.fadeEnabled} onChange={(fadeEnabled) => patch({ fadeEnabled })} label="淡入动画" />
         </Row>
-        <SliderRow label="淡入时长" min={60} max={500} step={10} value={prefs.fadeDurationMs} onChange={(fadeDurationMs) => patch({ fadeDurationMs })} format={(v) => `${v}ms`} />
+        <SliderRow label="淡入时长" min={60} max={500} step={10} defaultValue={180} value={prefs.fadeDurationMs} onChange={(fadeDurationMs) => patch({ fadeDurationMs })} format={(v) => `${v}ms`} />
         <EasingRow label="淡入曲线" value={prefs.fadeEasing} onChange={(fadeEasing) => patch({ fadeEasing })} />
       </Group>
 

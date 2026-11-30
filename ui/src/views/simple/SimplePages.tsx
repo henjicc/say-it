@@ -3,6 +3,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { CircleAlert, Copy, Download, FileAudio, Mic, Monitor, Sparkles, Upload } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { Button } from "@/components/ui/Button";
+import { ColorInput } from "@/components/ui/ColorInput";
 import { Group, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Input, Select } from "@/components/ui/Input";
@@ -12,7 +13,11 @@ import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
 import { copyText } from "@/lib/clipboard";
 import { CMD, cmd } from "@/lib/tauri";
-import { FLOATING_ORB_OPACITY_RANGE, FLOATING_ORB_SIZE_PERCENT_RANGE } from "@/floating-orb/interaction";
+import {
+  DEFAULT_FLOATING_ORB_APPEARANCE,
+  FLOATING_ORB_OPACITY_RANGE,
+  FLOATING_ORB_SIZE_PERCENT_RANGE,
+} from "@/floating-orb/interaction";
 import { isVolcengineFileModel, useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import { useAsrUsageIssue } from "@/features/models/usage";
 import { hideSubtitlePreview, showSubtitlePreview, toggleSubtitles } from "@/features/subtitles/controller";
@@ -36,7 +41,7 @@ import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/use
 import { useDictationStore } from "@/store/useDictationStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
-import { useSubtitleStore, type SubtitleAnchor } from "@/store/useSubtitleStore";
+import { useSubtitleStore, type SubtitleAnchor, type SubtitleMode } from "@/store/useSubtitleStore";
 import { useTranscriptionStore } from "@/store/useTranscriptionStore";
 import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
@@ -65,19 +70,19 @@ const SIMPLE_DICT_FEATURES: Array<{ key: SimpleDictFeature; label: string; icon:
 ];
 
 const SUBTITLE_SWATCHES = [
-  { id: "obsidian", label: "纯黑高对比", bg: "#0C0C0E", fg: "#FFFFFF" },
-  { id: "slate", label: "深蓝灰", bg: "#0F172A", fg: "#F8FAFC" },
-  { id: "light", label: "浅色底", bg: "#FFFFFF", fg: "#0F172A" },
-  { id: "cinema", label: "黑底黄字", bg: "#0C0C0E", fg: "#FDE047" },
+  { id: "obsidian", label: "纯黑高对比", bg: "#05070a", fg: "#ffffff" },
+  { id: "slate", label: "深蓝灰", bg: "#0f172a", fg: "#f8fafc" },
+  { id: "light", label: "浅色底", bg: "#ffffff", fg: "#0f172a" },
+  { id: "cinema", label: "黑底黄字", bg: "#05070a", fg: "#fde047" },
 ] as const;
 
-const SAMPLE_TRANSLATIONS: Record<string, string> = {
-  zh: "让我们一起看看全新的 16:9 实时字幕预览效果。",
-  "zh-Hant": "讓我們一起看看全新的 16:9 即時字幕預覽效果。",
-  en: "Let’s walk through the new 16:9 live subtitle stage together.",
-  ja: "新しい 16:9 ライブ字幕プレビューを見てみましょう。",
-  ko: "새로운 16:9 실시간 자막 미리보기를 함께 살펴보겠습니다.",
-};
+/** 与原生字幕预览（src-tauri/src/application/subtitles/preview.rs）完全一致的示例句库。 */
+const NATIVE_PREVIEW_SCRIPT: ReadonlyArray<readonly [string, string]> = [
+  ["嗨，很高兴认识你，这是实时字幕的预览效果。", "Hi, nice to meet you — this is a preview of the live captions."],
+  ["你可以在这里调整字体、颜色、位置和动画，所见即所得。", "You can adjust the font, color, position and animation here, and see the result instantly."],
+  ["开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。", "Once translation is turned on, recognized speech is translated into your chosen language in real time."],
+  ["调整满意后，点击开始字幕就可以正式使用啦。", "Once you're happy with the look, just click Start Captions to begin using it."],
+];
 
 const SIMPLE_LEFT_PANE_STYLE = { "--row-control-w": "11.75rem" } as CSSProperties;
 
@@ -332,6 +337,17 @@ export function SimpleDictation() {
                       onChange={(mode) => void updateMouseGesture({ mode }).catch(() => undefined)}
                     />
                   </Row>
+                  <SliderRow
+                    label="晃动灵敏度"
+                    hint="数值越低越不容易误触发。"
+                    min={0}
+                    max={100}
+                    step={5}
+                    defaultValue={50}
+                    value={mouseGesture.sensitivity}
+                    format={(value) => `${value}%`}
+                    onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
+                  />
                 </SubRows>
               )}
               <Row label="说完自动回车" hint="识别完成后自动发送。">
@@ -361,6 +377,8 @@ export function SimpleDictation() {
                     min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
                     max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
                     step={1}
+                    defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.sizePercent}
+                    inputScale={0.1}
                     value={floatingOrb.sizePercent}
                     format={(value) => `${(value / 10).toFixed(1)}%`}
                     onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
@@ -370,6 +388,7 @@ export function SimpleDictation() {
                     min={FLOATING_ORB_OPACITY_RANGE.min}
                     max={FLOATING_ORB_OPACITY_RANGE.max}
                     step={1}
+                    defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.opacity}
                     value={floatingOrb.opacity}
                     format={(value) => `${value}%`}
                     onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
@@ -406,41 +425,57 @@ export function SimpleDictation() {
   );
 }
 
-/** 2. 实时字幕：左 368px 顶对齐配置 + 底固定主按钮 | 右 16:9 1:1 原生等比快速预览 + 底部真实预览切换。 */
+/** 2. 实时字幕：左 368px 顶对齐配置 + 底固定主按钮 | 右 16:9 1:1 真实 1080p 缩放预览 + 底部真实预览切换。 */
 export function SimpleSubtitles() {
   useSubtitlePreviewLifecycle();
   const { prefs, running, previewActive, latestText, shortcutLabel, patch } = useSubtitleStore();
   const { targetOptions } = useTranslationLanguageOptions(prefs.translationSourceLang, prefs.translationTargetLang);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [stageWidth, setStageWidth] = useState(640);
+  const [scriptIndex, setScriptIndex] = useState(0);
 
   const realPreviewActive = previewActive || running;
-  const visibleLines = prefs.mode === "replace" ? 1 : Math.max(1, prefs.lineCount);
-  const previewSource = running && latestText.trim()
-    ? latestText.trim()
-    : "Let’s walk through the new 16:9 live subtitle stage together.";
-  const previewTranslation = SAMPLE_TRANSLATIONS[prefs.translationTargetLang] ?? SAMPLE_TRANSLATIONS.zh;
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const sync = () => {
+      const next = el.clientWidth;
+      if (next > 0) setStageWidth(next);
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (realPreviewActive) return;
+    const timer = window.setInterval(() => {
+      setScriptIndex((current) => (current + 1) % NATIVE_PREVIEW_SCRIPT.length);
+    }, 4500);
+    return () => window.clearInterval(timer);
+  }, [realPreviewActive]);
+
+  const [sampleSource, sampleTranslation] = NATIVE_PREVIEW_SCRIPT[scriptIndex];
+  const previewSource = running && latestText.trim() ? latestText.trim() : sampleSource;
   const showSource = !prefs.translationEnabled || prefs.translationLayout !== "translationOnly";
   const showTranslation = prefs.translationEnabled;
   const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
 
-  // 与 overlay-core/src/subtitle/model.rs 及 subtitles/mod.rs 完全同源的 1080p 虚拟屏等比换算（1cqh = 10.8px）
-  const pxToCqh = (px: number) => `${(px / 10.8).toFixed(3)}cqh`;
-  const blockRadius = pxToCqh(prefs.rounded);
-  const blockGap = pxToCqh(10);
-  const mainPadY = pxToCqh(14);
-  const transPadY = pxToCqh(10);
-  const blockPadX = pxToCqh(22);
-  const flowHeightCqh = prefs.fontSizePercent * 1.38 * visibleLines;
+  // 以真实 1920×1080 逻辑像素按原生 subtitles/mod.rs + overlay-core/src/subtitle/model.rs 逐像素计算，
+  // 再用 transform: scale(stageWidth / 1920) 整体等比缩小，避免 WebView 最小 12px 字号限制导致失真。
+  const scale = stageWidth / 1920;
+  const fontSize = Math.round((1080 * prefs.fontSizePercent) / 100);
+  const lineHeight = Math.round(fontSize * 1.38);
+  const blockWidth = Math.round((1920 * prefs.widthPercent) / 100);
+  const offsetY = Math.round((1080 * prefs.offsetYPercent) / 100);
+  const visibleLines = prefs.mode === "replace" ? 1 : Math.max(1, prefs.lineCount);
+  const flowHeight = lineHeight * visibleLines;
 
-  const mainBlock = showSource ? {
-    key: "source",
-    text: previewSource,
-    translation: false,
-  } : null;
-  const translationBlock = showTranslation ? {
-    key: "translation",
-    text: previewTranslation,
-    translation: true,
-  } : null;
+  const mainBlock = showSource ? { key: "source", text: previewSource, translation: false } : null;
+  const translationBlock = showTranslation ? { key: "translation", text: sampleTranslation, translation: true } : null;
   const orderedBlocks = (translationFirst ? [translationBlock, mainBlock] : [mainBlock, translationBlock])
     .filter((block): block is NonNullable<typeof block> => block !== null);
 
@@ -487,6 +522,32 @@ export function SimpleSubtitles() {
           </Group>
 
           <Group title="样式">
+            <Row label="显示方式">
+              <Tabs<SubtitleMode>
+                variant="view"
+                ariaLabel="显示方式"
+                tabs={[
+                  { key: "replace", label: "单句" },
+                  { key: "scroll", label: "滚动" },
+                ]}
+                active={prefs.mode}
+                onChange={(mode) => patch({ mode })}
+              />
+            </Row>
+            {prefs.mode === "scroll" && (
+              <SubRows>
+                <SliderRow
+                  label="显示行数"
+                  min={1}
+                  max={4}
+                  step={1}
+                  defaultValue={2}
+                  value={prefs.lineCount}
+                  format={(v) => `${v} 行`}
+                  onChange={(lineCount) => patch({ lineCount })}
+                />
+              </SubRows>
+            )}
             <Row label="位置">
               <Tabs<SubtitleAnchor>
                 variant="view"
@@ -500,19 +561,41 @@ export function SimpleSubtitles() {
               />
             </Row>
             <SliderRow
+              label="位置偏移"
+              min={-17}
+              max={20}
+              step={0.5}
+              defaultValue={6}
+              value={prefs.offsetYPercent}
+              format={(v) => `${v.toFixed(1)}%`}
+              onChange={(offsetYPercent) => patch({ offsetYPercent })}
+            />
+            <SliderRow
               label="字号"
               min={1.5}
               max={6}
               step={0.1}
+              defaultValue={2.6}
               value={prefs.fontSizePercent}
               format={(v) => `${v.toFixed(1)}%`}
               onChange={(fontSizePercent) => patch({ fontSizePercent })}
+            />
+            <SliderRow
+              label="字幕宽度"
+              min={20}
+              max={70}
+              step={1}
+              defaultValue={46}
+              value={prefs.widthPercent}
+              format={(v) => `${v}%`}
+              onChange={(widthPercent) => patch({ widthPercent })}
             />
             <SliderRow
               label="背景不透明"
               min={0}
               max={100}
               step={1}
+              defaultValue={72}
               value={prefs.backgroundOpacity}
               format={(v) => `${v}%`}
               onChange={(backgroundOpacity) => patch({ backgroundOpacity })}
@@ -522,11 +605,12 @@ export function SimpleSubtitles() {
               min={0}
               max={36}
               step={1}
+              defaultValue={18}
               value={prefs.rounded}
               format={(v) => `${v}px`}
               onChange={(rounded) => patch({ rounded })}
             />
-            <Row label="配色">
+            <Row label="配色预设">
               <div className="flex items-center gap-1.5">
                 {SUBTITLE_SWATCHES.map((swatch) => {
                   const selected =
@@ -552,6 +636,28 @@ export function SimpleSubtitles() {
                 })}
               </div>
             </Row>
+            <Row label="自定义颜色">
+              <div className="flex items-center gap-3">
+                <label className="flex items-center gap-1.5 text-xs text-[var(--color-fg-muted)]">
+                  <span>字体</span>
+                  <ColorInput
+                    value={prefs.textColor}
+                    onChange={(textColor) => patch({ textColor })}
+                    label="字体颜色"
+                    className="h-6 w-6 p-0.5"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-xs text-[var(--color-fg-muted)]">
+                  <span>背景</span>
+                  <ColorInput
+                    value={prefs.backgroundColor}
+                    onChange={(backgroundColor) => patch({ backgroundColor })}
+                    label="背景颜色"
+                    className="h-6 w-6 p-0.5"
+                  />
+                </label>
+              </div>
+            </Row>
           </Group>
         </>
       }
@@ -571,7 +677,10 @@ export function SimpleSubtitles() {
       }
       stage={
         <div className="flex w-full max-w-[640px] flex-col items-center gap-3.5">
-          <div className="relative flex aspect-video w-full flex-col overflow-hidden rounded-[var(--radius-lg)] shadow-[var(--shadow-stage)] [container-type:size]">
+          <div
+            ref={stageRef}
+            className="relative aspect-video w-full overflow-hidden rounded-[var(--radius-lg)] shadow-[var(--shadow-stage)]"
+          >
             {running && (
               <span className="absolute top-3 left-3.5 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-rec)]" aria-hidden />
@@ -588,7 +697,7 @@ export function SimpleSubtitles() {
             />
 
             {realPreviewActive ? (
-              <div className="relative z-10 flex flex-1 items-center justify-center bg-black/32 px-6 backdrop-blur-[2px]">
+              <div className="relative z-10 flex h-full w-full items-center justify-center bg-black/32 px-6 backdrop-blur-[2px]">
                 <div
                   role="status"
                   className="flex max-w-[340px] flex-col items-center gap-2 rounded-[var(--radius-md)] border border-white/15 bg-black/68 px-5 py-4 text-center text-white backdrop-blur-md"
@@ -604,44 +713,48 @@ export function SimpleSubtitles() {
               </div>
             ) : (
               <div
-                className={cn(
-                  "relative z-10 flex flex-1 flex-col items-center transition-all duration-200",
-                  prefs.anchor === "top"
-                    ? "justify-start"
-                    : prefs.anchor === "center"
-                      ? "justify-center"
-                      : "justify-end",
-                )}
+                aria-label="字幕效果预览"
+                className="pointer-events-none absolute top-0 left-0 z-10 flex flex-col items-center"
                 style={{
-                  paddingTop: prefs.anchor === "top" ? `${Math.max(0, prefs.offsetYPercent)}cqh` : undefined,
-                  paddingBottom: prefs.anchor === "bottom" ? `${Math.max(0, prefs.offsetYPercent)}cqh` : undefined,
+                  width: 1920,
+                  height: 1080,
+                  transform: `scale(${scale})`,
+                  transformOrigin: "top left",
+                  justifyContent:
+                    prefs.anchor === "top"
+                      ? "flex-start"
+                      : prefs.anchor === "center"
+                        ? "center"
+                        : "flex-end",
                 }}
               >
                 <div
-                  aria-label="字幕效果预览"
                   className="flex flex-col"
                   style={{
-                    width: `${prefs.widthPercent}%`,
-                    gap: blockGap,
+                    width: blockWidth,
+                    gap: 10,
+                    marginTop: prefs.anchor === "top" ? offsetY : undefined,
+                    marginBottom: prefs.anchor === "bottom" ? offsetY : undefined,
+                    transform: prefs.anchor === "center" ? `translateY(${offsetY}px)` : undefined,
                   }}
                 >
                   {orderedBlocks.map((block) => {
                     const alphaScale = block.translation ? 0.92 : 1;
-                    const padY = block.translation ? transPadY : mainPadY;
-                    const padPx = block.translation ? 10 : 14;
+                    const padY = block.translation ? 10 : 14;
                     return (
                       <div
                         key={block.key}
-                        className="flex items-center overflow-hidden transition-all duration-150"
+                        className="flex items-center overflow-hidden"
                         style={{
+                          width: blockWidth,
+                          minHeight: flowHeight + padY * 2 + 2,
+                          padding: `${padY}px 22px`,
+                          borderRadius: prefs.rounded,
                           backgroundColor: hexToRgba(prefs.backgroundColor, prefs.backgroundOpacity * alphaScale),
                           color: block.translation ? hexToRgba(prefs.textColor, 92) : prefs.textColor,
-                          fontSize: `${prefs.fontSizePercent}cqh`,
-                          lineHeight: 1.38,
+                          fontSize,
+                          lineHeight: `${lineHeight}px`,
                           fontFamily: prefs.fontFamily || undefined,
-                          borderRadius: blockRadius,
-                          padding: `${padY} ${blockPadX}`,
-                          minHeight: `calc(${flowHeightCqh.toFixed(3)}cqh + ${pxToCqh(padPx * 2 + 2)})`,
                           border: `1px solid rgba(255, 255, 255, ${block.translation ? 0.092 : 0.08})`,
                         }}
                       >

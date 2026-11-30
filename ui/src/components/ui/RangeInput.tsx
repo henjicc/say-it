@@ -8,6 +8,8 @@ export function RangeInput({
   max,
   step,
   onChange,
+  onDoubleClick,
+  title,
   disabled = false,
   ariaLabel,
   className,
@@ -17,6 +19,8 @@ export function RangeInput({
   max: number;
   step: number;
   onChange: (value: number) => void;
+  onDoubleClick?: () => void;
+  title?: string;
   disabled?: boolean;
   ariaLabel: string;
   className?: string;
@@ -37,6 +41,8 @@ export function RangeInput({
         value={value}
         disabled={disabled}
         aria-label={ariaLabel}
+        title={title}
+        onDoubleClick={disabled ? undefined : onDoubleClick}
         onChange={(event) => onChange(Number(event.target.value))}
       />
       <span className="range-control-visual" aria-hidden="true">

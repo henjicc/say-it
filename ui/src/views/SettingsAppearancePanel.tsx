@@ -3,7 +3,7 @@ import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { ColorInput } from "@/components/ui/ColorInput";
-import { Group, Row, SliderRow } from "@/components/ui/Group";
+import { Group, Row, SliderRow, SubRows } from "@/components/ui/Group";
 import { RangeInput } from "@/components/ui/RangeInput";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
@@ -12,6 +12,7 @@ import { backgroundSupportsText, useThemeStore } from "@/store/useThemeStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useUiStore } from "@/store/useUiStore";
 import {
+  DEFAULT_FLOATING_ORB_APPEARANCE,
   FLOATING_ORB_GLASS_BORDER_RANGE,
   FLOATING_ORB_GLASS_TINT_RANGE,
 } from "@/floating-orb/interaction";
@@ -167,7 +168,7 @@ export function SettingsAppearancePanel() {
           />
         </Row>
         {!glassOff && (
-          <>
+          <SubRows>
             <Row label="材质">
               <span className="text-[13px] text-[var(--color-fg-muted)]">简单材质系统</span>
             </Row>
@@ -177,6 +178,7 @@ export function SettingsAppearancePanel() {
               min={FLOATING_ORB_GLASS_TINT_RANGE.min}
               max={FLOATING_ORB_GLASS_TINT_RANGE.max}
               step={1}
+              defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.glassTint}
               format={(v) => `${v}%`}
               onChange={(glassTint) => void updateFloatingOrbAppearance({ glassTint }).catch(() => undefined)}
             />
@@ -186,10 +188,11 @@ export function SettingsAppearancePanel() {
               min={FLOATING_ORB_GLASS_BORDER_RANGE.min}
               max={FLOATING_ORB_GLASS_BORDER_RANGE.max}
               step={1}
+              defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.glassBorder}
               format={(v) => `${v}%`}
               onChange={(glassBorder) => void updateFloatingOrbAppearance({ glassBorder }).catch(() => undefined)}
             />
-          </>
+          </SubRows>
         )}
       </Group>
     </InspectorBody>
