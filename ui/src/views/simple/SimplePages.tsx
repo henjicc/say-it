@@ -313,7 +313,7 @@ export function SimpleDictation() {
                 </Row>
                 <Reveal open={mouseGesture.enabled}>
                   <SubRows>
-                    <Row label="晃动后">
+                    <Row label="晃动后" hint="弹出悬浮球：先在光标旁浮现悬浮球，点击后开始；直接开始：晃动后立刻开始听写。">
                       <Tabs<"confirm" | "direct">
                         variant="view"
                         ariaLabel="晃动后"
@@ -426,7 +426,7 @@ export function SimpleSubtitles({ active = true }: { active?: boolean } = {}) {
           <Group title="识别">
             <SubtitleSourceRow />
             <SubtitleAsrRow />
-            <Row label="双语翻译">
+            <Row label="双语翻译" hint="每句话识别完成后自动翻译并同步显示译文。">
               <Switch
                 checked={prefs.translationEnabled}
                 onChange={(translationEnabled) => patch({ translationEnabled })}
@@ -797,7 +797,7 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
 
             <Group title="转写设置">
               <TranscriptionModelRow forSubtitles={isAlignMode} />
-              <Row label="文稿对齐">
+              <Row label="文稿对齐" hint="导入或粘贴原始文稿，按音频自动匹配每句起止时间并生成字幕。">
                 <Button
                   size="sm"
                   variant={isAlignMode ? "ghost" : "text"}
@@ -824,7 +824,7 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
                   </button>
                 )}
               </Row>
-              <Row label="智能排版">
+              <Row label="智能排版" hint="保持英文词组完整不拆分，自动补全中英文空格、规范常见词大小写，并清理字幕行尾弱标点。">
                 <Switch
                   checked={subtitleFormat.smartFormat}
                   onChange={(smartFormat) => updateSubtitleFormat({ smartFormat })}
@@ -832,7 +832,7 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
                 />
               </Row>
               {!usesVolcengine && !isAlignMode && (
-                <Row label="区分说话人">
+                <Row label="区分说话人" hint="自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。">
                   <Switch
                     checked={params.diarizationEnabled}
                     onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}

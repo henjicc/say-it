@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Tooltip, HelpLabel } from "./Tooltip";
 import { Field } from "./Field";
+import { Row } from "./Group";
 import { Modal } from "./Modal";
 
 describe("说明提示", () => {
@@ -125,5 +126,15 @@ describe("说明提示", () => {
     expect(Number.parseFloat(screen.getByRole("tooltip").style.top)).toBeLessThan(750);
     fireEvent.keyDown(button, { key: "Escape" });
     expect(button).toHaveAttribute("aria-describedby", "existing");
+  });
+
+  it("Row 整行悬停半秒即可弹出说明，无需精准停在文字上", () => {
+    render(<Row label="智能排版" hint="自动补全中英文空格"><button>开关</button></Row>);
+    const control = screen.getByRole("button", { name: "开关" });
+    fireEvent.mouseEnter(control);
+    advance(499);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    advance(1);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("自动补全中英文空格");
   });
 });

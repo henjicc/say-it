@@ -51,7 +51,7 @@ export function SubtitleSourceRow() {
   };
 
   return (
-    <Row label="声音来源">
+    <Row label="声音来源" hint="麦克风适合识别自己说话；系统音频适合给会议、视频或直播配实时字幕。">
       <Select
         className={ROW_CONTROL_W}
         aria-label="声音来源"

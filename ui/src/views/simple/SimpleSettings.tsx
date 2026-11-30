@@ -188,7 +188,7 @@ export function SimpleSettings() {
                 </Row>
                 <Reveal open={Boolean(startup.autostart)}>
                   <SubRows>
-                    <Row label="静默启动到托盘">
+                    <Row label="静默启动到托盘" hint="开机自启后不弹出主窗口，直接驻留在系统托盘后台运行。">
                       <Switch
                         checked={Boolean(startup.silentStart)}
                         label="静默启动到托盘"
