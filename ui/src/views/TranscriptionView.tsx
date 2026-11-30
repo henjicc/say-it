@@ -296,7 +296,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
                   复制文本
                 </Button>
                 <ExportMenuButton
-                  formats={["txt", "srt", "vtt", "timedTxt", "lrc"]}
+                  formats={supportsAlignmentTimestamps(params.model) ? ["txt", "srt", "vtt", "lrc"] : ["txt"]}
                   onSelect={(format) => void exportFile(format)}
                 />
               </span>

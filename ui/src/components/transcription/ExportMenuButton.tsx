@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, Clock, Download, FileCode, FileText, Music } from "lucide-react";
+import { ChevronDown, Download, FileCode, FileText, Music } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { SubtitleTrackIcon } from "@/components/ui/icons";
 import { EXPORT_FORMATS, type ExportFormat } from "@/features/transcription/subtitles";
@@ -14,8 +14,6 @@ function formatIcon(format: ExportFormat) {
       return <FileCode className={cls} strokeWidth={1.7} aria-hidden />;
     case "txt":
       return <FileText className={cls} strokeWidth={1.7} aria-hidden />;
-    case "timedTxt":
-      return <Clock className={cls} strokeWidth={1.7} aria-hidden />;
     case "lrc":
       return <Music className={cls} strokeWidth={1.7} aria-hidden />;
   }
@@ -54,6 +52,21 @@ export function ExportMenuButton({
   }, [open]);
 
   const items = EXPORT_FORMATS.filter((item) => formats.includes(item.key));
+  const singleItem = items.length === 1 ? items[0] : null;
+
+  if (singleItem) {
+    return (
+      <Button
+        size="sm"
+        variant={variant}
+        disabled={disabled}
+        onClick={() => onSelect(singleItem.key)}
+      >
+        <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+        <span>导出</span>
+      </Button>
+    );
+  }
 
   return (
     <div ref={rootRef} className="relative inline-flex">

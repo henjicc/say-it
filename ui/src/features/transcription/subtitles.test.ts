@@ -72,10 +72,10 @@ describe("buildCues & formatTypography", () => {
     })).toBe("用 SayIt 做一份 Spec 文档，apple 不错？");
   });
 
-  it("支持导出 SRT、VTT、LRC 和带时间文本", () => {
+  it("支持导出 SRT、VTT、LRC 和无时间戳 TXT", () => {
     const cues = [{ id: "1", beginMs: 1200, endMs: 3500, text: "你好世界" }];
     expect(formatExportContent("vtt", cues)).toContain("WEBVTT\n\n00:00:01.200 --> 00:00:03.500\n你好世界");
     expect(formatExportContent("lrc", cues)).toBe("[00:01.20]你好世界");
-    expect(formatExportContent("timedTxt", cues)).toBe("[00:01] 你好世界");
+    expect(formatExportContent("txt", cues)).toBe("你好世界");
   });
 });

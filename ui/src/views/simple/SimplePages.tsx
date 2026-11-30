@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Check, CircleAlert, Copy, FileAudio, FileText, Mic, Sparkles, Upload, X } from "lucide-react";
+import { Check, CircleAlert, ClipboardPaste, Copy, FileAudio, Mic, PencilLine, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
@@ -7,7 +7,7 @@ import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoa
 import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
 import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
-import { FloatingOrbIcon, FormatSparkIcon, ScriptAlignIcon, SubtitleTrackIcon } from "@/components/ui/icons";
+import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
@@ -19,6 +19,7 @@ import {
   FLOATING_ORB_OPACITY_RANGE,
   FLOATING_ORB_SIZE_PERCENT_RANGE,
 } from "@/floating-orb/interaction";
+import { supportsAlignmentTimestamps } from "@/features/asr/modelOptions";
 import { isVolcengineFileModel, useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import { useAsrUsageIssue } from "@/features/models/usage";
 import { hideSubtitlePreview, showSubtitlePreview, toggleSubtitles } from "@/features/subtitles/controller";
@@ -61,7 +62,6 @@ import { SubtitleLivePreview } from "./SubtitleLivePreview";
 export { SimpleSettings } from "./SimpleSettings";
 
 type SimpleDictFeature = "dictate" | "polish" | "orb";
-type SimpleTransOutput = "text" | "subtitles";
 
 const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];
 
@@ -625,7 +625,7 @@ export function SimpleSubtitles({ active = true }: { active?: boolean } = {}) {
   );
 }
 
-/** 3. 录音转写：左 368px 文件、可选对照文稿与参数 + 底主按钮 | 右无套卡波形字幕/文本工作台。 */
+/** 3. 录音转写：左 368px 文件与转写设置 + 底主按钮 | 右无套卡波形字幕/文本工作台。 */
 export function SimpleTranscription({ active = true }: { active?: boolean } = {}) {
   useModelCatalogRevision();
   const { hasApiKey } = useTranscriptionSettings();
@@ -651,8 +651,7 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
     setScriptText,
     setRuntime,
   } = useTranscriptionStore();
-  const [output, setOutput] = useState<SimpleTransOutput>("subtitles");
-  const [scriptOpen, setScriptOpen] = useState(Boolean(scriptText.trim()));
+  const [scriptModalOpen, setScriptModalOpen] = useState(false);
   const [scriptError, setScriptError] = useState("");
   const [copied, setCopied] = useState(false);
 
@@ -666,7 +665,8 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
   const fileIssue = fileRecognitionIssue(selectedFile, params.model);
   const dragActive = useFileDrop(loadFileInfo, active);
   const usesVolcengine = isVolcengineFileModel(params.model);
-  const usesSubtitlePipeline = isAlignMode || output === "subtitles";
+  const modelSupportsTimestamps = supportsAlignmentTimestamps(params.model);
+  const usesSubtitlePipeline = isAlignMode || modelSupportsTimestamps;
 
   const activeAlignCues = alignEditorCues ? alignEditorCues[alignResultView] : null;
   const activeCues = isAlignMode ? activeAlignCues : editorCues;
@@ -680,13 +680,23 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
   const handleImportScript = async () => {
     setScriptError("");
     try {
-      const loaded = await pickScriptFile();
-      if (loaded !== null) {
-        setScriptOpen(true);
-        setOutput("subtitles");
-      }
+      await pickScriptFile();
     } catch (error) {
       setScriptError(String(error));
+    }
+  };
+
+  const handlePasteScript = async () => {
+    setScriptError("");
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        setScriptError("剪贴板里没有可用文本");
+        return;
+      }
+      setScriptText(text);
+    } catch {
+      setScriptError("无法读取剪贴板，请直接在输入框按 Ctrl+V 粘贴");
     }
   };
 
@@ -708,8 +718,8 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
         plainOverride: !usesSubtitlePipeline && format === "txt" ? textOutput : undefined,
       });
       if (!path) return;
-      if (isAlignMode) setRuntime({ alignSaveMessage: `已导出` });
-      else setRuntime({ saveMessage: `已导出` });
+      if (isAlignMode) setRuntime({ alignSaveMessage: "已导出" });
+      else setRuntime({ saveMessage: "已导出" });
     } catch (error) {
       const msg = `导出失败：${String(error)}`;
       if (isAlignMode) setRuntime({ alignSaveMessage: msg });
@@ -725,252 +735,202 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
     }
   };
 
-  const activeError = scriptError || (isAlignMode ? alignErrorMessage : errorMessage) || fileIssue || message;
+  const activeError = (isAlignMode ? alignErrorMessage : errorMessage) || fileIssue || message;
   const activeStatus = alignRunning ? (alignStatusText || "正在对齐文稿…") : (statusText || "正在转写…");
   const activeSaveMsg = isAlignMode ? alignSaveMessage : saveMessage;
   const hasSubtitleResult = Boolean(activeCues && activeCues.length > 0);
   const hasTextResult = Boolean(textOutput);
 
   return (
-    <SimpleSplit
-      controls={
-        <>
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => !running && pickState !== "loading" && void pickFile()}
-            onKeyDown={(event) => {
-              if ((event.key === "Enter" || event.key === " ") && !running && pickState !== "loading") {
-                event.preventDefault();
-                void pickFile();
-              }
-            }}
-            className={cn(
-              "cursor-pointer rounded-[var(--radius-md)] border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
-              dragActive
-                ? "border-[var(--color-accent)] bg-[var(--accent-soft)]"
-                : selectedFile
-                  ? "border-[var(--color-line-strong)] bg-[var(--color-surface)] hover:border-[var(--color-line-hover)]"
-                  : "border-dashed border-[var(--color-line-strong)] bg-[var(--color-surface)]/70 hover:border-[var(--color-accent)] hover:bg-[var(--accent-soft)]",
-              selectedFile ? "flex items-center justify-between gap-2.5 px-3.5 py-3" : "flex flex-col items-center gap-1.5 px-4 py-5 text-center",
-            )}
-          >
-            {selectedFile ? (
-              <>
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <FileAudio className="h-4 w-4 flex-none text-[var(--color-accent-text)]" strokeWidth={1.75} aria-hidden />
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-medium text-[var(--color-fg)]">{selectedFile.name}</div>
-                    <div className="mt-0.5 text-[11.5px] tabular-nums text-[var(--color-fg-subtle)]">{formatSize(selectedFile.size)}</div>
+    <>
+      <SimpleSplit
+        controls={
+          <>
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => !running && pickState !== "loading" && void pickFile()}
+              onKeyDown={(event) => {
+                if ((event.key === "Enter" || event.key === " ") && !running && pickState !== "loading") {
+                  event.preventDefault();
+                  void pickFile();
+                }
+              }}
+              className={cn(
+                "cursor-pointer rounded-[var(--radius-md)] border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                dragActive
+                  ? "border-[var(--color-accent)] bg-[var(--accent-soft)]"
+                  : selectedFile
+                    ? "border-[var(--color-line-strong)] bg-[var(--color-surface)] hover:border-[var(--color-line-hover)]"
+                    : "border-dashed border-[var(--color-line-strong)] bg-[var(--color-surface)]/70 hover:border-[var(--color-accent)] hover:bg-[var(--accent-soft)]",
+                selectedFile ? "flex items-center justify-between gap-2.5 px-3.5 py-3" : "flex flex-col items-center gap-1.5 px-4 py-5 text-center",
+              )}
+            >
+              {selectedFile ? (
+                <>
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <FileAudio className="h-4 w-4 flex-none text-[var(--color-accent-text)]" strokeWidth={1.75} aria-hidden />
+                    <div className="min-w-0">
+                      <div className="truncate text-[13px] font-medium text-[var(--color-fg)]">{selectedFile.name}</div>
+                      <div className="mt-0.5 text-[11.5px] tabular-nums text-[var(--color-fg-subtle)]">{formatSize(selectedFile.size)}</div>
+                    </div>
                   </div>
-                </div>
+                  <Button
+                    size="sm"
+                    disabled={running || pickState === "loading"}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void pickFile();
+                    }}
+                  >
+                    更换
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Upload className="h-4 w-4 text-[var(--color-fg-muted)]" strokeWidth={1.8} aria-hidden />
+                  <div className="text-[13px] font-medium text-[var(--color-fg)]">选择或拖入音视频文件</div>
+                  <div className="text-[11.5px] text-[var(--color-fg-subtle)]">MP3 · WAV · M4A · MP4</div>
+                </>
+              )}
+            </div>
+
+            <Group title="转写设置">
+              <TranscriptionModelRow forSubtitles={isAlignMode} />
+              <Row label="文稿对齐">
                 <Button
                   size="sm"
-                  disabled={running || pickState === "loading"}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    void pickFile();
-                  }}
-                >
-                  更换
-                </Button>
-              </>
-            ) : (
-              <>
-                <Upload className="h-4 w-4 text-[var(--color-fg-muted)]" strokeWidth={1.8} aria-hidden />
-                <div className="text-[13px] font-medium text-[var(--color-fg)]">选择或拖入音视频文件</div>
-                <div className="text-[11.5px] text-[var(--color-fg-subtle)]">MP3 · WAV · M4A · MP4</div>
-              </>
-            )}
-          </div>
-
-          <Group>
-            <Row
-              label={
-                <span className="inline-flex items-center gap-1.5">
-                  <ScriptAlignIcon className="h-3.5 w-3.5 text-[var(--color-fg-muted)]" strokeWidth={1.75} />
-                  <span>对照文稿</span>
-                </span>
-              }
-            >
-              <Button size="sm" variant="text" disabled={running} onClick={() => void handleImportScript()}>
-                <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                导入
-              </Button>
-              <Button
-                size="sm"
-                variant="text"
-                disabled={running}
-                onClick={() => setScriptOpen((value) => !value)}
-              >
-                {scriptOpen ? "收起" : "粘贴"}
-              </Button>
-              {isAlignMode && (
-                <button
-                  type="button"
-                  title="清空文稿"
-                  aria-label="清空文稿"
-                  disabled={running}
+                  variant={isAlignMode ? "ghost" : "text"}
+                  disabled={running || (!modelSupportsTimestamps && !isAlignMode)}
+                  title={!modelSupportsTimestamps && !isAlignMode ? "当前模型不支持时间戳" : undefined}
                   onClick={() => {
-                    setScriptText("");
-                    setScriptOpen(false);
+                    setScriptError("");
+                    setScriptModalOpen(true);
                   }}
-                  className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
                 >
-                  <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-                </button>
-              )}
-            </Row>
-            <Reveal open={scriptOpen}>
-              <textarea
-                aria-label="对照文稿"
-                value={scriptText}
-                onChange={(event) => {
-                  setScriptText(event.target.value);
-                  if (event.target.value.trim()) setOutput("subtitles");
-                }}
-                disabled={running}
-                rows={4}
-                placeholder="粘贴或导入对照文稿…"
-                className="mt-1 mb-1 block w-full resize-none rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 text-[12.5px] leading-5 text-[var(--color-fg)] outline-none transition-colors focus:border-[var(--accent-ring)] disabled:opacity-60"
-              />
-            </Reveal>
-          </Group>
-
-          <Group title="转写设置">
-            <Row label="输出格式">
-              <Tabs<SimpleTransOutput>
-                variant="view"
-                ariaLabel="输出格式"
-                tabs={[
-                  {
-                    key: "text",
-                    label: (
-                      <span className="inline-flex items-center gap-1">
-                        <FileText className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                        纯文本
-                      </span>
-                    ),
-                  },
-                  {
-                    key: "subtitles",
-                    label: (
-                      <span className="inline-flex items-center gap-1">
-                        <SubtitleTrackIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        字幕
-                      </span>
-                    ),
-                  },
-                ]}
-                active={usesSubtitlePipeline ? "subtitles" : output}
-                onChange={(next) => {
-                  setOutput(next);
-                  if (next === "text" && isAlignMode) {
-                    setScriptText("");
-                    setScriptOpen(false);
-                  }
-                }}
-              />
-            </Row>
-            <TranscriptionModelRow forSubtitles={usesSubtitlePipeline} />
-            <Row
-              label={
-                <span className="inline-flex items-center gap-1.5">
-                  <FormatSparkIcon className="h-3.5 w-3.5 text-[var(--color-fg-muted)]" strokeWidth={1.75} />
-                  <span>智能排版</span>
-                </span>
-              }
-            >
-              <Switch
-                checked={subtitleFormat.smartFormat}
-                onChange={(smartFormat) => updateSubtitleFormat({ smartFormat })}
-                label="智能排版"
-              />
-            </Row>
-            {!usesVolcengine && !isAlignMode && (
-              <Row label="区分说话人">
+                  <PencilLine className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+                  <span>编辑</span>
+                </Button>
+                {isAlignMode && (
+                  <button
+                    type="button"
+                    title="清空文稿"
+                    aria-label="清空文稿"
+                    disabled={running}
+                    onClick={() => setScriptText("")}
+                    className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
+                  >
+                    <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                  </button>
+                )}
+              </Row>
+              <Row label="智能排版">
                 <Switch
-                  checked={params.diarizationEnabled}
-                  onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
-                  label="区分说话人"
+                  checked={subtitleFormat.smartFormat}
+                  onChange={(smartFormat) => updateSubtitleFormat({ smartFormat })}
+                  label="智能排版"
                 />
               </Row>
+              {!usesVolcengine && !isAlignMode && (
+                <Row label="区分说话人">
+                  <Switch
+                    checked={params.diarizationEnabled}
+                    onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
+                    label="区分说话人"
+                  />
+                </Row>
+              )}
+            </Group>
+          </>
+        }
+        footer={
+          <>
+            {activeError && (
+              <p role="alert" className="text-xs leading-relaxed text-[var(--color-err)]">
+                {activeError}
+              </p>
             )}
-          </Group>
-        </>
-      }
-      footer={
-        <>
-          {activeError && (
-            <p role="alert" className="text-xs leading-relaxed text-[var(--color-err)]">
-              {activeError}
-            </p>
-          )}
-          {!hasApiKey && (
-            <Button size="sm" onClick={openProviderSettings}>
-              去配置语音服务密钥
-            </Button>
-          )}
-          {running ? (
-            <Button
-              variant="danger"
-              className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
-              onClick={alignRunning ? cancelAlignment : cancelTranscription}
-            >
-              {alignRunning ? "取消对齐" : "取消转写"}
-            </Button>
-          ) : isAlignMode ? (
-            <Button
-              variant="primary"
-              className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
-              disabled={!selectedFile || Boolean(fileIssue)}
-              onClick={() => void startAlignment(selectedFile)}
-            >
-              开始对齐
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
-              disabled={!selectedFile || Boolean(fileIssue)}
-              onClick={startTranscription}
-            >
-              开始转写
-            </Button>
-          )}
-        </>
-      }
-      stageClassName="p-0 bg-[var(--color-bg)] items-stretch justify-stretch"
-      stage={
-        running ? (
-          <div className="flex h-full w-full items-center justify-center px-8">
-            <TimelineWeaveLoader label={activeStatus} />
-          </div>
-        ) : usesSubtitlePipeline && hasSubtitleResult ? (
-          <SubtitleEditor
-            variant="compact"
-            frameless
-            mediaPath={selectedFile?.path ?? null}
-            cues={activeCues ?? []}
-            onCuesChange={updateActiveCues}
-            headerLeft={
-              isAlignMode && alignEditorCues ? (
-                <Tabs<AlignResultView>
-                  variant="view"
-                  ariaLabel="对齐结果视图"
-                  tabs={[
-                    { key: "script", label: "完全按文稿" },
-                    { key: "optimized", label: "识别修正" },
-                  ]}
-                  active={alignResultView}
-                  onChange={(value) => setRuntime({ alignResultView: value })}
-                />
-              ) : undefined
-            }
-            headerRight={
-              <>
+            {!hasApiKey && (
+              <Button size="sm" onClick={openProviderSettings}>
+                去配置语音服务密钥
+              </Button>
+            )}
+            {running ? (
+              <Button
+                variant="danger"
+                className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
+                onClick={alignRunning ? cancelAlignment : cancelTranscription}
+              >
+                {alignRunning ? "取消对齐" : "取消转写"}
+              </Button>
+            ) : isAlignMode ? (
+              <Button
+                variant="primary"
+                className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
+                disabled={!selectedFile || Boolean(fileIssue)}
+                onClick={() => void startAlignment(selectedFile)}
+              >
+                开始对齐
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
+                disabled={!selectedFile || Boolean(fileIssue)}
+                onClick={startTranscription}
+              >
+                开始转写
+              </Button>
+            )}
+          </>
+        }
+        stageClassName="p-0 bg-[var(--color-bg)] items-stretch justify-stretch"
+        stage={
+          running ? (
+            <div className="flex h-full w-full items-center justify-center px-8">
+              <TimelineWeaveLoader label={activeStatus} />
+            </div>
+          ) : usesSubtitlePipeline && hasSubtitleResult ? (
+            <SubtitleEditor
+              variant="compact"
+              frameless
+              mediaPath={selectedFile?.path ?? null}
+              cues={activeCues ?? []}
+              onCuesChange={updateActiveCues}
+              headerLeft={
+                isAlignMode && alignEditorCues ? (
+                  <Tabs<AlignResultView>
+                    variant="view"
+                    ariaLabel="对齐结果视图"
+                    tabs={[
+                      { key: "script", label: "完全按文稿" },
+                      { key: "optimized", label: "识别修正" },
+                    ]}
+                    active={alignResultView}
+                    onChange={(value) => setRuntime({ alignResultView: value })}
+                  />
+                ) : undefined
+              }
+              headerRight={
+                <>
+                  {activeSaveMsg && (
+                    <span role="status" className="text-xs text-[var(--color-fg-subtle)]">
+                      {activeSaveMsg}
+                    </span>
+                  )}
+                  <Button size="sm" onClick={() => void copyResult()}>
+                    {copied ? <Check className="h-3.5 w-3.5 text-[var(--color-ok)]" strokeWidth={2} aria-hidden /> : <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />}
+                    {copied ? "已复制" : "复制"}
+                  </Button>
+                  <ExportMenuButton onSelect={(format) => void handleExport(format)} />
+                </>
+              }
+            />
+          ) : !usesSubtitlePipeline && hasTextResult ? (
+            <div className="flex h-full min-h-0 w-full flex-col">
+              <div className="flex items-center justify-end gap-1.5 border-b border-[var(--color-line)] px-5 py-2.5">
                 {activeSaveMsg && (
-                  <span role="status" className="text-xs text-[var(--color-fg-subtle)]">
+                  <span role="status" className="mr-auto text-xs text-[var(--color-fg-subtle)]">
                     {activeSaveMsg}
                   </span>
                 )}
@@ -978,40 +938,78 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
                   {copied ? <Check className="h-3.5 w-3.5 text-[var(--color-ok)]" strokeWidth={2} aria-hidden /> : <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />}
                   {copied ? "已复制" : "复制"}
                 </Button>
-                <ExportMenuButton onSelect={(format) => void handleExport(format)} />
-              </>
-            }
+                <ExportMenuButton
+                  formats={["txt"]}
+                  onSelect={(format) => void handleExport(format)}
+                />
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto px-7 py-6">
+                <p className="select-text whitespace-pre-wrap break-words text-[13.5px] leading-7 text-[var(--color-fg)]">
+                  {textOutput}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 text-center">
+              <FileAudio className="h-6 w-6 text-[var(--color-fg-faint)]" strokeWidth={1.6} aria-hidden />
+              <p className="text-[13px] text-[var(--color-fg-subtle)]">转写结果将显示在这里</p>
+            </div>
+          )
+        }
+      />
+
+      <Modal
+        open={scriptModalOpen}
+        onClose={() => setScriptModalOpen(false)}
+        title="文稿对齐"
+        className="max-w-xl"
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center gap-1.5">
+            <Button size="sm" onClick={() => void handleImportScript()}>
+              <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+              <span>导入</span>
+            </Button>
+            <Button size="sm" onClick={() => void handlePasteScript()}>
+              <ClipboardPaste className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+              <span>粘贴</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="dangerText"
+              disabled={!scriptText}
+              onClick={() => {
+                setScriptText("");
+                setScriptError("");
+              }}
+              className="ml-auto"
+            >
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+              <span>清空</span>
+            </Button>
+          </div>
+          <textarea
+            aria-label="文稿对齐内容"
+            value={scriptText}
+            onChange={(event) => {
+              setScriptText(event.target.value);
+              if (scriptError) setScriptError("");
+            }}
+            rows={12}
+            placeholder="输入或粘贴文稿内容…"
+            className="block w-full resize-none rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-bg)] px-3.5 py-2.5 text-[13px] leading-6 text-[var(--color-fg)] outline-none transition-colors focus:border-[var(--accent-ring)]"
           />
-        ) : !usesSubtitlePipeline && hasTextResult ? (
-          <div className="flex h-full min-h-0 w-full flex-col">
-            <div className="flex items-center justify-end gap-1.5 border-b border-[var(--color-line)] px-5 py-2.5">
-              {activeSaveMsg && (
-                <span role="status" className="mr-auto text-xs text-[var(--color-fg-subtle)]">
-                  {activeSaveMsg}
-                </span>
-              )}
-              <Button size="sm" onClick={() => void copyResult()}>
-                {copied ? <Check className="h-3.5 w-3.5 text-[var(--color-ok)]" strokeWidth={2} aria-hidden /> : <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />}
-                {copied ? "已复制" : "复制"}
-              </Button>
-              <ExportMenuButton
-                formats={["txt", "srt", "vtt", "timedTxt", "lrc"]}
-                onSelect={(format) => void handleExport(format)}
-              />
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-7 py-6">
-              <p className="select-text whitespace-pre-wrap break-words text-[13.5px] leading-7 text-[var(--color-fg)]">
-                {textOutput}
-              </p>
-            </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="min-w-0 truncate text-xs text-[var(--color-err)]" role={scriptError ? "alert" : undefined}>
+              {scriptError}
+            </span>
+            <Button size="sm" variant="primary" onClick={() => setScriptModalOpen(false)}>
+              <Check className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />
+              <span>完成</span>
+            </Button>
           </div>
-        ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 text-center">
-            <FileAudio className="h-6 w-6 text-[var(--color-fg-faint)]" strokeWidth={1.6} aria-hidden />
-            <p className="text-[13px] text-[var(--color-fg-subtle)]">转写结果将显示在这里</p>
-          </div>
-        )
-      }
-    />
+        </div>
+      </Modal>
+    </>
   );
 }
