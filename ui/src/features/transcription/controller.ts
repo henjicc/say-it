@@ -247,6 +247,33 @@ export function applyTranscriptSummary(summary: TranscriptSummary | null) {
   useTranscriptionStore.getState().setRuntime({ summary });
 }
 
+async function restoreFileForJob(
+  filePath: string | undefined,
+  kind: "transcribe" | "align",
+  active: boolean,
+): Promise<boolean> {
+  const path = filePath?.trim();
+  if (!path) return true;
+  const store = useTranscriptionStore.getState();
+  const existing = kind === "transcribe" ? store.selectedFile : store.alignFile;
+  if (existing?.path === path) return true;
+  try {
+    const info = await cmd<SelectedTranscriptionFile>(CMD.getLocalFileInfo, { filePath: path });
+    if (!info?.path) return active;
+    if (kind === "transcribe") {
+      useTranscriptionStore.getState().setSelectedFile(info);
+    } else {
+      const latest = useTranscriptionStore.getState();
+      latest.setAlignFile(info);
+      if (!latest.selectedFile) latest.setSelectedFile(info);
+    }
+    return true;
+  } catch {
+    // 原音视频文件已被移动或删除：已结束的历史结果不再孤立恢复，避免只剩字幕、没有音频与波形的半残界面。
+    return active;
+  }
+}
+
 /** 接上后端已经开始的识别任务（例如会议录音停止后），之后的进度照常经事件投影。 */
 export async function adoptTranscriptionJob(jobId: string) {
   await listenForJob("transcribe");
@@ -264,23 +291,25 @@ export async function adoptTranscriptionJob(jobId: string) {
   });
   // 监听建立前已经发出的进度由后端快照补上；快照取回期间若已收到新事件，快照就是旧的。
   const seen = transcribeEventCount;
-  const jobs = await cmd<Array<{ jobId: string; stage: string; payload: TranscriptionEventPayload }>>(CMD.getTranscriptionRuntime);
+  const jobs = await cmd<Array<{ jobId: string; stage: string; active?: boolean; payload: TranscriptionEventPayload }>>(CMD.getTranscriptionRuntime);
   const job = jobs.find((item) => item.jobId === jobId);
   if (job && transcribeEventCount === seen) {
+    await restoreFileForJob(job.payload?.filePath, "transcribe", job.active ?? true);
     applyTranscriptionRuntime({ ...job.payload, jobId, kind: "transcribe", stage: job.stage });
   }
 }
 
 export async function loadTranscriptionRuntime() {
   const jobs = await cmd<Array<{ jobId: string; kind?: string; stage: string; active: boolean; payload: TranscriptionEventPayload }>>(CMD.getTranscriptionRuntime);
-  // 两个页面各自恢复自己的任务：运行中的优先，若仅有已结束任务则恢复最近一项，
-  // 供窗口重建后查看结果。
-  for (const kind of ["transcribe", "align"]) {
+  // 两个页面各自恢复自己的任务：运行中的优先，若仅有已结束任务则连同原音频文件一起恢复，
+  // 供窗口重建后继续播放与编辑；若原文件已失效则不恢复孤立字幕。
+  for (const kind of ["transcribe", "align"] as const) {
     const mine = jobs.filter((job) => (job.kind || "transcribe") === kind);
     const current = mine.filter((job) => job.active).at(-1) || mine.at(-1);
-    if (current) {
-      applyTranscriptionRuntime({ ...current.payload, jobId: current.jobId, kind, stage: current.stage });
-    }
+    if (!current) continue;
+    const restored = await restoreFileForJob(current.payload?.filePath, kind, current.active);
+    if (!restored) continue;
+    applyTranscriptionRuntime({ ...current.payload, jobId: current.jobId, kind, stage: current.stage });
   }
   applyTranscriptSummary(await cmd<TranscriptSummary | null>(CMD.getTranscriptSummary));
 }
@@ -315,13 +344,17 @@ function handleAlignEvent(payload: TranscriptionEventPayload) {
       return;
     }
     // 缓存识别结果：同一文件 + 相同参数重复执行时只重新对齐，不重复上传识别
-    store.setRuntime({
-      alignRecognition: {
-        filePath: pendingAlignFilePath,
-        paramsKey: pendingAlignParamsKey,
-        result,
-      },
-    });
+    const filePath = pendingAlignFilePath || payload.filePath || "";
+    if (filePath) {
+      store.setRuntime({
+        alignRecognition: {
+          filePath,
+          paramsKey: pendingAlignParamsKey,
+          result,
+        },
+      });
+    }
+    if (pendingScriptLines.length === 0) return;
     void runAlign(result, pendingScriptLines);
     return;
   }

@@ -36,6 +36,10 @@ const serve = (jobs: Job[]) => {
 beforeEach(() => {
   cmd.mockReset();
   useTranscriptionStore.setState({
+    selectedFile: null,
+    alignFile: null,
+    result: null,
+    editorCues: null,
     stage: initial.stage,
     jobId: "",
     statusText: "",
@@ -88,6 +92,52 @@ describe("主窗口重建后的任务恢复", () => {
     ]);
     await loadTranscriptionRuntime();
     expect(useTranscriptionStore.getState().jobId).toBe("older-running");
+  });
+
+  it("窗口重建恢复已完成结果时同步恢复音频文件，原文件失效时不恢复孤立字幕", async () => {
+    cmd.mockImplementation(async (name: string, args?: { filePath?: string }) => {
+      if (name === "getTranscriptionRuntime") {
+        return [{
+          jobId: "done-with-file",
+          kind: "transcribe",
+          stage: "completed",
+          active: false,
+          payload: {
+            filePath: "C:\\Users\\example\\demo.wav",
+            result: { transcripts: [{ text: "完整恢复", sentences: [{ beginTime: 0, endTime: 1000, text: "完整恢复", words: [] }] }] },
+          },
+        }];
+      }
+      if (name === "getLocalFileInfo" && args?.filePath === "C:\\Users\\example\\demo.wav") {
+        return { path: "C:\\Users\\example\\demo.wav", name: "demo.wav", size: 2048 };
+      }
+      return undefined;
+    });
+    await loadTranscriptionRuntime();
+    expect(useTranscriptionStore.getState().selectedFile?.name).toBe("demo.wav");
+    expect(useTranscriptionStore.getState().editorCues?.[0]?.text).toBe("完整恢复");
+
+    useTranscriptionStore.setState({ selectedFile: null, result: null, editorCues: null, jobId: "", stage: "idle" });
+    cmd.mockImplementation(async (name: string) => {
+      if (name === "getTranscriptionRuntime") {
+        return [{
+          jobId: "done-missing-file",
+          kind: "transcribe",
+          stage: "completed",
+          active: false,
+          payload: {
+            filePath: "C:\\Users\\example\\deleted.wav",
+            result: { transcripts: [{ text: "孤立结果", sentences: [{ beginTime: 0, endTime: 1000, text: "孤立结果", words: [] }] }] },
+          },
+        }];
+      }
+      if (name === "getLocalFileInfo") throw new Error("文件不存在");
+      return undefined;
+    });
+    await loadTranscriptionRuntime();
+    expect(useTranscriptionStore.getState().selectedFile).toBeNull();
+    expect(useTranscriptionStore.getState().result).toBeNull();
+    expect(useTranscriptionStore.getState().editorCues).toBeNull();
   });
 
   /// 归属信息以前只存在前端内存（store.alignJobId），`destroy_main_window` 之后就没了。
