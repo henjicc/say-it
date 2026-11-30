@@ -23,7 +23,14 @@ import {
   type ExportFormat,
 } from "@/features/transcription/subtitles";
 import { isMacOS } from "@/lib/platform";
+import {
+  SUBTITLE_LOCAL_PRESETS,
+  applyLocalRulesToCues,
+  resolveSubtitlePresetRules,
+  type SubtitleLocalPresetId,
+} from "@/features/transcription/localOptimize";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
+import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
 import {
   persistTranscriptionPrefs,
@@ -89,6 +96,13 @@ export function currentBuildCueOptions(): BuildCueOptions {
   };
 }
 
+export function buildEditorCues(result: TranscriptionResult | null): EditableCue[] {
+  const cues = editableFromCues(buildCues(result, currentBuildCueOptions()));
+  const { subtitleFormat } = useTranscriptionStore.getState();
+  if (!subtitleFormat.localRulesEnabled) return cues;
+  return applyLocalRulesToCues(cues, useDictPrefs.getState().prefs.localRules).cues;
+}
+
 export function updateSubtitleFormat(patch: Partial<SubtitleFormatOptions>) {
   const store = useTranscriptionStore.getState();
   store.setSubtitleFormat(patch);
@@ -96,9 +110,51 @@ export function updateSubtitleFormat(patch: Partial<SubtitleFormatOptions>) {
   const { result } = useTranscriptionStore.getState();
   if (result) {
     useTranscriptionStore.getState().setRuntime({
-      editorCues: editableFromCues(buildCues(result, currentBuildCueOptions())),
+      editorCues: buildEditorCues(result),
     });
   }
+}
+
+/** 对当前字幕立即执行本地优化（不传入 presetId 时使用全部已启用的本地规则），结果可通过 Ctrl+Z 撤销。 */
+export function applyLocalOptimizeToCurrentSubtitles(presetId?: SubtitleLocalPresetId): boolean {
+  const store = useTranscriptionStore.getState();
+  const cues = store.editorCues;
+  if (!cues || cues.length === 0) {
+    store.setRuntime({ saveMessage: "当前没有可优化的字幕。" });
+    return false;
+  }
+
+  const userRules = useDictPrefs.getState().prefs.localRules;
+  const rules = presetId ? resolveSubtitlePresetRules(presetId, userRules) : userRules;
+  if (rules.every((rule) => !rule.enabled)) {
+    store.setRuntime({
+      saveMessage: presetId === "custom-find"
+        ? "暂无已启用的自定义替换规则，可在「管理本地规则」中添加。"
+        : "当前没有已启用的本地规则，可在「管理本地规则」中开启。",
+    });
+    return false;
+  }
+
+  const { cues: next, changedCount, removedCount } = applyLocalRulesToCues(cues, rules);
+  const label = presetId
+    ? (SUBTITLE_LOCAL_PRESETS.find((item) => item.id === presetId)?.label ?? "本地优化")
+    : "本地优化";
+
+  if (changedCount === 0) {
+    store.setRuntime({ aiOptimizeError: "", saveMessage: `${label}：未发现需要清理的内容` });
+    return false;
+  }
+
+  const undoHint = isMacOS ? "⌘Z 可撤销" : "Ctrl+Z 可撤销";
+  const detail = removedCount > 0
+    ? `调整 ${changedCount} 条（移除 ${removedCount} 条空句）`
+    : `调整 ${changedCount} 条`;
+  store.setRuntime({
+    aiOptimizeError: "",
+    editorCues: next,
+    saveMessage: `${label}完成：${detail}（${undoHint}）`,
+  });
+  return true;
 }
 
 export function updateAiOptimizeModel(providerId: string, model: string) {
@@ -373,7 +429,7 @@ function handleTranscribeEvent(payload: TranscriptionEventPayload) {
       aiOptimizing: false,
       aiOptimizeError: "",
       result,
-      editorCues: editableFromCues(buildCues(result, currentBuildCueOptions())),
+      editorCues: buildEditorCues(result),
     });
     stopListening();
     return;

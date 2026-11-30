@@ -11,6 +11,7 @@ import {
   parseClock,
   type EditableCue,
 } from "@/features/transcription/subtitles";
+import { PlaybackScrubber } from "./subtitle-editor/PlaybackScrubber";
 import {
   BASE_PX_PER_SEC,
   MIN_CUE_MS,
@@ -851,16 +852,13 @@ export function SubtitleEditor({
           <span className="font-mono text-xs tabular-nums text-[var(--color-fg-subtle)]">
             {formatClock(currentMs).replace(/\.\d+$/, "")} / {formatClock(totalMs).replace(/\.\d+$/, "")}
           </span>
-          <input
-            type="range"
-            min={0}
-            max={Math.max(1, totalMs)}
-            step={10}
-            value={clamp(currentMs, 0, Math.max(1, totalMs))}
-            onChange={(event) => seek(Number(event.target.value))}
+          <PlaybackScrubber
+            value={currentMs}
+            max={totalMs}
             disabled={totalMs === 0}
+            onSeek={seek}
+            ariaValueText={`${formatClock(currentMs).replace(/\.\d+$/, "")} / ${formatClock(totalMs).replace(/\.\d+$/, "")}`}
             className="min-w-24 flex-1"
-            aria-label="播放进度"
           />
           <Button
             size="sm"
@@ -915,16 +913,13 @@ export function SubtitleEditor({
           <span className="font-mono text-xs tabular-nums text-[var(--color-fg-subtle)]">
             {formatClock(currentMs)} / {formatClock(totalMs)}
           </span>
-          <input
-            type="range"
-            min={0}
-            max={Math.max(1, totalMs)}
-            step={10}
-            value={clamp(currentMs, 0, Math.max(1, totalMs))}
-            onChange={(event) => seek(Number(event.target.value))}
+          <PlaybackScrubber
+            value={currentMs}
+            max={totalMs}
             disabled={totalMs === 0}
+            onSeek={seek}
+            ariaValueText={`${formatClock(currentMs)} / ${formatClock(totalMs)}`}
             className="min-w-40 flex-1"
-            aria-label="播放进度"
           />
           {headerRight && <div className="flex items-center gap-1.5">{headerRight}</div>}
         </div>

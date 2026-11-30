@@ -5,6 +5,8 @@ import { SubtitleTrackIcon } from "@/components/ui/icons";
 import { EXPORT_FORMATS, type ExportFormat } from "@/features/transcription/subtitles";
 import { cn } from "@/lib/cn";
 
+const MENU_CLOSE_MS = 125;
+
 function formatIcon(format: ExportFormat) {
   const cls = "h-3.5 w-3.5 flex-none";
   switch (format) {
@@ -31,7 +33,17 @@ export function ExportMenuButton({
   formats?: readonly ExportFormat[];
 }) {
   const [open, setOpen] = useState(false);
+  const [rendered, setRendered] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setRendered(false), MENU_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -80,12 +92,23 @@ export function ExportMenuButton({
       >
         <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
         <span>导出</span>
-        <ChevronDown className="h-3 w-3 opacity-80" strokeWidth={1.8} aria-hidden />
+        <ChevronDown
+          className={cn(
+            "h-3 w-3 opacity-80 transition-transform duration-[var(--dur-fast)]",
+            open && "rotate-180",
+          )}
+          strokeWidth={1.8}
+          aria-hidden
+        />
       </Button>
-      {open && (
+      {rendered && (
         <div
           role="menu"
-          className="absolute top-[calc(100%+6px)] right-0 z-[var(--z-popover)] w-44 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1 shadow-[var(--shadow-popover)]"
+          data-state={open ? "open" : "closed"}
+          onAnimationEnd={() => {
+            if (!open) setRendered(false);
+          }}
+          className="dropdown-menu-panel absolute top-[calc(100%+6px)] right-0 z-[var(--z-popover)] w-44 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1 shadow-[var(--shadow-popover)]"
         >
           {items.map((item) => {
             const isDefault = item.key === "srt";

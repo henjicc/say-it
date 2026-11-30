@@ -9,6 +9,7 @@ import { Switch } from "@/components/ui/Switch";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { AiOptimizeButton, SubtitleOptimizeModelRow } from "@/components/transcription/AiOptimizeButton";
 import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
+import { LocalOptimizeButton } from "@/components/transcription/LocalOptimizeButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
 import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoader";
 import { copyText } from "@/lib/clipboard";
@@ -29,6 +30,7 @@ import {
   useFileDrop,
   useFilePick,
 } from "@/features/transcription/filePicker";
+import { applyLocalRulesToPlainText } from "@/features/transcription/localOptimize";
 import {
   DEFAULT_SUBTITLE_MAX_WIDTH,
   editablePlainText,
@@ -42,6 +44,8 @@ import { isVolcengineFileModel, useModelCatalogRevision } from "@/features/asr/m
 import { ModelPicker } from "@/features/models/ModelPicker";
 import { useAsrUsageIssue, useInUsagePage, useOfferedAsrOptions } from "@/features/models/usage";
 import { MeetingPanel } from "@/views/transcription/MeetingPanel";
+import { LocalRulesModal } from "@/views/LocalRulesPanel";
+import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
 import {
   useTranscriptionStore,
@@ -179,14 +183,16 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
     setRuntime,
   } = useTranscriptionStore();
   const { hasApiKey } = useTranscriptionSettings();
+  const localRules = useDictPrefs((state) => state.prefs.localRules);
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
   const running = stage === "uploading" || stage === "recognizing";
   const { pickState, message, loadFileInfo, pickFile } = useFilePick(setSelectedFile, params.model);
   const fileIssue = fileRecognitionIssue(selectedFile, params.model);
   const dragActive = useFileDrop(loadFileInfo);
-  const textResult = useMemo(
-    () => plainText(result, { smartFormat: subtitleFormat.smartFormat, customTerms: currentCustomTerms() }),
-    [result, subtitleFormat.smartFormat],
-  );
+  const textResult = useMemo(() => {
+    const raw = plainText(result, { smartFormat: subtitleFormat.smartFormat, customTerms: currentCustomTerms() });
+    return subtitleFormat.localRulesEnabled ? applyLocalRulesToPlainText(raw, localRules) : raw;
+  }, [result, subtitleFormat.smartFormat, subtitleFormat.localRulesEnabled, localRules]);
 
   const exportFile = async (format: ExportFormat) => {
     const cues = editorCues ?? [];
@@ -245,6 +251,16 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
               </Row>
             </SubRows>
           </Reveal>
+          <Row label="本地规则" hint="与语音输入共用同一套本地规则，转写完成后自动清理语气词、口吃与自定义替换词，零费用且保留时间戳。">
+            <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
+              管理
+            </Button>
+            <Switch
+              checked={subtitleFormat.localRulesEnabled}
+              onChange={(localRulesEnabled) => updateSubtitleFormat({ localRulesEnabled })}
+              label="本地规则"
+            />
+          </Row>
         </Group>
       )}
       <FileCard
@@ -318,7 +334,12 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
             onCuesChange={(next) => setRuntime({ editorCues: next })}
             undoScopeKey={`${selectedFile?.path ?? ""}:${jobId}:subtitles`}
             onPausesDetected={setAudioPauses}
-            headerRight={<AiOptimizeButton />}
+            headerRight={
+              <>
+                <LocalOptimizeButton />
+                <AiOptimizeButton />
+              </>
+            }
             footer={
               <>
                 <Button size="sm" onClick={() => copyText(editablePlainText(editorCues ?? []))}>
@@ -336,6 +357,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
         </section>
       )}
       {result && output === "text" && jobId && <SummarySection key={jobId} jobId={jobId} result={result} summary={summary} />}
+      <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
     </>
   );
 }
