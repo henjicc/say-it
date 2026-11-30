@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ShortcutRecorder } from "./ShortcutRecorder";
-import { isCapturing, type ShortcutCombo } from "./hotkeys";
+import { handleCaptureLockKey, isCapturing, shortcutLabel, type ShortcutCombo } from "./hotkeys";
 
 vi.mock("@/lib/tauri", () => ({
   CMD: { setHotkeyCapturing: "set_hotkey_capturing" },
@@ -11,19 +11,68 @@ vi.mock("@/lib/tauri", () => ({
 
 afterEach(cleanup);
 
-const empty: ShortcutCombo = { keyCode: "", ctrl: false, shift: false, alt: false, meta: false };
+const empty: ShortcutCombo = { keyCode: "", ctrl: false, shift: false, alt: false, meta: false, capsLock: false };
 const saved: ShortcutCombo = { ...empty, keyCode: "CapsLock" };
 
 describe("快捷键设置组件", () => {
-  it("空值可开始录制，组合键只在完整按下后保存", () => {
+  it("空值可开始录制，按住修饰键显示实时预览，完整按下后保存", () => {
     const onChange = vi.fn();
     render(<ShortcutRecorder value={empty} onChange={onChange} />);
     fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
     fireEvent.keyDown(window, { code: "ControlLeft", ctrlKey: true });
     expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByText("Ctrl + …")).toBeVisible();
     fireEvent.keyDown(window, { code: "KeyK", ctrlKey: true });
     expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "KeyK", ctrl: true });
     expect(isCapturing()).toBe(false);
+  });
+
+  it("支持 Caps Lock 作为修饰键录制组合，以及单独轻按录为 Caps Lock", () => {
+    const onChange = vi.fn();
+    render(<ShortcutRecorder value={empty} onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    act(() => handleCaptureLockKey(0x14, true));
+    expect(screen.getByText("Caps Lock + …")).toBeVisible();
+    fireEvent.keyDown(window, { code: "KeyT" });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "KeyT", capsLock: true });
+
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    act(() => handleCaptureLockKey(0x14, true));
+    act(() => handleCaptureLockKey(0x90, true));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "NumLock", capsLock: true });
+
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    act(() => handleCaptureLockKey(0x14, true));
+    act(() => handleCaptureLockKey(0x14, false));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "CapsLock", capsLock: false });
+  });
+
+  it("支持单独录制右 Alt，也支持右 Alt 与其他键组合，按住左 Alt 再按右 Alt 不误录为单键", () => {
+    const onChange = vi.fn();
+    render(<ShortcutRecorder value={empty} onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    fireEvent.keyDown(window, { code: "AltRight", altKey: true });
+    expect(screen.getByText("右 Alt + …")).toBeVisible();
+    fireEvent.keyUp(window, { code: "AltRight", altKey: false });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "AltRight" });
+
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    fireEvent.keyDown(window, { code: "AltLeft", altKey: true });
+    fireEvent.keyDown(window, { code: "AltRight", altKey: true });
+    fireEvent.keyUp(window, { code: "AltRight", altKey: true });
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { code: "KeyD", altKey: true });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "KeyD", alt: true });
+  });
+
+  it("格式化 Caps Lock 组合、标点键和小键盘键名", () => {
+    expect(shortcutLabel({ ...empty, keyCode: "KeyT", capsLock: true })).toBe("Caps Lock + T");
+    expect(shortcutLabel({ ...empty, keyCode: "Minus", ctrl: true })).toBe("Ctrl + -");
+    expect(shortcutLabel({ ...empty, keyCode: "Numpad5", capsLock: true })).toBe("Caps Lock + Num 5");
+    expect(shortcutLabel({ ...empty, keyCode: "NumpadAdd" })).toBe("Num +");
   });
 
   it("右侧按钮重新录制而不清除，Esc 保留原值", () => {

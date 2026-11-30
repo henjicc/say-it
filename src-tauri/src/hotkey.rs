@@ -7,7 +7,7 @@
 //! 低级钩子（`WH_KEYBOARD_LL`）可以捕获任意按键，并在命中目标键时“吞掉”事件，
 //! 这样把 CapsLock 用作语音输入键时不会真的切换大小写。
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -21,8 +21,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU,
-    VK_RMENU, VK_RWIN, VK_SHIFT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, HC_ACTION,
@@ -34,6 +34,7 @@ pub const MOD_CTRL: u8 = 1;
 pub const MOD_SHIFT: u8 = 2;
 pub const MOD_ALT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
+pub const MOD_CAPSLOCK: u8 = 16;
 
 const VK_CAPITAL: u16 = 0x14;
 const VK_NUMLOCK: u16 = 0x90;
@@ -41,6 +42,7 @@ const VK_SCROLL: u16 = 0x91;
 const CONTEXT_DEBUG_VK: u16 = 0x77; // F8
 const CONTEXT_DEBUG_MODS: u8 = MOD_CTRL | MOD_SHIFT;
 const MAX_DICTATION_BINDINGS: usize = 1 + crate::state::MAX_DICTATION_SHORTCUT_PROFILES;
+const MAX_ASSISTANT_BINDINGS: usize = 3;
 /// 远程控制软件（如 UU 远程）同步大小写时会经驱动连发 CapsLock 的按下与抬起，
 /// 不带注入标记、扫描码与真实键盘一致，只有按住时长在 1ms 内；人手按键至少持续数十毫秒。
 /// 快捷键按下后延迟这么久才生效，期间抬起的视为模拟点击：作废触发，不再补发成锁定键切换。
@@ -57,6 +59,31 @@ pub struct HotkeyBinding {
     pub mods: u8,
     pub profile_id: Option<String>,
     pub press_hold_mode: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AssistantHotkeyBinding {
+    pub(crate) action: crate::application::assistant::AssistantAction,
+    pub(crate) vk: u16,
+    pub(crate) mods: u8,
+    pub(crate) press_hold_mode: bool,
+}
+
+fn assistant_slot(action: crate::application::assistant::AssistantAction) -> usize {
+    match action {
+        crate::application::assistant::AssistantAction::TranslateSpeech => 0,
+        crate::application::assistant::AssistantAction::EditSelection => 1,
+        crate::application::assistant::AssistantAction::Ask => 2,
+    }
+}
+
+fn assistant_action_for_slot(slot: usize) -> Option<crate::application::assistant::AssistantAction> {
+    match slot {
+        0 => Some(crate::application::assistant::AssistantAction::TranslateSpeech),
+        1 => Some(crate::application::assistant::AssistantAction::EditSelection),
+        2 => Some(crate::application::assistant::AssistantAction::Ask),
+        _ => None,
+    }
 }
 
 // 固定容量原子槽位由设置写入、低级钩子读取；主快捷键为空时，首槽可直接存放方案快捷键。
@@ -90,17 +117,46 @@ static SUB_TARGET_MODS: AtomicU8 = AtomicU8::new(0);
 static SUB_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static SUB_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static SUB_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
+
+// 智能助手（翻译输入 / 选区编辑 / 语音问答）的固定槽位，统一由低级钩子接管。
+static ASSISTANT_VKS: [AtomicU16; MAX_ASSISTANT_BINDINGS] =
+    [const { AtomicU16::new(0) }; MAX_ASSISTANT_BINDINGS];
+static ASSISTANT_MODS: [AtomicU8; MAX_ASSISTANT_BINDINGS] =
+    [const { AtomicU8::new(0) }; MAX_ASSISTANT_BINDINGS];
+static ASSISTANT_PRESS_HOLD: [AtomicBool; MAX_ASSISTANT_BINDINGS] =
+    [const { AtomicBool::new(false) }; MAX_ASSISTANT_BINDINGS];
+static ASSISTANT_TRIGGERED: [AtomicBool; MAX_ASSISTANT_BINDINGS] =
+    [const { AtomicBool::new(false) }; MAX_ASSISTANT_BINDINGS];
+static ASSISTANT_PRESS_HOLD_STARTED: [AtomicBool; MAX_ASSISTANT_BINDINGS] =
+    [const { AtomicBool::new(false) }; MAX_ASSISTANT_BINDINGS];
+static ASSISTANT_SEQUENCE: [AtomicU32; MAX_ASSISTANT_BINDINGS] =
+    [const { AtomicU32::new(0) }; MAX_ASSISTANT_BINDINGS];
+static ASSISTANT_DOWN_TIME: [AtomicU32; MAX_ASSISTANT_BINDINGS] =
+    [const { AtomicU32::new(0) }; MAX_ASSISTANT_BINDINGS];
+
+// 任意绑定启用了 CapsLock 作为组合修饰键时开启：按下 CapsLock 进入修饰态，
+// 期间若命中 CapsLock+X 组合键则吞掉并不触发单键 CapsLock；若单独抬起则照常触发独立绑定或切换大小写。
+static CAPSLOCK_MOD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPSLOCK_HELD: AtomicBool = AtomicBool::new(false);
+static CAPSLOCK_CHORD_USED: AtomicBool = AtomicBool::new(false);
+static CAPSLOCK_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
+
+// 记录被热键吞掉 KEYDOWN 的非锁定键（256 位无锁位图），确保对应 KEYUP 也被成对吞掉、
+// 即使修饰键先抬起或中途切换了热键也不会向前台软件泄漏孤立按键。
+static SWALLOWED_DOWN_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 static CONTEXT_DEBUG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONTEXT_DEBUG_TRIGGERED: AtomicBool = AtomicBool::new(false);
 
 // 正在“设置快捷键”界面等待用户按键：此时任意锁定键（CapsLock/NumLock/ScrollLock）
 // 一律吞掉、只上报按键，不让它真的切换锁定状态——避免设置过程中意外切换大小写。
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+static CAPTURING_CAPS_HELD: AtomicBool = AtomicBool::new(false);
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 // 钩子回调 → 发送线程的信号通道。钩子回调里只做 send()（极快、非阻塞），
 // 真正的 app.emit 放到独立线程，避免在低级钩子回调里耗时被系统超时卸载。
-static TOGGLE_TX: OnceLock<Mutex<Sender<(HotkeySignal, u32)>>> = OnceLock::new();
+static TOGGLE_TX: OnceLock<Mutex<Sender<(HotkeySignal, u32, bool)>>> = OnceLock::new();
 static PRESS_TX: OnceLock<Mutex<Sender<PressSignal>>> = OnceLock::new();
 static CANCEL_TX: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 
@@ -108,9 +164,24 @@ enum PressSignal {
     Start {
         hotkey: HotkeySignal,
         delay_ms: u32,
+        mask_modifier: bool,
     },
     End {
         hotkey: HotkeySignal,
+    },
+}
+
+enum AssistantSignal {
+    Press {
+        slot: u8,
+        action: crate::application::assistant::AssistantAction,
+        sequence: u32,
+        delay_ms: u32,
+        press_hold: bool,
+        mask_modifier: bool,
+    },
+    Release {
+        action: crate::application::assistant::AssistantAction,
     },
 }
 
@@ -122,8 +193,9 @@ struct HotkeySignal {
 }
 
 static BINDING_PROFILE_IDS: OnceLock<RwLock<Vec<Option<String>>>> = OnceLock::new();
-static SUB_TOGGLE_TX: OnceLock<Mutex<Sender<u32>>> = OnceLock::new();
-static CAPTURE_TX: OnceLock<Mutex<Sender<u16>>> = OnceLock::new();
+static SUB_TOGGLE_TX: OnceLock<Mutex<Sender<(u32, u32, bool)>>> = OnceLock::new();
+static ASSISTANT_TX: OnceLock<Mutex<Sender<AssistantSignal>>> = OnceLock::new();
+static CAPTURE_TX: OnceLock<Mutex<Sender<(u16, bool)>>> = OnceLock::new();
 static CONTEXT_DEBUG_TX: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 static LOCK_KEY_TX: OnceLock<Mutex<Sender<LockKeyCommand>>> = OnceLock::new();
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -156,11 +228,11 @@ pub fn init(app: AppHandle) {
     }
 
     // 发送线程：把钩子信号转成前端事件。
-    let (tx, rx) = channel::<(HotkeySignal, u32)>();
+    let (tx, rx) = channel::<(HotkeySignal, u32, bool)>();
     let _ = TOGGLE_TX.set(Mutex::new(tx));
     std::thread::spawn(move || {
-        while let Ok((signal, delay_ms)) = rx.recv() {
-            emit_toggle(signal, delay_ms);
+        while let Ok((signal, delay_ms, mask_modifier)) = rx.recv() {
+            emit_toggle(signal, delay_ms, mask_modifier);
         }
     });
 
@@ -169,7 +241,11 @@ pub fn init(app: AppHandle) {
     std::thread::spawn(move || {
         while let Ok(signal) = press_rx.recv() {
             match signal {
-                PressSignal::Start { hotkey, delay_ms } => emit_press_start(hotkey, delay_ms),
+                PressSignal::Start {
+                    hotkey,
+                    delay_ms,
+                    mask_modifier,
+                } => emit_press_start(hotkey, delay_ms, mask_modifier),
                 PressSignal::End { hotkey } => emit_press_end(hotkey),
             }
         }
@@ -183,19 +259,44 @@ pub fn init(app: AppHandle) {
         }
     });
 
-    let (sub_tx, sub_rx) = channel::<u32>();
+    let (sub_tx, sub_rx) = channel::<(u32, u32, bool)>();
     let _ = SUB_TOGGLE_TX.set(Mutex::new(sub_tx));
     std::thread::spawn(move || {
-        while let Ok(sequence) = sub_rx.recv() {
-            emit_subtitle_toggle(sequence);
+        while let Ok((sequence, delay_ms, mask_modifier)) = sub_rx.recv() {
+            emit_subtitle_toggle(sequence, delay_ms, mask_modifier);
         }
     });
 
-    let (capture_tx, capture_rx) = channel::<u16>();
+    let (assistant_tx, assistant_rx) = channel::<AssistantSignal>();
+    let _ = ASSISTANT_TX.set(Mutex::new(assistant_tx));
+    std::thread::spawn(move || {
+        while let Ok(signal) = assistant_rx.recv() {
+            match signal {
+                AssistantSignal::Press {
+                    slot,
+                    action,
+                    sequence,
+                    delay_ms,
+                    press_hold,
+                    mask_modifier,
+                } => emit_assistant_press(
+                    slot,
+                    action,
+                    sequence,
+                    delay_ms,
+                    press_hold,
+                    mask_modifier,
+                ),
+                AssistantSignal::Release { action } => emit_assistant_release(action),
+            }
+        }
+    });
+
+    let (capture_tx, capture_rx) = channel::<(u16, bool)>();
     let _ = CAPTURE_TX.set(Mutex::new(capture_tx));
     std::thread::spawn(move || {
-        while let Ok(vk) = capture_rx.recv() {
-            emit_capture_lock_key(vk);
+        while let Ok((vk, down)) = capture_rx.recv() {
+            emit_capture_lock_key(vk, down);
         }
     });
 
@@ -265,18 +366,22 @@ pub fn init(app: AppHandle) {
 }
 
 /// 钩子回调里调用：发一个非阻塞信号给发送线程。
-fn signal_toggle(signal: HotkeySignal, delay_ms: u32) {
+fn signal_toggle(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
     if let Some(lock) = TOGGLE_TX.get() {
         if let Ok(tx) = lock.lock() {
-            let _ = tx.send((signal, delay_ms));
+            let _ = tx.send((signal, delay_ms, mask_modifier));
         }
     }
 }
 
-fn signal_press_start(hotkey: HotkeySignal, delay_ms: u32) {
+fn signal_press_start(hotkey: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
     if let Some(lock) = PRESS_TX.get() {
         if let Ok(tx) = lock.lock() {
-            let _ = tx.send(PressSignal::Start { hotkey, delay_ms });
+            let _ = tx.send(PressSignal::Start {
+                hotkey,
+                delay_ms,
+                mask_modifier,
+            });
         }
     }
 }
@@ -303,10 +408,40 @@ pub fn subtitle_hotkey_registered() -> bool {
     SUB_TARGET_VK.load(Ordering::SeqCst) != 0
 }
 
-fn signal_subtitle_toggle(sequence: u32) {
+fn signal_subtitle_toggle(sequence: u32, delay_ms: u32, mask_modifier: bool) {
     if let Some(lock) = SUB_TOGGLE_TX.get() {
         if let Ok(tx) = lock.lock() {
-            let _ = tx.send(sequence);
+            let _ = tx.send((sequence, delay_ms, mask_modifier));
+        }
+    }
+}
+
+fn signal_assistant_press(
+    slot: usize,
+    action: crate::application::assistant::AssistantAction,
+    sequence: u32,
+    delay_ms: u32,
+    press_hold: bool,
+    mask_modifier: bool,
+) {
+    if let Some(lock) = ASSISTANT_TX.get() {
+        if let Ok(tx) = lock.lock() {
+            let _ = tx.send(AssistantSignal::Press {
+                slot: slot as u8,
+                action,
+                sequence,
+                delay_ms,
+                press_hold,
+                mask_modifier,
+            });
+        }
+    }
+}
+
+fn signal_assistant_release(action: crate::application::assistant::AssistantAction) {
+    if let Some(lock) = ASSISTANT_TX.get() {
+        if let Ok(tx) = lock.lock() {
+            let _ = tx.send(AssistantSignal::Release { action });
         }
     }
 }
@@ -380,6 +515,7 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
             signal_lock_key(LockKeyCommand::ForceOff(binding.vk));
         }
     }
+    refresh_capslock_mod_active();
     crate::dlog!(
         "[hotkey] 已应用 {} 个听写快捷键，generation={generation}",
         bindings.len()
@@ -389,13 +525,15 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
 
 /// 设置实时字幕专用热键（与语音输入完全独立）。
 pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
-    SUB_TARGET_VK.store(vk, Ordering::SeqCst);
+    SUB_TARGET_VK.store(0, Ordering::SeqCst);
     SUB_TARGET_MODS.store(mods, Ordering::SeqCst);
     SUB_TRIGGERED.store(false, Ordering::SeqCst);
     SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+    SUB_TARGET_VK.store(vk, Ordering::SeqCst);
     if is_lock_key(vk) {
         signal_lock_key(LockKeyCommand::ForceOff(vk));
     }
+    refresh_capslock_mod_active();
     Ok(())
 }
 
@@ -405,19 +543,98 @@ pub fn clear_subtitle_hotkey() {
     SUB_TARGET_MODS.store(0, Ordering::SeqCst);
     SUB_TRIGGERED.store(false, Ordering::SeqCst);
     SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+    refresh_capslock_mod_active();
+}
+
+/// 原子替换全部智能助手快捷键（翻译输入 / 选区编辑 / 语音问答）。
+pub(crate) fn set_assistant_hotkeys(bindings: &[AssistantHotkeyBinding]) -> Result<(), String> {
+    for slot in 0..MAX_ASSISTANT_BINDINGS {
+        ASSISTANT_VKS[slot].store(0, Ordering::SeqCst);
+        ASSISTANT_MODS[slot].store(0, Ordering::SeqCst);
+        ASSISTANT_PRESS_HOLD[slot].store(false, Ordering::SeqCst);
+        ASSISTANT_TRIGGERED[slot].store(false, Ordering::SeqCst);
+        ASSISTANT_PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+        ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+    }
+    for binding in bindings {
+        let slot = assistant_slot(binding.action);
+        ASSISTANT_MODS[slot].store(binding.mods, Ordering::SeqCst);
+        ASSISTANT_PRESS_HOLD[slot].store(binding.press_hold_mode, Ordering::SeqCst);
+        ASSISTANT_VKS[slot].store(binding.vk, Ordering::SeqCst);
+        if is_lock_key(binding.vk) && !binding.press_hold_mode {
+            signal_lock_key(LockKeyCommand::ForceOff(binding.vk));
+        }
+    }
+    refresh_capslock_mod_active();
+    crate::dlog!("[hotkey] 已应用 {} 个智能助手快捷键", bindings.len());
+    Ok(())
+}
+
+fn refresh_capslock_mod_active() {
+    let active = (0..MAX_DICTATION_BINDINGS).any(|slot| {
+        TARGET_VKS[slot].load(Ordering::SeqCst) != 0
+            && (TARGET_MODS[slot].load(Ordering::SeqCst) & MOD_CAPSLOCK) != 0
+    }) || (SUB_TARGET_VK.load(Ordering::SeqCst) != 0
+        && (SUB_TARGET_MODS.load(Ordering::SeqCst) & MOD_CAPSLOCK) != 0)
+        || (0..MAX_ASSISTANT_BINDINGS).any(|slot| {
+            ASSISTANT_VKS[slot].load(Ordering::SeqCst) != 0
+                && (ASSISTANT_MODS[slot].load(Ordering::SeqCst) & MOD_CAPSLOCK) != 0
+        });
+    CAPSLOCK_MOD_ACTIVE.store(active, Ordering::SeqCst);
+    if active {
+        signal_lock_key(LockKeyCommand::ForceOff(VK_CAPITAL));
+    } else {
+        CAPSLOCK_HELD.store(false, Ordering::SeqCst);
+        CAPSLOCK_CHORD_USED.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 前端“设置快捷键”界面开始/结束等待按键时调用。开启期间锁定键一律被钩子吞掉，
 /// 只上报按了哪个键，不会真的切换大小写/NumLock/ScrollLock。
 pub fn set_capturing(active: bool) {
     CAPTURING.store(active, Ordering::SeqCst);
+    CAPSLOCK_HELD.store(false, Ordering::SeqCst);
+    CAPSLOCK_CHORD_USED.store(false, Ordering::SeqCst);
+    if !active {
+        CAPTURING_CAPS_HELD.store(false, Ordering::SeqCst);
+    }
+}
+
+fn is_press_hold_vk_triggered(vk: u16) -> bool {
+    (0..MAX_DICTATION_BINDINGS).any(|slot| {
+        TARGET_VKS[slot].load(Ordering::SeqCst) == vk
+            && BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst)
+            && TRIGGERED[slot].load(Ordering::SeqCst)
+    }) || (0..MAX_ASSISTANT_BINDINGS).any(|slot| {
+        ASSISTANT_VKS[slot].load(Ordering::SeqCst) == vk
+            && ASSISTANT_PRESS_HOLD[slot].load(Ordering::SeqCst)
+            && ASSISTANT_TRIGGERED[slot].load(Ordering::SeqCst)
+    })
+}
+
+fn set_swallowed_key(vk: u16) {
+    if vk < 256 {
+        let word = (vk / 64) as usize;
+        let bit = 1u64 << (vk % 64);
+        SWALLOWED_DOWN_KEYS[word].fetch_or(bit, Ordering::SeqCst);
+    }
+}
+
+fn clear_swallowed_key(vk: u16) -> bool {
+    if vk < 256 {
+        let word = (vk / 64) as usize;
+        let bit = 1u64 << (vk % 64);
+        (SWALLOWED_DOWN_KEYS[word].fetch_and(!bit, Ordering::SeqCst) & bit) != 0
+    } else {
+        false
+    }
 }
 
 fn is_lock_key(vk: u16) -> bool {
     vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL
 }
 
-/// 当前锁定键是否已被非长按快捷键（或快捷键录入）接管，需要禁止其切出锁定状态。
+/// 当前锁定键是否已被非长按快捷键（或 CapsLock 修饰模式、快捷键录入）接管，需要禁止其切出锁定状态。
 fn has_suppressed_lock_binding(vk: u16) -> bool {
     if !is_lock_key(vk) {
         return false;
@@ -425,9 +642,18 @@ fn has_suppressed_lock_binding(vk: u16) -> bool {
     if CAPTURING.load(Ordering::SeqCst) || SUB_TARGET_VK.load(Ordering::SeqCst) == vk {
         return true;
     }
-    (0..MAX_DICTATION_BINDINGS).any(|slot| {
+    if vk == VK_CAPITAL && CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst) {
+        return true;
+    }
+    if (0..MAX_DICTATION_BINDINGS).any(|slot| {
         TARGET_VKS[slot].load(Ordering::SeqCst) == vk
             && !BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst)
+    }) {
+        return true;
+    }
+    (0..MAX_ASSISTANT_BINDINGS).any(|slot| {
+        ASSISTANT_VKS[slot].load(Ordering::SeqCst) == vk
+            && !ASSISTANT_PRESS_HOLD[slot].load(Ordering::SeqCst)
     })
 }
 
@@ -493,9 +719,21 @@ fn modifiers_match(mods: u8) -> bool {
     modifiers_match_for_vk(mods, 0)
 }
 
+fn needs_modifier_mask(mods: u8) -> bool {
+    (mods & (MOD_ALT | MOD_WIN)) != 0
+}
+
 fn modifiers_match_for_vk(mods: u8, vk: u16) -> bool {
-    let ctrl = key_down(VK_CONTROL.0);
-    let shift = key_down(VK_SHIFT.0);
+    let ctrl = if vk == VK_RCONTROL.0 {
+        key_down(VK_LCONTROL.0)
+    } else {
+        key_down(VK_CONTROL.0)
+    };
+    let shift = if vk == VK_RSHIFT.0 {
+        key_down(VK_LSHIFT.0)
+    } else {
+        key_down(VK_SHIFT.0)
+    };
     // 单独绑定右 Alt（VK_RMENU）时，按下它自身会让 VK_MENU 为真，只看左 Alt 才不会误判。
     let alt = if vk == VK_RMENU.0 {
         key_down(VK_LMENU.0)
@@ -503,10 +741,16 @@ fn modifiers_match_for_vk(mods: u8, vk: u16) -> bool {
         key_down(VK_MENU.0)
     };
     let win = key_down(VK_LWIN.0) || key_down(VK_RWIN.0);
+    let caps_lock = if vk == VK_CAPITAL {
+        false
+    } else {
+        CAPSLOCK_HELD.load(Ordering::SeqCst)
+    };
     ((mods & MOD_CTRL != 0) == ctrl)
         && ((mods & MOD_SHIFT != 0) == shift)
         && ((mods & MOD_ALT != 0) == alt)
         && ((mods & MOD_WIN != 0) == win)
+        && ((mods & MOD_CAPSLOCK != 0) == caps_lock)
 }
 
 fn profile_for_signal(signal: HotkeySignal) -> Option<Option<String>> {
@@ -528,10 +772,15 @@ fn press_still_current(signal: HotkeySignal) -> bool {
         && PRESS_SEQUENCE[slot].load(Ordering::SeqCst) == signal.sequence
 }
 
-fn emit_toggle(signal: HotkeySignal, delay_ms: u32) {
-    std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+fn emit_toggle(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
+    if delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+    }
     if !press_still_current(signal) {
         return;
+    }
+    if mask_modifier {
+        mask_modifier_release();
     }
     crate::dlog!("[hotkey] 触发 toggle (slot={})", signal.slot);
     if let (Some(app), Some(profile_id)) = (APP.get(), profile_for_signal(signal)) {
@@ -539,13 +788,18 @@ fn emit_toggle(signal: HotkeySignal, delay_ms: u32) {
     }
 }
 
-fn emit_press_start(signal: HotkeySignal, delay_ms: u32) {
-    std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+fn emit_press_start(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
+    if delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+    }
     let slot = signal.slot as usize;
     if !press_still_current(signal) || !TRIGGERED[slot].load(Ordering::SeqCst) {
         return;
     }
     PRESS_HOLD_STARTED[slot].store(true, Ordering::SeqCst);
+    if mask_modifier {
+        mask_modifier_release();
+    }
     crate::dlog!("[hotkey] 触发长按开始 (slot={slot})");
     if let (Some(app), Some(profile_id)) = (APP.get(), profile_for_signal(signal)) {
         crate::application::dictation::request_start_with_profile(app.clone(), profile_id);
@@ -568,14 +822,57 @@ fn emit_cancel() {
     }
 }
 
-fn emit_subtitle_toggle(sequence: u32) {
-    std::thread::sleep(Duration::from_millis(u64::from(MIN_HUMAN_PRESS_MS)));
+fn emit_subtitle_toggle(sequence: u32, delay_ms: u32, mask_modifier: bool) {
+    if delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+    }
     if SUB_SEQUENCE.load(Ordering::SeqCst) != sequence {
         return;
+    }
+    if mask_modifier {
+        mask_modifier_release();
     }
     crate::dlog!("[hotkey] 触发字幕 toggle");
     if let Some(app) = APP.get() {
         crate::application::subtitles::request_toggle(app.clone());
+    }
+}
+
+fn emit_assistant_press(
+    slot: u8,
+    action: crate::application::assistant::AssistantAction,
+    sequence: u32,
+    delay_ms: u32,
+    press_hold: bool,
+    mask_modifier: bool,
+) {
+    if delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
+    }
+    let idx = slot as usize;
+    if idx >= MAX_ASSISTANT_BINDINGS || ASSISTANT_SEQUENCE[idx].load(Ordering::SeqCst) != sequence {
+        return;
+    }
+    if press_hold {
+        if !ASSISTANT_TRIGGERED[idx].load(Ordering::SeqCst) {
+            return;
+        }
+        ASSISTANT_PRESS_HOLD_STARTED[idx].store(true, Ordering::SeqCst);
+    }
+    if mask_modifier {
+        mask_modifier_release();
+    }
+    crate::dlog!("[hotkey] 触发智能助手 {:?} (press_hold={press_hold})", action);
+    if let Some(app) = APP.get() {
+        let target = crate::active_app_context::activation_target();
+        crate::application::assistant::request_shortcut(app.clone(), action, target);
+    }
+}
+
+fn emit_assistant_release(action: crate::application::assistant::AssistantAction) {
+    crate::dlog!("[hotkey] 触发智能助手长按结束 {:?}", action);
+    if let Some(app) = APP.get() {
+        crate::application::assistant::request_shortcut_release(app.clone());
     }
 }
 
@@ -585,17 +882,414 @@ fn emit_context_debug_capture() {
     }
 }
 
-fn emit_capture_lock_key(vk: u16) {
+fn emit_capture_lock_key(vk: u16, down: bool) {
     if let Some(app) = APP.get() {
-        let _ = app.emit("hotkey-capture-lock-key", json!({ "vk": vk }));
+        let _ = app.emit("hotkey-capture-lock-key", json!({ "vk": vk, "down": down }));
     }
 }
 
-fn signal_capture_lock_key(vk: u16) {
+fn signal_capture_lock_key(vk: u16, down: bool) {
     if let Some(lock) = CAPTURE_TX.get() {
         if let Ok(tx) = lock.lock() {
-            let _ = tx.send(vk);
+            let _ = tx.send((vk, down));
         }
+    }
+}
+
+/// 命中 `CapsLock + 某键` 组合后调用：标记本次按住 CapsLock 已作为修饰键消费，
+/// 并取消同一按住周期内尚未触发的独立 CapsLock 绑定。
+fn mark_capslock_chord_used() {
+    CAPSLOCK_CHORD_USED.store(true, Ordering::SeqCst);
+    for slot in 0..MAX_DICTATION_BINDINGS {
+        if TARGET_VKS[slot].load(Ordering::SeqCst) == VK_CAPITAL
+            && !PRESS_HOLD_STARTED[slot].load(Ordering::SeqCst)
+            && TRIGGERED[slot].swap(false, Ordering::SeqCst)
+        {
+            PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+            PRESS_STOPS_ACTIVE[slot].store(false, Ordering::SeqCst);
+        }
+    }
+    if SUB_TARGET_VK.load(Ordering::SeqCst) == VK_CAPITAL
+        && SUB_TRIGGERED.swap(false, Ordering::SeqCst)
+    {
+        SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+    }
+    for slot in 0..MAX_ASSISTANT_BINDINGS {
+        if ASSISTANT_VKS[slot].load(Ordering::SeqCst) == VK_CAPITAL
+            && !ASSISTANT_PRESS_HOLD_STARTED[slot].load(Ordering::SeqCst)
+            && ASSISTANT_TRIGGERED[slot].swap(false, Ordering::SeqCst)
+        {
+            ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// 释放 CapsLock 时，若仍有带 `MOD_CAPSLOCK` 的长按绑定处于按下状态，一并结束。
+fn release_active_capslock_press_hold(generation: u32, now_ms: u32) {
+    for slot in 0..MAX_DICTATION_BINDINGS {
+        if TARGET_VKS[slot].load(Ordering::SeqCst) == 0
+            || (TARGET_MODS[slot].load(Ordering::SeqCst) & MOD_CAPSLOCK) == 0
+            || !BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst)
+            || !TRIGGERED[slot].swap(false, Ordering::SeqCst)
+        {
+            continue;
+        }
+        let target_vk = TARGET_VKS[slot].load(Ordering::SeqCst);
+        let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+        let paired_toggle = (0..MAX_DICTATION_BINDINGS).find(|candidate| {
+            TARGET_VKS[*candidate].load(Ordering::SeqCst) == target_vk
+                && TARGET_MODS[*candidate].load(Ordering::SeqCst) == mods
+                && !BINDING_PRESS_HOLD[*candidate].load(Ordering::SeqCst)
+                && TRIGGERED[*candidate].swap(false, Ordering::SeqCst)
+        });
+        let stops_active = PRESS_STOPS_ACTIVE[slot].swap(false, Ordering::SeqCst);
+        if is_synthetic_tap(PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
+            PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+            PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+            continue;
+        }
+        let press_hold_started = PRESS_HOLD_STARTED[slot].swap(false, Ordering::SeqCst);
+        if stops_active || press_hold_started {
+            signal_press_end(HotkeySignal {
+                slot: slot as u8,
+                generation,
+                sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+            });
+        } else if let Some(toggle_slot) = paired_toggle {
+            let sequence = PRESS_SEQUENCE[toggle_slot]
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            signal_toggle(
+                HotkeySignal {
+                    slot: toggle_slot as u8,
+                    generation,
+                    sequence,
+                },
+                0,
+                needs_modifier_mask(mods),
+            );
+        } else {
+            PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    for slot in 0..MAX_ASSISTANT_BINDINGS {
+        if ASSISTANT_VKS[slot].load(Ordering::SeqCst) == 0
+            || (ASSISTANT_MODS[slot].load(Ordering::SeqCst) & MOD_CAPSLOCK) == 0
+            || !ASSISTANT_PRESS_HOLD[slot].load(Ordering::SeqCst)
+            || !ASSISTANT_TRIGGERED[slot].swap(false, Ordering::SeqCst)
+        {
+            continue;
+        }
+        if ASSISTANT_PRESS_HOLD_STARTED[slot].swap(false, Ordering::SeqCst) {
+            if let Some(action) = assistant_action_for_slot(slot) {
+                signal_assistant_release(action);
+            }
+        } else {
+            ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// 当至少存在一条 `CapsLock + X` 组合绑定时，统一管理物理 CapsLock 的按下/抬起：
+/// - 按住 CapsLock 并配合其他键：充当修饰键，不触发单键 CapsLock，也不切换大小写；
+/// - 单独轻按 CapsLock 并松开：若绑定了独立 CapsLock 快捷键则照常触发，否则补发一次系统切换大小写。
+fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generation: u32) {
+    if is_down {
+        if CAPSLOCK_HELD.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        CAPSLOCK_CHORD_USED.store(false, Ordering::SeqCst);
+        CAPSLOCK_DOWN_TIME.store(now_ms, Ordering::SeqCst);
+
+        // 检查独立 CapsLock 绑定：单击类延迟到松开再触发，长按类延后 260ms 以便留出按组合键的窗口。
+        let mut matching_toggle = None;
+        let mut matching_press_hold = None;
+        for slot in 0..MAX_DICTATION_BINDINGS {
+            if TARGET_VKS[slot].load(Ordering::SeqCst) != VK_CAPITAL {
+                continue;
+            }
+            let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+            if modifiers_match_for_vk(mods, VK_CAPITAL) {
+                if BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst) {
+                    matching_press_hold = Some(slot);
+                } else {
+                    matching_toggle = Some(slot);
+                }
+            }
+        }
+        if let Some(slot) = matching_press_hold {
+            if let Some(toggle_slot) = matching_toggle {
+                TRIGGERED[toggle_slot].store(true, Ordering::SeqCst);
+            }
+            if !TRIGGERED[slot].swap(true, Ordering::SeqCst) {
+                let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+                PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+                PRESS_DOWN_TIME[slot].store(now_ms, Ordering::SeqCst);
+                let sequence = PRESS_SEQUENCE[slot]
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
+                let stops_active = DICTATION_ACTIVE.load(Ordering::SeqCst);
+                PRESS_STOPS_ACTIVE[slot].store(stops_active, Ordering::SeqCst);
+                if !stops_active {
+                    signal_press_start(
+                        HotkeySignal {
+                            slot: slot as u8,
+                            generation,
+                            sequence,
+                        },
+                        PRESS_HOLD_START_MS.load(Ordering::SeqCst),
+                        needs_modifier_mask(mods),
+                    );
+                }
+            }
+        } else if let Some(slot) = matching_toggle {
+            TRIGGERED[slot].store(true, Ordering::SeqCst);
+            PRESS_DOWN_TIME[slot].store(now_ms, Ordering::SeqCst);
+        }
+
+        if SUB_TARGET_VK.load(Ordering::SeqCst) == VK_CAPITAL
+            && modifiers_match_for_vk(SUB_TARGET_MODS.load(Ordering::SeqCst), VK_CAPITAL)
+        {
+            SUB_TRIGGERED.store(true, Ordering::SeqCst);
+            SUB_DOWN_TIME.store(now_ms, Ordering::SeqCst);
+        }
+
+        for slot in 0..MAX_ASSISTANT_BINDINGS {
+            if ASSISTANT_VKS[slot].load(Ordering::SeqCst) != VK_CAPITAL {
+                continue;
+            }
+            let mods = ASSISTANT_MODS[slot].load(Ordering::SeqCst);
+            if !modifiers_match_for_vk(mods, VK_CAPITAL) {
+                continue;
+            }
+            if !ASSISTANT_TRIGGERED[slot].swap(true, Ordering::SeqCst) {
+                ASSISTANT_DOWN_TIME[slot].store(now_ms, Ordering::SeqCst);
+                if ASSISTANT_PRESS_HOLD[slot].load(Ordering::SeqCst) {
+                    ASSISTANT_PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+                    let sequence = ASSISTANT_SEQUENCE[slot]
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1);
+                    if let Some(action) = assistant_action_for_slot(slot) {
+                        signal_assistant_press(
+                            slot,
+                            action,
+                            sequence,
+                            PRESS_HOLD_START_MS.load(Ordering::SeqCst),
+                            true,
+                            needs_modifier_mask(mods),
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if !is_up {
+        return;
+    }
+
+    let was_held = CAPSLOCK_HELD.swap(false, Ordering::SeqCst);
+    let chord_used = CAPSLOCK_CHORD_USED.swap(false, Ordering::SeqCst);
+    release_active_capslock_press_hold(generation, now_ms);
+
+    if chord_used {
+        // 清理尚未触发的独立 CapsLock 标记；若此前已进入独立 CapsLock 长按，则随松手正常结束。
+        mark_capslock_chord_used();
+        CAPSLOCK_CHORD_USED.store(false, Ordering::SeqCst);
+        for slot in 0..MAX_DICTATION_BINDINGS {
+            if TARGET_VKS[slot].load(Ordering::SeqCst) == VK_CAPITAL
+                && BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst)
+                && TRIGGERED[slot].swap(false, Ordering::SeqCst)
+            {
+                let stops_active = PRESS_STOPS_ACTIVE[slot].swap(false, Ordering::SeqCst);
+                let started = PRESS_HOLD_STARTED[slot].swap(false, Ordering::SeqCst);
+                if stops_active || started {
+                    signal_press_end(HotkeySignal {
+                        slot: slot as u8,
+                        generation,
+                        sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+                    });
+                } else {
+                    PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        for slot in 0..MAX_ASSISTANT_BINDINGS {
+            if ASSISTANT_VKS[slot].load(Ordering::SeqCst) == VK_CAPITAL
+                && ASSISTANT_PRESS_HOLD[slot].load(Ordering::SeqCst)
+                && ASSISTANT_TRIGGERED[slot].swap(false, Ordering::SeqCst)
+            {
+                if ASSISTANT_PRESS_HOLD_STARTED[slot].swap(false, Ordering::SeqCst) {
+                    if let Some(action) = assistant_action_for_slot(slot) {
+                        signal_assistant_release(action);
+                    }
+                } else {
+                    ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        signal_lock_key(LockKeyCommand::ForceOff(VK_CAPITAL));
+        return;
+    }
+
+    let mut handled_standalone = false;
+    let mut tapped_system_caps = false;
+    let mut saw_synthetic = false;
+    let mut handled_toggle_slots = [false; MAX_DICTATION_BINDINGS];
+
+    for slot in 0..MAX_DICTATION_BINDINGS {
+        if TARGET_VKS[slot].load(Ordering::SeqCst) != VK_CAPITAL
+            || !BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst)
+            || !TRIGGERED[slot].swap(false, Ordering::SeqCst)
+        {
+            continue;
+        }
+        handled_standalone = true;
+        let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+        let paired_toggle = (0..MAX_DICTATION_BINDINGS).find(|candidate| {
+            TARGET_VKS[*candidate].load(Ordering::SeqCst) == VK_CAPITAL
+                && TARGET_MODS[*candidate].load(Ordering::SeqCst) == mods
+                && !BINDING_PRESS_HOLD[*candidate].load(Ordering::SeqCst)
+                && TRIGGERED[*candidate].swap(false, Ordering::SeqCst)
+        });
+        if let Some(toggle_slot) = paired_toggle {
+            handled_toggle_slots[toggle_slot] = true;
+        }
+        let stops_active = PRESS_STOPS_ACTIVE[slot].swap(false, Ordering::SeqCst);
+        if is_synthetic_tap(PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
+            PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+            PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+            saw_synthetic = true;
+            continue;
+        }
+        let press_hold_started = PRESS_HOLD_STARTED[slot].swap(false, Ordering::SeqCst);
+        if stops_active || press_hold_started {
+            signal_press_end(HotkeySignal {
+                slot: slot as u8,
+                generation,
+                sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+            });
+        } else if let Some(toggle_slot) = paired_toggle {
+            let sequence = PRESS_SEQUENCE[toggle_slot]
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            signal_toggle(
+                HotkeySignal {
+                    slot: toggle_slot as u8,
+                    generation,
+                    sequence,
+                },
+                0,
+                needs_modifier_mask(mods),
+            );
+        } else {
+            PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+            if mods == 0 {
+                signal_lock_key(LockKeyCommand::Tap(VK_CAPITAL));
+                tapped_system_caps = true;
+            }
+        }
+    }
+
+    for slot in 0..MAX_DICTATION_BINDINGS {
+        if TARGET_VKS[slot].load(Ordering::SeqCst) != VK_CAPITAL
+            || BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst)
+            || handled_toggle_slots[slot]
+            || !TRIGGERED[slot].swap(false, Ordering::SeqCst)
+        {
+            continue;
+        }
+        handled_standalone = true;
+        if is_synthetic_tap(PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
+            saw_synthetic = true;
+            continue;
+        }
+        let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+        let sequence = PRESS_SEQUENCE[slot]
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        signal_toggle(
+            HotkeySignal {
+                slot: slot as u8,
+                generation,
+                sequence,
+            },
+            0,
+            needs_modifier_mask(mods),
+        );
+    }
+
+    if SUB_TARGET_VK.load(Ordering::SeqCst) == VK_CAPITAL
+        && SUB_TRIGGERED.swap(false, Ordering::SeqCst)
+    {
+        handled_standalone = true;
+        if is_synthetic_tap(SUB_DOWN_TIME.load(Ordering::SeqCst), now_ms) {
+            saw_synthetic = true;
+        } else {
+            let mods = SUB_TARGET_MODS.load(Ordering::SeqCst);
+            let sequence = SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            signal_subtitle_toggle(sequence, 0, needs_modifier_mask(mods));
+        }
+    }
+
+    for slot in 0..MAX_ASSISTANT_BINDINGS {
+        if ASSISTANT_VKS[slot].load(Ordering::SeqCst) != VK_CAPITAL
+            || !ASSISTANT_TRIGGERED[slot].swap(false, Ordering::SeqCst)
+        {
+            continue;
+        }
+        handled_standalone = true;
+        let mods = ASSISTANT_MODS[slot].load(Ordering::SeqCst);
+        if is_synthetic_tap(ASSISTANT_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
+            ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+            ASSISTANT_PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+            saw_synthetic = true;
+            continue;
+        }
+        if ASSISTANT_PRESS_HOLD[slot].load(Ordering::SeqCst) {
+            if ASSISTANT_PRESS_HOLD_STARTED[slot].swap(false, Ordering::SeqCst) {
+                if let Some(action) = assistant_action_for_slot(slot) {
+                    signal_assistant_release(action);
+                }
+            } else {
+                ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+                if mods == 0 {
+                    signal_lock_key(LockKeyCommand::Tap(VK_CAPITAL));
+                    tapped_system_caps = true;
+                }
+            }
+        } else if let Some(action) = assistant_action_for_slot(slot) {
+            let sequence = ASSISTANT_SEQUENCE[slot]
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            signal_assistant_press(
+                slot,
+                action,
+                sequence,
+                0,
+                false,
+                needs_modifier_mask(mods),
+            );
+        }
+    }
+
+    if saw_synthetic {
+        signal_lock_key(LockKeyCommand::LogBlocked("synthetic", VK_CAPITAL));
+    }
+
+    if !handled_standalone
+        && was_held
+        && !is_synthetic_tap(CAPSLOCK_DOWN_TIME.load(Ordering::SeqCst), now_ms)
+        && !modifier_held()
+    {
+        // 未绑定独立 CapsLock 快捷键时，单独短按仍保留系统原本的大小写切换。
+        signal_lock_key(LockKeyCommand::Tap(VK_CAPITAL));
+        tapped_system_caps = true;
+    }
+
+    if !tapped_system_caps {
+        signal_lock_key(LockKeyCommand::ForceOff(VK_CAPITAL));
     }
 }
 
@@ -628,15 +1322,31 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
-        // 正在设置快捷键：锁定键一律吞掉、只上报，不让它真的切换大小写等状态，
-        // 避免用户拿 CapsLock 之类的锁定键绑定快捷键时意外触发/卡死锁定状态。
-        if CAPTURING.load(Ordering::SeqCst) && is_lock_key(vk) {
-            if is_down {
-                signal_capture_lock_key(vk);
-            } else if is_up {
-                signal_lock_key(LockKeyCommand::ForceOff(vk));
+        // 正在设置快捷键：锁定键一律吞掉并上报按下/松开（支持 CapsLock 组合录制），
+        // 其余按键直接透传给前端录制器，避免录制过程中误触已绑定的全局热键。
+        if CAPTURING.load(Ordering::SeqCst) {
+            if is_lock_key(vk) {
+                if vk == VK_CAPITAL {
+                    if is_down {
+                        if !CAPTURING_CAPS_HELD.swap(true, Ordering::SeqCst) {
+                            signal_capture_lock_key(vk, true);
+                        }
+                    } else if is_up {
+                        CAPTURING_CAPS_HELD.store(false, Ordering::SeqCst);
+                        signal_capture_lock_key(vk, false);
+                        signal_lock_key(LockKeyCommand::ForceOff(vk));
+                    }
+                } else if is_down {
+                    signal_capture_lock_key(vk, true);
+                } else if is_up {
+                    signal_lock_key(LockKeyCommand::ForceOff(vk));
+                }
+                return LRESULT(1);
             }
-            return LRESULT(1);
+            if is_up && clear_swallowed_key(vk) {
+                return LRESULT(1);
+            }
+            return CallNextHookEx(None, code, wparam, lparam);
         }
 
         if vk == VK_ESCAPE {
@@ -665,8 +1375,16 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
         let now_ms = hook_now_ms();
         let generation = HOTKEY_GENERATION.load(Ordering::SeqCst);
+
+        // CapsLock 修饰键总控分支：独立接管物理 CapsLock 的按下/抬起与组合共存。
+        if vk == VK_CAPITAL && CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst) {
+            handle_capslock_modifier_key(is_down, is_up, now_ms, generation);
+            return LRESULT(1);
+        }
+
         let mut matched_lock_key = false;
         let mut suppressed_lock_key = false;
+        let mut swallowed_current = false;
         let mut matching_toggle = None;
         let mut matching_press_hold = None;
         for slot in 0..MAX_DICTATION_BINDINGS {
@@ -690,6 +1408,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
         if is_down {
             if let Some(slot) = matching_press_hold {
+                let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+                if (mods & MOD_CAPSLOCK) != 0 {
+                    mark_capslock_chord_used();
+                }
                 if let Some(toggle_slot) = matching_toggle {
                     // 同一组合的短按与长按共存时，短按延迟到释放再触发。
                     TRIGGERED[toggle_slot].store(true, Ordering::SeqCst);
@@ -710,10 +1432,16 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                                 sequence,
                             },
                             PRESS_HOLD_START_MS.load(Ordering::SeqCst),
+                            needs_modifier_mask(mods),
                         );
                     }
                 }
+                swallowed_current = true;
             } else if let Some(slot) = matching_toggle {
+                let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+                if (mods & MOD_CAPSLOCK) != 0 {
+                    mark_capslock_chord_used();
+                }
                 if !TRIGGERED[slot].swap(true, Ordering::SeqCst) {
                     PRESS_DOWN_TIME[slot].store(now_ms, Ordering::SeqCst);
                     let sequence = PRESS_SEQUENCE[slot]
@@ -726,8 +1454,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                             sequence,
                         },
                         MIN_HUMAN_PRESS_MS,
+                        needs_modifier_mask(mods),
                     );
                 }
+                swallowed_current = true;
             }
         } else if is_up {
             let mut handled_toggle_slots = [false; MAX_DICTATION_BINDINGS];
@@ -739,6 +1469,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 {
                     continue;
                 }
+                swallowed_current = true;
                 let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
                 let paired_toggle = (0..MAX_DICTATION_BINDINGS).find(|candidate| {
                     TARGET_VKS[*candidate].load(Ordering::SeqCst) == vk
@@ -774,9 +1505,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                             sequence,
                         },
                         0,
+                        needs_modifier_mask(mods),
                     );
-                } else if is_lock_key(vk) {
-                    // 纯长按模式下的真实短按：保留锁定键原有功能，异步补发避免在钩子里重入。
+                } else if is_lock_key(vk) && mods == 0 {
+                    // 无修饰键纯长按模式下的真实短按：保留锁定键原有功能，异步补发避免在钩子里重入。
                     signal_lock_key(LockKeyCommand::Tap(vk));
                 }
             }
@@ -785,22 +1517,28 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     && !BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst)
                     && !handled_toggle_slots[slot]
                     && TRIGGERED[slot].swap(false, Ordering::SeqCst)
-                    && is_synthetic_tap(PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms)
                 {
-                    PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
-                    saw_synthetic_lock |= is_lock_key(vk);
+                    swallowed_current = true;
+                    if is_synthetic_tap(PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
+                        PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+                        saw_synthetic_lock |= is_lock_key(vk);
+                    }
                 }
             }
             if saw_synthetic_lock {
                 signal_lock_key(LockKeyCommand::LogBlocked("synthetic", vk));
             }
-            if suppressed_lock_key {
-                // 若此前被管理员窗口或外部途径意外打开了大写锁定，释放时自动归零。
-                signal_lock_key(LockKeyCommand::ForceOff(vk));
-            }
         }
-        if matched_lock_key {
-            // 非长按模式吞掉锁定键；纯长按模式真实短按释放时已异步补发一次系统点击。
+        if swallowed_current {
+            if is_lock_key(vk) {
+                if is_up && suppressed_lock_key {
+                    signal_lock_key(LockKeyCommand::ForceOff(vk));
+                }
+            } else if is_down {
+                set_swallowed_key(vk);
+            } else if is_up {
+                clear_swallowed_key(vk);
+            }
             return LRESULT(1);
         }
 
@@ -808,19 +1546,31 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         if sub_target != 0 && vk == sub_target {
             let sub_mods = SUB_TARGET_MODS.load(Ordering::SeqCst);
             let lock = is_lock_key(sub_target);
+            if lock {
+                matched_lock_key = true;
+                suppressed_lock_key = true;
+            }
             if is_down {
-                if modifiers_match(sub_mods) && !SUB_TRIGGERED.swap(true, Ordering::SeqCst) {
-                    SUB_DOWN_TIME.store(now_ms, Ordering::SeqCst);
-                    let sequence = SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-                    signal_subtitle_toggle(sequence);
-                }
-                if lock {
+                if modifiers_match_for_vk(sub_mods, vk) {
+                    if (sub_mods & MOD_CAPSLOCK) != 0 {
+                        mark_capslock_chord_used();
+                    }
+                    if !SUB_TRIGGERED.swap(true, Ordering::SeqCst) {
+                        SUB_DOWN_TIME.store(now_ms, Ordering::SeqCst);
+                        let sequence = SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                        signal_subtitle_toggle(
+                            sequence,
+                            MIN_HUMAN_PRESS_MS,
+                            needs_modifier_mask(sub_mods),
+                        );
+                    }
+                    if !lock {
+                        set_swallowed_key(vk);
+                    }
                     return LRESULT(1);
                 }
-            } else if is_up {
-                if SUB_TRIGGERED.swap(false, Ordering::SeqCst)
-                    && is_synthetic_tap(SUB_DOWN_TIME.load(Ordering::SeqCst), now_ms)
-                {
+            } else if is_up && SUB_TRIGGERED.swap(false, Ordering::SeqCst) {
+                if is_synthetic_tap(SUB_DOWN_TIME.load(Ordering::SeqCst), now_ms) {
                     SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst);
                     if lock {
                         signal_lock_key(LockKeyCommand::LogBlocked("subtitle-synthetic", vk));
@@ -828,8 +1578,106 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 }
                 if lock {
                     signal_lock_key(LockKeyCommand::ForceOff(vk));
+                } else {
+                    clear_swallowed_key(vk);
+                }
+                return LRESULT(1);
+            }
+        }
+
+        // 智能助手快捷键（翻译输入 / 选区编辑 / 语音问答），统一由低级钩子接管。
+        for slot in 0..MAX_ASSISTANT_BINDINGS {
+            let target = ASSISTANT_VKS[slot].load(Ordering::SeqCst);
+            if target == 0 || target != vk {
+                continue;
+            }
+            let press_hold = ASSISTANT_PRESS_HOLD[slot].load(Ordering::SeqCst);
+            let lock = is_lock_key(target);
+            if lock {
+                matched_lock_key = true;
+                suppressed_lock_key |= !press_hold;
+            }
+            let mods = ASSISTANT_MODS[slot].load(Ordering::SeqCst);
+            if is_down {
+                if modifiers_match_for_vk(mods, vk) {
+                    if (mods & MOD_CAPSLOCK) != 0 {
+                        mark_capslock_chord_used();
+                    }
+                    if !ASSISTANT_TRIGGERED[slot].swap(true, Ordering::SeqCst) {
+                        ASSISTANT_DOWN_TIME[slot].store(now_ms, Ordering::SeqCst);
+                        ASSISTANT_PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+                        let sequence = ASSISTANT_SEQUENCE[slot]
+                            .fetch_add(1, Ordering::SeqCst)
+                            .wrapping_add(1);
+                        if let Some(action) = assistant_action_for_slot(slot) {
+                            signal_assistant_press(
+                                slot,
+                                action,
+                                sequence,
+                                if press_hold && lock {
+                                    PRESS_HOLD_START_MS.load(Ordering::SeqCst)
+                                } else {
+                                    MIN_HUMAN_PRESS_MS
+                                },
+                                press_hold,
+                                needs_modifier_mask(mods),
+                            );
+                        }
+                    }
+                    if !lock {
+                        set_swallowed_key(vk);
+                    }
                     return LRESULT(1);
                 }
+            } else if is_up && ASSISTANT_TRIGGERED[slot].swap(false, Ordering::SeqCst) {
+                let synthetic =
+                    is_synthetic_tap(ASSISTANT_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms);
+                if synthetic {
+                    ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+                    ASSISTANT_PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+                    if lock {
+                        signal_lock_key(LockKeyCommand::LogBlocked("assistant-synthetic", vk));
+                    }
+                } else if press_hold {
+                    if ASSISTANT_PRESS_HOLD_STARTED[slot].swap(false, Ordering::SeqCst) {
+                        if let Some(action) = assistant_action_for_slot(slot) {
+                            signal_assistant_release(action);
+                        }
+                    } else {
+                        ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
+                        if lock && mods == 0 {
+                            signal_lock_key(LockKeyCommand::Tap(vk));
+                        }
+                    }
+                }
+                if lock && suppressed_lock_key {
+                    signal_lock_key(LockKeyCommand::ForceOff(vk));
+                }
+                if !lock {
+                    clear_swallowed_key(vk);
+                }
+                return LRESULT(1);
+            }
+        }
+
+        // 所有子系统都检查完后，若该锁定键已被任意绑定接管但本次修饰键未命中，仍需吞掉以防切换锁定状态。
+        if matched_lock_key {
+            if is_up && suppressed_lock_key {
+                signal_lock_key(LockKeyCommand::ForceOff(vk));
+            }
+            return LRESULT(1);
+        }
+
+        // 未命中新热键：若当前键正处于长按录音中（例如用户先松开了修饰键），继续吞掉自动连发避免漏字；
+        // 否则按下时清掉可能因 UAC/锁屏残留的吞键标记，抬起时成对吞掉先前吞过的按键。
+        if !is_lock_key(vk) {
+            if is_down {
+                if is_press_hold_vk_triggered(vk) {
+                    return LRESULT(1);
+                }
+                clear_swallowed_key(vk);
+            } else if is_up && clear_swallowed_key(vk) {
+                return LRESULT(1);
             }
         }
     }
@@ -852,6 +1700,13 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
             return Some(bytes[0] as u16); // '0'(0x30)..'9'(0x39)
         }
     }
+    // 小键盘数字 Numpad0..Numpad9
+    if let Some(rest) = code.strip_prefix("Numpad") {
+        let bytes = rest.as_bytes();
+        if bytes.len() == 1 && bytes[0].is_ascii_digit() {
+            return Some(0x60 + u16::from(bytes[0] - b'0'));
+        }
+    }
     // 功能键 F1..F24
     if let Some(rest) = code.strip_prefix('F') {
         if let Ok(n) = rest.parse::<u16>() {
@@ -863,6 +1718,8 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
     let vk = match code {
         "CapsLock" => 0x14,
         "AltRight" => VK_RMENU.0,
+        "ControlRight" => VK_RCONTROL.0,
+        "ShiftRight" => VK_RSHIFT.0,
         "Space" => 0x20,
         "Enter" => 0x0D,
         "Tab" => 0x09,
@@ -892,6 +1749,11 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         "ScrollLock" => 0x91,
         "Pause" => 0x13,
         "PrintScreen" => 0x2C,
+        "NumpadMultiply" => 0x6A,
+        "NumpadAdd" => 0x6B,
+        "NumpadSubtract" => 0x6D,
+        "NumpadDecimal" => 0x6E,
+        "NumpadDivide" => 0x6F,
         _ => return None,
     };
     Some(vk)
@@ -904,10 +1766,17 @@ mod tests {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn code_to_vk_maps_onboarding_presets() {
+    fn code_to_vk_maps_onboarding_presets_and_extended_keys() {
         assert_eq!(code_to_vk("CapsLock"), Some(0x14));
         assert_eq!(code_to_vk("AltRight"), Some(VK_RMENU.0));
+        assert_eq!(code_to_vk("ControlRight"), Some(VK_RCONTROL.0));
+        assert_eq!(code_to_vk("ShiftRight"), Some(VK_RSHIFT.0));
         assert_eq!(code_to_vk("F8"), Some(0x77));
+        assert_eq!(code_to_vk("Numpad0"), Some(0x60));
+        assert_eq!(code_to_vk("Numpad9"), Some(0x69));
+        assert_eq!(code_to_vk("NumpadAdd"), Some(0x6B));
+        assert_eq!(code_to_vk("NumpadDecimal"), Some(0x6E));
+        assert_eq!(code_to_vk("NumpadDivide"), Some(0x6F));
     }
 
     #[test]
@@ -989,6 +1858,58 @@ mod tests {
         assert!(!should_swallow_injected_key(0x41, 0));
 
         set_hotkeys(&[]).unwrap();
+        set_assistant_hotkeys(&[]).unwrap();
         assert!(!should_swallow_injected_key(VK_CAPITAL, 0));
+    }
+
+    #[test]
+    fn capslock_modifier_tracks_active_state_and_cancels_pending_standalone() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        set_capturing(false);
+        clear_subtitle_hotkey();
+        set_hotkeys(&[]).unwrap();
+        set_assistant_hotkeys(&[]).unwrap();
+        assert!(!CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst));
+
+        // 绑定独立 CapsLock 听写 + CapsLock+T 智能助手翻译。
+        set_hotkeys(&[HotkeyBinding {
+            vk: VK_CAPITAL,
+            mods: 0,
+            profile_id: None,
+            press_hold_mode: false,
+        }])
+        .unwrap();
+        set_assistant_hotkeys(&[AssistantHotkeyBinding {
+            action: crate::application::assistant::AssistantAction::TranslateSpeech,
+            vk: u16::from(b'T'),
+            mods: MOD_CAPSLOCK,
+            press_hold_mode: false,
+        }])
+        .unwrap();
+        assert!(CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst));
+        assert!(should_swallow_injected_key(VK_CAPITAL, 0));
+
+        // 模拟按下 CapsLock 后命中 CapsLock+T：独立 CapsLock 绑定必须被取消。
+        TRIGGERED[0].store(true, Ordering::SeqCst);
+        let seq_before = PRESS_SEQUENCE[0].load(Ordering::SeqCst);
+        mark_capslock_chord_used();
+        assert!(CAPSLOCK_CHORD_USED.load(Ordering::SeqCst));
+        assert!(!TRIGGERED[0].load(Ordering::SeqCst));
+        assert_ne!(PRESS_SEQUENCE[0].load(Ordering::SeqCst), seq_before);
+
+        // 清除所有 MOD_CAPSLOCK 绑定后自动退出 CapsLock 修饰模式。
+        set_assistant_hotkeys(&[]).unwrap();
+        assert!(!CAPSLOCK_MOD_ACTIVE.load(Ordering::SeqCst));
+        set_hotkeys(&[]).unwrap();
+    }
+
+    #[test]
+    fn swallowed_key_bitmap_pairs_down_and_up() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_swallowed_key(0x54);
+        assert!(!clear_swallowed_key(0x54));
+        set_swallowed_key(0x54);
+        assert!(clear_swallowed_key(0x54));
+        assert!(!clear_swallowed_key(0x54));
     }
 }

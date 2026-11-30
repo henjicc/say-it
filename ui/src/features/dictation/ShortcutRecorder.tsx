@@ -19,6 +19,7 @@ interface ShortcutRecorderProps {
 
 export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel = "快捷键" }: ShortcutRecorderProps) {
   const [capturing, setCapturing] = useState(false);
+  const [preview, setPreview] = useState("");
   const cancelRef = useRef<(() => void) | null>(null);
 
   useEffect(() => () => cancelRef.current?.(), []);
@@ -38,16 +39,20 @@ export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel
       return;
     }
     setCapturing(true);
+    setPreview("");
     cancelRef.current = beginShortcutCapture(
       async (shortcut) => {
         cancelRef.current = null;
         setCapturing(false);
+        setPreview("");
         await onChange(shortcut);
       },
       () => {
         cancelRef.current = null;
         setCapturing(false);
+        setPreview("");
       },
+      (nextPreview) => setPreview(nextPreview),
     );
   };
 
@@ -68,19 +73,19 @@ export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel
     >
       <Button
         disabled={disabled}
-        aria-label={`${ariaLabel}：${capturing ? "请按下按键，Esc 取消" : label || "点击设置"}`}
+        aria-label={`${ariaLabel}：${capturing ? preview || "请按下按键，Esc 取消" : label || "点击设置"}`}
         aria-pressed={capturing}
         data-empty={!capturing && !label ? "" : undefined}
         onClick={() => { if (!capturing) toggleCapture(); }}
         className={cn(
           "ui-value-control w-full justify-start text-left",
           (label || capturing) && "pr-10",
-          capturing && "border-[var(--accent-ring)]",
+          capturing && "border-[var(--accent-ring)] text-[var(--color-accent-text)]",
           !capturing && !label && "text-[var(--color-fg-subtle)]",
         )}
       >
         <span className="truncate" aria-live="polite">
-          {capturing ? "请按下按键…" : label || "点击设置"}
+          {capturing ? preview || "请按下按键…" : label || "点击设置"}
         </span>
       </Button>
       {(capturing || label) && (

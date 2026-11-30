@@ -13,6 +13,7 @@ import {
   type ShortcutBindingItem,
 } from "@/features/hotkeys/catalog";
 import { reportShortcutConflict } from "@/features/hotkeys/conflictFeedback";
+import { isWindows } from "@/lib/platform";
 import { fetchQuery, useCachedQuery } from "@/hooks/useCachedQuery";
 
 /** 一个快捷键：这里改和在功能页里改是同一份，改完各处一起更新。 */
@@ -40,7 +41,7 @@ function BindingRow({ item }: { item: ShortcutBindingItem }) {
       message={message && <span role="alert" className="text-[var(--color-err)]">{message}</span>}
     >
       <div className="flex items-center gap-2">
-        {item.keyCode && (
+        {item.keyCode && item.triggerModeEditable && (
           <Select
             className="w-24"
             aria-label={`${item.name}的触发方式`}
@@ -51,6 +52,9 @@ function BindingRow({ item }: { item: ShortcutBindingItem }) {
             <option value="toggle">按一下</option>
             <option value="pressHold">按住</option>
           </Select>
+        )}
+        {item.keyCode && !item.triggerModeEditable && (
+          <span className="w-24 text-right text-[12px] text-[var(--color-fg-subtle)]">按一下</span>
         )}
         <div className={ROW_CONTROL_W}>
           <ShortcutRecorder
@@ -89,8 +93,16 @@ export function SettingsKeyBindingsPanel() {
 
   return (
     <InspectorBody>
-      {groups.filter((group) => group.items.length > 0).map((group) => (
-        <Group key={group.title} title={group.title}>
+      {groups.filter((group) => group.items.length > 0).map((group, index) => (
+        <Group
+          key={group.title}
+          title={group.title}
+          description={index === 0
+            ? (isWindows
+              ? "支持单键、组合键、右 Alt/Ctrl/Shift、小键盘以及 Caps Lock + 任意键；点击录入，Esc 取消，Delete 清除。"
+              : "支持单键与组合键；点击录入，Esc 取消，Delete 清除。")
+            : undefined}
+        >
           {group.items.map((item) => <BindingRow key={shortcutTargetKey(item.target)} item={item} />)}
         </Group>
       ))}

@@ -14,6 +14,7 @@ pub const MOD_CTRL: u8 = 1;
 pub const MOD_SHIFT: u8 = 2;
 pub const MOD_ALT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
+pub const MOD_CAPSLOCK: u8 = 16;
 #[cfg(target_os = "macos")]
 pub const VK_FN: u16 = 0x100;
 #[cfg(target_os = "macos")]
@@ -184,6 +185,9 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
     #[cfg(target_os = "macos")]
     let mut fn_binding = None;
     for binding in bindings {
+        if binding.mods & MOD_CAPSLOCK != 0 {
+            return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
+        }
         #[cfg(target_os = "macos")]
         if binding.vk == 0x14 {
             if binding.press_hold_mode {
@@ -384,6 +388,9 @@ fn register_subtitle_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), Str
 }
 
 pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
+    if mods & MOD_CAPSLOCK != 0 {
+        return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
+    }
     let app = APP
         .get()
         .ok_or_else(|| "全局快捷键尚未初始化".to_string())?;
@@ -471,6 +478,17 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         "PageDown" => Some(0x22),
         "Pause" => Some(0x13),
         "PrintScreen" => Some(0x2c),
+        "NumpadMultiply" => Some(0x6a),
+        "NumpadAdd" => Some(0x6b),
+        "NumpadSubtract" => Some(0x6d),
+        "NumpadDecimal" => Some(0x6e),
+        "NumpadDivide" => Some(0x6f),
+        value if value.len() == 7 && value.starts_with("Numpad") => value
+            .as_bytes()
+            .get(6)
+            .copied()
+            .filter(|byte| byte.is_ascii_digit())
+            .map(|byte| 0x60 + u16::from(byte - b'0')),
         value if value.len() == 4 && value.starts_with("Key") => {
             value.as_bytes().get(3).copied().map(u16::from)
         }
@@ -750,6 +768,9 @@ fn macos_modifiers(flags: u64) -> u8 {
 }
 
 fn shortcut_string(vk: u16, mods: u8) -> Option<String> {
+    if mods & MOD_CAPSLOCK != 0 {
+        return None;
+    }
     let mut parts = Vec::new();
     if mods & MOD_CTRL != 0 {
         parts.push("Control".to_string());
@@ -792,6 +813,12 @@ fn shortcut_string(vk: u16, mods: u8) -> Option<String> {
         0x22 => "PageDown".to_string(),
         0x13 => "Pause".to_string(),
         0x2c => "PrintScreen".to_string(),
+        0x60..=0x69 => format!("Numpad{}", vk - 0x60),
+        0x6a => "NumpadMultiply".to_string(),
+        0x6b => "NumpadAdd".to_string(),
+        0x6d => "NumpadSubtract".to_string(),
+        0x6e => "NumpadDecimal".to_string(),
+        0x6f => "NumpadDivide".to_string(),
         0x41..=0x5a => char::from_u32(u32::from(vk))?.to_string(),
         0x30..=0x39 => char::from_u32(u32::from(vk))?.to_string(),
         0x70..=0x83 => format!("F{}", vk - 0x70 + 1),

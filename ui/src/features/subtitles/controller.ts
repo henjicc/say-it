@@ -2,25 +2,23 @@ import { CMD, cmd, cmdSilent } from "@/lib/tauri";
 import { useSubtitleStore, type SubtitlePrefs } from "@/store/useSubtitleStore";
 import {
   configureSubtitleHotkeys,
-  startSubtitleShortcutCapture,
+  setSubtitleShortcut,
   clearSubtitleShortcut,
   isSubtitleCapturing,
   loadSubtitleShortcut,
   installSubtitleFocusHotkeyFallback,
   handleForwardedSubtitleKeydown,
   handleForwardedSubtitleKeyup,
-  handleSubtitleCaptureLockKey,
 } from "./hotkeys";
 
 export {
-  startSubtitleShortcutCapture,
+  setSubtitleShortcut,
   clearSubtitleShortcut,
   isSubtitleCapturing,
   loadSubtitleShortcut,
   installSubtitleFocusHotkeyFallback,
   handleForwardedSubtitleKeydown,
   handleForwardedSubtitleKeyup,
-  handleSubtitleCaptureLockKey,
 } from "./hotkeys";
 
 export interface SubtitleRuntimeSnapshot {

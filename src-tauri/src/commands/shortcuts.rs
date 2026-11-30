@@ -26,6 +26,8 @@ pub(crate) struct ShortcutBindingInput {
     pub(crate) shift: bool,
     pub(crate) alt: bool,
     pub(crate) meta: bool,
+    #[serde(default)]
+    pub(crate) caps_lock: bool,
     pub(crate) trigger_mode: ShortcutTriggerMode,
 }
 
@@ -41,6 +43,7 @@ pub(crate) struct ShortcutBindingItem {
     pub(crate) shift: bool,
     pub(crate) alt: bool,
     pub(crate) meta: bool,
+    pub(crate) caps_lock: bool,
     pub(crate) trigger_mode: ShortcutTriggerMode,
     pub(crate) trigger_mode_editable: bool,
     /// 这条绑定当前没能真正注册进系统时的原因；正常时为 None。
@@ -93,6 +96,7 @@ pub(crate) fn update_shortcut_binding(
             shortcut.shift = binding.shift;
             shortcut.alt = binding.alt;
             shortcut.meta = binding.meta;
+            shortcut.caps_lock = binding.caps_lock;
             shortcut.trigger_mode = binding.trigger_mode;
             Ok(())
         });
@@ -288,6 +292,7 @@ fn apply_binding_update(
             dictation.shift = binding.shift;
             dictation.alt = binding.alt;
             dictation.meta = binding.meta;
+            dictation.caps_lock = binding.caps_lock;
             dictation.press_hold_mode = binding.trigger_mode == ShortcutTriggerMode::PressHold;
         }
         ShortcutTarget::DictationProfile { profile_id } => {
@@ -301,6 +306,7 @@ fn apply_binding_update(
             profile.shift = binding.shift;
             profile.alt = binding.alt;
             profile.meta = binding.meta;
+            profile.caps_lock = binding.caps_lock;
             profile.trigger_mode = binding.trigger_mode;
         }
         ShortcutTarget::Subtitles => {
@@ -312,6 +318,7 @@ fn apply_binding_update(
             subtitle.shift = binding.shift;
             subtitle.alt = binding.alt;
             subtitle.meta = binding.meta;
+            subtitle.caps_lock = binding.caps_lock;
         }
         ShortcutTarget::Assistant { .. } => return Err("智能助手快捷键应由专用事务更新".into()),
     }
@@ -330,6 +337,7 @@ fn clear_binding(
             &mut dictation.shift,
             &mut dictation.alt,
             &mut dictation.meta,
+            &mut dictation.caps_lock,
         ),
         ShortcutTarget::DictationProfile { profile_id } => {
             let profile = dictation
@@ -343,6 +351,7 @@ fn clear_binding(
                 &mut profile.shift,
                 &mut profile.alt,
                 &mut profile.meta,
+                &mut profile.caps_lock,
             );
             profile.enabled = false;
         }
@@ -352,6 +361,7 @@ fn clear_binding(
             &mut subtitle.shift,
             &mut subtitle.alt,
             &mut subtitle.meta,
+            &mut subtitle.caps_lock,
         ),
         ShortcutTarget::Assistant { .. } => return Err("智能助手快捷键应由专用事务清除".into()),
     }
@@ -364,12 +374,14 @@ fn clear_combo(
     shift: &mut bool,
     alt: &mut bool,
     meta: &mut bool,
+    caps_lock: &mut bool,
 ) {
     key_code.clear();
     *ctrl = false;
     *shift = false;
     *alt = false;
     *meta = false;
+    *caps_lock = false;
 }
 
 pub(crate) fn validate_shortcut_settings(
@@ -497,6 +509,29 @@ fn validate_reserved_shortcut(vk: u16, mods: u8, owner: &str) -> Result<(), Stri
             "{owner}不能使用当前软件上下文调试快捷键 Ctrl+Shift+F8"
         ));
     }
+    #[cfg(windows)]
+    {
+        if vk == u16::from(b'L') && mods == hotkey::MOD_WIN {
+            return Err(format!(
+                "{owner}不能使用系统锁屏快捷键 Win+L，请更换其他组合"
+            ));
+        }
+        if vk == 0x2e
+            && (mods & (hotkey::MOD_CTRL | hotkey::MOD_ALT))
+                == (hotkey::MOD_CTRL | hotkey::MOD_ALT)
+        {
+            return Err(format!(
+                "{owner}不能使用系统安全快捷键 Ctrl+Alt+Delete，请更换其他组合"
+            ));
+        }
+    }
+    if vk == 0x14 && (mods & hotkey::MOD_CAPSLOCK) != 0 {
+        return Err(format!("{owner}不能将 Caps Lock 同时作为修饰键和主键"));
+    }
+    #[cfg(not(windows))]
+    if (mods & hotkey::MOD_CAPSLOCK) != 0 {
+        return Err(format!("{owner}使用的 Caps Lock 组合修饰键目前仅支持 Windows"));
+    }
     Ok(())
 }
 
@@ -505,26 +540,26 @@ fn collect_shortcut_bindings(
     subtitle: &SubtitleShortcutSettings,
 ) -> Vec<ShortcutBindingItem> {
     let mut items = Vec::new();
-    if !dictation.key_code.trim().is_empty() {
-        items.push(ShortcutBindingItem {
-            target: ShortcutTarget::DictationMain,
-            name: "语音输入 · 主快捷键".to_string(),
-            action_label: "跟随当前场景规则".to_string(),
-            enabled: true,
-            key_code: dictation.key_code.clone(),
-            ctrl: dictation.ctrl,
-            shift: dictation.shift,
-            alt: dictation.alt,
-            meta: dictation.meta,
-            trigger_mode: if dictation.press_hold_mode {
-                ShortcutTriggerMode::PressHold
-            } else {
-                ShortcutTriggerMode::Toggle
-            },
-            trigger_mode_editable: true,
-            registration_error: None,
-        });
-    }
+    let main_enabled = !dictation.key_code.trim().is_empty();
+    items.push(ShortcutBindingItem {
+        target: ShortcutTarget::DictationMain,
+        name: "语音输入 · 主快捷键".to_string(),
+        action_label: "跟随当前场景规则".to_string(),
+        enabled: main_enabled,
+        key_code: dictation.key_code.clone(),
+        ctrl: dictation.ctrl,
+        shift: dictation.shift,
+        alt: dictation.alt,
+        meta: dictation.meta,
+        caps_lock: dictation.caps_lock,
+        trigger_mode: if dictation.press_hold_mode {
+            ShortcutTriggerMode::PressHold
+        } else {
+            ShortcutTriggerMode::Toggle
+        },
+        trigger_mode_editable: true,
+        registration_error: None,
+    });
     items.extend(
         dictation
             .shortcut_profiles
@@ -542,27 +577,28 @@ fn collect_shortcut_bindings(
                 shift: profile.shift,
                 alt: profile.alt,
                 meta: profile.meta,
+                caps_lock: profile.caps_lock,
                 trigger_mode: profile.trigger_mode,
                 trigger_mode_editable: true,
                 registration_error: None,
             }),
     );
-    if !subtitle.key_code.trim().is_empty() {
-        items.push(ShortcutBindingItem {
-            target: ShortcutTarget::Subtitles,
-            name: "实时字幕".to_string(),
-            action_label: "开启或关闭实时字幕".to_string(),
-            enabled: true,
-            key_code: subtitle.key_code.clone(),
-            ctrl: subtitle.ctrl,
-            shift: subtitle.shift,
-            alt: subtitle.alt,
-            meta: subtitle.meta,
-            trigger_mode: ShortcutTriggerMode::Toggle,
-            trigger_mode_editable: false,
-            registration_error: None,
-        });
-    }
+    let subtitle_enabled = !subtitle.key_code.trim().is_empty();
+    items.push(ShortcutBindingItem {
+        target: ShortcutTarget::Subtitles,
+        name: "实时字幕".to_string(),
+        action_label: "开启或关闭实时字幕".to_string(),
+        enabled: subtitle_enabled,
+        key_code: subtitle.key_code.clone(),
+        ctrl: subtitle.ctrl,
+        shift: subtitle.shift,
+        alt: subtitle.alt,
+        meta: subtitle.meta,
+        caps_lock: subtitle.caps_lock,
+        trigger_mode: ShortcutTriggerMode::Toggle,
+        trigger_mode_editable: false,
+        registration_error: None,
+    });
     items
 }
 
@@ -615,6 +651,7 @@ fn collect_all_shortcut_bindings_with(
             shift: shortcut.shift,
             alt: shortcut.alt,
             meta: shortcut.meta,
+            caps_lock: shortcut.caps_lock,
             trigger_mode: shortcut.trigger_mode,
             trigger_mode_editable: true,
             // 注册是全有全无的，失败时三条助手快捷键都没生效。
@@ -627,20 +664,13 @@ fn collect_all_shortcut_bindings_with(
 }
 
 fn assistant_mods(shortcut: &crate::application::assistant::AssistantShortcut) -> u8 {
-    let mut mods = 0;
-    if shortcut.ctrl {
-        mods |= hotkey::MOD_CTRL;
-    }
-    if shortcut.shift {
-        mods |= hotkey::MOD_SHIFT;
-    }
-    if shortcut.alt {
-        mods |= hotkey::MOD_ALT;
-    }
-    if shortcut.meta {
-        mods |= hotkey::MOD_WIN;
-    }
-    mods
+    hotkey_mods(
+        shortcut.ctrl,
+        shortcut.shift,
+        shortcut.alt,
+        shortcut.meta,
+        shortcut.caps_lock,
+    )
 }
 
 fn validate_assistant_shortcuts(
@@ -778,6 +808,7 @@ mod tests {
             shift: false,
             alt: false,
             meta: false,
+            caps_lock: false,
             processing_mode: ShortcutProcessingMode::SmartOnly,
             trigger_mode,
             smart_template_id: None,
@@ -787,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_only_contains_bound_items_and_keeps_disabled_profiles() {
+    fn catalog_keeps_core_slots_and_bound_profiles_only() {
         let mut dictation = DictationSettings {
             key_code: String::new(),
             ..Default::default()
@@ -797,8 +828,19 @@ mod tests {
         dictation.shortcut_profiles =
             vec![bound, profile("empty", "", ShortcutTriggerMode::Toggle)];
         let items = collect_shortcut_bindings(&dictation, &SubtitleShortcutSettings::default());
-        assert_eq!(items.len(), 1);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].target, ShortcutTarget::DictationMain);
         assert!(!items[0].enabled);
+        assert_eq!(
+            items[1].target,
+            ShortcutTarget::DictationProfile {
+                profile_id: "bound".into()
+            }
+        );
+        assert!(!items[1].enabled);
+        assert_eq!(items[2].target, ShortcutTarget::Subtitles);
+        assert!(!items[2].enabled);
+        assert!(!items[2].trigger_mode_editable);
     }
 
     #[test]
@@ -914,6 +956,7 @@ mod tests {
                 shift: true,
                 alt: false,
                 meta: false,
+                caps_lock: false,
                 trigger_mode: ShortcutTriggerMode::PressHold,
             },
         )
@@ -936,6 +979,7 @@ mod tests {
             shift: false,
             alt: false,
             meta: false,
+            caps_lock: false,
             trigger_mode: ShortcutTriggerMode::Toggle,
         };
         assert!(apply_binding_update(
@@ -980,6 +1024,68 @@ mod tests {
         )
         .unwrap_err()
         .contains("上下文调试"));
+    }
+
+    #[test]
+    fn reserved_os_shortcuts_and_double_capslock_are_rejected() {
+        let state = RuntimeState::default();
+        #[cfg(windows)]
+        {
+            let win_l = DictationSettings {
+                key_code: "KeyL".into(),
+                meta: true,
+                ..Default::default()
+            };
+            assert!(validate_shortcut_settings(
+                &win_l,
+                &SubtitleShortcutSettings::default(),
+                &state,
+            )
+            .unwrap_err()
+            .contains("Win+L"));
+
+            let cad = DictationSettings {
+                key_code: "Delete".into(),
+                ctrl: true,
+                alt: true,
+                ..Default::default()
+            };
+            assert!(validate_shortcut_settings(
+                &cad,
+                &SubtitleShortcutSettings::default(),
+                &state,
+            )
+            .unwrap_err()
+            .contains("Ctrl+Alt+Delete"));
+        }
+
+        let double_caps = DictationSettings {
+            key_code: "CapsLock".into(),
+            caps_lock: true,
+            ..Default::default()
+        };
+        assert!(validate_shortcut_settings(
+            &double_caps,
+            &SubtitleShortcutSettings::default(),
+            &state,
+        )
+        .unwrap_err()
+        .contains("Caps Lock"));
+
+        #[cfg(windows)]
+        {
+            let caps_t = DictationSettings {
+                key_code: "KeyT".into(),
+                caps_lock: true,
+                ..Default::default()
+            };
+            assert!(validate_shortcut_settings(
+                &caps_t,
+                &SubtitleShortcutSettings::default(),
+                &state,
+            )
+            .is_ok());
+        }
     }
 
     #[test]

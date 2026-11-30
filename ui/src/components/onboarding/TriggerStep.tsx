@@ -30,7 +30,7 @@ const KEY_PRESETS: readonly KeyPreset[] = isMacOS
       { id: "f8", keyCode: "F8", cap: "F8" },
     ];
 
-const EMPTY_MODS = { ctrl: false, shift: false, alt: false, meta: false };
+const EMPTY_MODS = { ctrl: false, shift: false, alt: false, meta: false, capsLock: false };
 const DEMO_WAVE_HEIGHTS = [8, 14, 16, 10, 15, 9];
 
 function isBareKey(shortcut: ShortcutCombo, code: string) {
@@ -40,6 +40,7 @@ function isBareKey(shortcut: ShortcutCombo, code: string) {
     && !shortcut.shift
     && !shortcut.alt
     && !shortcut.meta
+    && !shortcut.capsLock
   );
 }
 
@@ -51,6 +52,7 @@ export function TriggerStep({ error }: { error: string }) {
   const shortcut = useDictationStore((state) => state.shortcut);
   const pressHoldMode = useDictationStore((state) => state.pressHoldMode);
   const [capturing, setCapturing] = useState(false);
+  const [capturePreview, setCapturePreview] = useState("");
   const [saveError, setSaveError] = useState("");
   const [demoPhase, setDemoPhase] = useState<0 | 1 | 2 | 3>(1);
   const cancelRef = useRef<(() => void) | null>(null);
@@ -92,10 +94,12 @@ export function TriggerStep({ error }: { error: string }) {
       return;
     }
     setCapturing(true);
+    setCapturePreview("");
     cancelRef.current = beginShortcutCapture(
       async (recorded) => {
         cancelRef.current = null;
         setCapturing(false);
+        setCapturePreview("");
         setDemoPhase(1);
         try {
           await setMainShortcut(recorded);
@@ -106,7 +110,9 @@ export function TriggerStep({ error }: { error: string }) {
       () => {
         cancelRef.current = null;
         setCapturing(false);
+        setCapturePreview("");
       },
+      (preview) => setCapturePreview(preview),
     );
   };
 
@@ -256,7 +262,7 @@ export function TriggerStep({ error }: { error: string }) {
               )}
             >
               {capturing
-                ? "请按下键盘按键（Esc 取消）…"
+                ? capturePreview || "请按下键盘按键（Esc 取消）…"
                 : !activePreset && shortcutLabel(shortcut)
                   ? `${shortcutLabel(shortcut)}（重录）`
                   : "自定义录制"}

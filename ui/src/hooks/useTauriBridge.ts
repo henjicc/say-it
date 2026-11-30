@@ -20,7 +20,6 @@ import {
   installSubtitleFocusHotkeyFallback,
   handleForwardedSubtitleKeydown,
   handleForwardedSubtitleKeyup,
-  handleSubtitleCaptureLockKey,
 } from "@/features/subtitles/controller";
 import { applyTranscriptionRuntime, applyTranscriptSummary, loadTranscriptionRuntime } from "@/features/transcription/controller";
 import { applyCompareRuntime, loadCompareRuntime } from "@/features/compare/controller";
@@ -33,10 +32,9 @@ export function useTauriBridge() {
   useTauriEvent(EVT.subtitleShortcutError, (payload) => handleSubtitleShortcutError(payload as never));
 
   useTauriEvent(EVT.hotkeyCaptureLockKey, (payload) => {
-    const vk = ((payload || {}) as { vk?: number }).vk;
-    if (typeof vk !== "number") return;
-    handleCaptureLockKey(vk);
-    handleSubtitleCaptureLockKey(vk);
+    const data = (payload || {}) as { vk?: number; down?: boolean };
+    if (typeof data.vk !== "number") return;
+    handleCaptureLockKey(data.vk, data.down);
   });
   useCuePlayback(EVT.dictationPlayCue, "main");
   useFloatingOrbSync();

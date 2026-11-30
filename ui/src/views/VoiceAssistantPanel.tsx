@@ -202,7 +202,7 @@ function AssistantShortcutRow({ action, hint }: { action: AssistantActionKey; hi
       <Row label="快捷键" hint={hint} message={message}>
         <div className={ROW_CONTROL_W}>
           <ShortcutRecorder
-            value={item ?? { keyCode: "", ctrl: false, alt: false, shift: false, meta: false }}
+            value={item ?? { keyCode: "", ctrl: false, alt: false, shift: false, meta: false, capsLock: false }}
             disabled={!item || busy}
             ariaLabel="快捷键"
             onChange={(shortcut) => run((current) => updateShortcutBinding(current, shortcut, current.triggerMode))}

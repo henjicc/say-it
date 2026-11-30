@@ -15,7 +15,17 @@ export interface ShortcutCombo {
   shift: boolean;
   alt: boolean;
   meta: boolean;
+  capsLock?: boolean;
 }
+
+export const EMPTY_SHORTCUT: ShortcutCombo = {
+  keyCode: "",
+  ctrl: false,
+  shift: false,
+  alt: false,
+  meta: false,
+  capsLock: false,
+};
 
 export type ShortcutProcessingMode =
   | "followScene"
@@ -46,6 +56,7 @@ let mainShortcut: ShortcutCombo = {
   shift: false,
   alt: false,
   meta: false,
+  capsLock: false,
 };
 let dictInjectMethod: "paste" | "type" = "paste";
 let dictPressHoldMode = false;
@@ -70,10 +81,23 @@ const KEY_DISPLAY_NAMES: Record<string, string> = {
   Fn: "Fn",
   CapsLock: "Caps Lock",
   AltRight: isMacOS ? "右 Option" : "右 Alt",
+  ControlRight: "右 Ctrl",
+  ShiftRight: "右 Shift",
   Space: "Space",
   Enter: "Enter",
   Tab: "Tab",
+  Backspace: "Backspace",
   Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
   ArrowLeft: "←",
   ArrowUp: "↑",
   ArrowRight: "→",
@@ -83,19 +107,26 @@ const KEY_DISPLAY_NAMES: Record<string, string> = {
   ScrollLock: "Scroll Lock",
   NumLock: "Num Lock",
   PrintScreen: "PrtSc",
+  NumpadAdd: "Num +",
+  NumpadSubtract: "Num -",
+  NumpadMultiply: "Num *",
+  NumpadDivide: "Num /",
+  NumpadDecimal: "Num .",
 };
 
-function prettyKeyName(code: string): string {
+export function prettyKeyName(code: string): string {
   if (!code) return "";
   if (KEY_DISPLAY_NAMES[code]) return KEY_DISPLAY_NAMES[code];
   if (code.startsWith("Key")) return code.slice(3);
   if (code.startsWith("Digit")) return code.slice(5);
+  if (code.startsWith("Numpad") && code.length === 7 && /\d/.test(code[6])) return `Num ${code[6]}`;
   return code;
 }
 
 export function shortcutLabel(shortcut: ShortcutCombo): string {
   if (!shortcut.keyCode) return "";
   const parts: string[] = [];
+  if (shortcut.capsLock) parts.push("Caps Lock");
   if (shortcut.ctrl) parts.push(shortcutModifierLabels.ctrl);
   if (shortcut.alt) parts.push(shortcutModifierLabels.alt);
   if (shortcut.shift) parts.push(shortcutModifierLabels.shift);
@@ -106,6 +137,7 @@ export function shortcutLabel(shortcut: ShortcutCombo): string {
 
 export function shortcutSignature(shortcut: ShortcutCombo): string {
   return [
+    shortcut.capsLock ? "1" : "0",
     shortcut.ctrl ? "1" : "0",
     shortcut.shift ? "1" : "0",
     shortcut.alt ? "1" : "0",
@@ -153,9 +185,13 @@ async function sendDictationSettings(snapshot: DictationSettingsSnapshot) {
       shift: snapshot.mainShortcut.shift,
       alt: snapshot.mainShortcut.alt,
       meta: snapshot.mainShortcut.meta,
+      caps_lock: Boolean(snapshot.mainShortcut.capsLock),
       inject_method: snapshot.injectMethod,
       press_hold_mode: snapshot.pressHoldMode,
-      shortcut_profiles: snapshot.shortcutProfiles,
+      shortcut_profiles: snapshot.shortcutProfiles.map((profile) => ({
+        ...profile,
+        capsLock: Boolean(profile.capsLock),
+      })),
     },
   });
 }
@@ -176,17 +212,52 @@ async function persistCurrentSettings() {
   }
 }
 
+const MODIFIER_CODES = new Set([
+  "ControlLeft",
+  "ControlRight",
+  "ShiftLeft",
+  "ShiftRight",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+]);
+const STANDALONE_RIGHT_MODIFIERS = new Set(["AltRight", "ControlRight", "ShiftRight"]);
+
 interface ActiveCapture {
   complete: (shortcut: ShortcutCombo) => void | Promise<void>;
   cancel: () => void;
+  onPreview?: (preview: string) => void;
+  capsHeld: boolean;
+  capsChordUsed: boolean;
+  ctrlHeld: boolean;
+  shiftHeld: boolean;
+  altHeld: boolean;
+  metaHeld: boolean;
+  pressedModCodes: Set<string>;
+  standaloneRightMod: string | null;
 }
 
 let activeCapture: ActiveCapture | null = null;
+
+function buildCapturePreview(capture: ActiveCapture): string {
+  if (capture.standaloneRightMod) {
+    return `${prettyKeyName(capture.standaloneRightMod)} + …`;
+  }
+  const parts: string[] = [];
+  if (capture.capsHeld) parts.push("Caps Lock");
+  if (capture.ctrlHeld) parts.push(shortcutModifierLabels.ctrl);
+  if (capture.altHeld) parts.push(shortcutModifierLabels.alt);
+  if (capture.shiftHeld) parts.push(shortcutModifierLabels.shift);
+  if (capture.metaHeld) parts.push(shortcutModifierLabels.meta);
+  return parts.length > 0 ? `${parts.join(" + ")} + …` : "";
+}
 
 function teardownCapture(notifyCancel: boolean) {
   const capture = activeCapture;
   activeCapture = null;
   window.removeEventListener("keydown", onCaptureKeydown, true);
+  window.removeEventListener("keyup", onCaptureKeyup, true);
   cmdSilent(CMD.setHotkeyCapturing, { active: false });
   if (notifyCancel) capture?.cancel();
 }
@@ -194,11 +265,25 @@ function teardownCapture(notifyCancel: boolean) {
 export function beginShortcutCapture(
   complete: (shortcut: ShortcutCombo) => void | Promise<void>,
   cancel: () => void,
+  onPreview?: (preview: string) => void,
 ): () => void {
   teardownCapture(true);
-  const capture = { complete, cancel };
+  const capture: ActiveCapture = {
+    complete,
+    cancel,
+    onPreview,
+    capsHeld: false,
+    capsChordUsed: false,
+    ctrlHeld: false,
+    shiftHeld: false,
+    altHeld: false,
+    metaHeld: false,
+    pressedModCodes: new Set(),
+    standaloneRightMod: null,
+  };
   activeCapture = capture;
   window.addEventListener("keydown", onCaptureKeydown, true);
+  window.addEventListener("keyup", onCaptureKeyup, true);
   cmdSilent(CMD.setHotkeyCapturing, { active: true });
   return () => {
     if (activeCapture === capture) teardownCapture(true);
@@ -209,28 +294,80 @@ async function finishCapture(shortcut: ShortcutCombo) {
   const capture = activeCapture;
   if (!capture) return;
   teardownCapture(false);
-  await capture.complete(shortcut);
+  await capture.complete({
+    keyCode: shortcut.keyCode,
+    ctrl: Boolean(shortcut.ctrl),
+    shift: Boolean(shortcut.shift),
+    alt: Boolean(shortcut.alt),
+    meta: Boolean(shortcut.meta),
+    capsLock: Boolean(shortcut.capsLock),
+  });
 }
 
 async function onCaptureKeydown(event: KeyboardEvent) {
   event.preventDefault();
   event.stopPropagation();
-  if (
-    ["ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight"].includes(
-      event.code,
-    )
-  ) return;
+  const capture = activeCapture;
+  if (!capture) return;
+
+  capture.ctrlHeld = event.ctrlKey || event.code === "ControlLeft" || event.code === "ControlRight";
+  capture.shiftHeld = event.shiftKey || event.code === "ShiftLeft" || event.code === "ShiftRight";
+  capture.altHeld = event.altKey || event.code === "AltLeft" || event.code === "AltRight";
+  capture.metaHeld = event.metaKey || event.code === "MetaLeft" || event.code === "MetaRight";
+
   if (event.code === "Escape") {
     teardownCapture(true);
     return;
   }
+
+  if (MODIFIER_CODES.has(event.code)) {
+    capture.pressedModCodes.add(event.code);
+    if (!isMacOS && STANDALONE_RIGHT_MODIFIERS.has(event.code) && capture.pressedModCodes.size === 1 && !capture.capsHeld) {
+      capture.standaloneRightMod = event.code;
+    } else {
+      capture.standaloneRightMod = null;
+    }
+    capture.onPreview?.(buildCapturePreview(capture));
+    return;
+  }
+
+  capture.standaloneRightMod = null;
+  if (capture.capsHeld) capture.capsChordUsed = true;
   await finishCapture({
     keyCode: event.code,
     ctrl: event.ctrlKey,
     shift: event.shiftKey,
     alt: event.altKey,
     meta: event.metaKey,
+    capsLock: capture.capsHeld,
   });
+}
+
+async function onCaptureKeyup(event: KeyboardEvent) {
+  const capture = activeCapture;
+  if (!capture) return;
+  event.preventDefault();
+  event.stopPropagation();
+  capture.pressedModCodes.delete(event.code);
+
+  if (capture.standaloneRightMod === event.code) {
+    capture.standaloneRightMod = null;
+    await finishCapture({
+      keyCode: event.code,
+      ctrl: false,
+      shift: false,
+      alt: false,
+      meta: false,
+      capsLock: false,
+    });
+    return;
+  }
+
+  if (event.code === "ControlLeft" || event.code === "ControlRight") capture.ctrlHeld = event.ctrlKey;
+  if (event.code === "ShiftLeft" || event.code === "ShiftRight") capture.shiftHeld = event.shiftKey;
+  if (event.code === "AltLeft" || event.code === "AltRight") capture.altHeld = event.altKey;
+  if (event.code === "MetaLeft" || event.code === "MetaRight") capture.metaHeld = event.metaKey;
+  capture.onPreview?.(buildCapturePreview(capture));
 }
 
 const LOCK_KEY_VK_TO_CODE: Record<number, string> = {
@@ -240,10 +377,47 @@ const LOCK_KEY_VK_TO_CODE: Record<number, string> = {
   0x100: "Fn",
 };
 
-export function handleCaptureLockKey(vk: number) {
+export function handleCaptureLockKey(vk: number, down?: boolean) {
   const code = LOCK_KEY_VK_TO_CODE[vk];
-  if (!code || !activeCapture) return;
-  void finishCapture({ keyCode: code, ctrl: false, shift: false, alt: false, meta: false });
+  const capture = activeCapture;
+  if (!code || !capture) return;
+
+  if (code === "CapsLock" && typeof down === "boolean" && !isMacOS) {
+    if (down) {
+      capture.capsHeld = true;
+      capture.capsChordUsed = false;
+      capture.standaloneRightMod = null;
+      capture.onPreview?.(buildCapturePreview(capture));
+    } else {
+      const wasHeld = capture.capsHeld;
+      const chordUsed = capture.capsChordUsed;
+      capture.capsHeld = false;
+      if (wasHeld && !chordUsed) {
+        void finishCapture({
+          keyCode: "CapsLock",
+          ctrl: capture.ctrlHeld,
+          shift: capture.shiftHeld,
+          alt: capture.altHeld,
+          meta: capture.metaHeld,
+          capsLock: false,
+        });
+      } else {
+        capture.onPreview?.(buildCapturePreview(capture));
+      }
+    }
+    return;
+  }
+
+  if (down === false) return;
+  if (capture.capsHeld) capture.capsChordUsed = true;
+  void finishCapture({
+    keyCode: code,
+    ctrl: capture.ctrlHeld,
+    shift: capture.shiftHeld,
+    alt: capture.altHeld,
+    meta: capture.metaHeld,
+    capsLock: capture.capsHeld,
+  });
 }
 
 export async function setMainShortcut(shortcut: ShortcutCombo) {
@@ -329,6 +503,7 @@ function normalizeProfile(value: Partial<DictationShortcutProfile>): DictationSh
     shift: value.shift === true,
     alt: value.alt === true,
     meta: value.meta === true,
+    capsLock: value.capsLock === true,
     processingMode,
     smartTemplateId: typeof value.smartTemplateId === "string" && value.smartTemplateId ? value.smartTemplateId : null,
     smartProcessingMinChars:
@@ -347,6 +522,7 @@ export async function loadDictationSettings() {
       shift?: boolean;
       alt?: boolean;
       meta?: boolean;
+      caps_lock?: boolean;
       inject_method?: "paste" | "type";
       press_hold_mode?: boolean;
       shortcut_profiles?: Partial<DictationShortcutProfile>[];
@@ -357,6 +533,7 @@ export async function loadDictationSettings() {
       shift: d.shift === true,
       alt: d.alt === true,
       meta: d.meta === true,
+      capsLock: d.caps_lock === true,
     };
     dictInjectMethod = d.inject_method === "type" ? "type" : "paste";
     dictPressHoldMode = d.press_hold_mode === true;

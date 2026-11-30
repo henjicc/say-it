@@ -287,6 +287,7 @@ fn show_answer(app: &tauri::AppHandle, scenes: &mut Scenes, scene: &str) -> Resu
             settings.alt,
             settings.shift,
             settings.meta,
+            settings.caps_lock,
         )
     });
     let thread = || AnswerView {

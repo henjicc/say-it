@@ -3,11 +3,13 @@ use crate::state::RuntimeState;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(windows))]
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+#[cfg(not(windows))]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +23,7 @@ const ANSWER_CONTENT_HEIGHT: f64 = 420.0;
 const ANSWER_SHADOW_GUTTER: f64 = 40.0;
 const ANSWER_WINDOW_WIDTH: f64 = ANSWER_CONTENT_WIDTH + ANSWER_SHADOW_GUTTER * 2.0;
 const ANSWER_WINDOW_HEIGHT: f64 = ANSWER_CONTENT_HEIGHT + ANSWER_SHADOW_GUTTER * 2.0;
+#[cfg(not(windows))]
 static REGISTERED_SHORTCUTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -36,6 +39,8 @@ pub(crate) struct AssistantShortcut {
     pub(crate) alt: bool,
     #[serde(default)]
     pub(crate) meta: bool,
+    #[serde(default)]
+    pub(crate) caps_lock: bool,
     #[serde(default)]
     pub(crate) trigger_mode: crate::state::ShortcutTriggerMode,
 }
@@ -73,12 +78,14 @@ impl AssistantShortcutSettings {
 /// 不能只靠在每个失败分支手写清理——`set_shortcuts` 里曾经有两处提前返回漏掉了它，
 /// 导致已注册的组合留在 OS 里而应用侧的表已被清空，二者永久失配（幽灵热键 +
 /// 后续保存全部 AlreadyRegistered）。用守卫兜住，新增的提前返回也不会再漏。
+#[cfg(not(windows))]
 struct RegistrationGuard<'a> {
     app: &'a AppHandle,
     registered: Vec<String>,
     committed: bool,
 }
 
+#[cfg(not(windows))]
 impl<'a> RegistrationGuard<'a> {
     fn new(app: &'a AppHandle) -> Self {
         Self {
@@ -98,6 +105,7 @@ impl<'a> RegistrationGuard<'a> {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for RegistrationGuard<'_> {
     fn drop(&mut self) {
         if self.committed {
@@ -109,10 +117,14 @@ impl Drop for RegistrationGuard<'_> {
     }
 }
 
+#[cfg(not(windows))]
 fn accelerator(shortcut: &AssistantShortcut) -> Result<Option<String>, String> {
     let code = shortcut.key_code.trim();
     if code.is_empty() {
         return Ok(None);
+    }
+    if shortcut.caps_lock {
+        return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
     }
     let key = if let Some(value) = code.strip_prefix("Key").filter(|value| value.len() == 1) {
         value.to_string()
@@ -172,6 +184,55 @@ pub(crate) fn set_shortcuts(
     result
 }
 
+#[cfg(windows)]
+fn plan_windows_assistant_hotkeys(
+    settings: &AssistantShortcutSettings,
+) -> Result<Vec<crate::hotkey::AssistantHotkeyBinding>, String> {
+    let mut bindings = Vec::new();
+    for action in [
+        AssistantAction::TranslateSpeech,
+        AssistantAction::EditSelection,
+        AssistantAction::Ask,
+    ] {
+        let shortcut = settings.get(action);
+        let code = shortcut.key_code.trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code == "Fn" {
+            return Err(
+                "Fn 单键快捷键仅受 macOS 支持；Windows 键盘通常不会把 Fn 作为独立按键交给应用"
+                    .into(),
+            );
+        }
+        let vk = crate::hotkey::code_to_vk(code)
+            .ok_or_else(|| format!("智能助手不支持按键 {code}"))?;
+        bindings.push(crate::hotkey::AssistantHotkeyBinding {
+            action,
+            vk,
+            mods: crate::state::hotkey_mods(
+                shortcut.ctrl,
+                shortcut.shift,
+                shortcut.alt,
+                shortcut.meta,
+                shortcut.caps_lock,
+            ),
+            press_hold_mode: shortcut.trigger_mode == crate::state::ShortcutTriggerMode::PressHold,
+        });
+    }
+    Ok(bindings)
+}
+
+#[cfg(windows)]
+fn set_shortcuts_inner(
+    _app: &AppHandle,
+    settings: &AssistantShortcutSettings,
+) -> Result<(), String> {
+    let bindings = plan_windows_assistant_hotkeys(settings)?;
+    crate::hotkey::set_assistant_hotkeys(&bindings)
+}
+
+#[cfg(not(windows))]
 fn set_shortcuts_inner(
     app: &AppHandle,
     settings: &AssistantShortcutSettings,
@@ -188,7 +249,7 @@ fn set_shortcuts_inner(
     // 解析到第二、三条才失败时，前面已经注册进 OS 的组合既不会被注销、也不会进
     // 应用侧的表——旧键从此变成幽灵热键在全局误触发，而任何后续保存都会在重新
     // 注册该组合时拿到 AlreadyRegistered，助手快捷键设置被永久锁死，只能重启。
-    let mut planned: Vec<(AssistantAction, String, crate::state::ShortcutTriggerMode, bool)> =
+    let mut planned: Vec<(AssistantAction, String, crate::state::ShortcutTriggerMode)> =
         Vec::new();
     #[cfg(target_os = "macos")]
     let mut fn_binding = None;
@@ -216,7 +277,7 @@ fn set_shortcuts_inner(
             continue;
         };
         let binding = settings.get(action);
-        planned.push((action, shortcut, binding.trigger_mode, binding.alt || binding.meta));
+        planned.push((action, shortcut, binding.trigger_mode));
     }
 
     // 第二步：解析全部成功后，才注销旧键并注册新键。
@@ -228,20 +289,14 @@ fn set_shortcuts_inner(
     crate::hotkey::set_assistant_fn_binding(None)?;
 
     let mut guard = RegistrationGuard::new(app);
-    for (action, shortcut, trigger_mode, masks_modifier) in planned {
+    for (action, shortcut, trigger_mode) in planned {
         let callback_action = action;
         let pressed = Arc::new(AtomicBool::new(false));
-        #[cfg(not(windows))]
-        let _ = masks_modifier;
         app.global_shortcut()
             .on_shortcut(shortcut.as_str(), move |app, _, event| match event.state {
                 ShortcutState::Pressed => {
                     if pressed.swap(true, Ordering::SeqCst) {
                         return;
-                    }
-                    #[cfg(windows)]
-                    if masks_modifier {
-                        crate::hotkey::mask_modifier_release();
                     }
                     // 必须在全局快捷键回调内同步冻结前台窗口。回调返回后 macOS
                     // 可能把本应用短暂视为活跃进程，异步任务再查询就会丢失原选区。
@@ -283,7 +338,11 @@ pub(crate) fn handle_native_fn_shortcut(
     }
 }
 
-fn request_shortcut(app: AppHandle, action: AssistantAction, target: Option<ActivationTarget>) {
+pub(crate) fn request_shortcut(
+    app: AppHandle,
+    action: AssistantAction,
+    target: Option<ActivationTarget>,
+) {
     tauri::async_runtime::spawn(async move {
         let result = if crate::application::dictation::is_active(&app) {
             crate::application::dictation::dictation_stop(app.clone()).await
@@ -311,7 +370,7 @@ fn request_shortcut(app: AppHandle, action: AssistantAction, target: Option<Acti
     });
 }
 
-fn request_shortcut_release(app: AppHandle) {
+pub(crate) fn request_shortcut_release(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         if crate::application::dictation::is_active(&app) {
             let _ = assistant_stop(app).await;
@@ -2253,6 +2312,7 @@ fn native_answer_view(
             settings.alt,
             settings.shift,
             settings.meta,
+            settings.caps_lock,
         )
     });
     AnswerView {
@@ -2618,6 +2678,7 @@ mod tests {
     /// （后者还接受 CapsLock/Home/End/Arrow*/Comma 等），所以"校验通过但解析失败"
     /// 是常态。旧实现边解析边注册，解析到第二、三条才失败时，前面已注册进 OS 的
     /// 组合会变成幽灵热键并把助手快捷键设置永久锁死。
+    #[cfg(not(windows))]
     #[test]
     fn accelerator_accepts_only_the_supported_key_set() {
         assert_eq!(accelerator(&shortcut("KeyA")).unwrap().as_deref(), Some("Control+A"));
@@ -2640,6 +2701,40 @@ mod tests {
                 "{key} 不在 accelerator 支持范围内，必须在解析阶段就报错"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_assistant_planner_accepts_full_hook_key_set_and_capslock_modifier() {
+        let settings = AssistantShortcutSettings {
+            translate_speech: AssistantShortcut {
+                key_code: "KeyT".into(),
+                caps_lock: true,
+                trigger_mode: crate::state::ShortcutTriggerMode::PressHold,
+                ..Default::default()
+            },
+            edit_selection: AssistantShortcut {
+                key_code: "AltRight".into(),
+                ..Default::default()
+            },
+            ask: AssistantShortcut {
+                key_code: "Numpad5".into(),
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        let planned = plan_windows_assistant_hotkeys(&settings).unwrap();
+        assert_eq!(planned.len(), 3);
+        assert_eq!(planned[0].mods, crate::hotkey::MOD_CAPSLOCK);
+        assert!(planned[0].press_hold_mode);
+        assert_eq!(planned[1].vk, crate::hotkey::code_to_vk("AltRight").unwrap());
+        assert_eq!(planned[2].vk, crate::hotkey::code_to_vk("Numpad5").unwrap());
+
+        let fn_settings = AssistantShortcutSettings {
+            ask: shortcut("Fn"),
+            ..Default::default()
+        };
+        assert!(plan_windows_assistant_hotkeys(&fn_settings).is_err());
     }
 
     #[test]

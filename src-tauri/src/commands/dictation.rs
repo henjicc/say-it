@@ -352,6 +352,7 @@ mod tests {
             shift: false,
             alt: false,
             meta: false,
+            caps_lock: false,
             processing_mode: ShortcutProcessingMode::FollowScene,
             trigger_mode: ShortcutTriggerMode::Toggle,
             smart_template_id: None,
