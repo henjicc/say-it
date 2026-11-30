@@ -106,7 +106,7 @@ pub(crate) fn get_session_status(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn list_providers(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<ProviderSettingsResponse, String> {

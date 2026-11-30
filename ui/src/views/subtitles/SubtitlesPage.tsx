@@ -34,14 +34,21 @@ function AlignNode() {
 }
 
 /** 字幕运行与预览的生命周期由 Rust 持有；本页只负责样式草稿的即时同步和离开时关闭预览。 */
-export function useSubtitlePreviewLifecycle() {
+export function useSubtitlePreviewLifecycle(active = true) {
   const previewOpen = useSubtitleStore((s) => s.previewActive);
   const running = useSubtitleStore((s) => s.running);
   const prefs = useSubtitleStore((s) => s.prefs);
   useEffect(() => {
     if (running || previewOpen) syncSubtitleIndicator(prefs);
   }, [prefs, running, previewOpen]);
-  useEffect(() => () => { void hideSubtitlePreview(); }, []);
+  useEffect(() => {
+    if (!active && useSubtitleStore.getState().previewActive) {
+      void hideSubtitlePreview();
+    }
+  }, [active]);
+  useEffect(() => () => {
+    if (useSubtitleStore.getState().previewActive) void hideSubtitlePreview();
+  }, []);
 }
 
 export function SubtitleRunButton({ className, size }: { className?: string; size?: "sm" }) {

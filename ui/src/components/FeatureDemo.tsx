@@ -52,14 +52,16 @@ export function FeatureDemo({
   kind,
   keyLabel = "快捷键",
   hold = false,
+  className,
 }: {
   kind: FeatureDemoKind;
   keyLabel?: string;
   hold?: boolean;
+  className?: string;
 }) {
   const steps = stepsOf(kind, keyLabel, hold);
   return (
-    <div role="img" aria-label={steps.join("，")} className={cn("fd", `fd-${kind === "orb" ? "orb-click" : kind}`, hold && "fd-hold")}>
+    <div role="img" aria-label={steps.join("，")} className={cn("fd", `fd-${kind === "orb" ? "orb-click" : kind}`, hold && "fd-hold", className)}>
       <div className="fd-scene" aria-hidden>
         <Scene kind={kind} keyLabel={keyLabel} />
       </div>

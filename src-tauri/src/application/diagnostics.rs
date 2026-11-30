@@ -315,7 +315,7 @@ pub(crate) fn legacy_debug_log(component: &str, message: &str) {
     );
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn get_diagnostic_status() -> Result<DiagnosticStatus, String> {
     status()
 }

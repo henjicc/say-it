@@ -14,7 +14,8 @@ pub(crate) struct AudioDeviceList {
     pub(crate) outputs: Vec<AudioDeviceInfo>,
 }
 
-#[tauri::command]
+// 音频设备枚举会触发系统 WASAPI/CoreAudio 查询，放到异步命令线程避免阻塞主窗口 UI 消息循环。
+#[tauri::command(async)]
 pub(crate) fn list_audio_devices() -> Result<AudioDeviceList, String> {
     let host = cpal::default_host();
 

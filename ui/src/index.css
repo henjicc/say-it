@@ -537,9 +537,41 @@ input[type="radio"] {
   }
 }
 
+@keyframes simple-view-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes simple-panel-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.simple-view-enter {
+  animation: simple-view-in 180ms var(--ease-out) both;
+}
+
+.simple-panel-enter {
+  animation: simple-panel-in 150ms var(--ease-out) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ui-tooltip,
   .ui-toast,
+  .simple-view-enter,
+  .simple-panel-enter,
   [class*="modal-overlay-"],
   [class*="modal-panel-"] {
     animation-duration: 1ms !important;

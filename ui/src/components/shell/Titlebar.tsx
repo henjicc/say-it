@@ -84,12 +84,12 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
       )}
 
       {simple ? (
-        <nav aria-label="功能" data-tauri-drag-region className="no-drag flex flex-1 justify-center gap-1">
+        <nav aria-label="功能" data-tauri-drag-region className="flex flex-1 justify-center gap-1">
           {SIMPLE_NAV.map((item) => {
             const active = view === item.view;
             const attachTip = item.view === "settings" && showTip;
             return (
-              <div key={item.view} className="relative" ref={attachTip ? tipRef : undefined}>
+              <div key={item.view} className="no-drag relative" ref={attachTip ? tipRef : undefined}>
                 <button
                   type="button"
                   aria-current={active ? "page" : undefined}

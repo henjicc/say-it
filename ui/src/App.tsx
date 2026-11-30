@@ -46,13 +46,14 @@ const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
   developer: <DeveloperPage />,
 };
 
+type SimpleViewKey = "dictation" | "subtitles" | "transcription" | "settings";
+
+const SIMPLE_VIEW_KEYS: readonly SimpleViewKey[] = ["dictation", "subtitles", "transcription", "settings"];
+
 /** 简单模式仅暴露 3 个核心任务与精简设置；停在专业模式独有的页面时先显示语音输入。 */
-const SIMPLE_VIEWS: Partial<Record<ViewKey, React.ReactNode>> = {
-  dictation: <SimpleDictation />,
-  subtitles: <SimpleSubtitles />,
-  transcription: <SimpleTranscription />,
-  settings: <SimpleSettings />,
-};
+function resolveSimpleView(view: ViewKey): SimpleViewKey {
+  return (SIMPLE_VIEW_KEYS as readonly string[]).includes(view) ? (view as SimpleViewKey) : "dictation";
+}
 
 export default function App() {
   const view = useUiStore((s) => s.view);
@@ -72,6 +73,17 @@ export default function App() {
   const layoutMode = useUiStore((s) => s.layoutMode);
   const macPro = isMacOS && layoutMode === "pro";
   useLayoutMode();
+
+  const activeSimpleView = resolveSimpleView(view);
+  const [visitedSimpleViews, setVisitedSimpleViews] = useState<SimpleViewKey[]>([activeSimpleView]);
+  const mountedSimpleViews = visitedSimpleViews.includes(activeSimpleView)
+    ? visitedSimpleViews
+    : [...visitedSimpleViews, activeSimpleView];
+
+  useEffect(() => {
+    if (layoutMode !== "simple") return;
+    setVisitedSimpleViews((prev) => (prev.includes(activeSimpleView) ? prev : [...prev, activeSimpleView]));
+  }, [layoutMode, activeSimpleView]);
 
   useEffect(() => {
     // 初始化失败不能当作正常启动。这里是前端唯一一次从 Rust 拉取权威配置的地方，
@@ -152,9 +164,31 @@ export default function App() {
           "flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--color-bg)]",
           layoutMode === "simple" && "flex-col",
         )}>
-          <PageErrorBoundary key={`${layoutMode}:${view}`}>
-            {layoutMode === "pro" ? PRO_VIEWS[view] : SIMPLE_VIEWS[view] ?? SIMPLE_VIEWS.dictation}
-          </PageErrorBoundary>
+          {layoutMode === "pro" ? (
+            <PageErrorBoundary key={`pro:${view}`}>
+              {PRO_VIEWS[view]}
+            </PageErrorBoundary>
+          ) : (
+            mountedSimpleViews.map((simpleKey) => {
+              const isActive = simpleKey === activeSimpleView;
+              return (
+                <div
+                  key={simpleKey}
+                  className={cn(
+                    "min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
+                    isActive ? "simple-view-enter flex" : "hidden",
+                  )}
+                >
+                  <PageErrorBoundary key={`simple:${simpleKey}`}>
+                    {simpleKey === "dictation" && <SimpleDictation />}
+                    {simpleKey === "subtitles" && <SimpleSubtitles active={isActive} />}
+                    {simpleKey === "transcription" && <SimpleTranscription active={isActive} />}
+                    {simpleKey === "settings" && <SimpleSettings />}
+                  </PageErrorBoundary>
+                </div>
+              );
+            })
+          )}
         </div>
         <AboutDialog open={aboutOpen} onClose={closeAbout} />
         <PluginDropInstaller />

@@ -312,7 +312,10 @@ fn persist_result(
     Ok(())
 }
 
-#[tauri::command]
+// Windows 上体检会同步查询 WASAPI 音频设备；放到异步命令线程避免阻塞主窗口 UI。
+// macOS 上权限检查会刷新键盘监听，保留原有调用方式。
+#[cfg_attr(windows, tauri::command(async))]
+#[cfg_attr(not(windows), tauri::command)]
 pub(crate) fn get_setup_status(state: State<'_, RuntimeState>) -> Result<SetupStatus, String> {
     let onboarding_version = state
         .app_settings
@@ -420,7 +423,7 @@ fn hardware_summary() -> HardwareSummary {
     HardwareSummary::default()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn detect_hardware() -> HardwareSummary {
     hardware_summary()
 }
