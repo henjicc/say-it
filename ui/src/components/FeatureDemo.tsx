@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import "./FeatureDemo.css";
 
@@ -44,39 +45,144 @@ function stepsOf(kind: FeatureDemoKind, keyLabel: string, hold: boolean): [strin
   }
 }
 
+function liveStepsOf(kind: FeatureDemoKind, keyLabel: string, hold: boolean): [string, string, string] {
+  if (kind === "polish") {
+    const press = `${hold ? "按住" : "按一下"} ${keyLabel}`;
+    const end = hold ? "松开结束" : "再按一下结束";
+    return [press, `随口说一句，${end}`, "润色后的文字出现在框内"];
+  }
+  return stepsOf(kind, keyLabel, hold);
+}
+
+function livePlaceholderOf(kind: FeatureDemoKind, keyLabel: string, hold: boolean): string {
+  const press = `${hold ? "按住" : "按一下"} ${keyLabel}`;
+  switch (kind) {
+    case "polish":
+      return `${press}，带口头语随口说一句试试润色…`;
+    case "orb":
+      return "点桌面悬浮球开始说话…";
+    case "shake":
+      return "晃动鼠标唤出悬浮球，点击开始说话…";
+    case "shakeDirect":
+      return "快速左右晃动鼠标直接开始说话…";
+    default:
+      return `${press}，直接开始说话…`;
+  }
+}
+
 /**
  * 功能示意：用一小段循环动画说明「怎么触发 → 说什么 → 结果出现在哪」。
- * 系统要求减少动态效果时停在代表帧。
+ * 系统要求减少动态效果时停在代表帧；开启 interactive 时可点击气泡原地试说，步骤条实时跟随。
  */
 export function FeatureDemo({
   kind,
   keyLabel = "快捷键",
   hold = false,
+  interactive = false,
+  recording = false,
   className,
 }: {
   kind: FeatureDemoKind;
   keyLabel?: string;
   hold?: boolean;
+  interactive?: boolean;
+  recording?: boolean;
   className?: string;
 }) {
-  const steps = stepsOf(kind, keyLabel, hold);
+  const [trying, setTrying] = useState(false);
+  const [tryText, setTryText] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setTrying(false);
+    setTryText("");
+  }, [kind]);
+
+  useEffect(() => {
+    if (!trying) return;
+    const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
+    return () => window.cancelAnimationFrame(frame);
+  }, [trying]);
+
+  const enterTry = () => {
+    if (!interactive) return;
+    setTrying(true);
+  };
+  const exitTry = () => {
+    setTrying(false);
+    setTryText("");
+  };
+
+  const steps = trying ? liveStepsOf(kind, keyLabel, hold) : stepsOf(kind, keyLabel, hold);
+  const hasText = tryText.trim().length > 0;
+  const liveStep: 1 | 2 | 3 = recording ? 2 : hasText ? 3 : 1;
+
   return (
-    <div role="img" aria-label={steps.join("，")} className={cn("fd", `fd-${kind === "orb" ? "orb-click" : kind}`, hold && "fd-hold", className)}>
-      <div className="fd-scene" aria-hidden>
-        <Scene kind={kind} keyLabel={keyLabel} />
+    <div
+      role={interactive ? "region" : "img"}
+      aria-label={steps.join("，")}
+      className={cn(
+        "fd",
+        `fd-${kind === "orb" ? "orb-click" : kind}`,
+        hold && "fd-hold",
+        trying && "fd-trying",
+        className,
+      )}
+    >
+      <div className="fd-scene" aria-hidden={!interactive}>
+        {trying ? (
+          <LiveInputBox
+            inputRef={inputRef}
+            value={tryText}
+            onChange={setTryText}
+            placeholder={livePlaceholderOf(kind, keyLabel, hold)}
+            recording={recording}
+            hasText={hasText}
+            onClear={() => {
+              setTryText("");
+              inputRef.current?.focus();
+            }}
+            onExit={exitTry}
+          />
+        ) : (
+          <Scene kind={kind} keyLabel={keyLabel} interactive={interactive} onTry={enterTry} />
+        )}
       </div>
-      <div className="fd-steps" aria-hidden>
-        {steps.map((step, index) => <span key={index} className={`fd-s${index + 1}`}><b>{index + 1}</b>{step}</span>)}
+      <div className="fd-steps" aria-hidden={!trying}>
+        {steps.map((step, index) => {
+          const stepNum = index + 1;
+          const active = trying && liveStep === stepNum;
+          const done = trying && liveStep > stepNum;
+          return (
+            <span
+              key={index}
+              className={cn(`fd-s${stepNum}`, active && "is-active", done && "is-done")}
+            >
+              <b>{done ? "✓" : stepNum}</b>
+              {step}
+            </span>
+          );
+        })}
       </div>
     </div>
   );
 }
 
-function Scene({ kind, keyLabel }: { kind: FeatureDemoKind; keyLabel: string }) {
+function Scene({
+  kind,
+  keyLabel,
+  interactive,
+  onTry,
+}: {
+  kind: FeatureDemoKind;
+  keyLabel: string;
+  interactive: boolean;
+  onTry: () => void;
+}) {
   switch (kind) {
     case "dictate":
       return <>
-        <InputBox><Output text="下午三点开会，记得带周报" /></InputBox>
+        <InputBox interactive={interactive} onTry={onTry}><Output text="下午三点开会，记得带周报" /></InputBox>
         <div className="fd-key">{keyLabel}</div>
         <Capsule say="下午三点开会，记得带周报" />
       </>;
@@ -110,18 +216,24 @@ function Scene({ kind, keyLabel }: { kind: FeatureDemoKind; keyLabel: string }) 
       </>;
     case "polish":
       return <>
-        <div className="fd-para">
-          {POLISH.map((part, index) => typeof part === "string"
-            ? <span key={index}>{part}</span>
-            : <span key={index}>
-              <span className={`fd-old fd-e${part.slot}`} style={widthOf(part.from)}>{part.from}</span>
-              {part.to && <span className={`fd-new fd-e${part.slot}`} style={widthOf(part.to)}>{part.to}</span>}
-            </span>)}
+        <div
+          className={cn("fd-para", interactive && "is-interactive")}
+          onClick={interactive ? onTry : undefined}
+        >
+          {interactive && <TryBubble onClick={onTry} />}
+          <div className="fd-para-inner">
+            {POLISH.map((part, index) => typeof part === "string"
+              ? <span key={index}>{part}</span>
+              : <span key={index}>
+                <span className={`fd-old fd-e${part.slot}`} style={widthOf(part.from)}>{part.from}</span>
+                {part.to && <span className={`fd-new fd-e${part.slot}`} style={widthOf(part.to)}>{part.to}</span>}
+              </span>)}
+          </div>
         </div>
       </>;
     case "orb":
       return <>
-        <InputBox top={LOW_INPUT_TOP}><Output text="下午三点开会，记得带周报" /></InputBox>
+        <InputBox top={LOW_INPUT_TOP} interactive={interactive} onTry={onTry}><Output text="下午三点开会，记得带周报" /></InputBox>
         <Orb x={230} y={60} />
         <div className="fd-rp fd-rp-start" style={{ left: 250, top: 80 }} />
         <div className="fd-rp fd-rp-stop" style={{ left: 250, top: 80 }} />
@@ -129,7 +241,7 @@ function Scene({ kind, keyLabel }: { kind: FeatureDemoKind; keyLabel: string }) 
       </>;
     case "shake":
       return <>
-        <InputBox top={LOW_INPUT_TOP}><Output text="下午三点开会，记得带周报" /></InputBox>
+        <InputBox top={LOW_INPUT_TOP} interactive={interactive} onTry={onTry}><Output text="下午三点开会，记得带周报" /></InputBox>
         <Orb x={230} y={60} />
         <div className="fd-rp fd-rp-start" style={{ left: 250, top: 80 }} />
         <div className="fd-rp fd-rp-stop" style={{ left: 250, top: 80 }} />
@@ -137,17 +249,114 @@ function Scene({ kind, keyLabel }: { kind: FeatureDemoKind; keyLabel: string }) 
       </>;
     case "shakeDirect":
       return <>
-        <InputBox><Output text="下午三点开会，记得带周报" /></InputBox>
+        <InputBox interactive={interactive} onTry={onTry}><Output text="下午三点开会，记得带周报" /></InputBox>
         <Cursor x={340} y={96} className="fd-shake-cur" />
         <Capsule say="下午三点开会，记得带周报" />
       </>;
   }
 }
 
-/** 单行输入框，右侧是发送按钮；有文字时按钮亮起。 */
-function InputBox({ top, children }: { top?: number; children: React.ReactNode }) {
+function TryBubble({ onClick }: { onClick: () => void }) {
   return (
-    <div className="fd-input" style={{ top }}>
+    <button
+      type="button"
+      className="fd-try-bubble"
+      onClick={(event) => {
+        event.stopPropagation();
+        onClick();
+      }}
+    >
+      <span className="fd-try-dot" aria-hidden />
+      <span>点这里试试</span>
+    </button>
+  );
+}
+
+function LiveInputBox({
+  inputRef,
+  value,
+  onChange,
+  placeholder,
+  recording,
+  hasText,
+  onClear,
+  onExit,
+}: {
+  inputRef: React.RefObject<HTMLInputElement | null>;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  recording: boolean;
+  hasText: boolean;
+  onClear: () => void;
+  onExit: () => void;
+}) {
+  return (
+    <div className="fd-input is-live" style={{ top: LOW_INPUT_TOP }}>
+      <div className="fd-try-bar">
+        <span className={cn("fd-try-status", recording && "is-rec", !recording && hasText && "is-ok")}>
+          <i aria-hidden />
+          {recording ? "正在聆听…" : hasText ? "已填入，可继续试说" : "按下方步骤试说一句"}
+        </span>
+        <span className="fd-try-actions">
+          {hasText && (
+            <button type="button" className="fd-try-link" onClick={onClear}>
+              清空
+            </button>
+          )}
+          <button type="button" className="fd-try-link" onClick={onExit}>
+            返回演示
+          </button>
+        </span>
+      </div>
+      <input
+        ref={inputRef}
+        type="text"
+        aria-label="现场试说"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            onExit();
+          }
+        }}
+        placeholder={placeholder}
+        className="fd-live-input"
+      />
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label={hasText ? "清空重新试说" : "等待输入"}
+        title={hasText ? "清空重新试说" : undefined}
+        onClick={hasText ? onClear : () => inputRef.current?.focus()}
+        className={cn("fd-send is-live", hasText && "is-ready")}
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>
+      </button>
+    </div>
+  );
+}
+
+/** 单行输入框，右侧是发送按钮；有文字时按钮亮起。 */
+function InputBox({
+  top,
+  interactive = false,
+  onTry,
+  children,
+}: {
+  top?: number;
+  interactive?: boolean;
+  onTry?: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className={cn("fd-input", interactive && "is-interactive")}
+      style={{ top }}
+      onClick={interactive ? onTry : undefined}
+    >
+      {interactive && onTry && <TryBubble onClick={onTry} />}
       <div className="fd-txt">{children}</div>
       <span className="fd-send">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>

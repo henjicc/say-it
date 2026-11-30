@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
 import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
 import { FloatingOrbIcon } from "@/components/ui/icons";
-import { Input, Select } from "@/components/ui/Input";
+import { Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
@@ -179,13 +179,13 @@ function SimpleReadinessFoot() {
   );
 }
 
-/** 1. 语音输入：左 368px 顶对齐配置 + 底就绪状态 | 右纯净单一动画 + 底部试说输入框。 */
+/** 1. 语音输入：左 368px 顶对齐配置 + 底就绪状态 | 右纯净单一演示动画（可点击气泡原地试说）。 */
 export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
-  const [tryText, setTryText] = useState("");
 
   const shortcutLabel = useDictationStore((s) => s.shortcutLabel);
   const pressHoldMode = useDictationStore((s) => s.pressHoldMode);
+  const recording = useDictationStore((s) => s.recording);
 
   const prefs = useDictPrefs((s) => s.prefs);
   const patchDict = useDictPrefs((s) => s.patch);
@@ -218,10 +218,6 @@ export function SimpleDictation() {
       },
     });
   };
-
-  const tryPlaceholder = feature === "orb"
-    ? (mouseGesture.enabled ? "点这里，晃动鼠标或点悬浮球试说一句…" : "点这里，点悬浮球试说一句…")
-    : `点这里，按 ${shortcutLabel || "快捷键"} 试说一句…`;
 
   return (
     <SimpleSplit
@@ -379,24 +375,17 @@ export function SimpleDictation() {
       }
       footer={<SimpleReadinessFoot />}
       stage={
-        <div className="flex h-full w-full flex-col items-center justify-between">
-          <div className="flex w-full flex-1 items-center justify-center py-4">
-            <div key={demoKind} className="simple-panel-enter w-full max-w-[620px]">
-              <FeatureDemo
-                className="fd-simple"
-                kind={demoKind}
-                keyLabel={shortcutLabel || undefined}
-                hold={pressHoldMode}
-              />
-            </div>
+        <div className="flex h-full w-full items-center justify-center">
+          <div key={demoKind} className="simple-panel-enter w-full max-w-[620px]">
+            <FeatureDemo
+              className="fd-simple"
+              kind={demoKind}
+              keyLabel={shortcutLabel || undefined}
+              hold={pressHoldMode}
+              interactive
+              recording={recording}
+            />
           </div>
-          <Input
-            aria-label="现场试说"
-            value={tryText}
-            onChange={(event) => setTryText(event.target.value)}
-            placeholder={tryPlaceholder}
-            className="h-10 w-full max-w-[520px] rounded-[7px] px-3.5 shadow-[var(--shadow-sm)]"
-          />
         </div>
       }
     />
