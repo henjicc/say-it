@@ -440,7 +440,7 @@ pub(crate) async fn audio_lab_reprocess(
         let _gate = gate;
         app.state::<crate::state::RuntimeState>()
             .audio_lab_runtime
-            .reprocess_at(params, revision)
+            .reprocess_at(DspParams { denoise_enabled: false, ..params }, revision)
     })
     .await
     .map_err(|e| format!("音频处理任务失败：{e}"))?;

@@ -41,7 +41,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "model-compare", label: "模型对比", target: { view: "models", section: "compare" }, tabLabel: "模型对比", section: "录音或音频文件", targetText: "开始对比", keywords: "识别效果 多模型 并排比较 上传音频 录音" },
   { id: "diagnostics", label: "诊断日志", target: { view: "settings", section: "diagnostics" }, tabLabel: "诊断与数据", section: "日志与诊断包", targetText: "诊断日志", keywords: "详细元数据 正文日志 日志目录 清空 导出诊断包" },
   { id: "silence-disconnect", label: "静音断流", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "连接与阈值", targetText: "静音断流", keywords: "静音 阈值 断开 api 实时字幕 语音输入" },
-  { id: "loudness-denoise", label: "响度与降噪", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "音频调校", targetText: "响度与降噪", keywords: "lufs rnnoise vad 峰值 目标响度 降噪强度" },
+  { id: "loudness-denoise", label: "响度归一化", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "音频调校", targetText: "响度归一化", keywords: "lufs 峰值 目标响度 最大提升 均衡 音量" },
   { id: "equalizer", label: "均衡器（高低频）", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "音频调校", targetText: "均衡器（高低频）", keywords: "eq 低频 高频 增益 厚度 亮度" },
   { id: "audio-lab", label: "录音试听与波形", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "音频调校", targetText: "录音试听与波形", keywords: "ab 试听 原始 处理后 波形 音频" },
 ];

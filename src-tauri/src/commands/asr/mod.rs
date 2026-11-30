@@ -12,8 +12,11 @@ use crate::prelude::*;
 use crate::state::*;
 
 /// 识别会话用的音频处理；开发者模式下按开关保存这条链路的录音。
+/// 单通道降噪会显著拉高远场与低电平识别字错率，会话路径固定关闭，防止历史配置里残留开启态生效。
 fn stream_dsp(params: Option<DspParams>, input_sample_rate: u32) -> StreamDsp {
-    let mut dsp = StreamDsp::new(params.unwrap_or_default(), input_sample_rate);
+    let mut effective = params.unwrap_or_default();
+    effective.denoise_enabled = false;
+    let mut dsp = StreamDsp::new(effective, input_sample_rate);
     dsp.record_for_dev();
     dsp
 }

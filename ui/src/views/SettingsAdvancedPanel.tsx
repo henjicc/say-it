@@ -34,8 +34,6 @@ const fmt = {
   targetLufs: (v: number) => `${v.toFixed(1)} LUFS`,
   maxGainDb: (v: number) => `${v.toFixed(1)} dB`,
   peakLimitDbfs: (v: number) => `${v.toFixed(1)} dB`,
-  denoiseStrength: (v: number) => `${Math.round(v * 100)}%`,
-  vadGate: (v: number) => (v <= 0 ? "关闭" : v.toFixed(2)),
   bassGainDb: fmtGainDb,
   trebleGainDb: fmtGainDb,
 };
@@ -421,8 +419,8 @@ function AudioLabSections() {
   return (
     <>
       <Group
-        title="响度与降噪"
-        description="在这里调整降噪和音量，设置会自动用于之后的语音输入。"
+        title="响度归一化"
+        description="自动将人声音量拉齐到合适水平，设置会自动用于之后的语音输入。"
         right={<Button size="sm" variant="text" onClick={reset}>恢复默认</Button>}
       >
         <SliderRow
@@ -436,26 +434,6 @@ function AudioLabSections() {
           min={0} max={80} step={1} defaultValue={dspDefaults.maxGainDb} value={prefs.maxGainDb} format={fmt.maxGainDb} onChange={(v) => onParam("maxGainDb", v)}
         />
         <SliderRow label="峰值上限" min={-6} max={-0.5} step={0.5} defaultValue={dspDefaults.peakLimitDbfs} value={prefs.peakLimitDbfs} format={fmt.peakLimitDbfs} onChange={(v) => onParam("peakLimitDbfs", v)} />
-        <Row label="人声降噪" hint="让试听更干净，但降噪留下的失真常会让识别更不准；离麦克风远时尤其明显，一般保持关闭。">
-          <Switch
-            checked={prefs.denoiseEnabled}
-            onChange={(v) => {
-              patch({ denoiseEnabled: v });
-              lab.paramChanged();
-            }}
-            label="启用降噪"
-          />
-        </Row>
-        <SliderRow
-          label="降噪强度"
-          hint="100% 为最强降噪。声音发闷时可降到 70%～85%。"
-          min={0} max={1} step={0.05} defaultValue={dspDefaults.denoiseStrength} inputScale={100} value={prefs.denoiseStrength} format={fmt.denoiseStrength} onChange={(v) => onParam("denoiseStrength", v)}
-        />
-        <SliderRow
-          label="静音抑制"
-          hint="停顿时仍有明显噪声，再适当提高“静音抑制”。"
-          min={0} max={0.9} step={0.05} defaultValue={dspDefaults.vadGate} inputScale={100} value={prefs.vadGate} format={fmt.vadGate} onChange={(v) => onParam("vadGate", v)}
-        />
         {labStatus && <p role="status" className={cn("py-3 text-xs", toneClass[labStatusTone])}>{labStatus}</p>}
       </Group>
 
@@ -486,7 +464,7 @@ function AudioLabSections() {
             </div>
           </div>
           <div>
-            <div className="text-xs text-[var(--color-fg-subtle)]">处理后波形（增益 + 降噪）</div>
+            <div className="text-xs text-[var(--color-fg-subtle)]">处理后波形（响度 + 均衡）</div>
             <div className="relative mt-1">
               <canvas ref={procRef} width={860} height={90} className="block w-full rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-bg)]" />
               <Playhead track="processed" />
