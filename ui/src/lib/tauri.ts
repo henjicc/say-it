@@ -30,6 +30,7 @@ export const CMD = {
   updateShortcutBinding: "update_shortcut_binding",
   clearShortcutBinding: "clear_shortcut_binding",
   getDictationRuntime: "get_dictation_runtime",
+  setDictationInlineDemo: "set_dictation_inline_demo",
   getTranscriptionRuntime: "get_transcription_runtime",
   getMeetingStatus: "get_meeting_status",
   meetingStart: "meeting_start",

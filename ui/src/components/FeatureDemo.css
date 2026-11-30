@@ -390,6 +390,26 @@
 .fd .fd-cap.is-live.is-processing .fd-dots.is-live {
   opacity: 1;
 }
+.fd .fd-wave.is-live {
+  gap: 0;
+}
+.fd .fd-wave.is-live .fd-wave-clip {
+  width: 80px;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+.fd .fd-wave.is-live .fd-wave-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  will-change: transform;
+}
+.fd .fd-wave.is-live i {
+  flex: none;
+  animation: none !important;
+}
 
 .fd.fd-trying .fd-steps span,
 .fd.fd-trying .fd-steps b {
