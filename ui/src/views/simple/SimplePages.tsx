@@ -185,7 +185,7 @@ export function SimpleDictation() {
 
   const shortcutLabel = useDictationStore((s) => s.shortcutLabel);
   const pressHoldMode = useDictationStore((s) => s.pressHoldMode);
-  const recording = useDictationStore((s) => s.recording);
+  const dictationPhase = useDictationStore((s) => s.phase);
 
   const prefs = useDictPrefs((s) => s.prefs);
   const patchDict = useDictPrefs((s) => s.patch);
@@ -383,7 +383,7 @@ export function SimpleDictation() {
               keyLabel={shortcutLabel || undefined}
               hold={pressHoldMode}
               interactive
-              recording={recording}
+              phase={dictationPhase}
             />
           </div>
         </div>

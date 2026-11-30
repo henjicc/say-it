@@ -3,6 +3,15 @@ import type { DictationShortcutProfile, ShortcutCombo } from "@/features/dictati
 
 type Tone = "" | "ok" | "err";
 
+export type DictationPhase =
+  | "idle"
+  | "waitingForVoice"
+  | "recording"
+  | "finishing"
+  | "processingFile"
+  | "injecting"
+  | "failed";
+
 export type ActiveAppContextStatus =
   | "captured"
   | "empty"
@@ -29,6 +38,7 @@ interface DictationState {
   statusTone: Tone;
   latestText: string;
   log: string;
+  phase: DictationPhase;
   recording: boolean;
   shortcutLabel: string;
   shortcut: ShortcutCombo;
@@ -43,6 +53,7 @@ export const useDictationStore = create<DictationState>(() => ({
   statusTone: "",
   latestText: "",
   log: "",
+  phase: "idle",
   recording: false,
   shortcutLabel: "Caps Lock",
   shortcut: { keyCode: "CapsLock", ctrl: false, shift: false, alt: false, meta: false },

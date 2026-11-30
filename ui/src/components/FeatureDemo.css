@@ -307,10 +307,10 @@
   outline-offset: 2px;
 }
 
-.fd-input.is-live {
+.fd-input.is-live,
+.fd-para.is-live {
   border-color: var(--color-accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
-  animation: simple-panel-in 160ms var(--ease-out) both;
 }
 .fd-live-input {
   flex: 1;
@@ -327,8 +327,6 @@
   color: var(--color-fg-faint);
 }
 .fd-send.is-live {
-  border: none;
-  cursor: pointer;
   background: var(--color-surface-strong);
   color: var(--color-fg-faint);
   transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out);
@@ -336,75 +334,6 @@
 .fd-send.is-live.is-ready {
   background: var(--color-accent-control);
   color: var(--color-accent-control-contrast);
-}
-
-.fd-try-bar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: -26px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11.5px;
-  line-height: 1;
-}
-.fd-try-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--color-fg-subtle);
-}
-.fd-try-status i {
-  display: block;
-  width: 6px;
-  height: 6px;
-  border-radius: 9999px;
-  background: var(--color-accent);
-}
-.fd-try-status.is-rec {
-  color: var(--color-fg);
-  font-weight: 500;
-}
-.fd-try-status.is-rec i {
-  background: var(--color-rec);
-  animation: fd-try-pulse 1s ease-in-out infinite;
-}
-.fd-try-status.is-ok {
-  color: var(--color-ok);
-  font-weight: 500;
-}
-.fd-try-status.is-ok i {
-  background: var(--color-ok);
-}
-@keyframes fd-try-pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.4; transform: scale(0.8); }
-}
-.fd-try-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-}
-.fd-try-link {
-  border: none;
-  padding: 2px 4px;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--color-fg-muted);
-  font-size: 11.5px;
-  line-height: 1;
-  cursor: pointer;
-  transition: color 120ms var(--ease-out), background-color 120ms var(--ease-out);
-}
-.fd-try-link:hover {
-  color: var(--color-fg);
-  background: var(--color-surface-hover);
-}
-.fd-try-link:focus-visible {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 1px;
 }
 
 .fd.fd-trying .fd-steps span,
