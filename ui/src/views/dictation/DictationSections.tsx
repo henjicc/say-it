@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { Group, Row, ROW_CONTROL_W, SliderRow } from "@/components/ui/Group";
+import { Group, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
 import { Select } from "@/components/ui/Input";
 import { Switch } from "@/components/ui/Switch";
@@ -22,7 +22,11 @@ import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useUiStore } from "@/store/useUiStore";
-import { FLOATING_ORB_OPACITY_RANGE, FLOATING_ORB_SIZE_PERCENT_RANGE } from "@/floating-orb/interaction";
+import {
+  DEFAULT_FLOATING_ORB_APPEARANCE,
+  FLOATING_ORB_OPACITY_RANGE,
+  FLOATING_ORB_SIZE_PERCENT_RANGE,
+} from "@/floating-orb/interaction";
 import { CMD, cmd, type SetupStatus } from "@/lib/tauri";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
@@ -246,12 +250,14 @@ export function OrbSection({ page = false }: { page?: boolean }) {
           label="启用悬浮球"
         />
       </Row>
-      {page && floatingOrb.enabled && <>
+      {page && floatingOrb.enabled && <SubRows>
       <SliderRow
         label="大小"
         min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
         max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
         step={1}
+        defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.sizePercent}
+        inputScale={0.1}
         value={floatingOrb.sizePercent}
         format={(value) => `${(value / 10).toFixed(1)}%`}
         onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
@@ -261,6 +267,7 @@ export function OrbSection({ page = false }: { page?: boolean }) {
         min={FLOATING_ORB_OPACITY_RANGE.min}
         max={FLOATING_ORB_OPACITY_RANGE.max}
         step={1}
+        defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.opacity}
         value={floatingOrb.opacity}
         format={(value) => `${value}%`}
         onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
@@ -273,7 +280,7 @@ export function OrbSection({ page = false }: { page?: boolean }) {
           label="自动回车"
         />
       </Row>
-      </>}
+      </SubRows>}
     </Group>
   );
 }
@@ -299,7 +306,7 @@ export function GestureSection({ page = false }: { page?: boolean }) {
           label="启用鼠标手势"
         />
       </Row>
-      {mouseGesture.enabled && <>
+      {mouseGesture.enabled && <SubRows>
       <Row label="晃动后">
         <Select
           className={ROW_CONTROL_W}
@@ -317,6 +324,7 @@ export function GestureSection({ page = false }: { page?: boolean }) {
         min={0}
         max={100}
         step={5}
+        defaultValue={50}
         value={mouseGesture.sensitivity}
         format={(value) => `${value}%`}
         onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
@@ -338,7 +346,7 @@ export function GestureSection({ page = false }: { page?: boolean }) {
           label="启用左键快速连击"
         />
       </Row>
-      </>}
+      </SubRows>}
     </Group>
   );
 }

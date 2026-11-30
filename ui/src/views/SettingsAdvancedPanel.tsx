@@ -308,6 +308,8 @@ function SilenceDisconnectSection() {
           min={1000}
           max={30000}
           step={500}
+          defaultValue={5000}
+          inputScale={0.001}
           value={dictPrefs.dictationSilenceDisconnectMs}
           format={fmtMs}
           onChange={(value) => patchDictPrefs({ dictationSilenceDisconnectMs: value })}
@@ -317,6 +319,7 @@ function SilenceDisconnectSection() {
           min={0.0001}
           max={0.1}
           step={0.0001}
+          defaultValue={0.0001}
           value={dictPrefs.dictationSilenceThreshold}
           format={fmtThreshold}
           onChange={(value) => patchDictPrefs({ dictationSilenceThreshold: value })}
@@ -336,6 +339,8 @@ function SilenceDisconnectSection() {
           min={1000}
           max={30000}
           step={500}
+          defaultValue={5000}
+          inputScale={0.001}
           value={dictPrefs.subtitleSilenceDisconnectMs}
           format={fmtMs}
           onChange={(value) => patchDictPrefs({ subtitleSilenceDisconnectMs: value })}
@@ -345,6 +350,7 @@ function SilenceDisconnectSection() {
           min={0.0001}
           max={0.1}
           step={0.0001}
+          defaultValue={0.0001}
           value={dictPrefs.subtitleSilenceThreshold}
           format={fmtThreshold}
           onChange={(value) => patchDictPrefs({ subtitleSilenceThreshold: value })}
@@ -422,14 +428,14 @@ function AudioLabSections() {
         <SliderRow
           label="目标响度"
           hint="让音量更均匀。目标响度建议先用 -20，想更响可试 -18。"
-          min={-30} max={-14} step={0.5} value={prefs.targetLufs} format={fmt.targetLufs} onChange={(v) => onParam("targetLufs", v)}
+          min={-30} max={-14} step={0.5} defaultValue={dspDefaults.targetLufs} value={prefs.targetLufs} format={fmt.targetLufs} onChange={(v) => onParam("targetLufs", v)}
         />
         <SliderRow
           label="最大提升"
           hint="限制音量放大幅度，避免同时放大背景噪声。"
-          min={0} max={80} step={1} value={prefs.maxGainDb} format={fmt.maxGainDb} onChange={(v) => onParam("maxGainDb", v)}
+          min={0} max={80} step={1} defaultValue={dspDefaults.maxGainDb} value={prefs.maxGainDb} format={fmt.maxGainDb} onChange={(v) => onParam("maxGainDb", v)}
         />
-        <SliderRow label="峰值上限" min={-6} max={-0.5} step={0.5} value={prefs.peakLimitDbfs} format={fmt.peakLimitDbfs} onChange={(v) => onParam("peakLimitDbfs", v)} />
+        <SliderRow label="峰值上限" min={-6} max={-0.5} step={0.5} defaultValue={dspDefaults.peakLimitDbfs} value={prefs.peakLimitDbfs} format={fmt.peakLimitDbfs} onChange={(v) => onParam("peakLimitDbfs", v)} />
         <Row label="人声降噪" hint="让试听更干净，但降噪留下的失真常会让识别更不准；离麦克风远时尤其明显，一般保持关闭。">
           <Switch
             checked={prefs.denoiseEnabled}
@@ -443,19 +449,19 @@ function AudioLabSections() {
         <SliderRow
           label="降噪强度"
           hint="100% 为最强降噪。声音发闷时可降到 70%～85%。"
-          min={0} max={1} step={0.05} value={prefs.denoiseStrength} format={fmt.denoiseStrength} onChange={(v) => onParam("denoiseStrength", v)}
+          min={0} max={1} step={0.05} defaultValue={dspDefaults.denoiseStrength} inputScale={100} value={prefs.denoiseStrength} format={fmt.denoiseStrength} onChange={(v) => onParam("denoiseStrength", v)}
         />
         <SliderRow
           label="静音抑制"
           hint="停顿时仍有明显噪声，再适当提高“静音抑制”。"
-          min={0} max={0.9} step={0.05} value={prefs.vadGate} format={fmt.vadGate} onChange={(v) => onParam("vadGate", v)}
+          min={0} max={0.9} step={0.05} defaultValue={dspDefaults.vadGate} inputScale={100} value={prefs.vadGate} format={fmt.vadGate} onChange={(v) => onParam("vadGate", v)}
         />
         {labStatus && <p role="status" className={cn("py-3 text-xs", toneClass[labStatusTone])}>{labStatus}</p>}
       </Group>
 
       <Group title="均衡器（高低频）" description="低频影响声音的厚实程度，高频影响明亮程度。数值为 0 时保持原样。">
-        <SliderRow label="低频增益" min={-12} max={12} step={0.5} value={prefs.bassGainDb} format={fmt.bassGainDb} onChange={(v) => onParam("bassGainDb", v)} />
-        <SliderRow label="高频增益" min={-12} max={12} step={0.5} value={prefs.trebleGainDb} format={fmt.trebleGainDb} onChange={(v) => onParam("trebleGainDb", v)} />
+        <SliderRow label="低频增益" min={-12} max={12} step={0.5} defaultValue={dspDefaults.bassGainDb} value={prefs.bassGainDb} format={fmt.bassGainDb} onChange={(v) => onParam("bassGainDb", v)} />
+        <SliderRow label="高频增益" min={-12} max={12} step={0.5} defaultValue={dspDefaults.trebleGainDb} value={prefs.trebleGainDb} format={fmt.trebleGainDb} onChange={(v) => onParam("trebleGainDb", v)} />
       </Group>
 
       <Group title="录音试听与波形" description="先录一段话，再调整参数，分别播放原始和处理后的声音进行比较。">

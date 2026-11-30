@@ -24,7 +24,7 @@ export function ColorInput({
       onChange={(event) => onChange(event.target.value)}
       aria-label={label}
       className={cn(
-        "h-[var(--control-h)] w-[var(--control-h)] flex-none cursor-pointer rounded-[var(--radius-md)]",
+        "h-[var(--control-h)] w-[var(--control-h)] flex-none cursor-pointer rounded-[var(--radius-sm)]",
         "border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1",
         "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
         className,

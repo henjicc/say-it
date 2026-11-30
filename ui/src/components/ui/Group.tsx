@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import { RangeInput } from "./RangeInput";
 import { SectionHeader } from "./SectionHeader";
@@ -84,7 +85,26 @@ export function Row({
   );
 }
 
-/** 滑块行：左侧名称，右侧滑轨与当前数值。 */
+function stepDecimals(step: number) {
+  const text = String(step);
+  const dot = text.indexOf(".");
+  return dot === -1 ? 0 : text.length - dot - 1;
+}
+
+function snapAndClamp(raw: number, min: number, max: number, step: number) {
+  const clamped = Math.max(min, Math.min(max, raw));
+  const decimals = stepDecimals(step);
+  const snapped = step > 0 ? Math.round((clamped - min) / step) * step + min : clamped;
+  return Number(Math.max(min, Math.min(max, snapped)).toFixed(decimals));
+}
+
+function formatEditableNumber(value: number, scale: number, step: number) {
+  const scaled = value * scale;
+  const decimals = Math.min(4, Math.max(0, stepDecimals(step * scale)));
+  return Number(scaled.toFixed(decimals)).toString();
+}
+
+/** 滑块行：支持双击滑块恢复默认、单击右侧数值原地手动输入精确值。 */
 export function SliderRow({
   label,
   hint,
@@ -92,6 +112,8 @@ export function SliderRow({
   min,
   max,
   step,
+  defaultValue,
+  inputScale = 1,
   format,
   disabled = false,
   onChange,
@@ -102,15 +124,94 @@ export function SliderRow({
   min: number;
   max: number;
   step: number;
+  /** 双击滑块时恢复到的默认值。 */
+  defaultValue?: number;
+  /** 展示数值相对存储值的比例（例如存储 30 表示 3.0% 时传 0.1，存储 5000ms 表示 5s 时传 0.001）。 */
+  inputScale?: number;
   format: (value: number) => string;
   disabled?: boolean;
   onChange: (value: number) => void;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!editing) return;
+    const el = inputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, [editing]);
+
+  const startEdit = () => {
+    if (disabled) return;
+    setDraft(formatEditableNumber(value, inputScale, step));
+    setEditing(true);
+  };
+
+  const commit = () => {
+    setEditing(false);
+    const parsed = Number.parseFloat(draft.replace(/[^\d.+-]/g, ""));
+    if (!Number.isFinite(parsed)) return;
+    const raw = inputScale !== 0 ? parsed / inputScale : parsed;
+    const next = snapAndClamp(raw, min, max, step);
+    if (next !== value) onChange(next);
+  };
+
+  const resetDefault = () => {
+    if (disabled || defaultValue === undefined) return;
+    if (defaultValue !== value) onChange(defaultValue);
+  };
+
   return (
     <Row label={label} hint={hint} disabled={disabled}>
-      <div className={cn(ROW_CONTROL_W, "flex items-center gap-2.5")}>
-        <RangeInput className="flex-1" ariaLabel={label} min={min} max={max} step={step} value={value} disabled={disabled} onChange={onChange} />
-        <span className="w-11 text-right text-xs tabular-nums text-[var(--color-fg-muted)]">{format(value)}</span>
+      <div className={cn(ROW_CONTROL_W, "flex items-center gap-2")}>
+        <RangeInput
+          className="flex-1"
+          ariaLabel={label}
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          disabled={disabled}
+          title={defaultValue !== undefined ? "双击恢复默认" : undefined}
+          onDoubleClick={defaultValue !== undefined ? resetDefault : undefined}
+          onChange={onChange}
+        />
+        {editing ? (
+          <input
+            ref={inputRef}
+            type="text"
+            inputMode="decimal"
+            aria-label={`${label}数值`}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={commit}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commit();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                setEditing(false);
+              }
+            }}
+            className="h-[22px] w-14 rounded-[var(--radius-xs)] border border-[var(--color-accent)] bg-[var(--color-surface)] px-1 text-right text-xs tabular-nums text-[var(--color-fg)] outline-none"
+          />
+        ) : (
+          <button
+            type="button"
+            disabled={disabled}
+            title="点击输入数值"
+            aria-label={`${label}：${format(value)}，点击手动输入`}
+            onClick={startEdit}
+            className="h-[22px] min-w-[3.25rem] cursor-text rounded-[var(--radius-xs)] px-1 text-right text-xs tabular-nums text-[var(--color-fg-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] disabled:cursor-not-allowed"
+          >
+            {format(value)}
+          </button>
+        )}
       </div>
     </Row>
   );

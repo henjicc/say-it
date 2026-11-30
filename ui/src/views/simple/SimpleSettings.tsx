@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { Box, Info, LayoutGrid, Play, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import { ColorInput } from "@/components/ui/ColorInput";
 import { Group, Row, SubRows } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
@@ -165,6 +166,12 @@ export function SimpleSettings() {
                         />
                       );
                     })}
+                    <ColorInput
+                      value={theme.accent}
+                      onChange={(accent) => patchTheme({ accent })}
+                      label="自定义主题色"
+                      className="ml-1 h-6 w-6 p-0.5"
+                    />
                   </div>
                 </Row>
               </Group>
