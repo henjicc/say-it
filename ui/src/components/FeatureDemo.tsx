@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
+import type { DictationPhase } from "@/store/useDictationStore";
 import "./FeatureDemo.css";
 
 export type FeatureDemoKind = "dictate" | "translate" | "edit" | "ask" | "polish" | "orb" | "shake" | "shakeDirect";
@@ -79,14 +80,14 @@ export function FeatureDemo({
   keyLabel = "快捷键",
   hold = false,
   interactive = false,
-  recording = false,
+  phase = "idle",
   className,
 }: {
   kind: FeatureDemoKind;
   keyLabel?: string;
   hold?: boolean;
   interactive?: boolean;
-  recording?: boolean;
+  phase?: DictationPhase;
   className?: string;
 }) {
   const [trying, setTrying] = useState(false);
@@ -104,6 +105,13 @@ export function FeatureDemo({
     return () => window.cancelAnimationFrame(frame);
   }, [trying]);
 
+  const isDictating =
+    phase === "waitingForVoice" ||
+    phase === "recording" ||
+    phase === "finishing" ||
+    phase === "processingFile" ||
+    phase === "injecting";
+
   const enterTry = () => {
     if (!interactive) return;
     setTrying(true);
@@ -115,7 +123,7 @@ export function FeatureDemo({
 
   const steps = trying ? liveStepsOf(kind, keyLabel, hold) : stepsOf(kind, keyLabel, hold);
   const hasText = tryText.trim().length > 0;
-  const liveStep: 1 | 2 | 3 = recording ? 2 : hasText ? 3 : 1;
+  const liveStep: 1 | 2 | 3 = isDictating ? 2 : hasText ? 3 : 1;
 
   return (
     <div
@@ -132,17 +140,16 @@ export function FeatureDemo({
       <div className="fd-scene" aria-hidden={!interactive}>
         {trying ? (
           <LiveInputBox
+            kind={kind}
             inputRef={inputRef}
             value={tryText}
             onChange={setTryText}
             placeholder={livePlaceholderOf(kind, keyLabel, hold)}
-            recording={recording}
             hasText={hasText}
-            onClear={() => {
-              setTryText("");
-              inputRef.current?.focus();
+            onBlur={() => {
+              if (!isDictating) exitTry();
             }}
-            onExit={exitTry}
+            onEscape={exitTry}
           />
         ) : (
           <Scene kind={kind} keyLabel={keyLabel} interactive={interactive} onTry={enterTry} />
@@ -272,67 +279,54 @@ function TryBubble({ onClick }: { onClick: () => void }) {
 }
 
 function LiveInputBox({
+  kind,
   inputRef,
   value,
   onChange,
   placeholder,
-  recording,
   hasText,
-  onClear,
-  onExit,
+  onBlur,
+  onEscape,
 }: {
+  kind: FeatureDemoKind;
   inputRef: React.RefObject<HTMLInputElement | null>;
   value: string;
   onChange: (value: string) => void;
   placeholder: string;
-  recording: boolean;
   hasText: boolean;
-  onClear: () => void;
-  onExit: () => void;
+  onBlur: () => void;
+  onEscape: () => void;
 }) {
+  const inputEl = (
+    <input
+      ref={inputRef}
+      type="text"
+      aria-label="现场试说"
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+      onBlur={onBlur}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          onEscape();
+        }
+      }}
+      placeholder={placeholder}
+      className="fd-live-input"
+    />
+  );
+
+  if (kind === "polish") {
+    return <div className="fd-para is-live">{inputEl}</div>;
+  }
+
+  const top = kind === "orb" || kind === "shake" ? LOW_INPUT_TOP : undefined;
   return (
-    <div className="fd-input is-live" style={{ top: LOW_INPUT_TOP }}>
-      <div className="fd-try-bar">
-        <span className={cn("fd-try-status", recording && "is-rec", !recording && hasText && "is-ok")}>
-          <i aria-hidden />
-          {recording ? "正在聆听…" : hasText ? "已填入，可继续试说" : "按下方步骤试说一句"}
-        </span>
-        <span className="fd-try-actions">
-          {hasText && (
-            <button type="button" className="fd-try-link" onClick={onClear}>
-              清空
-            </button>
-          )}
-          <button type="button" className="fd-try-link" onClick={onExit}>
-            返回演示
-          </button>
-        </span>
-      </div>
-      <input
-        ref={inputRef}
-        type="text"
-        aria-label="现场试说"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            onExit();
-          }
-        }}
-        placeholder={placeholder}
-        className="fd-live-input"
-      />
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label={hasText ? "清空重新试说" : "等待输入"}
-        title={hasText ? "清空重新试说" : undefined}
-        onClick={hasText ? onClear : () => inputRef.current?.focus()}
-        className={cn("fd-send is-live", hasText && "is-ready")}
-      >
+    <div className="fd-input is-live" style={{ top }}>
+      {inputEl}
+      <span className={cn("fd-send is-live", hasText && "is-ready")} aria-hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>
-      </button>
+      </span>
     </div>
   );
 }

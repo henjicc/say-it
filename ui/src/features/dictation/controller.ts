@@ -2,6 +2,7 @@ import { CMD, cmd } from "@/lib/tauri";
 import {
   useDictationStore,
   type ActiveAppContextSummary,
+  type DictationPhase,
 } from "@/store/useDictationStore";
 import {
   isCapturing,
@@ -45,9 +46,10 @@ configureHotkeys({
 });
 
 export function applyDictationRuntime(payload: RuntimePayload) {
-  const phase = payload.phase || "idle";
+  const phase: DictationPhase = payload.phase || "idle";
   const error = payload.error || "";
   useDictationStore.setState({
+    phase,
     recording: !!payload.recording,
     latestText: payload.text || useDictationStore.getState().latestText,
     statusText: error ? `语音输入出错：${error}` : labels[phase] || labels.idle,
