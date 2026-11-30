@@ -48,7 +48,6 @@ import { TranscriptionModelRow, useTranscriptionSettings } from "@/views/Transcr
 export { SimpleSettings } from "./SimpleSettings";
 
 type SimpleDictFeature = "dictate" | "polish" | "orb";
-type SubtitleBackdrop = "photo" | "light";
 type SimpleTransOutput = "text" | "subtitles";
 
 const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];
@@ -412,7 +411,6 @@ export function SimpleSubtitles() {
   useSubtitlePreviewLifecycle();
   const { prefs, running, latestText, shortcutLabel, patch } = useSubtitleStore();
   const { targetOptions } = useTranslationLanguageOptions(prefs.translationSourceLang, prefs.translationTargetLang);
-  const [backdrop, setBackdrop] = useState<SubtitleBackdrop>("photo");
 
   const previewFontPx = Math.round(Math.max(12, Math.min(25, prefs.fontSizePercent * 5.2)));
   const previewBg = hexToRgba(prefs.backgroundColor, prefs.backgroundOpacity);
@@ -542,118 +540,52 @@ export function SimpleSubtitles() {
         </Button>
       }
       stage={
-        <div className="flex w-full max-w-[640px] flex-col items-center gap-3.5">
-          <div className="relative flex aspect-video w-full flex-col overflow-hidden rounded-[var(--radius-lg)] shadow-[var(--shadow-stage)]">
-            {running && (
-              <span className="absolute top-3 left-3.5 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-rec)]" aria-hidden />
-                字幕运行中
-              </span>
-            )}
+        <div className="relative flex aspect-video w-full max-w-[640px] flex-col overflow-hidden rounded-[var(--radius-lg)] shadow-[var(--shadow-stage)]">
+          {running && (
+            <span className="absolute top-3 left-3.5 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-rec)]" aria-hidden />
+              字幕运行中
+            </span>
+          )}
 
-            {/* 实景背景：16:9 等比裁切铺满，不拉伸 */}
-            <img
-              src="/subtitle-preview-backdrop.webp"
-              alt=""
-              draggable={false}
-              className={cn(
-                "pointer-events-none absolute inset-0 h-full w-full select-none object-cover object-center transition-opacity duration-200",
-                backdrop !== "photo" && "opacity-0",
-              )}
-            />
-
-            {/* 亮景背景：用于验证浅色桌面/文档画面上的字幕对比度 */}
-            <svg
-              viewBox="0 0 960 540"
-              preserveAspectRatio="xMidYMid slice"
-              aria-hidden="true"
-              className={cn(
-                "pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-200",
-                backdrop !== "light" && "opacity-0",
-              )}
-            >
-              <defs>
-                <linearGradient id="sayit-sub-sky-light" x1="0" y1="0" x2="0.6" y2="1">
-                  <stop offset="0%" stopColor="#DCE9FB" />
-                  <stop offset="55%" stopColor="#EFF5FD" />
-                  <stop offset="100%" stopColor="#F7F4EE" />
-                </linearGradient>
-                <radialGradient id="sayit-sub-sun-light" cx="25%" cy="22%" r="48%">
-                  <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.95" />
-                  <stop offset="55%" stopColor="#BFDBFE" stopOpacity="0.25" />
-                  <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
-                </radialGradient>
-              </defs>
-              <rect width="960" height="540" fill="url(#sayit-sub-sky-light)" />
-              <rect width="960" height="540" fill="url(#sayit-sub-sun-light)" />
-              <path d="M0 385 Q210 310 420 365 T960 325 L960 540 L0 540 Z" fill="#C4D7F2" fillOpacity="0.65" />
-              <path d="M0 438 Q280 390 560 428 T960 402 L960 540 L0 540 Z" fill="#A9C3E8" fillOpacity="0.58" />
-            </svg>
-
-            <div
-              className={cn(
-                "relative z-10 flex flex-1 flex-col items-center px-6 py-5 transition-all duration-200",
-                prefs.anchor === "top" ? "justify-start" : "justify-end",
-              )}
-            >
-              <div
-                aria-label="字幕效果预览"
-                className="max-w-[88%] px-4 py-2 text-center leading-snug shadow-[0_8px_26px_rgba(0,0,0,0.28)] backdrop-blur-md transition-all duration-150"
-                style={{
-                  backgroundColor: previewBg,
-                  color: prefs.textColor,
-                  fontSize: `${previewFontPx}px`,
-                  borderRadius: `${Math.min(24, prefs.rounded)}px`,
-                  border: prefs.backgroundOpacity > 0 ? "1px solid rgba(255, 255, 255, 0.14)" : "1px solid transparent",
-                  fontFamily: prefs.fontFamily || undefined,
-                }}
-              >
-                {translationFirst && prefs.translationEnabled && (
-                  <div className="font-medium">{previewTranslation}</div>
-                )}
-                {showSource && (
-                  <div className={cn(translationFirst ? "mt-0.5 text-[0.88em] opacity-88" : "font-medium")}>
-                    {previewSource}
-                  </div>
-                )}
-                {!translationFirst && prefs.translationEnabled && (
-                  <div className="mt-0.5 text-[0.88em] opacity-88">{previewTranslation}</div>
-                )}
-              </div>
-            </div>
-          </div>
+          {/* 实景背景：16:9 等比裁切铺满，不拉伸 */}
+          <img
+            src="/subtitle-preview-backdrop.webp"
+            alt=""
+            draggable={false}
+            className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover object-center"
+          />
 
           <div
-            role="group"
-            aria-label="预览背景"
-            className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-surface)] p-[3px]"
+            className={cn(
+              "relative z-10 flex flex-1 flex-col items-center px-6 py-5 transition-all duration-200",
+              prefs.anchor === "top" ? "justify-start" : "justify-end",
+            )}
           >
-            <button
-              type="button"
-              aria-pressed={backdrop === "photo"}
-              onClick={() => setBackdrop("photo")}
-              className={cn(
-                "h-6 cursor-pointer rounded-[4px] px-2.5 text-[11.5px] transition-colors",
-                backdrop === "photo"
-                  ? "bg-[var(--color-surface-hover)] font-medium text-[var(--color-fg)]"
-                  : "text-[var(--color-fg-subtle)] hover:text-[var(--color-fg)]",
-              )}
+            <div
+              aria-label="字幕效果预览"
+              className="max-w-[88%] px-4 py-2 text-center leading-snug shadow-[0_8px_26px_rgba(0,0,0,0.28)] backdrop-blur-md transition-all duration-150"
+              style={{
+                backgroundColor: previewBg,
+                color: prefs.textColor,
+                fontSize: `${previewFontPx}px`,
+                borderRadius: `${Math.min(24, prefs.rounded)}px`,
+                border: prefs.backgroundOpacity > 0 ? "1px solid rgba(255, 255, 255, 0.14)" : "1px solid transparent",
+                fontFamily: prefs.fontFamily || undefined,
+              }}
             >
-              实景
-            </button>
-            <button
-              type="button"
-              aria-pressed={backdrop === "light"}
-              onClick={() => setBackdrop("light")}
-              className={cn(
-                "h-6 cursor-pointer rounded-[4px] px-2.5 text-[11.5px] transition-colors",
-                backdrop === "light"
-                  ? "bg-[var(--color-surface-hover)] font-medium text-[var(--color-fg)]"
-                  : "text-[var(--color-fg-subtle)] hover:text-[var(--color-fg)]",
+              {translationFirst && prefs.translationEnabled && (
+                <div className="font-medium">{previewTranslation}</div>
               )}
-            >
-              亮景
-            </button>
+              {showSource && (
+                <div className={cn(translationFirst ? "mt-0.5 text-[0.88em] opacity-88" : "font-medium")}>
+                  {previewSource}
+                </div>
+              )}
+              {!translationFirst && prefs.translationEnabled && (
+                <div className="mt-0.5 text-[0.88em] opacity-88">{previewTranslation}</div>
+              )}
+            </div>
           </div>
         </div>
       }
