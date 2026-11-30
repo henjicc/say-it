@@ -424,6 +424,20 @@ input[type="radio"] {
   }
 }
 
+/* 简单模式 1:1 字幕快速预览新增字符淡入，与 indicator.css::freshIn 同源 */
+.sub-preview-fresh {
+  animation: sub-preview-fresh-in var(--sub-preview-fade-duration, 180ms) var(--sub-preview-fade-easing, ease-out) both;
+}
+
+@keyframes sub-preview-fresh-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @keyframes dropdown-out {
   from {
     opacity: 1;

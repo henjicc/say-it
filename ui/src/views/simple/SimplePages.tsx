@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { CircleAlert, Copy, Download, FileAudio, Mic, Monitor, Sparkles, Upload } from "lucide-react";
+import { CircleAlert, Copy, Download, FileAudio, Mic, Sparkles, Upload } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
@@ -49,6 +49,7 @@ import { SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SubtitleAsrRow, SubtitleModeRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
 import { useSubtitlePreviewLifecycle } from "@/views/subtitles/SubtitlesPage";
 import { TranscriptionModelRow, useTranscriptionSettings } from "@/views/TranscriptionView";
+import { SubtitleLivePreview } from "./SubtitleLivePreview";
 
 export { SimpleSettings } from "./SimpleSettings";
 
@@ -76,66 +77,7 @@ const SUBTITLE_SWATCHES = [
   { id: "cinema", label: "黑底黄字", bg: "#05070a", fg: "#fde047" },
 ] as const;
 
-/** 与原生字幕预览（src-tauri/src/application/subtitles/preview.rs）完全一致的示例句库。 */
-const NATIVE_PREVIEW_SCRIPT: ReadonlyArray<readonly [string, string]> = [
-  ["嗨，很高兴认识你，这是实时字幕的预览效果。", "Hi, nice to meet you — this is a preview of the live captions."],
-  ["你可以在这里调整字体、颜色、位置和动画，所见即所得。", "You can adjust the font, color, position and animation here, and see the result instantly."],
-  ["开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。", "Once translation is turned on, recognized speech is translated into your chosen language in real time."],
-  ["调整满意后，点击开始字幕就可以正式使用啦。", "Once you're happy with the look, just click Start Captions to begin using it."],
-];
-
-function previewSentenceDuration(index: number, translationEnabled: boolean) {
-  const [source, translation] = NATIVE_PREVIEW_SCRIPT[index];
-  const sourceMs = Array.from(source).length * 60;
-  const translationMs = translationEnabled ? Array.from(translation).length * 26 + 260 : 0;
-  return Math.max(sourceMs, translationMs) + (index === NATIVE_PREVIEW_SCRIPT.length - 1 ? 3000 : 900);
-}
-
-/** 与 src-tauri/src/application/subtitles/preview.rs::frame_at 同源的逐字流式帧计算。 */
-function previewFrameAt(
-  elapsedMs: number,
-  mode: "replace" | "scroll",
-  lineCount: number,
-  translationEnabled: boolean,
-  translationLayout: "bilingual" | "translationOnly",
-): [string, string] {
-  const durations = NATIVE_PREVIEW_SCRIPT.map((_, i) => previewSentenceDuration(i, translationEnabled));
-  const cycle = durations.reduce((sum, item) => sum + item, 0);
-  let ms = cycle > 0 ? Math.floor(elapsedMs) % cycle : 0;
-  let index = 0;
-  while (index < durations.length - 1 && ms >= durations[index]) {
-    ms -= durations[index];
-    index += 1;
-  }
-
-  const buildTrack = (isTranslation: boolean) => {
-    const text = isTranslation ? NATIVE_PREVIEW_SCRIPT[index][1] : NATIVE_PREVIEW_SCRIPT[index][0];
-    const count = isTranslation ? Math.floor(Math.max(0, ms - 260) / 26) + 1 : Math.floor(ms / 60) + 1;
-    const current = Array.from(text).slice(0, count).join("");
-    if (mode === "replace") return current;
-    const start = Math.max(0, index + 1 - Math.max(1, lineCount));
-    const history = NATIVE_PREVIEW_SCRIPT
-      .slice(start, index)
-      .map((pair) => (isTranslation ? pair[1] : pair[0]));
-    return [...history, current].join("\n");
-  };
-
-  if (!translationEnabled) return [buildTrack(false), ""];
-  if (translationLayout === "translationOnly") return [buildTrack(true), ""];
-  return [buildTrack(false), buildTrack(true)];
-}
-
 const SIMPLE_LEFT_PANE_STYLE = { "--row-control-w": "11.75rem" } as CSSProperties;
-
-function hexToRgba(hex: string, opacityPercent: number) {
-  const clean = hex.replace("#", "").trim();
-  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
-  if (!/^[0-9a-fA-F]{6}$/.test(full)) return `rgba(12, 12, 14, ${opacityPercent / 100})`;
-  const r = parseInt(full.slice(0, 2), 16);
-  const g = parseInt(full.slice(2, 4), 16);
-  const b = parseInt(full.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(100, opacityPercent)) / 100})`;
-}
 
 function formatCueTime(ms: number) {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -466,64 +408,11 @@ export function SimpleDictation() {
   );
 }
 
-/** 2. 实时字幕：左 368px 顶对齐配置 + 底固定主按钮 | 右 16:9 1:1 真实 1080p 缩放预览 + 底部真实预览切换。 */
+/** 2. 实时字幕：左 368px 顶对齐配置 + 底固定主按钮 | 右按用户真实屏幕比例与缩放 1:1 渲染的预览舞台。 */
 export function SimpleSubtitles() {
   useSubtitlePreviewLifecycle();
   const { prefs, running, previewActive, shortcutLabel, patch } = useSubtitleStore();
   const { targetOptions } = useTranslationLanguageOptions(prefs.translationSourceLang, prefs.translationTargetLang);
-  const stageRef = useRef<HTMLDivElement>(null);
-  const [stageWidth, setStageWidth] = useState(640);
-  const [previewElapsedMs, setPreviewElapsedMs] = useState(0);
-
-  const realPreviewActive = previewActive || running;
-
-  useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    const sync = () => {
-      const next = el.clientWidth;
-      if (next > 0) setStageWidth(next);
-    };
-    sync();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(sync);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    if (realPreviewActive) return;
-    const started = performance.now();
-    setPreviewElapsedMs(0);
-    const timer = window.setInterval(() => {
-      setPreviewElapsedMs(performance.now() - started);
-    }, 50);
-    return () => window.clearInterval(timer);
-  }, [realPreviewActive]);
-
-  const [streamMain, streamTranslation] = previewFrameAt(
-    previewElapsedMs,
-    prefs.mode,
-    prefs.lineCount,
-    prefs.translationEnabled,
-    prefs.translationLayout,
-  );
-  const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
-
-  // 以真实 1920×1080 逻辑像素按原生 subtitles/mod.rs + overlay-core/src/subtitle/model.rs 逐像素计算，
-  // 再用 transform: scale(stageWidth / 1920) 整体等比缩小，避免 WebView 最小 12px 字号限制导致失真。
-  const scale = stageWidth / 1920;
-  const fontSize = Math.round((1080 * prefs.fontSizePercent) / 100);
-  const lineHeight = Math.round(fontSize * 1.38);
-  const blockWidth = Math.round((1920 * prefs.widthPercent) / 100);
-  const offsetY = Math.round((1080 * prefs.offsetYPercent) / 100);
-  const visibleLines = prefs.mode === "replace" ? 1 : Math.max(1, prefs.lineCount);
-  const flowHeight = lineHeight * visibleLines;
-
-  const mainBlock = streamMain ? { key: "source", text: streamMain, translation: false } : null;
-  const translationBlock = streamTranslation ? { key: "translation", text: streamTranslation, translation: true } : null;
-  const orderedBlocks = (translationFirst ? [translationBlock, mainBlock] : [mainBlock, translationBlock])
-    .filter((block): block is NonNullable<typeof block> => block !== null);
 
   const switchToQuick = () => {
     if (previewActive) void hideSubtitlePreview();
@@ -693,6 +582,20 @@ export function SimpleSubtitles() {
                 </label>
               </div>
             </Row>
+            <Row label="位移动画" hint="字幕新增文字、切换或滚动时的平滑滑动过渡。">
+              <Switch
+                checked={prefs.motionEnabled}
+                onChange={(motionEnabled) => patch({ motionEnabled })}
+                label="位移动画"
+              />
+            </Row>
+            <Row label="淡入动画" hint="新识别出的文字渐显出现。">
+              <Switch
+                checked={prefs.fadeEnabled}
+                onChange={(fadeEnabled) => patch({ fadeEnabled })}
+                label="淡入动画"
+              />
+            </Row>
           </Group>
         </>
       }
@@ -711,147 +614,13 @@ export function SimpleSubtitles() {
         </Button>
       }
       stage={
-        <div className="flex w-full max-w-[640px] flex-col items-center gap-3.5">
-          <div
-            ref={stageRef}
-            className="relative aspect-video w-full overflow-hidden rounded-[var(--radius-lg)] shadow-[var(--shadow-stage)]"
-          >
-            {running && (
-              <span className="absolute top-3 left-3.5 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-rec)]" aria-hidden />
-                字幕运行中
-              </span>
-            )}
-
-            {/* 实景背景：16:9 等比裁切铺满，不拉伸 */}
-            <img
-              src="/subtitle-preview-backdrop.webp"
-              alt=""
-              draggable={false}
-              className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover object-center"
-            />
-
-            {realPreviewActive ? (
-              <div className="relative z-10 flex h-full w-full items-center justify-center bg-black/32 px-6 backdrop-blur-[2px]">
-                <div
-                  role="status"
-                  className="flex max-w-[340px] flex-col items-center gap-2 rounded-[var(--radius-md)] border border-white/15 bg-black/68 px-5 py-4 text-center text-white backdrop-blur-md"
-                >
-                  <Monitor className="h-5 w-5 text-white/85" strokeWidth={1.7} aria-hidden />
-                  <p className="text-[13.5px] font-medium">
-                    {running ? "实时字幕已在桌面窗口运行" : "真实字幕窗口已在桌面打开"}
-                  </p>
-                  <p className="text-xs leading-relaxed text-white/75">
-                    请直接查看你的桌面窗口，左侧调整样式会实时同步；桌面字幕窗支持直接拖动定位。
-                  </p>
-                </div>
-              </div>
-            ) : (
-              <div
-                aria-label="字幕效果预览"
-                className="pointer-events-none absolute top-0 left-0 z-10 flex flex-col items-center"
-                style={{
-                  width: 1920,
-                  height: 1080,
-                  transform: `scale(${scale})`,
-                  transformOrigin: "top left",
-                  justifyContent:
-                    prefs.anchor === "top"
-                      ? "flex-start"
-                      : prefs.anchor === "center"
-                        ? "center"
-                        : "flex-end",
-                }}
-              >
-                <div
-                  className="flex flex-col"
-                  style={{
-                    width: blockWidth,
-                    gap: 10,
-                    marginTop: prefs.anchor === "top" ? offsetY : undefined,
-                    marginBottom: prefs.anchor === "bottom" ? offsetY : undefined,
-                    transform: prefs.anchor === "center" ? `translateY(${offsetY}px)` : undefined,
-                  }}
-                >
-                  {orderedBlocks.map((block) => {
-                    const alphaScale = block.translation ? 0.92 : 1;
-                    const padY = block.translation ? 10 : 14;
-                    const isReplace = prefs.mode === "replace";
-                    return (
-                      <div
-                        key={block.key}
-                        className="overflow-hidden"
-                        style={{
-                          width: blockWidth,
-                          height: flowHeight + padY * 2 + 2,
-                          padding: `${padY}px 22px`,
-                          borderRadius: prefs.rounded,
-                          backgroundColor: hexToRgba(prefs.backgroundColor, prefs.backgroundOpacity * alphaScale),
-                          color: block.translation ? hexToRgba(prefs.textColor, 92) : prefs.textColor,
-                          fontSize,
-                          lineHeight: `${lineHeight}px`,
-                          fontFamily: prefs.fontFamily || undefined,
-                          border: `1px solid rgba(255, 255, 255, ${block.translation ? 0.092 : 0.08})`,
-                        }}
-                      >
-                        <div
-                          className={cn(
-                            "flex w-full overflow-hidden",
-                            isReplace ? "items-center justify-end" : "items-end",
-                          )}
-                          style={{ height: flowHeight }}
-                        >
-                          <span
-                            className={cn(
-                              "text-left",
-                              isReplace ? "min-w-full whitespace-nowrap" : "w-full whitespace-pre-wrap break-words",
-                            )}
-                          >
-                            {block.text}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div
-            role="group"
-            aria-label="字幕预览方式"
-            className="inline-flex h-[30px] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
-          >
-            <button
-              type="button"
-              aria-pressed={!realPreviewActive}
-              disabled={running}
-              onClick={switchToQuick}
-              className={cn(
-                "inline-flex h-full cursor-pointer items-center rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-fast)] disabled:cursor-not-allowed disabled:opacity-45",
-                !realPreviewActive
-                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
-                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
-              )}
-            >
-              快速预览
-            </button>
-            <button
-              type="button"
-              aria-pressed={realPreviewActive}
-              onClick={switchToReal}
-              className={cn(
-                "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-fast)]",
-                realPreviewActive
-                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
-                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
-              )}
-            >
-              真实预览
-            </button>
-          </div>
-        </div>
+        <SubtitleLivePreview
+          prefs={prefs}
+          running={running}
+          previewActive={previewActive}
+          onSwitchQuick={switchToQuick}
+          onSwitchReal={switchToReal}
+        />
       }
     />
   );
