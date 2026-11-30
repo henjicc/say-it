@@ -161,4 +161,34 @@ describe("ModelPicker", () => {
     expect(within(dialog).getByRole("option", { name: "Qwen3-1.7B 听写微调" })).toBeInTheDocument();
     expect(within(dialog).getByRole("option", { name: "Qwen3.5-4B 听写微调" })).toBeInTheDocument();
   });
+
+  it("supports custom toolbar trigger, notice banner, and footer while keeping full price and supplier panel", async () => {
+    const onChange = vi.fn();
+    render(
+      <ModelPicker
+        value="qwen"
+        options={[
+          { value: "qwen", label: "Qwen3.8 Flash", providerId: "bailian", providerLabel: "阿里云百炼", price: { text: "¥0.8 / ¥2.7", perMillionTokens: true } },
+        ]}
+        panelLabel="选择字幕 AI 优化模型"
+        notice="示例提示"
+        footer={<button type="button">配置在线大模型…</button>}
+        onChange={onChange}
+        renderTrigger={({ ref, open, toggle, panelId }) => (
+          <button ref={ref} type="button" aria-label="选择字幕 AI 优化模型" aria-controls={panelId} aria-expanded={open} onClick={toggle}>
+            展开
+          </button>
+        )}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "选择字幕 AI 优化模型" }));
+    const dialog = await screen.findByRole("dialog", { name: "选择字幕 AI 优化模型" });
+    expect(within(dialog).getByText("示例提示")).toBeInTheDocument();
+    expect(within(dialog).getByText("¥0.8 / ¥2.7")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "配置在线大模型…" })).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("option", { name: "Qwen3.8 Flash" }));
+    expect(onChange).toHaveBeenCalledWith("qwen");
+  });
 });
