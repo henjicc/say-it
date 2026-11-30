@@ -266,8 +266,7 @@ function TryBubble({ onClick }: { onClick: () => void }) {
         onClick();
       }}
     >
-      <span className="fd-try-dot" aria-hidden />
-      <span>点这里试试</span>
+      点这里试说一句
     </button>
   );
 }

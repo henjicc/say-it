@@ -262,14 +262,13 @@
 
 .fd-try-bubble {
   position: absolute;
-  right: 12px;
+  left: 14px;
   top: -32px;
   z-index: 4;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   height: 24px;
-  padding: 0 10px;
+  padding: 0 11px;
   border: 1px solid var(--accent-soft-border);
   border-radius: 9999px;
   background: var(--color-overlay);
@@ -285,7 +284,7 @@
 .fd-try-bubble::after {
   content: "";
   position: absolute;
-  right: 16px;
+  left: 22px;
   bottom: -4px;
   width: 7px;
   height: 7px;
@@ -306,12 +305,6 @@
 .fd-try-bubble:focus-visible {
   outline: 2px solid var(--accent-ring);
   outline-offset: 2px;
-}
-.fd-try-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 9999px;
-  background: var(--color-accent);
 }
 
 .fd-input.is-live {
