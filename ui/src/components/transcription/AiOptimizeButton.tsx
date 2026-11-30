@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Loader2, Settings2, Sparkles } from "lucide-react";
+import { useMemo, useState } from "react";
+import { ChevronDown, Loader2, Settings2, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Tooltip } from "@/components/ui/Tooltip";
@@ -35,8 +35,8 @@ function useOnlineLlmOptions() {
   const selectedValue = aiOptimize.providerId === "default"
     ? "default"
     : llmModelValue(aiOptimize.providerId, aiOptimize.model);
-  const modelOptions = useMemo(
-    () => llmModelPickerOptions(onlineProfiles, selectedValue),
+  const options: ModelPickerOption[] = useMemo(
+    () => [FOLLOW_DEFAULT_LLM_OPTION, ...llmModelPickerOptions(onlineProfiles, selectedValue)],
     [onlineProfiles, selectedValue],
   );
   const llmState = useMemo(
@@ -44,38 +44,28 @@ function useOnlineLlmOptions() {
     [allProfiles, defaultLlmId, aiOptimize],
   );
 
-  return { selectedValue, modelOptions, llmState };
+  return { selectedValue, options, llmState };
 }
 
-/** 字幕编辑器工具栏用的「AI 优化」轻按钮 + 独立在线模型选择菜单（仅列在线大模型，排除本地 4B 润色模型）。 */
+function handleModelSelection(value: string) {
+  if (value === "default") {
+    updateAiOptimizeModel("default", "");
+    return;
+  }
+  const [providerId, model] = JSON.parse(value) as [string, string];
+  updateAiOptimizeModel(providerId, model);
+}
+
+/** 字幕编辑器工具栏用的「AI 优化」轻按钮 + 复用全站统一的 ModelPicker 模型选择面板（仅列在线大模型）。 */
 export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
-  const [menuOpen, setMenuOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const result = useTranscriptionStore((state) => state.result);
   const aiOptimizing = useTranscriptionStore((state) => state.aiOptimizing);
   const setRuntime = useTranscriptionStore((state) => state.setRuntime);
-  const { selectedValue, modelOptions, llmState } = useOnlineLlmOptions();
+  const { selectedValue, options, llmState } = useOnlineLlmOptions();
 
   const canAlign = hasWordTimestamps(result);
   const buttonDisabled = disabled || (!aiOptimizing && !canAlign);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [menuOpen]);
 
   const handleRunOrCancel = () => {
     if (aiOptimizing) {
@@ -84,20 +74,10 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
     }
     if (!llmState.ready) {
       setRuntime({ aiOptimizeError: llmState.issue });
-      setMenuOpen(true);
+      setPickerOpen(true);
       return;
     }
     void optimizeCurrentSubtitles();
-  };
-
-  const handleSelectOption = (value: string) => {
-    setMenuOpen(false);
-    if (value === "default") {
-      updateAiOptimizeModel("default", "");
-      return;
-    }
-    const [providerId, model] = JSON.parse(value) as [string, string];
-    updateAiOptimizeModel(providerId, model);
   };
 
   const tooltipText = aiOptimizing
@@ -109,7 +89,7 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
         : llmState.issue;
 
   return (
-    <div ref={rootRef} className="relative inline-flex items-center">
+    <div className="relative inline-flex items-center">
       <Tooltip content={tooltipText}>
         <Button
           size="sm"
@@ -126,94 +106,65 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
           <span>{aiOptimizing ? "取消优化" : "AI 优化"}</span>
         </Button>
       </Tooltip>
-      <Button
-        size="sm"
-        variant="text"
+
+      <ModelPicker
+        value={selectedValue}
+        options={options}
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
         disabled={disabled || aiOptimizing}
-        aria-label="选择字幕 AI 优化模型"
-        aria-haspopup="menu"
-        aria-expanded={menuOpen}
-        title={`当前在线模型：${llmState.displayLabel}`}
-        onClick={() => setMenuOpen((value) => !value)}
-        className="w-6 px-0 text-[var(--color-fg-subtle)]"
-      >
-        <ChevronDown className="h-3 w-3" strokeWidth={1.8} aria-hidden />
-      </Button>
-
-      {menuOpen && (
-        <div
-          role="menu"
-          className="absolute top-[calc(100%+6px)] right-0 z-[var(--z-popover)] w-64 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1 shadow-[var(--shadow-popover)]"
-        >
-          <div className="px-2.5 py-1.5 text-[11px] font-medium text-[var(--color-fg-subtle)]">
-            字幕 AI 优化模型（在线）
-          </div>
-          {llmState.issue && (
-            <p className="mx-1 mb-1 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-warn)_10%,transparent)] px-2 py-1.5 text-[11px] leading-relaxed text-[var(--color-warn)]">
-              {llmState.issue}
-            </p>
-          )}
-          <div className="max-h-64 overflow-y-auto">
-            <button
-              type="button"
-              role="menuitemradio"
-              aria-checked={selectedValue === "default"}
-              onClick={() => handleSelectOption("default")}
-              className={cn(
-                "flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-xs)] px-2.5 py-1.5 text-left text-xs transition-colors",
-                selectedValue === "default"
-                  ? "bg-[var(--accent-soft)] font-medium text-[var(--color-accent-text)]"
-                  : "text-[var(--color-fg)] hover:bg-[var(--color-surface-hover)]",
-              )}
-            >
-              <span className="min-w-0 truncate">跟随默认大模型</span>
-              {selectedValue === "default" && <Check className="h-3.5 w-3.5 flex-none" strokeWidth={2} aria-hidden />}
-            </button>
-
-            {modelOptions.map((option) => {
-              const checked = selectedValue === option.value;
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={checked}
-                  onClick={() => handleSelectOption(option.value)}
-                  className={cn(
-                    "flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-xs)] px-2.5 py-1.5 text-left text-xs transition-colors",
-                    checked
-                      ? "bg-[var(--accent-soft)] font-medium text-[var(--color-accent-text)]"
-                      : "text-[var(--color-fg)] hover:bg-[var(--color-surface-hover)]",
-                  )}
-                >
-                  <span className="min-w-0">
-                    <span className="block truncate">{option.label}</span>
-                    <span className="block truncate text-[10.5px] text-[var(--color-fg-subtle)]">
-                      {option.providerLabel}{option.price ? ` · ${option.price}` : ""}
-                    </span>
-                  </span>
-                  {checked && <Check className="h-3.5 w-3.5 flex-none" strokeWidth={2} aria-hidden />}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="mt-1 border-t border-[var(--color-line)] pt-1">
-            <button
-              type="button"
-              role="menuitem"
+        panelLabel="选择字幕 AI 优化模型"
+        onChange={handleModelSelection}
+        notice={llmState.issue || undefined}
+        footer={
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate px-1 text-xs text-[var(--color-fg-subtle)]">
+              当前：{llmState.displayLabel}
+            </span>
+            <Button
+              size="sm"
+              variant="text"
               onClick={() => {
-                setMenuOpen(false);
+                setPickerOpen(false);
                 openLlmProviderSettings();
               }}
-              className="flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-xs)] px-2.5 py-1.5 text-left text-xs text-[var(--color-fg-subtle)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
             >
-              <Settings2 className="h-3.5 w-3.5 flex-none" strokeWidth={1.75} aria-hidden />
+              <Settings2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
               <span>配置在线大模型…</span>
-            </button>
+            </Button>
           </div>
-        </div>
-      )}
+        }
+        renderTrigger={({ ref, id, open, disabled: triggerDisabled, panelId, toggle, openPanel, closeAndFocus }) => (
+          <Button
+            ref={ref}
+            id={id}
+            size="sm"
+            variant="text"
+            disabled={triggerDisabled}
+            aria-label="选择字幕 AI 优化模型"
+            aria-controls={panelId}
+            aria-expanded={open}
+            aria-haspopup="dialog"
+            title={`选择字幕优化模型（当前：${llmState.displayLabel}）`}
+            onClick={toggle}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                openPanel();
+              } else if (event.key === "Escape") {
+                closeAndFocus();
+              }
+            }}
+            className="w-6 px-0 text-[var(--color-fg-subtle)]"
+          >
+            <ChevronDown
+              className={cn("h-3 w-3 transition-transform", open && "rotate-180")}
+              strokeWidth={1.8}
+              aria-hidden
+            />
+          </Button>
+        )}
+      />
     </div>
   );
 }
@@ -221,8 +172,7 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
 /** 专业模式与「用途」页共用的字幕 AI 优化模型行（只列在线大模型）。 */
 export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: string } = {}) {
   const aiOptimize = useTranscriptionStore((state) => state.aiOptimize);
-  const { selectedValue, modelOptions } = useOnlineLlmOptions();
-  const options: ModelPickerOption[] = [FOLLOW_DEFAULT_LLM_OPTION, ...modelOptions];
+  const { selectedValue, options } = useOnlineLlmOptions();
   const issue = useUsageIssue(
     aiOptimize.providerId === "default" ? undefined : aiOptimize.providerId,
     true,
@@ -242,14 +192,7 @@ export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: s
           value={selectedValue}
           options={options}
           panelLabel="选择字幕优化模型"
-          onChange={(value) => {
-            if (value === "default") {
-              updateAiOptimizeModel("default", "");
-              return;
-            }
-            const [providerId, model] = JSON.parse(value) as [string, string];
-            updateAiOptimizeModel(providerId, model);
-          }}
+          onChange={handleModelSelection}
         />
       </div>
     </Row>

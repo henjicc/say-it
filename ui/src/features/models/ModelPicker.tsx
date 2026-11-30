@@ -31,6 +31,17 @@ interface PickerLayout {
   openUpward: boolean;
 }
 
+export interface ModelPickerTriggerProps {
+  ref: React.Ref<HTMLButtonElement>;
+  id: string;
+  open: boolean;
+  disabled?: boolean;
+  panelId: string;
+  toggle: () => void;
+  openPanel: () => void;
+  closeAndFocus: () => void;
+}
+
 export interface ModelPickerProps {
   value: string;
   options: readonly ModelPickerOption[];
@@ -42,6 +53,11 @@ export interface ModelPickerProps {
   panelLabel?: string;
   searchPlaceholder?: string;
   placeholder?: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  renderTrigger?: (props: ModelPickerTriggerProps) => React.ReactNode;
+  notice?: React.ReactNode;
+  footer?: React.ReactNode;
 }
 
 const modeFilters: Array<TabItem<"all" | AsrModelMode>> = [
@@ -82,6 +98,11 @@ export function ModelPicker({
   panelLabel = "选择模型",
   searchPlaceholder = "搜索模型名称或供应商…",
   placeholder = "请选择模型",
+  open: controlledOpen,
+  onOpenChange,
+  renderTrigger,
+  notice,
+  footer,
 }: ModelPickerProps) {
   const generatedId = useId();
   const buttonId = id || generatedId;
@@ -93,7 +114,16 @@ export function ModelPicker({
   const listboxRef = useRef<HTMLDivElement>(null);
   const selectedOptionRef = useRef<HTMLButtonElement>(null);
   const shouldPositionSelectedRef = useRef(false);
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = useCallback(
+    (next: boolean | ((current: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(open) : next;
+      if (controlledOpen === undefined) setUncontrolledOpen(resolved);
+      onOpenChange?.(resolved);
+    },
+    [controlledOpen, onOpenChange, open],
+  );
   const [rendered, setRendered] = useState(false);
   const [layout, setLayout] = useState<PickerLayout | null>(null);
   const [query, setQuery] = useState("");
@@ -203,51 +233,20 @@ export function ModelPicker({
       document.removeEventListener("pointerdown", handlePointerDown);
       window.removeEventListener("blur", close);
     };
-  }, [open]);
+  }, [open, setOpen]);
 
   const closeAndFocus = () => {
     setOpen(false);
     buttonRef.current?.focus();
   };
+  const toggle = () => setOpen((current) => !current);
+  const openPanel = () => setOpen(true);
   const commit = (nextValue: string) => {
     onChange(nextValue);
     setOpen(false);
   };
 
-  return (
-    <div className={cn("relative w-full", className)}>
-      <button
-        ref={buttonRef}
-        id={buttonId}
-        type="button"
-        role="combobox"
-        aria-label={ariaLabel}
-        aria-controls={panelId}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        disabled={disabled}
-        onClick={() => setOpen((current) => !current)}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            setOpen(true);
-          } else if (event.key === "Escape") closeAndFocus();
-        }}
-        className={cn(
-          "ui-value-control flex h-[var(--control-h)] w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3 py-1.5 text-left text-[13px] text-[var(--color-fg)] transition-colors duration-[var(--dur-fast)]",
-          "hover:border-[var(--color-line-hover)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus:border-[var(--accent-ring)]",
-          open && "border-[var(--accent-ring)] bg-[var(--color-surface-hover)]",
-          disabled && "cursor-not-allowed opacity-50",
-        )}
-      >
-        <span className="min-w-0 truncate">{selected?.triggerLabel || selected?.label || value || placeholder}</span>
-        <ChevronDown
-          className={cn("h-4 w-4 shrink-0 text-[var(--color-fg-subtle)] transition-transform", open && "rotate-180")}
-          aria-hidden
-        />
-      </button>
-
-      {rendered && layout && createPortal(
+  const portal = rendered && layout && createPortal(
         <div
           ref={panelRef}
           id={panelId}
@@ -293,6 +292,12 @@ export function ModelPicker({
               <Tabs<"all" | AsrModelMode> variant="view" ariaLabel="按识别方式筛选" tabs={modeFilters} active={mode} onChange={setMode} />
             )}
           </div>
+
+          {notice && (
+            <div className="shrink-0 border-b border-[var(--color-line)] bg-[color-mix(in_srgb,var(--color-warn)_8%,transparent)] px-3.5 py-2 text-xs leading-relaxed text-[var(--color-warn)]">
+              {notice}
+            </div>
+          )}
 
           <div className="flex min-h-0 flex-1">
             <div role="group" aria-label="按供应商筛选" className="w-40 shrink-0 overflow-y-auto border-r border-[var(--color-line)] p-2">
@@ -384,9 +389,67 @@ export function ModelPicker({
               ))}
             </div>
           </div>
+
+          {footer && (
+            <div className="shrink-0 border-t border-[var(--color-line)] px-2.5 py-2">
+              {footer}
+            </div>
+          )}
         </div>,
         document.body,
-      )}
+      );
+
+  if (renderTrigger) {
+    return (
+      <>
+        {renderTrigger({
+          ref: buttonRef,
+          id: buttonId,
+          open,
+          disabled,
+          panelId,
+          toggle,
+          openPanel,
+          closeAndFocus,
+        })}
+        {portal}
+      </>
+    );
+  }
+
+  return (
+    <div className={cn("relative w-full", className)}>
+      <button
+        ref={buttonRef}
+        id={buttonId}
+        type="button"
+        role="combobox"
+        aria-label={ariaLabel}
+        aria-controls={panelId}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        disabled={disabled}
+        onClick={toggle}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            openPanel();
+          } else if (event.key === "Escape") closeAndFocus();
+        }}
+        className={cn(
+          "ui-value-control flex h-[var(--control-h)] w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3 py-1.5 text-left text-[13px] text-[var(--color-fg)] transition-colors duration-[var(--dur-fast)]",
+          "hover:border-[var(--color-line-hover)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus:border-[var(--accent-ring)]",
+          open && "border-[var(--accent-ring)] bg-[var(--color-surface-hover)]",
+          disabled && "cursor-not-allowed opacity-50",
+        )}
+      >
+        <span className="min-w-0 truncate">{selected?.triggerLabel || selected?.label || value || placeholder}</span>
+        <ChevronDown
+          className={cn("h-4 w-4 shrink-0 text-[var(--color-fg-subtle)] transition-transform", open && "rotate-180")}
+          aria-hidden
+        />
+      </button>
+      {portal}
     </div>
   );
 }
