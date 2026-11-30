@@ -7,7 +7,7 @@ import { Modal } from "@/components/ui/Modal";
 import { ocrOptionsForScene, useModelCatalogRevision, type OcrModelOption } from "@/features/asr/modelRegistry";
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
 import { LOCAL_POLISH_TEMPLATES } from "@/features/onboarding/setup";
-import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue, localPolishModelOptions } from "@/features/models/llmModelOptions";
+import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
 import { useUsageIssue } from "@/features/models/usage";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
@@ -26,7 +26,7 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
   const issue = local && !LOCAL_POLISH_TEMPLATES.includes(prefs.smartTemplateId)
     ? <span role="status" className="text-[var(--color-err)]">本地整理模型只支持「场景感知润色」和「通用润色」模板，当前模板请换用大模型。</span>
     : usageIssue;
-  const current = options.find((option) => option.value === selected);
+  const fallbackLabel = unavailableLlmLabel(prefs.smartLlmProviderId, prefs.smartLlmModel, allProfiles);
   return (
     <>
       <Row label={label} controlId="smart-text-llm-model" message={issue}>
@@ -35,6 +35,7 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
             id="smart-text-llm-model"
             value={selected}
             options={options}
+            fallbackLabel={fallbackLabel}
             panelLabel="选择智能模型"
             onChange={(value) => {
               if (value === "default") {

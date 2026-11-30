@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
-import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue } from "@/features/models/llmModelOptions";
+import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue, unavailableLlmLabel } from "@/features/models/llmModelOptions";
 import { useOfferedTranslationOptions, useUsageIssue } from "@/features/models/usage";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useTranslationStore, type TranslationPrefs } from "@/store/useTranslationStore";
@@ -28,7 +28,8 @@ function prefsFromChoice(value: string): TranslationPrefs {
 export function TranslationModelRow({ label = "翻译模型", hint }: { label?: string; hint?: string }) {
   const prefs = useTranslationStore((state) => state.prefs);
   const save = useTranslationStore((state) => state.save);
-  const profiles = useProviderStore((state) => state.profiles).filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
+  const allProfiles = useProviderStore((state) => state.profiles);
+  const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
   const [error, setError] = useState("");
   const value = choiceValue(prefs);
   const dedicated = useOfferedTranslationOptions(prefs.engine === "dedicated" ? prefs.model : "");
@@ -38,6 +39,9 @@ export function TranslationModelRow({ label = "翻译模型", hint }: { label?: 
     ...llmModelPickerOptions(profiles, value),
   ];
   const selected = options.find((option) => option.value === value);
+  const fallbackLabel = prefs.engine === "llm"
+    ? unavailableLlmLabel(prefs.llmProviderId, prefs.llmModel, allProfiles)
+    : undefined;
   const issue = useUsageIssue(
     prefs.engine === "dedicated" ? selected?.providerId : prefs.llmProviderId === "default" ? undefined : prefs.llmProviderId,
     Boolean(selected),
@@ -51,6 +55,7 @@ export function TranslationModelRow({ label = "翻译模型", hint }: { label?: 
           aria-label={label}
           value={value}
           options={options}
+          fallbackLabel={fallbackLabel}
           panelLabel="选择翻译模型"
           onChange={(next) => {
             setError("");

@@ -52,6 +52,7 @@ import { useDictationStore } from "@/store/useDictationStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { useSubtitleStore, type SubtitleAnchor } from "@/store/useSubtitleStore";
+import { notify, notifyError } from "@/store/useToastStore";
 import { useTranscriptionStore, type AlignResultView } from "@/store/useTranscriptionStore";
 import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
@@ -661,8 +662,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
     errorMessage,
     result,
     editorCues,
-    saveMessage,
-    aiOptimizeError,
     scriptText,
     alignJobId,
     alignStage,
@@ -670,7 +669,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
     alignErrorMessage,
     alignEditorCues,
     alignResultView,
-    alignSaveMessage,
     setParams,
     setSelectedFile,
     setScriptText,
@@ -738,12 +736,9 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
         plainOverride: !usesSubtitlePipeline && format === "txt" ? textOutput : undefined,
       });
       if (!path) return;
-      if (isAlignMode) setRuntime({ alignSaveMessage: "已导出" });
-      else setRuntime({ saveMessage: "已导出" });
+      notify("已导出");
     } catch (error) {
-      const msg = `导出失败：${String(error)}`;
-      if (isAlignMode) setRuntime({ alignSaveMessage: msg });
-      else setRuntime({ saveMessage: msg });
+      notifyError(`导出失败：${String(error)}`);
     }
   };
 
@@ -757,7 +752,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
 
   const activeError = (isAlignMode ? alignErrorMessage : errorMessage) || fileIssue || message;
   const activeStatus = alignRunning ? (alignStatusText || "正在对齐文稿…") : (statusText || "正在转写…");
-  const activeSaveMsg = isAlignMode ? alignSaveMessage : saveMessage;
   const hasSubtitleResult = Boolean(activeCues && activeCues.length > 0);
   const hasTextResult = Boolean(textOutput);
 
@@ -947,15 +941,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
               }
               headerRight={
                 <>
-                  {!isAlignMode && aiOptimizeError ? (
-                    <span role="alert" className="max-w-56 truncate text-xs text-[var(--color-err)]" title={aiOptimizeError}>
-                      {aiOptimizeError}
-                    </span>
-                  ) : activeSaveMsg ? (
-                    <span role="status" className="text-xs text-[var(--color-fg-subtle)]">
-                      {activeSaveMsg}
-                    </span>
-                  ) : null}
                   {!isAlignMode && <LocalOptimizeButton />}
                   {!isAlignMode && <AiOptimizeButton />}
                   <ExportMenuButton onSelect={(format) => void handleExport(format)} />
@@ -965,11 +950,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
           ) : !usesSubtitlePipeline && hasTextResult ? (
             <div className="flex h-full min-h-0 w-full flex-col">
               <div className="flex items-center justify-end gap-1.5 border-b border-[var(--color-line)] px-5 py-2.5">
-                {activeSaveMsg && (
-                  <span role="status" className="mr-auto text-xs text-[var(--color-fg-subtle)]">
-                    {activeSaveMsg}
-                  </span>
-                )}
                 <ExportMenuButton
                   formats={["txt"]}
                   onSelect={(format) => void handleExport(format)}

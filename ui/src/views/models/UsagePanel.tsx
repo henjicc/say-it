@@ -2,7 +2,7 @@ import { useState } from "react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { ModelPicker } from "@/features/models/ModelPicker";
-import { llmModelPickerOptions, llmModelValue } from "@/features/models/llmModelOptions";
+import { llmModelPickerOptions, llmModelValue, unavailableLlmLabel } from "@/features/models/llmModelOptions";
 import { UsageEditScope, useUsageIssue } from "@/features/models/usage";
 import { useProviderStore } from "@/store/useProviderStore";
 import { AsrModelRow } from "@/views/dictation/DictationSections";
@@ -16,7 +16,8 @@ import type { AssistantActionKey } from "@/store/useUiStore";
 
 /** 默认大模型：没单独选模型的功能（含「跟随默认大模型」与自动学习）使用它。 */
 function DefaultLlmRow() {
-  const profiles = useProviderStore((state) => state.profiles).filter(
+  const allProfiles = useProviderStore((state) => state.profiles);
+  const profiles = allProfiles.filter(
     (profile) => profile.enabled && profile.capabilities.includes("llm"),
   );
   const defaults = useProviderStore((state) => state.defaults);
@@ -25,6 +26,7 @@ function DefaultLlmRow() {
   const [error, setError] = useState("");
   const current = profiles.find((profile) => profile.id === defaults.llm);
   const selected = current ? llmModelValue(current.id, String(current.config?.model ?? "")) : "";
+  const fallbackLabel = current ? unavailableLlmLabel(current.id, String(current.config?.model ?? ""), allProfiles) : undefined;
   const issue = useUsageIssue(current?.id, true, "llm");
 
   const change = async (value: string) => {
@@ -51,6 +53,7 @@ function DefaultLlmRow() {
             id="usage-general-llm"
             value={selected}
             options={llmModelPickerOptions(profiles, selected)}
+            fallbackLabel={fallbackLabel}
             panelLabel="选择默认大模型"
             onChange={(value) => void change(value)}
           />
@@ -65,7 +68,7 @@ function DefaultLlmRow() {
  * 分「识别」「文本处理」两组，行名写用在什么场景，对模型的要求放进悬停说明。
  * 翻译只有一个，字幕翻译和助手的翻译输入共用；它可以用大模型，所以归在文本处理。
  */
-export function UsagePanel() {
+export function UsagePanel({ simple = false }: { simple?: boolean } = {}) {
   const assistant = useUsageAssistantPrefs();
   const assistantRow = (action: AssistantActionKey) => (
     <AssistantModelRow action={action} label={ACTION_LABELS[action]} prefs={assistant.prefs} save={assistant.save} />
@@ -77,16 +80,16 @@ export function UsagePanel() {
           <AsrModelRow label="语音输入" hint="边说边识别，说完很快出字，准确优先。" />
           <SubtitleAsrRow label="实时字幕" hint="边说边出字，要求速度快。" />
           <TranscriptionModelRow label="录音转写" />
-          <OcrModelRow label="屏幕文字" />
+          {!simple && <OcrModelRow label="屏幕文字" />}
         </Group>
         <Group title="文本处理">
           <DefaultLlmRow />
           <SmartLlmRow label="语音输入整理" />
           <SubtitleOptimizeModelRow label="字幕 AI 优化" />
-          {assistantRow("editSelection")}
-          {assistantRow("ask")}
+          {!simple && assistantRow("editSelection")}
+          {!simple && assistantRow("ask")}
           <TranslationModelRow label="翻译" hint="字幕翻译和助手的翻译输入共用。可以选专用翻译模型，也可以选大模型。" />
-          {assistant.message && <p role="alert" className="py-3 text-xs text-[var(--color-err)]">{assistant.message}</p>}
+          {!simple && assistant.message && <p role="alert" className="py-3 text-xs text-[var(--color-err)]">{assistant.message}</p>}
         </Group>
       </InspectorBody>
     </UsageEditScope>

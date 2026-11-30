@@ -17,6 +17,7 @@ import {
   llmModelPickerOptions,
   llmModelValue,
   localPolishModelOptions,
+  unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
 import { useTranslationLanguageOptions } from "@/features/translation/languages";
 import { CMD, cmd } from "@/lib/tauri";
@@ -137,12 +138,12 @@ export function AssistantModelRow({ action, label, prefs, save }: {
   const llmOptions = [FOLLOW_DEFAULT_LLM_OPTION, ...localOptions, ...llmModelPickerOptions(profiles, selectedLlm)];
   const llmIssue = useUsageIssue(feature.llmProviderId === "default" ? undefined : feature.llmProviderId, true, "llm");
   const controlId = `assistant-${action}-model`;
-  const current = llmOptions.find((option) => option.value === selectedLlm);
+  const fallbackLabel = unavailableLlmLabel(feature.llmProviderId, feature.llmModel, allProfiles);
   return (
     <>
       <Row label={label} controlId={controlId} message={llmIssue}>
         <div className={ROW_CONTROL_W}>
-          <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} panelLabel="选择智能模型" onChange={(value) => void save({ ...prefs, [action]: { ...feature, ...parseModel(value) } })} />
+          <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} fallbackLabel={fallbackLabel} panelLabel="选择智能模型" onChange={(value) => void save({ ...prefs, [action]: { ...feature, ...parseModel(value) } })} />
         </div>
       </Row>
     </>

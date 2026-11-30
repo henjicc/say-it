@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelPicker, type ModelPickerOption } from "./ModelPicker";
-import { localPolishModelOptions } from "./llmModelOptions";
+import { localPolishModelOptions, unavailableLlmLabel } from "./llmModelOptions";
 import type { ProviderProfile } from "@/store/useProviderStore";
 
 const asrOptions: ModelPickerOption[] = [
@@ -190,5 +190,42 @@ describe("ModelPicker", () => {
 
     fireEvent.click(within(dialog).getByRole("option", { name: "Qwen3.8 Flash" }));
     expect(onChange).toHaveBeenCalledWith("qwen");
+  });
+
+  it("never exposes raw JSON value when a local polish model is disabled", () => {
+    const disabledProfile = {
+      id: "local-polish-1.7b",
+      kind: "polish:local-1.7b",
+      displayName: "本地 Qwen3-1.7B 听写微调",
+      capabilities: ["polish" as const],
+      authKind: "none" as const,
+      enabled: false,
+      config: {},
+      secretStatus: {},
+    };
+    const fallbackLabel = unavailableLlmLabel("local-polish-1.7b", "", [disabledProfile]);
+    expect(fallbackLabel).toBe("本地 Qwen3-1.7B 听写微调（已停用）");
+
+    const { rerender } = render(
+      <ModelPicker
+        value='["local-polish-1.7b",""]'
+        options={[]}
+        fallbackLabel={fallbackLabel}
+        aria-label="润色模型"
+        onChange={() => undefined}
+      />,
+    );
+    expect(screen.getByRole("combobox", { name: "润色模型" })).toHaveTextContent("本地 Qwen3-1.7B 听写微调（已停用）");
+    expect(screen.getByRole("combobox", { name: "润色模型" })).not.toHaveTextContent('["local-polish-1.7b",""]');
+
+    rerender(
+      <ModelPicker
+        value='["local-polish-1.7b",""]'
+        options={[]}
+        aria-label="润色模型"
+        onChange={() => undefined}
+      />,
+    );
+    expect(screen.getByRole("combobox", { name: "润色模型" })).toHaveTextContent("模型已停用，请重新选择");
   });
 });

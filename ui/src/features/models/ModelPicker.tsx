@@ -53,6 +53,8 @@ export interface ModelPickerProps {
   panelLabel?: string;
   searchPlaceholder?: string;
   placeholder?: string;
+  /** 当前 value 不在可选列表中时展示的人类可读文案，避免暴露内部编码值。 */
+  fallbackLabel?: string;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   renderTrigger?: (props: ModelPickerTriggerProps) => React.ReactNode;
@@ -98,6 +100,7 @@ export function ModelPicker({
   panelLabel = "选择模型",
   searchPlaceholder = "搜索模型名称或供应商…",
   placeholder = "请选择模型",
+  fallbackLabel,
   open: controlledOpen,
   onOpenChange,
   renderTrigger,
@@ -131,6 +134,12 @@ export function ModelPicker({
   const [providerId, setProviderId] = useState("all");
 
   const selected = options.find((option) => option.value === value);
+  const triggerText = selected?.triggerLabel
+    || selected?.label
+    || fallbackLabel
+    || (value && !value.startsWith("[") ? value : "")
+    || (value ? "模型已停用，请重新选择" : placeholder);
+  const unavailableSelection = Boolean(value) && !selected;
   const supportsModeFilter = options.some((option) => Boolean(option.mode));
   // 左栏按搜索与识别方式过滤后的结果计数；选中某家时右侧只列这一家。
   const groups = useMemo(() => {
@@ -443,7 +452,9 @@ export function ModelPicker({
           disabled && "cursor-not-allowed opacity-50",
         )}
       >
-        <span className="min-w-0 truncate">{selected?.triggerLabel || selected?.label || value || placeholder}</span>
+        <span className={cn("min-w-0 truncate", unavailableSelection && "text-[var(--color-fg-subtle)]")}>
+          {triggerText}
+        </span>
         <ChevronDown
           className={cn("h-4 w-4 shrink-0 text-[var(--color-fg-subtle)] transition-transform", open && "rotate-180")}
           aria-hidden

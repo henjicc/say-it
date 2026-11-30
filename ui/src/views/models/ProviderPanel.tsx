@@ -619,7 +619,16 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
     <>
       <InspectorHeader
         title={profile.displayName}
-        right={removable && <Button size="sm" variant="danger" onClick={() => void remove()}>删除供应商</Button>}
+        right={removable && (
+          <IconButton
+            size="sm"
+            variant="dangerText"
+            label="删除供应商"
+            onClick={() => void remove()}
+          >
+            <Trash2 className="h-4 w-4" strokeWidth={1.75} aria-hidden />
+          </IconButton>
+        )}
       />
       <InspectorBody>
         {error && <p role="alert" className="text-xs text-[var(--color-err)]">{error}</p>}

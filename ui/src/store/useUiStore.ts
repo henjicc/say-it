@@ -10,6 +10,7 @@ export type AssistantActionKey = "translateSpeech" | "editSelection" | "ask";
 export type ModelsSectionKey = "usage" | "local" | "plugins" | "compare" | `provider:${string}`;
 export type LexiconSectionKey = "hotwords" | "context";
 export type SettingsSectionKey = "general" | "audio" | "keys" | "history" | "diagnostics";
+export type SimpleSettingsSectionKey = "general" | "models" | "audio" | "about";
 
 /** 设置搜索命中：跳到对应页面分区后，按 targetText 定位并短暂高亮。 */
 export interface SearchHit {
@@ -64,6 +65,8 @@ interface UiState {
   setLexiconSection: (section: LexiconSectionKey) => void;
   settingsSection: SettingsSectionKey;
   setSettingsSection: (section: SettingsSectionKey) => void;
+  simpleSettingsSection: SimpleSettingsSectionKey;
+  setSimpleSettingsSection: (section: SimpleSettingsSectionKey) => void;
   openModels: (section?: ModelsSectionKey) => void;
   searchHit: SearchHit | null;
   goToSearchHit: (hit: SearchHit) => void;
@@ -103,7 +106,13 @@ export const useUiStore = create<UiState>((set) => {
   setLexiconSection: (lexiconSection) => set({ lexiconSection }),
   settingsSection: "general",
   setSettingsSection: (settingsSection) => set({ settingsSection }),
-  openModels: (section) => set((state) => ({ view: "models", modelsSection: section ?? state.modelsSection })),
+  simpleSettingsSection: "general",
+  setSimpleSettingsSection: (simpleSettingsSection) => set({ simpleSettingsSection }),
+  openModels: (section) => set((state) => (
+    state.layoutMode === "simple"
+      ? { view: "settings", simpleSettingsSection: "models", modelsSection: section ?? state.modelsSection }
+      : { view: "models", modelsSection: section ?? state.modelsSection }
+  )),
   openSettings: (section) => set((state) => ({ view: "settings", settingsSection: section ?? state.settingsSection })),
   searchHit: null,
   goToSearchHit: (hit) => set(hit.view === "models"
