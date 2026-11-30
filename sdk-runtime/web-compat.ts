@@ -15,6 +15,12 @@
       if (type === 'abort') this.listeners.delete(listener)
     }
 
+    throwIfAborted(): void {
+      if (!this.aborted) return
+      if (this.reason !== undefined) throw this.reason
+      throw Object.assign(new Error('This operation was aborted'), { name: 'AbortError' })
+    }
+
     dispatchAbort(reason?: unknown): void {
       if (this.aborted) return
       this.aborted = true
