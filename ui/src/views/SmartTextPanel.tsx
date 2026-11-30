@@ -16,6 +16,7 @@ import {
   useDictPrefs,
   type PolishLevel,
 } from "@/store/useDictPrefs";
+import { useUiStore } from "@/store/useUiStore";
 
 const POLISH_LEVEL_OPTIONS: TabItem<PolishLevel>[] = [
   { key: "light", label: "轻" },
@@ -26,6 +27,7 @@ const POLISH_LEVEL_OPTIONS: TabItem<PolishLevel>[] = [
 export function SmartTextPanel() {
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
+  const setDictationNode = useUiStore((state) => state.setDictationNode);
   const templates = prefs.smartTemplates;
   const active = templates.find((template) => template.id === prefs.smartTemplateId) ?? templates[0];
   const [managerOpen, setManagerOpen] = useState(false);
@@ -92,6 +94,21 @@ export function SmartTextPanel() {
           <Button size="sm" onClick={() => setManagerOpen(true)}>
             管理模板
           </Button>
+        </Row>
+        <Row
+          label="本地规则"
+          controlId="smart-text-local-rules"
+          hint="在智能处理之后执行自定义替换与正则规则，两者可同时开启作确定性兜底。"
+        >
+          <Button size="sm" variant="text" onClick={() => setDictationNode("rules")}>
+            管理规则
+          </Button>
+          <Switch
+            id="smart-text-local-rules"
+            checked={prefs.localRulesEnabled}
+            onChange={(checked) => void patch({ localRulesEnabled: checked })}
+            label="启用本地规则"
+          />
         </Row>
       </Group>
 

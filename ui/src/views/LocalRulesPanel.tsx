@@ -8,6 +8,7 @@ import { CheckField } from "@/components/ui/Field";
 import { Group } from "@/components/ui/Group";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Checkbox } from "@/components/ui/Checkbox";
+import { Modal } from "@/components/ui/Modal";
 import { cn } from "@/lib/cn";
 import { useDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
 import { validateRule, type LocalRule } from "@/features/dictation/localRulesEngine";
@@ -45,7 +46,7 @@ function newFindRule(): LocalRule {
   };
 }
 
-export function LocalRulesPanel() {
+export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {}) {
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
   const resetLocalRules = useDictPrefs((s) => s.resetLocalRules);
@@ -139,13 +140,8 @@ export function LocalRulesPanel() {
     updateRule(rule.id, { flags: FLAG_OPTIONS.map((o) => o.flag).filter((f) => set.has(f)).join("") });
   };
 
-  return (
-    <InspectorBody
-      className={cn(
-        "transition-opacity",
-        !prefs.localRulesEnabled && "pointer-events-none opacity-40",
-      )}
-    >
+  const content = (
+    <>
       <Group title="查找替换" description="查找完整单词时，英文紧贴中文或两侧有空格、标点都能匹配。">
         {findRules.map((rule) => (
           <div key={rule.id} className="flex min-h-[var(--row-h)] items-center gap-2">
@@ -353,6 +349,46 @@ export function LocalRulesPanel() {
         </div>
       </Group>
       {saveError && <p role="alert" className="text-xs text-[var(--color-err)]">{saveError}</p>}
+    </>
+  );
+
+  if (embedded) {
+    return <div className="flex flex-col gap-6">{content}</div>;
+  }
+
+  return (
+    <InspectorBody
+      className={cn(
+        "transition-opacity",
+        !prefs.localRulesEnabled && "pointer-events-none opacity-40",
+      )}
+    >
+      {content}
     </InspectorBody>
+  );
+}
+
+/** 语音输入与录音转写共用的本地规则管理弹窗，直接复用 LocalRulesPanel。 */
+export function LocalRulesModal({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="本地规则"
+      className="h-[78vh] max-h-[680px] max-w-2xl"
+      footer={
+        <Button size="sm" variant="primary" onClick={onClose}>
+          完成
+        </Button>
+      }
+    >
+      <LocalRulesPanel embedded />
+    </Modal>
   );
 }

@@ -8,12 +8,14 @@ export interface SubtitleFormatOptions {
   smartFormat: boolean;
   maxWidth: number;
   stripTrailingPunctuation: boolean;
+  localRulesEnabled: boolean;
 }
 
 export const DEFAULT_SUBTITLE_FORMAT: SubtitleFormatOptions = {
   smartFormat: true,
   maxWidth: DEFAULT_SUBTITLE_MAX_WIDTH,
   stripTrailingPunctuation: true,
+  localRulesEnabled: false,
 };
 
 export interface SubtitleAiOptimizePrefs {
@@ -264,6 +266,10 @@ export function hydrateTranscriptionPrefs(raw: Record<string, unknown> | undefin
       typeof raw.stripTrailingPunctuation === "boolean"
         ? raw.stripTrailingPunctuation
         : DEFAULT_SUBTITLE_FORMAT.stripTrailingPunctuation,
+    localRulesEnabled:
+      typeof raw.localRulesEnabled === "boolean"
+        ? raw.localRulesEnabled
+        : DEFAULT_SUBTITLE_FORMAT.localRulesEnabled,
   };
   const aiOptimize: SubtitleAiOptimizePrefs = {
     providerId:
@@ -291,6 +297,7 @@ export function persistTranscriptionPrefs() {
       smartFormat: subtitleFormat.smartFormat,
       maxWidth: subtitleFormat.maxWidth,
       stripTrailingPunctuation: subtitleFormat.stripTrailingPunctuation,
+      localRulesEnabled: subtitleFormat.localRulesEnabled,
       aiOptimizeProviderId: aiOptimize.providerId,
       aiOptimizeModel: aiOptimize.model,
     };

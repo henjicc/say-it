@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { EditableCue } from "@/features/transcription/subtitles";
@@ -193,5 +193,44 @@ describe("SubtitleEditor 紧凑模式、滚轮平移与智能拆分", () => {
     const next = onCuesChange.mock.calls[0][0] as EditableCue[];
     expect(next.map((item) => item.text)).toEqual(["做一个免费的格式转换工具", "分享给大家"]);
     expect(next[0].endMs).toBe(next[1].beginMs);
+  });
+
+  it("顶部播放器进度条支持点击跳转与方向键微调，不再使用原生 range 滑块", () => {
+    render(
+      <SubtitleEditor
+        variant="compact"
+        frameless
+        mediaPath={null}
+        cues={sampleCues()}
+        onCuesChange={vi.fn()}
+      />,
+    );
+
+    const scrubber = screen.getByRole("slider", { name: "播放进度" });
+    expect(scrubber.tagName).toBe("DIV");
+    expect(scrubber.className).toContain("playback-scrubber");
+    expect(scrubber.getAttribute("aria-valuemax")).toBe("7000");
+
+    vi.spyOn(scrubber, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      width: 200,
+      top: 0,
+      right: 300,
+      bottom: 24,
+      height: 24,
+      x: 100,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // 点击中点（x = 200）跳转到总时长的一半（3500ms）
+    act(() => {
+      firePointer(scrubber, "pointerdown", 200);
+    });
+    expect(scrubber.getAttribute("aria-valuenow")).toBe("3500");
+
+    // 右方向键步进 +2000ms
+    fireEvent.keyDown(scrubber, { key: "ArrowRight" });
+    expect(scrubber.getAttribute("aria-valuenow")).toBe("5500");
   });
 });

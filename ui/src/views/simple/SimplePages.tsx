@@ -3,6 +3,7 @@ import { CircleAlert, ClipboardPaste, Download, FileAudio, Mic, PencilLine, Spar
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { AiOptimizeButton } from "@/components/transcription/AiOptimizeButton";
 import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
+import { LocalOptimizeButton } from "@/components/transcription/LocalOptimizeButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
 import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoader";
 import { Button } from "@/components/ui/Button";
@@ -41,6 +42,7 @@ import {
   useFileDrop,
   useFilePick,
 } from "@/features/transcription/filePicker";
+import { applyLocalRulesToPlainText } from "@/features/transcription/localOptimize";
 import { plainText, speakerText, type ExportFormat } from "@/features/transcription/subtitles";
 import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
 import { useTranslationLanguageOptions } from "@/features/translation/languages";
@@ -52,6 +54,7 @@ import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { useSubtitleStore, type SubtitleAnchor } from "@/store/useSubtitleStore";
 import { useTranscriptionStore, type AlignResultView } from "@/store/useTranscriptionStore";
 import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
+import { LocalRulesModal } from "@/views/LocalRulesPanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SubtitleAsrRow, SubtitleModeRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
@@ -181,6 +184,7 @@ function SimpleReadinessFoot() {
 export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
   const [featureDir, setFeatureDir] = useState<-1 | 0 | 1>(0);
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
 
   const selectFeature = (next: SimpleDictFeature) => {
     if (next === feature) return;
@@ -233,7 +237,8 @@ export function SimpleDictation() {
   };
 
   return (
-    <SimpleSplit
+    <>
+      <SimpleSplit
       controls={
         <>
           <div
@@ -284,17 +289,32 @@ export function SimpleDictation() {
                   />
                 </Row>
                 <Reveal open={prefs.smartProcessingEnabled}>
-                  <SmartLlmRow label="润色模型" />
-                  <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
-                    <Tabs<PolishLevel>
-                      variant="view"
-                      ariaLabel="整理程度"
-                      tabs={POLISH_LEVEL_OPTIONS}
-                      active={activePolishLevel}
-                      onChange={setAllPolishLevel}
-                    />
-                  </Row>
+                  <SubRows>
+                    <SmartLlmRow label="润色模型" />
+                    <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
+                      <Tabs<PolishLevel>
+                        variant="view"
+                        ariaLabel="整理程度"
+                        tabs={POLISH_LEVEL_OPTIONS}
+                        active={activePolishLevel}
+                        onChange={setAllPolishLevel}
+                      />
+                    </Row>
+                  </SubRows>
                 </Reveal>
+                <Row
+                  label="本地规则"
+                  hint="按自定义替换与正则规则清理语气词、口吃和标点。可与智能润色同时开启，润色后再执行确定性兜底。"
+                >
+                  <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
+                    管理
+                  </Button>
+                  <Switch
+                    checked={prefs.localRulesEnabled}
+                    onChange={(value) => void patchDict({ localRulesEnabled: value })}
+                    label="本地规则"
+                  />
+                </Row>
               </Group>
             )}
 
@@ -402,7 +422,9 @@ export function SimpleDictation() {
           </div>
         </div>
       }
-    />
+      />
+      <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
+    </>
   );
 }
 
@@ -655,8 +677,10 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
     setAudioPauses,
     setRuntime,
   } = useTranscriptionStore();
+  const localRules = useDictPrefs((s) => s.prefs.localRules);
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
   const [scriptError, setScriptError] = useState("");
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
 
   const scriptLines = useMemo(() => splitScriptLines(scriptText), [scriptText]);
   const isAlignMode = scriptLines.length > 0;
@@ -677,8 +701,9 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
   const textOutput = useMemo(() => {
     if (!result) return "";
     const opts = { smartFormat: subtitleFormat.smartFormat, customTerms: currentCustomTerms() };
-    return params.diarizationEnabled ? speakerText(result, opts) : plainText(result, opts);
-  }, [result, params.diarizationEnabled, subtitleFormat.smartFormat]);
+    const raw = params.diarizationEnabled ? speakerText(result, opts) : plainText(result, opts);
+    return subtitleFormat.localRulesEnabled ? applyLocalRulesToPlainText(raw, localRules) : raw;
+  }, [result, params.diarizationEnabled, subtitleFormat.smartFormat, subtitleFormat.localRulesEnabled, localRules]);
 
   const handleImportScript = async () => {
     setScriptError("");
@@ -826,6 +851,18 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
                   label="智能排版"
                 />
               </Row>
+              {!isAlignMode && (
+                <Row label="本地规则" hint="与语音输入共用同一套本地规则，转写完成后自动清理语气词、口吃与自定义替换词，零费用且保留时间戳。">
+                  <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
+                    管理
+                  </Button>
+                  <Switch
+                    checked={subtitleFormat.localRulesEnabled}
+                    onChange={(localRulesEnabled) => updateSubtitleFormat({ localRulesEnabled })}
+                    label="本地规则"
+                  />
+                </Row>
+              )}
               {!usesVolcengine && !isAlignMode && (
                 <Row label="区分说话人" hint="自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。">
                   <Switch
@@ -919,6 +956,7 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
                       {activeSaveMsg}
                     </span>
                   ) : null}
+                  {!isAlignMode && <LocalOptimizeButton />}
                   {!isAlignMode && <AiOptimizeButton />}
                   <ExportMenuButton onSelect={(format) => void handleExport(format)} />
                 </>
@@ -1008,6 +1046,8 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
           className="min-h-0 flex-1 w-full resize-none bg-transparent px-5 py-4 text-[13.5px] leading-7 text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] outline-none"
         />
       </Modal>
+
+      <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
     </>
   );
 }
