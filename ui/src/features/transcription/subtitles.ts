@@ -641,12 +641,6 @@ export function editableToVtt(cues: EditableCue[]) {
   return `WEBVTT\n\n${body}\n`;
 }
 
-export function editableToTimedText(cues: EditableCue[]) {
-  return sortedCues(cues)
-    .map((cue) => `[${formatShortClock(cue.beginMs)}] ${cueText(cue)}`)
-    .join("\n");
-}
-
 export function editableToLrc(cues: EditableCue[]) {
   return sortedCues(cues)
     .map((cue) => `[${formatLrcTime(cue.beginMs)}]${cueText(cue)}`)
@@ -660,7 +654,7 @@ export function editablePlainText(cues: EditableCue[]) {
     .join("\n");
 }
 
-export type ExportFormat = "srt" | "vtt" | "txt" | "timedTxt" | "lrc";
+export type ExportFormat = "srt" | "vtt" | "txt" | "lrc";
 
 export interface ExportFormatSpec {
   key: ExportFormat;
@@ -673,8 +667,7 @@ export interface ExportFormatSpec {
 export const EXPORT_FORMATS: readonly ExportFormatSpec[] = [
   { key: "srt", label: "SRT 字幕", extension: "srt", filterName: "SRT 字幕" },
   { key: "vtt", label: "WebVTT 字幕", extension: "vtt", filterName: "WebVTT 字幕" },
-  { key: "txt", label: "纯文本", extension: "txt", filterName: "纯文本" },
-  { key: "timedTxt", label: "带时间文本", extension: "txt", filterName: "带时间文本", suffix: ".时间轴" },
+  { key: "txt", label: "TXT 纯文本", extension: "txt", filterName: "TXT 纯文本" },
   { key: "lrc", label: "LRC 歌词", extension: "lrc", filterName: "LRC 时间轴" },
 ];
 
@@ -686,8 +679,6 @@ export function formatExportContent(format: ExportFormat, cues: EditableCue[], p
       return editableToVtt(cues);
     case "txt":
       return plainOverride !== undefined ? plainOverride : editablePlainText(cues);
-    case "timedTxt":
-      return editableToTimedText(cues);
     case "lrc":
       return editableToLrc(cues);
   }
@@ -702,15 +693,6 @@ export function formatClock(ms: number) {
   const milliseconds = value % 1000;
   const tail = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(milliseconds).padStart(3, "0")}`;
   return hours > 0 ? `${hours}:${tail}` : tail;
-}
-
-function formatShortClock(ms: number) {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const hours = Math.floor(totalSec / 3600);
-  const minutes = Math.floor((totalSec % 3600) / 60);
-  const seconds = totalSec % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return hours > 0 ? `${pad(hours)}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`;
 }
 
 function formatLrcTime(ms: number) {
