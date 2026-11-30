@@ -28,7 +28,8 @@ export const dspDefaults: DspParams = {
 
 export function dspParamsFromPrefs(prefs: Partial<DspParams> = {}): DspParams {
   return {
-    denoiseEnabled: !!prefs.denoiseEnabled,
+    // 单通道降噪会显著拉高远场与低电平识别字错率，生产路径固定不启用（保留字段兼容已存配置）。
+    denoiseEnabled: false,
     denoiseStrength: Number(prefs.denoiseStrength ?? dspDefaults.denoiseStrength),
     targetLufs: Number(prefs.targetLufs ?? dspDefaults.targetLufs),
     peakLimitDbfs: Number(prefs.peakLimitDbfs ?? dspDefaults.peakLimitDbfs),
