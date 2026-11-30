@@ -111,6 +111,8 @@ export const CMD = {
   transcriptionStart: "transcription_start",
   transcriptionCancel: "transcription_cancel",
   alignTranscript: "align_transcript",
+  optimizeSubtitles: "optimize_subtitles",
+  cancelSubtitleOptimize: "cancel_subtitle_optimize",
   openExternalLink: "open_external_link",
   microphonePermissionDenied: "microphone_permission_denied",
   openPrivacySettings: "open_privacy_settings",
@@ -257,6 +259,7 @@ export interface AppSettings {
   customizationPrefs: Record<string, unknown>;
   assistantPrefs: Record<string, unknown>;
   translationPrefs: Record<string, unknown>;
+  transcriptionPrefs?: Record<string, unknown>;
   historyPrefs: Record<string, unknown>;
   diagnosticsPrefs: Record<string, unknown>;
   onboardingVersion: number;

@@ -768,6 +768,8 @@ fn main() {
             transcription_start,
             transcription_cancel,
             align_transcript,
+            optimize_subtitles,
+            cancel_subtitle_optimize,
             list_system_fonts,
             list_audio_devices,
             get_obs_overlay_status,

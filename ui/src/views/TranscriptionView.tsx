@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/Input";
 import { SectionHeader } from "@/components/ui/SectionHeader";
 import { Switch } from "@/components/ui/Switch";
 import { InspectorBody } from "@/components/layout/MasterDetail";
+import { AiOptimizeButton, SubtitleOptimizeModelRow } from "@/components/transcription/AiOptimizeButton";
 import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
 import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoader";
@@ -170,9 +171,11 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
     result,
     editorCues,
     saveMessage,
+    aiOptimizeError,
     summary,
     jobId,
     setSelectedFile,
+    setAudioPauses,
     setRuntime,
   } = useTranscriptionStore();
   const { hasApiKey } = useTranscriptionSettings();
@@ -212,6 +215,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
       {output === "subtitles" && (
         <Group>
           <TranscriptionModelRow forSubtitles />
+          <SubtitleOptimizeModelRow label="AI 优化模型" />
           <Row label="智能排版" hint="保持英文词组完整不拆分，自动补全中英文空格、规范常见词大小写，并清理字幕行尾弱标点。">
             <Switch
               checked={subtitleFormat.smartFormat}
@@ -312,6 +316,9 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
             mediaPath={selectedFile?.path ?? null}
             cues={editorCues ?? []}
             onCuesChange={(next) => setRuntime({ editorCues: next })}
+            undoScopeKey={`${selectedFile?.path ?? ""}:${jobId}:subtitles`}
+            onPausesDetected={setAudioPauses}
+            headerRight={<AiOptimizeButton />}
             footer={
               <>
                 <Button size="sm" onClick={() => copyText(editablePlainText(editorCues ?? []))}>
@@ -324,6 +331,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
               </>
             }
           />
+          {aiOptimizeError && <p className="px-0.5 text-xs text-[var(--color-err)]" role="alert">{aiOptimizeError}</p>}
           {saveMessage && <p className="px-0.5 text-xs text-[var(--color-fg-subtle)]" role="status">{saveMessage}</p>}
         </section>
       )}

@@ -1,5 +1,6 @@
-import type { TranscriptSummary } from "@/lib/tauri";
+import { CMD, cmd, type TranscriptSummary } from "@/lib/tauri";
 import { create } from "zustand";
+import type { AudioPauseRange } from "@/components/transcription/subtitle-editor/waveform";
 import { DEFAULT_SUBTITLE_MAX_WIDTH, type EditableCue } from "@/features/transcription/subtitles";
 import { DEFAULT_FILE_ASR_MODEL } from "@/features/asr/modelOptions";
 
@@ -13,6 +14,17 @@ export const DEFAULT_SUBTITLE_FORMAT: SubtitleFormatOptions = {
   smartFormat: true,
   maxWidth: DEFAULT_SUBTITLE_MAX_WIDTH,
   stripTrailingPunctuation: true,
+};
+
+export interface SubtitleAiOptimizePrefs {
+  /** `"default"` 表示跟随默认在线大模型；否则为具体在线供应商 ID。 */
+  providerId: string;
+  model: string;
+}
+
+export const DEFAULT_SUBTITLE_AI_OPTIMIZE: SubtitleAiOptimizePrefs = {
+  providerId: "default",
+  model: "",
 };
 
 export type TranscriptionTab = "meeting" | "transcribe" | "settings";
@@ -130,6 +142,10 @@ interface TranscriptionState {
   selectedFile: SelectedTranscriptionFile | null;
   params: TranscriptionParams;
   subtitleFormat: SubtitleFormatOptions;
+  aiOptimize: SubtitleAiOptimizePrefs;
+  aiOptimizing: boolean;
+  aiOptimizeError: string;
+  audioPauses: AudioPauseRange[];
   stage: TranscriptionStage;
   jobId: string;
   taskId: string;
@@ -159,8 +175,10 @@ interface TranscriptionState {
   setScriptText: (text: string) => void;
   setParams: (params: Partial<TranscriptionParams>) => void;
   setSubtitleFormat: (patch: Partial<SubtitleFormatOptions>) => void;
+  setAiOptimize: (patch: Partial<SubtitleAiOptimizePrefs>) => void;
+  setAudioPauses: (pauses: AudioPauseRange[]) => void;
   replaceParams: (params: TranscriptionParams) => void;
-  setRuntime: (patch: Partial<Omit<TranscriptionState, "setTab" | "setSelectedFile" | "setAlignFile" | "setScriptText" | "setParams" | "setSubtitleFormat" | "replaceParams" | "setRuntime" | "resetRuntime">>) => void;
+  setRuntime: (patch: Partial<Omit<TranscriptionState, "setTab" | "setSelectedFile" | "setAlignFile" | "setScriptText" | "setParams" | "setSubtitleFormat" | "setAiOptimize" | "setAudioPauses" | "replaceParams" | "setRuntime" | "resetRuntime">>) => void;
   resetRuntime: () => void;
 }
 
@@ -169,6 +187,10 @@ export const useTranscriptionStore = create<TranscriptionState>((set) => ({
   selectedFile: null,
   params: DEFAULT_TRANSCRIPTION_PARAMS,
   subtitleFormat: DEFAULT_SUBTITLE_FORMAT,
+  aiOptimize: DEFAULT_SUBTITLE_AI_OPTIMIZE,
+  aiOptimizing: false,
+  aiOptimizeError: "",
+  audioPauses: [],
   stage: "idle",
   jobId: "",
   taskId: "",
@@ -190,11 +212,25 @@ export const useTranscriptionStore = create<TranscriptionState>((set) => ({
   alignSaveMessage: "",
   alignRecognition: null,
   setTab: (tab) => set({ tab }),
-  setSelectedFile: (selectedFile) => set({ selectedFile }),
+  setSelectedFile: (selectedFile) =>
+    set((state) => {
+      const pathChanged = selectedFile?.path !== state.selectedFile?.path;
+      if (pathChanged && state.aiOptimizing) {
+        void cmd(CMD.cancelSubtitleOptimize).catch(() => undefined);
+      }
+      return {
+        selectedFile,
+        audioPauses: pathChanged ? [] : state.audioPauses,
+        aiOptimizing: pathChanged ? false : state.aiOptimizing,
+        aiOptimizeError: pathChanged ? "" : state.aiOptimizeError,
+      };
+    }),
   setAlignFile: (alignFile) => set({ alignFile }),
   setScriptText: (scriptText) => set({ scriptText }),
   setParams: (params) => set((state) => ({ params: { ...state.params, ...params } })),
   setSubtitleFormat: (patch) => set((state) => ({ subtitleFormat: { ...state.subtitleFormat, ...patch } })),
+  setAiOptimize: (patch) => set((state) => ({ aiOptimize: { ...state.aiOptimize, ...patch } })),
+  setAudioPauses: (audioPauses) => set({ audioPauses }),
   replaceParams: (params) => set({ params }),
   setRuntime: (patch) => set(patch),
   resetRuntime: () =>
@@ -208,5 +244,64 @@ export const useTranscriptionStore = create<TranscriptionState>((set) => ({
       editorCues: null,
       saveMessage: "",
       summary: null,
+      aiOptimizing: false,
+      aiOptimizeError: "",
     }),
 }));
+
+function clampWidth(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_SUBTITLE_FORMAT.maxWidth;
+  return Math.max(12, Math.min(32, Math.round(num)));
+}
+
+export function hydrateTranscriptionPrefs(raw: Record<string, unknown> | undefined) {
+  if (!raw || typeof raw !== "object") return;
+  const format: SubtitleFormatOptions = {
+    smartFormat: typeof raw.smartFormat === "boolean" ? raw.smartFormat : DEFAULT_SUBTITLE_FORMAT.smartFormat,
+    maxWidth: clampWidth(raw.maxWidth),
+    stripTrailingPunctuation:
+      typeof raw.stripTrailingPunctuation === "boolean"
+        ? raw.stripTrailingPunctuation
+        : DEFAULT_SUBTITLE_FORMAT.stripTrailingPunctuation,
+  };
+  const aiOptimize: SubtitleAiOptimizePrefs = {
+    providerId:
+      typeof raw.aiOptimizeProviderId === "string" && raw.aiOptimizeProviderId.trim()
+        ? raw.aiOptimizeProviderId.trim()
+        : "default",
+    model: typeof raw.aiOptimizeModel === "string" ? raw.aiOptimizeModel.trim() : "",
+  };
+  useTranscriptionStore.setState({ subtitleFormat: format, aiOptimize });
+}
+
+const PREFS_SAVE_DEBOUNCE_MS = 300;
+let prefsSaveTimer: number | null = null;
+let prefsSaveQueue: Promise<void> = Promise.resolve();
+
+/** 防抖并串行落盘转写偏好，避免拖动字数滑块时高频乱序写盘，并把保存失败反馈到状态栏。 */
+export function persistTranscriptionPrefs() {
+  if (prefsSaveTimer !== null) {
+    window.clearTimeout(prefsSaveTimer);
+  }
+  prefsSaveTimer = window.setTimeout(() => {
+    prefsSaveTimer = null;
+    const { subtitleFormat, aiOptimize } = useTranscriptionStore.getState();
+    const payload = {
+      smartFormat: subtitleFormat.smartFormat,
+      maxWidth: subtitleFormat.maxWidth,
+      stripTrailingPunctuation: subtitleFormat.stripTrailingPunctuation,
+      aiOptimizeProviderId: aiOptimize.providerId,
+      aiOptimizeModel: aiOptimize.model,
+    };
+    prefsSaveQueue = prefsSaveQueue.then(async () => {
+      try {
+        await cmd(CMD.updateAppSettings, { domain: "transcription", value: payload });
+      } catch (error) {
+        useTranscriptionStore.getState().setRuntime({
+          saveMessage: `转写设置保存失败：${String(error)}`,
+        });
+      }
+    });
+  }, PREFS_SAVE_DEBOUNCE_MS);
+}

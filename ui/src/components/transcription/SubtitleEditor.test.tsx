@@ -102,6 +102,46 @@ describe("SubtitleEditor 撤销快捷键", () => {
 
     expect(event.defaultPrevented).toBe(true);
   });
+
+  it("同一 undoScopeKey 下的外部批量替换（如 AI 优化）压入撤销栈，按 Ctrl+Z 可一键回退", () => {
+    const initial = sampleCues();
+    const optimized: EditableCue[] = [
+      { id: "o1", beginMs: 1000, endMs: 3000, text: "优化后的第一句" },
+      { id: "o2", beginMs: 5000, endMs: 7000, text: "优化后的第二句" },
+    ];
+    const onCuesChange = vi.fn();
+    const { rerender } = render(
+      <SubtitleEditor mediaPath={null} cues={initial} onCuesChange={onCuesChange} undoScopeKey="job-1" />,
+    );
+
+    rerender(
+      <SubtitleEditor mediaPath={null} cues={optimized} onCuesChange={onCuesChange} undoScopeKey="job-1" />,
+    );
+
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }));
+    expect(onCuesChange).toHaveBeenCalledTimes(1);
+    expect(onCuesChange.mock.calls[0][0]).toEqual(initial);
+  });
+
+  it("未传 undoScopeKey 时内部编辑后按 Ctrl+Z 仍能正常撤销", () => {
+    let current = sampleCues();
+    const onCuesChange = vi.fn((next: EditableCue[]) => {
+      current = next;
+    });
+    const { rerender } = render(
+      <SubtitleEditor mediaPath={null} cues={current} onCuesChange={onCuesChange} />,
+    );
+
+    const deleteButtons = screen.getAllByTitle("删除该条");
+    fireEvent.click(deleteButtons[0]);
+    expect(current).toHaveLength(1);
+
+    rerender(<SubtitleEditor mediaPath={null} cues={current} onCuesChange={onCuesChange} />);
+
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }));
+    expect(current).toHaveLength(2);
+    expect(current[0].text).toBe("第一句");
+  });
 });
 
 describe("SubtitleEditor 紧凑模式、滚轮平移与智能拆分", () => {

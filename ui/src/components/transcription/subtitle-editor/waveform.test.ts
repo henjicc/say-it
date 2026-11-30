@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { drawWaveformCanvas, sampleWaveformWindow, type WaveformColumn } from "./waveform";
+import {
+  detectAudioPauseRanges,
+  drawWaveformCanvas,
+  sampleWaveformWindow,
+  type WaveformColumn,
+} from "./waveform";
 
 /** 第 i 根柱子的幅度就是 i/100，方便断言窗口落在哪一段。 */
 const columns: WaveformColumn[] = Array.from({ length: 100 }, (_, i) => ({
@@ -60,5 +65,26 @@ describe("drawWaveformCanvas", () => {
 
   it("canvas 为 null 时安全返回", () => {
     expect(() => drawWaveformCanvas(null, columns, 800, 52, 1, 0, 1000)).not.toThrow();
+  });
+});
+
+describe("detectAudioPauseRanges", () => {
+  it("检出语音段之间超过阈值的真实停顿，忽略片头片尾静音与极短间隙", () => {
+    // 总时长 5000ms，50 根柱子 → 每根 100ms
+    const speech = { min: -0.6, max: 0.6 };
+    const quiet = { min: -0.01, max: 0.01 };
+    const wave: WaveformColumn[] = [
+      ...Array(5).fill(quiet),   // 0..500ms 片头静音（忽略）
+      ...Array(10).fill(speech), // 500..1500ms 语音
+      ...Array(1).fill(quiet),   // 1500..1600ms 100ms 极短间隙（忽略）
+      ...Array(10).fill(speech), // 1600..2600ms 语音
+      ...Array(4).fill(quiet),   // 2600..3000ms 400ms 停顿（应检出）
+      ...Array(15).fill(speech), // 3000..4500ms 语音
+      ...Array(5).fill(quiet),   // 4500..5000ms 片尾静音（忽略）
+    ];
+
+    expect(detectAudioPauseRanges(wave, 5000, 220)).toEqual([
+      { beginMs: 2600, endMs: 3000 },
+    ]);
   });
 });

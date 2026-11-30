@@ -44,7 +44,13 @@ import {
   type CueNeighbors,
 } from "./subtitle-editor/utils";
 import { useThemeStore } from "@/store/useThemeStore";
-import { buildWaveformColumns, drawWaveformCanvas, type WaveformColumn } from "./subtitle-editor/waveform";
+import {
+  buildWaveformColumns,
+  detectAudioPauseRanges,
+  drawWaveformCanvas,
+  type AudioPauseRange,
+  type WaveformColumn,
+} from "./subtitle-editor/waveform";
 import { CueTextarea } from "./subtitle-editor/CueTextarea";
 import { TimeControl } from "./subtitle-editor/TimeControl";
 
@@ -57,6 +63,8 @@ export function SubtitleEditor({
   frameless = false,
   headerLeft,
   headerRight,
+  undoScopeKey,
+  onPausesDetected,
 }: {
   mediaPath: string | null;
   cues: EditableCue[];
@@ -66,6 +74,9 @@ export function SubtitleEditor({
   frameless?: boolean;
   headerLeft?: React.ReactNode;
   headerRight?: React.ReactNode;
+  /** 同一会话内的外部批量更新（如 AI 优化、智能排版）保留并压入 Ctrl+Z 撤销栈；切换文件或重跑识别时改变此键即清空栈。 */
+  undoScopeKey?: string;
+  onPausesDetected?: (pauses: AudioPauseRange[]) => void;
 }) {
   const compact = variant === "compact";
   const editorRootRef = useRef<HTMLDivElement>(null);
@@ -81,6 +92,9 @@ export function SubtitleEditor({
   const cueTextRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const historyRef = useRef<{ past: EditableCue[][]; future: EditableCue[][] }>({ past: [], future: [] });
   const expectedCuesRef = useRef<EditableCue[] | null>(null);
+  const undoScopeKeyRef = useRef<string | undefined>(undoScopeKey);
+  const onPausesDetectedRef = useRef(onPausesDetected);
+  onPausesDetectedRef.current = onPausesDetected;
   const textEditSnapshotRef = useRef<EditableCue[] | null>(null);
 
   const [playing, setPlaying] = useState(false);
@@ -588,14 +602,29 @@ export function SubtitleEditor({
     setSelectedCueId(null);
   }, [mediaSrc]);
 
-  /** cues 由外部替换（切换文件、切换文稿对齐的「完全按文稿/识别修正」Tab、重新识别等）而非
-   * 本组件内部编辑动作触发时，历史栈会指向已不存在的数据，直接清空避免撤销/重做串到别处。 */
+  /** cues 由外部替换时区分两种场景：
+   * - 内部编辑（`cues === expectedCuesRef.current`）：直接放行，保留由 `pushHistory()` 维护的撤销栈；
+   * - 会话键切换（换文件、切对齐 Tab、重新识别）或未传 `undoScopeKey` 的外部替换：清空历史栈；
+   * - 同一 `undoScopeKey` 下的外部批量替换（如 AI 优化、切换智能排版）：将旧快照压入撤销栈，支持 Ctrl+Z 一键回退。 */
   useEffect(() => {
-    if (cues !== expectedCuesRef.current) {
+    if (undoScopeKey !== undefined && undoScopeKey !== undoScopeKeyRef.current) {
+      undoScopeKeyRef.current = undoScopeKey;
       historyRef.current = { past: [], future: [] };
       expectedCuesRef.current = cues;
+      return;
     }
-  }, [cues]);
+    undoScopeKeyRef.current = undoScopeKey;
+    if (cues === expectedCuesRef.current) return;
+    if (undoScopeKey === undefined) {
+      historyRef.current = { past: [], future: [] };
+    } else if (expectedCuesRef.current && expectedCuesRef.current.length > 0) {
+      const history = historyRef.current;
+      history.past.push(expectedCuesRef.current);
+      if (history.past.length > MAX_UNDO_HISTORY) history.past.shift();
+      history.future = [];
+    }
+    expectedCuesRef.current = cues;
+  }, [cues, undoScopeKey]);
 
   useEffect(() => {
     if (!mediaSrc) return;
@@ -625,13 +654,18 @@ export function SubtitleEditor({
           );
           const nextColumns = await buildWaveformColumns(buffer, bucketCount, controller.signal);
           if (disposed) return;
+          const decodedDurationMs = Math.round(buffer.duration * 1000);
           setWaveformColumns(nextColumns);
-          setDurationMs((current) => current || Math.round(buffer.duration * 1000));
+          setDurationMs((current) => current || decodedDurationMs);
+          onPausesDetectedRef.current?.(detectAudioPauseRanges(nextColumns, decodedDurationMs));
         } finally {
           void audioContext.close().catch(() => {});
         }
       } catch {
-        if (!disposed) setWaveformColumns([]);
+        if (!disposed) {
+          setWaveformColumns([]);
+          onPausesDetectedRef.current?.([]);
+        }
       } finally {
         if (!disposed) setWaveformLoading(false);
       }
