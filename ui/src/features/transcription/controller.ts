@@ -1,3 +1,4 @@
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { providerReady } from "@/features/models/providerModels";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { CMD, EVT, cmd, on, type TranscriptSummary } from "@/lib/tauri";
@@ -7,16 +8,24 @@ import {
 } from "@/features/asr/modelOptions";
 import { modelInfo, timestampCapableLabels } from "@/features/asr/modelRegistry";
 import {
+  EXPORT_FORMATS,
   buildCues,
   cuesFromOptimizedSegments,
   editableFromAlignedLines,
   editableFromAlignedResultCues,
   editableFromCues,
+  formatExportContent,
+  type BuildCueOptions,
+  type EditableCue,
+  type ExportFormat,
 } from "@/features/transcription/subtitles";
+import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
 import {
   useTranscriptionStore,
   type AlignOutput,
+  type SelectedTranscriptionFile,
+  type SubtitleFormatOptions,
   type TranscriptionEventPayload,
   type TranscriptionParams,
   type TranscriptionResult,
@@ -52,6 +61,67 @@ export function normalizeParams(params: TranscriptionParams) {
     diarizationEnabled: params.diarizationEnabled,
     speakerCount: params.diarizationEnabled ? params.speakerCount || null : null,
   };
+}
+
+export function currentCustomTerms(): string[] {
+  return useCustomizationStore
+    .getState()
+    .prefs.hotwords.map((item) => item.text.trim())
+    .filter(Boolean);
+}
+
+export function currentBuildCueOptions(): BuildCueOptions {
+  const { subtitleFormat } = useTranscriptionStore.getState();
+  return {
+    maxWidth: subtitleFormat.maxWidth,
+    smartFormat: subtitleFormat.smartFormat,
+    stripTrailingPunctuation: subtitleFormat.smartFormat && subtitleFormat.stripTrailingPunctuation,
+    customTerms: currentCustomTerms(),
+  };
+}
+
+export function updateSubtitleFormat(patch: Partial<SubtitleFormatOptions>) {
+  const store = useTranscriptionStore.getState();
+  store.setSubtitleFormat(patch);
+  const { result } = useTranscriptionStore.getState();
+  if (result) {
+    useTranscriptionStore.getState().setRuntime({
+      editorCues: editableFromCues(buildCues(result, currentBuildCueOptions())),
+    });
+  }
+}
+
+export async function pickScriptFile(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    filters: [{ name: "文稿文件", extensions: ["txt", "md", "srt", "vtt", "lrc"] }],
+  });
+  if (typeof selected !== "string") return null;
+  const content = await cmd<string>(CMD.readTextFile, { path: selected });
+  useTranscriptionStore.getState().setScriptText(content);
+  return content;
+}
+
+export async function exportTranscriptionFile(
+  format: ExportFormat,
+  cues: EditableCue[],
+  file: SelectedTranscriptionFile | null,
+  options: { suffix?: string; plainOverride?: string } = {},
+): Promise<string | null> {
+  const spec = EXPORT_FORMATS.find((item) => item.key === format) ?? EXPORT_FORMATS[0];
+  const baseName = file?.name || "转写结果";
+  const dot = baseName.lastIndexOf(".");
+  const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+  const suffix = `${options.suffix ?? ""}${spec.suffix ?? ""}`;
+  const path = await save({
+    defaultPath: `${stem}${suffix}.${spec.extension}`,
+    filters: [{ name: spec.filterName, extensions: [spec.extension] }],
+  });
+  if (!path) return null;
+  const content = formatExportContent(format, cues, options.plainOverride);
+  await cmd(CMD.saveTextFile, { path, content });
+  return path;
 }
 
 export function splitScriptLines(text: string) {
@@ -131,7 +201,7 @@ function handleTranscribeEvent(payload: TranscriptionEventPayload) {
       statusText: payload.cached ? "这个文件识别过，已直接使用上次的结果。" : "识别完成。",
       errorMessage: "",
       result,
-      editorCues: editableFromCues(buildCues(result)),
+      editorCues: editableFromCues(buildCues(result, currentBuildCueOptions())),
     });
     stopListening();
     return;
@@ -283,7 +353,7 @@ async function runAlign(result: TranscriptionResult, scriptLines: string[]) {
   try {
     const words = flattenWords(result);
     const output = await cmd<AlignOutput>(CMD.alignTranscript, { words, scriptLines });
-    const optimizedCues = cuesFromOptimizedSegments(output.optimizedSegments, words);
+    const optimizedCues = cuesFromOptimizedSegments(output.optimizedSegments, words, currentBuildCueOptions());
     useTranscriptionStore.getState().setRuntime({
       alignStage: "completed",
       alignedLines: output.lines,
@@ -391,13 +461,16 @@ export async function cancelTranscription() {
   }
 }
 
-export async function startAlignment() {
+export async function startAlignment(fileOverride?: SelectedTranscriptionFile | null) {
   const store = useTranscriptionStore.getState();
-  const file = store.alignFile;
+  const file = fileOverride ?? store.alignFile ?? store.selectedFile;
   const scriptLines = splitScriptLines(store.scriptText);
   if (!file) {
     store.setRuntime({ alignStage: "error", alignStatusText: "未选择文件。", alignErrorMessage: "请先选择一个音视频文件。" });
     return;
+  }
+  if (store.alignFile?.path !== file.path) {
+    store.setAlignFile(file);
   }
   if (scriptLines.length === 0) {
     store.setRuntime({ alignStage: "error", alignStatusText: "缺少文稿。", alignErrorMessage: "请先输入一行一句的文稿。" });
@@ -440,7 +513,13 @@ export async function startAlignment() {
   pendingAlignParamsKey = paramsKey;
 
   const cache = store.alignRecognition;
-  if (cache && cache.filePath === file.path && cache.paramsKey === paramsKey) {
+  const reusableResult =
+    cache && cache.filePath === file.path && cache.paramsKey === paramsKey
+      ? cache.result
+      : store.result && store.selectedFile?.path === file.path
+        ? store.result
+        : null;
+  if (reusableResult) {
     store.setRuntime({
       alignedLines: null,
       alignEditorCues: null,
@@ -448,7 +527,7 @@ export async function startAlignment() {
       alignSaveMessage: "",
       alignStatusText: "复用上次识别结果…",
     });
-    await runAlign(cache.result, scriptLines);
+    await runAlign(reusableResult, scriptLines);
     return;
   }
 

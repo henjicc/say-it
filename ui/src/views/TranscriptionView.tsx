@@ -1,31 +1,40 @@
 import { providerReady } from "@/features/models/providerModels";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { save } from "@tauri-apps/plugin-dialog";
 import { Button } from "@/components/ui/Button";
 import { CheckField } from "@/components/ui/Field";
-import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
+import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
 import { Input } from "@/components/ui/Input";
 import { SectionHeader } from "@/components/ui/SectionHeader";
 import { Switch } from "@/components/ui/Switch";
 import { InspectorBody } from "@/components/layout/MasterDetail";
+import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
+import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoader";
 import { copyText } from "@/lib/clipboard";
 import { CMD, cmd, type TranscriptSummary } from "@/lib/tauri";
 import {
   cancelTranscription,
+  currentCustomTerms,
+  exportTranscriptionFile,
   openProviderSettings,
   startTranscription,
   transcriptionProvider,
+  updateSubtitleFormat,
 } from "@/features/transcription/controller";
 import {
   FileCard,
   type FileCardStatusTone,
-  defaultSrtName,
   fileRecognitionIssue,
   useFileDrop,
   useFilePick,
 } from "@/features/transcription/filePicker";
-import { editablePlainText, plainText, speakerText } from "@/features/transcription/subtitles";
+import {
+  DEFAULT_SUBTITLE_MAX_WIDTH,
+  editablePlainText,
+  plainText,
+  speakerText,
+  type ExportFormat,
+} from "@/features/transcription/subtitles";
 import { normalizeStoredParams, parseSpeakerCount, useTranscriptionParamsSync } from "@/features/transcription/paramsSync";
 import { FILE_ASR_MODEL_OPTIONS, supportsAlignmentTimestamps } from "@/features/asr/modelOptions";
 import { isVolcengineFileModel, useModelCatalogRevision } from "@/features/asr/modelRegistry";
@@ -153,6 +162,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
   useModelCatalogRevision();
   const {
     params,
+    subtitleFormat,
     selectedFile,
     stage,
     statusText,
@@ -170,20 +180,22 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
   const { pickState, message, loadFileInfo, pickFile } = useFilePick(setSelectedFile, params.model);
   const fileIssue = fileRecognitionIssue(selectedFile, params.model);
   const dragActive = useFileDrop(loadFileInfo);
-  const textResult = useMemo(() => plainText(result), [result]);
+  const textResult = useMemo(
+    () => plainText(result, { smartFormat: subtitleFormat.smartFormat, customTerms: currentCustomTerms() }),
+    [result, subtitleFormat.smartFormat],
+  );
 
-  const exportSrt = async () => {
-    if (!editorCues || editorCues.length === 0) {
+  const exportFile = async (format: ExportFormat) => {
+    const cues = editorCues ?? [];
+    if (output === "subtitles" && cues.length === 0) {
       setRuntime({ saveMessage: "当前没有可导出的字幕。" });
       return;
     }
     try {
-      const path = await save({
-        defaultPath: defaultSrtName(selectedFile),
-        filters: [{ name: "SRT 字幕", extensions: ["srt"] }],
+      const path = await exportTranscriptionFile(format, cues, selectedFile, {
+        plainOverride: output === "text" && format === "txt" ? textResult : undefined,
       });
       if (!path) return;
-      await cmd(CMD.saveSubtitleSrt, { path, cues: editorCues });
       setRuntime({ saveMessage: `已导出：${path}` });
     } catch (error) {
       setRuntime({ saveMessage: `导出失败：${String(error)}` });
@@ -197,7 +209,39 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
 
   return (
     <>
-      {output === "subtitles" && <Group><TranscriptionModelRow forSubtitles /></Group>}
+      {output === "subtitles" && (
+        <Group>
+          <TranscriptionModelRow forSubtitles />
+          <Row label="智能排版">
+            <Switch
+              checked={subtitleFormat.smartFormat}
+              onChange={(smartFormat) => updateSubtitleFormat({ smartFormat })}
+              label="智能排版"
+            />
+          </Row>
+          <Reveal open={subtitleFormat.smartFormat}>
+            <SubRows>
+              <SliderRow
+                label="单行字数"
+                min={12}
+                max={32}
+                step={1}
+                defaultValue={DEFAULT_SUBTITLE_MAX_WIDTH}
+                value={subtitleFormat.maxWidth}
+                format={(value) => `${value} 字`}
+                onChange={(maxWidth) => updateSubtitleFormat({ maxWidth })}
+              />
+              <Row label="去除行尾标点">
+                <Switch
+                  checked={subtitleFormat.stripTrailingPunctuation}
+                  onChange={(stripTrailingPunctuation) => updateSubtitleFormat({ stripTrailingPunctuation })}
+                  label="去除行尾标点"
+                />
+              </Row>
+            </SubRows>
+          </Reveal>
+        </Group>
+      )}
       <FileCard
         file={selectedFile}
         model={params.model}
@@ -233,6 +277,8 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
         }
       />
 
+      {running && <TimelineWeaveLoader label={statusText || "正在处理…"} className="py-10" />}
+
       {result && output === "text" && (
         <section className="flex flex-col gap-2">
           <SectionHeader title="识别结果" />
@@ -245,9 +291,15 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
             />
             <div className="flex min-h-[var(--row-h)] items-center justify-between gap-3">
               <span className="min-w-0 truncate text-xs text-[var(--color-fg-subtle)]" role="status">{saveMessage}</span>
-              <Button size="sm" onClick={() => copyText(textResult)}>
-                复制文本
-              </Button>
+              <span className="flex items-center gap-2">
+                <Button size="sm" onClick={() => copyText(textResult)}>
+                  复制文本
+                </Button>
+                <ExportMenuButton
+                  formats={["txt", "srt", "vtt", "timedTxt", "lrc"]}
+                  onSelect={(format) => void exportFile(format)}
+                />
+              </span>
             </div>
           </Group>
         </section>
@@ -264,9 +316,10 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
                 <Button size="sm" onClick={() => copyText(editablePlainText(editorCues ?? []))}>
                   复制文本
                 </Button>
-                <Button size="sm" variant="primary" onClick={exportSrt} disabled={!editorCues || editorCues.length === 0}>
-                  导出 SRT
-                </Button>
+                <ExportMenuButton
+                  disabled={!editorCues || editorCues.length === 0}
+                  onSelect={(format) => void exportFile(format)}
+                />
               </>
             }
           />

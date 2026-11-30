@@ -105,6 +105,8 @@ export const CMD = {
   closeActiveAppContextDebug: "close_active_app_context_debug",
   setActiveAppContextDebugOverrides: "set_active_app_context_debug_overrides",
   getLocalFileInfo: "get_local_file_info",
+  readTextFile: "read_text_file",
+  saveTextFile: "save_text_file",
   saveSubtitleSrt: "save_subtitle_srt",
   transcriptionStart: "transcription_start",
   transcriptionCancel: "transcription_cancel",

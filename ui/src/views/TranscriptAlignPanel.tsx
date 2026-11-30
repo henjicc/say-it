@@ -1,16 +1,19 @@
 import { providerReady } from "@/features/models/providerModels";
 import { useMemo } from "react";
-import { save } from "@tauri-apps/plugin-dialog";
+import { Upload } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Tabs } from "@/components/ui/Tabs";
 import { Group } from "@/components/ui/Group";
 import { SectionHeader } from "@/components/ui/SectionHeader";
+import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
+import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoader";
 import { copyText } from "@/lib/clipboard";
-import { CMD, cmd } from "@/lib/tauri";
 import {
   cancelAlignment,
+  exportTranscriptionFile,
   openProviderSettings,
+  pickScriptFile,
   splitScriptLines,
   startAlignment,
   transcriptionProvider,
@@ -18,7 +21,6 @@ import {
 import {
   FileCard,
   type FileCardStatusTone,
-  defaultSrtName,
   fileRecognitionIssue,
   useFileDrop,
   useFilePick,
@@ -26,6 +28,7 @@ import {
 import {
   LOW_MATCH_THRESHOLD,
   editablePlainText,
+  type ExportFormat,
 } from "@/features/transcription/subtitles";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useTranscriptionStore, type AlignResultView } from "@/store/useTranscriptionStore";
@@ -74,18 +77,16 @@ export function TranscriptAlignPanel() {
     setRuntime({ alignEditorCues: { ...alignEditorCues, [alignResultView]: next } });
   };
 
-  const exportSrt = async () => {
+  const exportAlign = async (format: ExportFormat) => {
     if (!currentCues || currentCues.length === 0) {
       setRuntime({ alignSaveMessage: "当前没有可导出的字幕。" });
       return;
     }
     try {
-      const path = await save({
-        defaultPath: defaultSrtName(alignFile, alignResultView === "optimized" ? ".对齐修正" : ".对齐"),
-        filters: [{ name: "SRT 字幕", extensions: ["srt"] }],
+      const path = await exportTranscriptionFile(format, currentCues, alignFile, {
+        suffix: alignResultView === "optimized" ? ".对齐修正" : ".对齐",
       });
       if (!path) return;
-      await cmd(CMD.saveSubtitleSrt, { path, cues: currentCues });
       setRuntime({ alignSaveMessage: `已导出：${path}` });
     } catch (error) {
       setRuntime({ alignSaveMessage: `导出失败：${String(error)}` });
@@ -126,7 +127,7 @@ export function TranscriptAlignPanel() {
                 取消
               </Button>
             ) : (
-              <Button size="sm" variant="primary" onClick={startAlignment} disabled={!alignFile || Boolean(fileIssue) || lineCount === 0 || running}>
+              <Button size="sm" variant="primary" onClick={() => void startAlignment()} disabled={!alignFile || Boolean(fileIssue) || lineCount === 0 || running}>
                 开始对齐
               </Button>
             )}
@@ -134,9 +135,21 @@ export function TranscriptAlignPanel() {
         }
       />
 
+      {running && <TimelineWeaveLoader label={alignStatusText || "正在对齐文稿…"} className="py-10" />}
+
       <Group
         title="文稿"
-        right={<span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{lineCount} 行有效文稿</span>}
+        right={
+          <Button
+            size="sm"
+            variant="text"
+            disabled={running}
+            onClick={() => void pickScriptFile().catch((error) => setRuntime({ alignErrorMessage: String(error) }))}
+          >
+            <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+            导入文稿
+          </Button>
+        }
       >
         <textarea
           aria-label="文稿"
@@ -194,9 +207,10 @@ export function TranscriptAlignPanel() {
                 <Button size="sm" onClick={() => copyText(editablePlainText(currentCues ?? []))}>
                   复制文本
                 </Button>
-                <Button size="sm" variant="primary" onClick={exportSrt} disabled={!currentCues || currentCues.length === 0}>
-                  导出 SRT
-                </Button>
+                <ExportMenuButton
+                  disabled={!currentCues || currentCues.length === 0}
+                  onSelect={(format) => void exportAlign(format)}
+                />
               </>
             }
           />

@@ -625,6 +625,39 @@ input[type="radio"] {
   animation: simple-panel-in-left 170ms var(--ease-out) both;
 }
 
+@keyframes weave-block {
+  0% {
+    opacity: 0;
+    transform: translate3d(-10px, 0, 0) scaleX(0.75);
+  }
+  20%, 78% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scaleX(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(6px, 0, 0) scaleX(0.95);
+  }
+}
+
+@keyframes weave-playhead {
+  0% {
+    left: 4%;
+  }
+  100% {
+    left: 96%;
+  }
+}
+
+.weave-block {
+  transform-origin: left center;
+  animation: weave-block 2.5s var(--ease-out) infinite;
+}
+
+.weave-playhead {
+  animation: weave-playhead 2.5s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ui-tooltip,
   .ui-toast,
@@ -634,6 +667,8 @@ input[type="radio"] {
   .simple-panel-enter,
   .simple-panel-enter-right,
   .simple-panel-enter-left,
+  .weave-block,
+  .weave-playhead,
   [class*="modal-overlay-"],
   [class*="modal-panel-"] {
     animation-duration: 1ms !important;

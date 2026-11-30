@@ -1,9 +1,9 @@
-import { useId, useRef } from "react";
+import { type ReactNode, useId, useRef } from "react";
 import { cn } from "@/lib/cn";
 
 export interface TabItem<K extends string = string> {
   key: K;
-  label: string;
+  label: ReactNode;
 }
 
 /**

@@ -1,7 +1,7 @@
 import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Combine, Plus, Split, Trash2 } from "lucide-react";
+import { Combine, Pause, Play, Plus, Split, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/cn";
 import { isMacOS, isWindows, shortcutModifierLabels } from "@/lib/platform";
@@ -52,12 +52,21 @@ export function SubtitleEditor({
   cues,
   onCuesChange,
   footer,
+  variant = "full",
+  frameless = false,
+  headerLeft,
+  headerRight,
 }: {
   mediaPath: string | null;
   cues: EditableCue[];
   onCuesChange: (next: EditableCue[]) => void;
   footer?: React.ReactNode;
+  variant?: "full" | "compact";
+  frameless?: boolean;
+  headerLeft?: React.ReactNode;
+  headerRight?: React.ReactNode;
 }) {
+  const compact = variant === "compact";
   const editorRootRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -707,7 +716,12 @@ export function SubtitleEditor({
   return (
     <div
       ref={editorRootRef}
-      className="flex flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line)] bg-[var(--color-surface)]"
+      className={cn(
+        "flex flex-col overflow-hidden",
+        frameless
+          ? "h-full min-h-0 flex-1 bg-transparent"
+          : "rounded-[var(--radius-lg)] border border-[var(--color-line)] bg-[var(--color-surface)]",
+      )}
     >
       {mediaSrc && (
         <audio
@@ -740,57 +754,92 @@ export function SubtitleEditor({
         />
       )}
 
-      <div className="flex flex-wrap items-center gap-3 border-b border-[var(--color-line)] px-4 py-3">
-        <Tooltip content="按空格键也可以播放或暂停。"><Button size="sm" variant="primary" onClick={togglePlay} disabled={!mediaSrc || playbackError} className="w-16">
-          {playing ? "暂停" : "播放"}
-        </Button></Tooltip>
-        <Button size="sm" onClick={() => seek(currentMs - 5000)} disabled={!mediaSrc || playbackError} title="后退 5 秒">
-          −5s
-        </Button>
-        <Button size="sm" onClick={() => seek(currentMs + 5000)} disabled={!mediaSrc || playbackError} title="前进 5 秒">
-          +5s
-        </Button>
-        <Button size="sm" onClick={cycleRate} disabled={!mediaSrc || playbackError} title="播放速度" className="w-14 font-mono tabular-nums">
-          {rate}×
-        </Button>
-        <span className="inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] text-[var(--color-fg-subtle)]">
-          <HelpLabel content={`按住 ${shortcutModifierLabels.ctrl} 并滚动鼠标滚轮可缩放时间轴；按住鼠标中键可拖动。${isMacOS ? "⌘Z 撤销，⌘⇧Z 重做。" : "Ctrl+Z 撤销，Ctrl+Y 重做。"}`}>时间轴 {formatZoom(timelineZoom)}</HelpLabel>
-        </span>
-        <span className="inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] text-[var(--color-fg-subtle)]">
-          <HelpLabel content={`按住 ${shortcutModifierLabels.alt} 并滚动鼠标滚轮可缩放波形。`}>波形 {formatZoom(waveformZoom)}</HelpLabel>
-        </span>
-        <Tooltip content="把短暂的字幕空白接起来：前一句延长到后一句开始，避免字幕忽隐忽现。"><span
-          className="inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1"
-        >
-          <span className="text-[11px] text-[var(--color-fg-subtle)]">间隙 ≤</span>
+      {compact ? (
+        <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--color-line)] px-5 py-2.5">
+          {headerLeft}
+          <Button
+            size="sm"
+            onClick={togglePlay}
+            disabled={!mediaSrc || playbackError}
+            aria-label={playing ? "暂停" : "播放"}
+            title={playing ? "暂停" : "播放"}
+          >
+            {playing ? <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> : <Play className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />}
+          </Button>
+          <span className="font-mono text-xs tabular-nums text-[var(--color-fg-subtle)]">
+            {formatClock(currentMs).replace(/\.\d+$/, "")} / {formatClock(totalMs).replace(/\.\d+$/, "")}
+          </span>
           <input
-            type="number"
+            type="range"
             min={0}
+            max={Math.max(1, totalMs)}
             step={10}
-            value={gapMergeMs}
-            onChange={(event) => setGapMergeMs(Math.max(0, Number(event.target.value) || 0))}
-            className="h-6 w-14 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] text-center font-mono text-[11px] tabular-nums text-[var(--color-fg-muted)] focus:outline-none focus:border-[var(--accent-ring)]"
+            value={clamp(currentMs, 0, Math.max(1, totalMs))}
+            onChange={(event) => seek(Number(event.target.value))}
+            disabled={totalMs === 0}
+            className="min-w-24 flex-1"
+            aria-label="播放进度"
           />
-          <span className="text-[11px] text-[var(--color-fg-subtle)]">ms</span>
-        </span></Tooltip>
-        <Button size="sm" onClick={mergeGaps} disabled={cues.length < 2}>
-          合并字幕间隙
-        </Button>
-        <span className="font-mono text-xs tabular-nums text-[var(--color-fg-subtle)]">
-          {formatClock(currentMs)} / {formatClock(totalMs)}
-        </span>
-        <input
-          type="range"
-          min={0}
-          max={Math.max(1, totalMs)}
-          step={10}
-          value={clamp(currentMs, 0, Math.max(1, totalMs))}
-          onChange={(event) => seek(Number(event.target.value))}
-          disabled={totalMs === 0}
-          className="min-w-40 flex-1"
-          aria-label="播放进度"
-        />
-      </div>
+          <Button size="sm" onClick={cycleRate} disabled={!mediaSrc || playbackError} title="播放速度" className="w-12 font-mono tabular-nums">
+            {rate}×
+          </Button>
+          {headerRight && <div className="flex items-center gap-1.5">{headerRight}</div>}
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-3 border-b border-[var(--color-line)] px-4 py-3">
+          {headerLeft}
+          <Tooltip content="按空格键也可以播放或暂停。"><Button size="sm" variant="primary" onClick={togglePlay} disabled={!mediaSrc || playbackError} className="w-16">
+            {playing ? "暂停" : "播放"}
+          </Button></Tooltip>
+          <Button size="sm" onClick={() => seek(currentMs - 5000)} disabled={!mediaSrc || playbackError} title="后退 5 秒">
+            −5s
+          </Button>
+          <Button size="sm" onClick={() => seek(currentMs + 5000)} disabled={!mediaSrc || playbackError} title="前进 5 秒">
+            +5s
+          </Button>
+          <Button size="sm" onClick={cycleRate} disabled={!mediaSrc || playbackError} title="播放速度" className="w-14 font-mono tabular-nums">
+            {rate}×
+          </Button>
+          <span className="inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] text-[var(--color-fg-subtle)]">
+            <HelpLabel content={`按住 ${shortcutModifierLabels.ctrl} 并滚动鼠标滚轮可缩放时间轴；按住鼠标中键可拖动。${isMacOS ? "⌘Z 撤销，⌘⇧Z 重做。" : "Ctrl+Z 撤销，Ctrl+Y 重做。"}`}>时间轴 {formatZoom(timelineZoom)}</HelpLabel>
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] text-[var(--color-fg-subtle)]">
+            <HelpLabel content={`按住 ${shortcutModifierLabels.alt} 并滚动鼠标滚轮可缩放波形。`}>波形 {formatZoom(waveformZoom)}</HelpLabel>
+          </span>
+          <Tooltip content="把短暂的字幕空白接起来：前一句延长到后一句开始，避免字幕忽隐忽现。"><span
+            className="inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1"
+          >
+            <span className="text-[11px] text-[var(--color-fg-subtle)]">间隙 ≤</span>
+            <input
+              type="number"
+              min={0}
+              step={10}
+              value={gapMergeMs}
+              onChange={(event) => setGapMergeMs(Math.max(0, Number(event.target.value) || 0))}
+              className="h-6 w-14 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] text-center font-mono text-[11px] tabular-nums text-[var(--color-fg-muted)] focus:outline-none focus:border-[var(--accent-ring)]"
+            />
+            <span className="text-[11px] text-[var(--color-fg-subtle)]">ms</span>
+          </span></Tooltip>
+          <Button size="sm" onClick={mergeGaps} disabled={cues.length < 2}>
+            合并字幕间隙
+          </Button>
+          <span className="font-mono text-xs tabular-nums text-[var(--color-fg-subtle)]">
+            {formatClock(currentMs)} / {formatClock(totalMs)}
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(1, totalMs)}
+            step={10}
+            value={clamp(currentMs, 0, Math.max(1, totalMs))}
+            onChange={(event) => seek(Number(event.target.value))}
+            disabled={totalMs === 0}
+            className="min-w-40 flex-1"
+            aria-label="播放进度"
+          />
+          {headerRight && <div className="flex items-center gap-1.5">{headerRight}</div>}
+        </div>
+      )}
 
       {playbackError && (
         <p className="border-b border-[var(--color-line)] bg-[color-mix(in_srgb,var(--color-warn)_8%,transparent)] px-4 py-2 text-xs text-[var(--color-warn)]">
@@ -800,7 +849,10 @@ export function SubtitleEditor({
 
       <div
         ref={timelineRef}
-        className="relative overflow-x-auto border-b border-[var(--color-line)] bg-[var(--color-bg)]"
+        className={cn(
+          "relative flex-none overflow-x-auto border-b border-[var(--color-line)]",
+          frameless ? "bg-transparent" : "bg-[var(--color-bg)]",
+        )}
         onPointerDown={onTimelinePointerDown}
         onPointerMove={onTimelinePointerMove}
         onPointerUp={onTimelinePointerUp}
@@ -832,7 +884,13 @@ export function SubtitleEditor({
             ))}
           </div>
 
-          <div className="absolute inset-x-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-bg-sidebar)]" style={{ top: `${WAVEFORM_TOP}px`, height: `${WAVEFORM_HEIGHT}px` }}>
+          <div
+            className={cn(
+              "absolute inset-x-0 overflow-hidden",
+              !frameless && "rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-bg-sidebar)]",
+            )}
+            style={{ top: `${WAVEFORM_TOP}px`, height: `${WAVEFORM_HEIGHT}px` }}
+          >
             {waveformColumns.length > 0 ? (
               <canvas
                 ref={waveformCanvasRef}
@@ -840,13 +898,19 @@ export function SubtitleEditor({
                 style={{ height: `${WAVEFORM_HEIGHT}px` }}
               />
             ) : (
-              <div className="flex h-full items-center justify-center text-[10px] text-[var(--color-fg-subtle)]">
-                {waveformLoading ? "正在生成波形…" : "当前文件暂不支持波形预览"}
+              <div className="flex h-full items-center justify-center text-[11px] text-[var(--color-fg-subtle)]">
+                {waveformLoading ? "生成波形…" : ""}
               </div>
             )}
           </div>
 
-          <div className="absolute inset-x-0 rounded-[var(--radius-md)] border border-[color-mix(in_srgb,var(--color-line)_78%,transparent)] bg-[color-mix(in_srgb,var(--color-bg-sidebar)_75%,transparent)]" style={{ top: `${CUE_LANE_TOP}px`, height: `${CUE_LANE_HEIGHT}px` }} />
+          <div
+            className={cn(
+              "absolute inset-x-0",
+              !frameless && "rounded-[var(--radius-md)] border border-[color-mix(in_srgb,var(--color-line)_78%,transparent)] bg-[color-mix(in_srgb,var(--color-bg-sidebar)_75%,transparent)]",
+            )}
+            style={{ top: `${CUE_LANE_TOP}px`, height: `${CUE_LANE_HEIGHT}px` }}
+          />
 
           {cues.map((cue) => {
             const left = (cue.beginMs / 1000) * pxPerSec;
@@ -856,7 +920,8 @@ export function SubtitleEditor({
               <div
                 key={cue.id}
                 className={cn(
-                  "absolute flex h-7 cursor-grab items-center overflow-hidden rounded-[var(--radius-sm)] border px-1.5 shadow-[0_10px_24px_rgba(0,0,0,0.2)] active:cursor-grabbing",
+                  "absolute flex h-7 cursor-grab items-center overflow-hidden rounded-[var(--radius-sm)] border px-1.5 active:cursor-grabbing",
+                  !frameless && "shadow-[0_10px_24px_rgba(0,0,0,0.2)]",
                   isHighlighted
                     ? "border-[var(--color-accent)] bg-[var(--accent-soft-strong)]"
                     : "border-[var(--color-line-strong)] bg-[color-mix(in_srgb,var(--color-surface-strong)_92%,transparent)] hover:border-[var(--accent-ring)]",
@@ -900,11 +965,96 @@ export function SubtitleEditor({
         </div>
       </div>
 
-      <div ref={listRef} className="max-h-[30rem] overflow-y-auto">
+      <div ref={listRef} className={cn("overflow-y-auto", frameless ? "min-h-0 flex-1" : "max-h-[30rem]")}>
         {cues.length === 0 && <p className="px-4 py-6 text-sm text-[var(--color-fg-subtle)]">没有字幕条目。</p>}
         {cues.map((cue, index) => {
           const cueIndex = index;
           const isHighlighted = cue.id === highlightedCueId;
+          if (compact) {
+            return (
+              <div
+                key={cue.id}
+                data-cue-id={cue.id}
+                className={cn(
+                  "group flex items-start gap-2.5 border-b border-[var(--color-line-soft)] px-5 py-2 transition-colors duration-[var(--dur-fast)] last:border-b-0",
+                  isHighlighted ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--color-row-hover)]",
+                )}
+                onClick={(event) => {
+                  if (isInteractiveTarget(event.target)) return;
+                  selectCue(cue);
+                }}
+              >
+                <button
+                  type="button"
+                  title="跳转到该条开始位置"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    selectCue(cue);
+                  }}
+                  className={cn(
+                    "mt-1 flex-none rounded-[var(--radius-xs)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
+                    isHighlighted
+                      ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
+                      : "bg-[var(--color-track)] text-[var(--color-fg-subtle)] hover:text-[var(--color-fg)]",
+                  )}
+                >
+                  {formatClock(cue.beginMs).replace(/\.\d+$/, "")}
+                </button>
+                <div className="min-w-0 flex-1">
+                  <CueTextarea
+                    value={cue.text}
+                    onChange={(text) => updateCueText(cue.id, { text })}
+                    onFocus={() => {
+                      textEditSnapshotRef.current = cues;
+                    }}
+                    onBlur={() => {
+                      const before = textEditSnapshotRef.current;
+                      textEditSnapshotRef.current = null;
+                      if (before && before !== cues) pushHistory(before);
+                    }}
+                    textareaRef={(node) => {
+                      cueTextRefs.current[cue.id] = node;
+                    }}
+                  />
+                </div>
+                {cue.badge && (
+                  <span
+                    title={cue.badge.title}
+                    className={cn(
+                      "mt-1.5 flex-none rounded-[var(--radius-pill)] px-1.5 py-0.5 text-[10.5px] leading-none",
+                      cue.badge.tone === "warn"
+                        ? "bg-[color-mix(in_srgb,var(--color-warn)_16%,transparent)] text-[var(--color-warn)]"
+                        : "bg-[var(--accent-soft-strong)] text-[var(--color-accent-text)]",
+                    )}
+                  >
+                    {cue.badge.label}
+                  </span>
+                )}
+                <span className="mt-0.5 flex flex-none items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                  <button type="button" title="拆分" className={rowIconButton} onClick={(event) => { event.stopPropagation(); splitCue(cue); }}>
+                    <Split className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden />
+                  </button>
+                  <button
+                    type="button"
+                    title="与下一条合并"
+                    className={rowIconButton}
+                    disabled={index === cues.length - 1}
+                    onClick={(event) => { event.stopPropagation(); mergeWithNext(cue); }}
+                  >
+                    <Combine className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden />
+                  </button>
+                  <button
+                    type="button"
+                    title="删除"
+                    className={cn(rowIconButton, "hover:text-[var(--color-err)]")}
+                    onClick={(event) => { event.stopPropagation(); deleteCue(cue.id); }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden />
+                  </button>
+                </span>
+              </div>
+            );
+          }
           return (
             <div
               key={cue.id}
@@ -1038,10 +1188,12 @@ export function SubtitleEditor({
         })}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line)] px-4 py-2.5">
-        <span className="text-xs text-[var(--color-fg-subtle)]">共 {cues.length} 条字幕</span>
-        {footer && <span className="flex flex-wrap items-center gap-2">{footer}</span>}
-      </div>
+      {(!compact || footer) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line)] px-4 py-2.5">
+          <span className="text-xs text-[var(--color-fg-subtle)]">共 {cues.length} 条字幕</span>
+          {footer && <span className="flex flex-wrap items-center gap-2">{footer}</span>}
+        </div>
+      )}
     </div>
   );
 }
