@@ -41,12 +41,12 @@ import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/use
 import { useDictationStore } from "@/store/useDictationStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
-import { useSubtitleStore, type SubtitleAnchor, type SubtitleMode } from "@/store/useSubtitleStore";
+import { useSubtitleStore, type SubtitleAnchor } from "@/store/useSubtitleStore";
 import { useTranscriptionStore } from "@/store/useTranscriptionStore";
 import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { SmartLlmRow } from "@/views/smart-text/ModelRows";
-import { SubtitleAsrRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
+import { SubtitleAsrRow, SubtitleModeRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
 import { useSubtitlePreviewLifecycle } from "@/views/subtitles/SubtitlesPage";
 import { TranscriptionModelRow, useTranscriptionSettings } from "@/views/TranscriptionView";
 
@@ -83,6 +83,47 @@ const NATIVE_PREVIEW_SCRIPT: ReadonlyArray<readonly [string, string]> = [
   ["开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。", "Once translation is turned on, recognized speech is translated into your chosen language in real time."],
   ["调整满意后，点击开始字幕就可以正式使用啦。", "Once you're happy with the look, just click Start Captions to begin using it."],
 ];
+
+function previewSentenceDuration(index: number, translationEnabled: boolean) {
+  const [source, translation] = NATIVE_PREVIEW_SCRIPT[index];
+  const sourceMs = Array.from(source).length * 60;
+  const translationMs = translationEnabled ? Array.from(translation).length * 26 + 260 : 0;
+  return Math.max(sourceMs, translationMs) + (index === NATIVE_PREVIEW_SCRIPT.length - 1 ? 3000 : 900);
+}
+
+/** 与 src-tauri/src/application/subtitles/preview.rs::frame_at 同源的逐字流式帧计算。 */
+function previewFrameAt(
+  elapsedMs: number,
+  mode: "replace" | "scroll",
+  lineCount: number,
+  translationEnabled: boolean,
+  translationLayout: "bilingual" | "translationOnly",
+): [string, string] {
+  const durations = NATIVE_PREVIEW_SCRIPT.map((_, i) => previewSentenceDuration(i, translationEnabled));
+  const cycle = durations.reduce((sum, item) => sum + item, 0);
+  let ms = cycle > 0 ? Math.floor(elapsedMs) % cycle : 0;
+  let index = 0;
+  while (index < durations.length - 1 && ms >= durations[index]) {
+    ms -= durations[index];
+    index += 1;
+  }
+
+  const buildTrack = (isTranslation: boolean) => {
+    const text = isTranslation ? NATIVE_PREVIEW_SCRIPT[index][1] : NATIVE_PREVIEW_SCRIPT[index][0];
+    const count = isTranslation ? Math.floor(Math.max(0, ms - 260) / 26) + 1 : Math.floor(ms / 60) + 1;
+    const current = Array.from(text).slice(0, count).join("");
+    if (mode === "replace") return current;
+    const start = Math.max(0, index + 1 - Math.max(1, lineCount));
+    const history = NATIVE_PREVIEW_SCRIPT
+      .slice(start, index)
+      .map((pair) => (isTranslation ? pair[1] : pair[0]));
+    return [...history, current].join("\n");
+  };
+
+  if (!translationEnabled) return [buildTrack(false), ""];
+  if (translationLayout === "translationOnly") return [buildTrack(true), ""];
+  return [buildTrack(false), buildTrack(true)];
+}
 
 const SIMPLE_LEFT_PANE_STYLE = { "--row-control-w": "11.75rem" } as CSSProperties;
 
@@ -428,11 +469,11 @@ export function SimpleDictation() {
 /** 2. 实时字幕：左 368px 顶对齐配置 + 底固定主按钮 | 右 16:9 1:1 真实 1080p 缩放预览 + 底部真实预览切换。 */
 export function SimpleSubtitles() {
   useSubtitlePreviewLifecycle();
-  const { prefs, running, previewActive, latestText, shortcutLabel, patch } = useSubtitleStore();
+  const { prefs, running, previewActive, shortcutLabel, patch } = useSubtitleStore();
   const { targetOptions } = useTranslationLanguageOptions(prefs.translationSourceLang, prefs.translationTargetLang);
   const stageRef = useRef<HTMLDivElement>(null);
   const [stageWidth, setStageWidth] = useState(640);
-  const [scriptIndex, setScriptIndex] = useState(0);
+  const [previewElapsedMs, setPreviewElapsedMs] = useState(0);
 
   const realPreviewActive = previewActive || running;
 
@@ -452,16 +493,21 @@ export function SimpleSubtitles() {
 
   useEffect(() => {
     if (realPreviewActive) return;
+    const started = performance.now();
+    setPreviewElapsedMs(0);
     const timer = window.setInterval(() => {
-      setScriptIndex((current) => (current + 1) % NATIVE_PREVIEW_SCRIPT.length);
-    }, 4500);
+      setPreviewElapsedMs(performance.now() - started);
+    }, 50);
     return () => window.clearInterval(timer);
   }, [realPreviewActive]);
 
-  const [sampleSource, sampleTranslation] = NATIVE_PREVIEW_SCRIPT[scriptIndex];
-  const previewSource = running && latestText.trim() ? latestText.trim() : sampleSource;
-  const showSource = !prefs.translationEnabled || prefs.translationLayout !== "translationOnly";
-  const showTranslation = prefs.translationEnabled;
+  const [streamMain, streamTranslation] = previewFrameAt(
+    previewElapsedMs,
+    prefs.mode,
+    prefs.lineCount,
+    prefs.translationEnabled,
+    prefs.translationLayout,
+  );
   const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
 
   // 以真实 1920×1080 逻辑像素按原生 subtitles/mod.rs + overlay-core/src/subtitle/model.rs 逐像素计算，
@@ -474,8 +520,8 @@ export function SimpleSubtitles() {
   const visibleLines = prefs.mode === "replace" ? 1 : Math.max(1, prefs.lineCount);
   const flowHeight = lineHeight * visibleLines;
 
-  const mainBlock = showSource ? { key: "source", text: previewSource, translation: false } : null;
-  const translationBlock = showTranslation ? { key: "translation", text: sampleTranslation, translation: true } : null;
+  const mainBlock = streamMain ? { key: "source", text: streamMain, translation: false } : null;
+  const translationBlock = streamTranslation ? { key: "translation", text: streamTranslation, translation: true } : null;
   const orderedBlocks = (translationFirst ? [translationBlock, mainBlock] : [mainBlock, translationBlock])
     .filter((block): block is NonNullable<typeof block> => block !== null);
 
@@ -522,18 +568,7 @@ export function SimpleSubtitles() {
           </Group>
 
           <Group title="样式">
-            <Row label="显示方式">
-              <Tabs<SubtitleMode>
-                variant="view"
-                ariaLabel="显示方式"
-                tabs={[
-                  { key: "replace", label: "单句" },
-                  { key: "scroll", label: "滚动" },
-                ]}
-                active={prefs.mode}
-                onChange={(mode) => patch({ mode })}
-              />
-            </Row>
+            <SubtitleModeRow />
             {prefs.mode === "scroll" && (
               <SubRows>
                 <SliderRow
@@ -741,13 +776,14 @@ export function SimpleSubtitles() {
                   {orderedBlocks.map((block) => {
                     const alphaScale = block.translation ? 0.92 : 1;
                     const padY = block.translation ? 10 : 14;
+                    const isReplace = prefs.mode === "replace";
                     return (
                       <div
                         key={block.key}
-                        className="flex items-center overflow-hidden"
+                        className="overflow-hidden"
                         style={{
                           width: blockWidth,
-                          minHeight: flowHeight + padY * 2 + 2,
+                          height: flowHeight + padY * 2 + 2,
                           padding: `${padY}px 22px`,
                           borderRadius: prefs.rounded,
                           backgroundColor: hexToRgba(prefs.backgroundColor, prefs.backgroundOpacity * alphaScale),
@@ -758,7 +794,22 @@ export function SimpleSubtitles() {
                           border: `1px solid rgba(255, 255, 255, ${block.translation ? 0.092 : 0.08})`,
                         }}
                       >
-                        <span className="w-full break-words text-left">{block.text}</span>
+                        <div
+                          className={cn(
+                            "flex w-full overflow-hidden",
+                            isReplace ? "items-center justify-end" : "items-end",
+                          )}
+                          style={{ height: flowHeight }}
+                        >
+                          <span
+                            className={cn(
+                              "text-left",
+                              isReplace ? "min-w-full whitespace-nowrap" : "w-full whitespace-pre-wrap break-words",
+                            )}
+                          >
+                            {block.text}
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
