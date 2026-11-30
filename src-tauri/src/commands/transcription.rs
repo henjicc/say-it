@@ -253,7 +253,7 @@ async fn run_transcription_job(
                 &app,
                 &job_id,
                 "completed",
-                json!({ "taskId": "", "result": result, "cached": true }),
+                json!({ "taskId": "", "filePath": &file_path, "result": result, "cached": true }),
             );
             return Ok(());
         }
@@ -276,7 +276,7 @@ async fn run_transcription_job(
         &app,
         &job_id,
         "submitted",
-        json!({ "taskId": "", "moduleModel": model }),
+        json!({ "taskId": "", "filePath": &file_path, "moduleModel": model }),
     );
     let result = provider
         .recognize_short(&file_path, &params, Some(cancel.clone()))
@@ -297,7 +297,7 @@ async fn run_transcription_job(
         &app,
         &job_id,
         "completed",
-        json!({ "taskId": "", "result": result }),
+        json!({ "taskId": "", "filePath": &file_path, "result": result }),
     );
     Ok(())
 }

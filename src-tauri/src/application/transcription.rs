@@ -112,6 +112,21 @@ impl TranscriptionRuntime {
             other => serde_json::json!({ "data": other }),
         };
         let map = payload.as_object_mut().unwrap();
+        let has_file_path = map
+            .get("filePath")
+            .and_then(Value::as_str)
+            .is_some_and(|path| !path.trim().is_empty());
+        if !has_file_path {
+            if let Some(previous_file_path) = inner
+                .jobs
+                .get(job_id)
+                .and_then(|(_, job)| job.payload.get("filePath"))
+                .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+            {
+                map.insert("filePath".into(), previous_file_path.into());
+            }
+        }
         map.insert("jobId".into(), job_id.into());
         map.insert("stage".into(), stage.into());
         map.insert("kind".into(), kind.clone().into());
@@ -389,7 +404,9 @@ mod tests {
             .unwrap();
         runtime.finish("job-1").unwrap();
         assert_eq!(runtime.domain_snapshot().state, DomainRunState::Idle);
-        assert_eq!(runtime.get("job-1").unwrap().stage, "completed");
+        let snapshot = runtime.get("job-1").unwrap();
+        assert_eq!(snapshot.stage, "completed");
+        assert_eq!(snapshot.payload["filePath"], "a.wav");
     }
 
     #[test]
