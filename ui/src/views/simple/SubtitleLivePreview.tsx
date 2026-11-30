@@ -1,0 +1,537 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { currentMonitor, getCurrentWindow, primaryMonitor } from "@tauri-apps/api/window";
+import { Monitor } from "lucide-react";
+import { cn } from "@/lib/cn";
+import { subtitleFontStack } from "@/lib/platform";
+import type { SubtitlePrefs } from "@/store/useSubtitleStore";
+
+/** 与原生字幕预览（src-tauri/src/application/subtitles/preview.rs）完全一致的示例句库。 */
+const NATIVE_PREVIEW_SCRIPT: ReadonlyArray<readonly [string, string]> = [
+  ["嗨，很高兴认识你，这是实时字幕的预览效果。", "Hi, nice to meet you — this is a preview of the live captions."],
+  ["你可以在这里调整字体、颜色、位置和动画，所见即所得。", "You can adjust the font, color, position and animation here, and see the result instantly."],
+  ["开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。", "Once translation is turned on, recognized speech is translated into your chosen language in real time."],
+  ["调整满意后，点击开始字幕就可以正式使用啦。", "Once you're happy with the look, just click Start Captions to begin using it."],
+];
+
+const FRESH_FADE_MAX = 10;
+const OVERLAP_SEARCH_MAX = 200;
+const SCROLL_SHRINK_HOLD_MS = 600;
+
+interface MonitorLogicalSize {
+  width: number;
+  height: number;
+}
+
+function fallbackMonitorLogicalSize(): MonitorLogicalSize {
+  if (typeof window !== "undefined" && window.screen?.width > 0 && window.screen?.height > 0) {
+    return { width: window.screen.width, height: window.screen.height };
+  }
+  return { width: 1920, height: 1080 };
+}
+
+/** 读取主窗口所在显示器的真实逻辑尺寸（已按系统缩放与屏幕比例换算），与 Rust 端 subtitles/mod.rs 同源。 */
+function useActualMonitorSize(): MonitorLogicalSize {
+  const [size, setSize] = useState<MonitorLogicalSize>(fallbackMonitorLogicalSize);
+
+  useEffect(() => {
+    let active = true;
+    const sync = async () => {
+      try {
+        const monitor = (await currentMonitor()) ?? (await primaryMonitor());
+        if (!active || !monitor) return;
+        const scale = monitor.scaleFactor > 0 ? monitor.scaleFactor : 1;
+        const width = Math.round(monitor.size.width / scale);
+        const height = Math.round(monitor.size.height / scale);
+        if (width > 0 && height > 0) {
+          setSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+        }
+      } catch {
+        /* 浏览器/单测环境没有 Tauri 窗口时沿用 fallback */
+      }
+    };
+
+    void sync();
+    let unlistenMove: (() => void) | undefined;
+    let unlistenResize: (() => void) | undefined;
+    try {
+      const win = getCurrentWindow();
+      void win.onMoved(() => void sync()).then((fn) => {
+        if (!active) fn();
+        else unlistenMove = fn;
+      });
+      void win.onResized(() => void sync()).then((fn) => {
+        if (!active) fn();
+        else unlistenResize = fn;
+      });
+    } catch {
+      /* noop */
+    }
+    return () => {
+      active = false;
+      unlistenMove?.();
+      unlistenResize?.();
+    };
+  }, []);
+
+  return size;
+}
+
+function hexToRgba(hex: string, opacityPercent: number) {
+  const clean = hex.replace("#", "").trim();
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return `rgba(5, 7, 10, ${opacityPercent / 100})`;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(100, opacityPercent)) / 100})`;
+}
+
+function previewSentenceDuration(index: number, translationEnabled: boolean) {
+  const [source, translation] = NATIVE_PREVIEW_SCRIPT[index];
+  const sourceMs = Array.from(source).length * 60;
+  const translationMs = translationEnabled ? Array.from(translation).length * 26 + 260 : 0;
+  return Math.max(sourceMs, translationMs) + (index === NATIVE_PREVIEW_SCRIPT.length - 1 ? 3000 : 900);
+}
+
+/** 与 src-tauri/src/application/subtitles/preview.rs::frame_at 完全同源的逐字流式帧计算。 */
+function previewFrameAt(
+  elapsedMs: number,
+  mode: "replace" | "scroll",
+  lineCount: number,
+  translationEnabled: boolean,
+  translationLayout: "bilingual" | "translationOnly",
+): [string, string] {
+  const durations = NATIVE_PREVIEW_SCRIPT.map((_, i) => previewSentenceDuration(i, translationEnabled));
+  const cycle = durations.reduce((sum, item) => sum + item, 0);
+  let ms = cycle > 0 ? Math.floor(elapsedMs) % cycle : 0;
+  let index = 0;
+  while (index < durations.length - 1 && ms >= durations[index]) {
+    ms -= durations[index];
+    index += 1;
+  }
+
+  const buildTrack = (isTranslation: boolean) => {
+    const text = isTranslation ? NATIVE_PREVIEW_SCRIPT[index][1] : NATIVE_PREVIEW_SCRIPT[index][0];
+    const count = isTranslation ? Math.floor(Math.max(0, ms - 260) / 26) + 1 : Math.floor(ms / 60) + 1;
+    const current = Array.from(text).slice(0, count).join("");
+    if (mode === "replace") return current;
+    const start = Math.max(0, index + 1 - Math.max(1, lineCount));
+    const history = NATIVE_PREVIEW_SCRIPT
+      .slice(start, index)
+      .map((pair) => (isTranslation ? pair[1] : pair[0]));
+    return [...history, current].join("\n");
+  };
+
+  if (!translationEnabled) return [buildTrack(false), ""];
+  if (translationLayout === "translationOnly") return [buildTrack(true), ""];
+  return [buildTrack(false), buildTrack(true)];
+}
+
+/**
+ * 1:1 复刻 IndicatorApp.tsx::useTextTrack + indicator.css 的单条字幕轨道：
+ * 稳定前缀 + 新增字淡入（≤10 字符）+ 单句居中/超宽左移 或 滚动向上平滑位移。
+ */
+function PreviewTrackBlock({
+  text,
+  translation,
+  prefs,
+  blockWidth,
+  flowHeight,
+  fontSize,
+  lineHeight,
+  layoutKey,
+}: {
+  text: string;
+  translation: boolean;
+  prefs: SubtitlePrefs;
+  blockWidth: number;
+  flowHeight: number;
+  fontSize: number;
+  lineHeight: number;
+  layoutKey: string;
+}) {
+  const flowRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const displayedRef = useRef("");
+  const seenRef = useRef("");
+  const lastTransformRef = useRef("");
+  const scrollOffsetRef = useRef(0);
+  const shrinkTimerRef = useRef(0);
+  const shrinkTargetRef = useRef(0);
+  const isReplace = prefs.mode === "replace";
+
+  const clearShrink = () => {
+    window.clearTimeout(shrinkTimerRef.current);
+    shrinkTimerRef.current = 0;
+  };
+
+  const applyTransform = (skipAnimation: boolean, allowShrink = false) => {
+    const content = contentRef.current;
+    const flow = flowRef.current;
+    if (!content || !flow) return;
+    let next: string;
+    if (isReplace) {
+      const overflow = content.scrollWidth - flow.clientWidth;
+      const offset = overflow > 0 ? -overflow : (flow.clientWidth - content.scrollWidth) / 2;
+      next = `translate3d(${offset}px, 0, 0)`;
+    } else {
+      const overflow = content.scrollHeight - flow.clientHeight;
+      let offset = overflow > 0 ? overflow : 0;
+      if (offset < scrollOffsetRef.current && !skipAnimation && !allowShrink) {
+        if (!shrinkTimerRef.current || shrinkTargetRef.current !== offset) {
+          clearShrink();
+          shrinkTargetRef.current = offset;
+          shrinkTimerRef.current = window.setTimeout(() => {
+            shrinkTimerRef.current = 0;
+            applyTransform(false, true);
+          }, SCROLL_SHRINK_HOLD_MS);
+        }
+        offset = scrollOffsetRef.current;
+      } else {
+        clearShrink();
+      }
+      scrollOffsetRef.current = offset;
+      next = `translate3d(0, ${-offset}px, 0)`;
+    }
+
+    if (next !== lastTransformRef.current) {
+      lastTransformRef.current = next;
+      if (skipAnimation || !prefs.motionEnabled) {
+        const prevTransition = content.style.transition;
+        content.style.transition = "none";
+        content.style.transform = next;
+        void content.offsetWidth;
+        content.style.transition = prevTransition;
+      } else {
+        content.style.transform = next;
+      }
+    }
+  };
+
+  useLayoutEffect(() => {
+    const content = contentRef.current;
+    if (!content) return;
+    if (!text) {
+      displayedRef.current = "";
+      seenRef.current = "";
+      scrollOffsetRef.current = 0;
+      lastTransformRef.current = "translate3d(0, 0px, 0)";
+      clearShrink();
+      content.textContent = "";
+      content.style.transform = lastTransformRef.current;
+      return;
+    }
+
+    const isFirstPaint = !displayedRef.current;
+    if (displayedRef.current !== text) {
+      const prevText = seenRef.current;
+      const min = Math.min(prevText.length, text.length);
+      let prefix = 0;
+      while (prefix < min && prevText[prefix] === text[prefix]) prefix += 1;
+      let overlap = prefix;
+      const searchFloor = Math.max(prefix, min - OVERLAP_SEARCH_MAX);
+      for (let k = min; k > searchFloor; k -= 1) {
+        if (prevText.endsWith(text.slice(0, k))) {
+          overlap = k;
+          break;
+        }
+      }
+      const stable = text.slice(0, overlap);
+      const fresh = text.slice(overlap);
+      content.textContent = "";
+      if (stable) content.appendChild(document.createTextNode(stable));
+      if (fresh) {
+        const span = document.createElement("span");
+        if (prefs.fadeEnabled && fresh.length <= FRESH_FADE_MAX) {
+          span.className = "sub-preview-fresh";
+        }
+        span.textContent = fresh;
+        content.appendChild(span);
+      }
+      displayedRef.current = text;
+      if (!prevText.startsWith(text)) seenRef.current = text;
+    }
+    applyTransform(isFirstPaint);
+  });
+
+  // 样式尺寸、换行或模式变化时立刻按新盒尺寸重算落位，不拖滞
+  useLayoutEffect(() => {
+    clearShrink();
+    scrollOffsetRef.current = 0;
+    lastTransformRef.current = "";
+    applyTransform(true, true);
+  }, [layoutKey, isReplace]);
+
+  useEffect(() => () => clearShrink(), []);
+
+  if (!text) return null;
+
+  const padY = translation ? 10 : 14;
+  return (
+    <div
+      style={{
+        position: "relative",
+        width: blockWidth,
+        maxWidth: blockWidth,
+        height: flowHeight + padY * 2,
+        padding: `${padY}px 22px`,
+        borderRadius: prefs.rounded,
+        background: hexToRgba(prefs.backgroundColor, prefs.backgroundOpacity),
+        color: prefs.textColor,
+        fontSize,
+        fontWeight: 600,
+        lineHeight: `${lineHeight}px`,
+        fontFamily: `${subtitleFontStack(prefs.fontFamily)}, var(--font-sans)`,
+        textAlign: "center",
+        border: `1px solid rgba(255, 255, 255, ${translation ? 0.1 : 0.08})`,
+        opacity: translation ? 0.92 : 1,
+        overflow: "hidden",
+        boxSizing: "border-box",
+        wordBreak: "break-word",
+        overflowWrap: "anywhere",
+      }}
+    >
+      <div
+        ref={flowRef}
+        style={{
+          position: "relative",
+          height: flowHeight,
+          overflow: "hidden",
+        }}
+      >
+        <div
+          ref={contentRef}
+          style={{
+            position: "absolute",
+            left: 0,
+            right: isReplace ? "auto" : 0,
+            top: 0,
+            whiteSpace: isReplace ? "nowrap" : "pre-wrap",
+            overflowWrap: "anywhere",
+            transform: "translate3d(0, 0, 0)",
+            transition: prefs.motionEnabled
+              ? `transform ${prefs.motionDurationMs}ms ${prefs.motionEasing}`
+              : "none",
+            willChange: "transform",
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 实时字幕右侧舞台：
+ * - 「快速预览」按用户当前实际显示器的逻辑尺寸、DPI 缩放与屏幕比例 1:1 缩放呈现真实轨道动画；
+ * - 「真实预览」调用原生桌面字幕窗口，舞台切为清晰指引。
+ */
+export function SubtitleLivePreview({
+  prefs,
+  running,
+  previewActive,
+  onSwitchQuick,
+  onSwitchReal,
+}: {
+  prefs: SubtitlePrefs;
+  running: boolean;
+  previewActive: boolean;
+  onSwitchQuick: () => void;
+  onSwitchReal: () => void;
+}) {
+  const monitor = useActualMonitorSize();
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [stageWidth, setStageWidth] = useState(640);
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  const realPreviewActive = previewActive || running;
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const sync = () => {
+      const next = el.clientWidth;
+      if (next > 0) setStageWidth(next);
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [monitor.width, monitor.height]);
+
+  useEffect(() => {
+    if (realPreviewActive) return;
+    const started = performance.now();
+    setElapsedMs(0);
+    const timer = window.setInterval(() => {
+      setElapsedMs(performance.now() - started);
+    }, 50);
+    return () => window.clearInterval(timer);
+  }, [realPreviewActive]);
+
+  const [streamMain, streamTranslation] = previewFrameAt(
+    elapsedMs,
+    prefs.mode,
+    prefs.lineCount,
+    prefs.translationEnabled,
+    prefs.translationLayout,
+  );
+  const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
+
+  // 与 src-tauri/src/application/subtitles/mod.rs::sync_presentation_with_prefs 逐行同源
+  const scale = stageWidth / monitor.width;
+  const fontSize = Math.round((monitor.height * prefs.fontSizePercent) / 100);
+  const lineHeight = Math.round(fontSize * 1.38);
+  const blockWidth = Math.round((monitor.width * prefs.widthPercent) / 100);
+  const offsetY = Math.round((monitor.height * prefs.offsetYPercent) / 100);
+  const visibleLines = prefs.mode === "replace" ? 1 : Math.max(1, prefs.lineCount);
+  const flowHeight = lineHeight * visibleLines;
+  const layoutKey = `${monitor.width}x${monitor.height}:${fontSize}:${blockWidth}:${visibleLines}:${prefs.fontFamily}`;
+
+  const mainNode = (
+    <PreviewTrackBlock
+      key="source"
+      text={streamMain}
+      translation={false}
+      prefs={prefs}
+      blockWidth={blockWidth}
+      flowHeight={flowHeight}
+      fontSize={fontSize}
+      lineHeight={lineHeight}
+      layoutKey={layoutKey}
+    />
+  );
+  const translationNode = prefs.translationEnabled && prefs.translationLayout === "bilingual" ? (
+    <PreviewTrackBlock
+      key="translation"
+      text={streamTranslation}
+      translation={true}
+      prefs={prefs}
+      blockWidth={blockWidth}
+      flowHeight={flowHeight}
+      fontSize={fontSize}
+      lineHeight={lineHeight}
+      layoutKey={layoutKey}
+    />
+  ) : null;
+
+  return (
+    <div className="flex w-full max-w-[640px] flex-col items-center gap-3.5">
+      <div
+        ref={stageRef}
+        className="relative overflow-hidden rounded-[var(--radius-lg)] shadow-[var(--shadow-stage)]"
+        style={{
+          width: `min(100%, calc(min(68vh, 420px) * ${monitor.width / monitor.height}))`,
+          aspectRatio: `${monitor.width} / ${monitor.height}`,
+        }}
+      >
+        {running && (
+          <span className="absolute top-3 left-3.5 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-rec)]" aria-hidden />
+            字幕运行中
+          </span>
+        )}
+
+        <img
+          src="/subtitle-preview-backdrop.webp"
+          alt=""
+          draggable={false}
+          className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover object-center"
+        />
+
+        {realPreviewActive ? (
+          <div className="relative z-10 flex h-full w-full items-center justify-center bg-black/32 px-6 backdrop-blur-[2px]">
+            <div
+              role="status"
+              className="flex max-w-[340px] flex-col items-center gap-2 rounded-[var(--radius-md)] border border-white/15 bg-black/68 px-5 py-4 text-center text-white backdrop-blur-md"
+            >
+              <Monitor className="h-5 w-5 text-white/85" strokeWidth={1.7} aria-hidden />
+              <p className="text-[13.5px] font-medium">
+                {running ? "实时字幕已在桌面窗口运行" : "真实字幕窗口已在桌面打开"}
+              </p>
+              <p className="text-xs leading-relaxed text-white/75">
+                请直接查看你的桌面窗口，左侧调整样式会实时同步；桌面字幕窗支持直接拖动定位。
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div
+            aria-label="字幕效果预览"
+            className="pointer-events-none absolute top-0 left-0 z-10 flex flex-col items-center"
+            style={{
+              width: monitor.width,
+              height: monitor.height,
+              transform: `scale(${scale})`,
+              transformOrigin: "top left",
+              justifyContent:
+                prefs.anchor === "top"
+                  ? "flex-start"
+                  : prefs.anchor === "center"
+                    ? "center"
+                    : "flex-end",
+              ["--sub-preview-fade-duration" as string]: `${prefs.fadeDurationMs}ms`,
+              ["--sub-preview-fade-easing" as string]: prefs.fadeEasing,
+            }}
+          >
+            <div
+              className="flex flex-col items-center"
+              style={{
+                width: blockWidth,
+                gap: 10,
+                marginTop: prefs.anchor === "top" ? offsetY : undefined,
+                marginBottom: prefs.anchor === "bottom" ? offsetY : undefined,
+                transform: prefs.anchor === "center" ? `translateY(${offsetY}px)` : undefined,
+              }}
+            >
+              {translationFirst ? (
+                <>
+                  {translationNode}
+                  {mainNode}
+                </>
+              ) : (
+                <>
+                  {mainNode}
+                  {translationNode}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div
+        role="group"
+        aria-label="字幕预览方式"
+        className="inline-flex h-[30px] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
+      >
+        <button
+          type="button"
+          aria-pressed={!realPreviewActive}
+          disabled={running}
+          onClick={onSwitchQuick}
+          className={cn(
+            "inline-flex h-full cursor-pointer items-center rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-fast)] disabled:cursor-not-allowed disabled:opacity-45",
+            !realPreviewActive
+              ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
+              : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+          )}
+        >
+          快速预览
+        </button>
+        <button
+          type="button"
+          aria-pressed={realPreviewActive}
+          onClick={onSwitchReal}
+          className={cn(
+            "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-fast)]",
+            realPreviewActive
+              ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
+              : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+          )}
+        >
+          真实预览
+        </button>
+      </div>
+    </div>
+  );
+}
