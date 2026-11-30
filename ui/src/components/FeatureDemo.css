@@ -14,14 +14,14 @@
 .fd-scene { position: absolute; left: 50%; top: 10px; width: 440px; height: 160px; margin-left: -220px; transform-origin: 50% 0; }
 @container (max-width: 470px) { .fd-scene { transform: scale(0.84); } }
 @container (max-width: 400px) { .fd-scene { transform: scale(0.72); } }
-.fd.fd-simple { height: 268px; }
-.fd.fd-simple .fd-scene { top: 14px; transform: scale(1.25); }
+.fd.fd-simple { height: 292px; }
+.fd.fd-simple .fd-scene { top: 32px; transform: scale(1.25); }
 .fd.fd-simple .fd-steps { bottom: 12px; gap: 24px; font-size: 13px; }
 .fd.fd-simple .fd-steps b { width: 18px; height: 18px; font-size: 11px; }
-@container (max-width: 580px) { .fd.fd-simple .fd-scene { top: 22px; transform: scale(1.12); } }
-@container (max-width: 510px) { .fd.fd-simple .fd-scene { top: 30px; transform: scale(1); } .fd.fd-simple .fd-steps { gap: 16px; font-size: 12px; } }
-@container (max-width: 450px) { .fd.fd-simple .fd-scene { top: 38px; transform: scale(0.86); } }
-@container (max-width: 390px) { .fd.fd-simple .fd-scene { top: 44px; transform: scale(0.74); } }
+@container (max-width: 580px) { .fd.fd-simple .fd-scene { top: 38px; transform: scale(1.12); } }
+@container (max-width: 510px) { .fd.fd-simple .fd-scene { top: 44px; transform: scale(1); } .fd.fd-simple .fd-steps { gap: 16px; font-size: 12px; } }
+@container (max-width: 450px) { .fd.fd-simple .fd-scene { top: 50px; transform: scale(0.86); } }
+@container (max-width: 390px) { .fd.fd-simple .fd-scene { top: 56px; transform: scale(0.74); } }
 .fd-steps { position: absolute; inset: auto 0 10px; display: flex; justify-content: center; gap: 22px; font-size: 12px; color: var(--color-fg-subtle); white-space: nowrap; }
 .fd-steps span { display: flex; align-items: center; gap: 6px; }
 .fd-steps b { display: inline-flex; width: 16px; height: 16px; border-radius: 9999px; align-items: center; justify-content: center; font-weight: 600; font-size: 10.5px; background: var(--color-line); color: var(--color-fg-muted); }
@@ -224,11 +224,12 @@
 
 /* 智能处理：一段口语化的文字逐处删改，重组成整理好的文字。
    被删或被改的字先变灰划掉再收起，新写的字展开淡入、短暂用强调色标出；整段在一轮末尾淡出再回到原话 */
-.fd-para { position: absolute; left: 10px; top: 54px; width: 420px; height: 52px; padding: 0 16px; box-sizing: border-box; display: flex; align-items: center; border: 1px solid var(--color-line-strong); border-radius: 7px; background: var(--color-surface); font-size: 13px; line-height: 20px; white-space: nowrap; overflow: hidden; }
+.fd-para { position: absolute; left: 10px; top: 54px; width: 420px; height: 52px; padding: 0 16px; box-sizing: border-box; display: flex; align-items: center; border: 1px solid var(--color-line-strong); border-radius: 7px; background: var(--color-surface); font-size: 13px; line-height: 20px; white-space: nowrap; }
+.fd-para-inner { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; }
 .fd-old, .fd-new { display: inline-block; overflow: hidden; white-space: pre; vertical-align: bottom; }
 .fd-old { max-width: 0; opacity: 0; text-decoration: line-through; text-decoration-color: transparent; }
 .fd-new { max-width: var(--w); }
-.fd .fd-para { animation: fd-para 8s ease-in-out infinite; }
+.fd .fd-para-inner { animation: fd-para 8s ease-in-out infinite; }
 @keyframes fd-para { 0% { opacity: 0; } 3%, 90% { opacity: 1; } 96%, 100% { opacity: 0; } }
 .fd .fd-old.fd-e1 { animation: fd-old1 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
 .fd .fd-new.fd-e1 { animation: fd-new1 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
@@ -246,6 +247,201 @@
 .fd .fd-new.fd-e4 { animation: fd-new4 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
 @keyframes fd-old4 { 0%, 46% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 49% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 53%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
 @keyframes fd-new4 { 0%, 52% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 56% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 68%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
+
+/* ---------- 原地试说交互 ---------- */
+.fd-input.is-interactive,
+.fd-para.is-interactive {
+  cursor: pointer;
+  transition: border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
+}
+.fd-input.is-interactive:hover,
+.fd-para.is-interactive:hover {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.fd-try-bubble {
+  position: absolute;
+  right: 12px;
+  top: -32px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--accent-soft-border);
+  border-radius: 9999px;
+  background: var(--color-overlay);
+  color: var(--color-accent-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: transform 150ms var(--ease-out), border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
+}
+.fd-try-bubble::after {
+  content: "";
+  position: absolute;
+  right: 16px;
+  bottom: -4px;
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  border-right: 1px solid var(--accent-soft-border);
+  border-bottom: 1px solid var(--accent-soft-border);
+  background: var(--color-overlay);
+  transition: border-color 150ms var(--ease-out);
+}
+.fd-try-bubble:hover {
+  transform: translateY(-1.5px);
+  border-color: var(--color-accent);
+  box-shadow: var(--shadow-raise);
+}
+.fd-try-bubble:hover::after {
+  border-color: var(--color-accent);
+}
+.fd-try-bubble:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+.fd-try-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--color-accent);
+}
+
+.fd-input.is-live {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: simple-panel-in 160ms var(--ease-out) both;
+}
+.fd-live-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--color-fg);
+  font-size: 13px;
+  line-height: 20px;
+}
+.fd-live-input::placeholder {
+  color: var(--color-fg-faint);
+}
+.fd-send.is-live {
+  border: none;
+  cursor: pointer;
+  background: var(--color-surface-strong);
+  color: var(--color-fg-faint);
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out);
+}
+.fd-send.is-live.is-ready {
+  background: var(--color-accent-control);
+  color: var(--color-accent-control-contrast);
+}
+
+.fd-try-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1;
+}
+.fd-try-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-fg-subtle);
+}
+.fd-try-status i {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--color-accent);
+}
+.fd-try-status.is-rec {
+  color: var(--color-fg);
+  font-weight: 500;
+}
+.fd-try-status.is-rec i {
+  background: var(--color-rec);
+  animation: fd-try-pulse 1s ease-in-out infinite;
+}
+.fd-try-status.is-ok {
+  color: var(--color-ok);
+  font-weight: 500;
+}
+.fd-try-status.is-ok i {
+  background: var(--color-ok);
+}
+@keyframes fd-try-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.8); }
+}
+.fd-try-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.fd-try-link {
+  border: none;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-fg-muted);
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 120ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+.fd-try-link:hover {
+  color: var(--color-fg);
+  background: var(--color-surface-hover);
+}
+.fd-try-link:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
+}
+
+.fd.fd-trying .fd-steps span,
+.fd.fd-trying .fd-steps b {
+  animation: none;
+}
+.fd.fd-trying .fd-steps span {
+  color: var(--color-fg-faint);
+  transition: color 180ms var(--ease-out);
+}
+.fd.fd-trying .fd-steps b {
+  background: var(--color-line);
+  color: var(--color-fg-faint);
+  transition: background-color 180ms var(--ease-out), color 180ms var(--ease-out);
+}
+.fd.fd-trying .fd-steps span.is-done {
+  color: var(--color-fg-muted);
+}
+.fd.fd-trying .fd-steps span.is-done b {
+  background: color-mix(in srgb, var(--color-ok) 18%, transparent);
+  color: var(--color-ok);
+}
+.fd.fd-trying .fd-steps span.is-active {
+  color: var(--color-fg);
+  font-weight: 500;
+}
+.fd.fd-trying .fd-steps span.is-active b {
+  background: var(--color-accent-control);
+  color: var(--color-accent-control-contrast);
+}
 
 @media (prefers-reduced-motion: reduce) {
   .fd, .fd * { animation: none !important; }
