@@ -848,6 +848,118 @@ export function editableFromAlignedResultCues(cues: AlignedResultCue[]): Editabl
   }));
 }
 
+/** AI 优化后对齐回逐字时间戳的字幕行：保留毫秒级起止时间，不叠多余警示角标。 */
+export function editableFromOptimizedLines(lines: AlignedLine[]): EditableCue[] {
+  return lines
+    .filter((line) => line.text.trim())
+    .map((line) => ({
+      id: newCueId(),
+      beginMs: line.beginMs,
+      endMs: line.endMs,
+      text: line.text.trim(),
+    }));
+}
+
+export function hasWordTimestamps(result: TranscriptionResult | null): boolean {
+  const sentences = result?.transcripts?.[0]?.sentences;
+  if (!sentences?.length) return false;
+  return sentences.some((sentence) =>
+    (sentence.words || []).some((word) => Boolean(word.text?.trim()) && word.beginTime !== undefined && word.endTime !== undefined),
+  );
+}
+
+const PAUSE_ANNOTATION_GAP_MS = 220;
+
+/**
+ * 将转写结果整理为带 `[停顿]` 提示的文本，供在线大模型做语义断句：
+ * 结合 ASR 词间真实停顿与音频波形检出的低能量停顿区间，在最近的合法词边界插入 `[停顿]`。
+ */
+export function buildPauseAnnotatedTranscript(
+  result: TranscriptionResult | null,
+  audioPauses: ReadonlyArray<{ beginMs: number; endMs: number }> = [],
+): string {
+  const sentences = result?.transcripts?.[0]?.sentences;
+  if (!sentences?.length) return "";
+
+  const parts: string[] = [];
+  for (let sIdx = 0; sIdx < sentences.length; sIdx += 1) {
+    const sentence = sentences[sIdx];
+    const rawWords = (sentence.words || []).filter(
+      (word) => word.text && word.beginTime !== undefined && word.endTime !== undefined,
+    );
+    if (rawWords.length === 0) {
+      const text = sentence.text.trim();
+      if (text) parts.push(text);
+      continue;
+    }
+
+    const words = expandCjkTokens(rawWords);
+    const spans = anchorWordSpans(sentence.text, words);
+    const pauseIndices = new Set<number>();
+
+    // 1. ASR 自带的词间停顿
+    for (let i = 0; i < words.length - 1; i += 1) {
+      if (isInsideLatinWord(words, i, sentence.text, spans)) continue;
+      const gap = (Number(words[i + 1].beginTime) || 0) - (Number(words[i].endTime) || 0);
+      if (gap >= PAUSE_ANNOTATION_GAP_MS) {
+        pauseIndices.add(i);
+      }
+    }
+
+    // 2. 音频波形检出的真实停顿：每个停顿只吸附到句内最近的合法词边界一次
+    const sentBegin = Number(words[0].beginTime) || 0;
+    const sentEnd = Number(words[words.length - 1].endTime) || 0;
+    for (const pause of audioPauses) {
+      const mid = (pause.beginMs + pause.endMs) / 2;
+      if (mid <= sentBegin + 80 || mid >= sentEnd - 80) continue;
+      let bestIndex = -1;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < words.length - 1; i += 1) {
+        if (isInsideLatinWord(words, i, sentence.text, spans)) continue;
+        const boundaryMs = ((Number(words[i].endTime) || 0) + (Number(words[i + 1].beginTime) || 0)) / 2;
+        const dist = Math.abs(boundaryMs - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIndex = i;
+        }
+      }
+      if (bestIndex >= 0 && bestDist <= 350) {
+        pauseIndices.add(bestIndex);
+      }
+    }
+
+    // 按标记切片拼装，已有强标点时不重复插入 [停顿]
+    const sortedBreaks = Array.from(pauseIndices).sort((a, b) => a - b);
+    let cursor = 0;
+    let built = "";
+    for (const breakIdx of sortedBreaks) {
+      const piece = sliceChunkText(words, cursor, breakIdx, sentence.text, spans);
+      if (!piece) continue;
+      if (!built) {
+        built = piece;
+      } else if (STRONG_PUNCT_RE.test(built)) {
+        built = `${built}${piece}`;
+      } else {
+        built = `${built} [停顿] ${piece}`;
+      }
+      cursor = breakIdx + 1;
+    }
+    if (cursor < words.length) {
+      const tail = sliceChunkText(words, cursor, words.length - 1, sentence.text, spans);
+      if (tail) {
+        built = !built
+          ? tail
+          : STRONG_PUNCT_RE.test(built)
+            ? `${built}${tail}`
+            : `${built} [停顿] ${tail}`;
+      }
+    }
+    if (built) parts.push(built);
+  }
+
+  return parts.join("\n").trim();
+}
+
 function sortedCues(cues: EditableCue[]): SubtitleCue[] {
   return cues
     .filter((cue) => cue.text.trim())

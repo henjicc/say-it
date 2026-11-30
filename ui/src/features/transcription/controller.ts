@@ -10,26 +10,34 @@ import { modelInfo, timestampCapableLabels } from "@/features/asr/modelRegistry"
 import {
   EXPORT_FORMATS,
   buildCues,
+  buildPauseAnnotatedTranscript,
   cuesFromOptimizedSegments,
   editableFromAlignedLines,
   editableFromAlignedResultCues,
   editableFromCues,
+  editableFromOptimizedLines,
   formatExportContent,
+  hasWordTimestamps,
   type BuildCueOptions,
   type EditableCue,
   type ExportFormat,
 } from "@/features/transcription/subtitles";
+import { isMacOS } from "@/lib/platform";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
 import {
+  persistTranscriptionPrefs,
   useTranscriptionStore,
   type AlignOutput,
+  type AlignedLine,
   type SelectedTranscriptionFile,
+  type SubtitleAiOptimizePrefs,
   type SubtitleFormatOptions,
   type TranscriptionEventPayload,
   type TranscriptionParams,
   type TranscriptionResult,
 } from "@/store/useTranscriptionStore";
+import { llmModelLabel } from "@/features/models/recommendedLlmModels";
 import { useUiStore } from "@/store/useUiStore";
 
 type JobTarget = "transcribe" | "align";
@@ -37,6 +45,7 @@ type JobTarget = "transcribe" | "align";
 let activeUnlisten: UnlistenFn | null = null;
 let activeJobId = "";
 let activeTarget: JobTarget = "transcribe";
+let aiOptimizeRequestSeq = 0;
 // 对齐流程在识别完成后才用到的上下文（本次执行捕获的文稿与缓存键）
 let pendingScriptLines: string[] = [];
 let pendingAlignFilePath = "";
@@ -83,12 +92,172 @@ export function currentBuildCueOptions(): BuildCueOptions {
 export function updateSubtitleFormat(patch: Partial<SubtitleFormatOptions>) {
   const store = useTranscriptionStore.getState();
   store.setSubtitleFormat(patch);
+  persistTranscriptionPrefs();
   const { result } = useTranscriptionStore.getState();
   if (result) {
     useTranscriptionStore.getState().setRuntime({
       editorCues: editableFromCues(buildCues(result, currentBuildCueOptions())),
     });
   }
+}
+
+export function updateAiOptimizeModel(providerId: string, model: string) {
+  useTranscriptionStore.getState().setAiOptimize({
+    providerId: providerId || "default",
+    model: providerId === "default" ? "" : model,
+  });
+  useTranscriptionStore.getState().setRuntime({ aiOptimizeError: "" });
+  persistTranscriptionPrefs();
+}
+
+export interface SubtitleOptimizeLlmState {
+  ready: { providerId: string; model: string } | null;
+  displayLabel: string;
+  issue: string;
+}
+
+/**
+ * 单一真源解析字幕 AI 优化可用的在线大模型（严格排除本地 4B 润色模型）：
+ * - 选「跟随默认大模型」时严格遵循 `defaultLlmId`，不静默回退到其他供应商计费；
+ * - 选定具体供应商时检查其启用状态与密钥，不可用时返回明确原因供界面提示。
+ */
+export function resolveSubtitleOptimizeLlmState(
+  profiles: readonly ProviderProfile[],
+  defaultLlmId: string,
+  aiOptimize: SubtitleAiOptimizePrefs,
+): SubtitleOptimizeLlmState {
+  const onlineProfiles = profiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
+
+  if (aiOptimize.providerId && aiOptimize.providerId !== "default") {
+    const picked = onlineProfiles.find((profile) => profile.id === aiOptimize.providerId);
+    if (!picked) {
+      return {
+        ready: null,
+        displayLabel: aiOptimize.model || "所选模型已停用",
+        issue: "所选在线大模型供应商已停用，请重新选择或前往模型设置启用。",
+      };
+    }
+    const model = aiOptimize.model || String(picked.config?.model ?? "").trim();
+    const label = model ? `${picked.displayName} · ${llmModelLabel(picked, model)}` : picked.displayName;
+    if (!providerReady(picked, "llm")) {
+      return {
+        ready: null,
+        displayLabel: label,
+        issue: `「${picked.displayName}」尚未配置可用密钥，请先前往模型设置填写密钥或切换其他在线模型。`,
+      };
+    }
+    return { ready: { providerId: picked.id, model }, displayLabel: label, issue: "" };
+  }
+
+  const defaultProfile = onlineProfiles.find((profile) => profile.id === defaultLlmId);
+  if (!defaultProfile) {
+    return {
+      ready: null,
+      displayLabel: "未配置默认在线大模型",
+      issue: "请先在模型设置中指定并配置默认在线大模型，或在此下拉中选择一个已配置密钥的在线模型。",
+    };
+  }
+  const model = String(defaultProfile.config?.model ?? "").trim();
+  const label = model
+    ? `${defaultProfile.displayName} · ${llmModelLabel(defaultProfile, model)}`
+    : defaultProfile.displayName;
+  if (!providerReady(defaultProfile, "llm")) {
+    return {
+      ready: null,
+      displayLabel: label,
+      issue: `默认大模型「${defaultProfile.displayName}」尚未配置密钥，请先填写密钥或切换其他在线模型。`,
+    };
+  }
+  return { ready: { providerId: defaultProfile.id, model }, displayLabel: label, issue: "" };
+}
+
+export function cancelSubtitleOptimize() {
+  aiOptimizeRequestSeq += 1;
+  const store = useTranscriptionStore.getState();
+  if (store.aiOptimizing) {
+    store.setRuntime({ aiOptimizing: false, saveMessage: "已取消 AI 优化" });
+  }
+  void cmd(CMD.cancelSubtitleOptimize).catch(() => undefined);
+}
+
+export async function optimizeCurrentSubtitles(): Promise<boolean> {
+  const store = useTranscriptionStore.getState();
+  if (store.aiOptimizing) return false;
+  const targetResult = store.result;
+  const targetFilePath = store.selectedFile?.path ?? "";
+  if (!targetResult) {
+    store.setRuntime({ aiOptimizeError: "请先完成录音转写后再执行 AI 优化。" });
+    return false;
+  }
+  if (!hasWordTimestamps(targetResult)) {
+    store.setRuntime({ aiOptimizeError: "当前转写结果不包含逐字时间戳，请切换带时间戳的识别模型。" });
+    return false;
+  }
+
+  // 在任何 await 之前先加锁并签发请求序号，彻底杜绝快速双击重入与旧请求串扰
+  const reqSeq = ++aiOptimizeRequestSeq;
+  store.setRuntime({
+    aiOptimizing: true,
+    aiOptimizeError: "",
+    saveMessage: "",
+  });
+
+  try {
+    if (useProviderStore.getState().profiles.length === 0) {
+      await useProviderStore.getState().load();
+    }
+    if (reqSeq !== aiOptimizeRequestSeq) return false;
+
+    const providerStore = useProviderStore.getState();
+    const latest = useTranscriptionStore.getState();
+    const llmState = resolveSubtitleOptimizeLlmState(
+      providerStore.profiles,
+      providerStore.defaults.llm,
+      latest.aiOptimize,
+    );
+    if (!llmState.ready) {
+      latest.setRuntime({ aiOptimizing: false, aiOptimizeError: llmState.issue });
+      return false;
+    }
+
+    const words = flattenWords(targetResult);
+    const annotatedText = buildPauseAnnotatedTranscript(targetResult, latest.audioPauses);
+    const { subtitleFormat } = latest;
+
+    const lines = await cmd<AlignedLine[]>(CMD.optimizeSubtitles, {
+      words,
+      annotatedText,
+      maxWidth: subtitleFormat.maxWidth,
+      stripTrailingPunctuation: subtitleFormat.smartFormat && subtitleFormat.stripTrailingPunctuation,
+      providerId: llmState.ready.providerId,
+      model: llmState.ready.model || null,
+    });
+    if (
+      reqSeq !== aiOptimizeRequestSeq ||
+      useTranscriptionStore.getState().result !== targetResult ||
+      (useTranscriptionStore.getState().selectedFile?.path ?? "") !== targetFilePath
+    ) {
+      return false;
+    }
+    useTranscriptionStore.getState().setRuntime({
+      aiOptimizing: false,
+      aiOptimizeError: "",
+      editorCues: editableFromOptimizedLines(lines),
+      saveMessage: isMacOS ? "AI 优化完成（⌘Z 可撤销）" : "AI 优化完成（Ctrl+Z 可撤销）",
+    });
+    return true;
+  } catch (error) {
+    if (reqSeq !== aiOptimizeRequestSeq) return false;
+    useTranscriptionStore.getState().setRuntime({
+      aiOptimizing: false,
+      aiOptimizeError: `AI 优化失败：${String(error)}`,
+    });
+    return false;
+  }
+}
+
+export function openLlmProviderSettings() {
+  useUiStore.getState().openModels();
 }
 
 export async function pickScriptFile(): Promise<string | null> {
@@ -194,12 +363,15 @@ function handleTranscribeEvent(payload: TranscriptionEventPayload) {
     return;
   }
   if (payload.stage === "completed") {
+    cancelSubtitleOptimize();
     const result = payload.result || null;
     store.setRuntime({
       stage: "completed",
       taskId: payload.taskId || store.taskId,
       statusText: payload.cached ? "这个文件识别过，已直接使用上次的结果。" : "识别完成。",
       errorMessage: "",
+      aiOptimizing: false,
+      aiOptimizeError: "",
       result,
       editorCues: editableFromCues(buildCues(result, currentBuildCueOptions())),
     });
@@ -276,6 +448,7 @@ async function restoreFileForJob(
 
 /** 接上后端已经开始的识别任务（例如会议录音停止后），之后的进度照常经事件投影。 */
 export async function adoptTranscriptionJob(jobId: string) {
+  cancelSubtitleOptimize();
   await listenForJob("transcribe");
   activeJobId = jobId;
   useTranscriptionStore.getState().setRuntime({
@@ -287,6 +460,8 @@ export async function adoptTranscriptionJob(jobId: string) {
     summary: null,
     errorMessage: "",
     saveMessage: "",
+    aiOptimizing: false,
+    aiOptimizeError: "",
     statusText: "正在准备识别任务…",
   });
   // 监听建立前已经发出的进度由后端快照补上；快照取回期间若已收到新事件，快照就是旧的。
@@ -444,6 +619,7 @@ export async function startTranscription() {
     return;
   }
 
+  cancelSubtitleOptimize();
   await listenForJob("transcribe");
   useTranscriptionStore.getState().setRuntime({
     stage: "uploading",
@@ -454,6 +630,8 @@ export async function startTranscription() {
     summary: null,
     errorMessage: "",
     saveMessage: "",
+    aiOptimizing: false,
+    aiOptimizeError: "",
     statusText: "正在准备识别任务…",
   });
 

@@ -110,6 +110,41 @@ pub(crate) fn align_transcript(
 }
 
 #[tauri::command]
+pub(crate) async fn optimize_subtitles(
+    state: tauri::State<'_, RuntimeState>,
+    words: Vec<AlignWord>,
+    annotated_text: String,
+    max_width: Option<usize>,
+    strip_trailing_punctuation: Option<bool>,
+    provider_id: Option<String>,
+    model: Option<String>,
+) -> Result<Vec<crate::text_align::AlignedLine>, String> {
+    let provider_ref = provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "default");
+    let model_ref = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    crate::application::subtitle_optimize::optimize_subtitles(
+        &state,
+        &words,
+        &annotated_text,
+        max_width.unwrap_or(22),
+        strip_trailing_punctuation.unwrap_or(true),
+        provider_ref,
+        model_ref,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) fn cancel_subtitle_optimize() {
+    crate::application::subtitle_optimize::cancel_active_optimization();
+}
+
+#[tauri::command]
 pub(crate) async fn transcription_start(
     app: tauri::AppHandle,
     state: tauri::State<'_, RuntimeState>,

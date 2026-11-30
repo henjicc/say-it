@@ -6,6 +6,62 @@ export interface WaveformColumn {
   max: number;
 }
 
+export interface AudioPauseRange {
+  beginMs: number;
+  endMs: number;
+}
+
+const DEFAULT_MIN_PAUSE_MS = 220;
+
+/**
+ * 从归一化波形柱里检出内部真实静音/换气停顿区间（毫秒）。
+ * 使用自适应底噪分位数（15% 分位）避免受轻微环境底噪干扰，并忽略片头与片尾静音。
+ */
+export function detectAudioPauseRanges(
+  columns: readonly WaveformColumn[],
+  durationMs: number,
+  minPauseMs = DEFAULT_MIN_PAUSE_MS,
+): AudioPauseRange[] {
+  const count = columns.length;
+  if (count < 4 || durationMs <= 0) return [];
+
+  const peaks = new Float32Array(count);
+  for (let i = 0; i < count; i += 1) {
+    peaks[i] = Math.max(Math.abs(columns[i].min), Math.abs(columns[i].max));
+  }
+
+  const sampleStep = Math.max(1, Math.floor(count / 2000));
+  const samples: number[] = [];
+  for (let i = 0; i < count; i += sampleStep) samples.push(peaks[i]);
+  samples.sort((a, b) => a - b);
+  const p15 = samples[Math.floor(samples.length * 0.15)] ?? 0;
+  const threshold = clamp(p15 * 2.2 + 0.015, 0.025, 0.12);
+
+  let firstSpeech = 0;
+  while (firstSpeech < count && peaks[firstSpeech] <= threshold) firstSpeech += 1;
+  let lastSpeech = count - 1;
+  while (lastSpeech > firstSpeech && peaks[lastSpeech] <= threshold) lastSpeech -= 1;
+  if (firstSpeech >= lastSpeech) return [];
+
+  const msPerBucket = durationMs / count;
+  const pauses: AudioPauseRange[] = [];
+  let silenceStart = -1;
+
+  for (let i = firstSpeech; i <= lastSpeech; i += 1) {
+    if (peaks[i] <= threshold) {
+      if (silenceStart < 0) silenceStart = i;
+    } else if (silenceStart >= 0) {
+      const beginMs = Math.round(silenceStart * msPerBucket);
+      const endMs = Math.round(i * msPerBucket);
+      if (endMs - beginMs >= minPauseMs) {
+        pauses.push({ beginMs, endMs });
+      }
+      silenceStart = -1;
+    }
+  }
+  return pauses;
+}
+
 const MAIN_THREAD_YIELD_BUDGET_MS = 8;
 
 /** 逐采样点扫描 min/max 是纯同步计算，长音频会连续占用主线程数百毫秒，

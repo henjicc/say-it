@@ -29,6 +29,7 @@ pub(crate) mod settings;
 pub(crate) mod setup;
 pub(crate) mod smart_text;
 pub(crate) mod subtitle_document;
+pub(crate) mod subtitle_optimize;
 pub(crate) mod subtitles;
 pub(crate) mod transcription;
 pub(crate) mod transcription_cache;

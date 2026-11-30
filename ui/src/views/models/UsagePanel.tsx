@@ -9,6 +9,7 @@ import { AsrModelRow } from "@/views/dictation/DictationSections";
 import { OcrModelRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SubtitleAsrRow } from "@/views/subtitles/SubtitleSections";
 import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
+import { SubtitleOptimizeModelRow } from "@/components/transcription/AiOptimizeButton";
 import { TranscriptionModelRow } from "@/views/TranscriptionView";
 import { ACTION_LABELS, AssistantModelRow, useUsageAssistantPrefs } from "@/views/VoiceAssistantPanel";
 import type { AssistantActionKey } from "@/store/useUiStore";
@@ -81,6 +82,7 @@ export function UsagePanel() {
         <Group title="文本处理">
           <DefaultLlmRow />
           <SmartLlmRow label="语音输入整理" />
+          <SubtitleOptimizeModelRow label="字幕 AI 优化" />
           {assistantRow("editSelection")}
           {assistantRow("ask")}
           <TranslationModelRow label="翻译" hint="字幕翻译和助手的翻译输入共用。可以选专用翻译模型，也可以选大模型。" />

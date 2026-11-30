@@ -9,7 +9,7 @@ import { hydrateDeveloperMode } from "@/store/useDeveloperStore";
 import { loadModelCatalog } from "@/features/asr/modelRegistry";
 import { hydrateModelOptions, DEFAULT_FILE_ASR_MODEL } from "@/features/asr/modelOptions";
 import { useProviderStore } from "@/store/useProviderStore";
-import { useTranscriptionStore } from "@/store/useTranscriptionStore";
+import { hydrateTranscriptionPrefs, useTranscriptionStore } from "@/store/useTranscriptionStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { hydrateAppSettings } from "@/store/useAppSettingsStore";
@@ -25,6 +25,7 @@ function apply(settings: AppSettings): boolean {
   hydrateComparePrefs(settings.comparePrefs); hydrateTheme(settings.theme);
   hydrateCustomizationPrefs(settings.customizationPrefs);
   hydrateTranslationPrefs(settings.translationPrefs);
+  hydrateTranscriptionPrefs(settings.transcriptionPrefs);
   hydrateDeveloperMode(settings.diagnosticsPrefs);
   // 旧 Data URL 仅作迁移兼容镜像；运行时和设置页试听均由 Rust 原生播放。
   return dictationNeedsSync;

@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCues,
+  buildPauseAnnotatedTranscript,
   findBestSplitOffset,
   formatExportContent,
   formatTypography,
+  hasWordTimestamps,
   speakerText,
 } from "@/features/transcription/subtitles";
 import type { TranscriptionResult } from "@/store/useTranscriptionStore";
@@ -174,5 +176,31 @@ describe("buildCues & formatTypography", () => {
     const right = text.slice(cut);
     expect(left.endsWith("呢") || right.startsWith("经常")).toBe(true);
     expect(`${left}${right}`).toBe(text);
+  });
+
+  it("结合波形停顿区间与 ASR 词间间隙在合法词边界插入 [停顿] 标记", () => {
+    const result: TranscriptionResult = {
+      transcripts: [
+        {
+          text: "",
+          sentences: [
+            {
+              beginTime: 0,
+              endTime: 3000,
+              text: "先介绍方案再演示功能效果",
+              words: [
+                { beginTime: 0, endTime: 500, text: "先介绍" },
+                { beginTime: 500, endTime: 1000, text: "方案" },
+                { beginTime: 1000, endTime: 1800, text: "再演示" },
+                { beginTime: 2200, endTime: 3000, text: "功能效果" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    expect(hasWordTimestamps(result)).toBe(true);
+    const annotated = buildPauseAnnotatedTranscript(result, [{ beginMs: 900, endMs: 1150 }]);
+    expect(annotated).toBe("先介绍方案 [停顿] 再演示 [停顿] 功能效果");
   });
 });

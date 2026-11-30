@@ -28,6 +28,9 @@ pub(crate) struct AppSettings {
     /// 字幕翻译与助手翻译输入共用的翻译设置，见 `application::translation`。
     #[serde(default = "empty_object")]
     pub(crate) translation_prefs: Value,
+    /// 录音转写与字幕 AI 优化偏好（单行字数、排版选项、独立在线优化模型等）。
+    #[serde(default = "empty_object")]
+    pub(crate) transcription_prefs: Value,
     #[serde(default = "default_history_prefs")]
     pub(crate) history_prefs: Value,
     #[serde(default = "default_diagnostics_prefs")]
@@ -125,6 +128,7 @@ impl Default for AppSettings {
             translation_prefs: serde_json::json!({
                 "engine": "llm", "model": "", "llmProviderId": "default", "llmModel": ""
             }),
+            transcription_prefs: empty_object(),
             history_prefs: default_history_prefs(),
             diagnostics_prefs: default_diagnostics_prefs(),
             onboarding_version: 0,
@@ -549,6 +553,7 @@ fn settings_with_domain_value(
         "customization" => next.customization_prefs = value,
         "assistant" => next.assistant_prefs = value,
         "translation" => next.translation_prefs = value,
+        "transcription" => next.transcription_prefs = value,
         "history" => next.history_prefs = value,
         // 诊断设置是几个互不相关的开关，按字段合并，改一个不会冲掉另一个。
         "diagnostics" => {
@@ -807,6 +812,15 @@ mod tests {
             next.diagnostics_prefs,
             serde_json::json!({"verboseLogging":true,"developerMode":true})
         );
+
+        let with_transcription = settings_with_domain_value(
+            next,
+            "transcription",
+            serde_json::json!({"aiOptimizeProviderId":"deepseek","aiOptimizeModel":"deepseek-flash"}),
+        )
+        .unwrap();
+        assert_eq!(with_transcription.transcription_prefs["aiOptimizeProviderId"], "deepseek");
+        assert_eq!(with_transcription.transcription_prefs["aiOptimizeModel"], "deepseek-flash");
     }
     #[test]
     fn translation_models_merge_into_shared_prefs() {

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { CircleAlert, ClipboardPaste, Download, FileAudio, Mic, PencilLine, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
+import { AiOptimizeButton } from "@/components/transcription/AiOptimizeButton";
 import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
 import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoader";
@@ -632,13 +633,16 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
     params,
     subtitleFormat,
     selectedFile,
+    jobId,
     stage,
     statusText,
     errorMessage,
     result,
     editorCues,
     saveMessage,
+    aiOptimizeError,
     scriptText,
+    alignJobId,
     alignStage,
     alignStatusText,
     alignErrorMessage,
@@ -648,6 +652,7 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
     setParams,
     setSelectedFile,
     setScriptText,
+    setAudioPauses,
     setRuntime,
   } = useTranscriptionStore();
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
@@ -887,6 +892,8 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
               mediaPath={selectedFile?.path ?? null}
               cues={activeCues ?? []}
               onCuesChange={updateActiveCues}
+              undoScopeKey={`${selectedFile?.path ?? ""}:${isAlignMode ? `align:${alignJobId}:${alignResultView}` : `transcribe:${jobId}`}`}
+              onPausesDetected={setAudioPauses}
               headerLeft={
                 isAlignMode && alignEditorCues ? (
                   <Tabs<AlignResultView>
@@ -903,11 +910,16 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
               }
               headerRight={
                 <>
-                  {activeSaveMsg && (
+                  {!isAlignMode && aiOptimizeError ? (
+                    <span role="alert" className="max-w-56 truncate text-xs text-[var(--color-err)]" title={aiOptimizeError}>
+                      {aiOptimizeError}
+                    </span>
+                  ) : activeSaveMsg ? (
                     <span role="status" className="text-xs text-[var(--color-fg-subtle)]">
                       {activeSaveMsg}
                     </span>
-                  )}
+                  ) : null}
+                  {!isAlignMode && <AiOptimizeButton />}
                   <ExportMenuButton onSelect={(format) => void handleExport(format)} />
                 </>
               }
