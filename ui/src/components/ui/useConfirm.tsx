@@ -74,10 +74,8 @@ export function useConfirm() {
       title={pending?.title}
       showCloseButton={false}
       className="max-w-[430px]"
-    >
-      <div className="p-5">
-        <div className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">{pending?.message}</div>
-        <div className="mt-6 flex justify-end gap-2">
+      footer={
+        <>
           <Button
             size="sm"
             variant={pending?.danger === false ? "primary" : "dangerHover"}
@@ -89,8 +87,10 @@ export function useConfirm() {
           <Button size="sm" variant="primary" autoFocus onClick={() => settle(false)}>
             {pending?.cancelLabel ?? "取消"}
           </Button>
-        </div>
-      </div>
+        </>
+      }
+    >
+      <div className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">{pending?.message}</div>
     </Modal>
   );
 

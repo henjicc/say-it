@@ -144,17 +144,17 @@ export function OcrModelRow({ label = "OCR 模型" }: { label?: string } = {}) {
         title="确认使用第三方 OCR"
         showCloseButton={false}
         className="max-w-[460px]"
-      >
-        <div className="p-5">
-          <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-            选择“{pending?.label}”后，场景感知会把当前窗口截图发送给该第三方供应商进行识别。确认后才会保存选择并发送截图。
-          </p>
-          {message && <p role="alert" className="mt-3 text-xs text-[var(--color-err)]">{message}</p>}
-          <div className="mt-6 flex justify-end gap-2">
+        footer={
+          <>
             <Button size="sm" autoFocus onClick={() => setPending(undefined)}>取消</Button>
             <Button size="sm" variant="primary" onClick={() => void approve()}>确认并使用</Button>
-          </div>
-        </div>
+          </>
+        }
+      >
+        <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
+          选择“{pending?.label}”后，场景感知会把当前窗口截图发送给该第三方供应商进行识别。确认后才会保存选择并发送截图。
+        </p>
+        {message && <p role="alert" className="mt-3 text-xs text-[var(--color-err)]">{message}</p>}
       </Modal>
     </>
   );

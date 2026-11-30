@@ -46,8 +46,22 @@ export function AddProviderModal({ open, onClose, onAdded }: {
   };
 
   return (
-    <Modal open={open} onClose={close} title="添加大模型服务" ariaLabel="添加大模型服务" className="max-w-xl">
-      <div className="flex flex-col gap-4 p-5">
+    <Modal
+      open={open}
+      onClose={close}
+      title="添加大模型服务"
+      ariaLabel="添加大模型服务"
+      className="max-w-xl"
+      footer={
+        <>
+          <Button size="sm" onClick={close} disabled={adding}>取消</Button>
+          <Button size="sm" variant="primary" onClick={() => void submit()} disabled={adding || !apiKey.trim() || !endpointValid}>
+            {adding ? "正在添加" : "添加"}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
         <Field label="服务">
           <Select value={adapter} onChange={(event) => { setAdapter(event.target.value); setEndpoint(""); setError(""); }}>
             {PRESETS.map((item) => <option key={item.adapter} value={item.adapter}>{item.name}</option>)}
@@ -73,12 +87,6 @@ export function AddProviderModal({ open, onClose, onAdded }: {
           />
         </Field>
         {error && <p role="alert" className="text-xs text-[var(--color-err)]">{error}</p>}
-        <div className="flex justify-end gap-2">
-          <Button onClick={close} disabled={adding}>取消</Button>
-          <Button variant="primary" onClick={() => void submit()} disabled={adding || !apiKey.trim() || !endpointValid}>
-            {adding ? "正在添加" : "添加"}
-          </Button>
-        </div>
       </div>
     </Modal>
   );

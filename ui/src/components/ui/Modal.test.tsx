@@ -5,17 +5,26 @@ import { Modal } from "./Modal";
 describe("Modal body layout", () => {
   afterEach(cleanup);
 
-  it("keeps normal dialogs scrollable by default", () => {
-    render(<Modal open onClose={() => undefined} title="普通弹窗"><p>正文</p></Modal>);
-    expect(screen.getByText("正文").parentElement).toHaveClass("overflow-y-auto");
-    expect(screen.getByRole("heading").parentElement).toHaveClass("shrink-0");
+  it("keeps normal dialogs scrollable with default padding and unified footer", () => {
+    render(
+      <Modal open onClose={() => undefined} title="普通弹窗" footer={<button>完成</button>}>
+        <p>正文</p>
+      </Modal>,
+    );
+    expect(screen.getByText("正文").parentElement).toHaveClass("overflow-y-auto", "p-5");
+    expect(screen.getByRole("heading").parentElement).toHaveClass("shrink-0", "px-5");
+    expect(screen.getByRole("button", { name: "完成" }).parentElement).toHaveClass("shrink-0", "border-t", "px-5");
   });
 
-  it("retains custom body layout during exit instead of changing its scroll container", () => {
-    const view = render(<Modal open onClose={() => undefined} bodyClassName="flex overflow-hidden"><p>固定布局</p></Modal>);
+  it("supports flush workspace dialogs via padded={false} and retains custom layout during exit", () => {
+    const view = render(
+      <Modal open onClose={() => undefined} padded={false} bodyClassName="flex overflow-hidden">
+        <p>固定布局</p>
+      </Modal>,
+    );
     const body = screen.getByText("固定布局").parentElement;
     expect(body).toHaveClass("flex", "overflow-hidden");
-    expect(body).not.toHaveClass("overflow-y-auto");
+    expect(body).not.toHaveClass("overflow-y-auto", "p-5");
     view.rerender(<Modal open={false} onClose={() => undefined}><p>已关闭</p></Modal>);
     expect(screen.getByText("固定布局").parentElement).toBe(body);
     expect(body).toHaveClass("overflow-hidden");

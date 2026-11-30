@@ -42,15 +42,15 @@ export function EnvironmentStatus() {
     void cmd(command, args).then(() => setRevision((current) => current + 1)).catch((cause) => setError(String(cause)));
   };
   return <>
-    <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4 px-3.5">
+    <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4 px-5">
       <p role="status" className="min-w-0 break-words text-[13px] text-[var(--color-fg-muted)]">
         {checking ? "正在检查环境…" : error ? "环境检查失败" : !status?.checks.length ? "暂无环境检查结果" : pending ? `${pending} 项需要处理` : "所有关键能力均可用"}
       </p>
       <Button size="sm" disabled={checking} onClick={() => setRevision((current) => current + 1)}>重新检查</Button>
     </div>
-    {error && <p role="alert" className="break-words px-3.5 pb-3 text-xs text-[var(--color-err)]">{error}</p>}
+    {error && <p role="alert" className="break-words px-5 pb-3 text-xs text-[var(--color-err)]">{error}</p>}
     {status && <ul className="divide-y divide-[var(--color-line)] border-t border-[var(--color-line)]">
-      {status.checks.map((check) => <li key={check.id} className="flex items-start gap-3 px-3.5 py-3">
+      {status.checks.map((check) => <li key={check.id} className="flex items-start gap-3 px-5 py-3">
         {check.status === "ready"
           ? <CheckCircle2 aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-ok)]" />
           : <CircleAlert aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-warn)]" />}
@@ -77,7 +77,7 @@ export function SettingsSetupPanel() {
         <Button size="sm" aria-haspopup="dialog" onClick={() => { setOpened((count) => count + 1); setShowStatus(true); }}>环境状态</Button>
         <Button size="sm" onClick={() => window.dispatchEvent(new Event("sayit-open-setup"))}>重新运行使用引导</Button>
       </Row>
-      <Modal open={showStatus} onClose={() => setShowStatus(false)} title="环境状态" className="max-w-xl" bodyClassName="py-1">
+      <Modal open={showStatus} onClose={() => setShowStatus(false)} title="环境状态" padded={false} className="max-w-xl" bodyClassName="py-1">
         <EnvironmentStatus key={opened} />
       </Modal>
     </Group>

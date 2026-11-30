@@ -173,19 +173,16 @@ export function SubtitleStylePanel() {
       <Modal
         open={obsPositionNoticeOpen}
         onClose={() => setObsPositionNoticeOpen(false)}
-        showHeader={false}
-        ariaLabel="请在 OBS 中调整字幕位置"
+        title="请在 OBS 中调整字幕位置"
+        showCloseButton={false}
         className="max-w-md"
+        footer={
+          <Button size="sm" variant="primary" autoFocus onClick={() => setObsPositionNoticeOpen(false)}>关闭</Button>
+        }
       >
-        <div className="p-5">
-          <h3 className="text-base font-semibold text-[var(--color-fg)]">请在 OBS 中调整字幕位置</h3>
-          <p className="mt-4 text-sm leading-6 text-[var(--color-fg-muted)]">
-            当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。
-          </p>
-          <div className="mt-5 flex justify-end">
-            <Button variant="primary" onClick={() => setObsPositionNoticeOpen(false)}>关闭</Button>
-          </div>
-        </div>
+        <p className="text-sm leading-6 text-[var(--color-fg-muted)]">
+          当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。
+        </p>
       </Modal>
     </>
   );

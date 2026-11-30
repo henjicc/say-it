@@ -91,7 +91,7 @@ function CuePicker({
     { name: "无", start: "none", end: "none" },
   ];
   return (
-    <Modal open={open} onClose={onClose} title="选择提示音" className="max-w-xl" bodyClassName="p-3">
+    <Modal open={open} onClose={onClose} title="选择提示音" className="max-w-xl">
       <div className="grid grid-cols-[minmax(0,1fr)_9rem_9rem] items-center gap-x-2 gap-y-1">
         <span />
         <span className="px-1 text-xs text-[var(--color-fg-muted)]">开始</span>

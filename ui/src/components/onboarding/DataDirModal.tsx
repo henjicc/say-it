@@ -83,8 +83,18 @@ export function DataDirModal({
       onClose={busy ? undefined : onClose}
       title="选择数据与模型存放目录"
       className="max-w-[460px]"
+      footer={
+        <>
+          <Button variant="text" size="sm" disabled={busy} onClick={onClose}>
+            取消
+          </Button>
+          <Button variant="primary" size="sm" disabled={busy || !draft.trim()} onClick={() => void confirm()}>
+            {busy ? "正在切换…" : "确定使用此目录"}
+          </Button>
+        </>
+      }
     >
-      <div className="space-y-4 p-5">
+      <div className="space-y-4">
         <p className="text-xs leading-relaxed text-[var(--color-fg-muted)]">
           可直接选择磁盘根目录（如 <span className="font-mono text-[var(--color-fg)]">{isMacOS ? "/Volumes/SSD" : "D:\\"}</span>），软件会自动在所选位置新建{" "}
           <span className="font-mono font-medium text-[var(--color-fg)]">{CUSTOM_DATA_SUBDIR}</span> 专属文件夹。
@@ -137,15 +147,6 @@ export function DataDirModal({
             {error}
           </p>
         )}
-
-        <div className="flex items-center justify-end gap-2 pt-1">
-          <Button variant="text" size="sm" disabled={busy} onClick={onClose}>
-            取消
-          </Button>
-          <Button variant="primary" size="sm" disabled={busy || !draft.trim()} onClick={() => void confirm()}>
-            {busy ? "正在切换…" : "确定使用此目录"}
-          </Button>
-        </div>
       </div>
     </Modal>
   );

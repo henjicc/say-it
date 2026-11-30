@@ -12,11 +12,17 @@ function focusableIn(dialog: HTMLElement) {
   return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((element) => element.tabIndex >= 0);
 }
 
-/** 可复用模态框：默认覆盖视口，也可限制在父容器内。不传 `onClose` 时只能由内容自己结束，Esc、点遮罩都关不掉，也不显示关闭按钮。 */
+/**
+ * 可复用模态框：默认覆盖视口，也可限制在父容器内。不传 `onClose` 时只能由内容自己结束，Esc、点遮罩都关不掉，也不显示关闭按钮。
+ * 默认自带标准内容留白（`p-5`）并与标题栏、底栏共享 `px-5` 水平对齐基准；
+ * 需要通栏工具栏或分栏布局的工作台弹窗显式传 `padded={false}`。
+ */
 export function Modal({
   open,
   onClose,
   title,
+  footer,
+  padded = true,
   children,
   className,
   bodyClassName,
@@ -29,6 +35,8 @@ export function Modal({
   open: boolean;
   onClose?: () => void;
   title?: React.ReactNode;
+  footer?: React.ReactNode;
+  padded?: boolean;
   children: React.ReactNode;
   className?: string;
   bodyClassName?: string;
@@ -41,6 +49,8 @@ export function Modal({
   const [rendered, setRendered] = useState(open);
   const visualState = {
     title,
+    footer,
+    padded,
     children,
     className,
     bodyClassName,
@@ -62,7 +72,7 @@ export function Modal({
   // 打开状态的完整内容，避免正文先消失导致弹窗尺寸跳变。
   useLayoutEffect(() => {
     if (open) lastOpenVisualState.current = visualState;
-  }, [ariaLabel, bodyClassName, children, className, open, overlayClassName, scope, showCloseButton, showHeader, title]);
+  }, [ariaLabel, bodyClassName, children, className, footer, open, overlayClassName, padded, scope, showCloseButton, showHeader, title]);
 
   const stackToken = useRef({});
   useEffect(() => {
@@ -154,7 +164,7 @@ export function Modal({
         onKeyDown={onDialogKeyDown}
       >
         {shouldShowHeader && (
-          <div className="flex shrink-0 items-center justify-between border-b border-[var(--color-line)] px-4 py-3">
+          <div className="flex shrink-0 items-center justify-between border-b border-[var(--color-line)] px-5 py-3.5">
             <h3 className="text-[15px] font-semibold text-[var(--color-fg)]">{visuals.title}</h3>
             {visuals.showCloseButton && onClose && (
               <IconButton size="sm" label="关闭" onClick={onClose}>
@@ -163,7 +173,14 @@ export function Modal({
             )}
           </div>
         )}
-        <div className={cn("min-h-0 flex-1 overflow-y-auto", visuals.bodyClassName)}>{visuals.children}</div>
+        <div className={cn("min-h-0 flex-1 overflow-y-auto", visuals.padded && "p-5", visuals.bodyClassName)}>
+          {visuals.children}
+        </div>
+        {visuals.footer && (
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-[var(--color-line)] px-5 py-3">
+            {visuals.footer}
+          </div>
+        )}
       </div>
     </div>
   );
