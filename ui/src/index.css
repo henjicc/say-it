@@ -540,7 +540,27 @@ input[type="radio"] {
 @keyframes simple-view-in {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes simple-view-in-right {
+  from {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes simple-view-in-left {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0);
   }
   to {
     opacity: 1;
@@ -559,19 +579,61 @@ input[type="radio"] {
   }
 }
 
+@keyframes simple-panel-in-right {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes simple-panel-in-left {
+  from {
+    opacity: 0;
+    transform: translate3d(-10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .simple-view-enter {
-  animation: simple-view-in 180ms var(--ease-out) both;
+  animation: simple-view-in 160ms var(--ease-out) both;
+}
+
+.simple-view-enter-right {
+  animation: simple-view-in-right 190ms var(--ease-out) both;
+}
+
+.simple-view-enter-left {
+  animation: simple-view-in-left 190ms var(--ease-out) both;
 }
 
 .simple-panel-enter {
   animation: simple-panel-in 150ms var(--ease-out) both;
 }
 
+.simple-panel-enter-right {
+  animation: simple-panel-in-right 170ms var(--ease-out) both;
+}
+
+.simple-panel-enter-left {
+  animation: simple-panel-in-left 170ms var(--ease-out) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ui-tooltip,
   .ui-toast,
   .simple-view-enter,
+  .simple-view-enter-right,
+  .simple-view-enter-left,
   .simple-panel-enter,
+  .simple-panel-enter-right,
+  .simple-panel-enter-left,
   [class*="modal-overlay-"],
   [class*="modal-panel-"] {
     animation-duration: 1ms !important;
