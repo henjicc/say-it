@@ -128,10 +128,15 @@ describe("说明提示", () => {
     expect(button).toHaveAttribute("aria-describedby", "existing");
   });
 
-  it("Row 整行悬停半秒即可弹出说明，无需精准停在文字上", () => {
+  it("Row 悬停在参数名称上才弹出说明，停在右侧控件上不误触发", () => {
     render(<Row label="智能排版" hint="自动补全中英文空格"><button>开关</button></Row>);
     const control = screen.getByRole("button", { name: "开关" });
     fireEvent.mouseEnter(control);
+    advance(600);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    const label = screen.getByText("智能排版");
+    fireEvent.mouseEnter(label);
     advance(499);
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     advance(1);
