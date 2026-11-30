@@ -105,7 +105,66 @@ describe("buildCues & formatTypography", () => {
     const cues = buildCues(result, { maxWidth: 22 });
     expect(cues.length).toBeGreaterThanOrEqual(2);
     expect(cues.some((cue) => cue.text.includes("格式转换工具"))).toBe(true);
-    expect(cues.every((cue) => !cue.text.endsWith("的") && !cue.text.endsWith("格式"))).toBe(true);
+    expect(cues.every((cue) => !cue.text.endsWith("的") && !cue.text.endsWith("格式") && !cue.text.endsWith("无"))).toBe(true);
+  });
+
+  it("长句先按分句标点切分，不把下一分句的开头跨逗号硬拼到前一句末尾", () => {
+    const text = "前半段主要负责后台构建，而后面剩下的大部分日常操作呢基本都是在本地完成的。";
+    const chars = Array.from(text);
+    const result: TranscriptionResult = {
+      transcripts: [
+        {
+          text,
+          sentences: [
+            {
+              beginTime: 0,
+              endTime: chars.length * 120,
+              text,
+              words: chars.map((ch, i) => ({
+                beginTime: i * 120,
+                endTime: (i + 1) * 120,
+                text: ch,
+              })),
+            },
+          ],
+        },
+      ],
+    };
+
+    const cues = buildCues(result, { maxWidth: 22 });
+    expect(cues[0]?.text).toBe("前半段主要负责后台构建");
+    expect(cues.slice(1).join("")).not.toContain("，");
+  });
+
+  it("展开跨词合并的中文 BPE token 后可准确识别真实词边界，不误伤多字词尾字", () => {
+    const text = "这样就能一边看着菜单一边在示例软件里逐项核对结果";
+    const tokens = ["这样", "就能", "一边", "看着", "菜", "单一", "边", "在示例", "软件", "里", "逐项", "核对", "结果"];
+    let t = 0;
+    const result: TranscriptionResult = {
+      transcripts: [
+        {
+          text,
+          sentences: [
+            {
+              beginTime: 0,
+              endTime: tokens.length * 200,
+              text,
+              words: tokens.map((token) => {
+                const beginTime = t;
+                t += 200;
+                return { beginTime, endTime: t, text: token };
+              }),
+            },
+          ],
+        },
+      ],
+    };
+
+    const cues = buildCues(result, { maxWidth: 16 });
+    expect(cues.map((cue) => cue.text)).toEqual([
+      "这样就能一边看着菜单",
+      "一边在示例软件里逐项核对结果",
+    ]);
   });
 
   it("手动拆分选点吸附到词与语意边界，不从英文词或复合词中间切开", () => {
