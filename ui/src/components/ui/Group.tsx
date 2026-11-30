@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import { RangeInput } from "./RangeInput";
 import { SectionHeader } from "./SectionHeader";
-import { HelpLabel } from "./Tooltip";
+import { Tooltip } from "./Tooltip";
 
 /** Row 右侧下拉框、录制框等主要控件的统一宽度（简单模式窄左栏里会通过 --row-control-w 收精炼）。 */
 export const ROW_CONTROL_W = "w-[var(--row-control-w,16rem)]";
@@ -92,21 +92,23 @@ export function Row({
   className?: string;
   children?: React.ReactNode;
 }) {
-  const text = <HelpLabel content={hint}>{label}</HelpLabel>;
+  const text = hint ? <span tabIndex={0} className="ui-help-label">{label}</span> : label;
   return (
     <div className={cn("-mx-2 flex flex-col justify-center rounded-[var(--radius-sm)] px-2 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]", disabled && "opacity-50", className)}>
-      <div className="flex min-h-[42px] items-center justify-between gap-4 py-1">
-        <div className="flex min-w-0 items-center gap-3">
-          {controlId ? (
-            <label htmlFor={controlId} className="min-w-0 text-[13.5px] text-[var(--color-fg)]">{text}</label>
-          ) : (
-            <span className="min-w-0 text-[13.5px] text-[var(--color-fg)]">{text}</span>
-          )}
-          {labelAside && <span className="flex-none text-[13px]">{labelAside}</span>}
+      <Tooltip content={hint}>
+        <div className="flex min-h-[42px] items-center justify-between gap-4 py-1">
+          <div className="flex min-w-0 items-center gap-3">
+            {controlId ? (
+              <label htmlFor={controlId} className="min-w-0 text-[13.5px] text-[var(--color-fg)]">{text}</label>
+            ) : (
+              <span className="min-w-0 text-[13.5px] text-[var(--color-fg)]">{text}</span>
+            )}
+            {labelAside && <span className="flex-none text-[13px]">{labelAside}</span>}
+          </div>
+          {/* data-row-controls：行内的下拉框与快捷键录制按「值」显示，不画框，见 index.css。 */}
+          {children && <div data-row-controls className="flex min-w-0 flex-none items-center justify-end gap-2">{children}</div>}
         </div>
-        {/* data-row-controls：行内的下拉框与快捷键录制按「值」显示，不画框，见 index.css。 */}
-        {children && <div data-row-controls className="flex min-w-0 flex-none items-center justify-end gap-2">{children}</div>}
-      </div>
+      </Tooltip>
       {message && <div className="pb-2 text-xs text-[var(--color-fg-subtle)]">{message}</div>}
     </div>
   );

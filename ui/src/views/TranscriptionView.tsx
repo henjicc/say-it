@@ -212,7 +212,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
       {output === "subtitles" && (
         <Group>
           <TranscriptionModelRow forSubtitles />
-          <Row label="智能排版">
+          <Row label="智能排版" hint="保持英文词组完整不拆分，自动补全中英文空格、规范常见词大小写，并清理字幕行尾弱标点。">
             <Switch
               checked={subtitleFormat.smartFormat}
               onChange={(smartFormat) => updateSubtitleFormat({ smartFormat })}
@@ -223,6 +223,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
             <SubRows>
               <SliderRow
                 label="单行字数"
+                hint="单条字幕的目标字数上限（英文按半宽折算），调整后立即重排当前字幕。"
                 min={12}
                 max={32}
                 step={1}
@@ -231,7 +232,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
                 format={(value) => `${value} 字`}
                 onChange={(maxWidth) => updateSubtitleFormat({ maxWidth })}
               />
-              <Row label="去除行尾标点">
+              <Row label="去除行尾标点" hint="自动去掉每条字幕末尾的逗号、句号和顿号，保留问号与感叹号。">
                 <Switch
                   checked={subtitleFormat.stripTrailingPunctuation}
                   onChange={(stripTrailingPunctuation) => updateSubtitleFormat({ stripTrailingPunctuation })}
@@ -355,7 +356,7 @@ export function TranscriptionView() {
         <>
           <Group>
             <TranscriptionModelRow />
-            <Row label="语种提示">
+            <Row label="语种提示" hint="指定录音中的主要语言可提升识别准确度；多语混说或不确定时保持「自动」即可。">
               <div className="flex flex-wrap justify-end gap-x-4 gap-y-2">
                 <CheckField checked={languageHints.length === 0} onChange={() => setParams({ languageHints: [] })}>
                   自动
@@ -370,7 +371,7 @@ export function TranscriptionView() {
           </Group>
 
           {!usesVolcengine && <Group title="说话人">
-            <Row label="说话人分离">
+            <Row label="说话人分离" hint="自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。">
               <Switch checked={params.diarizationEnabled} onChange={(checked) => setParams({ diarizationEnabled: checked })} label="说话人分离" />
             </Row>
             <Row label="说话人数" controlId="transcription-speaker-count" hint="留空自动判断；开启说话人分离后可填 2 到 100。" disabled={!params.diarizationEnabled}>
