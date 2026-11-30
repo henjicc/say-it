@@ -1,13 +1,14 @@
-import { HelpLabel } from "@/components/ui/Tooltip";
+import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
 import { useEffect, useMemo, useState } from "react";
 import { notify } from "@/store/useToastStore";
-import { Plus, Trash2 } from "lucide-react";
+import { Download, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
 import { Input, NumberInput, Select, Textarea } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
+import { cn } from "@/lib/cn";
 import { useProviderStore } from "@/store/useProviderStore";
 import {
   DEFAULT_HOTWORD_WEIGHT,
@@ -24,7 +25,9 @@ import {
   type SyncState,
 } from "@/store/useCustomizationStore";
 
-export function HotwordsTab({ embedded = false }: { embedded?: boolean } = {}) {
+const TABLE_GRID = "grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] items-center gap-3";
+
+function useHotwordsController() {
   const prefs = useCustomizationStore((state) => state.prefs);
   const patch = useCustomizationStore((state) => state.patch);
   const syncState = useCustomizationStore((state) => state.syncState);
@@ -37,6 +40,7 @@ export function HotwordsTab({ embedded = false }: { embedded?: boolean } = {}) {
   const [busy, setBusy] = useState(false);
   const [pullProviderId, setPullProviderId] = useState("");
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [newWord, setNewWord] = useState("");
 
   const targets = useMemo(() => profiles.filter(supportsHotwordSync), [profiles]);
 
@@ -68,7 +72,6 @@ export function HotwordsTab({ embedded = false }: { embedded?: boolean } = {}) {
       hotwords: current.hotwords.filter((_, i) => i !== index),
     }));
   };
-  const [newWord, setNewWord] = useState("");
   const addHotword = () => {
     const text = newWord.trim();
     if (!text || prefs.hotwords.length >= MAX_HOTWORDS) return;
@@ -94,170 +97,261 @@ export function HotwordsTab({ embedded = false }: { embedded?: boolean } = {}) {
     }
   };
 
-  const body = (
-    <>
-      {embedded && (
-        <div className="flex items-center justify-between gap-2 text-xs text-[var(--color-fg-subtle)]">
-          <SyncStatus state={syncState} message={syncMessage} />
-          <span className="ml-auto tabular-nums">{prefs.hotwords.length} / {MAX_HOTWORDS}</span>
-        </div>
-      )}
-      <Group>
-        <label className="flex min-h-[var(--row-h)] items-center gap-2">
-          <Plus className="h-4 w-4 flex-none text-[var(--color-fg-subtle)]" strokeWidth={1.8} aria-hidden />
-          <Input
-            value={newWord}
-            placeholder="输入新热词，回车添加"
-            spellCheck={false}
-            aria-label="新热词"
-            maxLength={64}
-            disabled={prefs.hotwords.length >= MAX_HOTWORDS}
-            onChange={(event) => setNewWord(event.target.value)}
-            onKeyDown={(event) => {
-              // macOS 的 WebView 用回车确认输入法候选时 isComposing 已为 false，只能靠 keyCode 229 认出来。
-              if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) addHotword();
-            }}
-            className="ui-inline-field flex-1"
-          />
-        </label>
-        {prefs.hotwords.length > 0 && (
-          <div className="max-h-[26rem] overflow-y-auto [&>*+*]:border-t [&>*+*]:border-[var(--color-line)]">
-            {prefs.hotwords.map((hotword, index) => (
-              <div key={index} className="group flex min-h-10 items-center gap-2 py-1">
-                <Input
-                  value={hotword.text}
-                  placeholder="热词"
-                  spellCheck={false}
-                  aria-label={`第 ${index + 1} 个热词`}
-                  onChange={(event) => updateHotword(index, { text: event.target.value })}
-                  size="sm"
-                  className="ui-inline-field flex-1 -ml-2.5"
-                />
-                <label className="flex shrink-0 items-center gap-1 text-[11px] text-[var(--color-fg-subtle)]">
-                  <HelpLabel content="数值越高，发音相近时越优先识别成这个词。部分识别服务不支持此设置。">权重</HelpLabel>
-                  <NumberInput
-                    value={hotword.weight}
-                    min={MIN_HOTWORD_WEIGHT}
-                    max={MAX_HOTWORD_WEIGHT}
-                    aria-label={`第 ${index + 1} 个热词的权重`}
-                    onValueChange={(weight) => updateHotword(index, { weight })}
-                    className="w-14"
-                    inputClassName="ui-inline-field"
-                    size="sm"
-                  />
-                </label>
-                {/* 删除只在悬停或键盘聚焦这一行时出现，几十个热词不会排出一整列垃圾桶。 */}
-                <IconButton
-                  size="sm"
-                  variant="dangerText"
-                  className="shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
-                  label={`删除热词 ${hotword.text || index + 1}`}
-                  onClick={() => removeHotword(index)}
-                >
-                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-                </IconButton>
-              </div>
-            ))}
-          </div>
-        )}
-      </Group>
+  return {
+    prefs,
+    syncState,
+    syncMessage,
+    syncResults,
+    pullFromProvider,
+    clearProviders,
+    targets,
+    busy,
+    pullProviderId,
+    setPullProviderId,
+    clearConfirmOpen,
+    setClearConfirmOpen,
+    newWord,
+    setNewWord,
+    addHotword,
+    updateHotword,
+    removeHotword,
+    run,
+  };
+}
 
-      {targets.length > 0 && <Group title="供应商同步" description="需要云端热词表的服务会自动同步，你无需手动上传。">
-          <Row label="云端词表" message="获取会用云端词表替换当前热词列表，上下文模板不受影响。">
-            <Select
-              className="w-40"
-              value={pullProviderId}
-              aria-label="云端词表所属的供应商"
-              onChange={(event) => setPullProviderId(event.target.value)}
-            >
-              {targets.map((profile) => (
-                <option key={profile.id} value={profile.id}>
-                  {profile.displayName}
-                </option>
-              ))}
-            </Select>
-            <Button
-              size="sm"
-              variant="link"
-              disabled={busy || !pullProviderId}
-              onClick={() => void run("获取热词", () => pullFromProvider(pullProviderId))}
-            >
-              获取
-            </Button>
-            <Button
-              size="sm"
-              variant="dangerText"
-              disabled={busy}
-              onClick={() => setClearConfirmOpen(true)}
-            >
-              清除
-            </Button>
-          </Row>
-        {syncResults.length > 0 && (
-          <ul className="flex flex-col gap-1 py-3 text-xs">
-            {syncResults.map((result) => (
-              <li
-                key={result.providerId}
-                className={result.ok ? "text-[var(--color-fg-subtle)]" : "text-[var(--color-err)]"}
-              >
-                {result.displayName}：{result.message}
-              </li>
-            ))}
-          </ul>
-        )}
-      </Group>}
+type HotwordsController = ReturnType<typeof useHotwordsController>;
 
-      <Modal
-        open={clearConfirmOpen}
-        onClose={() => !busy && setClearConfirmOpen(false)}
-        title="清除云端词表"
-        showCloseButton={false}
-        className="max-w-[430px]"
-        footer={
-          <>
-            <Button size="sm" autoFocus disabled={busy} onClick={() => setClearConfirmOpen(false)}>
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant="danger"
-              disabled={busy}
-              onClick={async () => {
-                await run("清除云端词表", clearProviders);
-                setClearConfirmOpen(false);
-              }}
-            >
-              {busy ? "正在清除..." : "清除词表"}
-            </Button>
-          </>
-        }
+function HotwordsAddBar({ ctrl, className }: { ctrl: HotwordsController; className?: string }) {
+  const full = ctrl.prefs.hotwords.length >= MAX_HOTWORDS;
+  return (
+    <div className={cn("flex items-center gap-2", className)}>
+      <Input
+        size="sm"
+        value={ctrl.newWord}
+        placeholder="输入新热词，回车添加（人名、品牌名、专业术语）"
+        spellCheck={false}
+        aria-label="新热词"
+        maxLength={64}
+        disabled={full}
+        onChange={(event) => ctrl.setNewWord(event.target.value)}
+        onKeyDown={(event) => {
+          // macOS 的 WebView 用回车确认输入法候选时 isComposing 已为 false，只能靠 keyCode 229 认出来。
+          if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+            ctrl.addHotword();
+          }
+        }}
+        className="flex-1"
+      />
+      <Button
+        size="sm"
+        variant="primary"
+        disabled={full || !ctrl.newWord.trim()}
+        onClick={ctrl.addHotword}
       >
-        <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-          将删除所有已启用供应商在云端保存的热词词表。上面的热词列表会保留，下次修改时会重新上传。
-        </p>
-      </Modal>
-    </>
+        <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+        <span>添加</span>
+      </Button>
+    </div>
   );
+}
 
-  if (embedded) {
-    return <div className="flex flex-col gap-5">{body}</div>;
+function HotwordsTable({
+  ctrl,
+  rowPaddingClass,
+  scrollClassName,
+}: {
+  ctrl: HotwordsController;
+  rowPaddingClass: string;
+  scrollClassName?: string;
+}) {
+  const { hotwords } = ctrl.prefs;
+
+  if (hotwords.length === 0) {
+    return (
+      <div className={cn("flex flex-1 items-center justify-center py-10 text-xs text-[var(--color-fg-subtle)]", rowPaddingClass)}>
+        还没有热词，在上方输入常用人名、品牌名或术语即可添加。
+      </div>
+    );
   }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className={cn(TABLE_GRID, "h-8 shrink-0 border-b border-[var(--color-line)] text-[11.5px] font-medium text-[var(--color-fg-subtle)]", rowPaddingClass)}>
+        <span>词语</span>
+        <div className="flex justify-end pr-1">
+          <HelpLabel content="数值越高，发音相近时越优先识别成这个词。部分识别服务不支持此设置。">
+            权重
+          </HelpLabel>
+        </div>
+        <span aria-hidden />
+      </div>
+
+      <div className={cn("min-h-0 flex-1 overflow-y-auto divide-y divide-[var(--color-line)]", scrollClassName)}>
+        {hotwords.map((hotword, index) => (
+          <div
+            key={index}
+            className={cn(
+              TABLE_GRID,
+              "group h-10 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]",
+              rowPaddingClass,
+            )}
+          >
+            <input
+              type="text"
+              value={hotword.text}
+              placeholder="热词"
+              spellCheck={false}
+              aria-label={`第 ${index + 1} 个热词`}
+              onChange={(event) => ctrl.updateHotword(index, { text: event.target.value })}
+              className="h-7 w-full min-w-0 border-b border-transparent bg-transparent px-0 text-[13px] text-[var(--color-fg)] outline-none transition-colors focus:border-[var(--accent-ring)]"
+            />
+            <div className="flex justify-end">
+              <NumberInput
+                value={hotword.weight}
+                min={MIN_HOTWORD_WEIGHT}
+                max={MAX_HOTWORD_WEIGHT}
+                aria-label={`第 ${index + 1} 个热词的权重`}
+                onValueChange={(weight) => ctrl.updateHotword(index, { weight })}
+                className="w-[4.5rem]"
+                inputClassName="ui-inline-field text-right"
+                size="sm"
+              />
+            </div>
+            <div className="flex justify-end">
+              {/* 删除只在悬停或键盘聚焦这一行时出现，几十个热词不会排出一整列垃圾桶。 */}
+              <IconButton
+                size="sm"
+                variant="dangerText"
+                className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                label={`删除热词 ${hotword.text || index + 1}`}
+                onClick={() => ctrl.removeHotword(index)}
+              >
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+              </IconButton>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ClearCloudConfirmModal({ ctrl }: { ctrl: HotwordsController }) {
+  return (
+    <Modal
+      open={ctrl.clearConfirmOpen}
+      onClose={() => !ctrl.busy && ctrl.setClearConfirmOpen(false)}
+      title="清除云端词表"
+      showCloseButton={false}
+      className="max-w-[430px]"
+      footer={
+        <>
+          <Button size="sm" autoFocus disabled={ctrl.busy} onClick={() => ctrl.setClearConfirmOpen(false)}>
+            取消
+          </Button>
+          <Button
+            size="sm"
+            variant="danger"
+            disabled={ctrl.busy}
+            onClick={async () => {
+              await ctrl.run("清除云端词表", ctrl.clearProviders);
+              ctrl.setClearConfirmOpen(false);
+            }}
+          >
+            {ctrl.busy ? "正在清除..." : "清除词表"}
+          </Button>
+        </>
+      }
+    >
+      <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
+        将删除所有已启用供应商在云端保存的热词词表。上面的热词列表会保留，下次修改时会重新上传。
+      </p>
+    </Modal>
+  );
+}
+
+export function HotwordsTab() {
+  const ctrl = useHotwordsController();
 
   return (
     <>
       <InspectorHeader
         title={<HelpLabel content="添加容易听错的人名、产品名或专业词，帮助提高识别准确率。修改后会自动保存并同步。">热词</HelpLabel>}
-        right={<>
-          <SyncStatus state={syncState} message={syncMessage} />
-          <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{prefs.hotwords.length} / {MAX_HOTWORDS}</span>
-        </>}
+        right={
+          <>
+            <SyncStatus state={ctrl.syncState} message={ctrl.syncMessage} />
+            <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
+              {ctrl.prefs.hotwords.length} / {MAX_HOTWORDS}
+            </span>
+          </>
+        }
       />
-      <InspectorBody>{body}</InspectorBody>
+      <InspectorBody>
+        <div className="flex flex-col gap-3">
+          <HotwordsAddBar ctrl={ctrl} />
+          <div className="border-y border-[var(--color-line)]">
+            <HotwordsTable ctrl={ctrl} rowPaddingClass="px-2" scrollClassName="max-h-[26rem]" />
+          </div>
+        </div>
+
+        {ctrl.targets.length > 0 && (
+          <Group title="供应商同步" description="需要云端热词表的服务会自动同步，你无需手动上传。">
+            <Row
+              label="云端词表"
+              hint="获取会用云端词表替换当前热词列表，上下文模板不受影响。"
+            >
+              <Select
+                className="w-36"
+                value={ctrl.pullProviderId}
+                aria-label="云端词表所属的供应商"
+                onChange={(event) => ctrl.setPullProviderId(event.target.value)}
+              >
+                {ctrl.targets.map((profile) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.displayName}
+                  </option>
+                ))}
+              </Select>
+              <Button
+                size="sm"
+                variant="text"
+                disabled={ctrl.busy || !ctrl.pullProviderId}
+                onClick={() => void ctrl.run("获取热词", () => ctrl.pullFromProvider(ctrl.pullProviderId))}
+              >
+                <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+                <span>获取</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="dangerText"
+                disabled={ctrl.busy}
+                onClick={() => ctrl.setClearConfirmOpen(true)}
+              >
+                清除
+              </Button>
+            </Row>
+            {ctrl.syncResults.length > 0 && (
+              <ul className="flex flex-col gap-1 py-2 text-xs">
+                {ctrl.syncResults.map((result) => (
+                  <li
+                    key={result.providerId}
+                    className={result.ok ? "text-[var(--color-fg-subtle)]" : "text-[var(--color-err)]"}
+                  >
+                    {result.displayName}：{result.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Group>
+        )}
+
+        <ClearCloudConfirmModal ctrl={ctrl} />
+      </InspectorBody>
     </>
   );
 }
 
-/** 简易模式「语音输入」复用的热词词库管理弹窗。 */
+/** 简易模式「语音输入」复用的通栏工作台热词弹窗：上添加、中独立滚动表、下云端操作与完成。 */
 export function HotwordsModal({
   open,
   onClose,
@@ -265,20 +359,83 @@ export function HotwordsModal({
   open: boolean;
   onClose: () => void;
 }) {
+  const ctrl = useHotwordsController();
+  const singleTarget = ctrl.targets.length === 1 ? ctrl.targets[0] : null;
+
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="热词词库"
-      className="h-[74vh] max-h-[640px] max-w-2xl"
-      footer={
-        <Button size="sm" variant="primary" onClick={onClose}>
-          完成
-        </Button>
-      }
-    >
-      <HotwordsTab embedded />
-    </Modal>
+    <>
+      <Modal
+        open={open}
+        onClose={onClose}
+        padded={false}
+        title={
+          <span className="inline-flex items-center gap-2.5">
+            <span>热词词库</span>
+            <span className="text-xs font-normal tabular-nums text-[var(--color-fg-subtle)]">
+              {ctrl.prefs.hotwords.length} / {MAX_HOTWORDS}
+            </span>
+            <SyncStatus state={ctrl.syncState} message={ctrl.syncMessage} />
+          </span>
+        }
+        className="h-[70vh] max-h-[600px] max-w-[600px]"
+        bodyClassName="flex flex-col overflow-hidden"
+        footer={
+          <>
+            {ctrl.targets.length > 0 && (
+              <div className="mr-auto flex min-w-0 items-center gap-1.5">
+                {singleTarget ? (
+                  <span className="text-xs text-[var(--color-fg-subtle)]">{singleTarget.displayName}</span>
+                ) : (
+                  <Select
+                    size="sm"
+                    className="w-32"
+                    value={ctrl.pullProviderId}
+                    aria-label="云端词表所属的供应商"
+                    onChange={(event) => ctrl.setPullProviderId(event.target.value)}
+                  >
+                    {ctrl.targets.map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.displayName}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+                <Tooltip content="从所选供应商拉取云端词表并替换当前本地热词（不影响上下文模板）。">
+                  <Button
+                    size="sm"
+                    variant="text"
+                    disabled={ctrl.busy || !ctrl.pullProviderId}
+                    onClick={() => void ctrl.run("获取热词", () => ctrl.pullFromProvider(ctrl.pullProviderId))}
+                  >
+                    <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+                    <span>云端获取</span>
+                  </Button>
+                </Tooltip>
+                <Tooltip content="清除已启用供应商云端保存的热词表，本地列表会保留。">
+                  <Button
+                    size="sm"
+                    variant="dangerText"
+                    disabled={ctrl.busy}
+                    onClick={() => ctrl.setClearConfirmOpen(true)}
+                  >
+                    清除云端
+                  </Button>
+                </Tooltip>
+              </div>
+            )}
+            <Button size="sm" variant="primary" onClick={onClose}>
+              完成
+            </Button>
+          </>
+        }
+      >
+        <div className="shrink-0 border-b border-[var(--color-line)] px-5 py-3">
+          <HotwordsAddBar ctrl={ctrl} />
+        </div>
+        <HotwordsTable ctrl={ctrl} rowPaddingClass="px-5" />
+      </Modal>
+      <ClearCloudConfirmModal ctrl={ctrl} />
+    </>
   );
 }
 
@@ -293,7 +450,7 @@ const SYNC_TONE: Record<SyncState, string> = {
 function SyncStatus({ state, message }: { state: SyncState; message: string }) {
   if (state === "idle" || !message) return null;
   return (
-    <span className={`text-xs ${SYNC_TONE[state]}`} role="status">
+    <span className={`text-xs font-normal ${SYNC_TONE[state]}`} role="status">
       {message}
     </span>
   );
