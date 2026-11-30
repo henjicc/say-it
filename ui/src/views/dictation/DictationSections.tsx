@@ -229,7 +229,6 @@ function ReadinessGroup() {
 /** page：作为单独一页时，顶部放功能示意并列出大小、不透明度和自动回车；首次引导只要带标题的开关。 */
 export function OrbSection({ page = false }: { page?: boolean }) {
   const floatingOrb = useFloatingOrbStore((state) => state.settings);
-  const floatingOrbBusy = useFloatingOrbStore((state) => state.busy);
   const floatingOrbError = useFloatingOrbStore((state) => state.error);
   const setFloatingOrbEnabled = useFloatingOrbStore((state) => state.setEnabled);
   const setFloatingOrbAutoEnter = useFloatingOrbStore((state) => state.setAutoEnter);
@@ -245,7 +244,6 @@ export function OrbSection({ page = false }: { page?: boolean }) {
       >
         <Switch
           checked={floatingOrb.enabled}
-          disabled={floatingOrbBusy}
           onChange={(enabled) => void setFloatingOrbEnabled(enabled).catch(() => undefined)}
           label="启用悬浮球"
         />
@@ -275,7 +273,6 @@ export function OrbSection({ page = false }: { page?: boolean }) {
       <Row label="自动回车" hint="识别完成后自动发送，悬浮球上不再显示回车图标。">
         <Switch
           checked={floatingOrb.autoEnter}
-          disabled={floatingOrbBusy}
           onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
           label="自动回车"
         />
@@ -288,7 +285,6 @@ export function OrbSection({ page = false }: { page?: boolean }) {
 /** page：作为单独一页时，顶部放功能示意，分组不加标题。 */
 export function GestureSection({ page = false }: { page?: boolean }) {
   const mouseGesture = useMouseGestureStore((state) => state.settings);
-  const mouseGestureBusy = useMouseGestureStore((state) => state.busy);
   const mouseGestureError = useMouseGestureStore((state) => state.error);
   const updateMouseGesture = useMouseGestureStore((state) => state.update);
 
@@ -301,7 +297,6 @@ export function GestureSection({ page = false }: { page?: boolean }) {
       >
         <Switch
           checked={mouseGesture.enabled}
-          disabled={mouseGestureBusy}
           onChange={(enabled) => void updateMouseGesture({ enabled }).catch(() => undefined)}
           label="启用鼠标手势"
         />

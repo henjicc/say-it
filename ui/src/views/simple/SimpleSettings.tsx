@@ -3,7 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { Box, Info, LayoutGrid, Play, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
-import { Group, Row, SubRows } from "@/components/ui/Group";
+import { Group, Reveal, Row, SubRows } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
@@ -65,7 +65,9 @@ export function SimpleSettings() {
   const { data: setupStatus, error: setupError, refresh: refreshSetup } = useCachedQuery(setupStatusQuery);
 
   useEffect(() => {
-    void loadProviders();
+    if (useProviderStore.getState().profiles.length === 0) {
+      void loadProviders();
+    }
   }, [loadProviders]);
 
   useEffect(() => {
@@ -113,7 +115,7 @@ export function SimpleSettings() {
       </aside>
 
       <main className="min-w-0 flex-1 overflow-y-auto px-9 py-6">
-        <div className="flex max-w-[560px] flex-col gap-6">
+        <div key={section} className="simple-panel-enter flex max-w-[560px] flex-col gap-6">
           {section === "general" && (
             <>
               <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">通用与外观</h1>
@@ -184,7 +186,7 @@ export function SimpleSettings() {
                     onChange={(v) => void saveStartup({ autostart: v, silentStart: startup.silentStart })}
                   />
                 </Row>
-                {startup.autostart && (
+                <Reveal open={Boolean(startup.autostart)}>
                   <SubRows>
                     <Row label="静默启动到托盘">
                       <Switch
@@ -194,7 +196,7 @@ export function SimpleSettings() {
                       />
                     </Row>
                   </SubRows>
-                )}
+                </Reveal>
                 {startupMsg && <p role="status" className="py-1 text-xs text-[var(--color-fg-subtle)]">{startupMsg}</p>}
               </Group>
 
@@ -260,7 +262,7 @@ export function SimpleSettings() {
                     onChange={(cueEnabled) => void patchDict({ cueEnabled })}
                   />
                 </Row>
-                {dictPrefs.cueEnabled && (
+                <Reveal open={dictPrefs.cueEnabled}>
                   <SubRows>
                     <Row label="当前音色">
                       <span className="text-[13px] text-[var(--color-fg-muted)]">
@@ -278,7 +280,7 @@ export function SimpleSettings() {
                       </Button>
                     </Row>
                   </SubRows>
-                )}
+                </Reveal>
               </Group>
             </>
           )}

@@ -14,6 +14,14 @@
 .fd-scene { position: absolute; left: 50%; top: 10px; width: 440px; height: 160px; margin-left: -220px; transform-origin: 50% 0; }
 @container (max-width: 470px) { .fd-scene { transform: scale(0.84); } }
 @container (max-width: 400px) { .fd-scene { transform: scale(0.72); } }
+.fd.fd-simple { height: 268px; }
+.fd.fd-simple .fd-scene { top: 14px; transform: scale(1.25); }
+.fd.fd-simple .fd-steps { bottom: 12px; gap: 24px; font-size: 13px; }
+.fd.fd-simple .fd-steps b { width: 18px; height: 18px; font-size: 11px; }
+@container (max-width: 580px) { .fd.fd-simple .fd-scene { top: 22px; transform: scale(1.12); } }
+@container (max-width: 510px) { .fd.fd-simple .fd-scene { top: 30px; transform: scale(1); } .fd.fd-simple .fd-steps { gap: 16px; font-size: 12px; } }
+@container (max-width: 450px) { .fd.fd-simple .fd-scene { top: 38px; transform: scale(0.86); } }
+@container (max-width: 390px) { .fd.fd-simple .fd-scene { top: 44px; transform: scale(0.74); } }
 .fd-steps { position: absolute; inset: auto 0 10px; display: flex; justify-content: center; gap: 22px; font-size: 12px; color: var(--color-fg-subtle); white-space: nowrap; }
 .fd-steps span { display: flex; align-items: center; gap: 6px; }
 .fd-steps b { display: inline-flex; width: 16px; height: 16px; border-radius: 9999px; align-items: center; justify-content: center; font-weight: 600; font-size: 10.5px; background: var(--color-line); color: var(--color-fg-muted); }

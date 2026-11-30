@@ -4,7 +4,7 @@ import { CircleAlert, Copy, Download, FileAudio, Mic, Sparkles, Upload } from "l
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
-import { Group, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
+import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Input, Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
@@ -191,14 +191,12 @@ export function SimpleDictation() {
   const patchDict = useDictPrefs((s) => s.patch);
 
   const floatingOrb = useFloatingOrbStore((s) => s.settings);
-  const floatingOrbBusy = useFloatingOrbStore((s) => s.busy);
   const floatingOrbError = useFloatingOrbStore((s) => s.error);
   const setFloatingOrbEnabled = useFloatingOrbStore((s) => s.setEnabled);
   const setFloatingOrbAutoEnter = useFloatingOrbStore((s) => s.setAutoEnter);
   const updateFloatingOrbAppearance = useFloatingOrbStore((s) => s.updateAppearance);
 
   const mouseGesture = useMouseGestureStore((s) => s.settings);
-  const mouseGestureBusy = useMouseGestureStore((s) => s.busy);
   const mouseGestureError = useMouseGestureStore((s) => s.error);
   const updateMouseGesture = useMouseGestureStore((s) => s.update);
 
@@ -258,25 +256,25 @@ export function SimpleDictation() {
             })}
           </div>
 
-          {feature === "dictate" && (
-            <Group>
-              <ShortcutRows />
-              <AsrModelRow />
-              <MicRow />
-            </Group>
-          )}
+          <div key={feature} className="simple-panel-enter">
+            {feature === "dictate" && (
+              <Group>
+                <ShortcutRows />
+                <AsrModelRow />
+                <MicRow />
+              </Group>
+            )}
 
-          {feature === "polish" && (
-            <Group>
-              <Row label="启用智能润色" hint="识别结束后自动去口头禅、纠正改口并补全标点。">
-                <Switch
-                  checked={prefs.smartProcessingEnabled}
-                  onChange={(value) => void patchDict({ smartProcessingEnabled: value })}
-                  label="启用智能润色"
-                />
-              </Row>
-              {prefs.smartProcessingEnabled && (
-                <SubRows>
+            {feature === "polish" && (
+              <Group>
+                <Row label="启用智能润色" hint="识别结束后自动去口头禅、纠正改口并补全标点。">
+                  <Switch
+                    checked={prefs.smartProcessingEnabled}
+                    onChange={(value) => void patchDict({ smartProcessingEnabled: value })}
+                    label="启用智能润色"
+                  />
+                </Row>
+                <Reveal open={prefs.smartProcessingEnabled}>
                   <SmartLlmRow label="润色模型" />
                   <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
                     <Tabs<PolishLevel>
@@ -287,108 +285,105 @@ export function SimpleDictation() {
                       onChange={setAllPolishLevel}
                     />
                   </Row>
-                </SubRows>
-              )}
-            </Group>
-          )}
+                </Reveal>
+              </Group>
+            )}
 
-          {feature === "orb" && (
-            <Group>
-              <Row
-                label="晃动鼠标唤出"
-                hint="快速左右晃动鼠标，立即在光标旁唤出悬浮球或直接开始说话。"
-                message={mouseGestureError && <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>}
-              >
-                <Switch
-                  checked={mouseGesture.enabled}
-                  disabled={mouseGestureBusy}
-                  onChange={(enabled) => void updateMouseGesture({ enabled }).catch(() => undefined)}
+            {feature === "orb" && (
+              <Group>
+                <Row
                   label="晃动鼠标唤出"
-                />
-              </Row>
-              {mouseGesture.enabled && (
-                <SubRows>
-                  <Row label="晃动后">
-                    <Tabs<"confirm" | "direct">
-                      variant="view"
-                      ariaLabel="晃动后"
-                      tabs={[
-                        { key: "confirm", label: "弹出悬浮球" },
-                        { key: "direct", label: "直接开始" },
-                      ]}
-                      active={mouseGesture.mode}
-                      onChange={(mode) => void updateMouseGesture({ mode }).catch(() => undefined)}
+                  hint="快速左右晃动鼠标，立即在光标旁唤出悬浮球或直接开始说话。"
+                  message={mouseGestureError && <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>}
+                >
+                  <Switch
+                    checked={mouseGesture.enabled}
+                    onChange={(enabled) => void updateMouseGesture({ enabled }).catch(() => undefined)}
+                    label="晃动鼠标唤出"
+                  />
+                </Row>
+                <Reveal open={mouseGesture.enabled}>
+                  <SubRows>
+                    <Row label="晃动后">
+                      <Tabs<"confirm" | "direct">
+                        variant="view"
+                        ariaLabel="晃动后"
+                        tabs={[
+                          { key: "confirm", label: "弹出悬浮球" },
+                          { key: "direct", label: "直接开始" },
+                        ]}
+                        active={mouseGesture.mode}
+                        onChange={(mode) => void updateMouseGesture({ mode }).catch(() => undefined)}
+                      />
+                    </Row>
+                    <SliderRow
+                      label="晃动灵敏度"
+                      hint="数值越低越不容易误触发。"
+                      min={0}
+                      max={100}
+                      step={5}
+                      defaultValue={50}
+                      value={mouseGesture.sensitivity}
+                      format={(value) => `${value}%`}
+                      onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
                     />
-                  </Row>
-                  <SliderRow
-                    label="晃动灵敏度"
-                    hint="数值越低越不容易误触发。"
-                    min={0}
-                    max={100}
-                    step={5}
-                    defaultValue={50}
-                    value={mouseGesture.sensitivity}
-                    format={(value) => `${value}%`}
-                    onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
+                  </SubRows>
+                </Reveal>
+                <Row label="说完自动回车" hint="识别完成后自动发送。">
+                  <Switch
+                    checked={floatingOrb.autoEnter}
+                    onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
+                    label="说完自动回车"
                   />
-                </SubRows>
-              )}
-              <Row label="说完自动回车" hint="识别完成后自动发送。">
-                <Switch
-                  checked={floatingOrb.autoEnter}
-                  disabled={floatingOrbBusy}
-                  onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
-                  label="说完自动回车"
-                />
-              </Row>
-              <Row
-                label="常驻桌面悬浮球"
-                hint="在桌面显示一个可随时点击开始说话的悬浮球；同时开启晃动唤出时，晃动会把悬浮球召到光标旁。"
-                message={floatingOrbError && <span role="alert" className="text-[var(--color-err)]">保存悬浮球设置失败：{floatingOrbError}</span>}
-              >
-                <Switch
-                  checked={floatingOrb.enabled}
-                  disabled={floatingOrbBusy}
-                  onChange={(enabled) => void setFloatingOrbEnabled(enabled).catch(() => undefined)}
+                </Row>
+                <Row
                   label="常驻桌面悬浮球"
-                />
-              </Row>
-              {floatingOrb.enabled && (
-                <SubRows>
-                  <SliderRow
-                    label="大小"
-                    min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
-                    max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
-                    step={1}
-                    defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.sizePercent}
-                    inputScale={0.1}
-                    value={floatingOrb.sizePercent}
-                    format={(value) => `${(value / 10).toFixed(1)}%`}
-                    onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
+                  hint="在桌面显示一个可随时点击开始说话的悬浮球；同时开启晃动唤出时，晃动会把悬浮球召到光标旁。"
+                  message={floatingOrbError && <span role="alert" className="text-[var(--color-err)]">保存悬浮球设置失败：{floatingOrbError}</span>}
+                >
+                  <Switch
+                    checked={floatingOrb.enabled}
+                    onChange={(enabled) => void setFloatingOrbEnabled(enabled).catch(() => undefined)}
+                    label="常驻桌面悬浮球"
                   />
-                  <SliderRow
-                    label="不透明度"
-                    min={FLOATING_ORB_OPACITY_RANGE.min}
-                    max={FLOATING_ORB_OPACITY_RANGE.max}
-                    step={1}
-                    defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.opacity}
-                    value={floatingOrb.opacity}
-                    format={(value) => `${value}%`}
-                    onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
-                  />
-                </SubRows>
-              )}
-            </Group>
-          )}
+                </Row>
+                <Reveal open={floatingOrb.enabled}>
+                  <SubRows>
+                    <SliderRow
+                      label="大小"
+                      min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
+                      max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
+                      step={1}
+                      defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.sizePercent}
+                      inputScale={0.1}
+                      value={floatingOrb.sizePercent}
+                      format={(value) => `${(value / 10).toFixed(1)}%`}
+                      onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
+                    />
+                    <SliderRow
+                      label="不透明度"
+                      min={FLOATING_ORB_OPACITY_RANGE.min}
+                      max={FLOATING_ORB_OPACITY_RANGE.max}
+                      step={1}
+                      defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.opacity}
+                      value={floatingOrb.opacity}
+                      format={(value) => `${value}%`}
+                      onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
+                    />
+                  </SubRows>
+                </Reveal>
+              </Group>
+            )}
+          </div>
         </>
       }
       footer={<SimpleReadinessFoot />}
       stage={
-        <div className="flex h-full w-full max-w-[520px] flex-col justify-between">
-          <div className="flex flex-1 items-center justify-center py-4">
-            <div className="w-full max-w-[440px]">
+        <div className="flex h-full w-full flex-col items-center justify-between">
+          <div className="flex w-full flex-1 items-center justify-center py-4">
+            <div key={demoKind} className="simple-panel-enter w-full max-w-[620px]">
               <FeatureDemo
-                key={demoKind}
+                className="fd-simple"
                 kind={demoKind}
                 keyLabel={shortcutLabel || undefined}
                 hold={pressHoldMode}
@@ -400,7 +395,7 @@ export function SimpleDictation() {
             value={tryText}
             onChange={(event) => setTryText(event.target.value)}
             placeholder={tryPlaceholder}
-            className="h-10 rounded-[7px] px-3.5 shadow-[var(--shadow-sm)]"
+            className="h-10 w-full max-w-[520px] rounded-[7px] px-3.5 shadow-[var(--shadow-sm)]"
           />
         </div>
       }
@@ -409,8 +404,8 @@ export function SimpleDictation() {
 }
 
 /** 2. 实时字幕：左 368px 顶对齐配置 + 底固定主按钮 | 右按用户真实屏幕比例与缩放 1:1 渲染的预览舞台。 */
-export function SimpleSubtitles() {
-  useSubtitlePreviewLifecycle();
+export function SimpleSubtitles({ active = true }: { active?: boolean } = {}) {
+  useSubtitlePreviewLifecycle(active);
   const { prefs, running, previewActive, shortcutLabel, patch } = useSubtitleStore();
   const { targetOptions } = useTranslationLanguageOptions(prefs.translationSourceLang, prefs.translationTargetLang);
 
@@ -435,7 +430,7 @@ export function SimpleSubtitles() {
                 label="双语翻译"
               />
             </Row>
-            {prefs.translationEnabled && (
+            <Reveal open={prefs.translationEnabled}>
               <SubRows>
                 <TranslationModelRow />
                 <Row label="目标语言">
@@ -453,12 +448,12 @@ export function SimpleSubtitles() {
                   </Select>
                 </Row>
               </SubRows>
-            )}
+            </Reveal>
           </Group>
 
           <Group title="样式">
             <SubtitleModeRow />
-            {prefs.mode === "scroll" && (
+            <Reveal open={prefs.mode === "scroll"}>
               <SubRows>
                 <SliderRow
                   label="显示行数"
@@ -471,7 +466,7 @@ export function SimpleSubtitles() {
                   onChange={(lineCount) => patch({ lineCount })}
                 />
               </SubRows>
-            )}
+            </Reveal>
             <Row label="位置">
               <Tabs<SubtitleAnchor>
                 variant="view"
@@ -615,6 +610,7 @@ export function SimpleSubtitles() {
       }
       stage={
         <SubtitleLivePreview
+          active={active}
           prefs={prefs}
           running={running}
           previewActive={previewActive}
@@ -627,7 +623,7 @@ export function SimpleSubtitles() {
 }
 
 /** 3. 录音转写：左 368px 顶对齐文件与参数 + 底固定主按钮 | 右无废话文档舞台。 */
-export function SimpleTranscription() {
+export function SimpleTranscription({ active = true }: { active?: boolean } = {}) {
   useModelCatalogRevision();
   const { hasApiKey } = useTranscriptionSettings();
   const {
@@ -649,7 +645,7 @@ export function SimpleTranscription() {
   const running = stage === "uploading" || stage === "recognizing";
   const { pickState, message, loadFileInfo, pickFile } = useFilePick(setSelectedFile, params.model);
   const fileIssue = fileRecognitionIssue(selectedFile, params.model);
-  const dragActive = useFileDrop(loadFileInfo);
+  const dragActive = useFileDrop(loadFileInfo, active);
   const usesVolcengine = isVolcengineFileModel(params.model);
 
   const textOutput = useMemo(() => {

@@ -150,14 +150,17 @@ export function useStartupSettings() {
   const startupMsg = saveMsg || (error && `读取启动设置失败：${error}`);
 
   const saveStartup = async (next: StartupStatus) => {
+    const previous = startup;
+    setStartup(next);
+    setStartupMsg("");
     try {
       const status = await cmd<StartupStatus>(CMD.setStartupSettings, {
         autostart: next.autostart,
         silentStart: next.silentStart,
       });
       setStartup(status);
-      setStartupMsg("");
     } catch (e) {
+      setStartup(previous);
       setStartupMsg(`保存启动设置失败：${String(e)}`);
       void refresh();
     }

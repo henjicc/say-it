@@ -14,20 +14,34 @@ interface FloatingOrbState {
 
 let appearanceRevision = 0;
 let settingsRevision = 0;
+let toggleRevision = 0;
 
-/** 开关类设置：后端返回完整设置，期间有新的快照到达时以快照为准。 */
-async function toggle(command: string, enabled: boolean) {
-  const { setState } = useFloatingOrbStore;
-  const revision = settingsRevision;
-  setState({ busy: true, error: "" });
+/** 开关类设置：先乐观更新界面消除禁用态闪烁，再落盘后端；期间有更新请求或外部快照时以最新为准。 */
+async function toggle(field: "enabled" | "autoEnter", command: string, enabled: boolean) {
+  const { getState, setState } = useFloatingOrbStore;
+  const revision = ++toggleRevision;
+  const snapshotRevision = settingsRevision;
+  const previous = getState().settings;
+  setState({
+    settings: { ...previous, [field]: enabled },
+    busy: true,
+    error: "",
+  });
   try {
     const settings = await cmd<FloatingOrbSettings>(command, { enabled });
-    if (revision === settingsRevision) setState({ settings });
+    if (revision === toggleRevision && snapshotRevision === settingsRevision) {
+      setState({ settings, error: "" });
+    }
   } catch (error) {
-    setState({ error: String(error) });
+    if (revision === toggleRevision) {
+      setState({
+        ...(snapshotRevision === settingsRevision ? { settings: previous } : {}),
+        error: String(error),
+      });
+    }
     throw error;
   } finally {
-    setState({ busy: false });
+    if (revision === toggleRevision) setState({ busy: false });
   }
 }
 
@@ -49,8 +63,8 @@ export const useFloatingOrbStore = create<FloatingOrbState>((set, get) => ({
     settingsRevision += 1;
     set({ settings, error: "" });
   },
-  setEnabled: (enabled) => toggle(CMD.setFloatingOrbEnabled, enabled),
-  setAutoEnter: (enabled) => toggle(CMD.setFloatingOrbAutoEnter, enabled),
+  setEnabled: (enabled) => toggle("enabled", CMD.setFloatingOrbEnabled, enabled),
+  setAutoEnter: (enabled) => toggle("autoEnter", CMD.setFloatingOrbAutoEnter, enabled),
   updateAppearance: async (patch) => {
     const revision = ++appearanceRevision;
     const snapshotRevision = settingsRevision;

@@ -326,12 +326,14 @@ function PreviewTrackBlock({
  * - 「真实预览」调用原生桌面字幕窗口，舞台切为清晰指引。
  */
 export function SubtitleLivePreview({
+  active = true,
   prefs,
   running,
   previewActive,
   onSwitchQuick,
   onSwitchReal,
 }: {
+  active?: boolean;
   prefs: SubtitlePrefs;
   running: boolean;
   previewActive: boolean;
@@ -346,6 +348,7 @@ export function SubtitleLivePreview({
   const realPreviewActive = previewActive || running;
 
   useEffect(() => {
+    if (!active) return;
     const el = stageRef.current;
     if (!el) return;
     const sync = () => {
@@ -357,17 +360,17 @@ export function SubtitleLivePreview({
     const observer = new ResizeObserver(sync);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [monitor.width, monitor.height]);
+  }, [active, monitor.width, monitor.height]);
 
   useEffect(() => {
-    if (realPreviewActive) return;
+    if (!active || realPreviewActive) return;
     const started = performance.now();
     setElapsedMs(0);
     const timer = window.setInterval(() => {
       setElapsedMs(performance.now() - started);
     }, 50);
     return () => window.clearInterval(timer);
-  }, [realPreviewActive]);
+  }, [active, realPreviewActive]);
 
   const [streamMain, streamTranslation] = previewFrameAt(
     elapsedMs,

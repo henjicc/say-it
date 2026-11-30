@@ -117,7 +117,7 @@ export function useTranscriptionSettings() {
   const asrProvider = providers.find((profile) => profile.id === effectiveAsrId);
 
   useEffect(() => {
-    loadProviders();
+    if (useProviderStore.getState().profiles.length === 0) void loadProviders();
   }, [loadProviders]);
 
   const saveParams = useCallback(

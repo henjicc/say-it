@@ -43,6 +43,33 @@ export function SubRows({ className, children }: { className?: string; children:
   );
 }
 
+/** 渐进式披露平滑展开容器：开关切换时平滑展开/收起高度与不透明度，避免画面生硬跳动或闪烁。 */
+export function Reveal({
+  open,
+  className,
+  children,
+}: {
+  open: boolean;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      aria-hidden={!open}
+      inert={!open || undefined}
+      className={cn(
+        "-mx-2 grid transition-[grid-template-rows,opacity] duration-[180ms] ease-[var(--ease-out)]",
+        open ? "grid-rows-[1fr] opacity-100" : "pointer-events-none grid-rows-[0fr] opacity-0",
+        className,
+      )}
+    >
+      <div className="min-h-0 overflow-hidden px-2">
+        <div className="flex flex-col gap-0.5">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 /** 分组里的一行：左侧名称，右侧控件。说明文字只走悬停提示。 */
 export function Row({
   label,
