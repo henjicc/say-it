@@ -182,6 +182,20 @@ function SimpleReadinessFoot() {
 /** 1. 语音输入：左 368px 顶对齐配置 + 底就绪状态 | 右纯净单一演示动画（可点击气泡原地试说）。 */
 export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
+  const [featureDir, setFeatureDir] = useState<-1 | 0 | 1>(0);
+
+  const selectFeature = (next: SimpleDictFeature) => {
+    if (next === feature) return;
+    const prevIdx = SIMPLE_DICT_FEATURES.findIndex((item) => item.key === feature);
+    const nextIdx = SIMPLE_DICT_FEATURES.findIndex((item) => item.key === next);
+    setFeatureDir(nextIdx > prevIdx ? 1 : -1);
+    setFeature(next);
+  };
+  const panelEnterClass = featureDir === 1
+    ? "simple-panel-enter-right"
+    : featureDir === -1
+      ? "simple-panel-enter-left"
+      : "simple-panel-enter";
 
   const shortcutLabel = useDictationStore((s) => s.shortcutLabel);
   const pressHoldMode = useDictationStore((s) => s.pressHoldMode);
@@ -237,7 +251,7 @@ export function SimpleDictation() {
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  onClick={() => setFeature(item.key)}
+                  onClick={() => selectFeature(item.key)}
                   className={cn(
                     "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12px] transition-colors duration-[var(--dur-fast)]",
                     "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
@@ -253,7 +267,7 @@ export function SimpleDictation() {
             })}
           </div>
 
-          <div key={feature} className="simple-panel-enter">
+          <div key={feature} className={panelEnterClass}>
             {feature === "dictate" && (
               <Group>
                 <ShortcutRows />
@@ -377,7 +391,7 @@ export function SimpleDictation() {
       footer={<SimpleReadinessFoot />}
       stage={
         <div className="flex h-full w-full items-center justify-center">
-          <div key={demoKind} className="simple-panel-enter w-full max-w-[620px]">
+          <div key={demoKind} className={cn(panelEnterClass, "w-full max-w-[620px]")}>
             <FeatureDemo
               className="fd-simple"
               kind={demoKind}

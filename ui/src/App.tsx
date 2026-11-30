@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Titlebar } from "@/components/shell/Titlebar";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
@@ -75,6 +75,18 @@ export default function App() {
   useLayoutMode();
 
   const activeSimpleView = resolveSimpleView(view);
+  const activeSimpleIndex = SIMPLE_VIEW_KEYS.indexOf(activeSimpleView);
+  const prevSimpleIndexRef = useRef(activeSimpleIndex);
+  const simpleDirRef = useRef<-1 | 0 | 1>(0);
+  if (prevSimpleIndexRef.current !== activeSimpleIndex) {
+    simpleDirRef.current = activeSimpleIndex > prevSimpleIndexRef.current ? 1 : -1;
+    prevSimpleIndexRef.current = activeSimpleIndex;
+  }
+  const simpleEnterClass = simpleDirRef.current === 1
+    ? "simple-view-enter-right"
+    : simpleDirRef.current === -1
+      ? "simple-view-enter-left"
+      : "simple-view-enter";
   const [visitedSimpleViews, setVisitedSimpleViews] = useState<SimpleViewKey[]>([activeSimpleView]);
   const mountedSimpleViews = visitedSimpleViews.includes(activeSimpleView)
     ? visitedSimpleViews
@@ -176,7 +188,7 @@ export default function App() {
                   key={simpleKey}
                   className={cn(
                     "min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
-                    isActive ? "simple-view-enter flex" : "hidden",
+                    isActive ? `${simpleEnterClass} flex` : "hidden",
                   )}
                 >
                   <PageErrorBoundary key={`simple:${simpleKey}`}>
