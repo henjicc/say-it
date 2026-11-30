@@ -24,7 +24,7 @@ import {
   type SyncState,
 } from "@/store/useCustomizationStore";
 
-export function HotwordsTab() {
+export function HotwordsTab({ embedded = false }: { embedded?: boolean } = {}) {
   const prefs = useCustomizationStore((state) => state.prefs);
   const patch = useCustomizationStore((state) => state.patch);
   const syncState = useCustomizationStore((state) => state.syncState);
@@ -94,16 +94,14 @@ export function HotwordsTab() {
     }
   };
 
-  return (
+  const body = (
     <>
-    <InspectorHeader
-      title={<HelpLabel content="添加容易听错的人名、产品名或专业词，帮助提高识别准确率。修改后会自动保存并同步。">热词</HelpLabel>}
-      right={<>
-        <SyncStatus state={syncState} message={syncMessage} />
-        <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{prefs.hotwords.length} / {MAX_HOTWORDS}</span>
-      </>}
-    />
-    <InspectorBody>
+      {embedded && (
+        <div className="flex items-center justify-between gap-2 text-xs text-[var(--color-fg-subtle)]">
+          <SyncStatus state={syncState} message={syncMessage} />
+          <span className="ml-auto tabular-nums">{prefs.hotwords.length} / {MAX_HOTWORDS}</span>
+        </div>
+      )}
       <Group>
         <label className="flex min-h-[var(--row-h)] items-center gap-2">
           <Plus className="h-4 w-4 flex-none text-[var(--color-fg-subtle)]" strokeWidth={1.8} aria-hidden />
@@ -238,8 +236,49 @@ export function HotwordsTab() {
           将删除所有已启用供应商在云端保存的热词词表。上面的热词列表会保留，下次修改时会重新上传。
         </p>
       </Modal>
-    </InspectorBody>
     </>
+  );
+
+  if (embedded) {
+    return <div className="flex flex-col gap-5">{body}</div>;
+  }
+
+  return (
+    <>
+      <InspectorHeader
+        title={<HelpLabel content="添加容易听错的人名、产品名或专业词，帮助提高识别准确率。修改后会自动保存并同步。">热词</HelpLabel>}
+        right={<>
+          <SyncStatus state={syncState} message={syncMessage} />
+          <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{prefs.hotwords.length} / {MAX_HOTWORDS}</span>
+        </>}
+      />
+      <InspectorBody>{body}</InspectorBody>
+    </>
+  );
+}
+
+/** 简易模式「语音输入」复用的热词词库管理弹窗。 */
+export function HotwordsModal({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="热词词库"
+      className="h-[74vh] max-h-[640px] max-w-2xl"
+      footer={
+        <Button size="sm" variant="primary" onClick={onClose}>
+          完成
+        </Button>
+      }
+    >
+      <HotwordsTab embedded />
+    </Modal>
   );
 }
 
