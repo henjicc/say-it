@@ -17,7 +17,7 @@ use crate::state::{
     DictationShortcutProfile, RawAudioReceiver, RuntimeState, ShortcutProcessingMode,
 };
 use fancy_regex::{Captures, RegexBuilder};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::AppHandle;
 
 const DOMAIN_EVENT: &str = "domain-event";
@@ -457,6 +457,8 @@ struct Session {
     smart_skip: Option<tokio_util::sync::CancellationToken>,
     /// 智能处理用支持意图的本地模型时，开始录音后读取的选区与焦点；读完前为 `None`。
     intent_context: Option<tokio::sync::watch::Receiver<Option<crate::application::assistant::IntentContext>>>,
+    /// 在主窗口演示区原地试说时为真：不弹出桌面听写胶囊，实时波形改发主窗口驱动演示胶囊。
+    inline_demo: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -507,6 +509,7 @@ pub(crate) struct DictationRuntime {
     operation: Arc<tokio::sync::Mutex<()>>,
     epochs: AtomicU64,
     changed: Arc<tokio::sync::Notify>,
+    inline_demo: AtomicBool,
 }
 impl Default for DictationRuntime {
     fn default() -> Self {
@@ -515,6 +518,7 @@ impl Default for DictationRuntime {
             operation: Arc::new(tokio::sync::Mutex::new(())),
             epochs: AtomicU64::new(0),
             changed: Arc::new(tokio::sync::Notify::new()),
+            inline_demo: AtomicBool::new(false),
         }
     }
 }
@@ -704,6 +708,14 @@ pub(crate) fn get_dictation_runtime(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<DictationSnapshot, String> {
     snapshot(&state)
+}
+
+#[tauri::command]
+pub(crate) fn set_dictation_inline_demo(
+    state: tauri::State<'_, RuntimeState>,
+    active: bool,
+) {
+    state.dictation_runtime.inline_demo.store(active, Ordering::Release);
 }
 
 #[tauri::command]
@@ -1239,6 +1251,9 @@ async fn start_session(
         }
     };
     let public_id = Uuid::new_v4().to_string();
+    let inline_demo = !inline_follow_up
+        && state.dictation_runtime.inline_demo.load(Ordering::Acquire)
+        && activation_target.is_some_and(|target| target.process_id == std::process::id());
     {
         let mut s = state
             .dictation_runtime
@@ -1269,6 +1284,7 @@ async fn start_session(
             assistant_request,
             history_allowed,
             silence_streaming: false,
+            inline_demo,
             ..Session::default()
         };
     }
@@ -1301,27 +1317,33 @@ async fn start_session(
             return Err(error);
         }
     }
-    if !trigger.is_floating_orb() {
+    if !trigger.is_floating_orb() && !inline_demo {
         let _ = prepare_dictation_indicator(&app);
     }
     if !inline_follow_up && !trigger.is_floating_orb() {
-        // 原生指示器几何固定，layout 只对 WebView（字幕）有意义；
-        // 跳过可避免这次调用连带创建 WebView 指示窗。
-        if !crate::desktop::native_dictation_indicator_enabled() {
-            let _ = crate::desktop::set_indicator_layout(
-                app.clone(),
-                Some(460.0),
-                Some(188.0),
-                Some("bottom".into()),
-                Some(crate::desktop::DICTATION_INDICATOR_OFFSET_Y),
-            );
+        if inline_demo {
+            if mode == DictationMode::File {
+                emit_main_waveform(&app, 0.0, vec![]);
+            }
+        } else {
+            // 原生指示器几何固定，layout 只对 WebView（字幕）有意义；
+            // 跳过可避免这次调用连带创建 WebView 指示窗。
+            if !crate::desktop::native_dictation_indicator_enabled() {
+                let _ = crate::desktop::set_indicator_layout(
+                    app.clone(),
+                    Some(460.0),
+                    Some(188.0),
+                    Some("bottom".into()),
+                    Some(crate::desktop::DICTATION_INDICATOR_OFFSET_Y),
+                );
+            }
+            if mode == DictationMode::File {
+                // 非实时模型从录音态第一帧就显示静态波形；首批 PCM 到达后再更新实际幅度，
+                // 避免快捷键刚触发时短暂误显示成纯文字处理态。
+                emit_waveform(&app, 0.0, vec![]);
+            }
+            let _ = crate::desktop::set_indicator_state(app.clone(), "recording".into());
         }
-        if mode == DictationMode::File {
-            // 非实时模型从录音态第一帧就显示静态波形；首批 PCM 到达后再更新实际幅度，
-            // 避免快捷键刚触发时短暂误显示成纯文字处理态。
-            emit_waveform(&app, 0.0, vec![]);
-        }
-        let _ = crate::desktop::set_indicator_state(app.clone(), "recording".into());
     }
     crate::application::performance::record(
         "dictation.request_to_recording",
@@ -1609,6 +1631,7 @@ fn spawn_raw_consumer(
                     .as_ref()
                     .is_some_and(|request| request.follow_up);
                 let floating_orb = s.trigger.is_floating_orb();
+                let inline_demo = s.inline_demo;
                 let waveform_config =
                     should_show_waveform(s.mode, assistant_follow_up, floating_orb).then(|| {
                         (
@@ -1616,6 +1639,7 @@ fn spawn_raw_consumer(
                             s.sample_rate,
                             assistant_follow_up,
                             floating_orb,
+                            inline_demo,
                         )
                     });
                 (need_open, need_close, waveform_config)
@@ -1627,7 +1651,8 @@ fn spawn_raw_consumer(
                     break;
                 }
             }
-            if let Some((params, sample_rate, assistant_follow_up, floating_orb)) = waveform_config
+            if let Some((params, sample_rate, assistant_follow_up, floating_orb, inline_demo)) =
+                waveform_config
             {
                 let dsp = waveform_dsp.get_or_insert_with(|| StreamDsp::new(params, sample_rate));
                 let processed = pcm16le_to_f32(&dsp.process(&samples));
@@ -1640,7 +1665,10 @@ fn spawn_raw_consumer(
                     let level = rms(&processed) * display;
                     if floating_orb {
                         let peaks = scale(summarize_rms(&processed, 5));
-                        crate::desktop::emit_floating_orb_waveform(&app, level, peaks);
+                        crate::desktop::emit_floating_orb_waveform(&app, level, peaks.clone());
+                        if inline_demo {
+                            emit_main_waveform(&app, level, peaks);
+                        }
                     } else if assistant_follow_up {
                         // 追问窗展示的是实时响度而非瞬时峰值。分段 RMS 不会被单个
                         // 尖峰直接顶满，视觉上更接近用户实际说话强弱。
@@ -1648,6 +1676,9 @@ fn spawn_raw_consumer(
                         crate::application::assistant::publish_follow_up_waveform(
                             &app, level, peaks,
                         );
+                    } else if inline_demo {
+                        let peaks = scale(summarize_rms(&processed, 6));
+                        emit_main_waveform(&app, level, peaks);
                     } else {
                         // 胶囊同样用分段 RMS：自动增益后的峰值几乎总在满幅附近，柱子会一直顶到头。
                         let peaks = scale(summarize_rms(&processed, 6));
@@ -1875,7 +1906,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
-    let (epoch, mode, session_id, prefs, raw_done, audio_generation, inline_follow_up, trigger, mid_speech) = {
+    let (epoch, mode, session_id, prefs, raw_done, audio_generation, inline_follow_up, trigger, inline_demo, mid_speech) = {
         let mut s = state
             .dictation_runtime
             .session
@@ -1921,6 +1952,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
                 .as_ref()
                 .is_some_and(|request| request.follow_up),
             s.trigger,
+            s.inline_demo,
             mid_speech,
         )
     };
@@ -1957,7 +1989,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     publish_state(&app, None);
     if trigger.is_floating_orb() {
         crate::desktop::set_floating_orb_phase(&app, "processing", "识别中…");
-    } else if !inline_follow_up {
+    } else if !inline_follow_up && !inline_demo {
         let _ = crate::desktop::set_indicator_state(app.clone(), "processing".into());
     }
     let result = match mode {
@@ -2084,6 +2116,7 @@ async fn cancel_session(
         active_app_context,
         active_app_context_cancellation,
         trigger,
+        inline_demo,
         history,
     ) = {
         let mut s = state
@@ -2120,6 +2153,7 @@ async fn cancel_session(
             s.active_app_context.take(),
             s.active_app_context_cancellation.take(),
             s.trigger,
+            s.inline_demo,
             s.history_id.take().map(|id| {
                 (
                     id,
@@ -2155,6 +2189,7 @@ async fn cancel_session(
         s.activation_target = None;
         s.assistant_request = None;
         s.trigger = DictationTrigger::Standard;
+        s.inline_demo = false;
         ids
     };
     if let Some((id, duration)) = history {
@@ -2188,7 +2223,9 @@ async fn cancel_session(
     remove_temp(temp_path);
     hotkey::set_dictation_active(false);
     if !trigger.is_floating_orb() {
-        let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+        if !inline_demo {
+            let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+        }
     } else if idle_stopped.is_none() {
         // 自动结束由调用方在悬浮球上显示原因，这里不再先闪一下「已取消」。
         crate::desktop::complete_floating_orb(app.clone(), "cancelled", "已取消".to_string(), 800);
@@ -2495,6 +2532,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
         mut assistant_request,
         history_allowed,
         trigger,
+        inline_demo,
         intent_receiver,
     ) = {
         let state = app.state::<RuntimeState>();
@@ -2543,6 +2581,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             s.assistant_request.clone(),
             s.history_allowed,
             s.trigger,
+            s.inline_demo,
             s.intent_context.take(),
         )
     };
@@ -2650,7 +2689,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
         {
             if trigger.is_floating_orb() {
                 crate::desktop::set_floating_orb_phase(&app, "smartProcessing", "处理中…");
-            } else {
+            } else if !inline_demo {
                 let indicator = if skippable { "smartProcessing" } else { "processing" };
                 let _ = crate::desktop::set_indicator_state(app.clone(), indicator.into());
             }
@@ -3301,7 +3340,9 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     if !trigger.is_floating_orb() {
                         play_cue_async(app.clone(), "end", &prefs);
                         end_cue_played = true;
-                        let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+                        if !inline_demo {
+                            let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+                        }
                     }
                     let injection_result =
                         inject_text_inner(processed.clone(), Some(method.clone())).await;
@@ -3442,6 +3483,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             s.active_app_context_cancellation = None;
             s.activation_target = None;
             s.trigger = DictationTrigger::Standard;
+            s.inline_demo = false;
             s.error = None;
             s.pending_fallback = None;
             s.assistant_request = None;
@@ -3590,11 +3632,13 @@ async fn finalize(app: AppHandle, epoch: u64) {
         if !end_cue_played {
             play_cue_async(app.clone(), "end", &prefs);
         }
-        if used_clipboard_fallback {
-            let _ = crate::desktop::show_dictation_indicator_clipboard_fallback(&app);
-            schedule_clipboard_fallback_hide(app.clone(), epoch);
-        } else {
-            let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+        if !inline_demo {
+            if used_clipboard_fallback {
+                let _ = crate::desktop::show_dictation_indicator_clipboard_fallback(&app);
+                schedule_clipboard_fallback_hide(app.clone(), epoch);
+            } else {
+                let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+            }
         }
     }
     publish_state_with_text(
@@ -3603,6 +3647,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
         processed,
         None,
         !trigger.is_floating_orb()
+            && !inline_demo
             && !used_clipboard_fallback
             && should_show_final_text_in_indicator(mode)
             && !assistant_request
@@ -4029,7 +4074,7 @@ fn publish_state(app: &AppHandle, error: Option<String>) {
         .map(|s| {
             (
                 (format!("{}{}", s.committed, s.segment), Some(s.committed.chars().count())),
-                !s.trigger.is_floating_orb() && should_show_final_text_in_indicator(s.mode),
+                !s.trigger.is_floating_orb() && !s.inline_demo && should_show_final_text_in_indicator(s.mode),
                 error.or_else(|| s.error.clone()),
             )
         })
@@ -4066,6 +4111,15 @@ fn publish_state_with_text(
     }
     if matches!(s.phase, DictationPhase::Idle | DictationPhase::Failed) {
         super::idle_reclaim::request(app);
+    }
+}
+
+fn emit_main_waveform(app: &AppHandle, level: f32, peaks: Vec<f32>) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.emit(
+            "dictation-indicator-waveform",
+            json!({"active": true, "level": level, "peaks": peaks}),
+        );
     }
 }
 

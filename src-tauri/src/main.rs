@@ -62,7 +62,7 @@ use application::diagnostics::{
 };
 use application::dictation::{
     dictation_cancel, dictation_start, dictation_stop, dictation_toggle, dictation_use_raw_text,
-    get_dictation_runtime, list_running_apps, preview_dictation_cue,
+    get_dictation_runtime, list_running_apps, preview_dictation_cue, set_dictation_inline_demo,
 };
 use application::history::{
     clear_history, clear_usage_summary, confirm_history_final_text, delete_history_entry,
@@ -719,6 +719,7 @@ fn main() {
             dictation_cancel,
             dictation_use_raw_text,
             preview_dictation_cue,
+            set_dictation_inline_demo,
             set_dictation_settings,
             get_shortcut_bindings,
             update_shortcut_binding,

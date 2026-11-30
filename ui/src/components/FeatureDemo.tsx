@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
+import { useTauriEvent } from "@/hooks/useTauriEvent";
+import { CMD, EVT, cmd } from "@/lib/tauri";
 import type { DictationPhase } from "@/store/useDictationStore";
 import "./FeatureDemo.css";
 
@@ -106,6 +108,14 @@ export function FeatureDemo({
     const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
     return () => window.cancelAnimationFrame(frame);
   }, [trying]);
+
+  useEffect(() => {
+    if (!interactive) return;
+    void cmd(CMD.setDictationInlineDemo, { active: trying }).catch(() => undefined);
+    return () => {
+      if (trying) void cmd(CMD.setDictationInlineDemo, { active: false }).catch(() => undefined);
+    };
+  }, [interactive, trying]);
 
   const isRecording = phase === "waitingForVoice" || phase === "recording";
   const isProcessing = phase === "finishing" || phase === "processingFile" || phase === "injecting";
@@ -365,15 +375,133 @@ function LiveScene({
 
       <div className="fd-capbox" aria-hidden>
         <div className={cn("fd-cap is-live", isRecording && "is-recording", isProcessing && "is-processing")}>
-          <div className="fd-wave is-live">
-            {WAVE.map((height, index) => <i key={index} style={{ height, opacity: WAVE_FADE[index] ?? 1 }} />)}
-          </div>
+          <LiveWaveform active={isRecording} />
           <div className="fd-dots is-live">
             {Array.from({ length: 7 }, (_, index) => <i key={index} />)}
           </div>
         </div>
       </div>
     </>
+  );
+}
+
+/** 与原生听写胶囊（overlay-core/src/indicator.rs）同源的实时滚动声波参数。 */
+const LIVE_WAVE_BARS = 14;
+const LIVE_WAVE_SLOTS = LIVE_WAVE_BARS + 1;
+const LIVE_WAVE_STEP_PX = 6;
+const LIVE_WAVE_BAR_S = 0.16;
+const LIVE_WAVE_FULL_RMS = 0.25;
+const LIVE_WAVE_NEIGHBOR_SMOOTH = 0.35;
+const LIVE_WAVE_SILENT = 0.03;
+const LIVE_WAVE_MIN_H = 2;
+const LIVE_WAVE_MAX_H = 22;
+const LIVE_WAVE_FADE_BARS = 5;
+
+function liveWaveBarLevel(rms: number) {
+  if (!Number.isFinite(rms)) return 0;
+  const normalized = Math.max(0, Math.min(1, rms / LIVE_WAVE_FULL_RMS));
+  return Math.pow(normalized, 0.8);
+}
+
+function LiveWaveform({ active }: { active: boolean }) {
+  const stripRef = useRef<HTMLDivElement>(null);
+  const barRefs = useRef<Array<HTMLElement | null>>([]);
+  const waveRef = useRef({
+    bars: new Array<number>(LIVE_WAVE_SLOTS).fill(0),
+    accSum: 0,
+    accCount: 0,
+    scroll: 0,
+  });
+
+  useTauriEvent<{ active?: boolean; level?: number; peaks?: number[] }>(
+    EVT.indicatorWaveform,
+    (payload) => {
+      if (!payload?.active) return;
+      const peaks = Array.isArray(payload.peaks) ? payload.peaks : [];
+      const rms = peaks.length > 0
+        ? peaks.reduce((sum, value) => sum + (Number(value) || 0), 0) / peaks.length
+        : Number(payload.level) || 0;
+      const state = waveRef.current;
+      state.accSum += liveWaveBarLevel(rms);
+      state.accCount += 1;
+    },
+    active,
+    "main",
+  );
+
+  useEffect(() => {
+    const state = waveRef.current;
+    state.bars.fill(0);
+    state.accSum = 0;
+    state.accCount = 0;
+    state.scroll = 0;
+
+    const paint = () => {
+      const strip = stripRef.current;
+      if (strip) {
+        strip.style.transform = `translate3d(${-state.scroll * LIVE_WAVE_STEP_PX}px, 0, 0)`;
+      }
+      for (let i = 0; i < LIVE_WAVE_SLOTS; i += 1) {
+        const el = barRefs.current[i];
+        if (!el) continue;
+        const level = state.bars[i] ?? 0;
+        const height = Math.max(LIVE_WAVE_MIN_H, LIVE_WAVE_MIN_H + level * (LIVE_WAVE_MAX_H - LIVE_WAVE_MIN_H));
+        const pos = i - state.scroll + 1;
+        const fade = Math.max(0, Math.min(1, pos / LIVE_WAVE_FADE_BARS));
+        el.style.height = `${height.toFixed(1)}px`;
+        el.style.opacity = `${(0.35 + 0.65 * fade).toFixed(2)}`;
+      }
+    };
+
+    paint();
+    if (!active) return;
+
+    let raf = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+      last = now;
+      state.scroll += dt / LIVE_WAVE_BAR_S;
+      if (state.scroll >= 1) {
+        if (state.accCount === 0) {
+          state.scroll = 1;
+        } else {
+          const target = state.accSum / state.accCount;
+          state.accSum = 0;
+          state.accCount = 0;
+          const previous = state.bars[state.bars.length - 1] ?? 0;
+          const next = previous * LIVE_WAVE_NEIGHBOR_SMOOTH + target * (1 - LIVE_WAVE_NEIGHBOR_SMOOTH);
+          if (next < LIVE_WAVE_SILENT && state.bars.every((bar) => bar < LIVE_WAVE_SILENT)) {
+            state.scroll = 1;
+          } else {
+            state.bars.shift();
+            state.bars.push(next);
+            state.scroll = Math.min(0.999, state.scroll - 1);
+          }
+        }
+      }
+      paint();
+      raf = window.requestAnimationFrame(tick);
+    };
+    raf = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(raf);
+  }, [active]);
+
+  return (
+    <div className="fd-wave is-live">
+      <div className="fd-wave-clip">
+        <div ref={stripRef} className="fd-wave-strip">
+          {Array.from({ length: LIVE_WAVE_SLOTS }, (_, index) => (
+            <i
+              key={index}
+              ref={(node) => {
+                barRefs.current[index] = node;
+              }}
+            />
+          ))}
+        </div>
+      </div>
+    </div>
   );
 }
 
