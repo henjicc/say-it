@@ -92,6 +92,25 @@ export function llmModelShownByDefault(profile: ProviderProfile, model: LlmModel
 
 export const llmModelValue = (providerId: string, model: string) => JSON.stringify([providerId, model]);
 
+/** 当前已选的大模型或本地润色模型不在可选列表时，生成可读的兜底显示文案，避免漏出 JSON 编码。 */
+export function unavailableLlmLabel(
+  providerId: string,
+  model: string,
+  allProfiles: readonly ProviderProfile[],
+): string | undefined {
+  if (!providerId || providerId === "default") return undefined;
+  const profile = allProfiles.find((item) => item.id === providerId);
+  if (profile) {
+    if (profile.capabilities.includes("polish")) {
+      return `${profile.displayName}（已停用）`;
+    }
+    const modelName = model ? llmModelLabel(profile, model) : "";
+    return modelName ? `${profile.displayName} · ${modelName}（已停用）` : `${profile.displayName}（已停用）`;
+  }
+  if (providerId.startsWith("local-")) return "本地模型已停用";
+  return model ? `${model}（不可用）` : "模型不可用，请重新选择";
+}
+
 export function llmPrice(adapter: string, model: string) {
   const pricing = sdkPricing()?.llm[adapter]?.[model];
   return pricing && tokenPrice(pricing);

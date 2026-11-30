@@ -47,6 +47,7 @@ import { MeetingPanel } from "@/views/transcription/MeetingPanel";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
+import { notify, notifyError } from "@/store/useToastStore";
 import {
   useTranscriptionStore,
   type TranscriptionParams,
@@ -175,7 +176,6 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
     result,
     editorCues,
     saveMessage,
-    aiOptimizeError,
     summary,
     jobId,
     setSelectedFile,
@@ -197,7 +197,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
   const exportFile = async (format: ExportFormat) => {
     const cues = editorCues ?? [];
     if (output === "subtitles" && cues.length === 0) {
-      setRuntime({ saveMessage: "当前没有可导出的字幕。" });
+      notify("当前没有可导出的字幕");
       return;
     }
     try {
@@ -205,9 +205,9 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
         plainOverride: output === "text" && format === "txt" ? textResult : undefined,
       });
       if (!path) return;
-      setRuntime({ saveMessage: `已导出：${path}` });
+      notify(`已导出：${path}`);
     } catch (error) {
-      setRuntime({ saveMessage: `导出失败：${String(error)}` });
+      notifyError(`导出失败：${String(error)}`);
     }
   };
 
@@ -352,7 +352,6 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
               </>
             }
           />
-          {aiOptimizeError && <p className="px-0.5 text-xs text-[var(--color-err)]" role="alert">{aiOptimizeError}</p>}
           {saveMessage && <p className="px-0.5 text-xs text-[var(--color-fg-subtle)]" role="status">{saveMessage}</p>}
         </section>
       )}

@@ -3,6 +3,7 @@ import { create } from "zustand";
 import type { AudioPauseRange } from "@/components/transcription/subtitle-editor/waveform";
 import { DEFAULT_SUBTITLE_MAX_WIDTH, type EditableCue } from "@/features/transcription/subtitles";
 import { DEFAULT_FILE_ASR_MODEL } from "@/features/asr/modelOptions";
+import { notifyError } from "@/store/useToastStore";
 
 export interface SubtitleFormatOptions {
   smartFormat: boolean;
@@ -305,9 +306,7 @@ export function persistTranscriptionPrefs() {
       try {
         await cmd(CMD.updateAppSettings, { domain: "transcription", value: payload });
       } catch (error) {
-        useTranscriptionStore.getState().setRuntime({
-          saveMessage: `转写设置保存失败：${String(error)}`,
-        });
+        notifyError(`转写设置保存失败：${String(error)}`);
       }
     });
   }, PREFS_SAVE_DEBOUNCE_MS);

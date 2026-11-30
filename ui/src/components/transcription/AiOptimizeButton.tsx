@@ -8,6 +8,7 @@ import {
   FOLLOW_DEFAULT_LLM_OPTION,
   llmModelPickerOptions,
   llmModelValue,
+  unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
 import { useUsageIssue } from "@/features/models/usage";
 import {
@@ -61,7 +62,6 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const result = useTranscriptionStore((state) => state.result);
   const aiOptimizing = useTranscriptionStore((state) => state.aiOptimizing);
-  const setRuntime = useTranscriptionStore((state) => state.setRuntime);
   const { selectedValue, options, llmState } = useOnlineLlmOptions();
 
   const canAlign = hasWordTimestamps(result);
@@ -73,7 +73,6 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
       return;
     }
     if (!llmState.ready) {
-      setRuntime({ aiOptimizeError: llmState.issue });
       setPickerOpen(true);
       return;
     }
@@ -171,8 +170,10 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
 
 /** 专业模式与「用途」页共用的字幕 AI 优化模型行（只列在线大模型）。 */
 export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: string } = {}) {
+  const allProfiles = useProviderStore((state) => state.profiles);
   const aiOptimize = useTranscriptionStore((state) => state.aiOptimize);
   const { selectedValue, options } = useOnlineLlmOptions();
+  const fallbackLabel = unavailableLlmLabel(aiOptimize.providerId, aiOptimize.model, allProfiles);
   const issue = useUsageIssue(
     aiOptimize.providerId === "default" ? undefined : aiOptimize.providerId,
     true,
@@ -191,6 +192,7 @@ export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: s
           id="subtitle-ai-optimize-model"
           value={selectedValue}
           options={options}
+          fallbackLabel={fallbackLabel}
           panelLabel="选择字幕优化模型"
           onChange={handleModelSelection}
         />

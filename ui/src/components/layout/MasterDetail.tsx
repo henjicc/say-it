@@ -12,6 +12,7 @@ export function MasterDetail({
   list,
   listFooter,
   wide = false,
+  embedded = false,
   children,
 }: {
   title: React.ReactNode;
@@ -19,12 +20,13 @@ export function MasterDetail({
   list: React.ReactNode;
   listFooter?: React.ReactNode;
   wide?: boolean;
+  embedded?: boolean;
   children: React.ReactNode;
 }) {
   return (
     <div className="flex min-h-0 flex-1">
       <section className="flex w-[var(--list-col-w)] flex-none flex-col border-r border-[var(--color-line)] bg-[var(--color-bg)]">
-        <WindowDragStrip />
+        {!embedded && <WindowDragStrip />}
         <div className="flex min-h-0 flex-1 flex-col px-3 pt-5 pb-4">
           <div className="flex h-7 items-center justify-between gap-2 px-2">
             <h1 className="text-[14.5px] font-semibold tracking-tight text-[var(--color-fg)]">{title}</h1>
@@ -35,7 +37,7 @@ export function MasterDetail({
         </div>
       </section>
       <div className="flex min-w-0 flex-1 flex-col">
-        <WindowDragStrip />
+        {!embedded && <WindowDragStrip />}
         <main className="min-h-0 flex-1 overflow-y-auto px-10 pt-5 pb-10">
           <div className={cn("w-full", !wide && "mx-auto max-w-[var(--inspector-max-w)]")}>{children}</div>
         </main>

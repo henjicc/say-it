@@ -45,6 +45,7 @@ import {
   type TranscriptionResult,
 } from "@/store/useTranscriptionStore";
 import { llmModelLabel } from "@/features/models/recommendedLlmModels";
+import { notify, notifyError } from "@/store/useToastStore";
 import { useUiStore } from "@/store/useUiStore";
 
 type JobTarget = "transcribe" | "align";
@@ -120,18 +121,18 @@ export function applyLocalOptimizeToCurrentSubtitles(presetId?: SubtitleLocalPre
   const store = useTranscriptionStore.getState();
   const cues = store.editorCues;
   if (!cues || cues.length === 0) {
-    store.setRuntime({ saveMessage: "当前没有可优化的字幕。" });
+    notify("当前没有可优化的字幕");
     return false;
   }
 
   const userRules = useDictPrefs.getState().prefs.localRules;
   const rules = presetId ? resolveSubtitlePresetRules(presetId, userRules) : userRules;
   if (rules.every((rule) => !rule.enabled)) {
-    store.setRuntime({
-      saveMessage: presetId === "custom-find"
-        ? "暂无已启用的自定义替换规则，可在「管理本地规则」中添加。"
-        : "当前没有已启用的本地规则，可在「管理本地规则」中开启。",
-    });
+    notify(
+      presetId === "custom-find"
+        ? "暂无已启用的自定义替换规则，可在「管理本地规则」中添加"
+        : "当前没有已启用的本地规则，可在「管理本地规则」中开启",
+    );
     return false;
   }
 
@@ -141,7 +142,7 @@ export function applyLocalOptimizeToCurrentSubtitles(presetId?: SubtitleLocalPre
     : "本地优化";
 
   if (changedCount === 0) {
-    store.setRuntime({ aiOptimizeError: "", saveMessage: `${label}：未发现需要清理的内容` });
+    notify(`${label}：未发现需要清理的内容`);
     return false;
   }
 
@@ -152,8 +153,8 @@ export function applyLocalOptimizeToCurrentSubtitles(presetId?: SubtitleLocalPre
   store.setRuntime({
     aiOptimizeError: "",
     editorCues: next,
-    saveMessage: `${label}完成：${detail}（${undoHint}）`,
   });
+  notify(`${label}完成：${detail}（${undoHint}）`);
   return true;
 }
 
@@ -231,7 +232,8 @@ export function cancelSubtitleOptimize() {
   aiOptimizeRequestSeq += 1;
   const store = useTranscriptionStore.getState();
   if (store.aiOptimizing) {
-    store.setRuntime({ aiOptimizing: false, saveMessage: "已取消 AI 优化" });
+    store.setRuntime({ aiOptimizing: false });
+    notify("已取消 AI 优化");
   }
   void cmd(CMD.cancelSubtitleOptimize).catch(() => undefined);
 }
@@ -242,11 +244,11 @@ export async function optimizeCurrentSubtitles(): Promise<boolean> {
   const targetResult = store.result;
   const targetFilePath = store.selectedFile?.path ?? "";
   if (!targetResult) {
-    store.setRuntime({ aiOptimizeError: "请先完成录音转写后再执行 AI 优化。" });
+    notifyError("请先完成录音转写后再执行 AI 优化");
     return false;
   }
   if (!hasWordTimestamps(targetResult)) {
-    store.setRuntime({ aiOptimizeError: "当前转写结果不包含逐字时间戳，请切换带时间戳的识别模型。" });
+    notifyError("当前转写结果不包含逐字时间戳，请切换带时间戳的识别模型");
     return false;
   }
 
@@ -255,7 +257,6 @@ export async function optimizeCurrentSubtitles(): Promise<boolean> {
   store.setRuntime({
     aiOptimizing: true,
     aiOptimizeError: "",
-    saveMessage: "",
   });
 
   try {
@@ -272,7 +273,8 @@ export async function optimizeCurrentSubtitles(): Promise<boolean> {
       latest.aiOptimize,
     );
     if (!llmState.ready) {
-      latest.setRuntime({ aiOptimizing: false, aiOptimizeError: llmState.issue });
+      latest.setRuntime({ aiOptimizing: false, aiOptimizeError: "" });
+      notifyError(llmState.issue);
       return false;
     }
 
@@ -299,15 +301,16 @@ export async function optimizeCurrentSubtitles(): Promise<boolean> {
       aiOptimizing: false,
       aiOptimizeError: "",
       editorCues: editableFromOptimizedLines(lines),
-      saveMessage: isMacOS ? "AI 优化完成（⌘Z 可撤销）" : "AI 优化完成（Ctrl+Z 可撤销）",
     });
+    notify(isMacOS ? "AI 优化完成（⌘Z 可撤销）" : "AI 优化完成（Ctrl+Z 可撤销）");
     return true;
   } catch (error) {
     if (reqSeq !== aiOptimizeRequestSeq) return false;
     useTranscriptionStore.getState().setRuntime({
       aiOptimizing: false,
-      aiOptimizeError: `AI 优化失败：${String(error)}`,
+      aiOptimizeError: "",
     });
+    notifyError(`AI 优化失败：${String(error)}`);
     return false;
   }
 }

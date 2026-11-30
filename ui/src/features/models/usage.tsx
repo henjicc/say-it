@@ -64,6 +64,41 @@ export function useUsageIssue(
   capability?: ProviderCapability,
 ): React.ReactNode {
   const profile = useProviderStore((state) => state.profiles.find((item) => item.id === providerId));
+  if (providerId && providerId !== "default") {
+    if (profile && !profile.enabled) {
+      if (profile.capabilities.includes("polish")) {
+        return (
+          <span role="status" className="text-[var(--color-fg-subtle)]">
+            {profile.displayName}已关闭，请重新选择或
+            <button
+              type="button"
+              className="ml-1 text-[var(--color-accent-text)] hover:underline"
+              onClick={() => useUiStore.getState().openModels("local")}
+            >
+              前往启用
+            </button>
+          </span>
+        );
+      }
+      if (isManagedProvider(profile)) {
+        return <span role="status" className="text-[var(--color-fg-subtle)]">{profile.displayName} 已停用，请重新选择。</span>;
+      }
+    }
+    if (!profile && providerId.startsWith("local-")) {
+      return (
+        <span role="status" className="text-[var(--color-fg-subtle)]">
+          所选本地模型已卸载或未启用，请重新选择或
+          <button
+            type="button"
+            className="ml-1 text-[var(--color-accent-text)] hover:underline"
+            onClick={() => useUiStore.getState().openModels("local")}
+          >
+            管理本地模型
+          </button>
+        </span>
+      );
+    }
+  }
   if (!modelKnown) return <span role="status" className="text-[var(--color-err)]">这个模型已下线，请重新选择。</span>;
   if (!profile || !isManagedProvider(profile) || providerReady(profile, capability)) return null;
   const missingKey = (capability && providerSecretFields(profile, capability)[0]?.label) || "密钥";
