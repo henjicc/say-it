@@ -34,7 +34,7 @@ function readPreferredLayoutMode(): LayoutMode {
   } catch {
     /* noop */
   }
-  return "pro";
+  return "simple";
 }
 
 function persistLayoutMode(mode: LayoutMode) {
@@ -72,6 +72,9 @@ interface UiState {
   aboutOpen: boolean;
   openAbout: () => void;
   closeAbout: () => void;
+  proModeTipOpen: boolean;
+  showProModeTip: () => void;
+  dismissProModeTip: () => void;
   session: SessionStatus | null;
   setSession: (status: SessionStatus | null) => void;
 }
@@ -80,13 +83,13 @@ export const useUiStore = create<UiState>((set) => {
   const initialMode = readPreferredLayoutMode();
   return {
   view: "dictation",
-  setView: (view) => set({ view }),
+  setView: (view) => set((state) => ({ view, proModeTipOpen: view === "settings" ? false : state.proModeTipOpen })),
   layoutMode: initialMode,
   preferredLayoutMode: initialMode,
-  setLayoutMode: (layoutMode) => set({ layoutMode }),
+  setLayoutMode: (layoutMode) => set((state) => ({ layoutMode, proModeTipOpen: layoutMode === "pro" ? false : state.proModeTipOpen })),
   switchLayoutMode: (mode) => {
     persistLayoutMode(mode);
-    set({ preferredLayoutMode: mode, layoutMode: mode });
+    set({ preferredLayoutMode: mode, layoutMode: mode, proModeTipOpen: false });
   },
   dictationNode: "basics",
   setDictationNode: (dictationNode) => set({ dictationNode }),
@@ -112,6 +115,9 @@ export const useUiStore = create<UiState>((set) => {
   aboutOpen: false,
   openAbout: () => set({ aboutOpen: true }),
   closeAbout: () => set({ aboutOpen: false }),
+  proModeTipOpen: false,
+  showProModeTip: () => set({ proModeTipOpen: true }),
+  dismissProModeTip: () => set({ proModeTipOpen: false }),
   session: null,
   setSession: (session) => set({ session }),
   };

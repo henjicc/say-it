@@ -56,10 +56,12 @@ export function OnboardingWizard({
   open,
   required,
   onClose,
+  onComplete,
 }: {
   open: boolean;
   required: boolean;
   onClose: () => void;
+  onComplete?: () => void;
 }) {
   const [step, setStep] = useState(0);
   const hardware = useHardware();
@@ -180,6 +182,7 @@ export function OnboardingWizard({
       try {
         // 必须落盘后再关闭，避免重启后又弹出引导。
         await cmd(CMD.completeOnboarding);
+        onComplete?.();
         onClose();
       } catch (reason) {
         setError(`保存引导状态失败：${String(reason)}`);

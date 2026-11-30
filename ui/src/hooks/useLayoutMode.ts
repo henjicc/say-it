@@ -6,7 +6,7 @@ export const SIMPLE_BELOW = 720;
 /** 窗口宽度达到该值后恢复用户偏好的模式；与 SIMPLE_BELOW 之间的缓冲避免拖动边缘时来回切换。 */
 export const PRO_FROM = 800;
 
-export function nextLayoutMode(current: LayoutMode, width: number, preferred: LayoutMode = "pro"): LayoutMode {
+export function nextLayoutMode(current: LayoutMode, width: number, preferred: LayoutMode = "simple"): LayoutMode {
   if (width < SIMPLE_BELOW) return "simple";
   if (width >= PRO_FROM) return preferred;
   return current;
