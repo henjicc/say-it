@@ -32,12 +32,20 @@ const MICRO_PAUSE_GAP_MS = 120;
 const MIN_CUE_MS = 300;
 const STRONG_PUNCT_RE = /[。！？!?;；]$/;
 const SOFT_PUNCT_RE = /[，,、：:]$/;
+const CLAUSE_SPLIT_PUNCT_RE = /[，,。！？!?;；：:]$/;
 const TRAILING_SOFT_PUNCT_RE = /[，,。．、；;]+$/;
 const CJK_CHAR_RE = /[\u3400-\u9fff\uF900-\uFAFF]/;
 const LATIN_OR_DIGIT_RE = /[A-Za-z0-9]/;
 const SPOKEN_PARTICLE_END_RE = /[啊呢吧嘛呀啦哦哟哈呗]$/;
-const CLAUSE_START_RE = /^(?:所以|但是|不过|而且|然后|接着|另外|其实|比如|于是|因为|如果|虽然|只要|甚至|并且|或者|要么|那就|就能|就可以|分享|切换|打开|生成|完成)/;
-const DANGLING_END_RE = /(?:[的地得着过在从把被向对和与及或但而且还也都就才更最很太不没别将会能想来去跑做写看听使用拿找开关切换点按]|一个|这个|那个|这种|那种|这么|那么|这些|那些|什么|怎么|为什么|同时|直接|非常|完全|免费|无广|可以|需要|正在|已经|打算|准备|开始|继续|经常|特别|比较|有点|一直)$/;
+const CLAUSE_START_RE = /^(?:所以|但是|不过|而且|然后|接着|另外|其实|比如|于是|因为|如果|虽然|只要|甚至|并且|或者|要么|还有|以及|同时|一边|那就|就能|就可以|可以直接|用来|分享|切换|打开|生成|完成|来进行|来完成|来设计)/;
+/** 仅当左侧最后一个分词本身就是单字时才视为悬挂词尾，避免误伤「清单」「大小」等多字词的尾字。 */
+const DANGLING_SINGLE_WORD_RE = /^[的地得着过在从把被向对和与及或但而且还也都就才给叫让使更最很太不没别将会能想来去跑做写看听使用拿找开关点按无非未超全半单双多纯零免防反新老大小每各某该其此这那]$/;
+const DANGLING_PHRASE_END_RE = /(?:还有|以及|或者|并且|而且|但是|不过|所以|因为|如果|虽然|只要|即使|甚至|于是|另外|接着|然后|一边|一面|一方面|同时|不仅|不但|要么|与其|能够|可以|需要|必须|应该|打算|准备|开始|继续|正在|已经|一直|经常|特别|非常|完全|直接|比较|有点|尽量|用来|独立|快速|自动|彻底|这个|那个|这种|那种|这么|那么|这些|那些|什么|怎么|为什么|每个|各种|整套|整个|所有|一些|一项项|切换)$/;
+const QUANTIFIER_END_RE = /(?:一个|一台|一份|一套|一种|一场|一段|一条|一张|一次)$/;
+const QUANTIFIER_START_RE = /^(?:一个|一台|一份|一套|一种|这么一个|这么一台)/;
+const LONG_MODIFIER_RIGHT_RE = /^[\u4e00-\u9fffA-Za-z0-9]{2,8}的/;
+const SHORT_ORPHAN_MODIFIER_RIGHT_RE = /^[\u4e00-\u9fff]{1,3}的/;
+const STRUCTURAL_RIGHT_RE = /^[的地得着过了吗呢吧啊嘛呀啦里]/;
 const MODIFIER_HEAD_RE = /[的地得][\u4e00-\u9fff]{1,3}$/;
 const DEPENDENT_RIGHT_RE = /^(?:工具|软件|系统|平台|方案|界面|文档|测试|功能|模式|流程|应用|程序|文件|音频|视频|字幕|模型|服务|设计|开发|手机|电脑|平板|工作台|项目|文件夹|代码|资料|转换|的时候|之后|之前|以后|以前|里面|上面|下面|旁边|的话|一样|左右|一下|一点)/;
 
@@ -56,6 +64,17 @@ function computeWordBoundaries(text: string): Set<number> {
   return boundaries;
 }
 
+function lastWordOf(text: string): string {
+  if (!text) return "";
+  if (!zhWordSegmenter) return text[text.length - 1] || "";
+  let last = "";
+  for (const segment of zhWordSegmenter.segment(text)) {
+    const trimmed = segment.segment.trim();
+    if (trimmed) last = trimmed;
+  }
+  return last;
+}
+
 /** 评估在 left / right 之间断句的语言学代价（越低越适合断句）。 */
 function linguisticBreakCost(left: string, right: string, onWordBoundary: boolean): number {
   const trimmedLeft = left.trimEnd();
@@ -69,8 +88,20 @@ function linguisticBreakCost(left: string, right: string, onWordBoundary: boolea
   if (SOFT_PUNCT_RE.test(trimmedLeft)) return cost - 78;
 
   if (SPOKEN_PARTICLE_END_RE.test(trimmedLeft)) cost -= 46;
-  if (CLAUSE_START_RE.test(trimmedRight)) cost -= 32;
-  if (DANGLING_END_RE.test(trimmedLeft)) cost += 68;
+  if (CLAUSE_START_RE.test(trimmedRight)) cost -= 38;
+  if (/[是为做用有成]$/.test(trimmedLeft) && QUANTIFIER_START_RE.test(trimmedRight)) {
+    cost -= 18;
+  }
+  if (STRUCTURAL_RIGHT_RE.test(trimmedRight)) cost += 90;
+  if (DANGLING_SINGLE_WORD_RE.test(lastWordOf(trimmedLeft))) cost += 85;
+  if (DANGLING_PHRASE_END_RE.test(trimmedLeft)) cost += 75;
+  if (QUANTIFIER_END_RE.test(trimmedLeft)) {
+    // 动宾+数量词后若接长「……的……」定语链，允许在其后换行，避免被迫腰斩定语内部；紧接短名词时则保持不拆
+    cost += LONG_MODIFIER_RIGHT_RE.test(trimmedRight) ? 10 : 72;
+  }
+  if (SHORT_ORPHAN_MODIFIER_RIGHT_RE.test(trimmedRight) && !QUANTIFIER_END_RE.test(trimmedLeft)) {
+    cost += 42;
+  }
   if (DEPENDENT_RIGHT_RE.test(trimmedRight)) cost += 58;
   if (MODIFIER_HEAD_RE.test(trimmedLeft) && DEPENDENT_RIGHT_RE.test(trimmedRight)) cost += 85;
   return cost;
@@ -125,10 +156,15 @@ const KNOWN_TERM_CASING: Readonly<Record<string, string>> = {
   ipad: "iPad",
   chatgpt: "ChatGPT",
   openai: "OpenAI",
+  codex: "Codex",
   claude: "Claude",
+  cursor: "Cursor",
   github: "GitHub",
   gitlab: "GitLab",
   vscode: "VS Code",
+  xcode: "Xcode",
+  docker: "Docker",
+  ffmpeg: "FFmpeg",
   figma: "Figma",
   typescript: "TypeScript",
   javascript: "JavaScript",
@@ -172,6 +208,7 @@ const KNOWN_TERM_CASING: Readonly<Record<string, string>> = {
   windows: "Windows",
   linux: "Linux",
   android: "Android",
+  ok: "OK",
 };
 
 function escapeRegExp(text: string) {
@@ -524,14 +561,88 @@ function splitWords(
   return cues;
 }
 
-function cuesFromSentence(sentence: TranscriptionSentence, maxWidth: number) {
+interface DraftCue extends Omit<SubtitleCue, "index"> {
+  /** 是否来自超长分句的二次拆行；拆行片段不与相邻完整分句跨逗号拼接，防止偷拼下一句开头。 */
+  fromSplit?: boolean;
+}
+
+/** 先按分句标点（逗号、句号、问号、感叹号、分号、冒号）把长句切成自然分句，再仅对超宽分句做动态规划断行。 */
+function splitWordClauses(
+  words: TranscriptionWord[],
+  sentenceText?: string,
+  spans?: AnchoredSpan[] | null,
+): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let start = 0;
+  for (let i = 0; i < words.length; i += 1) {
+    const token = sliceChunkText(words, i, i, sentenceText, spans);
+    if (CLAUSE_SPLIT_PUNCT_RE.test(token)) {
+      ranges.push([start, i]);
+      start = i + 1;
+    }
+  }
+  if (start < words.length) {
+    ranges.push([start, words.length - 1]);
+  }
+  return ranges;
+}
+
+/**
+ * 把多字纯中文 BPE token（如「单一」「是一个」）按字符数线性拆成单字时间片，
+ * 让断句能看见被 BPE 跨词合并遮住的真实中文词边界（如「清单 | 一边」「像是 | 一个」）。
+ * 英文/数字/混排 token 保持原样，且保留原 token 之间的真实停顿间隔与末尾标点。
+ */
+function expandCjkTokens(words: TranscriptionWord[]): TranscriptionWord[] {
+  const expanded: TranscriptionWord[] = [];
+  for (const word of words) {
+    const raw = word.text || "";
+    const trimmed = raw.trim();
+    const chars = Array.from(trimmed);
+    const allCjk = chars.length > 1 && chars.every((ch) => CJK_CHAR_RE.test(ch));
+    if (!allCjk) {
+      expanded.push(word);
+      continue;
+    }
+    const begin = Math.max(0, Number(word.beginTime) || 0);
+    const end = Math.max(begin, Number(word.endTime) || begin);
+    const span = end - begin;
+    for (let i = 0; i < chars.length; i += 1) {
+      const charBegin = Math.round(begin + (span * i) / chars.length);
+      const charEnd = Math.round(begin + (span * (i + 1)) / chars.length);
+      expanded.push({
+        beginTime: charBegin,
+        endTime: charEnd,
+        text: chars[i],
+        punctuation: i === chars.length - 1 ? word.punctuation : undefined,
+      });
+    }
+  }
+  return expanded;
+}
+
+function cuesFromSentence(sentence: TranscriptionSentence, maxWidth: number): DraftCue[] {
   const base = sentenceCue(sentence);
   if (!base) return [];
   if (textWidth(base.text) <= maxWidth) return [base];
-  const words = sentence.words.filter((word) => word.text && word.beginTime !== undefined && word.endTime !== undefined);
-  if (words.length === 0) return [base];
+  const rawWords = sentence.words.filter((word) => word.text && word.beginTime !== undefined && word.endTime !== undefined);
+  if (rawWords.length === 0) return [base];
+  const words = expandCjkTokens(rawWords);
   const spans = anchorWordSpans(sentence.text, words);
-  return splitWords(words, 0, words.length - 1, maxWidth, base.speakerId, sentence.text, spans);
+  const clauses = splitWordClauses(words, sentence.text, spans);
+  const cues: DraftCue[] = [];
+  for (const [clauseStart, clauseEnd] of clauses) {
+    const clauseText = sliceChunkText(words, clauseStart, clauseEnd, sentence.text, spans);
+    if (textWidth(clauseText) <= maxWidth) {
+      const cue = cueFromWords(words, clauseStart, clauseEnd, base.speakerId, sentence.text, spans);
+      if (cue) cues.push(cue);
+      continue;
+    }
+    const parts = splitWords(words, clauseStart, clauseEnd, maxWidth, base.speakerId, sentence.text, spans);
+    for (const part of parts) {
+      cues.push({ ...part, fromSplit: parts.length > 1 });
+    }
+  }
+  return cues;
 }
 
 function joinMergedCueTexts(left: string, right: string) {
@@ -542,11 +653,22 @@ function joinMergedCueTexts(left: string, right: string) {
     : `${left}${right}`;
 }
 
-function canMerge(a: Omit<SubtitleCue, "index">, b: Omit<SubtitleCue, "index">, maxWidth: number, mergeGapMs: number) {
+function canMerge(a: DraftCue, b: DraftCue, maxWidth: number, mergeGapMs: number) {
   if (a.speakerId !== b.speakerId) return false;
   if (b.beginMs - a.endMs > mergeGapMs) return false;
-  if (/[。！？!?]$/.test(a.text.trim())) return false;
-  return textWidth(joinMergedCueTexts(a.text, b.text)) <= maxWidth;
+  const trimmedA = a.text.trim();
+  if (STRONG_PUNCT_RE.test(trimmedA)) return false;
+  if (a.fromSplit) return false;
+  const widthA = textWidth(trimmedA);
+  // 超长分句拆出的首段只允许吸收前一个极短叹词/过渡词（如「哎，」），不与完整前句跨逗号拼接
+  if (b.fromSplit && widthA > 4) return false;
+  const widthB = textWidth(b.text.trim());
+  const combinedWidth = textWidth(joinMergedCueTexts(a.text, b.text));
+  if (combinedWidth > maxWidth) return false;
+  if (SOFT_PUNCT_RE.test(trimmedA) && widthA > 7 && widthB > 7 && combinedWidth > maxWidth * 0.78) {
+    return false;
+  }
+  return true;
 }
 
 function normalizeTimeline<T extends Omit<SubtitleCue, "index">>(cues: T[]) {
@@ -581,26 +703,27 @@ export function buildCues(result: TranscriptionResult | null, options: BuildCueO
 
   const raw = transcript.sentences.flatMap((sentence) => cuesFromSentence(sentence, maxWidth));
 
-  const merged: Omit<SubtitleCue, "index">[] = [];
+  const merged: DraftCue[] = [];
   for (const cue of raw) {
     const previous = merged[merged.length - 1];
     if (previous && canMerge(previous, cue, maxWidth, mergeGapMs)) {
       previous.endMs = Math.max(previous.endMs, cue.endMs);
       previous.text = joinMergedCueTexts(previous.text, cue.text);
+      previous.fromSplit = previous.fromSplit || cue.fromSplit;
     } else {
       merged.push({ ...cue });
     }
   }
 
-  const formatted = smartFormat
-    ? merged.map((cue) => ({
-        ...cue,
-        text: formatTypography(cue.text, {
+  const formatted: Omit<SubtitleCue, "index">[] = merged.map(({ fromSplit: _fromSplit, ...cue }) => ({
+    ...cue,
+    text: smartFormat
+      ? formatTypography(cue.text, {
           stripTrailingPunctuation,
           customTerms: options.customTerms,
-        }),
-      }))
-    : merged;
+        })
+      : cue.text,
+  }));
 
   return normalizeTimeline(formatted);
 }
