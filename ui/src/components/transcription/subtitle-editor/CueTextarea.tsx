@@ -7,12 +7,14 @@ export function CueTextarea({
   onFocus,
   onBlur,
   textareaRef,
+  className,
 }: {
   value: string;
   onChange: (text: string) => void;
   onFocus?: () => void;
   onBlur?: () => void;
   textareaRef?: (node: HTMLTextAreaElement | null) => void;
+  className?: string;
 }) {
   const localRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
@@ -35,9 +37,10 @@ export function CueTextarea({
       onBlur={onBlur}
       placeholder="（空字幕）"
       className={cn(
-        "mt-1.5 w-full resize-none overflow-hidden rounded-[var(--radius-sm)] border border-transparent bg-transparent px-2 py-1 text-sm leading-6",
+        "block w-full resize-none overflow-hidden rounded-[var(--radius-sm)] border border-transparent bg-transparent px-2 py-1 text-sm leading-6",
         "text-[var(--color-fg-muted)] transition-colors duration-[var(--dur-fast)] placeholder:text-[var(--color-fg-faint)]",
         "hover:border-[var(--color-line)] focus:border-[var(--accent-ring)] focus:bg-[var(--color-surface)] focus:outline-none",
+        className,
       )}
     />
   );

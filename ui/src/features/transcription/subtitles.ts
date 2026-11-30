@@ -28,11 +28,84 @@ export interface BuildCueOptions {
 export const DEFAULT_SUBTITLE_MAX_WIDTH = 22;
 const DEFAULT_MERGE_GAP_MS = 400;
 const PAUSE_SPLIT_GAP_MS = 280;
+const MICRO_PAUSE_GAP_MS = 120;
 const MIN_CUE_MS = 300;
-const PUNCTUATION_RE = /[，。！？；：、,.!?;:]$/;
+const STRONG_PUNCT_RE = /[。！？!?;；]$/;
+const SOFT_PUNCT_RE = /[，,、：:]$/;
 const TRAILING_SOFT_PUNCT_RE = /[，,。．、；;]+$/;
 const CJK_CHAR_RE = /[\u3400-\u9fff\uF900-\uFAFF]/;
 const LATIN_OR_DIGIT_RE = /[A-Za-z0-9]/;
+const SPOKEN_PARTICLE_END_RE = /[啊呢吧嘛呀啦哦哟哈呗]$/;
+const CLAUSE_START_RE = /^(?:所以|但是|不过|而且|然后|接着|另外|其实|比如|于是|因为|如果|虽然|只要|甚至|并且|或者|要么|那就|就能|就可以|分享|切换|打开|生成|完成)/;
+const DANGLING_END_RE = /(?:[的地得着过在从把被向对和与及或但而且还也都就才更最很太不没别将会能想来去跑做写看听使用拿找开关切换点按]|一个|这个|那个|这种|那种|这么|那么|这些|那些|什么|怎么|为什么|同时|直接|非常|完全|免费|无广|可以|需要|正在|已经|打算|准备|开始|继续|经常|特别|比较|有点|一直)$/;
+const MODIFIER_HEAD_RE = /[的地得][\u4e00-\u9fff]{1,3}$/;
+const DEPENDENT_RIGHT_RE = /^(?:工具|软件|系统|平台|方案|界面|文档|测试|功能|模式|流程|应用|程序|文件|音频|视频|字幕|模型|服务|设计|开发|手机|电脑|平板|工作台|项目|文件夹|代码|资料|转换|的时候|之后|之前|以后|以前|里面|上面|下面|旁边|的话|一样|左右|一下|一点)/;
+
+const zhWordSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("zh-CN", { granularity: "word" })
+    : null;
+
+function computeWordBoundaries(text: string): Set<number> {
+  const boundaries = new Set<number>([0, text.length]);
+  if (!zhWordSegmenter) return boundaries;
+  for (const segment of zhWordSegmenter.segment(text)) {
+    boundaries.add(segment.index);
+    boundaries.add(segment.index + segment.segment.length);
+  }
+  return boundaries;
+}
+
+/** 评估在 left / right 之间断句的语言学代价（越低越适合断句）。 */
+function linguisticBreakCost(left: string, right: string, onWordBoundary: boolean): number {
+  const trimmedLeft = left.trimEnd();
+  const trimmedRight = right.trimStart();
+  if (!trimmedLeft || !trimmedRight) return 200;
+
+  let cost = 0;
+  if (!onWordBoundary) cost += 120;
+
+  if (STRONG_PUNCT_RE.test(trimmedLeft)) return cost - 95;
+  if (SOFT_PUNCT_RE.test(trimmedLeft)) return cost - 78;
+
+  if (SPOKEN_PARTICLE_END_RE.test(trimmedLeft)) cost -= 46;
+  if (CLAUSE_START_RE.test(trimmedRight)) cost -= 32;
+  if (DANGLING_END_RE.test(trimmedLeft)) cost += 68;
+  if (DEPENDENT_RIGHT_RE.test(trimmedRight)) cost += 58;
+  if (MODIFIER_HEAD_RE.test(trimmedLeft) && DEPENDENT_RIGHT_RE.test(trimmedRight)) cost += 85;
+  return cost;
+}
+
+/** 为单条字幕寻找靠近 targetRatio（0~1）的最合理中文/英文词边界拆分字符位置。 */
+export function findBestSplitOffset(text: string, targetRatio = 0.5): number {
+  const trimmed = text.trim();
+  if (trimmed.length <= 1) return trimmed.length;
+  const boundaries = computeWordBoundaries(trimmed);
+  const clampedRatio = Math.max(0.15, Math.min(0.85, targetRatio));
+  const targetPos = trimmed.length * clampedRatio;
+
+  let bestPos = Math.max(1, Math.min(trimmed.length - 1, Math.round(targetPos)));
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (let i = 1; i < trimmed.length; i += 1) {
+    const prev = trimmed[i - 1];
+    const next = trimmed[i];
+    if (LATIN_OR_DIGIT_RE.test(prev) && LATIN_OR_DIGIT_RE.test(next)) continue;
+
+    const left = trimmed.slice(0, i);
+    const right = trimmed.slice(i);
+    if (!left.trim() || !right.trim()) continue;
+
+    const onBoundary = boundaries.has(i) || /\s/.test(prev) || /\s/.test(next);
+    const distancePenalty = (Math.abs(i - targetPos) / Math.max(4, trimmed.length)) * 90;
+    const score = linguisticBreakCost(left, right, onBoundary) + distancePenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestPos = i;
+    }
+  }
+  return bestPos;
+}
 
 /** 常见软件/科技专有名词标准大小写映射（按完整英文词边界匹配，避免误伤普通单词）。 */
 const KNOWN_TERM_CASING: Readonly<Record<string, string>> = {
@@ -327,6 +400,23 @@ function cueFromWords(
   };
 }
 
+function acousticBreakBonus(words: TranscriptionWord[], index: number): number {
+  const gap = Math.max(0, (Number(words[index + 1]?.beginTime) || 0) - (Number(words[index]?.endTime) || 0));
+  if (gap >= PAUSE_SPLIT_GAP_MS) {
+    return -58 - Math.min(34, (gap - PAUSE_SPLIT_GAP_MS) / 15);
+  }
+  if (gap >= MICRO_PAUSE_GAP_MS) {
+    return -28 - (gap - MICRO_PAUSE_GAP_MS) / 8;
+  }
+  if (gap >= 40) return -8;
+  return 0;
+}
+
+/**
+ * 全局动态规划字幕断句：
+ * 综合标点、真实语音停顿、Intl.Segmenter 中英文词边界、口语语气词/修饰语防拆规则与行长均衡度，
+ * 彻底避免无停顿时硬塞满上限导致的词语/短语拦腰截断（如「格式 | 转换工具」「同时跑 | 代码」）。
+ */
 function splitWords(
   words: TranscriptionWord[],
   beginIndex: number,
@@ -344,75 +434,94 @@ function splitWords(
     return cue ? [cue] : [];
   }
 
-  // 如果整段能拆成均匀的两行，优先靠近中点附近断句，避免留下 2~3 字孤立短尾行
-  const idealTarget = fullWidth <= maxWidth * 1.8 ? fullWidth / 2 : maxWidth * 0.85;
+  const count = endIndex - beginIndex + 1;
+  const wordBoundaries = computeWordBoundaries(sentenceText && spans ? sentenceText : fullText);
+  const lineEstimate = Math.max(2, Math.ceil(fullWidth / maxWidth));
+  const idealWidth =
+    fullWidth <= maxWidth * 1.85
+      ? fullWidth / 2
+      : Math.min(maxWidth * 0.82, fullWidth / lineEstimate);
 
-  let bestPunctuation = -1;
-  let bestPunctuationScore = Number.POSITIVE_INFINITY;
-  for (let i = beginIndex; i < endIndex; i += 1) {
-    if (isInsideLatinWord(words, i, sentenceText, spans)) continue;
-    const leftText = sliceChunkText(words, beginIndex, i, sentenceText, spans);
-    const width = textWidth(leftText);
-    if (width > maxWidth) break;
-    if (!PUNCTUATION_RE.test(leftText)) continue;
-    const score = Math.abs(width - idealTarget);
-    if (score < bestPunctuationScore) {
-      bestPunctuation = i;
-      bestPunctuationScore = score;
+  // 预计算每个词边界的切分代价（基于中英文词边界、标点、停顿与口语结构）
+  const breakCost = new Array<number>(count).fill(0);
+  for (let offset = 0; offset < count - 1; offset += 1) {
+    const idx = beginIndex + offset;
+    if (isInsideLatinWord(words, idx, sentenceText, spans)) {
+      breakCost[offset] = Number.POSITIVE_INFINITY;
+      continue;
     }
+    const leftSampleStart = Math.max(beginIndex, idx - 5);
+    const rightSampleEnd = Math.min(endIndex, idx + 5);
+    const leftSample = sliceChunkText(words, leftSampleStart, idx, sentenceText, spans);
+    const rightSample = sliceChunkText(words, idx + 1, rightSampleEnd, sentenceText, spans);
+
+    let onWordBoundary = true;
+    if (sentenceText && spans && spans[idx] && spans[idx + 1]) {
+      const boundaryPos = spans[idx].spanEnd;
+      const nextStart = spans[idx + 1].charStart;
+      onWordBoundary =
+        boundaryPos !== nextStart ||
+        wordBoundaries.has(boundaryPos) ||
+        /\s/.test(sentenceText[boundaryPos] || "");
+    } else {
+      const prefix = sliceChunkText(words, beginIndex, idx, sentenceText, spans);
+      onWordBoundary = wordBoundaries.has(prefix.length);
+    }
+
+    breakCost[offset] =
+      linguisticBreakCost(leftSample, rightSample, onWordBoundary) +
+      acousticBreakBonus(words, idx);
   }
 
-  let splitIndex = bestPunctuation;
+  // dp[i] = 将 words[beginIndex + i .. endIndex] 拆成若干字幕行的最小总代价
+  const dp = new Array<number>(count + 1).fill(Number.POSITIVE_INFINITY);
+  const nextBreak = new Array<number>(count + 1).fill(count);
+  dp[count] = 0;
 
-  // 其次优先选明显停顿间隙（>= 280ms）
-  if (splitIndex < 0) {
-    let bestPause = -1;
-    let bestPauseScore = Number.NEGATIVE_INFINITY;
-    for (let i = beginIndex; i < endIndex; i += 1) {
-      if (isInsideLatinWord(words, i, sentenceText, spans)) continue;
-      const leftText = sliceChunkText(words, beginIndex, i, sentenceText, spans);
-      const width = textWidth(leftText);
-      if (width > maxWidth) break;
-      const gap = Math.max(0, (Number(words[i + 1]?.beginTime) || 0) - (Number(words[i]?.endTime) || 0));
-      if (gap < PAUSE_SPLIT_GAP_MS) continue;
-      const score = gap - Math.abs(width - idealTarget) * 18;
-      if (score > bestPauseScore) {
-        bestPauseScore = score;
-        bestPause = i;
+  for (let start = count - 1; start >= 0; start -= 1) {
+    for (let end = start; end < count; end += 1) {
+      const text = sliceChunkText(words, beginIndex + start, beginIndex + end, sentenceText, spans);
+      const width = textWidth(text);
+      if (end > start && width > maxWidth) break;
+
+      const isLast = end === count - 1;
+      const boundaryPenalty = isLast ? 0 : breakCost[end];
+      if (!Number.isFinite(boundaryPenalty)) continue;
+
+      let lineCost = 45;
+      if (width < 4 && !STRONG_PUNCT_RE.test(text)) {
+        lineCost += 58;
+      } else if (width < 6 && isLast && count > 6 && !STRONG_PUNCT_RE.test(text)) {
+        lineCost += 24;
+      }
+      const balancePenalty = ((width - idealWidth) / maxWidth) ** 2 * 44;
+
+      const total = lineCost + balancePenalty + boundaryPenalty + dp[end + 1];
+      if (total < dp[start]) {
+        dp[start] = total;
+        nextBreak[start] = end + 1;
       }
     }
-    splitIndex = bestPause;
-  }
 
-  // 再退回到最大停顿处，仍绝不劈开英文单词
-  if (splitIndex < 0) {
-    let bestGap = -1;
-    for (let i = beginIndex; i < endIndex; i += 1) {
-      if (isInsideLatinWord(words, i, sentenceText, spans)) continue;
-      const leftText = sliceChunkText(words, beginIndex, i, sentenceText, spans);
-      if (textWidth(leftText) > maxWidth) break;
-      const gap = Math.max(0, (Number(words[i + 1]?.beginTime) || 0) - (Number(words[i]?.endTime) || 0));
-      if (gap >= bestGap) {
-        bestGap = gap;
-        splitIndex = i;
+    // 极端保护：单个超长词或全被英文边界锁死时，强制推进至少 1 个词防止死循环
+    if (!Number.isFinite(dp[start])) {
+      let fallbackEnd = start;
+      while (fallbackEnd < count - 1 && isInsideLatinWord(words, beginIndex + fallbackEnd, sentenceText, spans)) {
+        fallbackEnd += 1;
       }
+      dp[start] = 1000 + dp[fallbackEnd + 1];
+      nextBreak[start] = fallbackEnd + 1;
     }
   }
 
-  if (splitIndex < beginIndex) {
-    splitIndex = beginIndex;
-    for (let i = beginIndex; i < endIndex; i += 1) {
-      if (isInsideLatinWord(words, i, sentenceText, spans)) continue;
-      const leftText = sliceChunkText(words, beginIndex, i, sentenceText, spans);
-      if (textWidth(leftText) > maxWidth) break;
-      splitIndex = i;
-    }
+  const cues: Omit<SubtitleCue, "index">[] = [];
+  for (let cursor = 0; cursor < count; ) {
+    const next = Math.max(cursor + 1, nextBreak[cursor]);
+    const cue = cueFromWords(words, beginIndex + cursor, beginIndex + next - 1, speakerId, sentenceText, spans);
+    if (cue) cues.push(cue);
+    cursor = next;
   }
-
-  return [
-    ...splitWords(words, beginIndex, splitIndex, maxWidth, speakerId, sentenceText, spans),
-    ...splitWords(words, splitIndex + 1, endIndex, maxWidth, speakerId, sentenceText, spans),
-  ];
+  return cues;
 }
 
 function cuesFromSentence(sentence: TranscriptionSentence, maxWidth: number) {

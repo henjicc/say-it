@@ -277,6 +277,20 @@ body {
   font-size: 13px;
   line-height: 1.45;
   overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="button"]):not([type="submit"]),
+textarea,
+[contenteditable="true"],
+.select-text,
+pre,
+code {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
 }
 
 [data-system-glass="true"] body {
