@@ -334,7 +334,6 @@ export function SimpleSettings() {
         onClose={() => setEditingProvider(null)}
         title={activeEditingProvider?.displayName ?? "服务配置"}
         className="max-w-2xl"
-        bodyClassName="max-h-[72vh] overflow-y-auto px-6 py-4"
       >
         {activeEditingProvider && <ProviderPanel key={activeEditingProvider.id} profile={activeEditingProvider} />}
       </Modal>
@@ -344,7 +343,6 @@ export function SimpleSettings() {
         onClose={() => setLocalModelsOpen(false)}
         title="本地模型"
         className="max-w-2xl"
-        bodyClassName="max-h-[72vh] overflow-y-auto px-6 py-4"
       >
         <LocalModelsPanel />
       </Modal>
@@ -354,7 +352,6 @@ export function SimpleSettings() {
         onClose={() => setCueModalOpen(false)}
         title="音频与提示音设置"
         className="max-w-2xl"
-        bodyClassName="max-h-[72vh] overflow-y-auto px-6 py-4"
       >
         <SettingsMicCuePanel />
       </Modal>
@@ -366,6 +363,7 @@ export function SimpleSettings() {
           void refreshSetup();
         }}
         title="环境状态"
+        padded={false}
         className="max-w-xl"
         bodyClassName="py-1"
       >

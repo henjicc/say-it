@@ -233,6 +233,7 @@ export function SceneAppsModal({
       open={open}
       onClose={onClose}
       title="软件场景名单"
+      padded={false}
       className="h-[80vh] w-[80vw] max-w-[820px]"
       bodyClassName="flex flex-col overflow-hidden"
     >
@@ -339,7 +340,7 @@ export function SceneAppsModal({
       )}
 
       {/* 两列拖拽归类（开发 | 聊天）；未命中的软件均自动归入通用 */}
-      <div className="grid min-h-0 flex-1 grid-cols-2 gap-4 overflow-hidden p-4">
+      <div className="grid min-h-0 flex-1 grid-cols-2 gap-4 overflow-hidden px-5 py-4">
         {MANAGED_COLUMNS.map((col) => {
           const list = items.filter((item) => {
             if (item.group !== col.key) return false;

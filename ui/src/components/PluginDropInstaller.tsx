@@ -171,110 +171,108 @@ export function PluginDropInstaller() {
           title={trustReason ? "确认插件来源" : "安装插件"}
           showCloseButton={false}
           className="max-w-[460px]"
+          footer={
+            installState.status === "error" ? (
+              <>
+                <Button size="sm" onClick={close}>关闭</Button>
+                <Button size="sm" variant="primary" autoFocus onClick={() => void install(installState.allowUntrusted)}>重新安装</Button>
+              </>
+            ) : previewError ? (
+              <Button size="sm" autoFocus onClick={close}>关闭</Button>
+            ) : installing ? (
+              <Button size="sm" variant="primary" disabled>
+                <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                正在安装
+              </Button>
+            ) : (
+              <>
+                <Button size="sm" autoFocus onClick={close}>取消</Button>
+                {preview && (
+                  <Button size="sm" variant={trustReason ? "danger" : "primary"} onClick={() => void install(Boolean(trustReason))}>
+                    {trustReason ? "信任并安装" : installLabel}
+                  </Button>
+                )}
+              </>
+            )
+          }
         >
-          <div className="p-5">
-            {installState.status === "error" ? (
-              <div role="alert">
-                <div className="flex items-start gap-3">
-                  <CircleX className="mt-0.5 h-8 w-8 flex-none text-[var(--color-err)]" aria-hidden />
-                  <div className="min-w-0">
-                    <h4 className="text-base font-semibold text-[var(--color-fg)]">安装失败</h4>
-                    <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">请检查错误信息后重新安装。</p>
-                  </div>
+          {installState.status === "error" ? (
+            <div role="alert">
+              <div className="flex items-start gap-3">
+                <CircleX className="mt-0.5 h-8 w-8 flex-none text-[var(--color-err)]" aria-hidden />
+                <div className="min-w-0">
+                  <h4 className="text-base font-semibold text-[var(--color-fg)]">安装失败</h4>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">请检查错误信息后重新安装。</p>
                 </div>
-                <p className="mt-4 max-h-32 overflow-y-auto break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-err)]">
-                  {installState.message}
+              </div>
+              <p className="mt-4 max-h-32 overflow-y-auto break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-err)]">
+                {installState.message}
+              </p>
+            </div>
+          ) : installing ? (
+            <div role="status" aria-live="polite" className="flex items-start gap-3">
+              <LoaderCircle className="mt-0.5 h-7 w-7 flex-none animate-spin text-[var(--color-accent-text)]" aria-hidden />
+              <div className="min-w-0">
+                <h4 className="text-sm font-semibold text-[var(--color-fg)]">正在安装</h4>
+                <p className="mt-1 break-words text-sm leading-relaxed text-[var(--color-fg-muted)]">
+                  {packageName}{installState.progress !== undefined && ` · ${Math.floor(installState.progress * 100)}%`}
                 </p>
               </div>
-            ) : installing ? (
-              <div role="status" aria-live="polite" className="flex items-start gap-3">
-                <LoaderCircle className="mt-0.5 h-7 w-7 flex-none animate-spin text-[var(--color-accent-text)]" aria-hidden />
+            </div>
+          ) : previewError ? (
+            <div role="alert">
+              <div className="flex items-start gap-3">
+                <CircleX className="mt-0.5 h-8 w-8 flex-none text-[var(--color-err)]" aria-hidden />
                 <div className="min-w-0">
-                  <h4 className="text-sm font-semibold text-[var(--color-fg)]">正在安装</h4>
-                  <p className="mt-1 break-words text-sm leading-relaxed text-[var(--color-fg-muted)]">
-                    {packageName}{installState.progress !== undefined && ` · ${Math.floor(installState.progress * 100)}%`}
+                  <h4 className="text-base font-semibold text-[var(--color-fg)]">无法安装插件</h4>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">文件未通过校验，请确认这是有效的 .sayit 文件。</p>
+                </div>
+              </div>
+              <p className="mt-4 max-h-32 overflow-y-auto break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-err)]">
+                {previewError}
+              </p>
+            </div>
+          ) : trustReason ? (
+            <div role="alert">
+              <div className="flex items-start gap-3">
+                <TriangleAlert className="mt-0.5 h-7 w-7 flex-none text-[var(--color-warn)]" aria-hidden />
+                <div className="min-w-0">
+                  <h4 className="text-sm font-semibold text-[var(--color-fg)]">发布者尚未受信任</h4>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">
+                    仅在确认插件来源可靠时继续。安装后，插件将获得清单中声明的权限。
                   </p>
                 </div>
               </div>
-            ) : previewError ? (
-              <div role="alert">
-                <div className="flex items-start gap-3">
-                  <CircleX className="mt-0.5 h-8 w-8 flex-none text-[var(--color-err)]" aria-hidden />
-                  <div className="min-w-0">
-                    <h4 className="text-base font-semibold text-[var(--color-fg)]">无法安装插件</h4>
-                    <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">文件未通过校验，请确认这是有效的 .sayit 文件。</p>
-                  </div>
-                </div>
-                <p className="mt-4 max-h-32 overflow-y-auto break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-err)]">
-                  {previewError}
-                </p>
-              </div>
-            ) : trustReason ? (
-              <div role="alert">
-                <div className="flex items-start gap-3">
-                  <TriangleAlert className="mt-0.5 h-7 w-7 flex-none text-[var(--color-warn)]" aria-hidden />
-                  <div className="min-w-0">
-                    <h4 className="text-sm font-semibold text-[var(--color-fg)]">发布者尚未受信任</h4>
-                    <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">
-                      仅在确认插件来源可靠时继续。安装后，插件将获得清单中声明的权限。
-                    </p>
-                  </div>
-                </div>
-                <p className="mt-4 break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-warn)_10%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-warn)]">
-                  {trustReason}
-                </p>
-              </div>
-            ) : preview ? (
-              <>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded-[var(--radius-sm)] bg-[var(--accent-soft)] px-2 py-1 text-xs text-[var(--color-accent-text)]">
-                    {preview.packageKind === "model-pack" ? "本地模型包" : "在线插件"}
-                  </span>
-                  <p className="text-sm font-medium text-[var(--color-fg)]">{preview.name}</p>
-                  <span className="text-xs text-[var(--color-fg-subtle)]">v{preview.version}</span>
-                </div>
-                <dl className="mt-4 grid grid-cols-[76px_1fr] gap-x-3 gap-y-2 text-sm">
-                  <dt className="text-[var(--color-fg-subtle)]">能力</dt>
-                  <dd className="text-[var(--color-fg)]">{preview.capabilities.map(capabilityLabel).join("、") || "无"}</dd>
-                  <dt className="text-[var(--color-fg-subtle)]">模型</dt>
-                  <dd className="text-[var(--color-fg)]">{preview.modelLabels.join("、") || "无显式模型"}</dd>
-                  <dt className="text-[var(--color-fg-subtle)]">签名</dt>
-                  <dd className="text-[var(--color-fg)]">{TRUST_LABEL[preview.trust]}</dd>
-                </dl>
-                <p className="mt-4 break-all text-xs text-[var(--color-fg-subtle)]">{fileName(sourcePath)}</p>
-                <p className="mt-3 text-xs leading-relaxed text-[var(--color-fg-subtle)]">安装后，同 ID 的现有版本将被替换。</p>
-              </>
-            ) : (
-              <div role="status" aria-live="polite" className="flex items-center gap-3 py-1">
-                <LoaderCircle className="h-5 w-5 animate-spin text-[var(--color-accent-text)]" aria-hidden />
-                <p className="text-sm text-[var(--color-fg-muted)]">正在校验插件清单、文件完整性与签名…</p>
-              </div>
-            )}
-            <div className="mt-6 flex justify-end gap-2">
-              {installState.status === "error" ? (
-                <>
-                  <Button size="sm" onClick={close}>关闭</Button>
-                  <Button size="sm" variant="primary" autoFocus onClick={() => void install(installState.allowUntrusted)}>重新安装</Button>
-                </>
-              ) : previewError ? (
-                <Button size="sm" autoFocus onClick={close}>关闭</Button>
-              ) : installing ? (
-                <Button size="sm" variant="primary" disabled>
-                  <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                  正在安装
-                </Button>
-              ) : (
-                <>
-                  <Button size="sm" autoFocus onClick={close}>取消</Button>
-                  {preview && (
-                    <Button size="sm" variant={trustReason ? "danger" : "primary"} onClick={() => void install(Boolean(trustReason))}>
-                      {trustReason ? "信任并安装" : installLabel}
-                    </Button>
-                  )}
-                </>
-              )}
+              <p className="mt-4 break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-warn)_10%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-warn)]">
+                {trustReason}
+              </p>
             </div>
-          </div>
+          ) : preview ? (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-[var(--radius-sm)] bg-[var(--accent-soft)] px-2 py-1 text-xs text-[var(--color-accent-text)]">
+                  {preview.packageKind === "model-pack" ? "本地模型包" : "在线插件"}
+                </span>
+                <p className="text-sm font-medium text-[var(--color-fg)]">{preview.name}</p>
+                <span className="text-xs text-[var(--color-fg-subtle)]">v{preview.version}</span>
+              </div>
+              <dl className="mt-4 grid grid-cols-[76px_1fr] gap-x-3 gap-y-2 text-sm">
+                <dt className="text-[var(--color-fg-subtle)]">能力</dt>
+                <dd className="text-[var(--color-fg)]">{preview.capabilities.map(capabilityLabel).join("、") || "无"}</dd>
+                <dt className="text-[var(--color-fg-subtle)]">模型</dt>
+                <dd className="text-[var(--color-fg)]">{preview.modelLabels.join("、") || "无显式模型"}</dd>
+                <dt className="text-[var(--color-fg-subtle)]">签名</dt>
+                <dd className="text-[var(--color-fg)]">{TRUST_LABEL[preview.trust]}</dd>
+              </dl>
+              <p className="mt-4 break-all text-xs text-[var(--color-fg-subtle)]">{fileName(sourcePath)}</p>
+              <p className="mt-3 text-xs leading-relaxed text-[var(--color-fg-subtle)]">安装后，同 ID 的现有版本将被替换。</p>
+            </>
+          ) : (
+            <div role="status" aria-live="polite" className="flex items-center gap-3 py-1">
+              <LoaderCircle className="h-5 w-5 animate-spin text-[var(--color-accent-text)]" aria-hidden />
+              <p className="text-sm text-[var(--color-fg-muted)]">正在校验插件清单、文件完整性与签名…</p>
+            </div>
+          )}
         </Modal>
       )}
     </>

@@ -595,6 +595,7 @@ export function SmartTemplateManager({
         open={open}
         onClose={() => void handleClose()}
         title="管理模板"
+        padded={false}
         className="h-[82vh] w-[86vw] max-w-[980px]"
         bodyClassName="flex flex-col overflow-hidden"
       >
@@ -875,20 +876,20 @@ export function SmartTemplateManager({
         title="删除模板"
         showCloseButton={false}
         className="max-w-[400px]"
-      >
-        <div className="p-5">
-          <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-            确认删除“{pendingDelete?.name}”吗？移入回收站后仍可找回。
-          </p>
-          <div className="mt-5 flex justify-end gap-2">
+        footer={
+          <>
             <Button size="sm" autoFocus disabled={busy} onClick={() => setPendingDelete(undefined)}>
               取消
             </Button>
             <Button size="sm" variant="danger" disabled={busy} onClick={() => void confirmDeleteTemplate()}>
               删除
             </Button>
-          </div>
-        </div>
+          </>
+        }
+      >
+        <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
+          确认删除“{pendingDelete?.name}”吗？移入回收站后仍可找回。
+        </p>
       </Modal>
 
       {/* 彻底清除确认 */}
@@ -898,20 +899,20 @@ export function SmartTemplateManager({
         title="彻底删除模板"
         showCloseButton={false}
         className="max-w-[400px]"
-      >
-        <div className="p-5">
-          <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-            确认彻底删除“{pendingPurge?.template.name}”吗？此操作无法撤销。
-          </p>
-          <div className="mt-5 flex justify-end gap-2">
+        footer={
+          <>
             <Button size="sm" autoFocus disabled={busy} onClick={() => setPendingPurge(undefined)}>
               取消
             </Button>
             <Button size="sm" variant="danger" disabled={busy} onClick={() => void confirmPurgeTrash()}>
               彻底删除
             </Button>
-          </div>
-        </div>
+          </>
+        }
+      >
+        <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
+          确认彻底删除“{pendingPurge?.template.name}”吗？此操作无法撤销。
+        </p>
       </Modal>
     </>
   );

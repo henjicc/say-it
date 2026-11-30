@@ -219,7 +219,7 @@ function ReadinessGroup() {
         </p>
         {(failed || Boolean(pending)) && <Button size="sm" aria-haspopup="dialog" aria-label="查看环境状态" onClick={() => setDetailOpen(true)}>查看</Button>}
       </div>
-      <Modal open={detailOpen} onClose={() => setDetailOpen(false)} title="环境状态" className="max-w-xl" bodyClassName="py-1">
+      <Modal open={detailOpen} onClose={() => setDetailOpen(false)} title="环境状态" padded={false} className="max-w-xl" bodyClassName="py-1">
         <EnvironmentStatus />
       </Modal>
     </>

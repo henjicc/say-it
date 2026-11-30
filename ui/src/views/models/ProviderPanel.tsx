@@ -410,22 +410,27 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
         </Collapse>
       )}
       <ErrorLine text={error} />
-      <Modal open={manualOpen} onClose={() => setManualOpen(false)} title="手动添加模型" className="max-w-md">
-        <div className="flex flex-col gap-4 p-5">
-          <Field label="模型名称" hint="填写服务商提供的完整模型名称">
-            <Input
-              value={manualName}
-              autoFocus
-              placeholder="例如 qwen/qwen3.8-27b"
-              onChange={(event) => setManualName(event.target.value)}
-              onKeyDown={(event) => { if (event.key === "Enter") void addManual(); }}
-            />
-          </Field>
-          <div className="flex justify-end gap-2">
-            <Button onClick={() => setManualOpen(false)}>取消</Button>
-            <Button variant="primary" disabled={!manualName.trim()} onClick={() => void addManual()}>添加</Button>
-          </div>
-        </div>
+      <Modal
+        open={manualOpen}
+        onClose={() => setManualOpen(false)}
+        title="手动添加模型"
+        className="max-w-md"
+        footer={
+          <>
+            <Button size="sm" onClick={() => setManualOpen(false)}>取消</Button>
+            <Button size="sm" variant="primary" disabled={!manualName.trim()} onClick={() => void addManual()}>添加</Button>
+          </>
+        }
+      >
+        <Field label="模型名称" hint="填写服务商提供的完整模型名称">
+          <Input
+            value={manualName}
+            autoFocus
+            placeholder="例如 qwen/qwen3.8-27b"
+            onChange={(event) => setManualName(event.target.value)}
+            onKeyDown={(event) => { if (event.key === "Enter") void addManual(); }}
+          />
+        </Field>
       </Modal>
     </Group>
   );

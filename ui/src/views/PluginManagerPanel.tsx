@@ -385,20 +385,20 @@ function ManagerFooter({ manager }: { manager: Manager }) {
         ariaLabel="取消常驻"
         showCloseButton={false}
         className="max-w-[430px]"
-      >
-        <div className="p-5">
-          <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-            要立即释放“{pendingRelease?.name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。
-          </p>
-          <RowError text={pendingRelease && manager.rowErrors[pendingRelease.id]} />
-          <div className="mt-6 flex flex-wrap justify-end gap-2">
+        footer={
+          <>
             <Button size="sm" disabled={Boolean(busyPluginId)} onClick={() => manager.setPendingRelease(undefined)}>取消</Button>
             <Button size="sm" disabled={Boolean(busyPluginId)} onClick={() => pendingRelease && void manager.setKeepLoaded(pendingRelease, false)}>仅取消常驻</Button>
             <Button size="sm" variant="primary" disabled={Boolean(busyPluginId)} onClick={() => pendingRelease && void manager.setKeepLoaded(pendingRelease, false, true)}>
               {busyPluginId ? "正在处理…" : "立即释放"}
             </Button>
-          </div>
-        </div>
+          </>
+        }
+      >
+        <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
+          要立即释放“{pendingRelease?.name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。
+        </p>
+        <RowError text={pendingRelease && manager.rowErrors[pendingRelease.id]} />
       </Modal>
       <Modal
         open={Boolean(pendingUninstall)}
@@ -406,20 +406,20 @@ function ManagerFooter({ manager }: { manager: Manager }) {
         title={pendingUninstall?.runtimeKind === "model-pack" ? "确认卸载模型" : "确认卸载插件"}
         showCloseButton={false}
         className="max-w-[430px]"
-      >
-        <div className="p-5">
-          <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-            确认卸载“{pendingUninstall?.name}”吗？{pendingUninstall?.runtimeKind === "model-pack"
-              ? "模型文件与该模型包的设置会被删除。"
-              : "插件代码、登录会话、Cookie 与浏览数据会被删除；非敏感配置和本地加密凭据会保留，重新安装后可继续使用。"}
-          </p>
-          <div className="mt-6 flex justify-end gap-2">
+        footer={
+          <>
             <Button size="sm" variant="dangerHover" disabled={Boolean(busyPluginId)} onClick={() => pendingUninstall && void manager.uninstall(pendingUninstall)}>
               {busyPluginId ? "正在卸载..." : "卸载"}
             </Button>
             <Button size="sm" variant="primary" autoFocus disabled={Boolean(busyPluginId)} onClick={() => manager.setPendingUninstall(undefined)}>取消</Button>
-          </div>
-        </div>
+          </>
+        }
+      >
+        <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
+          确认卸载“{pendingUninstall?.name}”吗？{pendingUninstall?.runtimeKind === "model-pack"
+            ? "模型文件与该模型包的设置会被删除。"
+            : "插件代码、登录会话、Cookie 与浏览数据会被删除；非敏感配置和本地加密凭据会保留，重新安装后可继续使用。"}
+        </p>
       </Modal>
     </>
   );

@@ -170,7 +170,7 @@ function SimpleReadinessFoot() {
           <Button size="sm" onClick={() => setDetailOpen(true)}>查看</Button>
         )}
       </div>
-      <Modal open={detailOpen} onClose={() => setDetailOpen(false)} title="环境状态" className="max-w-xl" bodyClassName="py-1">
+      <Modal open={detailOpen} onClose={() => setDetailOpen(false)} title="环境状态" padded={false} className="max-w-xl" bodyClassName="py-1">
         <EnvironmentStatus />
       </Modal>
     </>
@@ -962,10 +962,23 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
         open={scriptModalOpen}
         onClose={() => setScriptModalOpen(false)}
         title="文稿对齐"
+        padded={false}
         className="h-[68vh] max-h-[580px] max-w-[600px]"
         bodyClassName="flex flex-col overflow-hidden"
+        footer={
+          <>
+            {scriptError && (
+              <span role="alert" className="mr-auto min-w-0 truncate text-xs text-[var(--color-err)]">
+                {scriptError}
+              </span>
+            )}
+            <Button size="sm" variant="primary" onClick={() => setScriptModalOpen(false)}>
+              完成
+            </Button>
+          </>
+        }
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-line)] px-4 py-2.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-line)] px-5 py-2.5">
           <div className="flex items-center gap-1.5">
             <Button size="sm" onClick={() => void handleImportScript()}>
               <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
@@ -998,17 +1011,8 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
             if (scriptError) setScriptError("");
           }}
           placeholder="输入或粘贴文稿内容…"
-          className="min-h-0 flex-1 w-full resize-none bg-transparent px-4 py-3.5 text-[13.5px] leading-7 text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] outline-none"
+          className="min-h-0 flex-1 w-full resize-none bg-transparent px-5 py-4 text-[13.5px] leading-7 text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] outline-none"
         />
-
-        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--color-line)] px-4 py-3">
-          <span className="min-w-0 truncate text-xs text-[var(--color-err)]" role={scriptError ? "alert" : undefined}>
-            {scriptError}
-          </span>
-          <Button size="sm" variant="primary" onClick={() => setScriptModalOpen(false)}>
-            完成
-          </Button>
-        </div>
       </Modal>
     </>
   );

@@ -215,12 +215,8 @@ export function HotwordsTab() {
         title="清除云端词表"
         showCloseButton={false}
         className="max-w-[430px]"
-      >
-        <div className="p-5">
-          <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-            将删除所有已启用供应商在云端保存的热词词表。上面的热词列表会保留，下次修改时会重新上传。
-          </p>
-          <div className="mt-6 flex justify-end gap-2">
+        footer={
+          <>
             <Button size="sm" autoFocus disabled={busy} onClick={() => setClearConfirmOpen(false)}>
               取消
             </Button>
@@ -235,8 +231,12 @@ export function HotwordsTab() {
             >
               {busy ? "正在清除..." : "清除词表"}
             </Button>
-          </div>
-        </div>
+          </>
+        }
+      >
+        <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
+          将删除所有已启用供应商在云端保存的热词词表。上面的热词列表会保留，下次修改时会重新上传。
+        </p>
       </Modal>
     </InspectorBody>
     </>

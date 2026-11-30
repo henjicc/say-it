@@ -89,6 +89,7 @@ export function AboutDialog({
       onClose={onClose}
       scope="container"
       ariaLabel="关于说吧"
+      padded={false}
       className="max-w-[340px]"
     >
       <div className="relative flex flex-col items-center px-6 pt-7 pb-6">
