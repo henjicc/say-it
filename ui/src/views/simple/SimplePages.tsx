@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { CircleAlert, Copy, Download, FileAudio, Mic, Play, Sparkles, Square, Upload } from "lucide-react";
+import { CircleAlert, Copy, Download, FileAudio, Mic, Sparkles, Upload } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { Button } from "@/components/ui/Button";
 import { Group, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
@@ -15,6 +15,7 @@ import { CMD, cmd } from "@/lib/tauri";
 import { FLOATING_ORB_OPACITY_RANGE, FLOATING_ORB_SIZE_PERCENT_RANGE } from "@/floating-orb/interaction";
 import { isVolcengineFileModel, useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import { useAsrUsageIssue } from "@/features/models/usage";
+import { toggleSubtitles } from "@/features/subtitles/controller";
 import {
   cancelTranscription,
   openProviderSettings,
@@ -40,13 +41,15 @@ import { useTranscriptionStore } from "@/store/useTranscriptionStore";
 import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { SmartLlmRow } from "@/views/smart-text/ModelRows";
-import { SubtitleAsrRow, SubtitleOutputRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
-import { SubtitleRunButton, useSubtitlePreviewLifecycle } from "@/views/subtitles/SubtitlesPage";
+import { SubtitleAsrRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
+import { useSubtitlePreviewLifecycle } from "@/views/subtitles/SubtitlesPage";
 import { TranscriptionModelRow, useTranscriptionSettings } from "@/views/TranscriptionView";
 
 export { SimpleSettings } from "./SimpleSettings";
 
 type SimpleDictFeature = "dictate" | "polish" | "orb";
+type SubtitleBackdrop = "photo" | "light";
+type SimpleTransOutput = "text" | "subtitles";
 
 const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];
 
@@ -56,10 +59,10 @@ const POLISH_LEVEL_OPTIONS: TabItem<PolishLevel>[] = [
   { key: "high", label: "高" },
 ];
 
-const SIMPLE_DICT_FEATURES: Array<{ key: SimpleDictFeature; label: string; hint: string; icon: React.ReactNode }> = [
-  { key: "dictate", label: "按键听写", hint: "按键听写演示", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "polish", label: "智能润色", hint: "智能润色演示", icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "orb", label: "悬浮球", hint: "悬浮球与晃动鼠标演示", icon: <FloatingOrbIcon className="h-3.5 w-3.5" strokeWidth={1.8} /> },
+const SIMPLE_DICT_FEATURES: Array<{ key: SimpleDictFeature; label: string; icon: React.ReactNode }> = [
+  { key: "dictate", label: "按键听写", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+  { key: "polish", label: "智能润色", icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+  { key: "orb", label: "悬浮球", icon: <FloatingOrbIcon className="h-3.5 w-3.5" strokeWidth={1.8} /> },
 ];
 
 const SUBTITLE_SWATCHES = [
@@ -70,12 +73,14 @@ const SUBTITLE_SWATCHES = [
 ] as const;
 
 const SAMPLE_TRANSLATIONS: Record<string, string> = {
-  zh: "让我们一起看看更新后的设计规范与实时预览效果。",
-  "zh-Hant": "讓我們一起看看更新後的設計規範與即時預覽效果。",
-  en: "Let’s walk through the updated design system and live preview.",
-  ja: "更新されたデザインとリアルタイムプレビューを見てみましょう。",
-  ko: "업데이트된 디자인과 실시간 미리보기를 함께 살펴보겠습니다.",
+  zh: "让我们一起看看全新的 16:9 实时字幕预览效果。",
+  "zh-Hant": "讓我們一起看看全新的 16:9 即時字幕預覽效果。",
+  en: "Let’s walk through the new 16:9 live subtitle stage together.",
+  ja: "新しい 16:9 ライブ字幕プレビューを見てみましょう。",
+  ko: "새로운 16:9 실시간 자막 미리보기를 함께 살펴보겠습니다.",
 };
+
+const SIMPLE_LEFT_PANE_STYLE = { "--row-control-w": "11.75rem" } as CSSProperties;
 
 function hexToRgba(hex: string, opacityPercent: number) {
   const clean = hex.replace("#", "").trim();
@@ -96,27 +101,49 @@ function formatCueTime(ms: number) {
   return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-/** 简单模式统一「左配置顶对齐 + 右实时预览舞台」双栏容器。 */
+/**
+ * 简单模式统一双栏容器：
+ * 左栏固定 368px「顶部对齐配置 + 底部固定主操作锚点」，右栏为纯净无废话舞台画布。
+ */
 function SimpleSplit({
   controls,
+  footer,
   stage,
+  stageClassName,
 }: {
   controls: React.ReactNode;
+  footer?: React.ReactNode;
   stage: React.ReactNode;
+  stageClassName?: string;
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
-      <div className="flex w-full flex-none flex-col justify-start gap-6 border-b border-[var(--color-line)] px-6 py-5 md:w-[440px] md:overflow-y-auto md:border-r md:border-b-0">
-        {controls}
+      <div
+        style={SIMPLE_LEFT_PANE_STYLE}
+        className="flex w-full flex-none flex-col border-b border-[var(--color-line)] bg-[var(--color-bg)] md:w-[368px] md:border-r md:border-b-0"
+      >
+        <div className="flex min-h-0 flex-1 flex-col justify-start gap-[22px] px-[22px] pt-5 pb-4 md:overflow-y-auto">
+          {controls}
+        </div>
+        {footer && (
+          <div className="flex flex-none flex-col gap-2 px-[22px] pt-3.5 pb-[18px]">
+            {footer}
+          </div>
+        )}
       </div>
-      <div className="flex min-w-0 flex-1 flex-col justify-between bg-[var(--color-bg-stage)] px-7 py-5 md:overflow-hidden">
+      <div
+        className={cn(
+          "relative flex min-w-0 flex-1 flex-col items-center justify-center overflow-hidden bg-[var(--color-bg-stage)] px-8 py-7",
+          stageClassName,
+        )}
+      >
         {stage}
       </div>
     </div>
   );
 }
 
-function SimpleReadinessBadge({ shortcutLabel }: { shortcutLabel?: string }) {
+function SimpleReadinessFoot() {
   const { data: setupStatus, error, refresh } = useCachedQuery(setupStatusQuery);
   const [detailOpen, setDetailOpen] = useState(false);
   const asrModel = useDictPrefs((s) => s.prefs.asrModel);
@@ -138,19 +165,21 @@ function SimpleReadinessBadge({ shortcutLabel }: { shortcutLabel?: string }) {
   const hasIssue = failed || pending > 0 || Boolean(modelIssue);
   if (!hasIssue) {
     return (
-      <span className="inline-flex items-center gap-2 text-xs text-[var(--color-fg-muted)]">
-        <span className="h-2 w-2 rounded-full bg-[var(--color-ok)]" aria-hidden />
-        {shortcutLabel ? `已就绪 · 按 ${shortcutLabel} 说话` : "已就绪"}
-      </span>
+      <div className="flex h-6 items-center gap-2 text-xs text-[var(--color-fg-subtle)]">
+        <span className="h-[7px] w-[7px] rounded-full bg-[var(--color-ok)]" aria-hidden />
+        已就绪
+      </div>
     );
   }
 
   return (
     <>
-      <div className="flex items-center gap-2 text-xs text-[var(--color-fg)]">
-        <CircleAlert className="h-3.5 w-3.5 flex-none text-[var(--color-warn)]" aria-hidden />
-        <span role="status" className="truncate">
-          {failed ? "环境检查失败" : pending > 0 ? `${pending} 项需要处理` : modelIssue}
+      <div className="flex min-h-6 items-center justify-between gap-2 text-xs text-[var(--color-fg)]">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <CircleAlert className="h-3.5 w-3.5 flex-none text-[var(--color-warn)]" aria-hidden />
+          <span role="status" className="truncate">
+            {failed ? "环境检查失败" : pending > 0 ? `${pending} 项需要处理` : modelIssue}
+          </span>
         </span>
         {(failed || pending > 0) && (
           <Button size="sm" onClick={() => setDetailOpen(true)}>查看</Button>
@@ -163,7 +192,7 @@ function SimpleReadinessBadge({ shortcutLabel }: { shortcutLabel?: string }) {
   );
 }
 
-/** 1. 语音输入：左配置顶对齐（按键听写 / 智能润色 / 悬浮球）| 右单一同步动画 + 底部试说框。 */
+/** 1. 语音输入：左 368px 顶对齐配置 + 底就绪状态 | 右纯净单一动画 + 底部试说输入框。 */
 export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
   const [tryText, setTryText] = useState("");
@@ -209,8 +238,6 @@ export function SimpleDictation() {
     ? (mouseGesture.enabled ? "点这里，晃动鼠标或点悬浮球试说一句…" : "点这里，点悬浮球试说一句…")
     : `点这里，按 ${shortcutLabel || "快捷键"} 试说一句…`;
 
-  const currentMeta = SIMPLE_DICT_FEATURES.find((item) => item.key === feature)!;
-
   return (
     <SimpleSplit
       controls={
@@ -218,7 +245,7 @@ export function SimpleDictation() {
           <div
             role="tablist"
             aria-label="语音输入功能"
-            className="grid h-[34px] w-full grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
+            className="grid h-[32px] w-full grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
           >
             {SIMPLE_DICT_FEATURES.map((item) => {
               const active = feature === item.key;
@@ -230,7 +257,7 @@ export function SimpleDictation() {
                   aria-selected={active}
                   onClick={() => setFeature(item.key)}
                   className={cn(
-                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12.5px] transition-colors duration-[var(--dur-fast)]",
+                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12px] transition-colors duration-[var(--dur-fast)]",
                     "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                     active
                       ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-semibold text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
@@ -354,48 +381,44 @@ export function SimpleDictation() {
           )}
         </>
       }
+      footer={<SimpleReadinessFoot />}
       stage={
-        <>
-          <div className="flex min-h-6 items-center justify-between gap-3">
-            <SimpleReadinessBadge shortcutLabel={shortcutLabel || undefined} />
-            <span className="text-xs text-[var(--color-fg-subtle)]">{currentMeta.hint}</span>
+        <div className="flex h-full w-full max-w-[520px] flex-col justify-between">
+          <div className="flex flex-1 items-center justify-center py-4">
+            <div className="w-full max-w-[440px]">
+              <FeatureDemo
+                key={demoKind}
+                kind={demoKind}
+                keyLabel={shortcutLabel || undefined}
+                hold={pressHoldMode}
+              />
+            </div>
           </div>
-
-          <div className="my-auto py-4">
-            <FeatureDemo
-              key={demoKind}
-              kind={demoKind}
-              keyLabel={shortcutLabel || undefined}
-              hold={pressHoldMode}
-            />
-          </div>
-
-          <div>
-            <Input
-              aria-label="现场试说"
-              value={tryText}
-              onChange={(event) => setTryText(event.target.value)}
-              placeholder={tryPlaceholder}
-              className="h-9"
-            />
-          </div>
-        </>
+          <Input
+            aria-label="现场试说"
+            value={tryText}
+            onChange={(event) => setTryText(event.target.value)}
+            placeholder={tryPlaceholder}
+            className="h-10 rounded-[7px] px-3.5 shadow-[var(--shadow-sm)]"
+          />
+        </div>
       }
     />
   );
 }
 
-/** 2. 实时字幕：左配置顶对齐（启停 + 识别翻译 + 样式）| 右所见即所得桌面字幕预览。 */
+/** 2. 实时字幕：左 368px 顶对齐配置 + 底固定主按钮 | 右 16:9 实景字幕舞台（零废话小字）。 */
 export function SimpleSubtitles() {
   useSubtitlePreviewLifecycle();
   const { prefs, running, latestText, shortcutLabel, patch } = useSubtitleStore();
   const { targetOptions } = useTranslationLanguageOptions(prefs.translationSourceLang, prefs.translationTargetLang);
+  const [backdrop, setBackdrop] = useState<SubtitleBackdrop>("photo");
 
-  const previewFontPx = Math.round(Math.max(12, Math.min(26, prefs.fontSizePercent * 5.2)));
+  const previewFontPx = Math.round(Math.max(12, Math.min(25, prefs.fontSizePercent * 5.2)));
   const previewBg = hexToRgba(prefs.backgroundColor, prefs.backgroundOpacity);
   const previewSource = running && latestText.trim()
     ? latestText.trim()
-    : "Let’s walk through the updated design system and live preview.";
+    : "Let’s walk through the new 16:9 live subtitle stage together.";
   const previewTranslation = SAMPLE_TRANSLATIONS[prefs.translationTargetLang] ?? SAMPLE_TRANSLATIONS.zh;
   const showSource = !prefs.translationEnabled || prefs.translationLayout !== "translationOnly";
   const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
@@ -404,19 +427,7 @@ export function SimpleSubtitles() {
     <SimpleSplit
       controls={
         <>
-          <div className="flex items-center gap-2.5">
-            <SubtitleRunButton className="h-9 flex-1" />
-            {shortcutLabel && (
-              <span
-                title="实时字幕快捷开关"
-                className="inline-flex h-9 flex-none items-center rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 font-mono text-xs text-[var(--color-fg-muted)]"
-              >
-                {shortcutLabel}
-              </span>
-            )}
-          </div>
-
-          <Group title="识别与翻译">
+          <Group title="识别">
             <SubtitleSourceRow />
             <SubtitleAsrRow />
             <Row label="双语翻译">
@@ -445,14 +456,13 @@ export function SimpleSubtitles() {
                 </Row>
               </SubRows>
             )}
-            <SubtitleOutputRow />
           </Group>
 
-          <Group title="字幕样式">
-            <Row label="显示位置">
+          <Group title="样式">
+            <Row label="位置">
               <Tabs<SubtitleAnchor>
                 variant="view"
-                ariaLabel="显示位置"
+                ariaLabel="位置"
                 tabs={[
                   { key: "bottom", label: "底部" },
                   { key: "top", label: "顶部" },
@@ -480,7 +490,7 @@ export function SimpleSubtitles() {
               onChange={(backgroundOpacity) => patch({ backgroundOpacity })}
             />
             <SliderRow
-              label="字幕圆角"
+              label="圆角"
               min={0}
               max={36}
               step={1}
@@ -489,7 +499,7 @@ export function SimpleSubtitles() {
               onChange={(rounded) => patch({ rounded })}
             />
             <Row label="配色">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 {SUBTITLE_SWATCHES.map((swatch) => {
                   const selected =
                     prefs.backgroundColor.toLowerCase() === swatch.bg.toLowerCase() &&
@@ -503,16 +513,13 @@ export function SimpleSubtitles() {
                       aria-pressed={selected}
                       onClick={() => patch({ backgroundColor: swatch.bg, textColor: swatch.fg })}
                       className={cn(
-                        "h-[22px] w-[22px] cursor-pointer rounded-[5px] border transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                        "grid h-6 w-7 cursor-pointer place-items-center rounded-[5px] border text-[11px] font-bold transition-transform hover:-translate-y-px focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                         selected ? "border-[var(--color-accent)] ring-2 ring-[var(--accent-soft)]" : "border-[var(--color-line-strong)]",
                       )}
-                      style={{
-                        background:
-                          swatch.id === "cinema"
-                            ? "linear-gradient(135deg, #141416 55%, #FDE047 55%)"
-                            : swatch.bg,
-                      }}
-                    />
+                      style={{ backgroundColor: swatch.bg, color: swatch.fg }}
+                    >
+                      A
+                    </button>
                   );
                 })}
               </div>
@@ -520,55 +527,84 @@ export function SimpleSubtitles() {
           </Group>
         </>
       }
-      stage={
-        <>
-          <div className="flex min-h-6 items-center justify-between gap-3">
-            <span className="inline-flex items-center gap-2 text-xs text-[var(--color-fg-muted)]">
-              <span
-                className={cn("h-2 w-2 rounded-full", running ? "animate-pulse bg-[var(--color-rec)]" : "bg-[var(--color-ok)]")}
-                aria-hidden
-              />
-              {running ? "字幕运行中 · 正在同步桌面悬浮字幕" : "所见即所得预览 · 左侧调样式即刻同步"}
+      footer={
+        <Button
+          variant={running ? "danger" : "primary"}
+          onClick={toggleSubtitles}
+          className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
+        >
+          <span>{running ? "停止字幕" : "开始字幕"}</span>
+          {shortcutLabel && (
+            <span className="ml-1 rounded-[4px] bg-white/18 px-1.5 py-0.5 font-mono text-[11px] font-normal">
+              {shortcutLabel}
             </span>
-            <span className="text-xs text-[var(--color-fg-subtle)]">模拟桌面悬浮字幕</span>
-          </div>
+          )}
+        </Button>
+      }
+      stage={
+        <div className="flex w-full max-w-[640px] flex-col items-center gap-3.5">
+          <div className="relative flex aspect-video w-full flex-col overflow-hidden rounded-[var(--radius-lg)] shadow-[var(--shadow-stage)]">
+            {running && (
+              <span className="absolute top-3 left-3.5 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-rec)]" aria-hidden />
+                字幕运行中
+              </span>
+            )}
 
-          <div
-            className="relative mt-3 flex min-h-[340px] flex-1 flex-col justify-between overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-line)] p-5"
-            style={{
-              background:
-                "radial-gradient(circle at 20% 24%, rgba(59, 130, 246, 0.14), transparent 55%), radial-gradient(circle at 82% 74%, rgba(16, 185, 129, 0.1), transparent 50%), linear-gradient(160deg, #171A22 0%, #0E1016 100%)",
-            }}
-          >
-            <div className="flex items-center justify-between text-[11px] text-slate-300/50">
-              <span>▶  模拟视频 / 会议窗口</span>
-              <span>1080p</span>
-            </div>
+            {/* 实景背景：16:9 等比裁切铺满，不拉伸 */}
+            <img
+              src="/subtitle-preview-backdrop.webp"
+              alt=""
+              draggable={false}
+              className={cn(
+                "pointer-events-none absolute inset-0 h-full w-full select-none object-cover object-center transition-opacity duration-200",
+                backdrop !== "photo" && "opacity-0",
+              )}
+            />
 
-            <div className="pointer-events-none absolute inset-x-6 top-12 bottom-14 grid grid-cols-2 gap-3 opacity-25" aria-hidden>
-              <div className="flex items-center justify-center rounded-[var(--radius-md)] border border-white/15 bg-white/[0.04]">
-                <div className="h-11 w-11 rounded-full bg-white/15" />
-              </div>
-              <div className="flex items-center justify-center rounded-[var(--radius-md)] border border-white/15 bg-white/[0.04]">
-                <div className="h-11 w-11 rounded-full bg-white/15" />
-              </div>
-            </div>
+            {/* 亮景背景：用于验证浅色桌面/文档画面上的字幕对比度 */}
+            <svg
+              viewBox="0 0 960 540"
+              preserveAspectRatio="xMidYMid slice"
+              aria-hidden="true"
+              className={cn(
+                "pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-200",
+                backdrop !== "light" && "opacity-0",
+              )}
+            >
+              <defs>
+                <linearGradient id="sayit-sub-sky-light" x1="0" y1="0" x2="0.6" y2="1">
+                  <stop offset="0%" stopColor="#DCE9FB" />
+                  <stop offset="55%" stopColor="#EFF5FD" />
+                  <stop offset="100%" stopColor="#F7F4EE" />
+                </linearGradient>
+                <radialGradient id="sayit-sub-sun-light" cx="25%" cy="22%" r="48%">
+                  <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.95" />
+                  <stop offset="55%" stopColor="#BFDBFE" stopOpacity="0.25" />
+                  <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+              <rect width="960" height="540" fill="url(#sayit-sub-sky-light)" />
+              <rect width="960" height="540" fill="url(#sayit-sub-sun-light)" />
+              <path d="M0 385 Q210 310 420 365 T960 325 L960 540 L0 540 Z" fill="#C4D7F2" fillOpacity="0.65" />
+              <path d="M0 438 Q280 390 560 428 T960 402 L960 540 L0 540 Z" fill="#A9C3E8" fillOpacity="0.58" />
+            </svg>
 
             <div
               className={cn(
-                "relative z-10 flex flex-1 flex-col items-center px-2 py-4 transition-all",
+                "relative z-10 flex flex-1 flex-col items-center px-6 py-5 transition-all duration-200",
                 prefs.anchor === "top" ? "justify-start" : "justify-end",
               )}
             >
               <div
                 aria-label="字幕效果预览"
-                className="max-w-[92%] px-4 py-2.5 text-center leading-snug shadow-[0_8px_28px_rgba(0,0,0,0.38)] backdrop-blur-md transition-all duration-150"
+                className="max-w-[88%] px-4 py-2 text-center leading-snug shadow-[0_8px_26px_rgba(0,0,0,0.28)] backdrop-blur-md transition-all duration-150"
                 style={{
                   backgroundColor: previewBg,
                   color: prefs.textColor,
                   fontSize: `${previewFontPx}px`,
                   borderRadius: `${Math.min(24, prefs.rounded)}px`,
-                  border: prefs.backgroundOpacity > 0 ? "1px solid rgba(255, 255, 255, 0.12)" : "1px solid transparent",
+                  border: prefs.backgroundOpacity > 0 ? "1px solid rgba(255, 255, 255, 0.14)" : "1px solid transparent",
                   fontFamily: prefs.fontFamily || undefined,
                 }}
               >
@@ -576,25 +612,56 @@ export function SimpleSubtitles() {
                   <div className="font-medium">{previewTranslation}</div>
                 )}
                 {showSource && (
-                  <div className={cn(translationFirst ? "mt-1 text-[0.9em] opacity-85" : "font-medium")}>
+                  <div className={cn(translationFirst ? "mt-0.5 text-[0.88em] opacity-88" : "font-medium")}>
                     {previewSource}
                   </div>
                 )}
                 {!translationFirst && prefs.translationEnabled && (
-                  <div className="mt-1 text-[0.9em] opacity-85">{previewTranslation}</div>
+                  <div className="mt-0.5 text-[0.88em] opacity-88">{previewTranslation}</div>
                 )}
               </div>
             </div>
           </div>
-        </>
+
+          <div
+            role="group"
+            aria-label="预览背景"
+            className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-surface)] p-[3px]"
+          >
+            <button
+              type="button"
+              aria-pressed={backdrop === "photo"}
+              onClick={() => setBackdrop("photo")}
+              className={cn(
+                "h-6 cursor-pointer rounded-[4px] px-2.5 text-[11.5px] transition-colors",
+                backdrop === "photo"
+                  ? "bg-[var(--color-surface-hover)] font-medium text-[var(--color-fg)]"
+                  : "text-[var(--color-fg-subtle)] hover:text-[var(--color-fg)]",
+              )}
+            >
+              实景
+            </button>
+            <button
+              type="button"
+              aria-pressed={backdrop === "light"}
+              onClick={() => setBackdrop("light")}
+              className={cn(
+                "h-6 cursor-pointer rounded-[4px] px-2.5 text-[11.5px] transition-colors",
+                backdrop === "light"
+                  ? "bg-[var(--color-surface-hover)] font-medium text-[var(--color-fg)]"
+                  : "text-[var(--color-fg-subtle)] hover:text-[var(--color-fg)]",
+              )}
+            >
+              亮景
+            </button>
+          </div>
+        </div>
       }
     />
   );
 }
 
-type SimpleTransOutput = "text" | "subtitles";
-
-/** 3. 录音转写：左文件与参数顶对齐 | 右转写结果实时舞台（纯文本 / SRT 字幕预览）。 */
+/** 3. 录音转写：左 368px 顶对齐文件与参数 + 底固定主按钮 | 右无废话文档舞台。 */
 export function SimpleTranscription() {
   useModelCatalogRevision();
   const { hasApiKey } = useTranscriptionSettings();
@@ -670,18 +737,15 @@ export function SimpleTranscription() {
                 ? "border-[var(--color-accent)] bg-[var(--accent-soft)]"
                 : selectedFile
                   ? "border-[var(--color-line-strong)] bg-[var(--color-surface)] hover:border-[var(--color-line-hover)]"
-                  : "border-dashed border-[var(--color-line-strong)] bg-[var(--color-surface)]/60 hover:border-[var(--color-accent)] hover:bg-[var(--accent-soft)]",
-              selectedFile ? "flex items-center justify-between gap-3 px-3.5 py-3" : "flex flex-col items-center gap-2 px-4 py-5 text-center",
+                  : "border-dashed border-[var(--color-line-strong)] bg-[var(--color-surface)]/70 hover:border-[var(--color-accent)] hover:bg-[var(--accent-soft)]",
+              selectedFile ? "flex items-center justify-between gap-2.5 px-3.5 py-3" : "flex flex-col items-center gap-1.5 px-4 py-5 text-center",
             )}
           >
             {selectedFile ? (
               <>
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <FileAudio className="h-4 w-4 flex-none text-[var(--color-accent-text)]" strokeWidth={1.8} aria-hidden />
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-medium text-[var(--color-fg)]">{selectedFile.name}</div>
-                    <div className="text-[11.5px] text-[var(--color-fg-subtle)]">{formatSize(selectedFile.size)}</div>
-                  </div>
+                <div className="min-w-0">
+                  <div className="truncate text-[13px] font-medium text-[var(--color-fg)]">{selectedFile.name}</div>
+                  <div className="mt-0.5 text-[11.5px] text-[var(--color-fg-subtle)]">{formatSize(selectedFile.size)}</div>
                 </div>
                 <Button
                   size="sm"
@@ -691,14 +755,14 @@ export function SimpleTranscription() {
                     void pickFile();
                   }}
                 >
-                  更换文件
+                  更换
                 </Button>
               </>
             ) : (
               <>
                 <Upload className="h-4 w-4 text-[var(--color-fg-muted)]" strokeWidth={1.8} aria-hidden />
-                <div className="text-[13px] font-medium text-[var(--color-fg)]">点击选择或拖入音视频文件</div>
-                <div className="text-xs text-[var(--color-fg-subtle)]">支持 MP3、WAV、M4A、MP4 等常见格式</div>
+                <div className="text-[13px] font-medium text-[var(--color-fg)]">选择或拖入音视频文件</div>
+                <div className="text-[11.5px] text-[var(--color-fg-subtle)]">MP3 · WAV · M4A · MP4</div>
               </>
             )}
           </div>
@@ -727,75 +791,69 @@ export function SimpleTranscription() {
               </Row>
             )}
           </Group>
-
-          <div className="flex flex-col gap-2">
-            {running ? (
-              <Button variant="danger" className="h-9 w-full" onClick={cancelTranscription}>
-                <Square className="h-3.5 w-3.5" aria-hidden />
-                取消转写
-              </Button>
-            ) : (
-              <Button
-                variant="primary"
-                className="h-9 w-full"
-                disabled={!selectedFile || Boolean(fileIssue)}
-                onClick={startTranscription}
-              >
-                <Play className="h-3.5 w-3.5" aria-hidden />
-                开始转写
-              </Button>
-            )}
-            {!hasApiKey && (
-              <Button size="sm" onClick={openProviderSettings}>
-                去配置语音服务密钥
-              </Button>
-            )}
-            {(errorMessage || fileIssue || message) && (
-              <p role="alert" className="text-xs leading-relaxed text-[var(--color-err)]">
-                {errorMessage || fileIssue || message}
-              </p>
-            )}
-          </div>
         </>
       }
-      stage={
+      footer={
         <>
-          <div className="mb-3 flex min-h-7 items-center justify-between gap-3">
-            <span className="inline-flex items-center gap-2 text-xs text-[var(--color-fg-muted)]">
-              <span
-                className={cn(
-                  "h-2 w-2 rounded-full",
-                  running ? "animate-pulse bg-[var(--color-accent)]" : hasResult ? "bg-[var(--color-ok)]" : "bg-[var(--color-fg-faint)]",
-                )}
-                aria-hidden
-              />
-              {running ? (statusText || "正在转写…") : output === "subtitles" ? "SRT 字幕预览" : "纯文本结果"}
-            </span>
-            <div className="flex items-center gap-2">
-              {saveMessage && <span className="max-w-[200px] truncate text-xs text-[var(--color-fg-subtle)]">{saveMessage}</span>}
-              <Button size="sm" disabled={!hasResult} onClick={() => void copyResult()}>
+          {(errorMessage || fileIssue || message) && (
+            <p role="alert" className="text-xs leading-relaxed text-[var(--color-err)]">
+              {errorMessage || fileIssue || message}
+            </p>
+          )}
+          {!hasApiKey && (
+            <Button size="sm" onClick={openProviderSettings}>
+              去配置语音服务密钥
+            </Button>
+          )}
+          {running ? (
+            <Button variant="danger" className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium" onClick={cancelTranscription}>
+              取消转写
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
+              disabled={!selectedFile || Boolean(fileIssue)}
+              onClick={startTranscription}
+            >
+              开始转写
+            </Button>
+          )}
+        </>
+      }
+      stageClassName="p-6"
+      stage={
+        <div className="relative flex h-full w-full flex-col">
+          {hasResult && (
+            <div className="absolute top-3 right-3 z-10 flex items-center gap-1.5">
+              {saveMessage && (
+                <span className="max-w-[180px] truncate rounded-[var(--radius-xs)] bg-[var(--color-surface)]/90 px-2 py-1 text-[11.5px] text-[var(--color-fg-subtle)] backdrop-blur-sm">
+                  {saveMessage}
+                </span>
+              )}
+              <Button size="sm" onClick={() => void copyResult()}>
                 <Copy className="h-3.5 w-3.5" aria-hidden />
-                {copied ? "已复制" : "复制全文"}
+                {copied ? "已复制" : "复制"}
               </Button>
               {output === "subtitles" && (
-                <Button size="sm" disabled={!hasResult} onClick={() => void exportSrt()}>
+                <Button size="sm" onClick={() => void exportSrt()}>
                   <Download className="h-3.5 w-3.5" aria-hidden />
                   导出 .srt
                 </Button>
               )}
             </div>
-          </div>
+          )}
 
-          <div className="min-h-0 flex-1 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] px-6 py-6 shadow-[var(--shadow-sm)]">
             {!hasResult ? (
               <div className="flex h-full min-h-[280px] flex-col items-center justify-center gap-2 text-center">
                 <FileAudio className="h-6 w-6 text-[var(--color-fg-faint)]" strokeWidth={1.6} aria-hidden />
-                <p className="text-[13px] text-[var(--color-fg-muted)]">
-                  {running ? (statusText || "正在识别音频内容…") : "转写完成后在这里查看与复制结果"}
+                <p className="text-[13px] text-[var(--color-fg-subtle)]">
+                  {running ? (statusText || "正在转写…") : "转写结果将显示在这里"}
                 </p>
               </div>
             ) : output === "subtitles" ? (
-              <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-3.5 pt-6">
                 {(editorCues ?? []).map((cue) => (
                   <div key={cue.id} className="flex items-start gap-3 text-[13px] leading-relaxed">
                     <span className="mt-0.5 flex-none rounded-[var(--radius-xs)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-accent-text)]">
@@ -811,12 +869,12 @@ export function SimpleTranscription() {
                 ))}
               </div>
             ) : (
-              <p className="select-text whitespace-pre-wrap break-words text-[13.5px] leading-7 text-[var(--color-fg)]">
+              <p className="select-text whitespace-pre-wrap break-words pt-6 text-[13.5px] leading-7 text-[var(--color-fg)]">
                 {textOutput}
               </p>
             )}
           </div>
-        </>
+        </div>
       }
     />
   );

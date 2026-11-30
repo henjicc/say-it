@@ -111,8 +111,8 @@ export function SimpleSettings() {
         })}
       </aside>
 
-      <main className="min-w-0 flex-1 overflow-y-auto px-8 py-6">
-        <div className="flex max-w-[600px] flex-col gap-7">
+      <main className="min-w-0 flex-1 overflow-y-auto px-9 py-6">
+        <div className="flex max-w-[560px] flex-col gap-6">
           {section === "general" && (
             <>
               <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">通用与外观</h1>
