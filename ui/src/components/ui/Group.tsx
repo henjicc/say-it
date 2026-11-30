@@ -92,10 +92,10 @@ export function Row({
   className?: string;
   children?: React.ReactNode;
 }) {
-  // 悬停热区限定在参数名称附近（上下左右各外扩 6px 保持舒适，不占满整行以免误触发）。
+  // 悬停热区由 .ui-help-label::before 外扩，不影响文字盒模型宽度，避免意外折行。
   const text = hint ? (
     <Tooltip content={hint}>
-      <span tabIndex={0} className="ui-help-label -mx-1.5 -my-1.5 inline-flex items-center px-1.5 py-1.5">
+      <span tabIndex={0} className="ui-help-label">
         {label}
       </span>
     </Tooltip>
