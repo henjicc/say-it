@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { CircleAlert, ClipboardPaste, Download, FileAudio, Mic, PencilLine, Sparkles, Trash2, Upload, X } from "lucide-react";
+import { CircleAlert, ClipboardPaste, Download, FileAudio, Languages, MessageCircleQuestion, Mic, PencilLine, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { AiOptimizeButton } from "@/components/transcription/AiOptimizeButton";
 import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
@@ -47,6 +47,9 @@ import { plainText, speakerText, type ExportFormat } from "@/features/transcript
 import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
 import { useTranslationLanguageOptions } from "@/features/translation/languages";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
+import { shortcutLabel } from "@/features/dictation/hotkeys";
+import { shortcutBindingsQuery } from "@/features/hotkeys/catalog";
+import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/useDictPrefs";
 import { useDictationStore } from "@/store/useDictationStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
@@ -54,13 +57,16 @@ import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { useSubtitleStore, type SubtitleAnchor } from "@/store/useSubtitleStore";
 import { notify, notifyError } from "@/store/useToastStore";
 import { useTranscriptionStore, type AlignResultView } from "@/store/useTranscriptionStore";
+import { useUiStore, type AssistantActionKey } from "@/store/useUiStore";
 import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
+import { HotwordsModal } from "@/views/CustomizationView";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SubtitleAsrRow, SubtitleModeRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
 import { useSubtitlePreviewLifecycle } from "@/views/subtitles/SubtitlesPage";
 import { TranscriptionModelRow, useTranscriptionSettings } from "@/views/TranscriptionView";
+import { SimpleAssistantControls } from "@/views/VoiceAssistantPanel";
 import { SubtitleLivePreview } from "./SubtitleLivePreview";
 
 export { SimpleSettings } from "./SimpleSettings";
@@ -79,6 +85,12 @@ const SIMPLE_DICT_FEATURES: Array<{ key: SimpleDictFeature; label: string; icon:
   { key: "dictate", label: "按键听写", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
   { key: "polish", label: "智能润色", icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
   { key: "orb", label: "悬浮球", icon: <FloatingOrbIcon className="h-3.5 w-3.5" strokeWidth={1.8} /> },
+];
+
+const SIMPLE_MORE_FEATURES: Array<{ key: AssistantActionKey; label: string; icon: React.ReactNode; demo: FeatureDemoKind }> = [
+  { key: "translateSpeech", label: "翻译输入", icon: <Languages className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "translate" },
+  { key: "editSelection", label: "选区编辑", icon: <PencilLine className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "edit" },
+  { key: "ask", label: "语音问答", icon: <MessageCircleQuestion className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "ask" },
 ];
 
 const SUBTITLE_SWATCHES = [
@@ -186,6 +198,8 @@ export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
   const [featureDir, setFeatureDir] = useState<-1 | 0 | 1>(0);
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const [hotwordsModalOpen, setHotwordsModalOpen] = useState(false);
+  const hotwordCount = useCustomizationStore((s) => s.prefs.hotwords.length);
 
   const selectFeature = (next: SimpleDictFeature) => {
     if (next === feature) return;
@@ -277,6 +291,17 @@ export function SimpleDictation() {
                 <ShortcutRows />
                 <AsrModelRow />
                 <MicRow />
+                <Row
+                  label="热词词库"
+                  hint="添加容易听错的人名、品牌名或专业术语，提高语音输入与录音转写准确率。"
+                >
+                  {hotwordCount > 0 && (
+                    <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{hotwordCount} 词</span>
+                  )}
+                  <Button size="sm" variant="text" onClick={() => setHotwordsModalOpen(true)}>
+                    管理
+                  </Button>
+                </Row>
               </Group>
             )}
 
@@ -425,6 +450,7 @@ export function SimpleDictation() {
       }
       />
       <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
+      <HotwordsModal open={hotwordsModalOpen} onClose={() => setHotwordsModalOpen(false)} />
     </>
   );
 }
@@ -1029,5 +1055,83 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
 
       <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
     </>
+  );
+}
+
+/** 4. 更多功能：与语音输入一致的「左 368px 顶部 3 切换配置 + 右动画演示舞台」（翻译输入 / 选区编辑 / 语音问答）。 */
+export function SimpleMore() {
+  const action = useUiStore((s) => s.assistantAction);
+  const setAction = useUiStore((s) => s.setAssistantAction);
+  const [featureDir, setFeatureDir] = useState<-1 | 0 | 1>(0);
+  const bindings = useCachedQuery(shortcutBindingsQuery);
+
+  const selectAction = (next: AssistantActionKey) => {
+    if (next === action) return;
+    const prevIdx = SIMPLE_MORE_FEATURES.findIndex((item) => item.key === action);
+    const nextIdx = SIMPLE_MORE_FEATURES.findIndex((item) => item.key === next);
+    setFeatureDir(nextIdx > prevIdx ? 1 : -1);
+    setAction(next);
+  };
+  const panelEnterClass = featureDir === 1
+    ? "simple-panel-enter-right"
+    : featureDir === -1
+      ? "simple-panel-enter-left"
+      : "simple-panel-enter";
+
+  const binding = bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
+  const current = SIMPLE_MORE_FEATURES.find((item) => item.key === action) ?? SIMPLE_MORE_FEATURES[0];
+
+  return (
+    <SimpleSplit
+      controls={
+        <>
+          <div
+            role="tablist"
+            aria-label="更多功能切换"
+            className="grid h-[32px] w-full grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
+          >
+            {SIMPLE_MORE_FEATURES.map((item) => {
+              const active = action === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => selectAction(item.key)}
+                  className={cn(
+                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12px] transition-colors duration-[var(--dur-fast)]",
+                    "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                    active
+                      ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-semibold text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
+                      : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                  )}
+                >
+                  {item.icon}
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div key={action} className={panelEnterClass}>
+            <SimpleAssistantControls action={action} />
+          </div>
+        </>
+      }
+      footer={<SimpleReadinessFoot />}
+      stage={
+        <div className="flex h-full w-full items-center justify-center">
+          <div key={current.demo} className={cn(panelEnterClass, "w-full max-w-[620px]")}>
+            <FeatureDemo
+              className="fd-simple"
+              kind={current.demo}
+              keyLabel={(binding && shortcutLabel(binding)) || undefined}
+              hold={binding?.triggerMode === "pressHold"}
+            />
+          </div>
+        </div>
+      }
+    />
   );
 }

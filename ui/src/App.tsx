@@ -26,7 +26,7 @@ import { LexiconPage } from "@/views/lexicon/LexiconPage";
 import { HistoryPage } from "@/views/history/HistoryPage";
 import { SettingsPage } from "@/views/settings/SettingsPage";
 import { DeveloperPage } from "@/views/developer/DeveloperPage";
-import { SimpleDictation, SimpleSettings, SimpleSubtitles, SimpleTranscription } from "@/views/simple/SimplePages";
+import { SimpleDictation, SimpleMore, SimpleSettings, SimpleSubtitles, SimpleTranscription } from "@/views/simple/SimplePages";
 import { useLayoutMode } from "@/hooks/useLayoutMode";
 import { AboutDialog } from "@/views/AboutView";
 import { PluginDropInstaller } from "@/components/PluginDropInstaller";
@@ -46,11 +46,11 @@ const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
   developer: <DeveloperPage />,
 };
 
-type SimpleViewKey = "dictation" | "subtitles" | "transcription" | "settings";
+type SimpleViewKey = "dictation" | "subtitles" | "transcription" | "assistant" | "settings";
 
-const SIMPLE_VIEW_KEYS: readonly SimpleViewKey[] = ["dictation", "subtitles", "transcription", "settings"];
+const SIMPLE_VIEW_KEYS: readonly SimpleViewKey[] = ["dictation", "subtitles", "transcription", "assistant", "settings"];
 
-/** 简单模式仅暴露 3 个核心任务与精简设置；停在专业模式独有的页面时先显示语音输入。 */
+/** 简单模式暴露核心任务、更多功能与设置；停在专业模式独有的页面时先显示语音输入。 */
 function resolveSimpleView(view: ViewKey): SimpleViewKey {
   return (SIMPLE_VIEW_KEYS as readonly string[]).includes(view) ? (view as SimpleViewKey) : "dictation";
 }
@@ -195,6 +195,7 @@ export default function App() {
                     {simpleKey === "dictation" && <SimpleDictation />}
                     {simpleKey === "subtitles" && <SimpleSubtitles active={isActive} />}
                     {simpleKey === "transcription" && <SimpleTranscription active={isActive} />}
+                    {simpleKey === "assistant" && <SimpleMore />}
                     {simpleKey === "settings" && <SimpleSettings />}
                   </PageErrorBoundary>
                 </div>

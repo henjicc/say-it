@@ -117,7 +117,7 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
                     />
                     <p className="text-[13px] font-semibold text-[var(--color-fg)]">想尝试更多进阶功能？</p>
                     <p className="mt-1 text-xs leading-relaxed text-[var(--color-fg-muted)]">
-                      可在「设置」里切换到专业模式，解锁词库、历史记录、应用规则与语音助手。
+                      可在「设置」里切换到专业模式，解锁听写历史、应用规则、快捷键方案与高级调试。
                     </p>
                     <div className="mt-3 flex items-center justify-end gap-2">
                       <Button

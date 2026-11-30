@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Input, Select, Textarea } from "@/components/ui/Input";
+import { Modal } from "@/components/ui/Modal";
 import { Tabs } from "@/components/ui/Tabs";
 import { HelpLabel } from "@/components/ui/Tooltip";
 import { useConfirm } from "@/components/ui/useConfirm";
@@ -358,4 +359,183 @@ function TextBlock({ label, hint, children }: { label: string; hint?: string; ch
     <span className="text-[13px] text-[var(--color-fg)]"><HelpLabel content={hint}>{label}</HelpLabel></span>
     {children}
   </label>;
+}
+
+/** 简易模式「更多功能」左侧的语音助手精简配置区：快捷键、语言/模型与模板弹窗管理。 */
+export function SimpleAssistantControls({ action }: { action: AssistantActionKey }) {
+  const { confirm, dialog } = useConfirm();
+  const assistant = useAssistantPrefs();
+  const [draft, setPrefs] = useState<AssistantPrefs>();
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const prefs = draft ?? assistant.prefs;
+  const feature = prefs[action];
+  const active = feature.templates.find((item) => item.id === feature.activeTemplateId) ?? feature.templates[0];
+  const description = action === "translateSpeech"
+    ? "说出内容，翻译后自动输入到当前输入框。"
+    : action === "editSelection"
+      ? "选中文本后说出修改指令；不选中时修改上一次输入的文字。"
+      : "选中文字或直接语音提问，回答会显示在独立窗口。";
+
+  const save = async (next: AssistantPrefs) => {
+    try {
+      await assistant.save(next);
+      setPrefs(undefined);
+    } catch (error) {
+      setPrefs(next);
+      notify(`保存失败：${String(error)}`, "err");
+    }
+  };
+  const updateFeature = (nextFeature: AssistantFeaturePreferences) => save({ ...prefs, [action]: nextFeature });
+
+  const addTemplate = () => {
+    if (feature.templates.length >= 20) return notify("每个功能最多支持 20 个模板");
+    const item = { id: crypto.randomUUID(), name: "新模板", prompt: "在这里填写这个功能的处理规则。保留事实，不添加未经提供的信息。" };
+    void updateFeature({ ...feature, activeTemplateId: item.id, templates: [...feature.templates, item] });
+  };
+  const deleteTemplate = async () => {
+    if (!active || feature.templates.length <= 1) return;
+    if (!(await confirm({
+      title: "确认删除模板",
+      message: `确定删除“${active.name}”吗？删除后可在下方回收站找回。`,
+      confirmLabel: "删除",
+      danger: true,
+    }))) return;
+    const templates = feature.templates.filter((item) => item.id !== active.id);
+    const deleted = { recoveryId: crypto.randomUUID(), template: active, deletedAt: Date.now() };
+    void updateFeature({ ...feature, activeTemplateId: templates[0].id, templates, templateTrash: [deleted, ...feature.templateTrash].slice(0, 20) });
+  };
+  const resetTemplate = async () => {
+    if (!active) return;
+    if (!(await confirm({
+      title: "恢复内置内容",
+      message: `将把“${active.name}”恢复为内置内容，当前改动会被覆盖。`,
+      confirmLabel: "恢复",
+    }))) return;
+    try {
+      const factory = await cmd<AssistantPrefs>(CMD.getDefaultAssistantPreferences);
+      const original = factory[action].templates.find((item) => item.id === active.id);
+      if (!original) return notify("当前模板不是内置模板，无法恢复默认内容");
+      await updateFeature({ ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...original } : item) });
+    } catch (error) { notify(`恢复默认模板失败：${String(error)}`, "err"); }
+  };
+  const restore = (entry: DeletedAssistantPromptTemplate) => {
+    if (feature.templates.length >= 20) return;
+    const template = feature.templates.some((item) => item.id === entry.template.id) ? { ...entry.template, id: crypto.randomUUID(), name: `${entry.template.name}（已恢复）` } : entry.template;
+    void updateFeature({ ...feature, activeTemplateId: template.id, templates: [...feature.templates, template], templateTrash: feature.templateTrash.filter((item) => item.recoveryId !== entry.recoveryId) });
+  };
+
+  const translationEngine = useTranslationStore((state) => state.prefs.engine);
+  const { sourceOptions, targetOptions } = useTranslationLanguageOptions(prefs.sourceLanguage, prefs.targetLanguage);
+  const localPolish = useProviderStore((state) => state.profiles).some(
+    (profile) => profile.id === feature.llmProviderId && profile.capabilities.includes("polish"),
+  );
+  const templateNotice = action === "translateSpeech" && translationEngine === "dedicated"
+    ? "专用翻译模型不使用模板；换成大模型后生效。"
+    : action === "editSelection" && localPolish
+      ? "本地整理模型不使用模板；换成大模型后生效。"
+      : "";
+
+  return (
+    <>
+      <Group>
+        <AssistantShortcutRow action={action} hint={description} />
+        {action === "translateSpeech" && (
+          <>
+            <Row label="源语言">
+              <Select className={ROW_CONTROL_W} aria-label="源语言" value={prefs.sourceLanguage} onChange={(event) => void save({ ...prefs, sourceLanguage: event.target.value })}>
+                {sourceOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}
+              </Select>
+            </Row>
+            <Row label="目标语言">
+              <Select className={ROW_CONTROL_W} aria-label="目标语言" value={prefs.targetLanguage} onChange={(event) => void save({ ...prefs, targetLanguage: event.target.value })}>
+                {targetOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}
+              </Select>
+            </Row>
+          </>
+        )}
+        {action === "translateSpeech"
+          ? <TranslationModelRow />
+          : <AssistantModelRow action={action} label="智能模型" prefs={prefs} save={save} />}
+        <Row label="任务模板" message={templateNotice}>
+          <Select
+            className="w-36"
+            aria-label="当前模板"
+            value={feature.activeTemplateId}
+            onChange={(event) => void updateFeature({ ...feature, activeTemplateId: event.target.value })}
+          >
+            {feature.templates.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </Select>
+          <Button size="sm" variant="text" onClick={() => setTemplateModalOpen(true)}>
+            管理
+          </Button>
+        </Row>
+      </Group>
+
+      <Modal
+        open={templateModalOpen}
+        onClose={() => setTemplateModalOpen(false)}
+        title={`${ACTION_LABELS[action]}模板`}
+        className="h-[74vh] max-h-[640px] max-w-2xl"
+        footer={
+          <Button size="sm" variant="primary" onClick={() => setTemplateModalOpen(false)}>
+            完成
+          </Button>
+        }
+      >
+        <div className="flex flex-col gap-6">
+          <Group
+            title="任务模板"
+            right={
+              <>
+                <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{feature.templates.length} / 20</span>
+                <Button size="sm" variant="text" onClick={addTemplate}><Plus className="h-3.5 w-3.5" />新建</Button>
+                <Button size="sm" variant="text" disabled={!builtIns[action].some((item) => item.id === active?.id)} onClick={() => void resetTemplate()}><RotateCcw className="h-3.5 w-3.5" />恢复默认</Button>
+              </>
+            }
+          >
+            <Row label="当前模板" message={templateNotice}>
+              <Select className={ROW_CONTROL_W} aria-label="管理弹窗当前模板" value={feature.activeTemplateId} onChange={(event) => void updateFeature({ ...feature, activeTemplateId: event.target.value })}>
+                {feature.templates.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </Select>
+              <Button size="sm" variant="dangerText" aria-label="删除当前模板" disabled={feature.templates.length <= 1} onClick={() => void deleteTemplate()}>
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+            </Row>
+            <Row label="模板名称">
+              <Input
+                className={`${ROW_CONTROL_W} ui-inline-field text-right text-ellipsis`}
+                aria-label="模板名称"
+                value={active?.name ?? ""}
+                maxLength={80}
+                onChange={(event) => setPrefs({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: event.target.value } : item) } })}
+                onBlur={(event) => void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: event.currentTarget.value } : item) } })}
+              />
+            </Row>
+            <TextBlock label="任务提示词" hint="写下你希望如何处理文字，例如语气、语言和篇幅。">
+              <Textarea
+                rows={8}
+                value={active?.prompt ?? ""}
+                maxLength={12000}
+                onChange={(event) => setPrefs({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: event.target.value } : item) } })}
+                onBlur={(event) => void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: event.currentTarget.value } : item) } })}
+              />
+            </TextBlock>
+          </Group>
+
+          {feature.templateTrash.length > 0 && (
+            <Group title="模板回收站">
+              {feature.templateTrash.map((entry) => (
+                <Row key={entry.recoveryId} label={entry.template.name}>
+                  <Button size="sm" variant="text" onClick={() => restore(entry)}>
+                    <ArchiveRestore className="h-3.5 w-3.5" />恢复
+                  </Button>
+                </Row>
+              ))}
+            </Group>
+          )}
+        </div>
+      </Modal>
+      {dialog}
+    </>
+  );
 }
