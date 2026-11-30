@@ -1,6 +1,6 @@
 import { providerReady } from "@/features/models/providerModels";
 import { useMemo } from "react";
-import { Upload } from "lucide-react";
+import { Download } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Tabs } from "@/components/ui/Tabs";
 import { Group } from "@/components/ui/Group";
@@ -146,7 +146,7 @@ export function TranscriptAlignPanel() {
             disabled={running}
             onClick={() => void pickScriptFile().catch((error) => setRuntime({ alignErrorMessage: String(error) }))}
           >
-            <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+            <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
             导入文稿
           </Button>
         }

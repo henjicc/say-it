@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Check, CircleAlert, ClipboardPaste, Copy, FileAudio, Mic, PencilLine, Sparkles, Trash2, Upload, X } from "lucide-react";
+import { Check, CircleAlert, ClipboardPaste, Copy, Download, FileAudio, Mic, PencilLine, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
@@ -981,7 +981,7 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-line)] px-5 py-2.5">
           <div className="flex items-center gap-1.5">
             <Button size="sm" onClick={() => void handleImportScript()}>
-              <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+              <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
               <span>导入</span>
             </Button>
             <Button size="sm" onClick={() => void handlePasteScript()}>

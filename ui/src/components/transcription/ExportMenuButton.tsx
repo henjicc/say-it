@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, Download, FileCode, FileText, Music } from "lucide-react";
+import { ChevronDown, FileCode, FileText, Music, Upload } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { SubtitleTrackIcon } from "@/components/ui/icons";
 import { EXPORT_FORMATS, type ExportFormat } from "@/features/transcription/subtitles";
@@ -62,7 +62,7 @@ export function ExportMenuButton({
         disabled={disabled}
         onClick={() => onSelect(singleItem.key)}
       >
-        <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+        <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
         <span>导出</span>
       </Button>
     );
@@ -78,7 +78,7 @@ export function ExportMenuButton({
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+        <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
         <span>导出</span>
         <ChevronDown className="h-3 w-3 opacity-80" strokeWidth={1.8} aria-hidden />
       </Button>
