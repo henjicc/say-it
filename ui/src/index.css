@@ -103,16 +103,18 @@
   --color-surface-hover: var(--theme-surface-hover);
   --color-surface-strong: var(--theme-surface-strong);
 
-  --titlebar-h: 38px;
+  --titlebar-h: 42px;
   --rail-w: 60px;
   --list-col-w: 216px;
   /** 检查器内容的最大宽度：窗口再宽，名称与右侧控件也不会被拉开。 */
   --inspector-max-w: 740px;
-  --row-h: 46px;
+  --row-control-w: 16rem;
+  --row-h: 42px;
   --control-h: 30px;
   --control-h-sm: 26px;
   /* 分段按钮每段的最小宽度：短选项也给足点击面积 */
-  --segment-min-w: 64px;
+  --segment-min-w: 60px;
+  --shadow-stage: 0 18px 46px -12px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.08);
   --onboarding-dialog-w: 680px;
   --onboarding-dialog-h: 680px;
 
@@ -331,7 +333,7 @@ body {
 
 .range-control-visual {
   position: absolute;
-  inset: 0 8px;
+  inset: 0 7px;
   pointer-events: none;
 }
 
@@ -343,7 +345,7 @@ body {
   height: 4px;
   overflow: hidden;
   border-radius: var(--radius-pill);
-  background: var(--color-line-strong);
+  background: var(--color-surface-strong);
   transform: translateY(-50%);
 }
 
@@ -359,12 +361,18 @@ body {
   position: absolute;
   top: 50%;
   left: var(--range-progress);
-  width: 16px;
-  height: 16px;
-  border: 2px solid var(--color-overlay);
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid rgba(15, 23, 42, 0.14);
   border-radius: 50%;
-  background: var(--color-accent);
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
   transform: translate(-50%, -50%);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.range-control:hover .range-control-thumb {
+  transform: translate(-50%, -50%) scale(1.12);
 }
 
 .range-control-input:focus-visible + .range-control-visual .range-control-thumb {

@@ -50,13 +50,13 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
       data-tauri-drag-region
       className={cn(
         "relative z-[var(--z-titlebar)] flex h-[var(--titlebar-h)] flex-none items-center border-b border-[var(--color-line)] bg-[var(--color-bg-titlebar)] select-none transition-colors duration-[var(--dur-fast)]",
-        isMacOS ? "pl-[78px]" : "pl-3.5",
+        isMacOS ? "pl-[78px]" : "pl-4",
       )}
     >
       {!isMacOS && (
-        <div data-tauri-drag-region className="flex min-w-[106px] items-center gap-2 pr-2">
+        <div data-tauri-drag-region className="flex min-w-[104px] items-center gap-2 pr-2">
           <AppMark />
-          <span data-tauri-drag-region className="hidden text-[12.5px] font-semibold tracking-tight text-[var(--color-fg)] sm:inline">说吧！</span>
+          <span data-tauri-drag-region className="hidden text-[13px] font-semibold tracking-tight text-[var(--color-fg)] sm:inline">说吧！</span>
         </div>
       )}
 
@@ -71,7 +71,7 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
                 aria-current={active ? "page" : undefined}
                 onClick={() => setView(item.view)}
                 className={cn(
-                  "inline-flex h-[27px] cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 text-[12.5px] transition-colors duration-[var(--dur-fast)]",
+                  "inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 text-[12.5px] transition-colors duration-[var(--dur-fast)]",
                   "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                   active
                     ? "border-[var(--accent-soft-border)] bg-[var(--accent-soft)] font-medium text-[var(--color-accent-text)]"

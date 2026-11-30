@@ -3,8 +3,8 @@ import { RangeInput } from "./RangeInput";
 import { SectionHeader } from "./SectionHeader";
 import { HelpLabel } from "./Tooltip";
 
-/** Row 右侧下拉框、录制框等主要控件的统一宽度。 */
-export const ROW_CONTROL_W = "w-64";
+/** Row 右侧下拉框、录制框等主要控件的统一宽度（简单模式窄左栏里会通过 --row-control-w 收精炼）。 */
+export const ROW_CONTROL_W = "w-[var(--row-control-w,16rem)]";
 
 /**
  * 设置分组：纯留白无线排布，不包卡片框、不画行间横线；
@@ -108,9 +108,9 @@ export function SliderRow({
 }) {
   return (
     <Row label={label} hint={hint} disabled={disabled}>
-      <div className={cn(ROW_CONTROL_W, "flex items-center gap-3")}>
+      <div className={cn(ROW_CONTROL_W, "flex items-center gap-2.5")}>
         <RangeInput className="flex-1" ariaLabel={label} min={min} max={max} step={step} value={value} disabled={disabled} onChange={onChange} />
-        <span className="w-14 text-right text-xs tabular-nums text-[var(--color-fg-muted)]">{format(value)}</span>
+        <span className="w-11 text-right text-xs tabular-nums text-[var(--color-fg-muted)]">{format(value)}</span>
       </div>
     </Row>
   );

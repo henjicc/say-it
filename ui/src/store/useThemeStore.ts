@@ -60,6 +60,7 @@ const TONE_PALETTE: Record<Tone, Record<string, string>> = {
     "--shadow-sm": "0 1px 2px rgba(0, 0, 0, 0.4)",
     "--shadow-raise": "0 1px 2px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.04)",
     "--shadow-popover": "0 18px 44px -8px rgba(0, 0, 0, 0.8)",
+    "--shadow-stage": "0 22px 54px -10px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.09)",
   },
   light: {
     "--color-fg": "#0F172A",
@@ -82,6 +83,7 @@ const TONE_PALETTE: Record<Tone, Record<string, string>> = {
     "--shadow-sm": "0 1px 1px rgba(15, 23, 42, 0.045)",
     "--shadow-raise": "0 1px 2px rgba(15, 23, 42, 0.045)",
     "--shadow-popover": "0 12px 32px -6px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06)",
+    "--shadow-stage": "0 18px 46px -12px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.08)",
   },
 };
 
