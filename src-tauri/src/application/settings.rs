@@ -940,6 +940,7 @@ mod tests {
                 shift: false,
                 alt: false,
                 meta: false,
+                caps_lock: false,
                 processing_mode: crate::state::ShortcutProcessingMode::FollowScene,
                 trigger_mode: crate::state::ShortcutTriggerMode::Toggle,
                 smart_template_id: Some("deleted".into()),

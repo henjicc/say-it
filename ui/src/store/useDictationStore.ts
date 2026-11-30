@@ -58,7 +58,7 @@ export const useDictationStore = create<DictationState>(() => ({
   phase: "idle",
   recording: false,
   shortcutLabel: "Caps Lock",
-  shortcut: { keyCode: "CapsLock", ctrl: false, shift: false, alt: false, meta: false },
+  shortcut: { keyCode: "CapsLock", ctrl: false, shift: false, alt: false, meta: false, capsLock: false },
   shortcutProfiles: [],
   injectMethod: "paste",
   pressHoldMode: false,

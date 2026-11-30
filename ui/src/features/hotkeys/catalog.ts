@@ -50,6 +50,7 @@ export async function updateShortcutBinding(
       shift: shortcut.shift,
       alt: shortcut.alt,
       meta: shortcut.meta,
+      capsLock: Boolean(shortcut.capsLock),
       triggerMode,
     },
   });

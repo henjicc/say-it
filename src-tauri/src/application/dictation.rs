@@ -5314,6 +5314,7 @@ mod tests {
             shift: false,
             alt: false,
             meta: false,
+            caps_lock: false,
             processing_mode: mode,
             trigger_mode: crate::state::ShortcutTriggerMode::Toggle,
             smart_template_id: None,

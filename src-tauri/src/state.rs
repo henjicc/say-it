@@ -370,6 +370,8 @@ pub(crate) struct DictationShortcutProfile {
     #[serde(default)]
     pub(crate) meta: bool,
     #[serde(default)]
+    pub(crate) caps_lock: bool,
+    #[serde(default)]
     pub(crate) processing_mode: ShortcutProcessingMode,
     #[serde(default)]
     pub(crate) trigger_mode: ShortcutTriggerMode,
@@ -383,7 +385,7 @@ pub(crate) struct DictationShortcutProfile {
 
 impl DictationShortcutProfile {
     pub(crate) fn mods(&self) -> u8 {
-        hotkey_mods(self.ctrl, self.shift, self.alt, self.meta)
+        hotkey_mods(self.ctrl, self.shift, self.alt, self.meta, self.caps_lock)
     }
 
     pub(crate) fn press_hold_mode(&self) -> bool {
@@ -403,6 +405,8 @@ pub(crate) struct DictationSettings {
     pub(crate) alt: bool,
     #[serde(default)]
     pub(crate) meta: bool,
+    #[serde(default)]
+    pub(crate) caps_lock: bool,
     #[serde(default = "default_inject_method")]
     pub(crate) inject_method: String,
     #[serde(default)]
@@ -419,6 +423,7 @@ impl Default for DictationSettings {
             shift: false,
             alt: false,
             meta: false,
+            caps_lock: false,
             inject_method: default_inject_method(),
             press_hold_mode: false,
             shortcut_profiles: Vec::new(),
@@ -427,10 +432,22 @@ impl Default for DictationSettings {
 }
 
 pub(crate) fn dictation_mods(settings: &DictationSettings) -> u8 {
-    hotkey_mods(settings.ctrl, settings.shift, settings.alt, settings.meta)
+    hotkey_mods(
+        settings.ctrl,
+        settings.shift,
+        settings.alt,
+        settings.meta,
+        settings.caps_lock,
+    )
 }
 
-fn hotkey_mods(ctrl: bool, shift: bool, alt: bool, meta: bool) -> u8 {
+pub(crate) fn hotkey_mods(
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    meta: bool,
+    caps_lock: bool,
+) -> u8 {
     let mut mods = 0u8;
     if ctrl {
         mods |= hotkey::MOD_CTRL;
@@ -443,6 +460,9 @@ fn hotkey_mods(ctrl: bool, shift: bool, alt: bool, meta: bool) -> u8 {
     }
     if meta {
         mods |= hotkey::MOD_WIN;
+    }
+    if caps_lock {
+        mods |= hotkey::MOD_CAPSLOCK;
     }
     mods
 }
@@ -552,23 +572,18 @@ pub(crate) struct SubtitleShortcutSettings {
     pub(crate) alt: bool,
     #[serde(default)]
     pub(crate) meta: bool,
+    #[serde(default)]
+    pub(crate) caps_lock: bool,
 }
 
 pub(crate) fn subtitle_shortcut_mods(settings: &SubtitleShortcutSettings) -> u8 {
-    let mut mods = 0u8;
-    if settings.ctrl {
-        mods |= hotkey::MOD_CTRL;
-    }
-    if settings.shift {
-        mods |= hotkey::MOD_SHIFT;
-    }
-    if settings.alt {
-        mods |= hotkey::MOD_ALT;
-    }
-    if settings.meta {
-        mods |= hotkey::MOD_WIN;
-    }
-    mods
+    hotkey_mods(
+        settings.ctrl,
+        settings.shift,
+        settings.alt,
+        settings.meta,
+        settings.caps_lock,
+    )
 }
 
 /// 应用实时字幕热键；key_code 为空表示未设置，直接清除即可。

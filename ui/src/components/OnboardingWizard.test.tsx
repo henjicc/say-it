@@ -379,7 +379,7 @@ describe("OnboardingWizard", () => {
     expect(await screen.findByRole("radio", { name: "按一下（默认）" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "按一下（默认）" }).getAttribute("aria-checked")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "右 Alt" }));
-    expect(setMainShortcut).toHaveBeenCalledWith({ keyCode: "AltRight", ctrl: false, shift: false, alt: false, meta: false });
+    expect(setMainShortcut).toHaveBeenCalledWith({ keyCode: "AltRight", ctrl: false, shift: false, alt: false, meta: false, capsLock: false });
     fireEvent.click(screen.getByRole("radio", { name: "按住说话" }));
     expect(setPressHoldMode).toHaveBeenCalledWith(true);
 

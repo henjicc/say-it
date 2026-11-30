@@ -58,6 +58,7 @@ function createProfile(index: number): DictationShortcutProfile {
     shift: false,
     alt: false,
     meta: false,
+    capsLock: false,
     processingMode: "followScene",
     smartTemplateId: null,
     smartProcessingMinChars: null,
@@ -204,6 +205,7 @@ export function ShortcutProfilesPanel() {
                           shift: false,
                           alt: false,
                           meta: false,
+                          capsLock: false,
                           enabled: false,
                         })}
                       />

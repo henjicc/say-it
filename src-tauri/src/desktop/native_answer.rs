@@ -131,6 +131,7 @@ pub(crate) fn hotkey_label(
     alt: bool,
     shift: bool,
     meta: bool,
+    caps_lock: bool,
 ) -> Option<String> {
     let key_code = key_code.trim();
     if key_code.is_empty() {
@@ -138,6 +139,9 @@ pub(crate) fn hotkey_label(
     }
     let mac = cfg!(target_os = "macos");
     let mut parts: Vec<String> = Vec::new();
+    if caps_lock {
+        parts.push("Caps Lock".into());
+    }
     for (held, windows, macos) in [
         (ctrl, "Ctrl", "⌃"),
         (alt, "Alt", "⌥"),
@@ -170,6 +174,29 @@ pub(crate) fn hotkey_label(
         "ArrowRight" => "→".into(),
         "ArrowDown" => "↓".into(),
         "Backquote" => "`".into(),
+        "Minus" => "-".into(),
+        "Equal" => "=".into(),
+        "BracketLeft" => "[".into(),
+        "BracketRight" => "]".into(),
+        "Backslash" => "\\".into(),
+        "Semicolon" => ";".into(),
+        "Quote" => "'".into(),
+        "Comma" => ",".into(),
+        "Period" => ".".into(),
+        "Slash" => "/".into(),
+        "PageUp" => "PgUp".into(),
+        "PageDown" => "PgDn".into(),
+        "ScrollLock" => "Scroll Lock".into(),
+        "NumLock" => "Num Lock".into(),
+        "PrintScreen" => "PrtSc".into(),
+        "NumpadAdd" => "Num +".into(),
+        "NumpadSubtract" => "Num -".into(),
+        "NumpadMultiply" => "Num *".into(),
+        "NumpadDivide" => "Num /".into(),
+        "NumpadDecimal" => "Num .".into(),
+        code if code.len() == 7 && code.starts_with("Numpad") => {
+            format!("Num {}", &code[6..])
+        }
         code => code
             .strip_prefix("Key")
             .or_else(|| code.strip_prefix("Digit"))
@@ -268,14 +295,22 @@ mod tests {
 
     #[test]
     fn hotkey_label_reads_like_the_settings_page() {
-        assert_eq!(hotkey_label("", false, false, false, false), None);
+        assert_eq!(hotkey_label("", false, false, false, false, false), None);
         assert_eq!(
-            hotkey_label("KeyD", true, false, true, false).as_deref(),
+            hotkey_label("KeyD", true, false, true, false, false).as_deref(),
             Some(if cfg!(target_os = "macos") { "⌃ + ⇧ + D" } else { "Ctrl + Shift + D" })
         );
         assert_eq!(
-            hotkey_label("AltRight", false, false, false, false).as_deref(),
+            hotkey_label("AltRight", false, false, false, false, false).as_deref(),
             Some(if cfg!(target_os = "macos") { "右 Option" } else { "右 Alt" })
+        );
+        assert_eq!(
+            hotkey_label("KeyT", false, false, false, false, true).as_deref(),
+            Some("Caps Lock + T")
+        );
+        assert_eq!(
+            hotkey_label("Numpad5", false, false, false, false, true).as_deref(),
+            Some("Caps Lock + Num 5")
         );
     }
 }

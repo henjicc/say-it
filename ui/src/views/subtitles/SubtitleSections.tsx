@@ -1,10 +1,9 @@
 import { useEffect } from "react";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Select } from "@/components/ui/Input";
-import { Button } from "@/components/ui/Button";
 import { Tabs } from "@/components/ui/Tabs";
-import { cn } from "@/lib/cn";
-import { applyObsOutputRouting, clearSubtitleShortcut, startSubtitleShortcutCapture } from "@/features/subtitles/controller";
+import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
+import { applyObsOutputRouting, clearSubtitleShortcut, setSubtitleShortcut } from "@/features/subtitles/controller";
 import { useSubtitleStore, buildSubtitleSource, parseSubtitleSource, type SubtitleMode } from "@/store/useSubtitleStore";
 import { useAudioDevices } from "@/features/audio/devices";
 import { useDictPrefs } from "@/store/useDictPrefs";
@@ -19,14 +18,17 @@ const SUBTITLE_SCENES = ["subtitles"];
 const systemAudioSupportsDeviceSelection = isWindows;
 
 export function SubtitleShortcutRow() {
-  const { capturing, shortcutLabel } = useSubtitleStore();
+  const shortcut = useSubtitleStore((s) => s.shortcut);
   return (
-    <Row label="快捷键" hint="用快捷键开始或停止实时字幕。">
-      <span className={cn("text-[13px]", capturing ? "text-[var(--color-accent-text)]" : shortcutLabel ? "text-[var(--color-fg)]" : "text-[var(--color-fg-subtle)]")}>
-        {capturing ? "请按下按键…" : shortcutLabel || "未设置"}
-      </span>
-      {!capturing && shortcutLabel && <Button size="sm" onClick={clearSubtitleShortcut}>清除</Button>}
-      <Button size="sm" onClick={startSubtitleShortcutCapture}>{capturing ? "取消" : "修改"}</Button>
+    <Row label="快捷键" hint="用快捷键开始或停止实时字幕；按 Esc 取消录制，聚焦后按 Delete 清除。">
+      <div className={ROW_CONTROL_W}>
+        <ShortcutRecorder
+          value={shortcut}
+          ariaLabel="实时字幕快捷键"
+          onChange={setSubtitleShortcut}
+          onClear={clearSubtitleShortcut}
+        />
+      </div>
     </Row>
   );
 }

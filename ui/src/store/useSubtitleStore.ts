@@ -9,6 +9,7 @@ import {
   DEFAULT_TRANSLATION_SOURCE_LANG,
   DEFAULT_TRANSLATION_TARGET_LANG,
 } from "@/features/translation/languages";
+import { EMPTY_SHORTCUT, type ShortcutCombo } from "@/features/dictation/hotkeys";
 
 /**
  * 声音来源用一个字符串 id 表达："mic:default" / "system:default" 是最上面的
@@ -84,7 +85,7 @@ interface SubtitleState {
   statusText: string;
   statusTone: Tone;
   latestText: string;
-  capturing: boolean;
+  shortcut: ShortcutCombo;
   shortcutLabel: string;
   /** 字幕当前是否实际输出到 OBS（连接就绪且"输出到 OBS"开关打开），用于界面隐藏不适用的样式项。 */
   obsOutputActive: boolean;
@@ -93,7 +94,7 @@ interface SubtitleState {
     partial: Partial<
       Pick<
         SubtitleState,
-        "running" | "previewActive" | "statusText" | "statusTone" | "latestText" | "capturing" | "shortcutLabel" | "obsOutputActive"
+        "running" | "previewActive" | "statusText" | "statusTone" | "latestText" | "shortcut" | "shortcutLabel" | "obsOutputActive"
       >
     >,
   ) => void;
@@ -213,7 +214,7 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   statusText: "实时字幕未开启",
   statusTone: "",
   latestText: "",
-  capturing: false,
+  shortcut: { ...EMPTY_SHORTCUT },
   shortcutLabel: "",
   obsOutputActive: false,
   patch: (partial) => {

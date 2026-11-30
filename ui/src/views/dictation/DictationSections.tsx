@@ -14,7 +14,9 @@ import { ModelPicker } from "@/features/models/ModelPicker";
 import { useAsrUsageIssue, useOfferedAsrOptions } from "@/features/models/usage";
 import { useAudioDevices } from "@/features/audio/devices";
 import { setInjectMethod, setMainShortcut, setPressHoldMode } from "@/features/dictation/controller";
+import { EMPTY_SHORTCUT } from "@/features/dictation/hotkeys";
 import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
+import { isWindows } from "@/lib/platform";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { useDictationStore } from "@/store/useDictationStore";
 import { useDictPrefs } from "@/store/useDictPrefs";
@@ -39,12 +41,17 @@ export function ShortcutRows() {
   const { shortcut, pressHoldMode } = useDictationStore();
   return (
     <>
-      <Row label="快捷键" hint="点击后按下想用的按键；按 Esc 取消录制，聚焦后按 Delete 清除。Caps Lock 短按仍可切换大小写。">
+      <Row
+        label="快捷键"
+        hint={isWindows
+          ? "点击后按下按键；支持组合键、右 Alt/Ctrl/Shift 或 Caps Lock + 任意键。按 Esc 取消，聚焦后按 Delete 清除。"
+          : "点击后按下想用的按键；按 Esc 取消录制，聚焦后按 Delete 清除。"}
+      >
         <div className={ROW_CONTROL_W}>
           <ShortcutRecorder
             value={shortcut}
             onChange={setMainShortcut}
-            onClear={() => setMainShortcut({ keyCode: "", ctrl: false, shift: false, alt: false, meta: false })}
+            onClear={() => setMainShortcut({ ...EMPTY_SHORTCUT })}
           />
         </div>
       </Row>
