@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/cn";
 import { isMacOS, isWindows, shortcutModifierLabels } from "@/lib/platform";
 import {
+  findBestSplitOffset,
   formatClock,
   parseClock,
   type EditableCue,
@@ -353,17 +354,53 @@ export function SubtitleEditor({
   const splitCue = (cue: EditableCue) => {
     const index = cueIndexOf(cue.id);
     if (index < 0) return;
-    const inRange = currentMs > cue.beginMs + MIN_CUE_MS && currentMs < cue.endMs - MIN_CUE_MS;
-    const splitMs = inRange ? currentMs : Math.round((cue.beginMs + cue.endMs) / 2);
-    const ratio = (splitMs - cue.beginMs) / (cue.endMs - cue.beginMs);
-    const chars = Array.from(cue.text);
-    const cut = clamp(Math.round(chars.length * ratio), 0, chars.length);
-    const first: EditableCue = { ...cue, endMs: splitMs, text: chars.slice(0, cut).join("").trim() };
+
+    const span = Math.max(0, cue.endMs - cue.beginMs);
+    const minSplitMs = cue.beginMs + Math.min(MIN_CUE_MS, Math.floor(span / 2));
+    const maxSplitMs = Math.max(minSplitMs, cue.endMs - Math.min(MIN_CUE_MS, Math.floor(span / 2)));
+
+    // 三层拆分优先级：
+    // 1. 当前文本框内已有光标位置 → 直接从光标处切分；
+    // 2. 播放头落在当前字幕内 → 按播放头时间切分并吸附到最近的中文/英文词边界；
+    // 3. 兜底 → 自动选语意/标点最合理的词边界拆分，不腰斩词语。
+    const textarea = cueTextRefs.current[cue.id];
+    const activeFocused = textarea && document.activeElement === textarea;
+    const caretPos = activeFocused ? (textarea.selectionStart ?? -1) : -1;
+
+    let firstText = "";
+    let secondText = "";
+    let splitMs = Math.round((cue.beginMs + cue.endMs) / 2);
+
+    if (caretPos > 0 && caretPos < cue.text.length) {
+      firstText = cue.text.slice(0, caretPos).trim();
+      secondText = cue.text.slice(caretPos).trim();
+      if (firstText && secondText) {
+        const ratio = firstText.length / (firstText.length + secondText.length);
+        splitMs = clamp(Math.round(cue.beginMs + span * ratio), minSplitMs, maxSplitMs);
+      }
+    }
+
+    if (!firstText || !secondText) {
+      const inRange = currentMs > cue.beginMs + MIN_CUE_MS && currentMs < cue.endMs - MIN_CUE_MS;
+      const targetRatio = inRange && span > 0 ? (currentMs - cue.beginMs) / span : 0.5;
+      const trimmed = cue.text.trim();
+      const cut = trimmed.length > 1 ? findBestSplitOffset(trimmed, targetRatio) : trimmed.length;
+      firstText = trimmed.slice(0, cut).trim();
+      secondText = trimmed.slice(cut).trim();
+      if (inRange) {
+        splitMs = clamp(Math.round(currentMs), minSplitMs, maxSplitMs);
+      } else {
+        const textRatio = trimmed.length > 0 ? cut / trimmed.length : 0.5;
+        splitMs = clamp(Math.round(cue.beginMs + span * textRatio), minSplitMs, maxSplitMs);
+      }
+    }
+
+    const first: EditableCue = { ...cue, endMs: splitMs, text: firstText };
     const second: EditableCue = {
       ...cue,
       id: `${cue.id}-s${Date.now().toString(36)}`,
       beginMs: splitMs,
-      text: chars.slice(cut).join("").trim(),
+      text: secondText,
       badge: undefined,
     };
     pushHistory();
@@ -508,6 +545,15 @@ export function SubtitleEditor({
     if (event.altKey) {
       event.preventDefault();
       changeWaveformZoom(event.deltaY < 0 ? 1 : -1);
+      return;
+    }
+    const timeline = timelineRef.current;
+    if (timeline && event.target instanceof Node && timeline.contains(event.target)) {
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (delta !== 0) {
+        event.preventDefault();
+        timeline.scrollLeft += delta;
+      }
     }
   };
 
@@ -759,12 +805,14 @@ export function SubtitleEditor({
           {headerLeft}
           <Button
             size="sm"
+            variant="text"
             onClick={togglePlay}
             disabled={!mediaSrc || playbackError}
             aria-label={playing ? "暂停" : "播放"}
             title={playing ? "暂停" : "播放"}
+            className="w-7 px-0 text-[var(--color-fg)]"
           >
-            {playing ? <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> : <Play className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />}
+            {playing ? <Pause className="h-4 w-4" strokeWidth={1.8} aria-hidden /> : <Play className="h-4 w-4" strokeWidth={1.8} aria-hidden />}
           </Button>
           <span className="font-mono text-xs tabular-nums text-[var(--color-fg-subtle)]">
             {formatClock(currentMs).replace(/\.\d+$/, "")} / {formatClock(totalMs).replace(/\.\d+$/, "")}
@@ -780,7 +828,14 @@ export function SubtitleEditor({
             className="min-w-24 flex-1"
             aria-label="播放进度"
           />
-          <Button size="sm" onClick={cycleRate} disabled={!mediaSrc || playbackError} title="播放速度" className="w-12 font-mono tabular-nums">
+          <Button
+            size="sm"
+            variant="text"
+            onClick={cycleRate}
+            disabled={!mediaSrc || playbackError}
+            title="播放速度"
+            className="w-11 px-1 font-mono tabular-nums"
+          >
             {rate}×
           </Button>
           {headerRight && <div className="flex items-center gap-1.5">{headerRight}</div>}
@@ -791,13 +846,13 @@ export function SubtitleEditor({
           <Tooltip content="按空格键也可以播放或暂停。"><Button size="sm" variant="primary" onClick={togglePlay} disabled={!mediaSrc || playbackError} className="w-16">
             {playing ? "暂停" : "播放"}
           </Button></Tooltip>
-          <Button size="sm" onClick={() => seek(currentMs - 5000)} disabled={!mediaSrc || playbackError} title="后退 5 秒">
+          <Button size="sm" variant="text" onClick={() => seek(currentMs - 5000)} disabled={!mediaSrc || playbackError} title="后退 5 秒">
             −5s
           </Button>
-          <Button size="sm" onClick={() => seek(currentMs + 5000)} disabled={!mediaSrc || playbackError} title="前进 5 秒">
+          <Button size="sm" variant="text" onClick={() => seek(currentMs + 5000)} disabled={!mediaSrc || playbackError} title="前进 5 秒">
             +5s
           </Button>
-          <Button size="sm" onClick={cycleRate} disabled={!mediaSrc || playbackError} title="播放速度" className="w-14 font-mono tabular-nums">
+          <Button size="sm" variant="text" onClick={cycleRate} disabled={!mediaSrc || playbackError} title="播放速度" className="w-12 font-mono tabular-nums">
             {rate}×
           </Button>
           <span className="inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] text-[var(--color-fg-subtle)]">
@@ -986,19 +1041,19 @@ export function SubtitleEditor({
               >
                 <button
                   type="button"
-                  title="跳转到该条开始位置"
+                  title={`${formatClock(cue.beginMs)} – ${formatClock(cue.endMs)}（点击跳转）`}
                   onClick={(event) => {
                     event.stopPropagation();
                     selectCue(cue);
                   }}
                   className={cn(
-                    "mt-1 flex-none rounded-[var(--radius-xs)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
+                    "mt-[5px] inline-flex h-[22px] flex-none cursor-pointer items-center rounded-[var(--radius-xs)] px-2 font-mono text-[11px] leading-none tabular-nums transition-colors",
                     isHighlighted
                       ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
                       : "bg-[var(--color-track)] text-[var(--color-fg-subtle)] hover:text-[var(--color-fg)]",
                   )}
                 >
-                  {formatClock(cue.beginMs).replace(/\.\d+$/, "")}
+                  {formatClock(cue.beginMs).replace(/\.\d+$/, "")} – {formatClock(cue.endMs).replace(/\.\d+$/, "")}
                 </button>
                 <div className="min-w-0 flex-1">
                   <CueTextarea
@@ -1021,7 +1076,7 @@ export function SubtitleEditor({
                   <span
                     title={cue.badge.title}
                     className={cn(
-                      "mt-1.5 flex-none rounded-[var(--radius-pill)] px-1.5 py-0.5 text-[10.5px] leading-none",
+                      "mt-[6px] flex-none rounded-[var(--radius-pill)] px-1.5 py-0.5 text-[10.5px] leading-none",
                       cue.badge.tone === "warn"
                         ? "bg-[color-mix(in_srgb,var(--color-warn)_16%,transparent)] text-[var(--color-warn)]"
                         : "bg-[var(--accent-soft-strong)] text-[var(--color-accent-text)]",
@@ -1030,8 +1085,14 @@ export function SubtitleEditor({
                     {cue.badge.label}
                   </span>
                 )}
-                <span className="mt-0.5 flex flex-none items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                  <button type="button" title="拆分" className={rowIconButton} onClick={(event) => { event.stopPropagation(); splitCue(cue); }}>
+                <span className="mt-[2px] flex flex-none items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                  <button
+                    type="button"
+                    title="在光标处拆分（未选光标时按播放头或语意断点拆分）"
+                    className={rowIconButton}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={(event) => { event.stopPropagation(); splitCue(cue); }}
+                  >
                     <Split className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden />
                   </button>
                   <button
@@ -1131,10 +1192,16 @@ export function SubtitleEditor({
                 />
                 <span className="flex-1" />
                 <span className="flex items-center gap-0.5">
-                  <button type="button" title="在播放头（或中点）拆分该条" className={rowIconButton} onClick={(event) => {
-                    event.stopPropagation();
-                    splitCue(cue);
-                  }}>
+                  <button
+                    type="button"
+                    title="在光标处拆分（未选光标时按播放头或语意断点拆分）"
+                    className={rowIconButton}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      splitCue(cue);
+                    }}
+                  >
                     <Split className="h-3.5 w-3.5" strokeWidth={1.4} aria-hidden />
                   </button>
                   <button
@@ -1170,6 +1237,7 @@ export function SubtitleEditor({
               </div>
               <CueTextarea
                 value={cue.text}
+                className="mt-1.5"
                 onChange={(text) => updateCueText(cue.id, { text })}
                 onFocus={() => {
                   textEditSnapshotRef.current = cues;

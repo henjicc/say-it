@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCues,
+  findBestSplitOffset,
   formatExportContent,
   formatTypography,
   speakerText,
@@ -77,5 +78,42 @@ describe("buildCues & formatTypography", () => {
     expect(formatExportContent("vtt", cues)).toContain("WEBVTT\n\n00:00:01.200 --> 00:00:03.500\n你好世界");
     expect(formatExportContent("lrc", cues)).toBe("[00:01.20]你好世界");
     expect(formatExportContent("txt", cues)).toBe("你好世界");
+  });
+
+  it("无标点连续长口播不会劈开复合名词和动宾短语，优先在自然语意处均衡断句", () => {
+    const chars = Array.from("今天咱们试着自己做一个完全免费无广的格式转换工具分享给大家");
+    const result: TranscriptionResult = {
+      transcripts: [
+        {
+          text: "",
+          sentences: [
+            {
+              beginTime: 0,
+              endTime: chars.length * 150,
+              text: chars.join(""),
+              words: chars.map((ch, i) => ({
+                beginTime: i * 150,
+                endTime: (i + 1) * 150,
+                text: ch,
+              })),
+            },
+          ],
+        },
+      ],
+    };
+
+    const cues = buildCues(result, { maxWidth: 22 });
+    expect(cues.length).toBeGreaterThanOrEqual(2);
+    expect(cues.some((cue) => cue.text.includes("格式转换工具"))).toBe(true);
+    expect(cues.every((cue) => !cue.text.endsWith("的") && !cue.text.endsWith("格式"))).toBe(true);
+  });
+
+  it("手动拆分选点吸附到词与语意边界，不从英文词或复合词中间切开", () => {
+    const text = "大家平时开发的时候呢经常需要同时跑代码设计UI";
+    const cut = findBestSplitOffset(text, 0.5);
+    const left = text.slice(0, cut);
+    const right = text.slice(cut);
+    expect(left.endsWith("呢") || right.startsWith("经常")).toBe(true);
+    expect(`${left}${right}`).toBe(text);
   });
 });

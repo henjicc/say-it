@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { EditableCue } from "@/features/transcription/subtitles";
@@ -101,5 +101,57 @@ describe("SubtitleEditor 撤销快捷键", () => {
     document.body.dispatchEvent(event);
 
     expect(event.defaultPrevented).toBe(true);
+  });
+});
+
+describe("SubtitleEditor 紧凑模式、滚轮平移与智能拆分", () => {
+  it("紧凑模式展示完整起止时间，播放与倍速按钮无底无框，时间轴滚轮直接横向滚动", () => {
+    render(
+      <SubtitleEditor
+        variant="compact"
+        frameless
+        mediaPath={null}
+        cues={sampleCues()}
+        onCuesChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("00:01 – 00:03")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "播放" })).toHaveClass("bg-transparent");
+    expect(screen.getByRole("button", { name: "1×" })).toHaveClass("bg-transparent");
+
+    const block = timelineBlock("第一句");
+    const scroller = block.parentElement!.parentElement!;
+    expect(scroller.scrollLeft).toBe(0);
+    const wheel = new WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true });
+    block.dispatchEvent(wheel);
+    expect(wheel.defaultPrevented).toBe(true);
+    expect(scroller.scrollLeft).toBe(120);
+  });
+
+  it("在文本框内定位光标后点击拆分，严格从光标处一分为二", () => {
+    const onCuesChange = vi.fn();
+    render(
+      <SubtitleEditor
+        variant="compact"
+        frameless
+        mediaPath={null}
+        cues={[{ id: "c1", beginMs: 1000, endMs: 5000, text: "做一个免费的格式转换工具分享给大家" }]}
+        onCuesChange={onCuesChange}
+      />,
+    );
+
+    const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
+    textarea.focus();
+    textarea.setSelectionRange(12, 12);
+
+    const splitBtn = screen.getByTitle(/在光标处拆分/);
+    fireEvent.mouseDown(splitBtn);
+    fireEvent.click(splitBtn);
+
+    expect(onCuesChange).toHaveBeenCalledTimes(1);
+    const next = onCuesChange.mock.calls[0][0] as EditableCue[];
+    expect(next.map((item) => item.text)).toEqual(["做一个免费的格式转换工具", "分享给大家"]);
+    expect(next[0].endMs).toBe(next[1].beginMs);
   });
 });

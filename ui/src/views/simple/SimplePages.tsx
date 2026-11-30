@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Check, CircleAlert, ClipboardPaste, Copy, Download, FileAudio, Mic, PencilLine, Sparkles, Trash2, Upload, X } from "lucide-react";
+import { CircleAlert, ClipboardPaste, Download, FileAudio, Mic, PencilLine, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
 import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
@@ -13,7 +13,6 @@ import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
-import { copyText } from "@/lib/clipboard";
 import {
   DEFAULT_FLOATING_ORB_APPEARANCE,
   FLOATING_ORB_OPACITY_RANGE,
@@ -41,7 +40,7 @@ import {
   useFileDrop,
   useFilePick,
 } from "@/features/transcription/filePicker";
-import { editablePlainText, plainText, speakerText, type ExportFormat } from "@/features/transcription/subtitles";
+import { plainText, speakerText, type ExportFormat } from "@/features/transcription/subtitles";
 import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
 import { useTranslationLanguageOptions } from "@/features/translation/languages";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
@@ -653,7 +652,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
   } = useTranscriptionStore();
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
   const [scriptError, setScriptError] = useState("");
-  const [copied, setCopied] = useState(false);
 
   const scriptLines = useMemo(() => splitScriptLines(scriptText), [scriptText]);
   const isAlignMode = scriptLines.length > 0;
@@ -698,14 +696,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
     } catch {
       setScriptError("无法读取剪贴板，请直接在输入框按 Ctrl+V 粘贴");
     }
-  };
-
-  const copyResult = async () => {
-    const content = usesSubtitlePipeline ? editablePlainText(activeCues ?? []) : textOutput;
-    if (!content) return;
-    await copyText(content);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
   };
 
   const handleExport = async (format: ExportFormat) => {
@@ -918,10 +908,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
                       {activeSaveMsg}
                     </span>
                   )}
-                  <Button size="sm" onClick={() => void copyResult()}>
-                    {copied ? <Check className="h-3.5 w-3.5 text-[var(--color-ok)]" strokeWidth={2} aria-hidden /> : <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />}
-                    {copied ? "已复制" : "复制"}
-                  </Button>
                   <ExportMenuButton onSelect={(format) => void handleExport(format)} />
                 </>
               }
@@ -934,10 +920,6 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
                     {activeSaveMsg}
                   </span>
                 )}
-                <Button size="sm" onClick={() => void copyResult()}>
-                  {copied ? <Check className="h-3.5 w-3.5 text-[var(--color-ok)]" strokeWidth={2} aria-hidden /> : <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />}
-                  {copied ? "已复制" : "复制"}
-                </Button>
                 <ExportMenuButton
                   formats={["txt"]}
                   onSelect={(format) => void handleExport(format)}
