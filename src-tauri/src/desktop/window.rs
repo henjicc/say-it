@@ -4,6 +4,64 @@ use crate::state::*;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 const MIN_VISIBLE_EDGE: i32 = 96;
+const MAIN_MIN_LOGICAL_WIDTH: f64 = 400.0;
+const MAIN_MIN_LOGICAL_HEIGHT: f64 = 360.0;
+const INITIAL_PREFERRED_MIN_WIDTH: f64 = 920.0;
+const INITIAL_PREFERRED_MAX_WIDTH: f64 = 1120.0;
+const INITIAL_PREFERRED_MIN_HEIGHT: f64 = 620.0;
+const INITIAL_PREFERRED_MAX_HEIGHT: f64 = 760.0;
+const INITIAL_WORK_AREA_MARGIN: f64 = 48.0;
+const INITIAL_WORK_WIDTH_RATIO: f64 = 0.72;
+const INITIAL_WORK_HEIGHT_RATIO: f64 = 0.78;
+
+/// 按当前显示器可用工作区的逻辑尺寸计算首次打开的舒适窗口大小：
+/// 既保证内容舒展可读，又不会在高缩放笔记本或小屏上超出屏幕和任务栏。
+pub(crate) fn compute_initial_main_window_size(
+    work_width_logical: f64,
+    work_height_logical: f64,
+) -> (f64, f64) {
+    let max_width = (work_width_logical - INITIAL_WORK_AREA_MARGIN).max(MAIN_MIN_LOGICAL_WIDTH);
+    let max_height = (work_height_logical - INITIAL_WORK_AREA_MARGIN).max(MAIN_MIN_LOGICAL_HEIGHT);
+    let width = (work_width_logical * INITIAL_WORK_WIDTH_RATIO)
+        .clamp(INITIAL_PREFERRED_MIN_WIDTH, INITIAL_PREFERRED_MAX_WIDTH)
+        .min(max_width)
+        .max(MAIN_MIN_LOGICAL_WIDTH)
+        .round();
+    let height = (work_height_logical * INITIAL_WORK_HEIGHT_RATIO)
+        .clamp(INITIAL_PREFERRED_MIN_HEIGHT, INITIAL_PREFERRED_MAX_HEIGHT)
+        .min(max_height)
+        .max(MAIN_MIN_LOGICAL_HEIGHT)
+        .round();
+    (width, height)
+}
+
+fn apply_initial_main_window_placement(window: &tauri::WebviewWindow) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        let _ = window.center();
+        return;
+    };
+    let scale = monitor.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        let _ = window.center();
+        return;
+    }
+    let work = monitor.work_area();
+    let work_w = work.size.width as f64 / scale;
+    let work_h = work.size.height as f64 / scale;
+    let (logical_w, logical_h) = compute_initial_main_window_size(work_w, work_h);
+    let _ = window.set_size(tauri::LogicalSize::new(logical_w, logical_h));
+
+    let phys_w = (logical_w * scale).round() as i32;
+    let phys_h = (logical_h * scale).round() as i32;
+    let x = work.position.x + ((work.size.width as i32 - phys_w) / 2).max(0);
+    let y = work.position.y + ((work.size.height as i32 - phys_h) / 2).max(0);
+    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MonitorBounds {
@@ -78,6 +136,7 @@ fn saved_placement(app: &tauri::AppHandle) -> Option<MainWindowPlacement> {
 
 fn restore_main_window_placement(window: &tauri::WebviewWindow) -> bool {
     let Some(placement) = saved_placement(window.app_handle()) else {
+        apply_initial_main_window_placement(window);
         return false;
     };
     let monitors = window
@@ -356,5 +415,21 @@ mod tests {
             tauri::PhysicalPosition::new(-50, 80),
             &monitors
         ));
+    }
+
+    #[test]
+    fn initial_window_size_adapts_comfortably_across_screens_and_dpi() {
+        // 1920x1080 @ 100%（扣除任务栏逻辑工作区约 1920x1040）与 4K 大屏：收敛到舒适上限
+        assert_eq!(compute_initial_main_window_size(1920.0, 1040.0), (1120.0, 760.0));
+        assert_eq!(compute_initial_main_window_size(2560.0, 1400.0), (1120.0, 760.0));
+
+        // 1920x1080 @ 150% 缩放轻薄本（逻辑工作区约 1280x680）：完整落在屏幕内且留出边距
+        let (laptop_w, laptop_h) = compute_initial_main_window_size(1280.0, 680.0);
+        assert!(laptop_w <= 1280.0 - INITIAL_WORK_AREA_MARGIN);
+        assert!(laptop_h <= 680.0 - INITIAL_WORK_AREA_MARGIN);
+        assert!(laptop_w >= 920.0 && laptop_h >= 620.0);
+
+        // 极小屏幕兜底：不超出工作区且不低于最小尺寸
+        assert_eq!(compute_initial_main_window_size(800.0, 600.0), (752.0, 552.0));
     }
 }

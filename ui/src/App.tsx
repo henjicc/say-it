@@ -60,6 +60,7 @@ export default function App() {
   const closeAbout = useUiStore((s) => s.closeAbout);
   const setSession = useUiStore((s) => s.setSession);
   const setView = useUiStore((s) => s.setView);
+  const showProModeTip = useUiStore((s) => s.showProModeTip);
   const theme = useThemeStore((s) => s.theme);
   const systemGlass = useFloatingOrbStore((s) => s.settings);
   const [settingsReady, setSettingsReady] = useState(false);
@@ -159,7 +160,14 @@ export default function App() {
         <PluginDropInstaller />
         <ShortcutConflictDialog />
         <ToastHost />
-        <OnboardingWizard open={setup !== "closed"} required={setup === "required"} onClose={() => setSetup("closed")} />
+        <OnboardingWizard
+          open={setup !== "closed"}
+          required={setup === "required"}
+          onComplete={() => {
+            if (layoutMode === "simple") showProModeTip?.();
+          }}
+          onClose={() => setSetup("closed")}
+        />
       </div>
       </>}
     </div>
