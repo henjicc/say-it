@@ -48,10 +48,12 @@ configureHotkeys({
 export function applyDictationRuntime(payload: RuntimePayload) {
   const phase: DictationPhase = payload.phase || "idle";
   const error = payload.error || "";
+  const active = phase !== "idle" && phase !== "failed";
   useDictationStore.setState({
     phase,
     recording: !!payload.recording,
     latestText: payload.text || useDictationStore.getState().latestText,
+    liveText: active ? (payload.text ?? useDictationStore.getState().liveText) : "",
     statusText: error ? `语音输入出错：${error}` : labels[phase] || labels.idle,
     statusTone: error || phase === "failed" ? "err" : phase === "idle" ? "" : "ok",
     activeAppContext: payload.activeAppContext ?? useDictationStore.getState().activeAppContext,

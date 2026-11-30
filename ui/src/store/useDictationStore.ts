@@ -37,6 +37,7 @@ interface DictationState {
   statusText: string;
   statusTone: Tone;
   latestText: string;
+  liveText: string;
   log: string;
   phase: DictationPhase;
   recording: boolean;
@@ -52,6 +53,7 @@ export const useDictationStore = create<DictationState>(() => ({
   statusText: "语音输入未激活",
   statusTone: "",
   latestText: "",
+  liveText: "",
   log: "",
   phase: "idle",
   recording: false,

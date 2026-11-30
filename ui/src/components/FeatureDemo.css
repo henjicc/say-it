@@ -336,6 +336,61 @@
   color: var(--color-accent-control-contrast);
 }
 
+.fd .fd-key.is-live {
+  animation: none;
+  background: var(--color-surface-strong);
+  border-color: var(--color-line-strong);
+  color: var(--color-fg);
+  transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+.fd .fd-key.is-live.is-prompt {
+  border-color: var(--accent-soft-border);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.fd .fd-key.is-live.is-pressed {
+  transform: translateY(2px);
+  background: var(--color-accent-control);
+  border-color: var(--color-accent-control);
+  color: var(--color-accent-control-contrast);
+}
+
+.fd .fd-bub.is-live > div {
+  animation: simple-panel-in 150ms var(--ease-out) both;
+  max-width: 380px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fd .fd-cap.is-live {
+  animation: none;
+  opacity: 0;
+  transform: translateY(10px);
+  width: 96px;
+  transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out), width 180ms var(--ease-out);
+}
+.fd .fd-cap.is-live.is-recording {
+  opacity: 1;
+  transform: translateY(0);
+  width: 96px;
+}
+.fd .fd-cap.is-live.is-processing {
+  opacity: 1;
+  transform: translateY(0);
+  width: 84px;
+}
+.fd .fd-cap.is-live .fd-wave.is-live,
+.fd .fd-cap.is-live .fd-dots.is-live {
+  animation: none;
+  opacity: 0;
+  transition: opacity 140ms var(--ease-out);
+}
+.fd .fd-cap.is-live.is-recording .fd-wave.is-live {
+  opacity: 1;
+}
+.fd .fd-cap.is-live.is-processing .fd-dots.is-live {
+  opacity: 1;
+}
+
 .fd.fd-trying .fd-steps span,
 .fd.fd-trying .fd-steps b {
   animation: none;

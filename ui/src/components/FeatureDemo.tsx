@@ -81,6 +81,7 @@ export function FeatureDemo({
   hold = false,
   interactive = false,
   phase = "idle",
+  liveText = "",
   className,
 }: {
   kind: FeatureDemoKind;
@@ -88,6 +89,7 @@ export function FeatureDemo({
   hold?: boolean;
   interactive?: boolean;
   phase?: DictationPhase;
+  liveText?: string;
   className?: string;
 }) {
   const [trying, setTrying] = useState(false);
@@ -105,12 +107,9 @@ export function FeatureDemo({
     return () => window.cancelAnimationFrame(frame);
   }, [trying]);
 
-  const isDictating =
-    phase === "waitingForVoice" ||
-    phase === "recording" ||
-    phase === "finishing" ||
-    phase === "processingFile" ||
-    phase === "injecting";
+  const isRecording = phase === "waitingForVoice" || phase === "recording";
+  const isProcessing = phase === "finishing" || phase === "processingFile" || phase === "injecting";
+  const isDictating = isRecording || isProcessing;
 
   const enterTry = () => {
     if (!interactive) return;
@@ -139,13 +138,17 @@ export function FeatureDemo({
     >
       <div className="fd-scene" aria-hidden={!interactive}>
         {trying ? (
-          <LiveInputBox
+          <LiveScene
             kind={kind}
+            keyLabel={keyLabel}
             inputRef={inputRef}
             value={tryText}
             onChange={setTryText}
             placeholder={livePlaceholderOf(kind, keyLabel, hold)}
             hasText={hasText}
+            isRecording={isRecording}
+            isProcessing={isProcessing}
+            liveText={liveText}
             onBlur={() => {
               if (!isDictating) exitTry();
             }}
@@ -278,22 +281,30 @@ function TryBubble({ onClick }: { onClick: () => void }) {
   );
 }
 
-function LiveInputBox({
+function LiveScene({
   kind,
+  keyLabel,
   inputRef,
   value,
   onChange,
   placeholder,
   hasText,
+  isRecording,
+  isProcessing,
+  liveText,
   onBlur,
   onEscape,
 }: {
   kind: FeatureDemoKind;
+  keyLabel: string;
   inputRef: React.RefObject<HTMLInputElement | null>;
   value: string;
   onChange: (value: string) => void;
   placeholder: string;
   hasText: boolean;
+  isRecording: boolean;
+  isProcessing: boolean;
+  liveText: string;
   onBlur: () => void;
   onEscape: () => void;
 }) {
@@ -316,18 +327,53 @@ function LiveInputBox({
     />
   );
 
-  if (kind === "polish") {
-    return <div className="fd-para is-live">{inputEl}</div>;
-  }
-
+  const showKey = kind === "dictate" || kind === "polish";
+  const showBubble = (kind === "dictate" || kind === "shakeDirect") && Boolean(liveText.trim()) && (isRecording || isProcessing);
   const top = kind === "orb" || kind === "shake" ? LOW_INPUT_TOP : undefined;
+
   return (
-    <div className="fd-input is-live" style={{ top }}>
-      {inputEl}
-      <span className={cn("fd-send is-live", hasText && "is-ready")} aria-hidden>
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>
-      </span>
-    </div>
+    <>
+      {kind === "polish" ? (
+        <div className="fd-para is-live">{inputEl}</div>
+      ) : (
+        <div className="fd-input is-live" style={{ top }}>
+          {inputEl}
+          <span className={cn("fd-send is-live", hasText && "is-ready")} aria-hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>
+          </span>
+        </div>
+      )}
+
+      {showKey && (
+        <div
+          className={cn(
+            "fd-key is-live",
+            isRecording && "is-pressed",
+            !isRecording && !isProcessing && !hasText && "is-prompt",
+          )}
+          aria-hidden
+        >
+          {keyLabel}
+        </div>
+      )}
+
+      {showBubble && (
+        <div className="fd-bub is-live" aria-hidden>
+          <div>{liveText}</div>
+        </div>
+      )}
+
+      <div className="fd-capbox" aria-hidden>
+        <div className={cn("fd-cap is-live", isRecording && "is-recording", isProcessing && "is-processing")}>
+          <div className="fd-wave is-live">
+            {WAVE.map((height, index) => <i key={index} style={{ height, opacity: WAVE_FADE[index] ?? 1 }} />)}
+          </div>
+          <div className="fd-dots is-live">
+            {Array.from({ length: 7 }, (_, index) => <i key={index} />)}
+          </div>
+        </div>
+      </div>
+    </>
   );
 }
 
