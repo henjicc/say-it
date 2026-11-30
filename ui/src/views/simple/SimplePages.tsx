@@ -962,9 +962,10 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
         open={scriptModalOpen}
         onClose={() => setScriptModalOpen(false)}
         title="文稿对齐"
-        className="max-w-xl"
+        className="h-[68vh] max-h-[580px] max-w-[600px]"
+        bodyClassName="flex flex-col overflow-hidden"
       >
-        <div className="flex flex-col gap-3">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-line)] px-4 py-2.5">
           <div className="flex items-center gap-1.5">
             <Button size="sm" onClick={() => void handleImportScript()}>
               <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
@@ -974,40 +975,39 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
               <ClipboardPaste className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
               <span>粘贴</span>
             </Button>
-            <Button
-              size="sm"
-              variant="dangerText"
-              disabled={!scriptText}
-              onClick={() => {
-                setScriptText("");
-                setScriptError("");
-              }}
-              className="ml-auto"
-            >
-              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-              <span>清空</span>
-            </Button>
           </div>
-          <textarea
-            aria-label="文稿对齐内容"
-            value={scriptText}
-            onChange={(event) => {
-              setScriptText(event.target.value);
-              if (scriptError) setScriptError("");
+          <Button
+            size="sm"
+            variant="dangerText"
+            disabled={!scriptText}
+            onClick={() => {
+              setScriptText("");
+              setScriptError("");
             }}
-            rows={12}
-            placeholder="输入或粘贴文稿内容…"
-            className="block w-full resize-none rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-bg)] px-3.5 py-2.5 text-[13px] leading-6 text-[var(--color-fg)] outline-none transition-colors focus:border-[var(--accent-ring)]"
-          />
-          <div className="flex items-center justify-between gap-3">
-            <span className="min-w-0 truncate text-xs text-[var(--color-err)]" role={scriptError ? "alert" : undefined}>
-              {scriptError}
-            </span>
-            <Button size="sm" variant="primary" onClick={() => setScriptModalOpen(false)}>
-              <Check className="h-3.5 w-3.5" strokeWidth={2} aria-hidden />
-              <span>完成</span>
-            </Button>
-          </div>
+          >
+            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
+            <span>清空</span>
+          </Button>
+        </div>
+
+        <textarea
+          aria-label="文稿对齐内容"
+          value={scriptText}
+          onChange={(event) => {
+            setScriptText(event.target.value);
+            if (scriptError) setScriptError("");
+          }}
+          placeholder="输入或粘贴文稿内容…"
+          className="min-h-0 flex-1 w-full resize-none bg-transparent px-4 py-3.5 text-[13.5px] leading-7 text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] outline-none"
+        />
+
+        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--color-line)] px-4 py-3">
+          <span className="min-w-0 truncate text-xs text-[var(--color-err)]" role={scriptError ? "alert" : undefined}>
+            {scriptError}
+          </span>
+          <Button size="sm" variant="primary" onClick={() => setScriptModalOpen(false)}>
+            完成
+          </Button>
         </div>
       </Modal>
     </>
