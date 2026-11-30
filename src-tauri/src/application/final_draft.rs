@@ -272,7 +272,7 @@ pub(crate) async fn prepare(
     injected: &str,
 ) -> Option<u64> {
     let history_id = history_id.filter(|value| !value.is_empty())?;
-    if injected.is_empty() || !observation_allowed(app, identity) {
+    if target.process_id == std::process::id() || injected.is_empty() || !observation_allowed(app, identity) {
         return None;
     }
     let runtime = &app
