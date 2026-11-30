@@ -762,6 +762,8 @@ fn main() {
             set_hotkey_capturing,
             debug_model_call_state,
             get_local_file_info,
+            read_text_file,
+            save_text_file,
             save_subtitle_srt,
             transcription_start,
             transcription_cancel,

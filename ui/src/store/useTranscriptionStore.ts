@@ -1,7 +1,19 @@
 import type { TranscriptSummary } from "@/lib/tauri";
 import { create } from "zustand";
-import type { EditableCue } from "@/features/transcription/subtitles";
+import { DEFAULT_SUBTITLE_MAX_WIDTH, type EditableCue } from "@/features/transcription/subtitles";
 import { DEFAULT_FILE_ASR_MODEL } from "@/features/asr/modelOptions";
+
+export interface SubtitleFormatOptions {
+  smartFormat: boolean;
+  maxWidth: number;
+  stripTrailingPunctuation: boolean;
+}
+
+export const DEFAULT_SUBTITLE_FORMAT: SubtitleFormatOptions = {
+  smartFormat: true,
+  maxWidth: DEFAULT_SUBTITLE_MAX_WIDTH,
+  stripTrailingPunctuation: true,
+};
 
 export type TranscriptionTab = "meeting" | "transcribe" | "settings";
 export type TranscriptionStage = "idle" | "uploading" | "recognizing" | "completed" | "error";
@@ -117,6 +129,7 @@ interface TranscriptionState {
   tab: TranscriptionTab;
   selectedFile: SelectedTranscriptionFile | null;
   params: TranscriptionParams;
+  subtitleFormat: SubtitleFormatOptions;
   stage: TranscriptionStage;
   jobId: string;
   taskId: string;
@@ -145,8 +158,9 @@ interface TranscriptionState {
   setAlignFile: (file: SelectedTranscriptionFile | null) => void;
   setScriptText: (text: string) => void;
   setParams: (params: Partial<TranscriptionParams>) => void;
+  setSubtitleFormat: (patch: Partial<SubtitleFormatOptions>) => void;
   replaceParams: (params: TranscriptionParams) => void;
-  setRuntime: (patch: Partial<Omit<TranscriptionState, "setTab" | "setSelectedFile" | "setAlignFile" | "setScriptText" | "setParams" | "replaceParams" | "setRuntime" | "resetRuntime">>) => void;
+  setRuntime: (patch: Partial<Omit<TranscriptionState, "setTab" | "setSelectedFile" | "setAlignFile" | "setScriptText" | "setParams" | "setSubtitleFormat" | "replaceParams" | "setRuntime" | "resetRuntime">>) => void;
   resetRuntime: () => void;
 }
 
@@ -154,6 +168,7 @@ export const useTranscriptionStore = create<TranscriptionState>((set) => ({
   tab: "transcribe",
   selectedFile: null,
   params: DEFAULT_TRANSCRIPTION_PARAMS,
+  subtitleFormat: DEFAULT_SUBTITLE_FORMAT,
   stage: "idle",
   jobId: "",
   taskId: "",
@@ -179,6 +194,7 @@ export const useTranscriptionStore = create<TranscriptionState>((set) => ({
   setAlignFile: (alignFile) => set({ alignFile }),
   setScriptText: (scriptText) => set({ scriptText }),
   setParams: (params) => set((state) => ({ params: { ...state.params, ...params } })),
+  setSubtitleFormat: (patch) => set((state) => ({ subtitleFormat: { ...state.subtitleFormat, ...patch } })),
   replaceParams: (params) => set({ params }),
   setRuntime: (patch) => set(patch),
   resetRuntime: () =>

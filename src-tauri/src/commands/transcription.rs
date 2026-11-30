@@ -57,6 +57,29 @@ pub(crate) async fn get_local_file_info(file_path: String) -> Result<LocalFileIn
 }
 
 #[tauri::command]
+pub(crate) async fn read_text_file(path: String) -> Result<String, String> {
+    if path.trim().is_empty() {
+        return Err("文件路径不能为空".to_string());
+    }
+    let path = Path::new(&path);
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|err| format!("读取文稿文件失败：{err}"))?;
+    if !metadata.is_file() {
+        return Err("请选择文稿文件而不是文件夹".to_string());
+    }
+    if metadata.len() > 5 * 1024 * 1024 {
+        return Err("文稿文件超过 5 MB 上限".to_string());
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|err| format!("读取文稿内容失败：{err}"))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "文稿文件需为 UTF-8 编码文本".to_string())?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+}
+
+#[tauri::command]
 pub(crate) async fn save_text_file(path: String, content: String) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("保存路径不能为空".to_string());
