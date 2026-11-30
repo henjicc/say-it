@@ -27,7 +27,8 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
-    IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+    IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 use super::model::{
@@ -73,6 +74,20 @@ impl PreparedOcrCapture {
     }
 }
 
+/// 本进程内的悬浮窗（胶囊、悬浮球、菜单、字幕、助手浮窗等）都带 TOOLWINDOW 或 NOACTIVATE；
+/// 主窗口本身是常规应用窗口，允许在其中任意输入框里直接使用语音输入。
+fn is_own_overlay_ex_style(ex_style: u32) -> bool {
+    (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0
+}
+
+fn is_own_overlay_window(window: HWND, process_id: u32) -> bool {
+    if process_id != std::process::id() {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
+    is_own_overlay_ex_style(ex_style)
+}
+
 pub(crate) fn activation_target() -> Option<ActivationTarget> {
     let window = unsafe { GetForegroundWindow() };
     if window.0.is_null() {
@@ -80,7 +95,7 @@ pub(crate) fn activation_target() -> Option<ActivationTarget> {
     }
     let mut process_id = 0u32;
     unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
-    if process_id == 0 || process_id == std::process::id() {
+    if process_id == 0 || is_own_overlay_window(window, process_id) {
         return None;
     }
     let mut cursor = POINT::default();
@@ -96,6 +111,9 @@ pub(crate) fn activation_target() -> Option<ActivationTarget> {
 
 pub(crate) fn activate_target(target: ActivationTarget) -> Result<(), String> {
     let window = HWND(target.window_handle as *mut std::ffi::c_void);
+    if unsafe { GetForegroundWindow() } == window {
+        return Ok(());
+    }
     if unsafe { SetForegroundWindow(window) }.as_bool() {
         Ok(())
     } else {
@@ -249,6 +267,13 @@ impl ActiveAppContextProvider for WindowsActiveAppContextProvider {
 
         if cancelled.load(Ordering::Acquire) {
             context.status = CaptureStatus::TimedOut;
+            context.elapsed_ms = started.elapsed().as_millis() as u64;
+            return context;
+        }
+
+        // 在说吧主窗口内部试说或填表时，不对自身界面做跨进程上下文探测与 OCR。
+        if target.process_id == std::process::id() {
+            context.status = CaptureStatus::Empty;
             context.elapsed_ms = started.elapsed().as_millis() as u64;
             return context;
         }
@@ -609,6 +634,11 @@ fn focused_process_matches(target: ActivationTarget, focused_process_id: i32) ->
         return true;
     }
     let window = HWND(target.window_handle as *mut std::ffi::c_void);
+    // 本进程主窗口里的输入框由 WebView2 子进程托管，焦点控件 PID 属于 msedgewebview2；
+    // 只要主窗口确实仍是前台窗口，系统焦点控件就在本窗口内。
+    if target.process_id == std::process::id() && unsafe { GetForegroundWindow() } == window {
+        return true;
+    }
     resolve_real_process(window, target.process_id)
         .is_some_and(|resolved| focused_process_id == resolved as i32)
 }
@@ -883,5 +913,13 @@ mod tests {
         assert_eq!(result.status, CaptureStatus::Sensitive);
         assert!(result.ocr_text.is_empty());
         assert!(result.format_for_prompt().is_empty());
+    }
+
+    #[test]
+    fn own_overlay_ex_style_excludes_tool_and_noactivate_windows_only() {
+        assert!(!is_own_overlay_ex_style(0));
+        assert!(is_own_overlay_ex_style(WS_EX_TOOLWINDOW.0));
+        assert!(is_own_overlay_ex_style(WS_EX_NOACTIVATE.0));
+        assert!(is_own_overlay_ex_style(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0));
     }
 }
