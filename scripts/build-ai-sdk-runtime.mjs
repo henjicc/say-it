@@ -14,10 +14,10 @@ const packageManifest = readJson(path.join(projectRoot, 'package.json'))
 const packageLock = readJson(path.join(projectRoot, 'package-lock.json'))
 const sdkVersion = packageManifest.dependencies?.['@henjicc/ai-sdk']
 const sdkLock = packageLock.packages?.['node_modules/@henjicc/ai-sdk']
-const expectedSdkVersion = '0.18.0'
-const expectedSdkTarball = 'https://registry.npmjs.org/@henjicc/ai-sdk/-/ai-sdk-0.18.0.tgz'
-const expectedSdkShasum = 'e293df93a55473d6f450fea8b98e224748f1146f'
-const expectedSdkIntegrity = 'sha512-qmX9AInyeTuxjv/qABjhYiMpPeDEoLMl3a+cT0oxJYm4b4mKkJhUY7fpkdCRTjNQrlqE9iCeo3fRE1y1QYIC8Q=='
+const expectedSdkVersion = '0.19.0'
+const expectedSdkTarball = 'https://registry.npmjs.org/@henjicc/ai-sdk/-/ai-sdk-0.19.0.tgz'
+const expectedSdkShasum = 'e0228dd42d0ded92253412964395d6c414785089'
+const expectedSdkIntegrity = 'sha512-b1qyE218IvJaJlG9pqSModaVe+uf9k0R+9oKTNCua+TUlJK54buW/URs9jmuiCJXB4PW3BKoDuQBJWI3qc50+A=='
 if (sdkVersion !== expectedSdkVersion || sdkLock?.version !== sdkVersion) {
   throw new Error(`Say-It 必须精确锁定 @henjicc/ai-sdk@${expectedSdkVersion}`)
 }
@@ -235,9 +235,15 @@ async function collectLlmHosts() {
   const endpoints = await import(pathToFileURL(path.join(
     projectRoot, 'node_modules', '@henjicc', 'ai-sdk', 'dist', 'llm', 'protocolEndpoints.js'
   )).href)
+  const presetsById = new Map(LLM_PROVIDER_PRESETS.map(preset => [preset.providerId, preset]))
   const providerIds = [...LLM_PROVIDER_PRESETS.map(preset => preset.providerId), 'openai']
   return Object.fromEntries(providerIds.map(providerId => {
+    const preset = presetsById.get(providerId)
     const input = { providerId, modelId: 'host-probe', messages: [] }
+    if (preset?.apiProtocol === 'google-gemini') {
+      if (!preset.baseUrl) return [providerId, []]
+      return [providerId, [new URL(endpoints.resolveLlmGeminiBaseUrl(input)).host]]
+    }
     const urls = [
       endpoints.resolveLlmChatCompletionsEndpoint(input),
       endpoints.resolveLlmResponsesEndpoint(input),
