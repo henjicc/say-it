@@ -138,10 +138,17 @@
 }
 
 .ui-help-label {
+  position: relative;
   display: inline-flex;
   align-items: center;
   max-width: 100%;
   border-radius: var(--radius-xs);
+}
+/* 用绝对定位伪元素适度扩大名称悬停热区，不改变自身布局宽度与换行计算。 */
+.ui-help-label::before {
+  content: "";
+  position: absolute;
+  inset: -5px -6px;
 }
 .ui-help-label:focus-visible {
   outline: 2px solid var(--accent-ring);
