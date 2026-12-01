@@ -42,7 +42,16 @@ export interface AssistantFeaturePreferences {
   templates: AssistantPromptTemplate[];
   templateTrash: DeletedAssistantPromptTemplate[];
 }
-export type AssistantReasoningEffort = "zero" | "low" | "high";
+export type AssistantReasoningEffort = "zero" | "low" | "medium" | "high" | "xhigh" | "max";
+const REASONING_EFFORT_OPTIONS: Array<{ value: AssistantReasoningEffort; label: string }> = [
+  { value: "zero", label: "关" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "xhigh", label: "超高" },
+  { value: "max", label: "最大" },
+];
+const REASONING_EFFORT_SET = new Set<string>(REASONING_EFFORT_OPTIONS.map((item) => item.value));
 export interface AssistantPrefs {
   templateCatalogVersion: number;
   sourceLanguage: string;
@@ -131,8 +140,8 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     if (value.answerStyle === "detailed") ask.templates[0].prompt += "\n默认提供较详细的分析。";
   }
   const reasoningEffort: AssistantReasoningEffort =
-    value.reasoningEffort === "zero" || value.reasoningEffort === "low" || value.reasoningEffort === "high"
-      ? value.reasoningEffort
+    typeof value.reasoningEffort === "string" && REASONING_EFFORT_SET.has(value.reasoningEffort)
+      ? (value.reasoningEffort as AssistantReasoningEffort)
       : "low";
   return {
     templateCatalogVersion: typeof value.templateCatalogVersion === "number" ? value.templateCatalogVersion : 3,
@@ -177,7 +186,7 @@ function AskExperienceRows({ prefs, save, compact = false }: {
   }, [providerId, model]);
 
   const reasoningLabel =
-    prefs.reasoningEffort === "high" ? "高" : prefs.reasoningEffort === "low" ? "低" : "已关闭";
+    REASONING_EFFORT_OPTIONS.find((item) => item.value === prefs.reasoningEffort)?.label ?? "低";
   const items = [
     {
       key: "reasoning",
@@ -241,18 +250,17 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           })}
         </div>
       </Row>
-      <Row label="深度思考" hint={compact ? undefined : "开启后先推演再作答，更易主动联网核验复杂事实；关闭则最快直接回复。"}>
-        <Tabs
-          variant="view"
-          ariaLabel="深度思考"
-          tabs={[
-            { key: "zero", label: "关闭" },
-            { key: "low", label: "低" },
-            { key: "high", label: "高" },
-          ]}
-          active={prefs.reasoningEffort}
-          onChange={(effort) => void save({ ...prefs, reasoningEffort: effort as AssistantReasoningEffort })}
-        />
+      <Row label="深度思考" hint={compact ? undefined : "与 SDK 思考档位一致，各模型会自动映射到最接近的支持档位；关则最快直接回复。"}>
+        <Select
+          className={ROW_CONTROL_W}
+          aria-label="深度思考"
+          value={prefs.reasoningEffort}
+          onChange={(event) => void save({ ...prefs, reasoningEffort: event.target.value as AssistantReasoningEffort })}
+        >
+          {REASONING_EFFORT_OPTIONS.map((item) => (
+            <option key={item.value} value={item.value}>{item.label}</option>
+          ))}
+        </Select>
       </Row>
       <Row label="自动折叠为桌面挂起气泡" hint={compact ? undefined : "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。"}>
         <Switch

@@ -124,10 +124,11 @@ describe("AssistantPage", () => {
       domain: "assistant",
       value: expect.objectContaining({ autoFoldBubble: false }),
     })));
-    fireEvent.click(screen.getByRole("radio", { name: "高" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "深度思考" }));
+    fireEvent.click(await screen.findByRole("option", { name: "超高" }));
     await waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", expect.objectContaining({
       domain: "assistant",
-      value: expect.objectContaining({ reasoningEffort: "high" }),
+      value: expect.objectContaining({ reasoningEffort: "xhigh" }),
     })));
     fireEvent.click(screen.getByRole("button", { name: "查看" }));
     await waitFor(() => expect(cmd).toHaveBeenCalledWith("open_assistant_history"));

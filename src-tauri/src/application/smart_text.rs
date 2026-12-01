@@ -778,7 +778,9 @@ fn final_text_from_output(output: &str) -> Result<String, String> {
 fn sdk_reasoning(reasoning: &str) -> Option<Value> {
     match reasoning {
         "zero" => Some(json!({ "enabled": false })),
-        "low" | "high" => Some(json!({ "enabled": true, "effort": reasoning })),
+        "low" | "medium" | "high" | "xhigh" | "max" => {
+            Some(json!({ "enabled": true, "effort": reasoning }))
+        }
         _ => None,
     }
 }
