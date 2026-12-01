@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useScrollFade } from "./useScrollFade";
@@ -85,5 +86,44 @@ describe("useScrollFade", () => {
     fireEvent.scroll(el);
     expect(el.dataset.fadeTop).toBe("true");
     expect(el.dataset.fadeBottom).toBe("true");
+  });
+
+  it("writes fade attributes to an external shell target ref when provided", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    function ShellDemo() {
+      const shellRef = useRef<HTMLDivElement>(null);
+      const viewportRef = useScrollFade<HTMLDivElement>(undefined, shellRef);
+      return (
+        <div ref={shellRef} data-testid="shell">
+          <div
+            ref={(node) => {
+              if (node) {
+                Object.defineProperty(node, "scrollHeight", { value: 600, configurable: true });
+                Object.defineProperty(node, "clientHeight", { value: 240, configurable: true });
+                node.scrollTop = 0;
+              }
+              viewportRef(node);
+            }}
+            data-testid="viewport"
+          />
+        </div>
+      );
+    }
+
+    const { getByTestId } = render(<ShellDemo />);
+    const shell = getByTestId("shell");
+    const viewport = getByTestId("viewport");
+    expect(shell.dataset.fadeTop).toBeUndefined();
+    expect(shell.dataset.fadeBottom).toBe("true");
+    expect(viewport.dataset.fadeBottom).toBeUndefined();
+
+    viewport.scrollTop = 360;
+    fireEvent.scroll(viewport);
+    expect(shell.dataset.fadeTop).toBe("true");
+    expect(shell.dataset.fadeBottom).toBeUndefined();
   });
 });

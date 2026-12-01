@@ -9,6 +9,7 @@ const EDGE_THRESHOLD_PX = 4;
  */
 export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
   externalRef?: RefObject<T | null>,
+  attributeTargetRef?: RefObject<HTMLElement | null>,
 ): RefCallback<T> {
   const [node, setNode] = useState<T | null>(null);
 
@@ -29,6 +30,7 @@ export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
     let raf = 0;
     let scheduled = false;
     const sync = () => {
+      const target = attributeTargetRef?.current ?? el;
       const overflow = el.scrollHeight - el.clientHeight;
       const fadeTop = overflow > EDGE_THRESHOLD_PX && el.scrollTop > EDGE_THRESHOLD_PX;
       const fadeBottom =
@@ -36,15 +38,15 @@ export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
         el.scrollTop + el.clientHeight < el.scrollHeight - EDGE_THRESHOLD_PX;
 
       if (fadeTop) {
-        if (el.dataset.fadeTop !== "true") el.dataset.fadeTop = "true";
-      } else if (el.dataset.fadeTop !== undefined) {
-        delete el.dataset.fadeTop;
+        if (target.dataset.fadeTop !== "true") target.dataset.fadeTop = "true";
+      } else if (target.dataset.fadeTop !== undefined) {
+        delete target.dataset.fadeTop;
       }
 
       if (fadeBottom) {
-        if (el.dataset.fadeBottom !== "true") el.dataset.fadeBottom = "true";
-      } else if (el.dataset.fadeBottom !== undefined) {
-        delete el.dataset.fadeBottom;
+        if (target.dataset.fadeBottom !== "true") target.dataset.fadeBottom = "true";
+      } else if (target.dataset.fadeBottom !== undefined) {
+        delete target.dataset.fadeBottom;
       }
     };
 
@@ -93,8 +95,13 @@ export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
       el.removeEventListener("animationend", schedule);
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
+      const target = attributeTargetRef?.current;
+      if (target && target !== el) {
+        delete target.dataset.fadeTop;
+        delete target.dataset.fadeBottom;
+      }
     };
-  }, [node]);
+  }, [node, attributeTargetRef]);
 
   return refCallback;
 }
