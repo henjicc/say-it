@@ -13,34 +13,35 @@ import { useDictationStore } from "@/store/useDictationStore";
 
 interface KeyPreset {
   id: string;
-  keyCode: string;
+  combo: ShortcutCombo;
   cap: string;
   isCaps?: boolean;
 }
 
-const KEY_PRESETS: readonly KeyPreset[] = isMacOS
-  ? [
-      { id: "caps", keyCode: "CapsLock", cap: "CapsLock", isCaps: true },
-      { id: "fn", keyCode: "Fn", cap: "Fn" },
-      { id: "f8", keyCode: "F8", cap: "F8" },
-    ]
-  : [
-      { id: "caps", keyCode: "CapsLock", cap: "CapsLock", isCaps: true },
-      { id: "ralt", keyCode: "AltRight", cap: "右 Alt" },
-      { id: "f8", keyCode: "F8", cap: "F8" },
-    ];
-
 const EMPTY_MODS = { ctrl: false, shift: false, alt: false, meta: false, capsLock: false };
+
+const MAC_KEY_PRESETS: readonly KeyPreset[] = [
+  { id: "caps", combo: { keyCode: "CapsLock", ...EMPTY_MODS }, cap: "CapsLock", isCaps: true },
+  { id: "fn", combo: { keyCode: "Fn", ...EMPTY_MODS }, cap: "Fn" },
+  { id: "opt-space", combo: { ...EMPTY_MODS, keyCode: "Space", alt: true }, cap: "⌥ + Space" },
+];
+
+const WIN_KEY_PRESETS: readonly KeyPreset[] = [
+  { id: "caps", combo: { keyCode: "CapsLock", ...EMPTY_MODS }, cap: "CapsLock", isCaps: true },
+  { id: "alt-space", combo: { ...EMPTY_MODS, keyCode: "Space", alt: true }, cap: "Alt + Space" },
+  { id: "ctrl-space", combo: { ...EMPTY_MODS, keyCode: "Space", ctrl: true }, cap: "Ctrl + Space" },
+];
+
 const DEMO_WAVE_HEIGHTS = [8, 14, 16, 10, 15, 9];
 
-function isBareKey(shortcut: ShortcutCombo, code: string) {
+function matchesShortcut(shortcut: ShortcutCombo, target: ShortcutCombo) {
   return (
-    shortcut.keyCode === code
-    && !shortcut.ctrl
-    && !shortcut.shift
-    && !shortcut.alt
-    && !shortcut.meta
-    && !shortcut.capsLock
+    shortcut.keyCode === target.keyCode
+    && Boolean(shortcut.ctrl) === Boolean(target.ctrl)
+    && Boolean(shortcut.shift) === Boolean(target.shift)
+    && Boolean(shortcut.alt) === Boolean(target.alt)
+    && Boolean(shortcut.meta) === Boolean(target.meta)
+    && Boolean(shortcut.capsLock) === Boolean(target.capsLock)
   );
 }
 
@@ -72,16 +73,17 @@ export function TriggerStep({ error }: { error: string }) {
     return () => window.clearInterval(timer);
   }, []);
 
-  const activePreset = KEY_PRESETS.find((preset) => isBareKey(shortcut, preset.keyCode));
+  const presets = isMacOS ? MAC_KEY_PRESETS : WIN_KEY_PRESETS;
+  const activePreset = presets.find((preset) => matchesShortcut(shortcut, preset.combo));
   const capText = activePreset?.cap || shortcutLabel(shortcut) || "CapsLock";
-  const isCaps = activePreset?.isCaps || isBareKey(shortcut, "CapsLock");
+  const isCaps = activePreset?.isCaps || matchesShortcut(shortcut, { keyCode: "CapsLock", ...EMPTY_MODS });
 
   const applyPreset = async (preset: KeyPreset) => {
     cancelRef.current?.();
     setSaveError("");
     setDemoPhase(1);
     try {
-      await setMainShortcut({ keyCode: preset.keyCode, ...EMPTY_MODS });
+      await setMainShortcut(preset.combo);
     } catch (reason) {
       setSaveError(String(reason));
     }
@@ -132,8 +134,8 @@ export function TriggerStep({ error }: { error: string }) {
   return (
     <div className="space-y-6" aria-label="设置唤起快捷键">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">设置你的唤起快捷键</h1>
-        <p className="text-[13.5px] text-[var(--color-fg-muted)]">
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">设置你的唤起快捷键</h1>
+        <p className="min-h-[22px] text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           默认单击 <span className="font-medium text-[var(--color-fg)]">CapsLock</span> 即可开始说话，也可随时录成其他键。
         </p>
       </div>
@@ -232,7 +234,7 @@ export function TriggerStep({ error }: { error: string }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className="text-[13px] font-medium text-[var(--color-fg)]">选择或自定义按键</span>
           <div className="flex flex-wrap items-center gap-2">
-            {KEY_PRESETS.map((preset) => {
+            {presets.map((preset) => {
               const selected = !capturing && activePreset?.id === preset.id;
               return (
                 <button
@@ -285,7 +287,7 @@ export function TriggerStep({ error }: { error: string }) {
                   : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
-              按一下（默认）
+              按一下
             </button>
             <button
               type="button"

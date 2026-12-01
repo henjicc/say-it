@@ -4,21 +4,6 @@
   color: var(--color-fg);
 }
 
-.ob-step-enter {
-  animation: ob-rise-in 200ms var(--ease-out);
-}
-
-@keyframes ob-rise-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
 /* 精工键帽（克制 6px 圆角与纯灰暗色材质，跟随亮/暗色调） */
 .ob-keycap {
   --ob-key-top: var(--color-surface);
@@ -140,7 +125,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ob-step-enter,
   .ob-demo-wave i,
   .ob-demo-caret {
     animation: none !important;

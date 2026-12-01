@@ -153,8 +153,8 @@ function LocalPlanSection({
   return (
     <div className="space-y-5" aria-label="选择离线方案">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">选择离线方案</h1>
-        <p className="text-[13px] text-[var(--color-fg-muted)]">
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">选择离线方案</h1>
+        <p className="min-h-[22px] text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           将自动下载到{" "}
           <span className="inline-block max-w-[340px] truncate rounded-[var(--radius-xs)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 align-bottom font-mono text-xs text-[var(--color-fg)]" title={activeDir}>
             {activeDir}
@@ -318,10 +318,10 @@ function OnlinePlanSection({
   const showDeepseekInput = !dsConfigured || editingConfigured.deepseek;
 
   return (
-    <div className="space-y-4" aria-label="选择在线服务商">
+    <div className="space-y-5" aria-label="选择在线服务商">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">选择在线服务商</h1>
-        <p className="text-[13.5px] text-[var(--color-fg-muted)]">
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">选择在线服务商</h1>
+        <p className="min-h-[22px] text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           优先推荐同时提供「语音识别 + 大模型润色」的一站式平台。
         </p>
       </div>

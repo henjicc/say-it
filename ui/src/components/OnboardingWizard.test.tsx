@@ -79,8 +79,9 @@ const platform = vi.hoisted(() => ({ isMacOS: false }));
 vi.mock("@/lib/platform", () => platform);
 
 const mic = { level: 0.2, startError: "" };
+const useMicLevelSpy = vi.fn((..._args: unknown[]) => mic);
 vi.mock("@/features/audio/useMicLevel", () => ({
-  useMicLevel: () => mic,
+  useMicLevel: (...args: unknown[]) => useMicLevelSpy(...args),
   micLevelFraction: (value: number) => value,
 }));
 
@@ -174,12 +175,25 @@ describe("OnboardingWizard", () => {
       return added;
     });
     Object.assign(mic, { level: 0.2, startError: "" });
+    useMicLevelSpy.mockClear();
   });
 
-  it("hides macOS permissions on Windows and shows all 3 real permissions on macOS", async () => {
-    const { unmount } = render(<OnboardingWizard open required onClose={vi.fn()} />);
+  it("hides macOS permissions, Windows hint and hardware badge on Windows, and places step dots in footer", async () => {
+    const { container, unmount } = render(<OnboardingWizard open required onClose={vi.fn()} />);
     expect(screen.queryByText("macOS 系统权限")).toBeNull();
-    expect(screen.getByText(/Windows 无需额外系统授权/)).toBeTruthy();
+    expect(screen.queryByText(/Windows 无需额外系统授权/)).toBeNull();
+    expect(screen.queryByText(/独显/)).toBeNull();
+    expect(useMicLevelSpy).toHaveBeenCalledWith("", { processed: true });
+    const footer = container.querySelector("footer");
+    expect(footer?.querySelector('nav[aria-label="设置步骤"]')).toBeTruthy();
+
+    // 切页采用与简易模式一致的左右滑动过渡。
+    next();
+    expect(container.querySelector(".simple-view-enter-right")).toBeTruthy();
+    expect(container.querySelector(".simple-view-exit-left")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /上一步/ }));
+    expect(container.querySelector(".simple-view-enter-left")).toBeTruthy();
+    expect(container.querySelector(".simple-view-exit-right")).toBeTruthy();
     unmount();
 
     platform.isMacOS = true;
@@ -376,10 +390,15 @@ describe("OnboardingWizard", () => {
       localRulesEnabled: true,
     }));
 
-    expect(await screen.findByRole("radio", { name: "按一下（默认）" })).toBeTruthy();
-    expect(screen.getByRole("radio", { name: "按一下（默认）" }).getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(screen.getByRole("button", { name: "右 Alt" }));
-    expect(setMainShortcut).toHaveBeenCalledWith({ keyCode: "AltRight", ctrl: false, shift: false, alt: false, meta: false, capsLock: false });
+    expect(await screen.findByRole("radio", { name: "按一下" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "按一下" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByText(/按一下（默认）/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "右 Alt" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "F8" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Alt + Space" }));
+    expect(setMainShortcut).toHaveBeenCalledWith({ keyCode: "Space", ctrl: false, shift: false, alt: true, meta: false, capsLock: false });
+    fireEvent.click(screen.getByRole("button", { name: "Ctrl + Space" }));
+    expect(setMainShortcut).toHaveBeenCalledWith({ keyCode: "Space", ctrl: true, shift: false, alt: false, meta: false, capsLock: false });
     fireEvent.click(screen.getByRole("radio", { name: "按住说话" }));
     expect(setPressHoldMode).toHaveBeenCalledWith(true);
 

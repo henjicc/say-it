@@ -7,7 +7,7 @@ import { TriggerStep } from "@/components/onboarding/TriggerStep";
 import "@/components/onboarding/Onboarding.css";
 import { AppMark } from "@/components/shell/AppMark";
 import { Button } from "@/components/ui/Button";
-import { useHardware, type HardwareSummary } from "@/features/models/localModelNeeds";
+import { useHardware } from "@/features/models/localModelNeeds";
 import { useLocalModelProgress } from "@/features/models/localModels";
 import { providerReady } from "@/features/models/providerModels";
 import {
@@ -35,17 +35,13 @@ import { useUiStore } from "@/store/useUiStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
 
 const STEPS = ["准备", "模式", "方案", "快捷键"] as const;
+const STEP_TRANSITION_MS = 320;
 
-function hardwarePillText(hardware: HardwareSummary | undefined): string {
-  if (!hardware || (!hardware.gpuMemoryMb && !hardware.memoryMb)) return "";
-  if (hardware.unifiedMemory) {
-    return hardware.gpuName ? `macOS · ${hardware.gpuName}` : "macOS · Apple 芯片";
-  }
-  const os = isMacOS ? "macOS" : "Windows";
-  if (hardware.gpuMemoryMb >= 1024) {
-    return `${os} · 独显 ${Math.round(hardware.gpuMemoryMb / 1024)} GB`;
-  }
-  return `${os} · 无独显`;
+interface StepTransition {
+  from: number;
+  to: number;
+  dir: -1 | 1;
+  seq: number;
 }
 
 /**
@@ -64,6 +60,7 @@ export function OnboardingWizard({
   onComplete?: () => void;
 }) {
   const [step, setStep] = useState(0);
+  const [stepTransition, setStepTransition] = useState<StepTransition | null>(null);
   const hardware = useHardware();
   const layoutMode = useUiStore((state) => state.layoutMode);
   const { data: dataRoot } = useCachedQuery(dataRootQuery);
@@ -101,11 +98,21 @@ export function OnboardingWizard({
   useEffect(() => {
     if (!open) return;
     setStep(0);
+    setStepTransition(null);
     setError("");
     setSaving(false);
     setDirModalOpen(false);
     void loadProviders();
   }, [loadProviders, open]);
+
+  useEffect(() => {
+    if (!stepTransition) return;
+    const seq = stepTransition.seq;
+    const timer = window.setTimeout(() => {
+      setStepTransition((current) => (current?.seq === seq ? null : current));
+    }, STEP_TRANSITION_MS + 60);
+    return () => window.clearTimeout(timer);
+  }, [stepTransition]);
 
   useEffect(() => {
     if (!open || required) return;
@@ -157,6 +164,17 @@ export function OnboardingWizard({
     nextLabel = saving ? "正在保存…" : "开始使用";
   }
 
+  const goToStep = (nextStep: number) => {
+    if (nextStep === step) return;
+    setStepTransition((current) => ({
+      from: step,
+      to: nextStep,
+      dir: nextStep > step ? 1 : -1,
+      seq: (current?.seq ?? 0) + 1,
+    }));
+    setStep(nextStep);
+  };
+
   const handleNext = async () => {
     setError("");
     if (step === 2) {
@@ -169,7 +187,7 @@ export function OnboardingWizard({
         } else {
           await applyOnlineBundle(currentBundle, onlineKeys[currentBundle.id] ?? {});
         }
-        setStep(3);
+        goToStep(3);
       } catch (reason) {
         setError(`保存方案配置失败：${String(reason)}`);
       } finally {
@@ -191,16 +209,88 @@ export function OnboardingWizard({
       }
       return;
     }
-    setStep((current) => Math.min(STEPS.length - 1, current + 1));
+    goToStep(Math.min(STEPS.length - 1, step + 1));
   };
 
   const handleBack = () => {
     setError("");
-    setStep((current) => Math.max(0, current - 1));
+    goToStep(Math.max(0, step - 1));
   };
 
-  const envBadge = hardwarePillText(hardware);
   const macPro = isMacOS && layoutMode === "pro";
+
+  const renderStepContent = (targetStep: number) => {
+    if (targetStep === 0) {
+      return (
+        <PermissionStep
+          dataRoot={dataRoot}
+          onOpenDirPicker={() => setDirModalOpen(true)}
+        />
+      );
+    }
+    if (targetStep === 1) {
+      return (
+        <ModeStep
+          mode={mode}
+          onMode={(nextMode) => {
+            setError("");
+            setPickedMode(nextMode);
+          }}
+          hardware={hardware}
+        />
+      );
+    }
+    if (targetStep === 2) {
+      return (
+        <PlanStep
+          mode={mode}
+          hardware={hardware}
+          dataRoot={dataRoot}
+          localPlan={localPlan}
+          asrTier={asrTier}
+          onlineId={onlineId}
+          mixActive={mixActive}
+          onlineKeys={onlineKeys}
+          deepseekKey={deepseekKey}
+          error={error}
+          onSwitchToOnline={() => {
+            setError("");
+            setPickedMode("online");
+          }}
+          onOpenDirPicker={() => setDirModalOpen(true)}
+          onLocalPlan={(plan) => {
+            setError("");
+            setPickedLocalPlan(plan);
+          }}
+          onAsrTier={setAsrTier}
+          onOnlineId={(id) => {
+            setError("");
+            setOnlineId(id);
+          }}
+          onMixActive={(active) => {
+            setError("");
+            setMixActive(active);
+          }}
+          onOnlineKeyChange={(bundleId, field, value) => {
+            setError("");
+            setOnlineKeys((prev) => ({
+              ...prev,
+              [bundleId]: { ...(prev[bundleId] ?? {}), [field]: value },
+            }));
+          }}
+          onDeepseekKeyChange={(value) => {
+            setError("");
+            setDeepseekKey(value);
+          }}
+        />
+      );
+    }
+    return <TriggerStep error={error} />;
+  };
+
+  const visibleSteps = stepTransition && stepTransition.from !== step
+    ? [stepTransition.from, step]
+    : [step];
 
   return (
     <div
@@ -212,12 +302,12 @@ export function OnboardingWizard({
         macPro ? "top-0" : "top-[var(--titlebar-h)]",
       )}
     >
-      {/* 极简浮动顶栏：Windows 已有窗口标题栏，不重复绘制品牌，三栏网格让进度点绝对居中 */}
+      {/* 极简顶栏：仅 macOS 专业模式保留品牌拖动区、非首次启动提供关闭入口 */}
       <header
         data-tauri-drag-region={macPro ? "" : undefined}
         className={cn(
-          "grid flex-none grid-cols-[1fr_auto_1fr] items-center gap-4 px-6 select-none",
-          macPro ? "pt-5 pb-2 pl-[86px]" : "pt-3 pb-1",
+          "flex flex-none items-center justify-between gap-4 px-6 select-none",
+          macPro ? "h-12 pt-2 pl-[86px]" : "h-10",
         )}
       >
         <div className="flex items-center gap-2.5">
@@ -229,54 +319,7 @@ export function OnboardingWizard({
           )}
         </div>
 
-        <nav aria-label="设置步骤" className="no-drag flex items-center justify-center gap-2">
-          {STEPS.map((label, index) => {
-            const active = index === step;
-            const passed = index < step;
-            return (
-              <button
-                key={label}
-                type="button"
-                title={label}
-                aria-label={`第 ${index + 1} 步：${label}`}
-                aria-current={active ? "step" : undefined}
-                disabled={index > step}
-                onClick={() => {
-                  if (index < step) {
-                    setError("");
-                    setStep(index);
-                  }
-                }}
-                className={cn(
-                  "flex items-center py-1 transition-all",
-                  index <= step ? "cursor-pointer" : "cursor-default",
-                )}
-              >
-                <span
-                  className="h-1.5 rounded-full transition-all duration-200"
-                  style={{
-                    width: active ? "28px" : "8px",
-                    backgroundColor: active || passed ? "var(--color-accent)" : "var(--color-line-strong)",
-                    opacity: passed ? 0.45 : 1,
-                  }}
-                />
-              </button>
-            );
-          })}
-        </nav>
-
         <div className="no-drag flex items-center justify-end gap-2">
-          {envBadge && (
-            <span className="hidden items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 text-xs text-[var(--color-fg-muted)] sm:inline-flex">
-              <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{
-                  backgroundColor: localPolishFits(hardware) ? "var(--color-ok)" : "var(--color-warn)",
-                }}
-              />
-              <span>{envBadge}</span>
-            </span>
-          )}
           {!required && (
             <Button variant="text" size="sm" onClick={onClose}>
               关闭
@@ -285,92 +328,95 @@ export function OnboardingWizard({
         </div>
       </header>
 
-      {/* 主内容与底部操作作为一个完整居中组合，紧贴内容下方，绝不在最大化窗口里孤立飘到底部 */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-8 py-6">
-        <div className="mx-auto my-auto flex w-full max-w-[780px] flex-col">
-          <div key={`${step}-${mode}`} className="ob-step-enter w-full">
-            {step === 0 && (
-              <PermissionStep
-                dataRoot={dataRoot}
-                onOpenDirPicker={() => setDirModalOpen(true)}
-              />
-            )}
-            {step === 1 && (
-              <ModeStep
-                mode={mode}
-                onMode={(nextMode) => {
-                  setError("");
-                  setPickedMode(nextMode);
-                }}
-                hardware={hardware}
-              />
-            )}
-            {step === 2 && (
-              <PlanStep
-                mode={mode}
-                hardware={hardware}
-                dataRoot={dataRoot}
-                localPlan={localPlan}
-                asrTier={asrTier}
-                onlineId={onlineId}
-                mixActive={mixActive}
-                onlineKeys={onlineKeys}
-                deepseekKey={deepseekKey}
-                error={error}
-                onSwitchToOnline={() => {
-                  setError("");
-                  setPickedMode("online");
-                }}
-                onOpenDirPicker={() => setDirModalOpen(true)}
-                onLocalPlan={(plan) => {
-                  setError("");
-                  setPickedLocalPlan(plan);
-                }}
-                onAsrTier={setAsrTier}
-                onOnlineId={(id) => {
-                  setError("");
-                  setOnlineId(id);
-                }}
-                onMixActive={(active) => {
-                  setError("");
-                  setMixActive(active);
-                }}
-                onOnlineKeyChange={(bundleId, field, value) => {
-                  setError("");
-                  setOnlineKeys((prev) => ({
-                    ...prev,
-                    [bundleId]: { ...(prev[bundleId] ?? {}), [field]: value },
-                  }));
-                }}
-                onDeepseekKeyChange={(value) => {
-                  setError("");
-                  setDeepseekKey(value);
-                }}
-              />
-            )}
-            {step === 3 && <TriggerStep error={error} />}
+      {/* 固定高度居中舞台：各页内容严格顶部对齐、底栏按钮与步骤点位置全程不变 */}
+      <div className="flex min-h-0 flex-1 flex-col items-center overflow-hidden px-8 pt-1 pb-6">
+        <div className="my-auto flex h-full max-h-[580px] w-full max-w-[780px] flex-col">
+          <div className="relative min-h-0 flex-1 overflow-hidden">
+            {visibleSteps.map((pageStep) => {
+              const isActive = pageStep === step;
+              const isEntering = isActive && stepTransition?.to === pageStep;
+              const isExiting = !isActive && stepTransition?.from === pageStep;
+              const transitionSeq = stepTransition?.seq;
+              const motionClass = isEntering
+                ? (stepTransition.dir === 1 ? "simple-view-enter-right" : "simple-view-enter-left")
+                : isExiting
+                  ? (stepTransition.dir === 1 ? "simple-view-exit-left" : "simple-view-exit-right")
+                  : "";
+              return (
+                <div
+                  key={pageStep}
+                  aria-hidden={isExiting ? true : undefined}
+                  onAnimationEnd={isEntering ? (event) => {
+                    if (event.target !== event.currentTarget) return;
+                    setStepTransition((current) => (current?.seq === transitionSeq ? null : current));
+                  } : undefined}
+                  className={cn(
+                    "h-full w-full overflow-y-auto px-1 pt-3 pb-2",
+                    isEntering && `absolute inset-0 z-[2] bg-[var(--color-bg)] ${motionClass}`,
+                    isExiting && `pointer-events-none absolute inset-0 z-[1] bg-[var(--color-bg)] ${motionClass}`,
+                  )}
+                >
+                  {renderStepContent(pageStep)}
+                </div>
+              );
+            })}
           </div>
 
-          {/* 紧贴内容下方的操作行，与上方卡片左右边缘严格对齐 */}
-          <footer className="mt-7 flex w-full flex-none items-center justify-between gap-4">
-            <div>
-              {step > 0 ? (
+          {/* 固定底栏：三栏网格让步骤进度点绝对居中，左右按钮跨页保持同一位置 */}
+          <footer className="grid flex-none grid-cols-[1fr_auto_1fr] items-center gap-4 pt-5">
+            <div className="flex items-center justify-start">
+              {step > 0 && (
                 <Button variant="text" onClick={handleBack} disabled={saving}>
                   ← 上一步
                 </Button>
-              ) : (
-                <span />
               )}
             </div>
-            <div className="flex items-center gap-3">
+
+            <nav aria-label="设置步骤" className="flex items-center justify-center gap-2">
+              {STEPS.map((label, index) => {
+                const active = index === step;
+                const passed = index < step;
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    title={label}
+                    aria-label={`第 ${index + 1} 步：${label}`}
+                    aria-current={active ? "step" : undefined}
+                    disabled={index > step}
+                    onClick={() => {
+                      if (index < step) {
+                        setError("");
+                        goToStep(index);
+                      }
+                    }}
+                    className={cn(
+                      "flex items-center py-1 transition-all",
+                      index <= step ? "cursor-pointer" : "cursor-default",
+                    )}
+                  >
+                    <span
+                      className="h-1.5 rounded-full transition-all duration-200"
+                      style={{
+                        width: active ? "28px" : "8px",
+                        backgroundColor: active || passed ? "var(--color-accent)" : "var(--color-line-strong)",
+                        opacity: passed ? 0.45 : 1,
+                      }}
+                    />
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="flex items-center justify-end gap-3">
               {!canNext && footerHint && (
-                <span className="text-xs text-[var(--color-fg-muted)]">{footerHint}</span>
+                <span className="truncate text-xs text-[var(--color-fg-muted)]">{footerHint}</span>
               )}
               <Button
                 variant="primary"
                 disabled={!canNext}
                 onClick={() => void handleNext()}
-                className="h-9 px-5 text-[13.5px]"
+                className="h-9 shrink-0 px-5 text-[13.5px]"
               >
                 {nextLabel}
               </Button>

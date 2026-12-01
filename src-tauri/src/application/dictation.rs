@@ -523,6 +523,15 @@ impl Default for DictationRuntime {
     }
 }
 
+impl DictationRuntime {
+    pub(crate) fn current_dsp_params(&self) -> DspParams {
+        self.session
+            .lock()
+            .map(|session| session.prefs.dsp.clone())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DictationSnapshot {

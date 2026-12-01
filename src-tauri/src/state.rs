@@ -254,6 +254,13 @@ pub(crate) struct BackendMicRawSubscriber {
     pub(crate) preroll: AsrPreroll,
 }
 
+pub(crate) struct BackendMicProcessedPreview {
+    pub(crate) tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+    pub(crate) last_polled_at: Arc<Mutex<Instant>>,
+    pub(crate) sample_rate: u32,
+    pub(crate) params: crate::audio_dsp::DspParams,
+}
+
 #[derive(Default)]
 pub(crate) struct BackendMicState {
     pub(crate) worker: Option<std::sync::mpsc::Sender<BackendMicCommand>>,
@@ -266,6 +273,8 @@ pub(crate) struct BackendMicState {
     pub(crate) buffer: Vec<f32>,
     pub(crate) chunk_count: u64,
     pub(crate) last_rms: f32,
+    pub(crate) processed_rms: f32,
+    pub(crate) processed_preview: Option<BackendMicProcessedPreview>,
     /// 采集流意外终止时保留原始错误，供上层在原始音频通道关闭后展示。
     pub(crate) last_error: Option<String>,
     /// 当前 worker 实际打开的设备名；`None` 表示用的是系统默认设备。
