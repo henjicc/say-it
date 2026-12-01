@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Titlebar } from "@/components/shell/Titlebar";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
@@ -49,6 +49,14 @@ const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
 type SimpleViewKey = "dictation" | "subtitles" | "transcription" | "assistant" | "settings";
 
 const SIMPLE_VIEW_KEYS: readonly SimpleViewKey[] = ["dictation", "subtitles", "transcription", "assistant", "settings"];
+const SIMPLE_VIEW_TRANSITION_MS = 320;
+
+interface SimpleViewTransition {
+  from: SimpleViewKey;
+  to: SimpleViewKey;
+  dir: -1 | 1;
+  seq: number;
+}
 
 /** 简单模式暴露核心任务、更多功能与设置；停在专业模式独有的页面时先显示语音输入。 */
 function resolveSimpleView(view: ViewKey): SimpleViewKey {
@@ -75,27 +83,45 @@ export default function App() {
   useLayoutMode();
 
   const activeSimpleView = resolveSimpleView(view);
-  const activeSimpleIndex = SIMPLE_VIEW_KEYS.indexOf(activeSimpleView);
-  const prevSimpleIndexRef = useRef(activeSimpleIndex);
-  const simpleDirRef = useRef<-1 | 0 | 1>(0);
-  if (prevSimpleIndexRef.current !== activeSimpleIndex) {
-    simpleDirRef.current = activeSimpleIndex > prevSimpleIndexRef.current ? 1 : -1;
-    prevSimpleIndexRef.current = activeSimpleIndex;
+  const [prevSimpleView, setPrevSimpleView] = useState<SimpleViewKey>(activeSimpleView);
+  const [simpleTransition, setSimpleTransition] = useState<SimpleViewTransition | null>(null);
+  if (activeSimpleView !== prevSimpleView) {
+    const prevIdx = SIMPLE_VIEW_KEYS.indexOf(prevSimpleView);
+    const nextIdx = SIMPLE_VIEW_KEYS.indexOf(activeSimpleView);
+    setPrevSimpleView(activeSimpleView);
+    if (layoutMode === "simple") {
+      setSimpleTransition({
+        from: prevSimpleView,
+        to: activeSimpleView,
+        dir: nextIdx > prevIdx ? 1 : -1,
+        seq: (simpleTransition?.seq ?? 0) + 1,
+      });
+    } else if (simpleTransition !== null) {
+      setSimpleTransition(null);
+    }
+  } else if (layoutMode !== "simple" && simpleTransition !== null) {
+    setSimpleTransition(null);
   }
-  const simpleEnterClass = simpleDirRef.current === 1
-    ? "simple-view-enter-right"
-    : simpleDirRef.current === -1
-      ? "simple-view-enter-left"
-      : "simple-view-enter";
   const [visitedSimpleViews, setVisitedSimpleViews] = useState<SimpleViewKey[]>([activeSimpleView]);
-  const mountedSimpleViews = visitedSimpleViews.includes(activeSimpleView)
-    ? visitedSimpleViews
-    : [...visitedSimpleViews, activeSimpleView];
+  const mountedSimpleViews = [
+    ...visitedSimpleViews,
+    ...(simpleTransition && !visitedSimpleViews.includes(simpleTransition.from) ? [simpleTransition.from] : []),
+    ...(visitedSimpleViews.includes(activeSimpleView) || simpleTransition?.from === activeSimpleView ? [] : [activeSimpleView]),
+  ];
 
   useEffect(() => {
     if (layoutMode !== "simple") return;
     setVisitedSimpleViews((prev) => (prev.includes(activeSimpleView) ? prev : [...prev, activeSimpleView]));
   }, [layoutMode, activeSimpleView]);
+
+  useEffect(() => {
+    if (!simpleTransition) return;
+    const seq = simpleTransition.seq;
+    const timer = window.setTimeout(() => {
+      setSimpleTransition((current) => (current?.seq === seq ? null : current));
+    }, SIMPLE_VIEW_TRANSITION_MS + 60);
+    return () => window.clearTimeout(timer);
+  }, [simpleTransition]);
 
   useEffect(() => {
     // 初始化失败不能当作正常启动。这里是前端唯一一次从 Rust 拉取权威配置的地方，
@@ -173,7 +199,7 @@ export default function App() {
       <div className="relative flex min-h-0 flex-1">
         {layoutMode === "pro" && <Sidebar />}
         <div className={cn(
-          "flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--color-bg)]",
+          "relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--color-bg)]",
           layoutMode === "simple" && "flex-col",
         )}>
           {layoutMode === "pro" ? (
@@ -183,12 +209,28 @@ export default function App() {
           ) : (
             mountedSimpleViews.map((simpleKey) => {
               const isActive = simpleKey === activeSimpleView;
+              const isEntering = isActive && simpleTransition?.to === simpleKey;
+              const isExiting = !isActive && simpleTransition?.from === simpleKey;
+              const transitionSeq = simpleTransition?.seq;
+              const motionClass = isEntering
+                ? (simpleTransition.dir === 1 ? "simple-view-enter-right" : "simple-view-enter-left")
+                : isExiting
+                  ? (simpleTransition.dir === 1 ? "simple-view-exit-left" : "simple-view-exit-right")
+                  : "";
               return (
                 <div
                   key={simpleKey}
+                  aria-hidden={isExiting ? true : undefined}
+                  onAnimationEnd={isEntering ? (event) => {
+                    if (event.target !== event.currentTarget) return;
+                    setSimpleTransition((current) => (current?.seq === transitionSeq ? null : current));
+                  } : undefined}
                   className={cn(
-                    "min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
-                    isActive ? `${simpleEnterClass} flex` : "hidden",
+                    "min-h-0 min-w-0 flex-col overflow-hidden",
+                    isEntering && `absolute inset-0 z-[2] flex bg-[var(--color-bg)] ${motionClass}`,
+                    isExiting && `pointer-events-none absolute inset-0 z-[1] flex bg-[var(--color-bg)] ${motionClass}`,
+                    isActive && !isEntering && "flex flex-1",
+                    !isActive && !isExiting && "hidden",
                   )}
                 >
                   <PageErrorBoundary key={`simple:${simpleKey}`}>

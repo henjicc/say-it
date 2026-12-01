@@ -37,7 +37,11 @@ vi.mock("@/views/lexicon/LexiconPage", () => ({ LexiconPage: () => null }));
 vi.mock("@/views/history/HistoryPage", () => ({ HistoryPage: () => null }));
 vi.mock("@/views/settings/SettingsPage", () => ({ SettingsPage: () => null }));
 vi.mock("@/views/simple/SimplePages", () => ({
-  SimpleDictation: () => null, SimpleSubtitles: () => null, SimpleTranscription: () => null, SimpleSettings: () => null,
+  SimpleDictation: () => <div>简单语音输入</div>,
+  SimpleSubtitles: () => <div>简单实时字幕</div>,
+  SimpleTranscription: () => <div>简单录音转写</div>,
+  SimpleMore: () => <div>简单更多功能</div>,
+  SimpleSettings: () => <div>简单设置</div>,
 }));
 vi.mock("@/views/AboutView", () => ({ AboutDialog: () => null }));
 vi.mock("@/components/PluginDropInstaller", () => ({ PluginDropInstaller: () => null }));
@@ -93,5 +97,41 @@ describe("startup onboarding", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "关闭引导" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("简单模式顶部 tab 切页过渡", () => {
+  afterEach(() => {
+    cleanup();
+    state.layoutMode = "pro";
+    state.view = "dictation";
+  });
+
+  it("切换时旧页与新页重叠滑出/滑入，动画结束后旧页再隐藏且清除过渡类", async () => {
+    state.layoutMode = "simple";
+    state.view = "dictation";
+    initializeSettings.mockReset().mockResolvedValue(undefined);
+    invoke.mockReset().mockImplementation(async (name: string) =>
+      name === "get_setup_status" ? { onboardingVersion: 1, requiredVersion: 1, complete: true, checks: [] } : {});
+
+    const { rerender } = render(<App />);
+    const dictationEl = (await screen.findByText("简单语音输入")).parentElement!;
+    expect(dictationEl).not.toHaveClass("hidden");
+
+    state.view = "subtitles";
+    rerender(<App />);
+
+    const subtitlesEl = screen.getByText("简单实时字幕").parentElement!;
+    expect(dictationEl).toHaveClass("simple-view-exit-left");
+    expect(dictationEl).not.toHaveClass("hidden");
+    expect(dictationEl).toHaveAttribute("aria-hidden", "true");
+    expect(subtitlesEl).toHaveClass("simple-view-enter-right");
+    expect(subtitlesEl).not.toHaveClass("hidden");
+
+    const animationEndName = "AnimationEvent" in window ? "animationend" : "webkitAnimationEnd";
+    fireEvent(subtitlesEl, new Event(animationEndName, { bubbles: true }));
+    expect(dictationEl).toHaveClass("hidden");
+    expect(subtitlesEl).not.toHaveClass("simple-view-enter-right");
+    expect(subtitlesEl).not.toHaveClass("hidden");
   });
 });
