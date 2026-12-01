@@ -1116,6 +1116,72 @@ export function speakerText(
     .join("\n\n");
 }
 
+/**
+ * 解析本地 `.srt` / `.vtt` 字幕文本为可编辑条目，供「字幕工具 → 字幕编辑」直接导入精修。
+ */
+export function parseSubtitleText(content: string): EditableCue[] {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: EditableCue[] = [];
+  let seq = 1;
+
+  for (const rawBlock of blocks) {
+    const lines = rawBlock
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+    if (/^WEBVTT\b/i.test(lines[0]) || /^NOTE\b/i.test(lines[0])) continue;
+
+    const arrowIdx = lines.findIndex((line) => line.includes("-->"));
+    if (arrowIdx < 0) continue;
+    const timingLine = lines[arrowIdx];
+    const match = timingLine.match(/(\d{1,2}:\d{2}(?::\d{2})?[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[,.]\d{1,3})/);
+    if (!match) continue;
+
+    const beginMs = parseClock(match[1]);
+    const endMs = parseClock(match[2]);
+    if (beginMs === null || endMs === null) continue;
+
+    const text = lines.slice(arrowIdx + 1).join("\n").trim();
+    if (!text) continue;
+
+    cues.push({
+      id: `imp-${seq}`,
+      beginMs,
+      endMs: Math.max(beginMs + MIN_CUE_MS, endMs),
+      text,
+    });
+    seq += 1;
+  }
+
+  return cues;
+}
+
+/** 整体平移字幕时间轴（毫秒），自动保证开始时间不小于 0 且每条时长不少于最小时长。 */
+export function shiftCuesTiming(cues: readonly EditableCue[], deltaMs: number): EditableCue[] {
+  if (!deltaMs || cues.length === 0) return [...cues];
+  return cues.map((cue) => {
+    const beginMs = Math.max(0, Math.round(cue.beginMs + deltaMs));
+    const endMs = Math.max(beginMs + MIN_CUE_MS, Math.round(cue.endMs + deltaMs));
+    return { ...cue, beginMs, endMs };
+  });
+}
+
+/** 对已导入的字幕逐条应用智能排版（中英空格、常见词大小写、去行尾弱标点）。 */
+export function formatEditableCues(
+  cues: readonly EditableCue[],
+  options: { stripTrailingPunctuation?: boolean; customTerms?: readonly string[] } = {},
+): EditableCue[] {
+  return cues.map((cue) => ({
+    ...cue,
+    text: formatTypography(cue.text, {
+      stripTrailingPunctuation: options.stripTrailingPunctuation ?? true,
+      customTerms: options.customTerms,
+    }),
+  }));
+}
+
 export function plainText(
   result: TranscriptionResult | null,
   options: { smartFormat?: boolean; customTerms?: readonly string[] } = {},

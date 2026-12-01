@@ -5,6 +5,7 @@ export type ViewKey = "dictation" | "assistant" | "subtitles" | "transcription" 
 export type LayoutMode = "simple" | "pro";
 export type DictationNodeKey = "basics" | "smart" | "rules" | "apps" | "shortcuts" | "orb" | "gesture";
 export type SubtitleNodeKey = "basics" | "translation" | "style" | "output" | "fromRecording" | "align";
+export type SimpleSubtitleTabKey = "generate" | "live" | "edit";
 export type AssistantActionKey = "translateSpeech" | "editSelection" | "ask";
 /** 模型页中栏：用途、本地模型、某个供应商（`provider:<id>`）、插件、模型对比。 */
 export type ModelsSectionKey = "usage" | "local" | "plugins" | "compare" | `provider:${string}`;
@@ -57,6 +58,8 @@ interface UiState {
   setDictationNode: (node: DictationNodeKey) => void;
   subtitleNode: SubtitleNodeKey;
   setSubtitleNode: (node: SubtitleNodeKey) => void;
+  simpleSubtitleTab: SimpleSubtitleTabKey;
+  setSimpleSubtitleTab: (tab: SimpleSubtitleTabKey) => void;
   assistantAction: AssistantActionKey;
   setAssistantAction: (action: AssistantActionKey) => void;
   modelsSection: ModelsSectionKey;
@@ -98,6 +101,8 @@ export const useUiStore = create<UiState>((set) => {
   setDictationNode: (dictationNode) => set({ dictationNode }),
   subtitleNode: "basics",
   setSubtitleNode: (subtitleNode) => set({ subtitleNode }),
+  simpleSubtitleTab: "generate",
+  setSimpleSubtitleTab: (simpleSubtitleTab) => set({ simpleSubtitleTab }),
   assistantAction: "translateSpeech",
   setAssistantAction: (assistantAction) => set({ assistantAction }),
   modelsSection: "usage",

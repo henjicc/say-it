@@ -299,6 +299,273 @@ fn downmix_into(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     }
 }
 
+/// 归一化波形峰值结果：每个柱记录该时间窗内的 min/max，供波形进度条与字幕时间轴直接绘制。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveformPeaks {
+    pub duration_ms: u64,
+    pub mins: Vec<f32>,
+    pub maxs: Vec<f32>,
+}
+
+struct WaveformAccumulator {
+    max_buckets: usize,
+    frames_per_bin: usize,
+    bins: Vec<(f32, f32)>,
+    cur_min: f32,
+    cur_max: f32,
+    cur_frames: usize,
+    total_frames: u64,
+}
+
+impl WaveformAccumulator {
+    fn new(sample_rate: u32, max_buckets: usize) -> Self {
+        let safe_max = max_buckets.clamp(64, 16_000);
+        // 初始 4ms 一格，满 2*max_buckets 时相邻折半，长文件也保持 O(max_buckets) 常量内存。
+        let frames_per_bin = ((sample_rate as usize) / 250).max(1);
+        Self {
+            max_buckets: safe_max,
+            frames_per_bin,
+            bins: Vec::with_capacity(safe_max * 2),
+            cur_min: 1.0,
+            cur_max: -1.0,
+            cur_frames: 0,
+            total_frames: 0,
+        }
+    }
+
+    fn push_interleaved(&mut self, interleaved: &[f32], channels: usize) {
+        let ch = channels.max(1);
+        for frame in interleaved.chunks_exact(ch) {
+            for &sample in frame {
+                if sample < self.cur_min {
+                    self.cur_min = sample;
+                }
+                if sample > self.cur_max {
+                    self.cur_max = sample;
+                }
+            }
+            self.cur_frames += 1;
+            self.total_frames += 1;
+            if self.cur_frames >= self.frames_per_bin {
+                self.bins.push((self.cur_min, self.cur_max));
+                self.cur_min = 1.0;
+                self.cur_max = -1.0;
+                self.cur_frames = 0;
+                if self.bins.len() >= self.max_buckets * 2 {
+                    self.halve_bins();
+                }
+            }
+        }
+    }
+
+    fn halve_bins(&mut self) {
+        let mut write = 0usize;
+        let mut read = 0usize;
+        while read + 1 < self.bins.len() {
+            let (a_min, a_max) = self.bins[read];
+            let (b_min, b_max) = self.bins[read + 1];
+            self.bins[write] = (a_min.min(b_min), a_max.max(b_max));
+            write += 1;
+            read += 2;
+        }
+        if read < self.bins.len() {
+            self.bins[write] = self.bins[read];
+            write += 1;
+        }
+        self.bins.truncate(write);
+        self.frames_per_bin = self.frames_per_bin.saturating_mul(2);
+    }
+
+    fn finish(mut self, sample_rate: u32) -> WaveformPeaks {
+        if self.cur_frames > 0 {
+            self.bins.push((self.cur_min, self.cur_max));
+        }
+        let duration_ms = if sample_rate > 0 {
+            ((self.total_frames as f64 / f64::from(sample_rate)) * 1000.0).round() as u64
+        } else {
+            0
+        };
+        if self.bins.is_empty() {
+            return WaveformPeaks {
+                duration_ms,
+                mins: Vec::new(),
+                maxs: Vec::new(),
+            };
+        }
+        let target = self.bins.len().min(self.max_buckets);
+        let mut mins = Vec::with_capacity(target);
+        let mut maxs = Vec::with_capacity(target);
+        let mut global_max = 0.0_f32;
+        for idx in 0..target {
+            let start = idx * self.bins.len() / target;
+            let end = ((idx + 1) * self.bins.len() / target).max(start + 1).min(self.bins.len());
+            let mut min_v = 1.0_f32;
+            let mut max_v = -1.0_f32;
+            for &(b_min, b_max) in &self.bins[start..end] {
+                if b_min < min_v {
+                    min_v = b_min;
+                }
+                if b_max > max_v {
+                    max_v = b_max;
+                }
+            }
+            global_max = global_max.max(min_v.abs()).max(max_v.abs());
+            mins.push(min_v);
+            maxs.push(max_v);
+        }
+        if global_max > 0.0 {
+            let inv = 1.0 / global_max;
+            for v in &mut mins {
+                *v = (*v * inv).clamp(-1.0, 1.0);
+            }
+            for v in &mut maxs {
+                *v = (*v * inv).clamp(-1.0, 1.0);
+            }
+        } else {
+            mins.fill(0.0);
+            maxs.fill(0.0);
+        }
+        WaveformPeaks {
+            duration_ms,
+            mins,
+            maxs,
+        }
+    }
+}
+
+/// 在原生侧以原采样率流式解码音视频音轨并直接汇总归一化波形峰值（跳过重采样与全量 PCM 缓存在内存）。
+pub fn extract_waveform_peaks(file_path: &str, max_buckets: usize) -> Result<WaveformPeaks, String> {
+    let file =
+        File::open(file_path).map_err(|e| format!("打开音频文件失败：{file_path}（{e}）"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = Path::new(file_path).extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| format!("无法识别音频文件格式：{e}"))?;
+
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| "音频文件中未找到可解码的音轨".to_string())?
+        .clone();
+    let track_id = track.id;
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .ok_or_else(|| "未找到音频编码参数".to_string())?;
+
+    if codec_params.codec == CODEC_ID_OPUS {
+        return extract_opus_waveform(&mut *format, &track, codec_params, max_buckets);
+    }
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
+        .map_err(|e| format!("创建音频解码器失败：{e}"))?;
+
+    let mut acc: Option<WaveformAccumulator> = None;
+    let mut sample_rate = codec_params.sample_rate.unwrap_or(0);
+    let mut interleaved: Vec<f32> = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取音频数据失败：{e}")),
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let audio_buf = match decoder.decode(&packet) {
+            Ok(buf) => buf,
+            Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => continue,
+            Err(e) => return Err(format!("解码音频失败：{e}")),
+        };
+        let spec = audio_buf.spec();
+        let rate = spec.rate();
+        let channels = spec.channels().count().max(1);
+        sample_rate = rate;
+        let accumulator = acc.get_or_insert_with(|| WaveformAccumulator::new(rate, max_buckets));
+        interleaved.resize(audio_buf.samples_interleaved(), 0.0);
+        audio_buf.copy_to_slice_interleaved(&mut interleaved);
+        accumulator.push_interleaved(&interleaved, channels);
+    }
+
+    let accumulator = acc.ok_or_else(|| "音频文件中没有可用的音频数据".to_string())?;
+    Ok(accumulator.finish(sample_rate))
+}
+
+fn extract_opus_waveform(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    track: &symphonia::core::formats::Track,
+    codec_params: &symphonia::core::codecs::audio::AudioCodecParameters,
+    max_buckets: usize,
+) -> Result<WaveformPeaks, String> {
+    let channel_count = codec_params
+        .channels
+        .as_ref()
+        .map(|channels| channels.count())
+        .or_else(|| opus_header(codec_params.extra_data.as_deref()).map(|header| header.channels))
+        .ok_or_else(|| "无法获取 Opus 音轨的声道数".to_string())?;
+    let channels = match channel_count {
+        1 => OpusChannels::Mono,
+        2 => OpusChannels::Stereo,
+        other => return Err(format!("暂不支持解码 {other} 声道的 Opus 音轨")),
+    };
+    let header = opus_header(codec_params.extra_data.as_deref());
+    let mut decoder = OpusDecoder::new(OpusSampleRate::Hz48000, channels)
+        .map_err(|e| format!("创建 Opus 音频解码器失败：{e}"))?;
+    if let Some(header) = header {
+        decoder
+            .set_gain(i32::from(header.output_gain))
+            .map_err(|e| format!("设置 Opus 输出增益失败：{e}"))?;
+    }
+    let mut acc = WaveformAccumulator::new(OPUS_SAMPLE_RATE, max_buckets);
+    let mut decoded = vec![0.0_f32; OPUS_MAX_FRAMES_PER_PACKET * channel_count];
+    let mut first_packet = true;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取 Opus 音频数据失败：{e}")),
+        };
+        if packet.track_id != track.id || packet.data.is_empty() {
+            continue;
+        }
+        let frames = decoder
+            .decode_float(Some(packet.data.as_ref()), decoded.as_mut_slice(), false)
+            .map_err(|e| format!("解码 Opus 音频失败：{e}"))?;
+        let explicit_start_trim = duration_to_opus_frames(packet.trim_start, track.time_base);
+        let start_trim = if explicit_start_trim > 0 {
+            explicit_start_trim
+        } else if first_packet {
+            header.map_or(0, |header| usize::from(header.pre_skip))
+        } else {
+            0
+        };
+        let end_trim = duration_to_opus_frames(packet.trim_end, track.time_base);
+        if start_trim.saturating_add(end_trim) <= frames {
+            let start = start_trim * channel_count;
+            let end = (frames - end_trim) * channel_count;
+            acc.push_interleaved(&decoded[start..end], channel_count);
+        }
+        first_packet = false;
+    }
+    if acc.total_frames == 0 {
+        return Err("音频文件中没有可用的 Opus 音频数据".to_string());
+    }
+    Ok(acc.finish(OPUS_SAMPLE_RATE))
+}
+
 /// 转成 16-bit PCM（Opus/MP3 编码器的标准输入格式）。
 pub fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
     samples
@@ -568,5 +835,25 @@ mod tests {
         }
         drop(writer);
         output
+    }
+
+    #[test]
+    fn extract_waveform_peaks_streams_wav_with_accurate_duration_and_normalized_range() {
+        let path = std::env::temp_dir().join(format!(
+            "sayit-waveform-test-{}.wav",
+            uuid::Uuid::new_v4()
+        ));
+        let path_str = path.to_string_lossy().to_string();
+        write_test_stereo_wav(&path, 1.0, 16_000);
+
+        let peaks = extract_waveform_peaks(&path_str, 200).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!((peaks.duration_ms as i64 - 1000).abs() <= 20);
+        assert!(!peaks.mins.is_empty() && peaks.mins.len() <= 200);
+        assert_eq!(peaks.mins.len(), peaks.maxs.len());
+        let peak_max = peaks.maxs.iter().copied().fold(0.0_f32, f32::max);
+        let peak_min = peaks.mins.iter().copied().fold(0.0_f32, f32::min);
+        assert!(peak_max > 0.9 && peak_max <= 1.0);
+        assert!(peak_min < -0.9 && peak_min >= -1.0);
     }
 }

@@ -1,7 +1,8 @@
 import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Combine, Pause, Play, Plus, Split, Trash2 } from "lucide-react";
+import { Combine, Plus, Split, Trash2 } from "lucide-react";
+import { AudioTransportBar } from "@/components/ui/AudioTransportBar";
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/cn";
 import { isMacOS, isWindows, shortcutModifierLabels } from "@/lib/platform";
@@ -11,6 +12,7 @@ import {
   parseClock,
   type EditableCue,
 } from "@/features/transcription/subtitles";
+import { loadAudioWaveform } from "@/features/transcription/waveformLoader";
 import { PlaybackScrubber } from "./subtitle-editor/PlaybackScrubber";
 import {
   BASE_PX_PER_SEC,
@@ -27,7 +29,6 @@ import {
   CUE_LANE_TOP,
   CUE_LANE_HEIGHT,
   CUE_BLOCK_TOP,
-  MIN_WAVEFORM_BUCKETS,
   MAX_WAVEFORM_BUCKETS,
   PLAYHEAD_HARD_SNAP_MS,
   PLAYHEAD_MAX_CORRECTION_RATIO,
@@ -46,7 +47,6 @@ import {
 } from "./subtitle-editor/utils";
 import { useThemeStore } from "@/store/useThemeStore";
 import {
-  buildWaveformColumns,
   detectAudioPauseRanges,
   drawWaveformCanvas,
   type AudioPauseRange,
@@ -64,6 +64,7 @@ export function SubtitleEditor({
   frameless = false,
   headerLeft,
   headerRight,
+  emptyMediaNotice,
   undoScopeKey,
   onPausesDetected,
 }: {
@@ -75,6 +76,8 @@ export function SubtitleEditor({
   frameless?: boolean;
   headerLeft?: React.ReactNode;
   headerRight?: React.ReactNode;
+  /** 纯字幕编辑未关联音视频时，替代底部播放器展示的轻提示条。 */
+  emptyMediaNotice?: React.ReactNode;
   /** 同一会话内的外部批量更新（如 AI 优化、智能排版）保留并压入 Ctrl+Z 撤销栈；切换文件或重跑识别时改变此键即清空栈。 */
   undoScopeKey?: string;
   onPausesDetected?: (pauses: AudioPauseRange[]) => void;
@@ -628,39 +631,28 @@ export function SubtitleEditor({
   }, [cues, undoScopeKey]);
 
   useEffect(() => {
-    if (!mediaSrc) return;
+    if (!mediaPath && !mediaSrc) {
+      setWaveformColumns([]);
+      onPausesDetectedRef.current?.([]);
+      setWaveformLoading(false);
+      return;
+    }
     let disposed = false;
     const controller = new AbortController();
     const loadWaveform = async () => {
       setWaveformLoading(true);
       try {
-        const response = await fetch(mediaSrc, { signal: controller.signal });
-        const bytes = await response.arrayBuffer();
-        if (disposed) return;
-        const audioContext = new AudioContext();
-        try {
-          const buffer = await audioContext.decodeAudioData(bytes.slice(0));
-          if (disposed) return;
-          const bucketCount = Math.max(
-            MIN_WAVEFORM_BUCKETS,
-            Math.min(
-              MAX_WAVEFORM_BUCKETS,
-              Math.round(
-                buffer.duration
-                * BASE_PX_PER_SEC
-                * TIMELINE_ZOOM_LEVELS[TIMELINE_ZOOM_LEVELS.length - 1]
-                * 1.35,
-              ),
-            ),
-          );
-          const nextColumns = await buildWaveformColumns(buffer, bucketCount, controller.signal);
-          if (disposed) return;
-          const decodedDurationMs = Math.round(buffer.duration * 1000);
-          setWaveformColumns(nextColumns);
-          setDurationMs((current) => current || decodedDurationMs);
-          onPausesDetectedRef.current?.(detectAudioPauseRanges(nextColumns, decodedDurationMs));
-        } finally {
-          void audioContext.close().catch(() => {});
+        const loaded = await loadAudioWaveform(
+          mediaPath,
+          mediaSrc,
+          MAX_WAVEFORM_BUCKETS,
+          controller.signal,
+        );
+        if (disposed || !loaded) return;
+        setWaveformColumns(loaded.columns);
+        if (loaded.durationMs > 0) {
+          setDurationMs((current) => current || loaded.durationMs);
+          onPausesDetectedRef.current?.(detectAudioPauseRanges(loaded.columns, loaded.durationMs));
         }
       } catch {
         if (!disposed) {
@@ -676,13 +668,19 @@ export function SubtitleEditor({
       disposed = true;
       controller.abort();
     };
-  }, [mediaSrc]);
+  }, [mediaPath, mediaSrc]);
 
   useEffect(() => () => stopPlayheadSync(), []);
+
+  const [muted, setMuted] = useState(false);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.playbackRate = rate;
   }, [rate]);
+
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.muted = muted;
+  }, [muted]);
 
   // 画布颜色读自主题令牌，切换主题后也要重绘。
   const theme = useThemeStore((s) => s.theme);
@@ -836,40 +834,15 @@ export function SubtitleEditor({
       )}
 
       {compact ? (
-        <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--color-line)] px-5 py-2.5">
-          {headerLeft}
-          <Button
-            size="sm"
-            variant="text"
-            onClick={togglePlay}
-            disabled={!mediaSrc || playbackError}
-            aria-label={playing ? "暂停" : "播放"}
-            title={playing ? "暂停" : "播放"}
-            className="w-7 px-0 text-[var(--color-fg)]"
-          >
-            {playing ? <Pause className="h-4 w-4" strokeWidth={1.8} aria-hidden /> : <Play className="h-4 w-4" strokeWidth={1.8} aria-hidden />}
-          </Button>
-          <span className="font-mono text-xs tabular-nums text-[var(--color-fg-subtle)]">
-            {formatClock(currentMs).replace(/\.\d+$/, "")} / {formatClock(totalMs).replace(/\.\d+$/, "")}
-          </span>
-          <PlaybackScrubber
-            value={currentMs}
-            max={totalMs}
-            disabled={totalMs === 0}
-            onSeek={seek}
-            ariaValueText={`${formatClock(currentMs).replace(/\.\d+$/, "")} / ${formatClock(totalMs).replace(/\.\d+$/, "")}`}
-            className="min-w-24 flex-1"
-          />
-          <Button
-            size="sm"
-            variant="text"
-            onClick={cycleRate}
-            disabled={!mediaSrc || playbackError}
-            title="播放速度"
-            className="w-11 px-1 font-mono tabular-nums"
-          >
-            {rate}×
-          </Button>
+        <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2.5 border-b border-[var(--color-line)] px-5 py-2">
+          <div className="flex items-center gap-2.5">
+            {headerLeft ?? (
+              <span className="text-xs font-medium text-[var(--color-fg-muted)]">字幕工作台</span>
+            )}
+            <span className="rounded-[var(--radius-xs)] bg-[var(--color-track)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-fg-subtle)]">
+              {cues.length} 条
+            </span>
+          </div>
           {headerRight && <div className="flex items-center gap-1.5">{headerRight}</div>}
         </div>
       ) : (
@@ -1284,6 +1257,30 @@ export function SubtitleEditor({
           );
         })}
       </div>
+
+      {compact ? (
+        !mediaSrc && emptyMediaNotice ? (
+          <div className="flex h-[48px] flex-none items-center justify-between gap-3 border-t border-[var(--color-line)] bg-[var(--color-bg-stage)]/55 px-5 text-xs text-[var(--color-fg-subtle)]">
+            {emptyMediaNotice}
+          </div>
+        ) : (
+          <AudioTransportBar
+            playing={playing}
+            currentMs={currentMs}
+            durationMs={totalMs}
+            rate={rate}
+            muted={muted}
+            disabled={!mediaSrc || playbackError}
+            waveform={waveformColumns}
+            waveformLoading={waveformLoading}
+            showTenths
+            onTogglePlay={() => void togglePlay()}
+            onSeek={seek}
+            onCycleRate={cycleRate}
+            onToggleMute={() => setMuted((v) => !v)}
+          />
+        )
+      ) : null}
 
       {(!compact || footer) && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line)] px-4 py-2.5">

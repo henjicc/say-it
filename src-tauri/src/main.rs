@@ -766,6 +766,7 @@ fn main() {
             read_text_file,
             save_text_file,
             save_subtitle_srt,
+            extract_audio_waveform,
             transcription_start,
             transcription_cancel,
             align_transcript,
