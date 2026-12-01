@@ -200,6 +200,17 @@ pub enum CapsulePhase {
     Thinking,
 }
 
+/// 语音助手胶囊唤醒锚点：跟随鼠标（左缘锚定向右展开）或从停靠栏 `+` 原位变身（贴边防撞）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CapsuleAnchor {
+    #[default]
+    CursorLeft,
+    DockAdd {
+        add_rect: PxRect,
+        grow_left: bool,
+    },
+}
+
 /// 之前的一轮问答。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Turn {
@@ -284,12 +295,13 @@ pub enum Command {
     Update(AnswerView),
     /// 弹窗内历史记录列表数据。
     SetHistory(Vec<HistoryItem>),
-    /// 在鼠标位置附近弹出语音助手紧凑胶囊（聆听 / 思考），随后由 `Show` 原地形变为完整卡片。
+    /// 在鼠标位置附近或停靠栏 `+` 原位弹出语音助手紧凑胶囊（聆听 / 思考），随后由 `Show` 原地形变为完整卡片。
     ShowCapsule {
         phase: CapsulePhase,
         text: String,
         pointer: (i32, i32),
         work: PxRect,
+        anchor: CapsuleAnchor,
     },
     /// 更新语音助手胶囊的阶段或实时转写/步骤提示文案。
     UpdateCapsule {
@@ -324,6 +336,8 @@ pub enum AnswerAction {
     FoldLanded,
     /// 从停靠气泡展开的首帧 GPU 画面已提交覆盖原气泡，通知后端安全移出停靠栏对应气泡，避免 1 帧空窗闪烁。
     ExpandTakenOver,
+    /// 从停靠栏 `+` 原位变身为语音悬浮球的首帧已覆盖 `+`，通知停靠栏隐藏 `+` 避免重影。
+    CapsuleTakenOver,
     SetPinned(bool),
     /// 写入剪贴板。
     Copy(String),
@@ -548,6 +562,12 @@ pub struct Answer<L> {
     capsule_target: CapsuleGeom,
     capsule_t: f32,
     capsule_status_t: f32,
+    /// 为 true 时胶囊右缘锚定并向左延展（停靠栏贴右时点 `+` 变身，避免撞右边界）。
+    capsule_grow_left: bool,
+    /// 从停靠栏 `+`（34×34）原位变身为 52×52 悬浮球的图标交接进度（0.0 = `+`，1.0 = 5 柱声纹）。
+    capsule_plus_fade: f32,
+    /// 停靠栏 `+` 变身首帧是否已通知停靠栏隐藏原 `+` 按钮。
+    capsule_taken_over_sent: bool,
     /// 胶囊阶段切换（如聆听 → 思考）时的旧内容交叉淡出快照：(phase, text, progress 0..1)。
     capsule_outgoing: Option<(CapsulePhase, String, f32)>,
     /// 聆听实时转写末尾新字软淡入：(已有前缀 UTF-16 长度, 追加时刻)。
@@ -747,6 +767,9 @@ impl<L: Clone> Answer<L> {
             capsule_target: CapsuleGeom::ORB,
             capsule_t: 1.0,
             capsule_status_t: 1.0,
+            capsule_grow_left: false,
+            capsule_plus_fade: 1.0,
+            capsule_taken_over_sent: true,
             capsule_outgoing: None,
             capsule_fresh: None,
             capsule_text_scroll: 0.0,
@@ -822,11 +845,16 @@ impl<L: Clone> Answer<L> {
     }
     fn capsule_rect(&self) -> (Rect, f32) {
         let geom = self.capsule_current_geom();
+        let left = if self.capsule_grow_left {
+            CAPSULE_STAGE_WIDTH - CAPSULE_PAD_X - geom.w
+        } else {
+            CAPSULE_PAD_X
+        };
         (
             Rect::new(
-                CAPSULE_PAD_X,
+                left,
                 CAPSULE_PAD_Y,
-                CAPSULE_PAD_X + geom.w,
+                left + geom.w,
                 CAPSULE_PAD_Y + geom.h,
             ),
             geom.r,
@@ -920,7 +948,12 @@ impl<L: Clone> Answer<L> {
         let pad_y = (CAPSULE_PAD_Y * scale).round() as i32;
         let work = self.work;
         let clamp = |value: i32, low: i32, high: i32| value.min(high).max(low);
-        let raw_x = self.x - pad_x;
+        let raw_x = if self.capsule_grow_left {
+            // 右缘锚定：self.x 表示视觉胶囊的右边界，舞台向左铺开。
+            self.x + pad_x - width
+        } else {
+            self.x - pad_x
+        };
         let raw_y = self.y - pad_y;
         let (x, y) = if work.width > 0 && work.height > 0 {
             (
@@ -2221,25 +2254,46 @@ impl<L: Clone> Answer<L> {
         let h = rect.height();
         match phase {
             CapsulePhase::Listening => {
+                // 从停靠栏 `+`（34×34）原位变身初期：`+` 柔和淡出，5 柱声纹自球心柔和浮现。
+                let plus_fade = self.capsule_plus_fade.clamp(0.0, 1.0);
+                if plus_fade < 0.45 {
+                    let plus_alpha = (1.0 - ease_in_out_cubic((plus_fade / 0.45).clamp(0.0, 1.0))) * opacity;
+                    if plus_alpha > 0.01 {
+                        self.draw_icon_sized(
+                            canvas,
+                            &PLUS_ICON,
+                            rect,
+                            15.0,
+                            self.color(palette.subtle, plus_alpha),
+                        );
+                    }
+                }
+                let wave_reveal = if plus_fade < 0.999 {
+                    ease_out_cubic(((plus_fade - 0.20) / 0.80).clamp(0.0, 1.0))
+                } else {
+                    1.0
+                };
                 // 同一组 5 柱悬浮球声纹从球心平滑滑移至左侧并略微收紧，全过程连续无跳变。
                 let stretch = ease_out_cubic(((w - CAPSULE_ORB_SIZE) / 56.0).clamp(0.0, 1.0));
-                let orb_area = CAPSULE_ORB_SIZE * orb::ORB_WAVE_AREA_RATIO;
+                let orb_area = rect.height().min(CAPSULE_ORB_SIZE) * orb::ORB_WAVE_AREA_RATIO;
                 let area = orb_area + (22.0 - orb_area) * stretch;
                 let wave_cx = (rect.left + w * 0.5) * (1.0 - stretch) + (rect.left + 25.0) * stretch;
-                let wave_cy = rect.top + CAPSULE_ORB_SIZE * 0.5;
-                let wave_color = if light {
-                    self.color(palette.accent, opacity)
-                } else {
-                    Color::new(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, opacity)
-                };
-                orb::ORB_WAVE_BARS.draw(
-                    canvas,
-                    self.dpi,
-                    Point::new(wave_cx - area * 0.5, wave_cy - area * 0.5),
-                    area,
-                    &self.orb_wave_display,
-                    wave_color,
-                );
+                let wave_cy = rect.top + rect.height().min(CAPSULE_ORB_SIZE) * 0.5;
+                if wave_reveal > 0.01 {
+                    let wave_color = if light {
+                        self.color(palette.accent, opacity * wave_reveal)
+                    } else {
+                        Color::new(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, opacity * wave_reveal)
+                    };
+                    orb::ORB_WAVE_BARS.draw(
+                        canvas,
+                        self.dpi,
+                        Point::new(wave_cx - area * 0.5, wave_cy - area * 0.5),
+                        area,
+                        &self.orb_wave_display,
+                        wave_color,
+                    );
+                }
 
                 // 容器展开出文本宽度后，文字伴随轻微水平滑入与软透明度出现。
                 let text_reveal = ease_out_cubic(((w - CAPSULE_ORB_SIZE - 16.0) / 58.0).clamp(0.0, 1.0));
@@ -2572,13 +2626,18 @@ where
                 let capsule_snapshot = if from_capsule {
                     Some((
                         self.bounds_for_capsule(),
+                        self.capsule_rect().0,
                         self.capsule_current_geom(),
+                        self.capsule_grow_left,
                         self.capsule.take(),
                     ))
                 } else {
                     self.capsule = None;
                     None
                 };
+                self.capsule_grow_left = false;
+                self.capsule_plus_fade = 1.0;
+                self.capsule_taken_over_sent = true;
                 self.capsule_outgoing = None;
                 self.capsule_fresh = None;
                 self.capsule_text_scroll = 0.0;
@@ -2615,19 +2674,26 @@ where
                 self.history_scroll.snap();
 
                 let scale = self.scale();
-                if let Some((old_bounds, old_geom, old_capsule)) = capsule_snapshot {
+                if let Some((old_bounds, old_vis_rect, old_geom, was_grow_left, old_capsule)) =
+                    capsule_snapshot
+                {
                     if work.width > 0 && work.height > 0 {
                         self.work = work;
                     }
-                    let old_vis_x = old_bounds.x + (CAPSULE_PAD_X * scale).round() as i32;
-                    let old_vis_y = old_bounds.y + (CAPSULE_PAD_Y * scale).round() as i32;
+                    let old_vis_x = old_bounds.x + (old_vis_rect.left * scale).round() as i32;
+                    let old_vis_y = old_bounds.y + (old_vis_rect.top * scale).round() as i32;
                     let from_px = PxRect::new(
                         old_vis_x,
                         old_vis_y,
                         (old_geom.w * scale).round().max(1.0) as i32,
                         (old_geom.h * scale).round().max(1.0) as i32,
                     );
-                    self.x = old_vis_x;
+                    let card_w = (WIDTH * scale).round() as i32;
+                    self.x = if was_grow_left {
+                        from_px.right() - card_w
+                    } else {
+                        old_vis_x
+                    };
                     self.y = old_vis_y;
                     let to_px = self.bounds();
                     let extra_px = self
@@ -2705,11 +2771,11 @@ where
                 text,
                 pointer,
                 work,
+                anchor,
             } => {
-                let offset = (CAPSULE_CURSOR_OFFSET * self.scale()).round() as i32;
+                let scale = self.scale();
                 let target = Self::measure_capsule_target(cx.text, phase, &text);
                 self.capsule = Some((phase, text));
-                self.set_capsule_target(target, true);
                 self.capsule_status_t = 1.0;
                 self.capsule_outgoing = None;
                 self.capsule_fresh = None;
@@ -2723,9 +2789,41 @@ where
                 self.hover = None;
                 self.pressed = None;
                 self.levels = [0.0; WAVE_BARS];
-                self.place((pointer.0 + offset, pointer.1 + offset), work);
-                self.visible = true;
-                self.transition.show();
+                match anchor {
+                    CapsuleAnchor::CursorLeft => {
+                        let offset = (CAPSULE_CURSOR_OFFSET * scale).round() as i32;
+                        self.capsule_grow_left = false;
+                        self.capsule_plus_fade = 1.0;
+                        self.capsule_taken_over_sent = true;
+                        self.set_capsule_target(target, true);
+                        self.place((pointer.0 + offset, pointer.1 + offset), work);
+                        self.visible = true;
+                        self.transition.show();
+                    }
+                    CapsuleAnchor::DockAdd {
+                        add_rect,
+                        grow_left,
+                    } => {
+                        let add_w = (add_rect.width as f32 / scale).clamp(28.0, CAPSULE_ORB_SIZE);
+                        let add_h = (add_rect.height as f32 / scale).clamp(28.0, CAPSULE_ORB_SIZE);
+                        self.capsule_grow_left = grow_left;
+                        self.capsule_from = CapsuleGeom {
+                            w: add_w,
+                            h: add_h,
+                            r: add_w.min(add_h) * 0.5,
+                        };
+                        self.capsule_target = target;
+                        self.capsule_t = 0.0;
+                        self.capsule_plus_fade = 0.0;
+                        self.capsule_taken_over_sent = false;
+                        let anchor_x = if grow_left { add_rect.right() } else { add_rect.x };
+                        self.place((anchor_x, add_rect.y), work);
+                        self.visible = true;
+                        self.transition.show();
+                        // 原位直接从 `+` 按钮实感放大变形，不做垂直入场滑入。
+                        self.transition.advance(1.0);
+                    }
+                }
                 return vec![
                     WindowOp::SetBounds(self.animated_bounds()),
                     WindowOp::SetInteractive(true),
@@ -2848,10 +2946,11 @@ where
                     (prev_flight.current_screen_rect(scale), r)
                 } else if self.capsule.is_some() {
                     let old_bounds = self.bounds_for_capsule();
+                    let (vis_rect, _) = self.capsule_rect();
                     let geom = self.capsule_current_geom();
                     let px = PxRect::new(
-                        old_bounds.x + (CAPSULE_PAD_X * scale).round() as i32,
-                        old_bounds.y + (CAPSULE_PAD_Y * scale).round() as i32,
+                        old_bounds.x + (vis_rect.left * scale).round() as i32,
+                        old_bounds.y + (vis_rect.top * scale).round() as i32,
                         (geom.w * scale).round().max(1.0) as i32,
                         (geom.h * scale).round().max(1.0) as i32,
                     );
@@ -3162,6 +3261,13 @@ where
         self.history_scroll.tick(dt);
 
         let mut extra_ops: Ops<AnswerAction> = Vec::new();
+        if self.capsule.is_some() && !self.capsule_taken_over_sent {
+            self.capsule_taken_over_sent = true;
+            extra_ops.push(WindowOp::Action(AnswerAction::CapsuleTakenOver));
+        }
+        if self.capsule_plus_fade < 1.0 {
+            self.capsule_plus_fade = (self.capsule_plus_fade + dt * 1000.0 / 260.0).min(1.0);
+        }
         if let Some(flight) = &mut self.flight {
             if !flight.taken_over_sent {
                 flight.taken_over_sent = true;
@@ -3917,6 +4023,7 @@ mod tests {
                 text: String::new(),
                 pointer: (300, 200),
                 work: WORK,
+                anchor: CapsuleAnchor::CursorLeft,
             },
             &cx(&FakeText),
         );
@@ -3997,6 +4104,50 @@ mod tests {
         assert!(model.flight.is_none());
         model.apply(Command::Hide(MotionKind::Appear), &later);
         assert!(OverlayModel::<FakeText>::is_static_transition(&model));
+    }
+
+    #[test]
+    fn dock_add_capsule_morphs_from_plus_and_grows_leftward_when_right_docked() {
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        let add_rect = PxRect::new(1856, 466, 34, 34);
+        model.apply(
+            Command::ShowCapsule {
+                phase: CapsulePhase::Listening,
+                text: String::new(),
+                pointer: (0, 0),
+                work: WORK,
+                anchor: CapsuleAnchor::DockAdd {
+                    add_rect,
+                    grow_left: true,
+                },
+            },
+            &cx(&FakeText),
+        );
+        // 首帧起于 + 按钮精确尺寸与右缘坐标。
+        let stage = model.animated_bounds();
+        let (vis0, _) = model.capsule_rect();
+        assert_eq!(stage.x + vis0.left.round() as i32, add_rect.x);
+        assert_eq!(stage.x + vis0.right.round() as i32, add_rect.right());
+        assert_eq!(stage.y + vis0.top.round() as i32, add_rect.y);
+
+        // 首帧推进发出 CapsuleTakenOver 通知停靠栏隐藏原 +，并平滑长大至 52×52 悬浮球。
+        let ops = model.on_frame(0.016, &cx(&FakeText));
+        assert!(ops.contains(&WindowOp::Action(AnswerAction::CapsuleTakenOver)));
+        model.on_frame(0.40, &cx(&FakeText));
+        assert_eq!(model.capsule_current_geom(), CapsuleGeom::ORB);
+
+        // 说话出字后右缘锚定不变、向左延展，绝不撞屏幕右边界。
+        model.apply(
+            Command::UpdateCapsule {
+                phase: CapsulePhase::Listening,
+                text: "帮我查一下今天天气".into(),
+            },
+            &cx(&FakeText),
+        );
+        model.on_frame(0.42, &cx(&FakeText));
+        let (vis1, _) = model.capsule_rect();
+        assert_eq!(stage.x + vis1.right.round() as i32, add_rect.right());
+        assert!(vis1.left < vis0.left);
     }
 
     #[test]

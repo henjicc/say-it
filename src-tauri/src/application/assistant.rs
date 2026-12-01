@@ -3358,7 +3358,32 @@ pub(crate) fn toggle_session_from_dock(app: &AppHandle, session_id: &str) {
     );
 }
 
-/// 点击停靠栏底部的 `+`：新建一个空白语音助手会话，等待用户输入或按快捷键说话。
+/// 点击停靠栏底部的 `+`：在 `+` 按钮原位变身为悬浮球并直接启动新一轮语音助手识别。
+pub(crate) fn start_voice_from_dock_add(
+    app: &AppHandle,
+    add_rect: sayit_overlay_core::geom::PxRect,
+    anchored_left: bool,
+) {
+    if crate::desktop::native_answer::native_answer_capsule_active() {
+        return;
+    }
+    if crate::desktop::native_answer::native_answer_enabled() {
+        crate::desktop::native_answer::native_answer_show_capsule_from_dock_add(
+            app,
+            add_rect,
+            !anchored_left,
+        );
+    }
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = assistant_start(app_handle.clone(), AssistantAction::Ask).await {
+            crate::desktop::native_answer::native_answer_hide_capsule_if_active();
+            eprintln!("[assistant-dock-add] 启动语音助手失败：{error}");
+        }
+    });
+}
+
+/// 在历史记录视图点击 `+`：新建一个空白语音助手会话，等待用户输入或按快捷键说话。
 pub(crate) fn open_blank_session(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let prefs = current_assistant_prefs(&state).unwrap_or_default();

@@ -5,7 +5,7 @@
 
 use super::native_common::{post, post_if_started, run_action};
 use sayit_overlay_core::answer::{
-    Answer, AnswerAction, AnswerView, CapsulePhase, Command, HistoryItem, MotionKind,
+    Answer, AnswerAction, AnswerView, CapsuleAnchor, CapsulePhase, Command, HistoryItem, MotionKind,
 };
 use sayit_overlay_core::assistant_dock::{
     dock_pill_screen_rect, predict_dock_pill_screen_rect, AssistantDock, DockAction, DockBubble,
@@ -22,6 +22,8 @@ use tauri::AppHandle;
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static CAPSULE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 本次胶囊是否已由停靠栏 `+` 按钮提前原位变身启动；为 true 时开麦后不再重置胶囊位置。
+static CAPSULE_FROM_DOCK_ADD: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DOCK_WORK: Mutex<Option<PxRect>> = Mutex::new(None);
@@ -215,6 +217,8 @@ fn show_answer_inner(
     super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
     VISIBLE.store(true, Ordering::Release);
     CAPSULE_ACTIVE.store(false, Ordering::Release);
+    CAPSULE_FROM_DOCK_ADD.store(false, Ordering::Release);
+    native_assistant_dock_set_add_hidden(false);
     CAN_FOLLOW_UP.store(view.can_follow_up, Ordering::Release);
     post::<AnswerWindow>(Command::Show {
         view,
@@ -231,6 +235,10 @@ fn show_answer_inner(
 /// 随后收到 `native_answer_show` 时将在原地丝滑形变为完整卡片。
 pub(crate) fn native_answer_show_capsule(app: &AppHandle, phase: CapsulePhase, text: &str) {
     if !native_answer_enabled() {
+        return;
+    }
+    if CAPSULE_FROM_DOCK_ADD.swap(false, Ordering::AcqRel) && CAPSULE_ACTIVE.load(Ordering::Acquire)
+    {
         return;
     }
     let cursor = app
@@ -250,7 +258,52 @@ pub(crate) fn native_answer_show_capsule(app: &AppHandle, phase: CapsulePhase, t
         text: text.to_owned(),
         pointer: cursor,
         work,
+        anchor: CapsuleAnchor::CursorLeft,
     });
+}
+
+/// 从停靠栏 `+` 按钮原位变身为语音悬浮球（`34×34 → 52×52`），按停靠侧智能选择向左/向右延展方向。
+pub(crate) fn native_answer_show_capsule_from_dock_add(
+    app: &AppHandle,
+    add_rect: PxRect,
+    grow_left: bool,
+) {
+    if !native_answer_enabled() {
+        return;
+    }
+    let center = (add_rect.x + add_rect.width / 2, add_rect.y + add_rect.height / 2);
+    let (detected_work, _) = monitor_work_and_scale(app, center);
+    let work = DOCK_WORK
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .filter(|w| w.width > 0 && w.height > 0)
+        .unwrap_or(detected_work);
+    let _ = APP.set(app.clone());
+    super::native_common::native_overlay_start();
+    super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
+    VISIBLE.store(true, Ordering::Release);
+    CAPSULE_ACTIVE.store(true, Ordering::Release);
+    CAPSULE_FROM_DOCK_ADD.store(true, Ordering::Release);
+    FOCUSED.store(false, Ordering::Release);
+    CAN_FOLLOW_UP.store(false, Ordering::Release);
+    post::<AnswerWindow>(Command::ShowCapsule {
+        phase: CapsulePhase::Listening,
+        text: String::new(),
+        pointer: center,
+        work,
+        anchor: CapsuleAnchor::DockAdd {
+            add_rect,
+            grow_left,
+        },
+    });
+}
+
+pub(crate) fn native_assistant_dock_set_add_hidden(hidden: bool) {
+    if !native_answer_enabled() {
+        return;
+    }
+    post_if_started::<AssistantDockWindow>(DockCommand::SetAddHidden(hidden));
 }
 
 pub(crate) fn native_answer_update_capsule(phase: CapsulePhase, text: &str) {
@@ -337,7 +390,9 @@ pub(crate) fn native_answer_level(level: f32) {
 pub(crate) fn native_answer_hide() {
     VISIBLE.store(false, Ordering::Release);
     CAPSULE_ACTIVE.store(false, Ordering::Release);
+    CAPSULE_FROM_DOCK_ADD.store(false, Ordering::Release);
     FOCUSED.store(false, Ordering::Release);
+    native_assistant_dock_set_add_hidden(false);
     post_if_started::<AnswerWindow>(Command::Hide(MotionKind::Appear));
 }
 
@@ -401,7 +456,9 @@ pub(crate) fn predict_fold_target_rect(
 pub(crate) fn native_answer_fold_to(target: PxRect, motion: MotionKind) {
     VISIBLE.store(false, Ordering::Release);
     CAPSULE_ACTIVE.store(false, Ordering::Release);
+    CAPSULE_FROM_DOCK_ADD.store(false, Ordering::Release);
     FOCUSED.store(false, Ordering::Release);
+    native_assistant_dock_set_add_hidden(false);
     post_if_started::<AnswerWindow>(Command::FoldTo { target, motion });
 }
 
@@ -573,6 +630,9 @@ fn run(action: AnswerAction) {
         AnswerAction::ExpandTakenOver => {
             assistant::on_expand_taken_over(&app);
         }
+        AnswerAction::CapsuleTakenOver => {
+            native_assistant_dock_set_add_hidden(true);
+        }
         AnswerAction::SetPinned(pinned) => {
             if let Err(error) = assistant::set_assistant_answer_pinned(app, pinned) {
                 eprintln!("[native-answer] {error}");
@@ -669,8 +729,11 @@ fn run_dock(action: DockAction) {
         DockAction::CloseSession(session_id) => {
             assistant::close_session_by_id(&app, &session_id);
         }
-        DockAction::NewSession => {
-            assistant::open_blank_session(&app);
+        DockAction::NewSession {
+            add_rect,
+            anchored_left,
+        } => {
+            assistant::start_voice_from_dock_add(&app, add_rect, anchored_left);
         }
         DockAction::BoundsChanged { bounds, custom_pos } => {
             if let Ok(mut slot) = DOCK_BOUNDS.lock() {
