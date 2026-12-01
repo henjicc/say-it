@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { currentMonitor, getCurrentWindow, primaryMonitor } from "@tauri-apps/api/window";
 import { Monitor } from "lucide-react";
+import { CrossSlide } from "@/components/ui/CrossSlide";
 import { cn } from "@/lib/cn";
 import { subtitleFontStack } from "@/lib/platform";
 import type { SubtitlePrefs } from "@/store/useSubtitleStore";
@@ -17,10 +18,15 @@ const FRESH_FADE_MAX = 10;
 const OVERLAP_SEARCH_MAX = 200;
 const SCROLL_SHRINK_HOLD_MS = 600;
 
+const SUBTITLE_BACKDROP_SRC = "/subtitle-preview-backdrop.webp";
+
 interface MonitorLogicalSize {
   width: number;
   height: number;
 }
+
+let cachedMonitorSize: MonitorLogicalSize | null = null;
+let preloadedBackdrop: HTMLImageElement | null = null;
 
 function fallbackMonitorLogicalSize(): MonitorLogicalSize {
   if (typeof window !== "undefined" && window.screen?.width > 0 && window.screen?.height > 0) {
@@ -29,25 +35,45 @@ function fallbackMonitorLogicalSize(): MonitorLogicalSize {
   return { width: 1920, height: 1080 };
 }
 
+async function queryMonitorLogicalSize(): Promise<MonitorLogicalSize | null> {
+  try {
+    const monitor = (await currentMonitor()) ?? (await primaryMonitor());
+    if (!monitor) return null;
+    const scale = monitor.scaleFactor > 0 ? monitor.scaleFactor : 1;
+    const width = Math.round(monitor.size.width / scale);
+    const height = Math.round(monitor.size.height / scale);
+    if (width > 0 && height > 0) {
+      cachedMonitorSize = { width, height };
+      return cachedMonitorSize;
+    }
+  } catch {
+    /* 浏览器/单测环境没有 Tauri 窗口时沿用 fallback */
+  }
+  return null;
+}
+
+/** 启动空闲期预解码预览底图并缓存显示器逻辑尺寸，避免首次或久置后切到实时字幕时主线程解码卡顿与比例跳变。 */
+export async function prefetchSubtitlePreviewAssets(): Promise<void> {
+  if (typeof Image !== "undefined" && !preloadedBackdrop) {
+    const img = new Image();
+    img.decoding = "async";
+    img.src = SUBTITLE_BACKDROP_SRC;
+    preloadedBackdrop = img;
+    void img.decode?.().catch(() => undefined);
+  }
+  await queryMonitorLogicalSize();
+}
+
 /** 读取主窗口所在显示器的真实逻辑尺寸（已按系统缩放与屏幕比例换算），与 Rust 端 subtitles/mod.rs 同源。 */
 function useActualMonitorSize(): MonitorLogicalSize {
-  const [size, setSize] = useState<MonitorLogicalSize>(fallbackMonitorLogicalSize);
+  const [size, setSize] = useState<MonitorLogicalSize>(() => cachedMonitorSize ?? fallbackMonitorLogicalSize());
 
   useEffect(() => {
     let active = true;
     const sync = async () => {
-      try {
-        const monitor = (await currentMonitor()) ?? (await primaryMonitor());
-        if (!active || !monitor) return;
-        const scale = monitor.scaleFactor > 0 ? monitor.scaleFactor : 1;
-        const width = Math.round(monitor.size.width / scale);
-        const height = Math.round(monitor.size.height / scale);
-        if (width > 0 && height > 0) {
-          setSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
-        }
-      } catch {
-        /* 浏览器/单测环境没有 Tauri 窗口时沿用 fallback */
-      }
+      const next = await queryMonitorLogicalSize();
+      if (!active || !next) return;
+      setSize((prev) => (prev.width === next.width && prev.height === next.height ? prev : next));
     };
 
     void sync();
@@ -195,14 +221,14 @@ function PreviewTrackBlock({
     }
 
     if (next !== lastTransformRef.current) {
+      const hadPrev = lastTransformRef.current.length > 0;
       lastTransformRef.current = next;
       if (skipAnimation || !prefs.motionEnabled) {
-        const prevTransition = content.style.transition;
         content.style.transition = "none";
         content.style.transform = next;
-        void content.offsetWidth;
-        content.style.transition = prevTransition;
+        if (hadPrev) void content.offsetWidth;
       } else {
+        content.style.transition = `transform ${prefs.motionDurationMs}ms ${prefs.motionEasing}`;
         content.style.transform = next;
       }
     }
@@ -252,7 +278,7 @@ function PreviewTrackBlock({
       if (!prevText.startsWith(text)) seenRef.current = text;
     }
     applyTransform(isFirstPaint);
-  });
+  }, [text, prefs.fadeEnabled, prefs.motionEnabled, prefs.motionDurationMs, prefs.motionEasing, isReplace]);
 
   // 样式尺寸、换行或模式变化时立刻按新盒尺寸重算落位，不拖滞
   useLayoutEffect(() => {
@@ -343,17 +369,20 @@ export function SubtitleLivePreview({
   const monitor = useActualMonitorSize();
   const stageRef = useRef<HTMLDivElement>(null);
   const [stageWidth, setStageWidth] = useState(640);
-  const [elapsedMs, setElapsedMs] = useState(0);
+  const elapsedRef = useRef(0);
+  const [frame, setFrame] = useState<[string, string]>(() =>
+    previewFrameAt(0, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout),
+  );
 
   const realPreviewActive = previewActive || running;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) return;
     const el = stageRef.current;
     if (!el) return;
     const sync = () => {
       const next = el.clientWidth;
-      if (next > 0) setStageWidth(next);
+      if (next > 0) setStageWidth((prev) => (prev === next ? prev : next));
     };
     sync();
     if (typeof ResizeObserver === "undefined") return;
@@ -363,22 +392,25 @@ export function SubtitleLivePreview({
   }, [active, monitor.width, monitor.height]);
 
   useEffect(() => {
+    const compute = (ms: number) =>
+      previewFrameAt(ms, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout);
+    const updateFrame = (ms: number) => {
+      const next = compute(ms);
+      setFrame((prev) => (prev[0] === next[0] && prev[1] === next[1] ? prev : next));
+    };
+    updateFrame(elapsedRef.current);
     if (!active || realPreviewActive) return;
+    const baseElapsed = elapsedRef.current;
     const started = performance.now();
-    setElapsedMs(0);
     const timer = window.setInterval(() => {
-      setElapsedMs(performance.now() - started);
+      const nextElapsed = baseElapsed + (performance.now() - started);
+      elapsedRef.current = nextElapsed;
+      updateFrame(nextElapsed);
     }, 50);
     return () => window.clearInterval(timer);
-  }, [active, realPreviewActive]);
+  }, [active, realPreviewActive, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout]);
 
-  const [streamMain, streamTranslation] = previewFrameAt(
-    elapsedMs,
-    prefs.mode,
-    prefs.lineCount,
-    prefs.translationEnabled,
-    prefs.translationLayout,
-  );
+  const [streamMain, streamTranslation] = frame;
   const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
 
   // 与 src-tauri/src/application/subtitles/mod.rs::sync_presentation_with_prefs 逐行同源
@@ -422,7 +454,7 @@ export function SubtitleLivePreview({
     <div className="flex w-full max-w-[640px] flex-col items-center gap-3.5">
       <div
         ref={stageRef}
-        className="relative overflow-hidden rounded-[var(--radius-lg)] shadow-[var(--shadow-stage)]"
+        className="relative overflow-hidden rounded-[var(--radius-lg)] bg-[#0f172a] shadow-[var(--shadow-stage)]"
         style={{
           width: `min(100%, calc(min(68vh, 420px) * ${monitor.width / monitor.height}))`,
           aspectRatio: `${monitor.width} / ${monitor.height}`,
@@ -436,70 +468,80 @@ export function SubtitleLivePreview({
         )}
 
         <img
-          src="/subtitle-preview-backdrop.webp"
+          src={SUBTITLE_BACKDROP_SRC}
           alt=""
+          decoding="async"
           draggable={false}
           className="pointer-events-none absolute inset-0 h-full w-full select-none object-cover object-center"
         />
 
-        {realPreviewActive ? (
-          <div className="relative z-10 flex h-full w-full items-center justify-center bg-black/32 px-6 backdrop-blur-[2px]">
-            <div
-              role="status"
-              className="flex max-w-[340px] flex-col items-center gap-2 rounded-[var(--radius-md)] border border-white/15 bg-black/68 px-5 py-4 text-center text-white backdrop-blur-md"
-            >
-              <Monitor className="h-5 w-5 text-white/85" strokeWidth={1.7} aria-hidden />
-              <p className="text-[13.5px] font-medium">
-                {running ? "实时字幕已在桌面窗口运行" : "真实字幕窗口已在桌面打开"}
-              </p>
-              <p className="text-xs leading-relaxed text-white/75">
-                请直接查看你的桌面窗口，左侧调整样式会实时同步；桌面字幕窗支持直接拖动定位。
-              </p>
+        <CrossSlide
+          activeKey={realPreviewActive ? "real" : "quick"}
+          direction={0}
+          layout="fill"
+          className="z-10 h-full w-full"
+        >
+          {realPreviewActive ? (
+            <div className="flex h-full w-full items-center justify-center bg-black/32 px-6 backdrop-blur-[2px]">
+              <div
+                role="status"
+                className="flex max-w-[340px] flex-col items-center gap-2 rounded-[var(--radius-md)] border border-white/15 bg-black/68 px-5 py-4 text-center text-white backdrop-blur-md"
+              >
+                <Monitor className="h-5 w-5 text-white/85" strokeWidth={1.7} aria-hidden />
+                <p className="text-[13.5px] font-medium">
+                  {running ? "实时字幕已在桌面窗口运行" : "真实字幕窗口已在桌面打开"}
+                </p>
+                <p className="text-xs leading-relaxed text-white/75">
+                  请直接查看你的桌面窗口，左侧调整样式会实时同步；桌面字幕窗支持直接拖动定位。
+                </p>
+              </div>
             </div>
-          </div>
-        ) : (
-          <div
-            aria-label="字幕效果预览"
-            className="pointer-events-none absolute top-0 left-0 z-10 flex flex-col items-center"
-            style={{
-              width: monitor.width,
-              height: monitor.height,
-              transform: `scale(${scale})`,
-              transformOrigin: "top left",
-              justifyContent:
-                prefs.anchor === "top"
-                  ? "flex-start"
-                  : prefs.anchor === "center"
-                    ? "center"
-                    : "flex-end",
-              ["--sub-preview-fade-duration" as string]: `${prefs.fadeDurationMs}ms`,
-              ["--sub-preview-fade-easing" as string]: prefs.fadeEasing,
-            }}
-          >
-            <div
-              className="flex flex-col items-center"
-              style={{
-                width: blockWidth,
-                gap: 10,
-                marginTop: prefs.anchor === "top" ? offsetY : undefined,
-                marginBottom: prefs.anchor === "bottom" ? offsetY : undefined,
-                transform: prefs.anchor === "center" ? `translateY(${offsetY}px)` : undefined,
-              }}
-            >
-              {translationFirst ? (
-                <>
-                  {translationNode}
-                  {mainNode}
-                </>
-              ) : (
-                <>
-                  {mainNode}
-                  {translationNode}
-                </>
-              )}
+          ) : (
+            <div className="relative h-full w-full">
+              <div
+                aria-label="字幕效果预览"
+                className="pointer-events-none absolute top-0 left-0 flex flex-col items-center"
+                style={{
+                  width: monitor.width,
+                  height: monitor.height,
+                  transform: `scale(${scale})`,
+                  transformOrigin: "top left",
+                  justifyContent:
+                    prefs.anchor === "top"
+                      ? "flex-start"
+                      : prefs.anchor === "center"
+                        ? "center"
+                        : "flex-end",
+                  ["--sub-preview-fade-duration" as string]: `${prefs.fadeDurationMs}ms`,
+                  ["--sub-preview-fade-easing" as string]: prefs.fadeEasing,
+                }}
+              >
+                <div
+                  className="flex flex-col items-center"
+                  style={{
+                    width: blockWidth,
+                    gap: 10,
+                    marginTop: prefs.anchor === "top" ? offsetY : undefined,
+                    marginBottom: prefs.anchor === "bottom" ? offsetY : undefined,
+                    transform: prefs.anchor === "center" ? `translateY(${offsetY}px)` : undefined,
+                  }}
+                >
+                  {translationFirst ? (
+                    <>
+                      {translationNode}
+                      {mainNode}
+                    </>
+                  ) : (
+                    <>
+                      {mainNode}
+                      {translationNode}
+                    </>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </CrossSlide>
       </div>
 
       <div
@@ -513,7 +555,7 @@ export function SubtitleLivePreview({
           disabled={running}
           onClick={onSwitchQuick}
           className={cn(
-            "inline-flex h-full cursor-pointer items-center rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-fast)] disabled:cursor-not-allowed disabled:opacity-45",
+            "inline-flex h-full cursor-pointer items-center rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-base)] disabled:cursor-not-allowed disabled:opacity-45",
             !realPreviewActive
               ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
               : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
@@ -526,7 +568,7 @@ export function SubtitleLivePreview({
           aria-pressed={realPreviewActive}
           onClick={onSwitchReal}
           className={cn(
-            "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-fast)]",
+            "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-base)]",
             realPreviewActive
               ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
               : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",

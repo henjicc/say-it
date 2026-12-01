@@ -11,6 +11,7 @@ import { dataRootQuery, startupSettingsQuery } from "@/views/SettingsStartupPane
 import { useDeveloperStore } from "@/store/useDeveloperStore";
 import { audioRecordingQuery, traceRunsQuery, traceStatsQuery, traceStatusQuery, trainingSamplesQuery } from "@/views/developer/DeveloperPage";
 import { benchModelsQuery } from "@/views/developer/ModelBenchPanel";
+import { prefetchSubtitlePreviewAssets } from "@/views/simple/SubtitleLivePreview";
 
 const PAGE_QUERIES: Query<unknown>[] = [
   setupStatusQuery,
@@ -40,6 +41,7 @@ const DEVELOPER_QUERIES: Query<unknown>[] = [
  * 不少命令是同步的、跑在后端主线程上，所以一个读完再读下一个，不一下子全压上去。
  */
 export async function prefetchPageData() {
+  void prefetchSubtitlePreviewAssets();
   const queries = useDeveloperStore.getState().enabled ? [...PAGE_QUERIES, ...DEVELOPER_QUERIES] : PAGE_QUERIES;
   for (const query of queries) await fetchQuery(query).catch(() => undefined);
   await useLocalModels.getState().load().catch(() => undefined);
