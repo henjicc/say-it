@@ -7,15 +7,19 @@ import {
   apiKeyUrlForBundle,
   bundleAlreadyConfigured,
   findProviderForSpec,
+  HYBRID_ASR_OPTIONS,
   HYBRID_LLM_OPTIONS,
+  hybridAsrAlreadyConfigured,
   hybridLlmAlreadyConfigured,
   LOCAL_FULL_ASR_TIERS,
   LOCAL_LITE_PACKS,
+  LOCAL_POLISH_PACK_INFO,
   localPlanPacks,
   localPolishDisallowed,
   localPolishFits,
   localPolishVramHint,
   ONLINE_BUNDLES,
+  type HybridDirection,
   type HybridLlmId,
   type LocalAsrTier,
   type LocalPlanKey,
@@ -38,18 +42,24 @@ export function PlanStep({
   localPlan,
   asrTier,
   onlineId,
+  hybridDirection,
+  hybridAsrId,
   hybridLlmId,
   onlineKeys,
-  hybridKeys,
+  hybridAsrKeys,
+  hybridLlmKeys,
   error,
   onSwitchToOnline,
   onOpenDirPicker,
   onLocalPlan,
   onAsrTier,
   onOnlineId,
+  onHybridDirection,
+  onHybridAsrId,
   onHybridLlmId,
   onOnlineKeyChange,
-  onHybridKeyChange,
+  onHybridAsrKeyChange,
+  onHybridLlmKeyChange,
 }: {
   mode: UsageMode;
   hardware: HardwareSummary | undefined;
@@ -57,18 +67,24 @@ export function PlanStep({
   localPlan: LocalPlanKey;
   asrTier: LocalAsrTier;
   onlineId: OnlineBundleId;
+  hybridDirection: HybridDirection;
+  hybridAsrId: OnlineBundleId;
   hybridLlmId: HybridLlmId;
   onlineKeys: Record<string, Record<string, string>>;
-  hybridKeys: Record<string, string>;
+  hybridAsrKeys: Record<string, string>;
+  hybridLlmKeys: Record<string, string>;
   error: string;
   onSwitchToOnline: () => void;
   onOpenDirPicker: () => void;
   onLocalPlan: (plan: LocalPlanKey) => void;
   onAsrTier: (tier: LocalAsrTier) => void;
   onOnlineId: (id: OnlineBundleId) => void;
+  onHybridDirection: (direction: HybridDirection) => void;
+  onHybridAsrId: (id: OnlineBundleId) => void;
   onHybridLlmId: (id: HybridLlmId) => void;
   onOnlineKeyChange: (bundleId: OnlineBundleId, field: string, value: string) => void;
-  onHybridKeyChange: (llmId: HybridLlmId, value: string) => void;
+  onHybridAsrKeyChange: (asrId: OnlineBundleId, value: string) => void;
+  onHybridLlmKeyChange: (llmId: HybridLlmId, value: string) => void;
 }) {
   if (mode === "local") {
     return (
@@ -88,11 +104,18 @@ export function PlanStep({
   if (mode === "hybrid") {
     return (
       <HybridPlanSection
+        hardware={hardware}
+        hybridDirection={hybridDirection}
+        hybridAsrId={hybridAsrId}
         hybridLlmId={hybridLlmId}
-        hybridKeys={hybridKeys}
+        hybridAsrKeys={hybridAsrKeys}
+        hybridLlmKeys={hybridLlmKeys}
         error={error}
+        onHybridDirection={onHybridDirection}
+        onHybridAsrId={onHybridAsrId}
         onHybridLlmId={onHybridLlmId}
-        onHybridKeyChange={onHybridKeyChange}
+        onHybridAsrKeyChange={onHybridAsrKeyChange}
+        onHybridLlmKeyChange={onHybridLlmKeyChange}
       />
     );
   }
@@ -309,48 +332,119 @@ function LocalPlanSection({
 }
 
 function HybridPlanSection({
+  hardware,
+  hybridDirection,
+  hybridAsrId,
   hybridLlmId,
-  hybridKeys,
+  hybridAsrKeys,
+  hybridLlmKeys,
   error,
+  onHybridDirection,
+  onHybridAsrId,
   onHybridLlmId,
-  onHybridKeyChange,
+  onHybridAsrKeyChange,
+  onHybridLlmKeyChange,
 }: {
+  hardware: HardwareSummary | undefined;
+  hybridDirection: HybridDirection;
+  hybridAsrId: OnlineBundleId;
   hybridLlmId: HybridLlmId;
-  hybridKeys: Record<string, string>;
+  hybridAsrKeys: Record<string, string>;
+  hybridLlmKeys: Record<string, string>;
   error: string;
+  onHybridDirection: (direction: HybridDirection) => void;
+  onHybridAsrId: (id: OnlineBundleId) => void;
   onHybridLlmId: (id: HybridLlmId) => void;
-  onHybridKeyChange: (llmId: HybridLlmId, value: string) => void;
+  onHybridAsrKeyChange: (asrId: OnlineBundleId, value: string) => void;
+  onHybridLlmKeyChange: (llmId: HybridLlmId, value: string) => void;
 }) {
   const profiles = useProviderStore((state) => state.profiles);
   const [linkError, setLinkError] = useState("");
+  const localPolishBlocked = localPolishDisallowed(hardware);
 
-  const currentOption = HYBRID_LLM_OPTIONS.find((item) => item.id === hybridLlmId) ?? HYBRID_LLM_OPTIONS[0];
-  const currentProfile = findProviderForSpec(currentOption, profiles);
-  const keyReady = Boolean(currentProfile && providerReady(currentProfile, currentOption.key.capability));
-  const keyUrl = apiKeyUrlForBundle(currentOption, currentOption.key, currentProfile);
+  const isOnlineAsr = hybridDirection === "onlineAsrLocalPolish";
+  const currentAsr = HYBRID_ASR_OPTIONS.find((item) => item.id === hybridAsrId) ?? HYBRID_ASR_OPTIONS[0];
+  const currentLlm = HYBRID_LLM_OPTIONS.find((item) => item.id === hybridLlmId) ?? HYBRID_LLM_OPTIONS[0];
+  const activeOption = isOnlineAsr ? currentAsr : currentLlm;
+  const activeProfile = findProviderForSpec(activeOption, profiles);
+  const keyReady = Boolean(activeProfile && providerReady(activeProfile, activeOption.key.capability));
+  const keyUrl = apiKeyUrlForBundle(activeOption, activeOption.key, activeProfile);
+  const draftKey = isOnlineAsr
+    ? (hybridAsrKeys[currentAsr.id] ?? "")
+    : (hybridLlmKeys[currentLlm.id] ?? "");
 
   return (
-    <div className="space-y-5" aria-label="配置组合方案">
+    <div className="space-y-4" aria-label="配置自由组合">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">配置组合方案</h1>
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">配置自由组合</h1>
         <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
-          本地免费语音识别搭配云端 AI 润色，兼顾零延迟与高准确率。
+          推荐在线识别配本地润色，也可自由改为本地识别配在线润色。
         </p>
       </div>
 
-      <div role="radiogroup" aria-label="云端润色服务商" className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2">
-        {HYBRID_LLM_OPTIONS.map((option) => {
-          const selected = hybridLlmId === option.id;
-          const configured = hybridLlmAlreadyConfigured(option, profiles);
+      {/* 双向搭配分段切换：两个方向下的卡片、密钥槽与下载区保持严格对称等高，切换 0px 跳动 */}
+      <div className="flex justify-center">
+        <div
+          role="radiogroup"
+          aria-label="组合搭配方式"
+          className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs"
+        >
+          <button
+            type="button"
+            role="radio"
+            aria-checked={isOnlineAsr}
+            disabled={localPolishBlocked}
+            title={localPolishBlocked ? localPolishVramHint(hardware) : undefined}
+            onClick={() => onHybridDirection("onlineAsrLocalPolish")}
+            className={cn(
+              "h-full rounded-[5px] border px-3 transition-colors",
+              localPolishBlocked ? "cursor-not-allowed opacity-45" : "cursor-pointer",
+              isOnlineAsr
+                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+            )}
+          >
+            在线识别 + 本地润色
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={!isOnlineAsr}
+            onClick={() => onHybridDirection("localAsrOnlinePolish")}
+            className={cn(
+              "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
+              !isOnlineAsr
+                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+            )}
+          >
+            本地识别 + 在线润色
+          </button>
+        </div>
+      </div>
+
+      <div
+        role="radiogroup"
+        aria-label={isOnlineAsr ? "在线语音识别服务商" : "云端润色服务商"}
+        className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2"
+      >
+        {(isOnlineAsr ? HYBRID_ASR_OPTIONS : HYBRID_LLM_OPTIONS).map((option) => {
+          const selected = isOnlineAsr ? hybridAsrId === option.id : hybridLlmId === option.id;
+          const configured = isOnlineAsr
+            ? hybridAsrAlreadyConfigured(option as (typeof HYBRID_ASR_OPTIONS)[number], profiles)
+            : hybridLlmAlreadyConfigured(option as (typeof HYBRID_LLM_OPTIONS)[number], profiles);
           return (
             <button
               key={option.id}
               type="button"
               role="radio"
               aria-checked={selected}
-              onClick={() => onHybridLlmId(option.id)}
+              onClick={() => {
+                if (isOnlineAsr) onHybridAsrId(option.id as OnlineBundleId);
+                else onHybridLlmId(option.id as HybridLlmId);
+              }}
               className={cn(
-                "cursor-pointer space-y-1.5 rounded-[var(--radius-md)] bg-[var(--color-surface)] px-4 py-3 text-left transition-colors",
+                "cursor-pointer space-y-1 rounded-[var(--radius-md)] bg-[var(--color-surface)] px-4 py-2.5 text-left transition-colors",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 selected
                   ? "border border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]"
@@ -378,29 +472,32 @@ function HybridPlanSection({
         })}
       </div>
 
-      <div className="space-y-1.5 border-t border-[var(--color-line)] pt-3.5">
+      <div className="space-y-1.5 border-t border-[var(--color-line)] pt-3">
         <div className="flex h-4 items-center gap-2 text-xs text-[var(--color-fg-muted)]">
-          <label htmlFor={`ob-hybrid-key-${currentOption.id}`} className="font-medium text-[var(--color-fg)]">
-            {currentOption.key.label}
+          <label htmlFor={`ob-hybrid-key-${hybridDirection}-${activeOption.id}`} className="font-medium text-[var(--color-fg)]">
+            {activeOption.key.label}
           </label>
           {keyUrl && <ApiKeyLink url={keyUrl} label="获取密钥" onError={setLinkError} />}
         </div>
         <SecretInput
-          id={`ob-hybrid-key-${currentOption.id}`}
-          aria-label={`${currentOption.name} ${currentOption.key.label}`}
-          draftValue={hybridKeys[currentOption.id] ?? ""}
+          id={`ob-hybrid-key-${hybridDirection}-${activeOption.id}`}
+          aria-label={`${activeOption.name} ${activeOption.key.label}`}
+          draftValue={draftKey}
           hasStoredValue={keyReady}
-          onDraftChange={(value) => onHybridKeyChange(currentOption.id, value)}
-          placeholder={`${currentOption.key.label}（${currentOption.key.placeholder}）`}
+          onDraftChange={(value) => {
+            if (isOnlineAsr) onHybridAsrKeyChange(currentAsr.id, value);
+            else onHybridLlmKeyChange(currentLlm.id, value);
+          }}
+          placeholder={`${activeOption.key.label}（${activeOption.key.placeholder}）`}
           autoComplete="off"
           spellCheck={false}
         />
       </div>
 
       <PackDownloadPanel
-        items={LOCAL_LITE_PACKS}
-        titleIdle="下载本地免费语音识别模型"
-        titleDone="本地免费语音识别模型已就绪"
+        items={isOnlineAsr ? [LOCAL_POLISH_PACK_INFO] : LOCAL_LITE_PACKS}
+        titleIdle={isOnlineAsr ? "下载本地智能润色模型" : "下载本地免费语音识别模型"}
+        titleDone={isOnlineAsr ? "本地智能润色模型已就绪" : "本地免费语音识别模型已就绪"}
       />
 
       {(linkError || error) && (

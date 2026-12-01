@@ -289,10 +289,20 @@ describe("OnboardingWizard", () => {
   it("configures Bailian ASR + LLM in one step from online bundle and supports DeepSeek + mask", async () => {
     render(<OnboardingWizard open required onClose={vi.fn()} />);
     next();
+    expect(screen.getByText("后续可在设置中进行更细致的调整")).toBeTruthy();
+    const modeRadios = screen.getAllByRole("radio");
+    expect(modeRadios.map((el) => el.textContent)).toEqual([
+      expect.stringContaining("离线模式"),
+      expect.stringContaining("在线服务"),
+      expect.stringContaining("自由组合"),
+    ]);
     expect(screen.getByText(/隐私安全，断网也能用/)).toBeTruthy();
     expect(screen.getByText(/AI 润色需要消耗更多性能/)).toBeTruthy();
+    expect(screen.getByText(/自行选择模型组合/)).toBeTruthy();
+    expect(screen.getByText(/自由组合，随意搭配/)).toBeTruthy();
+    expect(screen.getByText(/推荐在线识别配本地润色/)).toBeTruthy();
+    expect(screen.getAllByText(/首次使用需下载模型文件/).length).toBe(2);
     expect(screen.getAllByText(/API 费用由服务商收取，与本软件无关/).length).toBe(2);
-    expect(screen.getByRole("radio", { name: /组合使用/ })).toBeTruthy();
     next();
     expect(screen.queryByText(/硅基流动/)).toBeNull();
     expect(screen.queryByText(/搭配本地免费识别/)).toBeNull();
@@ -315,7 +325,7 @@ describe("OnboardingWizard", () => {
     expect(await screen.findByText("设置你的唤起快捷键")).toBeTruthy();
   });
 
-  it("shows dot mask for stored key and configures hybrid mode (local ASR + cloud LLM)", async () => {
+  it("shows dot mask for stored key and defaults low-VRAM hybrid mode to local ASR + online polish", async () => {
     bailian.status = { configured: true, hasApiKey: true, asrConfigured: true, llmConfigured: true };
     invoke.mockImplementation(async (name: string) => {
       if (name === "detect_hardware") return { gpuName: null, gpuMemoryMb: 0, memoryMb: 16384, unifiedMemory: false };
@@ -342,8 +352,12 @@ describe("OnboardingWizard", () => {
 
     render(<OnboardingWizard open required onClose={vi.fn()} />);
     next();
-    fireEvent.click(screen.getByRole("radio", { name: /组合使用/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /自由组合/ }));
     next();
+
+    const onlineAsrRadio = screen.getByRole("radio", { name: "在线识别 + 本地润色" }) as HTMLButtonElement;
+    await waitFor(() => expect(onlineAsrRadio.disabled).toBe(true));
+    expect(screen.getByRole("radio", { name: "本地识别 + 在线润色" }).getAttribute("aria-checked")).toBe("true");
 
     fireEvent.click(screen.getByRole("radio", { name: /阿里云百炼/ }));
     const maskedInput = screen.getByLabelText("阿里云百炼 百炼 API Key") as HTMLInputElement;
@@ -357,6 +371,51 @@ describe("OnboardingWizard", () => {
       asrModel: "local-funasr-nano-sentence-int8",
       smartProcessingEnabled: true,
       smartLlmProviderId: "default",
+      smartLlmModel: "",
+    });
+  });
+
+  it("defaults capable-GPU hybrid mode to online ASR + local polish and applies config", async () => {
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "detect_hardware") return { gpuName: "RTX 4090", gpuMemoryMb: 24564, memoryMb: 65536, unifiedMemory: false };
+      if (name === "list_provider_plugins") {
+        return {
+          apiVersion: 5,
+          errors: [],
+          plugins: [{ id: "official.llama-polish-4b", modelPack: { state: "ready" } }],
+        };
+      }
+      if (name === "list_official_model_packs") return [];
+      if (name === "get_data_root_status") {
+        return {
+          activeRoot: "D:\\SayItData",
+          configuredRoot: "D:\\SayItData",
+          defaultRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          isCustom: true,
+          restartRequired: false,
+        };
+      }
+      return undefined;
+    });
+
+    render(<OnboardingWizard open required onClose={vi.fn()} />);
+    next();
+    fireEvent.click(screen.getByRole("radio", { name: /自由组合/ }));
+    next();
+
+    const onlineAsrRadio = screen.getByRole("radio", { name: "在线识别 + 本地润色" }) as HTMLButtonElement;
+    await waitFor(() => expect(onlineAsrRadio.getAttribute("aria-checked")).toBe("true"));
+    expect(onlineAsrRadio.disabled).toBe(false);
+
+    fireEvent.change(screen.getByLabelText("阿里云百炼 百炼 API Key"), { target: { value: " sk-bailian-asr " } });
+    await screen.findByText("全部就绪");
+    next();
+
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", expect.objectContaining({ apiKey: "sk-bailian-asr" })));
+    expect(patchDictPrefs).toHaveBeenCalledWith({
+      asrModel: "fun-asr-realtime-2026-02-28",
+      smartProcessingEnabled: true,
+      smartLlmProviderId: "local-polish-4b",
       smartLlmModel: "",
     });
   });
