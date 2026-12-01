@@ -57,7 +57,7 @@ export function ModeStep({
     <div className="space-y-6" aria-label="选择使用方式">
       <div className="space-y-1.5 text-center">
         <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">选择使用方式</h1>
-        <p className="min-h-[22px] text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
+        <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           以后随时可以在设置里自由切换，也可以混合使用。
         </p>
       </div>

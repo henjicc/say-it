@@ -362,8 +362,8 @@ export function OnboardingWizard({
             })}
           </div>
 
-          {/* 固定底栏：三栏网格让步骤进度点绝对居中，左右按钮跨页保持同一位置 */}
-          <footer className="grid flex-none grid-cols-[1fr_auto_1fr] items-center gap-4 pt-5">
+          {/* 固定底栏：minmax(0,1fr) 保证左右列严格等宽，步骤进度点在任何文案与窗口宽度下绝对居中 */}
+          <footer className="grid flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 pt-5">
             <div className="flex items-center justify-start">
               {step > 0 && (
                 <Button variant="text" onClick={handleBack} disabled={saving}>

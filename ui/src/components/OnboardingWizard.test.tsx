@@ -337,8 +337,13 @@ describe("OnboardingWizard", () => {
     await waitFor(() => expect(screen.getByRole("radio", { name: /离线模式/ }).getAttribute("aria-checked")).toBe("true"));
     next();
     expect(screen.getByRole("radio", { name: /全能本地/ }).getAttribute("aria-checked")).toBe("true");
-    await screen.findByText("全部就绪");
+    // 切换轻量极速后，两侧底栏均保持常驻不卸载；直接点听写底座可同步切回全能本地。
+    fireEvent.click(screen.getByRole("radio", { name: /轻量极速/ }));
+    expect(screen.getByText("运行方式")).toBeTruthy();
+    expect(screen.getByText("听写底座")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "1.7B 高准" }));
+    expect(screen.getByRole("radio", { name: /全能本地/ }).getAttribute("aria-checked")).toBe("true");
+    await screen.findByText("全部就绪");
     next();
 
     await waitFor(() => expect(patchDictPrefs).toHaveBeenCalledWith({
