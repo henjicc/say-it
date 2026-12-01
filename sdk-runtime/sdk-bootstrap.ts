@@ -10,6 +10,7 @@
     'volcengine-translation',
     'siliconflow-speech-recognition',
     'groq-speech-recognition',
+    'deepseek-speech-recognition',
   ] as const
   const LLM_SOURCE = 'llm' as const
   type CapabilitySource = typeof CAPABILITY_SOURCES[number]

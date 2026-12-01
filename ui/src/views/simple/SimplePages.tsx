@@ -90,7 +90,7 @@ const SIMPLE_DICT_FEATURES: Array<{ key: SimpleDictFeature; label: string; icon:
 const SIMPLE_MORE_FEATURES: Array<{ key: AssistantActionKey; label: string; icon: React.ReactNode; demo: FeatureDemoKind }> = [
   { key: "translateSpeech", label: "翻译输入", icon: <Languages className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "translate" },
   { key: "editSelection", label: "选区编辑", icon: <PencilLine className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "edit" },
-  { key: "ask", label: "语音问答", icon: <MessageCircleQuestion className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "ask" },
+  { key: "ask", label: "语音助手", icon: <MessageCircleQuestion className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "ask" },
 ];
 
 const SUBTITLE_SWATCHES = [

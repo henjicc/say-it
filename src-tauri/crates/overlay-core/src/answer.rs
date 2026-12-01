@@ -1,8 +1,8 @@
-//! 智能助手回答窗：没有标题栏的深色卡片，贴着选区或指针出现，高度随内容伸缩，
-//! 超过上限后正文滚动。正文是可选中的 Markdown；底部是追问输入框，语音追问时换成语音条。
-//!
-//! 窗口状态都由后端快照（`AnswerView`）决定，这里只保留纯界面状态：滚动、选区、
-//! 输入框草稿、折叠开关与悬停。
+//! 智能助手回答窗：轻盈半透明悬浮卡片，贴着选区或指针出现，高度随内容伸缩，
+//! 超过上限后正文滚动。遵循无多余分割线、图标优先与悬停提示的设计：
+//! 顶部仅保留状态点、短标题、上下文小图标与挂起/置顶/关闭三枚纯图标；
+//! 正文区展示步骤进度（完成后自动收起）、可选中的 Markdown 回答、纯图标动作栏与引用芯片；
+//! 底部为柔和底色输入胶囊，支持运行中随时插话补充与看屏/联网切换。
 use crate::anim::Transition;
 use crate::canvas::{
     Canvas, FontFamily, ParagraphAlign, SvgIcon, TextAlign, TextEngine, TextStyle,
@@ -11,32 +11,37 @@ use crate::canvas::{
 use crate::geom::{Color, Point, PxRect, Rect, Shape, Stroke, Transform};
 use crate::indicator::wave_scale;
 use crate::look::{Look, Profile, Tone};
+use crate::svg::SvgSeg;
 use crate::ui::gesture::ClickCounter;
 use crate::ui::rich_text::{RichText, RichTheme};
 use crate::ui::scroll::Scroll;
 use crate::ui::text_field::{FieldColors, FieldEvent, TextField};
 use crate::ui::{paint, HitKind, HitMap, UiInput, UiPointer};
 use crate::window::*;
+use std::f32::consts::TAU;
 use std::time::Instant;
 
 const WIDTH: f32 = 520.0;
-const MIN_HEIGHT: f32 = 132.0;
+const MIN_HEIGHT: f32 = 136.0;
 const MAX_HEIGHT: f32 = 560.0;
-const RADIUS: f32 = 12.0;
-const HEADER: f32 = 40.0;
-const PAD_X: f32 = 20.0;
+const RADIUS: f32 = 10.0;
+const HEADER: f32 = 42.0;
+const PAD_X: f32 = 18.0;
 const BUTTON: f32 = 28.0;
-const ICON: f32 = 16.0;
+const SMALL_BTN: f32 = 26.0;
+const ICON: f32 = 15.0;
 const COMPOSER_PAD: f32 = 12.0;
-const FIELD_PAD_X: f32 = 12.0;
+const FIELD_PAD_X: f32 = 10.0;
 const FIELD_PAD_Y: f32 = 8.0;
 const FIELD_LINES: u32 = 4;
 const STRIP_HEIGHT: f32 = 92.0;
-const ROW: f32 = 32.0;
-const GAP: f32 = 12.0;
+const ROW: f32 = 28.0;
+const STEP_ROW: f32 = 20.0;
+const GAP: f32 = 10.0;
 /// 窗口放不下需要挪开时，离工作区边缘的距离（DIP）。
 const EDGE: f32 = 12.0;
 const WAVE_BARS: usize = 19;
+const MAX_CITATIONS: usize = 3;
 pub const MAX_PROMPT_CHARS: usize = 8000;
 
 const ID_DRAG: u16 = 0;
@@ -51,11 +56,22 @@ const ID_INSERT: u16 = 8;
 const ID_FIELD: u16 = 9;
 const ID_SEND: u16 = 10;
 const ID_STRIP: u16 = 11;
+const ID_FOLD: u16 = 12;
+const ID_STEPS: u16 = 13;
+const ID_TTS: u16 = 14;
+const ID_TOGGLE_SCREEN: u16 = 15;
+const ID_TOGGLE_WEB: u16 = 16;
+const ID_MIC: u16 = 17;
+const ID_CITATION_BASE: u16 = 40;
 
 // Lucide 图标，24×24 视框。
 const PIN_ICON: SvgIcon = SvgIcon {
     key: "answer-pin",
     d: "M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z",
+};
+const FOLD_ICON: SvgIcon = SvgIcon {
+    key: "answer-fold",
+    d: "M19 5v14M5 12h10M11 8l4 4-4 4",
 };
 const CLOSE_ICON: SvgIcon = SvgIcon {
     key: "answer-close",
@@ -93,6 +109,22 @@ const INSERT_ICON: SvgIcon = SvgIcon {
     key: "answer-insert",
     d: "M20 4v7a4 4 0 0 1-4 4H4M9 10l-5 5 5 5",
 };
+const VOLUME_ICON: SvgIcon = SvgIcon {
+    key: "answer-volume",
+    d: "M11 5L6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14",
+};
+const STOP_ICON: SvgIcon = SvgIcon {
+    key: "answer-stop",
+    d: "M6 6h12v12H6z",
+};
+const SCREEN_ICON: SvgIcon = SvgIcon {
+    key: "answer-screen",
+    d: "M3 5h18a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 21h8M12 17v4",
+};
+const GLOBE_ICON: SvgIcon = SvgIcon {
+    key: "answer-globe",
+    d: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
+};
 
 /// 之前的一轮问答。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,14 +133,36 @@ pub struct Turn {
     pub answer: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepState {
+    #[default]
+    Done,
+    Active,
+    Pending,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnswerStep {
+    pub label: String,
+    pub state: StepState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Citation {
+    pub title: String,
+    pub host: String,
+    pub url: String,
+}
+
 /// 后端给的回答快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnswerView {
-    /// 左上角的任务名，如「翻译 · 英 → 中」。
+    pub session_id: String,
+    /// 左上角的任务名或会话短标题。
     pub label: String,
     /// 本轮之前的问答，最早的在前。
     pub earlier: Vec<Turn>,
-    /// 本轮的追问；第一轮为 None。
+    /// 本轮的问题原文。
     pub question: Option<String>,
     pub text: String,
     pub reasoning: String,
@@ -116,10 +170,26 @@ pub struct AnswerView {
     pub streaming: bool,
     pub can_insert: bool,
     pub pinned: bool,
-    /// 能否继续追问（问答类回答才有对话上下文）；不能时不显示输入框。
+    /// 能否继续追问或中途插话（问答类回答才有对话上下文）；不能时不显示输入框。
     pub can_follow_up: bool,
     /// 追问快捷键的显示名；None = 未设置，输入框不提示按键。
     pub hotkey: Option<String>,
+    /// 执行步骤进度（看屏截图、联网检索、融入补充等）。
+    pub steps: Vec<AnswerStep>,
+    /// 回答中提取的可点击网页来源芯片。
+    pub citations: Vec<Citation>,
+    /// 当前会话是否附带看屏视觉 / 是否启用联网检索。
+    pub has_screen: bool,
+    pub has_web: bool,
+    /// 当前模型是否具备视觉 / 联网 / TTS 朗读能力。
+    pub vision_supported: bool,
+    pub web_supported: bool,
+    pub tts_supported: bool,
+    pub tts_playing: bool,
+    /// 是否允许挂起折叠为右侧桌面气泡（语音助手会话为 true）。
+    pub can_fold: bool,
+    /// 通过 `+` 新建的空白提问卡片。
+    pub is_blank: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,7 +202,7 @@ pub enum Command {
         work: PxRect,
         focus: bool,
     },
-    /// 同一回答的更新（流式输出、置顶变化、出错）。
+    /// 同一回答的更新（流式输出、置顶变化、出错、步骤/播报变化）。
     Update(AnswerView),
     /// 语音追问开始、结束与实时识别的文字；hotkey 表示是按住快捷键开始的。
     Voice {
@@ -152,6 +222,7 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnswerAction {
     Close,
+    Fold,
     SetPinned(bool),
     /// 写入剪贴板。
     Copy(String),
@@ -166,8 +237,11 @@ pub enum AnswerAction {
     OpenLink(String),
     /// 请求剪贴板文字，结果用 `Command::Paste` 送回。
     Paste,
-    /// 键盘焦点得失；后端据此决定失焦关闭和快捷键是否用于追问。
+    /// 键盘焦点得失；后端据此决定失焦折叠/关闭和快捷键是否用于追问。
     Focused(bool),
+    ToggleScreen,
+    ToggleWeb,
+    ToggleTts,
 }
 
 /// 正文里的一个可点区域与它所在的内容坐标。
@@ -180,16 +254,21 @@ struct ContentRect {
 /// 正文在内容坐标中的排布（相对正文左上角，滚动前）。
 struct Content<L> {
     earlier_row: ContentRect,
-    /// 展开后每轮：问题气泡（矩形 + 排版）、回答顶边。
+    /// 展开后每轮：问题（矩形 + 排版）、回答顶边。
     earlier: Vec<(Rect, Option<L>, f32)>,
     question: Option<(Rect, Option<L>)>,
+    steps_summary: ContentRect,
+    steps_top: Option<f32>,
+    steps_count: usize,
     reasoning_row: ContentRect,
     reasoning_text: Option<(L, f32)>,
     answer_top: f32,
     status: Option<(L, f32, bool)>,
+    tts: ContentRect,
     regenerate: ContentRect,
     copy: ContentRect,
     insert: ContentRect,
+    citations: Vec<(ContentRect, String, String)>,
     height: f32,
 }
 
@@ -199,13 +278,18 @@ impl<L> Default for Content<L> {
             earlier_row: ContentRect::default(),
             earlier: Vec::new(),
             question: None,
+            steps_summary: ContentRect::default(),
+            steps_top: None,
+            steps_count: 0,
             reasoning_row: ContentRect::default(),
             reasoning_text: None,
             answer_top: 0.0,
             status: None,
+            tts: ContentRect::default(),
             regenerate: ContentRect::default(),
             copy: ContentRect::default(),
             insert: ContentRect::default(),
+            citations: Vec::new(),
             height: 0.0,
         }
     }
@@ -234,11 +318,11 @@ pub struct Answer<L> {
     composer: Rect,
     field_text: Rect,
     /// 希望的窗口左上角（DesktopPx）：出现时是鼠标位置，拖动后是拖到的位置。
-    /// 实际位置在工作区里放不下时才挪开，内容变多时先向下长，碰到工作区底边再整体上移。
     x: i32,
     y: i32,
     work: PxRect,
     earlier_open: bool,
+    steps_open: bool,
     reasoning_open: bool,
     voice: Option<(String, bool)>,
     levels: [f32; WAVE_BARS],
@@ -248,8 +332,8 @@ pub struct Answer<L> {
     hover: Option<u16>,
     pressed: Option<u16>,
     copied: bool,
-    /// 输入框光标在窗口里的位置，供输入法候选窗定位。
     ime_caret: Option<Rect>,
+    epoch: Instant,
 }
 
 fn style(size: f32, line: f32, weight: u16) -> TextStyle<'static> {
@@ -273,9 +357,10 @@ const SMALL_LINE: f32 = 20.0;
 const CAPTION_SIZE: f32 = 12.0;
 const CAPTION_LINE: f32 = 18.0;
 
-/// 随主窗口色调切换的回答窗配色。
+/// 随主窗口色调切换的轻盈半透明回答窗配色。
 struct Palette {
     panel: (f32, f32, f32),
+    panel_alpha: f32,
     border: (f32, f32, f32),
     border_alpha: f32,
     line: (f32, f32, f32),
@@ -288,11 +373,12 @@ struct Palette {
     subtle: (f32, f32, f32),
     faint: (f32, f32, f32),
     surface: (f32, f32, f32),
+    surface_alpha: f32,
     well: (f32, f32, f32),
+    well_alpha: f32,
     accent: (f32, f32, f32),
-    accent_hover: (f32, f32, f32),
-    accent_press: (f32, f32, f32),
     accent_text: (f32, f32, f32),
+    green: (f32, f32, f32),
     err: (f32, f32, f32),
     white: (f32, f32, f32),
 }
@@ -300,56 +386,58 @@ struct Palette {
 impl Palette {
     fn for_look(look: &Look) -> Self {
         let [ar, ag, ab] = look.theme.accent;
-        let accent = (f32::from(ar) / 255.0, f32::from(ag) / 255.0, f32::from(ab) / 255.0);
-        let accent_hover = (
-            (accent.0 + (1.0 - accent.0) * 0.08).min(1.0),
-            (accent.1 + (1.0 - accent.1) * 0.08).min(1.0),
-            (accent.2 + (1.0 - accent.2) * 0.08).min(1.0),
+        let accent = (
+            f32::from(ar) / 255.0,
+            f32::from(ag) / 255.0,
+            f32::from(ab) / 255.0,
         );
-        let accent_press = (accent.0 * 0.88, accent.1 * 0.88, accent.2 * 0.88);
         if look.theme.tone == Tone::Light {
             Self {
                 panel: (1.0, 1.0, 1.0),
+                panel_alpha: 0.96,
                 border: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
-                border_alpha: 0.14,
+                border_alpha: 0.10,
                 line: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
-                line_alpha: 0.09,
+                line_alpha: 0.08,
                 header_fill: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
-                header_fill_alpha: 0.04,
+                header_fill_alpha: 0.035,
                 backdrop: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
                 fg: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
                 muted: (71.0 / 255.0, 85.0 / 255.0, 105.0 / 255.0),
-                subtle: (82.0 / 255.0, 96.0 / 255.0, 116.0 / 255.0),
+                subtle: (100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0),
                 faint: (148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0),
-                surface: (241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0),
-                well: (246.0 / 255.0, 248.0 / 255.0, 251.0 / 255.0),
+                surface: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
+                surface_alpha: 0.04,
+                well: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
+                well_alpha: 0.045,
                 accent,
-                accent_hover,
-                accent_press,
                 accent_text: accent,
+                green: (22.0 / 255.0, 163.0 / 255.0, 74.0 / 255.0),
                 err: (220.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0),
                 white: (1.0, 1.0, 1.0),
             }
         } else {
             Self {
-                panel: (24.0 / 255.0, 27.0 / 255.0, 34.0 / 255.0),
+                panel: (28.0 / 255.0, 28.0 / 255.0, 31.0 / 255.0),
+                panel_alpha: 0.94,
                 border: (1.0, 1.0, 1.0),
-                border_alpha: 0.16,
+                border_alpha: 0.11,
                 line: (1.0, 1.0, 1.0),
-                line_alpha: 0.10,
+                line_alpha: 0.08,
                 header_fill: (1.0, 1.0, 1.0),
-                header_fill_alpha: 0.05,
+                header_fill_alpha: 0.04,
                 backdrop: (1.0, 1.0, 1.0),
-                fg: (241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0),
-                muted: (180.0 / 255.0, 189.0 / 255.0, 204.0 / 255.0),
+                fg: (242.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0),
+                muted: (186.0 / 255.0, 195.0 / 255.0, 210.0 / 255.0),
                 subtle: (148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0),
-                faint: (100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0),
-                surface: (34.0 / 255.0, 38.0 / 255.0, 48.0 / 255.0),
-                well: (17.0 / 255.0, 19.0 / 255.0, 24.0 / 255.0),
+                faint: (108.0 / 255.0, 120.0 / 255.0, 138.0 / 255.0),
+                surface: (1.0, 1.0, 1.0),
+                surface_alpha: 0.055,
+                well: (1.0, 1.0, 1.0),
+                well_alpha: 0.06,
                 accent,
-                accent_hover,
-                accent_press,
                 accent_text: (96.0 / 255.0, 165.0 / 255.0, 250.0 / 255.0),
+                green: (52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0),
                 err: (248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0),
                 white: (1.0, 1.0, 1.0),
             }
@@ -365,7 +453,12 @@ fn center(rect: Rect) -> Point {
 }
 
 fn moved(rect: Rect, dx: f32, dy: f32) -> Rect {
-    Rect::new(rect.left + dx, rect.top + dy, rect.right + dx, rect.bottom + dy)
+    Rect::new(
+        rect.left + dx,
+        rect.top + dy,
+        rect.right + dx,
+        rect.bottom + dy,
+    )
 }
 
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
@@ -399,6 +492,7 @@ impl<L: Clone> Answer<L> {
             y: 0,
             work: PxRect::default(),
             earlier_open: false,
+            steps_open: false,
             reasoning_open: false,
             voice: None,
             levels: [0.0; WAVE_BARS],
@@ -409,13 +503,12 @@ impl<L: Clone> Answer<L> {
             pressed: None,
             copied: false,
             ime_caret: None,
+            epoch: Instant::now(),
         }
     }
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
     }
-    /// 画刷颜色一律 straight alpha：这是新窗口，不沿用胶囊与悬浮球在 Windows 上的 rgb×a 兼容规则，
-    /// 否则半透明的线和底色会被再乘一次透明度而几乎看不见。
     fn color(&self, rgb: (f32, f32, f32), alpha: f32) -> Color {
         Color::new(rgb.0, rgb.1, rgb.2, alpha)
     }
@@ -436,7 +529,6 @@ impl<L: Clone> Answer<L> {
         };
         PxRect::new(x, y, width, height)
     }
-    /// 左上角对齐鼠标；工作区里放不下时由 `bounds` 挪开。
     fn place(&mut self, pointer: (i32, i32), work: PxRect) {
         self.work = work;
         (self.x, self.y) = pointer;
@@ -454,7 +546,7 @@ impl<L: Clone> Answer<L> {
             text: self.color(palette.fg, dim),
             muted: self.color(palette.muted, dim),
             link: self.color(palette.accent_text, dim),
-            code_fill: self.color(palette.well, dim),
+            code_fill: self.color(palette.well, palette.well_alpha * 1.4 * dim),
             line: self.color(palette.line, palette.line_alpha * dim),
             quote_bar: self.color(palette.accent, dim),
             header_fill: self.color(palette.header_fill, palette.header_fill_alpha * dim),
@@ -462,13 +554,28 @@ impl<L: Clone> Answer<L> {
         }
     }
     fn placeholder(&self) -> String {
+        if self.view.is_blank {
+            return match &self.view.hotkey {
+                Some(key) if self.focused => format!("输入问题，或按住 {key} 说…"),
+                _ => "输入问题或按快捷键说话…".into(),
+            };
+        }
+        if self.view.streaming {
+            return "随时插话补充，立即融入当前回答…".into();
+        }
         match (&self.view.hotkey, self.focused) {
-            (Some(key), true) => format!("输入追问，或按住 {key} 说"),
-            _ => "输入追问".into(),
+            (Some(key), true) => format!("继续追问，或按住 {key} 说…"),
+            _ => "继续追问…".into(),
         }
     }
     fn has_answer_actions(&self) -> bool {
         !self.view.streaming && !self.view.text.is_empty()
+    }
+    fn show_composer_toggles(&self) -> bool {
+        self.view.can_fold
+    }
+    fn show_steps_expanded(&self) -> bool {
+        !self.view.steps.is_empty() && (self.view.streaming || self.steps_open)
     }
 
     /// 按当前快照重排正文与输入区，更新窗口高度；返回窗口矩形是否变了。
@@ -476,13 +583,13 @@ impl<L: Clone> Answer<L> {
         let before = self.bounds();
         let inner = WIDTH - PAD_X * 2.0;
         let mut content = Content::default();
-        let mut y = 0.0;
+        let mut y = 2.0;
         let bubble = |engine: &T, text: &str, y: f32| -> (Rect, Option<L>) {
-            let max = inner * 0.8 - 24.0;
+            let max = inner * 0.86 - 20.0;
             let layout = engine.layout(text, &style(SMALL_SIZE, SMALL_LINE, 400), max, f32::MAX);
             let metrics = layout.as_ref().map(|l| engine.metrics(l));
             let (w, h) = metrics.map_or((0.0, SMALL_LINE), |m| (m.width, m.height));
-            let rect = Rect::new(inner - w - 24.0, y, inner, y + h + 12.0);
+            let rect = Rect::new(inner - w - 20.0, y, inner, y + h + 10.0);
             (rect, layout)
         };
         if !self.view.earlier.is_empty() {
@@ -492,7 +599,8 @@ impl<L: Clone> Answer<L> {
             };
             y += ROW + GAP;
             if self.earlier_open {
-                self.earlier_rich.resize_with(self.view.earlier.len(), RichText::default);
+                self.earlier_rich
+                    .resize_with(self.view.earlier.len(), RichText::default);
                 let theme = self.rich_theme(1.0);
                 for (turn, rich) in self.view.earlier.iter().zip(&mut self.earlier_rich) {
                     let (rect, layout) = bubble(engine, &turn.question, y);
@@ -500,7 +608,7 @@ impl<L: Clone> Answer<L> {
                     rich.set_markdown(&turn.answer);
                     rich.layout(engine, inner, &theme);
                     content.earlier.push((rect, layout, y));
-                    y += rich.height() + GAP * 1.5;
+                    y += rich.height() + GAP * 1.4;
                 }
             }
         }
@@ -509,12 +617,26 @@ impl<L: Clone> Answer<L> {
             y = rect.bottom + GAP;
             content.question = Some((rect, layout));
         }
+        if !self.view.steps.is_empty() {
+            if !self.view.streaming {
+                content.steps_summary = ContentRect {
+                    rect: Rect::new(0.0, y, inner, y + 22.0),
+                    shown: true,
+                };
+                y += 22.0 + 4.0;
+            }
+            if self.show_steps_expanded() {
+                content.steps_top = Some(y);
+                content.steps_count = self.view.steps.len();
+                y += self.view.steps.len() as f32 * STEP_ROW + 6.0;
+            }
+        }
         if !self.view.reasoning.is_empty() {
             content.reasoning_row = ContentRect {
-                rect: Rect::new(0.0, y, inner, y + 24.0),
+                rect: Rect::new(0.0, y, inner, y + 22.0),
                 shown: true,
             };
-            y += 24.0 + 6.0;
+            y += 22.0 + 4.0;
             if self.reasoning_open {
                 if let Some(layout) = engine.layout(
                     &self.view.reasoning,
@@ -534,9 +656,12 @@ impl<L: Clone> Answer<L> {
         y += self.rich.height();
         let status = match (&self.view.error, self.view.text.is_empty()) {
             (Some(error), _) => Some((error.clone(), true)),
-            (None, true) if self.view.streaming => Some(("正在生成回答…".into(), false)),
-            (None, true) => Some(("正在等待回答…".into(), false)),
-            (None, false) => None,
+            (None, true) if self.view.is_blank => Some(("问我任何问题，支持看屏理解与联网检索".into(), false)),
+            (None, true) if self.view.streaming && self.view.steps.is_empty() => {
+                Some(("正在思考并生成回答…".into(), false))
+            }
+            (None, true) if !self.view.streaming => Some(("正在等待回答…".into(), false)),
+            _ => None,
         };
         if let Some((text, error)) = status {
             if !self.view.text.is_empty() {
@@ -551,42 +676,89 @@ impl<L: Clone> Answer<L> {
             }
         }
         if self.has_answer_actions() {
-            y += 6.0;
+            y += 8.0;
             let mut x = 0.0;
-            if self.view.can_insert {
-                content.insert = ContentRect {
-                    rect: Rect::new(x, y, x + 68.0, y + BUTTON),
+            if self.view.tts_supported {
+                content.tts = ContentRect {
+                    rect: Rect::new(x, y, x + BUTTON, y + BUTTON),
                     shown: true,
                 };
-                x += 68.0 + 4.0;
+                x += BUTTON + 2.0;
             }
             content.copy = ContentRect {
                 rect: Rect::new(x, y, x + BUTTON, y + BUTTON),
                 shown: true,
             };
             x += BUTTON + 2.0;
+            if self.view.can_insert {
+                content.insert = ContentRect {
+                    rect: Rect::new(x, y, x + BUTTON, y + BUTTON),
+                    shown: true,
+                };
+                x += BUTTON + 2.0;
+            }
             content.regenerate = ContentRect {
                 rect: Rect::new(x, y, x + BUTTON, y + BUTTON),
                 shown: true,
             };
+            x += BUTTON + 8.0;
+
+            // 右侧紧凑展示来源域名芯片（最多 3 个）。
+            let mut cx_right = inner;
+            let mut placed: Vec<(ContentRect, String, String)> = Vec::new();
+            for cite in self.view.citations.iter().take(MAX_CITATIONS).rev() {
+                let host = if cite.host.is_empty() {
+                    cite.title.as_str()
+                } else {
+                    cite.host.as_str()
+                };
+                let chip_text: String = host.chars().take(20).collect();
+                let chip_w = engine
+                    .layout(&chip_text, &paint::label_style(11.0, 400), 140.0, 22.0)
+                    .map(|l| engine.metrics(&l).width + 14.0)
+                    .unwrap_or(68.0)
+                    .clamp(48.0, 148.0);
+                if cx_right - chip_w < x {
+                    break;
+                }
+                let chip_rect = Rect::new(cx_right - chip_w, y + 3.0, cx_right, y + BUTTON - 3.0);
+                cx_right -= chip_w + 5.0;
+                placed.push((
+                    ContentRect {
+                        rect: chip_rect,
+                        shown: true,
+                    },
+                    chip_text,
+                    cite.url.clone(),
+                ));
+            }
+            placed.reverse();
+            content.citations = placed;
             y += BUTTON;
         }
         content.height = y + GAP;
         self.content = content;
 
+        let left_toggles_w = if self.show_composer_toggles() {
+            SMALL_BTN * 2.0 + 6.0
+        } else {
+            0.0
+        };
+        let right_actions_w = SMALL_BTN * 2.0 + 10.0;
         let composer_h = if self.voice.is_some() {
             STRIP_HEIGHT + COMPOSER_PAD * 2.0
         } else if !self.view.can_follow_up {
             0.0
         } else {
-            let text_w = WIDTH - COMPOSER_PAD * 2.0 - FIELD_PAD_X - 4.0 - BUTTON - 4.0;
+            let text_w = (WIDTH - COMPOSER_PAD * 2.0 - FIELD_PAD_X * 2.0 - left_toggles_w - right_actions_w)
+                .max(120.0);
             let field_h = self.field.layout(
                 engine,
                 &style(SMALL_SIZE, SMALL_LINE, 400),
                 text_w,
                 FIELD_LINES,
             );
-            field_h + FIELD_PAD_Y * 2.0 + COMPOSER_PAD * 2.0
+            (field_h + FIELD_PAD_Y * 2.0).max(38.0) + COMPOSER_PAD * 2.0
         };
         let wanted = HEADER + self.content.height + composer_h;
         self.height = wanted.clamp(MIN_HEIGHT, MAX_HEIGHT);
@@ -598,9 +770,9 @@ impl<L: Clone> Answer<L> {
             self.height - COMPOSER_PAD,
         );
         self.field_text = Rect::new(
-            self.composer.left + FIELD_PAD_X,
+            self.composer.left + FIELD_PAD_X + left_toggles_w,
             self.composer.top + FIELD_PAD_Y,
-            self.composer.right - 4.0 - BUTTON - 4.0,
+            self.composer.right - right_actions_w - 4.0,
             self.composer.bottom - FIELD_PAD_Y,
         );
         let stick = self.view.streaming;
@@ -609,7 +781,6 @@ impl<L: Clone> Answer<L> {
         before != self.bounds()
     }
 
-    /// 内容坐标的矩形在窗口里的位置（已滚动），不在可视区时为 None。
     fn on_screen(&self, rect: ContentRect) -> Option<Rect> {
         if !rect.shown {
             return None;
@@ -623,11 +794,9 @@ impl<L: Clone> Answer<L> {
             point.y - self.body.top + self.scroll.offset() - self.content.answer_top,
         )
     }
-    fn send_shown(&self) -> bool {
-        !self.field.is_empty()
-    }
+    /// 运行中也允许发送：即「中途插话补充」，取消旧流并保留上下文重新生成。
     fn can_send(&self) -> bool {
-        self.view.can_follow_up && !self.view.streaming && !self.field.text().trim().is_empty()
+        self.view.can_follow_up && !self.field.text().trim().is_empty()
     }
     fn send(&mut self, ops: &mut Ops<AnswerAction>) {
         if !self.can_send() {
@@ -648,37 +817,63 @@ impl<L: Clone> Answer<L> {
         ops.push(WindowOp::Redraw);
     }
     fn click(&mut self, id: u16, ops: &mut Ops<AnswerAction>) {
+        if (ID_CITATION_BASE..ID_CITATION_BASE + MAX_CITATIONS as u16).contains(&id) {
+            let idx = (id - ID_CITATION_BASE) as usize;
+            if let Some((_, _, url)) = self.content.citations.get(idx) {
+                ops.push(WindowOp::Action(AnswerAction::OpenLink(url.clone())));
+            }
+            return;
+        }
         match id {
+            ID_FOLD => ops.push(WindowOp::Action(AnswerAction::Fold)),
             ID_PIN => ops.push(WindowOp::Action(AnswerAction::SetPinned(!self.view.pinned))),
             ID_CLOSE => ops.push(WindowOp::Action(AnswerAction::Close)),
             ID_EARLIER => self.earlier_open = !self.earlier_open,
+            ID_STEPS => self.steps_open = !self.steps_open,
             ID_REASONING => self.reasoning_open = !self.reasoning_open,
+            ID_TTS => ops.push(WindowOp::Action(AnswerAction::ToggleTts)),
             ID_REGENERATE => ops.push(WindowOp::Action(AnswerAction::Regenerate)),
             ID_COPY => {
                 self.copied = true;
                 ops.push(WindowOp::Action(AnswerAction::Copy(self.view.text.clone())));
             }
             ID_INSERT => ops.push(WindowOp::Action(AnswerAction::Insert)),
-            ID_SEND if self.send_shown() => self.send(ops),
-            ID_SEND if !self.view.streaming => {
-                ops.push(WindowOp::Action(AnswerAction::StartVoice))
+            ID_TOGGLE_SCREEN if self.view.vision_supported => {
+                ops.push(WindowOp::Action(AnswerAction::ToggleScreen))
             }
+            ID_TOGGLE_WEB if self.view.web_supported => {
+                ops.push(WindowOp::Action(AnswerAction::ToggleWeb))
+            }
+            ID_MIC => ops.push(WindowOp::Action(AnswerAction::StartVoice)),
+            ID_SEND => self.send(ops),
             ID_STRIP => ops.push(WindowOp::Action(AnswerAction::StopVoice)),
             _ => {}
         }
     }
 
-    fn draw_icon<C: Canvas>(&self, canvas: &mut C, icon: &SvgIcon, rect: Rect, color: Color) {
+    fn draw_icon_sized<C: Canvas>(
+        &self,
+        canvas: &mut C,
+        icon: &SvgIcon,
+        rect: Rect,
+        size: f32,
+        color: Color,
+    ) {
         let c = center(rect);
         canvas.save();
         canvas.concat_transform(Transform {
-            scale: ICON / 24.0,
-            dx: c.x - ICON / 2.0,
-            dy: c.y - ICON / 2.0,
+            scale: size / 24.0,
+            dx: c.x - size / 2.0,
+            dy: c.y - size / 2.0,
         });
         canvas.stroke_icon(icon, color, Stroke::round(2.0));
         canvas.restore();
     }
+
+    fn draw_icon<C: Canvas>(&self, canvas: &mut C, icon: &SvgIcon, rect: Rect, color: Color) {
+        self.draw_icon_sized(canvas, icon, rect, ICON, color);
+    }
+
     fn icon_button<C: Canvas>(
         &self,
         canvas: &mut C,
@@ -691,7 +886,7 @@ impl<L: Clone> Answer<L> {
         let light = self.look.theme.tone == Tone::Light;
         let backdrop = match (self.pressed == Some(id), self.hover == Some(id)) {
             (true, _) => Some(if light { 0.1 } else { 0.14 }),
-            (false, true) => Some(if light { 0.05 } else { 0.08 }),
+            (false, true) => Some(if light { 0.055 } else { 0.08 }),
             _ => None,
         };
         if let Some(alpha) = backdrop {
@@ -702,11 +897,45 @@ impl<L: Clone> Answer<L> {
         } else if self.hover == Some(id) {
             self.color(palette.fg, 1.0)
         } else {
-            self.color(palette.subtle, 1.0)
+            self.color(palette.subtle, 0.92)
         };
         self.draw_icon(canvas, icon, rect, color);
     }
-    fn draw_body<C: Canvas>(&self, canvas: &mut C)
+
+    fn draw_spinner<C: Canvas>(&self, canvas: &mut C, pos: Point, r: f32, color: Color, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
+        canvas.stroke_circle(
+            pos,
+            r,
+            Color::new(color.r, color.g, color.b, 0.22),
+            Stroke::plain(1.5),
+        );
+        let start = (elapsed * 4.0) % TAU;
+        let sweep = TAU * 0.34;
+        let from = Point::new(pos.x + r * start.cos(), pos.y + r * start.sin());
+        let to = Point::new(
+            pos.x + r * (start + sweep).cos(),
+            pos.y + r * (start + sweep).sin(),
+        );
+        canvas.stroke_path(
+            &[
+                SvgSeg::Move(from.x, from.y),
+                SvgSeg::Arc {
+                    x: to.x,
+                    y: to.y,
+                    rx: r,
+                    ry: r,
+                    rotation: 0.0,
+                    large: false,
+                    sweep: true,
+                },
+            ],
+            color,
+            Stroke::round(1.5),
+        );
+    }
+
+    fn draw_body<C: Canvas>(&self, canvas: &mut C, now: Instant)
     where
         C::Text: TextEngine<Layout = L>,
     {
@@ -722,71 +951,152 @@ impl<L: Clone> Answer<L> {
         canvas.save();
         canvas.clip_rect(self.body);
         let content = &self.content;
+
         if content.earlier_row.shown {
             let r = at(content.earlier_row.rect);
             let hovered = self.hover == Some(ID_EARLIER);
-            canvas.stroke_rounded_rect(
-                Rect::new(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
-                8.0,
-                self.color(
-                    palette.line,
-                    if hovered { palette.border_alpha } else { palette.line_alpha } * dim,
-                ),
-                Stroke::plain(1.0),
-            );
+            if hovered {
+                canvas.fill_rounded_rect(r, 7.0, self.color(palette.surface, palette.surface_alpha * dim));
+            }
             let chevron = if self.earlier_open {
                 &CHEVRON_DOWN
             } else {
                 &CHEVRON_RIGHT
             };
-            let icon = Rect::new(r.left + 6.0, r.top, r.left + 30.0, r.bottom);
-            canvas.save();
-            canvas.concat_transform(Transform {
-                scale: 14.0 / 24.0,
-                dx: center(icon).x - 7.0,
-                dy: center(icon).y - 7.0,
-            });
-            canvas.stroke_icon(chevron, self.color(palette.subtle, dim), Stroke::round(2.0));
-            canvas.restore();
+            self.draw_icon_sized(
+                canvas,
+                chevron,
+                Rect::new(r.left, r.top, r.left + 18.0, r.bottom),
+                13.0,
+                self.color(palette.subtle, dim),
+            );
             let summary = self
                 .view
                 .earlier
                 .first()
-                .map(|turn| turn.answer.lines().next().unwrap_or_default().trim_start_matches(['#', ' ']))
+                .map(|turn| {
+                    turn.answer
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_start_matches(['#', ' '])
+                })
                 .unwrap_or_default();
             let label = format!("前 {} 轮 · {summary}", self.view.earlier.len());
             paint::label(
                 canvas,
                 &label,
                 &paint::label_style(CAPTION_SIZE, 400),
-                Rect::new(r.left + 30.0, r.top, r.right - 10.0, r.bottom),
-                self.color(palette.subtle, dim),
+                Rect::new(r.left + 20.0, r.top, r.right - 8.0, r.bottom),
+                self.color(if hovered { palette.muted } else { palette.subtle }, dim),
             );
         }
-        let draw_bubble = |canvas: &mut C, rect: Rect, layout: &Option<L>| {
+
+        let draw_question = |canvas: &mut C, rect: Rect, layout: &Option<L>| {
             let r = at(rect);
-            canvas.fill_rounded_rect(r, 8.0, self.color(palette.surface, dim));
+            canvas.fill_rounded_rect(
+                r,
+                8.0,
+                self.color(palette.surface, palette.surface_alpha * dim),
+            );
             if let Some(layout) = layout {
                 canvas.draw_text(
                     layout,
-                    Point::new(r.left + 12.0, r.top + 6.0),
-                    self.color(palette.fg, dim),
+                    Point::new(r.left + 10.0, r.top + 5.0),
+                    self.color(palette.fg, 0.92 * dim),
                     None,
                 );
             }
         };
         for ((rect, layout, answer_top), rich) in content.earlier.iter().zip(&self.earlier_rich) {
-            draw_bubble(canvas, *rect, layout);
+            draw_question(canvas, *rect, layout);
             rich.draw(
                 canvas,
                 Point::new(origin.x, origin.y + answer_top),
                 (visible.0 - answer_top, visible.1 - answer_top),
-                &self.rich_theme(0.7 * dim),
+                &self.rich_theme(0.72 * dim),
             );
         }
         if let Some((rect, layout)) = &content.question {
-            draw_bubble(canvas, *rect, layout);
+            draw_question(canvas, *rect, layout);
         }
+
+        // 完成后折叠的步骤摘要行（无框线）。
+        if content.steps_summary.shown {
+            let r = at(content.steps_summary.rect);
+            let chevron = if self.steps_open {
+                &CHEVRON_DOWN
+            } else {
+                &CHEVRON_RIGHT
+            };
+            self.draw_icon_sized(
+                canvas,
+                chevron,
+                Rect::new(r.left, r.top, r.left + 16.0, r.bottom),
+                12.0,
+                self.color(palette.subtle, dim),
+            );
+            let label = format!("已完成 {} 步处理", self.view.steps.len());
+            paint::label(
+                canvas,
+                &label,
+                &paint::label_style(CAPTION_SIZE, 400),
+                Rect::new(r.left + 18.0, r.top, r.right, r.bottom),
+                self.color(
+                    if self.hover == Some(ID_STEPS) {
+                        palette.muted
+                    } else {
+                        palette.subtle
+                    },
+                    dim,
+                ),
+            );
+        }
+
+        // 无框线步骤进度列表。
+        if let Some(steps_top) = content.steps_top {
+            for (idx, step) in self.view.steps.iter().take(content.steps_count).enumerate() {
+                let row_y = origin.y + steps_top + idx as f32 * STEP_ROW;
+                let row_rect = Rect::new(origin.x, row_y, origin.x + (WIDTH - PAD_X * 2.0), row_y + STEP_ROW);
+                let icon_pos = Point::new(row_rect.left + 7.0, (row_rect.top + row_rect.bottom) * 0.5);
+                match step.state {
+                    StepState::Done => {
+                        self.draw_icon_sized(
+                            canvas,
+                            &CHECK_ICON,
+                            Rect::new(row_rect.left, row_rect.top, row_rect.left + 14.0, row_rect.bottom),
+                            11.5,
+                            self.color(palette.green, dim),
+                        );
+                    }
+                    StepState::Active => {
+                        self.draw_spinner(
+                            canvas,
+                            icon_pos,
+                            4.5,
+                            self.color(palette.accent_text, dim),
+                            now,
+                        );
+                    }
+                    StepState::Pending => {
+                        canvas.fill_circle(icon_pos, 2.2, self.color(palette.faint, dim));
+                    }
+                }
+                let text_color = match step.state {
+                    StepState::Active => palette.fg,
+                    StepState::Done => palette.subtle,
+                    StepState::Pending => palette.faint,
+                };
+                paint::label(
+                    canvas,
+                    &step.label,
+                    &paint::label_style(CAPTION_SIZE, 400),
+                    Rect::new(row_rect.left + 20.0, row_rect.top, row_rect.right, row_rect.bottom),
+                    self.color(text_color, dim),
+                );
+            }
+        }
+
         if content.reasoning_row.shown {
             let r = at(content.reasoning_row.rect);
             let chevron = if self.reasoning_open {
@@ -794,14 +1104,13 @@ impl<L: Clone> Answer<L> {
             } else {
                 &CHEVRON_RIGHT
             };
-            canvas.save();
-            canvas.concat_transform(Transform {
-                scale: 14.0 / 24.0,
-                dx: r.left,
-                dy: center(r).y - 7.0,
-            });
-            canvas.stroke_icon(chevron, self.color(palette.subtle, dim), Stroke::round(2.0));
-            canvas.restore();
+            self.draw_icon_sized(
+                canvas,
+                chevron,
+                Rect::new(r.left, r.top, r.left + 16.0, r.bottom),
+                12.0,
+                self.color(palette.subtle, dim),
+            );
             let label = if self.view.streaming && self.view.text.is_empty() {
                 "思考中…"
             } else {
@@ -816,7 +1125,7 @@ impl<L: Clone> Answer<L> {
                 canvas,
                 label,
                 &paint::label_style(CAPTION_SIZE, 400),
-                Rect::new(r.left + 20.0, r.top, r.right, r.bottom),
+                Rect::new(r.left + 18.0, r.top, r.right, r.bottom),
                 self.color(color, dim),
             );
         }
@@ -828,6 +1137,7 @@ impl<L: Clone> Answer<L> {
                 None,
             );
         }
+
         let answer_top = content.answer_top;
         self.rich.draw(
             canvas,
@@ -844,36 +1154,34 @@ impl<L: Clone> Answer<L> {
                 None,
             );
         }
-        if content.insert.shown {
-            let r = at(content.insert.rect);
-            let fill = if self.pressed == Some(ID_INSERT) {
-                palette.accent_press
-            } else if self.hover == Some(ID_INSERT) {
-                palette.accent_hover
+
+        // 纯图标动作栏（零文字按钮）+ 右侧轻量引用域名芯片。
+        if content.tts.shown {
+            let icon = if self.view.tts_playing {
+                &STOP_ICON
             } else {
-                palette.accent
+                &VOLUME_ICON
             };
-            canvas.fill_rounded_rect(r, 6.0, self.color(fill, dim));
-            let icon = Rect::new(r.left + 6.0, r.top, r.left + 26.0, r.bottom);
-            canvas.save();
-            canvas.concat_transform(Transform {
-                scale: 15.0 / 24.0,
-                dx: center(icon).x - 7.5,
-                dy: center(icon).y - 7.5,
-            });
-            canvas.stroke_icon(&INSERT_ICON, self.color(palette.white, dim), Stroke::round(2.0));
-            canvas.restore();
-            paint::label(
+            self.icon_button(
                 canvas,
-                "插入",
-                &paint::label_style(SMALL_SIZE, 400),
-                Rect::new(r.left + 28.0, r.top, r.right, r.bottom),
-                self.color(palette.white, dim),
+                ID_TTS,
+                icon,
+                at(content.tts.rect),
+                self.view.tts_playing,
             );
         }
         if content.copy.shown {
             let icon = if self.copied { &CHECK_ICON } else { &COPY_ICON };
             self.icon_button(canvas, ID_COPY, icon, at(content.copy.rect), self.copied);
+        }
+        if content.insert.shown {
+            self.icon_button(
+                canvas,
+                ID_INSERT,
+                &INSERT_ICON,
+                at(content.insert.rect),
+                self.hover == Some(ID_INSERT),
+            );
         }
         if content.regenerate.shown {
             self.icon_button(
@@ -884,10 +1192,59 @@ impl<L: Clone> Answer<L> {
                 false,
             );
         }
+        for (idx, (chip, host, _)) in content.citations.iter().enumerate() {
+            let chip_id = ID_CITATION_BASE + idx as u16;
+            let r = at(chip.rect);
+            let hovered = self.hover == Some(chip_id);
+            canvas.fill_rounded_rect(
+                r,
+                6.0,
+                self.color(
+                    palette.surface,
+                    if hovered {
+                        palette.surface_alpha * 1.9
+                    } else {
+                        palette.surface_alpha
+                    } * dim,
+                ),
+            );
+            paint::label(
+                canvas,
+                host,
+                &paint::label_style(11.0, 400),
+                Rect::new(r.left + 7.0, r.top, r.right - 7.0, r.bottom),
+                self.color(if hovered { palette.accent_text } else { palette.subtle }, dim),
+            );
+        }
+
         canvas.restore();
         self.scroll
             .draw(canvas, self.body, self.color(palette.border, palette.border_alpha));
     }
+
+    fn toggle_screen_rect(&self) -> Rect {
+        let c = self.composer;
+        let top = c.bottom - 6.0 - SMALL_BTN;
+        Rect::new(c.left + 6.0, top, c.left + 6.0 + SMALL_BTN, top + SMALL_BTN)
+    }
+
+    fn toggle_web_rect(&self) -> Rect {
+        let s = self.toggle_screen_rect();
+        moved(s, SMALL_BTN + 2.0, 0.0)
+    }
+
+    fn mic_button(&self) -> Rect {
+        let send = self.send_button();
+        moved(send, -SMALL_BTN - 4.0, 0.0)
+    }
+
+    fn send_button(&self) -> Rect {
+        let c = self.composer;
+        let size = SMALL_BTN;
+        let top = c.bottom - 6.0 - size;
+        Rect::new(c.right - 6.0 - size, top, c.right - 6.0, top + size)
+    }
+
     fn draw_composer<C: Canvas>(&self, canvas: &mut C)
     where
         C::Text: TextEngine<Layout = L>,
@@ -896,11 +1253,11 @@ impl<L: Clone> Answer<L> {
         let r = self.composer;
         if let Some((text, hotkey)) = &self.voice {
             let hovered = self.hover == Some(ID_STRIP);
-            canvas.fill_rounded_rect(r, 10.0, self.color(palette.accent, 0.12));
+            canvas.fill_rounded_rect(r, 11.0, self.color(palette.accent, 0.12));
             canvas.stroke_rounded_rect(
                 Rect::new(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
-                10.0,
-                self.color(palette.accent, if hovered { 0.8 } else { 0.55 }),
+                11.0,
+                self.color(palette.accent, if hovered { 0.7 } else { 0.45 }),
                 Stroke::plain(1.0),
             );
             let wave_top = r.top + 12.0;
@@ -910,7 +1267,6 @@ impl<L: Clone> Answer<L> {
             let mut x = center(r).x - total / 2.0;
             let half = (WAVE_BARS - 1) / 2;
             for i in 0..WAVE_BARS {
-                // 最新的音量在正中，越旧越往两边，左右对称；两端再压低一点。
                 let steps = i.abs_diff(half);
                 let level = self.levels[WAVE_BARS - 1 - steps * 2];
                 let distance = steps as f32 / half as f32;
@@ -953,22 +1309,27 @@ impl<L: Clone> Answer<L> {
         if !self.view.can_follow_up {
             return;
         }
-        canvas.fill_rounded_rect(r, 8.0, self.color(palette.well, 1.0));
+
+        // 柔和底色输入胶囊，未聚焦时不画硬框线。
+        canvas.fill_rounded_rect(r, 8.0, self.color(palette.well, palette.well_alpha));
         if self.focused && self.area == Area::Field {
             canvas.stroke_rounded_rect(
                 Rect::new(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
                 8.0,
-                self.color(palette.accent, 0.55),
-                Stroke::plain(1.0),
-            );
-        } else {
-            canvas.stroke_rounded_rect(
-                Rect::new(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
-                8.0,
-                self.color(palette.line, palette.line_alpha),
+                self.color(palette.accent, 0.42),
                 Stroke::plain(1.0),
             );
         }
+
+        if self.show_composer_toggles() {
+            let screen_rect = self.toggle_screen_rect();
+            let web_rect = self.toggle_web_rect();
+            let screen_active = self.view.has_screen && self.view.vision_supported;
+            let web_active = self.view.has_web && self.view.web_supported;
+            self.icon_button(canvas, ID_TOGGLE_SCREEN, &SCREEN_ICON, screen_rect, screen_active);
+            self.icon_button(canvas, ID_TOGGLE_WEB, &GLOBE_ICON, web_rect, web_active);
+        }
+
         self.field.draw(
             canvas,
             self.field_text,
@@ -982,29 +1343,107 @@ impl<L: Clone> Answer<L> {
             },
             self.focused && self.area == Area::Field,
         );
-        let button = self.send_button();
-        if self.send_shown() {
-            let fill = if self.can_send() {
-                palette.accent
-            } else {
-                palette.surface
-            };
-            canvas.fill_rounded_rect(button, 6.0, self.color(fill, 1.0));
-            let color = if self.can_send() {
-                palette.white
-            } else {
-                palette.faint
-            };
-            self.draw_icon(canvas, &SEND_ICON, button, self.color(color, 1.0));
+
+        let mic = self.mic_button();
+        self.icon_button(canvas, ID_MIC, &MIC_ICON, mic, false);
+
+        let send = self.send_button();
+        if self.can_send() {
+            canvas.fill_rounded_rect(send, 8.0, self.color(palette.accent, 1.0));
+            self.draw_icon_sized(canvas, &SEND_ICON, send, 14.0, self.color(palette.white, 1.0));
         } else {
-            self.icon_button(canvas, ID_SEND, &MIC_ICON, button, false);
+            canvas.fill_rounded_rect(
+                send,
+                8.0,
+                self.color(palette.surface, palette.surface_alpha * 1.1),
+            );
+            self.draw_icon_sized(canvas, &SEND_ICON, send, 14.0, self.color(palette.faint, 0.9));
         }
     }
-    fn send_button(&self) -> Rect {
-        let c = self.composer;
-        let size = BUTTON;
-        let bottom = c.bottom - (36.0 - size) / 2.0;
-        Rect::new(c.right - 4.0 - size, bottom - size, c.right - 4.0, bottom)
+
+    fn tooltip_for_hover(&self) -> Option<(Rect, &'static str)> {
+        let id = self.hover?;
+        let (fold, pin, close) = header_buttons(self.view.can_fold);
+        match id {
+            ID_FOLD if self.view.can_fold => Some((fold?, "挂起为右侧气泡")),
+            ID_PIN => Some((pin, if self.view.pinned { "取消置顶" } else { "置顶窗口" })),
+            ID_CLOSE => Some((close, "关闭")),
+            ID_TTS => self
+                .on_screen(self.content.tts)
+                .map(|r| (r, if self.view.tts_playing { "停止朗读" } else { "朗读回答" })),
+            ID_COPY => self
+                .on_screen(self.content.copy)
+                .map(|r| (r, if self.copied { "已复制" } else { "复制全文" })),
+            ID_INSERT => self
+                .on_screen(self.content.insert)
+                .map(|r| (r, "插入到光标处")),
+            ID_REGENERATE => self
+                .on_screen(self.content.regenerate)
+                .map(|r| (r, "重新生成")),
+            ID_TOGGLE_SCREEN if self.show_composer_toggles() => Some((
+                self.toggle_screen_rect(),
+                if !self.view.vision_supported {
+                    "当前模型无视觉，自动回退文字上下文"
+                } else if self.view.has_screen {
+                    "看屏截图：已开启"
+                } else {
+                    "看屏截图：已关闭"
+                },
+            )),
+            ID_TOGGLE_WEB if self.show_composer_toggles() => Some((
+                self.toggle_web_rect(),
+                if !self.view.web_supported {
+                    "当前模型不支持联网"
+                } else if self.view.has_web {
+                    "联网搜索：已开启"
+                } else {
+                    "联网搜索：已关闭"
+                },
+            )),
+            ID_MIC if self.view.can_follow_up && self.voice.is_none() => Some((
+                self.mic_button(),
+                if self.view.streaming { "语音插话补充" } else { "语音追问" },
+            )),
+            ID_SEND if self.view.can_follow_up && self.voice.is_none() => Some((
+                self.send_button(),
+                if self.view.streaming { "插话补充" } else { "发送" },
+            )),
+            _ => None,
+        }
+    }
+
+    fn draw_tooltip<C: Canvas>(&self, canvas: &mut C) {
+        let Some((anchor, text)) = self.tooltip_for_hover() else {
+            return;
+        };
+        let style = paint::label_style(11.0, 400);
+        let tw = canvas
+            .text()
+            .layout(text, &style, 260.0, 22.0)
+            .map(|l| canvas.text().metrics(&l).width + 14.0)
+            .unwrap_or(72.0);
+        let th = 22.0;
+        let x = (center(anchor).x - tw * 0.5).clamp(8.0, WIDTH - tw - 8.0);
+        let y = if anchor.top > th + 10.0 {
+            anchor.top - th - 5.0
+        } else {
+            anchor.bottom + 5.0
+        };
+        let box_rect = Rect::new(x, y, x + tw, y + th);
+        canvas.fill_rounded_rect(box_rect, 6.0, Color::new(0.08, 0.09, 0.11, 0.92));
+        canvas.stroke_rounded_rect(
+            Rect::new(box_rect.left + 0.5, box_rect.top + 0.5, box_rect.right - 0.5, box_rect.bottom - 0.5),
+            5.5,
+            Color::new(1.0, 1.0, 1.0, 0.12),
+            Stroke::plain(1.0),
+        );
+        paint::label(
+            canvas,
+            text,
+            &style,
+            Rect::new(box_rect.left + 7.0, box_rect.top, box_rect.right - 7.0, box_rect.bottom),
+            Color::new(0.96, 0.97, 0.99, 0.96),
+        );
     }
 }
 
@@ -1029,10 +1468,12 @@ where
                 focus,
             } => {
                 let first = !self.visible;
+                let switched = self.view.session_id != view.session_id;
                 self.view = view;
                 self.copied = false;
-                if first {
+                if first || switched {
                     self.earlier_open = false;
+                    self.steps_open = false;
                     self.reasoning_open = false;
                     self.voice = None;
                     self.rich.clear_selection();
@@ -1061,6 +1502,15 @@ where
                 if view.text != self.view.text {
                     self.copied = false;
                 }
+                if view.session_id != self.view.session_id {
+                    self.earlier_open = false;
+                    self.steps_open = false;
+                    self.reasoning_open = false;
+                    self.voice = None;
+                    self.field.set_text("");
+                    self.rich.clear_selection();
+                    self.scroll = Scroll::default();
+                }
                 self.view = view;
             }
             Command::Voice {
@@ -1076,7 +1526,6 @@ where
             Command::Level(level) => {
                 self.levels.rotate_left(1);
                 self.levels[WAVE_BARS - 1] = wave_scale(level);
-                // 波形只改画面，不改尺寸。
                 return vec![WindowOp::Redraw];
             }
             Command::Paste(text) => {
@@ -1138,7 +1587,6 @@ where
             }
             UiInput::PointDrag { id, point } => match id {
                 ID_BODY => {
-                    // 拖到可视区外时跟着滚动。
                     if point.y < self.body.top {
                         self.scroll.scroll_by(point.y - self.body.top);
                     } else if point.y > self.body.bottom {
@@ -1205,7 +1653,6 @@ where
             return ops;
         }
         if !matches!(input, KeyInput::Down { .. }) {
-            // 打字回到输入框。
             self.area = Area::Field;
             self.rich.clear_selection();
         }
@@ -1230,7 +1677,6 @@ where
 
     fn window_event(&mut self, event: WindowEvent, cx: &Cx<'_, T>) -> Ops<AnswerAction> {
         match event {
-            // 自己改位置也会收到移动事件；只有拖动结束才改变放置方式。
             WindowEvent::Moved { .. } => Vec::new(),
             WindowEvent::SystemDragEnded { bounds } => {
                 self.x = bounds.x;
@@ -1272,7 +1718,7 @@ where
         ops
     }
     fn wants_frames(&self, _: Instant) -> bool {
-        self.transition.is_animating()
+        self.transition.is_animating() || (self.visible && self.view.streaming)
     }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if cx.dpi != 0 {
@@ -1284,28 +1730,80 @@ where
             alpha: self.transition.visual(),
         })
     }
-    fn draw<C: Canvas<Text = T>>(&self, canvas: &mut C, _: Instant) {
+    fn draw<C: Canvas<Text = T>>(&self, canvas: &mut C, now: Instant) {
         let palette = self.palette();
         let panel = Rect::new(0.0, 0.0, WIDTH, self.height);
-        canvas.fill_rounded_rect(panel, RADIUS, self.color(palette.panel, 1.0));
+        canvas.fill_rounded_rect(panel, RADIUS, self.color(palette.panel, palette.panel_alpha));
         canvas.stroke_rounded_rect(
             Rect::new(0.5, 0.5, WIDTH - 0.5, self.height - 0.5),
             RADIUS - 0.5,
             self.color(palette.border, palette.border_alpha),
             Stroke::plain(1.0),
         );
+
+        // 顶部状态点 + 简洁标题 + 激活上下文小图标（无横向分割线、无文字标签）。
+        let dot_pos = Point::new(PAD_X + 3.5, HEADER * 0.5);
+        let dot_color = if self.view.error.is_some() {
+            self.color(palette.err, 1.0)
+        } else if self.view.streaming {
+            let pulse = 0.55 + 0.45 * ((now.saturating_duration_since(self.epoch).as_secs_f32() * 3.5).sin() * 0.5 + 0.5);
+            self.color(palette.accent_text, pulse)
+        } else if !self.view.text.is_empty() {
+            self.color(palette.green, 0.92)
+        } else {
+            self.color(palette.faint, 0.7)
+        };
+        canvas.fill_circle(dot_pos, 3.5, dot_color);
+
+        let right_reserve = if self.view.can_fold { 104.0 } else { 76.0 };
+        let title_style = paint::label_style(13.0, 600);
+        let title_max_w = WIDTH - (PAD_X + 14.0) - right_reserve - 44.0;
+        let title_w = canvas
+            .text()
+            .layout(&self.view.label, &title_style, title_max_w, HEADER)
+            .map(|l| canvas.text().metrics(&l).width)
+            .unwrap_or(48.0)
+            .min(title_max_w);
         paint::label(
             canvas,
             &self.view.label,
-            &paint::label_style(CAPTION_SIZE, 400),
-            Rect::new(16.0, 0.0, WIDTH - 80.0, HEADER),
-            self.color(palette.accent_text, 1.0),
+            &title_style,
+            Rect::new(PAD_X + 14.0, 0.0, PAD_X + 14.0 + title_w + 4.0, HEADER),
+            self.color(palette.fg, 0.94),
         );
-        let (pin, close) = header_buttons();
+
+        // 标题右侧紧凑纯图标提示（已开启看屏 / 联网）。
+        let mut badge_x = PAD_X + 14.0 + title_w + 8.0;
+        if self.view.has_screen && self.view.vision_supported {
+            self.draw_icon_sized(
+                canvas,
+                &SCREEN_ICON,
+                Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
+                12.5,
+                self.color(palette.accent_text, 0.8),
+            );
+            badge_x += 18.0;
+        }
+        if self.view.has_web && self.view.web_supported {
+            self.draw_icon_sized(
+                canvas,
+                &GLOBE_ICON,
+                Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
+                12.5,
+                self.color(palette.accent_text, 0.8),
+            );
+        }
+
+        let (fold, pin, close) = header_buttons(self.view.can_fold);
+        if let Some(fold) = fold {
+            self.icon_button(canvas, ID_FOLD, &FOLD_ICON, fold, false);
+        }
         self.icon_button(canvas, ID_PIN, &PIN_ICON, pin, self.view.pinned);
         self.icon_button(canvas, ID_CLOSE, &CLOSE_ICON, close, false);
-        self.draw_body(canvas);
+
+        self.draw_body(canvas, now);
         self.draw_composer(canvas);
+        self.draw_tooltip(canvas);
     }
     fn hit(&self) -> HitMap {
         let mut map = HitMap::new(self.dpi);
@@ -1313,26 +1811,41 @@ where
             return map;
         }
         map.push(ID_DRAG, Rect::new(0.0, 0.0, WIDTH, HEADER), HitKind::Drag);
-        let (pin, close) = header_buttons();
+        let (fold, pin, close) = header_buttons(self.view.can_fold);
+        if let Some(fold) = fold {
+            map.push(ID_FOLD, fold, HitKind::Button);
+        }
         map.push(ID_PIN, pin, HitKind::Button);
         map.push(ID_CLOSE, close, HitKind::Button);
         map.push(ID_BODY, self.body, HitKind::Text);
         let content = &self.content;
         for (id, rect) in [
             (ID_EARLIER, content.earlier_row),
+            (ID_STEPS, content.steps_summary),
             (ID_REASONING, content.reasoning_row),
-            (ID_INSERT, content.insert),
+            (ID_TTS, content.tts),
             (ID_COPY, content.copy),
+            (ID_INSERT, content.insert),
             (ID_REGENERATE, content.regenerate),
         ] {
             if let Some(rect) = self.on_screen(rect) {
                 map.push(id, rect, HitKind::Button);
             }
         }
+        for (idx, (chip, _, _)) in content.citations.iter().enumerate() {
+            if let Some(rect) = self.on_screen(*chip) {
+                map.push(ID_CITATION_BASE + idx as u16, rect, HitKind::Button);
+            }
+        }
         if self.voice.is_some() {
             map.push(ID_STRIP, self.composer, HitKind::Button);
         } else if self.view.can_follow_up {
             map.push(ID_FIELD, self.composer, HitKind::Text);
+            if self.show_composer_toggles() {
+                map.push(ID_TOGGLE_SCREEN, self.toggle_screen_rect(), HitKind::Button);
+                map.push(ID_TOGGLE_WEB, self.toggle_web_rect(), HitKind::Button);
+            }
+            map.push(ID_MIC, self.mic_button(), HitKind::Button);
             map.push(ID_SEND, self.send_button(), HitKind::Button);
         }
         map.set_hover(self.hover);
@@ -1350,11 +1863,12 @@ where
     }
 }
 
-fn header_buttons() -> (Rect, Rect) {
+fn header_buttons(can_fold: bool) -> (Option<Rect>, Rect, Rect) {
     let top = (HEADER - BUTTON) / 2.0;
-    let close = Rect::new(WIDTH - 6.0 - BUTTON, top, WIDTH - 6.0, top + BUTTON);
+    let close = Rect::new(WIDTH - 8.0 - BUTTON, top, WIDTH - 8.0, top + BUTTON);
     let pin = moved(close, -BUTTON - 2.0, 0.0);
-    (pin, close)
+    let fold = can_fold.then(|| moved(pin, -BUTTON - 2.0, 0.0));
+    (fold, pin, close)
 }
 
 #[cfg(test)]
@@ -1375,10 +1889,15 @@ mod tests {
     }
     fn view(text: &str) -> AnswerView {
         AnswerView {
+            session_id: "s1".into(),
             label: "解释".into(),
             text: text.into(),
             hotkey: Some("右 Alt".into()),
             can_follow_up: true,
+            can_fold: true,
+            vision_supported: true,
+            web_supported: true,
+            tts_supported: true,
             ..AnswerView::default()
         }
     }
@@ -1428,7 +1947,10 @@ mod tests {
         let first = bounds(&ops).unwrap();
         assert_eq!((first.x, first.y, first.width), (300, 200, 520));
         assert!(ops.contains(&WindowOp::Focus));
-        let ops = model.apply(Command::Update(view(&"很长的回答。".repeat(400))), &cx(&FakeText));
+        let ops = model.apply(
+            Command::Update(view(&"很长的回答。".repeat(400))),
+            &cx(&FakeText),
+        );
         let grown = bounds(&ops).unwrap();
         assert_eq!((grown.y, grown.height), (200, MAX_HEIGHT as i32));
         assert!(model.scroll.overflows());
@@ -1450,7 +1972,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_sends_the_trimmed_prompt_and_clears_the_field_but_not_while_streaming() {
+    fn enter_sends_prompt_and_allows_mid_flight_steering_while_streaming() {
         let (mut model, _) = shown("答", (0, 0));
         key(&mut model, KeyInput::Text(" 再详细点 ".into()));
         assert_eq!(
@@ -1458,17 +1980,62 @@ mod tests {
             vec![AnswerAction::Send("再详细点".into())]
         );
         assert!(model.field.is_empty());
-        let mut streaming = view("");
+
         let mut no_context = view("答");
         no_context.can_follow_up = false;
         model.apply(Command::Update(no_context), &cx(&FakeText));
         key(&mut model, KeyInput::Text("译".into()));
         assert!(model.field.is_empty());
+
+        let mut streaming = view("");
         streaming.streaming = true;
         model.apply(Command::Update(streaming), &cx(&FakeText));
-        key(&mut model, KeyInput::Text("下一个".into()));
-        assert!(key(&mut model, down(Key::Enter, false)).is_empty());
-        assert_eq!(model.field.text(), "下一个");
+        key(&mut model, KeyInput::Text(" 只看前三条 ".into()));
+        assert_eq!(
+            key(&mut model, down(Key::Enter, false)),
+            vec![AnswerAction::Send("只看前三条".into())]
+        );
+        assert!(model.field.is_empty());
+    }
+
+    #[test]
+    fn fold_tts_screen_web_and_citation_clicks_emit_expected_actions() {
+        let mut v = view("参考文档内容");
+        v.citations = vec![Citation {
+            title: "DeepSeek Docs".into(),
+            host: "api-docs.deepseek.com".into(),
+            url: "https://api-docs.deepseek.com/".into(),
+        }];
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::Show {
+                view: v,
+                pointer: (100, 100),
+                work: WORK,
+                focus: true,
+            },
+            &cx(&FakeText),
+        );
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_FOLD), &cx(&FakeText))),
+            vec![AnswerAction::Fold]
+        );
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_TTS), &cx(&FakeText))),
+            vec![AnswerAction::ToggleTts]
+        );
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_TOGGLE_SCREEN), &cx(&FakeText))),
+            vec![AnswerAction::ToggleScreen]
+        );
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_TOGGLE_WEB), &cx(&FakeText))),
+            vec![AnswerAction::ToggleWeb]
+        );
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_CITATION_BASE), &cx(&FakeText))),
+            vec![AnswerAction::OpenLink("https://api-docs.deepseek.com/".into())]
+        );
     }
 
     #[test]
@@ -1482,7 +2049,10 @@ mod tests {
             },
             &cx(&FakeText),
         );
-        assert_eq!(key(&mut model, down(Key::Escape, false)), vec![AnswerAction::CancelVoice]);
+        assert_eq!(
+            key(&mut model, down(Key::Escape, false)),
+            vec![AnswerAction::CancelVoice]
+        );
         model.apply(
             Command::Voice {
                 active: false,
@@ -1491,19 +2061,59 @@ mod tests {
             },
             &cx(&FakeText),
         );
-        assert_eq!(key(&mut model, down(Key::Escape, false)), vec![AnswerAction::Close]);
+        assert_eq!(
+            key(&mut model, down(Key::Escape, false)),
+            vec![AnswerAction::Close]
+        );
     }
 
     #[test]
     fn copy_shortcut_takes_the_answer_selection_after_selecting_in_the_body() {
         let (mut model, _) = shown("可以复制的回答", (0, 0));
         let body = Point::new(PAD_X + 1.0, HEADER + 5.0);
-        model.input(UiInput::PointPress { id: ID_BODY, point: body }, &cx(&FakeText));
+        model.input(
+            UiInput::PointPress {
+                id: ID_BODY,
+                point: body,
+            },
+            &cx(&FakeText),
+        );
         key(&mut model, down(Key::Letter('A'), true));
         assert_eq!(
             key(&mut model, down(Key::Letter('C'), true)),
             vec![AnswerAction::Copy("可以复制的回答".into())]
         );
+    }
+
+    #[test]
+    fn full_featured_view_fits_inside_hit_map_without_panicking() {
+        let mut v = view("完整回答内容，带历史、步骤、思考、动作栏和 3 条来源。");
+        v.earlier = vec![Turn {
+            question: "第一轮".into(),
+            answer: "第一轮回答".into(),
+        }];
+        v.steps = vec![AnswerStep {
+            label: "联网检索与分析".into(),
+            state: StepState::Done,
+        }];
+        v.reasoning = "思考过程片段".into();
+        v.can_insert = true;
+        v.citations = vec![
+            Citation { title: "A".into(), host: "a.example.com".into(), url: "https://a.example.com".into() },
+            Citation { title: "B".into(), host: "b.example.com".into(), url: "https://b.example.com".into() },
+            Citation { title: "C".into(), host: "c.example.com".into(), url: "https://c.example.com".into() },
+        ];
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::Show {
+                view: v,
+                pointer: (100, 100),
+                work: WORK,
+                focus: true,
+            },
+            &cx(&FakeText),
+        );
+        let _map = OverlayModel::<FakeText>::hit(&model);
     }
 
     #[test]
@@ -1515,7 +2125,9 @@ mod tests {
         );
         key(&mut model, KeyInput::Text("问".into()));
         let caret = OverlayModel::<FakeText>::hit(&model).caret().unwrap();
-        assert!(model.field_text.contains(Point::new(caret.left, caret.top + 1.0)));
+        assert!(model
+            .field_text
+            .contains(Point::new(caret.left, caret.top + 1.0)));
         model.window_event(WindowEvent::Focus(false), &cx(&FakeText));
         assert_eq!(OverlayModel::<FakeText>::hit(&model).caret(), None);
     }

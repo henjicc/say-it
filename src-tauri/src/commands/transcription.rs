@@ -421,7 +421,13 @@ fn resolve_file_recognition_provider(
         )
     };
     let model_provider = crate::providers::registry::model_info(model)
-        .map(|model| model.provider_id.clone())
+        .map(|model| {
+            read_provider_settings(state)
+                .map(|settings| {
+                    crate::providers::resolve_catalog_provider_id(&settings, &model.provider_id)
+                })
+                .unwrap_or_else(|_| model.provider_id.clone())
+        })
         .or(plugin_model_provider);
     let provider_id = resolve_provider_id(state, "asr", model_provider)?;
     let profile = provider_profile_for_execution(state, &provider_id)?;

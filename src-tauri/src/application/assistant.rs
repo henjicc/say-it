@@ -361,6 +361,9 @@ pub(crate) fn request_shortcut(
                     follow_up: false,
                     intent: None,
                     screen: String::new(),
+                    session_id: None,
+                    history_id: None,
+                    history_allowed: true,
                 },
                 String::new(),
                 Some(error),
@@ -579,6 +582,10 @@ fn upgrade_unmodified_templates(
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AssistantPreferences {
@@ -594,6 +601,18 @@ pub(crate) struct AssistantPreferences {
     pub(crate) edit_selection: AssistantFeaturePreferences,
     #[serde(default = "default_ask_feature")]
     pub(crate) ask: AssistantFeaturePreferences,
+    /// 语音助手卡片失焦时自动折叠为右侧桌面挂起气泡，不中断后台回答。
+    #[serde(default = "default_true")]
+    pub(crate) auto_fold_bubble: bool,
+    /// 语音助手提问时默认启用联网搜索与网页读取（翻译与选区编辑默认关闭）。
+    #[serde(default = "default_true")]
+    pub(crate) web_search_enabled: bool,
+    /// 语音助手提问时默认捕获前台窗口截图交给多模态视觉模型（无视觉能力时自动回退文字上下文）。
+    #[serde(default = "default_true")]
+    pub(crate) screen_vision_enabled: bool,
+    /// 语音助手回答完成后自动语音播报（需所选供应商具备 TTS 能力）。
+    #[serde(default)]
+    pub(crate) auto_speak_answer: bool,
 }
 
 impl Default for AssistantPreferences {
@@ -605,8 +624,124 @@ impl Default for AssistantPreferences {
             translate_speech: default_translate_feature(),
             edit_selection: default_edit_feature(),
             ask: default_ask_feature(),
+            auto_fold_bubble: true,
+            web_search_enabled: true,
+            screen_vision_enabled: true,
+            auto_speak_answer: false,
         }
     }
+}
+
+/// 按能力分类解析语音助手当前可用能力（与厂商解耦；DeepSeek 自动点亮全套能力，其余厂商按实际支持情况自动降级）。
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AssistantCapabilities {
+    pub(crate) provider_id: String,
+    pub(crate) provider_name: String,
+    pub(crate) provider_kind: String,
+    pub(crate) model_name: String,
+    pub(crate) is_deepseek: bool,
+    pub(crate) llm_ready: bool,
+    pub(crate) reasoning: bool,
+    pub(crate) web_search: bool,
+    pub(crate) vision: bool,
+    pub(crate) tts: bool,
+    pub(crate) vision_fallback: String,
+}
+
+pub(crate) fn resolve_assistant_capabilities(
+    state: &RuntimeState,
+    provider_id: Option<&str>,
+    model_override: Option<&str>,
+) -> AssistantCapabilities {
+    let Some(profile) = crate::application::smart_text::resolve_llm_profile_for_assistant(
+        state,
+        provider_id,
+        model_override,
+    ) else {
+        return AssistantCapabilities {
+            vision_fallback: "本地文字与 OCR 上下文".into(),
+            ..Default::default()
+        };
+    };
+    let model_name = profile
+        .config
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let lower_model = model_name.to_lowercase();
+    let key_field = crate::providers::llm_api_key_field(&profile);
+    let has_key = profile
+        .config
+        .get(&key_field)
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    // 复用共享适配器映射（兼容内置 sdk:bailian / sdk:volcengine 与 llm:* 供应商）。
+    let adapter = crate::providers::llm_adapter(&profile).unwrap_or("");
+    let is_deepseek = adapter == "deepseek";
+    let reasoning = matches!(
+        adapter,
+        "deepseek" | "openai" | "anthropic" | "gemini" | "bailian" | "volcengine" | "kimi" | "bigmodel"
+    );
+    // 与 SDK WEB_SEARCH_RULES 对齐（gemini 当前走 OpenAI 兼容端点，不挂载原生 web_search）。
+    let web_search = matches!(
+        adapter,
+        "deepseek" | "openai" | "bailian" | "volcengine" | "kimi" | "bigmodel"
+    );
+    let vision = if is_deepseek {
+        lower_model.contains("flash")
+    } else {
+        lower_model.contains("gpt-4o")
+            || lower_model.contains("gpt-5")
+            || lower_model.contains("claude")
+            || lower_model.contains("gemini")
+            || lower_model.contains("glm-5v")
+            || lower_model.contains("vl")
+    };
+    let tts = crate::application::assistant_tts::resolve_tts_backend(&profile).is_some();
+    AssistantCapabilities {
+        provider_id: profile.id,
+        provider_name: profile.display_name,
+        provider_kind: profile.kind,
+        model_name,
+        is_deepseek,
+        llm_ready: has_key,
+        reasoning,
+        web_search,
+        vision,
+        tts,
+        vision_fallback: "本地文字与 OCR 上下文".into(),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn get_assistant_capabilities(
+    provider_id: Option<String>,
+    model: Option<String>,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<AssistantCapabilities, String> {
+    let prefs = preferences_from_value(
+        &state
+            .app_settings
+            .lock()
+            .map_err(|_| "应用配置锁失败")?
+            .assistant_prefs,
+    )?;
+    let pid = provider_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(prefs.ask.llm_provider_id.as_str());
+    let mdl = model
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(prefs.ask.llm_model.as_str());
+    Ok(resolve_assistant_capabilities(
+        &state,
+        Some(pid),
+        Some(mdl),
+    ))
 }
 
 #[tauri::command]
@@ -743,7 +878,7 @@ fn validate_feature(feature: &AssistantFeaturePreferences, label: &str) -> Resul
 fn validate_preferences(prefs: &AssistantPreferences) -> Result<(), String> {
     validate_feature(&prefs.translate_speech, "翻译输入")?;
     validate_feature(&prefs.edit_selection, "选区编辑")?;
-    validate_feature(&prefs.ask, "语音问答")?;
+    validate_feature(&prefs.ask, "语音助手")?;
     Ok(())
 }
 
@@ -808,8 +943,14 @@ pub(crate) struct AssistantRequest {
     pub(crate) follow_up: bool,
     /// 由听写意图分派而来时的意图；回答窗据此显示任务名（选区翻译走的也是选区编辑）。
     pub(crate) intent: Option<crate::providers::local_llm::Intent>,
-    /// 开了动态上下文时，语音问答说话期间屏幕上的内容和用户的操作；说完话才填上。
+    /// 开了动态上下文时，语音助手说话期间屏幕上的内容和用户的操作；说完话才填上。
     pub(crate) screen: String,
+    /// 语音追问/插话绑定的目标会话 ID，防止失焦折叠或切换气泡导致投递错会话。
+    pub(crate) session_id: Option<String>,
+    /// 听写阶段已落盘的历史记录 ID（脱离式异步问答完成或失败时原位更新，不产生重复记录）。
+    pub(crate) history_id: Option<String>,
+    /// 是否允许写入历史记录（敏感输入框为 false，后台任务必须遵守）。
+    pub(crate) history_allowed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -825,6 +966,49 @@ pub(crate) struct AssistantAnswer {
     pub(crate) pinned: bool,
 }
 
+const MAX_ASSISTANT_SESSIONS: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionStatus {
+    Idle,
+    Running,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct AssistantSession {
+    id: String,
+    title: String,
+    request: AssistantRequest,
+    capabilities: AssistantCapabilities,
+    status: SessionStatus,
+    steps: Vec<sayit_overlay_core::answer::AnswerStep>,
+    steers: Vec<String>,
+    has_screen: bool,
+    has_web: bool,
+    screenshot_data_url: Option<String>,
+    turns: VecDeque<crate::application::smart_text::PromptConversationTurn>,
+    original_question: String,
+    last_prior_turns: Vec<crate::application::smart_text::PromptConversationTurn>,
+    question: Option<String>,
+    reasoning: String,
+    text: String,
+    citations: Vec<sayit_overlay_core::answer::Citation>,
+    error: Option<String>,
+    unread: bool,
+    pinned: bool,
+    can_insert: bool,
+    tts_playing: bool,
+    is_blank: bool,
+    history_id: Option<String>,
+    history_allowed: bool,
+    generation_seq: u64,
+    tts_seq: u64,
+    generation: Option<CancellationToken>,
+    tts_cancellation: Option<CancellationToken>,
+}
+
 #[derive(Default)]
 pub(crate) struct AssistantRuntime {
     answer: Mutex<AssistantAnswer>,
@@ -838,6 +1022,10 @@ pub(crate) struct AssistantRuntime {
     question: Mutex<Option<String>>,
     /// 最近一次发布回答所属的请求；置顶变化时据此重建回答窗快照。
     answer_request: Mutex<Option<AssistantRequest>>,
+    /// 语音助手多会话栈（支持多气泡并发运行、挂起与中途插话）。
+    sessions: Mutex<Vec<AssistantSession>>,
+    /// 当前在回答窗展开显示的会话 ID；为 `None` 时表示全部折叠挂起在右侧气泡栏。
+    expanded_session_id: Mutex<Option<String>>,
 }
 
 /// 最近一次输入到其他应用的文字。没有选区时，「选区编辑」改的就是它。
@@ -947,6 +1135,8 @@ pub(crate) struct ProcessedAssistant {
     pub(crate) reasoning: String,
     pub(crate) should_inject: bool,
     pub(crate) show_answer: bool,
+    /// 为 true 时表示任务已交给独立后台气泡异步执行，听写会话可立即回到空闲态。
+    pub(crate) detached: bool,
 }
 
 pub(crate) async fn capture_selection_internal(
@@ -1122,6 +1312,9 @@ pub(crate) async fn dispatch_intent(
         follow_up: false,
         intent: Some(intent),
         screen: String::new(),
+        session_id: None,
+        history_id: None,
+        history_allowed: true,
     };
     if selection_cut && action == AssistantAction::EditSelection {
         return Some((request, Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into())));
@@ -1148,6 +1341,7 @@ pub(crate) async fn dispatch_intent(
             reasoning: String::new(),
             should_inject,
             show_answer: !should_inject,
+            detached: false,
         }),
     ))
 }
@@ -1255,6 +1449,9 @@ async fn assistant_start_for_target(
             follow_up: false,
             intent: None,
             screen: String::new(),
+            session_id: None,
+            history_id: None,
+            history_allowed: true,
         },
     )
     .await
@@ -1465,6 +1662,7 @@ async fn process_request(
                 reasoning: String::new(),
                 should_inject: true,
                 show_answer: false,
+                detached: false,
             })
         }
         AssistantAction::EditSelection => {
@@ -1501,51 +1699,68 @@ async fn process_request(
                 reasoning: String::new(),
                 should_inject: verified,
                 show_answer: !verified,
+                detached: false,
             })
         }
         AssistantAction::Ask => {
-            let context = request
-                .selection
-                .as_ref()
-                .map(|selection| selection.text.as_str())
-                .unwrap_or("");
-            let app_name = request
-                .selection
-                .as_ref()
-                .map(|selection| selection.app_name.as_str())
-                .unwrap_or("");
-            let prior_turns = conversation_turns(state, request);
-            let cancellation = state.assistant_runtime.begin_generation();
-            // 问答一定显示在回答窗：发出请求就弹窗显示「正在生成」，首字到了接着流式显示。
-            publish_answer_progress(app, request, String::new(), String::new());
-            let (output, reasoning, user_payload) = process_ask_action(
-                app,
-                state,
-                context,
-                spoken_text,
-                app_name,
-                &prefs,
-                request,
-                &prior_turns,
-                cancellation.clone(),
-            )
-            .await?;
-            if cancellation.is_cancelled() {
-                return Err("大语言模型请求已取消".into());
+            let prompt = spoken_text.trim().to_string();
+            if prompt.is_empty() {
+                return Err("没有识别到语音指令".into());
             }
-            remember_conversation_turn(
-                state,
-                request,
-                spoken_text,
-                user_payload,
-                output.clone(),
-                prior_turns,
-            );
+            if request.follow_up {
+                launch_continue_or_steer(app.clone(), request.session_id.clone(), prompt)?;
+            } else {
+                // 在弹出并聚焦回答窗之前先捕获前台目标窗口截图：确保焦点仍在原窗口（密码框拦截有效）且不会把自家浮窗拍进截图。
+                let selection_secure = request.selection.as_ref().is_some_and(|s| s.secure);
+                let caps = resolve_assistant_capabilities(
+                    state,
+                    Some(&prefs.ask.llm_provider_id),
+                    Some(&prefs.ask.llm_model),
+                );
+                let pre_captured_screenshot = if prefs.screen_vision_enabled
+                    && caps.vision
+                    && !selection_secure
+                {
+                    if let Some(target) = request.target.filter(|t| t.process_id != std::process::id()) {
+                        let blocked_apps: Vec<String> = state
+                            .app_settings
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.dictation_prefs.get("activeAppContextBlockedApps").cloned())
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        tokio::task::spawn_blocking(move || {
+                            crate::active_app_context::capture_window_screenshot_data_url(
+                                target,
+                                &blocked_apps,
+                                1280,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .and_then(|res| res.ok())
+                        .flatten()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                launch_new_ask_session(
+                    app.clone(),
+                    request.clone(),
+                    prompt,
+                    prefs,
+                    caps,
+                    pre_captured_screenshot,
+                )?;
+            }
             Ok(ProcessedAssistant {
-                output,
-                reasoning,
+                output: String::new(),
+                reasoning: String::new(),
                 should_inject: false,
-                show_answer: true,
+                show_answer: false,
+                detached: true,
             })
         }
     }
@@ -1601,10 +1816,10 @@ fn assistant_system_prompt(action: AssistantAction, task_prompt: &str) -> String
         }
         AssistantAction::Ask => {
             r#"本次 action 是 ask：
-- spokenInstruction 是需要直接回答的问题。selectedText 非空时，它只是可选上下文，不是待编辑文本。
-- 问题明确指向“这段文字、上文、选中内容”等时，以 selectedText 为主要证据；问题与选区无关时，不要强行引用选区。
-- 没有选区时正常回答一般问题。信息不足、时效性强或无法可靠确认时，明确说明边界，不编造事实或来源。
-  - 默认使用与问题相同的语言，可使用安全、简洁的 Markdown。
+- spokenInstruction 是需要直接回答的问题。selectedText 非空时，它只是可选上下文，不是待编辑文本；如附带窗口截图，请结合屏幕画面直接回答。
+- 问题明确指向“这段文字、上文、选中内容、屏幕上”等时，以 selectedText 和截图为主要证据；问题与选区无关时，不要强行引用选区。
+- 没有选区时正常回答一般问题。若已启用联网搜索或网页读取工具，请优先基于真实检索结果作答，并尽量用标准 Markdown 链接 `[标题](https://...)` 标明真实来源；切勿伪造未访问的链接或事实。
+- 默认使用与问题相同的语言，可使用安全、简洁的 Markdown。
 - 只返回面向用户的最终回答正文，不要返回 JSON、intent 字段、代码围栏或额外前后缀；思考片段由应用单独展示，不要把思考标签混入正文。"#
         }
         AssistantAction::TranslateSpeech => {
@@ -1842,23 +2057,92 @@ fn parse_assistant_answer_output(raw: &str) -> Result<String, String> {
         .unwrap_or_else(|_| trimmed.to_string()))
 }
 
-async fn process_ask_action(
-    app: &AppHandle,
-    state: &RuntimeState,
+fn short_session_title(text: &str) -> String {
+    let cleaned: String = text
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(18)
+        .collect();
+    if cleaned.is_empty() {
+        "语音助手".into()
+    } else if text.trim().chars().count() > 18 {
+        format!("{cleaned}…")
+    } else {
+        cleaned
+    }
+}
+
+/// 提取原文中出现的 http/https 链接，放到 JSON 之外供 `deepseek_read_url` 稳定识别。
+fn extract_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for token in text.split(|c: char| {
+        c.is_whitespace() || !c.is_ascii() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';')
+    }) {
+        let cleaned = token.trim_end_matches('.');
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+            && url::Url::parse(cleaned).is_ok()
+            && !urls.iter().any(|u| u == cleaned)
+        {
+            urls.push(cleaned.to_string());
+        }
+    }
+    urls
+}
+
+/// 从 Markdown 回答里解析 `[标题](https://...)` 引用来源，去重并提取域名供动作栏芯片展示。
+fn extract_citations(markdown: &str) -> Vec<sayit_overlay_core::answer::Citation> {
+    let mut citations = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut rest = markdown;
+    while let Some(open_bracket) = rest.find('[') {
+        rest = &rest[open_bracket + 1..];
+        let Some(close_bracket) = rest.find("](") else {
+            break;
+        };
+        let title = rest[..close_bracket].trim();
+        let after = &rest[close_bracket + 2..];
+        let Some(close_paren) = after.find(')') else {
+            break;
+        };
+        let raw_url = after[..close_paren].trim();
+        rest = &after[close_paren + 1..];
+        if !(raw_url.starts_with("https://") || raw_url.starts_with("http://")) {
+            continue;
+        }
+        if !seen_urls.insert(raw_url.to_string()) {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(raw_url) else {
+            continue;
+        };
+        let host = parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches("www.")
+            .to_string();
+        citations.push(sayit_overlay_core::answer::Citation {
+            title: if title.is_empty() { host.clone() } else { title.to_string() },
+            host,
+            url: raw_url.to_string(),
+        });
+        if citations.len() >= 6 {
+            break;
+        }
+    }
+    citations
+}
+
+fn build_ask_user_payload(
     selected_text: &str,
     spoken_text: &str,
     app_name: &str,
     prefs: &AssistantPreferences,
-    request: &AssistantRequest,
-    history: &[crate::application::smart_text::PromptConversationTurn],
-    cancellation: CancellationToken,
-) -> Result<(String, String, String), String> {
-    if spoken_text.trim().is_empty() {
-        return Err("没有识别到语音指令".into());
-    }
-    let feature = feature_preferences(prefs, AssistantAction::Ask);
-    let selected_template = active_template(feature, "ask")?;
-    let corrections = String::new();
+    screen_text: &str,
+) -> Result<String, String> {
     let mut payload = serde_json::json!({
         "action": AssistantAction::Ask.task_kind(),
         "selectedText": selected_text,
@@ -1866,21 +2150,616 @@ async fn process_ask_action(
         "sourceApplication": app_name,
         "sourceLanguage": prefs.source_language,
         "targetLanguage": prefs.target_language,
-        "confirmedCorrections": corrections,
+        "confirmedCorrections": "",
     });
-    if !request.screen.is_empty() {
-        payload["screenContext"] = serde_json::Value::String(request.screen.clone());
+    if !screen_text.is_empty() {
+        payload["screenContext"] = serde_json::Value::String(screen_text.to_string());
     }
-    let user_payload = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
-    let (raw, reasoning) = crate::application::smart_text::process_prompt_stream(
-        state,
+    let mut user_payload = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
+    let mut urls = extract_urls(spoken_text);
+    for url in extract_urls(selected_text) {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    if !urls.is_empty() {
+        user_payload.push_str("\n\n相关链接：\n");
+        user_payload.push_str(&urls.join("\n"));
+    }
+    Ok(user_payload)
+}
+
+fn hotkey_for_state(state: &RuntimeState) -> Option<String> {
+    state.dictation.lock().ok().and_then(|settings| {
+        crate::desktop::native_answer::hotkey_label(
+            &settings.key_code,
+            settings.ctrl,
+            settings.alt,
+            settings.shift,
+            settings.meta,
+            settings.caps_lock,
+        )
+    })
+}
+
+fn current_assistant_prefs(state: &RuntimeState) -> Result<AssistantPreferences, String> {
+    preferences_from_value(
+        &state
+            .app_settings
+            .lock()
+            .map_err(|_| "应用配置锁失败")?
+            .assistant_prefs,
+    )
+}
+
+fn session_to_answer_view(
+    state: &RuntimeState,
+    session: &AssistantSession,
+) -> sayit_overlay_core::answer::AnswerView {
+    use sayit_overlay_core::answer::{AnswerView, Turn};
+    let caps = &session.capabilities;
+    let mut earlier: Vec<Turn> = session
+        .turns
+        .iter()
+        .map(|turn| Turn {
+            question: spoken_instruction(&turn.user),
+            answer: turn.assistant.clone(),
+        })
+        .collect();
+    if earlier
+        .last()
+        .is_some_and(|turn| !session.text.is_empty() && turn.answer == session.text)
+    {
+        earlier.pop();
+    }
+    AnswerView {
+        session_id: session.id.clone(),
+        label: session.title.clone(),
+        earlier,
+        question: session.question.clone(),
+        text: session.text.clone(),
+        reasoning: session.reasoning.clone(),
+        error: session.error.clone(),
+        streaming: session.status == SessionStatus::Running,
+        can_insert: session.can_insert && session.request.target.is_some(),
+        pinned: session.pinned,
+        can_follow_up: true,
+        hotkey: hotkey_for_state(state),
+        steps: session.steps.clone(),
+        citations: session.citations.clone(),
+        has_screen: session.has_screen,
+        has_web: session.has_web,
+        vision_supported: caps.vision,
+        web_supported: caps.web_search,
+        tts_supported: caps.tts,
+        tts_playing: session.tts_playing,
+        can_fold: true,
+        is_blank: session.is_blank,
+    }
+}
+
+fn sync_dock(app: &AppHandle) {
+    use sayit_overlay_core::assistant_dock::{DockBubble, DockStatus};
+    let state = app.state::<RuntimeState>();
+    let expanded = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let bubbles: Vec<DockBubble> = state
+        .assistant_runtime
+        .sessions
+        .lock()
+        .ok()
+        .map(|sessions| {
+            sessions
+                .iter()
+                .map(|s| {
+                    let active_step = s
+                        .steps
+                        .iter()
+                        .rev()
+                        .find(|st| st.state == sayit_overlay_core::answer::StepState::Active)
+                        .or_else(|| s.steps.last())
+                        .map(|st| st.label.clone())
+                        .unwrap_or_else(|| "处理中…".into());
+                    DockBubble {
+                        id: s.id.clone(),
+                        title: s.title.clone(),
+                        step: active_step,
+                        status: match s.status {
+                            SessionStatus::Idle => DockStatus::Idle,
+                            SessionStatus::Running => DockStatus::Running,
+                            SessionStatus::Done => DockStatus::Done,
+                            SessionStatus::Error => DockStatus::Error,
+                        },
+                        unread: s.unread,
+                        expanded: expanded.as_deref() == Some(s.id.as_str()),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::desktop::native_answer::native_assistant_dock_sync(app, bubbles);
+}
+
+fn sync_expanded_session_view(
+    app: &AppHandle,
+    show_if_hidden: bool,
+    focus: bool,
+    sync_dock_too: bool,
+) {
+    let state = app.state::<RuntimeState>();
+    let expanded_id = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let Some(session_id) = expanded_id else {
+        if sync_dock_too {
+            sync_dock(app);
+        }
+        return;
+    };
+    let session = state
+        .assistant_runtime
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| sessions.iter().find(|s| s.id == session_id).cloned());
+    let Some(session) = session else {
+        if sync_dock_too {
+            sync_dock(app);
+        }
+        return;
+    };
+    let answer = AssistantAnswer {
+        action: Some(AssistantAction::Ask),
+        text: session.text.clone(),
+        reasoning: session.reasoning.clone(),
+        source_text: session
+            .request
+            .selection
+            .as_ref()
+            .map(|s| s.text.clone())
+            .unwrap_or_default(),
+        error: session.error.clone(),
+        can_insert: session.can_insert && session.request.target.is_some(),
+        streaming: session.status == SessionStatus::Running,
+        pinned: session.pinned,
+    };
+    if let Ok(mut current) = state.assistant_runtime.answer.lock() {
+        *current = answer.clone();
+    }
+    if let Ok(mut target) = state.assistant_runtime.answer_target.lock() {
+        *target = session.request.target;
+    }
+    if let Ok(mut req) = state.assistant_runtime.answer_request.lock() {
+        *req = Some(session.request.clone());
+    }
+    state
+        .assistant_runtime
+        .pinned
+        .store(session.pinned, Ordering::Release);
+
+    if crate::desktop::native_answer::native_answer_enabled() {
+        crate::desktop::native_test::end();
+        let view = session_to_answer_view(&state, &session);
+        if crate::desktop::native_answer::native_answer_visible() {
+            crate::desktop::native_answer::native_answer_update(view);
+        } else if show_if_hidden {
+            crate::desktop::native_answer::native_answer_show(app, view, focus);
+        }
+    } else if show_if_hidden {
+        let _ = ensure_answer_window(app);
+        if let Some(window) = app.get_webview_window(ANSWER_WINDOW_LABEL) {
+            let _ = window.show();
+            if focus {
+                let _ = window.set_focus();
+            }
+            let _ = window.emit(ANSWER_EVENT, answer);
+        }
+    } else if let Some(window) = app.get_webview_window(ANSWER_WINDOW_LABEL) {
+        let _ = window.emit(ANSWER_EVENT, answer);
+    }
+    if sync_dock_too {
+        sync_dock(app);
+    }
+}
+
+fn evict_session_if_full(sessions: &mut Vec<AssistantSession>) {
+    while sessions.len() >= MAX_ASSISTANT_SESSIONS {
+        let idx = sessions
+            .iter()
+            .position(|s| s.status != SessionStatus::Running)
+            .unwrap_or(0);
+        let removed = sessions.remove(idx);
+        if let Some(tok) = removed.generation {
+            tok.cancel();
+        }
+        if let Some(tok) = removed.tts_cancellation {
+            tok.cancel();
+        }
+    }
+}
+
+fn launch_new_ask_session(
+    app: AppHandle,
+    mut request: AssistantRequest,
+    spoken_text: String,
+    prefs: AssistantPreferences,
+    caps: AssistantCapabilities,
+    pre_captured_screenshot: Option<String>,
+) -> Result<(), String> {
+    use sayit_overlay_core::answer::{AnswerStep, StepState};
+    let state = app.state::<RuntimeState>();
+    request.follow_up = false;
+    let session_id = format!("ask-{}", uuid::Uuid::new_v4().simple());
+    let selection_secure = request.selection.as_ref().is_some_and(|s| s.secure);
+    let has_screen = prefs.screen_vision_enabled && request.target.is_some() && !selection_secure;
+    let has_web = prefs.web_search_enabled && caps.web_search;
+    let cancellation = CancellationToken::new();
+    let mut steps = Vec::new();
+    if pre_captured_screenshot.is_some() {
+        steps.push(AnswerStep {
+            label: "已捕获窗口画面".into(),
+            state: StepState::Done,
+        });
+    } else if has_screen && caps.vision {
+        steps.push(AnswerStep {
+            label: "已改用文字上下文".into(),
+            state: StepState::Done,
+        });
+    }
+    steps.push(AnswerStep {
+        label: if has_web {
+            "联网检索与分析".into()
+        } else {
+            "深度思考分析".into()
+        },
+        state: StepState::Active,
+    });
+    let history_id = request.history_id.clone();
+    let history_allowed = request.history_allowed && !selection_secure;
+    let session = AssistantSession {
+        id: session_id.clone(),
+        title: short_session_title(&spoken_text),
+        request,
+        capabilities: caps,
+        status: SessionStatus::Running,
+        steps,
+        steers: Vec::new(),
+        has_screen,
+        has_web,
+        screenshot_data_url: pre_captured_screenshot,
+        turns: VecDeque::new(),
+        original_question: spoken_text.clone(),
+        last_prior_turns: Vec::new(),
+        question: Some(spoken_text.clone()),
+        reasoning: String::new(),
+        text: String::new(),
+        citations: Vec::new(),
+        error: None,
+        unread: false,
+        pinned: false,
+        can_insert: false,
+        tts_playing: false,
+        is_blank: false,
+        history_id,
+        history_allowed,
+        generation_seq: 1,
+        tts_seq: 0,
+        generation: Some(cancellation.clone()),
+        tts_cancellation: None,
+    };
+    {
+        let mut sessions = state
+            .assistant_runtime
+            .sessions
+            .lock()
+            .map_err(|_| "语音助手会话锁失败")?;
+        evict_session_if_full(&mut sessions);
+        sessions.push(session);
+    }
+    if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
+        *expanded = Some(session_id.clone());
+    }
+    sync_expanded_session_view(&app, true, true, true);
+    spawn_ask_session_task(app, session_id, 1, spoken_text, Vec::new(), cancellation, false);
+    Ok(())
+}
+
+/// 对目标（或当前展开的）语音助手会话进行：空白首次提问 / 运行中中途插话补充 / 完成后多轮追问。
+fn launch_continue_or_steer(
+    app: AppHandle,
+    target_session_id: Option<String>,
+    prompt: String,
+) -> Result<(), String> {
+    use sayit_overlay_core::answer::{AnswerStep, StepState};
+    let state = app.state::<RuntimeState>();
+    let session_id = match target_session_id {
+        Some(id) if !id.trim().is_empty() => id,
+        _ => state
+            .assistant_runtime
+            .expanded_session_id
+            .lock()
+            .map_err(|_| "语音助手会话锁失败")?
+            .clone()
+            .ok_or_else(|| "当前没有展开的语音助手会话".to_string())?,
+    };
+    let prefs = current_assistant_prefs(&state).unwrap_or_default();
+    let fresh_caps = resolve_assistant_capabilities(
+        &state,
+        Some(&prefs.ask.llm_provider_id),
+        Some(&prefs.ask.llm_model),
+    );
+    let (seq, merged_prompt, prior_turns, cancellation, needs_capture) = {
+        let mut sessions = state
+            .assistant_runtime
+            .sessions
+            .lock()
+            .map_err(|_| "语音助手会话锁失败")?;
+        let Some(session) = sessions.iter_mut().find(|s| s.id == session_id) else {
+            return Err("当前语音助手会话已关闭".into());
+        };
+        session.capabilities = fresh_caps;
+        if let Some(tts) = session.tts_cancellation.take() {
+            tts.cancel();
+            session.tts_seq = session.tts_seq.wrapping_add(1);
+            session.tts_playing = false;
+        }
+        let next_cancel = CancellationToken::new();
+        session.generation_seq = session.generation_seq.wrapping_add(1);
+        let seq = session.generation_seq;
+        let selection_secure = session.request.selection.as_ref().is_some_and(|s| s.secure);
+        let want_capture =
+            session.has_screen && session.capabilities.vision && !selection_secure && session.screenshot_data_url.is_none();
+
+        if session.is_blank {
+            session.is_blank = false;
+            session.title = short_session_title(&prompt);
+            session.original_question = prompt.clone();
+            session.question = Some(prompt.clone());
+            session.steers.clear();
+            session.status = SessionStatus::Running;
+            session.error = None;
+            session.text.clear();
+            session.reasoning.clear();
+            session.citations.clear();
+            session.steps = vec![AnswerStep {
+                label: if session.has_web && session.capabilities.web_search {
+                    "联网检索与分析".into()
+                } else {
+                    "深度思考分析".into()
+                },
+                state: StepState::Active,
+            }];
+            session.generation = Some(next_cancel.clone());
+            (seq, prompt, Vec::new(), next_cancel, want_capture)
+        } else if session.status == SessionStatus::Running {
+            // 中途插话补充：取消当前旧流，复用已捕获的截图和选区，合并指令立刻重生！
+            if let Some(old) = session.generation.replace(next_cancel.clone()) {
+                old.cancel();
+            }
+            session.steers.push(prompt.clone());
+            for step in &mut session.steps {
+                if step.state == StepState::Active {
+                    step.state = StepState::Done;
+                }
+            }
+            let preview: String = prompt.chars().take(16).collect();
+            session.steps.push(AnswerStep {
+                label: format!("已融入补充：{preview}"),
+                state: StepState::Done,
+            });
+            session.steps.push(AnswerStep {
+                label: "复用上下文重新生成".into(),
+                state: StepState::Active,
+            });
+            session.text.clear();
+            session.reasoning.clear();
+            session.citations.clear();
+            session.error = None;
+            let mut merged = session.original_question.clone();
+            merged.push_str("\n\n用户中途补充要求（请直接融入本次回答）：\n");
+            for item in &session.steers {
+                merged.push_str("- ");
+                merged.push_str(item);
+                merged.push('\n');
+            }
+            session.question = Some(format!("{}（补充：{preview}）", session.original_question));
+            let prior = session.last_prior_turns.clone();
+            (seq, merged, prior, next_cancel, want_capture)
+        } else {
+            // 正常多轮追问。
+            if let Some(old) = session.generation.replace(next_cancel.clone()) {
+                old.cancel();
+            }
+            let prior = Vec::from(session.turns.clone());
+            session.last_prior_turns = prior.clone();
+            session.original_question = prompt.clone();
+            session.question = Some(prompt.clone());
+            session.steers.clear();
+            session.status = SessionStatus::Running;
+            session.text.clear();
+            session.reasoning.clear();
+            session.citations.clear();
+            session.error = None;
+            session.can_insert = false;
+            session.history_id = None;
+            session.steps = vec![AnswerStep {
+                label: if session.has_web && session.capabilities.web_search {
+                    "联网检索与追问分析".into()
+                } else {
+                    "思考并组织追问回答".into()
+                },
+                state: StepState::Active,
+            }];
+            (seq, prompt, prior, next_cancel, want_capture)
+        }
+    };
+    sync_expanded_session_view(&app, false, false, true);
+    spawn_ask_session_task(
+        app,
+        session_id,
+        seq,
+        merged_prompt,
+        prior_turns,
+        cancellation,
+        needs_capture,
+    );
+    Ok(())
+}
+
+fn spawn_ask_session_task(
+    app: AppHandle,
+    session_id: String,
+    generation_seq: u64,
+    spoken_text: String,
+    prior_turns: Vec<crate::application::smart_text::PromptConversationTurn>,
+    cancellation: CancellationToken,
+    allow_capture_screen: bool,
+) {
+    tauri::async_runtime::spawn(async move {
+        run_ask_session_task(
+            app,
+            session_id,
+            generation_seq,
+            spoken_text,
+            prior_turns,
+            cancellation,
+            allow_capture_screen,
+        )
+        .await;
+    });
+}
+
+async fn run_ask_session_task(
+    app: AppHandle,
+    session_id: String,
+    generation_seq: u64,
+    spoken_text: String,
+    prior_turns: Vec<crate::application::smart_text::PromptConversationTurn>,
+    cancellation: CancellationToken,
+    allow_capture_screen: bool,
+) {
+    use sayit_overlay_core::answer::{AnswerStep, StepState};
+    let state = app.state::<RuntimeState>();
+    let prefs = match current_assistant_prefs(&state) {
+        Ok(p) => p,
+        Err(error) => {
+            finish_session_error(&app, &session_id, generation_seq, &cancellation, error);
+            return;
+        }
+    };
+    let (request, caps, has_screen, has_web, mut screenshot_data_url, history_id, history_allowed) = {
+        let Ok(sessions) = state.assistant_runtime.sessions.lock() else {
+            return;
+        };
+        let Some(s) = sessions.iter().find(|s| s.id == session_id) else {
+            return;
+        };
+        if s.generation_seq != generation_seq || cancellation.is_cancelled() {
+            return;
+        }
+        (
+            s.request.clone(),
+            s.capabilities.clone(),
+            s.has_screen,
+            s.has_web,
+            s.screenshot_data_url.clone(),
+            s.history_id.clone(),
+            s.history_allowed,
+        )
+    };
+    let feature = feature_preferences(&prefs, AssistantAction::Ask);
+    let selected_template = match active_template(feature, "语音助手") {
+        Ok(t) => t.clone(),
+        Err(error) => {
+            finish_session_error(&app, &session_id, generation_seq, &cancellation, error);
+            return;
+        }
+    };
+
+    // 若用户中途在输入栏手动点亮了「看屏截图」且尚未抓图，且原选区非敏感，则安全补抓一次（仅限目标窗口仍在前台且非本进程时）。
+    let selection_secure = request.selection.as_ref().is_some_and(|s| s.secure);
+    if allow_capture_screen && has_screen && caps.vision && !selection_secure && screenshot_data_url.is_none() {
+        if let Some(target) = request.target.filter(|t| t.process_id != std::process::id()) {
+            let blocked_apps: Vec<String> = state
+                .app_settings
+                .lock()
+                .ok()
+                .and_then(|s| s.dictation_prefs.get("activeAppContextBlockedApps").cloned())
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let captured = tokio::task::spawn_blocking(move || {
+                crate::active_app_context::capture_window_screenshot_data_url(
+                    target,
+                    &blocked_apps,
+                    1280,
+                )
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten();
+            if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+                let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) else {
+                    return;
+                };
+                if s.generation_seq != generation_seq || cancellation.is_cancelled() {
+                    return;
+                }
+                if let Some(url) = captured {
+                    s.screenshot_data_url = Some(url.clone());
+                    screenshot_data_url = Some(url);
+                }
+            }
+        }
+    }
+
+    let selected_text = request
+        .selection
+        .as_ref()
+        .map(|s| s.text.as_str())
+        .unwrap_or("");
+    let app_name = request
+        .selection
+        .as_ref()
+        .map(|s| s.app_name.as_str())
+        .unwrap_or("");
+    let user_payload = match build_ask_user_payload(
+        selected_text,
+        &spoken_text,
+        app_name,
+        &prefs,
+        &request.screen,
+    ) {
+        Ok(p) => p,
+        Err(error) => {
+            finish_session_error(&app, &session_id, generation_seq, &cancellation, error);
+            return;
+        }
+    };
+    let images: Vec<String> = if has_screen && caps.vision && !selection_secure {
+        screenshot_data_url.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut entered_writing = false;
+    let stream_res = crate::application::smart_text::process_prompt_stream_with_images(
+        &state,
         &assistant_system_prompt(AssistantAction::Ask, &selected_template.prompt),
         &user_payload,
+        &images,
         Some(&feature.llm_provider_id),
         Some(&feature.llm_model),
         "assistant",
-        true,
-        history,
+        has_web && caps.web_search,
+        &prior_turns,
         cancellation.clone(),
         |partial, reasoning| {
             if cancellation.is_cancelled()
@@ -1888,25 +2767,480 @@ async fn process_ask_action(
             {
                 return;
             }
-            publish_answer_progress(app, request, partial.to_string(), reasoning.to_string());
+            let mut should_sync = false;
+            let mut step_changed = false;
+            if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+                if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
+                    if s.generation_seq != generation_seq || cancellation.is_cancelled() {
+                        return;
+                    }
+                    if !entered_writing && !partial.trim().is_empty() {
+                        entered_writing = true;
+                        step_changed = true;
+                        for st in &mut s.steps {
+                            if st.state == StepState::Active {
+                                st.state = StepState::Done;
+                            }
+                        }
+                        s.steps.push(AnswerStep {
+                            label: "生成回答".into(),
+                            state: StepState::Active,
+                        });
+                    }
+                    s.text = partial.to_string();
+                    s.reasoning = reasoning.to_string();
+                    s.citations = extract_citations(partial);
+                    should_sync = true;
+                }
+            }
+            if should_sync {
+                sync_expanded_session_view(&app, false, false, step_changed);
+            }
         },
     )
-    .await?;
-    Ok((
-        parse_assistant_answer_output(&raw)?,
-        reasoning,
-        user_payload,
-    ))
+    .await;
+
+    match stream_res {
+        Ok((raw, reasoning)) => {
+            let output = match parse_assistant_answer_output(&raw) {
+                Ok(text) => text,
+                Err(error) => {
+                    finish_session_error(&app, &session_id, generation_seq, &cancellation, error);
+                    return;
+                }
+            };
+            let citations = extract_citations(&output);
+            let is_expanded = state
+                .assistant_runtime
+                .expanded_session_id
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .as_deref()
+                == Some(session_id.as_str());
+            let committed = {
+                let Ok(mut sessions) = state.assistant_runtime.sessions.lock() else {
+                    return;
+                };
+                let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) else {
+                    return;
+                };
+                if s.generation_seq != generation_seq || cancellation.is_cancelled() {
+                    return;
+                }
+                for st in &mut s.steps {
+                    st.state = StepState::Done;
+                }
+                s.status = SessionStatus::Done;
+                s.text = output.clone();
+                s.reasoning = reasoning.clone();
+                s.citations = citations;
+                s.error = None;
+                s.can_insert = true;
+                s.unread = !is_expanded;
+                s.generation = None;
+                let mut next_turns = VecDeque::from(prior_turns.clone());
+                push_conversation_turn(
+                    &mut next_turns,
+                    crate::application::smart_text::PromptConversationTurn {
+                        user: user_payload.clone(),
+                        assistant: output.clone(),
+                    },
+                );
+                s.turns = next_turns;
+                true
+            };
+            if !committed {
+                return;
+            }
+            // 仅在允许入历史（非敏感输入框）时原位更新听写阶段落盘的 history_id，避免重复或泄露敏感内容。
+            if history_allowed {
+                let identity = request.identity.clone().unwrap_or_default();
+                let _ = crate::application::history::record_or_update(
+                    &app,
+                    history_id.as_deref(),
+                    crate::application::history::NewHistoryEntry {
+                        task_kind: AssistantAction::Ask.task_kind().into(),
+                        source_text: if selected_text.is_empty() {
+                            spoken_text.clone()
+                        } else {
+                            selected_text.to_string()
+                        },
+                        output_text: output.clone(),
+                        smart_processing_applied: true,
+                        instruction: spoken_text.clone(),
+                        app_name: identity.app_name,
+                        process_name: identity.process_name,
+                        provider_id: feature.llm_provider_id.clone(),
+                        model_id: feature.llm_model.clone(),
+                        status: "succeeded".into(),
+                        error: None,
+                        duration_ms: request.started_at.elapsed().as_millis() as u64,
+                    },
+                );
+            }
+            sync_expanded_session_view(&app, false, false, true);
+            if prefs.auto_speak_answer && caps.tts {
+                start_session_tts(&app, &session_id);
+            }
+        }
+        Err(error) => {
+            finish_session_error(&app, &session_id, generation_seq, &cancellation, error);
+        }
+    }
 }
 
-fn current_conversation(state: &RuntimeState) -> Result<AssistantConversation, String> {
-    state
+fn finish_session_error(
+    app: &AppHandle,
+    session_id: &str,
+    generation_seq: u64,
+    cancellation: &CancellationToken,
+    error: String,
+) {
+    let state = app.state::<RuntimeState>();
+    let is_expanded = state
         .assistant_runtime
-        .conversation
+        .expanded_session_id
         .lock()
-        .map_err(|_| "问答上下文状态锁失败")?
-        .clone()
-        .ok_or_else(|| "当前回答没有可追问的上下文".to_string())
+        .ok()
+        .and_then(|g| g.clone())
+        .as_deref()
+        == Some(session_id);
+    let history_update = {
+        let Ok(mut sessions) = state.assistant_runtime.sessions.lock() else {
+            return;
+        };
+        let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) else {
+            return;
+        };
+        if s.generation_seq != generation_seq || cancellation.is_cancelled() {
+            return;
+        }
+        s.status = SessionStatus::Error;
+        s.error = Some(error.clone());
+        s.can_insert = false;
+        s.unread = !is_expanded;
+        s.generation = None;
+        s.history_allowed
+            .then(|| (s.history_id.clone(), s.request.started_at.elapsed().as_millis() as u64))
+    };
+    if let Some((Some(hid), duration_ms)) = history_update {
+        let _ = crate::application::history::update_result(
+            app,
+            &hid,
+            None,
+            "failed",
+            Some(&error),
+            duration_ms,
+            None,
+        );
+    }
+    sync_expanded_session_view(app, false, false, true);
+}
+
+/// 将当前展开卡片折叠到右侧桌面气泡栏，后台任务继续运行不中断。
+pub(crate) fn fold_active_session(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
+        *expanded = None;
+    }
+    crate::desktop::native_answer::native_answer_hide();
+    if let Some(window) = app.get_webview_window(ANSWER_WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+    sync_dock(app);
+}
+
+/// 点击右侧停靠栏气泡：若已展开则折叠，否则切换展开并清未读红/绿点。
+pub(crate) fn toggle_session_from_dock(app: &AppHandle, session_id: &str) {
+    let state = app.state::<RuntimeState>();
+    let already_expanded = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .as_deref()
+        == Some(session_id)
+        && crate::desktop::native_answer::native_answer_visible();
+    if already_expanded {
+        fold_active_session(app);
+        return;
+    }
+    if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+        if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
+            s.unread = false;
+        } else {
+            sync_dock(app);
+            return;
+        }
+    }
+    if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
+        *expanded = Some(session_id.to_string());
+    }
+    sync_expanded_session_view(app, true, true, true);
+}
+
+/// 点击停靠栏底部的 `+`：新建一个空白语音助手会话，等待用户输入或按快捷键说话。
+pub(crate) fn open_blank_session(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    let prefs = current_assistant_prefs(&state).unwrap_or_default();
+    let caps = resolve_assistant_capabilities(
+        &state,
+        Some(&prefs.ask.llm_provider_id),
+        Some(&prefs.ask.llm_model),
+    );
+    let target = crate::active_app_context::activation_target()
+        .filter(|t| t.process_id != std::process::id());
+    // 在回答窗弹出抢焦之前先同步检查并捕获目标窗口画面（遵守黑名单与密码框拦截）。
+    let pre_captured_screenshot = if prefs.screen_vision_enabled && caps.vision {
+        if let Some(t) = target {
+            let blocked_apps: Vec<String> = state
+                .app_settings
+                .lock()
+                .ok()
+                .and_then(|s| s.dictation_prefs.get("activeAppContextBlockedApps").cloned())
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            crate::active_app_context::capture_window_screenshot_data_url(t, &blocked_apps, 1280)
+                .ok()
+                .flatten()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let session_id = format!("ask-{}", uuid::Uuid::new_v4().simple());
+    let session = AssistantSession {
+        id: session_id.clone(),
+        title: "新对话".into(),
+        request: AssistantRequest {
+            action: AssistantAction::Ask,
+            selection: None,
+            target,
+            identity: None,
+            started_at: Instant::now(),
+            follow_up: false,
+            intent: None,
+            screen: String::new(),
+            session_id: Some(session_id.clone()),
+            history_id: None,
+            history_allowed: true,
+        },
+        capabilities: caps,
+        status: SessionStatus::Idle,
+        steps: Vec::new(),
+        steers: Vec::new(),
+        has_screen: prefs.screen_vision_enabled && target.is_some(),
+        has_web: prefs.web_search_enabled,
+        screenshot_data_url: pre_captured_screenshot,
+        turns: VecDeque::new(),
+        original_question: String::new(),
+        last_prior_turns: Vec::new(),
+        question: None,
+        reasoning: String::new(),
+        text: String::new(),
+        citations: Vec::new(),
+        error: None,
+        unread: false,
+        pinned: false,
+        can_insert: false,
+        tts_playing: false,
+        is_blank: true,
+        history_id: None,
+        history_allowed: true,
+        generation_seq: 0,
+        tts_seq: 0,
+        generation: None,
+        tts_cancellation: None,
+    };
+    if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+        evict_session_if_full(&mut sessions);
+        sessions.push(session);
+    }
+    if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
+        *expanded = Some(session_id);
+    }
+    sync_expanded_session_view(app, true, true, true);
+}
+
+/// 关闭指定气泡会话（取消生成与播报）；若它是当前展开项则同时隐藏卡片。
+pub(crate) fn close_session_by_id(app: &AppHandle, session_id: &str) {
+    let state = app.state::<RuntimeState>();
+    if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+        if let Some(pos) = sessions.iter().position(|s| s.id == session_id) {
+            let removed = sessions.remove(pos);
+            if let Some(tok) = removed.generation {
+                tok.cancel();
+            }
+            if let Some(tok) = removed.tts_cancellation {
+                tok.cancel();
+            }
+        }
+    }
+    let was_expanded = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .map(|mut g| {
+            if g.as_deref() == Some(session_id) {
+                *g = None;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if was_expanded {
+        crate::desktop::native_answer::native_answer_hide();
+        if let Some(window) = app.get_webview_window(ANSWER_WINDOW_LABEL) {
+            let _ = window.hide();
+        }
+    }
+    sync_dock(app);
+}
+
+pub(crate) fn toggle_active_session_screen(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    let Some(session_id) = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+    else {
+        return;
+    };
+    if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+        if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
+            s.has_screen = !s.has_screen;
+        }
+    }
+    sync_expanded_session_view(app, false, false, false);
+}
+
+pub(crate) fn toggle_active_session_web(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    let Some(session_id) = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+    else {
+        return;
+    };
+    if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+        if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
+            s.has_web = !s.has_web;
+        }
+    }
+    sync_expanded_session_view(app, false, false, false);
+}
+
+pub(crate) fn toggle_active_session_tts(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    let Some(session_id) = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+    else {
+        return;
+    };
+    let currently_playing = state
+        .assistant_runtime
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| sessions.iter().find(|s| s.id == session_id).map(|s| s.tts_playing))
+        .unwrap_or(false);
+    if currently_playing {
+        stop_session_tts(app, &session_id);
+    } else {
+        start_session_tts(app, &session_id);
+    }
+}
+
+fn stop_session_tts(app: &AppHandle, session_id: &str) {
+    let state = app.state::<RuntimeState>();
+    if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+        if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
+            if let Some(tok) = s.tts_cancellation.take() {
+                tok.cancel();
+            }
+            s.tts_seq = s.tts_seq.wrapping_add(1);
+            s.tts_playing = false;
+        }
+    }
+    sync_expanded_session_view(app, false, false, false);
+}
+
+fn start_session_tts(app: &AppHandle, session_id: &str) {
+    let state = app.state::<RuntimeState>();
+    let prefs = current_assistant_prefs(&state).unwrap_or_default();
+    let Some(profile) = crate::application::smart_text::resolve_llm_profile_for_assistant(
+        &state,
+        Some(&prefs.ask.llm_provider_id),
+        Some(&prefs.ask.llm_model),
+    ) else {
+        return;
+    };
+    let Some(backend) = crate::application::assistant_tts::resolve_tts_backend(&profile) else {
+        return;
+    };
+    let cancel = CancellationToken::new();
+    let (text, my_tts_seq) = {
+        let Ok(mut sessions) = state.assistant_runtime.sessions.lock() else {
+            return;
+        };
+        for other in sessions.iter_mut() {
+            if let Some(tok) = other.tts_cancellation.take() {
+                tok.cancel();
+            }
+            other.tts_seq = other.tts_seq.wrapping_add(1);
+            other.tts_playing = false;
+        }
+        let Some(target) = sessions.iter_mut().find(|s| s.id == session_id) else {
+            return;
+        };
+        if target.text.trim().is_empty() {
+            return;
+        }
+        target.tts_seq = target.tts_seq.wrapping_add(1);
+        target.tts_playing = true;
+        target.tts_cancellation = Some(cancel.clone());
+        (target.text.clone(), target.tts_seq)
+    };
+    sync_expanded_session_view(app, false, false, false);
+    let app_handle = app.clone();
+    let sid = session_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) =
+            crate::application::assistant_tts::speak_answer(backend, &text, cancel.clone()).await
+        {
+            if !cancel.is_cancelled() {
+                crate::dlog!("[assistant-tts] 播报失败：{error}");
+            }
+        }
+        let state = app_handle.state::<RuntimeState>();
+        let mut updated = false;
+        if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == sid) {
+                if s.tts_seq == my_tts_seq {
+                    s.tts_playing = false;
+                    s.tts_cancellation = None;
+                    updated = true;
+                }
+            }
+        }
+        if updated {
+            sync_expanded_session_view(&app_handle, false, false, false);
+        }
+    });
 }
 
 #[tauri::command]
@@ -1921,64 +3255,7 @@ pub(crate) async fn continue_assistant_answer(
     if prompt.chars().count() > 8_000 {
         return Err("单次追问不能超过 8000 个字符".into());
     }
-    let state = app.state::<RuntimeState>();
-    let conversation = current_conversation(&state)?;
-    let prior_turns = Vec::from(conversation.turns);
-    let mut request = conversation.request;
-    request.follow_up = true;
-    request.started_at = Instant::now();
-    let selected_text = request
-        .selection
-        .as_ref()
-        .map(|selection| selection.text.clone())
-        .unwrap_or_default();
-    let app_name = request
-        .selection
-        .as_ref()
-        .map(|selection| selection.app_name.clone())
-        .unwrap_or_default();
-    let prefs = preferences_from_value(
-        &state
-            .app_settings
-            .lock()
-            .map_err(|_| "应用配置锁失败")?
-            .assistant_prefs,
-    )?;
-    set_question(&state, prompt);
-    let cancellation = state.assistant_runtime.begin_generation();
-    publish_answer_progress(&app, &request, String::new(), String::new());
-    let result = process_ask_action(
-        &app,
-        &state,
-        &selected_text,
-        prompt,
-        &app_name,
-        &prefs,
-        &request,
-        &prior_turns,
-        cancellation.clone(),
-    )
-    .await;
-    match result {
-        Ok((output, reasoning, user_payload)) if !cancellation.is_cancelled() => {
-            remember_conversation_turn(
-                &state,
-                &request,
-                prompt,
-                user_payload,
-                output.clone(),
-                prior_turns,
-            );
-            publish_answer_with_reasoning(&app, &request, output, reasoning, None, true);
-            Ok(())
-        }
-        Ok(_) => Err("大语言模型请求已取消".into()),
-        Err(error) if cancellation.is_cancelled() => Err(error),
-        Err(error) => {
-            publish_answer_failure(&app, &request, error.clone());
-            Err(error)
-        }
-    }
+    launch_continue_or_steer(app, None, prompt.to_string())
 }
 
 #[tauri::command]
@@ -1987,20 +3264,34 @@ pub(crate) async fn start_assistant_follow_up_voice(app: AppHandle) -> Result<()
 }
 
 /// hotkey：按住听写快捷键开始（松开即发送），否则是点了回答窗里的麦克风。
+/// 显式绑定发起时的 `session_id`，即使说话期间失焦折叠或切换了气泡也能精准投递。
 pub(crate) async fn start_follow_up_voice(app: AppHandle, hotkey: bool) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
-    if state
-        .assistant_runtime
-        .answer
-        .lock()
-        .map_err(|_| "回答状态锁失败")?
-        .streaming
-    {
-        return Err("请等当前回答完成后再开始语音追问".into());
-    }
-    let conversation = current_conversation(&state)?;
-    let mut request = conversation.request;
+    let (session_id, mut request) = {
+        let expanded_id = state
+            .assistant_runtime
+            .expanded_session_id
+            .lock()
+            .map_err(|_| "语音助手会话锁失败")?
+            .clone();
+        if let Some(id) = expanded_id {
+            let req = state
+                .assistant_runtime
+                .sessions
+                .lock()
+                .map_err(|_| "语音助手会话锁失败")?
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.request.clone())
+                .ok_or_else(|| "当前语音助手会话已关闭".to_string())?;
+            (id, req)
+        } else {
+            return Err("当前没有展开的语音助手会话".into());
+        }
+    };
+    request.action = AssistantAction::Ask;
     request.follow_up = true;
+    request.session_id = Some(session_id);
     request.started_at = Instant::now();
     drop(state);
     crate::application::dictation::start_assistant(app.clone(), request).await?;
@@ -2172,6 +3463,17 @@ fn publish_answer_details(
     can_insert: bool,
     streaming: bool,
 ) {
+    if let Ok(mut expanded) = app
+        .state::<RuntimeState>()
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+    {
+        if expanded.take().is_some() {
+            drop(expanded);
+            sync_dock(app);
+        }
+    }
     let pinned = app
         .state::<RuntimeState>()
         .assistant_runtime
@@ -2327,6 +3629,7 @@ fn native_answer_view(
         pinned: answer.pinned,
         can_follow_up: conversation.is_some(),
         hotkey,
+        ..AnswerView::default()
     }
 }
 
@@ -2343,14 +3646,28 @@ fn publish_native_answer(app: &AppHandle, request: &AssistantRequest, answer: &A
     native::native_answer_show(app, view, focus);
 }
 
-/// 原生回答窗失去焦点：没置顶就关掉，和 WebView 回答窗的失焦关闭一致。
+/// 原生回答窗失去焦点：
+/// - 若已置顶：保持展开；
+/// - 若当前展开的是语音助手多会话且开启了「自动折叠为桌面挂起气泡」：自动收起到右侧气泡栏，不中断后台回答；
+/// - 否则按原有逻辑关闭。
 pub(crate) fn answer_window_blurred(app: &AppHandle) {
-    let pinned = app
-        .state::<RuntimeState>()
-        .assistant_runtime
-        .pinned
-        .load(Ordering::Acquire);
+    let state = app.state::<RuntimeState>();
+    let pinned = state.assistant_runtime.pinned.load(Ordering::Acquire);
     if pinned || !crate::desktop::native_answer::native_answer_visible() {
+        return;
+    }
+    let has_expanded_ask = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some();
+    let auto_fold = current_assistant_prefs(&state)
+        .map(|p| p.auto_fold_bubble)
+        .unwrap_or(true);
+    if has_expanded_ask && auto_fold {
+        fold_active_session(app);
         return;
     }
     let app = app.clone();
@@ -2468,6 +3785,26 @@ pub(crate) fn set_assistant_answer_pinned(
         .assistant_runtime
         .pinned
         .store(pinned, Ordering::Release);
+    let expanded_ask = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(session_id) = expanded_ask {
+        if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
+                s.pinned = pinned;
+            }
+        }
+        sync_expanded_session_view(&app, false, false, false);
+        return state
+            .assistant_runtime
+            .answer
+            .lock()
+            .map(|a| a.clone())
+            .map_err(|_| "回答状态锁失败".into());
+    }
     let answer = {
         let mut answer = state
             .assistant_runtime
@@ -2507,10 +3844,14 @@ pub(crate) async fn insert_assistant_answer(app: AppHandle) -> Result<(), String
     if text.trim().is_empty() {
         return Err("没有可插入的回答".into());
     }
+    if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
+        *expanded = None;
+    }
     crate::desktop::native_answer::native_answer_hide();
     if let Some(window) = app.get_webview_window(ANSWER_WINDOW_LABEL) {
         let _ = window.hide();
     }
+    sync_dock(&app);
     let target = target.ok_or_else(|| "原输入窗口已丢失，请复制回答后手动粘贴".to_string())?;
     crate::active_app_context::activate_target(target)?;
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -2519,77 +3860,82 @@ pub(crate) async fn insert_assistant_answer(app: AppHandle) -> Result<(), String
 
 #[tauri::command]
 pub(crate) async fn regenerate_assistant_answer(app: AppHandle) -> Result<(), String> {
-    let context = app
-        .state::<RuntimeState>()
+    let state = app.state::<RuntimeState>();
+    let expanded_ask = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(session_id) = expanded_ask {
+        use sayit_overlay_core::answer::{AnswerStep, StepState};
+        let prefs = current_assistant_prefs(&state).unwrap_or_default();
+        let fresh_caps = resolve_assistant_capabilities(
+            &state,
+            Some(&prefs.ask.llm_provider_id),
+            Some(&prefs.ask.llm_model),
+        );
+        let (seq, prompt, prior, cancel, want_capture) = {
+            let mut sessions = state
+                .assistant_runtime
+                .sessions
+                .lock()
+                .map_err(|_| "语音助手会话锁失败")?;
+            let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) else {
+                return Err("当前语音助手会话已关闭".into());
+            };
+            if s.original_question.trim().is_empty() {
+                return Err("当前回答没有可重新生成的上下文".into());
+            }
+            s.capabilities = fresh_caps;
+            if let Some(tts) = s.tts_cancellation.take() {
+                tts.cancel();
+                s.tts_seq = s.tts_seq.wrapping_add(1);
+                s.tts_playing = false;
+            }
+            let next_cancel = CancellationToken::new();
+            if let Some(old) = s.generation.replace(next_cancel.clone()) {
+                old.cancel();
+            }
+            s.generation_seq = s.generation_seq.wrapping_add(1);
+            let seq = s.generation_seq;
+            // 回退到本轮之前的历史轮次，避免正在重生的本轮重复出现在「前 N 轮」。
+            s.turns = VecDeque::from(s.last_prior_turns.clone());
+            s.status = SessionStatus::Running;
+            s.text.clear();
+            s.reasoning.clear();
+            s.citations.clear();
+            s.error = None;
+            s.can_insert = false;
+            s.steps = vec![AnswerStep {
+                label: "重新生成回答".into(),
+                state: StepState::Active,
+            }];
+            let mut merged = s.original_question.clone();
+            if !s.steers.is_empty() {
+                merged.push_str("\n\n用户中途补充要求（请直接融入本次回答）：\n");
+                for item in &s.steers {
+                    merged.push_str("- ");
+                    merged.push_str(item);
+                    merged.push('\n');
+                }
+            }
+            let selection_secure = s.request.selection.as_ref().is_some_and(|sel| sel.secure);
+            let want_capture =
+                s.has_screen && s.capabilities.vision && !selection_secure && s.screenshot_data_url.is_none();
+            (seq, merged, s.last_prior_turns.clone(), next_cancel, want_capture)
+        };
+        sync_expanded_session_view(&app, true, false, true);
+        spawn_ask_session_task(app, session_id, seq, prompt, prior, cancel, want_capture);
+        return Ok(());
+    }
+    let context = state
         .assistant_runtime
         .regeneration
         .lock()
         .map_err(|_| "重新生成状态锁失败")?
         .clone()
         .ok_or_else(|| "当前回答没有可重新生成的上下文".to_string())?;
-    let state = app.state::<RuntimeState>();
-    if context.request.action == AssistantAction::Ask {
-        let selected_text = context
-            .request
-            .selection
-            .as_ref()
-            .map(|selection| selection.text.clone())
-            .unwrap_or_default();
-        let app_name = context
-            .request
-            .selection
-            .as_ref()
-            .map(|selection| selection.app_name.clone())
-            .unwrap_or_default();
-        let prefs = preferences_from_value(
-            &state
-                .app_settings
-                .lock()
-                .map_err(|_| "应用配置锁失败")?
-                .assistant_prefs,
-        )?;
-        let cancellation = state.assistant_runtime.begin_generation();
-        publish_answer_progress(&app, &context.request, String::new(), String::new());
-        let result = process_ask_action(
-            &app,
-            &state,
-            &selected_text,
-            &context.spoken_text,
-            &app_name,
-            &prefs,
-            &context.request,
-            &context.prior_turns,
-            cancellation.clone(),
-        )
-        .await;
-        return match result {
-            Ok((output, reasoning, user_payload)) if !cancellation.is_cancelled() => {
-                remember_conversation_turn(
-                    &state,
-                    &context.request,
-                    &context.spoken_text,
-                    user_payload,
-                    output.clone(),
-                    context.prior_turns,
-                );
-                publish_answer_with_reasoning(
-                    &app,
-                    &context.request,
-                    output,
-                    reasoning,
-                    None,
-                    true,
-                );
-                Ok(())
-            }
-            Ok(_) => Err("大语言模型请求已取消".into()),
-            Err(error) if cancellation.is_cancelled() => Err(error),
-            Err(error) => {
-                publish_answer_failure(&app, &context.request, error.clone());
-                Err(error)
-            }
-        };
-    }
     let mut context = context;
     match process(&app, &state, &mut context.request, &context.spoken_text).await {
         Ok(processed) => {
@@ -2612,6 +3958,18 @@ pub(crate) async fn regenerate_assistant_answer(app: AppHandle) -> Result<(), St
 
 async fn close_assistant_answer_inner(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
+    let expanded_ask = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(session_id) = expanded_ask {
+        close_session_by_id(&app, &session_id);
+        publish_follow_up_voice_input(&app, false, "");
+        crate::application::dictation::cancel_assistant_if_active(app).await?;
+        return Ok(());
+    }
     state.assistant_runtime.cancel_generation();
     state
         .assistant_runtime
@@ -2644,6 +4002,33 @@ pub(crate) async fn close_assistant_answer(app: AppHandle) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_urls_and_deduplicates_markdown_citations() {
+        let urls = extract_urls("帮我看看 https://api-docs.deepseek.com/guides/web，和 (https://example.com/a)。");
+        assert_eq!(
+            urls,
+            vec![
+                "https://api-docs.deepseek.com/guides/web",
+                "https://example.com/a"
+            ]
+        );
+        let cites = extract_citations(
+            "详见 [DeepSeek 文档](https://api-docs.deepseek.com/zh-cn/) 与 [重复](https://api-docs.deepseek.com/zh-cn/) 以及 [Rust](https://www.rust-lang.org)。",
+        );
+        assert_eq!(cites.len(), 2);
+        assert_eq!(cites[0].host, "api-docs.deepseek.com");
+        assert_eq!(cites[1].host, "rust-lang.org");
+    }
+
+    #[test]
+    fn assistant_preferences_defaults_enable_fold_web_vision_and_disable_auto_speak() {
+        let prefs = preferences_from_value(&serde_json::json!({})).unwrap();
+        assert!(prefs.auto_fold_bubble);
+        assert!(prefs.web_search_enabled);
+        assert!(prefs.screen_vision_enabled);
+        assert!(!prefs.auto_speak_answer);
+    }
 
     #[test]
     fn partial_output_text_shows_what_has_been_generated_so_far() {

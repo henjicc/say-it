@@ -206,6 +206,7 @@ export default () => ({
         'volcengine-translation',
         'siliconflow-speech-recognition',
         'groq-speech-recognition',
+        'deepseek-speech-recognition',
       ],
     });
     try {
@@ -232,7 +233,7 @@ export default () => ({
         .unwrap();
     assert_eq!(result["version"], "0.19.0");
     assert_eq!(result["namespace"], "@henjicc/ai-sdk");
-    assert_eq!(result["count"], 25);
+    assert_eq!(result["count"], 26);
     assert_eq!(
         result["globals"],
         json!(["undefined", "undefined", "undefined"])
@@ -254,6 +255,7 @@ export default () => ({
         "bailian.speech-recognition.qwen-audio-3.0-asr-flash-streaming",
         "groq.speech-recognition.whisper-large-v3-turbo",
         "groq.speech-recognition.whisper-large-v3",
+        "deepseek.speech-recognition.asr",
     ] {
         assert!(
             ids.iter().any(|id| id.as_str() == Some(expected)),
@@ -528,7 +530,17 @@ export default () => ({
         mediaRejected = String(error);
       }
       const chat = await sdk.llm.run(
-        { ...base, baseUrl: request.payload.chatBase, messages: [{ role: 'user', content: 'fixture' }] },
+        {
+          ...base,
+          baseUrl: request.payload.chatBase,
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: 'fixture' },
+              { type: 'image_url', imageUrl: { url: 'data:image/png;base64,iVBORw0KGgo=', detail: 'auto' } },
+            ],
+          }],
+        },
         'scripted-chat',
         { onEvent: event => events.push(event) },
       );
@@ -579,7 +591,7 @@ export default () => ({
     assert!(
         result["mediaRejected"]
             .as_str()
-            .is_some_and(|error| error.contains("当前只接受文本消息")),
+            .is_some_and(|error| error.contains("当前只接受文本或内联图片消息")),
         "{result}"
     );
     assert_eq!(runtime.sdk_resource_counts(), (0, 0, 0));

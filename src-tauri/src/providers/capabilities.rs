@@ -118,7 +118,7 @@ pub fn file_recognition_for_with_extensions(
         });
     }
     match profile.kind.as_str() {
-        "sdk:bailian" | "sdk:volcengine" | "sdk:siliconflow" | "llm:groq" => {
+        "sdk:bailian" | "sdk:volcengine" | "sdk:siliconflow" | "llm:groq" | "llm:deepseek" => {
             Ok(FileRecognitionProvider::BuiltinSdk {
                 profile: profile.clone(),
                 credentials,

@@ -61,21 +61,35 @@ pub fn build_catalog(
         .filter(|provider| provider.enabled)
         .map(|provider| provider.id.as_str())
         .collect::<HashSet<_>>();
+    let deepseek_provider_id = providers
+        .profiles
+        .iter()
+        .find(|provider| provider.enabled && provider.kind == "llm:deepseek")
+        .map(|provider| provider.id.clone());
     let models = registry::models()
         .iter()
         .chain(plugins.models())
-        .filter(|model| enabled_provider_ids.contains(model.provider_id.as_str()))
-        .filter(|model| {
+        .filter_map(|model| {
+            let effective_provider_id = if enabled_provider_ids.contains(model.provider_id.as_str()) {
+                model.provider_id.clone()
+            } else if model.provider_id == "llm-deepseek" {
+                deepseek_provider_id.clone()?
+            } else {
+                return None;
+            };
+            Some((model, effective_provider_id))
+        })
+        .filter(|(model, _)| {
             model.protocol != crate::providers::apple_speech::PROTOCOL
                 || crate::providers::apple_speech::runtime_available()
         })
-        .map(|model| {
+        .map(|(model, effective_provider_id)| {
             let route = registry::file_transcription_route(&model.id);
             let sdk_module = model.sdk_capability_source.as_ref().and(model.capability_id.as_deref());
             ModelCatalogItem {
                 id: model.id.clone(),
                 label: model.label.clone(),
-                provider_id: model.provider_id.clone(),
+                provider_id: effective_provider_id,
                 category: model.category.clone(),
                 protocol: model.protocol.clone(),
                 scenes: model.scenes.clone(),

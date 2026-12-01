@@ -39,6 +39,11 @@ import {
   type GroqAsrModuleOptions,
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/groq'
 import {
+  createDeepSeekAsrModule,
+  deepSeekAsrPresets,
+  type DeepSeekAsrModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-recognition/deepseek'
+import {
   BAILIAN_QWEN_MT_PRESETS,
   createBailianQwenMtTranslationModule,
   type BailianQwenMtModuleConfig,
@@ -61,6 +66,7 @@ export const SAYIT_CAPABILITY_MODULE_SOURCES = [
   'volcengine-translation',
   'siliconflow-speech-recognition',
   'groq-speech-recognition',
+  'deepseek-speech-recognition',
 ] as const
 
 export type SayItCapabilityModuleSource = typeof SAYIT_CAPABILITY_MODULE_SOURCES[number]
@@ -75,6 +81,7 @@ export interface SayItCapabilityRuntimeOptions {
   volcengineTranslation?: VolcengineMtModuleConfig
   siliconflowSpeechRecognition?: SiliconFlowAsrModuleOptions
   groqSpeechRecognition?: GroqAsrModuleOptions
+  deepseekSpeechRecognition?: DeepSeekAsrModuleOptions
 }
 
 export interface SayItCapabilityRuntime {
@@ -542,6 +549,11 @@ function registerSources(
   if (sources.has('groq-speech-recognition')) {
     for (const preset of groqAsrPresets.filter(preset => includes(preset.id))) {
       client.register(withCatalogId(createGroqAsrModule(preset, options.groqSpeechRecognition)))
+    }
+  }
+  if (sources.has('deepseek-speech-recognition')) {
+    for (const preset of deepSeekAsrPresets.filter(preset => includes(preset.id))) {
+      client.register(withCatalogId(createDeepSeekAsrModule(preset, options.deepseekSpeechRecognition)))
     }
   }
 }

@@ -635,7 +635,7 @@ fn collect_all_shortcut_bindings_with(
         ),
         (
             crate::application::assistant::AssistantAction::Ask,
-            "智能助手 · 语音问答",
+            "智能助手 · 语音助手",
             "携带选区进行语音提问",
         ),
     ] {
@@ -712,7 +712,7 @@ fn validate_assistant_shortcuts(
         ),
         (
             crate::application::assistant::AssistantAction::Ask,
-            "智能助手 · 语音问答",
+            "智能助手 · 语音助手",
         ),
     ] {
         let shortcut = assistant.get(action);
@@ -1120,7 +1120,7 @@ mod tests {
             &assistant,
         )
         .unwrap_err()
-        .contains("语音问答"));
+        .contains("语音助手"));
     }
 
     /// 助手快捷键注册是全有全无的，一条解析失败三条都不生效。启动时这个失败原本
