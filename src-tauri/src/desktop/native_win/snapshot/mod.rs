@@ -9,7 +9,7 @@
 //! - 未设置（CI 默认）：只跑场景，断言该有内容的帧确有不透明像素、该透明的帧整窗透明。
 //!
 //! 基准依赖本机的 D2D 软件光栅、DirectWrite 渲染参数与显示器布局，只在同一台
-//! 机器上有效，默认放在已 gitignore 的 `测试/native-overlay-snapshots/<window>/`；
+//! 机器上有效，默认放在已 gitignore 的 `.local-data/native-overlay-snapshots/<window>/`；
 //! `SAYIT_OVERLAY_SNAPSHOT_DIR` 可改指其他目录（worktree 指向主检出的基准）。
 //! 场景测试函数名一律以 `native_snapshot_` 开头，过滤器 `native_snapshot` 即可选中全部。
 
@@ -90,7 +90,7 @@ impl Snapshots {
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("..")
-                    .join("测试")
+                    .join(".local-data")
                     .join("native-overlay-snapshots")
             });
         let dir = root.join(window);

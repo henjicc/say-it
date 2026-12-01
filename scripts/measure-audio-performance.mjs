@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 // 测试二进制由 run-rust-tests.mjs --release --no-run 构建。
@@ -142,6 +142,7 @@ const report = {
   executableSha256: createHash("sha256").update(readFileSync(executable)).digest("hex"),
   measurements,
 };
+mkdirSync(dirname(resolve(values.output)), { recursive: true });
 writeFileSync(values.output, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 console.table(measurements.map(({ elapsedMs, peakPrivateBytes, outputHash }) => ({
   elapsedMs, peakPrivateMiB: peakPrivateBytes / 1024 ** 2, outputHash,

@@ -9,14 +9,14 @@
 SYNTH_SCALE（配额倍数，试跑时用小于 1 的值），SYNTH_OUT（产物目录，试跑时与正式数据分开），
 SYNTH_QPS（每秒最多发起的请求数，平台按发起数限流时设），
 SYNTH_JUDGE_MODEL、SYNTH_JUDGE_KEY（复核意图与质检改用另一个模型，同一 SYNTH_BASE；生成用的模型自己把关不可靠时设）。
-产物在 工作区/intent-data/（已 gitignore）：raw/ 是每条样本连同复核、质检结果的原始记录，pack 后 final/ 是按规范格式整理的数据。
+产物在 .local-data/intent-data/（已 gitignore）：raw/ 是每条样本连同复核、质检结果的原始记录，pack 后 final/ 是按规范格式整理的数据。
 """
 import json, os, random, re, sys, tarfile, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = Path(os.environ.get("SYNTH_OUT", ROOT / "工作区" / "intent-data"))
+OUT = Path(os.environ.get("SYNTH_OUT", ROOT / ".local-data" / "intent-data"))
 MODEL = os.environ.get("SYNTH_MODEL", "workbuddy/deepseek-v4.1-flash")
 CONC = int(os.environ.get("SYNTH_CONC", "6"))
 QPS = float(os.environ.get("SYNTH_QPS", "0"))

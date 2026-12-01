@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
-import { findTextIssues, isMediaAllowed, parseAddedLines, pathNeedles } from "./check-private-content.mjs";
+import { findTextIssues, isMediaAllowed, parseAddedLines, pathNeedles, readLocalConfig } from "./check-private-content.mjs";
 
 const none = { paths: [], terms: [], user: undefined };
 
@@ -50,4 +53,20 @@ test("以 ++ 开头的新增行和带引号的文件名都按正确文件计入"
 
 test("网址里的 /home/ 不算用户主目录", () => {
   assert.deepEqual(findTextIssues("见 https://example.com/home/docs/", none), []);
+});
+
+test("worktree 缺少本机隐私配置时回退读取主检出根目录的配置", () => {
+  const base = mkdtempSync(path.join(os.tmpdir(), "sayit-private-guard-"));
+  try {
+    const mainCheckout = path.join(base, "main");
+    const worktree = path.join(mainCheckout, ".worktrees", "feat-demo");
+    mkdirSync(worktree, { recursive: true });
+    writeFileSync(
+      path.join(mainCheckout, "private-guard.local.json"),
+      JSON.stringify({ privateTerms: ["secret-client"] }),
+    );
+    assert.deepEqual(readLocalConfig(worktree, mainCheckout), { privateTerms: ["secret-client"] });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

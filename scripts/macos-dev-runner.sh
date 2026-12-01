@@ -7,7 +7,7 @@ set -e
 
 identifier="com.henjicc.sayit.dev"
 identity="SayIt Development"
-dir="$(cd "$(dirname "$0")/.." && pwd)/工作区/dev-signing"
+dir="$(cd "$(dirname "$0")/.." && pwd)/.local-data/dev-signing"
 keychain="$dir/dev-signing.keychain-db"
 # 只保护这份本地开发钥匙串，里面只有上面这张开发证书。
 password="sayit-dev"

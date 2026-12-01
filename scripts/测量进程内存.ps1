@@ -1,4 +1,4 @@
-param(
+﻿param(
     [int]$RootPid = 0,
     [ValidateSet('foreground', 'tray-idle', 'tray-cold', 'tray-idle-60s', 'after-dictation', 'subtitles-running')]
     [string]$Condition = 'foreground',
@@ -185,4 +185,8 @@ $result = [pscustomobject]@{
     gpuAfter = $after.Gpu
 }
 $rendered = if ($Format -eq 'csv') { $rows | ConvertTo-Csv -NoTypeInformation } else { $result | ConvertTo-Json -Depth 4 }
-if ($OutputPath) { $rendered | Set-Content -LiteralPath $OutputPath -Encoding utf8 } else { $rendered }
+if ($OutputPath) {
+    $parent = Split-Path -Parent $OutputPath
+    if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }
+    $rendered | Set-Content -LiteralPath $OutputPath -Encoding utf8
+} else { $rendered }

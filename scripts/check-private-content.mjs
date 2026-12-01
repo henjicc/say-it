@@ -109,9 +109,17 @@ function appDataRoot() {
   return base && readJson(path.join(base, "data-root.json"))?.root;
 }
 
+export function readLocalConfig(repoRoot, mainCheckout = repoRoot) {
+  return (
+    readJson(path.join(repoRoot, LOCAL_CONFIG)) ??
+    (mainCheckout !== repoRoot ? readJson(path.join(mainCheckout, LOCAL_CONFIG)) : undefined) ??
+    {}
+  );
+}
+
 function localNeedles(repoRoot) {
-  const config = readJson(path.join(repoRoot, LOCAL_CONFIG)) ?? {};
   const mainCheckout = path.dirname(git(["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim());
+  const config = readLocalConfig(repoRoot, mainCheckout);
   const entries = [
     ["用户主目录", os.homedir()],
     ["仓库所在目录（改用 <仓库目录> 占位）", repoRoot],
