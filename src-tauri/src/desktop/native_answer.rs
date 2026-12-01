@@ -8,14 +8,14 @@ use sayit_overlay_core::answer::{
     Answer, AnswerAction, AnswerView, CapsulePhase, Command, HistoryItem, MotionKind,
 };
 use sayit_overlay_core::assistant_dock::{
-    default_dock_pill_screen_rect, dock_pill_screen_rect, predict_dock_pill_screen_rect,
-    AssistantDock, DockAction, DockBubble, DockCommand,
+    dock_pill_screen_rect, predict_dock_pill_screen_rect, AssistantDock, DockAction, DockBubble,
+    DockCommand,
 };
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::geom::PxRect;
 use sayit_overlay_core::look::Look;
 use sayit_overlay_core::spec::{OverlaySpec, Placement};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
 
@@ -24,9 +24,10 @@ static VISIBLE: AtomicBool = AtomicBool::new(false);
 static CAPSULE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(false);
-static DOCK_BUBBLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static DOCK_WORK: Mutex<Option<PxRect>> = Mutex::new(None);
 static DOCK_BOUNDS: Mutex<Option<PxRect>> = Mutex::new(None);
+/// 用户手动拖动停靠栏后的坐标（DesktopPx）；停靠栏临时隐藏时也不清空，与 `AssistantDock::custom_pos` 保持一致。
+static DOCK_CUSTOM_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 当前回答能否继续追问（问答类回答才有对话上下文）。
 static CAN_FOLLOW_UP: AtomicBool = AtomicBool::new(false);
 /// 当前语音追问是不是按住听写快捷键开始的（决定语音条提示「松开发送」还是「点这里发送」）。
@@ -121,9 +122,20 @@ fn monitor_work_and_scale(app: &AppHandle, point: (i32, i32)) -> (PxRect, f64) {
 }
 
 fn dock_motion_for_work(work: PxRect) -> MotionKind {
-    let dock = DOCK_BOUNDS.lock().ok().and_then(|g| *g);
-    if let Some(dock) = dock {
-        if work.width > 0 && dock.x + dock.width / 2 < work.x + work.width / 2 {
+    let center_x = DOCK_CUSTOM_POS
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|(x, _)| x + 122)
+        .or_else(|| {
+            DOCK_BOUNDS
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map(|dock| dock.x + dock.width / 2)
+        });
+    if let Some(cx) = center_x {
+        if work.width > 0 && cx < work.x + work.width / 2 {
             return MotionKind::LeftDock;
         }
     }
@@ -136,6 +148,7 @@ fn show_answer_inner(
     focus: bool,
     motion: MotionKind,
     dock_rect: Option<PxRect>,
+    remaining_docked: usize,
     open_history: bool,
     from_dock: bool,
 ) {
@@ -153,14 +166,39 @@ fn show_answer_inner(
         monitor_work_and_scale(app, cursor)
     };
     let card_w = (520.0 * scale).round() as i32;
-    let gap = (12.0 * scale).round() as i32;
+    let gap = (10.0 * scale).round() as i32;
+    let edge = (12.0 * scale).round() as i32;
     let pointer = if from_dock {
-        if let Some(dock) = DOCK_BOUNDS.lock().ok().and_then(|g| *g).or(dock_rect) {
+        if let Some(pill) = dock_rect {
+            if remaining_docked == 0 {
+                // 仅此 1 条气泡：直接以气泡就近边缘为锚点原地舒展，几乎零位移。
+                let pill_cx = pill.x + pill.width / 2;
+                let work_cx = work.x + work.width / 2;
+                let x = if work.width > 0 && pill_cx >= work_cx {
+                    pill.right() - card_w
+                } else {
+                    pill.x
+                };
+                (x, pill.y)
+            } else {
+                // 仍有其他挂起气泡：紧贴气泡栈空间更充裕的一侧展开（10px 间距），其余气泡保持可见可点。
+                let space_left = pill.x - work.x;
+                let space_right = work.right() - pill.right();
+                let x = if work.width > 0
+                    && (space_right >= card_w + gap + edge || space_right > space_left)
+                {
+                    pill.right() + gap
+                } else {
+                    pill.x - card_w - gap
+                };
+                (x, pill.y)
+            }
+        } else if let Some(dock) = DOCK_BOUNDS.lock().ok().and_then(|g| *g) {
             let x = match motion {
                 MotionKind::LeftDock => dock.x + dock.width + gap,
                 MotionKind::RightDock | MotionKind::Appear => dock.x - card_w - gap,
             };
-            (x, dock_rect.map(|r| r.y).unwrap_or(dock.y))
+            (x, dock.y)
         } else {
             cursor
         }
@@ -233,7 +271,7 @@ pub(crate) fn native_answer_hide_capsule_if_active() {
 
 /// 显示新回答：左上角对齐此刻的鼠标位置，放不下时由模型在鼠标所在屏的工作区里挪开。
 pub(crate) fn native_answer_show(app: &AppHandle, view: AnswerView, focus: bool) {
-    show_answer_inner(app, view, focus, MotionKind::Appear, None, false, false);
+    show_answer_inner(app, view, focus, MotionKind::Appear, None, 0, false, false);
 }
 
 /// 从挂起气泡展开回答：从来源气泡的精确屏幕矩形物理舒展成完整卡片。
@@ -242,6 +280,7 @@ pub(crate) fn native_answer_show_from_dock(
     view: AnswerView,
     focus: bool,
     dock_rect: Option<PxRect>,
+    remaining_docked: usize,
 ) {
     let work = DOCK_WORK
         .lock()
@@ -249,7 +288,16 @@ pub(crate) fn native_answer_show_from_dock(
         .and_then(|g| *g)
         .unwrap_or_else(|| current_work_area(app));
     let motion = dock_motion_for_work(work);
-    show_answer_inner(app, view, focus, motion, dock_rect, false, true);
+    show_answer_inner(
+        app,
+        view,
+        focus,
+        motion,
+        dock_rect,
+        remaining_docked,
+        false,
+        true,
+    );
 }
 
 /// 直接以「历史记录」视图打开语音助手弹窗。
@@ -258,7 +306,7 @@ pub(crate) fn native_answer_show_history(
     view: AnswerView,
     items: Vec<HistoryItem>,
 ) {
-    show_answer_inner(app, view, true, MotionKind::Appear, None, true, false);
+    show_answer_inner(app, view, true, MotionKind::Appear, None, 0, true, false);
     post_if_started::<AnswerWindow>(Command::SetHistory(items));
 }
 
@@ -303,8 +351,10 @@ pub(crate) fn current_dock_slot_screen_rect(
         return None;
     }
     let dock_bounds = DOCK_BOUNDS.lock().ok().and_then(|g| *g);
+    let custom_pos = DOCK_CUSTOM_POS.lock().ok().and_then(|g| *g);
     let anchor = dock_bounds
         .map(|r| (r.x + r.width / 2, r.y + r.height / 2))
+        .or(custom_pos)
         .unwrap_or_else(|| {
             app.cursor_position()
                 .map(|p| (p.x.round() as i32, p.y.round() as i32))
@@ -314,25 +364,22 @@ pub(crate) fn current_dock_slot_screen_rect(
     let rect = if let Some(bounds) = dock_bounds {
         dock_pill_screen_rect(bounds, slot, scale)
     } else {
-        default_dock_pill_screen_rect(work, bubble_count, slot, scale)
+        predict_dock_pill_screen_rect(custom_pos, work, bubble_count, slot, scale)
     };
     Some(rect)
 }
 
-/// 预测挂起新会话后停靠栏中第 `slot` 条气泡的精确落点（DesktopPx），用于卡片飞入挂起栏的 1:1 像素目标。
+/// 预测挂起新会话后停靠栏中第 `slot` 条气泡的精确落点（DesktopPx）：
+/// 始终遵循用户拖动过的真实气泡位置 `DOCK_CUSTOM_POS`，绝不回跳默认位置。
 pub(crate) fn predict_fold_target_rect(
     app: &AppHandle,
     new_count: usize,
     slot: usize,
 ) -> (PxRect, MotionKind) {
-    let prev_bounds = if DOCK_VISIBLE.load(Ordering::Acquire) {
-        DOCK_BOUNDS.lock().ok().and_then(|g| *g)
-    } else {
-        None
-    };
-    let prev_count = DOCK_BUBBLE_COUNT.load(Ordering::Acquire);
-    let anchor = prev_bounds
-        .map(|r| (r.x + r.width / 2, r.y + r.height / 2))
+    let custom_pos = DOCK_CUSTOM_POS.lock().ok().and_then(|g| *g);
+    let prev_bounds = DOCK_BOUNDS.lock().ok().and_then(|g| *g);
+    let anchor = custom_pos
+        .or_else(|| prev_bounds.map(|r| (r.x + r.width / 2, r.y + r.height / 2)))
         .unwrap_or_else(|| {
             app.cursor_position()
                 .map(|p| (p.x.round() as i32, p.y.round() as i32))
@@ -346,7 +393,7 @@ pub(crate) fn predict_fold_target_rect(
         .filter(|w| w.width > 0 && w.height > 0)
         .unwrap_or(detected_work);
     let motion = dock_motion_for_work(work);
-    let rect = predict_dock_pill_screen_rect(prev_bounds, prev_count, work, new_count, slot, scale);
+    let rect = predict_dock_pill_screen_rect(custom_pos, work, new_count, slot, scale);
     (rect, motion)
 }
 
@@ -359,24 +406,16 @@ pub(crate) fn native_answer_fold_to(target: PxRect, motion: MotionKind) {
 }
 
 fn current_work_area(app: &AppHandle) -> PxRect {
-    let pointer = app
-        .cursor_position()
-        .map(|point| (point.x.round() as i32, point.y.round() as i32))
-        .unwrap_or_default();
-    app.monitor_from_point(f64::from(pointer.0), f64::from(pointer.1))
+    let anchor = DOCK_CUSTOM_POS
+        .lock()
         .ok()
-        .flatten()
-        .or_else(|| app.primary_monitor().ok().flatten())
-        .map(|monitor| {
-            let area = monitor.work_area();
-            PxRect::new(
-                area.position.x,
-                area.position.y,
-                area.size.width as i32,
-                area.size.height as i32,
-            )
-        })
-        .unwrap_or_default()
+        .and_then(|g| *g)
+        .unwrap_or_else(|| {
+            app.cursor_position()
+                .map(|point| (point.x.round() as i32, point.y.round() as i32))
+                .unwrap_or_default()
+        });
+    monitor_work_and_scale(app, anchor).0
 }
 
 pub(crate) fn native_assistant_dock_sync(
@@ -387,7 +426,6 @@ pub(crate) fn native_assistant_dock_sync(
     if !native_answer_enabled() {
         return;
     }
-    DOCK_BUBBLE_COUNT.store(bubbles.len(), Ordering::Release);
     if bubbles.is_empty() {
         DOCK_VISIBLE.store(false, Ordering::Release);
         if let Ok(mut guard) = DOCK_WORK.lock() {
@@ -407,7 +445,7 @@ pub(crate) fn native_assistant_dock_sync(
         super::native_common::native_overlay_start();
         super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
     }
-    // 停靠栏首次出现时锁定当前所在屏工作区，避免多屏下移动鼠标导致停靠栏跨屏跳动。
+    // 停靠栏首次出现时优先以用户拖动过的自定义位置所在屏为准，避免跨屏跳动。
     let work = {
         if let Ok(mut slot) = DOCK_WORK.lock() {
             if !was_visible || slot.is_none() {
@@ -424,7 +462,6 @@ pub(crate) fn native_assistant_dock_sync(
 #[allow(dead_code)]
 pub(crate) fn native_assistant_dock_hide() {
     DOCK_VISIBLE.store(false, Ordering::Release);
-    DOCK_BUBBLE_COUNT.store(0, Ordering::Release);
     if let Ok(mut guard) = DOCK_WORK.lock() {
         *guard = None;
     }
@@ -533,6 +570,9 @@ fn run(action: AnswerAction) {
         AnswerAction::FoldLanded => {
             assistant::on_fold_landed(&app);
         }
+        AnswerAction::ExpandTakenOver => {
+            assistant::on_expand_taken_over(&app);
+        }
         AnswerAction::SetPinned(pinned) => {
             if let Err(error) = assistant::set_assistant_answer_pinned(app, pinned) {
                 eprintln!("[native-answer] {error}");
@@ -632,9 +672,12 @@ fn run_dock(action: DockAction) {
         DockAction::NewSession => {
             assistant::open_blank_session(&app);
         }
-        DockAction::BoundsChanged(bounds) => {
+        DockAction::BoundsChanged { bounds, custom_pos } => {
             if let Ok(mut slot) = DOCK_BOUNDS.lock() {
                 *slot = Some(bounds);
+            }
+            if let Ok(mut slot) = DOCK_CUSTOM_POS.lock() {
+                *slot = custom_pos;
             }
         }
     }

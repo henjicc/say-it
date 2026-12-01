@@ -2412,9 +2412,9 @@ fn sync_expanded_session_view_inner(
     show_if_hidden: bool,
     focus: bool,
     sync_dock_too: bool,
-    dock_origin: Option<sayit_overlay_core::geom::PxRect>,
+    dock_expand: Option<(sayit_overlay_core::geom::PxRect, usize)>,
 ) {
-    let from_dock = dock_origin.is_some();
+    let from_dock = dock_expand.is_some();
     let state = app.state::<RuntimeState>();
     let expanded_id = state
         .assistant_runtime
@@ -2469,6 +2469,7 @@ fn sync_expanded_session_view_inner(
         .pinned
         .store(session.pinned, Ordering::Release);
 
+    let mut defer_dock_sync = false;
     if crate::desktop::native_answer::native_answer_enabled() {
         crate::desktop::native_test::end();
         let view = session_to_answer_view(&state, &session);
@@ -2477,12 +2478,15 @@ fn sync_expanded_session_view_inner(
         {
             crate::desktop::native_answer::native_answer_update(view);
         } else if show_if_hidden {
-            if from_dock {
+            if let Some((origin_rect, remaining_docked)) = dock_expand {
+                // 等回答窗 GPU 首帧覆盖气泡后由 ExpandTakenOver 回调再撤掉停靠栏气泡，避免 1 帧空窗闪烁。
+                defer_dock_sync = true;
                 crate::desktop::native_answer::native_answer_show_from_dock(
                     app,
                     view,
                     focus,
-                    dock_origin,
+                    Some(origin_rect),
+                    remaining_docked,
                 );
             } else {
                 crate::desktop::native_answer::native_answer_show(app, view, focus);
@@ -2500,7 +2504,7 @@ fn sync_expanded_session_view_inner(
     } else if let Some(window) = app.get_webview_window(ANSWER_WINDOW_LABEL) {
         let _ = window.emit(ANSWER_EVENT, answer);
     }
-    if sync_dock_too {
+    if sync_dock_too && !defer_dock_sync {
         sync_dock_inner(app, from_dock);
     }
 }
@@ -3237,6 +3241,11 @@ pub(crate) fn on_fold_landed(app: &AppHandle) {
     sync_dock(app);
 }
 
+/// 从停靠气泡展开的首帧 GPU 画面已覆盖原气泡：此时再将已展开气泡从停靠栏移出，杜绝 1 帧空窗闪烁。
+pub(crate) fn on_expand_taken_over(app: &AppHandle) {
+    sync_dock_inner(app, true);
+}
+
 /// 点击思考中的语音助手胶囊：提前原地展开为完整卡片，便于随时插话补充。
 pub(crate) fn expand_capsule_session(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
@@ -3336,10 +3345,17 @@ pub(crate) fn toggle_session_from_dock(app: &AppHandle, session_id: &str) {
     };
     let origin_rect =
         crate::desktop::native_answer::current_dock_slot_screen_rect(app, total_docked, slot);
+    let remaining_docked = total_docked.saturating_sub(1);
     if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
         *expanded = Some(session_id.to_string());
     }
-    sync_expanded_session_view_inner(app, true, true, true, origin_rect);
+    sync_expanded_session_view_inner(
+        app,
+        true,
+        true,
+        true,
+        origin_rect.map(|r| (r, remaining_docked)),
+    );
 }
 
 /// 点击停靠栏底部的 `+`：新建一个空白语音助手会话，等待用户输入或按快捷键说话。

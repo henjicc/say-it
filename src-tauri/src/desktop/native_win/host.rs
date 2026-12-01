@@ -340,7 +340,10 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
     }
 }
 fn execute<W: OverlaySpec>(hwnd: HWND, ops: Ops<Action<W>>, now: Instant) {
-    for op in ops {
+    let last_redraw = ops
+        .iter()
+        .rposition(|op| matches!(op, WindowOp::Redraw));
+    for (idx, op) in ops.into_iter().enumerate() {
         match op {
             WindowOp::Redraw => redraw::<W>(hwnd, now),
             WindowOp::Hide => {
@@ -362,16 +365,22 @@ fn execute<W: OverlaySpec>(hwnd: HWND, ops: Ops<Action<W>>, now: Instant) {
             },
             WindowOp::SetBounds(bounds) => {
                 with_state::<W, _>(hwnd, |state| state.surface.invalidate_bounds());
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        bounds.x,
-                        bounds.y,
-                        bounds.width,
-                        bounds.height,
-                        SWP_NOACTIVATE,
-                    );
+                // GPU 合成窗口随后紧跟 Redraw 时，由 GpuPresentation::present 在新帧提交后
+                // 原子执行 SetWindowPos + dcomp.Commit，避免旧交换链提前挪位导致 1 帧闪烁。
+                let defer_to_gpu_present =
+                    W::GPU_COMPOSITION && last_redraw.is_some_and(|r| r > idx);
+                if !defer_to_gpu_present {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            bounds.x,
+                            bounds.y,
+                            bounds.width,
+                            bounds.height,
+                            SWP_NOACTIVATE,
+                        );
+                    }
                 }
             }
             WindowOp::MoveTo { x, y } => {
