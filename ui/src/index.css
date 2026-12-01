@@ -341,29 +341,37 @@ code {
 
 .scroll-fade {
   transition:
-    --scroll-fade-top 180ms var(--ease-out),
-    --scroll-fade-bottom 180ms var(--ease-out);
+    --scroll-fade-top 200ms var(--ease-out),
+    --scroll-fade-bottom 200ms var(--ease-out);
 }
 .scroll-fade[data-fade-top="true"] {
-  --scroll-fade-top: 16px;
+  --scroll-fade-top: 36px;
 }
 .scroll-fade[data-fade-bottom="true"] {
-  --scroll-fade-bottom: 26px;
+  --scroll-fade-bottom: 68px;
 }
 .scroll-fade[data-fade-top="true"],
 .scroll-fade[data-fade-bottom="true"] {
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0,
+    rgb(0 0 0 / 0.28) calc(var(--scroll-fade-top) * 0.35),
+    rgb(0 0 0 / 0.72) calc(var(--scroll-fade-top) * 0.7),
     #000 var(--scroll-fade-top),
     #000 calc(100% - var(--scroll-fade-bottom)),
+    rgb(0 0 0 / 0.72) calc(100% - var(--scroll-fade-bottom) * 0.68),
+    rgb(0 0 0 / 0.26) calc(100% - var(--scroll-fade-bottom) * 0.32),
     transparent 100%
   );
   mask-image: linear-gradient(
     to bottom,
     transparent 0,
+    rgb(0 0 0 / 0.28) calc(var(--scroll-fade-top) * 0.35),
+    rgb(0 0 0 / 0.72) calc(var(--scroll-fade-top) * 0.7),
     #000 var(--scroll-fade-top),
     #000 calc(100% - var(--scroll-fade-bottom)),
+    rgb(0 0 0 / 0.72) calc(100% - var(--scroll-fade-bottom) * 0.68),
+    rgb(0 0 0 / 0.26) calc(100% - var(--scroll-fade-bottom) * 0.32),
     transparent 100%
   );
 }
