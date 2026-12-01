@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$Executable,
     [string[]]$AppArguments = @('--autostarted'),
     [ValidateRange(2, 60)][int]$ObserveSeconds = 8,
@@ -52,5 +52,7 @@ $result = [pscustomobject]@{
     samples = $samples
     notes = @('本报告仅统计主进程；子进程总量另用测量进程内存.ps1 采样。', '这是新进程启动，未清空操作系统或浏览器磁盘缓存；观察时长不是启动延迟。', '采样完成后保留进程供界面与托盘验证。')
 }
+$parent = Split-Path -Parent $OutputPath
+if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }
 $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $OutputPath -Encoding utf8
 $result | Select-Object rootPid,finalPrivateBytes,finalPrivateWorkingSetBytes,peakPrivateBytes,cpuSeconds,finalThreadCount,loadedWebviewModules | ConvertTo-Json -Compress

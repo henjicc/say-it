@@ -1,5 +1,5 @@
-//! 开发构建专用：用 `工作区/smart-text-ft` 里微调过的 0.8B 模型整理同一段听写，和任选的云端模型并排对比
-//! 首字、生成速度和总耗时。模型由 `工作区/llama.cpp` 的 llama-server（Vulkan）承载：打开对比页就预加载并常驻，
+//! 开发构建专用：用 `.local-data/smart-text-ft` 里微调过的 0.8B 模型整理同一段听写，和任选的云端模型并排对比
+//! 首字、生成速度和总耗时。模型由 `.local-data/llama.cpp` 的 llama-server（Vulkan）承载：打开对比页就预加载并常驻，
 //! 应用正常退出时关闭；被强制结束的应用留下的进程仍占着端口，下次直接复用。加载时间不计入对比。
 
 use crate::application::dev_bench::{self, BenchModel, RoundSample};
@@ -23,7 +23,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// 完整提示词带上软件上下文能到三四千 token，再留出输出的余量。
 const CONTEXT_TOKENS: u32 = 8192;
 const SCOPE: &str = "dev-local-compare";
-/// 训练时的输入格式，和 `工作区/smart-text-ft/scripts/common.py` 必须一致：模型只认这种输入，
+/// 训练时的输入格式，和 `.local-data/smart-text-ft/scripts/common.py` 必须一致：模型只认这种输入，
 /// 云端模板里的整理规则已经训进权重。
 const SYSTEM_PROMPT: &str =
     "你是听写整理引擎：把语音识别的口述原文整理成用户真正想输出的文本，只输出整理结果。";
@@ -69,7 +69,7 @@ fn workspace() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("src-tauri 一定有上级目录")
-        .join("工作区")
+        .join(".local-data")
 }
 
 fn scene_of(app_name: &str) -> &'static str {

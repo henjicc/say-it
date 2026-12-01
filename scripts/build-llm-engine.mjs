@@ -1,9 +1,9 @@
 // 构建本地大模型推理进程 sayit-llm（src-tauri/llm-engine），放到 Tauri 的 sidecar 目录。
 // 它单独成进程：推理库与语音识别运行时各带一份 ggml，不能进同一个可执行文件。
-import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 
+import { spawnCargo } from "./cargo-exec.mjs";
 import { withMacBuildEnv } from "./macos-build-env.mjs";
 
 const targets = {
@@ -21,8 +21,7 @@ if (!target) {
 
 const targetRoot = path.resolve(process.env.CARGO_TARGET_DIR ?? "src-tauri/target");
 const build = () =>
-  spawnSync(
-    "cargo",
+  spawnCargo(
     ["build", "--release", "--manifest-path", "src-tauri/Cargo.toml", "-p", "sayit-llm-engine"],
     { stdio: "inherit", env: withMacBuildEnv(process.env) },
   );

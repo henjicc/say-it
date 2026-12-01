@@ -1,7 +1,7 @@
-import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 
+import { spawnCargo } from "./cargo-exec.mjs";
 import { withMacBuildEnv } from "./macos-build-env.mjs";
 
 const sherpaLinkLibraryPattern = /^(?:lib)?sherpa-onnx-c-api\.(?:a|dylib|lib|so)$/i;
@@ -101,8 +101,7 @@ const env = {
 if (process.platform === "win32") {
   // 加在用户参数之前：用户参数里可能有 `--`（之后的参数交给测试程序），也可能自带 `--no-run`。
   const buildOnly = cargoArgs.includes("--no-run") ? [] : ["--no-run"];
-  const build = spawnSync(
-    "cargo",
+  const build = spawnCargo(
     [...cargoTestPrefix, ...buildOnly, "--message-format=json-render-diagnostics", ...cargoArgs],
     {
       stdio: ["inherit", "pipe", "inherit"],
@@ -130,7 +129,7 @@ if (process.platform === "win32") {
   }
 }
 
-const result = spawnSync("cargo", cargoTest, { stdio: "inherit", env });
+const result = spawnCargo(cargoTest, { stdio: "inherit", env });
 
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);

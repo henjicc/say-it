@@ -1,7 +1,8 @@
-import { spawnSync } from 'node:child_process'
 import { homedir, platform } from 'node:os'
 import { join } from 'node:path'
 import { statSync } from 'node:fs'
+
+import { spawnCargo } from './cargo-exec.mjs'
 
 if (process.env.SAY_IT_ALLOW_PAID !== '1') {
   throw new Error('真实付费验收默认禁用；必须显式设置 SAY_IT_ALLOW_PAID=1')
@@ -24,8 +25,7 @@ const env = {
   SAY_IT_LOCAL_VAULT_DIR: join(localDataRoot, 'com.henjicc.sayit', 'credentials'),
 }
 
-const result = spawnSync(
-  'cargo',
+const result = spawnCargo(
   [
     'test',
     '--manifest-path',

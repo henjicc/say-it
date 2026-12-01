@@ -141,7 +141,7 @@
 
 做法：
 
-- 草稿用中性占位图；要看真实作品效果，就在本机用绝对路径引用，不复制进仓库。草稿、截图和验收证据放 `测试/` 或 `工作区/`（已 gitignore）。
+- 草稿用中性占位图；要看真实作品效果，就在本机用绝对路径引用，不复制进仓库。草稿、截图和验收证据放 `.local/`（一次性产物）或 `.local-data/`（需保留样本，均已 gitignore）。
 - 文档和命令示例里的路径写成 `%USERPROFILE%`、`~`、`<仓库目录>`、`<素材目录>` 这类占位；脚本要用本机素材时读环境变量或不入库的本机配置，代码里只留键名。
 - 测试里的假数据要一眼看得出是编的（如 `C:\Users\example`），不拿真实路径或真实作品当样例。
 - `scripts/check-private-content.mjs` 挂在 pre-commit（`npm install` 时自动设置 `core.hooksPath=.githooks`），CI 再全量跑一遍。它拦白名单外的媒体文件，也拦本机目录和用户名；素材目录、客户项目名等其他私人路径和词登记在仓库根的 `private-guard.local.json`（`privatePaths`、`privateTerms`，不入库）。新增软件资源或测试素材目录时，同步改脚本里的白名单。
@@ -196,24 +196,22 @@
 ## 项目专属信息
 
 - 项目目标：桌面端语音/听写应用「说吧！」，包含主窗口与悬浮指示窗口。
-- 插件与模型包的开发产物统一放在仓库内的 `工作区/`，该目录整体 gitignore，不进 git，也不再堆在 `测试/`：
-  - `工作区/plugin-work/<插件 ID>/`：插件源码工作区（`source/` `build/` `dist/`），`.sayit` 成品在 `dist/`。
-  - `工作区/release-packs/`：待发布的模型包与插件 `.sayit`，作为 GitHub Release 资产上传。
-  - `工作区/release-keys/`：发布者私钥，绝不入库。
-  - 签名时把 `sign_plugin.py --work-root` 指向 `工作区/`，私钥与插件目录同在其下即可；私钥不在 work-root 内时脚本会跳过签名且只在输出里提示一行，校验结果仍显示 `unsigned`，容易误判为已签名。
-  - 模型权重按 `model-packs/*.json` 的 `sources` 落在 `model-packs/files/`（已 gitignore），缺失时构建器会按 `download.url` 自动补下载。
-- 项目内 `测试/` 只保留安装与回归测试用的临时产物。
+- 本机不入库目录严格按三层边界存放（全部 gitignore，禁止在根目录另建临时 `.xxx` 或中文目录；完整细则、Worktree 生命周期、`clean:local` 安全清理与 `cargo-gc` 缓存治理见 `docs/rules/本机目录与Worktree规范.md`）：
+  - `/.worktrees/`：所有手动或 Agent 创建的 Git worktree（全小写 ASCII + `-`，合并后同任务内断开联接点并 `git worktree remove` + `prune` 清理）。
+  - `/.local-data/`：不可当缓存删的本机持久数据（`release-keys/` 私钥、`plugin-work/<插件 ID>/`、`release-packs/`、`native-overlay-snapshots/`、`smart-text-ft/`、`llama.cpp/`、`dev-signing/`、`intent-data/` 等；`sign_plugin.py --work-root` 指向 `.local-data/`）。
+  - `/.local/`：可随时通过 `npm run clean:local` 清空的一次性临时产物与缓存（`tmp/`、`bench/`、`scratch/`、`sdk-runtime-build/` 等）。
+  - 模型权重仍按 `model-packs/*.json` 的 `sources` 落在 `model-packs/files/`（已 gitignore），缺失时构建器会按 `download.url` 自动补下载。
 - 技术栈与运行环境：Tauri 2 + Rust 2021 后端，React 19 + TypeScript + Vite 6 + Tailwind CSS 4 前端，Windows 为主要打包目标（NSIS）。
 - 包管理器：npm，锁文件为 `package-lock.json`。
 - 安装命令：`npm install`。
 - 开发命令：前端独立开发用 `npm run ui:dev`；完整桌面应用开发用 `npm run tauri:dev`。
 - 格式化/静态检查命令：类型检查用 `npm run typecheck`；未配置 lint/format 脚本，Rust 侧按需 `cargo check`。
 - 测试命令：前端 `npm run test:ui`（vitest）；Rust `npm run test:rust`（包装 `cargo test`，参数透传，如 `npm run test:rust -- --bin say-it <过滤>`；Windows 上测试程序旁边的运行库由它放置，直接运行 `cargo test` 会因缺 DLL 启动失败）；脚本 `npm run test:scripts`（node --test）；`npm run check` 依次跑类型检查、前端测试、脚本测试、前端构建和 Rust 测试。PATH 上若有不支持中文路径的 NASM（如 Strawberry Perl 自带的），`aws-lc-sys` 构建会失败，处理见 `docs/experience/本机Rust构建NASM不支持中文路径.md`。子 crate 快测：`cargo test --manifest-path src-tauri/Cargo.toml -p sayit-overlay-core`；Mac 后端本机类型检查：`npm run check:mac-overlay`。
-- Rust 构建产物只放在 `src-tauri/target`，不得为绕开问题另建仓库外（尤其 C 盘）的 target 或缓存目录。`tauri:dev`、`test:rust` 在 Rust 工具链变更或 debug 超过 20 GiB（每天检查一次）时自动清理 dev profile（工具链变更时一并删除 `target/mac-check`），并回收旧版本 sherpa 预编译库；`tauri:build` 打包前清空 release，本地只保留最新一次。直接运行 `cargo` 不经过这道回收，实现见 `scripts/rust-cache-guard.mjs`。
+- Rust 构建产物只放在 `src-tauri/target`，不得在仓库外（尤其 C 盘）另建 target 或缓存目录。脚本发起的本地 `build`/`test` 经 `scripts/cargo-exec.mjs` 优先使用 `cargo gc` 分代回收（CI、未装或设 `SAYIT_NO_CARGO_GC=1` 自动回退），并配合 `scripts/rust-cache-guard.mjs` 兜底工具链变更、`sherpa-onnx` 旧库与本地 `release` 清理；详见 `docs/rules/本机目录与Worktree规范.md`。
 - `src-tauri` 是 Cargo workspace：根包 `say-it`，成员 `crates/overlay-core`（`sayit-overlay-core`）与 `crates/overlay-macos`（`sayit-overlay-macos`），`default-members` 含全部成员，所以无参数的 `npm run test:rust` 会顺带测试两个子 crate；`npm run test:rust -- --bin say-it <过滤>` 仍只跑主包。`src-tauri/vendor/ocr-rs` 经 `[patch]` 引入、被排除在 workspace 外，可在其目录单独运行 cargo。
 - 需要长时间停在屏幕上的窗口（听写胶囊、悬浮球、字幕条、录制状态条等）一律用原生界面实现，压低常驻内存；主窗口界面复杂，用前端写，关闭时直接销毁 WebView 退到托盘。因此任何进行中的任务及其结果都不能只存在主窗口页面里，必须由 Rust 后端保存，主窗口重建后从后端恢复。
 - 改原生悬浮窗（`src-tauri/crates/overlay-*`、`src-tauri/src/desktop/native_*.rs`、`native_win/`、`native_mac/`）前先读 `docs/rules/原生悬浮窗开发约定.md`。
-- 并行 Git worktree（`.claude/worktrees/*`）中运行 Rust 构建或测试时，必须先把 `CARGO_TARGET_DIR` 设为主检出 `src-tauri/target` 的绝对路径，与主检出共用一份产物，不得在 worktree 内生成完整 target；worktree 内 build.rs 生成的 `src-tauri/target/runtime-libs/` 属预期。共用时构建按 Cargo 锁串行，切换 worktree 会重编 `say-it` 本体；build script 输出跨 worktree 共享，修改 `src-tauri/` 下的 `build.rs`、`tauri*.conf.json`、`capabilities/`、`macos/*.m` 或仓库根 `sdk-runtime/` 的任务合并后须在主检出重跑测试。worktree 首次构建前先 `npm run ui:build`（不与 cargo 并行）；`tauri:dev` 只在主检出运行。`npm run check:mac-overlay` 的产物固定在 `<target>/mac-check`。
+- 并行 Git worktree（`.worktrees/*`）中运行 Rust 构建或测试时，必须先把 `CARGO_TARGET_DIR` 设为主检出 `src-tauri/target` 的绝对路径；worktree 的命名、依赖隔离、共享缓存注意事项与合并后强制清理流程见 `docs/rules/本机目录与Worktree规范.md`。
 - 打包配置（resources、frameworks）不得引用某个 profile 的输出目录：tauri-build 在每个 profile 都会复制它们。sherpa 运行库由 `build.rs` 同步到 `target/runtime-libs/`，配置只引用那里。
 - 构建命令：前端构建用 `npm run ui:build`；桌面应用打包用 `npm run tauri:build`。
 - 核心目录与依赖方向：`src-tauri/src` 为 Tauri/Rust 命令、桌面能力、音频与 ASR 服务；前端 `ui/src` 分层为 `views/`（页面：`views/<页面>/` 下是该页的页面组件与分区，`views/simple/` 是简单模式各页，根目录下的 `*Panel.tsx` 是被检查器复用的面板）、`components/shell/`（标题栏/侧栏等应用壳层）、`components/layout/`（`MasterDetail` 等页面骨架）、`components/ui/`（Button/Switch/Group/Modal 等基础组件，无 barrel，按文件单独导入）、`store/`（Zustand 状态）、`features/`（业务 controller 与领域逻辑）、`hooks/`、`lib/`；前端通过 `ui/src/lib/tauri.ts`、hooks 和 Tauri invoke/event 与后端交互。
@@ -232,7 +230,7 @@
 - 必需环境变量或平台限制：开发端口固定为 `5155` 且 `strictPort: true`；Tauri 配置的 `devUrl` 依赖该端口。
 - 已知陷阱和非显而易见行为：`vite.config.ts` 以 `ui/` 为 root，并配置 `main` 与 `indicator` 两个打包入口；`tauri.conf.json` 中主窗口初始 `visible: false`、`decorations: false`，窗口显示逻辑在后端控制；`ui/dist/`、`src-tauri/target/` 不应手工维护；主题为运行时切换——`App.tsx` 根据 `useThemeStore` 在 `<html>` 上写 `data-ui-tone` 并覆写 `--color-*` 令牌，`index.css` 靠 `[data-ui-tone="light"]` 选择器补齐亮色，暗色为主要方向、亮色仅保证可用不破版。
 - 发布流程：先同步更新 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（连带 `Cargo.lock`）的 `version` 并补上 `CHANGELOG.md` 对应小节（发布流水线会校验），提交后推送 `v*.*.*` 格式的 tag，会触发 `.github/workflows/release.yml` 自动构建并直接发布 GitHub Release。
-- 排查听写或智能处理的耗时，先用开发者追踪，不要另写脚本：开发者模式下（`tauri:dev` 始终开启；安装版在「关于」里连点图标 7 次开启，存在 `diagnosticsPrefs.developerMode`）每次听写写一条记录到数据目录的 `dev-traces/runs-*.jsonl`，听写成功时另追加一条训练样本到 `dev-traces/training-samples.jsonl`（识别原文、插入的文字、软件上下文、热词与场景设置，不自动清理，供以后生成标准答案微调本地整理模型），听写录音在 `dev-traces/audio/`（含原文和完整提示词，应用没运行也能读；默认数据目录 Windows 为 `%LOCALAPPDATA%\com.henjicc.sayit\`、macOS 为 `~/Library/Application Support/com.henjicc.sayit/`，迁移过数据目录时其中的 `data-root.json` 记录实际位置）；运行中可调 `http://127.0.0.1:5156/`，`GET /` 列出接口，`GET /runs/latest`、`GET /stats` 看记录和统计，`POST /smart-test` 做基线、真实提示词、流式与连接探测的对比（调用 3 次大模型，有费用），`GET /models`、`POST /model-bench` 并发测多个模型的首字耗时和每秒 token（每模型每轮一次请求，有费用）。界面入口是侧栏「开发者」。实现在 `src-tauri/src/application/dev_trace.rs` 和 `dev_bench.rs`，未开开发者模式时命令和接口都拒绝；只有依赖仓库工作区的本地模型对比（`dev_local_model.rs`）不进发布构建。
+- 排查听写或智能处理的耗时，先用开发者追踪，不要另写脚本：开发者模式下（`tauri:dev` 始终开启；安装版在「关于」里连点图标 7 次开启，存在 `diagnosticsPrefs.developerMode`）每次听写写一条记录到数据目录的 `dev-traces/runs-*.jsonl`，听写成功时另追加一条训练样本到 `dev-traces/training-samples.jsonl`（识别原文、插入的文字、软件上下文、热词与场景设置，不自动清理，供以后生成标准答案微调本地整理模型），听写录音在 `dev-traces/audio/`（含原文和完整提示词，应用没运行也能读；默认数据目录 Windows 为 `%LOCALAPPDATA%\com.henjicc.sayit\`、macOS 为 `~/Library/Application Support/com.henjicc.sayit/`，迁移过数据目录时其中的 `data-root.json` 记录实际位置）；运行中可调 `http://127.0.0.1:5156/`，`GET /` 列出接口，`GET /runs/latest`、`GET /stats` 看记录和统计，`POST /smart-test` 做基线、真实提示词、流式与连接探测的对比（调用 3 次大模型，有费用），`GET /models`、`POST /model-bench` 并发测多个模型的首字耗时和每秒 token（每模型每轮一次请求，有费用）。界面入口是侧栏「开发者」。实现在 `src-tauri/src/application/dev_trace.rs` 和 `dev_bench.rs`，未开开发者模式时命令和接口都拒绝；只有依赖仓库 `.local-data/` 的本地模型对比（`dev_local_model.rs`）不进发布构建。
 - 新增/扩展识别模型、协议族或供应商时，先读取 `docs/rules/新增供应商与模型操作手册.md` 按场景执行，不要重新摸索。
 - 使用 `@henjicc/ai-sdk` 的功能升级或排障时，先对照当前精确版本的公共类型并冻结实际送入 SDK 的 DTO，再做同版本 SDK 最小直调：合法输入在 SDK 内失败或供应商请求偏离官方契约才回 Henji-AI 主仓修 SDK；Rust→QuickJS 序列化、凭据、HTTP/WS、媒体引用、取消、超时和资源释放问题在 say-it 修。`field?: T` 表示字段省略或值为 `T`，Rust 的 `None` 必须用 `skip_serializing_if` 等方式省略，不能写成 `null`；不得为掩盖宿主错误而放宽 SDK 校验，也不得在本仓复制 SDK provider/parser。
 - 应用设置、插件与本地模型统一由 `src-tauri/src/application/data_root.rs` 管理；自定义数据目录和迁移不得绕过该入口，模型权重落在数据根的 `models/`。

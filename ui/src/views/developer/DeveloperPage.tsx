@@ -443,7 +443,7 @@ export function DeveloperPage() {
     { key: BENCH, label: "模型测速", icon: <Gauge {...iconProps} /> },
     { key: WINDOWS, label: "原生窗口测试", icon: <AppWindow {...iconProps} /> },
     ...(isMacOS ? [] : [{ key: POINTER, label: "指向测试", icon: <MousePointer2 {...iconProps} /> }]),
-    // 本地模型对比依赖仓库工作区里的模型和 llama.cpp，只有开发构建有。
+    // 本地模型对比依赖仓库 `.local-data/` 里的模型和 llama.cpp，只有开发构建有。
     ...(import.meta.env.DEV ? [{ key: LOCAL, label: "本地模型对比", icon: <Cpu {...iconProps} /> }] : []),
   ];
   const activeItem = items.find((item) => item.key === active);
