@@ -182,6 +182,7 @@ describe("OnboardingWizard", () => {
     const { container, unmount } = render(<OnboardingWizard open required onClose={vi.fn()} />);
     expect(screen.queryByText("macOS 系统权限")).toBeNull();
     expect(screen.queryByText(/Windows 无需额外系统授权/)).toBeNull();
+    expect(screen.queryByText(/选任意目录或磁盘根目录/)).toBeNull();
     expect(screen.queryByText(/独显/)).toBeNull();
     expect(useMicLevelSpy).toHaveBeenCalledWith("", { processed: true });
     const footer = container.querySelector("footer");
@@ -285,11 +286,17 @@ describe("OnboardingWizard", () => {
     expect(invoke).not.toHaveBeenCalledWith("complete_onboarding");
   });
 
-  it("configures Bailian ASR + LLM in one step from online bundle", async () => {
+  it("configures Bailian ASR + LLM in one step from online bundle and supports DeepSeek + mask", async () => {
     render(<OnboardingWizard open required onClose={vi.fn()} />);
     next();
-    expect(screen.getByText(/本软件永久免费，仅由服务商按量计费/)).toBeTruthy();
+    expect(screen.getByText(/隐私安全，断网也能用/)).toBeTruthy();
+    expect(screen.getByText(/AI 润色需要消耗更多性能/)).toBeTruthy();
+    expect(screen.getAllByText(/API 费用由服务商收取，与本软件无关/).length).toBe(2);
+    expect(screen.getByRole("radio", { name: /组合使用/ })).toBeTruthy();
     next();
+    expect(screen.queryByText(/硅基流动/)).toBeNull();
+    expect(screen.queryByText(/搭配本地免费识别/)).toBeNull();
+    expect(screen.getByRole("radio", { name: /DeepSeek/ })).toBeTruthy();
     const nextBtn = screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement;
     expect(nextBtn.disabled).toBe(true);
     expect(screen.getByText("填好密钥即可继续")).toBeTruthy();
@@ -306,6 +313,52 @@ describe("OnboardingWizard", () => {
       smartLlmModel: "",
     });
     expect(await screen.findByText("设置你的唤起快捷键")).toBeTruthy();
+  });
+
+  it("shows dot mask for stored key and configures hybrid mode (local ASR + cloud LLM)", async () => {
+    bailian.status = { configured: true, hasApiKey: true, asrConfigured: true, llmConfigured: true };
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "detect_hardware") return { gpuName: null, gpuMemoryMb: 0, memoryMb: 16384, unifiedMemory: false };
+      if (name === "list_provider_plugins") {
+        return {
+          apiVersion: 5,
+          errors: [],
+          plugins: ["official.sherpa-funasr-nano-ctc", "official.sherpa-ct-punct-zh-en"]
+            .map((id) => ({ id, modelPack: { state: "ready" } })),
+        };
+      }
+      if (name === "list_official_model_packs") return [];
+      if (name === "get_data_root_status") {
+        return {
+          activeRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          configuredRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          defaultRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          isCustom: false,
+          restartRequired: false,
+        };
+      }
+      return undefined;
+    });
+
+    render(<OnboardingWizard open required onClose={vi.fn()} />);
+    next();
+    fireEvent.click(screen.getByRole("radio", { name: /组合使用/ }));
+    next();
+
+    fireEvent.click(screen.getByRole("radio", { name: /阿里云百炼/ }));
+    const maskedInput = screen.getByLabelText("阿里云百炼 百炼 API Key") as HTMLInputElement;
+    expect(maskedInput.placeholder).toMatch(/^•+$/);
+
+    await screen.findByText("全部就绪");
+    next();
+
+    await waitFor(() => expect(setDefault).toHaveBeenCalledWith("llm", "bailian"));
+    expect(patchDictPrefs).toHaveBeenCalledWith({
+      asrModel: "local-funasr-nano-sentence-int8",
+      smartProcessingEnabled: true,
+      smartLlmProviderId: "default",
+      smartLlmModel: "",
+    });
   });
 
   it("offers full local plan on capable GPU (0.6B default, switchable to 1.7B) and applies local polish", async () => {

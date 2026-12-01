@@ -152,7 +152,7 @@ export function PermissionStep({
           </div>
 
           {mic.denied ? (
-            <div className="flex min-h-[38px] items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3.5">
+            <div className="flex min-h-[34px] items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3.5">
               <span role="alert" className="text-xs text-[var(--color-err)]">
                 麦克风权限已被拒绝{mic.error && `：${mic.error}`}
               </span>
@@ -161,7 +161,7 @@ export function PermissionStep({
               </Button>
             </div>
           ) : (
-            <div className="flex min-h-[38px] flex-col justify-center space-y-2 border-t border-[var(--color-line)] pt-3.5">
+            <div className="flex min-h-[34px] flex-col justify-center space-y-2 border-t border-[var(--color-line)] pt-3.5">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex h-5 items-end gap-1.5" aria-label="麦克风实时音量">
                   {WAVE_WEIGHTS.map((weight, index) => {
@@ -190,46 +190,41 @@ export function PermissionStep({
 
         {/* 数据与模型存放目录面板（单层去套娃） */}
         <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] text-[var(--color-ok)]">
-                <Folder className="h-[18px] w-[18px]" aria-hidden />
-              </div>
-              <div>
-                <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
-                <div className="text-xs text-[var(--color-fg-muted)]">模型与记录均存于此</div>
-              </div>
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]">
+              <Folder className="h-[18px] w-[18px]" aria-hidden />
             </div>
-            <button
-              type="button"
-              disabled={!dataRoot || dataRoot.restartRequired}
-              onClick={onOpenDirPicker}
-              className="cursor-pointer rounded-[var(--radius-xs)] px-2 py-1 text-xs font-medium text-[var(--color-accent-text)] transition-colors hover:bg-[var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              更改
-            </button>
+            <div>
+              <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
+              <div className="text-xs text-[var(--color-fg-muted)]">模型与记录均存于此</div>
+            </div>
           </div>
 
-          <div className="flex min-h-[38px] flex-col justify-center space-y-1 border-t border-[var(--color-line)] pt-3.5">
-            <div className="truncate font-mono text-xs text-[var(--color-fg)]" title={activeDir}>
+          <div className="flex min-h-[34px] items-center justify-between gap-2 border-t border-[var(--color-line)] pt-3.5">
+            <div className="min-w-0 truncate font-mono text-xs text-[var(--color-fg)]" title={activeDir}>
               {activeDir}
             </div>
-            <div className="text-[11px] text-[var(--color-fg-muted)]">
-              {dataRoot?.restartRequired ? (
-                <span className="inline-flex items-center gap-2 text-[var(--color-warn)]">
-                  <span>新位置重启后生效</span>
-                  <button
-                    type="button"
-                    onClick={() => void cmd(CMD.restartApp)}
-                    className="font-medium underline"
-                  >
-                    立即重启
-                  </button>
-                </span>
-              ) : (
-                "选任意目录或磁盘根目录都会自动新建专属文件夹"
-              )}
-            </div>
+            {dataRoot?.restartRequired ? (
+              <span className="inline-flex shrink-0 items-center gap-2 text-xs text-[var(--color-warn)]">
+                <span>重启后生效</span>
+                <button
+                  type="button"
+                  onClick={() => void cmd(CMD.restartApp)}
+                  className="cursor-pointer font-medium underline"
+                >
+                  立即重启
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={!dataRoot}
+                onClick={onOpenDirPicker}
+                className="shrink-0 cursor-pointer rounded-[var(--radius-xs)] px-2 py-1 text-xs font-medium text-[var(--color-accent-text)] transition-colors hover:bg-[var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                更改
+              </button>
+            )}
           </div>
         </div>
       </div>
