@@ -44,6 +44,7 @@ import { formatTypography, plainText } from "@/features/transcription/subtitles"
 import { loadAudioWaveform } from "@/features/transcription/waveformLoader";
 import type { WaveformColumn } from "@/components/transcription/subtitle-editor/waveform";
 import { useDictPrefs } from "@/store/useDictPrefs";
+import { useScrollFade } from "@/hooks/useScrollFade";
 import { notify, notifyError } from "@/store/useToastStore";
 import { useTranscriptionStore, type TranscriptionResult } from "@/store/useTranscriptionStore";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
@@ -179,6 +180,8 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
   const [renamingSpeaker, setRenamingSpeaker] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const dialogueScrollRef = useScrollFade<HTMLDivElement>();
+  const summaryScrollRef = useScrollFade<HTMLDivElement>();
 
   // 极简「导出」弹层
   const [exportOpen, setExportOpen] = useState(false);
@@ -958,7 +961,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                   surfaceClassName="bg-[var(--color-bg)]"
                 >
                   {viewTab === "dialogue" ? (
-                    <div className="h-full w-full overflow-y-auto px-6 py-4 space-y-2.5">
+                    <div ref={dialogueScrollRef} className="scroll-fade h-full w-full overflow-y-auto px-6 py-4 space-y-2.5">
                       {(speakerKeys.length > 0 || starredCount > 0) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pb-1 text-xs text-[var(--color-fg-subtle)]">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -1083,7 +1086,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                       )}
                     </div>
                   ) : (
-                    <div className="flex h-full w-full flex-col overflow-y-auto px-6 py-5">
+                    <div ref={summaryScrollRef} className="scroll-fade flex h-full w-full flex-col overflow-y-auto px-6 py-5">
                       <div className="mb-4 flex items-center justify-between gap-2">
                         <span className="text-xs text-[var(--color-fg-subtle)]">
                           基于当前对话稿与说话人信息自动整理要点、结论与待办事项

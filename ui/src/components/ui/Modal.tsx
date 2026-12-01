@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/cn";
+import { useScrollFade } from "@/hooks/useScrollFade";
 import { IconButton } from "./IconButton";
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]';
@@ -62,6 +63,7 @@ export function Modal({
   };
   const lastOpenVisualState = useRef(visualState);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const bodyScrollRef = useScrollFade<HTMLDivElement>();
   // 打开前的焦点要在打开那次渲染里记下：内容里的 autoFocus 在提交时就抢走焦点，早于任何 effect。
   const wasOpen = useRef(false);
   const restoreFocus = useRef<HTMLElement | null>(null);
@@ -173,7 +175,10 @@ export function Modal({
             )}
           </div>
         )}
-        <div className={cn("min-h-0 flex-1 overflow-y-auto", visuals.padded && "p-5", visuals.bodyClassName)}>
+        <div
+          ref={bodyScrollRef}
+          className={cn("scroll-fade min-h-0 flex-1 overflow-y-auto", visuals.padded && "p-5", visuals.bodyClassName)}
+        >
           {visuals.children}
         </div>
         {visuals.footer && (

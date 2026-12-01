@@ -1,0 +1,98 @@
+import { useCallback, useEffect, useState, type RefCallback, type RefObject } from "react";
+
+const EDGE_THRESHOLD_PX = 4;
+
+/**
+ * 监听纵向滚动容器的可滚动边界，仅在顶部/底部确实还有隐藏内容时
+ * 设置 `data-fade-top` / `data-fade-bottom` 触发边缘羽化渐隐。
+ * 使用 callback ref 兼容弹窗、分栏切页等条件挂载容器，滚动过程直接写 DOM data 属性，零 React 重渲染。
+ */
+export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
+  externalRef?: RefObject<T | null>,
+): RefCallback<T> {
+  const [node, setNode] = useState<T | null>(null);
+
+  const refCallback = useCallback<RefCallback<T>>(
+    (el) => {
+      if (externalRef) {
+        externalRef.current = el;
+      }
+      setNode(el);
+    },
+    [externalRef],
+  );
+
+  useEffect(() => {
+    const el = node;
+    if (!el) return;
+
+    let raf = 0;
+    let scheduled = false;
+    const sync = () => {
+      const overflow = el.scrollHeight - el.clientHeight;
+      const fadeTop = overflow > EDGE_THRESHOLD_PX && el.scrollTop > EDGE_THRESHOLD_PX;
+      const fadeBottom =
+        overflow > EDGE_THRESHOLD_PX &&
+        el.scrollTop + el.clientHeight < el.scrollHeight - EDGE_THRESHOLD_PX;
+
+      if (fadeTop) {
+        if (el.dataset.fadeTop !== "true") el.dataset.fadeTop = "true";
+      } else if (el.dataset.fadeTop !== undefined) {
+        delete el.dataset.fadeTop;
+      }
+
+      if (fadeBottom) {
+        if (el.dataset.fadeBottom !== "true") el.dataset.fadeBottom = "true";
+      } else if (el.dataset.fadeBottom !== undefined) {
+        delete el.dataset.fadeBottom;
+      }
+    };
+
+    const flush = () => {
+      scheduled = false;
+      raf = 0;
+      sync();
+    };
+
+    const schedule = () => {
+      if (scheduled) return;
+      scheduled = true;
+      if (typeof window.requestAnimationFrame === "function") {
+        raf = window.requestAnimationFrame(flush);
+      } else {
+        flush();
+      }
+    };
+
+    sync();
+    el.addEventListener("scroll", schedule, { passive: true });
+    el.addEventListener("transitionend", schedule, { passive: true });
+
+    let resizeObserver: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(schedule);
+      resizeObserver.observe(el);
+    }
+
+    let mutationObserver: MutationObserver | undefined;
+    if (typeof MutationObserver !== "undefined") {
+      mutationObserver = new MutationObserver(schedule);
+      mutationObserver.observe(el, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "aria-hidden", "open"],
+      });
+    }
+
+    return () => {
+      if (scheduled && raf) window.cancelAnimationFrame(raf);
+      el.removeEventListener("scroll", schedule);
+      el.removeEventListener("transitionend", schedule);
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+    };
+  }, [node]);
+
+  return refCallback;
+}
