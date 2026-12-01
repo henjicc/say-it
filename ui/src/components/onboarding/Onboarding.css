@@ -4,13 +4,16 @@
   color: var(--color-fg);
 }
 
-/* 常驻绝对定位与独立合成层：切页动画结束移除 animation 类时不触发 absolute→static 重排或合成层卸载，避免 1px 上下跳动 */
+/* 常驻绝对定位与独立合成层：Chromium CompositeAfterPaint 会合并静态 translate3d(0,0,0)，
+ * 仅靠它无法阻止切页动画结束移除 will-change 时降级重光栅化（125%/150% DPI 下图标与文字会上下跳 1px）。
+ * 常驻 will-change: transform 并保持实色底可让动画前中后全程复用同一合成层，0 像素抖动。
+ * 弹窗（DataDirModal）挂载在本层之外，不受 containing block 影响。 */
 .ob-step-pane {
   position: absolute;
   inset: 0;
   overflow-y: auto;
   background-color: var(--color-bg);
-  transform: translate3d(0, 0, 0);
+  will-change: transform;
   backface-visibility: hidden;
 }
 
