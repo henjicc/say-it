@@ -40,7 +40,7 @@ use application::assistant::{
     assistant_cancel, assistant_start, assistant_stop, capture_current_selection,
     close_assistant_answer, continue_assistant_answer, get_assistant_answer,
     get_assistant_capabilities, get_default_assistant_preferences, insert_assistant_answer,
-    preview_assistant,
+    open_assistant_history, preview_assistant,
     regenerate_assistant_answer, set_assistant_answer_pinned, start_assistant_follow_up_voice,
     stop_assistant_follow_up_voice,
 };
@@ -816,6 +816,7 @@ fn main() {
             assistant_cancel,
             preview_assistant,
             get_assistant_capabilities,
+            open_assistant_history,
             get_default_assistant_preferences,
             get_assistant_answer,
             insert_assistant_answer,
