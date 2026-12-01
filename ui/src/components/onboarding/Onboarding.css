@@ -4,6 +4,16 @@
   color: var(--color-fg);
 }
 
+/* 常驻绝对定位与独立合成层：切页动画结束移除 animation 类时不触发 absolute→static 重排或合成层卸载，避免 1px 上下跳动 */
+.ob-step-pane {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  background-color: var(--color-bg);
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+}
+
 /* 精工键帽（克制 6px 圆角与纯灰暗色材质，跟随亮/暗色调） */
 .ob-keycap {
   --ob-key-top: var(--color-surface);

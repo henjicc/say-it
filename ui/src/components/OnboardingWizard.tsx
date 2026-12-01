@@ -351,9 +351,9 @@ export function OnboardingWizard({
                     setStepTransition((current) => (current?.seq === transitionSeq ? null : current));
                   } : undefined}
                   className={cn(
-                    "h-full w-full overflow-y-auto px-1 pt-3 pb-2",
-                    isEntering && `absolute inset-0 z-[2] bg-[var(--color-bg)] ${motionClass}`,
-                    isExiting && `pointer-events-none absolute inset-0 z-[1] bg-[var(--color-bg)] ${motionClass}`,
+                    "ob-step-pane px-1 pt-3 pb-2",
+                    isEntering && `z-[2] ${motionClass}`,
+                    isExiting && `pointer-events-none z-[1] ${motionClass}`,
                   )}
                 >
                   {renderStepContent(pageStep)}
