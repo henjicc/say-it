@@ -1050,6 +1050,14 @@ async fn start_internal(
     result
 }
 
+fn uses_cursor_capsule(
+    request: Option<&crate::application::assistant::AssistantRequest>,
+) -> bool {
+    request.is_some_and(|r| {
+        r.action == crate::application::assistant::AssistantAction::Ask && !r.follow_up
+    }) && crate::desktop::native_answer::native_answer_enabled()
+}
+
 async fn start_session(
     app: AppHandle,
     activation_target: Option<crate::active_app_context::ActivationTarget>,
@@ -1061,6 +1069,7 @@ async fn start_session(
     let inline_follow_up = assistant_request
         .as_ref()
         .is_some_and(|request| request.follow_up);
+    let cursor_capsule = uses_cursor_capsule(assistant_request.as_ref());
     let current_target = (!trigger.is_floating_orb() && !cfg!(feature = "performance-acceptance"))
         .then(crate::active_app_context::activation_target)
         .flatten();
@@ -1317,10 +1326,17 @@ async fn start_session(
             return Err(error);
         }
     }
-    if !trigger.is_floating_orb() && !inline_demo {
+    if !trigger.is_floating_orb() && !inline_demo && !cursor_capsule {
         let _ = prepare_dictation_indicator(&app);
     }
-    if !inline_follow_up && !trigger.is_floating_orb() {
+    if cursor_capsule {
+        crate::application::assistant::park_capsule_session_if_running(&app);
+        crate::desktop::native_answer::native_answer_show_capsule(
+            &app,
+            sayit_overlay_core::answer::CapsulePhase::Listening,
+            "",
+        );
+    } else if !inline_follow_up && !trigger.is_floating_orb() {
         if inline_demo {
             if mode == DictationMode::File {
                 emit_main_waveform(&app, 0.0, vec![]);
@@ -1630,18 +1646,21 @@ fn spawn_raw_consumer(
                     .assistant_request
                     .as_ref()
                     .is_some_and(|request| request.follow_up);
+                let assistant_capsule = uses_cursor_capsule(s.assistant_request.as_ref());
                 let floating_orb = s.trigger.is_floating_orb();
                 let inline_demo = s.inline_demo;
                 let waveform_config =
-                    should_show_waveform(s.mode, assistant_follow_up, floating_orb).then(|| {
-                        (
-                            s.prefs.dsp.clone(),
-                            s.sample_rate,
-                            assistant_follow_up,
-                            floating_orb,
-                            inline_demo,
-                        )
-                    });
+                    should_show_waveform(s.mode, assistant_follow_up || assistant_capsule, floating_orb)
+                        .then(|| {
+                            (
+                                s.prefs.dsp.clone(),
+                                s.sample_rate,
+                                assistant_follow_up,
+                                assistant_capsule,
+                                floating_orb,
+                                inline_demo,
+                            )
+                        });
                 (need_open, need_close, waveform_config)
             };
             // 不持有会话状态锁执行磁盘 I/O，查询状态与取消不必等写入。
@@ -1651,8 +1670,14 @@ fn spawn_raw_consumer(
                     break;
                 }
             }
-            if let Some((params, sample_rate, assistant_follow_up, floating_orb, inline_demo)) =
-                waveform_config
+            if let Some((
+                params,
+                sample_rate,
+                assistant_follow_up,
+                assistant_capsule,
+                floating_orb,
+                inline_demo,
+            )) = waveform_config
             {
                 let dsp = waveform_dsp.get_or_insert_with(|| StreamDsp::new(params, sample_rate));
                 let processed = pcm16le_to_f32(&dsp.process(&samples));
@@ -1669,6 +1694,8 @@ fn spawn_raw_consumer(
                         if inline_demo {
                             emit_main_waveform(&app, level, peaks);
                         }
+                    } else if assistant_capsule {
+                        crate::desktop::native_answer::native_answer_level(level);
                     } else if assistant_follow_up {
                         // 追问窗展示的是实时响度而非瞬时峰值。分段 RMS 不会被单个
                         // 尖峰直接顶满，视觉上更接近用户实际说话强弱。
@@ -1906,7 +1933,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
-    let (epoch, mode, session_id, prefs, raw_done, audio_generation, inline_follow_up, trigger, inline_demo, mid_speech) = {
+    let (epoch, mode, session_id, prefs, raw_done, audio_generation, inline_follow_up, cursor_capsule, trigger, inline_demo, mid_speech) = {
         let mut s = state
             .dictation_runtime
             .session
@@ -1951,6 +1978,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
             s.assistant_request
                 .as_ref()
                 .is_some_and(|request| request.follow_up),
+            uses_cursor_capsule(s.assistant_request.as_ref()),
             s.trigger,
             s.inline_demo,
             mid_speech,
@@ -1989,6 +2017,11 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     publish_state(&app, None);
     if trigger.is_floating_orb() {
         crate::desktop::set_floating_orb_phase(&app, "processing", "识别中…");
+    } else if cursor_capsule {
+        crate::desktop::native_answer::native_answer_update_capsule(
+            sayit_overlay_core::answer::CapsulePhase::Thinking,
+            "正在识别…",
+        );
     } else if !inline_follow_up && !inline_demo {
         let _ = crate::desktop::set_indicator_state(app.clone(), "processing".into());
     }
@@ -2222,6 +2255,7 @@ async fn cancel_session(
     }
     remove_temp(temp_path);
     hotkey::set_dictation_active(false);
+    crate::desktop::native_answer::native_answer_hide_capsule_if_active();
     if !trigger.is_floating_orb() {
         if !inline_demo {
             let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
@@ -2236,29 +2270,36 @@ async fn cancel_session(
 
 fn publish_recognition_state(app: &AppHandle) {
     publish_state(app, None);
-    let follow_up_voice = app
+    let (follow_up_voice, capsule_text) = app
         .state::<RuntimeState>()
         .dictation_runtime
         .session
         .lock()
         .ok()
-        .and_then(|session| {
-            session
+        .map(|session| {
+            let active = matches!(
+                session.phase,
+                DictationPhase::Recording | DictationPhase::WaitingForVoice
+            );
+            let text = format!("{}{}", session.committed, session.segment);
+            let follow_up = session
                 .assistant_request
                 .as_ref()
                 .filter(|request| request.follow_up)
-                .map(|_| {
-                    (
-                        matches!(
-                            session.phase,
-                            DictationPhase::Recording | DictationPhase::WaitingForVoice
-                        ),
-                        format!("{}{}", session.committed, session.segment),
-                    )
-                })
-        });
+                .map(|_| (active, text.clone()));
+            let capsule = (active && uses_cursor_capsule(session.assistant_request.as_ref()))
+                .then_some(text);
+            (follow_up, capsule)
+        })
+        .unwrap_or((None, None));
     if let Some((active, text)) = follow_up_voice {
         crate::application::assistant::publish_follow_up_voice_input(app, active, &text);
+    }
+    if let Some(text) = capsule_text {
+        crate::desktop::native_answer::native_answer_update_capsule(
+            sayit_overlay_core::answer::CapsulePhase::Listening,
+            &text,
+        );
     }
 }
 
@@ -2688,7 +2729,12 @@ async fn finalize(app: AppHandle, epoch: u64) {
         // ASR 已经结束；无论是普通听写的智能优化，还是智能助手任务，
         // 后续都统一投影为“处理中”，避免模型调用期间仍误显示“识别中”。
         // 只有听写智能处理能跳过，胶囊用 smartProcessing 表示可点击；助手任务用 processing。
-        if (assistant_request.is_some() || should_process_smart_text)
+        if uses_cursor_capsule(assistant_request.as_ref()) {
+            crate::desktop::native_answer::native_answer_update_capsule(
+                sayit_overlay_core::answer::CapsulePhase::Thinking,
+                "正在思考…",
+            );
+        } else if (assistant_request.is_some() || should_process_smart_text)
             && !assistant_request
                 .as_ref()
                 .is_some_and(|request| request.follow_up)
@@ -3664,7 +3710,8 @@ async fn finalize(app: AppHandle, epoch: u64) {
             && should_show_final_text_in_indicator(mode)
             && !assistant_request
                 .as_ref()
-                .is_some_and(|request| request.follow_up),
+                .is_some_and(|request| request.follow_up)
+            && !uses_cursor_capsule(assistant_request.as_ref()),
     );
 }
 
@@ -3925,6 +3972,7 @@ async fn fail_internal(
         }
     }
     hotkey::set_dictation_active(false);
+    crate::desktop::native_answer::native_answer_hide_capsule_if_active();
     if floating {
         let (phase, message, delay) = floating_feedback.unwrap_or(("error", error.clone(), 3000));
         let message = floating_failure_details(phase, message, &error);

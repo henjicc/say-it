@@ -223,7 +223,7 @@ pub(crate) struct D2dResources {
     strokes: HashMap<(LineCap, LineJoin), ID2D1StrokeStyle>,
 }
 pub(crate) struct D2dCanvas<'a> {
-    target: &'a ID2D1DCRenderTarget,
+    target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     text: &'a DWriteText,
     factory: &'a ID2D1Factory,
@@ -234,7 +234,7 @@ pub(crate) struct D2dCanvas<'a> {
 }
 impl<'a> D2dCanvas<'a> {
     pub(crate) fn new(
-        target: &'a ID2D1DCRenderTarget,
+        target: &'a ID2D1RenderTarget,
         brush: &'a ID2D1SolidColorBrush,
         text: &'a DWriteText,
         factory: &'a ID2D1Factory,
@@ -599,7 +599,7 @@ impl Canvas for D2dCanvas<'_> {
 }
 
 fn blurred_text_bitmap(
-    target: &ID2D1DCRenderTarget,
+    target: &ID2D1RenderTarget,
     layout: &IDWriteTextLayout,
     flow: &D2D_RECT_F,
     offset: (f32, f32),

@@ -91,6 +91,10 @@ pub struct AssistantDock<L> {
     bubbles: Vec<DockBubble>,
     anims: Vec<BubbleAnim>,
     add_hover: f32,
+    /// 悬停停靠栏时底部 `+` 按钮的显隐过渡（0 = 隐藏，1 = 展开显示）。
+    add_reveal: f32,
+    /// 鼠标从气泡滑过 8px 间隙去点 `+` 时的短暂滞留计时（秒），防止途中提前收起。
+    add_hide_hold: f32,
     work: PxRect,
     /// 用户手动拖动后的停靠位置（DesktopPx）；未拖动时贴右侧工作区边缘。
     custom_pos: Option<(i32, i32)>,
@@ -110,6 +114,8 @@ impl<L> AssistantDock<L> {
             bubbles: Vec::new(),
             anims: Vec::new(),
             add_hover: 0.0,
+            add_reveal: 0.0,
+            add_hide_hold: 0.0,
             work: PxRect::default(),
             custom_pos: None,
             hover: None,
@@ -252,7 +258,15 @@ impl<L> AssistantDock<L> {
     fn anims_settled(&self) -> bool {
         let hovered_idx = self.hovered_pill_index();
         let add_target = if self.hover == Some(ID_NEW) { 1.0 } else { 0.0 };
-        if (self.add_hover - add_target).abs() > 0.01 {
+        let reveal_target = if self.hover.is_some() || self.add_hide_hold > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.add_hover - add_target).abs() > 0.01
+            || (self.add_reveal - reveal_target).abs() > 0.01
+            || (self.hover.is_none() && self.add_hide_hold > 0.0)
+        {
             return false;
         }
         for (idx, anim) in self.anims.iter().enumerate() {
@@ -316,6 +330,7 @@ where
                 if self.bubbles.is_empty() {
                     self.hover = None;
                     self.pressed = None;
+                    self.add_hide_hold = 0.0;
                     // 保留旧气泡在退场动画期间绘制，动画结束后由 on_frame 隐藏并清空。
                     if self.visible && !prev_bubbles.is_empty() && self.transition.hide() {
                         self.bubbles = prev_bubbles;
@@ -340,6 +355,7 @@ where
             DockCommand::Hide => {
                 self.hover = None;
                 self.pressed = None;
+                self.add_hide_hold = 0.0;
                 if self.visible && self.transition.hide() {
                     vec![WindowOp::SetInteractive(false), WindowOp::Redraw]
                 } else {
@@ -357,6 +373,9 @@ where
         match input {
             UiInput::Hover(id) => {
                 self.hover = id;
+                if id.is_some() {
+                    self.add_hide_hold = 0.28;
+                }
                 ops.push(WindowOp::Redraw);
             }
             UiInput::Press(id) => {
@@ -422,6 +441,18 @@ where
         let add_target = if self.hover == Some(ID_NEW) { 1.0 } else { 0.0 };
         let (next_add, _) = approach(self.add_hover, add_target, dt, 18.0, 0.01);
         self.add_hover = next_add;
+        if self.hover.is_some() {
+            self.add_hide_hold = 0.28;
+        } else if self.add_hide_hold > 0.0 {
+            self.add_hide_hold = (self.add_hide_hold - dt).max(0.0);
+        }
+        let reveal_target = if self.hover.is_some() || self.add_hide_hold > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let (next_reveal, _) = approach(self.add_reveal, reveal_target, dt, 18.0, 0.01);
+        self.add_reveal = next_reveal;
         for (idx, anim) in self.anims.iter_mut().enumerate() {
             let target_y = Self::target_slot_y(idx);
             let target_hover = if hovered_idx == Some(idx) { 1.0 } else { 0.0 };
@@ -671,27 +702,37 @@ where
             }
         }
 
-        // 底部圆形纯图标 `+` 按钮（仅在存在挂起气泡时随停靠栏一并出现）。
-        if !self.bubbles.is_empty() {
+        // 底部圆形纯图标 `+` 按钮：平时收起不可见，仅鼠标移到停靠栏上时柔和滑出淡入。
+        let add_alpha = ease_out_cubic(self.add_reveal.clamp(0.0, 1.0));
+        if !self.bubbles.is_empty() && add_alpha > 0.02 {
             let add = self.add_rect();
-            let add_center = Point::new((add.left + add.right) * 0.5, (add.top + add.bottom) * 0.5);
+            let slide_y = -(1.0 - add_alpha) * 7.0;
+            let add_center = Point::new(
+                (add.left + add.right) * 0.5,
+                (add.top + add.bottom) * 0.5 + slide_y,
+            );
             let ah = self.add_hover;
             canvas.fill_circle(
                 Point::new(add_center.x, add_center.y + 1.5),
                 ADD_SIZE * 0.5 + 1.0,
-                Color::new(0.0, 0.0, 0.0, shadow_base * (1.0 + ah * 0.3)),
+                Color::new(0.0, 0.0, 0.0, shadow_base * (1.0 + ah * 0.3) * add_alpha),
             );
             let bg = Color::new(
                 pill_bg.r + (pill_hover_bg.r - pill_bg.r) * ah,
                 pill_bg.g + (pill_hover_bg.g - pill_bg.g) * ah,
                 pill_bg.b + (pill_hover_bg.b - pill_bg.b) * ah,
-                pill_bg.a + (pill_hover_bg.a - pill_bg.a) * ah,
+                (pill_bg.a + (pill_hover_bg.a - pill_bg.a) * ah) * add_alpha,
             );
             canvas.fill_circle(add_center, ADD_SIZE * 0.5, bg);
             let stroke_col = if ah > 0.05 {
-                Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.2 + 0.3 * ah)
+                Color::new(
+                    accent_soft.r,
+                    accent_soft.g,
+                    accent_soft.b,
+                    (0.2 + 0.3 * ah) * add_alpha,
+                )
             } else {
-                border
+                Color::new(border.r, border.g, border.b, border.a * add_alpha)
             };
             canvas.stroke_circle(add_center, ADD_SIZE * 0.5 - 0.5, stroke_col, Stroke::plain(1.0));
             canvas.save();
@@ -700,7 +741,12 @@ where
                 dx: add_center.x - 7.5,
                 dy: add_center.y - 7.5,
             });
-            canvas.stroke_icon(&PLUS_ICON, if ah > 0.5 { fg } else { subtle }, Stroke::round(2.0));
+            let icon_col = if ah > 0.5 { fg } else { subtle };
+            canvas.stroke_icon(
+                &PLUS_ICON,
+                Color::new(icon_col.r, icon_col.g, icon_col.b, icon_col.a * add_alpha),
+                Stroke::round(2.0),
+            );
             canvas.restore();
         }
     }
@@ -722,7 +768,9 @@ where
                 HitKind::Button,
             );
         }
-        map.push(ID_NEW, self.add_rect(), HitKind::DraggableButton);
+        if self.add_reveal > 0.05 || self.hover.is_some() {
+            map.push(ID_NEW, self.add_rect(), HitKind::DraggableButton);
+        }
         map.set_hover(self.hover);
         map
     }
@@ -737,10 +785,12 @@ where
                 radius: PILL_RADIUS,
             })
             .collect();
-        shapes.push(Shape::RoundedRect {
-            rect: self.add_rect(),
-            radius: ADD_SIZE * 0.5,
-        });
+        if self.add_reveal > 0.05 {
+            shapes.push(Shape::RoundedRect {
+                rect: self.add_rect(),
+                radius: ADD_SIZE * 0.5,
+            });
+        }
         shapes
     }
 }
@@ -852,6 +902,13 @@ mod tests {
         );
         let map = OverlayModel::<FakeText>::hit(&dock);
         assert_eq!(map.at((40, 24)).map(|r| r.kind), Some(HitKind::DraggableButton));
+        // 未悬停时 `+` 按钮隐藏且不参与命中；悬停后渐显并可点击。
+        let add = dock.add_rect();
+        let add_pt = (((add.left + add.right) * 0.5) as i32, ((add.top + add.bottom) * 0.5) as i32);
+        assert_eq!(map.at(add_pt), None);
+        dock.input(UiInput::Hover(Some(ID_PILL_BASE)), &cx(&FakeText));
+        let hovered_map = OverlayModel::<FakeText>::hit(&dock);
+        assert_eq!(hovered_map.at(add_pt).map(|r| r.id), Some(ID_NEW));
         let toggle = dock.input(UiInput::Click(ID_PILL_BASE), &cx(&FakeText));
         assert!(toggle.contains(&WindowOp::Action(DockAction::ToggleSession("s1".into()))));
         let close = dock.input(UiInput::Click(ID_CLOSE_BASE), &cx(&FakeText));

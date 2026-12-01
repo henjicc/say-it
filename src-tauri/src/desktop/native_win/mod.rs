@@ -10,6 +10,7 @@
 #[cfg(test)]
 pub(crate) mod answer;
 pub(crate) mod d2d;
+mod gpu;
 pub(crate) mod host;
 #[cfg(test)]
 pub(crate) mod indicator;
@@ -20,7 +21,7 @@ pub(crate) mod orb_menu;
 #[cfg(test)]
 pub(crate) mod subtitle;
 mod surface;
-pub(crate) use surface::LayeredSurface;
+pub(crate) use surface::OverlaySurface;
 #[cfg(test)]
 mod snapshot;
 

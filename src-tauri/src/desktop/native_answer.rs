@@ -4,7 +4,9 @@
 //! 这里只把快照投给窗口，把窗口里的操作转回那边的命令。
 
 use super::native_common::{post, post_if_started, run_action};
-use sayit_overlay_core::answer::{Answer, AnswerAction, AnswerView, Command, HistoryItem, MotionKind};
+use sayit_overlay_core::answer::{
+    Answer, AnswerAction, AnswerView, CapsulePhase, Command, HistoryItem, MotionKind,
+};
 use sayit_overlay_core::assistant_dock::{AssistantDock, DockAction, DockBubble, DockCommand};
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::geom::PxRect;
@@ -16,6 +18,7 @@ use tauri::AppHandle;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static VISIBLE: AtomicBool = AtomicBool::new(false);
+static CAPSULE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DOCK_WORK: Mutex<Option<PxRect>> = Mutex::new(None);
@@ -32,6 +35,7 @@ impl OverlaySpec for AnswerWindow {
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     const FOCUSABLE: bool = true;
+    const GPU_COMPOSITION: bool = true;
     type Command = Command;
     type Action = AnswerAction;
     type Model<T: TextEngine + 'static> = Answer<T::Layout>;
@@ -78,10 +82,15 @@ pub(crate) fn native_answer_visible() -> bool {
     VISIBLE.load(Ordering::Acquire)
 }
 
+pub(crate) fn native_answer_capsule_active() -> bool {
+    CAPSULE_ACTIVE.load(Ordering::Acquire)
+}
+
 /// 回答窗拿着键盘焦点时，听写快捷键用于语音追问。
 pub(crate) fn hotkey_follows_up() -> bool {
     native_answer_enabled()
         && native_answer_visible()
+        && !native_answer_capsule_active()
         && FOCUSED.load(Ordering::Acquire)
         && CAN_FOLLOW_UP.load(Ordering::Acquire)
 }
@@ -164,6 +173,7 @@ fn show_answer_inner(
     super::native_common::native_overlay_start();
     super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
     VISIBLE.store(true, Ordering::Release);
+    CAPSULE_ACTIVE.store(false, Ordering::Release);
     CAN_FOLLOW_UP.store(view.can_follow_up, Ordering::Release);
     post::<AnswerWindow>(Command::Show {
         view,
@@ -173,6 +183,48 @@ fn show_answer_inner(
         motion,
         open_history,
     });
+}
+
+/// 在鼠标位置附近弹出语音助手紧凑胶囊（聆听 / 思考），不抢焦点；
+/// 随后收到 `native_answer_show` 时将在原地丝滑形变为完整卡片。
+pub(crate) fn native_answer_show_capsule(app: &AppHandle, phase: CapsulePhase, text: &str) {
+    if !native_answer_enabled() {
+        return;
+    }
+    let cursor = app
+        .cursor_position()
+        .map(|point| (point.x.round() as i32, point.y.round() as i32))
+        .unwrap_or_default();
+    let (work, _) = monitor_work_and_scale(app, cursor);
+    let _ = APP.set(app.clone());
+    super::native_common::native_overlay_start();
+    super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
+    VISIBLE.store(true, Ordering::Release);
+    CAPSULE_ACTIVE.store(true, Ordering::Release);
+    FOCUSED.store(false, Ordering::Release);
+    CAN_FOLLOW_UP.store(false, Ordering::Release);
+    post::<AnswerWindow>(Command::ShowCapsule {
+        phase,
+        text: text.to_owned(),
+        pointer: cursor,
+        work,
+    });
+}
+
+pub(crate) fn native_answer_update_capsule(phase: CapsulePhase, text: &str) {
+    if !CAPSULE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    post_if_started::<AnswerWindow>(Command::UpdateCapsule {
+        phase,
+        text: text.to_owned(),
+    });
+}
+
+pub(crate) fn native_answer_hide_capsule_if_active() {
+    if CAPSULE_ACTIVE.swap(false, Ordering::AcqRel) {
+        native_answer_hide();
+    }
 }
 
 /// 显示新回答：左上角对齐此刻的鼠标位置，放不下时由模型在鼠标所在屏的工作区里挪开。
@@ -227,6 +279,7 @@ pub(crate) fn native_answer_level(level: f32) {
 
 pub(crate) fn native_answer_hide() {
     VISIBLE.store(false, Ordering::Release);
+    CAPSULE_ACTIVE.store(false, Ordering::Release);
     FOCUSED.store(false, Ordering::Release);
     post_if_started::<AnswerWindow>(Command::Hide(MotionKind::Appear));
 }
@@ -234,6 +287,7 @@ pub(crate) fn native_answer_hide() {
 /// 挂起折叠时向停靠气泡一侧滑出退场。
 pub(crate) fn native_answer_fold_hide(app: &AppHandle) {
     VISIBLE.store(false, Ordering::Release);
+    CAPSULE_ACTIVE.store(false, Ordering::Release);
     FOCUSED.store(false, Ordering::Release);
     let work = DOCK_WORK
         .lock()
@@ -457,8 +511,17 @@ fn run(action: AnswerAction) {
                 }
             });
         }
-        AnswerAction::StopVoice => spawn(app, assistant::stop_assistant_follow_up_voice),
+        AnswerAction::StopVoice => {
+            if CAPSULE_ACTIVE.load(Ordering::Acquire) {
+                spawn(app, crate::application::dictation::dictation_stop);
+            } else {
+                spawn(app, assistant::stop_assistant_follow_up_voice);
+            }
+        }
         AnswerAction::CancelVoice => spawn(app, assistant::cancel_follow_up_voice),
+        AnswerAction::ExpandCapsule => {
+            assistant::expand_capsule_session(&app);
+        }
         AnswerAction::OpenLink(url) => {
             use tauri_plugin_opener::OpenerExt;
             // 只打开网页链接：回答来自大模型，其它协议可能启动本机程序。

@@ -1,7 +1,8 @@
 //! Win32 消息先生成有序副作用，再释放状态借用执行；系统拖拽可进入嵌套消息循环。
 use super::d2d::{D2dCanvas, D2dResources, DWriteText};
+use super::gpu::GpuSurface;
 use super::{
-    create_d2d_factory, overlay_now, system_dpi, window_dpi, LayeredSurface, OverlayThread,
+    create_d2d_factory, overlay_now, system_dpi, window_dpi, OverlaySurface, OverlayThread,
 };
 use sayit_overlay_core::geom::PxRect;
 use sayit_overlay_core::look::Look;
@@ -35,17 +36,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW,
-    PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_USERDATA,
-    GWL_EXSTYLE, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    SPI_GETWHEELSCROLLLINES, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WHEEL_DELTA, WINDOW_EX_STYLE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_IME_COMPOSITION,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    GWLP_USERDATA, GWL_EXSTYLE, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDC_SIZEALL, SPI_GETWHEELSCROLLLINES, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WHEEL_DELTA,
+    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCLBUTTONDOWN,
     WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub(crate) const FRAME_TIMER: usize = 1;
@@ -67,7 +69,7 @@ struct Host<W: OverlaySpec> {
     text: DWriteText,
     d2d: ID2D1Factory,
     resources: D2dResources,
-    surface: LayeredSurface,
+    surface: OverlaySurface,
     clock: FrameClock,
     pacer: Option<FramePacer>,
 }
@@ -297,6 +299,18 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
             text: &state.text,
         };
         let frame = state.model.prepare_frame(&cx)?;
+        let alpha = (frame.alpha * 255.0).round() as u8;
+        if state.model.is_static_transition() {
+            if let Some(cached) = state.surface.present_cached(
+                frame.bounds.x,
+                frame.bounds.y,
+                frame.bounds.width,
+                frame.bounds.height,
+                alpha,
+            ) {
+                return cached;
+            }
+        }
         state.surface.draw_frame(
             &state.d2d,
             frame.dpi,
@@ -304,7 +318,7 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
             frame.bounds.y,
             frame.bounds.width,
             frame.bounds.height,
-            (frame.alpha * 255.0).round() as u8,
+            alpha,
             W::NAME,
             |target, brush| {
                 let mut canvas = D2dCanvas::new(
@@ -346,20 +360,26 @@ fn execute<W: OverlaySpec>(hwnd: HWND, ops: Ops<Action<W>>, now: Instant) {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             },
-            WindowOp::SetBounds(bounds) => unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    bounds.x,
-                    bounds.y,
-                    bounds.width,
-                    bounds.height,
-                    SWP_NOACTIVATE,
-                );
-            },
-            WindowOp::MoveTo { x, y } => unsafe {
-                let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-            },
+            WindowOp::SetBounds(bounds) => {
+                with_state::<W, _>(hwnd, |state| state.surface.invalidate_bounds());
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        bounds.x,
+                        bounds.y,
+                        bounds.width,
+                        bounds.height,
+                        SWP_NOACTIVATE,
+                    );
+                }
+            }
+            WindowOp::MoveTo { x, y } => {
+                with_state::<W, _>(hwnd, |state| state.surface.invalidate_bounds());
+                unsafe {
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
             WindowOp::SetInteractive(interactive) => unsafe {
                 let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let next = if interactive {
@@ -744,6 +764,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
         }
         WM_CAPTURECHANGED => pointer_event::<W>(hwnd, PointerEvent::CaptureLost, now),
         WM_MOVE => {
+            with_state::<W, _>(hwnd, |state| state.surface.invalidate_bounds());
             let (x, y) = client_point(lparam);
             window_event::<W>(hwnd, WindowEvent::Moved { x, y }, now);
         }
@@ -799,13 +820,17 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
             .unwrap_or_default();
         let class_name = HSTRING::from(W::NAME);
         let title = HSTRING::from(W::TITLE);
-        let mut ex_style = WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
+        let mut base_ex_style = WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
         if !W::FOCUSABLE {
-            ex_style |= WS_EX_NOACTIVATE.0;
+            base_ex_style |= WS_EX_NOACTIVATE.0;
         }
         if W::CLICK_THROUGH {
-            ex_style |= WS_EX_TRANSPARENT.0;
+            base_ex_style |= WS_EX_TRANSPARENT.0;
         }
+        #[cfg(test)]
+        let want_gpu = W::GPU_COMPOSITION && !super::test_seams::offscreen();
+        #[cfg(not(test))]
+        let want_gpu = W::GPU_COMPOSITION;
         unsafe {
             let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
             let class = WNDCLASSW {
@@ -817,21 +842,53 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
             if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return Err(format!("注册窗口类失败：{:?}", GetLastError()));
             }
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(ex_style),
-                &class_name,
-                &title,
-                WS_POPUP,
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-                None,
-                None,
-                instance,
-                None,
-            )
-            .map_err(|e| format!("创建窗口失败：{e}"))?;
+            let make_hwnd = |surface_style: u32| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(base_ex_style | surface_style),
+                    &class_name,
+                    &title,
+                    WS_POPUP,
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height,
+                    None,
+                    None,
+                    instance,
+                    None,
+                )
+            };
+            let (hwnd, surface) = if want_gpu {
+                match make_hwnd(WS_EX_NOREDIRECTIONBITMAP.0) {
+                    Ok(gpu_hwnd) => match GpuSurface::new(gpu_hwnd, &d2d) {
+                        Ok(gpu) => {
+                            crate::application::diagnostics::event(
+                                "info",
+                                "overlay.gpuSurface",
+                                serde_json::json!({ "window": W::NAME, "backend": "d3d11-d2d1-dcomp" }),
+                            );
+                            (gpu_hwnd, OverlaySurface::gpu(gpu))
+                        }
+                        Err(error) => {
+                            let _ = DestroyWindow(gpu_hwnd);
+                            eprintln!("[{}] GPU 合成初始化失败，回退软件分层表面：{error}", W::NAME);
+                            let sw_hwnd = make_hwnd(WS_EX_LAYERED.0)
+                                .map_err(|e| format!("创建窗口失败：{e}"))?;
+                            (sw_hwnd, OverlaySurface::software(sw_hwnd))
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("[{}] 创建无重定向窗口失败，回退软件分层表面：{error}", W::NAME);
+                        let sw_hwnd = make_hwnd(WS_EX_LAYERED.0)
+                            .map_err(|e| format!("创建窗口失败：{e}"))?;
+                        (sw_hwnd, OverlaySurface::software(sw_hwnd))
+                    }
+                }
+            } else {
+                let sw_hwnd =
+                    make_hwnd(WS_EX_LAYERED.0).map_err(|e| format!("创建窗口失败：{e}"))?;
+                (sw_hwnd, OverlaySurface::software(sw_hwnd))
+            };
             let state = Box::new(RefCell::new(Host::<W> {
                 model,
                 high_surrogate: None,
@@ -839,7 +896,7 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
                 text,
                 d2d,
                 resources: Default::default(),
-                surface: LayeredSurface::new(hwnd),
+                surface,
                 clock: FrameClock::new(),
                 pacer: None,
             }));
