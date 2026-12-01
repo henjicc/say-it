@@ -1,4 +1,5 @@
 pub(crate) mod assistant;
+pub(crate) mod assistant_tts;
 pub(crate) mod audio_lab;
 pub(crate) mod audio_session;
 pub(crate) mod catalog;

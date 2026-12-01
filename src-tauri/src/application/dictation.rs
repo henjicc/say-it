@@ -2414,7 +2414,13 @@ fn cleanup_stale_finalize(
 
 fn history_provider_id(state: &RuntimeState, model: &str) -> String {
     crate::providers::registry::model_info(model)
-        .map(|info| info.provider_id.clone())
+        .map(|info| {
+            crate::commands::common::read_provider_settings(state)
+                .map(|settings| {
+                    crate::providers::resolve_catalog_provider_id(&settings, &info.provider_id)
+                })
+                .unwrap_or_else(|_| info.provider_id.clone())
+        })
         .or_else(|| {
             state
                 .plugin_registry
@@ -2816,6 +2822,8 @@ async fn finalize(app: AppHandle, epoch: u64) {
     // 语音助手有独立任务语义，不参与这条个性化纠错流水线。
     let raw_text = text.clone();
     let mut assistant_processed = if let Some(request) = assistant_request.as_mut() {
+        request.history_id = history_id.clone();
+        request.history_allowed = history_allowed;
         let Some(result) = processing::until_cancelled(
             &processing_cancellation,
             crate::application::assistant::process(&app, &state, request, &text),
@@ -3188,31 +3196,34 @@ async fn finalize(app: AppHandle, epoch: u64) {
         cleanup_stale_finalize(&state, lease, temp_path);
         return;
     }
-    if let Some(id) = history_id.as_deref() {
-        if let Err(error) = crate::application::history::update_result(
-            &app,
-            id,
-            Some(&processed),
-            "processed",
-            None,
-            started_at
-                .map(|time| time.elapsed().as_millis() as u64)
-                .unwrap_or(0),
-            smart_run
-                .as_ref()
-                .map(|run| serde_json::json!(run).to_string())
-                .as_deref(),
-        ) {
-            eprintln!("[history] 保存处理结果失败（原文已保留）：{error}");
-        }
-        if let Err(error) =
-            crate::application::learning::record_rule_applications(&app, id, &learned.rule_ids)
-        {
-            crate::application::diagnostics::event(
-                "warn",
-                "learning.ruleApplicationsFailed",
-                serde_json::json!({"historyId":id,"errorCode":"historyWriteFailed","detail":error}),
-            );
+    let assistant_detached = assistant_processed.as_ref().is_some_and(|a| a.detached);
+    if !assistant_detached {
+        if let Some(id) = history_id.as_deref() {
+            if let Err(error) = crate::application::history::update_result(
+                &app,
+                id,
+                Some(&processed),
+                "processed",
+                None,
+                started_at
+                    .map(|time| time.elapsed().as_millis() as u64)
+                    .unwrap_or(0),
+                smart_run
+                    .as_ref()
+                    .map(|run| serde_json::json!(run).to_string())
+                    .as_deref(),
+            ) {
+                eprintln!("[history] 保存处理结果失败（原文已保留）：{error}");
+            }
+            if let Err(error) =
+                crate::application::learning::record_rule_applications(&app, id, &learned.rule_ids)
+            {
+                crate::application::diagnostics::event(
+                    "warn",
+                    "learning.ruleApplicationsFailed",
+                    serde_json::json!({"historyId":id,"errorCode":"historyWriteFailed","detail":error}),
+                );
+            }
         }
     }
     #[cfg(feature = "performance-acceptance")]
@@ -3545,7 +3556,8 @@ async fn finalize(app: AppHandle, epoch: u64) {
         })
         .map(|_| raw_text.clone())
         .unwrap_or_default();
-    if history_allowed && (!history_source.is_empty() || !processed.is_empty()) {
+    let assistant_detached = assistant_processed.as_ref().is_some_and(|a| a.detached);
+    if history_allowed && !assistant_detached && (!history_source.is_empty() || !processed.is_empty()) {
         if let Err(error) = crate::application::history::record_or_update(
             &app,
             history_id.as_deref(),

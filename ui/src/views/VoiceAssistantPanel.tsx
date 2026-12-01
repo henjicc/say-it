@@ -1,13 +1,15 @@
-import { useMemo, useState } from "react";
-import { ArchiveRestore, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { ArchiveRestore, Globe, Monitor, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
 import { notify } from "@/store/useToastStore";
 import { Button } from "@/components/ui/Button";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Input, Select, Textarea } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
+import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
-import { HelpLabel } from "@/components/ui/Tooltip";
+import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
+import { cn } from "@/lib/cn";
 import { useConfirm } from "@/components/ui/useConfirm";
 import { useUsageIssue } from "@/features/models/usage";
 import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
@@ -47,6 +49,24 @@ export interface AssistantPrefs {
   translateSpeech: AssistantFeaturePreferences;
   editSelection: AssistantFeaturePreferences;
   ask: AssistantFeaturePreferences;
+  autoFoldBubble: boolean;
+  webSearchEnabled: boolean;
+  screenVisionEnabled: boolean;
+  autoSpeakAnswer: boolean;
+}
+
+interface AssistantCapabilities {
+  providerId: string;
+  providerName: string;
+  providerKind: string;
+  modelName: string;
+  isDeepseek: boolean;
+  llmReady: boolean;
+  reasoning: boolean;
+  webSearch: boolean;
+  vision: boolean;
+  tts: boolean;
+  visionFallback: string;
 }
 
 const builtIns = {
@@ -113,6 +133,10 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     sourceLanguage: typeof value.sourceLanguage === "string" ? value.sourceLanguage : "auto",
     targetLanguage: typeof value.targetLanguage === "string" ? value.targetLanguage : "zh",
     translateSpeech: normalizeFeature(value.translateSpeech, "translateSpeech"), editSelection: edit, ask,
+    autoFoldBubble: typeof value.autoFoldBubble === "boolean" ? value.autoFoldBubble : true,
+    webSearchEnabled: typeof value.webSearchEnabled === "boolean" ? value.webSearchEnabled : true,
+    screenVisionEnabled: typeof value.screenVisionEnabled === "boolean" ? value.screenVisionEnabled : true,
+    autoSpeakAnswer: typeof value.autoSpeakAnswer === "boolean" ? value.autoSpeakAnswer : false,
   };
 }
 
@@ -122,7 +146,115 @@ function parseModel(value: string) {
   return { llmProviderId: "default", llmModel: "" };
 }
 
-export const ACTION_LABELS: Record<AssistantActionKey, string> = { translateSpeech: "翻译输入", editSelection: "选区编辑", ask: "语音问答" };
+export const ACTION_LABELS: Record<AssistantActionKey, string> = { translateSpeech: "翻译输入", editSelection: "选区编辑", ask: "语音助手" };
+
+/** 语音助手能力图标条与四个核心行为开关（专业模式与简易模式共用）。 */
+function AskExperienceRows({ prefs, save, compact = false }: {
+  prefs: AssistantPrefs;
+  save: (next: AssistantPrefs) => Promise<void>;
+  compact?: boolean;
+}) {
+  const [caps, setCaps] = useState<AssistantCapabilities | null>(null);
+  const providerId = prefs.ask.llmProviderId;
+  const model = prefs.ask.llmModel;
+
+  useEffect(() => {
+    let alive = true;
+    void cmd<AssistantCapabilities>(CMD.getAssistantCapabilities, {
+      providerId: providerId === "default" ? null : providerId,
+      model: model || null,
+    })
+      .then((res) => { if (alive && res) setCaps(res); })
+      .catch(() => { if (alive) setCaps(null); });
+    return () => { alive = false; };
+  }, [providerId, model]);
+
+  const items = [
+    {
+      key: "web",
+      icon: Globe,
+      active: Boolean(caps?.webSearch && prefs.webSearchEnabled),
+      label: caps?.webSearch
+        ? (prefs.webSearchEnabled ? "联网与读网页：已自动启用" : "联网与读网页：已手动关闭")
+        : "联网与读网页：当前模型未开放内置联网",
+    },
+    {
+      key: "vision",
+      icon: Monitor,
+      active: Boolean(caps?.vision && prefs.screenVisionEnabled),
+      label: caps?.vision
+        ? (prefs.screenVisionEnabled ? "视觉看屏：已自动启用" : "视觉看屏：已手动关闭")
+        : `视觉看屏：当前模型无视觉，自动回退为${caps?.visionFallback || "本地文字上下文"}`,
+    },
+    {
+      key: "tts",
+      icon: Volume2,
+      active: Boolean(caps?.tts),
+      label: caps?.tts ? "语音播报：已自动启用（回答卡片可一键朗读）" : "语音播报：推荐切换到 DeepSeek 自动开启",
+    },
+  ];
+
+  return (
+    <>
+      <Row
+        label="自动启用能力"
+        hint={caps?.isDeepseek
+          ? `当前使用 DeepSeek（${caps.modelName || "默认模型"}），已按能力自动接入配套服务`
+          : "按所选大模型自动启用配套能力；推荐 DeepSeek 获得完整体验"}
+      >
+        <div className="flex items-center gap-1.5" aria-label="自动启用能力图标">
+          {items.map((item) => {
+            const Icon = item.icon;
+            return (
+              <Tooltip key={item.key} content={item.label}>
+                <span
+                  tabIndex={0}
+                  aria-label={item.label}
+                  className={cn(
+                    "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
+                    item.active
+                      ? "bg-[color-mix(in_srgb,var(--color-accent)_12%,transparent)] text-[var(--color-accent)]"
+                      : "bg-[var(--color-surface-2)] text-[var(--color-fg-subtle)] opacity-55",
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                </span>
+              </Tooltip>
+            );
+          })}
+        </div>
+      </Row>
+      <Row label="自动折叠为桌面挂起气泡" hint={compact ? undefined : "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。"}>
+        <Switch
+          label="自动折叠为桌面挂起气泡"
+          checked={prefs.autoFoldBubble}
+          onChange={(checked) => void save({ ...prefs, autoFoldBubble: checked })}
+        />
+      </Row>
+      <Row label="默认联网与读网页" hint={compact ? undefined : "提问时自动联网检索并读取附带链接正文；翻译与选区编辑不受影响。"}>
+        <Switch
+          label="默认联网与读网页"
+          checked={prefs.webSearchEnabled}
+          onChange={(checked) => void save({ ...prefs, webSearchEnabled: checked })}
+        />
+      </Row>
+      <Row label="提问时允许看屏截图" hint={compact ? undefined : "捕获前台窗口画面辅助理解；自动避开密码框与隐私黑名单应用。"}>
+        <Switch
+          label="提问时允许看屏截图"
+          checked={prefs.screenVisionEnabled}
+          onChange={(checked) => void save({ ...prefs, screenVisionEnabled: checked })}
+        />
+      </Row>
+      <Row label="回答完成后自动语音播报" hint={compact ? undefined : "所选模型配套支持语音合成时，回答生成完毕自动朗读。"}>
+        <Switch
+          label="回答完成后自动语音播报"
+          checked={prefs.autoSpeakAnswer}
+          onChange={(checked) => void save({ ...prefs, autoSpeakAnswer: checked })}
+        />
+      </Row>
+    </>
+  );
+}
 
 /** 某个助手功能用的大模型；翻译输入用的是共用的翻译模型，见 `TranslationModelRow`。 */
 export function AssistantModelRow({ action, label, prefs, save }: {
@@ -140,9 +272,10 @@ export function AssistantModelRow({ action, label, prefs, save }: {
   const llmIssue = useUsageIssue(feature.llmProviderId === "default" ? undefined : feature.llmProviderId, true, "llm");
   const controlId = `assistant-${action}-model`;
   const fallbackLabel = unavailableLlmLabel(feature.llmProviderId, feature.llmModel, allProfiles);
+  const hint = action === "ask" ? "推荐 DeepSeek（自动开启联网、视觉看屏与语音播报）" : undefined;
   return (
     <>
-      <Row label={label} controlId={controlId} message={llmIssue}>
+      <Row label={label} hint={hint} controlId={controlId} message={llmIssue}>
         <div className={ROW_CONTROL_W}>
           <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} fallbackLabel={fallbackLabel} panelLabel="选择智能模型" onChange={(value) => void save({ ...prefs, [action]: { ...feature, ...parseModel(value) } })} />
         </div>
@@ -325,6 +458,7 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
       {action === "translateSpeech"
         ? <TranslationModelRow />
         : <AssistantModelRow action={action} label="智能模型" prefs={prefs} save={save} />}
+      {action === "ask" && <AskExperienceRows prefs={prefs} save={save} />}
     </Group>
 
     <Group title="任务模板" right={<><span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{feature.templates.length} / 20</span><Button size="sm" variant="text" onClick={addTemplate}><Plus className="h-3.5 w-3.5" />新建</Button><Button size="sm" variant="text" disabled={!builtIns[action].some((item) => item.id === active?.id)} onClick={() => void resetTemplate()}><RotateCcw className="h-3.5 w-3.5" />恢复默认</Button></>}>
@@ -456,6 +590,7 @@ export function SimpleAssistantControls({ action }: { action: AssistantActionKey
         {action === "translateSpeech"
           ? <TranslationModelRow />
           : <AssistantModelRow action={action} label="智能模型" prefs={prefs} save={save} />}
+        {action === "ask" && <AskExperienceRows prefs={prefs} save={save} compact />}
         <Row label="任务模板" message={templateNotice}>
           <Select
             className="w-36"

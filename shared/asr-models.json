@@ -227,6 +227,20 @@
     "isDefaultFile": false
   },
   {
+    "id": "deepseek-asr",
+    "label": "DeepSeek ASR（短音频 ≤120s）",
+    "providerId": "llm-deepseek",
+    "category": "file",
+    "protocol": "sdk-capability-file",
+    "capabilityId": "deepseek.speech-recognition.asr",
+    "sdkCapabilitySource": "deepseek-speech-recognition",
+    "supportsVocabulary": false,
+    "supportsAlignmentTimestamps": false,
+    "scenes": ["dictationFile"],
+    "isDefaultRealtime": false,
+    "isDefaultFile": false
+  },
+  {
     "id": "local-ppocr-v6-tiny",
     "label": "PP-OCRv6 Tiny（内置）",
     "providerId": "local-ppocr",

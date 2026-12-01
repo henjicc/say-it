@@ -525,6 +525,30 @@ pub fn find_profile<'a>(settings: &'a ProviderSettings, id: &str) -> Option<&'a 
     settings.profiles.iter().find(|profile| profile.id == id)
 }
 
+/// 将模型目录里声明的逻辑供应商 ID 解析到用户实际保存的 profile ID。
+/// DeepSeek 通过「添加供应商」创建，profile ID 带随机后缀，这里按 `kind == "llm:deepseek"` 映射到同一份凭据。
+pub fn resolve_catalog_provider_id(settings: &ProviderSettings, catalog_provider_id: &str) -> String {
+    if find_profile(settings, catalog_provider_id).is_some() {
+        return catalog_provider_id.to_string();
+    }
+    if catalog_provider_id == "llm-deepseek" {
+        if let Some(profile) = settings
+            .profiles
+            .iter()
+            .find(|p| p.enabled && p.kind == "llm:deepseek")
+        {
+            return profile.id.clone();
+        }
+    }
+    catalog_provider_id.to_string()
+}
+
+/// 校验模型所属的逻辑供应商与实际执行的 profile 是否匹配。
+pub fn builtin_asr_route_matches_profile(route_provider_id: &str, profile: &ProviderProfile) -> bool {
+    route_provider_id == profile.id
+        || (route_provider_id == "llm-deepseek" && profile.kind == "llm:deepseek")
+}
+
 /// 删除供应商配置时只移除 profile；本地加密凭据按产品语义保留，便于重新安装插件或恢复配置。
 /// 凭据只允许由未来明确的“忘记凭据”操作删除，卸载/移除供应商不得隐式清理。
 pub fn remove_profile_preserving_credentials(settings: &mut ProviderSettings, id: &str) {
@@ -827,6 +851,10 @@ pub fn normalize_settings(mut settings: ProviderSettings) -> ProviderSettings {
     }
     for profile in &mut settings.profiles {
         normalize_llm_profile_config(profile);
+        // DeepSeek 的 LLM 与短音频 ASR 共用同一份供应商配置和加密凭据。
+        if profile.kind == "llm:deepseek" && !profile.capabilities.iter().any(|c| c == "asr") {
+            profile.capabilities.push("asr".to_string());
+        }
         migrate_superseded_transcription_model(profile);
     }
     // 未知 id 的 profile（用户手工配置或未来供应商）原样保留，不再删除。

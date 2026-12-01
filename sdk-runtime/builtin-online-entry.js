@@ -7,6 +7,7 @@ const capabilitySources = Object.freeze({
   volcengineTranslation: 'volcengine-translation',
   siliconflowAsr: 'siliconflow-speech-recognition',
   groqAsr: 'groq-speech-recognition',
+  deepseekAsr: 'deepseek-speech-recognition',
 })
 const allowedCapabilitySources = new Set(Object.values(capabilitySources))
 

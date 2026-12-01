@@ -502,8 +502,20 @@ fn sdk_llm_request(
     }
     if web_search {
         request["webSearch"] = json!(true);
+        // DeepSeek V4 Pro 仅在 Responses 协议下挂载原生 web_search 工具。
+        if profile.kind == "llm:deepseek" && model_name == "deepseek-v4-pro" {
+            request["apiProtocol"] = json!("openai-responses");
+        }
     }
     Ok(request)
+}
+
+pub(crate) fn resolve_llm_profile_for_assistant(
+    state: &RuntimeState,
+    provider_id: Option<&str>,
+    model_override: Option<&str>,
+) -> Option<ProviderProfile> {
+    selected_profile(state, provider_id, model_override).ok()
 }
 
 fn sdk_llm_scope(profile: &ProviderProfile) -> Result<BuiltinSdkScope, String> {
@@ -1521,6 +1533,7 @@ fn log_prompt_completion(scope: &str, started: StdInstant, result: &Result<Strin
 
 /// 流式调用：思考与正文分别通过累计回调投影出去。问答以 Markdown 正文输出；
 /// 结构化 JSON 只适合机器解析，编辑与听写链路仍走上面的整包请求。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_prompt_stream<F>(
     state: &RuntimeState,
     system_prompt: &str,
@@ -1536,10 +1549,45 @@ pub(crate) async fn process_prompt_stream<F>(
 where
     F: FnMut(&str, &str),
 {
-    let response = stream_prompt(
+    process_prompt_stream_with_images(
         state,
         system_prompt,
         user_prompt,
+        &[],
+        provider_id,
+        model_override,
+        log_scope,
+        enable_web_search,
+        history,
+        cancellation,
+        on_update,
+    )
+    .await
+}
+
+/// 带内联截图的流式调用：`user_images` 为 `data:image/...;base64,...`，仅在当前轮用户消息中附带。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_prompt_stream_with_images<F>(
+    state: &RuntimeState,
+    system_prompt: &str,
+    user_prompt: &str,
+    user_images: &[String],
+    provider_id: Option<&str>,
+    model_override: Option<&str>,
+    log_scope: &str,
+    enable_web_search: bool,
+    history: &[PromptConversationTurn],
+    cancellation: CancellationToken,
+    on_update: F,
+) -> Result<(String, String), String>
+where
+    F: FnMut(&str, &str),
+{
+    let response = stream_prompt_with_images(
+        state,
+        system_prompt,
+        user_prompt,
+        user_images,
         provider_id,
         model_override,
         None,
@@ -1570,6 +1618,41 @@ pub(crate) async fn stream_prompt<F>(
 where
     F: FnMut(&str, &str),
 {
+    stream_prompt_with_images(
+        state,
+        system_prompt,
+        user_prompt,
+        &[],
+        provider_id,
+        model_override,
+        reasoning_override,
+        log_scope,
+        enable_web_search,
+        history,
+        cancellation,
+        on_update,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_prompt_with_images<F>(
+    state: &RuntimeState,
+    system_prompt: &str,
+    user_prompt: &str,
+    user_images: &[String],
+    provider_id: Option<&str>,
+    model_override: Option<&str>,
+    reasoning_override: Option<&str>,
+    log_scope: &str,
+    enable_web_search: bool,
+    history: &[PromptConversationTurn],
+    cancellation: CancellationToken,
+    on_update: F,
+) -> Result<LlmOutput, String>
+where
+    F: FnMut(&str, &str),
+{
     let mut profile = selected_profile(state, provider_id, model_override)?;
     if let Some(effort) = reasoning_override {
         override_model_reasoning(&mut profile, effort);
@@ -1581,7 +1664,23 @@ where
         messages.push(json!({ "role": "user", "content": turn.user }));
         messages.push(json!({ "role": "assistant", "content": turn.assistant }));
     }
-    messages.push(json!({ "role": "user", "content": user_prompt }));
+    let inline_images: Vec<&str> = user_images
+        .iter()
+        .map(String::as_str)
+        .filter(|url| url.starts_with("data:image/"))
+        .collect();
+    if inline_images.is_empty() {
+        messages.push(json!({ "role": "user", "content": user_prompt }));
+    } else {
+        let mut parts = vec![json!({ "type": "text", "text": user_prompt })];
+        for url in &inline_images {
+            parts.push(json!({
+                "type": "image_url",
+                "imageUrl": { "url": url, "detail": "auto" }
+            }));
+        }
+        messages.push(json!({ "role": "user", "content": parts }));
+    }
     let response = if is_plugin_llm(&profile) {
         run_plugin_llm_stream(state, profile, messages, request_id, cancellation, on_update).await?
     } else {
@@ -1589,8 +1688,9 @@ where
         crate::development_debug_log(
             log_scope,
             format_args!(
-                "准备流式调用大语言模型：供应商={}，联网搜索={enable_web_search}",
+                "准备流式调用大语言模型：供应商={}，联网搜索={enable_web_search}，附图={}",
                 profile.display_name,
+                inline_images.len(),
             ),
         );
         run_sdk_llm_stream(state, profile, request, request_id, cancellation, on_update).await?

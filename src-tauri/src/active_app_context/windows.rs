@@ -484,6 +484,37 @@ pub(crate) fn prepare_ocr_capture(
     }
 }
 
+/// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的语音助手看屏使用。
+/// 严格复用黑名单应用与受保护密码框拦截规则；被拦截时返回 `Ok(None)`，由调用方降级为纯文本。
+pub(crate) fn capture_window_screenshot_data_url(
+    target: ActivationTarget,
+    blocked_apps: &[String],
+    max_side: u32,
+) -> Result<Option<String>, String> {
+    if target.window_handle == 0 {
+        return Ok(None);
+    }
+    let context = baseline_context(target, blocked_apps, ActiveAppContextExtractionMethod::Ocr);
+    if context.status == CaptureStatus::Blocked {
+        return Ok(None);
+    }
+    if focused_target_is_password(target)? {
+        return Ok(None);
+    }
+    let captured = screen_capture::capture_window(target.window_handle, None, Some(max_side))?;
+    let mut png = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut png);
+    captured
+        .image
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|error| format!("编码窗口截图失败：{error}"))?;
+    use base64::Engine;
+    Ok(Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    )))
+}
+
 pub(crate) fn recognize_prepared_ocr(
     mut prepared: PreparedOcrCapture,
     deadline: Instant,

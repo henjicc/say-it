@@ -81,6 +81,31 @@ pub(crate) fn baseline_context(
     context
 }
 
+/// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的语音助手看屏使用。
+/// 严格遵守黑名单与受保护输入框拦截规则。
+pub(crate) fn capture_window_screenshot_data_url(
+    target: ActivationTarget,
+    blocked_apps: &[String],
+    max_side: u32,
+) -> Result<Option<String>, String> {
+    if target.window_handle == 0 {
+        return Ok(None);
+    }
+    let context = baseline_context(target, blocked_apps, ActiveAppContextExtractionMethod::Ocr);
+    if context.status == CaptureStatus::Blocked {
+        return Ok(None);
+    }
+    if crate::macos_native::focused_input_is_secure(target.process_id)? {
+        return Ok(None);
+    }
+    let capture = crate::macos_native::capture_window(target.window_handle as u32, max_side)?;
+    use base64::Engine;
+    Ok(Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&capture.png)
+    )))
+}
+
 impl ActiveAppContextProvider for MacActiveAppContextProvider {
     fn capture(
         &self,

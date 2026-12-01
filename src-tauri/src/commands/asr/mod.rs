@@ -45,7 +45,16 @@ pub(crate) async fn prepare_asr_stream_inner(
         _ => {
             let model_provider = model_override.as_deref().and_then(|model| {
                 crate::providers::registry::model_info(model)
-                    .map(|info| info.provider_id.clone())
+                    .map(|info| {
+                        read_provider_settings(state)
+                            .map(|settings| {
+                                crate::providers::resolve_catalog_provider_id(
+                                    &settings,
+                                    &info.provider_id,
+                                )
+                            })
+                            .unwrap_or_else(|_| info.provider_id.clone())
+                    })
                     .or_else(|| {
                         state
                             .plugin_registry
@@ -99,7 +108,7 @@ pub(crate) async fn prepare_asr_stream_inner(
         .as_deref()
         .and_then(crate::providers::registry::builtin_sdk_asr_route)
     {
-        if route.provider_id != profile.id {
+        if !crate::providers::builtin_asr_route_matches_profile(&route.provider_id, &profile) {
             return Err(format!(
                 "模型 {} 属于供应商 {}，不能由 {} 执行",
                 route.module_id, route.provider_id, profile.id

@@ -3,7 +3,7 @@ use super::gesture::client_to_dip;
 use crate::geom::Rect;
 
 /// 一个窗口最多登记的可交互区域数。
-pub const MAX_REGIONS: usize = 16;
+pub const MAX_REGIONS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitKind {

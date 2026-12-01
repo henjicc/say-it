@@ -5,6 +5,7 @@
 
 use super::native_common::{post, post_if_started, run_action};
 use sayit_overlay_core::answer::{Answer, AnswerAction, AnswerView, Command};
+use sayit_overlay_core::assistant_dock::{AssistantDock, DockAction, DockBubble, DockCommand};
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::geom::PxRect;
 use sayit_overlay_core::look::Look;
@@ -16,6 +17,8 @@ use tauri::AppHandle;
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
+static DOCK_VISIBLE: AtomicBool = AtomicBool::new(false);
+static DOCK_WORK: std::sync::Mutex<Option<PxRect>> = std::sync::Mutex::new(None);
 /// 当前回答能否继续追问（问答类回答才有对话上下文）。
 static CAN_FOLLOW_UP: AtomicBool = AtomicBool::new(false);
 /// 当前语音追问是不是按住听写快捷键开始的（决定语音条提示「松开发送」还是「点这里发送」）。
@@ -43,6 +46,24 @@ impl OverlaySpec for AnswerWindow {
             return;
         }
         run_action(move || run(action));
+    }
+}
+
+pub(crate) struct AssistantDockWindow;
+impl OverlaySpec for AssistantDockWindow {
+    const NAME: &'static str = "sayit-native-assistant-dock";
+    const TITLE: &'static str = "说吧！语音助手气泡";
+    const PLACEMENT: Placement = Placement::Free;
+    const CLICK_THROUGH: bool = false;
+    const FOCUSABLE: bool = false;
+    type Command = DockCommand;
+    type Action = DockAction;
+    type Model<T: TextEngine + 'static> = AssistantDock<T::Layout>;
+    fn model<T: TextEngine + 'static>(dpi: u32, look: &Look) -> AssistantDock<T::Layout> {
+        AssistantDock::new(dpi, look)
+    }
+    fn dispatch(action: DockAction) {
+        run_action(move || run_dock(action));
     }
 }
 
@@ -122,6 +143,68 @@ pub(crate) fn native_answer_hide() {
     VISIBLE.store(false, Ordering::Release);
     FOCUSED.store(false, Ordering::Release);
     post_if_started::<AnswerWindow>(Command::Hide);
+}
+
+fn current_work_area(app: &AppHandle) -> PxRect {
+    let pointer = app
+        .cursor_position()
+        .map(|point| (point.x.round() as i32, point.y.round() as i32))
+        .unwrap_or_default();
+    app.monitor_from_point(f64::from(pointer.0), f64::from(pointer.1))
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .map(|monitor| {
+            let area = monitor.work_area();
+            PxRect::new(
+                area.position.x,
+                area.position.y,
+                area.size.width as i32,
+                area.size.height as i32,
+            )
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn native_assistant_dock_sync(app: &AppHandle, bubbles: Vec<DockBubble>) {
+    if !native_answer_enabled() {
+        return;
+    }
+    if bubbles.is_empty() {
+        DOCK_VISIBLE.store(false, Ordering::Release);
+        if let Ok(mut guard) = DOCK_WORK.lock() {
+            *guard = None;
+        }
+        post_if_started::<AssistantDockWindow>(DockCommand::Hide);
+        return;
+    }
+    let _ = APP.set(app.clone());
+    let was_visible = DOCK_VISIBLE.swap(true, Ordering::AcqRel);
+    if !was_visible {
+        super::native_common::native_overlay_start();
+        super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
+    }
+    // 停靠栏首次出现时锁定当前所在屏工作区，避免多屏下移动鼠标导致停靠栏跨屏跳动。
+    let work = {
+        if let Ok(mut slot) = DOCK_WORK.lock() {
+            if !was_visible || slot.is_none() {
+                *slot = Some(current_work_area(app));
+            }
+            slot.unwrap_or_default()
+        } else {
+            current_work_area(app)
+        }
+    };
+    post::<AssistantDockWindow>(DockCommand::Sync { bubbles, work });
+}
+
+#[allow(dead_code)]
+pub(crate) fn native_assistant_dock_hide() {
+    DOCK_VISIBLE.store(false, Ordering::Release);
+    if let Ok(mut guard) = DOCK_WORK.lock() {
+        *guard = None;
+    }
+    post_if_started::<AssistantDockWindow>(DockCommand::Hide);
 }
 
 /// 追问快捷键的显示名，与设置页的写法一致。
@@ -220,10 +303,22 @@ fn run(action: AnswerAction) {
             }
         }
         AnswerAction::Close => spawn(app, assistant::close_assistant_answer),
+        AnswerAction::Fold => {
+            assistant::fold_active_session(&app);
+        }
         AnswerAction::SetPinned(pinned) => {
             if let Err(error) = assistant::set_assistant_answer_pinned(app, pinned) {
                 eprintln!("[native-answer] {error}");
             }
+        }
+        AnswerAction::ToggleScreen => {
+            assistant::toggle_active_session_screen(&app);
+        }
+        AnswerAction::ToggleWeb => {
+            assistant::toggle_active_session_web(&app);
+        }
+        AnswerAction::ToggleTts => {
+            assistant::toggle_active_session_tts(&app);
         }
         AnswerAction::Copy(text) => {
             tauri::async_runtime::spawn(async move {
@@ -273,6 +368,24 @@ fn run(action: AnswerAction) {
                     eprintln!("[native-answer] 打开链接失败：{error}");
                 }
             }
+        }
+    }
+}
+
+fn run_dock(action: DockAction) {
+    let Some(app) = APP.get().cloned() else {
+        return;
+    };
+    use crate::application::assistant as assistant;
+    match action {
+        DockAction::ToggleSession(session_id) => {
+            assistant::toggle_session_from_dock(&app, &session_id);
+        }
+        DockAction::CloseSession(session_id) => {
+            assistant::close_session_by_id(&app, &session_id);
+        }
+        DockAction::NewSession => {
+            assistant::open_blank_session(&app);
         }
     }
 }

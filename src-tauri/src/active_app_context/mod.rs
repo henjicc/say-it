@@ -48,6 +48,27 @@ pub(crate) fn truncate_selection_text(value: &str) -> (String, bool) {
     normalize::truncate_chars(value, model::DEFAULT_MAX_CHARS)
 }
 
+/// 捕获目标窗口截图并编码为内联 PNG Data URL（严格遵循黑名单与受保护密码框拦截）。
+pub(crate) fn capture_window_screenshot_data_url(
+    target: ActivationTarget,
+    blocked_apps: &[String],
+    max_side: u32,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        windows::capture_window_screenshot_data_url(target, blocked_apps, max_side)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture_window_screenshot_data_url(target, blocked_apps, max_side)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (target, blocked_apps, max_side);
+        Ok(None)
+    }
+}
+
 pub(crate) trait ActiveAppContextProvider: Send + Sync + 'static {
     fn capture(
         &self,

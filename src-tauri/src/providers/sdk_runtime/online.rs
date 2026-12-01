@@ -90,6 +90,13 @@ impl BuiltinSdkScope {
                 "speech-recognition",
                 &["api.groq.com"],
             )),
+            "llm:deepseek" => Ok(Self::new(
+                &profile.id,
+                "deepseek",
+                "apiKey",
+                "speech-recognition",
+                &["api.deepseek.com"],
+            )),
             _ => Err(format!(
                 "供应商 {} 没有内置 SDK 语音识别运行时",
                 profile.display_name
@@ -239,11 +246,13 @@ fn sdk_file_asr_input(
     let language = (hints.len() == 1).then(|| hints[0].clone());
     let model = params.model_id();
     let volcengine = crate::providers::registry::is_volcengine_file_model(&model);
+    let timestamps = crate::providers::registry::model_info(&model)
+        .is_none_or(|info| info.supports_alignment_timestamps);
     serde_json::to_value(SdkFileAsrInput {
         audio: json!({ "kind": "media-ref", "ref": "input-audio" }),
         language,
         hints: if volcengine { Vec::new() } else { hints },
-        timestamps: true,
+        timestamps,
         options: if volcengine {
             SdkFileAsrOptions::default()
         } else {
@@ -512,7 +521,7 @@ pub async fn recognize_sdk_file(
     let route = crate::providers::registry::builtin_sdk_asr_route(&model)
         .filter(|route| !route.realtime)
         .ok_or_else(|| format!("模型 {model} 没有内置 SDK 文件识别路由"))?;
-    if route.provider_id != profile.id {
+    if !crate::providers::builtin_asr_route_matches_profile(&route.provider_id, &profile) {
         return Err(format!(
             "模型 {model} 属于供应商 {}，不能由 {} 执行",
             route.provider_id, profile.id

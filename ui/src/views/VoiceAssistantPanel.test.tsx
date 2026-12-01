@@ -11,6 +11,7 @@ vi.mock("@/lib/tauri", () => ({
   CMD: {
     updateAppSettings: "update_app_settings",
     previewAssistant: "preview_assistant",
+    getAssistantCapabilities: "get_assistant_capabilities",
     getDefaultAssistantPreferences: "get_default_assistant_preferences",
   },
   cmd: (...args: unknown[]) => cmd(...args),
@@ -40,6 +41,21 @@ describe("AssistantPage", () => {
     cmd.mockImplementation(async (name: string, args?: { value: Record<string, unknown> }) => {
       if (name === "update_app_settings") return { ...useAppSettings.getState().settings, assistantPrefs: args!.value };
       if (name === "preview_assistant") return "您好：\n请查收新版方案。";
+      if (name === "get_assistant_capabilities") {
+        return {
+          providerId: "llm-deepseek",
+          providerName: "DeepSeek",
+          providerKind: "llm:deepseek",
+          modelName: "deepseek-flash",
+          isDeepseek: true,
+          llmReady: true,
+          reasoning: true,
+          webSearch: true,
+          vision: true,
+          tts: true,
+          visionFallback: "本地文字与 OCR 上下文",
+        };
+      }
       if (name === "get_default_assistant_preferences") {
         return {
           templateCatalogVersion: 2,
@@ -93,5 +109,19 @@ describe("AssistantPage", () => {
         }),
       }),
     }));
+  });
+
+  it("renders voice assistant capabilities and toggles cleanly", async () => {
+    useUiStore.setState({ view: "assistant", assistantAction: "ask" });
+    render(<AssistantPage />);
+    expect(screen.getAllByRole("heading", { name: "语音助手" }).length).toBeGreaterThan(0);
+    expect(await screen.findByLabelText("自动启用能力图标")).toBeInTheDocument();
+    const foldSwitch = screen.getByRole("switch", { name: "自动折叠为桌面挂起气泡" });
+    expect(foldSwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(foldSwitch);
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", expect.objectContaining({
+      domain: "assistant",
+      value: expect.objectContaining({ autoFoldBubble: false }),
+    })));
   });
 });

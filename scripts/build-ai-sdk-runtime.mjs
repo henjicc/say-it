@@ -104,6 +104,7 @@ const manifest = {
       'volcengine-translation',
       'siliconflow-speech-recognition',
       'groq-speech-recognition',
+      'deepseek-speech-recognition',
     ],
     llm: ['llm'],
     llmModules: ['plugin-llm'],

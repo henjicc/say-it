@@ -1,6 +1,7 @@
 //! 原生悬浮窗共用层：画什么、何时画、如何响应输入。不依赖任何平台 API。
 pub mod anim;
 pub mod answer;
+pub mod assistant_dock;
 pub mod blur;
 pub mod canvas;
 pub mod geom;
