@@ -46,7 +46,7 @@ import {
   type CueNeighbors,
 } from "./subtitle-editor/utils";
 import { useThemeStore } from "@/store/useThemeStore";
-import { useScrollFade } from "@/hooks/useScrollFade";
+import { ScrollFade } from "@/components/ui/ScrollFade";
 import {
   detectAudioPauseRanges,
   drawWaveformCanvas,
@@ -87,7 +87,6 @@ export function SubtitleEditor({
   const editorRootRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const setListRef = useScrollFade(listRef);
   const timelineRef = useRef<HTMLDivElement>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<DragState | null>(null);
@@ -1024,7 +1023,7 @@ export function SubtitleEditor({
         </div>
       </div>
 
-      <div ref={setListRef} className={cn("scroll-fade overflow-y-auto", frameless ? "min-h-0 flex-1" : "max-h-[30rem]")}>
+      <ScrollFade viewportRef={listRef} className={frameless ? "flex-1" : "max-h-[30rem]"}>
         {cues.length === 0 && <p className="px-4 py-6 text-sm text-[var(--color-fg-subtle)]">没有字幕条目。</p>}
         {cues.map((cue, index) => {
           const cueIndex = index;
@@ -1258,7 +1257,7 @@ export function SubtitleEditor({
             </div>
           );
         })}
-      </div>
+      </ScrollFade>
 
       {compact ? (
         !mediaSrc && emptyMediaNotice ? (

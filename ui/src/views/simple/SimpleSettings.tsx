@@ -6,12 +6,12 @@ import { ColorInput } from "@/components/ui/ColorInput";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { Group, Reveal, Row, SubRows } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
+import { ScrollFade } from "@/components/ui/ScrollFade";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
 import { cueLabel, previewCue } from "@/lib/cues";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
-import { useScrollFade } from "@/hooks/useScrollFade";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useThemeStore } from "@/store/useThemeStore";
 import { useUiStore, type SimpleSettingsSectionKey } from "@/store/useUiStore";
@@ -62,7 +62,6 @@ export function SimpleSettings() {
   const dictPrefs = useDictPrefs((s) => s.prefs);
   const patchDict = useDictPrefs((s) => s.patch);
   const { data: setupStatus, error: setupError, refresh: refreshSetup } = useCachedQuery(setupStatusQuery);
-  const mainScrollRef = useScrollFade<HTMLElement>();
 
   useEffect(() => {
     if (section !== "about") return;
@@ -114,7 +113,7 @@ export function SimpleSettings() {
             <ModelsPage simple />
           </div>
         ) : (
-          <main ref={mainScrollRef} className="scroll-fade h-full min-w-0 flex-1 overflow-y-auto px-9 py-6">
+          <ScrollFade as="main" className="h-full min-w-0 flex-1" viewportClassName="px-9 py-6">
             <div className="flex max-w-[560px] flex-col gap-6">
             {section === "general" && (
               <>
@@ -285,7 +284,7 @@ export function SimpleSettings() {
               </>
             )}
             </div>
-          </main>
+          </ScrollFade>
         )}
       </CrossSlide>
 

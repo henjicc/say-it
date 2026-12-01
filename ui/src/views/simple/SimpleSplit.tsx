@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { useScrollFade } from "@/hooks/useScrollFade";
+import { ScrollFade } from "@/components/ui/ScrollFade";
 import { cn } from "@/lib/cn";
 
 const SIMPLE_LEFT_PANE_STYLE = { "--row-control-w": "14.5rem" } as CSSProperties;
@@ -19,19 +19,18 @@ export function SimpleSplit({
   stage: React.ReactNode;
   stageClassName?: string;
 }) {
-  const controlsScrollRef = useScrollFade<HTMLDivElement>();
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
       <div
         style={SIMPLE_LEFT_PANE_STYLE}
         className="flex w-full flex-none flex-col border-b border-[var(--color-line)] bg-[var(--color-bg)] md:w-[368px] md:border-r md:border-b-0"
       >
-        <div
-          ref={controlsScrollRef}
-          className="scroll-fade flex min-h-0 flex-1 flex-col justify-start gap-[22px] overflow-x-hidden px-[22px] pt-5 pb-6 md:overflow-y-auto"
+        <ScrollFade
+          className="flex-1"
+          viewportClassName="flex flex-col justify-start gap-[22px] overflow-x-hidden overflow-y-visible px-[22px] pt-5 pb-6 md:overflow-y-auto"
         >
           {controls}
-        </div>
+        </ScrollFade>
         {footer && (
           <div className="flex flex-none flex-col gap-2 px-[22px] pt-3.5 pb-[18px]">
             {footer}

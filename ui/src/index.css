@@ -326,8 +326,11 @@ code {
   scrollbar-color: var(--color-line-strong) transparent;
 }
 
-/* 纵向滚动容器边缘动态羽化：下方或上方还有隐藏内容时柔和渐隐，提示可继续滚动；
- * 使用 mask-image 直接羽化内容透明度，兼容亮/暗色与系统毛玻璃半透明底，且未溢出时零遮罩开销。 */
+/* 纵向滚动容器双层动态羽化：
+ * 1) 外层 .scroll-fade-shell::before/::after 绘制不被 mask 裁切的边缘景深柔影，
+ *    即使滚动底边刚好落在行间留白处，静止时也能一眼感知下方/上方还有隐藏内容；
+ * 2) 内层 .scroll-fade-viewport 用 mask-image 柔和溶解经过边缘的内容，兼容亮/暗与系统毛玻璃底；
+ * 未溢出或滚至尽头时两层提示同步归零，零常驻遮罩开销。 */
 @property --scroll-fade-top {
   syntax: "<length>";
   inherits: false;
@@ -339,39 +342,105 @@ code {
   initial-value: 0px;
 }
 
-.scroll-fade {
+.scroll-fade-shell {
+  --scroll-edge-top: linear-gradient(
+    to bottom,
+    rgba(15, 23, 42, 0.1) 0%,
+    rgba(15, 23, 42, 0.04) 34%,
+    rgba(15, 23, 42, 0.01) 68%,
+    transparent 100%
+  );
+  --scroll-edge-bottom: linear-gradient(
+    to top,
+    rgba(15, 23, 42, 0.14) 0%,
+    rgba(15, 23, 42, 0.07) 26%,
+    rgba(15, 23, 42, 0.02) 60%,
+    transparent 100%
+  );
+  --scroll-edge-line-top: inset 0 1px 0 rgba(15, 23, 42, 0.07);
+  --scroll-edge-line-bottom: inset 0 -1px 0 rgba(15, 23, 42, 0.09);
+}
+
+[data-ui-tone="dark"] .scroll-fade-shell {
+  --scroll-edge-top: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.44) 0%,
+    rgba(0, 0, 0, 0.18) 36%,
+    rgba(0, 0, 0, 0.04) 70%,
+    transparent 100%
+  );
+  --scroll-edge-bottom: linear-gradient(
+    to top,
+    rgba(0, 0, 0, 0.58) 0%,
+    rgba(0, 0, 0, 0.28) 30%,
+    rgba(0, 0, 0, 0.07) 64%,
+    transparent 100%
+  );
+  --scroll-edge-line-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --scroll-edge-line-bottom: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.scroll-fade-shell::before,
+.scroll-fade-shell::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  z-index: 5;
+  opacity: 0;
+  transition: opacity 200ms var(--ease-out);
+}
+.scroll-fade-shell::before {
+  top: 0;
+  height: 28px;
+  background: var(--scroll-edge-top);
+  box-shadow: var(--scroll-edge-line-top);
+}
+.scroll-fade-shell::after {
+  bottom: 0;
+  height: 44px;
+  background: var(--scroll-edge-bottom);
+  box-shadow: var(--scroll-edge-line-bottom);
+}
+.scroll-fade-shell[data-fade-top="true"]::before {
+  opacity: 1;
+}
+.scroll-fade-shell[data-fade-bottom="true"]::after {
+  opacity: 1;
+}
+
+.scroll-fade-viewport {
   transition:
     --scroll-fade-top 200ms var(--ease-out),
     --scroll-fade-bottom 200ms var(--ease-out);
 }
-.scroll-fade[data-fade-top="true"] {
-  --scroll-fade-top: 36px;
+.scroll-fade-shell[data-fade-top="true"] > .scroll-fade-viewport {
+  --scroll-fade-top: 28px;
 }
-.scroll-fade[data-fade-bottom="true"] {
-  --scroll-fade-bottom: 68px;
+.scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-viewport {
+  --scroll-fade-bottom: 52px;
 }
-.scroll-fade[data-fade-top="true"],
-.scroll-fade[data-fade-bottom="true"] {
+.scroll-fade-shell[data-fade-top="true"] > .scroll-fade-viewport,
+.scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-viewport {
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0,
-    rgb(0 0 0 / 0.28) calc(var(--scroll-fade-top) * 0.35),
-    rgb(0 0 0 / 0.72) calc(var(--scroll-fade-top) * 0.7),
+    rgb(0 0 0 / 0.35) calc(var(--scroll-fade-top) * 0.4),
     #000 var(--scroll-fade-top),
     #000 calc(100% - var(--scroll-fade-bottom)),
-    rgb(0 0 0 / 0.72) calc(100% - var(--scroll-fade-bottom) * 0.68),
-    rgb(0 0 0 / 0.26) calc(100% - var(--scroll-fade-bottom) * 0.32),
+    rgb(0 0 0 / 0.65) calc(100% - var(--scroll-fade-bottom) * 0.62),
+    rgb(0 0 0 / 0.24) calc(100% - var(--scroll-fade-bottom) * 0.28),
     transparent 100%
   );
   mask-image: linear-gradient(
     to bottom,
     transparent 0,
-    rgb(0 0 0 / 0.28) calc(var(--scroll-fade-top) * 0.35),
-    rgb(0 0 0 / 0.72) calc(var(--scroll-fade-top) * 0.7),
+    rgb(0 0 0 / 0.35) calc(var(--scroll-fade-top) * 0.4),
     #000 var(--scroll-fade-top),
     #000 calc(100% - var(--scroll-fade-bottom)),
-    rgb(0 0 0 / 0.72) calc(100% - var(--scroll-fade-bottom) * 0.68),
-    rgb(0 0 0 / 0.26) calc(100% - var(--scroll-fade-bottom) * 0.32),
+    rgb(0 0 0 / 0.65) calc(100% - var(--scroll-fade-bottom) * 0.62),
+    rgb(0 0 0 / 0.24) calc(100% - var(--scroll-fade-bottom) * 0.28),
     transparent 100%
   );
 }
