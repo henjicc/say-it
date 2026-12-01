@@ -1,0 +1,89 @@
+import { cleanup, fireEvent, render } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { useScrollFade } from "./useScrollFade";
+
+function Demo({
+  scrollHeight,
+  clientHeight,
+  initialTop = 0,
+  mounted = true,
+}: {
+  scrollHeight: number;
+  clientHeight: number;
+  initialTop?: number;
+  mounted?: boolean;
+}) {
+  const scrollFadeRef = useScrollFade<HTMLDivElement>();
+  if (!mounted) return null;
+  return (
+    <div
+      ref={(node) => {
+        if (node) {
+          Object.defineProperty(node, "scrollHeight", { value: scrollHeight, configurable: true });
+          Object.defineProperty(node, "clientHeight", { value: clientHeight, configurable: true });
+          node.scrollTop = initialTop;
+        }
+        scrollFadeRef(node);
+      }}
+      data-testid="scroller"
+      className="scroll-fade overflow-y-auto"
+    />
+  );
+}
+
+describe("useScrollFade", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("toggles top and bottom edge fade attributes strictly according to scroll position", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    const { getByTestId } = render(<Demo scrollHeight={500} clientHeight={200} initialTop={0} />);
+    const el = getByTestId("scroller");
+    expect(el.dataset.fadeTop).toBeUndefined();
+    expect(el.dataset.fadeBottom).toBe("true");
+
+    el.scrollTop = 100;
+    fireEvent.scroll(el);
+    expect(el.dataset.fadeTop).toBe("true");
+    expect(el.dataset.fadeBottom).toBe("true");
+
+    el.scrollTop = 300;
+    fireEvent.scroll(el);
+    expect(el.dataset.fadeTop).toBe("true");
+    expect(el.dataset.fadeBottom).toBeUndefined();
+  });
+
+  it("adds no edge fade when content fits without scrolling", () => {
+    const { getByTestId } = render(<Demo scrollHeight={200} clientHeight={200} initialTop={0} />);
+    const el = getByTestId("scroller");
+    expect(el.dataset.fadeTop).toBeUndefined();
+    expect(el.dataset.fadeBottom).toBeUndefined();
+  });
+
+  it("attaches listeners when a conditionally rendered container mounts later", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    const { rerender, getByTestId } = render(
+      <Demo scrollHeight={500} clientHeight={200} initialTop={0} mounted={false} />,
+    );
+    rerender(<Demo scrollHeight={500} clientHeight={200} initialTop={0} mounted={true} />);
+
+    const el = getByTestId("scroller");
+    expect(el.dataset.fadeTop).toBeUndefined();
+    expect(el.dataset.fadeBottom).toBe("true");
+
+    el.scrollTop = 120;
+    fireEvent.scroll(el);
+    expect(el.dataset.fadeTop).toBe("true");
+    expect(el.dataset.fadeBottom).toBe("true");
+  });
+});

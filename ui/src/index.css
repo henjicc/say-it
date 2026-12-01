@@ -326,6 +326,48 @@ code {
   scrollbar-color: var(--color-line-strong) transparent;
 }
 
+/* 纵向滚动容器边缘动态羽化：下方或上方还有隐藏内容时柔和渐隐，提示可继续滚动；
+ * 使用 mask-image 直接羽化内容透明度，兼容亮/暗色与系统毛玻璃半透明底，且未溢出时零遮罩开销。 */
+@property --scroll-fade-top {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --scroll-fade-bottom {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+.scroll-fade {
+  transition:
+    --scroll-fade-top 180ms var(--ease-out),
+    --scroll-fade-bottom 180ms var(--ease-out);
+}
+.scroll-fade[data-fade-top="true"] {
+  --scroll-fade-top: 16px;
+}
+.scroll-fade[data-fade-bottom="true"] {
+  --scroll-fade-bottom: 26px;
+}
+.scroll-fade[data-fade-top="true"],
+.scroll-fade[data-fade-bottom="true"] {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--scroll-fade-top),
+    #000 calc(100% - var(--scroll-fade-bottom)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--scroll-fade-top),
+    #000 calc(100% - var(--scroll-fade-bottom)),
+    transparent 100%
+  );
+}
+
 /* 扁平化范围滑块：用独立进度层代替浏览器默认皮肤，避免各 WebView/平台样式漂移。 */
 .range-control {
   position: relative;

@@ -11,6 +11,7 @@ import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
 import { cueLabel, previewCue } from "@/lib/cues";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
+import { useScrollFade } from "@/hooks/useScrollFade";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useThemeStore } from "@/store/useThemeStore";
 import { useUiStore, type SimpleSettingsSectionKey } from "@/store/useUiStore";
@@ -61,6 +62,7 @@ export function SimpleSettings() {
   const dictPrefs = useDictPrefs((s) => s.prefs);
   const patchDict = useDictPrefs((s) => s.patch);
   const { data: setupStatus, error: setupError, refresh: refreshSetup } = useCachedQuery(setupStatusQuery);
+  const mainScrollRef = useScrollFade<HTMLElement>();
 
   useEffect(() => {
     if (section !== "about") return;
@@ -112,7 +114,7 @@ export function SimpleSettings() {
             <ModelsPage simple />
           </div>
         ) : (
-          <main className="h-full min-w-0 flex-1 overflow-y-auto px-9 py-6">
+          <main ref={mainScrollRef} className="scroll-fade h-full min-w-0 flex-1 overflow-y-auto px-9 py-6">
             <div className="flex max-w-[560px] flex-col gap-6">
             {section === "general" && (
               <>
