@@ -49,7 +49,7 @@ fn d_vad() -> f32 {
     0.0
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DspParams {
     /// 是否启用 RNNoise 降噪。默认关闭：远场/低电平模拟测试中，降噪留下的失真让本地与云端识别的字错率
@@ -438,13 +438,19 @@ const NOISE_FLOOR_MIN: f32 = 1e-5;
 pub(crate) struct NoiseFloor {
     floor: Option<f32>,
     elapsed: f32,
+    fast_seconds: f32,
 }
 
 impl NoiseFloor {
     pub(crate) fn new() -> Self {
+        Self::with_fast_seconds(NOISE_FLOOR_FAST_SECONDS)
+    }
+
+    pub(crate) fn with_fast_seconds(fast_seconds: f32) -> Self {
         Self {
             floor: None,
             elapsed: 0.0,
+            fast_seconds,
         }
     }
 
@@ -452,7 +458,7 @@ impl NoiseFloor {
         if level <= NOISE_FLOOR_MIN {
             return;
         }
-        let rise = if self.elapsed < NOISE_FLOOR_FAST_SECONDS {
+        let rise = if self.elapsed < self.fast_seconds {
             NOISE_FLOOR_FAST_RISE_DB_PER_SEC
         } else {
             NOISE_FLOOR_RISE_DB_PER_SEC
@@ -479,6 +485,72 @@ impl NoiseFloor {
         let t = ((level / self.floor() - DISPLAY_OVER_NOISE_FLOOR) / DISPLAY_OVER_NOISE_FLOOR)
             .clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
+    }
+
+    pub(crate) fn elapsed_seconds(&self) -> f32 {
+        self.elapsed
+    }
+}
+
+/// 预览测音初始底噪收敛窗口：NoiseFloor 首帧按 low-12dB 估计并以 30dB/s 爬升，
+/// 约 0.21s 即压平安静环境的稳态底噪，0.45s 爬满 13.5dB 完成收敛并切回慢速 3dB/s，
+/// 既避免刚打开页面瞬间跳起，也不会把紧接着说出的连续话语当成底噪压掉。
+const PREVIEW_WARMUP_SECONDS: f32 = 0.25;
+const PREVIEW_FAST_FLOOR_SECONDS: f32 = 0.45;
+
+fn pcm16le_rms(bytes: &[u8]) -> f32 {
+    let count = bytes.len() / 2;
+    if count == 0 {
+        return 0.0;
+    }
+    let sum: f32 = bytes
+        .chunks_exact(2)
+        .map(|chunk| {
+            let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
+            sample * sample
+        })
+        .sum();
+    (sum / count as f32).sqrt()
+}
+
+/// 与实时语音输入波形同源的麦克风测音处理器：
+/// 经过同一套 StreamDsp（降噪 / EQ / EBU R128 响度归一化）并按 NoiseFloor 压掉安静底噪。
+pub(crate) struct VoiceLevelMeter {
+    dsp: StreamDsp,
+    noise_floor: NoiseFloor,
+    sample_rate: u32,
+}
+
+impl VoiceLevelMeter {
+    pub(crate) fn new(params: DspParams, sample_rate: u32) -> Self {
+        let sample_rate = if sample_rate == 0 {
+            RATE_48K
+        } else {
+            sample_rate
+        };
+        Self {
+            dsp: StreamDsp::new(params, sample_rate),
+            noise_floor: NoiseFloor::with_fast_seconds(PREVIEW_FAST_FLOOR_SECONDS),
+            sample_rate,
+        }
+    }
+
+    pub(crate) fn push(&mut self, samples: &[f32]) -> Option<f32> {
+        if samples.is_empty() {
+            return None;
+        }
+        let raw_rms = rms(samples);
+        self.noise_floor
+            .update(raw_rms, samples.len() as f32 / self.sample_rate as f32);
+        let processed = self.dsp.process(samples);
+        if processed.is_empty() {
+            return None;
+        }
+        if self.noise_floor.elapsed_seconds() < PREVIEW_WARMUP_SECONDS {
+            return Some(0.0);
+        }
+        let display = self.noise_floor.display_gain(raw_rms);
+        Some(pcm16le_rms(&processed) * display)
     }
 }
 
@@ -984,5 +1056,33 @@ mod gain_tests {
         let gain = 1.5_f32;
         let coeff = gain_smoothing_coeff(gain, gain);
         assert_eq!(gain + (gain - gain) * coeff, gain);
+    }
+
+    #[test]
+    fn voice_level_meter_suppresses_steady_noise_and_boosts_quiet_speech() {
+        let mut meter = VoiceLevelMeter::new(DspParams::default(), RATE_48K);
+        // 0.6s 低电平稳态底噪：预热收敛后输出必须归零，不会被响度归一化撑满。
+        let noise_chunk = tone(0.05, 0.0, 0.001);
+        let mut last_noise = 0.0;
+        for _ in 0..12 {
+            if let Some(level) = meter.push(&noise_chunk) {
+                last_noise = level;
+            }
+        }
+        assert_eq!(last_noise, 0.0, "稳态底噪应被压平");
+
+        // 随后输入极轻的远场人声（振幅 0.008，原始 RMS 仅约 0.0056）：响度归一化应把它拉起到清晰可感知电平。
+        let quiet_speech = tone(0.05, 300.0, 0.008);
+        let raw_speech_rms = rms(&quiet_speech);
+        let mut peak_speech = 0.0_f32;
+        for _ in 0..8 {
+            if let Some(level) = meter.push(&quiet_speech) {
+                peak_speech = peak_speech.max(level);
+            }
+        }
+        assert!(
+            peak_speech > raw_speech_rms * 5.0,
+            "响度归一化应显著抬升轻声说话电平：processed={peak_speech:.4}, raw={raw_speech_rms:.4}"
+        );
     }
 }

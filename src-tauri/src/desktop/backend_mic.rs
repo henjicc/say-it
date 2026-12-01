@@ -2,6 +2,9 @@ use crate::prelude::*;
 use crate::state::*;
 
 const BACKEND_MIC_CHUNK_FRAMES: usize = 4096;
+/// 超过该时长无前端轮询处理后电平时，预览 DSP 线程自动退出，避免闲置占用。
+const PROCESSED_PREVIEW_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+const PROCESSED_PREVIEW_CHANNEL_CAPACITY: usize = 8;
 
 fn rms_f32(samples: &[f32]) -> f32 {
     if samples.is_empty() {
@@ -19,6 +22,14 @@ pub(crate) fn push_backend_mic_samples(mic: &Arc<Mutex<BackendMicState>>, input:
         return;
     };
     guard.last_rms = rms_f32(&input);
+    if let Some(preview) = guard.processed_preview.as_ref() {
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
+            preview.tx.try_send(input.clone())
+        {
+            guard.processed_preview = None;
+            guard.processed_rms = 0.0;
+        }
+    }
     guard
         .raw_txs
         .retain(|subscriber| !subscriber.tx.is_closed());
@@ -413,6 +424,8 @@ pub(crate) fn start_backend_mic_inner(
         guard.buffer.clear();
         guard.chunk_count = 0;
         guard.last_rms = 0.0;
+        guard.processed_rms = 0.0;
+        guard.processed_preview = None;
         guard.last_error = None;
         guard.current_device = resolved_device_name.clone();
     }
@@ -525,6 +538,9 @@ pub(crate) fn start_backend_mic_inner(
             guard.pending.clear();
             guard.buffer.clear();
             guard.chunk_count = 0;
+            guard.last_rms = 0.0;
+            guard.processed_rms = 0.0;
+            guard.processed_preview = None;
             guard.current_device = None;
         }
         dlog!("[backend-mic] worker 已停止");
@@ -722,13 +738,129 @@ pub(crate) fn release_backend_mic_inner(state: &RuntimeState) -> Result<(), Stri
     guard.chunk_count = 0;
     guard.current_device = None;
     guard.last_rms = 0.0;
+    guard.processed_rms = 0.0;
+    guard.processed_preview = None;
     guard.last_error = None;
     dlog!("[backend-mic] 已释放后端麦克风");
     Ok(())
 }
 
+fn read_processed_backend_mic_level(
+    mic: &Arc<Mutex<BackendMicState>>,
+    params: DspParams,
+) -> Result<f32, String> {
+    let sample_rate = {
+        let mut guard = mic
+            .lock()
+            .map_err(|_| "Backend mic lock failed".to_string())?;
+        let sample_rate = guard.sample_rate;
+        if guard.worker.is_none() || sample_rate == 0 {
+            guard.processed_preview = None;
+            guard.processed_rms = 0.0;
+            return Ok(0.0);
+        }
+        let now = Instant::now();
+        if let Some(preview) = guard.processed_preview.as_ref() {
+            if preview.sample_rate == sample_rate && preview.params == params {
+                if let Ok(mut polled) = preview.last_polled_at.lock() {
+                    *polled = now;
+                }
+                return Ok(guard.processed_rms);
+            }
+        }
+        sample_rate
+    };
+
+    // 在锁外完成 VoiceLevelMeter 初始化，既不阻塞音频采集回调，也让后台线程启动后立刻消费首帧。
+    let mut meter = crate::audio_dsp::VoiceLevelMeter::new(params.clone(), sample_rate);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(PROCESSED_PREVIEW_CHANNEL_CAPACITY);
+    let last_polled_at = Arc::new(Mutex::new(Instant::now()));
+
+    {
+        let mut guard = mic
+            .lock()
+            .map_err(|_| "Backend mic lock failed".to_string())?;
+        if guard.worker.is_none() || guard.sample_rate != sample_rate {
+            return Ok(0.0);
+        }
+        if let Some(preview) = guard.processed_preview.as_ref() {
+            if preview.sample_rate == sample_rate && preview.params == params {
+                if let Ok(mut polled) = preview.last_polled_at.lock() {
+                    *polled = Instant::now();
+                }
+                return Ok(guard.processed_rms);
+            }
+        }
+        guard.processed_preview = Some(BackendMicProcessedPreview {
+            tx,
+            last_polled_at: last_polled_at.clone(),
+            sample_rate,
+            params,
+        });
+        guard.processed_rms = 0.0;
+    }
+
+    let mic_for_thread = mic.clone();
+    std::thread::spawn(move || {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(samples) => {
+                    let idle = last_polled_at
+                        .lock()
+                        .map(|at| at.elapsed() > PROCESSED_PREVIEW_IDLE_TIMEOUT)
+                        .unwrap_or(true);
+                    if idle {
+                        break;
+                    }
+                    if let Some(level) = meter.push(&samples) {
+                        if let Ok(mut state) = mic_for_thread.lock() {
+                            let same_owner = state
+                                .processed_preview
+                                .as_ref()
+                                .is_some_and(|preview| Arc::ptr_eq(&preview.last_polled_at, &last_polled_at));
+                            if !same_owner {
+                                break;
+                            }
+                            state.processed_rms = level;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let idle = last_polled_at
+                        .lock()
+                        .map(|at| at.elapsed() > PROCESSED_PREVIEW_IDLE_TIMEOUT)
+                        .unwrap_or(true);
+                    if idle {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if let Ok(mut state) = mic_for_thread.lock() {
+            let same_owner = state
+                .processed_preview
+                .as_ref()
+                .is_some_and(|preview| Arc::ptr_eq(&preview.last_polled_at, &last_polled_at));
+            if same_owner {
+                state.processed_preview = None;
+                state.processed_rms = 0.0;
+            }
+        }
+    });
+
+    Ok(0.0)
+}
+
 #[tauri::command(async)]
-pub(crate) fn get_backend_mic_level(state: tauri::State<'_, RuntimeState>) -> Result<f32, String> {
+pub(crate) fn get_backend_mic_level(
+    processed: Option<bool>,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<f32, String> {
+    if processed == Some(true) {
+        let params = state.dictation_runtime.current_dsp_params();
+        return read_processed_backend_mic_level(&state.backend_mic, params);
+    }
     let guard = state
         .backend_mic
         .lock()
@@ -829,6 +961,54 @@ mod tests {
             receiver.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn processed_level_preview_applies_loudness_normalization_and_noise_floor() {
+        let (worker_tx, _worker_rx) = std::sync::mpsc::channel();
+        let mic = Arc::new(Mutex::new(BackendMicState {
+            worker: Some(worker_tx),
+            sample_rate: 48_000,
+            channels: 1,
+            ..Default::default()
+        }));
+        // 首次调用懒启动后台处理线程。
+        assert_eq!(
+            read_processed_backend_mic_level(&mic, DspParams::default()).unwrap(),
+            0.0
+        );
+
+        let noise_chunk: Vec<f32> = (0..2400)
+            .map(|i| if i % 2 == 0 { 0.001 } else { -0.001 })
+            .collect();
+        for _ in 0..10 {
+            push_backend_mic_samples(&mic, noise_chunk.clone());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let speech_chunk: Vec<f32> = (0..2400)
+            .map(|i| 0.008 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let raw_rms = rms_f32(&speech_chunk);
+        for _ in 0..8 {
+            push_backend_mic_samples(&mic, speech_chunk.clone());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let mut processed = 0.0_f32;
+        for _ in 0..40 {
+            processed = read_processed_backend_mic_level(&mic, DspParams::default()).unwrap();
+            if processed > raw_rms * 4.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            processed > raw_rms * 4.0,
+            "处理后预览电平应体现响度归一化抬升：processed={processed:.4}, raw={raw_rms:.4}"
+        );
+
+        // 释放预览句柄后，后台线程可立即退出。
+        mic.lock().unwrap().processed_preview = None;
     }
 }
 

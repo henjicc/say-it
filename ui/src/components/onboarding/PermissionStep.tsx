@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { Folder, Mic } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { micLevelFraction, useMicLevel } from "@/features/audio/useMicLevel";
+import { useMicLevel } from "@/features/audio/useMicLevel";
 import { useSetupPermissions } from "@/features/onboarding/permissions";
+import { floatingOrbWaveScale } from "@/floating-orb/interaction";
 import { cn } from "@/lib/cn";
 import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
@@ -53,14 +54,14 @@ export function PermissionStep({
   onOpenDirPicker: () => void;
 }) {
   const micDeviceId = useDictPrefs((state) => state.prefs.micDeviceId);
-  const { level, startError } = useMicLevel(micDeviceId);
+  const { level, startError } = useMicLevel(micDeviceId, { processed: true });
   const permissions = useSetupPermissions();
   const mic = useMicPermissionDenied(startError);
   const [micHeard, setMicHeard] = useState(false);
 
-  const fraction = micLevelFraction(level);
+  const fraction = floatingOrbWaveScale(level);
   useEffect(() => {
-    if (!mic.denied && !startError && fraction > 0.04) {
+    if (!mic.denied && !startError && fraction > 0.08) {
       setMicHeard(true);
     }
   }, [fraction, mic.denied, startError]);
@@ -114,10 +115,10 @@ export function PermissionStep({
   return (
     <div className="space-y-6" aria-label="权限与目录准备">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] font-semibold tracking-tight text-[var(--color-fg)]">
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
           你好，欢迎使用说吧！
         </h1>
-        <p className="text-[13.5px] text-[var(--color-fg-muted)]">
+        <p className="min-h-[22px] text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           {permissions.needed
             ? "先完成基础权限与目录设置，很快就能开始语音输入。"
             : "先确认麦克风与文件存放位置，很快就能开始语音输入。"}
@@ -233,7 +234,7 @@ export function PermissionStep({
         </div>
       </div>
 
-      {permissions.needed ? (
+      {permissions.needed && (
         <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
           <div className="flex items-center justify-between gap-2">
             <div className="text-[13.5px] font-semibold text-[var(--color-fg)]">macOS 系统权限</div>
@@ -275,10 +276,6 @@ export function PermissionStep({
             ))}
           </div>
         </div>
-      ) : (
-        <p className="text-center text-xs text-[var(--color-fg-muted)]">
-          Windows 无需额外系统授权，确认麦克风与目录后即可继续。
-        </p>
       )}
     </div>
   );
