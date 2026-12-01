@@ -773,6 +773,10 @@ fn ensure_login_window(
         .visible(visible)
         .decorations(true)
         .data_directory(data_dir);
+    #[cfg(windows)]
+    {
+        builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
+    }
     if let Some(user_agent) = browser.user_agent.as_deref() {
         builder = builder.user_agent(user_agent);
     }

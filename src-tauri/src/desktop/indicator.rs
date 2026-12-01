@@ -133,6 +133,8 @@ pub(crate) fn ensure_indicator_window(
     .visible(false)
     .shadow(false)
     .transparent(true);
+    #[cfg(windows)]
+    let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
     let window = builder
         .build()
         .map_err(|e| format!("创建指示器窗口失败: {e}"))?;

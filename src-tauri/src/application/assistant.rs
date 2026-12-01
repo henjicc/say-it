@@ -4274,7 +4274,7 @@ fn ensure_answer_window(app: &AppHandle) -> Result<(), String> {
     if app.get_webview_window(ANSWER_WINDOW_LABEL).is_some() {
         return Ok(());
     }
-    let window = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         ANSWER_WINDOW_LABEL,
         WebviewUrl::App("assistant.html".into()),
@@ -4289,9 +4289,12 @@ fn ensure_answer_window(app: &AppHandle) -> Result<(), String> {
     .always_on_top(false)
     .shadow(false)
     .transparent(true)
-    .visible(false)
-    .build()
-    .map_err(|error| format!("创建智能助手回答窗失败：{error}"))?;
+    .visible(false);
+    #[cfg(windows)]
+    let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
+    let window = builder
+        .build()
+        .map_err(|error| format!("创建智能助手回答窗失败：{error}"))?;
     crate::desktop::floating_orb::sync_system_glass_window(&window);
     let app_handle = app.clone();
     window.on_window_event(move |event| {

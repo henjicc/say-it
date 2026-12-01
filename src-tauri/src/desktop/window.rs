@@ -249,9 +249,12 @@ pub(crate) fn ensure_main_window(app: &tauri::AppHandle) -> Result<(), String> {
                     .find(|config| config.label == MAIN_WINDOW_LABEL)
                     .cloned()
                     .ok_or_else(|| "Tauri 配置中缺少 main 窗口".to_string())?;
-                WebviewWindowBuilder::from_config(app, &config)
+                let builder = WebviewWindowBuilder::from_config(app, &config)
                     .map_err(|error| format!("读取主窗口配置失败: {error}"))?
-                    .visible(false)
+                    .visible(false);
+                #[cfg(windows)]
+                let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
+                builder
                     .build()
                     .map_err(|error| format!("创建主窗口失败: {error}"))
             })();

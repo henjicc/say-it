@@ -26,7 +26,7 @@ fn ensure_context_debug_window(app: &tauri::AppHandle) -> Result<tauri::WebviewW
     if let Some(window) = app.get_webview_window(CONTEXT_DEBUG_WINDOW_LABEL) {
         return Ok(window);
     }
-    let window = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         CONTEXT_DEBUG_WINDOW_LABEL,
         WebviewUrl::App("context-debug.html".into()),
@@ -40,9 +40,12 @@ fn ensure_context_debug_window(app: &tauri::AppHandle) -> Result<tauri::WebviewW
     .skip_taskbar(false)
     .focused(true)
     .visible(false)
-    .shadow(true)
-    .build()
-    .map_err(|error| format!("创建上下文调试窗口失败：{error}"))?;
+    .shadow(true);
+    #[cfg(windows)]
+    let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
+    let window = builder
+        .build()
+        .map_err(|error| format!("创建上下文调试窗口失败：{error}"))?;
     place_window(&window);
     Ok(window)
 }

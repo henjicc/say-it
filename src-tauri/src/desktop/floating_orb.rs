@@ -1022,6 +1022,7 @@ pub(crate) fn ensure_floating_orb_window(
     // 会把小圆窗撑成胶囊。显式覆盖最小尺寸，并移除无意义的最大/最小化按钮。
     #[cfg(windows)]
     let builder = builder
+        .scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay)
         .min_inner_size(ORB_SIZE_PX_MIN, ORB_SIZE_PX_MIN)
         .maximizable(false)
         .minimizable(false);
@@ -1395,7 +1396,7 @@ fn ensure_floating_orb_menu_window(app: &tauri::AppHandle) -> Result<tauri::Webv
     if let Some(window) = app.get_webview_window(FLOATING_ORB_MENU_LABEL) {
         return Ok(window);
     }
-    let window = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         FLOATING_ORB_MENU_LABEL,
         WebviewUrl::App("floating-orb-menu.html".into()),
@@ -1416,9 +1417,12 @@ fn ensure_floating_orb_menu_window(app: &tauri::AppHandle) -> Result<tauri::Webv
     // 内的面板绘制，不能开启这层矩形原生边框。其他平台保留现有阴影。
     .shadow(!cfg!(windows))
     .transparent(true)
-    .visible_on_all_workspaces(true)
-    .build()
-    .map_err(|error| format!("创建悬浮球设置面板失败：{error}"))?;
+    .visible_on_all_workspaces(true);
+    #[cfg(windows)]
+    let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
+    let window = builder
+        .build()
+        .map_err(|error| format!("创建悬浮球设置面板失败：{error}"))?;
     #[cfg(target_os = "macos")]
     if let Err(error) = window
         .ns_window()
