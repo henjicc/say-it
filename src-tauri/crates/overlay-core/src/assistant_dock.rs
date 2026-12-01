@@ -21,7 +21,6 @@ const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 14.0;
 const EDGE: f32 = 14.0;
 const ENTER_SLIDE_DIP: f32 = 24.0;
-const HOVER_SHIFT_DIP: f32 = 3.0;
 const MAX_BUBBLES: usize = 5;
 
 const ID_NEW: u16 = 100;
@@ -58,8 +57,14 @@ pub struct DockBubble {
     pub hidden: bool,
 }
 
-/// 计算停靠栏在默认贴右布局下的窗口屏幕矩形（DesktopPx）。
-pub fn default_dock_bounds(work: PxRect, bubble_count: usize, scale: f64) -> PxRect {
+/// 停靠栏窗口屏幕矩形的唯一权威算法（与 `AssistantDock::base_bounds` 完全一致）：
+/// 若用户手动拖动过停靠栏，始终以 `custom_pos` 为准并安全夹在工作区内；否则贴右侧默认位置。
+pub fn compute_dock_bounds(
+    custom_pos: Option<(i32, i32)>,
+    work: PxRect,
+    bubble_count: usize,
+    scale: f64,
+) -> PxRect {
     let s = scale.max(1.0);
     let n = bubble_count.clamp(1, MAX_BUBBLES);
     let dip_w = PILL_WIDTH + PAD_X * 2.0;
@@ -71,8 +76,18 @@ pub fn default_dock_bounds(work: PxRect, bubble_count: usize, scale: f64) -> PxR
     if work.width > 0 && work.height > 0 {
         let max_x = (work.right() - width - edge).max(work.x + edge);
         let max_y = (work.bottom() - height - edge).max(work.y + edge);
+        if let Some((cx, cy)) = custom_pos {
+            return PxRect::new(
+                cx.clamp(work.x + edge, max_x),
+                cy.clamp(work.y + edge, max_y),
+                width,
+                height,
+            );
+        }
         let preferred_y = work.y + ((work.height - height) as f32 * 0.42).round() as i32;
         PxRect::new(max_x, preferred_y.clamp(work.y + edge, max_y), width, height)
+    } else if let Some((cx, cy)) = custom_pos {
+        PxRect::new(cx, cy, width, height)
     } else {
         PxRect::new(0, 0, width, height)
     }
@@ -89,50 +104,19 @@ pub fn dock_pill_screen_rect(dock_bounds: PxRect, slot: usize, scale: f64) -> Px
     PxRect::new(x, y, w, h)
 }
 
-/// 停靠栏尚未出现时，按默认贴右布局预先计算第 `slot` 条胶囊的精确落点（DesktopPx）。
-pub fn default_dock_pill_screen_rect(
+/// 预测停靠栏在拥有 `bubble_count` 条气泡时，第 `slot` 条胶囊的精确屏幕矩形（自动遵循用户真实拖动位置）。
+pub fn predict_dock_pill_screen_rect(
+    custom_pos: Option<(i32, i32)>,
     work: PxRect,
     bubble_count: usize,
     slot: usize,
     scale: f64,
 ) -> PxRect {
-    dock_pill_screen_rect(default_dock_bounds(work, bubble_count, scale), slot, scale)
-}
-
-/// 预测挂起栏在拥有 `new_count` 条气泡后，第 `slot` 条胶囊的精确屏幕矩形（同时兼容默认贴右与用户拖动位置）。
-pub fn predict_dock_pill_screen_rect(
-    prev_bounds: Option<PxRect>,
-    prev_count: usize,
-    work: PxRect,
-    new_count: usize,
-    slot: usize,
-    scale: f64,
-) -> PxRect {
-    let default_new = default_dock_bounds(work, new_count, scale);
-    let Some(prev) = prev_bounds else {
-        return dock_pill_screen_rect(default_new, slot, scale);
-    };
-    if prev_count > 0 {
-        let default_prev = default_dock_bounds(work, prev_count, scale);
-        if (prev.x - default_prev.x).abs() <= 2 && (prev.y - default_prev.y).abs() <= 2 {
-            return dock_pill_screen_rect(default_new, slot, scale);
-        }
-    }
-    let s = scale.max(1.0);
-    let edge = (f64::from(EDGE) * s).round() as i32;
-    let bounds = if work.width > 0 && work.height > 0 {
-        let max_x = (work.right() - default_new.width - edge).max(work.x + edge);
-        let max_y = (work.bottom() - default_new.height - edge).max(work.y + edge);
-        PxRect::new(
-            prev.x.clamp(work.x + edge, max_x),
-            prev.y.clamp(work.y + edge, max_y),
-            default_new.width,
-            default_new.height,
-        )
-    } else {
-        PxRect::new(prev.x, prev.y, default_new.width, default_new.height)
-    };
-    dock_pill_screen_rect(bounds, slot, scale)
+    dock_pill_screen_rect(
+        compute_dock_bounds(custom_pos, work, bubble_count, scale),
+        slot,
+        scale,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,8 +135,11 @@ pub enum DockAction {
     ToggleSession(String),
     CloseSession(String),
     NewSession,
-    /// 用户拖动或定位停靠栏后的实际屏幕矩形（DesktopPx），供展开窗对齐避让。
-    BoundsChanged(PxRect),
+    /// 停靠栏实际屏幕矩形与用户自定义拖动坐标（DesktopPx），供挂起飞入与展开对齐使用。
+    BoundsChanged {
+        bounds: PxRect,
+        custom_pos: Option<(i32, i32)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -239,28 +226,18 @@ impl<L> AssistantDock<L> {
     }
 
     fn base_bounds(&self) -> PxRect {
-        let scale = self.scale();
-        let width = (self.dip_width() * scale).round() as i32;
-        let height = (self.dip_height() * scale).round() as i32;
-        let edge = (EDGE * scale).round() as i32;
-        let work = self.work;
-        if work.width > 0 && work.height > 0 {
-            let max_x = (work.right() - width - edge).max(work.x + edge);
-            let max_y = (work.bottom() - height - edge).max(work.y + edge);
-            if let Some((cx, cy)) = self.custom_pos {
-                let x = cx.clamp(work.x + edge, max_x);
-                let y = cy.clamp(work.y + edge, max_y);
-                return PxRect::new(x, y, width, height);
-            }
-            let x = max_x;
-            let preferred_y = work.y + ((work.height - height) as f32 * 0.42).round() as i32;
-            let y = preferred_y.clamp(work.y + edge, max_y);
-            PxRect::new(x, y, width, height)
-        } else if let Some((cx, cy)) = self.custom_pos {
-            PxRect::new(cx, cy, width, height)
-        } else {
-            PxRect::new(0, 0, width, height)
+        if self.bubbles.is_empty() {
+            let scale = self.scale();
+            let width = (self.dip_width() * scale).round() as i32;
+            let height = (self.dip_height() * scale).round() as i32;
+            return PxRect::new(0, 0, width, height);
         }
+        compute_dock_bounds(
+            self.custom_pos,
+            self.work,
+            self.bubbles.len(),
+            f64::from(self.scale()),
+        )
     }
 
     fn animated_bounds(&self) -> PxRect {
@@ -286,8 +263,8 @@ impl<L> AssistantDock<L> {
         let enter_ease = ease_in_out_cubic(anim.enter.clamp(0.0, 1.0));
         let dir = if self.anchored_left() { -1.0 } else { 1.0 };
         let enter_dx = (1.0 - enter_ease) * 16.0 * dir;
-        let hover_dx = -anim.hover * HOVER_SHIFT_DIP * dir;
-        let left = PAD_X + enter_dx + hover_dx;
+        // 悬停保持稳固零位移，仅以柔和描边、阴影微抬与羽化关闭按钮反馈。
+        let left = PAD_X + enter_dx;
         Rect::new(left, anim.y, left + PILL_WIDTH, anim.y + PILL_HEIGHT)
     }
 
@@ -439,7 +416,10 @@ where
                     WindowOp::SetInteractive(true),
                     WindowOp::Redraw,
                     WindowOp::RaiseTopmost,
-                    WindowOp::Action(DockAction::BoundsChanged(base)),
+                    WindowOp::Action(DockAction::BoundsChanged {
+                        bounds: base,
+                        custom_pos: self.custom_pos,
+                    }),
                 ]
             }
             DockCommand::Hide => {
@@ -514,7 +494,10 @@ where
                 vec![
                     WindowOp::SetBounds(clamped),
                     WindowOp::Redraw,
-                    WindowOp::Action(DockAction::BoundsChanged(clamped)),
+                    WindowOp::Action(DockAction::BoundsChanged {
+                        bounds: clamped,
+                        custom_pos: self.custom_pos,
+                    }),
                 ]
             }
             WindowEvent::DpiChanged { dpi, .. } if dpi != 0 && dpi != self.dpi => {
@@ -523,7 +506,10 @@ where
                 vec![
                     WindowOp::SetBounds(self.animated_bounds()),
                     WindowOp::Redraw,
-                    WindowOp::Action(DockAction::BoundsChanged(clamped)),
+                    WindowOp::Action(DockAction::BoundsChanged {
+                        bounds: clamped,
+                        custom_pos: self.custom_pos,
+                    }),
                 ]
             }
             _ => Vec::new(),
@@ -601,14 +587,14 @@ where
             Color::new(96.0 / 255.0, 165.0 / 255.0, 250.0 / 255.0, 1.0)
         };
         let pill_bg = if light {
-            Color::new(1.0, 1.0, 1.0, 0.96)
+            Color::new(1.0, 1.0, 1.0, 0.985)
         } else {
-            Color::new(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.94)
+            Color::new(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.97)
         };
         let pill_hover_bg = if light {
-            Color::new(1.0, 1.0, 1.0, 0.99)
+            Color::new(1.0, 1.0, 1.0, 0.995)
         } else {
-            Color::new(38.0 / 255.0, 40.0 / 255.0, 48.0 / 255.0, 0.97)
+            Color::new(36.0 / 255.0, 38.0 / 255.0, 46.0 / 255.0, 0.985)
         };
         let border = if light {
             Color::new(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.11)
@@ -713,7 +699,8 @@ where
                 }
             }
 
-            // 单行标题 / 当前步骤：右侧留足内边距并在悬停时稳定避让关闭按钮，由 paint::label 自动省略号截断并裁剪。
+            // 单行标题 / 当前步骤：不画省略号、悬停文字纹丝不动，右侧由柔和羽化遮罩自然隐去，
+            // 悬停时羽化区轻柔延伸覆盖右侧，直接把关闭 × 叠放在羽化区上方。
             let label = if bubble.status == DockStatus::Running && !bubble.step.trim().is_empty() {
                 bubble.step.as_str()
             } else if !bubble.title.trim().is_empty() {
@@ -726,13 +713,18 @@ where
             } else {
                 rect.left + 32.0
             };
-            let right_limit = rect.right - (16.0 + 20.0 * hover);
-            paint::label(
+            paint::label_feathered(
                 canvas,
                 label,
                 &paint::label_style(12.5, if bubble.unread { 600 } else { 400 }),
-                Rect::new(text_left, rect.top, right_limit, rect.bottom),
+                Rect::new(text_left, rect.top, rect.right - 12.0, rect.bottom),
                 Color::new(fg.r, fg.g, fg.b, fg.a * alpha),
+                bg,
+                28.0,
+                24.0 * hover,
+                rect.top + 7.5,
+                rect.bottom - 7.5,
+                rect.right - 7.5,
             );
 
             // 悬停时右侧同心淡入轻量关闭 × 按钮。
@@ -905,7 +897,7 @@ mod tests {
         let reported = ops
             .iter()
             .find_map(|op| match op {
-                WindowOp::Action(DockAction::BoundsChanged(b)) => Some(*b),
+                WindowOp::Action(DockAction::BoundsChanged { bounds, .. }) => Some(*bounds),
                 _ => None,
             })
             .unwrap();
@@ -923,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_preserves_custom_position_clamped_to_work_area() {
+    fn drag_preserves_custom_position_and_hover_keeps_pill_stationary() {
         let mut dock = AssistantDock::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
         dock.apply(
             DockCommand::Sync {
@@ -932,15 +924,28 @@ mod tests {
             },
             &cx(&FakeText),
         );
-        // 拖到左侧位置后，再次 Sync 仍保留拖动位置。
+        // 悬停不应产生任何水平位移。
+        let before_hover = dock.pill_rect(0);
+        dock.input(UiInput::Hover(Some(ID_PILL_BASE)), &cx(&FakeText));
+        dock.on_frame(0.2, &cx(&FakeText));
+        assert_eq!(dock.pill_rect(0).left, before_hover.left);
+
+        // 拖到左侧位置后，再次 Sync 与外部预测函数均严格保留拖动位置。
         let ops = dock.window_event(
             WindowEvent::SystemDragEnded {
                 bounds: PxRect::new(60, 180, 216, 100),
             },
             &cx(&FakeText),
         );
-        assert!(ops.iter().any(|op| matches!(op, WindowOp::Action(DockAction::BoundsChanged(r)) if r.x == 60 && r.y == 180)));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            WindowOp::Action(DockAction::BoundsChanged { bounds: r, custom_pos: Some((60, 180)) })
+                if r.x == 60 && r.y == 180
+        )));
         assert!(dock.anchored_left());
+
+        let predicted = predict_dock_pill_screen_rect(Some((60, 180)), WORK, 1, 0, 1.0);
+        assert_eq!((predicted.x, predicted.y), (60 + PAD_X as i32, 180 + PAD_Y as i32));
 
         let sync_ops = dock.apply(
             DockCommand::Sync {
@@ -952,7 +957,7 @@ mod tests {
         let moved_rect = sync_ops
             .iter()
             .find_map(|op| match op {
-                WindowOp::Action(DockAction::BoundsChanged(r)) => Some(*r),
+                WindowOp::Action(DockAction::BoundsChanged { bounds, .. }) => Some(*bounds),
                 _ => None,
             })
             .unwrap();

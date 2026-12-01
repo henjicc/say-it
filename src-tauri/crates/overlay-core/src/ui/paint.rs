@@ -160,6 +160,77 @@ fn fit_single_line_ellipsis<T: TextEngine>(
     best.or_else(|| engine.layout("…", style, rect.width(), rect.height()))
 }
 
+/// 单行文字 + 右侧羽化渐隐遮罩（无 `…` 省略号）：
+/// 始终按完整原文排版不重截断；文字超出可见宽或右侧存在悬浮按钮（`cover_tail > 0`）时，
+/// 在 `[band_top, band_bottom]` 内用同色平滑渐变羽化盖住尾部，避免悬停时文字跳动。
+#[allow(clippy::too_many_arguments)]
+pub fn label_feathered<C: Canvas>(
+    canvas: &mut C,
+    text: &str,
+    style: &TextStyle<'_>,
+    text_rect: Rect,
+    text_color: Color,
+    bg_color: Color,
+    feather_w: f32,
+    cover_tail: f32,
+    band_top: f32,
+    band_bottom: f32,
+    band_right: f32,
+) {
+    if text_rect.width() <= 0.0 || text_rect.height() <= 0.0 {
+        return;
+    }
+    let Some(layout) = canvas.text().layout(text, style, 2000.0, text_rect.height()) else {
+        return;
+    };
+    let text_w = canvas.text().metrics(&layout).width;
+    canvas.save();
+    canvas.clip_rect(text_rect);
+    canvas.draw_text(&layout, Point::new(text_rect.left, text_rect.top), text_color, None);
+    canvas.restore();
+
+    let overflows = text_w > text_rect.width() - 2.0;
+    let tail = cover_tail.max(0.0);
+    let fw = feather_w.max(1.0);
+    let solid_left = (band_right - tail).clamp(text_rect.left, band_right);
+    let fade_left = (solid_left - fw).max(text_rect.left);
+    let text_end = text_rect.left + text_w;
+    let need_mask = overflows || (tail > 0.5 && text_end > fade_left);
+    if !need_mask || bg_color.a <= 0.01 {
+        return;
+    }
+
+    // 16 段无重叠平滑三次渐变条：左端完全透明，右端柔和过渡至背景色，彻底告别生硬截断或省略号跳变。
+    const STEPS: usize = 16;
+    let span = (solid_left - fade_left).max(0.0);
+    if span > 0.5 {
+        let step_w = span / STEPS as f32;
+        for i in 0..STEPS {
+            let x0 = fade_left + i as f32 * step_w;
+            let x1 = if i + 1 == STEPS {
+                solid_left
+            } else {
+                fade_left + (i + 1) as f32 * step_w
+            };
+            let t = (i as f32 + 0.5) / STEPS as f32;
+            let ease = if t < 0.5 {
+                4.0 * t * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+            };
+            let col = Color::new(bg_color.r, bg_color.g, bg_color.b, bg_color.a * ease);
+            canvas.fill_rounded_rect(Rect::new(x0, band_top, x1, band_bottom), 0.0, col);
+        }
+    }
+    if band_right - solid_left > 0.5 {
+        canvas.fill_rounded_rect(
+            Rect::new(solid_left, band_top, band_right, band_bottom),
+            0.0,
+            bg_color,
+        );
+    }
+}
+
 /// 多层高斯衰减柔和圆角阴影：避免 1~2 层实色矩形造成的生硬台阶边。
 /// `elevation` 取 0.0..=1.0 控制浮起强度（如悬停时微抬）。
 pub fn soft_rounded_shadow<C: Canvas>(

@@ -322,6 +322,8 @@ pub enum AnswerAction {
     Fold,
     /// 挂起折叠飞行已精确落位到目标停靠气泡，通知后端在同像素瞬间显形停靠气泡。
     FoldLanded,
+    /// 从停靠气泡展开的首帧 GPU 画面已提交覆盖原气泡，通知后端安全移出停靠栏对应气泡，避免 1 帧空窗闪烁。
+    ExpandTakenOver,
     SetPinned(bool),
     /// 写入剪贴板。
     Copy(String),
@@ -455,6 +457,7 @@ struct FlightMorph {
     to_radius: f32,
     progress: f32,
     duration_ms: f32,
+    taken_over_sent: bool,
 }
 
 impl FlightMorph {
@@ -2384,13 +2387,24 @@ impl<L: Clone> Answer<L> {
         } else {
             rect.left + 32.0
         };
-        let right_limit = (rect.right - 16.0).max(text_left + 12.0);
-        paint::label(
+        let light = self.look.theme.tone == Tone::Light;
+        let pill_bg = if light {
+            Color::new(1.0, 1.0, 1.0, 0.985 * opacity)
+        } else {
+            Color::new(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.97 * opacity)
+        };
+        paint::label_feathered(
             canvas,
             label,
             &paint::label_style(12.5, 400),
-            Rect::new(text_left, rect.top + dy, right_limit, rect.bottom + dy),
+            Rect::new(text_left, rect.top + dy, (rect.right - 12.0).max(text_left + 8.0), rect.bottom + dy),
             self.color(palette.fg, 0.92 * opacity),
+            pill_bg,
+            28.0,
+            0.0,
+            rect.top + 7.5 + dy,
+            rect.bottom - 7.5 + dy,
+            rect.right - 7.5,
         );
     }
 
@@ -2636,6 +2650,7 @@ where
                         to_radius: RADIUS,
                         progress: 0.0,
                         duration_ms: MORPH_MS,
+                        taken_over_sent: true,
                     });
                 } else {
                     if first || motion != MotionKind::Appear || dock_rect.is_some() {
@@ -2664,6 +2679,7 @@ where
                             to_radius: RADIUS,
                             progress: 0.0,
                             duration_ms: MORPH_MS,
+                            taken_over_sent: false,
                         });
                     }
                 }
@@ -2860,6 +2876,7 @@ where
                     to_radius: DOCK_PILL_RADIUS,
                     progress: 0.0,
                     duration_ms: FOLD_MORPH_MS,
+                    taken_over_sent: true,
                 });
                 self.transition.show();
                 self.transition.advance(1.0);
@@ -3144,7 +3161,12 @@ where
         self.scroll.tick(dt);
         self.history_scroll.tick(dt);
 
+        let mut extra_ops: Ops<AnswerAction> = Vec::new();
         if let Some(flight) = &mut self.flight {
+            if !flight.taken_over_sent {
+                flight.taken_over_sent = true;
+                extra_ops.push(WindowOp::Action(AnswerAction::ExpandTakenOver));
+            }
             flight.progress = (flight.progress + dt * 1000.0 / flight.duration_ms).min(1.0);
             if flight.progress >= 1.0 {
                 let was_fold = flight.is_fold();
@@ -3154,9 +3176,13 @@ where
                     self.exiting = false;
                     self.capsule = None;
                     self.transition = Transition::new(false);
-                    return vec![WindowOp::Action(AnswerAction::FoldLanded), WindowOp::Hide];
+                    extra_ops.push(WindowOp::Action(AnswerAction::FoldLanded));
+                    extra_ops.push(WindowOp::Hide);
+                    return extra_ops;
                 }
-                return vec![WindowOp::SetBounds(self.bounds()), WindowOp::Redraw];
+                extra_ops.push(WindowOp::SetBounds(self.bounds()));
+                extra_ops.push(WindowOp::Redraw);
+                return extra_ops;
             }
         }
         if let Some(at) = self.copied_at {
@@ -3172,7 +3198,7 @@ where
                 self.sync_rects_for_height(self.display_height);
             }
         }
-        let mut ops = Vec::new();
+        let mut ops = extra_ops;
         if finished && self.transition.is_fully_hidden() && !self.is_folding_to_dock() {
             self.visible = false;
             self.exiting = false;
