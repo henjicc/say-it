@@ -1,9 +1,9 @@
-//! 语音助手右侧多气泡挂起停靠栏：贴屏幕右缘纵向堆叠的轻盈单行胶囊，外加底部圆形 `+` 按钮。
+//! 语音助手多气泡挂起停靠栏：贴屏幕边缘纵向堆叠的轻盈单行胶囊，外加底部圆形 `+` 按钮。
 //!
-//! 遵循无外框、少线条、图标优先的设计：不画整体容器底板，只画每一枚独立胶囊与 `+` 圆钮；
-//! 运行中的胶囊展示细小旋转弧与底缘细微进度扫光，完成后以柔和绿点标记未读。
+//! 仅在存在「已挂起」会话时显示；支持按住任意气泡或 `+` 按钮自由拖动位置，短按展开或新建；
+//! 入场/退场带贴边滑入滑出动效，新增/移除气泡平滑重排，悬停轻微内移并淡入关闭按钮。
 
-use crate::anim::Transition;
+use crate::anim::{approach, ease_out_cubic, Transition};
 use crate::canvas::{Canvas, SvgIcon, TextEngine};
 use crate::geom::{Color, Point, PxRect, Rect, Shape, Stroke, Transform};
 use crate::look::{Look, Profile, Tone};
@@ -13,13 +13,17 @@ use crate::window::*;
 use std::f32::consts::TAU;
 use std::time::Instant;
 
-const PILL_WIDTH: f32 = 188.0;
-const PILL_HEIGHT: f32 = 36.0;
-const PILL_RADIUS: f32 = 18.0;
+const PILL_WIDTH: f32 = 196.0;
+const PILL_HEIGHT: f32 = 38.0;
+const PILL_RADIUS: f32 = 19.0;
 const PILL_GAP: f32 = 8.0;
 const ADD_SIZE: f32 = 34.0;
-const PAD: f32 = 4.0;
-const EDGE: f32 = 16.0;
+/// 四周透明留白（DIP）：给柔和悬浮阴影与悬停微移留出空间，不裁切边缘。
+const PAD_X: f32 = 10.0;
+const PAD_Y: f32 = 8.0;
+const EDGE: f32 = 14.0;
+const ENTER_SLIDE_DIP: f32 = 24.0;
+const HOVER_SHIFT_DIP: f32 = 3.0;
 const MAX_BUBBLES: usize = 5;
 
 const ID_NEW: u16 = 100;
@@ -68,6 +72,15 @@ pub enum DockAction {
     ToggleSession(String),
     CloseSession(String),
     NewSession,
+    /// 用户拖动或定位停靠栏后的实际屏幕矩形（DesktopPx），供展开窗对齐避让。
+    BoundsChanged(PxRect),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BubbleAnim {
+    y: f32,
+    enter: f32,
+    hover: f32,
 }
 
 pub struct AssistantDock<L> {
@@ -76,7 +89,11 @@ pub struct AssistantDock<L> {
     visible: bool,
     transition: Transition,
     bubbles: Vec<DockBubble>,
+    anims: Vec<BubbleAnim>,
+    add_hover: f32,
     work: PxRect,
+    /// 用户手动拖动后的停靠位置（DesktopPx）；未拖动时贴右侧工作区边缘。
+    custom_pos: Option<(i32, i32)>,
     hover: Option<u16>,
     pressed: Option<u16>,
     epoch: Instant,
@@ -91,7 +108,10 @@ impl<L> AssistantDock<L> {
             visible: false,
             transition: Transition::new(false),
             bubbles: Vec::new(),
+            anims: Vec::new(),
+            add_hover: 0.0,
             work: PxRect::default(),
+            custom_pos: None,
             hover: None,
             pressed: None,
             epoch: Instant::now(),
@@ -104,65 +124,118 @@ impl<L> AssistantDock<L> {
     }
 
     fn dip_width(&self) -> f32 {
-        PILL_WIDTH + PAD * 2.0
+        PILL_WIDTH + PAD_X * 2.0
     }
 
     fn dip_height(&self) -> f32 {
         let n = self.bubbles.len().min(MAX_BUBBLES);
         if n == 0 {
-            return PAD * 2.0 + ADD_SIZE;
+            return PAD_Y * 2.0 + ADD_SIZE;
         }
         let pills_h = n as f32 * PILL_HEIGHT + (n.saturating_sub(1)) as f32 * PILL_GAP;
-        PAD * 2.0 + pills_h + PILL_GAP + ADD_SIZE
+        PAD_Y * 2.0 + pills_h + PILL_GAP + ADD_SIZE
     }
 
-    fn bounds(&self) -> PxRect {
+    fn target_slot_y(index: usize) -> f32 {
+        PAD_Y + index as f32 * (PILL_HEIGHT + PILL_GAP)
+    }
+
+    /// 停靠栏是否偏向屏幕左半侧（决定入场滑入方向、悬停内移方向与 `+` 按钮对齐侧）。
+    fn anchored_left(&self) -> bool {
+        let Some((x, _)) = self.custom_pos else {
+            return false;
+        };
+        if self.work.width <= 0 {
+            return false;
+        }
+        let width = (self.dip_width() * self.scale()).round() as i32;
+        let center_x = x + width / 2;
+        center_x < self.work.x + self.work.width / 2
+    }
+
+    fn base_bounds(&self) -> PxRect {
         let scale = self.scale();
         let width = (self.dip_width() * scale).round() as i32;
         let height = (self.dip_height() * scale).round() as i32;
         let edge = (EDGE * scale).round() as i32;
         let work = self.work;
         if work.width > 0 && work.height > 0 {
-            let x = (work.right() - width - edge).max(work.x + edge);
+            let max_x = (work.right() - width - edge).max(work.x + edge);
+            let max_y = (work.bottom() - height - edge).max(work.y + edge);
+            if let Some((cx, cy)) = self.custom_pos {
+                let x = cx.clamp(work.x + edge, max_x);
+                let y = cy.clamp(work.y + edge, max_y);
+                return PxRect::new(x, y, width, height);
+            }
+            let x = max_x;
             let preferred_y = work.y + ((work.height - height) as f32 * 0.42).round() as i32;
-            let y = preferred_y
-                .max(work.y + edge)
-                .min((work.bottom() - height - edge).max(work.y + edge));
+            let y = preferred_y.clamp(work.y + edge, max_y);
             PxRect::new(x, y, width, height)
+        } else if let Some((cx, cy)) = self.custom_pos {
+            PxRect::new(cx, cy, width, height)
         } else {
             PxRect::new(0, 0, width, height)
         }
     }
 
+    fn animated_bounds(&self) -> PxRect {
+        let mut rect = self.base_bounds();
+        let visual = self.transition.visual();
+        if visual < 0.999 {
+            let slide = ((1.0 - visual) * ENTER_SLIDE_DIP * self.scale()).round() as i32;
+            if self.anchored_left() {
+                rect.x -= slide;
+            } else {
+                rect.x += slide;
+            }
+        }
+        rect
+    }
+
     fn pill_rect(&self, index: usize) -> Rect {
-        let top = PAD + index as f32 * (PILL_HEIGHT + PILL_GAP);
-        Rect::new(PAD, top, PAD + PILL_WIDTH, top + PILL_HEIGHT)
+        let anim = self.anims.get(index).copied().unwrap_or(BubbleAnim {
+            y: Self::target_slot_y(index),
+            enter: 1.0,
+            hover: 0.0,
+        });
+        let enter_ease = ease_out_cubic(anim.enter.clamp(0.0, 1.0));
+        let dir = if self.anchored_left() { -1.0 } else { 1.0 };
+        let enter_dx = (1.0 - enter_ease) * 16.0 * dir;
+        let hover_dx = -anim.hover * HOVER_SHIFT_DIP * dir;
+        let left = PAD_X + enter_dx + hover_dx;
+        Rect::new(left, anim.y, left + PILL_WIDTH, anim.y + PILL_HEIGHT)
     }
 
     fn close_rect(&self, index: usize) -> Rect {
         let pill = self.pill_rect(index);
         let size = 20.0;
         let top = (pill.top + pill.bottom - size) * 0.5;
-        Rect::new(pill.right - 8.0 - size, top, pill.right - 8.0, top + size)
+        Rect::new(pill.right - 9.0 - size, top, pill.right - 9.0, top + size)
     }
 
     fn add_rect(&self) -> Rect {
         let n = self.bubbles.len().min(MAX_BUBBLES);
         let top = if n == 0 {
-            PAD
+            PAD_Y
         } else {
-            PAD + n as f32 * PILL_HEIGHT + n as f32 * PILL_GAP
+            PAD_Y + n as f32 * PILL_HEIGHT + n as f32 * PILL_GAP
         };
-        Rect::new(
-            PAD + PILL_WIDTH - ADD_SIZE,
-            top,
-            PAD + PILL_WIDTH,
-            top + ADD_SIZE,
-        )
+        let left = if self.anchored_left() {
+            PAD_X
+        } else {
+            PAD_X + PILL_WIDTH - ADD_SIZE
+        };
+        Rect::new(left, top, left + ADD_SIZE, top + ADD_SIZE)
     }
 
     fn has_running(&self) -> bool {
         self.bubbles.iter().any(|b| b.status == DockStatus::Running)
+    }
+
+    fn has_unread_done(&self) -> bool {
+        self.bubbles
+            .iter()
+            .any(|b| b.status == DockStatus::Done && b.unread)
     }
 
     fn hovered_pill_index(&self) -> Option<usize> {
@@ -174,6 +247,51 @@ impl<L> AssistantDock<L> {
         } else {
             None
         }
+    }
+
+    fn anims_settled(&self) -> bool {
+        let hovered_idx = self.hovered_pill_index();
+        let add_target = if self.hover == Some(ID_NEW) { 1.0 } else { 0.0 };
+        if (self.add_hover - add_target).abs() > 0.01 {
+            return false;
+        }
+        for (idx, anim) in self.anims.iter().enumerate() {
+            let target_y = Self::target_slot_y(idx);
+            let target_hover = if hovered_idx == Some(idx) { 1.0 } else { 0.0 };
+            if (anim.y - target_y).abs() > 0.25
+                || (1.0 - anim.enter).abs() > 0.01
+                || (anim.hover - target_hover).abs() > 0.01
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn sync_anims(&mut self, prev_bubbles: &[DockBubble], prev_anims: &[BubbleAnim]) {
+        let was_visible = self.visible;
+        self.anims = self
+            .bubbles
+            .iter()
+            .enumerate()
+            .map(|(idx, bubble)| {
+                if let Some(old_pos) = prev_bubbles.iter().position(|b| b.id == bubble.id) {
+                    if let Some(old) = prev_anims.get(old_pos) {
+                        return *old;
+                    }
+                }
+                BubbleAnim {
+                    y: Self::target_slot_y(idx),
+                    // 整个停靠栏刚入场时已有整体滑入，单条直接 1.0；已有停靠栏新增一条时单条弹入。
+                    enter: if was_visible && !prev_bubbles.is_empty() {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                    hover: 0.0,
+                }
+            })
+            .collect();
     }
 }
 
@@ -192,33 +310,41 @@ where
         match command {
             DockCommand::Sync { bubbles, work } => {
                 self.work = work;
+                let prev_bubbles = std::mem::take(&mut self.bubbles);
+                let prev_anims = std::mem::take(&mut self.anims);
                 self.bubbles = bubbles.into_iter().take(MAX_BUBBLES).collect();
                 if self.bubbles.is_empty() {
                     self.hover = None;
                     self.pressed = None;
-                    return if self.transition.hide() {
-                        vec![WindowOp::SetInteractive(false)]
-                    } else {
-                        self.visible = false;
-                        vec![WindowOp::Hide]
-                    };
+                    // 保留旧气泡在退场动画期间绘制，动画结束后由 on_frame 隐藏并清空。
+                    if self.visible && !prev_bubbles.is_empty() && self.transition.hide() {
+                        self.bubbles = prev_bubbles;
+                        self.anims = prev_anims;
+                        return vec![WindowOp::SetInteractive(false), WindowOp::Redraw];
+                    }
+                    self.visible = false;
+                    return vec![WindowOp::Hide];
                 }
+                self.sync_anims(&prev_bubbles, &prev_anims);
                 self.visible = true;
                 self.transition.show();
+                let base = self.base_bounds();
                 vec![
-                    WindowOp::SetBounds(self.bounds()),
+                    WindowOp::SetBounds(self.animated_bounds()),
                     WindowOp::SetInteractive(true),
                     WindowOp::Redraw,
                     WindowOp::RaiseTopmost,
+                    WindowOp::Action(DockAction::BoundsChanged(base)),
                 ]
             }
             DockCommand::Hide => {
-                self.bubbles.clear();
                 self.hover = None;
                 self.pressed = None;
-                if self.transition.hide() {
-                    vec![WindowOp::SetInteractive(false)]
+                if self.visible && self.transition.hide() {
+                    vec![WindowOp::SetInteractive(false), WindowOp::Redraw]
                 } else {
+                    self.bubbles.clear();
+                    self.anims.clear();
                     self.visible = false;
                     vec![WindowOp::Hide]
                 }
@@ -262,9 +388,24 @@ where
 
     fn window_event(&mut self, event: WindowEvent, _: &Cx<'_, T>) -> Ops<DockAction> {
         match event {
+            WindowEvent::SystemDragEnded { bounds } => {
+                self.custom_pos = Some((bounds.x, bounds.y));
+                let clamped = self.base_bounds();
+                self.custom_pos = Some((clamped.x, clamped.y));
+                vec![
+                    WindowOp::SetBounds(clamped),
+                    WindowOp::Redraw,
+                    WindowOp::Action(DockAction::BoundsChanged(clamped)),
+                ]
+            }
             WindowEvent::DpiChanged { dpi, .. } if dpi != 0 && dpi != self.dpi => {
                 self.dpi = dpi;
-                vec![WindowOp::SetBounds(self.bounds()), WindowOp::Redraw]
+                let clamped = self.base_bounds();
+                vec![
+                    WindowOp::SetBounds(self.animated_bounds()),
+                    WindowOp::Redraw,
+                    WindowOp::Action(DockAction::BoundsChanged(clamped)),
+                ]
             }
             _ => Vec::new(),
         }
@@ -275,19 +416,37 @@ where
         vec![WindowOp::Redraw]
     }
 
-    fn on_frame(&mut self, _: f32, cx: &Cx<'_, T>) -> Ops<DockAction> {
+    fn on_frame(&mut self, dt: f32, cx: &Cx<'_, T>) -> Ops<DockAction> {
         let (_, finished) = self.transition.tick(cx.now);
+        let hovered_idx = self.hovered_pill_index();
+        let add_target = if self.hover == Some(ID_NEW) { 1.0 } else { 0.0 };
+        let (next_add, _) = approach(self.add_hover, add_target, dt, 18.0, 0.01);
+        self.add_hover = next_add;
+        for (idx, anim) in self.anims.iter_mut().enumerate() {
+            let target_y = Self::target_slot_y(idx);
+            let target_hover = if hovered_idx == Some(idx) { 1.0 } else { 0.0 };
+            let (ny, _) = approach(anim.y, target_y, dt, 18.0, 0.25);
+            let (ne, _) = approach(anim.enter, 1.0, dt, 14.0, 0.01);
+            let (nh, _) = approach(anim.hover, target_hover, dt, 20.0, 0.01);
+            anim.y = ny;
+            anim.enter = ne;
+            anim.hover = nh;
+        }
         let mut ops = Vec::new();
         if finished && self.transition.is_fully_hidden() {
             self.visible = false;
+            self.bubbles.clear();
+            self.anims.clear();
             ops.push(WindowOp::Hide);
+            return ops;
         }
         ops.push(WindowOp::Redraw);
         ops
     }
 
     fn wants_frames(&self, _: Instant) -> bool {
-        self.transition.is_animating() || (self.visible && self.has_running())
+        self.transition.is_animating()
+            || (self.visible && (self.has_running() || self.has_unread_done() || !self.anims_settled()))
     }
 
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
@@ -295,7 +454,7 @@ where
             self.dpi = cx.dpi;
         }
         self.visible.then(|| FrameSpec {
-            bounds: self.bounds(),
+            bounds: self.animated_bounds(),
             dpi: self.dpi,
             alpha: self.transition.visual(),
         })
@@ -311,46 +470,75 @@ where
             Color::new(96.0 / 255.0, 165.0 / 255.0, 250.0 / 255.0, 1.0)
         };
         let pill_bg = if light {
-            Color::new(1.0, 1.0, 1.0, 0.94)
+            Color::new(1.0, 1.0, 1.0, 0.96)
         } else {
-            Color::new(28.0 / 255.0, 28.0 / 255.0, 32.0 / 255.0, 0.92)
+            Color::new(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.94)
         };
         let pill_hover_bg = if light {
-            Color::new(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 0.98)
+            Color::new(1.0, 1.0, 1.0, 0.99)
         } else {
-            Color::new(38.0 / 255.0, 39.0 / 255.0, 46.0 / 255.0, 0.96)
+            Color::new(38.0 / 255.0, 40.0 / 255.0, 48.0 / 255.0, 0.97)
         };
         let border = if light {
             Color::new(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.11)
         } else {
-            Color::new(1.0, 1.0, 1.0, 0.12)
+            Color::new(1.0, 1.0, 1.0, 0.13)
         };
         let fg = if light {
             Color::new(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.92)
         } else {
-            Color::new(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 0.92)
+            Color::new(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 0.93)
         };
         let subtle = if light {
             Color::new(100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0, 0.85)
         } else {
             Color::new(148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.85)
         };
-        let green = Color::new(52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0, 1.0);
+        let shadow_base = if light { 0.065 } else { 0.26 };
+        let green = Color::new(34.0 / 255.0, 197.0 / 255.0, 94.0 / 255.0, 1.0);
         let red = Color::new(248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0, 1.0);
 
         let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
-        let hovered_idx = self.hovered_pill_index();
 
         for (index, bubble) in self.bubbles.iter().enumerate() {
             let rect = self.pill_rect(index);
-            let is_hovered = hovered_idx == Some(index);
-            let bg = if is_hovered { pill_hover_bg } else { pill_bg };
+            let anim = self.anims.get(index).copied().unwrap_or(BubbleAnim {
+                y: rect.top,
+                enter: 1.0,
+                hover: 0.0,
+            });
+            let alpha = ease_out_cubic(anim.enter.clamp(0.0, 1.0));
+            let hover = anim.hover;
+
+            // 轻盈双层柔和悬浮阴影（不用厚重黑影）。
+            canvas.fill_rounded_rect(
+                Rect::new(rect.left - 1.5, rect.top + 1.0, rect.right + 1.5, rect.bottom + 3.5),
+                PILL_RADIUS + 1.5,
+                Color::new(0.0, 0.0, 0.0, (shadow_base * (1.0 + hover * 0.35)) * alpha),
+            );
+            canvas.fill_rounded_rect(
+                Rect::new(rect.left - 0.5, rect.top + 0.5, rect.right + 0.5, rect.bottom + 1.5),
+                PILL_RADIUS + 0.5,
+                Color::new(0.0, 0.0, 0.0, (shadow_base * 0.7) * alpha),
+            );
+
+            let bg = Color::new(
+                pill_bg.r + (pill_hover_bg.r - pill_bg.r) * hover,
+                pill_bg.g + (pill_hover_bg.g - pill_bg.g) * hover,
+                pill_bg.b + (pill_hover_bg.b - pill_bg.b) * hover,
+                (pill_bg.a + (pill_hover_bg.a - pill_bg.a) * hover) * alpha,
+            );
             canvas.fill_rounded_rect(rect, PILL_RADIUS, bg);
 
-            let stroke_color = if bubble.expanded {
-                Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.52)
+            let stroke_color = if hover > 0.05 {
+                Color::new(
+                    border.r + (accent_soft.r - border.r) * hover * 0.45,
+                    border.g + (accent_soft.g - border.g) * hover * 0.45,
+                    border.b + (accent_soft.b - border.b) * hover * 0.45,
+                    (border.a + 0.14 * hover) * alpha,
+                )
             } else {
-                border
+                Color::new(border.r, border.g, border.b, border.a * alpha)
             };
             canvas.stroke_rounded_rect(
                 Rect::new(rect.left + 0.5, rect.top + 0.5, rect.right - 0.5, rect.bottom - 0.5),
@@ -359,19 +547,19 @@ where
                 Stroke::plain(1.0),
             );
 
-            // 左侧状态指示：运行中为细旋转弧，未读完成为绿点，已读为柔和灰点，出错为红点。
-            let indicator = Point::new(rect.left + 17.0, (rect.top + rect.bottom) * 0.5);
+            // 左侧状态指示：运行中为细旋转弧，未读完成为呼吸绿点，已读为柔和灰点，出错为红点。
+            let indicator = Point::new(rect.left + 17.5, (rect.top + rect.bottom) * 0.5);
             match bubble.status {
                 DockStatus::Running => {
                     let r = 5.0;
                     canvas.stroke_circle(
                         indicator,
                         r,
-                        Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.22),
+                        Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.22 * alpha),
                         Stroke::plain(1.6),
                     );
                     let start = (elapsed * 3.8) % TAU;
-                    let sweep = TAU * 0.32;
+                    let sweep = TAU * 0.34;
                     let from = Point::new(indicator.x + r * start.cos(), indicator.y + r * start.sin());
                     let to = Point::new(
                         indicator.x + r * (start + sweep).cos(),
@@ -390,24 +578,34 @@ where
                                 sweep: true,
                             },
                         ],
-                        accent_soft,
+                        Color::new(accent_soft.r, accent_soft.g, accent_soft.b, alpha),
                         Stroke::round(1.6),
                     );
                 }
                 DockStatus::Done if bubble.unread => {
-                    canvas.fill_circle(indicator, 3.5, green);
+                    let pulse = 0.5 + 0.5 * (elapsed * 2.6).sin();
+                    canvas.fill_circle(
+                        indicator,
+                        5.2 + pulse * 1.4,
+                        Color::new(green.r, green.g, green.b, (0.14 + 0.10 * (1.0 - pulse)) * alpha),
+                    );
+                    canvas.fill_circle(indicator, 3.5, Color::new(green.r, green.g, green.b, alpha));
                 }
                 DockStatus::Done => {
-                    canvas.fill_circle(indicator, 3.0, Color::new(subtle.r, subtle.g, subtle.b, 0.55));
+                    canvas.fill_circle(
+                        indicator,
+                        3.0,
+                        Color::new(subtle.r, subtle.g, subtle.b, 0.55 * alpha),
+                    );
                 }
                 DockStatus::Error => {
-                    canvas.fill_circle(indicator, 3.5, red);
+                    canvas.fill_circle(indicator, 3.5, Color::new(red.r, red.g, red.b, alpha));
                 }
                 DockStatus::Idle => {
                     canvas.stroke_circle(
                         indicator,
                         3.5,
-                        Color::new(subtle.r, subtle.g, subtle.b, 0.65),
+                        Color::new(subtle.r, subtle.g, subtle.b, 0.65 * alpha),
                         Stroke::plain(1.3),
                     );
                 }
@@ -421,32 +619,29 @@ where
             } else {
                 "新对话"
             };
-            let right_limit = if is_hovered {
-                rect.right - 30.0
-            } else {
-                rect.right - 14.0
-            };
+            let right_limit = rect.right - (14.0 + 18.0 * hover);
             paint::label(
                 canvas,
                 label,
-                &paint::label_style(12.5, if bubble.unread || bubble.expanded { 600 } else { 400 }),
-                Rect::new(rect.left + 30.0, rect.top, right_limit, rect.bottom),
-                fg,
+                &paint::label_style(12.5, if bubble.unread { 600 } else { 400 }),
+                Rect::new(rect.left + 31.0, rect.top, right_limit, rect.bottom),
+                Color::new(fg.r, fg.g, fg.b, fg.a * alpha),
             );
 
-            // 悬停时右侧浮现轻量关闭 × 按钮。
-            if is_hovered {
+            // 悬停时右侧柔和淡入轻量关闭 × 按钮。
+            if hover > 0.05 {
                 let close = self.close_rect(index);
                 let close_id = ID_CLOSE_BASE + index as u16;
                 if self.hover == Some(close_id) {
                     canvas.fill_rounded_rect(
                         close,
                         10.0,
-                        Color::new(fg.r, fg.g, fg.b, if light { 0.08 } else { 0.12 }),
+                        Color::new(fg.r, fg.g, fg.b, (if light { 0.08 } else { 0.14 }) * hover * alpha),
                     );
                 }
                 let cx = (close.left + close.right) * 0.5;
                 let cy = (close.top + close.bottom) * 0.5;
+                let icon_col = if self.hover == Some(close_id) { fg } else { subtle };
                 canvas.save();
                 canvas.concat_transform(Transform {
                     scale: 12.0 / 24.0,
@@ -455,7 +650,7 @@ where
                 });
                 canvas.stroke_icon(
                     &CLOSE_ICON,
-                    if self.hover == Some(close_id) { fg } else { subtle },
+                    Color::new(icon_col.r, icon_col.g, icon_col.b, icon_col.a * hover * alpha),
                     Stroke::round(2.0),
                 );
                 canvas.restore();
@@ -463,60 +658,77 @@ where
 
             // 运行中底部细微进度扫光。
             if bubble.status == DockStatus::Running {
-                let track_left = rect.left + 16.0;
-                let track_w = rect.width() - 32.0;
-                let bar_w = track_w * 0.36;
+                let track_left = rect.left + 18.0;
+                let track_w = rect.width() - 36.0;
+                let bar_w = track_w * 0.34;
                 let phase = (elapsed * 0.65) % 1.0;
                 let bar_x = track_left + (track_w - bar_w) * phase;
                 canvas.fill_rounded_rect(
                     Rect::new(bar_x, rect.bottom - 2.2, bar_x + bar_w, rect.bottom - 0.6),
                     0.8,
-                    Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.72),
+                    Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.72 * alpha),
                 );
             }
         }
 
-        // 底部圆形纯图标 `+` 按钮。
-        let add = self.add_rect();
-        let add_hovered = self.hover == Some(ID_NEW);
-        let add_center = Point::new((add.left + add.right) * 0.5, (add.top + add.bottom) * 0.5);
-        canvas.fill_circle(add_center, ADD_SIZE * 0.5, if add_hovered { pill_hover_bg } else { pill_bg });
-        canvas.stroke_circle(
-            add_center,
-            ADD_SIZE * 0.5 - 0.5,
-            if add_hovered {
-                Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.45)
+        // 底部圆形纯图标 `+` 按钮（仅在存在挂起气泡时随停靠栏一并出现）。
+        if !self.bubbles.is_empty() {
+            let add = self.add_rect();
+            let add_center = Point::new((add.left + add.right) * 0.5, (add.top + add.bottom) * 0.5);
+            let ah = self.add_hover;
+            canvas.fill_circle(
+                Point::new(add_center.x, add_center.y + 1.5),
+                ADD_SIZE * 0.5 + 1.0,
+                Color::new(0.0, 0.0, 0.0, shadow_base * (1.0 + ah * 0.3)),
+            );
+            let bg = Color::new(
+                pill_bg.r + (pill_hover_bg.r - pill_bg.r) * ah,
+                pill_bg.g + (pill_hover_bg.g - pill_bg.g) * ah,
+                pill_bg.b + (pill_hover_bg.b - pill_bg.b) * ah,
+                pill_bg.a + (pill_hover_bg.a - pill_bg.a) * ah,
+            );
+            canvas.fill_circle(add_center, ADD_SIZE * 0.5, bg);
+            let stroke_col = if ah > 0.05 {
+                Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.2 + 0.3 * ah)
             } else {
                 border
-            },
-            Stroke::plain(1.0),
-        );
-        canvas.save();
-        canvas.concat_transform(Transform {
-            scale: 15.0 / 24.0,
-            dx: add_center.x - 7.5,
-            dy: add_center.y - 7.5,
-        });
-        canvas.stroke_icon(&PLUS_ICON, if add_hovered { fg } else { subtle }, Stroke::round(2.0));
-        canvas.restore();
+            };
+            canvas.stroke_circle(add_center, ADD_SIZE * 0.5 - 0.5, stroke_col, Stroke::plain(1.0));
+            canvas.save();
+            canvas.concat_transform(Transform {
+                scale: 15.0 / 24.0,
+                dx: add_center.x - 7.5,
+                dy: add_center.y - 7.5,
+            });
+            canvas.stroke_icon(&PLUS_ICON, if ah > 0.5 { fg } else { subtle }, Stroke::round(2.0));
+            canvas.restore();
+        }
     }
 
     fn hit(&self) -> HitMap {
         let mut map = HitMap::new(self.dpi);
-        if !self.visible {
+        if !self.visible || self.bubbles.is_empty() {
             return map;
         }
         for index in 0..self.bubbles.len().min(MAX_BUBBLES) {
-            map.push(ID_PILL_BASE + index as u16, self.pill_rect(index), HitKind::Button);
-            map.push(ID_CLOSE_BASE + index as u16, self.close_rect(index), HitKind::Button);
+            map.push(
+                ID_PILL_BASE + index as u16,
+                self.pill_rect(index),
+                HitKind::DraggableButton,
+            );
+            map.push(
+                ID_CLOSE_BASE + index as u16,
+                self.close_rect(index),
+                HitKind::Button,
+            );
         }
-        map.push(ID_NEW, self.add_rect(), HitKind::Button);
+        map.push(ID_NEW, self.add_rect(), HitKind::DraggableButton);
         map.set_hover(self.hover);
         map
     }
 
     fn glass(&self) -> Vec<Shape> {
-        if self.look.profile != Profile::Css || self.look.glass.is_none() || !self.visible {
+        if self.look.profile != Profile::Css || self.look.glass.is_none() || !self.visible || self.bubbles.is_empty() {
             return Vec::new();
         }
         let mut shapes: Vec<Shape> = (0..self.bubbles.len().min(MAX_BUBBLES))
@@ -562,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn pins_to_right_edge_and_animates_only_while_running() {
+    fn pins_to_right_edge_and_animates_only_while_needed() {
         let mut dock = AssistantDock::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
         let ops = dock.apply(
             DockCommand::Sync {
@@ -571,14 +783,14 @@ mod tests {
             },
             &cx(&FakeText),
         );
-        let bounds = ops
+        let reported = ops
             .iter()
             .find_map(|op| match op {
-                WindowOp::SetBounds(b) => Some(*b),
+                WindowOp::Action(DockAction::BoundsChanged(b)) => Some(*b),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(bounds.x + bounds.width, 1920 - EDGE as i32);
+        assert_eq!(reported.x + reported.width, 1920 - EDGE as i32);
         assert!(OverlayModel::<FakeText>::wants_frames(&dock, Instant::now()));
 
         dock.apply(
@@ -592,6 +804,43 @@ mod tests {
     }
 
     #[test]
+    fn drag_preserves_custom_position_clamped_to_work_area() {
+        let mut dock = AssistantDock::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        dock.apply(
+            DockCommand::Sync {
+                bubbles: vec![bubble("s1", DockStatus::Done)],
+                work: WORK,
+            },
+            &cx(&FakeText),
+        );
+        // 拖到左侧位置后，再次 Sync 仍保留拖动位置。
+        let ops = dock.window_event(
+            WindowEvent::SystemDragEnded {
+                bounds: PxRect::new(60, 180, 216, 100),
+            },
+            &cx(&FakeText),
+        );
+        assert!(ops.iter().any(|op| matches!(op, WindowOp::Action(DockAction::BoundsChanged(r)) if r.x == 60 && r.y == 180)));
+        assert!(dock.anchored_left());
+
+        let sync_ops = dock.apply(
+            DockCommand::Sync {
+                bubbles: vec![bubble("s1", DockStatus::Done)],
+                work: WORK,
+            },
+            &cx(&FakeText),
+        );
+        let moved_rect = sync_ops
+            .iter()
+            .find_map(|op| match op {
+                WindowOp::Action(DockAction::BoundsChanged(r)) => Some(*r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((moved_rect.x, moved_rect.y), (60, 180));
+    }
+
+    #[test]
     fn dispatches_toggle_close_and_new_session_actions() {
         let mut dock = AssistantDock::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
         dock.apply(
@@ -601,6 +850,8 @@ mod tests {
             },
             &cx(&FakeText),
         );
+        let map = OverlayModel::<FakeText>::hit(&dock);
+        assert_eq!(map.at((40, 24)).map(|r| r.kind), Some(HitKind::DraggableButton));
         let toggle = dock.input(UiInput::Click(ID_PILL_BASE), &cx(&FakeText));
         assert!(toggle.contains(&WindowOp::Action(DockAction::ToggleSession("s1".into()))));
         let close = dock.input(UiInput::Click(ID_CLOSE_BASE), &cx(&FakeText));

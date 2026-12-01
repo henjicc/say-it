@@ -1135,6 +1135,11 @@ pub(crate) fn record_observed_final_text(
     Ok(true)
 }
 
+pub(crate) fn get_entry_by_id(app: &AppHandle, id: &str) -> Result<HistoryEntry, String> {
+    let connection = open(app)?;
+    get_entry(&connection, id)
+}
+
 fn get_entry(connection: &Connection, id: &str) -> Result<HistoryEntry, String> {
     connection
         .query_row(

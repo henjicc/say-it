@@ -53,9 +53,15 @@ impl<A> Default for UiPointer<A> {
 }
 
 impl<A> UiPointer<A> {
+    fn is_button_kind(kind: HitKind) -> bool {
+        matches!(kind, HitKind::Button | HitKind::DraggableButton)
+    }
+    fn is_drag_kind(kind: HitKind) -> bool {
+        matches!(kind, HitKind::Drag | HitKind::DraggableButton)
+    }
     fn pressed_button(&self) -> Option<u16> {
         let region = self.press?.region?;
-        (region.kind == HitKind::Button).then_some(region.id)
+        Self::is_button_kind(region.kind).then_some(region.id)
     }
     fn pressed_point(&self) -> Option<u16> {
         let region = self.press?.region?;
@@ -89,7 +95,7 @@ impl<A: Send + 'static> PointerModel for UiPointer<A> {
                     steps.push(PointerStep::Op(WindowOp::TrackMouseLeave));
                 }
                 let hover = region
-                    .filter(|region| region.kind == HitKind::Button)
+                    .filter(|region| Self::is_button_kind(region.kind))
                     .map(|region| region.id);
                 if hover != hit.hover() {
                     steps.push(PointerStep::Model(UiInput::Hover(hover)));
@@ -97,7 +103,7 @@ impl<A: Send + 'static> PointerModel for UiPointer<A> {
                 if let Some(press) = self.press {
                     let draggable = press
                         .region
-                        .is_some_and(|region| region.kind == HitKind::Drag);
+                        .is_some_and(|region| Self::is_drag_kind(region.kind));
                     let dpr = f64::from(hit.dpi().max(96)) / 96.0;
                     if draggable
                         && !self.dragging
@@ -106,6 +112,9 @@ impl<A: Send + 'static> PointerModel for UiPointer<A> {
                             f64::from(screen.1 - press.screen.1) / dpr,
                         )
                     {
+                        if self.pressed_button().is_some() {
+                            steps.push(PointerStep::Model(UiInput::Press(None)));
+                        }
                         self.dragging = true;
                         steps.push(PointerStep::Op(WindowOp::BeginSystemDrag));
                     }
@@ -130,17 +139,23 @@ impl<A: Send + 'static> PointerModel for UiPointer<A> {
                     let point = client_to_dip(client, hit.dpi());
                     steps.push(PointerStep::Model(UiInput::PointRelease { id, point }));
                 }
+                let was_dragging = self.dragging;
                 let pressed = self.pressed_button();
                 self.cancel_press(&mut steps);
-                if let Some(id) = pressed {
-                    let released_on = hit.at(client).map(|region| (region.id, region.kind));
-                    if released_on == Some((id, HitKind::Button)) {
-                        steps.push(PointerStep::Model(UiInput::Click(id)));
+                if !was_dragging {
+                    if let Some(id) = pressed {
+                        let released_on = hit.at(client);
+                        if released_on.is_some_and(|r| r.id == id && Self::is_button_kind(r.kind)) {
+                            steps.push(PointerStep::Model(UiInput::Click(id)));
+                        }
                     }
                 }
             }
             PointerEvent::RightUp { client } => {
-                if let Some(region) = hit.at(client).filter(|region| region.kind == HitKind::Button) {
+                if let Some(region) = hit
+                    .at(client)
+                    .filter(|region| Self::is_button_kind(region.kind))
+                {
                     steps.push(PointerStep::Model(UiInput::RightClick(region.id)));
                 }
             }
@@ -162,6 +177,9 @@ impl<A: Send + 'static> PointerModel for UiPointer<A> {
         steps
     }
     fn cursor(&self, hit: &HitMap) -> CursorShape {
+        if self.dragging {
+            return CursorShape::Move;
+        }
         if hit.hover().is_some() {
             return CursorShape::Hand;
         }
@@ -347,5 +365,44 @@ mod tests {
             pointer.event(PointerEvent::CaptureLost, &hit()),
             vec![PointerStep::Model(UiInput::Press(None))]
         );
+    }
+
+    #[test]
+    fn draggable_button_clicks_on_tap_and_drags_past_threshold() {
+        const PILL: u16 = 10;
+        let mut map = HitMap::new(96);
+        map.push(PILL, Rect::new(0.0, 0.0, 180.0, 38.0), HitKind::DraggableButton);
+        let mut pointer = Pointer::default();
+
+        // 短按抬起 -> Click
+        assert_eq!(
+            pointer.event(
+                PointerEvent::LeftDown { client: (40, 18), screen: (1040, 518) },
+                &map,
+            ),
+            vec![PointerStep::Model(UiInput::Press(Some(PILL)))]
+        );
+        assert_eq!(
+            pointer.event(PointerEvent::LeftUp { client: (41, 18) }, &map),
+            vec![
+                PointerStep::Model(UiInput::Press(None)),
+                PointerStep::Model(UiInput::Click(PILL)),
+            ]
+        );
+
+        // 按住拖动超阈值 -> 取消按下并进入系统拖拽，抬起不再触发 Click
+        pointer.event(
+            PointerEvent::LeftDown { client: (40, 18), screen: (1040, 518) },
+            &map,
+        );
+        let drag_steps = pointer.event(
+            PointerEvent::Move { client: (60, 18), screen: (1060, 518) },
+            &map,
+        );
+        assert!(drag_steps.contains(&PointerStep::Model(UiInput::Press(None))));
+        assert!(drag_steps.contains(&PointerStep::Op(WindowOp::BeginSystemDrag)));
+        assert_eq!(pointer.cursor(&map), CursorShape::Move);
+        let up_steps = pointer.event(PointerEvent::LeftUp { client: (60, 18) }, &map);
+        assert!(!up_steps.contains(&PointerStep::Model(UiInput::Click(PILL))));
     }
 }

@@ -4,21 +4,22 @@
 //! 这里只把快照投给窗口，把窗口里的操作转回那边的命令。
 
 use super::native_common::{post, post_if_started, run_action};
-use sayit_overlay_core::answer::{Answer, AnswerAction, AnswerView, Command};
+use sayit_overlay_core::answer::{Answer, AnswerAction, AnswerView, Command, HistoryItem, MotionKind};
 use sayit_overlay_core::assistant_dock::{AssistantDock, DockAction, DockBubble, DockCommand};
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::geom::PxRect;
 use sayit_overlay_core::look::Look;
 use sayit_overlay_core::spec::{OverlaySpec, Placement};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicBool = AtomicBool::new(false);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(false);
-static DOCK_WORK: std::sync::Mutex<Option<PxRect>> = std::sync::Mutex::new(None);
+static DOCK_WORK: Mutex<Option<PxRect>> = Mutex::new(None);
+static DOCK_BOUNDS: Mutex<Option<PxRect>> = Mutex::new(None);
 /// 当前回答能否继续追问（问答类回答才有对话上下文）。
 static CAN_FOLLOW_UP: AtomicBool = AtomicBool::new(false);
 /// 当前语音追问是不是按住听写快捷键开始的（决定语音条提示「松开发送」还是「点这里发送」）。
@@ -85,27 +86,80 @@ pub(crate) fn hotkey_follows_up() -> bool {
         && CAN_FOLLOW_UP.load(Ordering::Acquire)
 }
 
-/// 显示新回答：左上角对齐此刻的鼠标位置，放不下时由模型在鼠标所在屏的工作区里挪开。
-pub(crate) fn native_answer_show(app: &AppHandle, view: AnswerView, focus: bool) {
-    // 指针位置与工作区都是物理像素（DesktopPx）。
-    let pointer = app
+fn monitor_work_and_scale(app: &AppHandle, point: (i32, i32)) -> (PxRect, f64) {
+    app.monitor_from_point(f64::from(point.0), f64::from(point.1))
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .map(|monitor| {
+            let area = monitor.work_area();
+            let scale = monitor.scale_factor().max(1.0);
+            (
+                PxRect::new(
+                    area.position.x,
+                    area.position.y,
+                    area.size.width as i32,
+                    area.size.height as i32,
+                ),
+                scale,
+            )
+        })
+        .unwrap_or((PxRect::default(), 1.0))
+}
+
+fn dock_motion_for_work(work: PxRect) -> MotionKind {
+    let dock = DOCK_BOUNDS.lock().ok().and_then(|g| *g);
+    if let Some(dock) = dock {
+        if work.width > 0 && dock.x + dock.width / 2 < work.x + work.width / 2 {
+            return MotionKind::LeftDock;
+        }
+    }
+    MotionKind::RightDock
+}
+
+fn show_answer_inner(
+    app: &AppHandle,
+    view: AnswerView,
+    focus: bool,
+    motion: MotionKind,
+    open_history: bool,
+    from_dock: bool,
+) {
+    let cursor = app
         .cursor_position()
         .map(|point| (point.x.round() as i32, point.y.round() as i32))
         .unwrap_or_default();
-    let work = app
-        .monitor_from_point(f64::from(pointer.0), f64::from(pointer.1))
-        .ok()
-        .flatten()
-        .map(|monitor| {
-            let area = monitor.work_area();
-            PxRect::new(
-                area.position.x,
-                area.position.y,
-                area.size.width as i32,
-                area.size.height as i32,
-            )
-        })
-        .unwrap_or_default();
+    let (work, scale) = if from_dock {
+        let dock_center = DOCK_BOUNDS
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|r| (r.x + r.width / 2, r.y + r.height / 2))
+            .unwrap_or(cursor);
+        monitor_work_and_scale(app, dock_center)
+    } else {
+        monitor_work_and_scale(app, cursor)
+    };
+    let card_w = (520.0 * scale).round() as i32;
+    let gap = (12.0 * scale).round() as i32;
+    let pointer = if from_dock {
+        if let Some(dock) = DOCK_BOUNDS.lock().ok().and_then(|g| *g) {
+            let x = match motion {
+                MotionKind::LeftDock => dock.x + dock.width + gap,
+                MotionKind::RightDock | MotionKind::Appear => dock.x - card_w - gap,
+            };
+            (x, dock.y)
+        } else {
+            cursor
+        }
+    } else if open_history && work.width > 0 && work.height > 0 {
+        let x = work.x + (work.width - card_w) / 2;
+        let y = work.y + (work.height as f64 * 0.18).round() as i32;
+        (x, y)
+    } else {
+        cursor
+    };
+
     let _ = APP.set(app.clone());
     super::native_common::native_overlay_start();
     super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
@@ -116,7 +170,39 @@ pub(crate) fn native_answer_show(app: &AppHandle, view: AnswerView, focus: bool)
         pointer,
         work,
         focus,
+        motion,
+        open_history,
     });
+}
+
+/// 显示新回答：左上角对齐此刻的鼠标位置，放不下时由模型在鼠标所在屏的工作区里挪开。
+pub(crate) fn native_answer_show(app: &AppHandle, view: AnswerView, focus: bool) {
+    show_answer_inner(app, view, focus, MotionKind::Appear, false, false);
+}
+
+/// 从挂起气泡展开回答：紧邻气泡一侧平滑滑出，避免与气泡重叠。
+pub(crate) fn native_answer_show_from_dock(app: &AppHandle, view: AnswerView, focus: bool) {
+    let work = DOCK_WORK
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or_else(|| current_work_area(app));
+    let motion = dock_motion_for_work(work);
+    show_answer_inner(app, view, focus, motion, false, true);
+}
+
+/// 直接以「历史记录」视图打开语音助手弹窗。
+pub(crate) fn native_answer_show_history(
+    app: &AppHandle,
+    view: AnswerView,
+    items: Vec<HistoryItem>,
+) {
+    show_answer_inner(app, view, true, MotionKind::Appear, true, false);
+    post_if_started::<AnswerWindow>(Command::SetHistory(items));
+}
+
+pub(crate) fn native_answer_set_history(items: Vec<HistoryItem>) {
+    post_if_started::<AnswerWindow>(Command::SetHistory(items));
 }
 
 pub(crate) fn native_answer_update(view: AnswerView) {
@@ -142,7 +228,20 @@ pub(crate) fn native_answer_level(level: f32) {
 pub(crate) fn native_answer_hide() {
     VISIBLE.store(false, Ordering::Release);
     FOCUSED.store(false, Ordering::Release);
-    post_if_started::<AnswerWindow>(Command::Hide);
+    post_if_started::<AnswerWindow>(Command::Hide(MotionKind::Appear));
+}
+
+/// 挂起折叠时向停靠气泡一侧滑出退场。
+pub(crate) fn native_answer_fold_hide(app: &AppHandle) {
+    VISIBLE.store(false, Ordering::Release);
+    FOCUSED.store(false, Ordering::Release);
+    let work = DOCK_WORK
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or_else(|| current_work_area(app));
+    let motion = dock_motion_for_work(work);
+    post_if_started::<AnswerWindow>(Command::Hide(motion));
 }
 
 fn current_work_area(app: &AppHandle) -> PxRect {
@@ -369,6 +468,15 @@ fn run(action: AnswerAction) {
                 }
             }
         }
+        AnswerAction::OpenHistory => {
+            assistant::load_assistant_history_into_popup(&app);
+        }
+        AnswerAction::SelectHistory(id) => {
+            assistant::open_history_entry_in_popup(&app, &id);
+        }
+        AnswerAction::NewSession => {
+            assistant::open_blank_session(&app);
+        }
     }
 }
 
@@ -386,6 +494,11 @@ fn run_dock(action: DockAction) {
         }
         DockAction::NewSession => {
             assistant::open_blank_session(&app);
+        }
+        DockAction::BoundsChanged(bounds) => {
+            if let Ok(mut slot) = DOCK_BOUNDS.lock() {
+                *slot = Some(bounds);
+            }
         }
     }
 }

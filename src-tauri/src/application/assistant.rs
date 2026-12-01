@@ -2255,6 +2255,8 @@ fn sync_dock(app: &AppHandle) {
         .map(|sessions| {
             sessions
                 .iter()
+                // 仅展示已挂起（未展开）的气泡；没有任何挂起会话时停靠栏自动隐藏。
+                .filter(|s| expanded.as_deref() != Some(s.id.as_str()))
                 .map(|s| {
                     let active_step = s
                         .steps
@@ -2275,7 +2277,7 @@ fn sync_dock(app: &AppHandle) {
                             SessionStatus::Error => DockStatus::Error,
                         },
                         unread: s.unread,
-                        expanded: expanded.as_deref() == Some(s.id.as_str()),
+                        expanded: false,
                     }
                 })
                 .collect()
@@ -2289,6 +2291,16 @@ fn sync_expanded_session_view(
     show_if_hidden: bool,
     focus: bool,
     sync_dock_too: bool,
+) {
+    sync_expanded_session_view_inner(app, show_if_hidden, focus, sync_dock_too, false);
+}
+
+fn sync_expanded_session_view_inner(
+    app: &AppHandle,
+    show_if_hidden: bool,
+    focus: bool,
+    sync_dock_too: bool,
+    from_dock: bool,
 ) {
     let state = app.state::<RuntimeState>();
     let expanded_id = state
@@ -2350,7 +2362,11 @@ fn sync_expanded_session_view(
         if crate::desktop::native_answer::native_answer_visible() {
             crate::desktop::native_answer::native_answer_update(view);
         } else if show_if_hidden {
-            crate::desktop::native_answer::native_answer_show(app, view, focus);
+            if from_dock {
+                crate::desktop::native_answer::native_answer_show_from_dock(app, view, focus);
+            } else {
+                crate::desktop::native_answer::native_answer_show(app, view, focus);
+            }
         }
     } else if show_if_hidden {
         let _ = ensure_answer_window(app);
@@ -2481,13 +2497,27 @@ fn launch_continue_or_steer(
     let state = app.state::<RuntimeState>();
     let session_id = match target_session_id {
         Some(id) if !id.trim().is_empty() => id,
-        _ => state
-            .assistant_runtime
-            .expanded_session_id
-            .lock()
-            .map_err(|_| "语音助手会话锁失败")?
-            .clone()
-            .ok_or_else(|| "当前没有展开的语音助手会话".to_string())?,
+        _ => {
+            let existing = state
+                .assistant_runtime
+                .expanded_session_id
+                .lock()
+                .map_err(|_| "语音助手会话锁失败")?
+                .clone();
+            match existing {
+                Some(id) => id,
+                None => {
+                    open_blank_session(&app);
+                    state
+                        .assistant_runtime
+                        .expanded_session_id
+                        .lock()
+                        .map_err(|_| "语音助手会话锁失败")?
+                        .clone()
+                        .ok_or_else(|| "当前没有展开的语音助手会话".to_string())?
+                }
+            }
+        }
     };
     let prefs = current_assistant_prefs(&state).unwrap_or_default();
     let fresh_caps = resolve_assistant_capabilities(
@@ -2938,20 +2968,20 @@ fn finish_session_error(
     sync_expanded_session_view(app, false, false, true);
 }
 
-/// 将当前展开卡片折叠到右侧桌面气泡栏，后台任务继续运行不中断。
+/// 将当前展开卡片折叠到桌面气泡栏，后台任务继续运行不中断。
 pub(crate) fn fold_active_session(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
         *expanded = None;
     }
-    crate::desktop::native_answer::native_answer_hide();
+    crate::desktop::native_answer::native_answer_fold_hide(app);
     if let Some(window) = app.get_webview_window(ANSWER_WINDOW_LABEL) {
         let _ = window.hide();
     }
     sync_dock(app);
 }
 
-/// 点击右侧停靠栏气泡：若已展开则折叠，否则切换展开并清未读红/绿点。
+/// 点击停靠栏气泡：若已展开则折叠，否则紧邻气泡平滑展开并清未读红/绿点。
 pub(crate) fn toggle_session_from_dock(app: &AppHandle, session_id: &str) {
     let state = app.state::<RuntimeState>();
     let already_expanded = state
@@ -2978,7 +3008,7 @@ pub(crate) fn toggle_session_from_dock(app: &AppHandle, session_id: &str) {
     if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
         *expanded = Some(session_id.to_string());
     }
-    sync_expanded_session_view(app, true, true, true);
+    sync_expanded_session_view_inner(app, true, true, true, true);
 }
 
 /// 点击停靠栏底部的 `+`：新建一个空白语音助手会话，等待用户输入或按快捷键说话。
@@ -3063,6 +3093,247 @@ pub(crate) fn open_blank_session(app: &AppHandle) {
         *expanded = Some(session_id);
     }
     sync_expanded_session_view(app, true, true, true);
+}
+
+fn format_history_time_label(created_at: i64, now_secs: i64) -> String {
+    let diff = (now_secs - created_at).max(0);
+    if diff < 60 {
+        "刚刚".into()
+    } else if diff < 3600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86400 {
+        format!("{} 小时前", diff / 3600)
+    } else if diff < 86400 * 2 {
+        "昨天".into()
+    } else if diff < 86400 * 30 {
+        format!("{} 天前", diff / 86400)
+    } else {
+        format!("{} 个月前", (diff / (86400 * 30)).max(1))
+    }
+}
+
+fn query_assistant_history_items(app: &AppHandle) -> Vec<sayit_overlay_core::answer::HistoryItem> {
+    let query = crate::application::history::HistoryQuery {
+        task_kind: AssistantAction::Ask.task_kind().into(),
+        limit: 50,
+        ..Default::default()
+    };
+    let Ok(page) = crate::application::history::query_history(app.clone(), query) else {
+        return Vec::new();
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    page.items
+        .into_iter()
+        .map(|entry| {
+            let question = if !entry.instruction.trim().is_empty() {
+                entry.instruction.trim()
+            } else if !entry.source_text.trim().is_empty() {
+                entry.source_text.trim()
+            } else {
+                "语音助手对话"
+            };
+            let title: String = question.lines().next().unwrap_or(question).chars().take(28).collect();
+            let preview_raw = if !entry.output_text.trim().is_empty() {
+                entry.output_text.trim()
+            } else if let Some(err) = entry.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                err.trim()
+            } else {
+                "暂无回答内容"
+            };
+            let preview_line = preview_raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(preview_raw)
+                .trim_start_matches(['#', '*', '-', '>', ' ']);
+            let preview: String = preview_line.chars().take(60).collect();
+            sayit_overlay_core::answer::HistoryItem {
+                id: entry.id,
+                title,
+                preview,
+                time_label: format_history_time_label(entry.created_at, now_secs),
+            }
+        })
+        .collect()
+}
+
+/// 弹窗内点击历史记录图标时拉取最近的语音助手历史并灌入弹窗。
+pub(crate) fn load_assistant_history_into_popup(app: &AppHandle) {
+    let items = query_assistant_history_items(app);
+    crate::desktop::native_answer::native_answer_set_history(items);
+}
+
+/// 在弹窗历史列表中点击某条记录：载入为可继续查看、复制、播报或追问的会话。
+pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
+    let Ok(entry) = crate::application::history::get_entry_by_id(app, history_id) else {
+        return;
+    };
+    let state = app.state::<RuntimeState>();
+    // 若该历史记录已在当前会话池中，直接复用并展开。
+    let existing_id = state
+        .assistant_runtime
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| {
+            sessions
+                .iter()
+                .find(|s| s.history_id.as_deref() == Some(history_id))
+                .map(|s| s.id.clone())
+        });
+    if let Some(session_id) = existing_id {
+        if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
+            *expanded = Some(session_id);
+        }
+        sync_expanded_session_view(app, true, true, true);
+        return;
+    }
+
+    let prefs = current_assistant_prefs(&state).unwrap_or_default();
+    let caps = resolve_assistant_capabilities(
+        &state,
+        Some(&prefs.ask.llm_provider_id),
+        Some(&prefs.ask.llm_model),
+    );
+    let question = if !entry.instruction.trim().is_empty() {
+        entry.instruction.trim().to_string()
+    } else if !entry.source_text.trim().is_empty() {
+        entry.source_text.trim().to_string()
+    } else {
+        "历史对话".to_string()
+    };
+    let title: String = question
+        .lines()
+        .next()
+        .unwrap_or(&question)
+        .trim()
+        .chars()
+        .take(24)
+        .collect();
+    let citations = extract_citations(&entry.output_text);
+    let session_id = format!("ask-{}", uuid::Uuid::new_v4().simple());
+    let selection = (!entry.source_text.trim().is_empty()
+        && entry.source_text.trim() != question.trim())
+        .then(|| SelectionSnapshot {
+            text: entry.source_text.clone(),
+            app_name: entry.app_name.clone(),
+            process_name: entry.process_name.clone(),
+            process_id: 0,
+            editable: false,
+            secure: false,
+            method: "history".into(),
+            bounds: None,
+            elapsed_ms: 0,
+            truncated: false,
+        });
+    let session = AssistantSession {
+        id: session_id.clone(),
+        title,
+        request: AssistantRequest {
+            action: AssistantAction::Ask,
+            selection,
+            target: None,
+            identity: None,
+            started_at: Instant::now(),
+            follow_up: false,
+            intent: None,
+            screen: String::new(),
+            session_id: Some(session_id.clone()),
+            history_id: Some(entry.id.clone()),
+            history_allowed: true,
+        },
+        capabilities: caps,
+        status: if entry.error.is_some() && entry.output_text.trim().is_empty() {
+            SessionStatus::Error
+        } else {
+            SessionStatus::Done
+        },
+        steps: Vec::new(),
+        steers: Vec::new(),
+        has_screen: prefs.screen_vision_enabled,
+        has_web: prefs.web_search_enabled,
+        screenshot_data_url: None,
+        turns: VecDeque::new(),
+        original_question: question.clone(),
+        last_prior_turns: Vec::new(),
+        question: Some(question),
+        reasoning: String::new(),
+        text: entry.output_text,
+        citations,
+        error: entry.error,
+        unread: false,
+        pinned: false,
+        can_insert: false,
+        tts_playing: false,
+        is_blank: false,
+        history_id: Some(entry.id),
+        history_allowed: true,
+        generation_seq: 0,
+        tts_seq: 0,
+        generation: None,
+        tts_cancellation: None,
+    };
+    if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
+        evict_session_if_full(&mut sessions);
+        sessions.push(session);
+    }
+    if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
+        *expanded = Some(session_id);
+    }
+    sync_expanded_session_view(app, true, true, true);
+}
+
+/// 从主窗口「语音助手 → 历史记录」按钮直接拉起原生弹窗并停在历史记录视图。
+#[tauri::command]
+pub(crate) fn open_assistant_history(app: AppHandle) -> Result<(), String> {
+    if !crate::desktop::native_answer::native_answer_enabled() {
+        return crate::desktop::open_main_view(&app, "history");
+    }
+    let state = app.state::<RuntimeState>();
+    let items = query_assistant_history_items(&app);
+    // 复用当前展开的会话作为返回底板，没有则构造空白语音助手底板。
+    let view = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .and_then(|id| {
+            state
+                .assistant_runtime
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|list| list.iter().find(|s| s.id == id).cloned())
+        })
+        .map(|s| session_to_answer_view(&state, &s))
+        .unwrap_or_else(|| {
+            let prefs = current_assistant_prefs(&state).unwrap_or_default();
+            let caps = resolve_assistant_capabilities(
+                &state,
+                Some(&prefs.ask.llm_provider_id),
+                Some(&prefs.ask.llm_model),
+            );
+            sayit_overlay_core::answer::AnswerView {
+                session_id: String::new(),
+                label: "新对话".into(),
+                can_follow_up: true,
+                can_fold: true,
+                is_blank: true,
+                has_screen: prefs.screen_vision_enabled,
+                has_web: prefs.web_search_enabled,
+                vision_supported: caps.vision,
+                web_supported: caps.web_search,
+                tts_supported: caps.tts,
+                ..Default::default()
+            }
+        });
+    crate::desktop::native_test::end();
+    crate::desktop::native_answer::native_answer_show_history(&app, view, items);
+    Ok(())
 }
 
 /// 关闭指定气泡会话（取消生成与播报）；若它是当前展开项则同时隐藏卡片。

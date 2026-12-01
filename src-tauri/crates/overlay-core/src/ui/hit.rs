@@ -3,12 +3,14 @@ use super::gesture::client_to_dip;
 use crate::geom::Rect;
 
 /// 一个窗口最多登记的可交互区域数。
-pub const MAX_REGIONS: usize = 32;
+pub const MAX_REGIONS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitKind {
     /// 悬停、按下后在同一区域抬起算一次点击。
     Button,
+    /// 短按点击、按住移动超过阈值则拖动整个窗口（如挂起气泡胶囊）。
+    DraggableButton,
     /// 按住并移动超过阈值后拖动整个窗口。
     Drag,
     /// 可选中的文字或输入框：按下、拖动、抬起的位置原样交给模型，指针显示为文本光标。

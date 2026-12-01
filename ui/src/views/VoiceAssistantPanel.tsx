@@ -252,6 +252,15 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           onChange={(checked) => void save({ ...prefs, autoSpeakAnswer: checked })}
         />
       </Row>
+      <Row label="历史记录" hint={compact ? undefined : "在语音助手弹窗中查看或继续之前的对话记录。"}>
+        <Button
+          size="sm"
+          variant="text"
+          onClick={() => void cmd(CMD.openAssistantHistory).catch((error) => notify(`打开历史记录失败：${String(error)}`, "err"))}
+        >
+          查看
+        </Button>
+      </Row>
     </>
   );
 }

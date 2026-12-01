@@ -12,6 +12,7 @@ vi.mock("@/lib/tauri", () => ({
     updateAppSettings: "update_app_settings",
     previewAssistant: "preview_assistant",
     getAssistantCapabilities: "get_assistant_capabilities",
+    openAssistantHistory: "open_assistant_history",
     getDefaultAssistantPreferences: "get_default_assistant_preferences",
   },
   cmd: (...args: unknown[]) => cmd(...args),
@@ -123,5 +124,7 @@ describe("AssistantPage", () => {
       domain: "assistant",
       value: expect.objectContaining({ autoFoldBubble: false }),
     })));
+    fireEvent.click(screen.getByRole("button", { name: "查看" }));
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("open_assistant_history"));
   });
 });

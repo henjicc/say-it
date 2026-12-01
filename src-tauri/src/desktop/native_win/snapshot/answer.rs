@@ -62,6 +62,8 @@ fn shown(snaps: &mut Snapshots, dpi: u32, view: AnswerView) -> Session<'_> {
             pointer: POINTER,
             work: WORK,
             focus: false,
+            motion: sayit_overlay_core::answer::MotionKind::Appear,
+            open_history: false,
         },
     );
     s.advance(SETTLE_MS);

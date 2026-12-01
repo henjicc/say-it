@@ -3,7 +3,7 @@
 //! 顶部仅保留状态点、短标题、上下文小图标与挂起/置顶/关闭三枚纯图标；
 //! 正文区展示步骤进度（完成后自动收起）、可选中的 Markdown 回答、纯图标动作栏与引用芯片；
 //! 底部为柔和底色输入胶囊，支持运行中随时插话补充与看屏/联网切换。
-use crate::anim::Transition;
+use crate::anim::{approach, Transition};
 use crate::canvas::{
     Canvas, FontFamily, ParagraphAlign, SvgIcon, TextAlign, TextEngine, TextStyle,
     UniformLineSpacing,
@@ -19,20 +19,24 @@ use crate::ui::text_field::{FieldColors, FieldEvent, TextField};
 use crate::ui::{paint, HitKind, HitMap, UiInput, UiPointer};
 use crate::window::*;
 use std::f32::consts::TAU;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 520.0;
-const MIN_HEIGHT: f32 = 136.0;
+const MIN_HEIGHT: f32 = 148.0;
 const MAX_HEIGHT: f32 = 560.0;
-const RADIUS: f32 = 10.0;
-const HEADER: f32 = 42.0;
-const PAD_X: f32 = 18.0;
+const HISTORY_MIN_HEIGHT: f32 = 300.0;
+const HISTORY_MAX_HEIGHT: f32 = 460.0;
+const HISTORY_ROW_H: f32 = 58.0;
+const HISTORY_ROW_GAP: f32 = 4.0;
+const RADIUS: f32 = 12.0;
+const HEADER: f32 = 44.0;
+const PAD_X: f32 = 16.0;
 const BUTTON: f32 = 28.0;
 const SMALL_BTN: f32 = 26.0;
 const ICON: f32 = 15.0;
 const COMPOSER_PAD: f32 = 12.0;
 const FIELD_PAD_X: f32 = 10.0;
-const FIELD_PAD_Y: f32 = 8.0;
+const FIELD_PAD_Y: f32 = 9.0;
 const FIELD_LINES: u32 = 4;
 const STRIP_HEIGHT: f32 = 92.0;
 const ROW: f32 = 28.0;
@@ -40,8 +44,14 @@ const STEP_ROW: f32 = 20.0;
 const GAP: f32 = 10.0;
 /// 窗口放不下需要挪开时，离工作区边缘的距离（DIP）。
 const EDGE: f32 = 12.0;
+const APPEAR_SLIDE_DIP: f32 = 14.0;
+const DOCK_ENTER_SLIDE_DIP: f32 = 28.0;
+const DOCK_FOLD_SLIDE_DIP: f32 = 36.0;
+const DISMISS_SLIDE_DIP: f32 = 10.0;
 const WAVE_BARS: usize = 19;
 const MAX_CITATIONS: usize = 3;
+const MAX_HISTORY_VISIBLE_HITS: usize = 20;
+const COPIED_FEEDBACK_MS: u64 = 1800;
 pub const MAX_PROMPT_CHARS: usize = 8000;
 
 const ID_DRAG: u16 = 0;
@@ -62,7 +72,11 @@ const ID_TTS: u16 = 14;
 const ID_TOGGLE_SCREEN: u16 = 15;
 const ID_TOGGLE_WEB: u16 = 16;
 const ID_MIC: u16 = 17;
+const ID_HISTORY: u16 = 18;
+const ID_HISTORY_BACK: u16 = 19;
+const ID_HISTORY_NEW: u16 = 20;
 const ID_CITATION_BASE: u16 = 40;
+const ID_HISTORY_ITEM_BASE: u16 = 100;
 
 // Lucide 图标，24×24 视框。
 const PIN_ICON: SvgIcon = SvgIcon {
@@ -125,6 +139,36 @@ const GLOBE_ICON: SvgIcon = SvgIcon {
     key: "answer-globe",
     d: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
 };
+const HISTORY_ICON: SvgIcon = SvgIcon {
+    key: "answer-history",
+    d: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M12 7v5l3 2",
+};
+const BACK_ICON: SvgIcon = SvgIcon {
+    key: "answer-back",
+    d: "M19 12H5M12 19l-7-7 7-7",
+};
+const PLUS_ICON: SvgIcon = SvgIcon {
+    key: "answer-plus",
+    d: "M12 5v14M5 12h14",
+};
+
+/// 弹窗内历史列表的一条记录摘要。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryItem {
+    pub id: String,
+    pub title: String,
+    pub preview: String,
+    pub time_label: String,
+}
+
+/// 窗口入场 / 退场方向：普通出现、从右侧气泡展开/挂起、从左侧气泡展开/挂起。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MotionKind {
+    #[default]
+    Appear,
+    RightDock,
+    LeftDock,
+}
 
 /// 之前的一轮问答。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -194,16 +238,20 @@ pub struct AnswerView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// 显示新回答。pointer 为鼠标位置，窗口左上角尽量与它对齐；work 为所在屏的工作区
-    /// （都是 DesktopPx）；focus 时取得键盘焦点。
+    /// 显示新回答。pointer 为期望位置，work 为所在屏的工作区（DesktopPx）；
+    /// focus 时取得键盘焦点；motion 控制入场方向；open_history 为 true 时直接切到历史记录列表。
     Show {
         view: AnswerView,
         pointer: (i32, i32),
         work: PxRect,
         focus: bool,
+        motion: MotionKind,
+        open_history: bool,
     },
     /// 同一回答的更新（流式输出、置顶变化、出错、步骤/播报变化）。
     Update(AnswerView),
+    /// 弹窗内历史记录列表数据。
+    SetHistory(Vec<HistoryItem>),
     /// 语音追问开始、结束与实时识别的文字；hotkey 表示是按住快捷键开始的。
     Voice {
         active: bool,
@@ -216,7 +264,7 @@ pub enum Command {
     Paste(String),
     /// 追问没发出去时把草稿放回输入框。
     RestoreDraft(String),
-    Hide,
+    Hide(MotionKind),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +290,12 @@ pub enum AnswerAction {
     ToggleScreen,
     ToggleWeb,
     ToggleTts,
+    /// 打开弹窗内历史记录列表（请求后端拉取语音助手历史）。
+    OpenHistory,
+    /// 点击某条历史记录，恢复为可继续阅读/追问的会话。
+    SelectHistory(String),
+    /// 在历史视图中点击新建空白对话。
+    NewSession,
 }
 
 /// 正文里的一个可点区域与它所在的内容坐标。
@@ -306,18 +360,26 @@ pub struct Answer<L> {
     dpi: u32,
     visible: bool,
     transition: Transition,
+    exiting: bool,
+    enter_motion: MotionKind,
+    exit_motion: MotionKind,
     view: AnswerView,
     rich: RichText<L>,
     earlier_rich: Vec<RichText<L>>,
     field: TextField<L>,
     scroll: Scroll,
+    history_scroll: Scroll,
+    history_open: bool,
+    history_items: Vec<HistoryItem>,
+    history_loading: bool,
     content: Content<L>,
-    /// 窗口高度与正文、输入区的位置（DIP）。
+    /// 目标窗口高度与当前动画插值高度（DIP）。
     height: f32,
+    display_height: f32,
     body: Rect,
     composer: Rect,
     field_text: Rect,
-    /// 希望的窗口左上角（DesktopPx）：出现时是鼠标位置，拖动后是拖到的位置。
+    /// 希望的窗口左上角（DesktopPx）：出现时是锚点位置，拖动后是拖到的位置。
     x: i32,
     y: i32,
     work: PxRect,
@@ -332,6 +394,7 @@ pub struct Answer<L> {
     hover: Option<u16>,
     pressed: Option<u16>,
     copied: bool,
+    copied_at: Option<Instant>,
     ime_caret: Option<Rect>,
     epoch: Instant,
 }
@@ -478,13 +541,21 @@ impl<L: Clone> Answer<L> {
             dpi: dpi.max(1),
             visible: false,
             transition: Transition::new(false),
+            exiting: false,
+            enter_motion: MotionKind::Appear,
+            exit_motion: MotionKind::Appear,
             view: AnswerView::default(),
             rich: RichText::default(),
             earlier_rich: Vec::new(),
             field: TextField::new(MAX_PROMPT_CHARS),
             scroll: Scroll::default(),
+            history_scroll: Scroll::default(),
+            history_open: false,
+            history_items: Vec::new(),
+            history_loading: false,
             content: Content::default(),
             height: MIN_HEIGHT,
+            display_height: MIN_HEIGHT,
             body: Rect::ZERO,
             composer: Rect::ZERO,
             field_text: Rect::ZERO,
@@ -502,6 +573,7 @@ impl<L: Clone> Answer<L> {
             hover: None,
             pressed: None,
             copied: false,
+            copied_at: None,
             ime_caret: None,
             epoch: Instant::now(),
         }
@@ -512,10 +584,10 @@ impl<L: Clone> Answer<L> {
     fn color(&self, rgb: (f32, f32, f32), alpha: f32) -> Color {
         Color::new(rgb.0, rgb.1, rgb.2, alpha)
     }
-    fn bounds(&self) -> PxRect {
+    fn bounds_for_height(&self, dip_height: f32) -> PxRect {
         let scale = self.scale();
         let width = (WIDTH * scale).round() as i32;
-        let height = (self.height * scale).round() as i32;
+        let height = (dip_height * scale).round() as i32;
         let edge = (EDGE * scale).round() as i32;
         let work = self.work;
         let clamp = |value: i32, low: i32, high: i32| value.min(high).max(low);
@@ -528,6 +600,43 @@ impl<L: Clone> Answer<L> {
             (self.x, self.y)
         };
         PxRect::new(x, y, width, height)
+    }
+    fn bounds(&self) -> PxRect {
+        self.bounds_for_height(self.height)
+    }
+    fn animated_bounds(&self) -> PxRect {
+        let mut rect = self.bounds_for_height(self.display_height);
+        let visual = self.transition.visual();
+        if visual < 0.999 {
+            let scale = self.scale();
+            let t = 1.0 - visual;
+            if self.exiting {
+                match self.exit_motion {
+                    MotionKind::RightDock => {
+                        rect.x += (t * DOCK_FOLD_SLIDE_DIP * scale).round() as i32;
+                    }
+                    MotionKind::LeftDock => {
+                        rect.x -= (t * DOCK_FOLD_SLIDE_DIP * scale).round() as i32;
+                    }
+                    MotionKind::Appear => {
+                        rect.y += (t * DISMISS_SLIDE_DIP * scale).round() as i32;
+                    }
+                }
+            } else {
+                match self.enter_motion {
+                    MotionKind::RightDock => {
+                        rect.x += (t * DOCK_ENTER_SLIDE_DIP * scale).round() as i32;
+                    }
+                    MotionKind::LeftDock => {
+                        rect.x -= (t * DOCK_ENTER_SLIDE_DIP * scale).round() as i32;
+                    }
+                    MotionKind::Appear => {
+                        rect.y += (t * APPEAR_SLIDE_DIP * scale).round() as i32;
+                    }
+                }
+            }
+        }
+        rect
     }
     fn place(&mut self, pointer: (i32, i32), work: PxRect) {
         self.work = work;
@@ -578,18 +687,81 @@ impl<L: Clone> Answer<L> {
         !self.view.steps.is_empty() && (self.view.streaming || self.steps_open)
     }
 
-    /// 按当前快照重排正文与输入区，更新窗口高度；返回窗口矩形是否变了。
+    /// 根据给定窗口高度更新正文与底部输入区位置，保证高度平滑过渡时底部胶囊始终贴底。
+    fn sync_rects_for_height(&mut self, dip_height: f32) {
+        let composer_h = if self.history_open {
+            0.0
+        } else {
+            self.composer_height()
+        };
+        let left_toggles_w = if self.show_composer_toggles() {
+            SMALL_BTN * 2.0 + 12.0
+        } else {
+            0.0
+        };
+        let right_actions_w = SMALL_BTN * 2.0 + 10.0;
+        self.body = Rect::new(0.0, HEADER, WIDTH, (dip_height - composer_h).max(HEADER + 24.0));
+        self.composer = Rect::new(
+            COMPOSER_PAD,
+            dip_height - composer_h + COMPOSER_PAD,
+            WIDTH - COMPOSER_PAD,
+            dip_height - COMPOSER_PAD,
+        );
+        self.field_text = Rect::new(
+            self.composer.left + FIELD_PAD_X + left_toggles_w,
+            self.composer.top + FIELD_PAD_Y,
+            self.composer.right - right_actions_w - 6.0,
+            self.composer.bottom - FIELD_PAD_Y,
+        );
+    }
+
+    fn composer_height(&self) -> f32 {
+        if self.voice.is_some() {
+            STRIP_HEIGHT + COMPOSER_PAD * 2.0
+        } else if !self.view.can_follow_up {
+            0.0
+        } else {
+            (self.composer.height()).max(42.0) + COMPOSER_PAD * 2.0
+        }
+    }
+
+    fn history_content_height(&self) -> f32 {
+        if self.history_items.is_empty() {
+            return 140.0;
+        }
+        let n = self.history_items.len() as f32;
+        8.0 + n * HISTORY_ROW_H + (n - 1.0).max(0.0) * HISTORY_ROW_GAP + 12.0
+    }
+
+    fn history_item_rect(&self, index: usize) -> Rect {
+        let top = 8.0 + index as f32 * (HISTORY_ROW_H + HISTORY_ROW_GAP);
+        Rect::new(0.0, top, WIDTH - PAD_X * 2.0, top + HISTORY_ROW_H)
+    }
+
+    /// 按当前快照重排正文与输入区，更新目标窗口高度；返回目标矩形是否变了。
     fn relayout<T: TextEngine<Layout = L>>(&mut self, engine: &T) -> bool {
         let before = self.bounds();
+        if self.history_open {
+            let content_h = self.history_content_height();
+            self.height = (HEADER + content_h).clamp(HISTORY_MIN_HEIGHT, HISTORY_MAX_HEIGHT);
+            if !self.visible {
+                self.display_height = self.height;
+            }
+            self.sync_rects_for_height(self.display_height);
+            self.history_scroll
+                .set_extent(content_h, self.body.height(), false);
+            return before != self.bounds();
+        }
+
         let inner = WIDTH - PAD_X * 2.0;
         let mut content = Content::default();
-        let mut y = 2.0;
+        let mut y = 6.0;
         let bubble = |engine: &T, text: &str, y: f32| -> (Rect, Option<L>) {
-            let max = inner * 0.86 - 20.0;
+            let max = inner * 0.86 - 24.0;
             let layout = engine.layout(text, &style(SMALL_SIZE, SMALL_LINE, 400), max, f32::MAX);
             let metrics = layout.as_ref().map(|l| engine.metrics(l));
             let (w, h) = metrics.map_or((0.0, SMALL_LINE), |m| (m.width, m.height));
-            let rect = Rect::new(inner - w - 20.0, y, inner, y + h + 10.0);
+            let rect = Rect::new(inner - w - 24.0, y, inner, y + h + 12.0);
             (rect, layout)
         };
         if !self.view.earlier.is_empty() {
@@ -597,25 +769,30 @@ impl<L: Clone> Answer<L> {
                 rect: Rect::new(0.0, y, inner, y + ROW),
                 shown: true,
             };
-            y += ROW + GAP;
+            y += ROW + 8.0;
             if self.earlier_open {
                 self.earlier_rich
                     .resize_with(self.view.earlier.len(), RichText::default);
                 let theme = self.rich_theme(1.0);
                 for (turn, rich) in self.view.earlier.iter().zip(&mut self.earlier_rich) {
                     let (rect, layout) = bubble(engine, &turn.question, y);
-                    y = rect.bottom + GAP;
+                    y = rect.bottom + 8.0;
                     rich.set_markdown(&turn.answer);
                     rich.layout(engine, inner, &theme);
                     content.earlier.push((rect, layout, y));
-                    y += rich.height() + GAP * 1.4;
+                    y += rich.height() + GAP * 1.3;
                 }
             }
         }
+        // 单轮短问题已在顶部标题完整展示时不再重复画右侧气泡，避免顶部左侧大块留白。
         if let Some(question) = &self.view.question {
-            let (rect, layout) = bubble(engine, question, y);
-            y = rect.bottom + GAP;
-            content.question = Some((rect, layout));
+            let redundant_with_header = self.view.earlier.is_empty()
+                && question.trim() == self.view.label.trim();
+            if !redundant_with_header && !question.trim().is_empty() {
+                let (rect, layout) = bubble(engine, question, y);
+                y = rect.bottom + 8.0;
+                content.question = Some((rect, layout));
+            }
         }
         if !self.view.steps.is_empty() {
             if !self.view.streaming {
@@ -623,7 +800,7 @@ impl<L: Clone> Answer<L> {
                     rect: Rect::new(0.0, y, inner, y + 22.0),
                     shown: true,
                 };
-                y += 22.0 + 4.0;
+                y += 22.0 + 6.0;
             }
             if self.show_steps_expanded() {
                 content.steps_top = Some(y);
@@ -676,7 +853,7 @@ impl<L: Clone> Answer<L> {
             }
         }
         if self.has_answer_actions() {
-            y += 8.0;
+            y += 10.0;
             let mut x = 0.0;
             if self.view.tts_supported {
                 content.tts = ContentRect {
@@ -736,21 +913,21 @@ impl<L: Clone> Answer<L> {
             content.citations = placed;
             y += BUTTON;
         }
-        content.height = y + GAP;
+        content.height = y + 8.0;
         self.content = content;
 
         let left_toggles_w = if self.show_composer_toggles() {
-            SMALL_BTN * 2.0 + 6.0
+            SMALL_BTN * 2.0 + 12.0
         } else {
             0.0
         };
         let right_actions_w = SMALL_BTN * 2.0 + 10.0;
-        let composer_h = if self.voice.is_some() {
-            STRIP_HEIGHT + COMPOSER_PAD * 2.0
+        let composer_box_h = if self.voice.is_some() {
+            STRIP_HEIGHT
         } else if !self.view.can_follow_up {
             0.0
         } else {
-            let text_w = (WIDTH - COMPOSER_PAD * 2.0 - FIELD_PAD_X * 2.0 - left_toggles_w - right_actions_w)
+            let text_w = (WIDTH - COMPOSER_PAD * 2.0 - FIELD_PAD_X * 2.0 - left_toggles_w - right_actions_w - 6.0)
                 .max(120.0);
             let field_h = self.field.layout(
                 engine,
@@ -758,23 +935,21 @@ impl<L: Clone> Answer<L> {
                 text_w,
                 FIELD_LINES,
             );
-            (field_h + FIELD_PAD_Y * 2.0).max(38.0) + COMPOSER_PAD * 2.0
+            (field_h + FIELD_PAD_Y * 2.0).max(42.0)
         };
+        let composer_h = if composer_box_h > 0.0 {
+            composer_box_h + COMPOSER_PAD * 2.0
+        } else {
+            0.0
+        };
+        // 先用最新输入盒高度记录到 composer，供 sync_rects_for_height 复用。
+        self.composer = Rect::new(0.0, 0.0, WIDTH - COMPOSER_PAD * 2.0, composer_box_h);
         let wanted = HEADER + self.content.height + composer_h;
         self.height = wanted.clamp(MIN_HEIGHT, MAX_HEIGHT);
-        self.body = Rect::new(0.0, HEADER, WIDTH, self.height - composer_h);
-        self.composer = Rect::new(
-            COMPOSER_PAD,
-            self.height - composer_h + COMPOSER_PAD,
-            WIDTH - COMPOSER_PAD,
-            self.height - COMPOSER_PAD,
-        );
-        self.field_text = Rect::new(
-            self.composer.left + FIELD_PAD_X + left_toggles_w,
-            self.composer.top + FIELD_PAD_Y,
-            self.composer.right - right_actions_w - 4.0,
-            self.composer.bottom - FIELD_PAD_Y,
-        );
+        if !self.visible {
+            self.display_height = self.height;
+        }
+        self.sync_rects_for_height(self.display_height);
         let stick = self.view.streaming;
         self.scroll
             .set_extent(self.content.height, self.body.height(), stick);
@@ -808,15 +983,26 @@ impl<L: Clone> Answer<L> {
     }
     fn refresh<T: TextEngine<Layout = L>>(&mut self, engine: &T, ops: &mut Ops<AnswerAction>) {
         if self.relayout(engine) {
-            ops.push(WindowOp::SetBounds(self.bounds()));
+            self.display_height = self.height;
+            self.sync_rects_for_height(self.height);
+            ops.push(WindowOp::SetBounds(self.animated_bounds()));
         }
-        self.ime_caret = (self.voice.is_none() && self.area == Area::Field)
+        self.ime_caret = (!self.history_open && self.voice.is_none() && self.area == Area::Field)
             .then(|| self.field.caret_rect(engine))
             .flatten()
             .map(|caret| moved(caret, self.field_text.left, self.field_text.top));
         ops.push(WindowOp::Redraw);
     }
-    fn click(&mut self, id: u16, ops: &mut Ops<AnswerAction>) {
+    fn click(&mut self, id: u16, now: Instant, ops: &mut Ops<AnswerAction>) {
+        if id >= ID_HISTORY_ITEM_BASE {
+            let idx = (id - ID_HISTORY_ITEM_BASE) as usize;
+            if let Some(item) = self.history_items.get(idx) {
+                self.history_open = false;
+                self.hover = None;
+                ops.push(WindowOp::Action(AnswerAction::SelectHistory(item.id.clone())));
+            }
+            return;
+        }
         if (ID_CITATION_BASE..ID_CITATION_BASE + MAX_CITATIONS as u16).contains(&id) {
             let idx = (id - ID_CITATION_BASE) as usize;
             if let Some((_, _, url)) = self.content.citations.get(idx) {
@@ -825,6 +1011,22 @@ impl<L: Clone> Answer<L> {
             return;
         }
         match id {
+            ID_HISTORY => {
+                self.history_open = true;
+                self.history_loading = true;
+                self.history_scroll = Scroll::default();
+                self.hover = None;
+                ops.push(WindowOp::Action(AnswerAction::OpenHistory));
+            }
+            ID_HISTORY_BACK => {
+                self.history_open = false;
+                self.hover = None;
+            }
+            ID_HISTORY_NEW => {
+                self.history_open = false;
+                self.hover = None;
+                ops.push(WindowOp::Action(AnswerAction::NewSession));
+            }
             ID_FOLD => ops.push(WindowOp::Action(AnswerAction::Fold)),
             ID_PIN => ops.push(WindowOp::Action(AnswerAction::SetPinned(!self.view.pinned))),
             ID_CLOSE => ops.push(WindowOp::Action(AnswerAction::Close)),
@@ -835,6 +1037,7 @@ impl<L: Clone> Answer<L> {
             ID_REGENERATE => ops.push(WindowOp::Action(AnswerAction::Regenerate)),
             ID_COPY => {
                 self.copied = true;
+                self.copied_at = Some(now);
                 ops.push(WindowOp::Action(AnswerAction::Copy(self.view.text.clone())));
             }
             ID_INSERT => ops.push(WindowOp::Action(AnswerAction::Insert)),
@@ -1222,10 +1425,108 @@ impl<L: Clone> Answer<L> {
             .draw(canvas, self.body, self.color(palette.border, palette.border_alpha));
     }
 
+    fn draw_history<C: Canvas>(&self, canvas: &mut C) {
+        let palette = self.palette();
+        let origin = Point::new(PAD_X, self.body.top - self.history_scroll.offset());
+        canvas.save();
+        canvas.clip_rect(self.body);
+
+        if self.history_loading && self.history_items.is_empty() {
+            let mut st = paint::label_style(SMALL_SIZE, 400);
+            st.align = TextAlign::Center;
+            paint::label(
+                canvas,
+                "正在载入历史记录…",
+                &st,
+                Rect::new(PAD_X, self.body.top + 36.0, WIDTH - PAD_X, self.body.top + 64.0),
+                self.color(palette.subtle, 0.9),
+            );
+        } else if self.history_items.is_empty() {
+            let mut st = paint::label_style(SMALL_SIZE, 400);
+            st.align = TextAlign::Center;
+            paint::label(
+                canvas,
+                "暂无语音助手历史记录",
+                &st,
+                Rect::new(PAD_X, self.body.top + 36.0, WIDTH - PAD_X, self.body.top + 64.0),
+                self.color(palette.subtle, 0.85),
+            );
+        } else {
+            let title_style = paint::label_style(13.0, 600);
+            let time_style = paint::label_style(11.0, 400);
+            let preview_style = paint::label_style(12.0, 400);
+            for (idx, item) in self.history_items.iter().enumerate() {
+                let raw = self.history_item_rect(idx);
+                let rect = moved(raw, origin.x, origin.y);
+                if rect.bottom < self.body.top || rect.top > self.body.bottom {
+                    continue;
+                }
+                let id = ID_HISTORY_ITEM_BASE + idx as u16;
+                let hovered = self.hover == Some(id);
+                let pressed = self.pressed == Some(id);
+                if hovered || pressed {
+                    canvas.fill_rounded_rect(
+                        rect,
+                        8.0,
+                        self.color(
+                            palette.surface,
+                            if pressed {
+                                palette.surface_alpha * 2.2
+                            } else {
+                                palette.surface_alpha * 1.45
+                            },
+                        ),
+                    );
+                }
+                let time_w = canvas
+                    .text()
+                    .layout(&item.time_label, &time_style, 100.0, 22.0)
+                    .map(|l| canvas.text().metrics(&l).width)
+                    .unwrap_or(44.0)
+                    .min(96.0);
+                let time_left = rect.right - 10.0 - time_w;
+                paint::label(
+                    canvas,
+                    &item.title,
+                    &title_style,
+                    Rect::new(rect.left + 10.0, rect.top + 6.0, (time_left - 8.0).max(rect.left + 40.0), rect.top + 28.0),
+                    self.color(palette.fg, 0.94),
+                );
+                paint::label(
+                    canvas,
+                    &item.time_label,
+                    &time_style,
+                    Rect::new(time_left, rect.top + 6.0, rect.right - 10.0, rect.top + 28.0),
+                    self.color(palette.faint, 0.95),
+                );
+                paint::label(
+                    canvas,
+                    &item.preview,
+                    &preview_style,
+                    Rect::new(rect.left + 10.0, rect.top + 29.0, rect.right - 10.0, rect.bottom - 7.0),
+                    self.color(if hovered { palette.muted } else { palette.subtle }, 0.92),
+                );
+            }
+        }
+
+        canvas.restore();
+        self.history_scroll
+            .draw(canvas, self.body, self.color(palette.border, palette.border_alpha));
+    }
+
+    fn composer_btn_top(&self) -> f32 {
+        let c = self.composer;
+        if c.height() <= 46.0 {
+            (c.top + c.bottom - SMALL_BTN) * 0.5
+        } else {
+            c.bottom - 8.0 - SMALL_BTN
+        }
+    }
+
     fn toggle_screen_rect(&self) -> Rect {
         let c = self.composer;
-        let top = c.bottom - 6.0 - SMALL_BTN;
-        Rect::new(c.left + 6.0, top, c.left + 6.0 + SMALL_BTN, top + SMALL_BTN)
+        let top = self.composer_btn_top();
+        Rect::new(c.left + 7.0, top, c.left + 7.0 + SMALL_BTN, top + SMALL_BTN)
     }
 
     fn toggle_web_rect(&self) -> Rect {
@@ -1241,8 +1542,8 @@ impl<L: Clone> Answer<L> {
     fn send_button(&self) -> Rect {
         let c = self.composer;
         let size = SMALL_BTN;
-        let top = c.bottom - 6.0 - size;
-        Rect::new(c.right - 6.0 - size, top, c.right - 6.0, top + size)
+        let top = self.composer_btn_top();
+        Rect::new(c.right - 7.0 - size, top, c.right - 7.0, top + size)
     }
 
     fn draw_composer<C: Canvas>(&self, canvas: &mut C)
@@ -1311,11 +1612,11 @@ impl<L: Clone> Answer<L> {
         }
 
         // 柔和底色输入胶囊，未聚焦时不画硬框线。
-        canvas.fill_rounded_rect(r, 8.0, self.color(palette.well, palette.well_alpha));
+        canvas.fill_rounded_rect(r, 10.0, self.color(palette.well, palette.well_alpha));
         if self.focused && self.area == Area::Field {
             canvas.stroke_rounded_rect(
                 Rect::new(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
-                8.0,
+                9.5,
                 self.color(palette.accent, 0.42),
                 Stroke::plain(1.0),
             );
@@ -1363,9 +1664,20 @@ impl<L: Clone> Answer<L> {
 
     fn tooltip_for_hover(&self) -> Option<(Rect, &'static str)> {
         let id = self.hover?;
-        let (fold, pin, close) = header_buttons(self.view.can_fold);
+        if self.history_open {
+            let (back, new_btn, pin, close) = history_header_buttons();
+            return match id {
+                ID_HISTORY_BACK => Some((back, "返回当前对话")),
+                ID_HISTORY_NEW => Some((new_btn, "新建对话")),
+                ID_PIN => Some((pin, if self.view.pinned { "取消置顶" } else { "置顶窗口" })),
+                ID_CLOSE => Some((close, "关闭")),
+                _ => None,
+            };
+        }
+        let (history, fold, pin, close) = header_buttons(self.view.can_fold);
         match id {
-            ID_FOLD if self.view.can_fold => Some((fold?, "挂起为右侧气泡")),
+            ID_HISTORY if self.view.can_fold => Some((history?, "历史记录")),
+            ID_FOLD if self.view.can_fold => Some((fold?, "挂起为桌面气泡")),
             ID_PIN => Some((pin, if self.view.pinned { "取消置顶" } else { "置顶窗口" })),
             ID_CLOSE => Some((close, "关闭")),
             ID_TTS => self
@@ -1466,11 +1778,21 @@ where
                 pointer,
                 work,
                 focus,
+                motion,
+                open_history,
             } => {
-                let first = !self.visible;
+                let first = !self.visible || self.exiting;
                 let switched = self.view.session_id != view.session_id;
                 self.view = view;
                 self.copied = false;
+                self.copied_at = None;
+                self.exiting = false;
+                self.enter_motion = motion;
+                self.history_open = open_history;
+                if open_history {
+                    self.history_loading = true;
+                    self.history_scroll = Scroll::default();
+                }
                 if first || switched {
                     self.earlier_open = false;
                     self.steps_open = false;
@@ -1482,13 +1804,15 @@ where
                 }
                 let mut sink = Vec::new();
                 self.refresh(cx.text, &mut sink);
-                if first {
+                self.display_height = self.height;
+                self.sync_rects_for_height(self.height);
+                if first || motion != MotionKind::Appear {
                     self.place(pointer, work);
                 }
                 self.visible = true;
                 self.transition.show();
                 ops.extend([
-                    WindowOp::SetBounds(self.bounds()),
+                    WindowOp::SetBounds(self.animated_bounds()),
                     WindowOp::SetInteractive(true),
                     WindowOp::Redraw,
                     WindowOp::RaiseTopmost,
@@ -1501,6 +1825,7 @@ where
             Command::Update(view) => {
                 if view.text != self.view.text {
                     self.copied = false;
+                    self.copied_at = None;
                 }
                 if view.session_id != self.view.session_id {
                     self.earlier_open = false;
@@ -1512,6 +1837,10 @@ where
                     self.scroll = Scroll::default();
                 }
                 self.view = view;
+            }
+            Command::SetHistory(items) => {
+                self.history_items = items;
+                self.history_loading = false;
             }
             Command::Voice {
                 active,
@@ -1537,14 +1866,17 @@ where
                     self.field.set_text(&text);
                 }
             }
-            Command::Hide => {
+            Command::Hide(motion) => {
                 self.voice = None;
                 self.hover = None;
                 self.pressed = None;
+                self.exiting = true;
+                self.exit_motion = motion;
                 return if self.transition.hide() {
-                    vec![WindowOp::SetInteractive(false)]
+                    vec![WindowOp::SetInteractive(false), WindowOp::Redraw]
                 } else {
                     self.visible = false;
+                    self.exiting = false;
                     vec![WindowOp::Hide]
                 };
             }
@@ -1560,9 +1892,12 @@ where
         match input {
             UiInput::Hover(id) => self.hover = id,
             UiInput::Press(id) => self.pressed = id,
-            UiInput::Click(id) => self.click(id, &mut ops),
+            UiInput::Click(id) => self.click(id, cx.now, &mut ops),
             UiInput::RightClick(_) => return ops,
             UiInput::PointPress { id, point } => {
+                if self.history_open {
+                    return ops;
+                }
                 let clicks = self.clicks.press(cx.now, point);
                 match id {
                     ID_BODY => {
@@ -1618,10 +1953,16 @@ where
     fn key(&mut self, input: KeyInput, cx: &Cx<'_, T>) -> Ops<AnswerAction> {
         let mut ops = Vec::new();
         if let KeyInput::Down { key, modifiers } = &input {
-            let body_selected = self.area == Area::Body && self.rich.has_selection();
+            let body_selected = !self.history_open && self.area == Area::Body && self.rich.has_selection();
             match key {
                 Key::Escape if self.voice.is_some() => {
                     ops.push(WindowOp::Action(AnswerAction::CancelVoice));
+                    return ops;
+                }
+                Key::Escape if self.history_open && (!self.view.is_blank || !self.view.text.is_empty()) => {
+                    self.history_open = false;
+                    self.hover = None;
+                    self.refresh(cx.text, &mut ops);
                     return ops;
                 }
                 Key::Escape => {
@@ -1634,22 +1975,26 @@ where
                     }
                     return ops;
                 }
-                Key::Letter('A') if modifiers.command && self.area == Area::Body => {
+                Key::Letter('A') if modifiers.command && !self.history_open && self.area == Area::Body => {
                     self.rich.select_all();
                     self.refresh(cx.text, &mut ops);
                     return ops;
                 }
                 Key::PageUp | Key::PageDown => {
                     let page = self.body.height() - BODY_LINE;
-                    self.scroll
-                        .scroll_by(if *key == Key::PageUp { -page } else { page });
+                    let delta = if *key == Key::PageUp { -page } else { page };
+                    if self.history_open {
+                        self.history_scroll.scroll_by(delta);
+                    } else {
+                        self.scroll.scroll_by(delta);
+                    }
                     ops.push(WindowOp::Redraw);
                     return ops;
                 }
                 _ => {}
             }
         }
-        if self.voice.is_some() || !self.view.can_follow_up {
+        if self.history_open || self.voice.is_some() || !self.view.can_follow_up {
             return ops;
         }
         if !matches!(input, KeyInput::Down { .. }) {
@@ -1668,7 +2013,12 @@ where
     }
 
     fn wheel(&mut self, _: Point, lines: f32, _: &Cx<'_, T>) -> Ops<AnswerAction> {
-        if self.scroll.scroll_by(-lines * BODY_LINE) {
+        let scrolled = if self.history_open {
+            self.history_scroll.scroll_by(-lines * (HISTORY_ROW_H * 0.6))
+        } else {
+            self.scroll.scroll_by(-lines * BODY_LINE)
+        };
+        if scrolled {
             vec![WindowOp::Redraw]
         } else {
             Vec::new()
@@ -1691,7 +2041,9 @@ where
                 self.x = suggested.x;
                 self.y = suggested.y;
                 self.relayout(cx.text);
-                vec![WindowOp::SetBounds(self.bounds()), WindowOp::Redraw]
+                self.display_height = self.height;
+                self.sync_rects_for_height(self.height);
+                vec![WindowOp::SetBounds(self.animated_bounds()), WindowOp::Redraw]
             }
             WindowEvent::Focus(focused) => {
                 self.focused = focused;
@@ -1707,103 +2059,195 @@ where
         self.look = *look;
         vec![WindowOp::Redraw]
     }
-    fn on_frame(&mut self, _: f32, cx: &Cx<'_, T>) -> Ops<AnswerAction> {
+    fn on_frame(&mut self, dt: f32, cx: &Cx<'_, T>) -> Ops<AnswerAction> {
         let (_, finished) = self.transition.tick(cx.now);
+        if let Some(at) = self.copied_at {
+            if cx.now.saturating_duration_since(at) >= Duration::from_millis(COPIED_FEEDBACK_MS) {
+                self.copied = false;
+                self.copied_at = None;
+            }
+        }
+        let (next_h, _) = approach(self.display_height, self.height, dt, 22.0, 0.5);
+        if (next_h - self.display_height).abs() > 0.01 {
+            self.display_height = next_h;
+            self.sync_rects_for_height(self.display_height);
+        }
         let mut ops = Vec::new();
         if finished && self.transition.is_fully_hidden() {
             self.visible = false;
+            self.exiting = false;
             ops.push(WindowOp::Hide);
+            return ops;
         }
         ops.push(WindowOp::Redraw);
         ops
     }
-    fn wants_frames(&self, _: Instant) -> bool {
-        self.transition.is_animating() || (self.visible && self.view.streaming)
+    fn wants_frames(&self, now: Instant) -> bool {
+        let copied_active = self.copied_at.is_some_and(|at| {
+            now.saturating_duration_since(at) < Duration::from_millis(COPIED_FEEDBACK_MS)
+        });
+        let height_animating = (self.display_height - self.height).abs() > 0.5;
+        self.transition.is_animating()
+            || (self.visible && (self.view.streaming || copied_active || height_animating))
     }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if cx.dpi != 0 {
             self.dpi = cx.dpi;
         }
         self.visible.then(|| FrameSpec {
-            bounds: self.bounds(),
+            bounds: self.animated_bounds(),
             dpi: self.dpi,
             alpha: self.transition.visual(),
         })
     }
     fn draw<C: Canvas<Text = T>>(&self, canvas: &mut C, now: Instant) {
         let palette = self.palette();
-        let panel = Rect::new(0.0, 0.0, WIDTH, self.height);
+        let h = self.display_height;
+        let visual = self.transition.visual();
+        let scale_anim = if visual < 0.999 {
+            let min_s = if self.exiting { 0.965 } else { 0.975 };
+            min_s + (1.0 - min_s) * visual
+        } else {
+            1.0
+        };
+        let transformed = (scale_anim - 1.0).abs() > 0.001;
+        if transformed {
+            canvas.save();
+            canvas.concat_transform(Transform {
+                scale: scale_anim,
+                dx: WIDTH * 0.5 * (1.0 - scale_anim),
+                dy: h * 0.5 * (1.0 - scale_anim),
+            });
+        }
+
+        let panel = Rect::new(0.0, 0.0, WIDTH, h);
         canvas.fill_rounded_rect(panel, RADIUS, self.color(palette.panel, palette.panel_alpha));
         canvas.stroke_rounded_rect(
-            Rect::new(0.5, 0.5, WIDTH - 0.5, self.height - 0.5),
+            Rect::new(0.5, 0.5, WIDTH - 0.5, h - 0.5),
             RADIUS - 0.5,
             self.color(palette.border, palette.border_alpha),
             Stroke::plain(1.0),
         );
 
-        // 顶部状态点 + 简洁标题 + 激活上下文小图标（无横向分割线、无文字标签）。
-        let dot_pos = Point::new(PAD_X + 3.5, HEADER * 0.5);
-        let dot_color = if self.view.error.is_some() {
-            self.color(palette.err, 1.0)
-        } else if self.view.streaming {
-            let pulse = 0.55 + 0.45 * ((now.saturating_duration_since(self.epoch).as_secs_f32() * 3.5).sin() * 0.5 + 0.5);
-            self.color(palette.accent_text, pulse)
-        } else if !self.view.text.is_empty() {
-            self.color(palette.green, 0.92)
+        if self.history_open {
+            let (back, new_btn, pin, close) = history_header_buttons();
+            self.icon_button(canvas, ID_HISTORY_BACK, &BACK_ICON, back, false);
+            let title = if self.history_items.is_empty() {
+                "历史记录".to_string()
+            } else {
+                format!("历史记录 · {}", self.history_items.len())
+            };
+            paint::label(
+                canvas,
+                &title,
+                &paint::label_style(13.5, 600),
+                Rect::new(back.right + 6.0, 0.0, new_btn.left - 8.0, HEADER),
+                self.color(palette.fg, 0.94),
+            );
+            self.icon_button(canvas, ID_HISTORY_NEW, &PLUS_ICON, new_btn, false);
+            self.icon_button(canvas, ID_PIN, &PIN_ICON, pin, self.view.pinned);
+            self.icon_button(canvas, ID_CLOSE, &CLOSE_ICON, close, false);
+
+            // 极轻细线分隔顶栏与历史滚动列表。
+            canvas.fill_rounded_rect(
+                Rect::new(PAD_X, HEADER - 1.0, WIDTH - PAD_X, HEADER),
+                0.0,
+                self.color(palette.line, palette.line_alpha * 0.7),
+            );
+
+            self.draw_history(canvas);
+            self.draw_tooltip(canvas);
         } else {
-            self.color(palette.faint, 0.7)
-        };
-        canvas.fill_circle(dot_pos, 3.5, dot_color);
+            // 顶部状态点 + 简洁标题 + 激活上下文小图标 + 纯图标操作区。
+            let dot_pos = Point::new(PAD_X + 3.5, HEADER * 0.5);
+            let dot_color = if self.view.error.is_some() {
+                self.color(palette.err, 1.0)
+            } else if self.view.streaming {
+                let pulse = 0.55 + 0.45 * ((now.saturating_duration_since(self.epoch).as_secs_f32() * 3.5).sin() * 0.5 + 0.5);
+                self.color(palette.accent_text, pulse)
+            } else if !self.view.text.is_empty() {
+                self.color(palette.green, 0.92)
+            } else {
+                self.color(palette.faint, 0.7)
+            };
+            canvas.fill_circle(dot_pos, 3.5, dot_color);
 
-        let right_reserve = if self.view.can_fold { 104.0 } else { 76.0 };
-        let title_style = paint::label_style(13.0, 600);
-        let title_max_w = WIDTH - (PAD_X + 14.0) - right_reserve - 44.0;
-        let title_w = canvas
-            .text()
-            .layout(&self.view.label, &title_style, title_max_w, HEADER)
-            .map(|l| canvas.text().metrics(&l).width)
-            .unwrap_or(48.0)
-            .min(title_max_w);
-        paint::label(
-            canvas,
-            &self.view.label,
-            &title_style,
-            Rect::new(PAD_X + 14.0, 0.0, PAD_X + 14.0 + title_w + 4.0, HEADER),
-            self.color(palette.fg, 0.94),
-        );
-
-        // 标题右侧紧凑纯图标提示（已开启看屏 / 联网）。
-        let mut badge_x = PAD_X + 14.0 + title_w + 8.0;
-        if self.view.has_screen && self.view.vision_supported {
-            self.draw_icon_sized(
+            let (history, fold, pin, close) = header_buttons(self.view.can_fold);
+            let right_edge = history
+                .or(fold)
+                .map(|r| r.left - 8.0)
+                .unwrap_or(pin.left - 8.0);
+            let title_style = paint::label_style(13.5, 600);
+            let badge_reserve = if self.view.has_screen && self.view.vision_supported && self.view.has_web && self.view.web_supported {
+                42.0
+            } else if (self.view.has_screen && self.view.vision_supported) || (self.view.has_web && self.view.web_supported) {
+                24.0
+            } else {
+                4.0
+            };
+            let title_left = PAD_X + 14.0;
+            let title_max_w = (right_edge - title_left - badge_reserve).max(60.0);
+            let title_w = canvas
+                .text()
+                .layout(&self.view.label, &title_style, title_max_w, HEADER)
+                .map(|l| canvas.text().metrics(&l).width)
+                .unwrap_or(48.0)
+                .min(title_max_w);
+            paint::label(
                 canvas,
-                &SCREEN_ICON,
-                Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
-                12.5,
-                self.color(palette.accent_text, 0.8),
+                &self.view.label,
+                &title_style,
+                Rect::new(title_left, 0.0, title_left + title_w + 4.0, HEADER),
+                self.color(palette.fg, 0.94),
             );
-            badge_x += 18.0;
-        }
-        if self.view.has_web && self.view.web_supported {
-            self.draw_icon_sized(
-                canvas,
-                &GLOBE_ICON,
-                Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
-                12.5,
-                self.color(palette.accent_text, 0.8),
-            );
+
+            // 标题右侧紧凑纯图标提示（已开启看屏 / 联网）。
+            let mut badge_x = title_left + title_w + 8.0;
+            if self.view.has_screen && self.view.vision_supported {
+                self.draw_icon_sized(
+                    canvas,
+                    &SCREEN_ICON,
+                    Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
+                    12.5,
+                    self.color(palette.accent_text, 0.8),
+                );
+                badge_x += 18.0;
+            }
+            if self.view.has_web && self.view.web_supported {
+                self.draw_icon_sized(
+                    canvas,
+                    &GLOBE_ICON,
+                    Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
+                    12.5,
+                    self.color(palette.accent_text, 0.8),
+                );
+            }
+
+            if let Some(history) = history {
+                self.icon_button(canvas, ID_HISTORY, &HISTORY_ICON, history, false);
+            }
+            if let Some(fold) = fold {
+                self.icon_button(canvas, ID_FOLD, &FOLD_ICON, fold, false);
+            }
+            self.icon_button(canvas, ID_PIN, &PIN_ICON, pin, self.view.pinned);
+            self.icon_button(canvas, ID_CLOSE, &CLOSE_ICON, close, false);
+
+            if self.scroll.offset() > 1.0 {
+                canvas.fill_rounded_rect(
+                    Rect::new(PAD_X, HEADER - 1.0, WIDTH - PAD_X, HEADER),
+                    0.0,
+                    self.color(palette.line, palette.line_alpha * 0.7),
+                );
+            }
+
+            self.draw_body(canvas, now);
+            self.draw_composer(canvas);
+            self.draw_tooltip(canvas);
         }
 
-        let (fold, pin, close) = header_buttons(self.view.can_fold);
-        if let Some(fold) = fold {
-            self.icon_button(canvas, ID_FOLD, &FOLD_ICON, fold, false);
+        if transformed {
+            canvas.restore();
         }
-        self.icon_button(canvas, ID_PIN, &PIN_ICON, pin, self.view.pinned);
-        self.icon_button(canvas, ID_CLOSE, &CLOSE_ICON, close, false);
-
-        self.draw_body(canvas, now);
-        self.draw_composer(canvas);
-        self.draw_tooltip(canvas);
     }
     fn hit(&self) -> HitMap {
         let mut map = HitMap::new(self.dpi);
@@ -1811,7 +2255,33 @@ where
             return map;
         }
         map.push(ID_DRAG, Rect::new(0.0, 0.0, WIDTH, HEADER), HitKind::Drag);
-        let (fold, pin, close) = header_buttons(self.view.can_fold);
+        if self.history_open {
+            let (back, new_btn, pin, close) = history_header_buttons();
+            map.push(ID_HISTORY_BACK, back, HitKind::Button);
+            map.push(ID_HISTORY_NEW, new_btn, HitKind::Button);
+            map.push(ID_PIN, pin, HitKind::Button);
+            map.push(ID_CLOSE, close, HitKind::Button);
+            let origin_y = self.body.top - self.history_scroll.offset();
+            let mut added = 0usize;
+            for idx in 0..self.history_items.len() {
+                if added >= MAX_HISTORY_VISIBLE_HITS {
+                    break;
+                }
+                let raw = self.history_item_rect(idx);
+                let r = moved(raw, PAD_X, origin_y);
+                if let Some(clipped) = intersect(r, self.body) {
+                    map.push(ID_HISTORY_ITEM_BASE + idx as u16, clipped, HitKind::Button);
+                    added += 1;
+                }
+            }
+            map.set_hover(self.hover);
+            return map;
+        }
+
+        let (history, fold, pin, close) = header_buttons(self.view.can_fold);
+        if let Some(history) = history {
+            map.push(ID_HISTORY, history, HitKind::Button);
+        }
         if let Some(fold) = fold {
             map.push(ID_FOLD, fold, HitKind::Button);
         }
@@ -1857,18 +2327,28 @@ where
             return Vec::new();
         }
         vec![Shape::RoundedRect {
-            rect: Rect::new(0.0, 0.0, WIDTH, self.height),
+            rect: Rect::new(0.0, 0.0, WIDTH, self.display_height),
             radius: RADIUS,
         }]
     }
 }
 
-fn header_buttons(can_fold: bool) -> (Option<Rect>, Rect, Rect) {
+fn header_buttons(can_fold: bool) -> (Option<Rect>, Option<Rect>, Rect, Rect) {
     let top = (HEADER - BUTTON) / 2.0;
-    let close = Rect::new(WIDTH - 8.0 - BUTTON, top, WIDTH - 8.0, top + BUTTON);
+    let close = Rect::new(WIDTH - 10.0 - BUTTON, top, WIDTH - 10.0, top + BUTTON);
     let pin = moved(close, -BUTTON - 2.0, 0.0);
     let fold = can_fold.then(|| moved(pin, -BUTTON - 2.0, 0.0));
-    (fold, pin, close)
+    let history = fold.map(|f| moved(f, -BUTTON - 2.0, 0.0));
+    (history, fold, pin, close)
+}
+
+fn history_header_buttons() -> (Rect, Rect, Rect, Rect) {
+    let top = (HEADER - BUTTON) / 2.0;
+    let back = Rect::new(PAD_X - 4.0, top, PAD_X - 4.0 + BUTTON, top + BUTTON);
+    let close = Rect::new(WIDTH - 10.0 - BUTTON, top, WIDTH - 10.0, top + BUTTON);
+    let pin = moved(close, -BUTTON - 2.0, 0.0);
+    let new_btn = moved(pin, -BUTTON - 2.0, 0.0);
+    (back, new_btn, pin, close)
 }
 
 #[cfg(test)]
@@ -1909,9 +2389,13 @@ mod tests {
                 pointer,
                 work: WORK,
                 focus: true,
+                motion: MotionKind::Appear,
+                open_history: false,
             },
             &cx(&FakeText),
         );
+        // 推进过渡到静止态，便于几何断言验证落定后的最终位置。
+        model.transition.advance(1.0);
         (model, ops)
     }
     fn bounds(ops: &Ops<AnswerAction>) -> Option<PxRect> {
@@ -1944,7 +2428,7 @@ mod tests {
     #[test]
     fn top_left_follows_the_pointer_takes_focus_and_grows_downwards_up_to_a_limit() {
         let (mut model, ops) = shown("短", (300, 200));
-        let first = bounds(&ops).unwrap();
+        let first = model.bounds();
         assert_eq!((first.x, first.y, first.width), (300, 200, 520));
         assert!(ops.contains(&WindowOp::Focus));
         let ops = model.apply(
@@ -1958,8 +2442,8 @@ mod tests {
 
     #[test]
     fn near_the_edges_it_moves_only_as_far_as_needed_to_stay_on_screen() {
-        let (mut model, ops) = shown("短", (1800, 900));
-        let first = bounds(&ops).unwrap();
+        let (mut model, _) = shown("短", (1800, 900));
+        let first = model.bounds();
         assert_eq!(first.x + first.width, 1920 - 12);
         assert_eq!(first.y, 900.min(1040 - 12 - first.height));
         let grown = bounds(&model.apply(
@@ -2013,6 +2497,8 @@ mod tests {
                 pointer: (100, 100),
                 work: WORK,
                 focus: true,
+                motion: MotionKind::Appear,
+                open_history: false,
             },
             &cx(&FakeText),
         );
@@ -2036,6 +2522,86 @@ mod tests {
             actions(model.input(UiInput::Click(ID_CITATION_BASE), &cx(&FakeText))),
             vec![AnswerAction::OpenLink("https://api-docs.deepseek.com/".into())]
         );
+    }
+
+    #[test]
+    fn history_toggle_lists_and_selects_past_entries() {
+        let (mut model, _) = shown("当前回答", (200, 200));
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_HISTORY), &cx(&FakeText))),
+            vec![AnswerAction::OpenHistory]
+        );
+        assert!(model.history_open);
+        model.apply(
+            Command::SetHistory(vec![
+                HistoryItem {
+                    id: "h-1".into(),
+                    title: "郭帆的生日是啥时候？".into(),
+                    preview: "1980 年 12 月 15 日".into(),
+                    time_label: "刚刚".into(),
+                },
+                HistoryItem {
+                    id: "h-2".into(),
+                    title: "Rust async 取消安全".into(),
+                    preview: "drop future 时的状态一致性".into(),
+                    time_label: "10 分钟前".into(),
+                },
+            ]),
+            &cx(&FakeText),
+        );
+        let map = OverlayModel::<FakeText>::hit(&model);
+        assert!(map.at((40, 60)).is_some());
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_HISTORY_ITEM_BASE), &cx(&FakeText))),
+            vec![AnswerAction::SelectHistory("h-1".into())]
+        );
+        assert!(!model.history_open);
+    }
+
+    #[test]
+    fn right_dock_enter_and_fold_animate_horizontally() {
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::Show {
+                view: view("内容"),
+                pointer: (900, 300),
+                work: WORK,
+                focus: true,
+                motion: MotionKind::RightDock,
+                open_history: false,
+            },
+            &cx(&FakeText),
+        );
+        // 入场首帧从右侧偏移滑入。
+        let start = model.animated_bounds();
+        assert!(start.x > 900);
+        model.transition.advance(1.0);
+        assert_eq!(model.animated_bounds().x, 900);
+
+        // 挂起到右侧气泡时向右滑出。
+        model.apply(Command::Hide(MotionKind::RightDock), &cx(&FakeText));
+        model.transition.advance(0.07);
+        assert!(model.animated_bounds().x > 900);
+    }
+
+    #[test]
+    fn single_turn_question_matching_header_is_not_duplicated_in_body() {
+        let mut v = view("回答正文");
+        v.label = "郭帆的生日是啥时候?".into();
+        v.question = Some("郭帆的生日是啥时候?".into());
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::Show {
+                view: v,
+                pointer: (200, 200),
+                work: WORK,
+                focus: true,
+                motion: MotionKind::Appear,
+                open_history: false,
+            },
+            &cx(&FakeText),
+        );
+        assert!(model.content.question.is_none());
     }
 
     #[test]
@@ -2110,6 +2676,8 @@ mod tests {
                 pointer: (100, 100),
                 work: WORK,
                 focus: true,
+                motion: MotionKind::Appear,
+                open_history: false,
             },
             &cx(&FakeText),
         );
