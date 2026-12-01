@@ -318,20 +318,12 @@ code {
   app-region: no-drag;
 }
 
-/* 滚动条（深色细滚动条） */
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--color-line-strong);
-  border-radius: 9999px;
-  border: 2px solid transparent;
-  background-clip: content-box;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--color-fg-faint);
-  background-clip: content-box;
+/* 原生悬浮细滚动条：配合 Windows WebView2 FluentOverlay 与 macOS 原生悬浮滚动条，
+ * 滚动条浮盖在内容边缘之上、不占用布局宽度，出现或消失时不会挤压排版或引起闪烁。
+ * 注意不要再定义 ::-webkit-scrollbar，否则 Chromium 会退回占位式经典滚动条。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
 }
 
 /* 扁平化范围滑块：用独立进度层代替浏览器默认皮肤，避免各 WebView/平台样式漂移。 */

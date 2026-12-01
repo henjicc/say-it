@@ -13,7 +13,8 @@
         "resizable": true,
         "visible": false,
         "decorations": false,
-        "transparent": true
+        "transparent": true,
+        "scrollBarStyle": "fluentOverlay"
       }
     ]
   },
