@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-const MAX_ENGLISH_TERMS: usize = 14;
+const MAX_ENGLISH_TERMS: usize = 10;
 const MAX_CHINESE_TERMS: usize = 6;
 
 const POINTER_PREFIXES: &[&str] = &["鼠标", "光标", "选中", "悬停", "指向", "焦点", "指针", "选区"];
@@ -368,6 +368,15 @@ fn is_en_garbage(tok: &str, tier: u8) -> bool {
         return true;
     }
     if bytes.len() == 2 && bytes.iter().all(|b| b.is_ascii_lowercase()) {
+        return true;
+    }
+    // 窗口边缘 OCR 裁掉首字母产生的双辅音开头残片（如 ssistant / ttings / rror）。
+    if bytes.len() >= 4
+        && bytes[0] == bytes[1]
+        && bytes[0].is_ascii_lowercase()
+        && !matches!(bytes[0], b'a' | b'e' | b'i' | b'o' | b'u')
+        && bytes.iter().all(|b| b.is_ascii_lowercase())
+    {
         return true;
     }
     // 十六进制哈希（>=6 位且含数字）
