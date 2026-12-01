@@ -8,6 +8,7 @@ import { SubtitleEditor } from "@/components/transcription/SubtitleEditor";
 import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoader";
 import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
+import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Select } from "@/components/ui/Input";
@@ -123,7 +124,7 @@ function SimpleSplit({
         style={SIMPLE_LEFT_PANE_STYLE}
         className="flex w-full flex-none flex-col border-b border-[var(--color-line)] bg-[var(--color-bg)] md:w-[368px] md:border-r md:border-b-0"
       >
-        <div className="flex min-h-0 flex-1 flex-col justify-start gap-[22px] px-[22px] pt-5 pb-4 md:overflow-y-auto">
+        <div className="flex min-h-0 flex-1 flex-col justify-start gap-[22px] overflow-x-hidden px-[22px] pt-5 pb-4 md:overflow-y-auto">
           {controls}
         </div>
         {footer && (
@@ -196,7 +197,7 @@ function SimpleReadinessFoot() {
 /** 1. 语音输入：左 368px 顶对齐配置 + 底就绪状态 | 右纯净单一演示动画（可点击气泡原地试说）。 */
 export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
-  const [featureDir, setFeatureDir] = useState<-1 | 0 | 1>(0);
+  const [featureDir, setFeatureDir] = useState<SlideDirection>(0);
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
   const [hotwordsModalOpen, setHotwordsModalOpen] = useState(false);
   const hotwordCount = useCustomizationStore((s) => s.prefs.hotwords.length);
@@ -208,11 +209,6 @@ export function SimpleDictation() {
     setFeatureDir(nextIdx > prevIdx ? 1 : -1);
     setFeature(next);
   };
-  const panelEnterClass = featureDir === 1
-    ? "simple-panel-enter-right"
-    : featureDir === -1
-      ? "simple-panel-enter-left"
-      : "simple-panel-enter";
 
   const shortcutLabel = useDictationStore((s) => s.shortcutLabel);
   const pressHoldMode = useDictationStore((s) => s.pressHoldMode);
@@ -239,6 +235,15 @@ export function SimpleDictation() {
       : mouseGesture.enabled
         ? (mouseGesture.mode === "direct" ? "shakeDirect" : "shake")
         : "orb";
+  const [prevDemoKind, setPrevDemoKind] = useState<FeatureDemoKind>(demoKind);
+  const [demoDir, setDemoDir] = useState<SlideDirection>(0);
+  if (demoKind !== prevDemoKind) {
+    const groupOf = (kind: FeatureDemoKind) => (kind === "dictate" ? 0 : kind === "polish" ? 1 : 2);
+    const prevGroup = groupOf(prevDemoKind);
+    const nextGroup = groupOf(demoKind);
+    setPrevDemoKind(demoKind);
+    setDemoDir(nextGroup === prevGroup ? 0 : nextGroup > prevGroup ? 1 : -1);
+  }
 
   const activePolishLevel: PolishLevel = prefs.smartPolishLevels[POLISH_SCENE_GROUPS[0].scenes[0]] ?? "medium";
   const setAllPolishLevel = (level: PolishLevel) => {
@@ -271,7 +276,7 @@ export function SimpleDictation() {
                   aria-selected={active}
                   onClick={() => selectFeature(item.key)}
                   className={cn(
-                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12px] transition-colors duration-[var(--dur-fast)]",
+                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12px] transition-colors duration-[var(--dur-base)]",
                     "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                     active
                       ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-semibold text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
@@ -285,7 +290,12 @@ export function SimpleDictation() {
             })}
           </div>
 
-          <div key={feature} className={panelEnterClass}>
+          <CrossSlide
+            activeKey={feature}
+            direction={featureDir}
+            layout="flow"
+            surfaceClassName="bg-[var(--color-bg)]"
+          >
             {feature === "dictate" && (
               <Group>
                 <ShortcutRows />
@@ -429,13 +439,20 @@ export function SimpleDictation() {
                 </Reveal>
               </Group>
             )}
-          </div>
+          </CrossSlide>
         </>
       }
       footer={<SimpleReadinessFoot />}
       stage={
-        <div className="flex h-full w-full items-center justify-center">
-          <div key={demoKind} className={cn(panelEnterClass, "w-full max-w-[620px]")}>
+        <CrossSlide
+          activeKey={demoKind}
+          direction={demoDir}
+          layout="fill"
+          className="h-full w-full"
+          panelClassName="items-center justify-center"
+          surfaceClassName="bg-[var(--color-bg-stage)]"
+        >
+          <div className="w-full max-w-[620px]">
             <FeatureDemo
               className="fd-simple"
               kind={demoKind}
@@ -446,7 +463,7 @@ export function SimpleDictation() {
               liveText={dictationLiveText}
             />
           </div>
-        </div>
+        </CrossSlide>
       }
       />
       <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
@@ -1062,7 +1079,7 @@ export function SimpleTranscription({ active = true }: { active?: boolean } = {}
 export function SimpleMore() {
   const action = useUiStore((s) => s.assistantAction);
   const setAction = useUiStore((s) => s.setAssistantAction);
-  const [featureDir, setFeatureDir] = useState<-1 | 0 | 1>(0);
+  const [featureDir, setFeatureDir] = useState<SlideDirection>(0);
   const bindings = useCachedQuery(shortcutBindingsQuery);
 
   const selectAction = (next: AssistantActionKey) => {
@@ -1072,11 +1089,6 @@ export function SimpleMore() {
     setFeatureDir(nextIdx > prevIdx ? 1 : -1);
     setAction(next);
   };
-  const panelEnterClass = featureDir === 1
-    ? "simple-panel-enter-right"
-    : featureDir === -1
-      ? "simple-panel-enter-left"
-      : "simple-panel-enter";
 
   const binding = bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
   const current = SIMPLE_MORE_FEATURES.find((item) => item.key === action) ?? SIMPLE_MORE_FEATURES[0];
@@ -1100,7 +1112,7 @@ export function SimpleMore() {
                   aria-selected={active}
                   onClick={() => selectAction(item.key)}
                   className={cn(
-                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12px] transition-colors duration-[var(--dur-fast)]",
+                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12px] transition-colors duration-[var(--dur-base)]",
                     "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                     active
                       ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-semibold text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
@@ -1114,15 +1126,27 @@ export function SimpleMore() {
             })}
           </div>
 
-          <div key={action} className={panelEnterClass}>
+          <CrossSlide
+            activeKey={action}
+            direction={featureDir}
+            layout="flow"
+            surfaceClassName="bg-[var(--color-bg)]"
+          >
             <SimpleAssistantControls action={action} />
-          </div>
+          </CrossSlide>
         </>
       }
       footer={<SimpleReadinessFoot />}
       stage={
-        <div className="flex h-full w-full items-center justify-center">
-          <div key={current.demo} className={cn(panelEnterClass, "w-full max-w-[620px]")}>
+        <CrossSlide
+          activeKey={current.demo}
+          direction={featureDir}
+          layout="fill"
+          className="h-full w-full"
+          panelClassName="items-center justify-center"
+          surfaceClassName="bg-[var(--color-bg-stage)]"
+        >
+          <div className="w-full max-w-[620px]">
             <FeatureDemo
               className="fd-simple"
               kind={current.demo}
@@ -1130,7 +1154,7 @@ export function SimpleMore() {
               hold={binding?.triggerMode === "pressHold"}
             />
           </div>
-        </div>
+        </CrossSlide>
       }
     />
   );

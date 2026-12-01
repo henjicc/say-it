@@ -3,6 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { Box, Info, LayoutGrid, Play, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
+import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { Group, Reveal, Row, SubRows } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
@@ -37,6 +38,14 @@ const ACCENT_PRESETS = [
 export function SimpleSettings() {
   const section = useUiStore((s) => s.simpleSettingsSection);
   const setSection = useUiStore((s) => s.setSimpleSettingsSection);
+  const [prevSection, setPrevSection] = useState<SimpleSettingsSectionKey>(section);
+  const [sectionDir, setSectionDir] = useState<SlideDirection>(0);
+  if (section !== prevSection) {
+    const prevIdx = SECTIONS.findIndex((item) => item.key === prevSection);
+    const nextIdx = SECTIONS.findIndex((item) => item.key === section);
+    setPrevSection(section);
+    setSectionDir(nextIdx > prevIdx ? 1 : -1);
+  }
   const [envOpen, setEnvOpen] = useState(false);
   const [cueModalOpen, setCueModalOpen] = useState(false);
   const [appVersion, setAppVersion] = useState("");
@@ -77,7 +86,7 @@ export function SimpleSettings() {
               aria-current={active ? "page" : undefined}
               onClick={() => setSection(item.key)}
               className={cn(
-                "flex h-[34px] w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-sm)] border px-2.5 text-left text-[13px] transition-colors duration-[var(--dur-fast)]",
+                "flex h-[34px] w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-sm)] border px-2.5 text-left text-[13px] transition-colors duration-[var(--dur-base)]",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 active
                   ? "border-[var(--accent-soft-border)] bg-[var(--accent-soft)] font-medium text-[var(--color-accent-text)]"
@@ -91,13 +100,20 @@ export function SimpleSettings() {
         })}
       </aside>
 
-      {section === "models" ? (
-        <div key="models" className="simple-panel-enter flex min-h-0 min-w-0 flex-1">
-          <ModelsPage simple />
-        </div>
-      ) : (
-        <main className="min-w-0 flex-1 overflow-y-auto px-9 py-6">
-          <div key={section} className="simple-panel-enter flex max-w-[560px] flex-col gap-6">
+      <CrossSlide
+        activeKey={section}
+        direction={sectionDir}
+        axis="y"
+        layout="fill"
+        surfaceClassName="bg-[var(--color-bg)]"
+      >
+        {section === "models" ? (
+          <div className="flex min-h-0 min-w-0 flex-1">
+            <ModelsPage simple />
+          </div>
+        ) : (
+          <main className="h-full min-w-0 flex-1 overflow-y-auto px-9 py-6">
+            <div className="flex max-w-[560px] flex-col gap-6">
             {section === "general" && (
               <>
                 <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">通用与外观</h1>
@@ -266,9 +282,10 @@ export function SimpleSettings() {
                 </Group>
               </>
             )}
-          </div>
-        </main>
-      )}
+            </div>
+          </main>
+        )}
+      </CrossSlide>
 
       <Modal
         open={cueModalOpen}
