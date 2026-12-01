@@ -1065,6 +1065,8 @@ pub(crate) struct AssistantRuntime {
     sessions: Mutex<Vec<AssistantSession>>,
     /// 当前在回答窗展开显示的会话 ID；为 `None` 时表示全部折叠挂起在右侧气泡栏。
     expanded_session_id: Mutex<Option<String>>,
+    /// 正在从回答窗物理飞向停靠栏落位的会话 ID；停靠栏为其占位但不绘制，直到收到 `FoldLanded`。
+    folding_session_id: Mutex<Option<String>>,
 }
 
 /// 最近一次输入到其他应用的文字。没有选区时，「选区编辑」改的就是它。
@@ -2342,11 +2344,21 @@ fn session_to_answer_view(
 }
 
 fn sync_dock(app: &AppHandle) {
+    sync_dock_inner(app, false);
+}
+
+fn sync_dock_inner(app: &AppHandle, instant_hide: bool) {
     use sayit_overlay_core::assistant_dock::{DockBubble, DockStatus};
     let state = app.state::<RuntimeState>();
     let expanded = state
         .assistant_runtime
         .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let folding = state
+        .assistant_runtime
+        .folding_session_id
         .lock()
         .ok()
         .and_then(|g| g.clone());
@@ -2361,18 +2373,14 @@ fn sync_dock(app: &AppHandle) {
                 // 仅展示已挂起（未展开）的气泡；没有任何挂起会话时停靠栏自动隐藏。
                 .filter(|s| expanded.as_deref() != Some(s.id.as_str()))
                 .map(|s| {
-                    let active_step = s
-                        .steps
-                        .iter()
-                        .rev()
-                        .find(|st| st.state == sayit_overlay_core::answer::StepState::Active)
-                        .or_else(|| s.steps.last())
-                        .map(|st| st.label.clone())
-                        .unwrap_or_else(|| "处理中…".into());
                     DockBubble {
                         id: s.id.clone(),
                         title: s.title.clone(),
-                        step: active_step,
+                        step: if s.status == SessionStatus::Running {
+                            "深度思考中…".into()
+                        } else {
+                            String::new()
+                        },
                         status: match s.status {
                             SessionStatus::Idle => DockStatus::Idle,
                             SessionStatus::Running => DockStatus::Running,
@@ -2381,12 +2389,13 @@ fn sync_dock(app: &AppHandle) {
                         },
                         unread: s.unread,
                         expanded: false,
+                        hidden: folding.as_deref() == Some(s.id.as_str()),
                     }
                 })
                 .collect()
         })
         .unwrap_or_default();
-    crate::desktop::native_answer::native_assistant_dock_sync(app, bubbles);
+    crate::desktop::native_answer::native_assistant_dock_sync(app, bubbles, instant_hide);
 }
 
 fn sync_expanded_session_view(
@@ -2395,7 +2404,7 @@ fn sync_expanded_session_view(
     focus: bool,
     sync_dock_too: bool,
 ) {
-    sync_expanded_session_view_inner(app, show_if_hidden, focus, sync_dock_too, false);
+    sync_expanded_session_view_inner(app, show_if_hidden, focus, sync_dock_too, None);
 }
 
 fn sync_expanded_session_view_inner(
@@ -2403,8 +2412,9 @@ fn sync_expanded_session_view_inner(
     show_if_hidden: bool,
     focus: bool,
     sync_dock_too: bool,
-    from_dock: bool,
+    dock_origin: Option<sayit_overlay_core::geom::PxRect>,
 ) {
+    let from_dock = dock_origin.is_some();
     let state = app.state::<RuntimeState>();
     let expanded_id = state
         .assistant_runtime
@@ -2468,7 +2478,12 @@ fn sync_expanded_session_view_inner(
             crate::desktop::native_answer::native_answer_update(view);
         } else if show_if_hidden {
             if from_dock {
-                crate::desktop::native_answer::native_answer_show_from_dock(app, view, focus);
+                crate::desktop::native_answer::native_answer_show_from_dock(
+                    app,
+                    view,
+                    focus,
+                    dock_origin,
+                );
             } else {
                 crate::desktop::native_answer::native_answer_show(app, view, focus);
             }
@@ -2486,7 +2501,7 @@ fn sync_expanded_session_view_inner(
         let _ = window.emit(ANSWER_EVENT, answer);
     }
     if sync_dock_too {
-        sync_dock(app);
+        sync_dock_inner(app, from_dock);
     }
 }
 
@@ -2590,10 +2605,13 @@ fn launch_new_ask_session(
     if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
         *expanded = Some(session_id.clone());
     }
+    if let Ok(mut folding) = state.assistant_runtime.folding_session_id.lock() {
+        *folding = None;
+    }
     if from_capsule {
         crate::desktop::native_answer::native_answer_update_capsule(
             sayit_overlay_core::answer::CapsulePhase::Thinking,
-            initial_step,
+            "深度思考中…",
         );
         sync_dock(&app);
     } else {
@@ -3177,16 +3195,44 @@ pub(crate) fn fold_active_session(app: &AppHandle) {
         .lock()
         .ok()
         .and_then(|mut expanded| expanded.take());
-    if let Some(id) = prev {
+    let slot_info = if let Some(id) = prev {
+        let mut info = None;
         if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
             if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
                 s.waiting_in_capsule = false;
             }
+            let total = sessions.len();
+            if let Some(slot) = sessions.iter().position(|s| s.id == id) {
+                info = Some((id, total, slot));
+            }
         }
+        info
+    } else {
+        None
+    };
+
+    if let Some((id, total, slot)) = slot_info {
+        let (target_px, motion) =
+            crate::desktop::native_answer::predict_fold_target_rect(app, total, slot);
+        if let Ok(mut folding) = state.assistant_runtime.folding_session_id.lock() {
+            *folding = Some(id);
+        }
+        sync_dock(app);
+        crate::desktop::native_answer::native_answer_fold_to(target_px, motion);
+    } else {
+        crate::desktop::native_answer::native_answer_hide();
+        sync_dock(app);
     }
-    crate::desktop::native_answer::native_answer_fold_hide(app);
     if let Some(window) = app.get_webview_window(ANSWER_WINDOW_LABEL) {
         let _ = window.hide();
+    }
+}
+
+/// 回答窗挂起飞行精确落位后触发：清除隐藏占位，让停靠栏同像素瞬间显形对应气泡。
+pub(crate) fn on_fold_landed(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    if let Ok(mut folding) = state.assistant_runtime.folding_session_id.lock() {
+        *folding = None;
     }
     sync_dock(app);
 }
@@ -3246,34 +3292,54 @@ pub(crate) fn park_capsule_session_if_running(app: &AppHandle) {
     }
 }
 
-/// 点击停靠栏气泡：若已展开则折叠，否则紧邻气泡平滑展开并清未读红/绿点。
+/// 点击停靠栏气泡：若已展开则折叠，否则从被点气泡的精确屏幕矩形物理舒展为完整卡片并清未读标记。
 pub(crate) fn toggle_session_from_dock(app: &AppHandle, session_id: &str) {
     let state = app.state::<RuntimeState>();
-    let already_expanded = state
+    if let Ok(mut folding) = state.assistant_runtime.folding_session_id.lock() {
+        *folding = None;
+    }
+    let current_expanded = state
         .assistant_runtime
         .expanded_session_id
         .lock()
         .ok()
-        .and_then(|g| g.clone())
-        .as_deref()
-        == Some(session_id)
+        .and_then(|g| g.clone());
+    let already_expanded = current_expanded.as_deref() == Some(session_id)
         && crate::desktop::native_answer::native_answer_visible();
     if already_expanded {
         fold_active_session(app);
         return;
     }
-    if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
-        if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
-            s.unread = false;
-        } else {
-            sync_dock(app);
-            return;
-        }
-    }
+    let dock_slot = state
+        .assistant_runtime
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|mut sessions| {
+            let docked_ids: Vec<String> = sessions
+                .iter()
+                .filter(|s| current_expanded.as_deref() != Some(s.id.as_str()))
+                .map(|s| s.id.clone())
+                .collect();
+            let slot = docked_ids.iter().position(|id| id == session_id);
+            let total = docked_ids.len();
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
+                s.unread = false;
+                Some((total, slot.unwrap_or(0)))
+            } else {
+                None
+            }
+        });
+    let Some((total_docked, slot)) = dock_slot else {
+        sync_dock(app);
+        return;
+    };
+    let origin_rect =
+        crate::desktop::native_answer::current_dock_slot_screen_rect(app, total_docked, slot);
     if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
         *expanded = Some(session_id.to_string());
     }
-    sync_expanded_session_view_inner(app, true, true, true, true);
+    sync_expanded_session_view_inner(app, true, true, true, origin_rect);
 }
 
 /// 点击停靠栏底部的 `+`：新建一个空白语音助手会话，等待用户输入或按快捷键说话。
@@ -3358,6 +3424,9 @@ pub(crate) fn open_blank_session(app: &AppHandle) {
     }
     if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
         *expanded = Some(session_id);
+    }
+    if let Ok(mut folding) = state.assistant_runtime.folding_session_id.lock() {
+        *folding = None;
     }
     sync_expanded_session_view(app, true, true, true);
 }
@@ -3551,6 +3620,9 @@ pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
     }
     if let Ok(mut expanded) = state.assistant_runtime.expanded_session_id.lock() {
         *expanded = Some(session_id);
+    }
+    if let Ok(mut folding) = state.assistant_runtime.folding_session_id.lock() {
+        *folding = None;
     }
     sync_expanded_session_view(app, true, true, true);
 }

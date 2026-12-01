@@ -54,6 +54,85 @@ pub struct DockBubble {
     pub status: DockStatus,
     pub unread: bool,
     pub expanded: bool,
+    /// 为 true 时保留槽位排版但不绘制，等待回答窗飞入落位后瞬间无缝交接。
+    pub hidden: bool,
+}
+
+/// 计算停靠栏在默认贴右布局下的窗口屏幕矩形（DesktopPx）。
+pub fn default_dock_bounds(work: PxRect, bubble_count: usize, scale: f64) -> PxRect {
+    let s = scale.max(1.0);
+    let n = bubble_count.clamp(1, MAX_BUBBLES);
+    let dip_w = PILL_WIDTH + PAD_X * 2.0;
+    let pills_h = n as f32 * PILL_HEIGHT + (n.saturating_sub(1)) as f32 * PILL_GAP;
+    let dip_h = PAD_Y * 2.0 + pills_h + PILL_GAP + ADD_SIZE;
+    let width = (f64::from(dip_w) * s).round() as i32;
+    let height = (f64::from(dip_h) * s).round() as i32;
+    let edge = (f64::from(EDGE) * s).round() as i32;
+    if work.width > 0 && work.height > 0 {
+        let max_x = (work.right() - width - edge).max(work.x + edge);
+        let max_y = (work.bottom() - height - edge).max(work.y + edge);
+        let preferred_y = work.y + ((work.height - height) as f32 * 0.42).round() as i32;
+        PxRect::new(max_x, preferred_y.clamp(work.y + edge, max_y), width, height)
+    } else {
+        PxRect::new(0, 0, width, height)
+    }
+}
+
+/// 根据停靠栏窗口屏幕矩形，计算第 `slot` 条胶囊的精确屏幕矩形（DesktopPx）。
+pub fn dock_pill_screen_rect(dock_bounds: PxRect, slot: usize, scale: f64) -> PxRect {
+    let s = scale.max(1.0);
+    let x = dock_bounds.x + (f64::from(PAD_X) * s).round() as i32;
+    let y = dock_bounds.y
+        + (f64::from(PAD_Y + slot as f32 * (PILL_HEIGHT + PILL_GAP)) * s).round() as i32;
+    let w = (f64::from(PILL_WIDTH) * s).round() as i32;
+    let h = (f64::from(PILL_HEIGHT) * s).round() as i32;
+    PxRect::new(x, y, w, h)
+}
+
+/// 停靠栏尚未出现时，按默认贴右布局预先计算第 `slot` 条胶囊的精确落点（DesktopPx）。
+pub fn default_dock_pill_screen_rect(
+    work: PxRect,
+    bubble_count: usize,
+    slot: usize,
+    scale: f64,
+) -> PxRect {
+    dock_pill_screen_rect(default_dock_bounds(work, bubble_count, scale), slot, scale)
+}
+
+/// 预测挂起栏在拥有 `new_count` 条气泡后，第 `slot` 条胶囊的精确屏幕矩形（同时兼容默认贴右与用户拖动位置）。
+pub fn predict_dock_pill_screen_rect(
+    prev_bounds: Option<PxRect>,
+    prev_count: usize,
+    work: PxRect,
+    new_count: usize,
+    slot: usize,
+    scale: f64,
+) -> PxRect {
+    let default_new = default_dock_bounds(work, new_count, scale);
+    let Some(prev) = prev_bounds else {
+        return dock_pill_screen_rect(default_new, slot, scale);
+    };
+    if prev_count > 0 {
+        let default_prev = default_dock_bounds(work, prev_count, scale);
+        if (prev.x - default_prev.x).abs() <= 2 && (prev.y - default_prev.y).abs() <= 2 {
+            return dock_pill_screen_rect(default_new, slot, scale);
+        }
+    }
+    let s = scale.max(1.0);
+    let edge = (f64::from(EDGE) * s).round() as i32;
+    let bounds = if work.width > 0 && work.height > 0 {
+        let max_x = (work.right() - default_new.width - edge).max(work.x + edge);
+        let max_y = (work.bottom() - default_new.height - edge).max(work.y + edge);
+        PxRect::new(
+            prev.x.clamp(work.x + edge, max_x),
+            prev.y.clamp(work.y + edge, max_y),
+            default_new.width,
+            default_new.height,
+        )
+    } else {
+        PxRect::new(prev.x, prev.y, default_new.width, default_new.height)
+    };
+    dock_pill_screen_rect(bounds, slot, scale)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +142,8 @@ pub enum DockCommand {
         work: PxRect,
     },
     Hide,
+    /// 立即隐藏停靠栏（无渐隐残留），用于最后一条气泡点击展开为回答窗时的无缝交接。
+    HideImmediate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,11 +376,11 @@ impl<L> AssistantDock<L> {
                 }
                 BubbleAnim {
                     y: Self::target_slot_y(idx),
-                    // 整个停靠栏刚入场时已有整体滑入，单条直接 1.0；已有停靠栏新增一条时单条弹入。
-                    enter: if was_visible && !prev_bubbles.is_empty() {
-                        0.0
-                    } else {
+                    // 隐藏占位的气泡正在等回答窗飞入落位，直接置 1.0 避免交接瞬间再次滑入。
+                    enter: if bubble.hidden || !was_visible || prev_bubbles.is_empty() {
                         1.0
+                    } else {
+                        0.0
                     },
                     hover: 0.0,
                 }
@@ -339,9 +420,19 @@ where
                     self.visible = false;
                     return vec![WindowOp::Hide];
                 }
+                let revealed_handoff = self.bubbles.iter().any(|b| {
+                    !b.hidden
+                        && prev_bubbles
+                            .iter()
+                            .any(|old| old.id == b.id && old.hidden)
+                });
                 self.sync_anims(&prev_bubbles, &prev_anims);
                 self.visible = true;
                 self.transition.show();
+                if revealed_handoff {
+                    // 刚由回答窗飞入落位交接显形：直接置位无入场滑入，保证 0 像素衔接。
+                    self.transition.advance(1.0);
+                }
                 let base = self.base_bounds();
                 vec![
                     WindowOp::SetBounds(self.animated_bounds()),
@@ -363,6 +454,16 @@ where
                     self.visible = false;
                     vec![WindowOp::Hide]
                 }
+            }
+            DockCommand::HideImmediate => {
+                self.hover = None;
+                self.pressed = None;
+                self.add_hide_hold = 0.0;
+                self.bubbles.clear();
+                self.anims.clear();
+                self.visible = false;
+                self.transition = Transition::new(false);
+                vec![WindowOp::SetInteractive(false), WindowOp::Hide]
             }
         }
     }
@@ -530,6 +631,9 @@ where
         let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
 
         for (index, bubble) in self.bubbles.iter().enumerate() {
+            if bubble.hidden {
+                continue;
+            }
             let rect = self.pill_rect(index);
             let anim = self.anims.get(index).copied().unwrap_or(BubbleAnim {
                 y: rect.top,
@@ -661,9 +765,10 @@ where
             }
         }
 
-        // 底部圆形纯图标 `+` 按钮：平时收起不可见，仅鼠标移到停靠栏上时柔和滑出淡入。
+        // 底部圆形纯图标 `+` 按钮：平时收起不可见，仅鼠标移到停靠栏上且存在可见气泡时柔和滑出淡入。
+        let has_visible_bubble = self.bubbles.iter().any(|b| !b.hidden);
         let add_alpha = ease_out_cubic(self.add_reveal.clamp(0.0, 1.0));
-        if !self.bubbles.is_empty() && add_alpha > 0.02 {
+        if has_visible_bubble && add_alpha > 0.02 {
             let add = self.add_rect();
             let slide_y = -(1.0 - add_alpha) * 7.0;
             let add_center = Point::new(
@@ -711,7 +816,10 @@ where
         if !self.visible || self.bubbles.is_empty() {
             return map;
         }
-        for index in 0..self.bubbles.len().min(MAX_BUBBLES) {
+        for (index, bubble) in self.bubbles.iter().take(MAX_BUBBLES).enumerate() {
+            if bubble.hidden {
+                continue;
+            }
             map.push(
                 ID_PILL_BASE + index as u16,
                 self.pill_rect(index),
@@ -734,8 +842,13 @@ where
         if self.look.profile != Profile::Css || self.look.glass.is_none() || !self.visible || self.bubbles.is_empty() {
             return Vec::new();
         }
-        let mut shapes: Vec<Shape> = (0..self.bubbles.len().min(MAX_BUBBLES))
-            .map(|index| Shape::RoundedRect {
+        let mut shapes: Vec<Shape> = self
+            .bubbles
+            .iter()
+            .take(MAX_BUBBLES)
+            .enumerate()
+            .filter(|(_, b)| !b.hidden)
+            .map(|(index, _)| Shape::RoundedRect {
                 rect: self.pill_rect(index),
                 radius: PILL_RADIUS,
             })
@@ -771,10 +884,11 @@ mod tests {
         DockBubble {
             id: id.into(),
             title: format!("问题 {id}"),
-            step: "联网检索中…".into(),
+            step: "深度思考中…".into(),
             status,
             unread: status == DockStatus::Done,
             expanded: false,
+            hidden: false,
         }
     }
 

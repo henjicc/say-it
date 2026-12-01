@@ -2732,7 +2732,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
         if uses_cursor_capsule(assistant_request.as_ref()) {
             crate::desktop::native_answer::native_answer_update_capsule(
                 sayit_overlay_core::answer::CapsulePhase::Thinking,
-                "正在思考…",
+                "深度思考中…",
             );
         } else if (assistant_request.is_some() || should_process_smart_text)
             && !assistant_request
