@@ -10,11 +10,12 @@ import {
   type ProviderProfile,
 } from "@/store/useProviderStore";
 
-/** 引导使用方式：离线模式（本地）、组合使用（本地识别 + 在线润色）或在线服务（第三方云端 API）。 */
-export type UsageMode = "local" | "hybrid" | "online";
+/** 引导使用方式：离线模式（本地）、在线服务（第三方云端 API）或自由组合（双向搭配）。 */
+export type UsageMode = "local" | "online" | "hybrid";
 export type LocalPlanKey = "lite" | "full";
 export type LocalAsrTier = "0.6b" | "1.7b";
 export type OnlineBundleId = "bailian" | "volcengine" | "deepseek" | "llm-groq";
+export type HybridDirection = "onlineAsrLocalPolish" | "localAsrOnlinePolish";
 export type HybridLlmId = "deepseek" | "bailian" | "volcengine" | "kimi";
 
 /** 本地润色模型包（单一常量，后续 1.7B 润色包上线时只需改此处与对应 provider ID）。 */
@@ -207,6 +208,63 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
   },
 ];
 
+export interface HybridAsrOption {
+  id: OnlineBundleId;
+  providerId: string;
+  kind: string;
+  name: string;
+  tag: string;
+  accent?: boolean;
+  line: string;
+  asrModel: string;
+  key: OnlineBundleKeySpec;
+}
+
+/** 自由组合（在线语音识别 + 本地 AI 润色）可选的云端语音识别服务商，均仅需 1 把密钥。 */
+export const HYBRID_ASR_OPTIONS: readonly HybridAsrOption[] = [
+  {
+    id: "bailian",
+    providerId: "bailian",
+    kind: "sdk:bailian",
+    name: "阿里云百炼",
+    tag: "推荐",
+    accent: true,
+    line: "实时边说边出字，国内直连稳定",
+    asrModel: "fun-asr-realtime-2026-02-28",
+    key: { capability: "asr", field: "apiKey", label: "百炼 API Key", placeholder: "sk-..." },
+  },
+  {
+    id: "volcengine",
+    providerId: "volcengine",
+    kind: "sdk:volcengine",
+    name: "火山引擎",
+    tag: "中文极准",
+    line: "豆包实时语音识别，只需语音密钥",
+    asrModel: "seedasr-2.0-realtime",
+    key: { capability: "asr", field: "apiKey", label: "语音服务密钥", placeholder: "粘贴语音 API Key" },
+  },
+  {
+    id: "deepseek",
+    providerId: "llm-deepseek",
+    kind: "llm:deepseek",
+    name: "DeepSeek",
+    tag: "1 把密钥",
+    line: "短音频识别，同时可用助手联网能力",
+    asrModel: "deepseek-asr",
+    key: { capability: "llm", field: "apiKey", label: "DeepSeek API Key", placeholder: "sk-..." },
+  },
+  {
+    id: "llm-groq",
+    providerId: "llm-groq",
+    kind: "llm:groq",
+    name: "Groq",
+    tag: "免费额度",
+    line: "Whisper 整句识别，响应极快",
+    asrModel: "whisper-large-v3-turbo",
+    key: { capability: "asr", field: "apiKey", label: "Groq API Key", placeholder: "gsk_..." },
+  },
+];
+
 /** 组合模式（本地免费语音识别 + 云端 AI 润色）可选的主流云端大模型。 */
 export const HYBRID_LLM_OPTIONS: readonly HybridLlmOption[] = [
   {
@@ -283,6 +341,11 @@ export function bundleAlreadyConfigured(bundle: OnlineBundle, profiles: Provider
   const profile = findProviderForSpec(bundle, profiles);
   if (!profile) return false;
   return bundle.keys.every((spec) => providerReady(profile, spec.capability));
+}
+
+export function hybridAsrAlreadyConfigured(option: HybridAsrOption, profiles: ProviderProfile[]): boolean {
+  const profile = findProviderForSpec(option, profiles);
+  return Boolean(profile && providerReady(profile, option.key.capability));
 }
 
 export function hybridLlmAlreadyConfigured(option: HybridLlmOption, profiles: ProviderProfile[]): boolean {
@@ -379,8 +442,21 @@ export async function applyOnlineBundle(
   });
 }
 
-/** 一键配齐组合方案：本地免费 Fun-ASR-Nano 识别 + 所选云端大模型润色。 */
-export async function applyHybridPlan(option: HybridLlmOption, draftKey: string) {
+/** 一键配齐自由组合（在线语音识别 + 本地 AI 润色）。 */
+export async function applyHybridOnlineAsrPlan(option: HybridAsrOption, draftKey: string) {
+  await ensureProviderSaved(option, [option.key], { [option.key.field]: draftKey });
+  const template = useDictPrefs.getState().prefs.smartTemplateId;
+  await useDictPrefs.getState().patch({
+    asrModel: option.asrModel,
+    smartProcessingEnabled: true,
+    smartLlmProviderId: LOCAL_POLISH_PROVIDER_ID,
+    smartLlmModel: "",
+    ...(LOCAL_POLISH_TEMPLATES.includes(template) ? {} : { smartTemplateId: LOCAL_POLISH_TEMPLATES[0] }),
+  });
+}
+
+/** 一键配齐自由组合（本地免费语音识别 + 云端大模型润色）。 */
+export async function applyHybridLocalAsrPlan(option: HybridLlmOption, draftKey: string) {
   const profile = await ensureProviderSaved(option, [option.key], { [option.key.field]: draftKey });
   const store = useProviderStore.getState();
   if (store.defaults.llm !== profile.id) {

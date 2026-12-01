@@ -4,7 +4,7 @@ import { localPolishFits, type UsageMode } from "@/features/onboarding/setup";
 import { cn } from "@/lib/cn";
 
 /**
- * 第 2 步 · 选择使用方式（离线模式 / 组合使用 / 在线服务）。
+ * 第 2 步 · 选择使用方式（离线模式 / 在线服务 / 自由组合）。
  * 图标统一按选中态高亮强调色、未选中呈中性灰；严格控制每行字数，保证三张卡片分割线齐平。
  */
 export function ModeStep({
@@ -35,21 +35,6 @@ export function ModeStep({
       ],
     },
     {
-      key: "hybrid" as const,
-      title: "组合使用",
-      sub: "本地识别 + 云端 AI 润色",
-      recommended: false,
-      icon: <Layers className="h-5 w-5" aria-hidden />,
-      pros: [
-        "本地识别免费，不挑电脑",
-        "云端 AI 润色，效果更好",
-      ],
-      notes: [
-        "首次需下载轻量识别模型",
-        "API 费用由服务商收取，与本软件无关",
-      ],
-    },
-    {
       key: "online" as const,
       title: "在线服务",
       sub: "接入第三方云端 API",
@@ -64,6 +49,21 @@ export function ModeStep({
         "API 费用由服务商收取，与本软件无关",
       ],
     },
+    {
+      key: "hybrid" as const,
+      title: "自由组合",
+      sub: "自行选择模型组合",
+      recommended: false,
+      icon: <Layers className="h-5 w-5" aria-hidden />,
+      pros: [
+        "自由组合，随意搭配",
+        "推荐在线识别配本地润色",
+      ],
+      notes: [
+        "首次使用需下载模型文件",
+        "API 费用由服务商收取，与本软件无关",
+      ],
+    },
   ];
 
   return (
@@ -71,7 +71,7 @@ export function ModeStep({
       <div className="space-y-1.5 text-center">
         <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">选择使用方式</h1>
         <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
-          以后随时可以在设置里自由切换。
+          后续可在设置中进行更细致的调整
         </p>
       </div>
 

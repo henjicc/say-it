@@ -11,18 +11,23 @@ import { useHardware } from "@/features/models/localModelNeeds";
 import { useLocalModelProgress } from "@/features/models/localModels";
 import { providerReady } from "@/features/models/providerModels";
 import {
-  applyHybridPlan,
+  applyHybridLocalAsrPlan,
+  applyHybridOnlineAsrPlan,
   applyLocalPlan,
   applyOnlineBundle,
   bundleAlreadyConfigured,
   findProviderForSpec,
+  HYBRID_ASR_OPTIONS,
   HYBRID_LLM_OPTIONS,
+  hybridAsrAlreadyConfigured,
   hybridLlmAlreadyConfigured,
   LOCAL_LITE_PACKS,
+  LOCAL_POLISH_PACK_INFO,
   localPlanPacks,
   localPolishDisallowed,
   localPolishFits,
   ONLINE_BUNDLES,
+  type HybridDirection,
   type HybridLlmId,
   type LocalAsrTier,
   type LocalPlanKey,
@@ -79,9 +84,15 @@ export function OnboardingWizard({
   const [asrTier, setAsrTier] = useState<LocalAsrTier>("0.6b");
 
   const [onlineId, setOnlineId] = useState<OnlineBundleId>("bailian");
+  const [pickedHybridDirection, setPickedHybridDirection] = useState<HybridDirection>();
+  const hybridDirection: HybridDirection = localPolishDisallowed(hardware)
+    ? "localAsrOnlinePolish"
+    : (pickedHybridDirection ?? (localPolishFits(hardware) ? "onlineAsrLocalPolish" : "localAsrOnlinePolish"));
+  const [hybridAsrId, setHybridAsrId] = useState<OnlineBundleId>("bailian");
   const [hybridLlmId, setHybridLlmId] = useState<HybridLlmId>("deepseek");
   const [onlineKeys, setOnlineKeys] = useState<Record<string, Record<string, string>>>({});
-  const [hybridKeys, setHybridKeys] = useState<Record<string, string>>({});
+  const [hybridAsrKeys, setHybridAsrKeys] = useState<Record<string, string>>({});
+  const [hybridLlmKeys, setHybridLlmKeys] = useState<Record<string, string>>({});
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -93,7 +104,7 @@ export function OnboardingWizard({
     mode === "local"
       ? localPlanPacks(localPlan, asrTier)
       : mode === "hybrid"
-        ? LOCAL_LITE_PACKS
+        ? (hybridDirection === "onlineAsrLocalPolish" ? [LOCAL_POLISH_PACK_INFO] : LOCAL_LITE_PACKS)
         : []
   ).map((item) => item.id);
   const packProgress = useLocalModelProgress(activeLocalPackIds);
@@ -130,7 +141,8 @@ export function OnboardingWizard({
 
   const currentBundle = ONLINE_BUNDLES.find((item) => item.id === onlineId) ?? ONLINE_BUNDLES[0];
   const currentProfile = findProviderForSpec(currentBundle, profiles);
-  const currentHybridOption = HYBRID_LLM_OPTIONS.find((item) => item.id === hybridLlmId) ?? HYBRID_LLM_OPTIONS[0];
+  const currentHybridAsr = HYBRID_ASR_OPTIONS.find((item) => item.id === hybridAsrId) ?? HYBRID_ASR_OPTIONS[0];
+  const currentHybridLlm = HYBRID_LLM_OPTIONS.find((item) => item.id === hybridLlmId) ?? HYBRID_LLM_OPTIONS[0];
 
   const onlineKeysReady = (() => {
     if (bundleAlreadyConfigured(currentBundle, profiles)) return true;
@@ -141,9 +153,10 @@ export function OnboardingWizard({
     });
   })();
 
-  const hybridKeyReady =
-    hybridLlmAlreadyConfigured(currentHybridOption, profiles)
-    || Boolean((hybridKeys[currentHybridOption.id] ?? "").trim());
+  const hybridOnlineAsr = hybridDirection === "onlineAsrLocalPolish";
+  const hybridKeyReady = hybridOnlineAsr
+    ? (hybridAsrAlreadyConfigured(currentHybridAsr, profiles) || Boolean((hybridAsrKeys[currentHybridAsr.id] ?? "").trim()))
+    : (hybridLlmAlreadyConfigured(currentHybridLlm, profiles) || Boolean((hybridLlmKeys[currentHybridLlm.id] ?? "").trim()));
 
   let canNext = !saving;
   let footerHint = "";
@@ -154,12 +167,15 @@ export function OnboardingWizard({
       canNext = !saving && packProgress.ready;
       footerHint = packProgress.downloading ? "下载完成后即可继续" : "先点击「开始下载」准备模型";
     } else if (mode === "hybrid") {
+      const activeName = hybridOnlineAsr ? currentHybridAsr.name : currentHybridLlm.name;
       canNext = !saving && hybridKeyReady && packProgress.ready;
       footerHint = !hybridKeyReady
-        ? `请填入 ${currentHybridOption.name} API Key`
+        ? `请填入 ${activeName} API Key`
         : packProgress.downloading
           ? "等待本地模型下载完成"
-          : "请先下载本地免费识别模型";
+          : hybridOnlineAsr
+            ? "请先下载本地智能润色模型"
+            : "请先下载本地免费识别模型";
     } else {
       canNext = !saving && onlineKeysReady;
       footerHint = "填好密钥即可继续";
@@ -187,7 +203,11 @@ export function OnboardingWizard({
         if (mode === "local") {
           await applyLocalPlan(localPlan, asrTier);
         } else if (mode === "hybrid") {
-          await applyHybridPlan(currentHybridOption, hybridKeys[currentHybridOption.id] ?? "");
+          if (hybridOnlineAsr) {
+            await applyHybridOnlineAsrPlan(currentHybridAsr, hybridAsrKeys[currentHybridAsr.id] ?? "");
+          } else {
+            await applyHybridLocalAsrPlan(currentHybridLlm, hybridLlmKeys[currentHybridLlm.id] ?? "");
+          }
         } else {
           await applyOnlineBundle(currentBundle, onlineKeys[currentBundle.id] ?? {});
         }
@@ -253,9 +273,12 @@ export function OnboardingWizard({
           localPlan={localPlan}
           asrTier={asrTier}
           onlineId={onlineId}
+          hybridDirection={hybridDirection}
+          hybridAsrId={hybridAsrId}
           hybridLlmId={hybridLlmId}
           onlineKeys={onlineKeys}
-          hybridKeys={hybridKeys}
+          hybridAsrKeys={hybridAsrKeys}
+          hybridLlmKeys={hybridLlmKeys}
           error={error}
           onSwitchToOnline={() => {
             setError("");
@@ -271,6 +294,14 @@ export function OnboardingWizard({
             setError("");
             setOnlineId(id);
           }}
+          onHybridDirection={(direction) => {
+            setError("");
+            setPickedHybridDirection(direction);
+          }}
+          onHybridAsrId={(id) => {
+            setError("");
+            setHybridAsrId(id);
+          }}
           onHybridLlmId={(id) => {
             setError("");
             setHybridLlmId(id);
@@ -282,9 +313,13 @@ export function OnboardingWizard({
               [bundleId]: { ...(prev[bundleId] ?? {}), [field]: value },
             }));
           }}
-          onHybridKeyChange={(llmId, value) => {
+          onHybridAsrKeyChange={(asrId, value) => {
             setError("");
-            setHybridKeys((prev) => ({ ...prev, [llmId]: value }));
+            setHybridAsrKeys((prev) => ({ ...prev, [asrId]: value }));
+          }}
+          onHybridLlmKeyChange={(llmId, value) => {
+            setError("");
+            setHybridLlmKeys((prev) => ({ ...prev, [llmId]: value }));
           }}
         />
       );
