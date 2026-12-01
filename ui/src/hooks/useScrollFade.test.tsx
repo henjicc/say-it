@@ -46,6 +46,7 @@ describe("useScrollFade", () => {
 
     const { getByTestId } = render(<Demo scrollHeight={500} clientHeight={200} initialTop={0} />);
     const el = getByTestId("scroller");
+    expect(el.dataset.scrollable).toBe("true");
     expect(el.dataset.fadeTop).toBeUndefined();
     expect(el.dataset.fadeBottom).toBe("true");
 
@@ -63,6 +64,7 @@ describe("useScrollFade", () => {
   it("adds no edge fade when content fits without scrolling", () => {
     const { getByTestId } = render(<Demo scrollHeight={200} clientHeight={200} initialTop={0} />);
     const el = getByTestId("scroller");
+    expect(el.dataset.scrollable).toBeUndefined();
     expect(el.dataset.fadeTop).toBeUndefined();
     expect(el.dataset.fadeBottom).toBeUndefined();
   });

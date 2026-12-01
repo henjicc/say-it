@@ -32,10 +32,17 @@ export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
     const sync = () => {
       const target = attributeTargetRef?.current ?? el;
       const overflow = el.scrollHeight - el.clientHeight;
-      const fadeTop = overflow > EDGE_THRESHOLD_PX && el.scrollTop > EDGE_THRESHOLD_PX;
+      const scrollable = overflow > EDGE_THRESHOLD_PX;
+      const fadeTop = scrollable && el.scrollTop > EDGE_THRESHOLD_PX;
       const fadeBottom =
-        overflow > EDGE_THRESHOLD_PX &&
+        scrollable &&
         el.scrollTop + el.clientHeight < el.scrollHeight - EDGE_THRESHOLD_PX;
+
+      if (scrollable) {
+        if (target.dataset.scrollable !== "true") target.dataset.scrollable = "true";
+      } else if (target.dataset.scrollable !== undefined) {
+        delete target.dataset.scrollable;
+      }
 
       if (fadeTop) {
         if (target.dataset.fadeTop !== "true") target.dataset.fadeTop = "true";
@@ -97,6 +104,7 @@ export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
       mutationObserver?.disconnect();
       const target = attributeTargetRef?.current;
       if (target && target !== el) {
+        delete target.dataset.scrollable;
         delete target.dataset.fadeTop;
         delete target.dataset.fadeBottom;
       }
