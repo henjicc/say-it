@@ -94,7 +94,8 @@ pub fn label_style(size: f32, weight: u16) -> TextStyle<'static> {
     }
 }
 
-/// 在 rect 内画一行文字。
+/// 在 rect 内画一行文字。单行不换行模式（`!style.wrap`）超出宽度时自动按字宽截断并追加 `…`，
+/// 同时用 `clip_rect(rect)` 硬边界兜底，确保任何字形或高 DPI 缩放都不会溢出矩形或压盖相邻按钮。
 pub fn label<C: Canvas>(
     canvas: &mut C,
     text: &str,
@@ -102,11 +103,142 @@ pub fn label<C: Canvas>(
     rect: Rect,
     color: Color,
 ) {
-    if let Some(layout) = canvas
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let Some(mut layout) = canvas
         .text()
         .layout(text, style, rect.width(), rect.height())
-    {
-        canvas.draw_text(&layout, Point::new(rect.left, rect.top), color, None);
+    else {
+        return;
+    };
+    if !style.wrap && canvas.text().metrics(&layout).width > rect.width() + 0.5 {
+        if let Some(fitted) = fit_single_line_ellipsis(canvas.text(), text, style, rect) {
+            layout = fitted;
+        }
+    }
+    canvas.save();
+    canvas.clip_rect(rect);
+    canvas.draw_text(&layout, Point::new(rect.left, rect.top), color, None);
+    canvas.restore();
+}
+
+fn fit_single_line_ellipsis<T: TextEngine>(
+    engine: &T,
+    text: &str,
+    style: &TextStyle<'_>,
+    rect: Rect,
+) -> Option<T::Layout> {
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    if boundaries.len() <= 1 {
+        return None;
+    }
+    // 二分查找在 rect.width() 内可容纳的最长前缀 + "…"。
+    let mut lo = 0usize;
+    let mut hi = boundaries.len() - 1;
+    let mut best: Option<T::Layout> = None;
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate = if mid == 0 {
+            "…".to_string()
+        } else {
+            format!("{}…", &text[..boundaries[mid]])
+        };
+        if let Some(layout) = engine.layout(&candidate, style, rect.width(), rect.height()) {
+            if engine.metrics(&layout).width <= rect.width() + 0.5 {
+                best = Some(layout);
+                lo = mid;
+                continue;
+            }
+        }
+        hi = mid - 1;
+    }
+    best.or_else(|| engine.layout("…", style, rect.width(), rect.height()))
+}
+
+/// 多层高斯衰减柔和圆角阴影：避免 1~2 层实色矩形造成的生硬台阶边。
+/// `elevation` 取 0.0..=1.0 控制浮起强度（如悬停时微抬）。
+pub fn soft_rounded_shadow<C: Canvas>(
+    canvas: &mut C,
+    rect: Rect,
+    radius: f32,
+    light: bool,
+    alpha: f32,
+    elevation: f32,
+) {
+    if alpha <= 0.005 {
+        return;
+    }
+    let (r, g, b) = if light {
+        (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let elev = elevation.clamp(0.0, 1.0);
+    let peak = (if light { 0.024 } else { 0.078 }) * (1.0 + elev * 0.28) * alpha;
+    // 8 层由内向外平滑扩散，最外层扩散约 11.5 DIP、下移约 5.5 DIP。
+    const LAYERS: [(f32, f32, f32); 8] = [
+        (0.5, 0.6, 1.00),
+        (1.4, 1.1, 0.86),
+        (2.6, 1.7, 0.68),
+        (4.0, 2.4, 0.50),
+        (5.6, 3.2, 0.34),
+        (7.4, 4.0, 0.22),
+        (9.4, 4.8, 0.12),
+        (11.5, 5.6, 0.055),
+    ];
+    for &(spread, dy, weight) in LAYERS.iter().rev() {
+        let s = spread * (1.0 + elev * 0.14);
+        let y = dy * (1.0 + elev * 0.22);
+        canvas.fill_rounded_rect(
+            Rect::new(rect.left - s, rect.top - s * 0.45 + y, rect.right + s, rect.bottom + s + y),
+            radius + s,
+            Color::new(r, g, b, peak * weight),
+        );
+    }
+}
+
+/// 多层高斯衰减柔和圆形阴影（与 `soft_rounded_shadow` 同一衰减曲线）。
+pub fn soft_circle_shadow<C: Canvas>(
+    canvas: &mut C,
+    center: Point,
+    radius: f32,
+    light: bool,
+    alpha: f32,
+    elevation: f32,
+) {
+    if alpha <= 0.005 {
+        return;
+    }
+    let (r, g, b) = if light {
+        (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let elev = elevation.clamp(0.0, 1.0);
+    let peak = (if light { 0.024 } else { 0.078 }) * (1.0 + elev * 0.28) * alpha;
+    const LAYERS: [(f32, f32, f32); 8] = [
+        (0.5, 0.6, 1.00),
+        (1.4, 1.1, 0.86),
+        (2.6, 1.7, 0.68),
+        (4.0, 2.4, 0.50),
+        (5.6, 3.2, 0.34),
+        (7.4, 4.0, 0.22),
+        (9.4, 4.8, 0.12),
+        (11.5, 5.6, 0.055),
+    ];
+    for &(spread, dy, weight) in LAYERS.iter().rev() {
+        let s = spread * (1.0 + elev * 0.14);
+        let y = dy * (1.0 + elev * 0.22);
+        canvas.fill_circle(
+            Point::new(center.x, center.y + y),
+            radius + s,
+            Color::new(r, g, b, peak * weight),
+        );
     }
 }
 
@@ -209,5 +341,31 @@ mod tests {
         for rect in &rects {
             assert!(((rect.top + rect.bottom) / 2.0 - 30.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn single_line_label_truncates_with_ellipsis_and_clips_to_rect() {
+        let mut canvas = RecordingCanvas::new(96);
+        let style = label_style(12.5, 400);
+        // FakeText 按 0.6 × 12.5 = 7.5 DIP/字计，60 DIP 最多放 8 个字符（含 "…"）。
+        let rect = Rect::new(32.0, 0.0, 92.0, 38.0);
+        label(
+            &mut canvas,
+            "Rust，它相对来说最大的优势是什么",
+            &style,
+            rect,
+            Color::new(0.0, 0.0, 0.0, 1.0),
+        );
+        assert!(canvas.calls.contains(&Draw::Clip(rect)));
+        let drawn = canvas
+            .calls
+            .iter()
+            .find_map(|call| match call {
+                Draw::Text(text, _, _, _) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("label should draw text");
+        assert!(drawn.ends_with('…'), "expected ellipsis truncation, got: {drawn:?}");
+        assert!(drawn.chars().count() <= 8, "truncated text exceeded rect width: {drawn:?}");
     }
 }

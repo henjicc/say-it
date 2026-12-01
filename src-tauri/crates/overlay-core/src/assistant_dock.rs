@@ -13,14 +13,14 @@ use crate::window::*;
 use std::f32::consts::TAU;
 use std::time::Instant;
 
-const PILL_WIDTH: f32 = 196.0;
+const PILL_WIDTH: f32 = 212.0;
 const PILL_HEIGHT: f32 = 38.0;
 const PILL_RADIUS: f32 = 19.0;
 const PILL_GAP: f32 = 8.0;
 const ADD_SIZE: f32 = 34.0;
-/// 四周透明留白（DIP）：给柔和悬浮阴影与悬停微移留出空间，不裁切边缘。
-const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 8.0;
+/// 四周透明留白（DIP）：为柔和扩散阴影（约 12 DIP）与悬停微移留足余量，绝不裁切阴影外缘。
+const PAD_X: f32 = 16.0;
+const PAD_Y: f32 = 14.0;
 const EDGE: f32 = 14.0;
 const ENTER_SLIDE_DIP: f32 = 24.0;
 const HOVER_SHIFT_DIP: f32 = 3.0;
@@ -214,9 +214,10 @@ impl<L> AssistantDock<L> {
 
     fn close_rect(&self, index: usize) -> Rect {
         let pill = self.pill_rect(index);
-        let size = 20.0;
+        let size = 22.0;
         let top = (pill.top + pill.bottom - size) * 0.5;
-        Rect::new(pill.right - 9.0 - size, top, pill.right - 9.0, top + size)
+        // 与右侧圆角（PILL_RADIUS = 19）同心对齐：中心落在 pill.right - 19.0。
+        Rect::new(pill.right - 8.0 - size, top, pill.right - 8.0, top + size)
     }
 
     fn add_rect(&self) -> Rect {
@@ -525,7 +526,6 @@ where
         } else {
             Color::new(148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.85)
         };
-        let shadow_base = if light { 0.065 } else { 0.26 };
         let green = Color::new(34.0 / 255.0, 197.0 / 255.0, 94.0 / 255.0, 1.0);
         let red = Color::new(248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0, 1.0);
 
@@ -541,17 +541,8 @@ where
             let alpha = ease_out_cubic(anim.enter.clamp(0.0, 1.0));
             let hover = anim.hover;
 
-            // 轻盈双层柔和悬浮阴影（不用厚重黑影）。
-            canvas.fill_rounded_rect(
-                Rect::new(rect.left - 1.5, rect.top + 1.0, rect.right + 1.5, rect.bottom + 3.5),
-                PILL_RADIUS + 1.5,
-                Color::new(0.0, 0.0, 0.0, (shadow_base * (1.0 + hover * 0.35)) * alpha),
-            );
-            canvas.fill_rounded_rect(
-                Rect::new(rect.left - 0.5, rect.top + 0.5, rect.right + 0.5, rect.bottom + 1.5),
-                PILL_RADIUS + 0.5,
-                Color::new(0.0, 0.0, 0.0, (shadow_base * 0.7) * alpha),
-            );
+            // 多层高斯衰减柔和悬浮阴影，告别生硬双层黑边。
+            paint::soft_rounded_shadow(canvas, rect, PILL_RADIUS, light, alpha, hover);
 
             let bg = Color::new(
                 pill_bg.r + (pill_hover_bg.r - pill_bg.r) * hover,
@@ -642,7 +633,7 @@ where
                 }
             }
 
-            // 单行标题 / 当前步骤。
+            // 单行标题 / 当前步骤：右侧留足内边距并在悬停时稳定避让关闭按钮，由 paint::label 自动省略号截断并裁剪。
             let label = if bubble.status == DockStatus::Running && !bubble.step.trim().is_empty() {
                 bubble.step.as_str()
             } else if !bubble.title.trim().is_empty() {
@@ -650,39 +641,40 @@ where
             } else {
                 "新对话"
             };
-            let right_limit = rect.right - (14.0 + 18.0 * hover);
+            let right_limit = rect.right - (16.0 + 20.0 * hover);
             paint::label(
                 canvas,
                 label,
                 &paint::label_style(12.5, if bubble.unread { 600 } else { 400 }),
-                Rect::new(rect.left + 31.0, rect.top, right_limit, rect.bottom),
+                Rect::new(rect.left + 32.0, rect.top, right_limit, rect.bottom),
                 Color::new(fg.r, fg.g, fg.b, fg.a * alpha),
             );
 
-            // 悬停时右侧柔和淡入轻量关闭 × 按钮。
+            // 悬停时右侧同心淡入轻量关闭 × 按钮。
             if hover > 0.05 {
                 let close = self.close_rect(index);
                 let close_id = ID_CLOSE_BASE + index as u16;
                 if self.hover == Some(close_id) {
                     canvas.fill_rounded_rect(
                         close,
-                        10.0,
-                        Color::new(fg.r, fg.g, fg.b, (if light { 0.08 } else { 0.14 }) * hover * alpha),
+                        close.width() * 0.5,
+                        Color::new(fg.r, fg.g, fg.b, (if light { 0.09 } else { 0.16 }) * hover * alpha),
                     );
                 }
                 let cx = (close.left + close.right) * 0.5;
                 let cy = (close.top + close.bottom) * 0.5;
+                let icon_size = 11.0;
                 let icon_col = if self.hover == Some(close_id) { fg } else { subtle };
                 canvas.save();
                 canvas.concat_transform(Transform {
-                    scale: 12.0 / 24.0,
-                    dx: cx - 6.0,
-                    dy: cy - 6.0,
+                    scale: icon_size / 24.0,
+                    dx: cx - icon_size * 0.5,
+                    dy: cy - icon_size * 0.5,
                 });
                 canvas.stroke_icon(
                     &CLOSE_ICON,
                     Color::new(icon_col.r, icon_col.g, icon_col.b, icon_col.a * hover * alpha),
-                    Stroke::round(2.0),
+                    Stroke::round(2.1),
                 );
                 canvas.restore();
             }
@@ -712,11 +704,7 @@ where
                 (add.top + add.bottom) * 0.5 + slide_y,
             );
             let ah = self.add_hover;
-            canvas.fill_circle(
-                Point::new(add_center.x, add_center.y + 1.5),
-                ADD_SIZE * 0.5 + 1.0,
-                Color::new(0.0, 0.0, 0.0, shadow_base * (1.0 + ah * 0.3) * add_alpha),
-            );
+            paint::soft_circle_shadow(canvas, add_center, ADD_SIZE * 0.5, light, add_alpha, ah);
             let bg = Color::new(
                 pill_bg.r + (pill_hover_bg.r - pill_bg.r) * ah,
                 pill_bg.g + (pill_hover_bg.g - pill_bg.g) * ah,
