@@ -3,14 +3,15 @@
 //! 顶部仅保留状态点、短标题、上下文小图标与挂起/置顶/关闭三枚纯图标；
 //! 正文区展示步骤进度（完成后自动收起）、可选中的 Markdown 回答、纯图标动作栏与引用芯片；
 //! 底部为柔和底色输入胶囊，支持运行中随时插话补充与看屏/联网切换。
-use crate::anim::{approach, ease_in_out_cubic, Transition};
+use crate::anim::{approach, ease_in_out_cubic, ease_out_cubic, Transition};
 use crate::canvas::{
-    Canvas, FontFamily, ParagraphAlign, SvgIcon, TextAlign, TextEngine, TextStyle,
+    Canvas, FontFamily, ParagraphAlign, SvgIcon, TextAlign, TextEngine, TextStyle, TextTint,
     UniformLineSpacing,
 };
 use crate::geom::{Color, Point, PxRect, Rect, Shape, Stroke, Transform};
 use crate::indicator::wave_scale;
 use crate::look::{Look, Profile, Tone};
+use crate::orb;
 use crate::ui::gesture::ClickCounter;
 use crate::ui::rich_text::{RichText, RichTheme};
 use crate::ui::scroll::Scroll;
@@ -20,10 +21,11 @@ use crate::window::*;
 use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 520.0;
-const CAPSULE_ORB_SIZE: f32 = 48.0;
-const CAPSULE_ORB_RADIUS: f32 = 24.0;
+/// 唤醒态 1:1 复刻悬浮球规格（52×52 圆球，居中 5 柱菱形声纹）。
+const CAPSULE_ORB_SIZE: f32 = 52.0;
+const CAPSULE_ORB_RADIUS: f32 = 26.0;
 const CAPSULE_MAX_WIDTH: f32 = 326.0;
-const CAPSULE_MAX_HEIGHT: f32 = 112.0;
+const CAPSULE_MAX_HEIGHT: f32 = 116.0;
 const CAPSULE_THINK_HEIGHT: f32 = 44.0;
 const CAPSULE_THINK_RADIUS: f32 = 22.0;
 const CAPSULE_WRAP_RADIUS: f32 = 18.0;
@@ -34,8 +36,12 @@ const CAPSULE_STAGE_HEIGHT: f32 = CAPSULE_MAX_HEIGHT + CAPSULE_PAD_Y * 2.0;
 const CAPSULE_CURSOR_OFFSET: f32 = 14.0;
 const CAPSULE_MORPH_MS: f32 = 380.0;
 const CAPSULE_STATUS_MS: f32 = 260.0;
+const CAPSULE_OUTGOING_MS: f32 = 180.0;
+const CAPSULE_TEXT_FADE_MS: f32 = 200.0;
+const CAPSULE_WAVE_SMOOTH_S: f32 = 0.070;
+const CAPSULE_THINK_LABEL: &str = "深度思考中…";
 const MORPH_MS: f32 = 420.0;
-const FOLD_MORPH_MS: f32 = 360.0;
+const FOLD_MORPH_MS: f32 = 380.0;
 const DOCK_PILL_WIDTH: f32 = 212.0;
 const DOCK_PILL_HEIGHT: f32 = 38.0;
 const DOCK_PILL_RADIUS: f32 = 19.0;
@@ -63,7 +69,6 @@ const GAP: f32 = 10.0;
 const EDGE: f32 = 12.0;
 const APPEAR_SLIDE_DIP: f32 = 14.0;
 const DOCK_ENTER_SLIDE_DIP: f32 = 28.0;
-const DOCK_FOLD_SLIDE_DIP: f32 = 36.0;
 const DISMISS_SLIDE_DIP: f32 = 10.0;
 const WAVE_BARS: usize = 19;
 const MAX_CITATIONS: usize = 3;
@@ -264,13 +269,15 @@ pub struct AnswerView {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// 显示新回答。pointer 为期望位置，work 为所在屏的工作区（DesktopPx）；
-    /// focus 时取得键盘焦点；motion 控制入场方向；open_history 为 true 时直接切到历史记录列表。
+    /// focus 时取得键盘焦点；motion 控制入场方向；dock_rect 为来源挂起气泡的精确屏幕矩形；
+    /// open_history 为 true 时直接切到历史记录列表。
     Show {
         view: AnswerView,
         pointer: (i32, i32),
         work: PxRect,
         focus: bool,
         motion: MotionKind,
+        dock_rect: Option<PxRect>,
         open_history: bool,
     },
     /// 同一回答的更新（流式输出、置顶变化、出错、步骤/播报变化）。
@@ -301,6 +308,11 @@ pub enum Command {
     Paste(String),
     /// 追问没发出去时把草稿放回输入框。
     RestoreDraft(String),
+    /// 挂起折叠：将当前回答卡片物理形变并飞入目标挂起气泡的精确屏幕矩形，落位后发出 `FoldLanded`。
+    FoldTo {
+        target: PxRect,
+        motion: MotionKind,
+    },
     Hide(MotionKind),
 }
 
@@ -308,6 +320,8 @@ pub enum Command {
 pub enum AnswerAction {
     Close,
     Fold,
+    /// 挂起折叠飞行已精确落位到目标停靠气泡，通知后端在同像素瞬间显形停靠气泡。
+    FoldLanded,
     SetPinned(bool),
     /// 写入剪贴板。
     Copy(String),
@@ -409,6 +423,114 @@ impl CapsuleGeom {
     };
 }
 
+#[derive(Clone, Debug)]
+enum FlightKind {
+    /// 鼠标跟随胶囊 → 完整回答卡片（单画布原地舒展）
+    CapsuleToCard {
+        from_phase: CapsulePhase,
+        from_text: String,
+    },
+    /// 停靠栏具体某条气泡 → 完整回答卡片（1:1 像素起点飞入舒展）
+    DockToCard {
+        bubble_title: String,
+        bubble_streaming: bool,
+        bubble_error: bool,
+    },
+    /// 完整回答卡片 → 停靠栏目标气泡槽位（1:1 像素落点收缩飞入）
+    CardToDock {
+        bubble_title: String,
+        bubble_streaming: bool,
+        bubble_error: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct FlightMorph {
+    kind: FlightKind,
+    /// 飞行全程锁定的透明 GPU 舞台（DesktopPx），避免中途重建 DXGI SwapChain 导致掉帧。
+    stage_px: PxRect,
+    from_rect: Rect,
+    from_radius: f32,
+    to_rect: Rect,
+    to_radius: f32,
+    progress: f32,
+    duration_ms: f32,
+}
+
+impl FlightMorph {
+    fn is_fold(&self) -> bool {
+        matches!(self.kind, FlightKind::CardToDock { .. })
+    }
+
+    fn current_rect(&self) -> (Rect, f32) {
+        let m = ease_in_out_cubic(self.progress.clamp(0.0, 1.0));
+        let lerp = |a: f32, b: f32| a + (b - a) * m;
+        (
+            Rect::new(
+                lerp(self.from_rect.left, self.to_rect.left),
+                lerp(self.from_rect.top, self.to_rect.top),
+                lerp(self.from_rect.right, self.to_rect.right),
+                lerp(self.from_rect.bottom, self.to_rect.bottom),
+            ),
+            lerp(self.from_radius, self.to_radius),
+        )
+    }
+
+    fn current_screen_rect(&self, scale: f32) -> PxRect {
+        let (r, _) = self.current_rect();
+        let x = self.stage_px.x + (r.left * scale).round() as i32;
+        let y = self.stage_px.y + (r.top * scale).round() as i32;
+        let w = (r.width() * scale).round().max(1.0) as i32;
+        let h = (r.height() * scale).round().max(1.0) as i32;
+        PxRect::new(x, y, w, h)
+    }
+}
+
+fn compute_flight_stage(
+    from_px: PxRect,
+    to_px: PxRect,
+    extra_px: Option<PxRect>,
+    scale: f32,
+) -> (PxRect, Rect, Rect) {
+    let pad_x = (CAPSULE_PAD_X * scale).round() as i32;
+    let pad_y = (CAPSULE_PAD_Y * scale).round() as i32;
+    let mut left = from_px.x.min(to_px.x);
+    let mut top = from_px.y.min(to_px.y);
+    let mut right = from_px.right().max(to_px.right());
+    let mut bottom = from_px.bottom().max(to_px.bottom());
+    if let Some(extra) = extra_px {
+        left = left.min(extra.x);
+        top = top.min(extra.y);
+        right = right.max(extra.right());
+        bottom = bottom.max(extra.bottom());
+    }
+    left -= pad_x;
+    top -= pad_y;
+    right += pad_x;
+    bottom += pad_y;
+    let stage = PxRect::new(left, top, (right - left).max(1), (bottom - top).max(1));
+    let to_local = |r: PxRect| {
+        Rect::new(
+            (r.x - stage.x) as f32 / scale,
+            (r.y - stage.y) as f32 / scale,
+            (r.right() - stage.x) as f32 / scale,
+            (r.bottom() - stage.y) as f32 / scale,
+        )
+    };
+    (stage, to_local(from_px), to_local(to_px))
+}
+
+fn common_utf16_prefix_len(a: &str, b: &str) -> u32 {
+    let mut len = 0u32;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        len += ca.len_utf16() as u32;
+    }
+    len
+}
+
 pub struct Answer<L> {
     look: Look,
     dpi: u32,
@@ -417,22 +539,24 @@ pub struct Answer<L> {
     exiting: bool,
     enter_motion: MotionKind,
     exit_motion: MotionKind,
-    /// 鼠标跟随语音胶囊模式；非 `None` 时显示流体变形圆球/语泡/状态胶囊，收到 `Show` 时原地形变为完整卡片。
+    /// 鼠标跟随语音胶囊模式；非 `None` 时显示悬浮球/语泡/状态胶囊，收到 `Show` 时原地形变为完整卡片。
     capsule: Option<(CapsulePhase, String)>,
     capsule_from: CapsuleGeom,
     capsule_target: CapsuleGeom,
     capsule_t: f32,
     capsule_status_t: f32,
-    /// 胶囊/停靠气泡 → 完整卡片的形变进度（0.0 = 起始胶囊，1.0 = 完整卡片）。
-    morph: f32,
-    /// 形变起始矩形与圆角（卡片本地 DIP 坐标），让胶囊或停靠气泡从原位置无缝展开。
-    morph_from: Rect,
-    morph_from_radius: f32,
-    /// 胶囊展开瞬间暂存旧状态，供前段交叉淡出。
-    morph_from_label: Option<(CapsulePhase, String)>,
-    /// 挂起折叠为停靠气泡的形变进度（0.0 = 完整卡片，1.0 = 212×38 停靠胶囊）。
-    fold_morph: f32,
+    /// 胶囊阶段切换（如聆听 → 思考）时的旧内容交叉淡出快照：(phase, text, progress 0..1)。
+    capsule_outgoing: Option<(CapsulePhase, String, f32)>,
+    /// 聆听实时转写末尾新字软淡入：(已有前缀 UTF-16 长度, 追加时刻)。
+    capsule_fresh: Option<(u32, Instant)>,
+    /// 多行聆听文本的平滑底部跟随滚动偏移。
+    capsule_text_scroll: f32,
+    /// 与悬浮球一致的 5 柱菱形声纹平滑显示值。
+    orb_wave_display: [f32; 5],
+    /// 跨形态物理飞行形变（胶囊↔卡片 / 停靠气泡↔卡片），单画布像素级对齐。
+    flight: Option<FlightMorph>,
     view: AnswerView,
+    last_text_len: usize,
     rich: RichText<L>,
     earlier_rich: Vec<RichText<L>>,
     field: TextField<L>,
@@ -620,12 +744,13 @@ impl<L: Clone> Answer<L> {
             capsule_target: CapsuleGeom::ORB,
             capsule_t: 1.0,
             capsule_status_t: 1.0,
-            morph: 1.0,
-            morph_from: Rect::ZERO,
-            morph_from_radius: CAPSULE_THINK_RADIUS,
-            morph_from_label: None,
-            fold_morph: 1.0,
+            capsule_outgoing: None,
+            capsule_fresh: None,
+            capsule_text_scroll: 0.0,
+            orb_wave_display: [0.0; 5],
+            flight: None,
             view: AnswerView::default(),
+            last_text_len: 0,
             rich: RichText::default(),
             earlier_rich: Vec::new(),
             field: TextField::new(MAX_PROMPT_CHARS),
@@ -743,7 +868,7 @@ impl<L: Clone> Answer<L> {
             }
             CapsulePhase::Thinking => {
                 let display = if trimmed.is_empty() {
-                    "正在思考…"
+                    CAPSULE_THINK_LABEL
                 } else {
                     trimmed
                 };
@@ -805,36 +930,35 @@ impl<L: Clone> Answer<L> {
         PxRect::new(x, y, width, height)
     }
     fn is_folding_to_dock(&self) -> bool {
-        self.exiting && self.capsule.is_none() && self.exit_motion != MotionKind::Appear
+        self.flight.as_ref().is_some_and(FlightMorph::is_fold)
     }
-    fn dock_pill_rect(&self, motion: MotionKind) -> Rect {
-        match motion {
-            MotionKind::LeftDock => Rect::new(0.0, 0.0, DOCK_PILL_WIDTH, DOCK_PILL_HEIGHT),
-            MotionKind::RightDock | MotionKind::Appear => {
-                Rect::new(WIDTH - DOCK_PILL_WIDTH, 0.0, WIDTH, DOCK_PILL_HEIGHT)
-            }
-        }
+    fn fallback_dock_pill_px(&self, motion: MotionKind) -> PxRect {
+        let scale = self.scale();
+        let card = self.bounds_for_height(self.display_height);
+        let w = (DOCK_PILL_WIDTH * scale).round() as i32;
+        let h = (DOCK_PILL_HEIGHT * scale).round() as i32;
+        let gap = (24.0 * scale).round() as i32;
+        let x = match motion {
+            MotionKind::LeftDock => card.x - w - gap,
+            MotionKind::RightDock | MotionKind::Appear => card.right() + gap,
+        };
+        PxRect::new(x, card.y, w, h)
+    }
+    fn capsule_text_fading(&self, now: Instant) -> bool {
+        self.capsule_fresh.is_some_and(|(_, at)| {
+            now.saturating_duration_since(at).as_secs_f32() * 1000.0 < CAPSULE_TEXT_FADE_MS
+        })
     }
     fn animated_bounds(&self) -> PxRect {
+        if let Some(flight) = &self.flight {
+            return flight.stage_px;
+        }
         let mut rect = if self.capsule.is_some() {
             self.bounds_for_capsule()
         } else {
             self.bounds_for_height(self.display_height)
         };
         let scale = self.scale();
-        if self.is_folding_to_dock() {
-            let t = ease_in_out_cubic(self.fold_morph.clamp(0.0, 1.0));
-            match self.exit_motion {
-                MotionKind::RightDock => {
-                    rect.x += (t * DOCK_FOLD_SLIDE_DIP * scale).round() as i32;
-                }
-                MotionKind::LeftDock => {
-                    rect.x -= (t * DOCK_FOLD_SLIDE_DIP * scale).round() as i32;
-                }
-                MotionKind::Appear => {}
-            }
-            return rect;
-        }
         let visual = self.transition.visual();
         if visual < 0.999 {
             let t = 1.0 - ease_in_out_cubic(visual);
@@ -957,7 +1081,7 @@ impl<L: Clone> Answer<L> {
     }
 
     /// 按当前快照重排正文与输入区，更新目标窗口高度；返回目标矩形是否变了。
-    fn relayout<T: TextEngine<Layout = L>>(&mut self, engine: &T) -> bool {
+    fn relayout<T: TextEngine<Layout = L>>(&mut self, engine: &T, fade_now: Option<Instant>) -> bool {
         let before = self.bounds();
         if self.history_open {
             let content_h = self.history_content_height();
@@ -1045,7 +1169,7 @@ impl<L: Clone> Answer<L> {
             }
         }
         content.answer_top = y;
-        self.rich.set_markdown(&self.view.text);
+        self.rich.set_markdown_at(&self.view.text, fade_now);
         self.rich.layout(engine, inner, &self.rich_theme(1.0));
         y += self.rich.height();
         let status = match (&self.view.error, self.view.text.is_empty()) {
@@ -1170,12 +1294,25 @@ impl<L: Clone> Answer<L> {
         let top_delta = self.content.answer_top - prev_answer_top;
         let anchor_shift = !stick && self.scroll.offset() > 0.5 && top_delta.abs() > 0.5;
         if anchor_shift && top_delta < 0.0 {
-            self.scroll.scroll_by(top_delta);
+            self.scroll.shift_immediate(top_delta);
         }
         self.scroll
             .set_extent(self.content.height, self.body.height(), stick);
         if anchor_shift && top_delta > 0.0 {
-            self.scroll.scroll_by(top_delta);
+            self.scroll.shift_immediate(top_delta);
+        }
+        // 展开飞行中途若流式文本撑高了卡片，同步刷新飞行终点矩形（舞台已预留流式增高余量，不触发窗口重建）。
+        let target_px = self.bounds_for_height(self.display_height);
+        let scale = self.scale();
+        if let Some(flight) = &mut self.flight {
+            if !flight.is_fold() {
+                flight.to_rect = Rect::new(
+                    (target_px.x - flight.stage_px.x) as f32 / scale,
+                    (target_px.y - flight.stage_px.y) as f32 / scale,
+                    (target_px.right() - flight.stage_px.x) as f32 / scale,
+                    (target_px.bottom() - flight.stage_px.y) as f32 / scale,
+                );
+            }
         }
         before != self.bounds()
     }
@@ -1184,13 +1321,13 @@ impl<L: Clone> Answer<L> {
         if !rect.shown {
             return None;
         }
-        let r = moved(rect.rect, PAD_X, self.body.top - self.scroll.offset());
+        let r = moved(rect.rect, PAD_X, self.body.top - self.scroll.display_offset());
         intersect(r, self.body)
     }
     fn answer_point(&self, point: Point) -> Point {
         Point::new(
             point.x - PAD_X,
-            point.y - self.body.top + self.scroll.offset() - self.content.answer_top,
+            point.y - self.body.top + self.scroll.display_offset() - self.content.answer_top,
         )
     }
     /// 运行中也允许发送：即「中途插话补充」，取消旧流并保留上下文重新生成。
@@ -1205,11 +1342,18 @@ impl<L: Clone> Answer<L> {
         self.field.set_text("");
         ops.push(WindowOp::Action(AnswerAction::Send(prompt)));
     }
-    fn refresh<T: TextEngine<Layout = L>>(&mut self, engine: &T, ops: &mut Ops<AnswerAction>) {
-        if self.relayout(engine) {
+    fn refresh<T: TextEngine<Layout = L>>(
+        &mut self,
+        engine: &T,
+        fade_now: Option<Instant>,
+        ops: &mut Ops<AnswerAction>,
+    ) {
+        if self.relayout(engine, fade_now) {
             self.display_height = self.height;
             self.sync_rects_for_height(self.height);
-            ops.push(WindowOp::SetBounds(self.animated_bounds()));
+            if self.flight.is_none() {
+                ops.push(WindowOp::SetBounds(self.animated_bounds()));
+            }
         }
         self.ime_caret = (!self.history_open && self.voice.is_none() && self.area == Area::Field)
             .then(|| self.field.caret_rect(engine))
@@ -1313,6 +1457,7 @@ impl<L: Clone> Answer<L> {
         icon: &SvgIcon,
         rect: Rect,
         active: bool,
+        opacity: f32,
     ) {
         let palette = self.palette();
         let light = self.look.theme.tone == Tone::Light;
@@ -1322,14 +1467,14 @@ impl<L: Clone> Answer<L> {
             _ => None,
         };
         if let Some(alpha) = backdrop {
-            canvas.fill_rounded_rect(rect, 6.0, self.color(palette.backdrop, alpha));
+            canvas.fill_rounded_rect(rect, 6.0, self.color(palette.backdrop, alpha * opacity));
         }
         let color = if active {
-            self.color(palette.accent_text, 1.0)
+            self.color(palette.accent_text, opacity)
         } else if self.hover == Some(id) {
-            self.color(palette.fg, 1.0)
+            self.color(palette.fg, opacity)
         } else {
-            self.color(palette.subtle, 0.92)
+            self.color(palette.subtle, 0.92 * opacity)
         };
         self.draw_icon(canvas, icon, rect, color);
     }
@@ -1339,19 +1484,17 @@ impl<L: Clone> Answer<L> {
         paint::fluid_dots(canvas, pos, r, gap, color, elapsed);
     }
 
-    fn draw_body<C: Canvas>(&self, canvas: &mut C, now: Instant)
+    fn draw_body<C: Canvas>(&self, canvas: &mut C, now: Instant, opacity: f32)
     where
         C::Text: TextEngine<Layout = L>,
     {
         let palette = self.palette();
-        let dim = if self.voice.is_some() { 0.45 } else { 1.0 };
+        let dim = (if self.voice.is_some() { 0.45 } else { 1.0 }) * opacity;
         let theme = self.rich_theme(dim);
-        let origin = Point::new(PAD_X, self.body.top - self.scroll.offset());
+        let scroll_y = self.scroll.display_offset();
+        let origin = Point::new(PAD_X, self.body.top - scroll_y);
         let at = |r: Rect| moved(r, origin.x, origin.y);
-        let visible = (
-            self.scroll.offset(),
-            self.scroll.offset() + self.body.height(),
-        );
+        let visible = (scroll_y, scroll_y + self.body.height());
         canvas.save();
         canvas.clip_rect(self.body);
         let content = &self.content;
@@ -1544,11 +1687,12 @@ impl<L: Clone> Answer<L> {
         }
 
         let answer_top = content.answer_top;
-        self.rich.draw(
+        self.rich.draw_at(
             canvas,
             Point::new(origin.x, origin.y + answer_top),
             (visible.0 - answer_top, visible.1 - answer_top),
             &theme,
+            Some(now),
         );
         if let Some((layout, top, error)) = &content.status {
             let rgb = if *error { palette.err } else { palette.subtle };
@@ -1588,11 +1732,12 @@ impl<L: Clone> Answer<L> {
                 icon,
                 at(content.tts.rect),
                 self.view.tts_playing,
+                dim,
             );
         }
         if content.copy.shown {
             let icon = if self.copied { &CHECK_ICON } else { &COPY_ICON };
-            self.icon_button(canvas, ID_COPY, icon, at(content.copy.rect), self.copied);
+            self.icon_button(canvas, ID_COPY, icon, at(content.copy.rect), self.copied, dim);
         }
         if content.insert.shown {
             self.icon_button(
@@ -1601,6 +1746,7 @@ impl<L: Clone> Answer<L> {
                 &INSERT_ICON,
                 at(content.insert.rect),
                 self.hover == Some(ID_INSERT),
+                dim,
             );
         }
         if content.regenerate.shown {
@@ -1610,6 +1756,7 @@ impl<L: Clone> Answer<L> {
                 &REGENERATE_ICON,
                 at(content.regenerate.rect),
                 false,
+                dim,
             );
         }
         for (idx, (chip, host, _)) in content.citations.iter().enumerate() {
@@ -1639,12 +1786,12 @@ impl<L: Clone> Answer<L> {
 
         canvas.restore();
         self.scroll
-            .draw(canvas, self.body, self.color(palette.border, palette.border_alpha));
+            .draw(canvas, self.body, self.color(palette.border, palette.border_alpha * opacity));
     }
 
-    fn draw_history<C: Canvas>(&self, canvas: &mut C) {
+    fn draw_history<C: Canvas>(&self, canvas: &mut C, opacity: f32) {
         let palette = self.palette();
-        let origin = Point::new(PAD_X, self.body.top - self.history_scroll.offset());
+        let origin = Point::new(PAD_X, self.body.top - self.history_scroll.display_offset());
         canvas.save();
         canvas.clip_rect(self.body);
 
@@ -1656,7 +1803,7 @@ impl<L: Clone> Answer<L> {
                 "正在载入历史记录…",
                 &st,
                 Rect::new(PAD_X, self.body.top + 36.0, WIDTH - PAD_X, self.body.top + 64.0),
-                self.color(palette.subtle, 0.9),
+                self.color(palette.subtle, 0.9 * opacity),
             );
         } else if self.history_items.is_empty() {
             let mut st = paint::label_style(SMALL_SIZE, 400);
@@ -1666,7 +1813,7 @@ impl<L: Clone> Answer<L> {
                 "暂无语音助手历史记录",
                 &st,
                 Rect::new(PAD_X, self.body.top + 36.0, WIDTH - PAD_X, self.body.top + 64.0),
-                self.color(palette.subtle, 0.85),
+                self.color(palette.subtle, 0.85 * opacity),
             );
         } else {
             let title_style = paint::label_style(13.0, 600);
@@ -1691,7 +1838,7 @@ impl<L: Clone> Answer<L> {
                                 palette.surface_alpha * 2.2
                             } else {
                                 palette.surface_alpha * 1.45
-                            },
+                            } * opacity,
                         ),
                     );
                 }
@@ -1707,28 +1854,28 @@ impl<L: Clone> Answer<L> {
                     &item.title,
                     &title_style,
                     Rect::new(rect.left + 10.0, rect.top + 6.0, (time_left - 8.0).max(rect.left + 40.0), rect.top + 28.0),
-                    self.color(palette.fg, 0.94),
+                    self.color(palette.fg, 0.94 * opacity),
                 );
                 paint::label(
                     canvas,
                     &item.time_label,
                     &time_style,
                     Rect::new(time_left, rect.top + 6.0, rect.right - 10.0, rect.top + 28.0),
-                    self.color(palette.faint, 0.95),
+                    self.color(palette.faint, 0.95 * opacity),
                 );
                 paint::label(
                     canvas,
                     &item.preview,
                     &preview_style,
                     Rect::new(rect.left + 10.0, rect.top + 29.0, rect.right - 10.0, rect.bottom - 7.0),
-                    self.color(if hovered { palette.muted } else { palette.subtle }, 0.92),
+                    self.color(if hovered { palette.muted } else { palette.subtle }, 0.92 * opacity),
                 );
             }
         }
 
         canvas.restore();
         self.history_scroll
-            .draw(canvas, self.body, self.color(palette.border, palette.border_alpha));
+            .draw(canvas, self.body, self.color(palette.border, palette.border_alpha * opacity));
     }
 
     fn composer_btn_top(&self) -> f32 {
@@ -1763,7 +1910,7 @@ impl<L: Clone> Answer<L> {
         Rect::new(c.right - 7.0 - size, top, c.right - 7.0, top + size)
     }
 
-    fn draw_composer<C: Canvas>(&self, canvas: &mut C)
+    fn draw_composer<C: Canvas>(&self, canvas: &mut C, opacity: f32)
     where
         C::Text: TextEngine<Layout = L>,
     {
@@ -1771,11 +1918,11 @@ impl<L: Clone> Answer<L> {
         let r = self.composer;
         if let Some((text, hotkey)) = &self.voice {
             let hovered = self.hover == Some(ID_STRIP);
-            canvas.fill_rounded_rect(r, 11.0, self.color(palette.accent, 0.12));
+            canvas.fill_rounded_rect(r, 11.0, self.color(palette.accent, 0.12 * opacity));
             canvas.stroke_rounded_rect(
                 Rect::new(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
                 11.0,
-                self.color(palette.accent, if hovered { 0.7 } else { 0.45 }),
+                self.color(palette.accent, (if hovered { 0.7 } else { 0.45 }) * opacity),
                 Stroke::plain(1.0),
             );
             let wave_top = r.top + 12.0;
@@ -1793,7 +1940,7 @@ impl<L: Clone> Answer<L> {
                 canvas.fill_rounded_rect(
                     Rect::new(x, y, x + bar, y + h),
                     1.5,
-                    self.color(palette.accent_text, 1.0),
+                    self.color(palette.accent_text, opacity),
                 );
                 x += bar + gap;
             }
@@ -1805,7 +1952,7 @@ impl<L: Clone> Answer<L> {
                 canvas.draw_text(
                     &layout,
                     Point::new(r.left + 12.0, r.top + 44.0),
-                    self.color(if text.is_empty() { palette.subtle } else { palette.fg }, 1.0),
+                    self.color(if text.is_empty() { palette.subtle } else { palette.fg }, opacity),
                     None,
                 );
             }
@@ -1820,7 +1967,7 @@ impl<L: Clone> Answer<L> {
                 &hint,
                 &caption,
                 Rect::new(r.left, r.bottom - 26.0, r.right, r.bottom - 8.0),
-                self.color(palette.subtle, 1.0),
+                self.color(palette.subtle, opacity),
             );
             return;
         }
@@ -1829,12 +1976,12 @@ impl<L: Clone> Answer<L> {
         }
 
         // 柔和底色输入胶囊，未聚焦时不画硬框线。
-        canvas.fill_rounded_rect(r, 10.0, self.color(palette.well, palette.well_alpha));
+        canvas.fill_rounded_rect(r, 10.0, self.color(palette.well, palette.well_alpha * opacity));
         if self.focused && self.area == Area::Field {
             canvas.stroke_rounded_rect(
                 Rect::new(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
                 9.5,
-                self.color(palette.accent, 0.42),
+                self.color(palette.accent, 0.42 * opacity),
                 Stroke::plain(1.0),
             );
         }
@@ -1844,8 +1991,8 @@ impl<L: Clone> Answer<L> {
             let web_rect = self.toggle_web_rect();
             let screen_active = self.view.has_screen && self.view.vision_supported;
             let web_active = self.view.has_web && self.view.web_supported;
-            self.icon_button(canvas, ID_TOGGLE_SCREEN, &SCREEN_ICON, screen_rect, screen_active);
-            self.icon_button(canvas, ID_TOGGLE_WEB, &GLOBE_ICON, web_rect, web_active);
+            self.icon_button(canvas, ID_TOGGLE_SCREEN, &SCREEN_ICON, screen_rect, screen_active, opacity);
+            self.icon_button(canvas, ID_TOGGLE_WEB, &GLOBE_ICON, web_rect, web_active, opacity);
         }
 
         self.field.draw(
@@ -1854,28 +2001,28 @@ impl<L: Clone> Answer<L> {
             &self.placeholder(),
             &style(SMALL_SIZE, SMALL_LINE, 400),
             &FieldColors {
-                text: self.color(palette.fg, 1.0),
-                placeholder: self.color(palette.faint, 1.0),
-                caret: self.color(palette.fg, 1.0),
-                selection: self.color(palette.accent, 0.3),
+                text: self.color(palette.fg, opacity),
+                placeholder: self.color(palette.faint, opacity),
+                caret: self.color(palette.fg, opacity),
+                selection: self.color(palette.accent, 0.3 * opacity),
             },
-            self.focused && self.area == Area::Field,
+            self.focused && self.area == Area::Field && opacity > 0.8,
         );
 
         let mic = self.mic_button();
-        self.icon_button(canvas, ID_MIC, &MIC_ICON, mic, false);
+        self.icon_button(canvas, ID_MIC, &MIC_ICON, mic, false, opacity);
 
         let send = self.send_button();
         if self.can_send() {
-            canvas.fill_rounded_rect(send, 8.0, self.color(palette.accent, 1.0));
-            self.draw_icon_sized(canvas, &SEND_ICON, send, 14.0, self.color(palette.white, 1.0));
+            canvas.fill_rounded_rect(send, 8.0, self.color(palette.accent, opacity));
+            self.draw_icon_sized(canvas, &SEND_ICON, send, 14.0, self.color(palette.white, opacity));
         } else {
             canvas.fill_rounded_rect(
                 send,
                 8.0,
-                self.color(palette.surface, palette.surface_alpha * 1.1),
+                self.color(palette.surface, palette.surface_alpha * 1.1 * opacity),
             );
-            self.draw_icon_sized(canvas, &SEND_ICON, send, 14.0, self.color(palette.faint, 0.9));
+            self.draw_icon_sized(canvas, &SEND_ICON, send, 14.0, self.color(palette.faint, 0.9 * opacity));
         }
     }
 
@@ -1979,10 +2126,45 @@ impl<L: Clone> Answer<L> {
         let palette = self.palette();
         let light = self.look.theme.tone == Tone::Light;
         let (rect, radius) = self.capsule_rect();
-        let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
         let hovered = self.hover == Some(ID_CAPSULE);
 
-        // 多层柔和悬浮阴影，与停靠气泡保持同一桌面质感。
+        // 1:1 复刻悬浮球外观：圆球态时用悬浮球底色与清晰品牌蓝/白描边，随展开丝滑过渡为卡片边框。
+        let orb_factor = if phase == CapsulePhase::Listening {
+            1.0 - ((rect.width() - CAPSULE_ORB_SIZE) / 56.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill_color = if light {
+            let a = palette.panel_alpha + (0.97 - palette.panel_alpha) * orb_factor;
+            Color::new(1.0, 1.0, 1.0, a)
+        } else {
+            let orb_dark = (24.0 / 255.0, 27.0 / 255.0, 34.0 / 255.0);
+            let mix = |a: f32, b: f32| a + (b - a) * orb_factor;
+            Color::new(
+                mix(palette.panel.0, orb_dark.0),
+                mix(palette.panel.1, orb_dark.1),
+                mix(palette.panel.2, orb_dark.2),
+                mix(palette.panel_alpha, 0.96),
+            )
+        };
+        let base_border_alpha = if hovered {
+            palette.border_alpha + 0.08
+        } else {
+            palette.border_alpha
+        };
+        let (orb_border_rgb, orb_border_alpha) = if light {
+            (palette.accent, 0.55)
+        } else {
+            ((1.0, 1.0, 1.0), if hovered { 0.44 } else { 0.34 })
+        };
+        let mix = |a: f32, b: f32| a + (b - a) * orb_factor;
+        let border_color = Color::new(
+            mix(palette.border.0, orb_border_rgb.0),
+            mix(palette.border.1, orb_border_rgb.1),
+            mix(palette.border.2, orb_border_rgb.2),
+            mix(base_border_alpha, orb_border_alpha),
+        );
+
         paint::soft_rounded_shadow(
             canvas,
             rect,
@@ -1991,22 +2173,28 @@ impl<L: Clone> Answer<L> {
             1.0,
             if hovered { 0.4 } else { 0.0 },
         );
-        canvas.fill_rounded_rect(rect, radius, self.color(palette.panel, palette.panel_alpha));
-        let border_alpha = if hovered {
-            palette.border_alpha + 0.08
-        } else {
-            palette.border_alpha
-        };
+        canvas.fill_rounded_rect(rect, radius, fill_color);
         canvas.stroke_rounded_rect(
             Rect::new(rect.left + 0.5, rect.top + 0.5, rect.right - 0.5, rect.bottom - 0.5),
             (radius - 0.5).max(0.0),
-            self.color(palette.border, border_alpha),
+            border_color,
             Stroke::plain(1.0),
         );
 
         canvas.save();
         canvas.clip_rect(rect);
-        self.draw_capsule_contents(canvas, rect, phase, text, 1.0, now, elapsed);
+        // 阶段切换（如聆听 → 深度思考中）时旧内容向上微漂柔和淡出，与新内容无割裂交接。
+        if let Some((out_phase, out_text, out_p)) = &self.capsule_outgoing {
+            let out_ease = ease_in_out_cubic(out_p.clamp(0.0, 1.0));
+            let out_alpha = 1.0 - out_ease;
+            if out_alpha > 0.01 {
+                let shifted = moved(rect, 0.0, -5.0 * out_ease);
+                self.draw_capsule_contents(
+                    canvas, shifted, *out_phase, out_text, out_alpha, false, now,
+                );
+            }
+        }
+        self.draw_capsule_contents(canvas, rect, phase, text, 1.0, true, now);
         canvas.restore();
     }
 
@@ -2017,63 +2205,46 @@ impl<L: Clone> Answer<L> {
         phase: CapsulePhase,
         text: &str,
         opacity: f32,
+        apply_fresh_tint: bool,
         now: Instant,
-        elapsed: f32,
     ) {
         if opacity <= 0.01 {
             return;
         }
         let palette = self.palette();
+        let light = self.look.theme.tone == Tone::Light;
         let trimmed = text.trim();
         let w = rect.width();
         let h = rect.height();
         match phase {
             CapsulePhase::Listening => {
-                // 刚唤醒无文字且处于紧凑圆球态：居中柔和呼吸光环 + 3 根居中小声纹柱。
-                if trimmed.is_empty() && w < 72.0 {
-                    let cx = (rect.left + rect.right) * 0.5;
-                    let cy = (rect.top + rect.bottom) * 0.5;
-                    let pulse = 0.5 + 0.5 * (elapsed * 3.4).sin();
-                    canvas.fill_circle(
-                        Point::new(cx, cy),
-                        14.0 + pulse * 4.5,
-                        self.color(palette.accent_text, (0.09 + 0.09 * (1.0 - pulse)) * opacity),
-                    );
-                    let bar_w = 2.4;
-                    let bar_gap = 2.6;
-                    let total_w = 3.0 * bar_w + 2.0 * bar_gap;
-                    let start_x = cx - total_w * 0.5;
-                    for i in 0..3 {
-                        let level = self.levels[WAVE_BARS - 3 + i];
-                        let idle = 0.22 + 0.14 * (elapsed * 4.8 + i as f32 * 0.95).sin().abs();
-                        let bh = (5.0 + level.max(idle) * 12.0).clamp(5.0, 17.0);
-                        let x = start_x + i as f32 * (bar_w + bar_gap);
-                        canvas.fill_rounded_rect(
-                            Rect::new(x, cy - bh * 0.5, x + bar_w, cy + bh * 0.5),
-                            bar_w * 0.5,
-                            self.color(palette.accent_text, 0.92 * opacity),
-                        );
-                    }
+                // 同一组 5 柱悬浮球声纹从球心平滑滑移至左侧并略微收紧，全过程连续无跳变。
+                let stretch = ease_out_cubic(((w - CAPSULE_ORB_SIZE) / 56.0).clamp(0.0, 1.0));
+                let orb_area = CAPSULE_ORB_SIZE * orb::ORB_WAVE_AREA_RATIO;
+                let area = orb_area + (22.0 - orb_area) * stretch;
+                let wave_cx = (rect.left + w * 0.5) * (1.0 - stretch) + (rect.left + 25.0) * stretch;
+                let wave_cy = rect.top + CAPSULE_ORB_SIZE * 0.5;
+                let wave_color = if light {
+                    self.color(palette.accent, opacity)
+                } else {
+                    Color::new(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, opacity)
+                };
+                orb::ORB_WAVE_BARS.draw(
+                    canvas,
+                    self.dpi,
+                    Point::new(wave_cx - area * 0.5, wave_cy - area * 0.5),
+                    area,
+                    &self.orb_wave_display,
+                    wave_color,
+                );
+
+                // 容器展开出文本宽度后，文字伴随轻微水平滑入与软透明度出现。
+                let text_reveal = ease_out_cubic(((w - CAPSULE_ORB_SIZE - 16.0) / 58.0).clamp(0.0, 1.0));
+                if trimmed.is_empty() || text_reveal <= 0.01 {
                     return;
                 }
-
-                // 开口说话中：左侧 5 根声纹柱对齐首行，右侧单行或自动折行展示完整提问内容。
-                let bar_cy = rect.top + 24.0;
-                let bar_w = 2.4;
-                let bar_gap = 2.4;
-                let start_x = rect.left + 16.0;
-                for i in 0..5 {
-                    let level = self.levels[WAVE_BARS - 5 + i];
-                    let idle = 0.18 + 0.12 * (elapsed * 5.0 + i as f32 * 0.9).sin().abs();
-                    let bh = (4.5 + level.max(idle) * 13.5).clamp(4.5, 18.0);
-                    let x = start_x + i as f32 * (bar_w + bar_gap);
-                    canvas.fill_rounded_rect(
-                        Rect::new(x, bar_cy - bh * 0.5, x + bar_w, bar_cy + bh * 0.5),
-                        bar_w * 0.5,
-                        self.color(palette.accent_text, 0.92 * opacity),
-                    );
-                }
-
+                let text_dx = (1.0 - text_reveal) * 8.0;
+                let text_alpha = opacity * text_reveal;
                 let text_box = Rect::new(
                     rect.left + 46.0,
                     rect.top + 12.0,
@@ -2083,22 +2254,40 @@ impl<L: Clone> Answer<L> {
                 if text_box.width() <= 8.0 {
                     return;
                 }
-                if trimmed.is_empty() {
-                    paint::label(
-                        canvas,
-                        "正在聆听…",
-                        &paint::label_style(13.0, 500),
-                        Rect::new(text_box.left, rect.top, text_box.right, rect.bottom),
-                        self.color(palette.muted, 0.88 * opacity),
-                    );
-                } else if h <= CAPSULE_ORB_SIZE + 4.0 {
-                    paint::label(
-                        canvas,
-                        trimmed,
-                        &paint::label_style(13.5, 500),
-                        Rect::new(text_box.left, rect.top, text_box.right, rect.bottom),
-                        self.color(palette.fg, 0.95 * opacity),
-                    );
+
+                // 实时识别末尾新增文字做 200ms 软淡入，不生硬跳字。
+                let fresh_tint = apply_fresh_tint.then(|| {
+                    let (prefix_u16, at) = self.capsule_fresh?;
+                    let ms = now.saturating_duration_since(at).as_secs_f32() * 1000.0;
+                    if ms >= CAPSULE_TEXT_FADE_MS {
+                        return None;
+                    }
+                    let total_u16 = trimmed.encode_utf16().count() as u32;
+                    if prefix_u16 >= total_u16 {
+                        return None;
+                    }
+                    let t = ease_out_cubic((ms / CAPSULE_TEXT_FADE_MS).clamp(0.0, 1.0));
+                    Some(TextTint {
+                        utf16_start: prefix_u16,
+                        utf16_len: total_u16 - prefix_u16,
+                        color: self.color(palette.fg, 0.95 * text_alpha * (0.14 + 0.86 * t)),
+                    })
+                }).flatten();
+
+                if h <= CAPSULE_ORB_SIZE + 4.0 {
+                    let st = paint::label_style(13.5, 500);
+                    let clip = Rect::new(text_box.left, rect.top, text_box.right, rect.bottom);
+                    if let Some(layout) = canvas.text().layout(trimmed, &st, clip.width(), clip.height()) {
+                        canvas.save();
+                        canvas.clip_rect(clip);
+                        canvas.draw_text(
+                            &layout,
+                            Point::new(clip.left + text_dx, clip.top),
+                            self.color(palette.fg, 0.95 * text_alpha),
+                            fresh_tint,
+                        );
+                        canvas.restore();
+                    }
                 } else {
                     let wrap_style = style(13.5, 21.0, 500);
                     if let Some(layout) =
@@ -2107,44 +2296,236 @@ impl<L: Clone> Answer<L> {
                             .layout(trimmed, &wrap_style, text_box.width(), f32::MAX)
                     {
                         let m = canvas.text().metrics(&layout);
-                        let scroll_y = (m.height - text_box.height()).max(0.0);
+                        let max_scroll = (m.height - text_box.height()).max(0.0);
+                        let scroll_y = self.capsule_text_scroll.clamp(0.0, max_scroll);
                         canvas.save();
                         canvas.clip_rect(text_box);
                         canvas.draw_text(
                             &layout,
-                            Point::new(text_box.left, text_box.top - scroll_y),
-                            self.color(palette.fg, 0.95 * opacity),
-                            None,
+                            Point::new(text_box.left + text_dx, text_box.top - scroll_y),
+                            self.color(palette.fg, 0.95 * text_alpha),
+                            fresh_tint,
                         );
                         canvas.restore();
                     }
                 }
             }
             CapsulePhase::Thinking => {
-                // 方案 2：流体三点波浪律动 + 缓入缓出状态文案切换（无旋转圈、无底边横条）。
-                let cy = (rect.top + rect.bottom) * 0.5;
+                // 单一克制状态「深度思考中…」+ 方案 2 流体三点波浪律动，切入时轻柔上浮淡入。
+                let status_ease = ease_in_out_cubic(self.capsule_status_t.clamp(0.0, 1.0));
+                let dy = (1.0 - status_ease) * 5.0;
+                let a = opacity * status_ease;
+                let cy = (rect.top + rect.bottom) * 0.5 + dy;
                 self.draw_fluid_dots(
                     canvas,
                     Point::new(rect.left + 26.0, cy),
                     2.65,
                     3.8,
-                    self.color(palette.accent_text, 0.95 * opacity),
+                    self.color(palette.accent_text, 0.95 * a),
                     now,
                 );
                 let display = if trimmed.is_empty() {
-                    "正在思考…"
+                    CAPSULE_THINK_LABEL
                 } else {
                     trimmed
                 };
-                let status_ease = ease_in_out_cubic(self.capsule_status_t.clamp(0.0, 1.0));
-                let dy = (1.0 - status_ease) * 4.0;
                 paint::label(
                     canvas,
                     display,
                     &paint::label_style(13.0, 500),
                     Rect::new(rect.left + 48.0, rect.top + dy, rect.right - 16.0, rect.bottom + dy),
-                    self.color(palette.fg, 0.94 * status_ease * opacity),
+                    self.color(palette.fg, 0.94 * a),
                 );
+            }
+        }
+    }
+
+    /// 飞行形变起止端绘制与 `AssistantDock` 像素一致的单行停靠气泡内容，实现 0 跳变无缝交接。
+    fn draw_dock_bubble_contents<C: Canvas>(
+        &self,
+        canvas: &mut C,
+        rect: Rect,
+        title: &str,
+        streaming: bool,
+        error: bool,
+        opacity: f32,
+        dy: f32,
+        now: Instant,
+    ) {
+        if opacity <= 0.01 {
+            return;
+        }
+        let palette = self.palette();
+        let cy = (rect.top + rect.bottom) * 0.5 + dy;
+        let indicator = Point::new(rect.left + 17.5, cy);
+        if streaming {
+            self.draw_fluid_dots(
+                canvas,
+                Point::new(rect.left + 21.0, cy),
+                2.1,
+                2.6,
+                self.color(palette.accent_text, opacity),
+                now,
+            );
+        } else if error {
+            canvas.fill_circle(indicator, 3.5, self.color(palette.err, opacity));
+        } else {
+            canvas.fill_circle(indicator, 3.0, self.color(palette.subtle, 0.55 * opacity));
+        }
+        let label = if streaming {
+            CAPSULE_THINK_LABEL
+        } else if !title.trim().is_empty() {
+            title.trim()
+        } else {
+            "新对话"
+        };
+        let text_left = if streaming {
+            rect.left + 36.0
+        } else {
+            rect.left + 32.0
+        };
+        let right_limit = (rect.right - 16.0).max(text_left + 12.0);
+        paint::label(
+            canvas,
+            label,
+            &paint::label_style(12.5, 400),
+            Rect::new(text_left, rect.top + dy, right_limit, rect.bottom + dy),
+            self.color(palette.fg, 0.92 * opacity),
+        );
+    }
+
+    fn draw_card_contents<C: Canvas>(&self, canvas: &mut C, now: Instant, opacity: f32)
+    where
+        C::Text: TextEngine<Layout = L>,
+    {
+        if opacity <= 0.01 {
+            return;
+        }
+        let palette = self.palette();
+        if self.history_open {
+            let (back, new_btn, pin, close) = history_header_buttons();
+            self.icon_button(canvas, ID_HISTORY_BACK, &BACK_ICON, back, false, opacity);
+            let title = if self.history_items.is_empty() {
+                "历史记录".to_string()
+            } else {
+                format!("历史记录 · {}", self.history_items.len())
+            };
+            paint::label(
+                canvas,
+                &title,
+                &paint::label_style(13.5, 600),
+                Rect::new(back.right + 6.0, 0.0, new_btn.left - 8.0, HEADER),
+                self.color(palette.fg, 0.94 * opacity),
+            );
+            self.icon_button(canvas, ID_HISTORY_NEW, &PLUS_ICON, new_btn, false, opacity);
+            self.icon_button(canvas, ID_PIN, &PIN_ICON, pin, self.view.pinned, opacity);
+            self.icon_button(canvas, ID_CLOSE, &CLOSE_ICON, close, false, opacity);
+
+            canvas.fill_rounded_rect(
+                Rect::new(PAD_X, HEADER - 1.0, WIDTH - PAD_X, HEADER),
+                0.0,
+                self.color(palette.line, palette.line_alpha * 0.7 * opacity),
+            );
+
+            self.draw_history(canvas, opacity);
+            if opacity > 0.95 {
+                self.draw_tooltip(canvas);
+            }
+        } else {
+            let dot_pos = Point::new(PAD_X + 3.5, HEADER * 0.5);
+            let dot_color = if self.view.error.is_some() {
+                self.color(palette.err, opacity)
+            } else if self.view.streaming {
+                let pulse = 0.55
+                    + 0.45
+                        * ((now.saturating_duration_since(self.epoch).as_secs_f32() * 3.5).sin()
+                            * 0.5
+                            + 0.5);
+                self.color(palette.accent_text, pulse * opacity)
+            } else if !self.view.text.is_empty() {
+                self.color(palette.green, 0.92 * opacity)
+            } else {
+                self.color(palette.faint, 0.7 * opacity)
+            };
+            canvas.fill_circle(dot_pos, 3.5, dot_color);
+
+            let (history, fold, pin, close) = header_buttons(self.view.can_fold);
+            let right_edge = history
+                .or(fold)
+                .map(|r| r.left - 8.0)
+                .unwrap_or(pin.left - 8.0);
+            let title_style = paint::label_style(13.5, 600);
+            let badge_reserve = if self.view.has_screen
+                && self.view.vision_supported
+                && self.view.has_web
+                && self.view.web_supported
+            {
+                42.0
+            } else if (self.view.has_screen && self.view.vision_supported)
+                || (self.view.has_web && self.view.web_supported)
+            {
+                24.0
+            } else {
+                4.0
+            };
+            let title_left = PAD_X + 14.0;
+            let title_max_w = (right_edge - title_left - badge_reserve).max(60.0);
+            let title_w = canvas
+                .text()
+                .layout(&self.view.label, &title_style, title_max_w, HEADER)
+                .map(|l| canvas.text().metrics(&l).width)
+                .unwrap_or(48.0)
+                .min(title_max_w);
+            paint::label(
+                canvas,
+                &self.view.label,
+                &title_style,
+                Rect::new(title_left, 0.0, title_left + title_w + 4.0, HEADER),
+                self.color(palette.fg, 0.94 * opacity),
+            );
+
+            let mut badge_x = title_left + title_w + 8.0;
+            if self.view.has_screen && self.view.vision_supported {
+                self.draw_icon_sized(
+                    canvas,
+                    &SCREEN_ICON,
+                    Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
+                    12.5,
+                    self.color(palette.accent_text, 0.8 * opacity),
+                );
+                badge_x += 18.0;
+            }
+            if self.view.has_web && self.view.web_supported {
+                self.draw_icon_sized(
+                    canvas,
+                    &GLOBE_ICON,
+                    Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
+                    12.5,
+                    self.color(palette.accent_text, 0.8 * opacity),
+                );
+            }
+
+            if let Some(history) = history {
+                self.icon_button(canvas, ID_HISTORY, &HISTORY_ICON, history, false, opacity);
+            }
+            if let Some(fold) = fold {
+                self.icon_button(canvas, ID_FOLD, &FOLD_ICON, fold, false, opacity);
+            }
+            self.icon_button(canvas, ID_PIN, &PIN_ICON, pin, self.view.pinned, opacity);
+            self.icon_button(canvas, ID_CLOSE, &CLOSE_ICON, close, false, opacity);
+
+            if self.scroll.display_offset() > 1.0 {
+                canvas.fill_rounded_rect(
+                    Rect::new(PAD_X, HEADER - 1.0, WIDTH - PAD_X, HEADER),
+                    0.0,
+                    self.color(palette.line, palette.line_alpha * 0.7 * opacity),
+                );
+            }
+
+            self.draw_body(canvas, now, opacity);
+            self.draw_composer(canvas, opacity);
+            if opacity > 0.95 {
+                self.draw_tooltip(canvas);
             }
         }
     }
@@ -2170,6 +2551,7 @@ where
                 work,
                 focus,
                 motion,
+                dock_rect,
                 open_history,
             } => {
                 let from_capsule = self.visible && !self.exiting && self.capsule.is_some();
@@ -2183,13 +2565,18 @@ where
                     self.capsule = None;
                     None
                 };
+                self.capsule_outgoing = None;
+                self.capsule_fresh = None;
+                self.capsule_text_scroll = 0.0;
+                self.flight = None;
                 let first = !self.visible || self.exiting;
                 let switched = self.view.session_id != view.session_id;
+                let fade_now = (from_capsule && view.streaming && !view.text.is_empty()).then_some(cx.now);
                 self.view = view;
+                self.last_text_len = self.view.text.len();
                 self.copied = false;
                 self.copied_at = None;
                 self.exiting = false;
-                self.fold_morph = 1.0;
                 self.enter_motion = motion;
                 self.history_open = open_history;
                 if open_history {
@@ -2207,43 +2594,85 @@ where
                     self.area = Area::Field;
                 }
                 let mut sink = Vec::new();
-                self.refresh(cx.text, &mut sink);
+                self.refresh(cx.text, fade_now, &mut sink);
                 self.display_height = self.height;
                 self.sync_rects_for_height(self.height);
+                self.scroll.snap();
+                self.history_scroll.snap();
+
+                let scale = self.scale();
                 if let Some((old_bounds, old_geom, old_capsule)) = capsule_snapshot {
                     if work.width > 0 && work.height > 0 {
                         self.work = work;
                     }
-                    let scale = self.scale();
                     let old_vis_x = old_bounds.x + (CAPSULE_PAD_X * scale).round() as i32;
                     let old_vis_y = old_bounds.y + (CAPSULE_PAD_Y * scale).round() as i32;
+                    let from_px = PxRect::new(
+                        old_vis_x,
+                        old_vis_y,
+                        (old_geom.w * scale).round().max(1.0) as i32,
+                        (old_geom.h * scale).round().max(1.0) as i32,
+                    );
                     self.x = old_vis_x;
                     self.y = old_vis_y;
-                    let new_bounds = self.bounds();
-                    let ox = ((old_vis_x - new_bounds.x) as f32 / scale)
-                        .clamp(0.0, (WIDTH - old_geom.w).max(0.0));
-                    let oy = ((old_vis_y - new_bounds.y) as f32 / scale)
-                        .clamp(0.0, (self.height - old_geom.h).max(0.0));
-                    self.morph_from = Rect::new(ox, oy, ox + old_geom.w, oy + old_geom.h);
-                    self.morph_from_radius = old_geom.r;
-                    self.morph_from_label = old_capsule;
-                    self.morph = 0.0;
+                    let to_px = self.bounds();
+                    let extra_px = self
+                        .view
+                        .streaming
+                        .then(|| self.bounds_for_height(MAX_HEIGHT));
+                    let (stage_px, from_rect, to_rect) =
+                        compute_flight_stage(from_px, to_px, extra_px, scale);
+                    let (from_phase, from_text) = old_capsule
+                        .unwrap_or((CapsulePhase::Thinking, CAPSULE_THINK_LABEL.into()));
+                    self.flight = Some(FlightMorph {
+                        kind: FlightKind::CapsuleToCard {
+                            from_phase,
+                            from_text,
+                        },
+                        stage_px,
+                        from_rect,
+                        from_radius: old_geom.r,
+                        to_rect,
+                        to_radius: RADIUS,
+                        progress: 0.0,
+                        duration_ms: MORPH_MS,
+                    });
                 } else {
-                    self.morph_from_label = None;
-                    if first || motion != MotionKind::Appear {
+                    if first || motion != MotionKind::Appear || dock_rect.is_some() {
                         self.place(pointer, work);
                     }
-                    if motion != MotionKind::Appear {
-                        // 从停靠气泡展开：从靠近停靠侧的 212×38 胶囊缓入缓出舒展成完整卡片。
-                        self.morph_from = self.dock_pill_rect(motion);
-                        self.morph_from_radius = DOCK_PILL_RADIUS;
-                        self.morph = 0.0;
-                    } else {
-                        self.morph = 1.0;
+                    if let Some(origin_px) = dock_rect.or_else(|| {
+                        (motion != MotionKind::Appear).then(|| self.fallback_dock_pill_px(motion))
+                    }) {
+                        let to_px = self.bounds();
+                        let extra_px = self
+                            .view
+                            .streaming
+                            .then(|| self.bounds_for_height(MAX_HEIGHT));
+                        let (stage_px, from_rect, to_rect) =
+                            compute_flight_stage(origin_px, to_px, extra_px, scale);
+                        self.flight = Some(FlightMorph {
+                            kind: FlightKind::DockToCard {
+                                bubble_title: self.view.label.clone(),
+                                bubble_streaming: self.view.streaming,
+                                bubble_error: self.view.error.is_some(),
+                            },
+                            stage_px,
+                            from_rect,
+                            from_radius: DOCK_PILL_RADIUS,
+                            to_rect,
+                            to_radius: RADIUS,
+                            progress: 0.0,
+                            duration_ms: MORPH_MS,
+                        });
                     }
                 }
                 self.visible = true;
                 self.transition.show();
+                if self.flight.is_some() {
+                    // 物理飞行全程保持实感不透明度 1.0，交由飞行形变驱动一切位移与缩放。
+                    self.transition.advance(1.0);
+                }
                 ops.extend([
                     WindowOp::SetBounds(self.animated_bounds()),
                     WindowOp::SetInteractive(true),
@@ -2266,9 +2695,11 @@ where
                 self.capsule = Some((phase, text));
                 self.set_capsule_target(target, true);
                 self.capsule_status_t = 1.0;
-                self.morph = 1.0;
-                self.morph_from_label = None;
-                self.fold_morph = 1.0;
+                self.capsule_outgoing = None;
+                self.capsule_fresh = None;
+                self.capsule_text_scroll = 0.0;
+                self.orb_wave_display = [0.22, 0.26, 0.30, 0.26, 0.22];
+                self.flight = None;
                 self.exiting = false;
                 self.enter_motion = MotionKind::Appear;
                 self.history_open = false;
@@ -2288,24 +2719,54 @@ where
             }
             Command::UpdateCapsule { phase, text } => {
                 if let Some((prev_phase, prev_text)) = &mut self.capsule {
-                    let changed_status = *prev_phase != phase || *prev_text != text;
-                    *prev_phase = phase;
-                    *prev_text = text.clone();
-                    let next = Self::measure_capsule_target(cx.text, phase, &text);
-                    self.set_capsule_target(next, false);
-                    if phase == CapsulePhase::Thinking && changed_status {
-                        self.capsule_status_t = 0.0;
+                    let old_phase = *prev_phase;
+                    let old_text = prev_text.clone();
+                    let next_text = if phase == CapsulePhase::Thinking {
+                        if text.trim().is_empty() {
+                            CAPSULE_THINK_LABEL.to_string()
+                        } else {
+                            text
+                        }
+                    } else {
+                        text
+                    };
+                    let changed_phase = old_phase != phase;
+                    let changed_text = old_text != next_text;
+                    if !changed_phase && !changed_text {
+                        return Vec::new();
                     }
+                    if changed_phase {
+                        self.capsule_outgoing = Some((old_phase, old_text, 0.0));
+                        self.capsule_fresh = None;
+                        self.capsule_text_scroll = 0.0;
+                        if phase == CapsulePhase::Thinking {
+                            self.capsule_status_t = 0.0;
+                        }
+                    } else if phase == CapsulePhase::Listening {
+                        let old_t = old_text.trim();
+                        let new_t = next_text.trim();
+                        if new_t.len() > old_t.len() {
+                            let prefix = common_utf16_prefix_len(old_t, new_t);
+                            self.capsule_fresh = Some((prefix, cx.now));
+                        }
+                    }
+                    *prev_phase = phase;
+                    *prev_text = next_text.clone();
+                    let next = Self::measure_capsule_target(cx.text, phase, &next_text);
+                    self.set_capsule_target(next, false);
                     return vec![WindowOp::Redraw];
                 }
                 return Vec::new();
             }
             Command::Update(view) => {
+                let text_grew = view.text.len() > self.last_text_len;
+                let was_streaming = self.view.streaming;
+                let switched = view.session_id != self.view.session_id;
                 if view.text != self.view.text {
                     self.copied = false;
                     self.copied_at = None;
                 }
-                if view.session_id != self.view.session_id {
+                if switched {
                     self.earlier_open = false;
                     self.steps_open = false;
                     self.reasoning_open = false;
@@ -2315,7 +2776,17 @@ where
                     self.scroll = Scroll::default();
                     self.follow_bottom = true;
                 }
+                let fade_now = (!switched && text_grew && (view.streaming || was_streaming))
+                    .then_some(cx.now);
                 self.view = view;
+                self.last_text_len = self.view.text.len();
+                if self.visible {
+                    self.refresh(cx.text, fade_now, &mut ops);
+                    if switched {
+                        self.scroll.snap();
+                    }
+                }
+                return ops;
             }
             Command::SetHistory(items) => {
                 self.history_items = items;
@@ -2345,6 +2816,59 @@ where
                     self.field.set_text(&text);
                 }
             }
+            Command::FoldTo { target, motion } => {
+                self.voice = None;
+                self.hover = None;
+                self.pressed = None;
+                self.exiting = true;
+                self.exit_motion = motion;
+                if !self.visible {
+                    self.exiting = false;
+                    return vec![WindowOp::Action(AnswerAction::FoldLanded), WindowOp::Hide];
+                }
+                let scale = self.scale();
+                let (from_px, from_radius) = if let Some(prev_flight) = &self.flight {
+                    let (_, r) = prev_flight.current_rect();
+                    (prev_flight.current_screen_rect(scale), r)
+                } else if self.capsule.is_some() {
+                    let old_bounds = self.bounds_for_capsule();
+                    let geom = self.capsule_current_geom();
+                    let px = PxRect::new(
+                        old_bounds.x + (CAPSULE_PAD_X * scale).round() as i32,
+                        old_bounds.y + (CAPSULE_PAD_Y * scale).round() as i32,
+                        (geom.w * scale).round().max(1.0) as i32,
+                        (geom.h * scale).round().max(1.0) as i32,
+                    );
+                    (px, geom.r)
+                } else {
+                    (self.bounds_for_height(self.display_height), RADIUS)
+                };
+                self.capsule = None;
+                self.capsule_outgoing = None;
+                let (stage_px, from_rect, to_rect) =
+                    compute_flight_stage(from_px, target, None, scale);
+                self.flight = Some(FlightMorph {
+                    kind: FlightKind::CardToDock {
+                        bubble_title: self.view.label.clone(),
+                        bubble_streaming: self.view.streaming,
+                        bubble_error: self.view.error.is_some(),
+                    },
+                    stage_px,
+                    from_rect,
+                    from_radius,
+                    to_rect,
+                    to_radius: DOCK_PILL_RADIUS,
+                    progress: 0.0,
+                    duration_ms: FOLD_MORPH_MS,
+                });
+                self.transition.show();
+                self.transition.advance(1.0);
+                return vec![
+                    WindowOp::SetInteractive(false),
+                    WindowOp::SetBounds(stage_px),
+                    WindowOp::Redraw,
+                ];
+            }
             Command::Hide(motion) => {
                 self.voice = None;
                 self.hover = None;
@@ -2352,25 +2876,23 @@ where
                 self.exiting = true;
                 self.exit_motion = motion;
                 if self.visible && self.capsule.is_none() && motion != MotionKind::Appear {
-                    // 挂起折叠：用 360ms 缓入缓出把完整卡片平滑缩成停靠胶囊并向侧边滑去。
-                    self.fold_morph = 0.0;
-                    return vec![WindowOp::SetInteractive(false), WindowOp::Redraw];
+                    let target = self.fallback_dock_pill_px(motion);
+                    return self.apply(Command::FoldTo { target, motion }, cx);
                 }
-                self.fold_morph = 1.0;
+                self.flight = None;
                 return if self.transition.hide() {
                     vec![WindowOp::SetInteractive(false), WindowOp::Redraw]
                 } else {
                     self.visible = false;
                     self.exiting = false;
                     self.capsule = None;
-                    self.morph = 1.0;
-                    self.morph_from_label = None;
+                    self.capsule_outgoing = None;
                     vec![WindowOp::Hide]
                 };
             }
         }
         if self.visible {
-            self.refresh(cx.text, &mut ops);
+            self.refresh(cx.text, None, &mut ops);
         }
         ops
     }
@@ -2443,7 +2965,7 @@ where
                 }
             }
         }
-        self.refresh(cx.text, &mut ops);
+        self.refresh(cx.text, None, &mut ops);
         ops
     }
 
@@ -2459,7 +2981,7 @@ where
                 Key::Escape if self.history_open && (!self.view.is_blank || !self.view.text.is_empty()) => {
                     self.history_open = false;
                     self.hover = None;
-                    self.refresh(cx.text, &mut ops);
+                    self.refresh(cx.text, None, &mut ops);
                     return ops;
                 }
                 Key::Escape => {
@@ -2474,7 +2996,7 @@ where
                 }
                 Key::Letter('A') if modifiers.command && !self.history_open && self.area == Area::Body => {
                     self.rich.select_all();
-                    self.refresh(cx.text, &mut ops);
+                    self.refresh(cx.text, None, &mut ops);
                     return ops;
                 }
                 Key::PageUp | Key::PageDown => {
@@ -2511,7 +3033,7 @@ where
             FieldEvent::Copy(text) => ops.push(WindowOp::Action(AnswerAction::Copy(text))),
             FieldEvent::Paste => ops.push(WindowOp::Action(AnswerAction::Paste)),
         }
-        self.refresh(cx.text, &mut ops);
+        self.refresh(cx.text, None, &mut ops);
         ops
     }
 
@@ -2551,7 +3073,7 @@ where
                 self.dpi = dpi;
                 self.x = suggested.x;
                 self.y = suggested.y;
-                self.relayout(cx.text);
+                self.relayout(cx.text, None);
                 self.display_height = self.height;
                 self.sync_rects_for_height(self.height);
                 vec![WindowOp::SetBounds(self.animated_bounds()), WindowOp::Redraw]
@@ -2578,22 +3100,63 @@ where
         if self.capsule_status_t < 1.0 {
             self.capsule_status_t = (self.capsule_status_t + dt * 1000.0 / CAPSULE_STATUS_MS).min(1.0);
         }
-        if self.morph < 1.0 {
-            self.morph = (self.morph + dt * 1000.0 / MORPH_MS).min(1.0);
-            if self.morph >= 1.0 {
-                self.morph_from_label = None;
+        if let Some((_, _, progress)) = &mut self.capsule_outgoing {
+            *progress = (*progress + dt * 1000.0 / CAPSULE_OUTGOING_MS).min(1.0);
+            if *progress >= 1.0 {
+                self.capsule_outgoing = None;
             }
         }
-        if self.is_folding_to_dock() {
-            self.fold_morph = (self.fold_morph + dt * 1000.0 / FOLD_MORPH_MS).min(1.0);
-            if self.fold_morph >= 1.0 {
-                self.visible = false;
-                self.exiting = false;
-                self.capsule = None;
-                self.morph = 1.0;
-                self.morph_from_label = None;
-                self.transition = Transition::new(false);
-                return vec![WindowOp::Hide];
+        if let Some((phase, text)) = &self.capsule {
+            // 1:1 复刻悬浮球 5 柱声纹平滑响应（0.070s 时间常数），无声时保持轻微有机呼吸。
+            let elapsed = cx.now.saturating_duration_since(self.epoch).as_secs_f32();
+            let k = 1.0 - (-dt.clamp(0.0, 0.1) / CAPSULE_WAVE_SMOOTH_S).exp();
+            for i in 0..5 {
+                let sample = self.levels[WAVE_BARS - 5 + i];
+                let idle = 0.20 + 0.12 * (elapsed * 4.4 + i as f32 * 0.85).sin().abs();
+                let target = sample.max(idle).clamp(0.0, 1.0);
+                self.orb_wave_display[i] += (target - self.orb_wave_display[i]) * k;
+            }
+            if *phase == CapsulePhase::Listening {
+                let (rect, _) = self.capsule_rect();
+                if rect.height() > CAPSULE_ORB_SIZE + 4.0 {
+                    let text_box_w = (rect.width() - 62.0).max(40.0);
+                    let text_box_h = (rect.height() - 24.0).max(20.0);
+                    let wrap_style = style(13.5, 21.0, 500);
+                    let target_scroll = cx
+                        .text
+                        .layout(text.trim(), &wrap_style, text_box_w, f32::MAX)
+                        .map(|l| (cx.text.metrics(&l).height - text_box_h).max(0.0))
+                        .unwrap_or(0.0);
+                    let (next_s, _) = approach(self.capsule_text_scroll, target_scroll, dt, 16.0, 0.25);
+                    self.capsule_text_scroll = next_s;
+                } else {
+                    self.capsule_text_scroll = 0.0;
+                }
+            }
+        }
+        if self.capsule_fresh.is_some_and(|(_, at)| {
+            cx.now.saturating_duration_since(at).as_secs_f32() * 1000.0 >= CAPSULE_TEXT_FADE_MS
+        }) {
+            self.capsule_fresh = None;
+        }
+
+        // 平滑惯性滚动：正文与历史列表的显示偏移均按指数阻尼追随目标偏移。
+        self.scroll.tick(dt);
+        self.history_scroll.tick(dt);
+
+        if let Some(flight) = &mut self.flight {
+            flight.progress = (flight.progress + dt * 1000.0 / flight.duration_ms).min(1.0);
+            if flight.progress >= 1.0 {
+                let was_fold = flight.is_fold();
+                self.flight = None;
+                if was_fold {
+                    self.visible = false;
+                    self.exiting = false;
+                    self.capsule = None;
+                    self.transition = Transition::new(false);
+                    return vec![WindowOp::Action(AnswerAction::FoldLanded), WindowOp::Hide];
+                }
+                return vec![WindowOp::SetBounds(self.bounds()), WindowOp::Redraw];
             }
         }
         if let Some(at) = self.copied_at {
@@ -2614,8 +3177,7 @@ where
             self.visible = false;
             self.exiting = false;
             self.capsule = None;
-            self.morph = 1.0;
-            self.morph_from_label = None;
+            self.capsule_outgoing = None;
             ops.push(WindowOp::Hide);
             return ops;
         }
@@ -2628,28 +3190,33 @@ where
         });
         let height_animating =
             self.capsule.is_none() && !self.is_folding_to_dock() && (self.display_height - self.height).abs() > 0.5;
-        let morphing = self.morph < 0.999 || self.capsule_t < 0.999 || self.capsule_status_t < 0.999;
-        let folding = self.is_folding_to_dock() && self.fold_morph < 0.999;
+        let capsule_animating = self.capsule_t < 0.999
+            || self.capsule_status_t < 0.999
+            || self.capsule_outgoing.is_some()
+            || self.capsule_text_fading(now);
+        let scroll_animating = self.scroll.is_animating() || self.history_scroll.is_animating();
+        let text_fading = self.rich.is_fading(now);
         self.transition.is_animating()
-            || folding
+            || self.flight.is_some()
             || (self.visible
                 && (self.capsule.is_some()
-                    || morphing
+                    || capsule_animating
+                    || scroll_animating
+                    || text_fading
                     || self.view.streaming
                     || copied_active
                     || height_animating))
     }
     fn is_static_transition(&self) -> bool {
-        self.exiting && !self.is_folding_to_dock() && self.capsule.is_none() && self.morph >= 0.999
+        self.exiting && self.flight.is_none() && self.capsule.is_none()
     }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if cx.dpi != 0 {
             self.dpi = cx.dpi;
         }
-        let alpha = if self.is_folding_to_dock() {
-            // 挂起折叠前半段保持实感缩小，尾段柔和融出与停靠气泡接力。
-            let fade_t = ((self.fold_morph - 0.58) / 0.42).clamp(0.0, 1.0);
-            1.0 - ease_in_out_cubic(fade_t)
+        let alpha = if self.flight.is_some() {
+            // 物理形变飞行全程实感不透明，禁止半途假淡出。
+            1.0
         } else {
             self.transition.visual()
         };
@@ -2665,195 +3232,142 @@ where
             return;
         }
         let palette = self.palette();
-        let h = self.display_height;
-        let folding = self.is_folding_to_dock();
-        let morphing = self.morph < 0.999 || folding;
-        let (panel, radius) = if folding {
-            let m = ease_in_out_cubic(self.fold_morph.clamp(0.0, 1.0));
-            let target = self.dock_pill_rect(self.exit_motion);
-            let lerp = |a: f32, b: f32| a + (b - a) * m;
-            (
-                Rect::new(
-                    lerp(0.0, target.left),
-                    lerp(0.0, target.top),
-                    lerp(WIDTH, target.right),
-                    lerp(h, target.bottom),
-                ),
-                lerp(RADIUS, DOCK_PILL_RADIUS),
-            )
-        } else if self.morph < 0.999 {
-            let m = ease_in_out_cubic(self.morph.clamp(0.0, 1.0));
-            let lerp = |a: f32, b: f32| a + (b - a) * m;
-            (
-                Rect::new(
-                    lerp(self.morph_from.left, 0.0),
-                    lerp(self.morph_from.top, 0.0),
-                    lerp(self.morph_from.right, WIDTH),
-                    lerp(self.morph_from.bottom, h),
-                ),
-                lerp(self.morph_from_radius, RADIUS),
-            )
-        } else {
-            (Rect::new(0.0, 0.0, WIDTH, h), RADIUS)
-        };
+        let light = self.look.theme.tone == Tone::Light;
 
-        canvas.fill_rounded_rect(panel, radius, self.color(palette.panel, palette.panel_alpha));
-        canvas.stroke_rounded_rect(
-            Rect::new(panel.left + 0.5, panel.top + 0.5, panel.right - 0.5, panel.bottom - 0.5),
-            (radius - 0.5).max(0.0),
-            self.color(palette.border, palette.border_alpha),
-            Stroke::plain(1.0),
-        );
-        if morphing {
+        if let Some(flight) = &self.flight {
+            let (panel, radius) = flight.current_rect();
+            let m = ease_in_out_cubic(flight.progress.clamp(0.0, 1.0));
+            // 起止阴影平滑过渡：与挂起气泡阴影 1:1 匹配，与落定卡片无缝衔接不突跳。
+            let shadow_alpha = if flight.is_fold() {
+                ease_in_out_cubic((m / 0.55).clamp(0.0, 1.0))
+            } else {
+                1.0 - ease_in_out_cubic(((m - 0.45) / 0.55).clamp(0.0, 1.0))
+            };
+            if shadow_alpha > 0.01 {
+                paint::soft_rounded_shadow(canvas, panel, radius, light, shadow_alpha, 0.0);
+            }
+            canvas.fill_rounded_rect(panel, radius, self.color(palette.panel, palette.panel_alpha));
+            canvas.stroke_rounded_rect(
+                Rect::new(panel.left + 0.5, panel.top + 0.5, panel.right - 0.5, panel.bottom - 0.5),
+                (radius - 0.5).max(0.0),
+                self.color(palette.border, palette.border_alpha),
+                Stroke::plain(1.0),
+            );
+
             canvas.save();
             canvas.clip_rect(panel);
-            // 胶囊 → 卡片形变前段：旧胶囊内容平滑淡出，与新卡片自然衔接。
-            if !folding && self.morph < 0.42 {
-                if let Some((phase, text)) = &self.morph_from_label {
-                    let out_alpha = 1.0 - ease_in_out_cubic((self.morph / 0.42).clamp(0.0, 1.0));
-                    let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
-                    self.draw_capsule_contents(canvas, panel, *phase, text, out_alpha, now, elapsed);
+            match &flight.kind {
+                FlightKind::CapsuleToCard {
+                    from_phase,
+                    from_text,
+                } => {
+                    let out_p = (m / 0.36).clamp(0.0, 1.0);
+                    let out_alpha = 1.0 - ease_in_out_cubic(out_p);
+                    if out_alpha > 0.01 {
+                        let shifted = moved(panel, 0.0, -4.0 * out_p);
+                        self.draw_capsule_contents(
+                            canvas, shifted, *from_phase, from_text, out_alpha, false, now,
+                        );
+                    }
+                    let in_p = ((m - 0.16) / 0.74).clamp(0.0, 1.0);
+                    let in_alpha = ease_out_cubic(in_p);
+                    if in_alpha > 0.01 {
+                        let in_dy = (1.0 - in_alpha) * 10.0;
+                        canvas.save();
+                        canvas.concat_transform(Transform {
+                            scale: 1.0,
+                            dx: panel.left,
+                            dy: panel.top + in_dy,
+                        });
+                        self.draw_card_contents(canvas, now, in_alpha);
+                        canvas.restore();
+                    }
+                }
+                FlightKind::DockToCard {
+                    bubble_title,
+                    bubble_streaming,
+                    bubble_error,
+                } => {
+                    let out_p = (m / 0.36).clamp(0.0, 1.0);
+                    let out_alpha = 1.0 - ease_in_out_cubic(out_p);
+                    if out_alpha > 0.01 {
+                        self.draw_dock_bubble_contents(
+                            canvas,
+                            panel,
+                            bubble_title,
+                            *bubble_streaming,
+                            *bubble_error,
+                            out_alpha,
+                            -4.0 * out_p,
+                            now,
+                        );
+                    }
+                    let in_p = ((m - 0.16) / 0.74).clamp(0.0, 1.0);
+                    let in_alpha = ease_out_cubic(in_p);
+                    if in_alpha > 0.01 {
+                        let in_dy = (1.0 - in_alpha) * 10.0;
+                        canvas.save();
+                        canvas.concat_transform(Transform {
+                            scale: 1.0,
+                            dx: panel.left,
+                            dy: panel.top + in_dy,
+                        });
+                        self.draw_card_contents(canvas, now, in_alpha);
+                        canvas.restore();
+                    }
+                }
+                FlightKind::CardToDock {
+                    bubble_title,
+                    bubble_streaming,
+                    bubble_error,
+                } => {
+                    let out_p = (m / 0.42).clamp(0.0, 1.0);
+                    let card_alpha = 1.0 - ease_in_out_cubic(out_p);
+                    if card_alpha > 0.01 {
+                        let out_dy = -6.0 * ease_in_out_cubic(out_p);
+                        canvas.save();
+                        canvas.concat_transform(Transform {
+                            scale: 1.0,
+                            dx: panel.left,
+                            dy: panel.top + out_dy,
+                        });
+                        self.draw_card_contents(canvas, now, card_alpha);
+                        canvas.restore();
+                    }
+                    let in_p = ((m - 0.38) / 0.56).clamp(0.0, 1.0);
+                    let bubble_alpha = ease_out_cubic(in_p);
+                    if bubble_alpha > 0.01 {
+                        let in_dy = (1.0 - bubble_alpha) * 4.0;
+                        self.draw_dock_bubble_contents(
+                            canvas,
+                            panel,
+                            bubble_title,
+                            *bubble_streaming,
+                            *bubble_error,
+                            bubble_alpha,
+                            in_dy,
+                            now,
+                        );
+                    }
                 }
             }
-        }
-        // 挂起收缩尾段或刚从胶囊展开的前段，跳过大卡片内文以保持视觉清透。
-        let show_card_body = if folding {
-            self.fold_morph < 0.55
-        } else if self.morph < 0.999 {
-            self.morph >= 0.22
-        } else {
-            true
-        };
-        if !show_card_body {
-            if morphing {
-                canvas.restore();
-            }
+            canvas.restore();
             return;
         }
 
-        if self.history_open {
-            let (back, new_btn, pin, close) = history_header_buttons();
-            self.icon_button(canvas, ID_HISTORY_BACK, &BACK_ICON, back, false);
-            let title = if self.history_items.is_empty() {
-                "历史记录".to_string()
-            } else {
-                format!("历史记录 · {}", self.history_items.len())
-            };
-            paint::label(
-                canvas,
-                &title,
-                &paint::label_style(13.5, 600),
-                Rect::new(back.right + 6.0, 0.0, new_btn.left - 8.0, HEADER),
-                self.color(palette.fg, 0.94),
-            );
-            self.icon_button(canvas, ID_HISTORY_NEW, &PLUS_ICON, new_btn, false);
-            self.icon_button(canvas, ID_PIN, &PIN_ICON, pin, self.view.pinned);
-            self.icon_button(canvas, ID_CLOSE, &CLOSE_ICON, close, false);
-
-            // 极轻细线分隔顶栏与历史滚动列表。
-            canvas.fill_rounded_rect(
-                Rect::new(PAD_X, HEADER - 1.0, WIDTH - PAD_X, HEADER),
-                0.0,
-                self.color(palette.line, palette.line_alpha * 0.7),
-            );
-
-            self.draw_history(canvas);
-            self.draw_tooltip(canvas);
-        } else {
-            // 顶部状态点 + 简洁标题 + 激活上下文小图标 + 纯图标操作区。
-            let dot_pos = Point::new(PAD_X + 3.5, HEADER * 0.5);
-            let dot_color = if self.view.error.is_some() {
-                self.color(palette.err, 1.0)
-            } else if self.view.streaming {
-                let pulse = 0.55 + 0.45 * ((now.saturating_duration_since(self.epoch).as_secs_f32() * 3.5).sin() * 0.5 + 0.5);
-                self.color(palette.accent_text, pulse)
-            } else if !self.view.text.is_empty() {
-                self.color(palette.green, 0.92)
-            } else {
-                self.color(palette.faint, 0.7)
-            };
-            canvas.fill_circle(dot_pos, 3.5, dot_color);
-
-            let (history, fold, pin, close) = header_buttons(self.view.can_fold);
-            let right_edge = history
-                .or(fold)
-                .map(|r| r.left - 8.0)
-                .unwrap_or(pin.left - 8.0);
-            let title_style = paint::label_style(13.5, 600);
-            let badge_reserve = if self.view.has_screen && self.view.vision_supported && self.view.has_web && self.view.web_supported {
-                42.0
-            } else if (self.view.has_screen && self.view.vision_supported) || (self.view.has_web && self.view.web_supported) {
-                24.0
-            } else {
-                4.0
-            };
-            let title_left = PAD_X + 14.0;
-            let title_max_w = (right_edge - title_left - badge_reserve).max(60.0);
-            let title_w = canvas
-                .text()
-                .layout(&self.view.label, &title_style, title_max_w, HEADER)
-                .map(|l| canvas.text().metrics(&l).width)
-                .unwrap_or(48.0)
-                .min(title_max_w);
-            paint::label(
-                canvas,
-                &self.view.label,
-                &title_style,
-                Rect::new(title_left, 0.0, title_left + title_w + 4.0, HEADER),
-                self.color(palette.fg, 0.94),
-            );
-
-            // 标题右侧紧凑纯图标提示（已开启看屏 / 联网）。
-            let mut badge_x = title_left + title_w + 8.0;
-            if self.view.has_screen && self.view.vision_supported {
-                self.draw_icon_sized(
-                    canvas,
-                    &SCREEN_ICON,
-                    Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
-                    12.5,
-                    self.color(palette.accent_text, 0.8),
-                );
-                badge_x += 18.0;
-            }
-            if self.view.has_web && self.view.web_supported {
-                self.draw_icon_sized(
-                    canvas,
-                    &GLOBE_ICON,
-                    Rect::new(badge_x, 0.0, badge_x + 15.0, HEADER),
-                    12.5,
-                    self.color(palette.accent_text, 0.8),
-                );
-            }
-
-            if let Some(history) = history {
-                self.icon_button(canvas, ID_HISTORY, &HISTORY_ICON, history, false);
-            }
-            if let Some(fold) = fold {
-                self.icon_button(canvas, ID_FOLD, &FOLD_ICON, fold, false);
-            }
-            self.icon_button(canvas, ID_PIN, &PIN_ICON, pin, self.view.pinned);
-            self.icon_button(canvas, ID_CLOSE, &CLOSE_ICON, close, false);
-
-            if self.scroll.offset() > 1.0 {
-                canvas.fill_rounded_rect(
-                    Rect::new(PAD_X, HEADER - 1.0, WIDTH - PAD_X, HEADER),
-                    0.0,
-                    self.color(palette.line, palette.line_alpha * 0.7),
-                );
-            }
-
-            self.draw_body(canvas, now);
-            self.draw_composer(canvas);
-            self.draw_tooltip(canvas);
-        }
-
-        if morphing {
-            canvas.restore();
-        }
+        let panel = Rect::new(0.0, 0.0, WIDTH, self.display_height);
+        canvas.fill_rounded_rect(panel, RADIUS, self.color(palette.panel, palette.panel_alpha));
+        canvas.stroke_rounded_rect(
+            Rect::new(panel.left + 0.5, panel.top + 0.5, panel.right - 0.5, panel.bottom - 0.5),
+            (RADIUS - 0.5).max(0.0),
+            self.color(palette.border, palette.border_alpha),
+            Stroke::plain(1.0),
+        );
+        self.draw_card_contents(canvas, now, 1.0);
     }
     fn hit(&self) -> HitMap {
         let mut map = HitMap::new(self.dpi);
-        if !self.visible {
+        if !self.visible || self.flight.is_some() {
             return map;
         }
         if self.capsule.is_some() {
@@ -2869,7 +3383,7 @@ where
             map.push(ID_HISTORY_NEW, new_btn, HitKind::Button);
             map.push(ID_PIN, pin, HitKind::Button);
             map.push(ID_CLOSE, close, HitKind::Button);
-            let origin_y = self.body.top - self.history_scroll.offset();
+            let origin_y = self.body.top - self.history_scroll.display_offset();
             let mut added = 0usize;
             for idx in 0..self.history_items.len() {
                 if added >= MAX_HISTORY_VISIBLE_HITS {
@@ -2933,6 +3447,10 @@ where
     fn glass(&self) -> Vec<Shape> {
         if self.look.profile != Profile::Css || self.look.glass.is_none() || !self.visible {
             return Vec::new();
+        }
+        if let Some(flight) = &self.flight {
+            let (rect, radius) = flight.current_rect();
+            return vec![Shape::RoundedRect { rect, radius }];
         }
         if self.capsule.is_some() {
             let (rect, radius) = self.capsule_rect();
@@ -3002,6 +3520,7 @@ mod tests {
                 work: WORK,
                 focus: true,
                 motion: MotionKind::Appear,
+                dock_rect: None,
                 open_history: false,
             },
             &cx(&FakeText),
@@ -3110,6 +3629,7 @@ mod tests {
                 work: WORK,
                 focus: true,
                 motion: MotionKind::Appear,
+                dock_rect: None,
                 open_history: false,
             },
             &cx(&FakeText),
@@ -3171,8 +3691,9 @@ mod tests {
     }
 
     #[test]
-    fn right_dock_enter_and_fold_animate_horizontally() {
+    fn dock_expand_and_fold_fly_between_exact_pill_and_card_rects() {
         let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        let dock_pill = PxRect::new(1678, 420, 212, 38);
         model.apply(
             Command::Show {
                 view: view("内容"),
@@ -3180,24 +3701,67 @@ mod tests {
                 work: WORK,
                 focus: true,
                 motion: MotionKind::RightDock,
+                dock_rect: Some(dock_pill),
                 open_history: false,
             },
             &cx(&FakeText),
         );
-        // 入场首帧从右侧偏移滑入。
-        let start = model.animated_bounds();
-        assert!(start.x > 900);
-        model.transition.advance(1.0);
-        assert_eq!(model.animated_bounds().x, 900);
+        // 展开起点严格对齐来源停靠气泡像素坐标，且飞行全程 alpha = 1.0。
+        let start_screen = model.flight.as_ref().unwrap().current_screen_rect(1.0);
+        assert_eq!(start_screen, dock_pill);
+        let stage = model.animated_bounds();
+        assert_eq!(model.prepare_frame(&cx(&FakeText)).unwrap().alpha, 1.0);
 
-        // 挂起到右侧气泡时启动 360ms 缓入缓出收缩并向右滑出。
-        model.apply(Command::Hide(MotionKind::RightDock), &cx(&FakeText));
-        assert_eq!(model.fold_morph, 0.0);
-        model.on_frame(0.18, &cx(&FakeText));
-        assert!(model.animated_bounds().x > 900);
+        model.on_frame(0.20, &cx(&FakeText));
+        // 飞行中舞台窗口尺寸锁定不变，防止重建 SwapChain。
+        assert_eq!(model.animated_bounds(), stage);
+        let landing_ops = model.on_frame(0.25, &cx(&FakeText));
+        assert!(model.flight.is_none());
+        assert_eq!(bounds(&landing_ops), Some(model.bounds()));
+
+        // 挂起到具体目标气泡槽位：从当前卡片飞到目标像素矩形，落位时发出 FoldLanded + Hide。
+        let target_pill = PxRect::new(1678, 466, 212, 38);
+        model.apply(
+            Command::FoldTo {
+                target: target_pill,
+                motion: MotionKind::RightDock,
+            },
+            &cx(&FakeText),
+        );
+        assert!(model.is_folding_to_dock());
+        assert_eq!(model.prepare_frame(&cx(&FakeText)).unwrap().alpha, 1.0);
+        let mid_ops = model.on_frame(0.18, &cx(&FakeText));
+        assert!(mid_ops.contains(&WindowOp::Redraw));
         assert!(model.visible);
-        model.on_frame(0.25, &cx(&FakeText));
+        let mid_rect = model.flight.as_ref().unwrap().current_screen_rect(1.0);
+        assert!(mid_rect.x > 900 && mid_rect.x < target_pill.x);
+
+        let end_ops = model.on_frame(0.25, &cx(&FakeText));
         assert!(!model.visible);
+        assert!(end_ops.contains(&WindowOp::Action(AnswerAction::FoldLanded)));
+        assert!(end_ops.contains(&WindowOp::Hide));
+    }
+
+    #[test]
+    fn smooth_scroll_interpolates_display_offset_toward_target() {
+        let (mut model, _) = shown(&"很长的段落内容。\n\n".repeat(40), (100, 100));
+        assert!(model.scroll.overflows());
+        assert_eq!(model.scroll.display_offset(), 0.0);
+
+        model.wheel(Point::new(PAD_X + 10.0, HEADER + 20.0), -3.0, &cx(&FakeText));
+        let target = model.scroll.offset();
+        assert!(target > 20.0);
+        // 滚轮瞬间显示偏移尚未跳变，由帧循环平滑追随。
+        assert_eq!(model.scroll.display_offset(), 0.0);
+        assert!(OverlayModel::<FakeText>::wants_frames(&model, Instant::now()));
+
+        model.on_frame(0.016, &cx(&FakeText));
+        let mid = model.scroll.display_offset();
+        assert!(mid > 0.0 && mid < target);
+        for _ in 0..40 {
+            model.on_frame(0.016, &cx(&FakeText));
+        }
+        assert!((model.scroll.display_offset() - target).abs() < 0.3);
     }
 
     #[test]
@@ -3213,6 +3777,7 @@ mod tests {
                 work: WORK,
                 focus: true,
                 motion: MotionKind::Appear,
+                dock_rect: None,
                 open_history: false,
             },
             &cx(&FakeText),
@@ -3293,6 +3858,7 @@ mod tests {
                 work: WORK,
                 focus: true,
                 motion: MotionKind::Appear,
+                dock_rect: None,
                 open_history: false,
             },
             &cx(&FakeText),
@@ -3385,12 +3951,13 @@ mod tests {
                 work: WORK,
                 focus: true,
                 motion: MotionKind::Appear,
+                dock_rect: None,
                 open_history: false,
             },
             &cx(&FakeText),
         );
         assert!(model.capsule.is_none());
-        assert_eq!(model.morph, 0.0);
+        assert!(model.flight.is_some());
         assert!(!OverlayModel::<FakeText>::is_static_transition(&model));
         let t0 = cx(&FakeText);
         model.on_frame(0.016, &t0);
@@ -3401,7 +3968,7 @@ mod tests {
             text: &FakeText,
         };
         model.on_frame(0.45, &later);
-        assert_eq!(model.morph, 1.0);
+        assert!(model.flight.is_none());
         model.apply(Command::Hide(MotionKind::Appear), &later);
         assert!(OverlayModel::<FakeText>::is_static_transition(&model));
     }
@@ -3428,6 +3995,7 @@ mod tests {
                 work: WORK,
                 focus: true,
                 motion: MotionKind::Appear,
+                dock_rect: None,
                 open_history: false,
             },
             &cx(&FakeText),

@@ -14,7 +14,8 @@ const DEFAULT_SIZE: i32 = 64;
 const ICON_RATIO: f32 = 0.43;
 /// 麦克风图标的路径四周留白较多，略放大以接近其他图标的视觉尺寸。
 const MIC_RATIO: f32 = 0.46;
-const WAVE_AREA_RATIO: f32 = 0.54;
+pub(crate) const ORB_WAVE_AREA_RATIO: f32 = 0.54;
+const WAVE_AREA_RATIO: f32 = ORB_WAVE_AREA_RATIO;
 const WAVE_AREA_RATIO_HOVER: f32 = 0.594;
 const SPINNER_STEP_DEG: f32 = 6.0; // 60fps 下约 0.9s 一圈
 /// 相位颜色过渡时长（非高亮 ↔ 高亮不跳变）。
@@ -341,12 +342,13 @@ pub fn orb_wave_levels(level: f32, peaks: &[f32]) -> [f32; ORB_WAVE_BAR_COUNT] {
     levels_out
 }
 
-const WAVE_BARS: LevelBars = LevelBars {
+pub(crate) const ORB_WAVE_BARS: LevelBars = LevelBars {
     bar_ratio: 0.1,
     gap_ratio: 0.08,
     heights: &ORB_WAVE_BAR_HEIGHTS,
     min_scale: ORB_WAVE_BAR_MIN_SCALE,
 };
+const WAVE_BARS: LevelBars = ORB_WAVE_BARS;
 
 /// 悬浮球交给主应用的动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2,12 +2,17 @@
 //!
 //! 只负责内容坐标里的排版、命中、选区和绘制；滚动、裁剪和放在窗口哪里由使用方决定
 //! （坐标都相对内容左上角）。每块的排版结果按块内容缓存，流式回答只重排变了的块。
+use crate::anim::ease_out_cubic;
 use crate::canvas::{
     Canvas, FontFamily, ParagraphAlign, TextAlign, TextEngine, TextRun, TextStyle, TextTint,
     UniformLineSpacing,
 };
 use crate::geom::{Color, Point, Rect, Stroke};
 use crate::markdown::{self, Block, BlockKind, Inline};
+use std::time::Instant;
+
+/// 流式新增文字柔和淡入时长（毫秒）。
+const FRESH_FADE_MS: f32 = 220.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RichTheme {
@@ -85,6 +90,14 @@ struct Laid<L> {
     decor: Vec<Decor<L>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FreshTail {
+    block: usize,
+    piece: usize,
+    utf16_start: u32,
+    started: Instant,
+}
+
 pub struct RichText<L> {
     source: String,
     blocks: Vec<Block>,
@@ -95,6 +108,8 @@ pub struct RichText<L> {
     focus: Option<TextPos>,
     /// 按下后是否拖动过：没拖动的单击才算点链接。
     dragged: bool,
+    /// 流式输出新增文字的尾部淡入范围，让新出现的字柔和浮现而非硬闪。
+    fresh: Option<FreshTail>,
 }
 
 impl<L: Clone> Default for RichText<L> {
@@ -108,6 +123,7 @@ impl<L: Clone> Default for RichText<L> {
             anchor: None,
             focus: None,
             dragged: false,
+            fresh: None,
         }
     }
 }
@@ -510,16 +526,54 @@ impl<L: Clone> RichText<L> {
     }
     /// 换内容；与当前相同时不做任何事。选区超出新内容时收紧到末尾。
     pub fn set_markdown(&mut self, text: &str) {
+        self.set_markdown_at(text, None);
+    }
+
+    /// 换内容并在流式追加时记录新增尾部淡入起点（传入 `Some(now)` 启用柔和浮现）。
+    pub fn set_markdown_at(&mut self, text: &str, now: Option<Instant>) {
         if text == self.source {
             return;
         }
+        let appended = now.is_some()
+            && !text.is_empty()
+            && (self.source.is_empty() || text.starts_with(&self.source));
+        let prev_last = if appended {
+            self.laid.iter().enumerate().rev().find_map(|(b, laid)| {
+                laid.pieces
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .next()
+                    .map(|(p, piece)| (b, p, markdown::utf16_len(&piece.text)))
+            })
+        } else {
+            None
+        };
         self.source = text.to_owned();
         self.blocks = markdown::parse(text);
         self.dirty = true;
         if self.blocks.is_empty() {
             self.anchor = None;
             self.focus = None;
+            self.fresh = None;
+        } else if let Some(started) = now.filter(|_| appended) {
+            let (block, piece, utf16_start) = prev_last.unwrap_or((0, 0, 0));
+            self.fresh = Some(FreshTail {
+                block,
+                piece,
+                utf16_start,
+                started,
+            });
+        } else {
+            self.fresh = None;
         }
+    }
+
+    /// 当前是否仍有新流式文字处于淡入过渡中。
+    pub fn is_fading(&self, now: Instant) -> bool {
+        self.fresh.is_some_and(|f| {
+            now.saturating_duration_since(f.started).as_secs_f32() * 1000.0 < FRESH_FADE_MS
+        })
     }
     /// 按宽度排版；内容和宽度都没变时不做任何事。
     pub fn layout<T: TextEngine<Layout = L>>(&mut self, engine: &T, width: f32, theme: &RichTheme) {
@@ -811,6 +865,26 @@ impl<L: Clone> RichText<L> {
     ) where
         C::Text: TextEngine<Layout = L>,
     {
+        self.draw_at(canvas, origin, visible, theme, None);
+    }
+
+    /// 带当前时间戳绘制：对流式新增尾段施加柔和不透明度淡入。
+    pub fn draw_at<C: Canvas>(
+        &self,
+        canvas: &mut C,
+        origin: Point,
+        visible: (f32, f32),
+        theme: &RichTheme,
+        now: Option<Instant>,
+    ) where
+        C::Text: TextEngine<Layout = L>,
+    {
+        let fresh_state = now.and_then(|t| {
+            let f = self.fresh?;
+            let p = (t.saturating_duration_since(f.started).as_secs_f32() * 1000.0 / FRESH_FADE_MS)
+                .clamp(0.0, 1.0);
+            (p < 0.999).then_some((f, 0.12 + 0.88 * ease_out_cubic(p)))
+        });
         let selection = self.ordered();
         for (b, laid) in self.laid.iter().enumerate() {
             if laid.top + laid.height < visible.0 || laid.top > visible.1 {
@@ -877,10 +951,84 @@ impl<L: Clone> RichText<L> {
                 } else {
                     theme.text
                 };
+                if let Some((fresh, alpha_mul)) = fresh_state {
+                    let total_u16 = markdown::utf16_len(&piece.text);
+                    let fade_from = if b > fresh.block || (b == fresh.block && p > fresh.piece) {
+                        Some(0u32)
+                    } else if b == fresh.block && p == fresh.piece && fresh.utf16_start < total_u16
+                    {
+                        Some(fresh.utf16_start)
+                    } else {
+                        None
+                    };
+                    if let Some(start_u16) = fade_from {
+                        let faded_tints = merge_tail_fade_tints(
+                            &piece.tints,
+                            start_u16,
+                            total_u16,
+                            color,
+                            alpha_mul,
+                        );
+                        canvas.draw_text_tinted(&piece.layout, piece_at, color, &faded_tints);
+                        continue;
+                    }
+                }
                 canvas.draw_text_tinted(&piece.layout, piece_at, color, &piece.tints);
             }
         }
     }
+}
+
+/// 将尾部流式淡入区间与已有链接着色无重叠合并，保证链接不丢色且文字平滑浮现。
+fn merge_tail_fade_tints(
+    existing: &[TextTint],
+    fade_from: u32,
+    total_len: u32,
+    base_color: Color,
+    alpha_mul: f32,
+) -> Vec<TextTint> {
+    let scale = |c: Color| Color::new(c.r, c.g, c.b, c.a * alpha_mul);
+    let mut out = Vec::with_capacity(existing.len() + 2);
+    let mut cursor = fade_from;
+    for &t in existing {
+        let end = t.utf16_start.saturating_add(t.utf16_len);
+        if end <= fade_from {
+            out.push(t);
+            continue;
+        }
+        if t.utf16_start < fade_from {
+            out.push(TextTint {
+                utf16_start: t.utf16_start,
+                utf16_len: fade_from - t.utf16_start,
+                color: t.color,
+            });
+        }
+        let seg_start = t.utf16_start.max(fade_from);
+        if seg_start > cursor {
+            out.push(TextTint {
+                utf16_start: cursor,
+                utf16_len: seg_start - cursor,
+                color: scale(base_color),
+            });
+        }
+        let seg_end = end.min(total_len);
+        if seg_end > seg_start {
+            out.push(TextTint {
+                utf16_start: seg_start,
+                utf16_len: seg_end - seg_start,
+                color: scale(t.color),
+            });
+            cursor = seg_end;
+        }
+    }
+    if cursor < total_len {
+        out.push(TextTint {
+            utf16_start: cursor,
+            utf16_len: total_len - cursor,
+            color: scale(base_color),
+        });
+    }
+    out
 }
 
 fn paint_color(theme: &RichTheme, paint: Paint) -> Color {

@@ -63,6 +63,7 @@ fn shown(snaps: &mut Snapshots, dpi: u32, view: AnswerView) -> Session<'_> {
             work: WORK,
             focus: false,
             motion: sayit_overlay_core::answer::MotionKind::Appear,
+            dock_rect: None,
             open_history: false,
         },
     );
