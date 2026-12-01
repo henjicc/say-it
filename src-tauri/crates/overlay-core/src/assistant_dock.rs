@@ -3,14 +3,12 @@
 //! 仅在存在「已挂起」会话时显示；支持按住任意气泡或 `+` 按钮自由拖动位置，短按展开或新建；
 //! 入场/退场带贴边滑入滑出动效，新增/移除气泡平滑重排，悬停轻微内移并淡入关闭按钮。
 
-use crate::anim::{approach, ease_out_cubic, Transition};
+use crate::anim::{approach, ease_in_out_cubic, ease_out_cubic, Transition};
 use crate::canvas::{Canvas, SvgIcon, TextEngine};
 use crate::geom::{Color, Point, PxRect, Rect, Shape, Stroke, Transform};
 use crate::look::{Look, Profile, Tone};
-use crate::svg::SvgSeg;
 use crate::ui::{paint, HitKind, HitMap, UiInput, UiPointer};
 use crate::window::*;
-use std::f32::consts::TAU;
 use std::time::Instant;
 
 const PILL_WIDTH: f32 = 212.0;
@@ -204,7 +202,7 @@ impl<L> AssistantDock<L> {
             enter: 1.0,
             hover: 0.0,
         });
-        let enter_ease = ease_out_cubic(anim.enter.clamp(0.0, 1.0));
+        let enter_ease = ease_in_out_cubic(anim.enter.clamp(0.0, 1.0));
         let dir = if self.anchored_left() { -1.0 } else { 1.0 };
         let enter_dx = (1.0 - enter_ease) * 16.0 * dir;
         let hover_dx = -anim.hover * HOVER_SHIFT_DIP * dir;
@@ -569,39 +567,17 @@ where
                 Stroke::plain(1.0),
             );
 
-            // 左侧状态指示：运行中为细旋转弧，未读完成为呼吸绿点，已读为柔和灰点，出错为红点。
+            // 左侧状态指示：运行中为流体三点波浪律动，未读完成为呼吸绿点，已读为柔和灰点，出错为红点。
             let indicator = Point::new(rect.left + 17.5, (rect.top + rect.bottom) * 0.5);
             match bubble.status {
                 DockStatus::Running => {
-                    let r = 5.0;
-                    canvas.stroke_circle(
-                        indicator,
-                        r,
-                        Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.22 * alpha),
-                        Stroke::plain(1.6),
-                    );
-                    let start = (elapsed * 3.8) % TAU;
-                    let sweep = TAU * 0.34;
-                    let from = Point::new(indicator.x + r * start.cos(), indicator.y + r * start.sin());
-                    let to = Point::new(
-                        indicator.x + r * (start + sweep).cos(),
-                        indicator.y + r * (start + sweep).sin(),
-                    );
-                    canvas.stroke_path(
-                        &[
-                            SvgSeg::Move(from.x, from.y),
-                            SvgSeg::Arc {
-                                x: to.x,
-                                y: to.y,
-                                rx: r,
-                                ry: r,
-                                rotation: 0.0,
-                                large: false,
-                                sweep: true,
-                            },
-                        ],
+                    paint::fluid_dots(
+                        canvas,
+                        Point::new(rect.left + 21.0, indicator.y),
+                        2.1,
+                        2.6,
                         Color::new(accent_soft.r, accent_soft.g, accent_soft.b, alpha),
-                        Stroke::round(1.6),
+                        elapsed,
                     );
                 }
                 DockStatus::Done if bubble.unread => {
@@ -641,12 +617,17 @@ where
             } else {
                 "新对话"
             };
+            let text_left = if bubble.status == DockStatus::Running {
+                rect.left + 36.0
+            } else {
+                rect.left + 32.0
+            };
             let right_limit = rect.right - (16.0 + 20.0 * hover);
             paint::label(
                 canvas,
                 label,
                 &paint::label_style(12.5, if bubble.unread { 600 } else { 400 }),
-                Rect::new(rect.left + 32.0, rect.top, right_limit, rect.bottom),
+                Rect::new(text_left, rect.top, right_limit, rect.bottom),
                 Color::new(fg.r, fg.g, fg.b, fg.a * alpha),
             );
 
@@ -677,20 +658,6 @@ where
                     Stroke::round(2.1),
                 );
                 canvas.restore();
-            }
-
-            // 运行中底部细微进度扫光。
-            if bubble.status == DockStatus::Running {
-                let track_left = rect.left + 18.0;
-                let track_w = rect.width() - 36.0;
-                let bar_w = track_w * 0.34;
-                let phase = (elapsed * 0.65) % 1.0;
-                let bar_x = track_left + (track_w - bar_w) * phase;
-                canvas.fill_rounded_rect(
-                    Rect::new(bar_x, rect.bottom - 2.2, bar_x + bar_w, rect.bottom - 0.6),
-                    0.8,
-                    Color::new(accent_soft.r, accent_soft.g, accent_soft.b, 0.72 * alpha),
-                );
             }
         }
 

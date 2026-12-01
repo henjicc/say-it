@@ -3,7 +3,7 @@
 //! 顶部仅保留状态点、短标题、上下文小图标与挂起/置顶/关闭三枚纯图标；
 //! 正文区展示步骤进度（完成后自动收起）、可选中的 Markdown 回答、纯图标动作栏与引用芯片；
 //! 底部为柔和底色输入胶囊，支持运行中随时插话补充与看屏/联网切换。
-use crate::anim::{approach, ease_out_cubic, Transition};
+use crate::anim::{approach, ease_in_out_cubic, Transition};
 use crate::canvas::{
     Canvas, FontFamily, ParagraphAlign, SvgIcon, TextAlign, TextEngine, TextStyle,
     UniformLineSpacing,
@@ -11,22 +11,34 @@ use crate::canvas::{
 use crate::geom::{Color, Point, PxRect, Rect, Shape, Stroke, Transform};
 use crate::indicator::wave_scale;
 use crate::look::{Look, Profile, Tone};
-use crate::svg::SvgSeg;
 use crate::ui::gesture::ClickCounter;
 use crate::ui::rich_text::{RichText, RichTheme};
 use crate::ui::scroll::Scroll;
 use crate::ui::text_field::{FieldColors, FieldEvent, TextField};
 use crate::ui::{paint, HitKind, HitMap, UiInput, UiPointer};
 use crate::window::*;
-use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 520.0;
-const CAPSULE_WIDTH: f32 = 272.0;
-const CAPSULE_HEIGHT: f32 = 44.0;
-const CAPSULE_RADIUS: f32 = 22.0;
+const CAPSULE_ORB_SIZE: f32 = 48.0;
+const CAPSULE_ORB_RADIUS: f32 = 24.0;
+const CAPSULE_MAX_WIDTH: f32 = 326.0;
+const CAPSULE_MAX_HEIGHT: f32 = 112.0;
+const CAPSULE_THINK_HEIGHT: f32 = 44.0;
+const CAPSULE_THINK_RADIUS: f32 = 22.0;
+const CAPSULE_WRAP_RADIUS: f32 = 18.0;
+const CAPSULE_PAD_X: f32 = 16.0;
+const CAPSULE_PAD_Y: f32 = 14.0;
+const CAPSULE_STAGE_WIDTH: f32 = CAPSULE_MAX_WIDTH + CAPSULE_PAD_X * 2.0;
+const CAPSULE_STAGE_HEIGHT: f32 = CAPSULE_MAX_HEIGHT + CAPSULE_PAD_Y * 2.0;
 const CAPSULE_CURSOR_OFFSET: f32 = 14.0;
-const MORPH_MS: f32 = 260.0;
+const CAPSULE_MORPH_MS: f32 = 380.0;
+const CAPSULE_STATUS_MS: f32 = 260.0;
+const MORPH_MS: f32 = 420.0;
+const FOLD_MORPH_MS: f32 = 360.0;
+const DOCK_PILL_WIDTH: f32 = 212.0;
+const DOCK_PILL_HEIGHT: f32 = 38.0;
+const DOCK_PILL_RADIUS: f32 = 19.0;
 const MIN_HEIGHT: f32 = 148.0;
 const MAX_HEIGHT: f32 = 560.0;
 const HISTORY_MIN_HEIGHT: f32 = 300.0;
@@ -382,6 +394,21 @@ enum Area {
     Field,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CapsuleGeom {
+    w: f32,
+    h: f32,
+    r: f32,
+}
+
+impl CapsuleGeom {
+    const ORB: Self = Self {
+        w: CAPSULE_ORB_SIZE,
+        h: CAPSULE_ORB_SIZE,
+        r: CAPSULE_ORB_RADIUS,
+    };
+}
+
 pub struct Answer<L> {
     look: Look,
     dpi: u32,
@@ -390,12 +417,21 @@ pub struct Answer<L> {
     exiting: bool,
     enter_motion: MotionKind,
     exit_motion: MotionKind,
-    /// 鼠标跟随语音胶囊模式；非 `None` 时显示紧凑单行胶囊，收到 `Show` 时原地形变为完整卡片。
+    /// 鼠标跟随语音胶囊模式；非 `None` 时显示流体变形圆球/语泡/状态胶囊，收到 `Show` 时原地形变为完整卡片。
     capsule: Option<(CapsulePhase, String)>,
-    /// 胶囊 → 完整卡片的形变进度（0.0 = 胶囊矩形，1.0 = 完整卡片）。
+    capsule_from: CapsuleGeom,
+    capsule_target: CapsuleGeom,
+    capsule_t: f32,
+    capsule_status_t: f32,
+    /// 胶囊/停靠气泡 → 完整卡片的形变进度（0.0 = 起始胶囊，1.0 = 完整卡片）。
     morph: f32,
-    /// 形变起始矩形（卡片本地 DIP 坐标），让胶囊从原像素位置原地展开。
+    /// 形变起始矩形与圆角（卡片本地 DIP 坐标），让胶囊或停靠气泡从原位置无缝展开。
     morph_from: Rect,
+    morph_from_radius: f32,
+    /// 胶囊展开瞬间暂存旧状态，供前段交叉淡出。
+    morph_from_label: Option<(CapsulePhase, String)>,
+    /// 挂起折叠为停靠气泡的形变进度（0.0 = 完整卡片，1.0 = 212×38 停靠胶囊）。
+    fold_morph: f32,
     view: AnswerView,
     rich: RichText<L>,
     earlier_rich: Vec<RichText<L>>,
@@ -580,8 +616,15 @@ impl<L: Clone> Answer<L> {
             enter_motion: MotionKind::Appear,
             exit_motion: MotionKind::Appear,
             capsule: None,
+            capsule_from: CapsuleGeom::ORB,
+            capsule_target: CapsuleGeom::ORB,
+            capsule_t: 1.0,
+            capsule_status_t: 1.0,
             morph: 1.0,
             morph_from: Rect::ZERO,
+            morph_from_radius: CAPSULE_THINK_RADIUS,
+            morph_from_label: None,
+            fold_morph: 1.0,
             view: AnswerView::default(),
             rich: RichText::default(),
             earlier_rich: Vec::new(),
@@ -640,6 +683,99 @@ impl<L: Clone> Answer<L> {
         };
         PxRect::new(x, y, width, height)
     }
+    fn capsule_current_geom(&self) -> CapsuleGeom {
+        let t = ease_in_out_cubic(self.capsule_t.clamp(0.0, 1.0));
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        CapsuleGeom {
+            w: lerp(self.capsule_from.w, self.capsule_target.w),
+            h: lerp(self.capsule_from.h, self.capsule_target.h),
+            r: lerp(self.capsule_from.r, self.capsule_target.r),
+        }
+    }
+    fn capsule_rect(&self) -> (Rect, f32) {
+        let geom = self.capsule_current_geom();
+        (
+            Rect::new(
+                CAPSULE_PAD_X,
+                CAPSULE_PAD_Y,
+                CAPSULE_PAD_X + geom.w,
+                CAPSULE_PAD_Y + geom.h,
+            ),
+            geom.r,
+        )
+    }
+    fn measure_capsule_target<E: TextEngine>(
+        engine: &E,
+        phase: CapsulePhase,
+        text: &str,
+    ) -> CapsuleGeom {
+        let trimmed = text.trim();
+        match phase {
+            CapsulePhase::Listening => {
+                if trimmed.is_empty() {
+                    return CapsuleGeom::ORB;
+                }
+                let text_max_w = CAPSULE_MAX_WIDTH - 62.0;
+                let single_style = paint::label_style(13.5, 500);
+                let single_w = engine
+                    .layout(trimmed, &single_style, 2000.0, CAPSULE_ORB_SIZE)
+                    .map(|l| engine.metrics(&l).width)
+                    .unwrap_or(0.0);
+                if single_w <= text_max_w {
+                    CapsuleGeom {
+                        w: (single_w + 64.0).clamp(136.0, CAPSULE_MAX_WIDTH),
+                        h: CAPSULE_ORB_SIZE,
+                        r: CAPSULE_ORB_RADIUS,
+                    }
+                } else {
+                    let wrap_style = style(13.5, 21.0, 500);
+                    let wrapped_h = engine
+                        .layout(trimmed, &wrap_style, text_max_w, f32::MAX)
+                        .map(|l| engine.metrics(&l).height)
+                        .unwrap_or(42.0);
+                    let h = (wrapped_h + 24.0).clamp(66.0, CAPSULE_MAX_HEIGHT);
+                    CapsuleGeom {
+                        w: CAPSULE_MAX_WIDTH,
+                        h,
+                        r: CAPSULE_WRAP_RADIUS,
+                    }
+                }
+            }
+            CapsulePhase::Thinking => {
+                let display = if trimmed.is_empty() {
+                    "正在思考…"
+                } else {
+                    trimmed
+                };
+                let st = paint::label_style(13.0, 500);
+                let text_w = engine
+                    .layout(display, &st, 400.0, CAPSULE_THINK_HEIGHT)
+                    .map(|l| engine.metrics(&l).width)
+                    .unwrap_or(68.0);
+                CapsuleGeom {
+                    w: (text_w + 68.0).clamp(152.0, 248.0),
+                    h: CAPSULE_THINK_HEIGHT,
+                    r: CAPSULE_THINK_RADIUS,
+                }
+            }
+        }
+    }
+    fn set_capsule_target(&mut self, next: CapsuleGeom, immediate: bool) {
+        if immediate {
+            self.capsule_from = next;
+            self.capsule_target = next;
+            self.capsule_t = 1.0;
+            return;
+        }
+        let changed = (next.w - self.capsule_target.w).abs() > 1.0
+            || (next.h - self.capsule_target.h).abs() > 1.0
+            || (next.r - self.capsule_target.r).abs() > 0.5;
+        if changed {
+            self.capsule_from = self.capsule_current_geom();
+            self.capsule_target = next;
+            self.capsule_t = 0.0;
+        }
+    }
     fn bounds(&self) -> PxRect {
         if self.capsule.is_some() {
             self.bounds_for_capsule()
@@ -649,20 +785,35 @@ impl<L: Clone> Answer<L> {
     }
     fn bounds_for_capsule(&self) -> PxRect {
         let scale = self.scale();
-        let width = (CAPSULE_WIDTH * scale).round() as i32;
-        let height = (CAPSULE_HEIGHT * scale).round() as i32;
+        let width = (CAPSULE_STAGE_WIDTH * scale).round() as i32;
+        let height = (CAPSULE_STAGE_HEIGHT * scale).round() as i32;
         let edge = (EDGE * scale).round() as i32;
+        let pad_x = (CAPSULE_PAD_X * scale).round() as i32;
+        let pad_y = (CAPSULE_PAD_Y * scale).round() as i32;
         let work = self.work;
         let clamp = |value: i32, low: i32, high: i32| value.min(high).max(low);
+        let raw_x = self.x - pad_x;
+        let raw_y = self.y - pad_y;
         let (x, y) = if work.width > 0 && work.height > 0 {
             (
-                clamp(self.x, work.x + edge, work.right() - width - edge),
-                clamp(self.y, work.y + edge, work.bottom() - height - edge),
+                clamp(raw_x, work.x + edge - pad_x, work.right() - width - edge + pad_x),
+                clamp(raw_y, work.y + edge - pad_y, work.bottom() - height - edge + pad_y),
             )
         } else {
-            (self.x, self.y)
+            (raw_x, raw_y)
         };
         PxRect::new(x, y, width, height)
+    }
+    fn is_folding_to_dock(&self) -> bool {
+        self.exiting && self.capsule.is_none() && self.exit_motion != MotionKind::Appear
+    }
+    fn dock_pill_rect(&self, motion: MotionKind) -> Rect {
+        match motion {
+            MotionKind::LeftDock => Rect::new(0.0, 0.0, DOCK_PILL_WIDTH, DOCK_PILL_HEIGHT),
+            MotionKind::RightDock | MotionKind::Appear => {
+                Rect::new(WIDTH - DOCK_PILL_WIDTH, 0.0, WIDTH, DOCK_PILL_HEIGHT)
+            }
+        }
     }
     fn animated_bounds(&self) -> PxRect {
         let mut rect = if self.capsule.is_some() {
@@ -670,22 +821,25 @@ impl<L: Clone> Answer<L> {
         } else {
             self.bounds_for_height(self.display_height)
         };
+        let scale = self.scale();
+        if self.is_folding_to_dock() {
+            let t = ease_in_out_cubic(self.fold_morph.clamp(0.0, 1.0));
+            match self.exit_motion {
+                MotionKind::RightDock => {
+                    rect.x += (t * DOCK_FOLD_SLIDE_DIP * scale).round() as i32;
+                }
+                MotionKind::LeftDock => {
+                    rect.x -= (t * DOCK_FOLD_SLIDE_DIP * scale).round() as i32;
+                }
+                MotionKind::Appear => {}
+            }
+            return rect;
+        }
         let visual = self.transition.visual();
         if visual < 0.999 {
-            let scale = self.scale();
-            let t = 1.0 - visual;
+            let t = 1.0 - ease_in_out_cubic(visual);
             if self.exiting {
-                match self.exit_motion {
-                    MotionKind::RightDock => {
-                        rect.x += (t * DOCK_FOLD_SLIDE_DIP * scale).round() as i32;
-                    }
-                    MotionKind::LeftDock => {
-                        rect.x -= (t * DOCK_FOLD_SLIDE_DIP * scale).round() as i32;
-                    }
-                    MotionKind::Appear => {
-                        rect.y += (t * DISMISS_SLIDE_DIP * scale).round() as i32;
-                    }
-                }
+                rect.y += (t * DISMISS_SLIDE_DIP * scale).round() as i32;
             } else {
                 match self.enter_motion {
                     MotionKind::RightDock => {
@@ -1180,37 +1334,9 @@ impl<L: Clone> Answer<L> {
         self.draw_icon(canvas, icon, rect, color);
     }
 
-    fn draw_spinner<C: Canvas>(&self, canvas: &mut C, pos: Point, r: f32, color: Color, now: Instant) {
+    fn draw_fluid_dots<C: Canvas>(&self, canvas: &mut C, pos: Point, r: f32, gap: f32, color: Color, now: Instant) {
         let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
-        canvas.stroke_circle(
-            pos,
-            r,
-            Color::new(color.r, color.g, color.b, 0.22),
-            Stroke::plain(1.5),
-        );
-        let start = (elapsed * 4.0) % TAU;
-        let sweep = TAU * 0.34;
-        let from = Point::new(pos.x + r * start.cos(), pos.y + r * start.sin());
-        let to = Point::new(
-            pos.x + r * (start + sweep).cos(),
-            pos.y + r * (start + sweep).sin(),
-        );
-        canvas.stroke_path(
-            &[
-                SvgSeg::Move(from.x, from.y),
-                SvgSeg::Arc {
-                    x: to.x,
-                    y: to.y,
-                    rx: r,
-                    ry: r,
-                    rotation: 0.0,
-                    large: false,
-                    sweep: true,
-                },
-            ],
-            color,
-            Stroke::round(1.5),
-        );
+        paint::fluid_dots(canvas, pos, r, gap, color, elapsed);
     }
 
     fn draw_body<C: Canvas>(&self, canvas: &mut C, now: Instant)
@@ -1348,10 +1474,11 @@ impl<L: Clone> Answer<L> {
                         );
                     }
                     StepState::Active => {
-                        self.draw_spinner(
+                        self.draw_fluid_dots(
                             canvas,
-                            icon_pos,
-                            4.5,
+                            Point::new(row_rect.left + 8.0, icon_pos.y),
+                            1.85,
+                            2.4,
                             self.color(palette.accent_text, dim),
                             now,
                         );
@@ -1425,9 +1552,24 @@ impl<L: Clone> Answer<L> {
         );
         if let Some((layout, top, error)) = &content.status {
             let rgb = if *error { palette.err } else { palette.subtle };
+            let show_dots = !*error && self.view.streaming && self.view.text.is_empty();
+            let text_dx = if show_dots {
+                let dots_y = origin.y + top + SMALL_LINE * 0.5;
+                self.draw_fluid_dots(
+                    canvas,
+                    Point::new(origin.x + 10.0, dots_y),
+                    2.2,
+                    3.0,
+                    self.color(palette.accent_text, dim),
+                    now,
+                );
+                26.0
+            } else {
+                0.0
+            };
             canvas.draw_text(
                 layout,
-                Point::new(origin.x, origin.y + top),
+                Point::new(origin.x + text_dx, origin.y + top),
                 self.color(rgb, dim),
                 None,
             );
@@ -1835,87 +1977,176 @@ impl<L: Clone> Answer<L> {
 
     fn draw_capsule<C: Canvas>(&self, canvas: &mut C, phase: CapsulePhase, text: &str, now: Instant) {
         let palette = self.palette();
-        let rect = Rect::new(0.0, 0.0, CAPSULE_WIDTH, CAPSULE_HEIGHT);
+        let light = self.look.theme.tone == Tone::Light;
+        let (rect, radius) = self.capsule_rect();
         let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
         let hovered = self.hover == Some(ID_CAPSULE);
-        canvas.fill_rounded_rect(rect, CAPSULE_RADIUS, self.color(palette.panel, palette.panel_alpha));
-        let border_alpha = match phase {
-            CapsulePhase::Listening => if hovered { 0.48 } else { 0.34 },
-            CapsulePhase::Thinking => {
-                let pulse = 0.5 + 0.5 * (elapsed * 3.2).sin();
-                (if hovered { 0.42 } else { 0.24 }) + 0.14 * pulse
-            }
+
+        // 多层柔和悬浮阴影，与停靠气泡保持同一桌面质感。
+        paint::soft_rounded_shadow(
+            canvas,
+            rect,
+            radius,
+            light,
+            1.0,
+            if hovered { 0.4 } else { 0.0 },
+        );
+        canvas.fill_rounded_rect(rect, radius, self.color(palette.panel, palette.panel_alpha));
+        let border_alpha = if hovered {
+            palette.border_alpha + 0.08
+        } else {
+            palette.border_alpha
         };
         canvas.stroke_rounded_rect(
-            Rect::new(0.5, 0.5, CAPSULE_WIDTH - 0.5, CAPSULE_HEIGHT - 0.5),
-            CAPSULE_RADIUS - 0.5,
-            self.color(palette.accent_text, border_alpha),
-            Stroke::plain(1.2),
+            Rect::new(rect.left + 0.5, rect.top + 0.5, rect.right - 0.5, rect.bottom - 0.5),
+            (radius - 0.5).max(0.0),
+            self.color(palette.border, border_alpha),
+            Stroke::plain(1.0),
         );
 
-        let cy = CAPSULE_HEIGHT * 0.5;
+        canvas.save();
+        canvas.clip_rect(rect);
+        self.draw_capsule_contents(canvas, rect, phase, text, 1.0, now, elapsed);
+        canvas.restore();
+    }
+
+    fn draw_capsule_contents<C: Canvas>(
+        &self,
+        canvas: &mut C,
+        rect: Rect,
+        phase: CapsulePhase,
+        text: &str,
+        opacity: f32,
+        now: Instant,
+        elapsed: f32,
+    ) {
+        if opacity <= 0.01 {
+            return;
+        }
+        let palette = self.palette();
+        let trimmed = text.trim();
+        let w = rect.width();
+        let h = rect.height();
         match phase {
             CapsulePhase::Listening => {
-                let bar_w = 2.6;
-                let bar_gap = 2.6;
-                let start_x = 16.0;
+                // 刚唤醒无文字且处于紧凑圆球态：居中柔和呼吸光环 + 3 根居中小声纹柱。
+                if trimmed.is_empty() && w < 72.0 {
+                    let cx = (rect.left + rect.right) * 0.5;
+                    let cy = (rect.top + rect.bottom) * 0.5;
+                    let pulse = 0.5 + 0.5 * (elapsed * 3.4).sin();
+                    canvas.fill_circle(
+                        Point::new(cx, cy),
+                        14.0 + pulse * 4.5,
+                        self.color(palette.accent_text, (0.09 + 0.09 * (1.0 - pulse)) * opacity),
+                    );
+                    let bar_w = 2.4;
+                    let bar_gap = 2.6;
+                    let total_w = 3.0 * bar_w + 2.0 * bar_gap;
+                    let start_x = cx - total_w * 0.5;
+                    for i in 0..3 {
+                        let level = self.levels[WAVE_BARS - 3 + i];
+                        let idle = 0.22 + 0.14 * (elapsed * 4.8 + i as f32 * 0.95).sin().abs();
+                        let bh = (5.0 + level.max(idle) * 12.0).clamp(5.0, 17.0);
+                        let x = start_x + i as f32 * (bar_w + bar_gap);
+                        canvas.fill_rounded_rect(
+                            Rect::new(x, cy - bh * 0.5, x + bar_w, cy + bh * 0.5),
+                            bar_w * 0.5,
+                            self.color(palette.accent_text, 0.92 * opacity),
+                        );
+                    }
+                    return;
+                }
+
+                // 开口说话中：左侧 5 根声纹柱对齐首行，右侧单行或自动折行展示完整提问内容。
+                let bar_cy = rect.top + 24.0;
+                let bar_w = 2.4;
+                let bar_gap = 2.4;
+                let start_x = rect.left + 16.0;
                 for i in 0..5 {
                     let level = self.levels[WAVE_BARS - 5 + i];
                     let idle = 0.18 + 0.12 * (elapsed * 5.0 + i as f32 * 0.9).sin().abs();
-                    let h = (4.5 + level.max(idle) * 14.0).clamp(4.5, 19.0);
+                    let bh = (4.5 + level.max(idle) * 13.5).clamp(4.5, 18.0);
                     let x = start_x + i as f32 * (bar_w + bar_gap);
                     canvas.fill_rounded_rect(
-                        Rect::new(x, cy - h * 0.5, x + bar_w, cy + h * 0.5),
+                        Rect::new(x, bar_cy - bh * 0.5, x + bar_w, bar_cy + bh * 0.5),
                         bar_w * 0.5,
-                        self.color(palette.accent_text, 0.92),
+                        self.color(palette.accent_text, 0.92 * opacity),
                     );
+                }
+
+                let text_box = Rect::new(
+                    rect.left + 46.0,
+                    rect.top + 12.0,
+                    rect.right - 16.0,
+                    rect.bottom - 12.0,
+                );
+                if text_box.width() <= 8.0 {
+                    return;
+                }
+                if trimmed.is_empty() {
+                    paint::label(
+                        canvas,
+                        "正在聆听…",
+                        &paint::label_style(13.0, 500),
+                        Rect::new(text_box.left, rect.top, text_box.right, rect.bottom),
+                        self.color(palette.muted, 0.88 * opacity),
+                    );
+                } else if h <= CAPSULE_ORB_SIZE + 4.0 {
+                    paint::label(
+                        canvas,
+                        trimmed,
+                        &paint::label_style(13.5, 500),
+                        Rect::new(text_box.left, rect.top, text_box.right, rect.bottom),
+                        self.color(palette.fg, 0.95 * opacity),
+                    );
+                } else {
+                    let wrap_style = style(13.5, 21.0, 500);
+                    if let Some(layout) =
+                        canvas
+                            .text()
+                            .layout(trimmed, &wrap_style, text_box.width(), f32::MAX)
+                    {
+                        let m = canvas.text().metrics(&layout);
+                        let scroll_y = (m.height - text_box.height()).max(0.0);
+                        canvas.save();
+                        canvas.clip_rect(text_box);
+                        canvas.draw_text(
+                            &layout,
+                            Point::new(text_box.left, text_box.top - scroll_y),
+                            self.color(palette.fg, 0.95 * opacity),
+                            None,
+                        );
+                        canvas.restore();
+                    }
                 }
             }
             CapsulePhase::Thinking => {
-                self.draw_spinner(
+                // 方案 2：流体三点波浪律动 + 缓入缓出状态文案切换（无旋转圈、无底边横条）。
+                let cy = (rect.top + rect.bottom) * 0.5;
+                self.draw_fluid_dots(
                     canvas,
-                    Point::new(26.0, cy),
-                    6.5,
-                    self.color(palette.accent_text, 0.95),
+                    Point::new(rect.left + 26.0, cy),
+                    2.65,
+                    3.8,
+                    self.color(palette.accent_text, 0.95 * opacity),
                     now,
                 );
-                let track_l = 22.0;
-                let track_w = CAPSULE_WIDTH - 44.0;
-                let bar_w = track_w * 0.32;
-                let phase_t = (elapsed * 0.72) % 1.0;
-                let bx = track_l + (track_w - bar_w) * phase_t;
-                canvas.fill_rounded_rect(
-                    Rect::new(bx, CAPSULE_HEIGHT - 2.4, bx + bar_w, CAPSULE_HEIGHT - 0.8),
-                    0.8,
-                    self.color(palette.accent_text, 0.65),
+                let display = if trimmed.is_empty() {
+                    "正在思考…"
+                } else {
+                    trimmed
+                };
+                let status_ease = ease_in_out_cubic(self.capsule_status_t.clamp(0.0, 1.0));
+                let dy = (1.0 - status_ease) * 4.0;
+                paint::label(
+                    canvas,
+                    display,
+                    &paint::label_style(13.0, 500),
+                    Rect::new(rect.left + 48.0, rect.top + dy, rect.right - 16.0, rect.bottom + dy),
+                    self.color(palette.fg, 0.94 * status_ease * opacity),
                 );
             }
         }
-
-        let trimmed = text.trim();
-        let (display, col): (String, Color) = if trimmed.is_empty() {
-            let fallback = match phase {
-                CapsulePhase::Listening => "正在聆听…",
-                CapsulePhase::Thinking => "正在思考…",
-            };
-            (fallback.into(), self.color(palette.muted, 0.9))
-        } else {
-            let count = trimmed.chars().count();
-            let cropped = if count > 15 {
-                let tail: String = trimmed.chars().skip(count - 14).collect();
-                format!("…{tail}")
-            } else {
-                trimmed.to_string()
-            };
-            (cropped, self.color(palette.fg, 0.95))
-        };
-        paint::label(
-            canvas,
-            &display,
-            &paint::label_style(13.0, 500),
-            Rect::new(48.0, 0.0, CAPSULE_WIDTH - 16.0, CAPSULE_HEIGHT),
-            col,
-        );
     }
 }
 
@@ -1942,14 +2173,23 @@ where
                 open_history,
             } => {
                 let from_capsule = self.visible && !self.exiting && self.capsule.is_some();
-                let capsule_bounds = from_capsule.then(|| self.bounds_for_capsule());
+                let capsule_snapshot = if from_capsule {
+                    Some((
+                        self.bounds_for_capsule(),
+                        self.capsule_current_geom(),
+                        self.capsule.take(),
+                    ))
+                } else {
+                    self.capsule = None;
+                    None
+                };
                 let first = !self.visible || self.exiting;
                 let switched = self.view.session_id != view.session_id;
-                self.capsule = None;
                 self.view = view;
                 self.copied = false;
                 self.copied_at = None;
                 self.exiting = false;
+                self.fold_morph = 1.0;
                 self.enter_motion = motion;
                 self.history_open = open_history;
                 if open_history {
@@ -1970,25 +2210,36 @@ where
                 self.refresh(cx.text, &mut sink);
                 self.display_height = self.height;
                 self.sync_rects_for_height(self.height);
-                if let Some(old_bounds) = capsule_bounds {
+                if let Some((old_bounds, old_geom, old_capsule)) = capsule_snapshot {
                     if work.width > 0 && work.height > 0 {
                         self.work = work;
                     }
-                    self.x = old_bounds.x;
-                    self.y = old_bounds.y;
-                    let new_bounds = self.bounds();
                     let scale = self.scale();
-                    let ox = ((old_bounds.x - new_bounds.x) as f32 / scale)
-                        .clamp(0.0, (WIDTH - CAPSULE_WIDTH).max(0.0));
-                    let oy = ((old_bounds.y - new_bounds.y) as f32 / scale)
-                        .clamp(0.0, (self.height - CAPSULE_HEIGHT).max(0.0));
-                    self.morph_from =
-                        Rect::new(ox, oy, ox + CAPSULE_WIDTH, oy + CAPSULE_HEIGHT);
+                    let old_vis_x = old_bounds.x + (CAPSULE_PAD_X * scale).round() as i32;
+                    let old_vis_y = old_bounds.y + (CAPSULE_PAD_Y * scale).round() as i32;
+                    self.x = old_vis_x;
+                    self.y = old_vis_y;
+                    let new_bounds = self.bounds();
+                    let ox = ((old_vis_x - new_bounds.x) as f32 / scale)
+                        .clamp(0.0, (WIDTH - old_geom.w).max(0.0));
+                    let oy = ((old_vis_y - new_bounds.y) as f32 / scale)
+                        .clamp(0.0, (self.height - old_geom.h).max(0.0));
+                    self.morph_from = Rect::new(ox, oy, ox + old_geom.w, oy + old_geom.h);
+                    self.morph_from_radius = old_geom.r;
+                    self.morph_from_label = old_capsule;
                     self.morph = 0.0;
                 } else {
-                    self.morph = 1.0;
+                    self.morph_from_label = None;
                     if first || motion != MotionKind::Appear {
                         self.place(pointer, work);
+                    }
+                    if motion != MotionKind::Appear {
+                        // 从停靠气泡展开：从靠近停靠侧的 212×38 胶囊缓入缓出舒展成完整卡片。
+                        self.morph_from = self.dock_pill_rect(motion);
+                        self.morph_from_radius = DOCK_PILL_RADIUS;
+                        self.morph = 0.0;
+                    } else {
+                        self.morph = 1.0;
                     }
                 }
                 self.visible = true;
@@ -2011,8 +2262,13 @@ where
                 work,
             } => {
                 let offset = (CAPSULE_CURSOR_OFFSET * self.scale()).round() as i32;
+                let target = Self::measure_capsule_target(cx.text, phase, &text);
                 self.capsule = Some((phase, text));
+                self.set_capsule_target(target, true);
+                self.capsule_status_t = 1.0;
                 self.morph = 1.0;
+                self.morph_from_label = None;
+                self.fold_morph = 1.0;
                 self.exiting = false;
                 self.enter_motion = MotionKind::Appear;
                 self.history_open = false;
@@ -2031,8 +2287,15 @@ where
                 ];
             }
             Command::UpdateCapsule { phase, text } => {
-                if let Some(slot) = &mut self.capsule {
-                    *slot = (phase, text);
+                if let Some((prev_phase, prev_text)) = &mut self.capsule {
+                    let changed_status = *prev_phase != phase || *prev_text != text;
+                    *prev_phase = phase;
+                    *prev_text = text.clone();
+                    let next = Self::measure_capsule_target(cx.text, phase, &text);
+                    self.set_capsule_target(next, false);
+                    if phase == CapsulePhase::Thinking && changed_status {
+                        self.capsule_status_t = 0.0;
+                    }
                     return vec![WindowOp::Redraw];
                 }
                 return Vec::new();
@@ -2088,6 +2351,12 @@ where
                 self.pressed = None;
                 self.exiting = true;
                 self.exit_motion = motion;
+                if self.visible && self.capsule.is_none() && motion != MotionKind::Appear {
+                    // 挂起折叠：用 360ms 缓入缓出把完整卡片平滑缩成停靠胶囊并向侧边滑去。
+                    self.fold_morph = 0.0;
+                    return vec![WindowOp::SetInteractive(false), WindowOp::Redraw];
+                }
+                self.fold_morph = 1.0;
                 return if self.transition.hide() {
                     vec![WindowOp::SetInteractive(false), WindowOp::Redraw]
                 } else {
@@ -2095,6 +2364,7 @@ where
                     self.exiting = false;
                     self.capsule = None;
                     self.morph = 1.0;
+                    self.morph_from_label = None;
                     vec![WindowOp::Hide]
                 };
             }
@@ -2302,8 +2572,29 @@ where
     }
     fn on_frame(&mut self, dt: f32, cx: &Cx<'_, T>) -> Ops<AnswerAction> {
         let (_, finished) = self.transition.tick(cx.now);
+        if self.capsule_t < 1.0 {
+            self.capsule_t = (self.capsule_t + dt * 1000.0 / CAPSULE_MORPH_MS).min(1.0);
+        }
+        if self.capsule_status_t < 1.0 {
+            self.capsule_status_t = (self.capsule_status_t + dt * 1000.0 / CAPSULE_STATUS_MS).min(1.0);
+        }
         if self.morph < 1.0 {
             self.morph = (self.morph + dt * 1000.0 / MORPH_MS).min(1.0);
+            if self.morph >= 1.0 {
+                self.morph_from_label = None;
+            }
+        }
+        if self.is_folding_to_dock() {
+            self.fold_morph = (self.fold_morph + dt * 1000.0 / FOLD_MORPH_MS).min(1.0);
+            if self.fold_morph >= 1.0 {
+                self.visible = false;
+                self.exiting = false;
+                self.capsule = None;
+                self.morph = 1.0;
+                self.morph_from_label = None;
+                self.transition = Transition::new(false);
+                return vec![WindowOp::Hide];
+            }
         }
         if let Some(at) = self.copied_at {
             if cx.now.saturating_duration_since(at) >= Duration::from_millis(COPIED_FEEDBACK_MS) {
@@ -2311,7 +2602,7 @@ where
                 self.copied_at = None;
             }
         }
-        if self.capsule.is_none() {
+        if self.capsule.is_none() && !self.is_folding_to_dock() {
             let (next_h, _) = approach(self.display_height, self.height, dt, 22.0, 0.5);
             if (next_h - self.display_height).abs() > 0.01 {
                 self.display_height = next_h;
@@ -2319,11 +2610,12 @@ where
             }
         }
         let mut ops = Vec::new();
-        if finished && self.transition.is_fully_hidden() {
+        if finished && self.transition.is_fully_hidden() && !self.is_folding_to_dock() {
             self.visible = false;
             self.exiting = false;
             self.capsule = None;
             self.morph = 1.0;
+            self.morph_from_label = None;
             ops.push(WindowOp::Hide);
             return ops;
         }
@@ -2334,9 +2626,12 @@ where
         let copied_active = self.copied_at.is_some_and(|at| {
             now.saturating_duration_since(at) < Duration::from_millis(COPIED_FEEDBACK_MS)
         });
-        let height_animating = self.capsule.is_none() && (self.display_height - self.height).abs() > 0.5;
-        let morphing = self.morph < 0.999;
+        let height_animating =
+            self.capsule.is_none() && !self.is_folding_to_dock() && (self.display_height - self.height).abs() > 0.5;
+        let morphing = self.morph < 0.999 || self.capsule_t < 0.999 || self.capsule_status_t < 0.999;
+        let folding = self.is_folding_to_dock() && self.fold_morph < 0.999;
         self.transition.is_animating()
+            || folding
             || (self.visible
                 && (self.capsule.is_some()
                     || morphing
@@ -2345,16 +2640,23 @@ where
                     || height_animating))
     }
     fn is_static_transition(&self) -> bool {
-        self.exiting && self.capsule.is_none() && self.morph >= 0.999
+        self.exiting && !self.is_folding_to_dock() && self.capsule.is_none() && self.morph >= 0.999
     }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if cx.dpi != 0 {
             self.dpi = cx.dpi;
         }
+        let alpha = if self.is_folding_to_dock() {
+            // 挂起折叠前半段保持实感缩小，尾段柔和融出与停靠气泡接力。
+            let fade_t = ((self.fold_morph - 0.58) / 0.42).clamp(0.0, 1.0);
+            1.0 - ease_in_out_cubic(fade_t)
+        } else {
+            self.transition.visual()
+        };
         self.visible.then(|| FrameSpec {
             bounds: self.animated_bounds(),
             dpi: self.dpi,
-            alpha: self.transition.visual(),
+            alpha,
         })
     }
     fn draw<C: Canvas<Text = T>>(&self, canvas: &mut C, now: Instant) {
@@ -2364,9 +2666,23 @@ where
         }
         let palette = self.palette();
         let h = self.display_height;
-        let morphing = self.morph < 0.999;
-        let (panel, radius) = if morphing {
-            let m = ease_out_cubic(self.morph.clamp(0.0, 1.0));
+        let folding = self.is_folding_to_dock();
+        let morphing = self.morph < 0.999 || folding;
+        let (panel, radius) = if folding {
+            let m = ease_in_out_cubic(self.fold_morph.clamp(0.0, 1.0));
+            let target = self.dock_pill_rect(self.exit_motion);
+            let lerp = |a: f32, b: f32| a + (b - a) * m;
+            (
+                Rect::new(
+                    lerp(0.0, target.left),
+                    lerp(0.0, target.top),
+                    lerp(WIDTH, target.right),
+                    lerp(h, target.bottom),
+                ),
+                lerp(RADIUS, DOCK_PILL_RADIUS),
+            )
+        } else if self.morph < 0.999 {
+            let m = ease_in_out_cubic(self.morph.clamp(0.0, 1.0));
             let lerp = |a: f32, b: f32| a + (b - a) * m;
             (
                 Rect::new(
@@ -2375,7 +2691,7 @@ where
                     lerp(self.morph_from.right, WIDTH),
                     lerp(self.morph_from.bottom, h),
                 ),
-                lerp(CAPSULE_RADIUS, RADIUS),
+                lerp(self.morph_from_radius, RADIUS),
             )
         } else {
             (Rect::new(0.0, 0.0, WIDTH, h), RADIUS)
@@ -2391,6 +2707,28 @@ where
         if morphing {
             canvas.save();
             canvas.clip_rect(panel);
+            // 胶囊 → 卡片形变前段：旧胶囊内容平滑淡出，与新卡片自然衔接。
+            if !folding && self.morph < 0.42 {
+                if let Some((phase, text)) = &self.morph_from_label {
+                    let out_alpha = 1.0 - ease_in_out_cubic((self.morph / 0.42).clamp(0.0, 1.0));
+                    let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
+                    self.draw_capsule_contents(canvas, panel, *phase, text, out_alpha, now, elapsed);
+                }
+            }
+        }
+        // 挂起收缩尾段或刚从胶囊展开的前段，跳过大卡片内文以保持视觉清透。
+        let show_card_body = if folding {
+            self.fold_morph < 0.55
+        } else if self.morph < 0.999 {
+            self.morph >= 0.22
+        } else {
+            true
+        };
+        if !show_card_body {
+            if morphing {
+                canvas.restore();
+            }
+            return;
         }
 
         if self.history_open {
@@ -2519,11 +2857,8 @@ where
             return map;
         }
         if self.capsule.is_some() {
-            map.push(
-                ID_CAPSULE,
-                Rect::new(0.0, 0.0, CAPSULE_WIDTH, CAPSULE_HEIGHT),
-                HitKind::DraggableButton,
-            );
+            let (rect, _) = self.capsule_rect();
+            map.push(ID_CAPSULE, rect, HitKind::DraggableButton);
             map.set_hover(self.hover);
             return map;
         }
@@ -2600,10 +2935,8 @@ where
             return Vec::new();
         }
         if self.capsule.is_some() {
-            return vec![Shape::RoundedRect {
-                rect: Rect::new(0.0, 0.0, CAPSULE_WIDTH, CAPSULE_HEIGHT),
-                radius: CAPSULE_RADIUS,
-            }];
+            let (rect, radius) = self.capsule_rect();
+            return vec![Shape::RoundedRect { rect, radius }];
         }
         vec![Shape::RoundedRect {
             rect: Rect::new(0.0, 0.0, WIDTH, self.display_height),
@@ -2857,10 +3190,14 @@ mod tests {
         model.transition.advance(1.0);
         assert_eq!(model.animated_bounds().x, 900);
 
-        // 挂起到右侧气泡时向右滑出。
+        // 挂起到右侧气泡时启动 360ms 缓入缓出收缩并向右滑出。
         model.apply(Command::Hide(MotionKind::RightDock), &cx(&FakeText));
-        model.transition.advance(0.07);
+        assert_eq!(model.fold_morph, 0.0);
+        model.on_frame(0.18, &cx(&FakeText));
         assert!(model.animated_bounds().x > 900);
+        assert!(model.visible);
+        model.on_frame(0.25, &cx(&FakeText));
+        assert!(!model.visible);
     }
 
     #[test]
@@ -2993,10 +3330,27 @@ mod tests {
         );
         assert!(ops.iter().any(|op| matches!(
             op,
-            WindowOp::SetBounds(b) if b.width == CAPSULE_WIDTH as i32 && b.height == CAPSULE_HEIGHT as i32
+            WindowOp::SetBounds(b)
+                if b.width == CAPSULE_STAGE_WIDTH as i32 && b.height == CAPSULE_STAGE_HEIGHT as i32
         )));
         assert!(!ops.contains(&WindowOp::Focus));
         assert!(OverlayModel::<FakeText>::wants_frames(&model, Instant::now()));
+        // 刚唤醒无文字时为 48×48 紧凑圆球。
+        assert_eq!(model.capsule_current_geom(), CapsuleGeom::ORB);
+
+        // 说话变长后自动舒展并折行增高，圆角平滑收敛至 18px。
+        model.apply(
+            Command::UpdateCapsule {
+                phase: CapsulePhase::Listening,
+                text: "Rust 相对来说最大的优势是什么，和 C++、Go 相比在写桌面端软件时值不值得用？".into(),
+            },
+            &cx(&FakeText),
+        );
+        assert_eq!(model.capsule_target.w, CAPSULE_MAX_WIDTH);
+        assert!(model.capsule_target.h > CAPSULE_ORB_SIZE);
+        assert_eq!(model.capsule_target.r, CAPSULE_WRAP_RADIUS);
+        model.on_frame(0.42, &cx(&FakeText));
+        assert!(model.capsule_current_geom().h > CAPSULE_ORB_SIZE);
 
         // 聆听中点击胶囊触发结束说话；右键取消。
         assert_eq!(
@@ -3008,7 +3362,7 @@ mod tests {
             vec![AnswerAction::CancelVoice]
         );
 
-        // 切换到思考态后点击胶囊触发提前展开。
+        // 切换到思考态后自动回缩成紧凑单行状态胶囊（44px 高），点击触发提前展开。
         model.apply(
             Command::UpdateCapsule {
                 phase: CapsulePhase::Thinking,
@@ -3016,12 +3370,14 @@ mod tests {
             },
             &cx(&FakeText),
         );
+        assert_eq!(model.capsule_target.h, CAPSULE_THINK_HEIGHT);
+        assert!(model.capsule_target.w < CAPSULE_MAX_WIDTH);
         assert_eq!(
             actions(model.input(UiInput::Click(ID_CAPSULE), &cx(&FakeText))),
             vec![AnswerAction::ExpandCapsule]
         );
 
-        // 收到完整回答快照时，原地从胶囊形变为完整卡片，且退场阶段走静态合成。
+        // 收到完整回答快照时，原地从胶囊形变为完整卡片，且普通退场走静态合成。
         model.apply(
             Command::Show {
                 view: view("回答已生成"),
@@ -3039,12 +3395,12 @@ mod tests {
         let t0 = cx(&FakeText);
         model.on_frame(0.016, &t0);
         let later = Cx {
-            now: t0.now + Duration::from_millis(300),
+            now: t0.now + Duration::from_millis(450),
             dpi: 96,
             area: PxRect::default(),
             text: &FakeText,
         };
-        model.on_frame(0.3, &later);
+        model.on_frame(0.45, &later);
         assert_eq!(model.morph, 1.0);
         model.apply(Command::Hide(MotionKind::Appear), &later);
         assert!(OverlayModel::<FakeText>::is_static_transition(&model));
