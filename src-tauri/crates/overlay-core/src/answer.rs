@@ -401,6 +401,8 @@ pub struct Answer<L> {
     earlier_rich: Vec<RichText<L>>,
     field: TextField<L>,
     scroll: Scroll,
+    /// 流式输出期间是否跟随底部；用户向上滚动后立即解除，滚回最底才重新开启。
+    follow_bottom: bool,
     history_scroll: Scroll,
     history_open: bool,
     history_items: Vec<HistoryItem>,
@@ -585,6 +587,7 @@ impl<L: Clone> Answer<L> {
             earlier_rich: Vec::new(),
             field: TextField::new(MAX_PROMPT_CHARS),
             scroll: Scroll::default(),
+            follow_bottom: true,
             history_scroll: Scroll::default(),
             history_open: false,
             history_items: Vec::new(),
@@ -805,15 +808,14 @@ impl<L: Clone> Answer<L> {
         if self.history_open {
             let content_h = self.history_content_height();
             self.height = (HEADER + content_h).clamp(HISTORY_MIN_HEIGHT, HISTORY_MAX_HEIGHT);
-            if !self.visible {
-                self.display_height = self.height;
-            }
+            self.display_height = self.height;
             self.sync_rects_for_height(self.display_height);
             self.history_scroll
                 .set_extent(content_h, self.body.height(), false);
             return before != self.bounds();
         }
 
+        let prev_answer_top = self.content.answer_top;
         let inner = WIDTH - PAD_X * 2.0;
         let mut content = Content::default();
         let mut y = 6.0;
@@ -1007,13 +1009,20 @@ impl<L: Clone> Answer<L> {
         self.composer = Rect::new(0.0, 0.0, WIDTH - COMPOSER_PAD * 2.0, composer_box_h);
         let wanted = HEADER + self.content.height + composer_h;
         self.height = wanted.clamp(MIN_HEIGHT, MAX_HEIGHT);
-        if !self.visible {
-            self.display_height = self.height;
-        }
+        // 先同步最新窗口高度与正文视口，再更新滚动范围，避免流式增高期间用旧视口高度算错滚动位置导致跳动。
+        self.display_height = self.height;
         self.sync_rects_for_height(self.display_height);
-        let stick = self.view.streaming;
+        let stick = self.view.streaming && self.follow_bottom;
+        let top_delta = self.content.answer_top - prev_answer_top;
+        let anchor_shift = !stick && self.scroll.offset() > 0.5 && top_delta.abs() > 0.5;
+        if anchor_shift && top_delta < 0.0 {
+            self.scroll.scroll_by(top_delta);
+        }
         self.scroll
             .set_extent(self.content.height, self.body.height(), stick);
+        if anchor_shift && top_delta > 0.0 {
+            self.scroll.scroll_by(top_delta);
+        }
         before != self.bounds()
     }
 
@@ -1954,6 +1963,7 @@ where
                     self.voice = None;
                     self.rich.clear_selection();
                     self.scroll = Scroll::default();
+                    self.follow_bottom = true;
                     self.area = Area::Field;
                 }
                 let mut sink = Vec::new();
@@ -2040,6 +2050,7 @@ where
                     self.field.set_text("");
                     self.rich.clear_selection();
                     self.scroll = Scroll::default();
+                    self.follow_bottom = true;
                 }
                 self.view = view;
             }
@@ -2135,9 +2146,13 @@ where
             UiInput::PointDrag { id, point } => match id {
                 ID_BODY => {
                     if point.y < self.body.top {
+                        self.follow_bottom = false;
                         self.scroll.scroll_by(point.y - self.body.top);
                     } else if point.y > self.body.bottom {
                         self.scroll.scroll_by(point.y - self.body.bottom);
+                        if self.scroll.at_bottom() {
+                            self.follow_bottom = true;
+                        }
                     }
                     self.rich.drag(cx.text, self.answer_point(point));
                 }
@@ -2198,7 +2213,13 @@ where
                     if self.history_open {
                         self.history_scroll.scroll_by(delta);
                     } else {
+                        if delta < 0.0 {
+                            self.follow_bottom = false;
+                        }
                         self.scroll.scroll_by(delta);
+                        if delta > 0.0 && self.scroll.at_bottom() {
+                            self.follow_bottom = true;
+                        }
                     }
                     ops.push(WindowOp::Redraw);
                     return ops;
@@ -2228,7 +2249,15 @@ where
         let scrolled = if self.history_open {
             self.history_scroll.scroll_by(-lines * (HISTORY_ROW_H * 0.6))
         } else {
-            self.scroll.scroll_by(-lines * BODY_LINE)
+            let delta = -lines * BODY_LINE;
+            if delta < 0.0 {
+                self.follow_bottom = false;
+            }
+            let moved = self.scroll.scroll_by(delta);
+            if delta > 0.0 && self.scroll.at_bottom() {
+                self.follow_bottom = true;
+            }
+            moved
         };
         if scrolled {
             vec![WindowOp::Redraw]
@@ -3019,5 +3048,53 @@ mod tests {
         assert_eq!(model.morph, 1.0);
         model.apply(Command::Hide(MotionKind::Appear), &later);
         assert!(OverlayModel::<FakeText>::is_static_transition(&model));
+    }
+
+    #[test]
+    fn scrolling_up_while_streaming_disengages_auto_follow_and_anchors_answer_on_finish() {
+        let mut v = view(&"第一段内容\n\n".repeat(30));
+        v.streaming = true;
+        v.steps = vec![
+            AnswerStep {
+                label: "正在检索联网信息".into(),
+                state: StepState::Done,
+            },
+            AnswerStep {
+                label: "正在整理答案".into(),
+                state: StepState::Active,
+            },
+        ];
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::Show {
+                view: v.clone(),
+                pointer: (0, 0),
+                work: WORK,
+                focus: true,
+                motion: MotionKind::Appear,
+                open_history: false,
+            },
+            &cx(&FakeText),
+        );
+        assert!(model.scroll.overflows());
+        assert!(model.scroll.at_bottom());
+
+        // 用户在流式输出期间向上滚轮：立即解除自动贴底，后续新流式增量不再拉回底部。
+        model.wheel(Point::new(PAD_X + 10.0, HEADER + 20.0), 4.0, &cx(&FakeText));
+        assert!(!model.follow_bottom);
+        let reading_offset = model.scroll.offset();
+        assert!(reading_offset < model.scroll.max_offset() - 50.0);
+
+        v.text.push_str(&"新增流式段落\n\n".repeat(12));
+        model.apply(Command::Update(v.clone()), &cx(&FakeText));
+        assert!((model.scroll.offset() - reading_offset).abs() < 0.5);
+
+        // 流式结束时步骤列表收起为摘要行，正文顶部上移但当前阅读行在视口内的相对位置保持不变。
+        let screen_y_before = model.content.answer_top - model.scroll.offset();
+        v.streaming = false;
+        v.steps[1].state = StepState::Done;
+        model.apply(Command::Update(v), &cx(&FakeText));
+        let screen_y_after = model.content.answer_top - model.scroll.offset();
+        assert!((screen_y_after - screen_y_before).abs() < 0.5);
     }
 }

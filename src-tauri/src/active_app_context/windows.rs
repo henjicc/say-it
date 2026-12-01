@@ -5,7 +5,10 @@ use std::time::Instant;
 
 use image::DynamicImage;
 use windows::core::{Interface, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -26,9 +29,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
-    IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use super::model::{
@@ -906,6 +909,117 @@ fn window_title(window_handle: isize) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
+/// 判断当前前台窗口是否为截图工具的选区/蒙版窗口，避免用户按截图快捷键时
+/// 语音助手弹窗因短暂失焦而被误关。
+pub(crate) fn foreground_is_screen_capture() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut process_id = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+    }
+    let proc_name = (process_id != 0)
+        .then(|| process_name(process_id))
+        .flatten()
+        .unwrap_or_default();
+    let cls = class_name(hwnd);
+    let title = window_title(hwnd.0 as isize).unwrap_or_default();
+    let fullscreen_topmost = is_fullscreen_borderless_topmost(hwnd);
+    is_screen_capture_window(&proc_name, &cls, &title, fullscreen_topmost)
+}
+
+fn is_fullscreen_borderless_topmost(hwnd: HWND) -> bool {
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOPMOST.0) == 0 {
+            return false;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) != 0 {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return false;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        let mon_w = info.rcMonitor.right - info.rcMonitor.left;
+        let mon_h = info.rcMonitor.bottom - info.rcMonitor.top;
+        mon_w > 0 && mon_h > 0 && win_w >= mon_w * 95 / 100 && win_h >= mon_h * 95 / 100
+    }
+}
+
+fn is_screen_capture_window(
+    process_name: &str,
+    class_name: &str,
+    title: &str,
+    fullscreen_topmost: bool,
+) -> bool {
+    let proc = process_name.trim().to_ascii_lowercase();
+    const SCREENSHOT_PROCS: &[&str] = &[
+        "screenclippinghost.exe",
+        "snippingtool.exe",
+        "snipaste.exe",
+        "pixpin.exe",
+        "flameshot.exe",
+        "sharex.exe",
+        "fscapture.exe",
+        "greenshot.exe",
+        "picpick.exe",
+        "lightshot.exe",
+        "gyazo.exe",
+        "capture2text.exe",
+        "ishot.exe",
+        "snip.exe",
+        "snap.exe",
+        "screenpresso.exe",
+    ];
+    if SCREENSHOT_PROCS.contains(&proc.as_str()) {
+        return true;
+    }
+    let cls = class_name.to_ascii_lowercase();
+    let ttl = title.to_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "screenclip",
+        "snipping",
+        "screenshot",
+        "screencapture",
+        "snapshotwnd",
+        "snipaste",
+        "pixpin",
+        "flameshot",
+        "截图",
+        "截屏",
+        "屏幕捕捉",
+    ];
+    if KEYWORDS.iter().any(|k| cls.contains(k) || ttl.contains(k)) {
+        return true;
+    }
+    if fullscreen_topmost
+        && !matches!(
+            proc.as_str(),
+            "explorer.exe"
+                | "shellexperiencehost.exe"
+                | "searchhost.exe"
+                | "startmenuexperiencehost.exe"
+        )
+    {
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,5 +1066,17 @@ mod tests {
         assert!(is_own_overlay_ex_style(WS_EX_TOOLWINDOW.0));
         assert!(is_own_overlay_ex_style(WS_EX_NOACTIVATE.0));
         assert!(is_own_overlay_ex_style(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0));
+    }
+
+    #[test]
+    fn screen_capture_window_matches_screenshot_tools_without_blocking_normal_apps() {
+        assert!(is_screen_capture_window("ScreenClippingHost.exe", "Windows.UI.Core.CoreWindow", "", false));
+        assert!(is_screen_capture_window("Snipaste.exe", "Qt5QWindowIcon", "", false));
+        assert!(is_screen_capture_window("PixPin.exe", "Qt6QWindowIcon", "", false));
+        assert!(is_screen_capture_window("WeChat.exe", "SnapshotWnd", "", false));
+        assert!(is_screen_capture_window("QQ.exe", "TXGuiFoundation", "", true));
+        assert!(!is_screen_capture_window("WeChat.exe", "WeChatMainWndForPC", "微信", false));
+        assert!(!is_screen_capture_window("chrome.exe", "Chrome_WidgetWin_1", "Google Chrome", false));
+        assert!(!is_screen_capture_window("explorer.exe", "Shell_TrayWnd", "", true));
     }
 }

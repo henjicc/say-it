@@ -635,7 +635,7 @@ pub(crate) struct AssistantPreferences {
     /// 语音助手回答完成后自动语音播报（需所选供应商具备 TTS 能力）。
     #[serde(default)]
     pub(crate) auto_speak_answer: bool,
-    /// 语音助手深度思考档位：`"zero"`（关闭）/ `"low"`（低）/ `"high"`（高）。
+    /// 语音助手深度思考档位：`"zero"`（关）/ `"low"`（低）/ `"medium"`（中）/ `"high"`（高）/ `"xhigh"`（超高）/ `"max"`（最大）。
     #[serde(default = "default_reasoning_effort")]
     pub(crate) reasoning_effort: String,
 }
@@ -908,7 +908,10 @@ fn validate_preferences(prefs: &AssistantPreferences) -> Result<(), String> {
     validate_feature(&prefs.translate_speech, "翻译输入")?;
     validate_feature(&prefs.edit_selection, "选区编辑")?;
     validate_feature(&prefs.ask, "语音助手")?;
-    if !matches!(prefs.reasoning_effort.as_str(), "zero" | "low" | "high") {
+    if !matches!(
+        prefs.reasoning_effort.as_str(),
+        "zero" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
         return Err("语音助手深度思考档位无效".into());
     }
     Ok(())
@@ -4187,14 +4190,17 @@ fn publish_native_answer(app: &AppHandle, request: &AssistantRequest, answer: &A
 }
 
 /// 原生回答窗失去焦点：
-/// - 若已置顶：保持展开；
+/// - 若已置顶，或当前前景已切到系统/第三方截图工具：保持展开；
 /// - 若当前展开的会话仍在后台运行中（`Running`）且开启了「自动折叠为桌面挂起气泡」：
 ///   自动收起到右侧气泡栏，不中断后台回答；
 /// - 若回答已完成或为空白会话：直接关闭并移除该会话，不残留右侧悬浮球。
 pub(crate) fn answer_window_blurred(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let pinned = state.assistant_runtime.pinned.load(Ordering::Acquire);
-    if pinned || !crate::desktop::native_answer::native_answer_visible() {
+    if pinned
+        || !crate::desktop::native_answer::native_answer_visible()
+        || crate::active_app_context::foreground_is_screen_capture()
+    {
         return;
     }
     let expanded_running = state
@@ -4299,6 +4305,7 @@ fn ensure_answer_window(app: &AppHandle) -> Result<(), String> {
                 .get_webview_window(ANSWER_WINDOW_LABEL)
                 .and_then(|window| window.is_visible().ok())
                 .unwrap_or(false)
+            || crate::active_app_context::foreground_is_screen_capture()
         {
             return;
         }

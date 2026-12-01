@@ -48,6 +48,18 @@ pub(crate) fn truncate_selection_text(value: &str) -> (String, bool) {
     normalize::truncate_chars(value, model::DEFAULT_MAX_CHARS)
 }
 
+/// 判断当前前台窗口是否为截图工具的选区/蒙版窗口（Windows）。
+pub(crate) fn foreground_is_screen_capture() -> bool {
+    #[cfg(windows)]
+    {
+        windows::foreground_is_screen_capture()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// 捕获目标窗口截图并编码为内联 PNG Data URL（严格遵循黑名单与受保护密码框拦截）。
 pub(crate) fn capture_window_screenshot_data_url(
     target: ActivationTarget,

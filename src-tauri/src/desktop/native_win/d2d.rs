@@ -522,7 +522,7 @@ impl Canvas for D2dCanvas<'_> {
                 point_f(origin),
                 layout,
                 self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
             if let Some(range) = range {
                 if let Err(error) = layout.SetDrawingEffect(None::<&IUnknown>, range) {
@@ -558,7 +558,7 @@ impl Canvas for D2dCanvas<'_> {
                 point_f(origin),
                 layout,
                 self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             );
             for tint in tints {
                 let range = text_range(tint.utf16_start, tint.utf16_len);
@@ -635,7 +635,7 @@ fn blurred_text_bitmap(
             },
             layout,
             &brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
         );
         scratch.EndDraw(None, None)?;
         // BGRA 与 RGBA 的通道顺序不影响逐通道卷积；保留预乘 alpha 避免黑边。
