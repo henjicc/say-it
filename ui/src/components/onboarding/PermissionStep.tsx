@@ -118,14 +118,14 @@ export function PermissionStep({
         <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
           你好，欢迎使用说吧！
         </h1>
-        <p className="min-h-[22px] text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
+        <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           {permissions.needed
             ? "先完成基础权限与目录设置，很快就能开始语音输入。"
             : "先确认麦克风与文件存放位置，很快就能开始语音输入。"}
         </p>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+      <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
         {/* 麦克风实时测音面板（单层去套娃） */}
         <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
           <div className="flex items-center justify-between gap-3">
@@ -147,12 +147,12 @@ export function PermissionStep({
                 已就绪
               </span>
             ) : (
-              <span className="text-xs text-[var(--color-fg-faint)]">等待收音</span>
+              <span className="px-2 py-0.5 text-xs text-[var(--color-fg-faint)]">等待收音</span>
             )}
           </div>
 
           {mic.denied ? (
-            <div className="flex items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3.5">
+            <div className="flex min-h-[38px] items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3.5">
               <span role="alert" className="text-xs text-[var(--color-err)]">
                 麦克风权限已被拒绝{mic.error && `：${mic.error}`}
               </span>
@@ -161,7 +161,7 @@ export function PermissionStep({
               </Button>
             </div>
           ) : (
-            <div className="space-y-2 border-t border-[var(--color-line)] pt-3.5">
+            <div className="flex min-h-[38px] flex-col justify-center space-y-2 border-t border-[var(--color-line)] pt-3.5">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex h-5 items-end gap-1.5" aria-label="麦克风实时音量">
                   {WAVE_WEIGHTS.map((weight, index) => {
@@ -210,7 +210,7 @@ export function PermissionStep({
             </button>
           </div>
 
-          <div className="space-y-1 border-t border-[var(--color-line)] pt-3.5">
+          <div className="flex min-h-[38px] flex-col justify-center space-y-1 border-t border-[var(--color-line)] pt-3.5">
             <div className="truncate font-mono text-xs text-[var(--color-fg)]" title={activeDir}>
               {activeDir}
             </div>

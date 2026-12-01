@@ -135,8 +135,10 @@ export function TriggerStep({ error }: { error: string }) {
     <div className="space-y-6" aria-label="设置唤起快捷键">
       <div className="space-y-1.5 text-center">
         <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">设置你的唤起快捷键</h1>
-        <p className="min-h-[22px] text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
-          默认单击 <span className="font-medium text-[var(--color-fg)]">CapsLock</span> 即可开始说话，也可随时录成其他键。
+        <p className="flex min-h-[24px] items-center justify-center gap-1 text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
+          <span>默认单击</span>
+          <span className="font-medium text-[var(--color-fg)]">CapsLock</span>
+          <span>即可开始说话，也可随时录成其他键。</span>
         </p>
       </div>
 
@@ -264,7 +266,7 @@ export function TriggerStep({ error }: { error: string }) {
               )}
             >
               {capturing
-                ? capturePreview || "请按下键盘按键（Esc 取消）…"
+                ? capturePreview || "按下按键…（Esc 取消）"
                 : !activePreset && shortcutLabel(shortcut)
                   ? `${shortcutLabel(shortcut)}（重录）`
                   : "自定义录制"}

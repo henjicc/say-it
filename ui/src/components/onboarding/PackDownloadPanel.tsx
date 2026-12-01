@@ -34,7 +34,7 @@ export function PackDownloadPanel({
 
   return (
     <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex h-7 items-center justify-between gap-3">
         <div className="text-[13px] font-medium text-[var(--color-fg)]">
           {ready ? titleDone : downloading ? "正在自动下载模型…" : titleIdle}
         </div>
