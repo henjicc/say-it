@@ -104,7 +104,6 @@ impl TranscribeRecognizer {
     ) -> Result<String, String> {
         let mut session = self.session.lock().map_err(|_| "本地识别器锁失败")?;
         check_cancel(cancel)?;
-        self.cancel.reset();
         let options = RunOptions {
             language: self.language.clone(),
             vocabulary: merge_vocabulary(
@@ -114,45 +113,199 @@ impl TranscribeRecognizer {
             prompt: merge_prompt_context(&customization.context, rolling_context),
             ..Default::default()
         };
-        let done = AtomicBool::new(false);
-        let result = std::thread::scope(|scope| {
-            // 原生库在解码步之间轮询自己的取消标记，这里把会话的取消转交过去。
-            let watcher = cancel.map(|flag| {
-                scope.spawn(|| {
-                    while !done.load(Ordering::Acquire) {
-                        if flag.load(Ordering::Acquire) {
-                            self.cancel.cancel();
-                            return;
-                        }
-                        std::thread::park_timeout(Duration::from_millis(20));
+        let text = run_session_once(&mut session, &self.cancel, samples, &options, cancel)?;
+        // 小参数自回归 ASR（如 Qwen3-ASR-0.6B）在短句/低信噪比下偶发直接复读热词词表；
+        // 检出后立刻清掉热词与上下文重跑同一段音频，既救回真实口述又防止噪声污染下游问答。
+        if !options.vocabulary.is_empty() && is_vocabulary_echo(&text, &options.vocabulary) {
+            crate::application::diagnostics::event(
+                "warn",
+                "localAsr.vocabEchoRetry",
+                serde_json::json!({
+                    "vocabCount": options.vocabulary.len(),
+                    "echoChars": text.chars().count(),
+                }),
+            );
+            check_cancel(cancel)?;
+            let clean_options = RunOptions {
+                language: self.language.clone(),
+                vocabulary: Vec::new(),
+                prompt: None,
+                ..Default::default()
+            };
+            return run_session_once(&mut session, &self.cancel, samples, &clean_options, cancel);
+        }
+        Ok(text)
+    }
+}
+
+fn run_session_once(
+    session: &mut Session,
+    cancel_token: &CancelToken,
+    samples: &[f32],
+    options: &RunOptions,
+    cancel: Option<&CancellationFlag>,
+) -> Result<String, String> {
+    cancel_token.reset();
+    let done = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        // 原生库在解码步之间轮询自己的取消标记，这里把会话的取消转交过去。
+        let watcher = cancel.map(|flag| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    if flag.load(Ordering::Acquire) {
+                        cancel_token.cancel();
+                        return;
                     }
-                })
-            });
-            let result = session.run(samples, &options);
-            done.store(true, Ordering::Release);
-            if let Some(watcher) = watcher {
-                watcher.thread().unpark();
-            }
-            result
+                    std::thread::park_timeout(Duration::from_millis(20));
+                }
+            })
         });
-        match result {
-            Ok(transcript) => Ok(transcript.text.trim().to_string()),
-            Err(Error::Aborted { .. }) => Err(CANCELLED.into()),
-            // 生成预算用尽或输出开始重复时，已得到的部分仍是有效文本。
-            Err(error @ (Error::OutputTruncated { .. } | Error::OutputRepetition { .. })) => {
-                crate::application::diagnostics::event(
-                    "warn",
-                    "localAsr.incompleteOutput",
-                    serde_json::json!({ "message": error.to_string() }),
-                );
-                Ok(error
-                    .partial()
-                    .map(|transcript| transcript.text.trim().to_string())
-                    .unwrap_or_default())
-            }
-            Err(error) => Err(format!("本地语音识别失败：{error}")),
+        let result = session.run(samples, options);
+        done.store(true, Ordering::Release);
+        if let Some(watcher) = watcher {
+            watcher.thread().unpark();
+        }
+        result
+    });
+    match result {
+        Ok(transcript) => Ok(transcript.text.trim().to_string()),
+        Err(Error::Aborted { .. }) => Err(CANCELLED.into()),
+        // 生成预算用尽或输出开始重复时，已得到的部分仍是有效文本。
+        Err(error @ (Error::OutputTruncated { .. } | Error::OutputRepetition { .. })) => {
+            crate::application::diagnostics::event(
+                "warn",
+                "localAsr.incompleteOutput",
+                serde_json::json!({ "message": error.to_string() }),
+            );
+            Ok(error
+                .partial()
+                .map(|transcript| transcript.text.trim().to_string())
+                .unwrap_or_default())
+        }
+        Err(error) => Err(format!("本地语音识别失败：{error}")),
+    }
+}
+
+/// 检测本地 ASR 输出是否为“复读注入热词列表”的幻觉结果。
+/// 正常口语夹带 2~3 个热词会伴随大量非热词实词/虚词；热词复读则是几乎全由词表项拼成，
+/// 或连续 4 个以上词表项按注入顺序依次出现。
+pub(super) fn is_vocabulary_echo(text: &str, vocabulary: &[String]) -> bool {
+    if vocabulary.len() < 3 || text.trim().is_empty() {
+        return false;
+    }
+    let vocab_lower: Vec<String> = vocabulary
+        .iter()
+        .map(|term| term.trim().to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect();
+    if vocab_lower.len() < 3 {
+        return false;
+    }
+
+    let tokens = split_echo_tokens(text);
+    if tokens.len() < 4 {
+        return false;
+    }
+
+    let mut matched_count = 0usize;
+    let mut matched_indices = Vec::new();
+    let mut non_vocab_ascii = 0usize;
+    let mut non_vocab_cjk_chars = 0usize;
+
+    for tok in &tokens {
+        if let Some(idx) = match_vocab_index(tok, &vocab_lower) {
+            matched_count += 1;
+            matched_indices.push(idx);
+        } else if tok.chars().any(is_cjk) {
+            non_vocab_cjk_chars += tok.chars().filter(|c| is_cjk(*c)).count();
+        } else {
+            non_vocab_ascii += 1;
         }
     }
+
+    if matched_count < 4 {
+        return false;
+    }
+
+    let in_order_run = longest_increasing_subsequence(&matched_indices);
+    let non_vocab_units = non_vocab_ascii + non_vocab_cjk_chars;
+
+    // 规则 A：几乎全由热词组成（允许夹杂 1~2 个漏匹配或变形词）。
+    let almost_all_vocab = non_vocab_cjk_chars <= 2
+        && non_vocab_ascii <= 2
+        && matched_count >= non_vocab_units.saturating_mul(2);
+    // 规则 B：至少 4 个词按注入词表顺序复现，且热词占比 >= 75%。
+    let ordered_echo =
+        in_order_run >= 4 && matched_count.saturating_mul(4) >= (matched_count + non_vocab_units).saturating_mul(3);
+
+    almost_all_vocab || ordered_echo
+}
+
+fn match_vocab_index(tok: &str, vocab_lower: &[String]) -> Option<usize> {
+    if let Some(idx) = vocab_lower.iter().position(|v| v == tok) {
+        return Some(idx);
+    }
+    // 兼容模型对英文词尾增减 1~2 位数字/字符的轻度变形（如 Gemini -> gemini4）。
+    if tok.is_ascii() && tok.len() >= 4 {
+        return vocab_lower.iter().position(|v| {
+            v.is_ascii()
+                && v.len() >= 4
+                && ((tok.starts_with(v.as_str()) && tok.len() - v.len() <= 2)
+                    || (v.starts_with(tok) && v.len() - tok.len() <= 2))
+        });
+    }
+    None
+}
+
+fn split_echo_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_kind: u8 = 0; // 1 = ascii alnum, 2 = cjk
+    let flush = |buf: &mut String, dest: &mut Vec<String>| {
+        if !buf.is_empty() {
+            dest.push(buf.to_lowercase());
+            buf.clear();
+        }
+    };
+    for ch in text.chars() {
+        let kind = if ch.is_ascii_alphanumeric() || ch == '-' {
+            1
+        } else if is_cjk(ch) {
+            2
+        } else {
+            0
+        };
+        if kind == 0 {
+            flush(&mut cur, &mut out);
+            cur_kind = 0;
+        } else if cur_kind != 0 && cur_kind != kind {
+            flush(&mut cur, &mut out);
+            cur.push(ch);
+            cur_kind = kind;
+        } else {
+            cur.push(ch);
+            cur_kind = kind;
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+fn longest_increasing_subsequence(nums: &[usize]) -> usize {
+    let mut tails: Vec<usize> = Vec::new();
+    for &x in nums {
+        let pos = tails.partition_point(|&v| v < x);
+        if pos == tails.len() {
+            tails.push(x);
+        } else {
+            tails[pos] = x;
+        }
+    }
+    tails.len()
 }
 
 pub(super) fn merge_prompt_context(base: &str, rolling: &str) -> Option<String> {
@@ -206,5 +359,31 @@ mod tests {
             merge_vocabulary(globals, &dynamic),
             vec!["Claude", "子代理", "Neon", "Hydrogen", "星辰AI"]
         );
+    }
+
+    #[test]
+    fn detects_vocabulary_echo_without_flagging_normal_speech() {
+        let vocab: Vec<String> = [
+            "AlphaOS", "Agent", "工具箱", "Artifacts", "WorkSpace", "Nova",
+            "Redesign", "Software", "Model", "Prototype", "Fluid", "Morph",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // 整串复读注入词表（含轻微变形 Model4 与末尾标点）必须命中。
+        assert!(is_vocabulary_echo(
+            "AlphaOS Agent 工具箱 Artifacts WorkSpace Nova Redesign Software Model4 Prototype Fluid Morph。",
+            &vocab,
+        ));
+        // 短段按序复读前 4 项也应命中。
+        assert!(is_vocabulary_echo("AlphaOS Agent 工具箱 Artifacts", &vocab));
+
+        // 正常中文提问里带 3 个热词，绝不误判。
+        assert!(!is_vocabulary_echo("帮我看看 Nova 和 WorkSpace 的工具箱怎么用", &vocab));
+        // 正常英文问句里带 3 个热词，绝不误判。
+        assert!(!is_vocabulary_echo("How does Nova use WorkSpace Artifacts", &vocab));
+        // 仅提及 2 个热词的短语不误判。
+        assert!(!is_vocabulary_echo("Nova WorkSpace", &vocab));
     }
 }
