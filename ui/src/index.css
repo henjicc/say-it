@@ -326,11 +326,10 @@ code {
   scrollbar-color: var(--color-line-strong) transparent;
 }
 
-/* 纵向滚动容器双层动态羽化：
- * 1) 外层 .scroll-fade-shell::before/::after 绘制不被 mask 裁切的边缘景深柔影，
- *    即使滚动底边刚好落在行间留白处，静止时也能一眼感知下方/上方还有隐藏内容；
- * 2) 内层 .scroll-fade-viewport 用 mask-image 柔和溶解经过边缘的内容，兼容亮/暗与系统毛玻璃底；
- * 未溢出或滚至尽头时两层提示同步归零，零常驻遮罩开销。 */
+/* 纵向滚动容器动态柔雾羽化（方案 C）：
+ * 1) 内层 .scroll-fade-viewport 用 mask-image 让边缘内容自然融进当前底色（兼容亮/暗与系统毛玻璃，无暗色灰带或割裂线）；
+ * 2) 外层底部中央配一枚无框微箭头 .scroll-fade-chevron，仅在下方仍有隐藏内容时轻柔呼吸呈现，点击可平滑向下滚；
+ * 未溢出或滚至尽头时同步消隐，零常驻遮罩开销。 */
 @property --scroll-fade-top {
   syntax: "<length>";
   inherits: false;
@@ -342,107 +341,88 @@ code {
   initial-value: 0px;
 }
 
-.scroll-fade-shell {
-  --scroll-edge-top: linear-gradient(
-    to bottom,
-    rgba(15, 23, 42, 0.1) 0%,
-    rgba(15, 23, 42, 0.04) 34%,
-    rgba(15, 23, 42, 0.01) 68%,
-    transparent 100%
-  );
-  --scroll-edge-bottom: linear-gradient(
-    to top,
-    rgba(15, 23, 42, 0.14) 0%,
-    rgba(15, 23, 42, 0.07) 26%,
-    rgba(15, 23, 42, 0.02) 60%,
-    transparent 100%
-  );
-  --scroll-edge-line-top: inset 0 1px 0 rgba(15, 23, 42, 0.07);
-  --scroll-edge-line-bottom: inset 0 -1px 0 rgba(15, 23, 42, 0.09);
-}
-
-[data-ui-tone="dark"] .scroll-fade-shell {
-  --scroll-edge-top: linear-gradient(
-    to bottom,
-    rgba(0, 0, 0, 0.44) 0%,
-    rgba(0, 0, 0, 0.18) 36%,
-    rgba(0, 0, 0, 0.04) 70%,
-    transparent 100%
-  );
-  --scroll-edge-bottom: linear-gradient(
-    to top,
-    rgba(0, 0, 0, 0.58) 0%,
-    rgba(0, 0, 0, 0.28) 30%,
-    rgba(0, 0, 0, 0.07) 64%,
-    transparent 100%
-  );
-  --scroll-edge-line-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --scroll-edge-line-bottom: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
-}
-
-.scroll-fade-shell::before,
-.scroll-fade-shell::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  pointer-events: none;
-  z-index: 5;
-  opacity: 0;
-  transition: opacity 200ms var(--ease-out);
-}
-.scroll-fade-shell::before {
-  top: 0;
-  height: 28px;
-  background: var(--scroll-edge-top);
-  box-shadow: var(--scroll-edge-line-top);
-}
-.scroll-fade-shell::after {
-  bottom: 0;
-  height: 44px;
-  background: var(--scroll-edge-bottom);
-  box-shadow: var(--scroll-edge-line-bottom);
-}
-.scroll-fade-shell[data-fade-top="true"]::before {
-  opacity: 1;
-}
-.scroll-fade-shell[data-fade-bottom="true"]::after {
-  opacity: 1;
-}
-
 .scroll-fade-viewport {
   transition:
-    --scroll-fade-top 200ms var(--ease-out),
-    --scroll-fade-bottom 200ms var(--ease-out);
+    --scroll-fade-top 220ms var(--ease-out),
+    --scroll-fade-bottom 220ms var(--ease-out);
 }
 .scroll-fade-shell[data-fade-top="true"] > .scroll-fade-viewport {
-  --scroll-fade-top: 28px;
+  --scroll-fade-top: 24px;
 }
 .scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-viewport {
-  --scroll-fade-bottom: 52px;
+  --scroll-fade-bottom: 48px;
 }
 .scroll-fade-shell[data-fade-top="true"] > .scroll-fade-viewport,
 .scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-viewport {
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0,
-    rgb(0 0 0 / 0.35) calc(var(--scroll-fade-top) * 0.4),
+    rgb(0 0 0 / 0.55) calc(var(--scroll-fade-top) * 0.5),
     #000 var(--scroll-fade-top),
     #000 calc(100% - var(--scroll-fade-bottom)),
-    rgb(0 0 0 / 0.65) calc(100% - var(--scroll-fade-bottom) * 0.62),
-    rgb(0 0 0 / 0.24) calc(100% - var(--scroll-fade-bottom) * 0.28),
+    rgb(0 0 0 / 0.68) calc(100% - var(--scroll-fade-bottom) * 0.72),
+    rgb(0 0 0 / 0.14) calc(100% - var(--scroll-fade-bottom) * 0.36),
     transparent 100%
   );
   mask-image: linear-gradient(
     to bottom,
     transparent 0,
-    rgb(0 0 0 / 0.35) calc(var(--scroll-fade-top) * 0.4),
+    rgb(0 0 0 / 0.55) calc(var(--scroll-fade-top) * 0.5),
     #000 var(--scroll-fade-top),
     #000 calc(100% - var(--scroll-fade-bottom)),
-    rgb(0 0 0 / 0.65) calc(100% - var(--scroll-fade-bottom) * 0.62),
-    rgb(0 0 0 / 0.24) calc(100% - var(--scroll-fade-bottom) * 0.28),
+    rgb(0 0 0 / 0.68) calc(100% - var(--scroll-fade-bottom) * 0.72),
+    rgb(0 0 0 / 0.14) calc(100% - var(--scroll-fade-bottom) * 0.36),
     transparent 100%
   );
+}
+
+@keyframes scroll-fade-chevron-bob {
+  0%,
+  100% {
+    transform: translate(-50%, 0);
+    opacity: 0.52;
+  }
+  50% {
+    transform: translate(-50%, 2.5px);
+    opacity: 0.9;
+  }
+}
+
+.scroll-fade-chevron {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  z-index: 6;
+  display: inline-flex;
+  height: 20px;
+  width: 32px;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+  color: var(--color-fg-subtle);
+  transform: translate(-50%, 0);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition: opacity 200ms var(--ease-out), color var(--dur-fast) ease;
+}
+
+.scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-chevron {
+  opacity: 0.72;
+  pointer-events: auto;
+  animation: scroll-fade-chevron-bob 2.4s ease-in-out infinite;
+}
+
+.scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-chevron:hover {
+  animation: none;
+  opacity: 1;
+  color: var(--color-fg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-chevron {
+    animation: none;
+  }
 }
 
 /* 扁平化范围滑块：用独立进度层代替浏览器默认皮肤，避免各 WebView/平台样式漂移。 */
