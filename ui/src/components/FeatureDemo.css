@@ -97,24 +97,24 @@
 .fd .fd-s2 b { animation: fd-hl-b2 8s infinite; }
 .fd .fd-s3 { animation: fd-hl-t3 8s infinite; }
 .fd .fd-s3 b { animation: fd-hl-b3 8s infinite; }
-.fd.fd-polish .fd-s1 { animation: fd-hlp-t1 8s infinite; }
-.fd.fd-polish .fd-s1 b { animation: fd-hlp-b1 8s infinite; }
-.fd.fd-polish .fd-s2 { animation: fd-hlp-t2 8s infinite; }
-.fd.fd-polish .fd-s2 b { animation: fd-hlp-b2 8s infinite; }
-.fd.fd-polish .fd-s3 { animation: fd-hlp-t3 8s infinite; }
-.fd.fd-polish .fd-s3 b { animation: fd-hlp-b3 8s infinite; }
+.fd.fd-polish .fd-s1 { animation: fd-hlp-t1 6.5s infinite; }
+.fd.fd-polish .fd-s1 b { animation: fd-hlp-b1 6.5s infinite; }
+.fd.fd-polish .fd-s2 { animation: fd-hlp-t2 6.5s infinite; }
+.fd.fd-polish .fd-s2 b { animation: fd-hlp-b2 6.5s infinite; }
+.fd.fd-polish .fd-s3 { animation: fd-hlp-t3 6.5s infinite; }
+.fd.fd-polish .fd-s3 b { animation: fd-hlp-b3 6.5s infinite; }
 @keyframes fd-hl-t1 { 0%, 16% { color: var(--color-fg); } 17%, 100% { color: var(--color-fg-faint); } }
 @keyframes fd-hl-t2 { 0%, 16% { color: var(--color-fg-faint); } 17%, 64% { color: var(--color-fg); } 65%, 100% { color: var(--color-fg-faint); } }
 @keyframes fd-hl-t3 { 0%, 64% { color: var(--color-fg-faint); } 65%, 100% { color: var(--color-fg); } }
 @keyframes fd-hl-b1 { 0%, 16% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } 17%, 100% { background: var(--color-line); color: var(--color-fg-faint); } }
 @keyframes fd-hl-b2 { 0%, 16% { background: var(--color-line); color: var(--color-fg-faint); } 17%, 64% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } 65%, 100% { background: var(--color-line); color: var(--color-fg-faint); } }
 @keyframes fd-hl-b3 { 0%, 64% { background: var(--color-line); color: var(--color-fg-faint); } 65%, 100% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } }
-@keyframes fd-hlp-t1 { 0%, 20% { color: var(--color-fg); } 21%, 100% { color: var(--color-fg-faint); } }
-@keyframes fd-hlp-t2 { 0%, 20% { color: var(--color-fg-faint); } 21%, 56% { color: var(--color-fg); } 57%, 100% { color: var(--color-fg-faint); } }
-@keyframes fd-hlp-t3 { 0%, 56% { color: var(--color-fg-faint); } 57%, 100% { color: var(--color-fg); } }
-@keyframes fd-hlp-b1 { 0%, 20% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } 21%, 100% { background: var(--color-line); color: var(--color-fg-faint); } }
-@keyframes fd-hlp-b2 { 0%, 20% { background: var(--color-line); color: var(--color-fg-faint); } 21%, 56% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } 57%, 100% { background: var(--color-line); color: var(--color-fg-faint); } }
-@keyframes fd-hlp-b3 { 0%, 56% { background: var(--color-line); color: var(--color-fg-faint); } 57%, 100% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } }
+@keyframes fd-hlp-t1 { 0%, 12% { color: var(--color-fg); } 13%, 100% { color: var(--color-fg-faint); } }
+@keyframes fd-hlp-t2 { 0%, 12% { color: var(--color-fg-faint); } 13%, 53% { color: var(--color-fg); } 54%, 100% { color: var(--color-fg-faint); } }
+@keyframes fd-hlp-t3 { 0%, 53% { color: var(--color-fg-faint); } 54%, 100% { color: var(--color-fg); } }
+@keyframes fd-hlp-b1 { 0%, 12% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } 13%, 100% { background: var(--color-line); color: var(--color-fg-faint); } }
+@keyframes fd-hlp-b2 { 0%, 12% { background: var(--color-line); color: var(--color-fg-faint); } 13%, 53% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } 54%, 100% { background: var(--color-line); color: var(--color-fg-faint); } }
+@keyframes fd-hlp-b3 { 0%, 53% { background: var(--color-line); color: var(--color-fg-faint); } 54%, 100% { background: var(--color-accent-control); color: var(--color-accent-control-contrast); } }
 
 /* 快捷键：按一下开始、再按一下结束；按住模式下从开始一直按到说完 */
 .fd .fd-key { animation: fd-key 8s infinite; }
@@ -229,24 +229,24 @@
 .fd-old, .fd-new { display: inline-block; overflow: hidden; white-space: pre; vertical-align: bottom; }
 .fd-old { max-width: 0; opacity: 0; text-decoration: line-through; text-decoration-color: transparent; }
 .fd-new { max-width: var(--w); }
-.fd .fd-para-inner { animation: fd-para 8s ease-in-out infinite; }
-@keyframes fd-para { 0% { opacity: 0; } 3%, 90% { opacity: 1; } 96%, 100% { opacity: 0; } }
-.fd .fd-old.fd-e1 { animation: fd-old1 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-.fd .fd-new.fd-e1 { animation: fd-new1 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-@keyframes fd-old1 { 0%, 22% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 25% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 29%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
-@keyframes fd-new1 { 0%, 28% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 32% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 44%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
-.fd .fd-old.fd-e2 { animation: fd-old2 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-.fd .fd-new.fd-e2 { animation: fd-new2 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-@keyframes fd-old2 { 0%, 30% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 33% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 37%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
-@keyframes fd-new2 { 0%, 36% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 40% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 52%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
-.fd .fd-old.fd-e3 { animation: fd-old3 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-.fd .fd-new.fd-e3 { animation: fd-new3 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-@keyframes fd-old3 { 0%, 38% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 41% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 45%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
-@keyframes fd-new3 { 0%, 44% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 48% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 60%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
-.fd .fd-old.fd-e4 { animation: fd-old4 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-.fd .fd-new.fd-e4 { animation: fd-new4 8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-@keyframes fd-old4 { 0%, 46% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 49% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 53%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
-@keyframes fd-new4 { 0%, 52% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 56% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 68%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
+.fd .fd-para-inner { animation: fd-para 6.5s ease-in-out infinite; }
+@keyframes fd-para { 0% { opacity: 0; } 4%, 91% { opacity: 1; } 97%, 100% { opacity: 0; } }
+.fd .fd-old.fd-e1 { animation: fd-old1 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.fd .fd-new.fd-e1 { animation: fd-new1 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+@keyframes fd-old1 { 0%, 13% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 17% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 22%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
+@keyframes fd-new1 { 0%, 21% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 26% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 40%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
+.fd .fd-old.fd-e2 { animation: fd-old2 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.fd .fd-new.fd-e2 { animation: fd-new2 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+@keyframes fd-old2 { 0%, 22% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 26% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 31%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
+@keyframes fd-new2 { 0%, 30% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 35% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 49%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
+.fd .fd-old.fd-e3 { animation: fd-old3 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.fd .fd-new.fd-e3 { animation: fd-new3 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+@keyframes fd-old3 { 0%, 31% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 35% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 40%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
+@keyframes fd-new3 { 0%, 39% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 44% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 58%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
+.fd .fd-old.fd-e4 { animation: fd-old4 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+.fd .fd-new.fd-e4 { animation: fd-new4 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+@keyframes fd-old4 { 0%, 41% { max-width: var(--w); opacity: 1; color: var(--color-fg); text-decoration-color: transparent; } 45% { max-width: var(--w); opacity: 0.7; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } 50%, 100% { max-width: 0; opacity: 0; color: var(--color-fg-faint); text-decoration-color: var(--color-fg-faint); } }
+@keyframes fd-new4 { 0%, 49% { max-width: 0; opacity: 0; color: var(--color-accent-text); } 54% { max-width: var(--w); opacity: 1; color: var(--color-accent-text); } 68%, 100% { max-width: var(--w); opacity: 1; color: var(--color-fg); } }
 
 /* ---------- 原地试说交互 ---------- */
 .fd-input.is-interactive,
@@ -354,8 +354,19 @@
   color: var(--color-accent-control-contrast);
 }
 
+@keyframes fd-bub-live-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .fd .fd-bub.is-live > div {
-  animation: simple-panel-in 150ms var(--ease-out) both;
+  animation: fd-bub-live-in 180ms var(--ease-out) both;
   max-width: 380px;
   overflow: hidden;
   text-overflow: ellipsis;
