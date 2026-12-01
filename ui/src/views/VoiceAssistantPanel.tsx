@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArchiveRestore, Globe, Monitor, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
+import { ArchiveRestore, Brain, Globe, Monitor, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
 import { notify } from "@/store/useToastStore";
 import { Button } from "@/components/ui/Button";
 import { InspectorBody } from "@/components/layout/MasterDetail";
@@ -42,6 +42,7 @@ export interface AssistantFeaturePreferences {
   templates: AssistantPromptTemplate[];
   templateTrash: DeletedAssistantPromptTemplate[];
 }
+export type AssistantReasoningEffort = "zero" | "low" | "high";
 export interface AssistantPrefs {
   templateCatalogVersion: number;
   sourceLanguage: string;
@@ -53,6 +54,7 @@ export interface AssistantPrefs {
   webSearchEnabled: boolean;
   screenVisionEnabled: boolean;
   autoSpeakAnswer: boolean;
+  reasoningEffort: AssistantReasoningEffort;
 }
 
 interface AssistantCapabilities {
@@ -128,8 +130,12 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     if (value.answerStyle === "concise") ask.templates[0].prompt += "\n默认保持简洁。";
     if (value.answerStyle === "detailed") ask.templates[0].prompt += "\n默认提供较详细的分析。";
   }
+  const reasoningEffort: AssistantReasoningEffort =
+    value.reasoningEffort === "zero" || value.reasoningEffort === "low" || value.reasoningEffort === "high"
+      ? value.reasoningEffort
+      : "low";
   return {
-    templateCatalogVersion: typeof value.templateCatalogVersion === "number" ? value.templateCatalogVersion : 2,
+    templateCatalogVersion: typeof value.templateCatalogVersion === "number" ? value.templateCatalogVersion : 3,
     sourceLanguage: typeof value.sourceLanguage === "string" ? value.sourceLanguage : "auto",
     targetLanguage: typeof value.targetLanguage === "string" ? value.targetLanguage : "zh",
     translateSpeech: normalizeFeature(value.translateSpeech, "translateSpeech"), editSelection: edit, ask,
@@ -137,6 +143,7 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     webSearchEnabled: typeof value.webSearchEnabled === "boolean" ? value.webSearchEnabled : true,
     screenVisionEnabled: typeof value.screenVisionEnabled === "boolean" ? value.screenVisionEnabled : true,
     autoSpeakAnswer: typeof value.autoSpeakAnswer === "boolean" ? value.autoSpeakAnswer : false,
+    reasoningEffort,
   };
 }
 
@@ -169,7 +176,17 @@ function AskExperienceRows({ prefs, save, compact = false }: {
     return () => { alive = false; };
   }, [providerId, model]);
 
+  const reasoningLabel =
+    prefs.reasoningEffort === "high" ? "高" : prefs.reasoningEffort === "low" ? "低" : "已关闭";
   const items = [
+    {
+      key: "reasoning",
+      icon: Brain,
+      active: Boolean(caps?.reasoning && prefs.reasoningEffort !== "zero"),
+      label: caps?.reasoning
+        ? `深度思考：${reasoningLabel}`
+        : "深度思考：当前模型未开放思考模式",
+    },
     {
       key: "web",
       icon: Globe,
@@ -223,6 +240,19 @@ function AskExperienceRows({ prefs, save, compact = false }: {
             );
           })}
         </div>
+      </Row>
+      <Row label="深度思考" hint={compact ? undefined : "开启后先推演再作答，更易主动联网核验复杂事实；关闭则最快直接回复。"}>
+        <Tabs
+          variant="view"
+          ariaLabel="深度思考"
+          tabs={[
+            { key: "zero", label: "关闭" },
+            { key: "low", label: "低" },
+            { key: "high", label: "高" },
+          ]}
+          active={prefs.reasoningEffort}
+          onChange={(effort) => void save({ ...prefs, reasoningEffort: effort as AssistantReasoningEffort })}
+        />
       </Row>
       <Row label="自动折叠为桌面挂起气泡" hint={compact ? undefined : "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。"}>
         <Switch
