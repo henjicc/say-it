@@ -646,91 +646,146 @@ input[type="radio"] {
 }
 
 @keyframes simple-view-in {
-  from {
+  0% {
     opacity: 0;
   }
-  to {
+  100% {
     opacity: 1;
   }
 }
 
+/* 顶部 tab 切页采用重叠交叉滑入/滑出：旧页先保持不透明再柔和淡退，新页更快升至不透明，避免先消失再出现的闪烁感。 */
 @keyframes simple-view-in-right {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(14px, 0, 0);
+    transform: translate3d(20px, 0, 0);
   }
-  to {
+  55% {
+    opacity: 1;
+  }
+  100% {
     opacity: 1;
     transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes simple-view-in-left {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(-14px, 0, 0);
+    transform: translate3d(-20px, 0, 0);
   }
-  to {
+  55% {
+    opacity: 1;
+  }
+  100% {
     opacity: 1;
     transform: translate3d(0, 0, 0);
   }
 }
 
+@keyframes simple-view-out-left {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0);
+  }
+}
+
+@keyframes simple-view-out-right {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0);
+  }
+}
+
 @keyframes simple-panel-in {
-  from {
+  0% {
     opacity: 0;
     transform: translate3d(0, 4px, 0);
   }
-  to {
+  55% {
+    opacity: 1;
+  }
+  100% {
     opacity: 1;
     transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes simple-panel-in-right {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(10px, 0, 0);
+    transform: translate3d(12px, 0, 0);
   }
-  to {
+  55% {
+    opacity: 1;
+  }
+  100% {
     opacity: 1;
     transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes simple-panel-in-left {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(-10px, 0, 0);
+    transform: translate3d(-12px, 0, 0);
   }
-  to {
+  55% {
+    opacity: 1;
+  }
+  100% {
     opacity: 1;
     transform: translate3d(0, 0, 0);
   }
 }
 
+.simple-view-enter,
+.simple-view-enter-right,
+.simple-view-enter-left,
+.simple-view-exit-left,
+.simple-view-exit-right {
+  backface-visibility: hidden;
+  will-change: opacity, transform;
+}
+
 .simple-view-enter {
-  animation: simple-view-in 160ms var(--ease-out) both;
+  animation: simple-view-in 260ms var(--ease-out) both;
 }
 
 .simple-view-enter-right {
-  animation: simple-view-in-right 190ms var(--ease-out) both;
+  animation: simple-view-in-right 320ms var(--ease-out) both;
 }
 
 .simple-view-enter-left {
-  animation: simple-view-in-left 190ms var(--ease-out) both;
+  animation: simple-view-in-left 320ms var(--ease-out) both;
+}
+
+.simple-view-exit-left {
+  animation: simple-view-out-left 260ms cubic-bezier(0.32, 0, 0.25, 1) both;
+}
+
+.simple-view-exit-right {
+  animation: simple-view-out-right 260ms cubic-bezier(0.32, 0, 0.25, 1) both;
 }
 
 .simple-panel-enter {
-  animation: simple-panel-in 150ms var(--ease-out) both;
+  animation: simple-panel-in 220ms var(--ease-out) both;
 }
 
 .simple-panel-enter-right {
-  animation: simple-panel-in-right 170ms var(--ease-out) both;
+  animation: simple-panel-in-right 240ms var(--ease-out) both;
 }
 
 .simple-panel-enter-left {
-  animation: simple-panel-in-left 170ms var(--ease-out) both;
+  animation: simple-panel-in-left 240ms var(--ease-out) both;
 }
 
 @keyframes weave-block {
@@ -774,6 +829,8 @@ input[type="radio"] {
   .simple-view-enter,
   .simple-view-enter-right,
   .simple-view-enter-left,
+  .simple-view-exit-left,
+  .simple-view-exit-right,
   .simple-panel-enter,
   .simple-panel-enter-right,
   .simple-panel-enter-left,

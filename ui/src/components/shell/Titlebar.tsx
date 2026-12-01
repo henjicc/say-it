@@ -95,7 +95,7 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
                   aria-current={active ? "page" : undefined}
                   onClick={() => setView(item.view)}
                   className={cn(
-                    "inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 text-[12.5px] transition-colors duration-[var(--dur-fast)]",
+                    "inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 text-[12.5px] transition-colors duration-[var(--dur-base)]",
                     "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                     active
                       ? "border-[var(--accent-soft-border)] bg-[var(--accent-soft)] font-medium text-[var(--color-accent-text)]"
