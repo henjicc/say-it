@@ -67,6 +67,7 @@ export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
     sync();
     el.addEventListener("scroll", schedule, { passive: true });
     el.addEventListener("transitionend", schedule, { passive: true });
+    el.addEventListener("animationend", schedule, { passive: true });
 
     let resizeObserver: ResizeObserver | undefined;
     if (typeof ResizeObserver !== "undefined") {
@@ -89,6 +90,7 @@ export function useScrollFade<T extends HTMLElement = HTMLDivElement>(
       if (scheduled && raf) window.cancelAnimationFrame(raf);
       el.removeEventListener("scroll", schedule);
       el.removeEventListener("transitionend", schedule);
+      el.removeEventListener("animationend", schedule);
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
     };
