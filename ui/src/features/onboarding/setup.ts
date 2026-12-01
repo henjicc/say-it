@@ -10,11 +10,12 @@ import {
   type ProviderProfile,
 } from "@/store/useProviderStore";
 
-/** 引导使用方式：离线模式（本地）或在自己账号下接入第三方在线服务。 */
-export type UsageMode = "local" | "online";
+/** 引导使用方式：离线模式（本地）、组合使用（本地识别 + 在线润色）或在线服务（第三方云端 API）。 */
+export type UsageMode = "local" | "hybrid" | "online";
 export type LocalPlanKey = "lite" | "full";
 export type LocalAsrTier = "0.6b" | "1.7b";
-export type OnlineBundleId = "bailian" | "volcengine" | "siliconflow" | "llm-groq";
+export type OnlineBundleId = "bailian" | "volcengine" | "deepseek" | "llm-groq";
+export type HybridLlmId = "deepseek" | "bailian" | "volcengine" | "kimi";
 
 /** 本地润色模型包（单一常量，后续 1.7B 润色包上线时只需改此处与对应 provider ID）。 */
 export const LOCAL_POLISH_PACK_ID = "official.llama-polish-4b";
@@ -137,12 +138,22 @@ export interface OnlineBundle {
   tag: string;
   accent?: boolean;
   line: string;
-  note: string;
   asrModel: string;
   keys: readonly OnlineBundleKeySpec[];
 }
 
-/** 引导里内置的 4 个「语音识别 + 大模型润色」一站式服务商。 */
+export interface HybridLlmOption {
+  id: HybridLlmId;
+  providerId: string;
+  kind: string;
+  name: string;
+  tag: string;
+  accent?: boolean;
+  line: string;
+  key: OnlineBundleKeySpec;
+}
+
+/** 引导里内置的 4 个「语音识别 + 大模型润色」一站式在线服务商。 */
 export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
   {
     id: "bailian",
@@ -151,8 +162,7 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     name: "阿里云百炼",
     tag: "推荐 · 1 把密钥",
     accent: true,
-    line: "实时边说边出字 · 识别与润色一次搞定",
-    note: "国内直连稳定，配置最省心",
+    line: "实时边说边出字，识别润色一站搞定",
     asrModel: "fun-asr-realtime-2026-02-28",
     keys: [
       { capability: "asr", field: "apiKey", label: "百炼 API Key", placeholder: "sk-..." },
@@ -163,9 +173,8 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     providerId: "volcengine",
     kind: "sdk:volcengine",
     name: "火山引擎",
-    tag: "中文极准 · 2 把密钥",
-    line: "豆包实时语音 + 方舟大模型润色",
-    note: "需分别填写语音和方舟两把密钥",
+    tag: "2 把密钥",
+    line: "豆包实时语音，配火山方舟大模型",
     asrModel: "seedasr-2.0-realtime",
     keys: [
       { capability: "asr", field: "apiKey", label: "语音服务密钥", placeholder: "粘贴语音 API Key" },
@@ -173,16 +182,15 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     ],
   },
   {
-    id: "siliconflow",
-    providerId: "siliconflow",
-    kind: "sdk:siliconflow",
-    name: "硅基流动 · DeepSeek",
+    id: "deepseek",
+    providerId: "llm-deepseek",
+    kind: "llm:deepseek",
+    name: "DeepSeek",
     tag: "1 把密钥",
-    line: "SenseVoice 整句识别 + DeepSeek 润色",
-    note: "说完松手后整句出字（非实时）",
-    asrModel: "FunAudioLLM/SenseVoiceSmall",
+    line: "支持语音识别、润色与助手联网搜索",
+    asrModel: "deepseek-asr",
     keys: [
-      { capability: "asr", field: "apiKey", label: "硅基流动 API Key", placeholder: "sk-..." },
+      { capability: "llm", field: "apiKey", label: "DeepSeek API Key", placeholder: "sk-..." },
     ],
   },
   {
@@ -191,12 +199,52 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     kind: "llm:groq",
     name: "Groq",
     tag: "免费额度",
-    line: "Whisper 整句识别 + 极速大模型",
-    note: "有免费额度，但较易限流且需海外网络",
+    line: "Whisper 整句识别，配极速海外大模型",
     asrModel: "whisper-large-v3-turbo",
     keys: [
       { capability: "asr", field: "apiKey", label: "Groq API Key", placeholder: "gsk_..." },
     ],
+  },
+];
+
+/** 组合模式（本地免费语音识别 + 云端 AI 润色）可选的主流云端大模型。 */
+export const HYBRID_LLM_OPTIONS: readonly HybridLlmOption[] = [
+  {
+    id: "deepseek",
+    providerId: "llm-deepseek",
+    kind: "llm:deepseek",
+    name: "DeepSeek",
+    tag: "推荐",
+    accent: true,
+    line: "性价比高，支持润色与助手联网搜索",
+    key: { capability: "llm", field: "apiKey", label: "DeepSeek API Key", placeholder: "sk-..." },
+  },
+  {
+    id: "bailian",
+    providerId: "bailian",
+    kind: "sdk:bailian",
+    name: "阿里云百炼",
+    tag: "国内直连",
+    line: "通义千问大模型，润色稳定响应快",
+    key: { capability: "llm", field: "apiKey", label: "百炼 API Key", placeholder: "sk-..." },
+  },
+  {
+    id: "volcengine",
+    providerId: "volcengine",
+    kind: "sdk:volcengine",
+    name: "火山引擎",
+    tag: "方舟大模型",
+    line: "豆包大模型，支持润色与联网搜索",
+    key: { capability: "llm", field: "arkApiKey", label: "方舟大模型 API Key", placeholder: "粘贴方舟 API Key" },
+  },
+  {
+    id: "kimi",
+    providerId: "llm-kimi",
+    kind: "llm:kimi",
+    name: "Kimi",
+    tag: "长文润色",
+    line: "月之暗面大模型，表达自然支持联网",
+    key: { capability: "llm", field: "apiKey", label: "Kimi API Key", placeholder: "sk-..." },
   },
 ];
 
@@ -208,8 +256,15 @@ function secretFieldFor(profile: ProviderProfile, capability: ProviderCapability
   return secretField(profile, capability)?.key ?? "apiKey";
 }
 
+export function findProviderForSpec(
+  spec: { providerId: string; kind: string },
+  profiles: ProviderProfile[],
+): ProviderProfile | undefined {
+  return profiles.find((item) => item.id === spec.providerId || item.kind === spec.kind);
+}
+
 export function apiKeyUrlForBundle(
-  bundle: OnlineBundle,
+  bundle: { providerId: string; kind: string },
   keySpec: OnlineBundleKeySpec,
   profile?: ProviderProfile,
 ): string | undefined {
@@ -220,35 +275,68 @@ export function apiKeyUrlForBundle(
       : providerApiKeyUrl(profile, keySpec.field, index);
   }
   return keySpec.field === "apiKey"
-    ? ASR_API_KEY_URLS[bundle.providerId]
+    ? ASR_API_KEY_URLS[bundle.providerId] ?? providerApiKeyUrl({ id: bundle.providerId, kind: bundle.kind }, keySpec.field, 0)
     : providerApiKeyUrl({ id: bundle.providerId, kind: bundle.kind }, keySpec.field, index);
 }
 
 export function bundleAlreadyConfigured(bundle: OnlineBundle, profiles: ProviderProfile[]): boolean {
-  const profile = profiles.find((item) => item.id === bundle.providerId);
+  const profile = findProviderForSpec(bundle, profiles);
   if (!profile) return false;
   return bundle.keys.every((spec) => providerReady(profile, spec.capability));
 }
 
-export function deepseekPreset() {
-  const preset = LLM_PROVIDER_PRESETS.find((item) => item.adapter === "deepseek");
-  if (!preset) throw new Error("没有 deepseek 的大模型预设");
-  return preset;
-}
-
-export function deepseekProfile(profiles: ProviderProfile[]): ProviderProfile | undefined {
-  return profiles.find((item) => item.kind === "llm:deepseek");
-}
-
-export function deepseekAlreadyConfigured(profiles: ProviderProfile[]): boolean {
-  const profile = deepseekProfile(profiles);
-  return Boolean(profile && providerReady(profile, "llm"));
+export function hybridLlmAlreadyConfigured(option: HybridLlmOption, profiles: ProviderProfile[]): boolean {
+  const profile = findProviderForSpec(option, profiles);
+  return Boolean(profile && providerReady(profile, option.key.capability));
 }
 
 function defaultLlmModelForKind(kind: string, profile?: ProviderProfile): string {
   const existing = String(profile?.config?.model ?? "").trim();
   if (existing) return existing;
   return recommendedLlmModels(kind)[0]?.id ?? "";
+}
+
+async function ensureProviderSaved(
+  spec: { providerId: string; kind: string; name: string },
+  keys: readonly OnlineBundleKeySpec[],
+  draftKeys: Record<string, string>,
+): Promise<ProviderProfile> {
+  const store = useProviderStore.getState();
+  let profile = findProviderForSpec(spec, store.profiles);
+
+  if (!profile) {
+    if (!spec.kind.startsWith("llm:")) {
+      throw new Error(`没有找到 ${spec.name} 供应商`);
+    }
+    const adapter = spec.kind.slice("llm:".length);
+    const preset = LLM_PROVIDER_PRESETS.find((item) => item.adapter === adapter);
+    const model = defaultLlmModelForKind(spec.kind) || (preset && "model" in preset ? preset.model : "");
+    const firstKey = keys[0] ? (draftKeys[keys[0].field] ?? "").trim() : "";
+    profile = await store.addLlmProvider({
+      adapter,
+      displayName: preset?.name ?? spec.name,
+      model,
+      apiKey: firstKey,
+      endpoint: "",
+    });
+    return profile;
+  }
+
+  const configPatch: Record<string, unknown> = {};
+  for (const keySpec of keys) {
+    const value = (draftKeys[keySpec.field] ?? "").trim();
+    if (value) {
+      const targetField = secretFieldFor(profile, keySpec.capability) || keySpec.field;
+      configPatch[targetField] = value;
+    }
+  }
+  const model = defaultLlmModelForKind(profile.kind, profile);
+  if (model) configPatch.model = model;
+
+  if (Object.keys(configPatch).length > 0) {
+    await store.updateConfig(profile.id, configPatch);
+  }
+  return profile;
 }
 
 /** 一键应用本地方案：同时写入听写识别模型与智能整理/本地规则开关。 */
@@ -278,25 +366,9 @@ export async function applyOnlineBundle(
   bundle: OnlineBundle,
   draftKeys: Record<string, string>,
 ) {
+  const profile = await ensureProviderSaved(bundle, bundle.keys, draftKeys);
   const store = useProviderStore.getState();
-  const profile = store.profiles.find((item) => item.id === bundle.providerId);
-  if (!profile) throw new Error(`没有找到 ${bundle.name} 供应商`);
-
-  const configPatch: Record<string, unknown> = {};
-  for (const spec of bundle.keys) {
-    const value = (draftKeys[spec.field] ?? "").trim();
-    if (value) {
-      const targetField = secretFieldFor(profile, spec.capability) || spec.field;
-      configPatch[targetField] = value;
-    }
-  }
-  const model = defaultLlmModelForKind(profile.kind, profile);
-  if (model) configPatch.model = model;
-
-  if (Object.keys(configPatch).length > 0) {
-    await store.updateConfig(profile.id, configPatch);
-  }
-  if (useProviderStore.getState().defaults.llm !== profile.id) {
+  if (store.defaults.llm !== profile.id) {
     await store.setDefault("llm", profile.id);
   }
   await useDictPrefs.getState().patch({
@@ -307,31 +379,11 @@ export async function applyOnlineBundle(
   });
 }
 
-/** 折叠混搭方案：本地免费 Fun-ASR-Nano 识别 + DeepSeek 官方 API 润色。 */
-export async function applyDeepSeekMix(apiKey: string) {
+/** 一键配齐组合方案：本地免费 Fun-ASR-Nano 识别 + 所选云端大模型润色。 */
+export async function applyHybridPlan(option: HybridLlmOption, draftKey: string) {
+  const profile = await ensureProviderSaved(option, [option.key], { [option.key.field]: draftKey });
   const store = useProviderStore.getState();
-  const preset = deepseekPreset();
-  let profile = deepseekProfile(store.profiles);
-  const model = defaultLlmModelForKind("llm:deepseek", profile);
-  const trimmedKey = apiKey.trim();
-
-  if (!profile) {
-    profile = await store.addLlmProvider({
-      adapter: preset.adapter,
-      displayName: preset.name,
-      model,
-      apiKey: trimmedKey,
-      endpoint: "",
-    });
-  } else {
-    const patch: Record<string, unknown> = {};
-    if (trimmedKey) patch.apiKey = trimmedKey;
-    if (model) patch.model = model;
-    if (Object.keys(patch).length > 0) {
-      await store.updateConfig(profile.id, patch);
-    }
-  }
-  if (useProviderStore.getState().defaults.llm !== profile.id) {
+  if (store.defaults.llm !== profile.id) {
     await store.setDefault("llm", profile.id);
   }
   await useDictPrefs.getState().patch({

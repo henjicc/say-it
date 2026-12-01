@@ -11,16 +11,19 @@ import { useHardware } from "@/features/models/localModelNeeds";
 import { useLocalModelProgress } from "@/features/models/localModels";
 import { providerReady } from "@/features/models/providerModels";
 import {
-  applyDeepSeekMix,
+  applyHybridPlan,
   applyLocalPlan,
   applyOnlineBundle,
   bundleAlreadyConfigured,
-  deepseekAlreadyConfigured,
+  findProviderForSpec,
+  HYBRID_LLM_OPTIONS,
+  hybridLlmAlreadyConfigured,
   LOCAL_LITE_PACKS,
   localPlanPacks,
   localPolishDisallowed,
   localPolishFits,
   ONLINE_BUNDLES,
+  type HybridLlmId,
   type LocalAsrTier,
   type LocalPlanKey,
   type OnlineBundleId,
@@ -76,9 +79,9 @@ export function OnboardingWizard({
   const [asrTier, setAsrTier] = useState<LocalAsrTier>("0.6b");
 
   const [onlineId, setOnlineId] = useState<OnlineBundleId>("bailian");
-  const [mixActive, setMixActive] = useState(false);
+  const [hybridLlmId, setHybridLlmId] = useState<HybridLlmId>("deepseek");
   const [onlineKeys, setOnlineKeys] = useState<Record<string, Record<string, string>>>({});
-  const [deepseekKey, setDeepseekKey] = useState("");
+  const [hybridKeys, setHybridKeys] = useState<Record<string, string>>({});
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -89,7 +92,7 @@ export function OnboardingWizard({
   const activeLocalPackIds = (
     mode === "local"
       ? localPlanPacks(localPlan, asrTier)
-      : mixActive
+      : mode === "hybrid"
         ? LOCAL_LITE_PACKS
         : []
   ).map((item) => item.id);
@@ -126,12 +129,10 @@ export function OnboardingWizard({
   if (!open) return null;
 
   const currentBundle = ONLINE_BUNDLES.find((item) => item.id === onlineId) ?? ONLINE_BUNDLES[0];
-  const currentProfile = profiles.find((item) => item.id === currentBundle.providerId);
+  const currentProfile = findProviderForSpec(currentBundle, profiles);
+  const currentHybridOption = HYBRID_LLM_OPTIONS.find((item) => item.id === hybridLlmId) ?? HYBRID_LLM_OPTIONS[0];
 
   const onlineKeysReady = (() => {
-    if (mixActive) {
-      return (deepseekAlreadyConfigured(profiles) || Boolean(deepseekKey.trim())) && packProgress.ready;
-    }
     if (bundleAlreadyConfigured(currentBundle, profiles)) return true;
     return currentBundle.keys.every((spec) => {
       const existing = Boolean(currentProfile && providerReady(currentProfile, spec.capability));
@@ -139,6 +140,10 @@ export function OnboardingWizard({
       return existing || draft;
     });
   })();
+
+  const hybridKeyReady =
+    hybridLlmAlreadyConfigured(currentHybridOption, profiles)
+    || Boolean((hybridKeys[currentHybridOption.id] ?? "").trim());
 
   let canNext = !saving;
   let footerHint = "";
@@ -148,11 +153,10 @@ export function OnboardingWizard({
     if (mode === "local") {
       canNext = !saving && packProgress.ready;
       footerHint = packProgress.downloading ? "下载完成后即可继续" : "先点击「开始下载」准备模型";
-    } else if (mixActive) {
-      const keyOk = deepseekAlreadyConfigured(profiles) || Boolean(deepseekKey.trim());
-      canNext = !saving && keyOk && packProgress.ready;
-      footerHint = !keyOk
-        ? "请填入 DeepSeek API Key"
+    } else if (mode === "hybrid") {
+      canNext = !saving && hybridKeyReady && packProgress.ready;
+      footerHint = !hybridKeyReady
+        ? `请填入 ${currentHybridOption.name} API Key`
         : packProgress.downloading
           ? "等待本地模型下载完成"
           : "请先下载本地免费识别模型";
@@ -182,8 +186,8 @@ export function OnboardingWizard({
       try {
         if (mode === "local") {
           await applyLocalPlan(localPlan, asrTier);
-        } else if (mixActive) {
-          await applyDeepSeekMix(deepseekKey);
+        } else if (mode === "hybrid") {
+          await applyHybridPlan(currentHybridOption, hybridKeys[currentHybridOption.id] ?? "");
         } else {
           await applyOnlineBundle(currentBundle, onlineKeys[currentBundle.id] ?? {});
         }
@@ -249,9 +253,9 @@ export function OnboardingWizard({
           localPlan={localPlan}
           asrTier={asrTier}
           onlineId={onlineId}
-          mixActive={mixActive}
+          hybridLlmId={hybridLlmId}
           onlineKeys={onlineKeys}
-          deepseekKey={deepseekKey}
+          hybridKeys={hybridKeys}
           error={error}
           onSwitchToOnline={() => {
             setError("");
@@ -267,9 +271,9 @@ export function OnboardingWizard({
             setError("");
             setOnlineId(id);
           }}
-          onMixActive={(active) => {
+          onHybridLlmId={(id) => {
             setError("");
-            setMixActive(active);
+            setHybridLlmId(id);
           }}
           onOnlineKeyChange={(bundleId, field, value) => {
             setError("");
@@ -278,9 +282,9 @@ export function OnboardingWizard({
               [bundleId]: { ...(prev[bundleId] ?? {}), [field]: value },
             }));
           }}
-          onDeepseekKeyChange={(value) => {
+          onHybridKeyChange={(llmId, value) => {
             setError("");
-            setDeepseekKey(value);
+            setHybridKeys((prev) => ({ ...prev, [llmId]: value }));
           }}
         />
       );
