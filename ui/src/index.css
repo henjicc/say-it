@@ -389,7 +389,8 @@ code {
   );
 }
 
-/* 外层按钮只管淡入淡出与轻滑，内层 svg 单独做呼吸微动，避免 @keyframes 覆盖 opacity 导致显隐瞬间跳变。 */
+/* 外层按钮只管原地淡入淡出，内层 svg 单独做上下微动，并通过 animation-play-state 暂停而非移除动画，
+ * 避免滚到底或悬停时动画被撤销瞬间跳回 0px 与位移叠加产生上下抖动。 */
 @keyframes scroll-fade-chevron-bob {
   0%,
   100% {
@@ -412,24 +413,26 @@ code {
   justify-content: center;
   border-radius: var(--radius-pill);
   color: var(--color-fg-subtle);
-  transform: translate(-50%, 4px);
+  transform: translateX(-50%);
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
   transition:
-    opacity 300ms var(--ease-out),
-    transform 300ms var(--ease-out),
+    opacity 280ms var(--ease-out),
     color var(--dur-fast) ease;
+}
+
+.scroll-fade-shell[data-scrollable="true"] > .scroll-fade-chevron > svg {
+  animation: scroll-fade-chevron-bob 2.4s ease-in-out infinite paused;
 }
 
 .scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-chevron {
   opacity: 0.72;
-  transform: translate(-50%, 0);
   pointer-events: auto;
 }
 
 .scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-chevron > svg {
-  animation: scroll-fade-chevron-bob 2.4s ease-in-out infinite;
+  animation-play-state: running;
 }
 
 .scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-chevron:hover {
@@ -438,11 +441,11 @@ code {
 }
 
 .scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-chevron:hover > svg {
-  animation: none;
+  animation-play-state: paused;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .scroll-fade-shell[data-fade-bottom="true"] > .scroll-fade-chevron > svg {
+  .scroll-fade-shell[data-scrollable="true"] > .scroll-fade-chevron > svg {
     animation: none;
   }
 }
