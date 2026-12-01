@@ -145,7 +145,7 @@ describe("SubtitleEditor 撤销快捷键", () => {
 });
 
 describe("SubtitleEditor 紧凑模式、滚轮平移与智能拆分", () => {
-  it("紧凑模式展示完整起止时间，播放与倍速按钮无底无框，时间轴滚轮直接横向滚动", () => {
+  it("紧凑模式展示完整起止时间，底部使用统一音频播放器，时间轴滚轮直接横向滚动", () => {
     render(
       <SubtitleEditor
         variant="compact"
@@ -157,8 +157,8 @@ describe("SubtitleEditor 紧凑模式、滚轮平移与智能拆分", () => {
     );
 
     expect(screen.getByText("00:01 – 00:03")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "播放" })).toHaveClass("bg-transparent");
-    expect(screen.getByRole("button", { name: "1×" })).toHaveClass("bg-transparent");
+    expect(screen.getByRole("button", { name: "播放" })).toHaveClass("rounded-full");
+    expect(screen.getByRole("button", { name: "播放速度" })).toHaveTextContent("1.0×");
 
     const block = timelineBlock("第一句");
     const scroller = block.parentElement!.parentElement!;

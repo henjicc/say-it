@@ -40,7 +40,7 @@ export const PRO_BOTTOM_NAV: NavItem[] = [
 /** 简单模式标题栏导航：核心功能与「更多功能」在前，「设置」固定排在最后一位。 */
 export const SIMPLE_NAV: NavItem[] = [
   { view: "dictation", label: "语音输入", icon: <Mic {...iconProps} /> },
-  { view: "subtitles", label: "实时字幕", icon: <Captions {...iconProps} /> },
+  { view: "subtitles", label: "字幕工具", icon: <Captions {...iconProps} /> },
   { view: "transcription", label: "录音转写", icon: <FileAudio {...iconProps} /> },
   { view: "assistant", label: "更多功能", icon: <LayoutGrid {...iconProps} /> },
   SETTINGS_NAV,

@@ -98,6 +98,59 @@ pub(crate) async fn save_subtitle_srt(path: String, cues: Vec<SubtitleCue>) -> R
     save_text_file(path, to_srt(cues)).await
 }
 
+const MAX_WAVEFORM_CACHE_ENTRIES: usize = 16;
+
+fn waveform_cache() -> &'static std::sync::Mutex<Vec<(String, crate::audio_prep::WaveformPeaks)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(String, crate::audio_prep::WaveformPeaks)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[tauri::command]
+pub(crate) async fn extract_audio_waveform(
+    file_path: String,
+    max_buckets: Option<usize>,
+) -> Result<crate::audio_prep::WaveformPeaks, String> {
+    if file_path.trim().is_empty() {
+        return Err("音频文件路径不能为空".to_string());
+    }
+    let buckets = max_buckets.unwrap_or(6000).clamp(64, 16_000);
+    let metadata = tokio::fs::metadata(&file_path)
+        .await
+        .map_err(|err| format!("读取音频文件信息失败：{err}"))?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let cache_key = format!("{file_path}:{}:{modified}:{buckets}", metadata.len());
+    if let Ok(guard) = waveform_cache().lock() {
+        if let Some((_, cached)) = guard.iter().find(|(k, _)| k == &cache_key) {
+            return Ok(cached.clone());
+        }
+    }
+
+    let path_for_blocking = file_path.clone();
+    let peaks = tokio::task::spawn_blocking(move || {
+        crate::audio_prep::extract_waveform_peaks(&path_for_blocking, buckets)
+    })
+    .await
+    .map_err(|err| format!("波形解码任务失败：{err}"))??;
+
+    if let Ok(mut guard) = waveform_cache().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+            guard.remove(pos);
+        }
+        guard.push((cache_key, peaks.clone()));
+        if guard.len() > MAX_WAVEFORM_CACHE_ENTRIES {
+            let excess = guard.len() - MAX_WAVEFORM_CACHE_ENTRIES;
+            guard.drain(0..excess);
+        }
+    }
+    Ok(peaks)
+}
+
 #[tauri::command]
 pub(crate) fn align_transcript(
     words: Vec<AlignWord>,

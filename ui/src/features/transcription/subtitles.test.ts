@@ -6,6 +6,8 @@ import {
   formatExportContent,
   formatTypography,
   hasWordTimestamps,
+  parseSubtitleText,
+  shiftCuesTiming,
   speakerText,
 } from "@/features/transcription/subtitles";
 import type { TranscriptionResult } from "@/store/useTranscriptionStore";
@@ -202,5 +204,26 @@ describe("buildCues & formatTypography", () => {
     expect(hasWordTimestamps(result)).toBe(true);
     const annotated = buildPauseAnnotatedTranscript(result, [{ beginMs: 900, endMs: 1150 }]);
     expect(annotated).toBe("先介绍方案 [停顿] 再演示 [停顿] 功能效果");
+  });
+});
+
+describe("parseSubtitleText & shiftCuesTiming", () => {
+  it("解析 SRT 与 WebVTT 字幕并支持整体时间偏移", () => {
+    const srt = "1\r\n00:00:01,200 --> 00:00:03,500\r\n第一句字幕\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,250\r\n第二句\r\n换行内容\r\n";
+    const cues = parseSubtitleText(srt);
+    expect(cues).toHaveLength(2);
+    expect(cues[0]).toMatchObject({ beginMs: 1200, endMs: 3500, text: "第一句字幕" });
+    expect(cues[1]).toMatchObject({ beginMs: 4000, endMs: 6250, text: "第二句\n换行内容" });
+
+    const vtt = "WEBVTT\n\n00:01.500 --> 00:03.000\n短时间码格式\n";
+    const vttCues = parseSubtitleText(vtt);
+    expect(vttCues).toHaveLength(1);
+    expect(vttCues[0]).toMatchObject({ beginMs: 1500, endMs: 3000, text: "短时间码格式" });
+
+    const shifted = shiftCuesTiming(cues, -1500);
+    expect(shifted[0].beginMs).toBe(0);
+    expect(shifted[0].endMs).toBe(2000);
+    expect(shifted[1].beginMs).toBe(2500);
+    expect(shifted[1].endMs).toBe(4750);
   });
 });

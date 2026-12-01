@@ -9,7 +9,8 @@ describe("开发者入口", () => {
 });
 
 describe("简单模式导航", () => {
-  it("将语音输入、实时字幕、录音转写与更多功能放前面，设置放最后一位", () => {
+  it("将语音输入、字幕工具、录音转写与更多功能放前面，设置放最后一位", () => {
     expect(SIMPLE_NAV.map((item) => item.view)).toEqual(["dictation", "subtitles", "transcription", "assistant", "settings"]);
+    expect(SIMPLE_NAV.map((item) => item.label)).toEqual(["语音输入", "字幕工具", "录音转写", "更多功能", "设置"]);
   });
 });

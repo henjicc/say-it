@@ -108,6 +108,7 @@ export const CMD = {
   readTextFile: "read_text_file",
   saveTextFile: "save_text_file",
   saveSubtitleSrt: "save_subtitle_srt",
+  extractAudioWaveform: "extract_audio_waveform",
   transcriptionStart: "transcription_start",
   transcriptionCancel: "transcription_cancel",
   alignTranscript: "align_transcript",
