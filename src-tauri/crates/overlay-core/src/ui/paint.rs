@@ -242,6 +242,40 @@ pub fn soft_circle_shadow<C: Canvas>(
     }
 }
 
+/// 流体三点波浪律动（语音助手等待态共用指示器）：
+/// 三枚圆点按 0.16s 相位差做柔和起伏与微缩放呼吸，周期 1.35s，从容承接语音提问后的思考与检索阶段。
+pub fn fluid_dots<C: Canvas>(
+    canvas: &mut C,
+    center: Point,
+    radius: f32,
+    gap: f32,
+    color: Color,
+    elapsed: f32,
+) {
+    if color.a <= 0.005 {
+        return;
+    }
+    const PERIOD: f32 = 1.35;
+    const DELAY: f32 = 0.16;
+    let step = radius * 2.0 + gap;
+    let lift = radius * 1.3;
+    for i in 0..3 {
+        let phase = ((elapsed - i as f32 * DELAY).rem_euclid(PERIOD)) / PERIOD;
+        // 0..0.60 区间做一次完整的平滑起落波峰，0.60..1.0 短暂停顿保持呼吸节奏。
+        let wave = if phase < 0.60 {
+            let u = phase / 0.60;
+            (u * std::f32::consts::PI).sin().powf(1.35)
+        } else {
+            0.0
+        };
+        let x = center.x + (i as f32 - 1.0) * step;
+        let y = center.y - lift * wave;
+        let r = radius * (0.86 + 0.26 * wave);
+        let a = color.a * (0.36 + 0.64 * wave);
+        canvas.fill_circle(Point::new(x, y), r, Color::new(color.r, color.g, color.b, a));
+    }
+}
+
 /// 计时文本：不足一小时 `mm:ss`，否则 `h:mm:ss`。
 pub fn format_elapsed(seconds: u64) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
