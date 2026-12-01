@@ -3,7 +3,7 @@
 //! 顶部仅保留状态点、短标题、上下文小图标与挂起/置顶/关闭三枚纯图标；
 //! 正文区展示步骤进度（完成后自动收起）、可选中的 Markdown 回答、纯图标动作栏与引用芯片；
 //! 底部为柔和底色输入胶囊，支持运行中随时插话补充与看屏/联网切换。
-use crate::anim::{approach, Transition};
+use crate::anim::{approach, ease_out_cubic, Transition};
 use crate::canvas::{
     Canvas, FontFamily, ParagraphAlign, SvgIcon, TextAlign, TextEngine, TextStyle,
     UniformLineSpacing,
@@ -22,6 +22,11 @@ use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 520.0;
+const CAPSULE_WIDTH: f32 = 272.0;
+const CAPSULE_HEIGHT: f32 = 44.0;
+const CAPSULE_RADIUS: f32 = 22.0;
+const CAPSULE_CURSOR_OFFSET: f32 = 14.0;
+const MORPH_MS: f32 = 260.0;
 const MIN_HEIGHT: f32 = 148.0;
 const MAX_HEIGHT: f32 = 560.0;
 const HISTORY_MIN_HEIGHT: f32 = 300.0;
@@ -75,6 +80,7 @@ const ID_MIC: u16 = 17;
 const ID_HISTORY: u16 = 18;
 const ID_HISTORY_BACK: u16 = 19;
 const ID_HISTORY_NEW: u16 = 20;
+const ID_CAPSULE: u16 = 21;
 const ID_CITATION_BASE: u16 = 40;
 const ID_HISTORY_ITEM_BASE: u16 = 100;
 
@@ -170,6 +176,13 @@ pub enum MotionKind {
     LeftDock,
 }
 
+/// 语音助手鼠标跟随胶囊所处阶段：聆听录音波形 / 思考检索处理中。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapsulePhase {
+    Listening,
+    Thinking,
+}
+
 /// 之前的一轮问答。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Turn {
@@ -252,6 +265,18 @@ pub enum Command {
     Update(AnswerView),
     /// 弹窗内历史记录列表数据。
     SetHistory(Vec<HistoryItem>),
+    /// 在鼠标位置附近弹出语音助手紧凑胶囊（聆听 / 思考），随后由 `Show` 原地形变为完整卡片。
+    ShowCapsule {
+        phase: CapsulePhase,
+        text: String,
+        pointer: (i32, i32),
+        work: PxRect,
+    },
+    /// 更新语音助手胶囊的阶段或实时转写/步骤提示文案。
+    UpdateCapsule {
+        phase: CapsulePhase,
+        text: String,
+    },
     /// 语音追问开始、结束与实时识别的文字；hotkey 表示是按住快捷键开始的。
     Voice {
         active: bool,
@@ -296,6 +321,8 @@ pub enum AnswerAction {
     SelectHistory(String),
     /// 在历史视图中点击新建空白对话。
     NewSession,
+    /// 点击思考中的语音助手胶囊，提前展开为完整回答卡片。
+    ExpandCapsule,
 }
 
 /// 正文里的一个可点区域与它所在的内容坐标。
@@ -363,6 +390,12 @@ pub struct Answer<L> {
     exiting: bool,
     enter_motion: MotionKind,
     exit_motion: MotionKind,
+    /// 鼠标跟随语音胶囊模式；非 `None` 时显示紧凑单行胶囊，收到 `Show` 时原地形变为完整卡片。
+    capsule: Option<(CapsulePhase, String)>,
+    /// 胶囊 → 完整卡片的形变进度（0.0 = 胶囊矩形，1.0 = 完整卡片）。
+    morph: f32,
+    /// 形变起始矩形（卡片本地 DIP 坐标），让胶囊从原像素位置原地展开。
+    morph_from: Rect,
     view: AnswerView,
     rich: RichText<L>,
     earlier_rich: Vec<RichText<L>>,
@@ -544,6 +577,9 @@ impl<L: Clone> Answer<L> {
             exiting: false,
             enter_motion: MotionKind::Appear,
             exit_motion: MotionKind::Appear,
+            capsule: None,
+            morph: 1.0,
+            morph_from: Rect::ZERO,
             view: AnswerView::default(),
             rich: RichText::default(),
             earlier_rich: Vec::new(),
@@ -602,10 +638,35 @@ impl<L: Clone> Answer<L> {
         PxRect::new(x, y, width, height)
     }
     fn bounds(&self) -> PxRect {
-        self.bounds_for_height(self.height)
+        if self.capsule.is_some() {
+            self.bounds_for_capsule()
+        } else {
+            self.bounds_for_height(self.height)
+        }
+    }
+    fn bounds_for_capsule(&self) -> PxRect {
+        let scale = self.scale();
+        let width = (CAPSULE_WIDTH * scale).round() as i32;
+        let height = (CAPSULE_HEIGHT * scale).round() as i32;
+        let edge = (EDGE * scale).round() as i32;
+        let work = self.work;
+        let clamp = |value: i32, low: i32, high: i32| value.min(high).max(low);
+        let (x, y) = if work.width > 0 && work.height > 0 {
+            (
+                clamp(self.x, work.x + edge, work.right() - width - edge),
+                clamp(self.y, work.y + edge, work.bottom() - height - edge),
+            )
+        } else {
+            (self.x, self.y)
+        };
+        PxRect::new(x, y, width, height)
     }
     fn animated_bounds(&self) -> PxRect {
-        let mut rect = self.bounds_for_height(self.display_height);
+        let mut rect = if self.capsule.is_some() {
+            self.bounds_for_capsule()
+        } else {
+            self.bounds_for_height(self.display_height)
+        };
         let visual = self.transition.visual();
         if visual < 0.999 {
             let scale = self.scale();
@@ -1050,6 +1111,11 @@ impl<L: Clone> Answer<L> {
             ID_MIC => ops.push(WindowOp::Action(AnswerAction::StartVoice)),
             ID_SEND => self.send(ops),
             ID_STRIP => ops.push(WindowOp::Action(AnswerAction::StopVoice)),
+            ID_CAPSULE => match self.capsule.as_ref().map(|(phase, _)| *phase) {
+                Some(CapsulePhase::Listening) => ops.push(WindowOp::Action(AnswerAction::StopVoice)),
+                Some(CapsulePhase::Thinking) => ops.push(WindowOp::Action(AnswerAction::ExpandCapsule)),
+                None => {}
+            },
             _ => {}
         }
     }
@@ -1757,6 +1823,91 @@ impl<L: Clone> Answer<L> {
             Color::new(0.96, 0.97, 0.99, 0.96),
         );
     }
+
+    fn draw_capsule<C: Canvas>(&self, canvas: &mut C, phase: CapsulePhase, text: &str, now: Instant) {
+        let palette = self.palette();
+        let rect = Rect::new(0.0, 0.0, CAPSULE_WIDTH, CAPSULE_HEIGHT);
+        let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
+        let hovered = self.hover == Some(ID_CAPSULE);
+        canvas.fill_rounded_rect(rect, CAPSULE_RADIUS, self.color(palette.panel, palette.panel_alpha));
+        let border_alpha = match phase {
+            CapsulePhase::Listening => if hovered { 0.48 } else { 0.34 },
+            CapsulePhase::Thinking => {
+                let pulse = 0.5 + 0.5 * (elapsed * 3.2).sin();
+                (if hovered { 0.42 } else { 0.24 }) + 0.14 * pulse
+            }
+        };
+        canvas.stroke_rounded_rect(
+            Rect::new(0.5, 0.5, CAPSULE_WIDTH - 0.5, CAPSULE_HEIGHT - 0.5),
+            CAPSULE_RADIUS - 0.5,
+            self.color(palette.accent_text, border_alpha),
+            Stroke::plain(1.2),
+        );
+
+        let cy = CAPSULE_HEIGHT * 0.5;
+        match phase {
+            CapsulePhase::Listening => {
+                let bar_w = 2.6;
+                let bar_gap = 2.6;
+                let start_x = 16.0;
+                for i in 0..5 {
+                    let level = self.levels[WAVE_BARS - 5 + i];
+                    let idle = 0.18 + 0.12 * (elapsed * 5.0 + i as f32 * 0.9).sin().abs();
+                    let h = (4.5 + level.max(idle) * 14.0).clamp(4.5, 19.0);
+                    let x = start_x + i as f32 * (bar_w + bar_gap);
+                    canvas.fill_rounded_rect(
+                        Rect::new(x, cy - h * 0.5, x + bar_w, cy + h * 0.5),
+                        bar_w * 0.5,
+                        self.color(palette.accent_text, 0.92),
+                    );
+                }
+            }
+            CapsulePhase::Thinking => {
+                self.draw_spinner(
+                    canvas,
+                    Point::new(26.0, cy),
+                    6.5,
+                    self.color(palette.accent_text, 0.95),
+                    now,
+                );
+                let track_l = 22.0;
+                let track_w = CAPSULE_WIDTH - 44.0;
+                let bar_w = track_w * 0.32;
+                let phase_t = (elapsed * 0.72) % 1.0;
+                let bx = track_l + (track_w - bar_w) * phase_t;
+                canvas.fill_rounded_rect(
+                    Rect::new(bx, CAPSULE_HEIGHT - 2.4, bx + bar_w, CAPSULE_HEIGHT - 0.8),
+                    0.8,
+                    self.color(palette.accent_text, 0.65),
+                );
+            }
+        }
+
+        let trimmed = text.trim();
+        let (display, col): (String, Color) = if trimmed.is_empty() {
+            let fallback = match phase {
+                CapsulePhase::Listening => "正在聆听…",
+                CapsulePhase::Thinking => "正在思考…",
+            };
+            (fallback.into(), self.color(palette.muted, 0.9))
+        } else {
+            let count = trimmed.chars().count();
+            let cropped = if count > 15 {
+                let tail: String = trimmed.chars().skip(count - 14).collect();
+                format!("…{tail}")
+            } else {
+                trimmed.to_string()
+            };
+            (cropped, self.color(palette.fg, 0.95))
+        };
+        paint::label(
+            canvas,
+            &display,
+            &paint::label_style(13.0, 500),
+            Rect::new(48.0, 0.0, CAPSULE_WIDTH - 16.0, CAPSULE_HEIGHT),
+            col,
+        );
+    }
 }
 
 impl<T: TextEngine> OverlayModel<T> for Answer<T::Layout>
@@ -1781,8 +1932,11 @@ where
                 motion,
                 open_history,
             } => {
+                let from_capsule = self.visible && !self.exiting && self.capsule.is_some();
+                let capsule_bounds = from_capsule.then(|| self.bounds_for_capsule());
                 let first = !self.visible || self.exiting;
                 let switched = self.view.session_id != view.session_id;
+                self.capsule = None;
                 self.view = view;
                 self.copied = false;
                 self.copied_at = None;
@@ -1793,7 +1947,7 @@ where
                     self.history_loading = true;
                     self.history_scroll = Scroll::default();
                 }
-                if first || switched {
+                if first || switched || from_capsule {
                     self.earlier_open = false;
                     self.steps_open = false;
                     self.reasoning_open = false;
@@ -1806,8 +1960,26 @@ where
                 self.refresh(cx.text, &mut sink);
                 self.display_height = self.height;
                 self.sync_rects_for_height(self.height);
-                if first || motion != MotionKind::Appear {
-                    self.place(pointer, work);
+                if let Some(old_bounds) = capsule_bounds {
+                    if work.width > 0 && work.height > 0 {
+                        self.work = work;
+                    }
+                    self.x = old_bounds.x;
+                    self.y = old_bounds.y;
+                    let new_bounds = self.bounds();
+                    let scale = self.scale();
+                    let ox = ((old_bounds.x - new_bounds.x) as f32 / scale)
+                        .clamp(0.0, (WIDTH - CAPSULE_WIDTH).max(0.0));
+                    let oy = ((old_bounds.y - new_bounds.y) as f32 / scale)
+                        .clamp(0.0, (self.height - CAPSULE_HEIGHT).max(0.0));
+                    self.morph_from =
+                        Rect::new(ox, oy, ox + CAPSULE_WIDTH, oy + CAPSULE_HEIGHT);
+                    self.morph = 0.0;
+                } else {
+                    self.morph = 1.0;
+                    if first || motion != MotionKind::Appear {
+                        self.place(pointer, work);
+                    }
                 }
                 self.visible = true;
                 self.transition.show();
@@ -1821,6 +1993,39 @@ where
                     ops.push(WindowOp::Focus);
                 }
                 return ops;
+            }
+            Command::ShowCapsule {
+                phase,
+                text,
+                pointer,
+                work,
+            } => {
+                let offset = (CAPSULE_CURSOR_OFFSET * self.scale()).round() as i32;
+                self.capsule = Some((phase, text));
+                self.morph = 1.0;
+                self.exiting = false;
+                self.enter_motion = MotionKind::Appear;
+                self.history_open = false;
+                self.voice = None;
+                self.hover = None;
+                self.pressed = None;
+                self.levels = [0.0; WAVE_BARS];
+                self.place((pointer.0 + offset, pointer.1 + offset), work);
+                self.visible = true;
+                self.transition.show();
+                return vec![
+                    WindowOp::SetBounds(self.animated_bounds()),
+                    WindowOp::SetInteractive(true),
+                    WindowOp::Redraw,
+                    WindowOp::RaiseTopmost,
+                ];
+            }
+            Command::UpdateCapsule { phase, text } => {
+                if let Some(slot) = &mut self.capsule {
+                    *slot = (phase, text);
+                    return vec![WindowOp::Redraw];
+                }
+                return Vec::new();
             }
             Command::Update(view) => {
                 if view.text != self.view.text {
@@ -1877,6 +2082,8 @@ where
                 } else {
                     self.visible = false;
                     self.exiting = false;
+                    self.capsule = None;
+                    self.morph = 1.0;
                     vec![WindowOp::Hide]
                 };
             }
@@ -1893,7 +2100,12 @@ where
             UiInput::Hover(id) => self.hover = id,
             UiInput::Press(id) => self.pressed = id,
             UiInput::Click(id) => self.click(id, cx.now, &mut ops),
-            UiInput::RightClick(_) => return ops,
+            UiInput::RightClick(_) => {
+                if self.capsule.is_some() {
+                    ops.push(WindowOp::Action(AnswerAction::CancelVoice));
+                }
+                return ops;
+            }
             UiInput::PointPress { id, point } => {
                 if self.history_open {
                     return ops;
@@ -2061,21 +2273,28 @@ where
     }
     fn on_frame(&mut self, dt: f32, cx: &Cx<'_, T>) -> Ops<AnswerAction> {
         let (_, finished) = self.transition.tick(cx.now);
+        if self.morph < 1.0 {
+            self.morph = (self.morph + dt * 1000.0 / MORPH_MS).min(1.0);
+        }
         if let Some(at) = self.copied_at {
             if cx.now.saturating_duration_since(at) >= Duration::from_millis(COPIED_FEEDBACK_MS) {
                 self.copied = false;
                 self.copied_at = None;
             }
         }
-        let (next_h, _) = approach(self.display_height, self.height, dt, 22.0, 0.5);
-        if (next_h - self.display_height).abs() > 0.01 {
-            self.display_height = next_h;
-            self.sync_rects_for_height(self.display_height);
+        if self.capsule.is_none() {
+            let (next_h, _) = approach(self.display_height, self.height, dt, 22.0, 0.5);
+            if (next_h - self.display_height).abs() > 0.01 {
+                self.display_height = next_h;
+                self.sync_rects_for_height(self.display_height);
+            }
         }
         let mut ops = Vec::new();
         if finished && self.transition.is_fully_hidden() {
             self.visible = false;
             self.exiting = false;
+            self.capsule = None;
+            self.morph = 1.0;
             ops.push(WindowOp::Hide);
             return ops;
         }
@@ -2086,9 +2305,18 @@ where
         let copied_active = self.copied_at.is_some_and(|at| {
             now.saturating_duration_since(at) < Duration::from_millis(COPIED_FEEDBACK_MS)
         });
-        let height_animating = (self.display_height - self.height).abs() > 0.5;
+        let height_animating = self.capsule.is_none() && (self.display_height - self.height).abs() > 0.5;
+        let morphing = self.morph < 0.999;
         self.transition.is_animating()
-            || (self.visible && (self.view.streaming || copied_active || height_animating))
+            || (self.visible
+                && (self.capsule.is_some()
+                    || morphing
+                    || self.view.streaming
+                    || copied_active
+                    || height_animating))
+    }
+    fn is_static_transition(&self) -> bool {
+        self.exiting && self.capsule.is_none() && self.morph >= 0.999
     }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if cx.dpi != 0 {
@@ -2101,33 +2329,40 @@ where
         })
     }
     fn draw<C: Canvas<Text = T>>(&self, canvas: &mut C, now: Instant) {
+        if let Some((phase, text)) = &self.capsule {
+            self.draw_capsule(canvas, *phase, text, now);
+            return;
+        }
         let palette = self.palette();
         let h = self.display_height;
-        let visual = self.transition.visual();
-        let scale_anim = if visual < 0.999 {
-            let min_s = if self.exiting { 0.965 } else { 0.975 };
-            min_s + (1.0 - min_s) * visual
+        let morphing = self.morph < 0.999;
+        let (panel, radius) = if morphing {
+            let m = ease_out_cubic(self.morph.clamp(0.0, 1.0));
+            let lerp = |a: f32, b: f32| a + (b - a) * m;
+            (
+                Rect::new(
+                    lerp(self.morph_from.left, 0.0),
+                    lerp(self.morph_from.top, 0.0),
+                    lerp(self.morph_from.right, WIDTH),
+                    lerp(self.morph_from.bottom, h),
+                ),
+                lerp(CAPSULE_RADIUS, RADIUS),
+            )
         } else {
-            1.0
+            (Rect::new(0.0, 0.0, WIDTH, h), RADIUS)
         };
-        let transformed = (scale_anim - 1.0).abs() > 0.001;
-        if transformed {
-            canvas.save();
-            canvas.concat_transform(Transform {
-                scale: scale_anim,
-                dx: WIDTH * 0.5 * (1.0 - scale_anim),
-                dy: h * 0.5 * (1.0 - scale_anim),
-            });
-        }
 
-        let panel = Rect::new(0.0, 0.0, WIDTH, h);
-        canvas.fill_rounded_rect(panel, RADIUS, self.color(palette.panel, palette.panel_alpha));
+        canvas.fill_rounded_rect(panel, radius, self.color(palette.panel, palette.panel_alpha));
         canvas.stroke_rounded_rect(
-            Rect::new(0.5, 0.5, WIDTH - 0.5, h - 0.5),
-            RADIUS - 0.5,
+            Rect::new(panel.left + 0.5, panel.top + 0.5, panel.right - 0.5, panel.bottom - 0.5),
+            (radius - 0.5).max(0.0),
             self.color(palette.border, palette.border_alpha),
             Stroke::plain(1.0),
         );
+        if morphing {
+            canvas.save();
+            canvas.clip_rect(panel);
+        }
 
         if self.history_open {
             let (back, new_btn, pin, close) = history_header_buttons();
@@ -2245,13 +2480,22 @@ where
             self.draw_tooltip(canvas);
         }
 
-        if transformed {
+        if morphing {
             canvas.restore();
         }
     }
     fn hit(&self) -> HitMap {
         let mut map = HitMap::new(self.dpi);
         if !self.visible {
+            return map;
+        }
+        if self.capsule.is_some() {
+            map.push(
+                ID_CAPSULE,
+                Rect::new(0.0, 0.0, CAPSULE_WIDTH, CAPSULE_HEIGHT),
+                HitKind::DraggableButton,
+            );
+            map.set_hover(self.hover);
             return map;
         }
         map.push(ID_DRAG, Rect::new(0.0, 0.0, WIDTH, HEADER), HitKind::Drag);
@@ -2325,6 +2569,12 @@ where
     fn glass(&self) -> Vec<Shape> {
         if self.look.profile != Profile::Css || self.look.glass.is_none() || !self.visible {
             return Vec::new();
+        }
+        if self.capsule.is_some() {
+            return vec![Shape::RoundedRect {
+                rect: Rect::new(0.0, 0.0, CAPSULE_WIDTH, CAPSULE_HEIGHT),
+                radius: CAPSULE_RADIUS,
+            }];
         }
         vec![Shape::RoundedRect {
             rect: Rect::new(0.0, 0.0, WIDTH, self.display_height),
@@ -2698,5 +2948,76 @@ mod tests {
             .contains(Point::new(caret.left, caret.top + 1.0)));
         model.window_event(WindowEvent::Focus(false), &cx(&FakeText));
         assert_eq!(OverlayModel::<FakeText>::hit(&model).caret(), None);
+    }
+
+    #[test]
+    fn cursor_capsule_interactions_and_in_place_morph_into_full_card() {
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        let ops = model.apply(
+            Command::ShowCapsule {
+                phase: CapsulePhase::Listening,
+                text: String::new(),
+                pointer: (300, 200),
+                work: WORK,
+            },
+            &cx(&FakeText),
+        );
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            WindowOp::SetBounds(b) if b.width == CAPSULE_WIDTH as i32 && b.height == CAPSULE_HEIGHT as i32
+        )));
+        assert!(!ops.contains(&WindowOp::Focus));
+        assert!(OverlayModel::<FakeText>::wants_frames(&model, Instant::now()));
+
+        // 聆听中点击胶囊触发结束说话；右键取消。
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_CAPSULE), &cx(&FakeText))),
+            vec![AnswerAction::StopVoice]
+        );
+        assert_eq!(
+            actions(model.input(UiInput::RightClick(ID_CAPSULE), &cx(&FakeText))),
+            vec![AnswerAction::CancelVoice]
+        );
+
+        // 切换到思考态后点击胶囊触发提前展开。
+        model.apply(
+            Command::UpdateCapsule {
+                phase: CapsulePhase::Thinking,
+                text: "联网检索与分析".into(),
+            },
+            &cx(&FakeText),
+        );
+        assert_eq!(
+            actions(model.input(UiInput::Click(ID_CAPSULE), &cx(&FakeText))),
+            vec![AnswerAction::ExpandCapsule]
+        );
+
+        // 收到完整回答快照时，原地从胶囊形变为完整卡片，且退场阶段走静态合成。
+        model.apply(
+            Command::Show {
+                view: view("回答已生成"),
+                pointer: (0, 0),
+                work: WORK,
+                focus: true,
+                motion: MotionKind::Appear,
+                open_history: false,
+            },
+            &cx(&FakeText),
+        );
+        assert!(model.capsule.is_none());
+        assert_eq!(model.morph, 0.0);
+        assert!(!OverlayModel::<FakeText>::is_static_transition(&model));
+        let t0 = cx(&FakeText);
+        model.on_frame(0.016, &t0);
+        let later = Cx {
+            now: t0.now + Duration::from_millis(300),
+            dpi: 96,
+            area: PxRect::default(),
+            text: &FakeText,
+        };
+        model.on_frame(0.3, &later);
+        assert_eq!(model.morph, 1.0);
+        model.apply(Command::Hide(MotionKind::Appear), &later);
+        assert!(OverlayModel::<FakeText>::is_static_transition(&model));
     }
 }

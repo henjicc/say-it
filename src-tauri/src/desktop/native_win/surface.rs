@@ -1,9 +1,13 @@
+use super::gpu::{GpuPresentation, GpuSurface};
 #[cfg(test)]
 use super::test_seams;
 use super::{create_dc_render_target, rgba, Dib, RECREATE_TARGET};
 use std::rc::Rc;
+use windows::core::Interface;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
-use windows::Win32::Graphics::Direct2D::{ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
 #[cfg(test)]
 use windows::Win32::Graphics::Gdi::GdiFlush;
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
@@ -114,7 +118,7 @@ impl LayeredSurface {
         height: i32,
         constant_alpha: u8,
         log_tag: &str,
-        draw: impl FnOnce(&ID2D1DCRenderTarget, &ID2D1SolidColorBrush),
+        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush),
     ) -> Option<Presentation> {
         #[cfg(test)]
         {
@@ -145,6 +149,7 @@ impl LayeredSurface {
                 brush.clone(),
             )
         };
+        let render_target: ID2D1RenderTarget = target.cast().ok()?;
         let rect = RECT {
             left: 0,
             top: 0,
@@ -159,7 +164,7 @@ impl LayeredSurface {
             }
             target.BeginDraw();
             target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            draw(&target, &brush);
+            draw(&render_target, &brush);
             match target.EndDraw(None, None) {
                 Ok(()) => {}
                 Err(error) if error.code() == RECREATE_TARGET => {
@@ -196,6 +201,147 @@ impl LayeredSurface {
                 constant_alpha,
                 show,
             })
+        }
+    }
+
+    /// 复用已有 DIB 上屏（跳过 D2D 重绘），用于尺寸与内容未变、仅位置或透明度变化的帧。
+    /// 返回 `None` 表示缓存尺寸不匹配需要完整重绘；`Some(None)` 表示离屏测试已更新上屏参数。
+    pub(crate) fn present_cached(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        constant_alpha: u8,
+    ) -> Option<Option<Presentation>> {
+        let dib = self.dib.as_ref()?;
+        if dib.width != width || dib.height != height {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.frames += 1;
+            if test_seams::offscreen() {
+                self.presented = Some(test_seams::Presented {
+                    x,
+                    y,
+                    width,
+                    height,
+                    alpha: constant_alpha,
+                    frame: self.frames,
+                });
+                return Some(None);
+            }
+        }
+        let show = !self.shown;
+        self.shown = true;
+        Some(Some(Presentation {
+            hwnd: self.hwnd,
+            dib: dib.clone(),
+            x,
+            y,
+            width,
+            height,
+            constant_alpha,
+            show,
+        }))
+    }
+}
+
+/// 统一的原生窗口表面：按窗口特性选择 DirectComposition GPU 合成或分层软件表面。
+pub(crate) enum OverlaySurface {
+    Software(LayeredSurface),
+    Gpu(GpuSurface),
+}
+
+impl OverlaySurface {
+    pub(crate) fn software(hwnd: HWND) -> Self {
+        Self::Software(LayeredSurface::new(hwnd))
+    }
+
+    pub(crate) fn gpu(surface: GpuSurface) -> Self {
+        Self::Gpu(surface)
+    }
+
+    pub(crate) fn mark_hidden(&mut self) {
+        match self {
+            Self::Software(s) => s.mark_hidden(),
+            Self::Gpu(s) => s.mark_hidden(),
+        }
+    }
+
+    pub(crate) fn discard_dib(&mut self) {
+        match self {
+            Self::Software(s) => s.discard_dib(),
+            Self::Gpu(s) => s.discard_dib(),
+        }
+    }
+
+    pub(crate) fn invalidate_bounds(&mut self) {
+        if let Self::Gpu(s) = self {
+            s.invalidate_bounds();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture(&self) -> Option<test_seams::Capture> {
+        match self {
+            Self::Software(s) => s.capture(),
+            Self::Gpu(_) => None,
+        }
+    }
+
+    pub(crate) fn draw_frame(
+        &mut self,
+        d2d: &ID2D1Factory,
+        dpi: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        constant_alpha: u8,
+        log_tag: &str,
+        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush),
+    ) -> Option<SurfacePresentation> {
+        match self {
+            Self::Software(s) => s
+                .draw_frame(d2d, dpi, x, y, width, height, constant_alpha, log_tag, draw)
+                .map(SurfacePresentation::Software),
+            Self::Gpu(s) => s
+                .draw_frame(d2d, dpi, x, y, width, height, constant_alpha, log_tag, draw)
+                .map(SurfacePresentation::Gpu),
+        }
+    }
+
+    pub(crate) fn present_cached(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        constant_alpha: u8,
+    ) -> Option<Option<SurfacePresentation>> {
+        match self {
+            Self::Software(s) => s
+                .present_cached(x, y, width, height, constant_alpha)
+                .map(|p| p.map(SurfacePresentation::Software)),
+            Self::Gpu(s) => s
+                .present_cached(x, y, width, height, constant_alpha)
+                .map(|p| Some(SurfacePresentation::Gpu(p))),
+        }
+    }
+}
+
+pub(crate) enum SurfacePresentation {
+    Software(Presentation),
+    Gpu(GpuPresentation),
+}
+
+impl SurfacePresentation {
+    pub(crate) fn present(self, log_tag: &str) {
+        match self {
+            Self::Software(p) => p.present(log_tag),
+            Self::Gpu(p) => p.present(log_tag),
         }
     }
 }

@@ -27,6 +27,10 @@ pub trait OverlaySpec: 'static {
     /// 能否取得键盘焦点。false：Windows 加 WS_EX_NOACTIVATE，macOS 面板不成为 key；
     /// true：点击会激活窗口，模型可收到键盘输入并用 `WindowOp::Focus` 主动取得焦点。
     const FOCUSABLE: bool = false;
+    /// Windows 上是否启用 Direct3D 11 + Direct2D 1.1 + DirectComposition GPU 硬件合成
+    /// （`WS_EX_NOREDIRECTIONBITMAP`）。适合整窗填满卡片、无需外围透明像素点击穿透的窗口；
+    /// 硬件初始化失败或离屏测试时自动回退到分层软件表面。
+    const GPU_COMPOSITION: bool = false;
 
     type Command: Send + 'static;
     type Action: Send + 'static;

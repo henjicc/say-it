@@ -259,6 +259,11 @@ pub trait OverlayModel<T: TextEngine> {
     fn content_bounds(&self) -> Option<Rect> {
         None
     }
+    /// 当前帧画面内容与上一帧完全相同（仅有窗口位移或整窗透明度变化，例如纯淡出退场），
+    /// 宿主可直接复用上一帧已绘制表面做零重绘合成。
+    fn is_static_transition(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
