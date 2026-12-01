@@ -125,6 +125,8 @@ pub enum DockCommand {
         bubbles: Vec<DockBubble>,
         work: PxRect,
     },
+    /// 临时隐藏或恢复底部 `+` 按钮（点 `+` 原地变身为语音悬浮球期间隐藏占位）。
+    SetAddHidden(bool),
     Hide,
     /// 立即隐藏停靠栏（无渐隐残留），用于最后一条气泡点击展开为回答窗时的无缝交接。
     HideImmediate,
@@ -134,7 +136,11 @@ pub enum DockCommand {
 pub enum DockAction {
     ToggleSession(String),
     CloseSession(String),
-    NewSession,
+    /// 点击底部 `+` 按钮：附带该按钮此刻的精确屏幕矩形与停靠侧，供原位变身为语音悬浮球。
+    NewSession {
+        add_rect: PxRect,
+        anchored_left: bool,
+    },
     /// 停靠栏实际屏幕矩形与用户自定义拖动坐标（DesktopPx），供挂起飞入与展开对齐使用。
     BoundsChanged {
         bounds: PxRect,
@@ -161,6 +167,8 @@ pub struct AssistantDock<L> {
     add_reveal: f32,
     /// 鼠标从气泡滑过 8px 间隙去点 `+` 时的短暂滞留计时（秒），防止途中提前收起。
     add_hide_hold: f32,
+    /// 点击 `+` 变身为悬浮球期间暂时隐藏 `+` 按钮，避免与原位悬浮球重叠。
+    add_hidden: bool,
     work: PxRect,
     /// 用户手动拖动后的停靠位置（DesktopPx）；未拖动时贴右侧工作区边缘。
     custom_pos: Option<(i32, i32)>,
@@ -182,6 +190,7 @@ impl<L> AssistantDock<L> {
             add_hover: 0.0,
             add_reveal: 0.0,
             add_hide_hold: 0.0,
+            add_hidden: false,
             work: PxRect::default(),
             custom_pos: None,
             hover: None,
@@ -422,6 +431,17 @@ where
                     }),
                 ]
             }
+            DockCommand::SetAddHidden(hidden) => {
+                self.add_hidden = hidden;
+                if hidden && self.hover == Some(ID_NEW) {
+                    self.hover = None;
+                }
+                if self.visible {
+                    vec![WindowOp::Redraw]
+                } else {
+                    Vec::new()
+                }
+            }
             DockCommand::Hide => {
                 self.hover = None;
                 self.pressed = None;
@@ -464,7 +484,19 @@ where
             }
             UiInput::Click(id) => {
                 if id == ID_NEW {
-                    ops.push(WindowOp::Action(DockAction::NewSession));
+                    let base = self.base_bounds();
+                    let add = self.add_rect();
+                    let s = self.scale();
+                    let add_rect = PxRect::new(
+                        base.x + (add.left * s).round() as i32,
+                        base.y + (add.top * s).round() as i32,
+                        (add.width() * s).round() as i32,
+                        (add.height() * s).round() as i32,
+                    );
+                    ops.push(WindowOp::Action(DockAction::NewSession {
+                        add_rect,
+                        anchored_left: self.anchored_left(),
+                    }));
                 } else if (ID_CLOSE_BASE..ID_CLOSE_BASE + MAX_BUBBLES as u16).contains(&id) {
                     let index = (id - ID_CLOSE_BASE) as usize;
                     if let Some(bubble) = self.bubbles.get(index) {
@@ -757,10 +789,10 @@ where
             }
         }
 
-        // 底部圆形纯图标 `+` 按钮：平时收起不可见，仅鼠标移到停靠栏上且存在可见气泡时柔和滑出淡入。
+        // 底部圆形纯图标 `+` 按钮：平时收起不可见，仅鼠标移到停靠栏上且存在可见气泡、且未变身为悬浮球时柔和滑出淡入。
         let has_visible_bubble = self.bubbles.iter().any(|b| !b.hidden);
         let add_alpha = ease_out_cubic(self.add_reveal.clamp(0.0, 1.0));
-        if has_visible_bubble && add_alpha > 0.02 {
+        if has_visible_bubble && !self.add_hidden && add_alpha > 0.02 {
             let add = self.add_rect();
             let slide_y = -(1.0 - add_alpha) * 7.0;
             let add_center = Point::new(
@@ -823,7 +855,7 @@ where
                 HitKind::Button,
             );
         }
-        if self.add_reveal > 0.05 || self.hover.is_some() {
+        if !self.add_hidden && (self.add_reveal > 0.05 || self.hover.is_some()) {
             map.push(ID_NEW, self.add_rect(), HitKind::DraggableButton);
         }
         map.set_hover(self.hover);
@@ -845,7 +877,7 @@ where
                 radius: PILL_RADIUS,
             })
             .collect();
-        if self.add_reveal > 0.05 {
+        if !self.add_hidden && self.add_reveal > 0.05 {
             shapes.push(Shape::RoundedRect {
                 rect: self.add_rect(),
                 radius: ADD_SIZE * 0.5,
@@ -988,6 +1020,10 @@ mod tests {
         let close = dock.input(UiInput::Click(ID_CLOSE_BASE), &cx(&FakeText));
         assert!(close.contains(&WindowOp::Action(DockAction::CloseSession("s1".into()))));
         let new_op = dock.input(UiInput::Click(ID_NEW), &cx(&FakeText));
-        assert!(new_op.contains(&WindowOp::Action(DockAction::NewSession)));
+        assert!(new_op.iter().any(|op| matches!(
+            op,
+            WindowOp::Action(DockAction::NewSession { add_rect, anchored_left: false })
+                if add_rect.width == ADD_SIZE as i32 && add_rect.height == ADD_SIZE as i32
+        )));
     }
 }
