@@ -334,7 +334,7 @@ fn live_catalog_maps_all_nine_bailian_asr_models() {
         .iter()
         .filter(|model| model.get("providerId").and_then(Value::as_str) == Some("bailian"))
         .collect::<Vec<_>>();
-    assert_eq!(online.len(), 9);
+    assert_eq!(online.len(), 10);
     let mut protocols = BTreeMap::<String, usize>::new();
     for model in online {
         let protocol = model
@@ -343,7 +343,7 @@ fn live_catalog_maps_all_nine_bailian_asr_models() {
             .expect("online ASR protocol");
         *protocols.entry(protocol.into()).or_default() += 1;
     }
-    assert_eq!(protocols.get("dashscope-duplex"), Some(&2));
+    assert_eq!(protocols.get("dashscope-duplex"), Some(&3));
     assert_eq!(protocols.get("qwen-realtime"), Some(&1));
     assert_eq!(protocols.get("file-sync-funasr-flash"), Some(&2));
     assert_eq!(protocols.get("file-sync-qwen"), Some(&1));

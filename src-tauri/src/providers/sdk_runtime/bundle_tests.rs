@@ -200,13 +200,21 @@ export default () => ({
       sources: [
         'bailian-speech-recognition',
         'bailian-speech-recognition-realtime',
+        'bailian-speech-synthesis',
         'bailian-translation',
         'volcengine-speech-recognition',
         'volcengine-speech-recognition-realtime',
+        'volcengine-speech-synthesis',
         'volcengine-translation',
         'siliconflow-speech-recognition',
         'groq-speech-recognition',
         'deepseek-speech-recognition',
+        'deepseek-speech-synthesis',
+        'mimo-speech-recognition',
+        'bigmodel-speech-recognition',
+        'minimax-speech-recognition',
+        'google-ai-studio-speech-recognition',
+        'google-ai-studio-speech-recognition-realtime',
       ],
     });
     try {
@@ -233,7 +241,7 @@ export default () => ({
         .unwrap();
     assert_eq!(result["version"], "0.21.0");
     assert_eq!(result["namespace"], "@henjicc/ai-sdk");
-    assert_eq!(result["count"], 34);
+    assert_eq!(result["count"], 45);
     assert_eq!(
         result["globals"],
         json!(["undefined", "undefined", "undefined"])
@@ -259,6 +267,14 @@ export default () => ({
         "groq.speech-recognition.whisper-large-v3-turbo",
         "groq.speech-recognition.whisper-large-v3",
         "deepseek.speech-recognition.asr",
+        "mimo.speech-recognition.mimo-v2.5-asr",
+        "bigmodel.speech-recognition.glm-asr-2512",
+        "minimax.speech-recognition.asr-1.0",
+        "google-ai-studio.speech-recognition.gemini-3.5-transcribe",
+        "google-ai-studio.speech-recognition.gemini-3.5-transcribe-live",
+        "deepseek.speech-synthesis.deepseek-tts",
+        "bailian.speech-synthesis.qwen3-tts-flash",
+        "volcengine.speech-synthesis.seed-tts-3.0",
     ] {
         assert!(
             ids.iter().any(|id| id.as_str() == Some(expected)),
@@ -272,6 +288,42 @@ export default () => ({
         .all(|source| { source == &json!({"kind":"builtin","namespace":"@henjicc/ai-sdk"}) }));
     assert_eq!(runtime.sdk_resource_counts(), (0, 0, 0));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn executes_lightweight_speech_synthesis_through_host_transport_and_returns_base64() {
+    // 2.5 MiB + 1 字节（非 3 的倍数，兼测 base64 尾字节补齐与 64 MiB QuickJS 堆不 OOM）。
+    let mut wav = vec![0x5Au8; 2_500_000 + 1];
+    wav[0..4].copy_from_slice(b"RIFF");
+    wav[8..12].copy_from_slice(b"WAVE");
+    let (tts_base, tts_server) = spawn_http_response("audio/wav", wav.clone());
+    let mut profile = crate::providers::bailian_profile();
+    profile.id = "llm-deepseek".into();
+    profile.display_name = "DeepSeek".into();
+    profile.kind = "llm:deepseek".into();
+    profile.capabilities = vec!["llm".into(), "asr".into()];
+    profile.config = json!({ "apiKey": "fixture-sdk-secret" });
+    let credentials = CredentialStoreHandle::from_store(Arc::new(BundleCredentials {
+        provider_id: profile.id.clone(),
+        value: Some("fixture-sdk-secret".into()),
+    }));
+    let (bytes, media_type) = super::online::synthesize_sdk_speech(
+        profile,
+        credentials,
+        "deepseek-speech-synthesis",
+        "deepseek.speech-synthesis.deepseek-tts",
+        json!({ "text": "你好", "voice": "stella", "format": "wav", "options": { "filterMarkdown": true } }),
+        Some(json!({ "deepseekSpeechSynthesis": { "baseUrl": tts_base } })),
+        Some(tts_base),
+        tokio_util::sync::CancellationToken::new(),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    tts_server.join().unwrap();
+    assert_eq!(media_type, "audio/wav");
+    assert_eq!(bytes.len(), wav.len());
+    assert_eq!(bytes, wav);
 }
 
 #[test]

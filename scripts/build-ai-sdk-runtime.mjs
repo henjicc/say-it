@@ -82,6 +82,9 @@ const llmModules = await bundleSdkEntry({
 const { LLM_PROVIDER_PRESETS } = await import('@henjicc/ai-sdk/llm')
 const { VOLCENGINE_MT_PRESET, VOLCENGINE_MT_LANGUAGES } = await import('@henjicc/ai-sdk/capabilities/translation/volcengine')
 const { volcengineBigAsrFileTurbo } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/volcengine')
+const { mimoV25Asr } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/mimo')
+const { miniMaxAsr10 } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/minimax')
+const { googleGemini35Transcribe } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/google-ai-studio')
 const pricing = await collectPricing()
 const llmHosts = await collectLlmHosts()
 
@@ -98,13 +101,21 @@ const manifest = {
     capabilities: [
       'bailian-speech-recognition',
       'bailian-speech-recognition-realtime',
+      'bailian-speech-synthesis',
       'bailian-translation',
       'volcengine-speech-recognition',
       'volcengine-speech-recognition-realtime',
+      'volcengine-speech-synthesis',
       'volcengine-translation',
       'siliconflow-speech-recognition',
       'groq-speech-recognition',
       'deepseek-speech-recognition',
+      'deepseek-speech-synthesis',
+      'mimo-speech-recognition',
+      'bigmodel-speech-recognition',
+      'minimax-speech-recognition',
+      'google-ai-studio-speech-recognition',
+      'google-ai-studio-speech-recognition-realtime',
     ],
     llm: ['llm'],
     llmModules: ['plugin-llm'],
@@ -122,6 +133,18 @@ const manifest = {
     [volcengineBigAsrFileTurbo.id]: {
       maxBytes: volcengineBigAsrFileTurbo.maxInlineBytes,
       extensions: [...volcengineBigAsrFileTurbo.audioFormats, 'opus'],
+    },
+    [mimoV25Asr.id]: {
+      maxBytes: 7_499_000,
+      extensions: ['wav', 'mp3'],
+    },
+    [googleGemini35Transcribe.id]: {
+      maxBytes: 20_000_000,
+      extensions: ['mp3', 'wav', 'flac', 'ogg', 'mp4', 'webm'],
+    },
+    [miniMaxAsr10.id]: {
+      maxBytes: 52_428_800,
+      extensions: ['wav', 'aiff', 'flac', 'mp4', 'm4a', 'mp3', 'aac', 'opus', 'ogg'],
     },
   },
   llmHosts,

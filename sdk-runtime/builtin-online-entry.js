@@ -1,13 +1,21 @@
 const capabilitySources = Object.freeze({
   asr: 'bailian-speech-recognition',
   realtimeAsr: 'bailian-speech-recognition-realtime',
+  bailianTts: 'bailian-speech-synthesis',
   translation: 'bailian-translation',
   volcengineAsr: 'volcengine-speech-recognition',
   volcengineRealtimeAsr: 'volcengine-speech-recognition-realtime',
+  volcengineTts: 'volcengine-speech-synthesis',
   volcengineTranslation: 'volcengine-translation',
   siliconflowAsr: 'siliconflow-speech-recognition',
   groqAsr: 'groq-speech-recognition',
   deepseekAsr: 'deepseek-speech-recognition',
+  deepseekTts: 'deepseek-speech-synthesis',
+  mimoAsr: 'mimo-speech-recognition',
+  bigmodelAsr: 'bigmodel-speech-recognition',
+  minimaxAsr: 'minimax-speech-recognition',
+  googleAiStudioAsr: 'google-ai-studio-speech-recognition',
+  googleAiStudioRealtimeAsr: 'google-ai-studio-speech-recognition-realtime',
 })
 const allowedCapabilitySources = new Set(Object.values(capabilitySources))
 
@@ -17,6 +25,40 @@ const resolveCapabilitySource = source => {
     throw new Error(`未知内置 SDK capability source：${source}`)
   }
   return resolved
+}
+
+const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+// 纯 JS 分块编码，避免经宿主桥接走 Array.from + JSON.stringify 导致 64 MiB QuickJS 堆 OOM。
+function encodeBytesToBase64(bytes) {
+  const len = bytes.length
+  if (len === 0) return ''
+  const chunks = []
+  const chunkSize = 24576
+  for (let offset = 0; offset < len; offset += chunkSize) {
+    const end = Math.min(offset + chunkSize, len)
+    let out = ''
+    let i = offset
+    for (; i + 2 < end; i += 3) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2]
+      out += BASE64_CHARS[(n >> 18) & 63]
+        + BASE64_CHARS[(n >> 12) & 63]
+        + BASE64_CHARS[(n >> 6) & 63]
+        + BASE64_CHARS[n & 63]
+    }
+    if (i < end) {
+      const b0 = bytes[i]
+      const hasB1 = i + 1 < end
+      const b1 = hasB1 ? bytes[i + 1] : 0
+      const n = (b0 << 16) | (b1 << 8)
+      out += BASE64_CHARS[(n >> 18) & 63]
+        + BASE64_CHARS[(n >> 12) & 63]
+        + (hasB1 ? BASE64_CHARS[(n >> 6) & 63] : '=')
+        + '='
+    }
+    chunks.push(out)
+  }
+  return chunks.join('')
 }
 
 export default host => {
@@ -40,13 +82,33 @@ export default host => {
       if (operation === 'capability.execute') {
         const sdk = globalThis.__sayitCreateSdkRuntime({
           sources: [resolveCapabilitySource(request.source)],
+          capabilityOptions: request.capabilityOptions,
         })
         try {
-          return await sdk.capabilities.execute(request.moduleId, request.input, {
+          const execOptions = {
             requestId: request.requestId,
             timeoutMs: request.timeoutMs,
-            onEvent: event => host.emit({ type: 'sdk.capability', event }),
-          })
+          }
+          if (request.emitEvents !== false) {
+            execOptions.onEvent = event => {
+              // 语音合成事件携带原始音频字节（Uint8Array），宿主不消费分块事件，避免展开为巨大 JSON 数组。
+              if (
+                event
+                && typeof event === 'object'
+                && (event.audio instanceof Uint8Array || event.output?.audio instanceof Uint8Array)
+              ) {
+                return
+              }
+              host.emit({ type: 'sdk.capability', event })
+            }
+          }
+          const result = await sdk.capabilities.execute(request.moduleId, request.input, execOptions)
+          // 语音合成的 audio 是原始 Uint8Array；直接 JSON 序列化会展开为数字数组，这里编码成 base64 回传宿主。
+          if (result && typeof result === 'object' && result.audio instanceof Uint8Array) {
+            const { audio, ...rest } = result
+            return { ...rest, audioBase64: encodeBytesToBase64(audio) }
+          }
+          return result
         } finally {
           await sdk.dispose()
           globalThis.__sayitDisposeRuntimeContext()

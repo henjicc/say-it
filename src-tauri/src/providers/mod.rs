@@ -525,17 +525,50 @@ pub fn find_profile<'a>(settings: &'a ProviderSettings, id: &str) -> Option<&'a 
     settings.profiles.iter().find(|profile| profile.id == id)
 }
 
+/// 通过「添加供应商」创建但同时在 SDK 中提供官方语音识别能力的供应商（逻辑目录 ID ↔ profile kind）。
+/// 与大模型共用同一份 profile 凭据，新增支持 ASR 的可添加供应商只需在此登记。
+const ADDABLE_ASR_LLM_PROVIDERS: &[(&str, &str)] = &[
+    ("llm-deepseek", "llm:deepseek"),
+    ("llm-mimo", "llm:mimo"),
+    ("llm-bigmodel", "llm:bigmodel"),
+    ("llm-minimax", "llm:minimax"),
+    ("llm-gemini", "llm:gemini"),
+];
+
+pub fn catalog_provider_id_to_llm_kind(catalog_provider_id: &str) -> Option<&'static str> {
+    ADDABLE_ASR_LLM_PROVIDERS
+        .iter()
+        .find(|(id, _)| *id == catalog_provider_id)
+        .map(|(_, kind)| *kind)
+}
+
+pub fn provider_adapter_supports_builtin_asr(adapter: &str) -> bool {
+    ADDABLE_ASR_LLM_PROVIDERS
+        .iter()
+        .any(|(_, kind)| kind.strip_prefix("llm:") == Some(adapter))
+}
+
+pub fn provider_kind_supports_builtin_asr(kind: &str) -> bool {
+    matches!(
+        kind,
+        "sdk:bailian" | "sdk:volcengine" | "sdk:siliconflow" | "llm:groq"
+    ) || ADDABLE_ASR_LLM_PROVIDERS
+        .iter()
+        .any(|(_, mapped_kind)| *mapped_kind == kind)
+}
+
 /// 将模型目录里声明的逻辑供应商 ID 解析到用户实际保存的 profile ID。
-/// DeepSeek 通过「添加供应商」创建，profile ID 带随机后缀，这里按 `kind == "llm:deepseek"` 映射到同一份凭据。
+/// 可添加的大模型供应商（如 DeepSeek、MiMo、智谱、MiniMax、Gemini）profile ID 带随机后缀，
+/// 这里按 `kind` 映射到同一份凭据。
 pub fn resolve_catalog_provider_id(settings: &ProviderSettings, catalog_provider_id: &str) -> String {
     if find_profile(settings, catalog_provider_id).is_some() {
         return catalog_provider_id.to_string();
     }
-    if catalog_provider_id == "llm-deepseek" {
+    if let Some(kind) = catalog_provider_id_to_llm_kind(catalog_provider_id) {
         if let Some(profile) = settings
             .profiles
             .iter()
-            .find(|p| p.enabled && p.kind == "llm:deepseek")
+            .find(|p| p.enabled && p.kind == kind)
         {
             return profile.id.clone();
         }
@@ -546,7 +579,7 @@ pub fn resolve_catalog_provider_id(settings: &ProviderSettings, catalog_provider
 /// 校验模型所属的逻辑供应商与实际执行的 profile 是否匹配。
 pub fn builtin_asr_route_matches_profile(route_provider_id: &str, profile: &ProviderProfile) -> bool {
     route_provider_id == profile.id
-        || (route_provider_id == "llm-deepseek" && profile.kind == "llm:deepseek")
+        || catalog_provider_id_to_llm_kind(route_provider_id) == Some(profile.kind.as_str())
 }
 
 /// 删除供应商配置时只移除 profile；本地加密凭据按产品语义保留，便于重新安装插件或恢复配置。
@@ -614,17 +647,16 @@ pub fn set_llm_models(config: &mut Value, models: &[LlmModelConfig]) -> Result<(
 fn unregistered_llm_base_url(adapter: &str) -> Option<&'static str> {
     match adapter {
         "anthropic" => Some("https://api.anthropic.com/v1"),
-        "gemini" => Some("https://generativelanguage.googleapis.com/v1beta/openai"),
         "open_router" => Some("https://openrouter.ai/api/v1"),
         _ => None,
     }
 }
 
 /// 交给 SDK 的供应商 ID，以及 SDK 不认识时需要给出的接口地址。SDK 登记过的供应商不传地址，
-/// 由 SDK 按模型选 Chat Completions 或 Responses 的官方地址。
+/// 由 SDK 按模型选 Chat Completions、Responses 或 Google Gemini 原生官方地址。
 pub fn sdk_llm_endpoint(profile: &ProviderProfile) -> Result<(String, Option<String>), String> {
     let adapter = llm_adapter(profile).ok_or_else(|| "大语言模型供应商类型无效".to_string())?;
-    let base_url = match adapter {
+    let (provider_id, base_url) = match adapter {
         "custom" => {
             let endpoint = profile
                 .config
@@ -637,15 +669,18 @@ pub fn sdk_llm_endpoint(profile: &ProviderProfile) -> Result<(String, Option<Str
             }
             // SDK 把末尾的 /messages 当作 Anthropic 请求路径。显式补 /v1 可保留 OpenAI 兼容网关的前缀。
             let base = endpoint.trim_end_matches('/');
-            Some(if base.ends_with("/messages") {
+            let normalized = if base.ends_with("/messages") {
                 format!("{base}/v1")
             } else {
                 endpoint.to_string()
-            })
+            };
+            ("custom", Some(normalized))
         }
-        adapter => unregistered_llm_base_url(adapter).map(str::to_string),
+        // Google Gemini 走 SDK 第一方 google-ai-studio 原生通道（支持 google-gemini 协议、原生联网与思考档位）。
+        "gemini" => ("google-ai-studio", None),
+        adapter => (adapter, unregistered_llm_base_url(adapter).map(str::to_string)),
     };
-    Ok((adapter.to_string(), base_url))
+    Ok((provider_id.to_string(), base_url))
 }
 
 /// 大语言模型的供应商类型，即 SDK 供应商 ID。内置阿里云百炼的 Key 同时用于识别、翻译与对话，
@@ -872,8 +907,12 @@ pub fn normalize_settings(mut settings: ProviderSettings) -> ProviderSettings {
     }
     for profile in &mut settings.profiles {
         normalize_llm_profile_config(profile);
-        // DeepSeek 的 LLM 与短音频 ASR 共用同一份供应商配置和加密凭据。
-        if profile.kind == "llm:deepseek" && !profile.capabilities.iter().any(|c| c == "asr") {
+        // 支持官方 ASR 的可添加大模型供应商（DeepSeek / MiMo / 智谱 / MiniMax / Gemini）共用同一份配置与加密凭据。
+        if ADDABLE_ASR_LLM_PROVIDERS
+            .iter()
+            .any(|(_, kind)| *kind == profile.kind)
+            && !profile.capabilities.iter().any(|c| c == "asr")
+        {
             profile.capabilities.push("asr".to_string());
         }
         migrate_superseded_transcription_model(profile);
@@ -1299,6 +1338,47 @@ mod tests {
         assert_eq!(profile.config["model"], "deepseek-flash");
         assert!(is_hidden_llm_model(&profile, "deepseek-v4-pro"));
         assert!(!is_hidden_llm_model(&profile, "deepseek-flash"));
+    }
+
+    #[test]
+    fn gemini_uses_native_google_ai_studio_sdk_and_addable_asr_providers_auto_enable_asr() {
+        let mut settings = ProviderSettings::default();
+        for (adapter, id) in [
+            ("gemini", "llm-gem-1"),
+            ("mimo", "llm-mimo-1"),
+            ("bigmodel", "llm-glm-1"),
+            ("minimax", "llm-mm-1"),
+        ] {
+            settings.profiles.push(ProviderProfile {
+                keep_loaded: false,
+                id: id.into(),
+                kind: format!("llm:{adapter}"),
+                display_name: adapter.into(),
+                auth_kind: "api-key".into(),
+                capabilities: vec!["llm".into()],
+                enabled: true,
+                config: json!({ "model": "", "models": [] }),
+                config_fields: vec![],
+                actions: vec![],
+            });
+        }
+        let normalized = normalize_settings(settings);
+        let gemini = find_profile(&normalized, "llm-gem-1").unwrap();
+        assert_eq!(
+            sdk_llm_endpoint(gemini).unwrap(),
+            ("google-ai-studio".to_string(), None)
+        );
+        for (catalog_id, profile_id) in [
+            ("llm-gemini", "llm-gem-1"),
+            ("llm-mimo", "llm-mimo-1"),
+            ("llm-bigmodel", "llm-glm-1"),
+            ("llm-minimax", "llm-mm-1"),
+        ] {
+            let p = find_profile(&normalized, profile_id).unwrap();
+            assert!(p.capabilities.iter().any(|c| c == "asr"), "{profile_id} 应自动包含 asr");
+            assert_eq!(resolve_catalog_provider_id(&normalized, catalog_id), profile_id);
+            assert!(builtin_asr_route_matches_profile(catalog_id, p));
+        }
     }
 
     #[test]

@@ -242,6 +242,10 @@ struct SdkRealtimeAsrInput {
 enum SdkRealtimeOptions {
     Bailian(SdkBailianRealtimeOptions),
     Volcengine { hotwords: Vec<String> },
+    Google {
+        #[serde(rename = "customVocabulary")]
+        custom_vocabulary: Vec<String>,
+    },
 }
 
 #[derive(serde::Serialize)]
@@ -258,6 +262,10 @@ struct SdkBailianRealtimeOptions {
     heartbeat: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     speech_noise_threshold: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intermediate_result_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disfluency_removal_enabled: Option<bool>,
 }
 
 fn string_list(value: Option<&Value>) -> Vec<String> {
@@ -296,9 +304,22 @@ fn realtime_input_with_customization(
         }
         return serde_json::to_value(input).expect("SDK 实时识别输入只包含可序列化基础类型");
     }
+    if profile.kind == "llm:gemini" {
+        let custom_vocabulary = customization
+            .hotwords
+            .iter()
+            .map(|word| word.text.trim().to_string())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        if !custom_vocabulary.is_empty() {
+            input.options = Some(SdkRealtimeOptions::Google { custom_vocabulary });
+        }
+        return serde_json::to_value(input).expect("SDK 实时识别输入只包含可序列化基础类型");
+    }
     if profile.kind != "sdk:bailian" {
         return serde_json::to_value(input).expect("SDK 实时识别输入只包含可序列化基础类型");
     }
+    let is_message_model = model == "qwen-audio-3.1-asr-flash-message";
     let config = &profile.config;
     let vocabulary_id = config
         .get("vocabularyIds")
@@ -327,6 +348,9 @@ fn realtime_input_with_customization(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         speech_noise_threshold: config.get("speechNoiseThreshold").and_then(Value::as_f64),
+        // qwen-audio-3.1-asr-flash-message 默认不发中间预览，显式开启实时预览与原生去语气词。
+        intermediate_result_enabled: is_message_model.then_some(true),
+        disfluency_removal_enabled: is_message_model.then_some(true),
     }));
     serde_json::to_value(input).expect("SDK 实时识别输入只包含可序列化基础类型")
 }

@@ -117,15 +117,14 @@ pub fn file_recognition_for_with_extensions(
             customization,
         });
     }
-    match profile.kind.as_str() {
-        "sdk:bailian" | "sdk:volcengine" | "sdk:siliconflow" | "llm:groq" | "llm:deepseek" => {
-            Ok(FileRecognitionProvider::BuiltinSdk {
-                profile: profile.clone(),
-                credentials,
-                customization,
-            })
-        }
-        _ => Err(unsupported(profile, "fileRecognition")),
+    if super::provider_kind_supports_builtin_asr(&profile.kind) {
+        Ok(FileRecognitionProvider::BuiltinSdk {
+            profile: profile.clone(),
+            credentials,
+            customization,
+        })
+    } else {
+        Err(unsupported(profile, "fileRecognition"))
     }
 }
 

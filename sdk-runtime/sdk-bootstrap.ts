@@ -4,13 +4,21 @@
   const CAPABILITY_SOURCES = [
     'bailian-speech-recognition',
     'bailian-speech-recognition-realtime',
+    'bailian-speech-synthesis',
     'bailian-translation',
     'volcengine-speech-recognition',
     'volcengine-speech-recognition-realtime',
+    'volcengine-speech-synthesis',
     'volcengine-translation',
     'siliconflow-speech-recognition',
     'groq-speech-recognition',
     'deepseek-speech-recognition',
+    'deepseek-speech-synthesis',
+    'mimo-speech-recognition',
+    'bigmodel-speech-recognition',
+    'minimax-speech-recognition',
+    'google-ai-studio-speech-recognition',
+    'google-ai-studio-speech-recognition-realtime',
   ] as const
   const LLM_SOURCE = 'llm' as const
   type CapabilitySource = typeof CAPABILITY_SOURCES[number]

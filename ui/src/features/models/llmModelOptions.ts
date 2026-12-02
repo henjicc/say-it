@@ -112,7 +112,8 @@ export function unavailableLlmLabel(
 }
 
 export function llmPrice(adapter: string, model: string) {
-  const pricing = sdkPricing()?.llm[adapter]?.[model];
+  const sdkProviderId = adapter === "gemini" ? "google-ai-studio" : adapter;
+  const pricing = sdkPricing()?.llm[sdkProviderId]?.[model];
   return pricing && tokenPrice(pricing);
 }
 
