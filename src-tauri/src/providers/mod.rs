@@ -676,6 +676,11 @@ pub fn missing_llm_api_key_message(profile: &ProviderProfile) -> String {
     format!("请先为 {} 设置 {label}", profile.display_name)
 }
 
+/// 供应商模型列表里主动隐藏的模型（DeepSeek 主界面只保留 Flash，不展示 V4 Pro）。
+pub(crate) fn is_hidden_llm_model(profile: &ProviderProfile, model_name: &str) -> bool {
+    llm_adapter(profile) == Some("deepseek") && model_name.eq_ignore_ascii_case("deepseek-v4-pro")
+}
+
 fn normalize_llm_profile_config(profile: &mut ProviderProfile) {
     if !profile.capabilities.iter().any(|value| value == "llm") {
         return;
@@ -683,7 +688,23 @@ fn normalize_llm_profile_config(profile: &mut ProviderProfile) {
     if !profile.config.is_object() {
         profile.config = json!({});
     }
+    if profile
+        .config
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| is_hidden_llm_model(profile, model))
+    {
+        let fallback = llm_adapter(profile)
+            .and_then(|adapter| RECOMMENDED_LLM_MODELS.adapters.get(adapter))
+            .and_then(|items| items.first())
+            .map(|item| item.id.as_str())
+            .unwrap_or("");
+        if let Some(config) = profile.config.as_object_mut() {
+            config.insert("model".to_string(), json!(fallback));
+        }
+    }
     let mut models = llm_models_from_config(&profile.config);
+    models.retain(|model| !is_hidden_llm_model(profile, &model.name));
     for model in &mut models {
         model.reasoning_effort = normalized_reasoning_effort(&model.reasoning_effort).to_string();
     }
@@ -1224,12 +1245,12 @@ mod tests {
         let mut profile = ProviderProfile {
             keep_loaded: false,
             id: "llm-test".into(),
-            kind: "llm:deepseek".into(),
-            display_name: "DeepSeek".into(),
+            kind: "llm:mimo".into(),
+            display_name: "小米 MiMo".into(),
             auth_kind: "api-key".into(),
             capabilities: vec!["llm".into()],
             enabled: true,
-            config: json!({ "model": "deepseek-flash", "models": [] }),
+            config: json!({ "model": "mimo-v2.6-pro", "models": [] }),
             config_fields: vec![],
             actions: vec![],
         };
@@ -1240,12 +1261,44 @@ mod tests {
                 .map(|model| model.name)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(&profile), ["deepseek-flash", "deepseek-v4-pro"]);
+        assert_eq!(names(&profile), ["mimo-v2.6-pro", "mimo-v2.6-flash"]);
 
-        let kept = vec![LlmModelConfig::manual("deepseek-flash")];
+        let kept = vec![LlmModelConfig::manual("mimo-v2.6-pro")];
         set_llm_models(&mut profile.config, &kept).unwrap();
         seed_recommended_llm_models(&mut profile);
-        assert_eq!(names(&profile), ["deepseek-flash"], "用户删掉的推荐模型不能被加回来");
+        assert_eq!(names(&profile), ["mimo-v2.6-pro"], "用户删掉的推荐模型不能被加回来");
+    }
+
+    #[test]
+    fn deepseek_hides_v4_pro_from_model_list_and_falls_back_to_flash() {
+        let mut profile = ProviderProfile {
+            keep_loaded: false,
+            id: "llm-deepseek".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek".into(),
+            auth_kind: "api-key".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            config: json!({
+                "model": "deepseek-v4-pro",
+                "models": [
+                    LlmModelConfig::manual("deepseek-flash"),
+                    LlmModelConfig::manual("deepseek-v4-pro"),
+                ],
+                "recommendedModelsVersion": 2,
+            }),
+            config_fields: vec![],
+            actions: vec![],
+        };
+        normalize_llm_profile_config(&mut profile);
+        let names = llm_models_from_config(&profile.config)
+            .into_iter()
+            .map(|model| model.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["deepseek-flash"]);
+        assert_eq!(profile.config["model"], "deepseek-flash");
+        assert!(is_hidden_llm_model(&profile, "deepseek-v4-pro"));
+        assert!(!is_hidden_llm_model(&profile, "deepseek-flash"));
     }
 
     #[test]

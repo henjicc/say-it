@@ -2,8 +2,7 @@
   "version": 2,
   "adapters": {
     "deepseek": [
-      { "id": "deepseek-flash", "label": "DeepSeek Flash" },
-      { "id": "deepseek-v4-pro", "label": "DeepSeek V4 Pro" }
+      { "id": "deepseek-flash", "label": "DeepSeek Flash" }
     ],
     "volcengine": [
       { "id": "doubao-seed-evolving", "label": "Doubao Seed Evolving" },
