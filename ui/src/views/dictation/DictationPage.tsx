@@ -2,7 +2,6 @@ import { useState } from "react";
 import { AppWindow, Keyboard, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Switch } from "@/components/ui/Switch";
-import { HelpLabel } from "@/components/ui/Tooltip";
 import { InspectorBody, InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
 import { useDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
 import { useSearchHitHighlight } from "@/features/settings/SettingsSearch";
@@ -77,15 +76,13 @@ export function DictationPage() {
       )}
       {node === "apps" && (
         <>
-          <InspectorHeader
-            title={<HelpLabel content="规则按从上到下的顺序匹配，使用第一条符合的规则；未匹配时使用默认场景。这里只查看软件名和窗口标题。">{NODE_TITLES.apps}</HelpLabel>}
-          />
+          <InspectorHeader title={NODE_TITLES.apps} />
           <AppProfilesPanel />
         </>
       )}
       {node === "shortcuts" && (
         <>
-          <InspectorHeader title={<HelpLabel content="按下方案的快捷键时，用这里设定的处理方式代替默认处理；一次录音开始后会一直使用当时的方案。同一个按键可以分别设置单击和长按。">{NODE_TITLES.shortcuts}</HelpLabel>} />
+          <InspectorHeader title={NODE_TITLES.shortcuts} />
           <ShortcutProfilesPanel />
         </>
       )}

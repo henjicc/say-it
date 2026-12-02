@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelPicker, type ModelPickerOption } from "./ModelPicker";
 import { localPolishModelOptions, unavailableLlmLabel } from "./llmModelOptions";
+import { LOCAL_SOURCE_KEY, useProviderOrderStore } from "./providerOrder";
 import type { ProviderProfile } from "@/store/useProviderStore";
 
 const asrOptions: ModelPickerOption[] = [
@@ -15,6 +16,7 @@ const asrOptions: ModelPickerOption[] = [
 describe("ModelPicker", () => {
   afterEach(() => {
     cleanup();
+    useProviderOrderStore.getState().resetOrder();
     vi.restoreAllMocks();
   });
 
@@ -227,5 +229,30 @@ describe("ModelPicker", () => {
       />,
     );
     expect(screen.getByRole("combobox", { name: "润色模型" })).toHaveTextContent("模型已停用，请重新选择");
+  });
+
+  it("syncs supplier rail and group order with useProviderOrderStore while keeping default pinned first", async () => {
+    useProviderOrderStore.getState().setOrder(["groq", "bailian", LOCAL_SOURCE_KEY]);
+    render(
+      <ModelPicker
+        value="whisper"
+        options={[
+          { value: "default", label: "跟随默认大模型", providerId: "default", providerLabel: "默认" },
+          ...asrOptions,
+        ]}
+        aria-label="识别模型"
+        panelLabel="选择语音识别模型"
+        onChange={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("combobox", { name: "识别模型" }));
+    const dialog = await screen.findByRole("dialog", { name: "选择语音识别模型" });
+    const rail = within(dialog).getByRole("group", { name: "按供应商筛选" });
+    expect(within(rail).getAllByRole("button").map((button) => button.getAttribute("aria-label")))
+      .toEqual(["全部，6 个模型", "默认，1 个模型", "Groq，1 个模型", "阿里云百炼，2 个模型", "本地，2 个模型"]);
+    const listbox = within(dialog).getByRole("listbox", { name: "语音识别模型" });
+    const groupLabels = within(listbox).getAllByRole("group").map((el) => el.getAttribute("aria-label"));
+    expect(groupLabels).toEqual(["默认", "Groq", "阿里云百炼", "本地"]);
   });
 });

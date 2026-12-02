@@ -9,6 +9,7 @@ import {
   type AsrModelMode,
 } from "@/features/asr/modelRegistry";
 import type { ModelPrice } from "./pricing";
+import { orderModelSources, useProviderOrderStore } from "./providerOrder";
 
 export interface ModelPickerOption {
   value: string;
@@ -77,8 +78,11 @@ interface OptionGroup {
   options: ModelPickerOption[];
 }
 
-/** 按供应商分组，组和组内顺序都沿用传入顺序。 */
-function groupByProvider(options: readonly ModelPickerOption[]): OptionGroup[] {
+/** 按供应商分组：特殊「默认」项始终置顶，其余组按模型来源顺序排列，组内模型顺序沿用传入顺序。 */
+function groupByProvider(
+  options: readonly ModelPickerOption[],
+  sourceOrder: readonly string[],
+): OptionGroup[] {
   const groups = new Map<string, OptionGroup>();
   options.forEach((option) => {
     const id = optionProviderId(option);
@@ -86,7 +90,13 @@ function groupByProvider(options: readonly ModelPickerOption[]): OptionGroup[] {
     group.options.push(option);
     groups.set(id, group);
   });
-  return Array.from(groups.values());
+  const all = Array.from(groups.values());
+  const pinned = all.filter((group) => group.id === "default");
+  const sortable = all.filter((group) => group.id !== "default");
+  return [
+    ...pinned,
+    ...orderModelSources(sortable, sourceOrder, (group) => group.id, (group) => group.label),
+  ];
 }
 
 export function ModelPicker({
@@ -133,6 +143,7 @@ export function ModelPicker({
   const [mode, setMode] = useState<"all" | AsrModelMode>("all");
   const [providerId, setProviderId] = useState("all");
 
+  const sourceOrder = useProviderOrderStore((state) => state.order);
   const selected = options.find((option) => option.value === value);
   const triggerText = selected?.triggerLabel
     || selected?.label
@@ -149,9 +160,9 @@ export function ModelPicker({
       if (!normalizedQuery) return true;
       return [option.label, optionProviderLabel(option), option.value]
         .some((text) => text.toLocaleLowerCase().includes(normalizedQuery));
-    }));
-  }, [mode, options, query, supportsModeFilter]);
-  const providers = useMemo(() => groupByProvider(options), [options]);
+    }), sourceOrder);
+  }, [mode, options, query, sourceOrder, supportsModeFilter]);
+  const providers = useMemo(() => groupByProvider(options, sourceOrder), [options, sourceOrder]);
   const visibleGroups = providerId === "all" ? groups : groups.filter((group) => group.id === providerId);
   const matchCount = (id: string) => groups.find((group) => group.id === id)?.options.length ?? 0;
   const totalCount = groups.reduce((sum, group) => sum + group.options.length, 0);

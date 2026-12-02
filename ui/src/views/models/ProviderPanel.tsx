@@ -521,7 +521,7 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
           </CheckField>
         ))}
       </Row>
-      <Row label="语义断句" hint="semantic_punctuation_enabled">
+      <Row label="语义断句">
         <Switch checked={advanced.semanticPunctuationEnabled} onChange={(value) => update({ semanticPunctuationEnabled: value }, true)} label="语义断句" />
       </Row>
       <Row label="断句静音阈值">
@@ -538,7 +538,7 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
       </Row>
       <Row
         label="多阈值模式"
-        hint="multi_threshold_mode_enabled，防止 VAD 断句切割过长，仅在语义断句关闭时生效"
+        hint="防止静音断句切割过长，仅在语义断句关闭时生效"
         disabled={advanced.semanticPunctuationEnabled}
       >
         <Switch
@@ -548,10 +548,10 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
           label="多阈值模式"
         />
       </Row>
-      <Row label="心跳包" hint="heartbeat，长时间静音保活连接">
+      <Row label="心跳包" hint="长时间静音时保持连接不断开">
         <Switch checked={advanced.heartbeat} onChange={(value) => update({ heartbeat: value }, true)} label="心跳包" />
       </Row>
-      <Row label="噪音判定阈值" hint="speech_noise_threshold，-1.0 ~ 1.0，留空使用默认" controlId="bailian-speech-noise-threshold">
+      <Row label="噪音判定阈值" hint="范围 -1.0 ~ 1.0，留空使用默认" controlId="bailian-speech-noise-threshold">
         <Input
           id="bailian-speech-noise-threshold"
           className="w-32"

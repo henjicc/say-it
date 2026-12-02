@@ -1,4 +1,4 @@
-import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -267,7 +267,7 @@ export function FileCard(props: {
       <div className="flex flex-wrap items-center gap-3 border-t border-[var(--color-line)] px-4 py-3">
         <span className={cn("h-2 w-2 flex-none rounded-full", statusDotClass[statusTone])} aria-hidden />
         <div className="min-w-0 flex-1">
-          <p className={cn("text-sm", statusTextClass[statusTone])}><HelpLabel content={description}>{statusText}</HelpLabel></p>
+          <p className={cn("text-sm", statusTextClass[statusTone])}>{statusText}</p>
           {errorMessage && <p className="mt-0.5 text-xs text-[var(--color-err)]">{errorMessage}</p>}
           {hint && <p className="mt-0.5 text-xs text-[var(--color-fg-subtle)]">{hint}</p>}
         </div>
