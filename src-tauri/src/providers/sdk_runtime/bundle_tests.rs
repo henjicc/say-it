@@ -162,10 +162,10 @@ fn spawn_http_response(content_type: &str, body: Vec<u8>) -> (String, thread::Jo
 #[test]
 fn loads_exact_sdk_bundle_and_discovers_only_requested_capabilities() {
     let manifest: Value = serde_json::from_str(AI_SDK_BUNDLE_MANIFEST).unwrap();
-    assert_eq!(manifest["sdk"]["version"], "0.19.0");
+    assert_eq!(manifest["sdk"]["version"], "0.20.0");
     assert_eq!(
         manifest["sdk"]["integrity"],
-        "sha512-b1qyE218IvJaJlG9pqSModaVe+uf9k0R+9oKTNCua+TUlJK54buW/URs9jmuiCJXB4PW3BKoDuQBJWI3qc50+A=="
+        "sha512-8kxj9YWx/wVMuEgKbDmg+7euPyx8CPUnQk0VD2Ly+SSMa/eqNMGnYxV+xQHEEkL3BIAilABEpYuWEfjv1608bA=="
     );
     assert!(manifest["bundles"]["capabilities"]["bytes"]
         .as_u64()
@@ -231,9 +231,9 @@ export default () => ({
     let result = runtime
         .call("invoke", &json!({}), Duration::from_secs(3))
         .unwrap();
-    assert_eq!(result["version"], "0.19.0");
+    assert_eq!(result["version"], "0.20.0");
     assert_eq!(result["namespace"], "@henjicc/ai-sdk");
-    assert_eq!(result["count"], 26);
+    assert_eq!(result["count"], 34);
     assert_eq!(
         result["globals"],
         json!(["undefined", "undefined", "undefined"])
@@ -246,10 +246,13 @@ export default () => ({
         "bailian.speech-recognition.qwen-audio-3.1-asr-flash",
         "bailian.speech-recognition.qwen-audio-3.1-asr-flash-filetrans",
         "bailian.speech-recognition.qwen-audio-3.1-asr-flash-streaming",
+        "bailian.speech-recognition.qwen-audio-3.1-asr-flash-message",
         "volcengine.speech-recognition.seedasr-2.0-file",
         "volcengine.speech-recognition.bigasr-file-turbo",
         "volcengine.speech-recognition.seedasr-2.0-realtime",
+        "volcengine.speech-recognition.seed-asr-realtime-2.0",
         "siliconflow.speech-recognition.FunAudioLLM/SenseVoiceSmall",
+        "siliconflow.speech-recognition.XingChenAGI/XingChenASR-V3.2-Ultra",
         "bailian.speech-recognition.qwen-audio-3.0-asr-flash",
         "bailian.speech-recognition.qwen-audio-3.0-asr-flash-filetrans",
         "bailian.speech-recognition.qwen-audio-3.0-asr-flash-streaming",
