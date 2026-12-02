@@ -248,9 +248,13 @@ pub(crate) async fn refresh_llm_models(
             .find(|profile| profile.id == provider_id)
             .ok_or_else(|| format!("供应商 {provider_id} 已被删除"))?;
         let current_model = profile_value(profile, "model").to_string();
+        let filtered_names = names
+            .into_iter()
+            .filter(|name| !crate::providers::is_hidden_llm_model(profile, name))
+            .collect::<Vec<_>>();
         let models = merge_remote_models(
             llm_models_from_config(&profile.config),
-            names,
+            filtered_names,
             &current_model,
         );
         let target = profile
