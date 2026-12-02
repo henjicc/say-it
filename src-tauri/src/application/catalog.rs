@@ -61,19 +61,20 @@ pub fn build_catalog(
         .filter(|provider| provider.enabled)
         .map(|provider| provider.id.as_str())
         .collect::<HashSet<_>>();
-    let deepseek_provider_id = providers
-        .profiles
-        .iter()
-        .find(|provider| provider.enabled && provider.kind == "llm:deepseek")
-        .map(|provider| provider.id.clone());
     let models = registry::models()
         .iter()
         .chain(plugins.models())
         .filter_map(|model| {
             let effective_provider_id = if enabled_provider_ids.contains(model.provider_id.as_str()) {
                 model.provider_id.clone()
-            } else if model.provider_id == "llm-deepseek" {
-                deepseek_provider_id.clone()?
+            } else if let Some(kind) =
+                crate::providers::catalog_provider_id_to_llm_kind(&model.provider_id)
+            {
+                providers
+                    .profiles
+                    .iter()
+                    .find(|provider| provider.enabled && provider.kind == kind)
+                    .map(|provider| provider.id.clone())?
             } else {
                 return None;
             };
@@ -151,10 +152,11 @@ mod tests {
             provider_settings_response(normalize_settings(ProviderSettings::default()), None),
             &PluginRegistry::default(),
         );
+        // 默认配置启用 4 个内置在线供应商（百炼 10 + 火山 4 + 硅基 4 + Groq 2 = 20）+ 内置 PP-OCR (1) + Apple (macOS 1)。
         let expected = if crate::providers::apple_speech::runtime_available() {
-            17
+            22
         } else {
-            16
+            21
         };
         assert_eq!(catalog.models.len(), expected);
         assert!(catalog

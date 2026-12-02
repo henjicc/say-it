@@ -709,13 +709,14 @@ pub(crate) fn resolve_assistant_capabilities(
     let is_deepseek = adapter == "deepseek";
     let reasoning = matches!(
         adapter,
-        "deepseek" | "openai" | "anthropic" | "gemini" | "bailian" | "volcengine" | "kimi" | "bigmodel"
+        "deepseek" | "openai" | "anthropic" | "gemini" | "bailian" | "volcengine" | "kimi" | "bigmodel" | "mimo" | "minimax"
     );
-    // 与 SDK WEB_SEARCH_RULES 对齐（gemini 当前走 OpenAI 兼容端点，不挂载原生 web_search）。
-    let web_search = matches!(
-        adapter,
-        "deepseek" | "openai" | "bailian" | "volcengine" | "kimi" | "bigmodel"
-    );
+    // 与 SDK WEB_SEARCH_RULES 及 google-gemini 原生 googleSearch 对齐；MiniMax 仅 Responses 型号（M3）生效。
+    let web_search = match adapter {
+        "minimax" => lower_model == "minimax-m3",
+        "deepseek" | "openai" | "gemini" | "bailian" | "volcengine" | "kimi" | "bigmodel" | "mimo" => true,
+        _ => false,
+    };
     let vision = if is_deepseek {
         lower_model.contains("flash")
     } else {
@@ -724,6 +725,10 @@ pub(crate) fn resolve_assistant_capabilities(
             || lower_model.contains("claude")
             || lower_model.contains("gemini")
             || lower_model.contains("glm-5v")
+            || lower_model.contains("glm-5.4")
+            || lower_model.contains("qwen4-max")
+            || lower_model.contains("minimax-m3.1-flash")
+            || lower_model.contains("omni")
             || lower_model.contains("vl")
     };
     let tts = crate::application::assistant_tts::resolve_tts_backend(&profile).is_some();
@@ -3870,10 +3875,16 @@ fn start_session_tts(app: &AppHandle, session_id: &str) {
     };
     sync_expanded_session_view(app, false, false, false);
     let app_handle = app.clone();
+    let credentials = state.credentials.clone();
     let sid = session_id.to_string();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) =
-            crate::application::assistant_tts::speak_answer(backend, &text, cancel.clone()).await
+        if let Err(error) = crate::application::assistant_tts::speak_answer(
+            backend,
+            credentials,
+            &text,
+            cancel.clone(),
+        )
+        .await
         {
             if !cancel.is_cancelled() {
                 crate::dlog!("[assistant-tts] 播报失败：{error}");

@@ -1,7 +1,7 @@
 //! 语音助手语音播报（TTS）能力层。
 //!
-//! 按能力解耦设计：当前实现 DeepSeek `/v1/tools/tts`（服务端自动过滤 Markdown 并返回 16-bit PCM WAV），
-//! 后续接入其他厂商 TTS 只需扩展 `TtsBackend` 并在 `resolve_tts_backend` 中映射，不耦合到浮窗或会话逻辑。
+//! 统一通过 `@henjicc/ai-sdk` 轻量 `speech-synthesis` 能力调用 DeepSeek、阿里云百炼、火山引擎，
+//! 不耦合到浮窗或会话逻辑，后续扩展新厂商只需在 `TtsBackend` 与 `resolve_tts_backend` 增加映射。
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,13 +11,17 @@ use cpal::{FromSample, SizedSample};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::providers::{llm_api_key_field, ProviderProfile};
+use crate::providers::credential_store::CredentialStoreHandle;
+use crate::providers::sdk_runtime::online::synthesize_sdk_speech;
+use crate::providers::ProviderProfile;
 
-const DEEPSEEK_DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 const DEEPSEEK_DEFAULT_VOICE_ID: &str = "stella";
+const BAILIAN_DEFAULT_VOICE_ID: &str = "Cherry";
+const TTS_PCM_SAMPLE_RATE: u32 = 24_000;
 /// DeepSeek TTS 单次请求计费字符上限为 10,000（汉字算 2，其余算 1）；留 500 余量避免越界。
 const DEEPSEEK_MAX_BILLING_CHARS: usize = 9_500;
-const TTS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 百炼 / 火山单次播报最大字符截断，避免长回答超过服务端限制或单次音频响应上限。
+const STANDARD_MAX_SPOKEN_CHARS: usize = 1_000;
 const TTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn is_loopback_http(raw: &str) -> bool {
@@ -33,106 +37,250 @@ fn is_loopback_http(raw: &str) -> bool {
     )
 }
 
+fn has_non_empty_key(profile: &ProviderProfile, field: &str) -> bool {
+    profile
+        .config
+        .get(field)
+        .and_then(|value| value.as_str())
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum TtsBackend {
     DeepSeek {
-        api_key: String,
-        base_url: String,
+        profile: ProviderProfile,
+        custom_base_url: Option<String>,
         voice_id: String,
+    },
+    Bailian {
+        profile: ProviderProfile,
+        voice_id: String,
+    },
+    Volcengine {
+        profile: ProviderProfile,
     },
 }
 
-/// 根据当前语音助手所选的大模型供应商自动解析配套的 TTS 能力；无配套能力时返回 `None`。
+/// 根据当前语音助手所选的大模型供应商自动解析配套的 TTS 能力；无配套能力或缺少对应密钥时返回 `None`。
 pub(crate) fn resolve_tts_backend(profile: &ProviderProfile) -> Option<TtsBackend> {
-    if profile.kind != "llm:deepseek" {
-        return None;
+    match profile.kind.as_str() {
+        "llm:deepseek" => {
+            if !has_non_empty_key(profile, "apiKey") {
+                return None;
+            }
+            let custom_base_url = profile
+                .config
+                .get("endpoint")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| value.starts_with("https://") || is_loopback_http(value))
+                .map(|value| value.trim_end_matches('/').trim_end_matches("/v1").to_string());
+            Some(TtsBackend::DeepSeek {
+                profile: profile.clone(),
+                custom_base_url,
+                voice_id: DEEPSEEK_DEFAULT_VOICE_ID.to_string(),
+            })
+        }
+        "sdk:bailian" => {
+            if !has_non_empty_key(profile, "apiKey") {
+                return None;
+            }
+            Some(TtsBackend::Bailian {
+                profile: profile.clone(),
+                voice_id: BAILIAN_DEFAULT_VOICE_ID.to_string(),
+            })
+        }
+        "sdk:volcengine" => {
+            // 火山 TTS 走豆包语音密钥（`apiKey`），仅配置方舟密钥（`arkApiKey`）时不可用。
+            if !has_non_empty_key(profile, "apiKey") {
+                return None;
+            }
+            Some(TtsBackend::Volcengine {
+                profile: profile.clone(),
+            })
+        }
+        _ => None,
     }
-    let key_field = llm_api_key_field(profile);
-    let api_key = profile
-        .config
-        .get(&key_field)
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?
-        .to_string();
-    let base_url = profile
-        .config
-        .get("endpoint")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| value.starts_with("https://") || is_loopback_http(value))
-        .map(|value| value.trim_end_matches('/').trim_end_matches("/v1").to_string())
-        .unwrap_or_else(|| DEEPSEEK_DEFAULT_BASE_URL.to_string());
-    Some(TtsBackend::DeepSeek {
-        api_key,
-        base_url,
-        voice_id: DEEPSEEK_DEFAULT_VOICE_ID.to_string(),
-    })
 }
 
 /// 合成并播放整段回答；支持 `cancellation` 随时打断。
 pub(crate) async fn speak_answer(
     backend: TtsBackend,
+    credentials: CredentialStoreHandle,
     text: &str,
     cancellation: CancellationToken,
 ) -> Result<(), String> {
-    let spoken = truncate_deepseek_billing_chars(text.trim(), DEEPSEEK_MAX_BILLING_CHARS);
-    if spoken.is_empty() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return Err("没有可朗读的内容".into());
     }
-    let wav_bytes = match backend {
+    let (bytes, media_type) = match backend {
         TtsBackend::DeepSeek {
-            api_key,
-            base_url,
+            profile,
+            custom_base_url,
             voice_id,
-        } => fetch_deepseek_tts(&base_url, &api_key, &voice_id, &spoken, &cancellation).await?,
+        } => {
+            let spoken = truncate_deepseek_billing_chars(trimmed, DEEPSEEK_MAX_BILLING_CHARS);
+            if spoken.is_empty() {
+                return Err("没有可朗读的内容".into());
+            }
+            let capability_options = custom_base_url
+                .as_ref()
+                .map(|base| json!({ "deepseekSpeechSynthesis": { "baseUrl": base } }));
+            synthesize_sdk_speech(
+                profile,
+                credentials,
+                "deepseek-speech-synthesis",
+                "deepseek.speech-synthesis.deepseek-tts",
+                json!({
+                    "text": spoken,
+                    "voice": voice_id,
+                    "format": "wav",
+                    "options": { "filterMarkdown": true }
+                }),
+                capability_options,
+                custom_base_url,
+                cancellation.clone(),
+                TTS_REQUEST_TIMEOUT,
+            )
+            .await?
+        }
+        TtsBackend::Bailian { profile, voice_id } => {
+            let spoken = sanitize_markdown_for_speech(trimmed, STANDARD_MAX_SPOKEN_CHARS);
+            if spoken.is_empty() {
+                return Err("没有可朗读的内容".into());
+            }
+            synthesize_sdk_speech(
+                profile,
+                credentials,
+                "bailian-speech-synthesis",
+                "bailian.speech-synthesis.qwen3-tts-flash",
+                json!({
+                    "text": spoken,
+                    "voice": voice_id,
+                    "format": "wav",
+                    "options": { "sampleRate": TTS_PCM_SAMPLE_RATE }
+                }),
+                None,
+                None,
+                cancellation.clone(),
+                TTS_REQUEST_TIMEOUT,
+            )
+            .await?
+        }
+        TtsBackend::Volcengine { profile } => {
+            let spoken = sanitize_markdown_for_speech(trimmed, STANDARD_MAX_SPOKEN_CHARS);
+            if spoken.is_empty() {
+                return Err("没有可朗读的内容".into());
+            }
+            synthesize_sdk_speech(
+                profile,
+                credentials,
+                "volcengine-speech-synthesis",
+                "volcengine.speech-synthesis.seed-tts-3.0",
+                json!({
+                    "text": spoken,
+                    "format": "pcm",
+                    "options": { "sampleRate": TTS_PCM_SAMPLE_RATE }
+                }),
+                None,
+                None,
+                cancellation.clone(),
+                TTS_REQUEST_TIMEOUT,
+            )
+            .await?
+        }
     };
-    if cancellation.is_cancelled() {
+    if cancellation.is_cancelled() || bytes.is_empty() {
         return Ok(());
     }
-    let (samples, sample_rate) = decode_pcm16_wav_mono(&wav_bytes)
-        .ok_or_else(|| "语音播报返回了无法解析的 WAV 音频".to_string())?;
+    let (samples, sample_rate) = if media_type == "audio/pcm" {
+        (decode_pcm16_raw_mono(&bytes), TTS_PCM_SAMPLE_RATE)
+    } else {
+        decode_pcm16_wav_mono(&bytes)
+            .ok_or_else(|| "语音播报返回了无法解析的 WAV 音频".to_string())?
+    };
+    if samples.is_empty() {
+        return Ok(());
+    }
     tokio::task::spawn_blocking(move || play_mono_samples(samples, sample_rate, cancellation))
         .await
         .map_err(|error| format!("语音播报线程异常：{error}"))?
 }
 
-async fn fetch_deepseek_tts(
-    base_url: &str,
-    api_key: &str,
-    voice_id: &str,
-    text: &str,
-    cancellation: &CancellationToken,
-) -> Result<Vec<u8>, String> {
-    let url = format!("{}/v1/tools/tts", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .connect_timeout(TTS_CONNECT_TIMEOUT)
-        .timeout(TTS_REQUEST_TIMEOUT)
-        .build()
-        .map_err(|error| format!("初始化语音播报客户端失败：{error}"))?;
-    let request = client
-        .post(&url)
-        .bearer_auth(api_key)
-        .json(&json!({
-            "text": text,
-            "voice_id": voice_id,
-        }))
-        .send();
-    let response = tokio::select! {
-        _ = cancellation.cancelled() => return Ok(Vec::new()),
-        res = request => res.map_err(|error| format!("语音播报请求失败：{error}"))?,
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        let brief: String = body.chars().take(180).collect();
-        return Err(format!("语音播报接口返回 {status}：{brief}"));
+/// 将 Markdown 回答清理成自然朗读文本（供无服务端 Markdown 过滤的百炼/火山 TTS 使用）。
+pub(crate) fn sanitize_markdown_for_speech(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars * 3));
+    let mut in_code_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() {
+            continue;
+        }
+        // 循环去掉行首嵌套的引用 `>`、标题 `#` 与空白，再去掉无序列表前缀 `- ` / `* `。
+        let mut stripped = trimmed;
+        loop {
+            let next = stripped.trim_start_matches(['>', '#', ' ', '\t']);
+            if next.len() == stripped.len() {
+                break;
+            }
+            stripped = next;
+        }
+        let stripped = stripped
+            .strip_prefix("- ")
+            .or_else(|| stripped.strip_prefix("* "))
+            .unwrap_or(stripped);
+        let cleaned = strip_markdown_links(stripped)
+            .replace("**", "")
+            .replace('`', "");
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(cleaned);
+        }
     }
-    let bytes = tokio::select! {
-        _ = cancellation.cancelled() => return Ok(Vec::new()),
-        res = response.bytes() => res.map_err(|error| format!("读取语音播报音频失败：{error}"))?,
-    };
-    Ok(bytes.to_vec())
+    out.chars().take(max_chars).collect()
+}
+
+/// 将 Markdown 链接 `[标题](https://...)` 还原为可见标题（图片 `![alt](url)` 同样只保留 alt），避免朗读 URL。
+fn strip_markdown_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open_bracket) = rest.find('[') {
+        let is_image = open_bracket > 0 && rest.as_bytes()[open_bracket - 1] == b'!';
+        let after_open = &rest[open_bracket + 1..];
+        let Some(close_bracket) = after_open.find("](") else {
+            out.push_str(&rest[..open_bracket + 1]);
+            rest = after_open;
+            continue;
+        };
+        let label = &after_open[..close_bracket];
+        let after_url_open = &after_open[close_bracket + 2..];
+        let Some(close_paren) = after_url_open.find(')') else {
+            out.push_str(&rest[..open_bracket + 1]);
+            rest = after_open;
+            continue;
+        };
+        let prefix_end = if is_image { open_bracket - 1 } else { open_bracket };
+        out.push_str(&rest[..prefix_end]);
+        out.push_str(label);
+        rest = &after_url_open[close_paren + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn decode_pcm16_raw_mono(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0)
+        .collect()
 }
 
 /// 按 DeepSeek TTS 计费规则（汉字按 2 计，其余按 1 计）安全截断文本。
@@ -317,6 +465,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_tts_backends_for_deepseek_bailian_and_volcengine_speech_key() {
+        let mut bailian = crate::providers::bailian_profile();
+        assert!(resolve_tts_backend(&bailian).is_none());
+        bailian.config["apiKey"] = json!("sk-bailian");
+        assert!(matches!(resolve_tts_backend(&bailian), Some(TtsBackend::Bailian { .. })));
+
+        let mut volc = crate::providers::volcengine_profile();
+        volc.config["arkApiKey"] = json!("ark-only");
+        assert!(
+            resolve_tts_backend(&volc).is_none(),
+            "只填方舟密钥、未填豆包语音密钥时不应启用火山 TTS"
+        );
+        volc.config["apiKey"] = json!("speech-key");
+        assert!(matches!(resolve_tts_backend(&volc), Some(TtsBackend::Volcengine { .. })));
+    }
+
+    #[test]
+    fn sanitizes_markdown_and_decodes_raw_pcm16() {
+        let cleaned = sanitize_markdown_for_speech(
+            "## 标题\n> ## 引用内标题\n- **重点** `code` 参考[官方文档](https://example.com/a/b)\n```rs\nlet x = 1;\n```\n结尾",
+            200,
+        );
+        assert_eq!(cleaned, "标题\n引用内标题\n重点 code 参考官方文档\n结尾");
+
+        let mut pcm = Vec::new();
+        pcm.extend_from_slice(&16384i16.to_le_bytes());
+        pcm.extend_from_slice(&(-16384i16).to_le_bytes());
+        let samples = decode_pcm16_raw_mono(&pcm);
+        assert_eq!(samples.len(), 2);
+        assert!((samples[0] - 0.5).abs() < 0.001);
+        assert!((samples[1] + 0.5).abs() < 0.001);
+    }
 
     #[test]
     fn truncates_using_deepseek_han_double_weight() {

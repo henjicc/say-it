@@ -282,8 +282,8 @@ mod tests {
 
     #[test]
     fn test_model_count() {
-        // 9 个百炼、6 个其他云端模型、Apple 本地实时模型与内置 PP-OCR。
-        assert_eq!(REGISTRY.len(), 17, "当前应有 17 个模型");
+        // 10 个百炼、4 个火山、4 个硅基、2 个 Groq、6 个可添加云端 ASR、Apple 本地实时与内置 PP-OCR。
+        assert_eq!(REGISTRY.len(), 28, "当前应有 28 个模型");
     }
 
     #[test]

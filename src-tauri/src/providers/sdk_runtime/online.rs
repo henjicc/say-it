@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+use base64::Engine;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -97,8 +98,82 @@ impl BuiltinSdkScope {
                 "speech-recognition",
                 &["api.deepseek.com"],
             )),
+            "llm:mimo" => Ok(Self::new(
+                &profile.id,
+                "mimo",
+                "apiKey",
+                "speech-recognition",
+                &["api.xiaomimimo.com"],
+            )),
+            "llm:bigmodel" => Ok(Self::new(
+                &profile.id,
+                "bigmodel",
+                "apiKey",
+                "speech-recognition",
+                &["open.bigmodel.cn"],
+            )),
+            "llm:minimax" => Ok(Self::new(
+                &profile.id,
+                "minimax",
+                "apiKey",
+                "speech-recognition",
+                &["api.minimax.cn"],
+            )),
+            "llm:gemini" => Ok(Self::new(
+                &profile.id,
+                "google-ai-studio",
+                "apiKey",
+                "speech-recognition",
+                &["generativelanguage.googleapis.com"],
+            )),
             _ => Err(format!(
                 "供应商 {} 没有内置 SDK 语音识别运行时",
+                profile.display_name
+            )),
+        }
+    }
+
+    /// 轻量语音合成（TTS）运行时作用域。火山引擎复用豆包语音密钥，百炼与 DeepSeek 复用单密钥。
+    pub fn speech_synthesis(
+        profile: &ProviderProfile,
+        custom_base_url: Option<&str>,
+    ) -> Result<Self, String> {
+        match profile.kind.as_str() {
+            "llm:deepseek" => {
+                let mut scope = Self::new(
+                    &profile.id,
+                    "deepseek",
+                    "apiKey",
+                    "speech-synthesis",
+                    &["api.deepseek.com"],
+                );
+                if let Some(base_url) = custom_base_url {
+                    let url = url::Url::parse(base_url)
+                        .ok()
+                        .filter(|url| url.host_str().is_some())
+                        .ok_or_else(|| format!("{} 的接口地址无效", profile.display_name))?;
+                    scope.allowed_hosts = vec![url.host_str().unwrap_or_default().to_string()];
+                    scope.prewarm_origins = vec![format!("{}/", url.origin().ascii_serialization())];
+                    scope.local_network = url.scheme() == "http";
+                }
+                Ok(scope)
+            }
+            "sdk:bailian" => Ok(Self::new(
+                "bailian",
+                "bailian",
+                "apiKey",
+                "speech-synthesis",
+                &["*.aliyuncs.com"],
+            )),
+            "sdk:volcengine" => Ok(Self::new(
+                crate::providers::VOLCENGINE_PROVIDER_ID,
+                "volcengine-speech",
+                "apiKey",
+                "speech-synthesis",
+                &["openspeech.bytedance.com", "voice.cn-beijing.volces.com"],
+            )),
+            _ => Err(format!(
+                "供应商 {} 没有内置 SDK 语音合成运行时",
                 profile.display_name
             )),
         }
@@ -172,6 +247,10 @@ pub struct BuiltinSdkRuntime {
 struct SdkFileAsrOptions {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     vocabulary: std::collections::BTreeMap<String, i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hotwords: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +268,8 @@ struct SdkFileAsrOptions {
 impl SdkFileAsrOptions {
     fn is_empty(&self) -> bool {
         self.vocabulary.is_empty()
+            && self.hotwords.is_empty()
+            && self.prompt.is_none()
             && self.context.is_none()
             && self.vocabulary_id.is_none()
             && self.diarization_enabled.is_none()
@@ -225,6 +306,7 @@ pub(crate) fn sdk_inline_vocabulary(
         "qwen-audio-3.1-asr-flash"
         | "qwen-audio-3.1-asr-flash-filetrans"
         | "qwen-audio-3.1-asr-flash-streaming"
+        | "qwen-audio-3.1-asr-flash-message"
     ) {
         return Default::default();
     }
@@ -246,30 +328,54 @@ fn sdk_file_asr_input(
     let language = (hints.len() == 1).then(|| hints[0].clone());
     let model = params.model_id();
     let volcengine = crate::providers::registry::is_volcengine_file_model(&model);
+    let bigmodel = model == "glm-asr-2512";
+    let google_file = model == "gemini-3.5-transcribe";
     let timestamps = crate::providers::registry::model_info(&model)
         .is_none_or(|info| info.supports_alignment_timestamps);
+    let options = if volcengine || google_file {
+        SdkFileAsrOptions::default()
+    } else if bigmodel {
+        // 智谱 GLM-ASR-2512 热词最多 100 项，放 options.hotwords；上下文放 options.prompt。
+        let mut seen = HashSet::new();
+        let hotwords = customization
+            .hotwords
+            .iter()
+            .filter_map(|word| non_empty_string(&word.text))
+            .filter(|word| seen.insert(word.clone()))
+            .take(100)
+            .collect::<Vec<_>>();
+        SdkFileAsrOptions {
+            hotwords,
+            prompt: non_empty_string(&customization.context),
+            ..Default::default()
+        }
+    } else {
+        SdkFileAsrOptions {
+            vocabulary: sdk_inline_vocabulary(&model, customization),
+            context: non_empty_string(&customization.context),
+            vocabulary_id,
+            diarization_enabled: params.diarization_enabled,
+            speaker_count: params.speaker_count,
+            channel_id: params
+                .channel_id
+                .as_ref()
+                .filter(|value| !value.is_null())
+                .cloned(),
+            special_word_filter: non_empty_string(&params.special_word_filter),
+            ..Default::default()
+        }
+    };
     serde_json::to_value(SdkFileAsrInput {
         audio: json!({ "kind": "media-ref", "ref": "input-audio" }),
         language,
-        hints: if volcengine { Vec::new() } else { hints },
-        timestamps,
-        options: if volcengine {
-            SdkFileAsrOptions::default()
+        // 火山不收 hints；智谱和 Gemini 把 hints 当作热词/词表，不能混入语种提示。
+        hints: if volcengine || bigmodel || google_file {
+            Vec::new()
         } else {
-            SdkFileAsrOptions {
-                vocabulary: sdk_inline_vocabulary(&model, customization),
-                context: non_empty_string(&customization.context),
-                vocabulary_id,
-                diarization_enabled: params.diarization_enabled,
-                speaker_count: params.speaker_count,
-                channel_id: params
-                    .channel_id
-                    .as_ref()
-                    .filter(|value| !value.is_null())
-                    .cloned(),
-                special_word_filter: non_empty_string(&params.special_word_filter),
-            }
+            hints
         },
+        timestamps,
+        options,
     })
     .expect("SDK 文件识别输入只包含可序列化基础类型")
 }
@@ -389,6 +495,31 @@ impl BuiltinSdkRuntime {
         self.execute_capability_with_timeout(source, module_id, input, request_id, self.timeout)
     }
 
+    pub fn execute_capability_with_options(
+        &self,
+        source: &str,
+        module_id: &str,
+        input: Value,
+        capability_options: Option<Value>,
+        request_id: &str,
+        timeout: Duration,
+        emit_events: bool,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "operation": "capability.execute",
+            "source": source,
+            "moduleId": module_id,
+            "input": input,
+            "requestId": request_id,
+            "timeoutMs": timeout.as_millis(),
+            "emitEvents": emit_events,
+        });
+        if let Some(opts) = capability_options {
+            payload["capabilityOptions"] = opts;
+        }
+        self.runtime.call("invoke", &payload, timeout)
+    }
+
     fn execute_capability_with_timeout(
         &self,
         source: &str,
@@ -397,18 +528,7 @@ impl BuiltinSdkRuntime {
         request_id: &str,
         timeout: Duration,
     ) -> Result<Value, String> {
-        self.runtime.call(
-            "invoke",
-            &json!({
-                "operation": "capability.execute",
-                "source": source,
-                "moduleId": module_id,
-                "input": input,
-                "requestId": request_id,
-                "timeoutMs": timeout.as_millis(),
-            }),
-            timeout,
-        )
+        self.execute_capability_with_options(source, module_id, input, None, request_id, timeout, true)
     }
 
     /// 执行一次大模型对话；`request` 是 SDK 的 `LlmChatRequestDto`。`emit_events` 时逐段推送正文与思考。
@@ -558,6 +678,72 @@ pub async fn recognize_sdk_file(
     .await
     .map_err(|error| format!("内置 SDK 识别工作线程失败：{error}"))??;
     sdk_asr_to_legacy(value)
+}
+
+/// 通过 SDK 0.21.0 轻量语音合成能力生成音频字节，返回 `(audio_bytes, media_type)`。
+pub async fn synthesize_sdk_speech(
+    profile: ProviderProfile,
+    credentials: CredentialStoreHandle,
+    source: &'static str,
+    module_id: &'static str,
+    input: Value,
+    capability_options: Option<Value>,
+    custom_base_url: Option<String>,
+    cancellation: CancellationToken,
+    timeout: Duration,
+) -> Result<(Vec<u8>, String), String> {
+    if cancellation.is_cancelled() {
+        return Ok((Vec::new(), String::new()));
+    }
+    let scope = BuiltinSdkScope::speech_synthesis(&profile, custom_base_url.as_deref())?;
+    let request_id = format!("{}-tts-{}", scope.provider_id(), uuid::Uuid::new_v4());
+    let cancelled = Arc::new(CancellationFlag::new(false));
+    let task_cancelled = cancelled.clone();
+    let _cancel_on_drop = cancelled.cancel_on_drop();
+    let mut task =
+        crate::providers::plugin_runtime::spawn_js_worker("builtin-speech-synthesis", move || {
+            let runtime = BuiltinSdkRuntime::create(
+                &profile,
+                credentials,
+                scope,
+                request_id.clone(),
+                task_cancelled,
+                HashMap::new(),
+            )?;
+            runtime.execute_capability_with_options(
+                source,
+                module_id,
+                input,
+                capability_options,
+                &request_id,
+                timeout,
+                false,
+            )
+        })?;
+    let value = tokio::select! {
+        _ = cancellation.cancelled() => {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+            let _ = task.await;
+            return Ok((Vec::new(), String::new()));
+        }
+        result = &mut task => {
+            result.map_err(|error| format!("语音播报 SDK 工作线程失败：{error}"))??
+        }
+    };
+    let encoded = value
+        .get("audioBase64")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "语音播报 SDK 未返回音频数据".to_string())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("语音播报音频解码失败：{error}"))?;
+    let media_type = value
+        .get("mediaType")
+        .and_then(Value::as_str)
+        .unwrap_or("audio/wav")
+        .to_string();
+    Ok((bytes, media_type))
 }
 
 fn validate_translation_language(languages: &[String], language: &str, label: &str) -> Result<(), String> {

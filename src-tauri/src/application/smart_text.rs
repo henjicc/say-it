@@ -505,6 +505,9 @@ fn sdk_llm_request(
         // DeepSeek V4 Pro 仅在 Responses 协议下挂载原生 web_search 工具。
         if profile.kind == "llm:deepseek" && model_name == "deepseek-v4-pro" {
             request["apiProtocol"] = json!("openai-responses");
+        } else if profile.kind == "llm:mimo" {
+            // 小米 MiMo 仅在 Chat（openai-compatible）协议下挂载 web_search，而 SDK 预设对 2.6 系列默认走 Responses。
+            request["apiProtocol"] = json!("openai-compatible");
         }
     }
     Ok(request)
@@ -1976,6 +1979,11 @@ mod tests {
         override_model_reasoning(&mut profile, "high");
         let request = sdk_llm_request(&profile, messages(), false).unwrap();
         assert_eq!(request["reasoning"], json!({ "enabled": true, "effort": "high" }));
+
+        let mimo = llm_profile("llm:mimo", "zero");
+        let mimo_web = sdk_llm_request(&mimo, messages(), true).unwrap();
+        assert_eq!(mimo_web["webSearch"], json!(true));
+        assert_eq!(mimo_web["apiProtocol"], json!("openai-compatible"));
 
         profile.config["model"] = "unlisted".into();
         override_model_reasoning(&mut profile, "low");

@@ -44,6 +44,46 @@ import {
   type DeepSeekAsrModuleOptions,
 } from '@henjicc/ai-sdk/capabilities/speech-recognition/deepseek'
 import {
+  createMimoAsrModule,
+  mimoAsrPresets,
+  type MimoAsrModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-recognition/mimo'
+import {
+  createBigModelAsrModule,
+  bigModelAsrPresets,
+  type BigModelAsrModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-recognition/bigmodel'
+import {
+  createMiniMaxAsrModule,
+  miniMaxAsrPresets,
+  type MiniMaxAsrModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-recognition/minimax'
+import {
+  createGoogleAiStudioAsrModule,
+  googleAiStudioAsrPresetList,
+  type GoogleAiStudioAsrModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-recognition/google-ai-studio'
+import {
+  createGoogleAiStudioRealtimeAsrModule,
+  googleAiStudioRealtimeAsrPresets,
+  type GoogleAiStudioRealtimeModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-recognition/google-ai-studio/realtime'
+import {
+  createDeepSeekTtsModule,
+  deepseekTtsPresets,
+  type DeepSeekTtsModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-synthesis/deepseek'
+import {
+  createBailianTtsModule,
+  bailianTtsPresets,
+  type BailianTtsModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-synthesis/bailian'
+import {
+  createVolcengineTtsModule,
+  volcengineTtsPresets,
+  type VolcengineTtsModuleOptions,
+} from '@henjicc/ai-sdk/capabilities/speech-synthesis/volcengine'
+import {
   BAILIAN_QWEN_MT_PRESETS,
   createBailianQwenMtTranslationModule,
   type BailianQwenMtModuleConfig,
@@ -60,13 +100,21 @@ export const SAYIT_AI_SDK_SOURCE_NAMESPACE = '@henjicc/ai-sdk'
 export const SAYIT_CAPABILITY_MODULE_SOURCES = [
   'bailian-speech-recognition',
   'bailian-speech-recognition-realtime',
+  'bailian-speech-synthesis',
   'bailian-translation',
   'volcengine-speech-recognition',
   'volcengine-speech-recognition-realtime',
+  'volcengine-speech-synthesis',
   'volcengine-translation',
   'siliconflow-speech-recognition',
   'groq-speech-recognition',
   'deepseek-speech-recognition',
+  'deepseek-speech-synthesis',
+  'mimo-speech-recognition',
+  'bigmodel-speech-recognition',
+  'minimax-speech-recognition',
+  'google-ai-studio-speech-recognition',
+  'google-ai-studio-speech-recognition-realtime',
 ] as const
 
 export type SayItCapabilityModuleSource = typeof SAYIT_CAPABILITY_MODULE_SOURCES[number]
@@ -75,13 +123,21 @@ export interface SayItCapabilityRuntimeOptions {
   sources: readonly SayItCapabilityModuleSource[]
   bailianSpeechRecognition?: BailianAsrModuleOptions
   bailianSpeechRecognitionRealtime?: BailianRealtimeModuleOptions
+  bailianSpeechSynthesis?: BailianTtsModuleOptions
   bailianTranslation?: BailianQwenMtModuleConfig
   volcengineSpeechRecognition?: VolcengineAsrModuleOptions
   volcengineSpeechRecognitionRealtime?: VolcengineRealtimeModuleOptions
+  volcengineSpeechSynthesis?: VolcengineTtsModuleOptions
   volcengineTranslation?: VolcengineMtModuleConfig
   siliconflowSpeechRecognition?: SiliconFlowAsrModuleOptions
   groqSpeechRecognition?: GroqAsrModuleOptions
   deepseekSpeechRecognition?: DeepSeekAsrModuleOptions
+  deepseekSpeechSynthesis?: DeepSeekTtsModuleOptions
+  mimoSpeechRecognition?: MimoAsrModuleOptions
+  bigmodelSpeechRecognition?: BigModelAsrModuleOptions
+  minimaxSpeechRecognition?: MiniMaxAsrModuleOptions
+  googleAiStudioSpeechRecognition?: GoogleAiStudioAsrModuleOptions
+  googleAiStudioSpeechRecognitionRealtime?: GoogleAiStudioRealtimeModuleOptions
 }
 
 export interface SayItCapabilityRuntime {
@@ -554,6 +610,53 @@ function registerSources(
   if (sources.has('deepseek-speech-recognition')) {
     for (const preset of deepSeekAsrPresets.filter(preset => includes(preset.id))) {
       client.register(withCatalogId(createDeepSeekAsrModule(preset, options.deepseekSpeechRecognition)))
+    }
+  }
+  if (sources.has('mimo-speech-recognition')) {
+    for (const preset of mimoAsrPresets.filter(preset => includes(preset.id))) {
+      client.register(withCatalogId(createMimoAsrModule(preset, options.mimoSpeechRecognition)))
+    }
+  }
+  if (sources.has('bigmodel-speech-recognition')) {
+    for (const preset of bigModelAsrPresets.filter(preset => includes(preset.id))) {
+      client.register(withCatalogId(createBigModelAsrModule(preset, options.bigmodelSpeechRecognition)))
+    }
+  }
+  if (sources.has('minimax-speech-recognition')) {
+    for (const preset of miniMaxAsrPresets.filter(preset => includes(preset.id))) {
+      client.register(withCatalogId(createMiniMaxAsrModule(preset, options.minimaxSpeechRecognition)))
+    }
+  }
+  if (sources.has('google-ai-studio-speech-recognition')) {
+    for (const preset of googleAiStudioAsrPresetList.filter(preset => includes(preset.id))) {
+      client.register(
+        withCatalogId(createGoogleAiStudioAsrModule(preset, options.googleAiStudioSpeechRecognition))
+      )
+    }
+  }
+  if (sources.has('google-ai-studio-speech-recognition-realtime')) {
+    for (const preset of googleAiStudioRealtimeAsrPresets.filter(preset => includes(preset.id))) {
+      client.registerRealtime(
+        withCatalogId(createGoogleAiStudioRealtimeAsrModule(
+          preset,
+          options.googleAiStudioSpeechRecognitionRealtime
+        ))
+      )
+    }
+  }
+  if (sources.has('deepseek-speech-synthesis')) {
+    for (const preset of deepseekTtsPresets.filter(preset => includes(preset.id))) {
+      client.register(withCatalogId(createDeepSeekTtsModule(preset, options.deepseekSpeechSynthesis)))
+    }
+  }
+  if (sources.has('bailian-speech-synthesis')) {
+    for (const preset of bailianTtsPresets.filter(preset => includes(preset.id))) {
+      client.register(withCatalogId(createBailianTtsModule(preset, options.bailianSpeechSynthesis)))
+    }
+  }
+  if (sources.has('volcengine-speech-synthesis')) {
+    for (const preset of volcengineTtsPresets.filter(preset => includes(preset.id))) {
+      client.register(withCatalogId(createVolcengineTtsModule(preset, options.volcengineSpeechSynthesis)))
     }
   }
 }

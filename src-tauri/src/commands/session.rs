@@ -277,7 +277,7 @@ pub(crate) fn add_llm_provider(
             vec![crate::providers::LlmModelConfig::manual(model)]
         };
         let mut capabilities = vec!["llm".to_string()];
-        if adapter == "deepseek" {
+        if crate::providers::provider_adapter_supports_builtin_asr(adapter) {
             capabilities.push("asr".to_string());
         }
         let mut profile = ProviderProfile {

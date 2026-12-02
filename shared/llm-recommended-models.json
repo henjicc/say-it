@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "adapters": {
     "deepseek": [
       { "id": "deepseek-flash", "label": "DeepSeek Flash" }
@@ -36,8 +36,9 @@
       { "id": "kimi-k3", "label": "Kimi K3" }
     ],
     "bigmodel": [
-      { "id": "glm-5.3", "label": "GLM-5.3" },
       { "id": "glm-5.3-flash", "label": "GLM-5.3 Flash" },
+      { "id": "glm-5.4", "label": "GLM-5.4" },
+      { "id": "glm-5.3", "label": "GLM-5.3" },
       { "id": "glm-5.3-flashx", "label": "GLM-5.3 FlashX" },
       { "id": "glm-5v-turbo", "label": "GLM-5V Turbo" }
     ],
@@ -51,7 +52,9 @@
     ],
     "bailian": [
       { "id": "qwen3.8-flash", "label": "Qwen3.8 Flash" },
+      { "id": "qwen3.8-omni-flash", "label": "Qwen3.8 Omni Flash" },
       { "id": "qwen3.7-plus", "label": "Qwen3.7 Plus" },
+      { "id": "qwen4-max", "label": "Qwen4 Max" },
       { "id": "qwen3.8-max", "label": "Qwen3.8 Max" },
       { "id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash" },
       { "id": "deepseek-v4-pro-0813", "label": "DeepSeek V4 Pro" },
@@ -66,6 +69,11 @@
       { "id": "qwen/qwen3.8-27b", "label": "Qwen3.8 27B" },
       { "id": "openai/gpt-oss-120b", "label": "GPT-OSS 120B" },
       { "id": "openai/gpt-oss-20b", "label": "GPT-OSS 20B" }
+    ],
+    "gemini": [
+      { "id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite" },
+      { "id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash" },
+      { "id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen" }
     ],
     "open_router": [
       { "id": "deepseek/deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash" },
