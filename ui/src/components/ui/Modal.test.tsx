@@ -16,6 +16,21 @@ describe("Modal body layout", () => {
     expect(screen.getByRole("button", { name: "完成" }).parentElement).toHaveClass("shrink-0", "border-t", "px-5");
   });
 
+  it("portals viewport modals directly under document.body while keeping container modals inline", () => {
+    const { container } = render(
+      <div data-testid="scroll-clip-host">
+        <Modal open onClose={() => undefined} ariaLabel="视口弹窗"><p>视口正文</p></Modal>
+        <Modal open scope="container" onClose={() => undefined} ariaLabel="容器弹窗"><p>容器正文</p></Modal>
+      </div>,
+    );
+    const host = container.querySelector('[data-testid="scroll-clip-host"]')!;
+    const viewportDialog = screen.getByRole("dialog", { name: "视口弹窗" });
+    const containerDialog = screen.getByRole("dialog", { name: "容器弹窗" });
+    expect(host.contains(viewportDialog)).toBe(false);
+    expect(viewportDialog.parentElement?.parentElement).toBe(document.body);
+    expect(host.contains(containerDialog)).toBe(true);
+  });
+
   it("supports flush workspace dialogs via padded={false} and retains custom layout during exit", () => {
     const view = render(
       <Modal open onClose={() => undefined} padded={false} bodyClassName="flex overflow-hidden">

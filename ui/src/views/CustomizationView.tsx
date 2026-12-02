@@ -276,7 +276,7 @@ export function HotwordsTab() {
   return (
     <>
       <InspectorHeader
-        title={<HelpLabel content="添加容易听错的人名、产品名或专业词，帮助提高识别准确率。修改后会自动保存并同步。">热词</HelpLabel>}
+        title="热词"
         right={
           <>
             <SyncStatus state={ctrl.syncState} message={ctrl.syncMessage} />

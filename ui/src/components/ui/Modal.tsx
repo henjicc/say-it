@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { IconButton } from "./IconButton";
@@ -139,7 +140,7 @@ export function Modal({
   const visuals = open ? visualState : lastOpenVisualState.current;
   const shouldShowHeader = visuals.showHeader ?? Boolean(visuals.title);
 
-  return (
+  const overlay = (
     <div
       className={cn(
         "inset-0 z-[var(--z-modal)] grid place-items-center bg-[var(--color-scrim)] p-6 backdrop-blur-[3px]",
@@ -188,4 +189,10 @@ export function Modal({
       </div>
     </div>
   );
+
+  // 视口级弹窗始终通过 Portal 挂载到 document.body，避免被 ScrollFade 的 mask-image 或动画 transform 裁剪与困在局部层叠上下文内。
+  if (visuals.scope === "viewport" && typeof document !== "undefined") {
+    return createPortal(overlay, document.body);
+  }
+  return overlay;
 }

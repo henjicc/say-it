@@ -9,7 +9,7 @@ import { Group } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
 import { Modal } from "@/components/ui/Modal";
 import { Pill } from "@/components/ui/Pill";
-import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { Switch } from "@/components/ui/Switch";
 import {
   refreshPluginConsumers,
@@ -19,7 +19,6 @@ import {
 } from "@/features/plugins/pluginInstaller";
 import {
   hardwareFit,
-  hardwareLabel,
   LOCAL_MODEL_NEEDS,
   localModelDescription,
   localModelRank,
@@ -251,9 +250,7 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <p className="text-[13px] font-medium text-[var(--color-fg)]">
-              <HelpLabel content={LOCAL_MODEL_NEEDS[plugin.id]?.summary}>{plugin.name}</HelpLabel>
-            </p>
+            <p className="text-[13px] font-medium text-[var(--color-fg)]">{plugin.name}</p>
             {update && <span className="text-xs text-[var(--color-fg-subtle)]">v{plugin.version} → v{update.version}</span>}
             {pack?.state === "ready" && <span className="text-xs text-[var(--color-fg-subtle)]">{formatBytes(pack.totalBytes)}</span>}
             {plugin.trust !== "trusted" && <span className="text-xs text-[var(--color-warn)]">{TRUST_LABEL[plugin.trust]}</span>}
@@ -348,9 +345,7 @@ function AvailableRow({ pack, manager, hardware, description }: {
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <p className="text-[13px] font-medium text-[var(--color-fg)]">
-              <HelpLabel content={LOCAL_MODEL_NEEDS[pack.id]?.summary}>{pack.name}</HelpLabel>
-            </p>
+            <p className="text-[13px] font-medium text-[var(--color-fg)]">{pack.name}</p>
             <span className="text-xs text-[var(--color-fg-subtle)]">{formatBytes(pack.sizeBytes)}</span>
             <ModelFit pluginId={pack.id} hardware={hardware} />
           </div>
@@ -453,7 +448,6 @@ function ListStatus({ manager, empty }: { manager: Manager; empty: string }) {
 export function LocalModelsPanel() {
   const manager = usePluginManager(true);
   const hardware = useHardware();
-  const hardwareText = hardwareLabel(hardware);
   const { snapshot, officialPacks } = manager;
   const officialError = manager.packsError;
   const installedPacks = snapshot?.plugins.filter((plugin) => plugin.runtimeKind === "model-pack") ?? [];
@@ -481,7 +475,7 @@ export function LocalModelsPanel() {
   return (
     <>
       <InspectorHeader
-        title={<HelpLabel content={hardwareText ? `这台电脑：${hardwareText}` : undefined}>本地模型</HelpLabel>}
+        title="本地模型"
         right={<PackageActions manager={manager} />}
       />
       <InspectorBody>

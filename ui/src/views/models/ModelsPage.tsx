@@ -4,6 +4,7 @@ import { InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/compon
 import { IconButton } from "@/components/ui/IconButton";
 import { useSearchHitHighlight } from "@/features/settings/SettingsSearch";
 import { isManagedProvider, providerReady } from "@/features/models/providerModels";
+import { LOCAL_SOURCE_KEY, orderModelSources, useProviderOrderStore } from "@/features/models/providerOrder";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useUiStore, type ModelsSectionKey } from "@/store/useUiStore";
 import { LocalModelsPanel, PluginsPanel } from "@/views/PluginManagerPanel";
@@ -20,6 +21,8 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
   const setSection = useUiStore((s) => s.setModelsSection);
   const profiles = useProviderStore((s) => s.profiles);
   const loadProviders = useProviderStore((s) => s.load);
+  const sourceOrder = useProviderOrderStore((s) => s.order);
+  const setSourceOrder = useProviderOrderStore((s) => s.setOrder);
   const [adding, setAdding] = useState(false);
   useSearchHitHighlight("models", section, PANEL_ID);
 
@@ -28,27 +31,65 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
   }, [loadProviders]);
 
   const providers = profiles.filter(isManagedProvider);
-  const items: NodeItem<ModelsSectionKey>[] = [
-    { key: "usage", label: "用途", icon: <SlidersHorizontal {...iconProps} /> },
+  const rawSourceItems: Array<{ sourceKey: string; item: NodeItem<ModelsSectionKey> }> = [
     {
-      key: "local",
-      label: "本地模型",
-      icon: <HardDrive {...iconProps} />,
-      headingBefore: {
-        label: "模型来源",
-        action: (
-          <IconButton size="sm" label="添加大模型服务" onClick={() => setAdding(true)}>
-            <Plus className="h-3.5 w-3.5" aria-hidden />
-          </IconButton>
-        ),
+      sourceKey: LOCAL_SOURCE_KEY,
+      item: {
+        key: "local",
+        label: "本地模型",
+        icon: <HardDrive {...iconProps} />,
+        draggableGroup: "sources",
       },
     },
-    ...providers.map((profile): NodeItem<ModelsSectionKey> => ({
-      key: `provider:${profile.id}`,
-      label: profile.displayName,
-      icon: <Cloud {...iconProps} />,
-      status: providerReady(profile) ? { tone: "ok", label: "已配置" } : { tone: "unset", label: "未配置" },
+    ...providers.map((profile) => ({
+      sourceKey: profile.id,
+      item: {
+        key: `provider:${profile.id}` as ModelsSectionKey,
+        label: profile.displayName,
+        icon: <Cloud {...iconProps} />,
+        status: providerReady(profile)
+          ? { tone: "ok" as const, label: "已配置" }
+          : { tone: "unset" as const, label: "未配置" },
+        draggableGroup: "sources",
+      },
     })),
+  ];
+
+  const orderedSourceItems = orderModelSources(
+    rawSourceItems,
+    sourceOrder,
+    (entry) => entry.sourceKey,
+    (entry) => entry.item.label,
+  ).map((entry, index): NodeItem<ModelsSectionKey> => (
+    index === 0
+      ? {
+          ...entry.item,
+          headingBefore: {
+            label: "模型来源",
+            action: (
+              <IconButton size="sm" label="添加大模型服务" onClick={() => setAdding(true)}>
+                <Plus className="h-3.5 w-3.5" aria-hidden />
+              </IconButton>
+            ),
+          },
+        }
+      : entry.item
+  ));
+
+  const handleReorder = (group: string, orderedKeys: ModelsSectionKey[]) => {
+    if (group !== "sources") return;
+    const nextVisible = orderedKeys.map((key) =>
+      key === "local" ? LOCAL_SOURCE_KEY : key.replace(/^provider:/, ""),
+    );
+    const visibleSet = new Set(nextVisible);
+    // 保留暂未显示的旧服务商顺序，恢复启用后不丢位置。
+    const preservedHidden = sourceOrder.filter((key) => !visibleSet.has(key));
+    setSourceOrder([...nextVisible, ...preservedHidden]);
+  };
+
+  const items: NodeItem<ModelsSectionKey>[] = [
+    { key: "usage", label: "用途", icon: <SlidersHorizontal {...iconProps} /> },
+    ...orderedSourceItems,
     ...(!simple
       ? [
           { key: "plugins" as const, label: "插件", icon: <Puzzle {...iconProps} />, dividerBefore: true },
@@ -67,7 +108,7 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
     <MasterDetail
       title="模型与服务"
       embedded={simple}
-      list={<NodeList ariaLabel="模型分类" items={items} active={active} onSelect={setSection} />}
+      list={<NodeList ariaLabel="模型分类" items={items} active={active} onSelect={setSection} onReorder={handleReorder} />}
     >
       <div id={PANEL_ID}>
         {active === "usage" && <><InspectorHeader title="用途" /><UsagePanel simple={simple} /></>}

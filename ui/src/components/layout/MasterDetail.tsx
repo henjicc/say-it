@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { ScrollFade } from "@/components/ui/ScrollFade";
 import { cn } from "@/lib/cn";
 import { WindowDragStrip } from "./WindowDragStrip";
@@ -74,6 +74,8 @@ export interface NodeItem<K extends string> {
   headingBefore?: { label: string; action?: React.ReactNode };
   /** 行尾状态点：已配置为实心点，尚未配置为空心圈。 */
   status?: { tone: "ok" | "unset"; label: string };
+  /** 同组内的条目支持鼠标按住上下拖动排序。 */
+  draggableGroup?: string;
 }
 
 const STATUS_DOT: Record<NonNullable<NodeItem<string>["status"]>["tone"], string> = {
@@ -81,22 +83,175 @@ const STATUS_DOT: Record<NonNullable<NodeItem<string>["status"]>["tone"], string
   unset: "border border-[var(--color-fg-faint)]",
 };
 
-/** 中栏分类列表：单行、图标 + 名称。条目顺序即使用顺序。 */
+const DRAG_THRESHOLD_PX = 4;
+
+interface DragSession<K extends string> {
+  group: string;
+  key: K;
+  fromIndex: number;
+  startY: number;
+  active: boolean;
+  dropIndex: number;
+}
+
+/** 中栏分类列表：单行、图标 + 名称。条目顺序即使用顺序；支持按组拖动重排。 */
 export function NodeList<K extends string>({
   items,
   active,
   onSelect,
+  onReorder,
   ariaLabel,
 }: {
   items: NodeItem<K>[];
   active: K;
   onSelect: (key: K) => void;
+  onReorder?: (group: string, orderedKeys: K[]) => void;
   ariaLabel: string;
 }) {
+  const itemRefs = useRef(new Map<string, HTMLButtonElement>());
+  const dragRef = useRef<DragSession<K> | null>(null);
+  const suppressClickRef = useRef(false);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const onReorderRef = useRef(onReorder);
+  onReorderRef.current = onReorder;
+
+  const [dragVisual, setDragVisual] = useState<{
+    group: string;
+    key: K;
+    fromIndex: number;
+    dropIndex: number;
+  } | null>(null);
+
+  useEffect(() => () => {
+    document.body.style.cursor = "";
+  }, []);
+
+  const startPointerDrag = (event: React.PointerEvent<HTMLButtonElement>, item: NodeItem<K>) => {
+    if (!item.draggableGroup || !onReorderRef.current || event.button !== 0) return;
+    const group = item.draggableGroup;
+    const groupKeys = itemsRef.current
+      .filter((entry) => entry.draggableGroup === group)
+      .map((entry) => entry.key);
+    const fromIndex = groupKeys.indexOf(item.key);
+    if (fromIndex < 0 || groupKeys.length <= 1) return;
+
+    dragRef.current = {
+      group,
+      key: item.key,
+      fromIndex,
+      startY: event.clientY,
+      active: false,
+      dropIndex: fromIndex,
+    };
+
+    const computeDropIndex = (clientY: number) => {
+      const currentKeys = itemsRef.current
+        .filter((entry) => entry.draggableGroup === group)
+        .map((entry) => entry.key);
+      let nextDrop = currentKeys.length;
+      for (let i = 0; i < currentKeys.length; i += 1) {
+        const el = itemRefs.current.get(currentKeys[i]);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientY < rect.top + rect.height / 2) {
+          nextDrop = i;
+          break;
+        }
+      }
+      return nextDrop;
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const session = dragRef.current;
+      if (!session) return;
+      let activatedNow = false;
+      if (!session.active) {
+        if (Math.abs(moveEvent.clientY - session.startY) < DRAG_THRESHOLD_PX) return;
+        session.active = true;
+        activatedNow = true;
+        document.body.style.cursor = "grabbing";
+      }
+      const nextDrop = computeDropIndex(moveEvent.clientY);
+      if (activatedNow || nextDrop !== session.dropIndex) {
+        session.dropIndex = nextDrop;
+        setDragVisual({
+          group: session.group,
+          key: session.key,
+          fromIndex: session.fromIndex,
+          dropIndex: nextDrop,
+        });
+      }
+    };
+
+    const finish = (commit: boolean) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      document.body.style.cursor = "";
+      const session = dragRef.current;
+      dragRef.current = null;
+      setDragVisual(null);
+      if (!session?.active) return;
+      // 拖动结束时吞掉紧随其后的 click，避免误触发其他交互。
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+      if (!commit) return;
+      const currentKeys = itemsRef.current
+        .filter((entry) => entry.draggableGroup === session.group)
+        .map((entry) => entry.key);
+      const from = currentKeys.indexOf(session.key);
+      if (from < 0) return;
+      const insertAt = session.dropIndex > from ? session.dropIndex - 1 : session.dropIndex;
+      if (insertAt === from) return;
+      const reordered = [...currentKeys];
+      const [moved] = reordered.splice(from, 1);
+      reordered.splice(insertAt, 0, moved);
+      onReorderRef.current?.(session.group, reordered);
+    };
+
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  };
+
+  // 为每个可拖动组记录组内序号，便于在目标插入位置精准画指示线而不改变列表高度。
+  const groupCounters = new Map<string, number>();
+  const groupTotals = new Map<string, number>();
+  for (const item of items) {
+    if (item.draggableGroup) {
+      groupTotals.set(item.draggableGroup, (groupTotals.get(item.draggableGroup) ?? 0) + 1);
+    }
+  }
+
   return (
     <div role="list" aria-label={ariaLabel} className="flex flex-col gap-0.5">
       {items.map((item) => {
         const selected = item.key === active;
+        const group = item.draggableGroup;
+        const groupIndex = group ? (groupCounters.get(group) ?? 0) : -1;
+        if (group) groupCounters.set(group, groupIndex + 1);
+        const groupTotal = group ? (groupTotals.get(group) ?? 0) : 0;
+        const isDraggingThis = Boolean(dragVisual && dragVisual.key === item.key);
+        const wouldMove = Boolean(
+          dragVisual
+            && dragVisual.dropIndex !== dragVisual.fromIndex
+            && dragVisual.dropIndex !== dragVisual.fromIndex + 1,
+        );
+        const showTopIndicator = Boolean(
+          group && dragVisual && wouldMove && dragVisual.group === group && dragVisual.dropIndex === groupIndex,
+        );
+        const showBottomIndicator = Boolean(
+          group && dragVisual && wouldMove && dragVisual.group === group
+            && groupIndex === groupTotal - 1
+            && dragVisual.dropIndex === groupTotal,
+        );
+
         return (
           <Fragment key={item.key}>
             {item.dividerBefore && <span aria-hidden className="mx-2 my-1.5 h-px bg-[var(--color-line)]" />}
@@ -106,32 +261,57 @@ export function NodeList<K extends string>({
                 {item.headingBefore.action}
               </div>
             )}
-            <button
-              type="button"
-              role="listitem"
-              aria-current={selected ? "true" : undefined}
-              onClick={() => onSelect(item.key)}
-              className={cn(
-                "flex h-[34px] w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-sm)] border px-2.5 text-left transition-colors duration-[var(--dur-fast)]",
-                "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
-                selected
-                  ? "border-[var(--accent-soft-border)] bg-[var(--accent-soft)] font-medium text-[var(--color-fg)]"
-                  : "border-transparent text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
-              )}
-            >
-              <span aria-hidden className={cn("h-[15px] w-[15px] flex-none [&>svg]:h-full [&>svg]:w-full", selected ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-subtle)]")}>
-                {item.icon}
-              </span>
-              <span className="min-w-0 flex-1 truncate text-[13px]">{item.label}</span>
-              {item.off && <span className="flex-none text-[11px] text-[var(--color-fg-faint)]">已关闭</span>}
-              {item.status && (
+            <div className="relative">
+              {showTopIndicator && (
                 <span
-                  role="img"
-                  aria-label={item.status.label}
-                  className={cn("h-2 w-2 flex-none rounded-full", STATUS_DOT[item.status.tone])}
+                  aria-hidden
+                  className="pointer-events-none absolute inset-x-2 -top-[2px] z-10 h-[2px] rounded-full bg-[var(--color-accent)]"
                 />
               )}
-            </button>
+              <button
+                ref={(el) => {
+                  if (el) itemRefs.current.set(item.key, el);
+                  else itemRefs.current.delete(item.key);
+                }}
+                type="button"
+                role="listitem"
+                aria-current={selected ? "true" : undefined}
+                data-dragging={isDraggingThis ? "true" : undefined}
+                onPointerDown={(event) => startPointerDrag(event, item)}
+                onClick={() => {
+                  if (suppressClickRef.current) return;
+                  onSelect(item.key);
+                }}
+                className={cn(
+                  "flex h-[34px] w-full items-center gap-2.5 rounded-[var(--radius-sm)] border px-2.5 text-left transition-colors duration-[var(--dur-fast)]",
+                  "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                  dragVisual ? "cursor-grabbing" : "cursor-pointer",
+                  isDraggingThis && "opacity-45",
+                  selected
+                    ? "border-[var(--accent-soft-border)] bg-[var(--accent-soft)] font-medium text-[var(--color-fg)]"
+                    : "border-transparent text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
+                )}
+              >
+                <span aria-hidden className={cn("h-[15px] w-[15px] flex-none [&>svg]:h-full [&>svg]:w-full", selected ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-subtle)]")}>
+                  {item.icon}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[13px]">{item.label}</span>
+                {item.off && <span className="flex-none text-[11px] text-[var(--color-fg-faint)]">已关闭</span>}
+                {item.status && (
+                  <span
+                    role="img"
+                    aria-label={item.status.label}
+                    className={cn("h-2 w-2 flex-none rounded-full", STATUS_DOT[item.status.tone])}
+                  />
+                )}
+              </button>
+              {showBottomIndicator && (
+                <span
+                  aria-hidden
+                  className="pointer-events-none absolute inset-x-2 -bottom-[2px] z-10 h-[2px] rounded-full bg-[var(--color-accent)]"
+                />
+              )}
+            </div>
           </Fragment>
         );
       })}
