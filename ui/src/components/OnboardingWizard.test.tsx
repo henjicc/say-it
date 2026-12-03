@@ -184,6 +184,9 @@ describe("OnboardingWizard", () => {
     expect(screen.queryByText(/Windows 无需额外系统授权/)).toBeNull();
     expect(screen.queryByText(/选任意目录或磁盘根目录/)).toBeNull();
     expect(screen.queryByText(/独显/)).toBeNull();
+    expect(screen.getByText("独家本地模型")).toBeTruthy();
+    expect(screen.getByText("功能一站配齐")).toBeTruthy();
+    expect(screen.getByText("模型自由组合")).toBeTruthy();
     expect(useMicLevelSpy).toHaveBeenCalledWith("", { processed: true });
     const footer = container.querySelector("footer");
     expect(footer?.querySelector('nav[aria-label="设置步骤"]')).toBeTruthy();
@@ -296,12 +299,13 @@ describe("OnboardingWizard", () => {
       expect.stringContaining("在线服务"),
       expect.stringContaining("自由组合"),
     ]);
-    expect(screen.getByText(/隐私安全，断网也能用/)).toBeTruthy();
-    expect(screen.getByText(/AI 润色需要消耗更多性能/)).toBeTruthy();
-    expect(screen.getByText(/自行选择模型组合/)).toBeTruthy();
-    expect(screen.getByText(/自由组合，随意搭配/)).toBeTruthy();
-    expect(screen.getByText(/推荐在线识别配本地润色/)).toBeTruthy();
-    expect(screen.getAllByText(/首次使用需下载模型文件/).length).toBe(2);
+    expect(screen.getByText(/独家微调润色模型，断网免费不限时长/)).toBeTruthy();
+    expect(screen.getByText(/AI 润色建议配备独立显卡或 Apple 芯片/)).toBeTruthy();
+    expect(screen.getByText(/本地与云端按需混搭/)).toBeTruthy();
+    expect(screen.getByText(/识别与润色分开选，自由搭配不绑死/)).toBeTruthy();
+    expect(screen.getByText(/推荐在线识别配独家本地润色/)).toBeTruthy();
+    expect(screen.getByText(/首次使用需下载模型文件/)).toBeTruthy();
+    expect(screen.getByText(/首次使用需下载对应本地模型/)).toBeTruthy();
     expect(screen.getAllByText(/API 费用由服务商收取，与本软件无关/).length).toBe(2);
     next();
     expect(screen.queryByText(/硅基流动/)).toBeNull();

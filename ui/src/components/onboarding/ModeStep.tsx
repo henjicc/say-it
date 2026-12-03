@@ -22,16 +22,16 @@ export function ModeStep({
     {
       key: "local" as const,
       title: "离线模式",
-      sub: "在自己电脑上运行",
+      sub: "独家本地模型，电脑直跑",
       recommended: localRecommended,
       icon: <ShieldCheck className="h-5 w-5" aria-hidden />,
       pros: [
-        "完全免费，不限使用时长",
-        "隐私安全，断网也能用",
+        "独家微调润色模型，断网免费不限时长",
+        "隐私全程留在本机，更懂中文口语整理",
       ],
       notes: [
         "首次使用需下载模型文件",
-        "AI 润色需要消耗更多性能",
+        "AI 润色建议配备独立显卡或 Apple 芯片",
       ],
     },
     {
@@ -41,8 +41,8 @@ export function ModeStep({
       recommended: !localRecommended,
       icon: <Cloud className="h-5 w-5" aria-hidden />,
       pros: [
-        "识别与润色准确率更高",
-        "不挑电脑配置，免下载模型",
+        "主流云端识别与大模型，覆盖更多语种",
+        "不挑电脑配置，免下载本地模型",
       ],
       notes: [
         "需填入第三方服务商 API Key",
@@ -52,15 +52,15 @@ export function ModeStep({
     {
       key: "hybrid" as const,
       title: "自由组合",
-      sub: "自行选择模型组合",
+      sub: "本地与云端按需混搭",
       recommended: false,
       icon: <Layers className="h-5 w-5" aria-hidden />,
       pros: [
-        "自由组合，随意搭配",
-        "推荐在线识别配本地润色",
+        "识别与润色分开选，自由搭配不绑死",
+        "推荐在线识别配独家本地润色，省钱又快",
       ],
       notes: [
-        "首次使用需下载模型文件",
+        "首次使用需下载对应本地模型",
         "API 费用由服务商收取，与本软件无关",
       ],
     },

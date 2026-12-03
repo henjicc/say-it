@@ -174,10 +174,10 @@ function LocalPlanSection({
       title: "全能本地",
       badge: gpuFits ? "推荐" : fullDisabled ? "需要独立显卡" : "高配推荐",
       disabled: fullDisabled,
-      size: asrTier === "1.7b" ? "约 5.3 GB" : "约 4.1 GB",
+      size: asrTier === "1.7b" ? "约 4.0 GB" : "约 3.2 GB",
       points: [
-        "Qwen3-ASR 听写 + 本地 AI 智能润色",
-        "理顺语序、长段分点、保留原本语气",
+        "独家微调 SayIt-Polish 润色，去口误、补标点、不抢答",
+        "搭配 Qwen3-ASR 本地听写，断网也能高准识别与分段",
       ],
     },
   ];
@@ -496,8 +496,8 @@ function HybridPlanSection({
 
       <PackDownloadPanel
         items={isOnlineAsr ? [LOCAL_POLISH_PACK_INFO] : LOCAL_LITE_PACKS}
-        titleIdle={isOnlineAsr ? "下载本地智能润色模型" : "下载本地免费语音识别模型"}
-        titleDone={isOnlineAsr ? "本地智能润色模型已就绪" : "本地免费语音识别模型已就绪"}
+        titleIdle={isOnlineAsr ? "下载独家本地润色模型" : "下载本地免费语音识别模型"}
+        titleDone={isOnlineAsr ? "独家本地润色模型已就绪" : "本地免费语音识别模型已就绪"}
       />
 
       {(linkError || error) && (
