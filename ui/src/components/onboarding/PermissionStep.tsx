@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Cpu, Folder, Layers, LayoutGrid, Mic } from "lucide-react";
+import { AppMark } from "@/components/shell/AppMark";
 import { Button } from "@/components/ui/Button";
 import { useMicLevel } from "@/features/audio/useMicLevel";
 import { useSetupPermissions } from "@/features/onboarding/permissions";
@@ -14,19 +15,19 @@ const PRODUCT_HIGHLIGHTS = [
   {
     id: "exclusive-model",
     title: "独家本地模型",
-    desc: "自研微调 SayIt-Polish 听写整理模型，断网免费也能去口误、补标点、自动分段。",
+    desc: "基于 Qwen 专项训练的 SayIt-Polish，实现完全免费离线的语音识别润色优化",
     icon: Cpu,
   },
   {
     id: "all-in-one",
     title: "功能一站配齐",
-    desc: "语音输入、实时字幕、录音转写、翻译、选区编辑与语音问答，桌面工作台全覆盖。",
+    desc: "听写输入、实时字幕、录音转写、翻译、选区改写与语音问答全覆盖",
     icon: LayoutGrid,
   },
   {
     id: "flexible-combo",
-    title: "模型自由组合",
-    desc: "离线引擎与主流云端服务随意混搭，按电脑配置与隐私需求随时切换不绑死。",
+    title: "本地云端自由组合",
+    desc: "离线引擎与主流云端服务随意混搭，不绑死单一厂商",
     icon: Layers,
   },
 ] as const;
@@ -134,40 +135,45 @@ export function PermissionStep({
   ];
 
   return (
-    <div className="space-y-5" aria-label="权限与目录准备">
+    <div className={cn(permissions.needed ? "space-y-4" : "space-y-6")} aria-label="权限与目录准备">
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
+        <div className="mb-2.5 flex justify-center">
+          <AppMark size="lg" />
+        </div>
+        <h1 className="text-[23px] leading-[1.28] font-semibold tracking-tight text-[var(--color-fg)]">
           你好，欢迎使用说吧！
         </h1>
-        <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
+        <p className="flex min-h-[22px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           {permissions.needed
-            ? "沉稳、精准的桌面语音工作台，先完成基础权限与目录设置即可开始。"
-            : "沉稳、精准的桌面语音工作台，先确认麦克风与文件存放位置即可开始。"}
+            ? "沉稳、精准的桌面语音工作台，先完成基础权限与目录设置即可开始"
+            : "沉稳、精准的桌面语音工作台，先确认麦克风与文件存放位置即可开始"}
         </p>
       </div>
 
-      {/* 产品核心亮点：单层轻容器 + 极细竖线三栏平铺，不套娃、不喧宾夺主 */}
+      {/* 去卡片化开放三栏：零边框、零底色直接呼吸在纯底色画布上，与下方实体准备卡拉开层次 */}
       <div
         aria-label="核心特性"
-        className="grid grid-cols-1 divide-y divide-[var(--color-line)] rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] md:grid-cols-3 md:divide-x md:divide-y-0"
+        className="grid grid-cols-1 gap-x-7 gap-y-4 px-2 md:grid-cols-3"
       >
         {PRODUCT_HIGHLIGHTS.map((item) => {
           const Icon = item.icon;
           return (
-            <div key={item.id} className="space-y-2 px-4 py-3.5">
+            <div key={item.id} className="space-y-1.5">
               <div className="flex items-center gap-2">
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]">
-                  <Icon className="h-[15px] w-[15px]" strokeWidth={1.75} aria-hidden />
-                </span>
-                <span className="text-[13.5px] font-semibold text-[var(--color-fg)]">{item.title}</span>
+                <Icon
+                  className="h-[17px] w-[17px] shrink-0 text-[var(--color-accent-text)]"
+                  strokeWidth={1.75}
+                  aria-hidden
+                />
+                <span className="text-[14px] font-semibold text-[var(--color-fg)]">{item.title}</span>
               </div>
-              <p className="text-xs leading-[1.55] text-[var(--color-fg-muted)]">{item.desc}</p>
+              <p className="pl-[25px] text-[12.5px] leading-[1.6] text-[var(--color-fg-muted)]">{item.desc}</p>
             </div>
           );
         })}
       </div>
 
-      <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
+      <div className="grid grid-cols-1 items-stretch gap-4 border-t border-[var(--color-line)] pt-5 md:grid-cols-2">
         {/* 麦克风实时测音面板（单层去套娃） */}
         <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
           <div className="flex items-center justify-between gap-3">
