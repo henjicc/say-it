@@ -14,7 +14,43 @@ use zip::write::SimpleFileOptions;
 #[serde(rename_all = "camelCase")]
 struct BuildDescriptor {
     manifest: Value,
+    #[serde(default)]
     sources: HashMap<String, String>,
+}
+
+struct CliArgs {
+    descriptor: String,
+    output_dir: String,
+    key_id: String,
+    key_path: String,
+    embedded: bool,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
+    let mut positional = Vec::new();
+    let mut embedded = false;
+    for arg in args {
+        if arg == "--embedded" {
+            embedded = true;
+        } else if arg.starts_with("--") {
+            return Err(format!("未知参数：{arg}"));
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    if positional.len() != 4 {
+        return Err(
+            "用法：cargo run --features model-pack-builder --bin build_model_pack -- [--embedded] <descriptor.json> <输出目录> <发布者key-id> <Ed25519 PKCS#8 PEM、32字节或Base64私钥文件>"
+                .into(),
+        );
+    }
+    Ok(CliArgs {
+        descriptor: positional.remove(0),
+        output_dir: positional.remove(0),
+        key_id: positional.remove(0),
+        key_path: positional.remove(0),
+        embedded,
+    })
 }
 
 fn main() {
@@ -25,44 +61,54 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() != 4 {
-        return Err(
-            "用法：cargo run --features model-pack-builder --bin build_model_pack -- <descriptor.json> <输出目录> <发布者key-id> <Ed25519 PKCS#8 PEM、32字节或Base64私钥文件>"
-                .into(),
-        );
-    }
-    let descriptor_path = canonical_file(&args[0])?;
-    let output_dir = PathBuf::from(&args[1]);
-    let key_id = args[2].trim();
+    let cli = parse_cli_args(&std::env::args().skip(1).collect::<Vec<_>>())?;
+    let descriptor_path = canonical_file(&cli.descriptor)?;
+    let output_dir = PathBuf::from(&cli.output_dir);
+    let key_id = cli.key_id.trim();
     if key_id.is_empty() {
         return Err("发布者 key-id 不能为空".into());
     }
-    let signing_key = load_signing_key(Path::new(&args[3]))?;
+    let signing_key = load_signing_key(Path::new(&cli.key_path))?;
     let descriptor: BuildDescriptor = serde_json::from_slice(
         &std::fs::read(&descriptor_path).map_err(|error| error.to_string())?,
     )
     .map_err(|error| format!("模型包描述文件格式错误：{error}"))?;
     let descriptor_dir = descriptor_path.parent().ok_or("描述文件路径无效")?;
     validate_manifest_shape(&descriptor.manifest)?;
-    validate_source_map(&descriptor)?;
-    ensure_sources_present(&descriptor, descriptor_dir)?;
+    validate_manifest_files(&descriptor.manifest)?;
+
+    let can_manifest_only = supports_manifest_only(&descriptor.manifest);
+    let build_embedded = cli.embedded || !can_manifest_only;
+    if build_embedded {
+        validate_source_map(&descriptor)?;
+        ensure_sources_present(&descriptor, descriptor_dir)?;
+    } else {
+        // 仅生成清单包时不强制要求本地有数 GB 权重；若本地恰好有对应源文件则顺手校验一致性。
+        for (path, relative) in &descriptor.sources {
+            let source = descriptor_dir.join(relative);
+            if source.is_file() {
+                validate_source(&descriptor.manifest, path, &source)?;
+            }
+        }
+    }
     std::fs::create_dir_all(&output_dir).map_err(|error| error.to_string())?;
 
     let id = text_field(&descriptor.manifest, "id")?;
     let version = text_field(&descriptor.manifest, "version")?;
-    let embedded = output_dir.join(format!("{id}-{version}-embedded.sayit"));
-    let manifest_only = output_dir.join(format!("{id}-{version}-manifest.sayit"));
-    build_archive(
-        &descriptor,
-        descriptor_dir,
-        key_id,
-        &signing_key,
-        &embedded,
-        true,
-    )?;
-    println!("{}", embedded.display());
-    if supports_manifest_only(&descriptor.manifest) {
+    if build_embedded {
+        let embedded = output_dir.join(format!("{id}-{version}-embedded.sayit"));
+        build_archive(
+            &descriptor,
+            descriptor_dir,
+            key_id,
+            &signing_key,
+            &embedded,
+            true,
+        )?;
+        println!("{}", embedded.display());
+    }
+    if can_manifest_only {
+        let manifest_only = output_dir.join(format!("{id}-{version}-manifest.sayit"));
         build_archive(
             &descriptor,
             descriptor_dir,
@@ -72,6 +118,33 @@ fn run() -> Result<(), String> {
             false,
         )?;
         println!("{}", manifest_only.display());
+    }
+    Ok(())
+}
+
+fn validate_manifest_files(manifest: &Value) -> Result<(), String> {
+    let files = manifest
+        .pointer("/modelPack/files")
+        .and_then(Value::as_array)
+        .filter(|files| !files.is_empty())
+        .ok_or("modelPack.files 必须是非空数组")?;
+    for file in files {
+        let path = file
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("modelPack.files.path 不能为空")?;
+        let size = file.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
+        if size == 0 {
+            return Err(format!("modelPack.files.sizeBytes 必须大于 0：{path}"));
+        }
+        let hash = file
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("modelPack.files.sha256 必须是 64 位十六进制：{path}"));
+        }
     }
     Ok(())
 }
@@ -423,4 +496,70 @@ fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
         .try_into()
         .map_err(|_| "Ed25519 私钥必须为 32 字节".to_string())?;
     Ok(SigningKey::from_bytes(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_args_defaults_to_manifest_only_and_accepts_embedded_flag() {
+        let base = vec![
+            "desc.json".to_string(),
+            "out".to_string(),
+            "pub-1".to_string(),
+            "key.pem".to_string(),
+        ];
+        let parsed = parse_cli_args(&base).expect("base args valid");
+        assert!(!parsed.embedded);
+        assert_eq!(parsed.descriptor, "desc.json");
+
+        let mut with_flag = vec!["--embedded".to_string()];
+        with_flag.extend(base);
+        let parsed_emb = parse_cli_args(&with_flag).expect("flag args valid");
+        assert!(parsed_emb.embedded);
+        assert_eq!(parsed_emb.key_path, "key.pem");
+    }
+
+    #[test]
+    fn manifest_only_build_succeeds_without_local_weight_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sayit-build-pack-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let descriptor = BuildDescriptor {
+            manifest: json!({
+                "apiVersion": 5,
+                "id": "official.llama-polish-test",
+                "name": "Test Polish",
+                "version": "1.0.0",
+                "provider": { "id": "local-polish-test", "displayName": "Test", "capabilities": ["polish"] },
+                "runtime": { "kind": "model-pack" },
+                "modelPack": {
+                    "engine": "llama-cpp",
+                    "files": [{
+                        "path": "model.gguf",
+                        "sha256": "a".repeat(64),
+                        "sizeBytes": 123456,
+                        "download": { "url": "https://example.com/model.gguf" }
+                    }],
+                    "params": { "model": "model.gguf" }
+                }
+            }),
+            sources: HashMap::new(),
+        };
+        validate_manifest_shape(&descriptor.manifest).unwrap();
+        validate_manifest_files(&descriptor.manifest).unwrap();
+        assert!(supports_manifest_only(&descriptor.manifest));
+
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let out = tmp.join("official.llama-polish-test-1.0.0-manifest.sayit");
+        build_archive(&descriptor, &tmp, "test-key", &key, &out, false).unwrap();
+        assert!(out.is_file());
+        assert!(std::fs::metadata(&out).unwrap().len() < 8192);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
