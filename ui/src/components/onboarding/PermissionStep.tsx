@@ -15,7 +15,11 @@ const PRODUCT_HIGHLIGHTS = [
   {
     id: "exclusive-model",
     title: "独家本地模型",
-    desc: "基于 Qwen 专项训练的 SayIt-Polish，实现完全免费离线的语音识别润色优化",
+    desc: (
+      <>
+        基于 Qwen 专项训练的 <span className="whitespace-nowrap">SayIt-Polish</span>，实现完全免费离线的语音识别润色优化
+      </>
+    ),
     icon: Cpu,
   },
   {
@@ -153,7 +157,7 @@ export function PermissionStep({
       {/* 去卡片化开放三栏：零边框、零底色直接呼吸在纯底色画布上，与下方实体准备卡拉开层次 */}
       <div
         aria-label="核心特性"
-        className="grid grid-cols-1 gap-x-7 gap-y-4 px-2 md:grid-cols-3"
+        className="grid grid-cols-1 gap-x-6 gap-y-4 px-1 md:grid-cols-3"
       >
         {PRODUCT_HIGHLIGHTS.map((item) => {
           const Icon = item.icon;
