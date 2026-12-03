@@ -13,15 +13,23 @@
 
 使用 **`rclone` + 个人账号一次性 OAuth Refresh Token**，替代 FUSE 挂载（`drive.mount`）：
 
-1. **本机一次性授权（约 30 秒，长期有效）**
-   - 本机安装 `rclone` 后，在交互终端执行：
-     ```powershell
-     rclone config create gdrive drive scope=drive
-     ```
-   - 浏览器自动弹出 Google 授权页时，**务必选中目标大空间主账号**并点击允许；授权完成后，包含长期有效 Refresh Token 的配置会保存在本机 `%APPDATA%\rclone\rclone.conf`（或 `rclone config file` 所示路径，**绝不提交进 Git 仓库**）。
-   - 使用 `rclone` 内置已发布 OAuth Client ID 时，Refresh Token 长期有效，不会每 7 天过期；若改用自建 GCP OAuth Client ID，需将 Consent Screen 发布为 `Production`（停留在 `Testing` 模式会每 7 天失效）。
+1. **创建专属 GCP Desktop OAuth Client ID 并发布至 Production（一次性，约 3 分钟）**
+   - **不要使用 `rclone` 默认留空的公共 `client_id`**：共享客户端长期受全网限流（直接报 `403 rateLimitExceeded`）且计划退役，必须自建个人 GCP 项目专属凭据。
+   - 在目标 Google 账号的 GCP Console 中完成 4 步：
+     1. 启用 **Google Drive API**（`drive.googleapis.com`）。
+     2. 在 **Google Auth Platform → 客户端** 创建类型为 **桌面应用（Desktop app）** 的 OAuth 客户端，记下 `client_id` 与 `client_secret`。
+     3. 在 **Google Auth Platform → 品牌（Branding）** 填写应用名称、用户支持邮箱、开发者联系邮箱，并补齐**应用首页**、**隐私权政策链接**与**已获授权的网域**（纯个人自用无自有站点时可填 `https://rclone.org/`、`https://rclone.org/privacy/` 与 `rclone.org`）后点击保存——新版控制台在补齐品牌页前会禁用「发布应用」按钮。
+     4. 在 **Google Auth Platform → 受众群体（Audience）** 点击 **发布应用（Publish app）→ 确认推送至正式版（Production）**。纯个人自用无需提交官方验证审核；切换为正式版后 Refresh Token 长期有效，不再每 7 天过期。
 
-2. **无头 Colab 会话内高速直传并及时释放 GPU**
+2. **本机一次性授权（约 15 秒，长期有效）**
+   - 本机安装 `rclone` 后，在交互终端执行（带入自己的 `client_id` / `client_secret`）：
+     ```powershell
+     rclone config create gdrive drive scope=drive client_id=<YOUR_CLIENT_ID> client_secret=<YOUR_CLIENT_SECRET>
+     ```
+   - 浏览器弹出 Google 授权页时，**务必选中目标大空间主账号**；遇到「此应用未经 Google 验证」提示时点击 **高级 → 转至 `<应用名>`（不安全）→ 继续**。
+   - 授权完成后，包含长期有效 Refresh Token 的配置保存在本机 `%APPDATA%\rclone\rclone.conf`（或 `rclone config file` 所示路径，**绝不提交进 Git 仓库**）。用 `rclone about gdrive:` 确认显示正确总容量且无 `403` 即生效。
+
+3. **无头 Colab 会话内高速直传并及时释放 GPU**
    - 训练/量化完成后，在远端 Colab VM 一次性安装 `rclone`（`curl https://rclone.org/install.sh | sudo bash`），将本机 `rclone.conf` 通过 `colab exec` 写入远端临时路径（如 `/tmp/rclone.conf`，权限 `600`）。
    - 执行多线程大块直传（走 Google 机房内网，实测 150–400 MB/s，十几 GB 权重约 1 分钟传完）：
      ```bash
