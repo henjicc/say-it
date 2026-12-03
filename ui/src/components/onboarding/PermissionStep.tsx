@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Folder, Mic } from "lucide-react";
+import { Cpu, Folder, Layers, LayoutGrid, Mic } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { useMicLevel } from "@/features/audio/useMicLevel";
 import { useSetupPermissions } from "@/features/onboarding/permissions";
@@ -9,6 +9,27 @@ import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
 
 const WAVE_WEIGHTS = [0.42, 0.72, 0.56, 1, 0.78, 0.52, 0.64];
+
+const PRODUCT_HIGHLIGHTS = [
+  {
+    id: "exclusive-model",
+    title: "独家本地模型",
+    desc: "自研微调 SayIt-Polish 听写整理模型，断网免费也能去口误、补标点、自动分段。",
+    icon: Cpu,
+  },
+  {
+    id: "all-in-one",
+    title: "功能一站配齐",
+    desc: "语音输入、实时字幕、录音转写、翻译、选区编辑与语音问答，桌面工作台全覆盖。",
+    icon: LayoutGrid,
+  },
+  {
+    id: "flexible-combo",
+    title: "模型自由组合",
+    desc: "离线引擎与主流云端服务随意混搭，按电脑配置与隐私需求随时切换不绑死。",
+    icon: Layers,
+  },
+] as const;
 
 /**
  * 麦克风被系统拒绝（macOS 授权、Windows 隐私设置）后只能去系统设置里打开。
@@ -113,16 +134,37 @@ export function PermissionStep({
   ];
 
   return (
-    <div className="space-y-6" aria-label="权限与目录准备">
+    <div className="space-y-5" aria-label="权限与目录准备">
       <div className="space-y-1.5 text-center">
         <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
           你好，欢迎使用说吧！
         </h1>
         <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           {permissions.needed
-            ? "先完成基础权限与目录设置，很快就能开始语音输入。"
-            : "先确认麦克风与文件存放位置，很快就能开始语音输入。"}
+            ? "沉稳、精准的桌面语音工作台，先完成基础权限与目录设置即可开始。"
+            : "沉稳、精准的桌面语音工作台，先确认麦克风与文件存放位置即可开始。"}
         </p>
+      </div>
+
+      {/* 产品核心亮点：单层轻容器 + 极细竖线三栏平铺，不套娃、不喧宾夺主 */}
+      <div
+        aria-label="核心特性"
+        className="grid grid-cols-1 divide-y divide-[var(--color-line)] rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] md:grid-cols-3 md:divide-x md:divide-y-0"
+      >
+        {PRODUCT_HIGHLIGHTS.map((item) => {
+          const Icon = item.icon;
+          return (
+            <div key={item.id} className="space-y-2 px-4 py-3.5">
+              <div className="flex items-center gap-2">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]">
+                  <Icon className="h-[15px] w-[15px]" strokeWidth={1.75} aria-hidden />
+                </span>
+                <span className="text-[13.5px] font-semibold text-[var(--color-fg)]">{item.title}</span>
+              </div>
+              <p className="text-xs leading-[1.55] text-[var(--color-fg-muted)]">{item.desc}</p>
+            </div>
+          );
+        })}
       </div>
 
       <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">

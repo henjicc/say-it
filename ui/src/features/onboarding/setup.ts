@@ -45,14 +45,14 @@ export const LOCAL_FULL_ASR_TIERS = {
     name: "Qwen3-ASR-1.7B 听写",
     label: "1.7B 高准",
     model: "local-qwen3-asr-1.7b-sentence-q5",
-    fallbackSize: "约 1.8 GB",
+    fallbackSize: "约 1.4 GB",
   },
 } as const;
 
 export const LOCAL_POLISH_PACK_INFO = {
   id: LOCAL_POLISH_PACK_ID,
-  name: "本地智能润色模型",
-  fallbackSize: "约 3.5 GB",
+  name: "SayIt-Polish 独家本地润色",
+  fallbackSize: "约 2.6 GB",
 } as const;
 
 export interface LocalPackItem {
