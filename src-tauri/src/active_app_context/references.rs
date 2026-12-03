@@ -45,7 +45,16 @@ fn references(text: &str) -> Vec<Reference> {
         let word: Vec<char> = word.chars().collect();
         chars.get(index..index + word.len()) == Some(&word[..])
     };
-    let punctuation = |value: Option<&char>| value.is_none_or(|c| !c.is_alphanumeric());
+    // 仅把句读标点与换行当边界；中英文混排的空格（如「这个 data-dir」）以及 `--flag`/引号等符号后
+    // 紧跟具体词时，「这个」作定语而非独立代词，避免误把选区塞进「这个（--data-dir） data-dir」。
+    let is_boundary_punct = |value: Option<&char>| {
+        value.is_none_or(|c| {
+            matches!(
+                c,
+                '，' | ',' | '。' | '、' | '；' | ';' | '：' | ':' | '！' | '!' | '？' | '?' | '\n' | '\r'
+            )
+        })
+    };
     let mut found = Vec::new();
     let mut index = 0;
     while index < chars.len() {
@@ -53,21 +62,27 @@ fn references(text: &str) -> Vec<Reference> {
             index += 1;
             continue;
         };
-        let after = index + word.chars().count();
+        let word_len = word.chars().count();
+        let after = index + word_len;
         index = after;
         // 「这个这个」只算后一个。
         if starts_with(after, word) {
             continue;
         }
-        let before = after.checked_sub(word.chars().count() + 1).and_then(|i| chars.get(i));
+        let before = after.checked_sub(word_len + 1).and_then(|i| chars.get(i));
+        let mut next_pos = after;
+        while chars.get(next_pos).is_some_and(|c| *c == ' ' || *c == '\t') {
+            next_pos += 1;
+        }
+        let next = chars.get(next_pos);
         // 句首的「那个，」「这个，」是口头禅，不是指东西。
-        if punctuation(before) && chars.get(after).is_some_and(|c| !c.is_alphanumeric()) {
+        if is_boundary_punct(before) && next.is_some() && is_boundary_punct(next) {
             continue;
         }
-        if let Some(noun) = GENERIC_NOUNS.iter().find(|noun| starts_with(after, noun)) {
-            found.push(Reference { at: after - word.chars().count(), insert: after + noun.chars().count() });
-        } else if punctuation(chars.get(after)) || chars.get(after).is_some_and(|c| PRONOUN_FOLLOWERS.contains(*c)) {
-            found.push(Reference { at: after - word.chars().count(), insert: after });
+        if let Some(noun) = GENERIC_NOUNS.iter().find(|noun| starts_with(next_pos, noun)) {
+            found.push(Reference { at: after - word_len, insert: next_pos + noun.chars().count() });
+        } else if is_boundary_punct(next) || next.is_some_and(|c| PRONOUN_FOLLOWERS.contains(*c)) {
+            found.push(Reference { at: after - word_len, insert: after });
         }
     }
     found
@@ -117,6 +132,21 @@ fn note_text(entry: &DynamicEntry) -> String {
     note
 }
 
+/// 判断整理结果里是否已经包含所指词（忽略大小写、空格及 `--`/`_` 等符号差异，避免重复补注）。
+fn already_mentioned(output: &str, note: &str) -> bool {
+    if output.contains(note) {
+        return true;
+    }
+    let normalize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let norm_note = normalize(note);
+    norm_note.chars().count() >= 2 && normalize(output).contains(&norm_note)
+}
+
 /// `raw` 是识别原文，`output` 是整理后要输出的文字。两边认出的指代词个数不同时（整理删掉或改写了
 /// 一些）对不上是哪一个，原样返回。
 pub(crate) fn annotate_references(
@@ -138,7 +168,7 @@ pub(crate) fn annotate_references(
         used[index] = true;
         let note = note_text(&entries[index]);
         // 用户已经把所指的内容说出来了，不用再补。
-        if !note.is_empty() && !output.contains(&note) {
+        if !note.is_empty() && !already_mentioned(output, &note) {
             notes.push((output_ref.insert, note));
         }
     }
@@ -227,6 +257,22 @@ mod tests {
         assert_eq!(annotate_references("这个是什么", "这个是什么？", &[pointer(9_000, "远")], &spoken), "这个是什么？");
         // 已经说出了所指的内容。
         assert_eq!(annotate_references("这个导出设置是什么", "这个导出设置是什么？", &entries, &spoken), "这个导出设置是什么？");
+        // 「这个」后面隔着空格跟具体英文词/参数时是定语，不应误补选区造成重复或乱插。
+        let sel_flag = [DynamicEntry { at_ms: 1_500, kind: DynamicKind::Selection { text: "--data-dir".into() } }];
+        assert_eq!(
+            annotate_references(
+                "是不是就不用带这个这个 data dir 了",
+                "是不是就不用带这个 data-dir 了？",
+                &sel_flag,
+                &spoken
+            ),
+            "是不是就不用带这个 data-dir 了？"
+        );
+        // 即使「这个」单独出现，正文里已说出忽略符号/大小写等价的词也不再重复补注。
+        assert_eq!(
+            annotate_references("这个，就是 data dir 的配置", "这个，就是 data-dir 的配置", &sel_flag, &spoken),
+            "这个，就是 data-dir 的配置"
+        );
         // 太长的所指截断。
         let long = "字".repeat(40);
         assert_eq!(
