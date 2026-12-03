@@ -35,14 +35,20 @@ export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
   },
   "official.llama-polish-1.7b": {
     description: "轻量本地听写整理，去口误、补标点、自动分段并保留疑问句，速度极快。",
-    summary: isMacOS ? "占约 2.0 GB 内存，用显卡运行" : "占约 2.0 GB 显存，建议 4 GB 以上独立显卡",
+    summary: isMacOS ? "占约 1.8 GB 内存，用显卡运行" : "占约 1.8 GB 显存，建议 4 GB 以上显卡",
     gpuMemoryMb: 4 * 1024,
     gpu: "required",
   },
   "official.llama-polish-4b": {
-    description: "高精度本地听写整理，去口误、同音纠错与长段重组更稳。",
+    description: "均衡高精度本地听写整理，去口误、同音纠错与长段重组更稳。",
     summary: isMacOS ? "占约 3.5 GB 内存，用显卡运行" : "占约 3.5 GB 显存，建议 6 GB 以上独立显卡",
     gpuMemoryMb: 6 * 1024,
+    gpu: "required",
+  },
+  "official.llama-polish-9b": {
+    description: "旗舰级本地听写整理，复杂口误改口、语境纠错与长段忠实度最高。",
+    summary: isMacOS ? "占约 5.5 GB 内存，建议 24 GB 以上统一内存" : "占约 5.5 GB 显存，建议 8 GB 以上独立显卡",
+    gpuMemoryMb: 8 * 1024,
     gpu: "required",
   },
   "official.transcribe-qwen3-asr-0.6b": {
@@ -77,8 +83,9 @@ export function localModelDescription(id: string): string | undefined {
 /** 「本地模型」页的显示顺序，按推荐程度手动排。 */
 const LOCAL_MODEL_ORDER = [
   "official.transcribe-qwen3-asr-1.7b",
-  "official.llama-polish-1.7b",
+  "official.llama-polish-9b",
   "official.llama-polish-4b",
+  "official.llama-polish-1.7b",
   "official.transcribe-qwen3-asr-0.6b",
   "official.sherpa-funasr-nano-ctc",
   "official.sherpa-sensevoice-small",
