@@ -186,7 +186,7 @@ describe("OnboardingWizard", () => {
     expect(screen.queryByText(/独显/)).toBeNull();
     expect(screen.getByText("独家本地模型")).toBeTruthy();
     expect(screen.getByText("功能一站配齐")).toBeTruthy();
-    expect(screen.getByText("模型自由组合")).toBeTruthy();
+    expect(screen.getByText("本地云端自由组合")).toBeTruthy();
     expect(useMicLevelSpy).toHaveBeenCalledWith("", { processed: true });
     const footer = container.querySelector("footer");
     expect(footer?.querySelector('nav[aria-label="设置步骤"]')).toBeTruthy();
