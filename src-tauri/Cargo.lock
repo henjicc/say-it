@@ -631,8 +631,6 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "itertools 0.13.0",
- "log",
- "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -3541,11 +3539,9 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llama-cpp-sys-2"
-version = "0.1.161"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9bea77fde41bbc15a278891cd5edd2ba07c5260d162614b41080ba1f100b39b"
+version = "0.1.162"
+source = "git+https://github.com/henjicc/llama-cpp-rs.git?rev=4bef28ede9d21b1cec66935d2639224dae9e89c0#4bef28ede9d21b1cec66935d2639224dae9e89c0"
 dependencies = [
- "bindgen 0.72.1",
  "cc",
  "cmake",
  "find_cuda_helper",
