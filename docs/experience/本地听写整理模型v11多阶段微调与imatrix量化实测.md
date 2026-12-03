@@ -38,4 +38,7 @@
 2. **避免大文件重复上传**：
    - 客户端模型清单仅要求 `catalog.json` 与轻量的 `*-manifest.sayit`（约 3 KB）放在官方目录仓库，清单内的 `download.url` 支持任意 HTTPS 直链。
    - `build_model_pack` 已调整为默认仅产出 `*-manifest.sayit`（仅在显式传 `--embedded` 时才打入大权重生成离线单包），权重文件可直接托管在独立开源模型仓库中由应用与开源社区共用。
-3. **云端流转**：将完整 BF16 权重或已验证 GGUF 通过 `rclone` 归档至云盘后，后续在云端（如 Colab）完成量化及向 ModelScope / HuggingFace 的跨平台同步，彻底减少本地上行带宽消耗。
+3. **云端流转**：将完整 BF16 权重或已验证 GGUF 归档至云端后，后续在云端（如 Colab）完成量化及向 ModelScope / HuggingFace 的跨平台同步，彻底减少本地上行带宽消耗。
+4. **GGUF 转换兼容与脱敏硬坑**：
+   - **Qwen3.5 张量融合版本不兼容**：`sayit-llm` 当前绑定 `llama-cpp-sys-2 0.1.161`，要求 Qwen3.5 为未融合张量布局（`blk.*.ssm_alpha.weight` + `blk.*.ssm_beta.weight`，共 426 个张量）；更新的 `llama.cpp` 主干已将其融合为 `ssm_beta_alpha` / `attn_qkv_gate`（378 个张量），会导致客户端加载报 `tensor 'blk.0.ssm_beta.weight' not found`。在 `llama-cpp-sys-2` 升级前，云端或本地转换 Qwen3.5 必须固定使用兼容版本 `llama.cpp`（如 `669204e`）并按 `to_gguf.sh` 修正 `qwen35.block_count`、移除 `attention.recurrent_layers` 与 `nextn_predict_layers`，量化后务必用 `sayit-llm` 实测加载一次。
+   - **`.imatrix` 路径泄露清洗**：`llama-quantize --imatrix` 会把 `imatrix.dataset` 里的本机绝对路径原样写入 GGUF 头部；公开发布前必须用 `gguf_new_metadata.py` 清除 `quantize.imatrix.file` / `quantize.imatrix.dataset` 并覆写 `general.name`，再用二进制扫描确认前 16 MB 零本机路径。
