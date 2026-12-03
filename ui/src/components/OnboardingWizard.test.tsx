@@ -299,10 +299,10 @@ describe("OnboardingWizard", () => {
       expect.stringContaining("在线服务"),
       expect.stringContaining("自由组合"),
     ]);
-    expect(screen.getByText(/独家微调润色模型，断网免费不限时长/)).toBeTruthy();
-    expect(screen.getByText(/AI 润色建议配备独立显卡或 Apple 芯片/)).toBeTruthy();
+    expect(screen.getByText(/独家本地润色，免费不限时长/)).toBeTruthy();
+    expect(screen.getByText(/AI 润色建议独显或 Apple 芯片/)).toBeTruthy();
     expect(screen.getByText(/本地与云端按需混搭/)).toBeTruthy();
-    expect(screen.getByText(/识别与润色分开选，自由搭配不绑死/)).toBeTruthy();
+    expect(screen.getByText(/识别与润色分开选，自由搭配/)).toBeTruthy();
     expect(screen.getByText(/推荐在线识别配独家本地润色/)).toBeTruthy();
     expect(screen.getByText(/首次使用需下载模型文件/)).toBeTruthy();
     expect(screen.getByText(/首次使用需下载对应本地模型/)).toBeTruthy();
