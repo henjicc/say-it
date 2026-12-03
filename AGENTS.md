@@ -157,6 +157,7 @@
 - 提交、输出或记录密钥、令牌、密码及其他敏感信息；
 - 修改生产环境、线上资源或真实用户数据；
 - 发布或部署；代码提交与推送按下方 Git 约定执行。
+- **严禁使用 Google Cloud / Vertex AI / AI Studio（Gemini API）或直接让 Antigravity 自身/子代理模型合成、生成或蒸馏任何用于训练或微调本地模型的数据集**（违反 Google Cloud SST Section 17 会导致整个 GCP 项目被停权并波及同项目 OAuth 凭据）；详见 `docs/experience/禁止使用GoogleGeminiAPI或Antigravity自身合成训练数据.md`。
 
 执行具有破坏性或不可逆风险的操作前，先说明影响范围和恢复方式。
 
