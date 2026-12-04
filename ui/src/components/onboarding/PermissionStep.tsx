@@ -25,7 +25,7 @@ const PRODUCT_HIGHLIGHTS = [
     id: "all-in-one",
     index: "02",
     title: "功能一站配齐",
-    desc: "听写输入、实时字幕、录音转写、翻译、选区改写与语音问答全覆盖",
+    desc: "听写输入、实时字幕、录音转写、翻译、选区改写与智能助手全覆盖",
   },
   {
     id: "flexible-combo",

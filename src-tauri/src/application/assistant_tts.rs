@@ -1,4 +1,4 @@
-//! 语音助手语音播报（TTS）能力层。
+//! 智能助手语音播报（TTS）能力层。
 //!
 //! 统一通过 `@henjicc/ai-sdk` 轻量 `speech-synthesis` 能力调用 DeepSeek、阿里云百炼、火山引擎，
 //! 不耦合到浮窗或会话逻辑，后续扩展新厂商只需在 `TtsBackend` 与 `resolve_tts_backend` 增加映射。
@@ -61,7 +61,7 @@ pub(crate) enum TtsBackend {
     },
 }
 
-/// 根据当前语音助手所选的大模型供应商自动解析配套的 TTS 能力；无配套能力或缺少对应密钥时返回 `None`。
+/// 根据当前智能助手所选的大模型供应商自动解析配套的 TTS 能力；无配套能力或缺少对应密钥时返回 `None`。
 pub(crate) fn resolve_tts_backend(profile: &ProviderProfile) -> Option<TtsBackend> {
     match profile.kind.as_str() {
         "llm:deepseek" => {

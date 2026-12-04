@@ -2926,7 +2926,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
     // 本地规则是用户对**最终文本**的确定性兜底修正，必须作用在大模型输出之上；
     // 顺序反过来的话，用户为聊天框关掉的句末标点会被 LLM 重新补回、自定义查找替换
     // 也会被改回去，现象是「规则开着但没生效」且没有任何提示。
-    // 语音助手有独立任务语义，不参与这条个性化纠错流水线。
+    // 智能助手有独立任务语义，不参与这条个性化纠错流水线。
     let raw_text = text.clone();
     let mut assistant_processed = if let Some(request) = assistant_request.as_mut() {
         request.history_id = history_id.clone();
@@ -3035,7 +3035,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             cleanup_stale_finalize(&state, lease, temp_path);
             return;
         }
-        let intent_context = match intent_receiver {
+        let mut intent_context = match intent_receiver {
             Some(mut receiver) => tokio::time::timeout(
                 INTENT_CONTEXT_WAIT,
                 receiver.wait_for(Option::is_some),
@@ -3046,6 +3046,10 @@ async fn finalize(app: AppHandle, epoch: u64) {
             .and_then(|context| context.clone()),
             None => None,
         };
+        if let Some(context) = intent_context.as_mut() {
+            crate::application::assistant::recheck_editable_if_needed(context, activation_target)
+                .await;
+        }
         let smart_result = processing::until_cancelled(&processing_cancellation, async {
             tokio::select! {
                 biased;

@@ -12,7 +12,7 @@ const iconProps = { strokeWidth: 1.6, "aria-hidden": true } as const;
 const ITEMS: NodeItem<AssistantActionKey>[] = [
   { key: "translateSpeech", label: "翻译输入", icon: <Languages {...iconProps} /> },
   { key: "editSelection", label: "选区编辑", icon: <PencilLine {...iconProps} /> },
-  { key: "ask", label: "语音助手", icon: <MessageCircleQuestion {...iconProps} /> },
+  { key: "ask", label: "智能助手", icon: <MessageCircleQuestion {...iconProps} /> },
 ];
 
 const DEMO_KIND: Record<AssistantActionKey, FeatureDemoKind> = {

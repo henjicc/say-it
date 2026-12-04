@@ -623,19 +623,22 @@ pub(crate) struct AssistantPreferences {
     pub(crate) edit_selection: AssistantFeaturePreferences,
     #[serde(default = "default_ask_feature")]
     pub(crate) ask: AssistantFeaturePreferences,
-    /// 语音助手卡片失焦时自动折叠为右侧桌面挂起气泡，不中断后台回答。
+    /// 智能助手卡片失焦时自动折叠为右侧桌面挂起气泡，不中断后台回答。
     #[serde(default = "default_true")]
     pub(crate) auto_fold_bubble: bool,
-    /// 语音助手提问时默认启用联网搜索与网页读取（翻译与选区编辑默认关闭）。
+    /// 允许听写快捷键通过自动意图识别将提问转给智能助手；关闭后仅通过专属快捷键唤起。
+    #[serde(default = "default_true")]
+    pub(crate) auto_trigger_by_intent: bool,
+    /// 智能助手提问时默认启用联网搜索与网页读取（翻译与选区编辑默认关闭）。
     #[serde(default = "default_true")]
     pub(crate) web_search_enabled: bool,
-    /// 语音助手提问时默认捕获前台窗口截图交给多模态视觉模型（无视觉能力时自动回退文字上下文）。
+    /// 智能助手提问时默认捕获前台窗口截图交给多模态视觉模型（无视觉能力时自动回退文字上下文）。
     #[serde(default = "default_true")]
     pub(crate) screen_vision_enabled: bool,
-    /// 语音助手回答完成后自动语音播报（需所选供应商具备 TTS 能力）。
+    /// 智能助手回答完成后自动语音播报（需所选供应商具备 TTS 能力）。
     #[serde(default)]
     pub(crate) auto_speak_answer: bool,
-    /// 语音助手深度思考档位：`"zero"`（关）/ `"low"`（低）/ `"medium"`（中）/ `"high"`（高）/ `"xhigh"`（超高）/ `"max"`（最大）。
+    /// 智能助手深度思考档位：`"zero"`（关）/ `"low"`（低）/ `"medium"`（中）/ `"high"`（高）/ `"xhigh"`（超高）/ `"max"`（最大）。
     #[serde(default = "default_reasoning_effort")]
     pub(crate) reasoning_effort: String,
 }
@@ -650,6 +653,7 @@ impl Default for AssistantPreferences {
             edit_selection: default_edit_feature(),
             ask: default_ask_feature(),
             auto_fold_bubble: true,
+            auto_trigger_by_intent: true,
             web_search_enabled: true,
             screen_vision_enabled: true,
             auto_speak_answer: false,
@@ -658,7 +662,7 @@ impl Default for AssistantPreferences {
     }
 }
 
-/// 按能力分类解析语音助手当前可用能力（与厂商解耦；DeepSeek 自动点亮全套能力，其余厂商按实际支持情况自动降级）。
+/// 按能力分类解析智能助手当前可用能力（与厂商解耦；DeepSeek 自动点亮全套能力，其余厂商按实际支持情况自动降级）。
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AssistantCapabilities {
@@ -915,12 +919,12 @@ fn validate_feature(feature: &AssistantFeaturePreferences, label: &str) -> Resul
 fn validate_preferences(prefs: &AssistantPreferences) -> Result<(), String> {
     validate_feature(&prefs.translate_speech, "翻译输入")?;
     validate_feature(&prefs.edit_selection, "选区编辑")?;
-    validate_feature(&prefs.ask, "语音助手")?;
+    validate_feature(&prefs.ask, "智能助手")?;
     if !matches!(
         prefs.reasoning_effort.as_str(),
         "zero" | "low" | "medium" | "high" | "xhigh" | "max"
     ) {
-        return Err("语音助手深度思考档位无效".into());
+        return Err("智能助手深度思考档位无效".into());
     }
     Ok(())
 }
@@ -986,7 +990,7 @@ pub(crate) struct AssistantRequest {
     pub(crate) follow_up: bool,
     /// 由听写意图分派而来时的意图；回答窗据此显示任务名（选区翻译走的也是选区编辑）。
     pub(crate) intent: Option<crate::providers::local_llm::Intent>,
-    /// 开了动态上下文时，语音助手说话期间屏幕上的内容和用户的操作；说完话才填上。
+    /// 开了动态上下文时，智能助手说话期间屏幕上的内容和用户的操作；说完话才填上。
     pub(crate) screen: String,
     /// 语音追问/插话绑定的目标会话 ID，防止失焦折叠或切换气泡导致投递错会话。
     pub(crate) session_id: Option<String>,
@@ -994,7 +998,7 @@ pub(crate) struct AssistantRequest {
     pub(crate) history_id: Option<String>,
     /// 是否允许写入历史记录（敏感输入框为 false，后台任务必须遵守）。
     pub(crate) history_allowed: bool,
-    /// 语音助手启动时在后台并行抓取的选区结果，避免按下快捷键时阻塞录音启动。
+    /// 智能助手启动时在后台并行抓取的选区结果，避免按下快捷键时阻塞录音启动。
     pub(crate) pending_selection: Option<tokio::sync::watch::Receiver<Option<Option<SelectionSnapshot>>>>,
 }
 
@@ -1069,7 +1073,7 @@ pub(crate) struct AssistantRuntime {
     question: Mutex<Option<String>>,
     /// 最近一次发布回答所属的请求；置顶变化时据此重建回答窗快照。
     answer_request: Mutex<Option<AssistantRequest>>,
-    /// 语音助手多会话栈（支持多气泡并发运行、挂起与中途插话）。
+    /// 智能助手多会话栈（支持多气泡并发运行、挂起与中途插话）。
     sessions: Mutex<Vec<AssistantSession>>,
     /// 当前在回答窗展开显示的会话 ID；为 `None` 时表示全部折叠挂起在右侧气泡栏。
     expanded_session_id: Mutex<Option<String>>,
@@ -1305,6 +1309,41 @@ pub(crate) async fn capture_intent_context(app: &AppHandle, target: ActivationTa
     IntentContext { selection, editable }
 }
 
+/// 听写结束时若开麦瞬间判成焦点不可输入且没有选区，再复核一次焦点可编辑状态：
+/// 避免用户先按快捷键说话、说话途中才点进输入框时，仍被开麦那一刻的 `editable = false` 锁死成提问。
+pub(crate) async fn recheck_editable_if_needed(
+    context: &mut IntentContext,
+    target: Option<ActivationTarget>,
+) {
+    if context.editable || context.selection.is_some() {
+        return;
+    }
+    let Some(target) = target else {
+        return;
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        crate::active_app_context::focused_target_editability(target)
+    });
+    // 与 capture_intent_context 保持一致：仅确认仍在非输入控件（Some(false)）时维持不可输入；
+    // Electron/富文本自绘输入框常返回 None，复核拿到 Some(true) 或 None 时均按可输入处理。
+    if let Ok(Ok(Ok(Some(true) | None))) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), task).await
+    {
+        context.editable = true;
+    }
+}
+
+/// 是否允许听写快捷键通过自动意图识别将提问转给智能助手。
+pub(crate) fn auto_trigger_ask_enabled(state: &RuntimeState) -> bool {
+    state
+        .app_settings
+        .lock()
+        .ok()
+        .and_then(|settings| preferences_from_value(&settings.assistant_prefs).ok())
+        .map(|prefs| prefs.auto_trigger_by_intent)
+        .unwrap_or(true)
+}
+
 /// 本地意图模型的 `<target_lang>`：中文内容默认译成翻译输入的目标语言。目标是中文、
 /// 或是训练时没有的语言时用英文。
 pub(crate) fn intent_target_lang(state: &RuntimeState) -> &'static str {
@@ -1324,6 +1363,24 @@ pub(crate) fn intent_target_lang(state: &RuntimeState) -> &'static str {
     }
 }
 
+fn resolve_intent_action(
+    intent: crate::providers::local_llm::Intent,
+    has_selection: bool,
+    allow_ask: bool,
+) -> Option<AssistantAction> {
+    use crate::providers::local_llm::Intent;
+    match intent {
+        Intent::Dictate => None,
+        Intent::Edit if !has_selection => None,
+        Intent::Edit => Some(AssistantAction::EditSelection),
+        Intent::Translate if has_selection => Some(AssistantAction::EditSelection),
+        Intent::Translate => Some(AssistantAction::TranslateSpeech),
+        Intent::Define if !has_selection => None,
+        Intent::Ask if !allow_ask => None,
+        Intent::Define | Intent::Ask => Some(AssistantAction::Ask),
+    }
+}
+
 /// 本地模型判成指令后执行它：本地给出了结果的直接用，只给标签的（以及所有提问）交给对应的
 /// 助手功能走云端，口述和选区沿用这次听写的。返回 `None` 表示这条指令执行不了（要改选中却没有选中），
 /// 调用方按听写处理。
@@ -1340,14 +1397,11 @@ pub(crate) async fn dispatch_intent(
 ) -> Option<(AssistantRequest, Result<ProcessedAssistant, String>)> {
     use crate::providers::local_llm::Intent;
     let has_selection = context.selection.is_some();
-    let action = match intent {
-        Intent::Dictate => return None,
-        Intent::Edit if !has_selection => return None,
-        Intent::Edit => AssistantAction::EditSelection,
-        Intent::Translate if has_selection => AssistantAction::EditSelection,
-        Intent::Translate => AssistantAction::TranslateSpeech,
-        Intent::Define | Intent::Ask => AssistantAction::Ask,
-    };
+    let allow_ask = auto_trigger_ask_enabled(state);
+    if intent == Intent::Define && local_output.is_empty() && !allow_ask {
+        return None;
+    }
+    let action = resolve_intent_action(intent, has_selection, allow_ask)?;
     // 本地模型只看到选区的前一段；改写、译文拿去替换整段选区会丢掉后面的内容。
     let selection_cut = context.selection.as_ref().is_some_and(|selection| {
         selection.truncated || selection.text.chars().count() > crate::providers::local_llm::SELECTION_CHARS
@@ -1470,7 +1524,7 @@ async fn assistant_start_for_target(
             (None, None, Some(target))
         }
         AssistantAction::Ask => {
-            // 语音助手启动零等待：立即开麦并弹出鼠标跟随胶囊，选区抓取在说话期间后台并行完成。
+            // 智能助手启动零等待：立即开麦并弹出鼠标跟随胶囊，选区抓取在说话期间后台并行完成。
             let target = initial_target
                 .or_else(crate::active_app_context::activation_target)
                 .filter(|t| t.process_id != std::process::id());
@@ -2194,7 +2248,7 @@ fn short_session_title(text: &str) -> String {
         .take(18)
         .collect();
     if cleaned.is_empty() {
-        "语音助手".into()
+        "智能助手".into()
     } else if text.trim().chars().count() > 18 {
         format!("{cleaned}…")
     } else {
@@ -2623,7 +2677,7 @@ fn launch_new_ask_session(
             .assistant_runtime
             .sessions
             .lock()
-            .map_err(|_| "语音助手会话锁失败")?;
+            .map_err(|_| "智能助手会话锁失败")?;
         evict_session_if_full(&mut sessions);
         sessions.push(session);
     }
@@ -2646,7 +2700,7 @@ fn launch_new_ask_session(
     Ok(())
 }
 
-/// 对目标（或当前展开的）语音助手会话进行：空白首次提问 / 运行中中途插话补充 / 完成后多轮追问。
+/// 对目标（或当前展开的）智能助手会话进行：空白首次提问 / 运行中中途插话补充 / 完成后多轮追问。
 fn launch_continue_or_steer(
     app: AppHandle,
     target_session_id: Option<String>,
@@ -2661,7 +2715,7 @@ fn launch_continue_or_steer(
                 .assistant_runtime
                 .expanded_session_id
                 .lock()
-                .map_err(|_| "语音助手会话锁失败")?
+                .map_err(|_| "智能助手会话锁失败")?
                 .clone();
             match existing {
                 Some(id) => id,
@@ -2671,9 +2725,9 @@ fn launch_continue_or_steer(
                         .assistant_runtime
                         .expanded_session_id
                         .lock()
-                        .map_err(|_| "语音助手会话锁失败")?
+                        .map_err(|_| "智能助手会话锁失败")?
                         .clone()
-                        .ok_or_else(|| "当前没有展开的语音助手会话".to_string())?
+                        .ok_or_else(|| "当前没有展开的智能助手会话".to_string())?
                 }
             }
         }
@@ -2689,9 +2743,9 @@ fn launch_continue_or_steer(
             .assistant_runtime
             .sessions
             .lock()
-            .map_err(|_| "语音助手会话锁失败")?;
+            .map_err(|_| "智能助手会话锁失败")?;
         let Some(session) = sessions.iter_mut().find(|s| s.id == session_id) else {
-            return Err("当前语音助手会话已关闭".into());
+            return Err("当前智能助手会话已关闭".into());
         };
         session.capabilities = fresh_caps;
         if let Some(tts) = session.tts_cancellation.take() {
@@ -2864,7 +2918,7 @@ async fn run_ask_session_task(
         )
     };
     let feature = feature_preferences(&prefs, AssistantAction::Ask);
-    let selected_template = match active_template(feature, "语音助手") {
+    let selected_template = match active_template(feature, "智能助手") {
         Ok(t) => t.clone(),
         Err(error) => {
             finish_session_error(&app, &session_id, generation_seq, &cancellation, error);
@@ -3267,7 +3321,7 @@ pub(crate) fn on_expand_taken_over(app: &AppHandle) {
     sync_dock_inner(app, true);
 }
 
-/// 点击思考中的语音助手胶囊：提前原地展开为完整卡片，便于随时插话补充。
+/// 点击思考中的智能助手胶囊：提前原地展开为完整卡片，便于随时插话补充。
 pub(crate) fn expand_capsule_session(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let expanded_id = state
@@ -3287,7 +3341,7 @@ pub(crate) fn expand_capsule_session(app: &AppHandle) {
     sync_expanded_session_view(app, true, true, true);
 }
 
-/// 开启新一轮语音助手提问前，若已有正在后台运行的展开/胶囊会话，将其挂起到气泡栏继续运行。
+/// 开启新一轮智能助手提问前，若已有正在后台运行的展开/胶囊会话，将其挂起到气泡栏继续运行。
 pub(crate) fn park_capsule_session_if_running(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let expanded_id = state
@@ -3379,7 +3433,7 @@ pub(crate) fn toggle_session_from_dock(app: &AppHandle, session_id: &str) {
     );
 }
 
-/// 点击停靠栏底部的 `+`：在 `+` 按钮原位变身为悬浮球并直接启动新一轮语音助手识别。
+/// 点击停靠栏底部的 `+`：在 `+` 按钮原位变身为悬浮球并直接启动新一轮智能助手识别。
 pub(crate) fn start_voice_from_dock_add(
     app: &AppHandle,
     add_rect: sayit_overlay_core::geom::PxRect,
@@ -3399,12 +3453,12 @@ pub(crate) fn start_voice_from_dock_add(
     tauri::async_runtime::spawn(async move {
         if let Err(error) = assistant_start(app_handle.clone(), AssistantAction::Ask).await {
             crate::desktop::native_answer::native_answer_hide_capsule_if_active();
-            eprintln!("[assistant-dock-add] 启动语音助手失败：{error}");
+            eprintln!("[assistant-dock-add] 启动智能助手失败：{error}");
         }
     });
 }
 
-/// 在历史记录视图点击 `+`：新建一个空白语音助手会话，等待用户输入或按快捷键说话。
+/// 在历史记录视图点击 `+`：新建一个空白智能助手会话，等待用户输入或按快捷键说话。
 pub(crate) fn open_blank_session(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let prefs = current_assistant_prefs(&state).unwrap_or_default();
@@ -3531,7 +3585,7 @@ fn query_assistant_history_items(app: &AppHandle) -> Vec<sayit_overlay_core::ans
             } else if !entry.source_text.trim().is_empty() {
                 entry.source_text.trim()
             } else {
-                "语音助手对话"
+                "智能助手对话"
             };
             let title: String = question.lines().next().unwrap_or(question).chars().take(28).collect();
             let preview_raw = if !entry.output_text.trim().is_empty() {
@@ -3558,7 +3612,7 @@ fn query_assistant_history_items(app: &AppHandle) -> Vec<sayit_overlay_core::ans
         .collect()
 }
 
-/// 弹窗内点击历史记录图标时拉取最近的语音助手历史并灌入弹窗。
+/// 弹窗内点击历史记录图标时拉取最近的智能助手历史并灌入弹窗。
 pub(crate) fn load_assistant_history_into_popup(app: &AppHandle) {
     let items = query_assistant_history_items(app);
     crate::desktop::native_answer::native_answer_set_history(items);
@@ -3689,7 +3743,7 @@ pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
     sync_expanded_session_view(app, true, true, true);
 }
 
-/// 从主窗口「语音助手 → 历史记录」按钮直接拉起原生弹窗并停在历史记录视图。
+/// 从主窗口「智能助手 → 历史记录」按钮直接拉起原生弹窗并停在历史记录视图。
 #[tauri::command]
 pub(crate) fn open_assistant_history(app: AppHandle) -> Result<(), String> {
     if !crate::desktop::native_answer::native_answer_enabled() {
@@ -3697,7 +3751,7 @@ pub(crate) fn open_assistant_history(app: AppHandle) -> Result<(), String> {
     }
     let state = app.state::<RuntimeState>();
     let items = query_assistant_history_items(&app);
-    // 复用当前展开的会话作为返回底板，没有则构造空白语音助手底板。
+    // 复用当前展开的会话作为返回底板，没有则构造空白智能助手底板。
     let view = state
         .assistant_runtime
         .expanded_session_id
@@ -3952,21 +4006,21 @@ pub(crate) async fn start_follow_up_voice(app: AppHandle, hotkey: bool) -> Resul
             .assistant_runtime
             .expanded_session_id
             .lock()
-            .map_err(|_| "语音助手会话锁失败")?
+            .map_err(|_| "智能助手会话锁失败")?
             .clone();
         if let Some(id) = expanded_id {
             let req = state
                 .assistant_runtime
                 .sessions
                 .lock()
-                .map_err(|_| "语音助手会话锁失败")?
+                .map_err(|_| "智能助手会话锁失败")?
                 .iter()
                 .find(|s| s.id == id)
                 .map(|s| s.request.clone())
-                .ok_or_else(|| "当前语音助手会话已关闭".to_string())?;
+                .ok_or_else(|| "当前智能助手会话已关闭".to_string())?;
             (id, req)
         } else {
-            return Err("当前没有展开的语音助手会话".into());
+            return Err("当前没有展开的智能助手会话".into());
         }
     };
     request.action = AssistantAction::Ask;
@@ -4599,9 +4653,9 @@ pub(crate) async fn regenerate_assistant_answer(app: AppHandle) -> Result<(), St
                 .assistant_runtime
                 .sessions
                 .lock()
-                .map_err(|_| "语音助手会话锁失败")?;
+                .map_err(|_| "智能助手会话锁失败")?;
             let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) else {
-                return Err("当前语音助手会话已关闭".into());
+                return Err("当前智能助手会话已关闭".into());
             };
             if s.original_question.trim().is_empty() {
                 return Err("当前回答没有可重新生成的上下文".into());
@@ -4744,10 +4798,33 @@ mod tests {
     fn assistant_preferences_defaults_enable_fold_web_vision_and_disable_auto_speak() {
         let prefs = preferences_from_value(&serde_json::json!({})).unwrap();
         assert!(prefs.auto_fold_bubble);
+        assert!(prefs.auto_trigger_by_intent);
         assert!(prefs.web_search_enabled);
         assert!(prefs.screen_vision_enabled);
         assert!(!prefs.auto_speak_answer);
         assert_eq!(prefs.reasoning_effort, "low");
+
+        let disabled =
+            preferences_from_value(&serde_json::json!({"autoTriggerByIntent": false})).unwrap();
+        assert!(!disabled.auto_trigger_by_intent);
+    }
+
+    #[test]
+    fn resolve_intent_action_blocks_auto_ask_when_disabled() {
+        use crate::providers::local_llm::Intent;
+        assert_eq!(resolve_intent_action(Intent::Ask, false, true), Some(AssistantAction::Ask));
+        assert_eq!(resolve_intent_action(Intent::Ask, false, false), None);
+        assert_eq!(resolve_intent_action(Intent::Ask, true, false), None);
+        assert_eq!(resolve_intent_action(Intent::Define, true, false), Some(AssistantAction::Ask));
+        assert_eq!(resolve_intent_action(Intent::Define, false, false), None);
+        assert_eq!(
+            resolve_intent_action(Intent::Edit, true, false),
+            Some(AssistantAction::EditSelection)
+        );
+        assert_eq!(
+            resolve_intent_action(Intent::Translate, false, false),
+            Some(AssistantAction::TranslateSpeech)
+        );
     }
 
     #[test]

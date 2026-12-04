@@ -193,14 +193,14 @@ pub enum MotionKind {
     LeftDock,
 }
 
-/// 语音助手鼠标跟随胶囊所处阶段：聆听录音波形 / 思考检索处理中。
+/// 智能助手鼠标跟随胶囊所处阶段：聆听录音波形 / 思考检索处理中。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapsulePhase {
     Listening,
     Thinking,
 }
 
-/// 语音助手胶囊唤醒锚点：跟随鼠标（左缘锚定向右展开）或从停靠栏 `+` 原位变身（贴边防撞）。
+/// 智能助手胶囊唤醒锚点：跟随鼠标（左缘锚定向右展开）或从停靠栏 `+` 原位变身（贴边防撞）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CapsuleAnchor {
     #[default]
@@ -271,7 +271,7 @@ pub struct AnswerView {
     pub web_supported: bool,
     pub tts_supported: bool,
     pub tts_playing: bool,
-    /// 是否允许挂起折叠为右侧桌面气泡（语音助手会话为 true）。
+    /// 是否允许挂起折叠为右侧桌面气泡（智能助手会话为 true）。
     pub can_fold: bool,
     /// 通过 `+` 新建的空白提问卡片。
     pub is_blank: bool,
@@ -295,7 +295,7 @@ pub enum Command {
     Update(AnswerView),
     /// 弹窗内历史记录列表数据。
     SetHistory(Vec<HistoryItem>),
-    /// 在鼠标位置附近或停靠栏 `+` 原位弹出语音助手紧凑胶囊（聆听 / 思考），随后由 `Show` 原地形变为完整卡片。
+    /// 在鼠标位置附近或停靠栏 `+` 原位弹出智能助手紧凑胶囊（聆听 / 思考），随后由 `Show` 原地形变为完整卡片。
     ShowCapsule {
         phase: CapsulePhase,
         text: String,
@@ -303,7 +303,7 @@ pub enum Command {
         work: PxRect,
         anchor: CapsuleAnchor,
     },
-    /// 更新语音助手胶囊的阶段或实时转写/步骤提示文案。
+    /// 更新智能助手胶囊的阶段或实时转写/步骤提示文案。
     UpdateCapsule {
         phase: CapsulePhase,
         text: String,
@@ -357,13 +357,13 @@ pub enum AnswerAction {
     ToggleScreen,
     ToggleWeb,
     ToggleTts,
-    /// 打开弹窗内历史记录列表（请求后端拉取语音助手历史）。
+    /// 打开弹窗内历史记录列表（请求后端拉取智能助手历史）。
     OpenHistory,
     /// 点击某条历史记录，恢复为可继续阅读/追问的会话。
     SelectHistory(String),
     /// 在历史视图中点击新建空白对话。
     NewSession,
-    /// 点击思考中的语音助手胶囊，提前展开为完整回答卡片。
+    /// 点击思考中的智能助手胶囊，提前展开为完整回答卡片。
     ExpandCapsule,
 }
 
@@ -1849,7 +1849,7 @@ impl<L: Clone> Answer<L> {
             st.align = TextAlign::Center;
             paint::label(
                 canvas,
-                "暂无语音助手历史记录",
+                "暂无智能助手历史记录",
                 &st,
                 Rect::new(PAD_X, self.body.top + 36.0, WIDTH - PAD_X, self.body.top + 64.0),
                 self.color(palette.subtle, 0.85 * opacity),

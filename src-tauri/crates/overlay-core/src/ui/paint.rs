@@ -346,7 +346,7 @@ pub fn soft_circle_shadow<C: Canvas>(
     }
 }
 
-/// 流体三点波浪律动（语音助手等待态共用指示器）：
+/// 流体三点波浪律动（智能助手等待态共用指示器）：
 /// 三枚圆点按 0.16s 相位差做柔和起伏与微缩放呼吸，周期 1.35s，从容承接语音提问后的思考与检索阶段。
 pub fn fluid_dots<C: Canvas>(
     canvas: &mut C,

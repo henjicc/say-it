@@ -645,17 +645,17 @@ fn collect_all_shortcut_bindings_with(
     for (action, name, label) in [
         (
             crate::application::assistant::AssistantAction::TranslateSpeech,
-            "智能助手 · 翻译输入",
+            "助手 · 翻译输入",
             "说话并翻译到目标语言",
         ),
         (
             crate::application::assistant::AssistantAction::EditSelection,
-            "智能助手 · 选区编辑",
+            "助手 · 选区编辑",
             "按语音指令修改选中文本",
         ),
         (
             crate::application::assistant::AssistantAction::Ask,
-            "智能助手 · 语音助手",
+            "助手 · 智能助手",
             "携带选区进行语音提问",
         ),
     ] {
@@ -724,15 +724,15 @@ fn validate_assistant_shortcuts(
     for (action, label) in [
         (
             crate::application::assistant::AssistantAction::TranslateSpeech,
-            "智能助手 · 翻译输入",
+            "助手 · 翻译输入",
         ),
         (
             crate::application::assistant::AssistantAction::EditSelection,
-            "智能助手 · 选区编辑",
+            "助手 · 选区编辑",
         ),
         (
             crate::application::assistant::AssistantAction::Ask,
-            "智能助手 · 语音助手",
+            "助手 · 智能助手",
         ),
     ] {
         let shortcut = assistant.get(action);
@@ -1150,7 +1150,7 @@ mod tests {
             &assistant,
         )
         .unwrap_err()
-        .contains("语音助手"));
+        .contains("智能助手"));
     }
 
     /// 助手快捷键注册是全有全无的，一条解析失败三条都不生效。启动时这个失败原本

@@ -189,7 +189,7 @@ pub async fn prepare() -> Result<AppleSpeechStatus, String> {
         return status
             .available
             .then_some(status)
-            .ok_or_else(|| "Apple 开发语音助手不可用".to_string());
+            .ok_or_else(|| "Apple 开发语音辅助进程不可用".to_string());
     }
     let output = tokio::process::Command::new(helper_path())
         .args(["--prepare", "--locale", ""])

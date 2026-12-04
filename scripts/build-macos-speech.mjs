@@ -41,7 +41,7 @@ if (requireSdk26 && sdkMajor < 26) {
   throw new Error(`Apple 本地语音识别发布构建需要 macOS 26 SDK 以包含新引擎，当前为 ${sdkVersion}`);
 }
 
-if (!existsSync(infoPlist)) throw new Error(`缺少 Apple 语音助手 Info.plist：${infoPlist}`);
+if (!existsSync(infoPlist)) throw new Error(`缺少 Apple 语音辅助进程 Info.plist：${infoPlist}`);
 const buildKey = createHash("sha256")
   .update(readFileSync(scriptPath))
   .update(readFileSync(source))
@@ -149,7 +149,7 @@ let check;
 try {
   check = JSON.parse(checkLine || "{}");
 } catch {
-  throw new Error(`Apple 语音助手自检返回无效：${checkResult.stdout || checkResult.stderr}`);
+  throw new Error(`Apple 语音辅助进程自检返回无效：${checkResult.stdout || checkResult.stderr}`);
 }
 if (
   checkResult.status !== 0 ||
@@ -157,7 +157,7 @@ if (
   check.bundleIdentifier !== "com.henjicc.sayit" ||
   check.usageDescriptionPresent !== true
 ) {
-  throw new Error(`Apple 语音助手缺少稳定的权限身份：${check.message || checkLine || "未知错误"}`);
+  throw new Error(`Apple 语音辅助进程缺少稳定的权限身份：${check.message || checkLine || "未知错误"}`);
 }
 const accumulatorCheckResult = spawnSync(output, ["--accumulator-check"], { encoding: "utf8" });
 if (accumulatorCheckResult.error) throw accumulatorCheckResult.error;
@@ -175,7 +175,7 @@ if (
   developmentCheck.identityValid !== true ||
   developmentCheck.bundleIdentifier !== "com.henjicc.sayit.dev.apple-speech"
 ) {
-  throw new Error(`Apple 语音助手开发 Bundle 自检失败：${developmentCheckResult.stdout || developmentCheckResult.stderr}`);
+  throw new Error(`Apple 语音辅助进程开发 Bundle 自检失败：${developmentCheckResult.stdout || developmentCheckResult.stderr}`);
 }
 if (
   process.argv.includes("--development") &&
