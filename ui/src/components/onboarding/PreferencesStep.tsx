@@ -1,4 +1,3 @@
-import { ShieldCheck } from "lucide-react";
 import { Textarea } from "@/components/ui/Input";
 import { Reveal } from "@/components/ui/Group";
 import { Switch } from "@/components/ui/Switch";
@@ -30,7 +29,7 @@ const BACKGROUND_PRESETS = [
 /**
  * 第 4 步 · 偏好与隐私设置：
  * - 按前一步所选润色方式自动分流「看屏识词」默认开关与隐私说明；
- * - 提供可自主开关的屏幕基础脱敏、润色程度与选填个人背景。
+ * - 提供可自主开关的屏幕基础脱敏与实时脱敏效果预览、润色程度与选填个人背景。
  */
 export function PreferencesStep({
   hasSmartPolish,
@@ -57,6 +56,7 @@ export function PreferencesStep({
   onPolishLevelChange: (level: PolishLevel) => void;
   onBackgroundChange: (value: string) => void;
 }) {
+  const masked = screenContextEnabled && redactionEnabled;
   return (
     <div className="space-y-5" aria-label="偏好与隐私设置">
       <div className="space-y-1.5 text-center">
@@ -70,13 +70,12 @@ export function PreferencesStep({
 
       <div className="mx-auto max-w-[600px] space-y-5">
         {hasSmartPolish && (
-          <div className="rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-5 py-4 space-y-3">
+          <div className="ob-card space-y-3.5 p-4">
             <div className="flex items-start justify-between gap-4">
               <div className="min-w-0 space-y-1">
-                <div className="flex items-center gap-1.5 text-[14px] font-medium text-[var(--color-fg)]">
-                  <ShieldCheck className="h-4 w-4 text-[var(--color-accent-text)]" strokeWidth={1.75} aria-hidden />
+                <div className="flex flex-wrap items-center gap-2 text-[14px] font-semibold text-[var(--color-fg)]">
                   <span>看屏识词</span>
-                  <span className="rounded-[var(--radius-xs)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-accent-text)]">
+                  <span className="rounded-[var(--radius-xs)] bg-[var(--color-line)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-fg-muted)]">
                     {polishIsLocal ? "已为你默认开启" : "默认关闭"}
                   </span>
                 </div>
@@ -96,19 +95,58 @@ export function PreferencesStep({
             </div>
 
             <Reveal open={screenContextEnabled}>
-              <div className="flex items-center justify-between gap-4 border-t border-[var(--color-line)] pt-3">
-                <div className="min-w-0">
-                  <div className="text-[13px] text-[var(--color-fg)]">屏幕隐私脱敏</div>
-                  <p className="text-xs text-[var(--color-fg-subtle)]">
-                    送出前自动遮蔽常见 API 密钥、手机号、证件号与银行卡号，不介意也可关闭
-                  </p>
+              <div className="space-y-2.5 border-t border-[var(--color-line)] pt-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-[var(--color-fg)]">屏幕隐私脱敏</div>
+                    <p className="text-xs text-[var(--color-fg-subtle)]">
+                      送出前自动遮蔽常见 API 密钥、手机号、证件号与银行卡号，不介意也可关闭
+                    </p>
+                  </div>
+                  <Switch
+                    id="ob-screen-redact"
+                    label="屏幕隐私脱敏"
+                    checked={redactionEnabled}
+                    onChange={onRedactionChange}
+                  />
                 </div>
-                <Switch
-                  id="ob-screen-redact"
-                  label="屏幕隐私脱敏"
-                  checked={redactionEnabled}
-                  onChange={onRedactionChange}
-                />
+                <div className="flex flex-wrap items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-bg)] px-3 py-2 text-xs">
+                  <span className="font-mono text-[10.5px] text-[var(--color-fg-faint)]">脱敏效果</span>
+                  <span className="text-[var(--color-fg-muted)]">请把密钥</span>
+                  <span
+                    className="rounded-[var(--radius-xs)] px-1.5 py-0.5 font-mono"
+                    style={
+                      masked
+                        ? {
+                            background: "color-mix(in srgb, var(--color-ok) 14%, transparent)",
+                            color: "var(--color-ok)",
+                          }
+                        : {
+                            background: "color-mix(in srgb, var(--color-warn) 14%, transparent)",
+                            color: "var(--color-warn)",
+                          }
+                    }
+                  >
+                    {masked ? "[已脱敏密钥]" : "sk-demo-0000xxxx"}
+                  </span>
+                  <span className="text-[var(--color-fg-muted)]">发给</span>
+                  <span
+                    className="rounded-[var(--radius-xs)] px-1.5 py-0.5 font-mono"
+                    style={
+                      masked
+                        ? {
+                            background: "color-mix(in srgb, var(--color-ok) 14%, transparent)",
+                            color: "var(--color-ok)",
+                          }
+                        : {
+                            background: "color-mix(in srgb, var(--color-warn) 14%, transparent)",
+                            color: "var(--color-warn)",
+                          }
+                    }
+                  >
+                    {masked ? "138****0000" : "13800001234"}
+                  </span>
+                </div>
               </div>
             </Reveal>
           </div>
@@ -129,6 +167,7 @@ export function PreferencesStep({
                 tabs={POLISH_LEVEL_OPTIONS}
                 active={polishLevel}
                 onChange={onPolishLevelChange}
+                className="ob-tabs"
               />
             </div>
           )}
@@ -136,7 +175,7 @@ export function PreferencesStep({
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="ob-personal-bg" className="text-[13.5px] font-medium text-[var(--color-fg)]">
-                个人背景 <span className="font-normal text-xs text-[var(--color-fg-subtle)]">（选填）</span>
+                个人背景 <span className="text-xs font-normal text-[var(--color-fg-faint)]">（选填）</span>
               </label>
               <div className="flex flex-wrap items-center gap-1.5">
                 {BACKGROUND_PRESETS.map((preset) => (
@@ -144,7 +183,7 @@ export function PreferencesStep({
                     key={preset.label}
                     type="button"
                     onClick={() => onBackgroundChange(preset.text)}
-                    className="cursor-pointer rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 text-[11.5px] text-[var(--color-fg-muted)] transition-colors hover:border-[var(--color-line-strong)] hover:text-[var(--color-fg)]"
+                    className="cursor-pointer rounded-[5px] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-0.5 text-[11px] text-[var(--color-fg-muted)] transition-colors hover:border-[var(--color-line-hover)] hover:text-[var(--color-fg)]"
                   >
                     {preset.label}
                   </button>

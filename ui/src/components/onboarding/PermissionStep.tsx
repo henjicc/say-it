@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { Cpu, Folder, Layers, LayoutGrid, Mic } from "lucide-react";
 import { AppMark } from "@/components/shell/AppMark";
 import { Button } from "@/components/ui/Button";
 import { useMicLevel } from "@/features/audio/useMicLevel";
@@ -14,25 +13,25 @@ const WAVE_WEIGHTS = [0.42, 0.72, 0.56, 1, 0.78, 0.52, 0.64];
 const PRODUCT_HIGHLIGHTS = [
   {
     id: "exclusive-model",
+    index: "01",
     title: "独家本地模型",
     desc: (
       <>
         基于 Qwen 专项训练的 <span className="whitespace-nowrap">SayIt-Polish</span>，实现完全免费离线的语音识别润色优化
       </>
     ),
-    icon: Cpu,
   },
   {
     id: "all-in-one",
+    index: "02",
     title: "功能一站配齐",
     desc: "听写输入、实时字幕、录音转写、翻译、选区改写与语音问答全覆盖",
-    icon: LayoutGrid,
   },
   {
     id: "flexible-combo",
+    index: "03",
     title: "本地云端自由组合",
     desc: "离线引擎与主流云端服务随意混搭，不绑死单一厂商",
-    icon: Layers,
   },
 ] as const;
 
@@ -140,11 +139,11 @@ export function PermissionStep({
 
   return (
     <div className={cn(permissions.needed ? "space-y-4" : "space-y-6")} aria-label="权限与目录准备">
-      <div className="space-y-1.5 text-center">
-        <div className="mb-2.5 flex justify-center">
-          <AppMark size="lg" />
+      <div className="space-y-2 pt-1 text-center">
+        <div className="mb-1 flex justify-center">
+          <AppMark size="lg" tone="mono" />
         </div>
-        <h1 className="text-[23px] leading-[1.28] font-semibold tracking-tight text-[var(--color-fg)]">
+        <h1 className="text-[25px] leading-tight font-semibold tracking-tight text-[var(--color-fg)]">
           你好，欢迎使用说吧！
         </h1>
         <p className="flex min-h-[22px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
@@ -154,74 +153,66 @@ export function PermissionStep({
         </p>
       </div>
 
-      {/* 去卡片化开放三栏：零边框、零底色直接呼吸在纯底色画布上，与下方实体准备卡拉开层次 */}
+      {/* 去卡片化开放三栏：等宽序号 + 标题，零边框、零彩色图标干扰 */}
       <div
         aria-label="核心特性"
-        className="grid grid-cols-1 gap-x-6 gap-y-4 px-1 md:grid-cols-3"
+        className="grid grid-cols-1 gap-x-6 gap-y-4 px-2 py-1 md:grid-cols-3"
       >
-        {PRODUCT_HIGHLIGHTS.map((item) => {
-          const Icon = item.icon;
-          return (
-            <div key={item.id} className="space-y-1.5">
-              <div className="flex items-center gap-2">
-                <Icon
-                  className="h-[17px] w-[17px] shrink-0 text-[var(--color-accent-text)]"
-                  strokeWidth={1.75}
-                  aria-hidden
-                />
-                <span className="text-[14px] font-semibold text-[var(--color-fg)]">{item.title}</span>
-              </div>
-              <p className="pl-[25px] text-[12.5px] leading-[1.6] text-[var(--color-fg-muted)]">{item.desc}</p>
+        {PRODUCT_HIGHLIGHTS.map((item) => (
+          <div key={item.id} className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-[10.5px] text-[var(--color-fg-faint)]" aria-hidden>
+                {item.index}
+              </span>
+              <span className="text-[14px] font-semibold text-[var(--color-fg)]">{item.title}</span>
             </div>
-          );
-        })}
+            <p className="text-[12.5px] leading-relaxed text-[var(--color-fg-muted)]">{item.desc}</p>
+          </div>
+        ))}
       </div>
 
       <div className="grid grid-cols-1 items-stretch gap-4 border-t border-[var(--color-line)] pt-5 md:grid-cols-2">
-        {/* 麦克风实时测音面板（单层去套娃） */}
-        <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]">
-                <Mic className="h-[18px] w-[18px]" aria-hidden />
-              </div>
-              <div>
-                <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">麦克风</div>
-                <div className="text-xs text-[var(--color-fg-muted)]">说句话确认正常收音</div>
-              </div>
+        {/* 麦克风实时测音面板（单层极简卡片） */}
+        <div className="ob-card flex flex-col justify-between gap-4 p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">麦克风</div>
+              <div className="mt-0.5 text-xs text-[var(--color-fg-muted)]">说句话确认正常收音</div>
             </div>
             {mic.denied ? (
-              <span className="rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-2 py-0.5 text-xs font-medium text-[var(--color-err)]">
+              <span className="rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-err)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-err)]">
                 未授权
               </span>
             ) : micReady ? (
-              <span className="rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] px-2 py-0.5 text-xs font-medium text-[var(--color-ok)]">
+              <span className="rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-ok)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-ok)]">
                 已就绪
               </span>
             ) : (
-              <span className="px-2 py-0.5 text-xs text-[var(--color-fg-faint)]">等待收音</span>
+              <span className="rounded-[var(--radius-xs)] bg-[var(--color-line)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-fg-subtle)]">
+                等待收音
+              </span>
             )}
           </div>
 
           {mic.denied ? (
-            <div className="flex min-h-[34px] items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3.5">
+            <div className="flex min-h-[30px] items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3">
               <span role="alert" className="text-xs text-[var(--color-err)]">
                 麦克风权限已被拒绝{mic.error && `：${mic.error}`}
               </span>
-              <Button size="sm" variant="primary" onClick={mic.openSettings}>
+              <Button size="sm" variant="primary" className="ob-btn-primary" onClick={mic.openSettings}>
                 打开系统设置
               </Button>
             </div>
           ) : (
-            <div className="flex min-h-[34px] flex-col justify-center space-y-2 border-t border-[var(--color-line)] pt-3.5">
+            <div className="flex min-h-[30px] flex-col justify-center space-y-2 border-t border-[var(--color-line)] pt-3">
               <div className="flex items-center justify-between gap-3">
-                <div className="flex h-5 items-end gap-1.5" aria-label="麦克风实时音量">
+                <div className="flex h-4 items-end gap-1.5" aria-label="麦克风实时音量">
                   {WAVE_WEIGHTS.map((weight, index) => {
                     const pct = Math.max(18, Math.min(100, Math.round(18 + fraction * 82 * weight)));
                     return (
                       <span
                         key={index}
-                        className="ob-mic-bar w-1 rounded-full bg-[var(--color-accent)]"
+                        className="ob-mic-bar w-[3px] rounded-full bg-[var(--color-fg)]"
                         style={{ height: `${pct}%` }}
                       />
                     );
@@ -240,20 +231,15 @@ export function PermissionStep({
           )}
         </div>
 
-        {/* 数据与模型存放目录面板（单层去套娃） */}
-        <div className="flex flex-col justify-between gap-4 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]">
-              <Folder className="h-[18px] w-[18px]" aria-hidden />
-            </div>
-            <div>
-              <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
-              <div className="text-xs text-[var(--color-fg-muted)]">模型与记录均存于此</div>
-            </div>
+        {/* 数据与模型存放目录面板（单层极简卡片） */}
+        <div className="ob-card flex flex-col justify-between gap-4 p-4">
+          <div>
+            <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
+            <div className="mt-0.5 text-xs text-[var(--color-fg-muted)]">模型权重与听写记录均存于此</div>
           </div>
 
-          <div className="flex min-h-[34px] items-center justify-between gap-2 border-t border-[var(--color-line)] pt-3.5">
-            <div className="min-w-0 truncate font-mono text-xs text-[var(--color-fg)]" title={activeDir}>
+          <div className="flex min-h-[30px] items-center justify-between gap-2 border-t border-[var(--color-line)] pt-3">
+            <div className="min-w-0 truncate font-mono text-xs text-[var(--color-fg-muted)]" title={activeDir}>
               {activeDir}
             </div>
             {dataRoot?.restartRequired ? (
@@ -272,7 +258,7 @@ export function PermissionStep({
                 type="button"
                 disabled={!dataRoot}
                 onClick={onOpenDirPicker}
-                className="shrink-0 cursor-pointer rounded-[var(--radius-xs)] px-2 py-1 text-xs font-medium text-[var(--color-accent-text)] transition-colors hover:bg-[var(--accent-soft)] disabled:cursor-not-allowed disabled:opacity-45"
+                className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-fg)] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
               >
                 更改
               </button>
@@ -291,7 +277,7 @@ export function PermissionStep({
             {macPermCards.map((item) => (
               <div
                 key={item.id}
-                className="flex flex-col justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4"
+                className="ob-card flex flex-col justify-between gap-3 p-4"
               >
                 <div>
                   <div className="text-[13px] font-medium text-[var(--color-fg)]">{item.title}</div>
@@ -313,7 +299,7 @@ export function PermissionStep({
                       variant={item.required ? "primary" : "ghost"}
                       disabled={item.disabled}
                       onClick={item.onAction}
-                      className={cn("h-7 px-3 text-xs")}
+                      className={cn("h-7 px-3 text-xs", item.required && "ob-btn-primary")}
                     >
                       {item.actionLabel}
                     </Button>
