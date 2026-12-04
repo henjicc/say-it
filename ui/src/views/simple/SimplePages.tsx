@@ -212,6 +212,7 @@ export function SimpleDictation() {
             {feature === "dictate" && (
               <Group>
                 <ShortcutRows />
+                <AutoIntentRow onOpenPolish={() => selectFeature("polish")} />
                 <AsrModelRow />
                 <MicRow />
                 <Row
@@ -240,7 +241,6 @@ export function SimpleDictation() {
                 <Reveal open={prefs.smartProcessingEnabled}>
                   <SubRows>
                     <SmartLlmRow label="润色模型" />
-                    <AutoIntentRow />
                     <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
                       <Tabs<PolishLevel>
                         variant="view"

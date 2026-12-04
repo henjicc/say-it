@@ -11,6 +11,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 }));
 
 const { SmartTextPanel } = await import("./SmartTextPanel");
+const { AutoIntentRow } = await import("./smart-text/ModelRows");
 const { defaultSmartTextTemplates, useDictPrefs } = await import("@/store/useDictPrefs");
 const { useProviderStore } = await import("@/store/useProviderStore");
 
@@ -58,18 +59,41 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("SmartTextPanel", () => {
-  it("选用本地润色模型时展示自动识别意图开关，隐藏主页外露提示词，模板行仅保留管理模板入口", () => {
+  it("隐藏自动识别意图与主页外露提示词，模板行仅保留管理模板入口", () => {
     render(<SmartTextPanel />);
-    const autoIntentSwitch = screen.getByRole("switch", { name: "自动识别意图" });
-    expect(autoIntentSwitch).toBeTruthy();
-    expect(autoIntentSwitch.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(autoIntentSwitch);
-    expect(useDictPrefs.getState().prefs.smartAutoIntent).toBe(true);
+    expect(screen.queryByText("自动识别意图")).toBeNull();
     expect(screen.queryByRole("textbox", { name: "提示词" })).toBeNull();
     expect(screen.queryByRole("button", { name: "新建模板" })).toBeNull();
     expect(screen.queryByRole("button", { name: "删除当前模板" })).toBeNull();
     expect(screen.getByRole("button", { name: "管理模板" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "编辑软件名单" })).toBeTruthy();
+  });
+
+  it("AutoIntentRow 在满足本地润色前提时可切换，未满足时置灰并可跳转润色设置", () => {
+    useDictPrefs.setState({
+      prefs: {
+        ...useDictPrefs.getState().prefs,
+        smartProcessingEnabled: true,
+        smartAutoIntent: false,
+      },
+    });
+    const onOpenPolish = vi.fn();
+    const { rerender } = render(<AutoIntentRow onOpenPolish={onOpenPolish} />);
+    const sw = screen.getByRole("switch", { name: "自动识别意图" });
+    expect((sw as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(sw);
+    expect(useDictPrefs.getState().prefs.smartAutoIntent).toBe(true);
+
+    useDictPrefs.setState({
+      prefs: {
+        ...useDictPrefs.getState().prefs,
+        smartProcessingEnabled: false,
+      },
+    });
+    rerender(<AutoIntentRow onOpenPolish={onOpenPolish} />);
+    expect((screen.getByRole("switch", { name: "自动识别意图" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "去开启" }));
+    expect(onOpenPolish).toHaveBeenCalledTimes(1);
   });
 
   it("在管理模板弹窗中可新建模板、高亮占位符、编辑标题并显示回收站", async () => {
