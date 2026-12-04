@@ -339,14 +339,16 @@ describe("OnboardingWizard", () => {
       smartLlmProviderId: "default",
       smartLlmModel: "",
     });
-    // 第 4 步：在线润色默认关闭「看屏识词」，可主动开启并切换脱敏开关。
+    // 第 4 步：在线润色默认关闭「看屏识词」，可主动开启并切换脱敏开关，同时预览脱敏效果。
     expect(await screen.findByText("偏好与隐私")).toBeTruthy();
     const screenSwitch = screen.getByRole("switch", { name: "看屏识词" });
     expect(screenSwitch.getAttribute("aria-checked")).toBe("false");
     fireEvent.click(screenSwitch);
     const redactSwitch = screen.getByRole("switch", { name: "屏幕隐私脱敏" });
     expect(redactSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("[已脱敏密钥]")).toBeTruthy();
     fireEvent.click(redactSwitch);
+    expect(screen.getByText("sk-demo-0000xxxx")).toBeTruthy();
     next();
     await waitFor(() => expect(patchDictPrefs).toHaveBeenCalledWith(expect.objectContaining({
       activeAppContextEnabled: true,

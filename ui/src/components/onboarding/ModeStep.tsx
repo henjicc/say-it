@@ -1,11 +1,10 @@
-import { Cloud, Layers, ShieldCheck } from "lucide-react";
 import type { HardwareSummary } from "@/features/models/localModelNeeds";
 import { localPolishFits, type UsageMode } from "@/features/onboarding/setup";
 import { cn } from "@/lib/cn";
 
 /**
  * 第 2 步 · 选择使用方式（离线模式 / 在线服务 / 自由组合）。
- * 图标统一按选中态高亮强调色、未选中呈中性灰；严格控制每行字数，保证三张卡片分割线齐平。
+ * 单色高对比卡片与等宽模式标签，严格控制每行字数，保证三张卡片分割线齐平。
  */
 export function ModeStep({
   mode,
@@ -21,10 +20,10 @@ export function ModeStep({
   const cards = [
     {
       key: "local" as const,
+      code: "LOCAL",
       title: "离线模式",
       sub: "独家本地模型，电脑直跑",
       recommended: localRecommended,
-      icon: <ShieldCheck className="h-5 w-5" aria-hidden />,
       pros: [
         "独家本地润色，免费不限时长",
         "隐私留在本机，断网也能用",
@@ -36,10 +35,10 @@ export function ModeStep({
     },
     {
       key: "online" as const,
+      code: "CLOUD",
       title: "在线服务",
       sub: "接入第三方云端 API",
       recommended: !localRecommended,
-      icon: <Cloud className="h-5 w-5" aria-hidden />,
       pros: [
         "云端识别与大模型，语种更全",
         "不挑电脑配置，免下载模型",
@@ -51,10 +50,10 @@ export function ModeStep({
     },
     {
       key: "hybrid" as const,
+      code: "HYBRID",
       title: "自由组合",
       sub: "本地与云端按需混搭",
       recommended: false,
-      icon: <Layers className="h-5 w-5" aria-hidden />,
       pros: [
         "识别与润色分开选，自由搭配",
         "推荐在线识别配独家本地润色",
@@ -86,62 +85,52 @@ export function ModeStep({
               aria-checked={selected}
               onClick={() => onMode(card.key)}
               className={cn(
-                "flex cursor-pointer flex-col justify-between gap-5 rounded-[var(--radius-md)] bg-[var(--color-surface)] p-5 text-left transition-colors",
+                "ob-card ob-card-interactive flex cursor-pointer flex-col justify-between gap-5 p-5 text-left",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
-                selected
-                  ? "border border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]"
-                  : "border border-[var(--color-line)] hover:border-[var(--color-line-hover)]",
+                selected && "is-selected",
               )}
             >
-              <div className="space-y-5">
+              <div className="space-y-4">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div
-                      className={cn(
-                        "flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] transition-colors",
-                        selected
-                          ? "bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
-                          : "bg-[var(--color-surface-hover)] text-[var(--color-fg-muted)]",
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[15px] font-semibold text-[var(--color-fg)]">{card.title}</span>
+                      {card.recommended && (
+                        <span className="rounded-[var(--radius-xs)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-accent-text)]">
+                          推荐
+                        </span>
                       )}
-                    >
-                      {card.icon}
                     </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[15px] font-semibold text-[var(--color-fg)]">{card.title}</span>
-                        {card.recommended && (
-                          <span className="rounded-[var(--radius-xs)] border border-[var(--accent-soft-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-accent-text)]">
-                            推荐
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-0.5 truncate text-xs text-[var(--color-fg-muted)]">{card.sub}</div>
-                    </div>
+                    <div className="mt-0.5 truncate text-xs text-[var(--color-fg-muted)]">{card.sub}</div>
                   </div>
                   <span
                     aria-hidden
                     className={cn(
-                      "mt-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-[1.5px]",
+                      "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
                       selected
-                        ? "border-[var(--color-accent)] bg-[var(--color-accent)]"
+                        ? "border-[var(--color-fg)] bg-[var(--color-fg)]"
                         : "border-[var(--color-line-strong)] bg-transparent",
                     )}
                   >
-                    {selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                    {selected && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-bg)]" />}
                   </span>
                 </div>
 
-                <ul className="space-y-2.5 text-[13px] text-[var(--color-fg)]">
+                <div className="font-mono text-[10px] tracking-wider text-[var(--color-fg-faint)]" aria-hidden>
+                  {card.code}
+                </div>
+
+                <ul className="space-y-2 text-[13px] text-[var(--color-fg)]">
                   {card.pros.map((line) => (
-                    <li key={line} className="flex items-center gap-2">
-                      <span className="text-xs font-bold text-[var(--color-ok)]" aria-hidden>✓</span>
+                    <li key={line} className="flex items-start gap-2">
+                      <span className="text-[var(--color-ok)]" aria-hidden>✓</span>
                       <span>{line}</span>
                     </li>
                   ))}
                 </ul>
               </div>
 
-              <div className="space-y-1.5 border-t border-[var(--color-line)] pt-3.5 text-[11.5px] leading-snug text-[var(--color-fg-muted)]">
+              <div className="space-y-1 border-t border-[var(--color-line)] pt-3 text-[11.5px] leading-snug text-[var(--color-fg-subtle)]">
                 {card.notes.map((line) => (
                   <div key={line}>
                     · {line}

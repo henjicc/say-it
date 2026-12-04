@@ -150,7 +150,7 @@ export function TriggerStep({ error }: { error: string }) {
           className="relative flex flex-col items-center gap-5"
         >
           {/* 模拟目标软件输入框（同心圆：外 7px = 内发送键 4px + 3px 内边距） */}
-          <div className="flex h-10 w-full max-w-[440px] items-center justify-between gap-2 rounded-[7px] border border-[var(--color-line-strong)] bg-[var(--color-surface)] py-[3px] pr-[3px] pl-3.5 text-[13px]">
+          <div className="ob-card flex h-10 w-full max-w-[440px] items-center justify-between gap-2 rounded-[7px] py-[3px] pr-[3px] pl-3.5 text-[13px]">
             <div className="truncate">
               {demoPhase === 0 || demoPhase === 1 ? (
                 <span className="text-[var(--color-fg-faint)]">光标所在输入框…</span>
@@ -166,8 +166,8 @@ export function TriggerStep({ error }: { error: string }) {
               className={cn(
                 "flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-xs)] transition-colors",
                 demoPhase === 3
-                  ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
-                  : "bg-[var(--color-surface-hover)] text-[var(--color-fg-faint)]",
+                  ? "bg-[var(--color-fg)] text-[var(--color-bg)]"
+                  : "bg-[var(--color-line)] text-[var(--color-fg-faint)]",
               )}
             >
               <ArrowUp className="h-3.5 w-3.5" strokeWidth={2.4} />
@@ -176,20 +176,23 @@ export function TriggerStep({ error }: { error: string }) {
 
           {/* 精工动态键帽 + 听写胶囊同框联动 */}
           <div className="flex flex-wrap items-center justify-center gap-6 py-1" aria-hidden>
-            <div className={cn("ob-keycap", isPressed && "is-pressed", isLit && "is-lit")}>
+            <div
+              onClick={() => setDemoPhase((prev) => ((prev % 3) + 1) as 1 | 2 | 3)}
+              className={cn("ob-keycap cursor-pointer", isPressed && "is-pressed", isLit && "is-lit")}
+            >
               {isCaps && <span className="ob-keycap-led" />}
               <span>{capText}</span>
             </div>
 
             <div
-              className="flex h-9 items-center gap-2.5 rounded-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3.5 transition-all duration-200"
+              className="ob-card flex h-9 items-center gap-2.5 rounded-full px-3.5 transition-all duration-200"
               style={{
-                opacity: capsuleVisible ? 1 : 0,
-                transform: capsuleVisible ? "translateY(0) scale(1)" : "translateY(6px) scale(0.96)",
+                opacity: capsuleVisible ? 1 : 0.24,
+                transform: capsuleVisible ? "translateY(0)" : "translateY(4px)",
               }}
             >
-              <span className="h-2 w-2 rounded-full bg-[var(--color-accent)]" />
-              <div className="ob-demo-wave flex h-4 items-center gap-[3px]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-ok)]" />
+              <div className="ob-demo-wave flex h-3.5 items-center gap-[3px]">
                 {DEMO_WAVE_HEIGHTS.map((height, index) => (
                   <i
                     key={index}
@@ -211,15 +214,15 @@ export function TriggerStep({ error }: { error: string }) {
                 key={index}
                 className={cn(
                   "flex items-center gap-1.5 transition-colors",
-                  active ? "font-semibold text-[var(--color-accent-text)]" : "text-[var(--color-fg-muted)]",
+                  active ? "font-semibold text-[var(--color-fg)]" : "text-[var(--color-fg-muted)]",
                 )}
               >
                 <b
                   className={cn(
-                    "inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px]",
+                    "inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold",
                     active
-                      ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
-                      : "bg-[var(--color-surface-hover)] text-[var(--color-fg-muted)]",
+                      ? "bg-[var(--color-fg)] text-[var(--color-bg)]"
+                      : "bg-[var(--color-line)] text-[var(--color-fg-muted)]",
                   )}
                 >
                   {index + 1}
@@ -244,10 +247,15 @@ export function TriggerStep({ error }: { error: string }) {
                   type="button"
                   aria-pressed={selected}
                   onClick={() => void applyPreset(preset)}
-                  className={cn("ob-keycap ob-keycap-sm cursor-pointer", selected && "is-pressed")}
+                  className={cn(
+                    "h-7 cursor-pointer rounded-[5px] border px-3 font-mono text-xs transition-colors",
+                    "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                    selected
+                      ? "border-[var(--color-fg)] bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
+                      : "border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-fg-muted)] hover:border-[var(--color-line-hover)] hover:text-[var(--color-fg)]",
+                  )}
                 >
-                  {preset.isCaps && <span className="ob-keycap-led" />}
-                  <span>{preset.cap}</span>
+                  {preset.cap}
                 </button>
               );
             })}
@@ -256,13 +264,13 @@ export function TriggerStep({ error }: { error: string }) {
               aria-pressed={capturing || !activePreset}
               onClick={toggleCapture}
               className={cn(
-                "h-[28px] cursor-pointer rounded-[var(--radius-sm)] px-3 text-xs font-medium transition-colors",
+                "h-7 cursor-pointer rounded-[5px] border px-3 text-xs font-medium transition-colors",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 capturing
-                  ? "border border-dashed border-[var(--color-accent)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
+                  ? "border-dashed border-[var(--color-fg)] bg-[var(--color-surface-hover)] text-[var(--color-fg)]"
                   : !activePreset
-                    ? "border border-[var(--color-accent)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
-                    : "border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-fg)] hover:bg-[var(--color-surface-hover)]",
+                    ? "border-[var(--color-fg)] bg-[var(--color-fg)] text-[var(--color-bg)]"
+                    : "border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-fg-muted)] hover:border-[var(--color-line-hover)] hover:text-[var(--color-fg)]",
               )}
             >
               {capturing
@@ -276,17 +284,17 @@ export function TriggerStep({ error }: { error: string }) {
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line-soft)] pt-3.5">
           <span className="text-[13px] font-medium text-[var(--color-fg)]">触发方式</span>
-          <div role="radiogroup" aria-label="触发方式" className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs">
+          <div role="radiogroup" aria-label="触发方式" className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line-strong)] bg-[var(--color-track)] p-[2px] text-xs">
             <button
               type="button"
               role="radio"
               aria-checked={!pressHoldMode}
               onClick={() => void applyTriggerMode(false)}
               className={cn(
-                "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
+                "h-full cursor-pointer rounded-[5px] px-3 transition-colors",
                 !pressHoldMode
-                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
-                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                  ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
+                  : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
               按一下
@@ -297,10 +305,10 @@ export function TriggerStep({ error }: { error: string }) {
               aria-checked={pressHoldMode}
               onClick={() => void applyTriggerMode(true)}
               className={cn(
-                "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
+                "h-full cursor-pointer rounded-[5px] px-3 transition-colors",
                 pressHoldMode
-                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
-                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                  ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
+                  : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
               按住说话

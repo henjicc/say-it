@@ -46,7 +46,7 @@ import { useUiStore } from "@/store/useUiStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
 
 const STEPS = ["准备", "模式", "方案", "偏好", "快捷键"] as const;
-const STEP_TRANSITION_MS = 320;
+const STEP_TRANSITION_MS = 380;
 
 interface StepTransition {
   from: number;
@@ -414,7 +414,7 @@ export function OnboardingWizard({
         <div className="flex items-center gap-2.5">
           {macPro && (
             <>
-              <AppMark />
+              <AppMark tone="mono" />
               <span className="text-[14px] font-semibold tracking-tight text-[var(--color-fg)]">说吧！</span>
             </>
           )}
@@ -430,8 +430,8 @@ export function OnboardingWizard({
       </header>
 
       {/* 固定高度居中舞台：各页内容严格顶部对齐、底栏按钮与步骤点位置全程不变 */}
-      <div className="flex min-h-0 flex-1 flex-col items-center overflow-hidden px-8 pt-1 pb-6">
-        <div className="my-auto flex h-full max-h-[580px] w-full max-w-[780px] flex-col">
+      <div className="flex min-h-0 flex-1 flex-col items-center overflow-hidden px-6 pt-1 pb-6 sm:px-10">
+        <div className="my-auto flex h-full max-h-[580px] w-full max-w-[760px] flex-col">
           <div className="relative min-h-0 flex-1 overflow-hidden">
             {visibleSteps.map((pageStep) => {
               const isActive = pageStep === step;
@@ -497,10 +497,10 @@ export function OnboardingWizard({
                     )}
                   >
                     <span
-                      className="h-1.5 rounded-full transition-all duration-200"
+                      className="h-1.5 rounded-full transition-all duration-300"
                       style={{
                         width: active ? "28px" : "8px",
-                        backgroundColor: active || passed ? "var(--color-accent)" : "var(--color-line-strong)",
+                        backgroundColor: active || passed ? "var(--color-fg)" : "var(--color-line-strong)",
                         opacity: passed ? 0.45 : 1,
                       }}
                     />
@@ -511,13 +511,13 @@ export function OnboardingWizard({
 
             <div className="flex items-center justify-end gap-3">
               {!canNext && footerHint && (
-                <span className="truncate text-xs text-[var(--color-fg-muted)]">{footerHint}</span>
+                <span className="truncate text-xs text-[var(--color-fg-faint)]">{footerHint}</span>
               )}
               <Button
                 variant="primary"
                 disabled={!canNext}
                 onClick={() => void handleNext()}
-                className="h-9 shrink-0 px-5 text-[13.5px]"
+                className="ob-btn-primary h-9 shrink-0 rounded-[7px] px-5 text-[13.5px]"
               >
                 {nextLabel}
               </Button>

@@ -237,24 +237,22 @@ function LocalPlanSection({
                 }
               }}
               className={cn(
-                "flex flex-col justify-between gap-4 rounded-[var(--radius-md)] bg-[var(--color-surface)] p-5 transition-colors",
+                "ob-card ob-card-interactive flex flex-col justify-between gap-4 p-5",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 plan.disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
-                selected && !plan.disabled
-                  ? "border border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]"
-                  : "border border-[var(--color-line)] hover:border-[var(--color-line-hover)]",
+                selected && !plan.disabled && "is-selected",
               )}
             >
-              <div className="space-y-3.5">
+              <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="text-[15.5px] font-semibold text-[var(--color-fg)]">{plan.title}</span>
+                    <span className="text-[15px] font-semibold text-[var(--color-fg)]">{plan.title}</span>
                     <span
                       className={cn(
                         "rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
                         selected && !plan.disabled
                           ? "bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
-                          : "bg-[var(--color-surface-hover)] text-[var(--color-fg-muted)]",
+                          : "bg-[var(--color-line)] text-[var(--color-fg-muted)]",
                       )}
                     >
                       {plan.badge}
@@ -262,10 +260,10 @@ function LocalPlanSection({
                   </div>
                   <span className="font-mono text-xs text-[var(--color-fg-muted)]">{plan.size}</span>
                 </div>
-                <ul className="space-y-2 text-[13px] text-[var(--color-fg-muted)]">
+                <ul className="space-y-1.5 text-[12.5px] text-[var(--color-fg-muted)]">
                   {plan.points.map((point) => (
-                    <li key={point} className="flex items-start gap-2">
-                      <span className="text-[var(--color-accent)]" aria-hidden>•</span>
+                    <li key={point} className="flex items-start gap-1.5">
+                      <span aria-hidden>·</span>
                       <span>{point}</span>
                     </li>
                   ))}
@@ -285,7 +283,7 @@ function LocalPlanSection({
                   {plan.disabled ? (
                     <span className="text-[var(--color-fg-faint)]">需 ≥ 6 GB 显存</span>
                   ) : (
-                    <div className="inline-flex rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]">
+                    <div className="inline-flex rounded-[7px] border border-[var(--color-line-strong)] bg-[var(--color-track)] p-[2px]">
                       {(["0.6b", "1.7b"] as const).map((tier) => {
                         const active = asrTier === tier;
                         return (
@@ -297,10 +295,10 @@ function LocalPlanSection({
                               onAsrTier(tier);
                             }}
                             className={cn(
-                              "cursor-pointer rounded-[5px] border px-2.5 py-1 transition-colors",
+                              "cursor-pointer rounded-[5px] px-2.5 py-0.5 transition-colors",
                               active
-                                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
-                                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                                ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
+                                : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
                             )}
                           >
                             {LOCAL_FULL_ASR_TIERS[tier].label}
@@ -313,7 +311,7 @@ function LocalPlanSection({
               ) : (
                 <div className="flex h-10 items-center justify-between border-t border-[var(--color-line)] pt-3 text-xs text-[var(--color-fg-muted)]">
                   <span>运行方式</span>
-                  <span>纯 CPU 本地运行</span>
+                  <span className="text-[var(--color-fg)]">纯 CPU 本地运行</span>
                 </div>
               )}
             </div>
@@ -388,7 +386,7 @@ function HybridPlanSection({
         <div
           role="radiogroup"
           aria-label="组合搭配方式"
-          className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs"
+          className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line-strong)] bg-[var(--color-track)] p-[2px] text-xs"
         >
           <button
             type="button"
@@ -398,11 +396,11 @@ function HybridPlanSection({
             title={localPolishBlocked ? localPolishVramHint(hardware) : undefined}
             onClick={() => onHybridDirection("onlineAsrLocalPolish")}
             className={cn(
-              "h-full rounded-[5px] border px-3 transition-colors",
+              "h-full rounded-[5px] px-3 transition-colors",
               localPolishBlocked ? "cursor-not-allowed opacity-45" : "cursor-pointer",
               isOnlineAsr
-                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
-                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
+                : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
             )}
           >
             在线识别 + 本地润色
@@ -413,10 +411,10 @@ function HybridPlanSection({
             aria-checked={!isOnlineAsr}
             onClick={() => onHybridDirection("localAsrOnlinePolish")}
             className={cn(
-              "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
+              "h-full cursor-pointer rounded-[5px] px-3 transition-colors",
               !isOnlineAsr
-                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
-                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
+                : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
             )}
           >
             本地识别 + 在线润色
@@ -445,11 +443,9 @@ function HybridPlanSection({
                 else onHybridLlmId(option.id as HybridLlmId);
               }}
               className={cn(
-                "cursor-pointer space-y-1 rounded-[var(--radius-md)] bg-[var(--color-surface)] px-4 py-2.5 text-left transition-colors",
+                "ob-card ob-card-interactive cursor-pointer space-y-1 px-4 py-2.5 text-left",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
-                selected
-                  ? "border border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]"
-                  : "border border-[var(--color-line)] hover:border-[var(--color-line-hover)]",
+                selected && "is-selected",
               )}
             >
               <div className="flex items-center justify-between gap-2">
@@ -461,10 +457,10 @@ function HybridPlanSection({
                   className={cn(
                     "shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
                     configured
-                      ? "bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] text-[var(--color-ok)]"
+                      ? "bg-[color-mix(in_srgb,var(--color-ok)_14%,transparent)] text-[var(--color-ok)]"
                       : option.accent
                         ? "bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
-                        : "bg-[var(--color-surface-hover)] text-[var(--color-fg-muted)]",
+                        : "bg-[var(--color-line)] text-[var(--color-fg-muted)]",
                   )}
                 >
                   {configured ? "已配置" : option.tag}
@@ -476,12 +472,14 @@ function HybridPlanSection({
         })}
       </div>
 
-      <div className="space-y-1.5 border-t border-[var(--color-line)] pt-3">
-        <div className="flex h-4 items-center gap-2 text-xs text-[var(--color-fg-muted)]">
-          <ProviderIcon provider={activeOption} className="h-3.5 w-3.5" />
-          <label htmlFor={`ob-hybrid-key-${hybridDirection}-${activeOption.id}`} className="font-medium text-[var(--color-fg)]">
-            {activeOption.key.label}
-          </label>
+      <div className="ob-card space-y-2 p-3.5">
+        <div className="flex h-4 items-center justify-between gap-2 text-xs text-[var(--color-fg-muted)]">
+          <span className="flex items-center gap-2">
+            <ProviderIcon provider={activeOption} className="h-3.5 w-3.5" />
+            <label htmlFor={`ob-hybrid-key-${hybridDirection}-${activeOption.id}`} className="font-medium text-[var(--color-fg)]">
+              {activeOption.key.label}
+            </label>
+          </span>
           {keyUrl && <ApiKeyLink url={keyUrl} label="获取密钥" onError={setLinkError} />}
         </div>
         <SecretInput
@@ -554,42 +552,46 @@ function OnlinePlanSection({
               aria-checked={selected}
               onClick={() => onOnlineId(bundle.id)}
               className={cn(
-                "cursor-pointer space-y-2 rounded-[var(--radius-md)] bg-[var(--color-surface)] p-4 text-left transition-colors",
+                "ob-card ob-card-interactive cursor-pointer space-y-1.5 p-4 text-left",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
-                selected
-                  ? "border border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]"
-                  : "border border-[var(--color-line)] hover:border-[var(--color-line-hover)]",
+                selected && "is-selected",
               )}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="flex min-w-0 items-center gap-2">
-                  <ProviderIcon provider={bundle} className="h-5 w-5" />
-                  <span className="truncate text-[15px] font-semibold text-[var(--color-fg)]">{bundle.name}</span>
+                  <ProviderIcon provider={bundle} className="h-[19px] w-[19px]" />
+                  <span className="truncate text-[14.5px] font-semibold text-[var(--color-fg)]">{bundle.name}</span>
                 </span>
                 <span
                   className={cn(
                     "shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
                     configured
-                      ? "bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] text-[var(--color-ok)]"
+                      ? "bg-[color-mix(in_srgb,var(--color-ok)_14%,transparent)] text-[var(--color-ok)]"
                       : bundle.accent
                         ? "bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
-                        : "bg-[var(--color-surface-hover)] text-[var(--color-fg-muted)]",
+                        : "bg-[var(--color-line)] text-[var(--color-fg-muted)]",
                   )}
                 >
                   {configured ? "已配置" : bundle.tag}
                 </span>
               </div>
-              <div className="truncate text-[13px] text-[var(--color-fg-muted)]">{bundle.line}</div>
+              <div className="truncate text-[12.5px] text-[var(--color-fg-muted)]">{bundle.line}</div>
             </button>
           );
         })}
       </div>
 
-      {/* 密钥输入区：已保存密钥直接显示点点点掩码，获取链接紧挨字段标签左侧，单/双密钥高度恒定 */}
-      <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
-        <div className="flex h-5 items-center gap-2 text-[13px] font-medium text-[var(--color-fg)]">
-          <ProviderIcon provider={currentBundle} className="h-4 w-4" />
-          <span>填写 {currentBundle.name} 密钥</span>
+      {/* 密钥输入卡片：单/双密钥高度恒定，单密钥把获取入口放到卡片右上角，双密钥各自紧贴标签 */}
+      <div className="ob-card space-y-3 p-4">
+        <div className="flex h-5 items-center justify-between gap-2 text-[13px] font-semibold text-[var(--color-fg)]">
+          <span className="flex items-center gap-2">
+            <ProviderIcon provider={currentBundle} className="h-4 w-4" />
+            <span>填写 {currentBundle.name} 密钥</span>
+          </span>
+          {currentBundle.keys.length === 1 && (() => {
+            const singleUrl = apiKeyUrlForBundle(currentBundle, currentBundle.keys[0], currentProfile);
+            return singleUrl ? <ApiKeyLink url={singleUrl} label="获取密钥" onError={setLinkError} /> : null;
+          })()}
         </div>
 
         <div className={cn("grid min-h-[54px] gap-3", currentBundle.keys.length > 1 ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1")}>
@@ -598,14 +600,10 @@ function OnlinePlanSection({
             const url = apiKeyUrlForBundle(currentBundle, spec, currentProfile);
             return (
               <div key={spec.field} className="space-y-1.5">
-                <div className="flex h-4 items-center gap-2 text-xs text-[var(--color-fg-muted)]">
+                <div className="flex h-4 items-center justify-between gap-2 text-xs text-[var(--color-fg-subtle)]">
                   <label htmlFor={`ob-key-${currentBundle.id}-${spec.field}`}>{spec.label}</label>
-                  {url && (
-                    <ApiKeyLink
-                      url={url}
-                      label={currentBundle.keys.length > 1 ? "获取" : "获取密钥"}
-                      onError={setLinkError}
-                    />
+                  {currentBundle.keys.length > 1 && url && (
+                    <ApiKeyLink url={url} label="获取" onError={setLinkError} />
                   )}
                 </div>
                 <SecretInput

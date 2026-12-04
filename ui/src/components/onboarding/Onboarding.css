@@ -1,4 +1,4 @@
-/* 全窗口引导专属动效、键帽与胶囊演示样式（与全局主题令牌联动） */
+/* 全窗口引导专属样式：纯色底 + 单色精工卡片 + 轻平移切页 + 精工键帽（与全局亮/暗主题令牌联动） */
 .ob-shell {
   background-color: var(--color-bg);
   color: var(--color-fg);
@@ -17,23 +17,141 @@
   backface-visibility: hidden;
 }
 
-/* 精工键帽（克制 6px 圆角与纯灰暗色材质，跟随亮/暗色调） */
+/* 克制柔和的翻页轻平移（±48px，380ms/340ms，仅作用于引导步骤层） */
+@keyframes ob-slide-in-right {
+  from {
+    opacity: 0;
+    transform: translate3d(48px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ob-slide-out-left {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-48px, 0, 0);
+  }
+}
+
+@keyframes ob-slide-in-left {
+  from {
+    opacity: 0;
+    transform: translate3d(-48px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ob-slide-out-right {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(48px, 0, 0);
+  }
+}
+
+.ob-shell .ob-step-pane.simple-view-enter-right {
+  animation: ob-slide-in-right 380ms var(--ease-out) both;
+}
+
+.ob-shell .ob-step-pane.simple-view-exit-left {
+  animation: ob-slide-out-left 340ms var(--ease-out) both;
+}
+
+.ob-shell .ob-step-pane.simple-view-enter-left {
+  animation: ob-slide-in-left 380ms var(--ease-out) both;
+}
+
+.ob-shell .ob-step-pane.simple-view-exit-right {
+  animation: ob-slide-out-right 340ms var(--ease-out) both;
+}
+
+/* 引导单层卡片与高对比单色选中态 */
+.ob-card {
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-md);
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.ob-card-interactive:hover:not(:disabled):not([aria-disabled="true"]) {
+  border-color: var(--color-line-strong);
+  background-color: var(--color-surface-hover);
+}
+
+.ob-card-interactive.is-selected {
+  border-color: color-mix(in srgb, var(--color-fg) 62%, transparent);
+  background-color: color-mix(in srgb, var(--color-fg) 3.5%, var(--color-surface));
+}
+
+/* 引导内单色高对比主按钮（复用 Button 骨架，保持与原型一致的克制黑白主轴） */
+.ob-shell .ob-btn-primary {
+  background-color: var(--color-fg);
+  color: var(--color-bg);
+  border-color: var(--color-fg);
+  box-shadow: none;
+}
+
+.ob-shell .ob-btn-primary:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--color-fg) 88%, var(--color-bg));
+  border-color: color-mix(in srgb, var(--color-fg) 88%, var(--color-bg));
+}
+
+.ob-shell .ob-btn-primary:active:not(:disabled) {
+  background-color: color-mix(in srgb, var(--color-fg) 80%, var(--color-bg));
+}
+
+.ob-shell .ob-btn-primary:disabled {
+  background-color: var(--color-surface-strong);
+  color: var(--color-fg-faint);
+  border-color: transparent;
+}
+
+/* 引导内单色开关与分段控件激活态 */
+.ob-shell [role="switch"][aria-checked="true"] {
+  background-color: var(--color-fg);
+}
+
+.ob-shell [role="switch"] > span {
+  background-color: var(--color-bg);
+  box-shadow: none;
+}
+
+.ob-shell .ob-tabs [role="radio"][aria-checked="true"] {
+  background-color: var(--color-fg);
+  color: var(--color-bg);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+/* 精工键帽（8px 圆角 + 纯灰单色实体材质，按压翻转为高对比单色，遵循亮/暗色调） */
 .ob-keycap {
   --ob-key-top: var(--color-surface);
-  --ob-key-side: color-mix(in srgb, var(--color-fg) 22%, var(--color-bg));
-  --ob-key-active: var(--color-accent-control);
-  --ob-key-active-side: var(--color-accent-control-active);
+  --ob-key-side: color-mix(in srgb, var(--color-fg) 20%, var(--color-bg));
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-width: 90px;
-  height: 40px;
-  padding: 0 15px;
-  border-radius: var(--radius-sm);
+  gap: 7px;
+  min-width: 112px;
+  height: 44px;
+  padding: 0 18px;
+  border-radius: var(--radius-md);
   font-size: 13px;
   font-weight: 600;
+  font-family: var(--font-mono);
   letter-spacing: 0.01em;
   background: var(--ob-key-top);
   color: var(--color-fg);
@@ -41,41 +159,25 @@
   box-shadow: 0 3px 0 0 var(--ob-key-side);
   transform: translateY(0);
   transition:
-    transform 140ms ease,
-    box-shadow 140ms ease,
-    background 140ms ease,
-    color 140ms ease,
-    border-color 140ms ease;
+    transform 110ms ease,
+    box-shadow 110ms ease,
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
   user-select: none;
 }
 
 [data-ui-tone="dark"] .ob-keycap {
-  --ob-key-top: #1b1b1b;
-  --ob-key-side: #080808;
-  box-shadow: 0 3px 0 0 var(--ob-key-side);
-}
-
-.ob-keycap-sm {
-  min-width: auto;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: var(--radius-xs);
-  font-size: 12px;
-  box-shadow: 0 2px 0 0 var(--ob-key-side);
+  --ob-key-top: #1a1b20;
+  --ob-key-side: #050507;
 }
 
 .ob-keycap.is-pressed {
-  background: var(--ob-key-active);
-  color: var(--color-accent-control-contrast);
-  border-color: var(--ob-key-active);
-  box-shadow:
-    0 1px 0 0 var(--ob-key-active-side),
-    0 0 0 3px color-mix(in srgb, var(--color-accent) 18%, transparent);
-  transform: translateY(2px);
-}
-
-.ob-keycap-sm.is-pressed {
-  transform: translateY(1.5px);
+  background: var(--color-fg);
+  color: var(--color-bg);
+  border-color: var(--color-fg);
+  box-shadow: 0 0.5px 0 0 var(--ob-key-side);
+  transform: translateY(2.5px);
 }
 
 .ob-keycap-led {
@@ -83,23 +185,18 @@
   height: 6px;
   border-radius: 999px;
   background: var(--color-fg-faint);
-  transition: background 180ms ease, box-shadow 180ms ease;
+  transition: background-color 140ms ease;
 }
 
-.ob-keycap.is-lit .ob-keycap-led {
-  background: var(--color-ok);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--color-ok) 80%, transparent);
-}
-
+.ob-keycap.is-lit .ob-keycap-led,
 .ob-keycap.is-pressed .ob-keycap-led {
-  background: var(--color-accent-control-contrast);
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.85);
+  background: var(--color-ok);
 }
 
-/* 快捷键演示舞台里的清亮听写胶囊波形 */
+/* 快捷键演示舞台里的克制单色听写胶囊波形 */
 @keyframes ob-demo-wave {
   0%, 100% {
-    transform: scaleY(0.35);
+    transform: scaleY(0.32);
   }
   50% {
     transform: scaleY(1);
@@ -108,9 +205,9 @@
 
 .ob-demo-wave i {
   display: block;
-  width: 3px;
+  width: 2.5px;
   border-radius: 999px;
-  background: var(--color-accent);
+  background: var(--color-fg);
   animation: ob-demo-wave 680ms ease-in-out infinite;
 }
 
@@ -126,11 +223,11 @@
 .ob-demo-caret {
   display: inline-block;
   width: 1.5px;
-  height: 14px;
-  background: var(--color-accent);
+  height: 13px;
+  background: var(--color-fg);
   vertical-align: -2px;
   margin-left: 2px;
-  animation: ob-blink-caret 900ms step-end infinite;
+  animation: ob-blink-caret 950ms step-end infinite;
 }
 
 .ob-mic-bar {
@@ -138,6 +235,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .ob-shell .ob-step-pane.simple-view-enter-right,
+  .ob-shell .ob-step-pane.simple-view-exit-left,
+  .ob-shell .ob-step-pane.simple-view-enter-left,
+  .ob-shell .ob-step-pane.simple-view-exit-right {
+    animation-duration: 1ms !important;
+  }
   .ob-demo-wave i,
   .ob-demo-caret {
     animation: none !important;
