@@ -343,13 +343,13 @@ fn apply_monitor_health(app: &tauri::AppHandle, health: Result<(), String>) {
 
 pub(crate) fn resume_detection(app: &tauri::AppHandle) {
     reset_detection();
-    let enabled = app
+    let monitoring = app
         .state::<RuntimeState>()
         .mouse_gesture
         .lock()
-        .map(|settings| settings.enabled)
+        .map(|settings| settings.monitoring_enabled())
         .unwrap_or(false);
-    if enabled && MONITOR_STARTED.load(Ordering::Acquire) {
+    if monitoring && MONITOR_STARTED.load(Ordering::Acquire) {
         apply_monitor_health(app, platform::ensure_enabled());
     }
 }
@@ -432,11 +432,12 @@ fn run_recognizer(app: tauri::AppHandle, receiver: Receiver<MonitorEvent>) {
         .map(|settings| settings.clone())
         .unwrap_or_default();
     loop {
-        let enabled = settings.enabled && MONITOR_STARTED.load(Ordering::Acquire);
+        let monitoring =
+            settings.monitoring_enabled() && MONITOR_STARTED.load(Ordering::Acquire);
         // 关闭时只等配置通知；启用时等鼠标事件、实际停顿期限或监听健康检查。
         let Ok(sample) = wait_for_monitor_event(
             &receiver,
-            monitor_deadline(enabled, &recognizer, next_health_check),
+            monitor_deadline(monitoring, &recognizer, next_health_check),
         ) else {
             break;
         };
@@ -446,19 +447,23 @@ fn run_recognizer(app: tauri::AppHandle, receiver: Receiver<MonitorEvent>) {
             rapid_clicks.reset_all();
             reset_generation = requested_reset;
         }
-        if let Some(sample) = sample {
-            recognizer.push(sample);
-        }
         settings = app
             .state::<RuntimeState>()
             .mouse_gesture
             .lock()
             .map(|settings| settings.clone())
             .unwrap_or_default();
-        if !settings.enabled || !MONITOR_STARTED.load(Ordering::Acquire) {
+        if !settings.monitoring_enabled() || !MONITOR_STARTED.load(Ordering::Acquire) {
             recognizer.reset_all();
             rapid_clicks.reset_all();
             continue;
+        }
+        if settings.enabled {
+            if let Some(sample) = sample {
+                recognizer.push(sample);
+            }
+        } else {
+            recognizer.reset_all();
         }
         if Instant::now() >= next_health_check {
             next_health_check = Instant::now() + MONITOR_HEALTH_INTERVAL;
@@ -482,6 +487,9 @@ fn run_recognizer(app: tauri::AppHandle, receiver: Receiver<MonitorEvent>) {
         }
         if !settings.rapid_click_enabled {
             rapid_clicks.reset();
+        }
+        if !settings.enabled {
+            continue;
         }
         if BUTTON_DOWN.load(Ordering::Acquire) {
             recognizer.reset();
@@ -531,13 +539,13 @@ pub(crate) fn initialize(app: &tauri::AppHandle) -> Result<(), String> {
         let worker_app = app.clone();
         std::thread::spawn(move || run_recognizer(worker_app, receiver));
     }
-    let enabled = app
+    let monitoring = app
         .state::<RuntimeState>()
         .mouse_gesture
         .lock()
         .map_err(|_| "鼠标手势配置锁失败".to_string())?
-        .enabled;
-    if enabled {
+        .monitoring_enabled();
+    if monitoring {
         set_monitor_enabled(app, true)?;
     }
     Ok(())
@@ -594,7 +602,15 @@ pub(crate) fn set_mouse_gesture_settings(
     rapid_click_enabled: bool,
     rapid_click_count: u8,
 ) -> Result<MouseGestureSnapshot, String> {
-    set_monitor_enabled(&app, enabled)?;
+    let next = MouseGestureSettings {
+        enabled,
+        mode,
+        sensitivity: sensitivity.min(100),
+        rapid_click_enabled,
+        rapid_click_count,
+    }
+    .normalized();
+    set_monitor_enabled(&app, next.monitoring_enabled())?;
     let state = app.state::<RuntimeState>();
     let previous = state
         .mouse_gesture
@@ -606,21 +622,14 @@ pub(crate) fn set_mouse_gesture_settings(
             .mouse_gesture
             .lock()
             .map_err(|_| "鼠标手势配置锁失败".to_string())?;
-        *settings = MouseGestureSettings {
-            enabled,
-            mode,
-            sensitivity: sensitivity.min(100),
-            rapid_click_enabled,
-            rapid_click_count,
-        }
-        .normalized();
+        *settings = next;
     }
     notify_monitor_changed();
     if let Err(error) = crate::persistence::save_persisted_state(&app, &state) {
         if let Ok(mut settings) = state.mouse_gesture.lock() {
             *settings = previous.clone();
         }
-        let _ = set_monitor_enabled(&app, previous.enabled);
+        let _ = set_monitor_enabled(&app, previous.monitoring_enabled());
         return Err(error);
     }
     crate::application::contract::next_revision(&state.snapshot_revision);
@@ -1513,5 +1522,20 @@ mod tests {
             ),
             Some((75, 90)),
         );
+    }
+
+    #[test]
+    fn rapid_click_defaults_off_and_enables_monitoring_independently_of_shake() {
+        let mut settings = MouseGestureSettings::default();
+        assert!(!settings.enabled);
+        assert!(!settings.rapid_click_enabled);
+        assert!(!settings.monitoring_enabled());
+
+        settings.rapid_click_enabled = true;
+        assert!(settings.monitoring_enabled());
+
+        settings.rapid_click_enabled = false;
+        settings.enabled = true;
+        assert!(settings.monitoring_enabled());
     }
 }

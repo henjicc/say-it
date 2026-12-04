@@ -197,7 +197,7 @@ pub(crate) struct MouseGestureSettings {
     pub(crate) mode: MouseGestureMode,
     #[serde(default = "default_mouse_gesture_sensitivity")]
     pub(crate) sensitivity: u8,
-    #[serde(default = "default_mouse_rapid_click_enabled")]
+    #[serde(default)]
     pub(crate) rapid_click_enabled: bool,
     #[serde(default = "default_mouse_rapid_click_count")]
     pub(crate) rapid_click_count: u8,
@@ -205,10 +205,6 @@ pub(crate) struct MouseGestureSettings {
 
 fn default_mouse_gesture_sensitivity() -> u8 {
     DEFAULT_MOUSE_GESTURE_SENSITIVITY
-}
-
-fn default_mouse_rapid_click_enabled() -> bool {
-    true
 }
 
 fn default_mouse_rapid_click_count() -> u8 {
@@ -221,13 +217,17 @@ impl Default for MouseGestureSettings {
             enabled: false,
             mode: MouseGestureMode::Confirm,
             sensitivity: DEFAULT_MOUSE_GESTURE_SENSITIVITY,
-            rapid_click_enabled: true,
+            rapid_click_enabled: false,
             rapid_click_count: DEFAULT_MOUSE_RAPID_CLICK_COUNT,
         }
     }
 }
 
 impl MouseGestureSettings {
+    pub(crate) fn monitoring_enabled(&self) -> bool {
+        self.enabled || self.rapid_click_enabled
+    }
+
     pub(crate) fn normalized(mut self) -> Self {
         self.sensitivity = self.sensitivity.min(100);
         self.rapid_click_count = self

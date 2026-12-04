@@ -203,7 +203,7 @@ function ReadinessGroup() {
   const asrModel = useDictPrefs((s) => s.prefs.asrModel);
   const modelIssue = useAsrUsageIssue(asrModel, DICTATION_SCENES);
   const orbEnabled = useFloatingOrbStore((state) => state.settings.enabled);
-  const gestureEnabled = useMouseGestureStore((state) => state.settings.enabled);
+  const gestureEnabled = useMouseGestureStore((state) => state.settings.enabled || state.settings.rapidClickEnabled);
   const hasOtherTrigger = orbEnabled || gestureEnabled;
   const failed = Boolean(error) && !setupStatus;
   const pending = setupStatus
@@ -295,38 +295,63 @@ export function OrbSection({ page = false }: { page?: boolean }) {
   );
 }
 
+const RAPID_CLICK_COUNTS = [3, 4, 5, 6, 7, 8, 9, 10] as const;
+
+export function RapidClickRow({ message }: { message?: React.ReactNode } = {}) {
+  const mouseGesture = useMouseGestureStore((state) => state.settings);
+  const updateMouseGesture = useMouseGestureStore((state) => state.update);
+
+  return (
+    <Row
+      label="左键快速连击"
+      hint="在任意位置连续快速点击鼠标左键，立即在光标旁唤出悬浮球或直接开始说话。"
+      message={message}
+    >
+      {mouseGesture.rapidClickEnabled && (
+        <Select
+          className="w-28"
+          aria-label="连击次数"
+          value={String(mouseGesture.rapidClickCount)}
+          onChange={(event) => void updateMouseGesture({ rapidClickCount: Number(event.target.value) }).catch(() => undefined)}
+        >
+          {RAPID_CLICK_COUNTS.map((count) => <option key={count} value={String(count)}>{`连击 ${count} 次`}</option>)}
+        </Select>
+      )}
+      <Switch
+        checked={mouseGesture.rapidClickEnabled}
+        onChange={(rapidClickEnabled) => void updateMouseGesture({ rapidClickEnabled }).catch(() => undefined)}
+        label="左键快速连击"
+      />
+    </Row>
+  );
+}
+
 /** page：作为单独一页时，顶部放功能示意，分组不加标题。 */
 export function GestureSection({ page = false }: { page?: boolean }) {
   const mouseGesture = useMouseGestureStore((state) => state.settings);
   const mouseGestureError = useMouseGestureStore((state) => state.error);
+  const errorOnRapidClick = useMouseGestureStore((state) => state.errorTarget === "rapidClick");
   const updateMouseGesture = useMouseGestureStore((state) => state.update);
+  const gestureErrorMessage = mouseGestureError && (
+    <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>
+  );
 
   return (
     <Group title={page ? undefined : "鼠标手势"}>
       {page && <FeatureDemo kind={mouseGesture.mode === "direct" ? "shakeDirect" : "shake"} />}
       <Row
-        label="启用鼠标手势"
-        message={mouseGestureError && <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>}
+        label="晃动鼠标唤出"
+        hint="快速左右晃动鼠标，立即在光标旁唤出悬浮球或直接开始说话。"
+        message={!errorOnRapidClick ? gestureErrorMessage : undefined}
       >
         <Switch
           checked={mouseGesture.enabled}
           onChange={(enabled) => void updateMouseGesture({ enabled }).catch(() => undefined)}
-          label="启用鼠标手势"
+          label="晃动鼠标唤出"
         />
       </Row>
       <Reveal open={mouseGesture.enabled}>
         <SubRows>
-          <Row label="晃动后">
-            <Select
-              className={ROW_CONTROL_W}
-              aria-label="晃动后"
-              value={mouseGesture.mode}
-              onChange={(event) => void updateMouseGesture({ mode: event.target.value as "confirm" | "direct" }).catch(() => undefined)}
-            >
-              <option value="confirm">显示悬浮球，点击后开始</option>
-              <option value="direct">直接开始或停止</option>
-            </Select>
-          </Row>
           <SliderRow
             label="晃动灵敏度"
             hint="数值越低越不容易误触发。"
@@ -338,22 +363,21 @@ export function GestureSection({ page = false }: { page?: boolean }) {
             format={(value) => `${value}%`}
             onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
           />
-          <Row label="左键快速连击">
-            {mouseGesture.rapidClickEnabled && (
-              <Select
-                className="w-32"
-                aria-label="连击次数"
-                value={String(mouseGesture.rapidClickCount)}
-                onChange={(event) => void updateMouseGesture({ rapidClickCount: Number(event.target.value) }).catch(() => undefined)}
-              >
-                {[3, 4, 5, 6, 7, 8, 9, 10].map((count) => <option key={count} value={String(count)}>{`连击 ${count} 次`}</option>)}
-              </Select>
-            )}
-            <Switch
-              checked={mouseGesture.rapidClickEnabled}
-              onChange={(rapidClickEnabled) => void updateMouseGesture({ rapidClickEnabled }).catch(() => undefined)}
-              label="启用左键快速连击"
-            />
+        </SubRows>
+      </Reveal>
+      <RapidClickRow message={errorOnRapidClick ? gestureErrorMessage : undefined} />
+      <Reveal open={mouseGesture.enabled || mouseGesture.rapidClickEnabled}>
+        <SubRows>
+          <Row label="唤出后">
+            <Select
+              className={ROW_CONTROL_W}
+              aria-label="唤出后"
+              value={mouseGesture.mode}
+              onChange={(event) => void updateMouseGesture({ mode: event.target.value as "confirm" | "direct" }).catch(() => undefined)}
+            >
+              <option value="confirm">显示悬浮球，点击后开始</option>
+              <option value="direct">直接开始或停止</option>
+            </Select>
           </Row>
         </SubRows>
       </Reveal>

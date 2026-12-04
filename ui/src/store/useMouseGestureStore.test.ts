@@ -13,7 +13,7 @@ const defaults = {
   enabled: false,
   mode: "confirm" as const,
   sensitivity: 50,
-  rapidClickEnabled: true,
+  rapidClickEnabled: false,
   rapidClickCount: 4,
   available: false,
   error: null,
@@ -22,7 +22,7 @@ const defaults = {
 describe("mouse gesture store", () => {
   beforeEach(() => {
     cmd.mockReset();
-    useMouseGestureStore.setState({ settings: defaults, busy: false, error: "" });
+    useMouseGestureStore.setState({ settings: defaults, busy: false, error: "", errorTarget: "shake" });
   });
 
   it("hydrates the persisted snapshot", () => {
@@ -30,7 +30,7 @@ describe("mouse gesture store", () => {
       enabled: true,
       mode: "direct",
       sensitivity: 75,
-      rapidClickEnabled: false,
+      rapidClickEnabled: true,
       rapidClickCount: 4,
       available: true,
       error: null,
@@ -39,7 +39,7 @@ describe("mouse gesture store", () => {
       enabled: true,
       mode: "direct",
       sensitivity: 75,
-      rapidClickEnabled: false,
+      rapidClickEnabled: true,
       rapidClickCount: 4,
     });
   });
@@ -57,6 +57,7 @@ describe("mouse gesture store", () => {
     await useMouseGestureStore.getState().update({
       enabled: true,
       sensitivity: 140,
+      rapidClickEnabled: true,
       rapidClickCount: 99,
     });
     expect(cmd).toHaveBeenCalledWith("set_mouse_gesture_settings", {
@@ -65,6 +66,16 @@ describe("mouse gesture store", () => {
       sensitivity: 100,
       rapidClickEnabled: true,
       rapidClickCount: 10,
+    });
+  });
+
+  it("attributes failure to rapidClick when enabling rapid click fails from both-off state", async () => {
+    cmd.mockRejectedValueOnce("permission denied");
+    await expect(useMouseGestureStore.getState().update({ rapidClickEnabled: true })).rejects.toBe("permission denied");
+    expect(useMouseGestureStore.getState()).toMatchObject({
+      settings: defaults,
+      error: "permission denied",
+      errorTarget: "rapidClick",
     });
   });
 });
