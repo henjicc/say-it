@@ -162,10 +162,10 @@ fn spawn_http_response(content_type: &str, body: Vec<u8>) -> (String, thread::Jo
 #[test]
 fn loads_exact_sdk_bundle_and_discovers_only_requested_capabilities() {
     let manifest: Value = serde_json::from_str(AI_SDK_BUNDLE_MANIFEST).unwrap();
-    assert_eq!(manifest["sdk"]["version"], "0.21.0");
+    assert_eq!(manifest["sdk"]["version"], "0.22.0");
     assert_eq!(
         manifest["sdk"]["integrity"],
-        "sha512-xflleX0ONXp0SOYdBLXsFI6HT4lOlYUPUBjU8zozIavOrP1q1Xt5h9NqZlIOWscLPqOYkpMyNbTmsB0JKRsP8A=="
+        "sha512-OF0iy4kz7/qSspArhV/3rr40sobRbdqQeksiGV8SxpnMAOIc8FnP1cY9CtNE54Mtfk6L/pFcxg/571fQj5OTHg=="
     );
     assert!(manifest["bundles"]["capabilities"]["bytes"]
         .as_u64()
@@ -239,7 +239,7 @@ export default () => ({
     let result = runtime
         .call("invoke", &json!({}), Duration::from_secs(3))
         .unwrap();
-    assert_eq!(result["version"], "0.21.0");
+    assert_eq!(result["version"], "0.22.0");
     assert_eq!(result["namespace"], "@henjicc/ai-sdk");
     assert_eq!(result["count"], 45);
     assert_eq!(

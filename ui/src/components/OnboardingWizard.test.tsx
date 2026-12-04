@@ -320,7 +320,10 @@ describe("OnboardingWizard", () => {
     next();
     expect(screen.queryByText(/硅基流动/)).toBeNull();
     expect(screen.queryByText(/搭配本地免费识别/)).toBeNull();
-    expect(screen.getByRole("radio", { name: /DeepSeek/ })).toBeTruthy();
+    const deepseekCard = screen.getByRole("radio", { name: /DeepSeek/ });
+    expect(deepseekCard).toBeTruthy();
+    expect(deepseekCard.querySelector('[data-provider-icon="deepseek"]')).toBeTruthy();
+    expect(screen.getByRole("radio", { name: /阿里云百炼/ }).querySelector('[data-provider-icon="bailian"]')).toBeTruthy();
     const nextBtn = screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement;
     expect(nextBtn.disabled).toBe(true);
     expect(screen.getByText("填好密钥即可继续")).toBeTruthy();

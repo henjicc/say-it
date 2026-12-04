@@ -83,8 +83,9 @@ describe("ProviderPanel", () => {
 
   it("一处展示密钥、识别、翻译与大模型，开关写入显示设置", async () => {
     profiles = [bailian({ model: "qwen3.8-max", models: [llmModel("qwen3.8-max", "remote"), llmModel("qwen3.8-flash", "remote"), llmModel("qwen-long", "remote")] })];
-    render(<ProviderPanel profile={profiles[0]} />);
+    const { container } = render(<ProviderPanel profile={profiles[0]} />);
 
+    expect(container.querySelector('[data-provider-icon="bailian"]')).toBeInTheDocument();
     expect(screen.getByLabelText("API Key")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "获取密钥：API Key" })).toHaveAttribute("href", expect.stringContaining("bailian.console.aliyun.com"));
     expect(screen.getByRole("switch", { name: "在用途中显示 Qwen3.8 Max" })).toHaveAttribute("aria-checked", "true");
@@ -208,7 +209,9 @@ describe("AddProviderModal", () => {
 
     fireEvent.click(within(dialog).getByRole("combobox"));
     expect(screen.queryByRole("option", { name: /百炼|Groq/ })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("option", { name: "DeepSeek" }));
+    const deepseekOption = screen.getByRole("option", { name: "DeepSeek" });
+    expect(deepseekOption.querySelector('[data-provider-icon="deepseek"]')).toBeInTheDocument();
+    fireEvent.click(deepseekOption);
 
     const add = within(dialog).getByRole("button", { name: "添加" });
     expect(add).toBeDisabled();

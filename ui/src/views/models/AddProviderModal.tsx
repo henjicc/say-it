@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/Button";
 import { Field } from "@/components/ui/Field";
 import { Input, Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
+import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { SecretInput } from "@/components/ui/SecretInput";
 import { recommendedLlmModels } from "@/features/models/recommendedLlmModels";
 import { LLM_PROVIDER_PRESETS as PRESETS } from "@/features/models/llmPresets";
@@ -63,7 +64,11 @@ export function AddProviderModal({ open, onClose, onAdded }: {
     >
       <div className="flex flex-col gap-4">
         <Field label="服务">
-          <Select value={adapter} onChange={(event) => { setAdapter(event.target.value); setEndpoint(""); setError(""); }}>
+          <Select
+            value={adapter}
+            renderOptionIcon={(value) => <ProviderIcon provider={{ adapter: value }} className="h-4 w-4" />}
+            onChange={(event) => { setAdapter(event.target.value); setEndpoint(""); setError(""); }}
+          >
             {PRESETS.map((item) => <option key={item.adapter} value={item.adapter}>{item.name}</option>)}
           </Select>
         </Field>

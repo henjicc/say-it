@@ -150,6 +150,8 @@ export interface SelectProps
   /** 打开时在选项上方显示搜索框，按 label/value 过滤，选项较多时（如字体、设备列表）适用。 */
   searchable?: boolean;
   searchPlaceholder?: string;
+  /** 为触发器与下拉选项前缀渲染图标。 */
+  renderOptionIcon?: (value: string) => React.ReactNode;
   size?: ControlSize;
 }
 
@@ -168,6 +170,7 @@ export function Select({
   id,
   searchable,
   searchPlaceholder = "搜索…",
+  renderOptionIcon,
   size = "md",
   ...props
 }: SelectProps) {
@@ -372,7 +375,10 @@ export function Select({
         onKeyDown={handleListKeyDown}
         {...props}
       >
-        <span className="min-w-0 truncate">{selectedOption?.label || "请选择"}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          {selectedOption && renderOptionIcon?.(selectedOption.value)}
+          <span className="min-w-0 truncate">{selectedOption?.label || "请选择"}</span>
+        </span>
         <ChevronDownIcon open={open} />
       </button>
 
@@ -444,7 +450,10 @@ export function Select({
                     option.disabled && "cursor-not-allowed opacity-40",
                   )}
                 >
-                  <span className="min-w-0 truncate">{option.label}</span>
+                  <span className="flex min-w-0 items-center gap-2">
+                    {renderOptionIcon?.(option.value)}
+                    <span className="min-w-0 truncate">{option.label}</span>
+                  </span>
                   {selected && <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden />}
                 </button>
               );

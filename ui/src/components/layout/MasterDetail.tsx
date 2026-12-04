@@ -292,7 +292,7 @@ export function NodeList<K extends string>({
                     : "border-transparent text-[var(--color-fg-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]",
                 )}
               >
-                <span aria-hidden className={cn("h-[15px] w-[15px] flex-none [&>svg]:h-full [&>svg]:w-full", selected ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-subtle)]")}>
+                <span aria-hidden className={cn("inline-flex h-[15px] w-[15px] flex-none items-center justify-center [&>svg]:h-full [&>svg]:w-full", selected ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-subtle)]")}>
                   {item.icon}
                 </span>
                 <span className="min-w-0 flex-1 truncate text-[13px]">{item.label}</span>

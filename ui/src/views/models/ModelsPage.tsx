@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Cloud, GitCompareArrows, HardDrive, Plus, Puzzle, SlidersHorizontal } from "lucide-react";
+import { GitCompareArrows, HardDrive, Plus, Puzzle, SlidersHorizontal } from "lucide-react";
 import { InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
 import { IconButton } from "@/components/ui/IconButton";
+import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { useSearchHitHighlight } from "@/features/settings/SettingsSearch";
 import { isManagedProvider, providerReady } from "@/features/models/providerModels";
 import { LOCAL_SOURCE_KEY, orderModelSources, useProviderOrderStore } from "@/features/models/providerOrder";
@@ -46,7 +47,7 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
       item: {
         key: `provider:${profile.id}` as ModelsSectionKey,
         label: profile.displayName,
-        icon: <Cloud {...iconProps} />,
+        icon: <ProviderIcon provider={profile} className="h-full w-full" />,
         status: providerReady(profile)
           ? { tone: "ok" as const, label: "已配置" }
           : { tone: "unset" as const, label: "未配置" },
