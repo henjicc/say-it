@@ -96,6 +96,18 @@ export function SmartTextPanel() {
           </Button>
         </Row>
         <Row
+          label="热词与全局上下文"
+          hint="管理人名、专业术语和个人背景模板，提升语音识别与智能处理准确率。"
+        >
+          <Button
+            size="sm"
+            variant="text"
+            onClick={() => useUiStore.setState({ view: "lexicon", lexiconSection: "hotwords" })}
+          >
+            前往词库
+          </Button>
+        </Row>
+        <Row
           label="本地规则"
           controlId="smart-text-local-rules"
           hint="在智能处理之后执行自定义替换与正则规则，两者可同时开启作确定性兜底。"

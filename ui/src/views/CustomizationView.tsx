@@ -1,12 +1,13 @@
 import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
 import { useEffect, useMemo, useState } from "react";
 import { notify } from "@/store/useToastStore";
-import { Download, Plus, Trash2 } from "lucide-react";
+import { Download, Plus, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
 import { Input, NumberInput, Select, Textarea } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
+import { Tabs } from "@/components/ui/Tabs";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { cn } from "@/lib/cn";
 import { useProviderStore } from "@/store/useProviderStore";
@@ -436,6 +437,112 @@ export function HotwordsModal({
       </Modal>
       <ClearCloudConfirmModal ctrl={ctrl} />
     </>
+  );
+}
+
+/** 简洁模式「个性设定」双 Tab 弹窗：去权重数字、去模板占位符，一站管理常用词与个人背景。 */
+export function PersonaModal({
+  open,
+  onClose,
+  initialTab = "words",
+}: {
+  open: boolean;
+  onClose: () => void;
+  initialTab?: "words" | "background";
+}) {
+  const ctrl = useHotwordsController();
+  const patch = useCustomizationStore((state) => state.patch);
+  const [tab, setTab] = useState<"words" | "background">(initialTab);
+  useEffect(() => {
+    if (open) setTab(initialTab);
+  }, [initialTab, open]);
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="个性设定"
+      padded={false}
+      className="h-[66vh] max-h-[560px] max-w-[540px]"
+      bodyClassName="flex flex-col overflow-hidden"
+      footer={
+        <Button size="sm" variant="primary" onClick={onClose}>
+          完成
+        </Button>
+      }
+    >
+      <div className="shrink-0 border-b border-[var(--color-line)] px-5 py-3">
+        <Tabs<"words" | "background">
+          variant="view"
+          ariaLabel="个性设定分页"
+          tabs={[
+            { key: "words", label: "常用词" },
+            { key: "background", label: "个人背景" },
+          ]}
+          active={tab}
+          onChange={setTab}
+          className="w-full grid grid-cols-2"
+        />
+      </div>
+
+      {tab === "words" ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
+          <HotwordsAddBar ctrl={ctrl} />
+          {ctrl.prefs.hotwords.length === 0 ? (
+            <p className="py-8 text-center text-xs text-[var(--color-fg-subtle)]">
+              还没有常用词，输入容易听错的人名、品牌名或术语后回车即可添加。
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {ctrl.prefs.hotwords.map((item, index) => (
+                <span
+                  key={`${item.text}-${index}`}
+                  className="inline-flex max-w-full items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-fg)]"
+                >
+                  <span className="truncate">{item.text}</span>
+                  <button
+                    type="button"
+                    aria-label={`删除 ${item.text}`}
+                    onClick={() => ctrl.removeHotword(index)}
+                    className="grid h-4 w-4 flex-none cursor-pointer place-items-center rounded-[var(--radius-xs)] text-[var(--color-fg-faint)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
+                  >
+                    <X className="h-3 w-3" strokeWidth={1.75} aria-hidden />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <p className="mt-auto pt-2 text-xs text-[var(--color-fg-subtle)]">
+            自动用于语音识别与润色纠错；如需调整权重或云端词表，可在专业模式「词库」管理。
+          </p>
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-4">
+          <p className="text-xs leading-relaxed text-[var(--color-fg-muted)]">
+            用一两句话介绍你的职业、常用工具或表达习惯，润色模型会更准确地理解同音词与专业语境。
+          </p>
+          <Textarea
+            rows={7}
+            spellCheck={false}
+            aria-label="个人背景"
+            maxLength={MAX_CONTEXT_CHARS}
+            placeholder="例如：我做桌面软件开发和视频剪辑，平时经常聊 Rust、React、达芬奇，输出希望简洁直接。"
+            value={ctrl.prefs.contextTemplate}
+            onChange={(event) => {
+              void patch({ contextTemplate: event.target.value }).catch((error) =>
+                notify(`保存个人背景失败：${String(error)}`, "err"),
+              );
+            }}
+          />
+          <div className="flex items-center justify-between text-xs text-[var(--color-fg-subtle)]">
+            <span>留空则不使用背景说明</span>
+            <span className="tabular-nums">
+              {ctrl.prefs.contextTemplate.length} / {MAX_CONTEXT_CHARS}
+            </span>
+          </div>
+        </div>
+      )}
+    </Modal>
   );
 }
 

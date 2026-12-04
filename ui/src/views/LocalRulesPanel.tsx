@@ -9,6 +9,7 @@ import { Group } from "@/components/ui/Group";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Checkbox } from "@/components/ui/Checkbox";
 import { Modal } from "@/components/ui/Modal";
+import { Switch } from "@/components/ui/Switch";
 import { cn } from "@/lib/cn";
 import { useDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
 import { validateRule, type LocalRule } from "@/features/dictation/localRulesEngine";
@@ -372,23 +373,44 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
 export function LocalRulesModal({
   open,
   onClose,
+  title = "本地规则",
+  showToggle = false,
 }: {
   open: boolean;
   onClose: () => void;
+  title?: string;
+  showToggle?: boolean;
 }) {
+  const enabled = useDictPrefs((s) => s.prefs.localRulesEnabled);
+  const patch = useDictPrefs((s) => s.patch);
+
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title="本地规则"
+      title={title}
       className="h-[78vh] max-h-[680px] max-w-2xl"
       footer={
-        <Button size="sm" variant="primary" onClick={onClose}>
-          完成
-        </Button>
+        <>
+          {showToggle && (
+            <label className="mr-auto flex cursor-pointer items-center gap-2 text-xs text-[var(--color-fg-muted)]">
+              <Switch
+                checked={enabled}
+                onChange={(value) => void patch({ localRulesEnabled: value })}
+                label={`启用${title}`}
+              />
+              <span>{enabled ? "已开启" : "已关闭"}</span>
+            </label>
+          )}
+          <Button size="sm" variant="primary" onClick={onClose}>
+            完成
+          </Button>
+        </>
       }
     >
-      <LocalRulesPanel embedded />
+      <div className={cn("transition-opacity", showToggle && !enabled && "pointer-events-none opacity-45")}>
+        <LocalRulesPanel embedded />
+      </div>
     </Modal>
   );
 }
