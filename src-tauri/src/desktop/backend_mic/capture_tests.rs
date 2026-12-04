@@ -12,14 +12,16 @@ fn microphone_device_lifecycle_profile() {
     let state = RuntimeState::default();
     let mut rounds = Vec::new();
     for cycle in 0..12 {
+        let lease = state.audio_session.acquire(AudioOwner::Dictation).unwrap();
         let started = std::time::Instant::now();
-        let response = start_backend_mic_inner(None, &state).unwrap();
+        let response = start_backend_mic_inner(None, &state, &lease).unwrap();
         let start_ms = started.elapsed().as_secs_f64() * 1000.0;
         assert!(!response.reused);
         // 没有识别接收者，采集回调只计算电平，既不缓存音频也不执行网络操作。
         std::thread::sleep(std::time::Duration::from_millis(100));
         let stopped = std::time::Instant::now();
-        release_backend_mic_inner(&state).unwrap();
+        release_backend_mic_inner(&state, &lease).unwrap();
+        let _ = state.audio_session.release(&lease);
         let stop_ms = stopped.elapsed().as_secs_f64() * 1000.0;
         std::thread::sleep(std::time::Duration::from_millis(300));
         let mic = state.backend_mic.lock().unwrap();
@@ -330,10 +332,12 @@ fn concurrent_starts_open_a_single_capture_stream() {
         Ok("1")
     );
     let state = Arc::new(RuntimeState::default());
+    let lease = state.audio_session.acquire(AudioOwner::Dictation).unwrap();
     let starts: Vec<_> = (0..4)
         .map(|_| {
             let state = state.clone();
-            std::thread::spawn(move || start_backend_mic_inner(None, &state).unwrap())
+            let lease = lease.clone();
+            std::thread::spawn(move || start_backend_mic_inner(None, &state, &lease).unwrap())
         })
         .collect();
     for start in starts {
@@ -351,7 +355,8 @@ fn concurrent_starts_open_a_single_capture_stream() {
     }
     let per_second = samples as f64 / started.elapsed().as_secs_f64();
     let sample_rate = state.backend_mic.lock().unwrap().sample_rate as f64;
-    release_backend_mic_inner(&state).unwrap();
+    release_backend_mic_inner(&state, &lease).unwrap();
+    let _ = state.audio_session.release(&lease);
     assert!(
         per_second < sample_rate * 1.2,
         "每秒 {per_second} 个采样，设备采样率 {sample_rate}"

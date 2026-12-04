@@ -687,8 +687,8 @@ async fn start(app: AppHandle) -> Result<(), String> {
     let lease = state.audio_session.acquire(AudioOwner::Subtitles)?;
     state.audio_session.attach(&lease, "subtitles")?;
     let audio = match source {
-        SourceKind::Mic => start_backend_mic_inner(device, &state),
-        SourceKind::System => start_backend_system_audio_inner(device, &state),
+        SourceKind::Mic => start_backend_mic_inner(device, &state, &lease),
+        SourceKind::System => start_backend_system_audio_inner(device, &state, &lease),
     };
     let audio = match audio {
         Ok(value) => value,
@@ -772,15 +772,15 @@ fn cleanup_start_failure(state: &RuntimeState, source: SourceKind) {
     if let Some(id) = asr {
         let _ = stop_asr_stream_inner(&id, state);
     }
-    match source {
-        SourceKind::Mic => {
-            let _ = release_backend_mic_inner(state);
-        }
-        SourceKind::System => {
-            let _ = release_backend_system_audio_inner(state);
-        }
-    }
     if let Some(lease) = lease {
+        match source {
+            SourceKind::Mic => {
+                let _ = release_backend_mic_inner(state, &lease);
+            }
+            SourceKind::System => {
+                let _ = release_backend_system_audio_inner(state, &lease);
+            }
+        }
         let _ = state.audio_session.release(&lease);
     }
     if let Ok(mut session) = state.subtitle_runtime.session.lock() {
@@ -820,19 +820,17 @@ async fn stop_locked(app: AppHandle) -> Result<(), String> {
     if let Some(id) = asr {
         let _ = stop_asr_stream_inner(&id, &state);
     }
-    if lease.is_some() {
+    if let Some(lease) = lease {
         match source {
             SourceKind::Mic => {
-                let _ = pause_backend_mic_inner(&state);
-                let _ = release_backend_mic_inner(&state);
+                let _ = pause_backend_mic_inner(&state, &lease);
+                let _ = release_backend_mic_inner(&state, &lease);
             }
             SourceKind::System => {
-                let _ = pause_backend_system_audio_inner(&state);
-                let _ = release_backend_system_audio_inner(&state);
+                let _ = pause_backend_system_audio_inner(&state, &lease);
+                let _ = release_backend_system_audio_inner(&state, &lease);
             }
         }
-    }
-    if let Some(lease) = lease {
         let _ = state.audio_session.release(&lease);
     }
     {
