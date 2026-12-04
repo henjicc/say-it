@@ -306,13 +306,14 @@ pub(crate) async fn audio_lab_start(
         .audio_session
         .acquire(crate::application::audio_session::AudioOwner::AudioLab)?;
     match state.audio_lab_lease.lock() {
-        Ok(mut current) => *current = Some(lease),
+        Ok(mut current) => *current = Some(lease.clone()),
         Err(_) => {
             let _ = state.audio_session.release(&lease);
             return Err("音频会话锁失败".into());
         }
     }
-    let started = match crate::desktop::backend_mic::start_backend_mic_inner(device_name, &state) {
+    let started =
+        match crate::desktop::backend_mic::start_backend_mic_inner(device_name, &state, &lease) {
         Ok(started) => started,
         Err(error) => {
             // 还没 begin，上一次录好的素材不该被这次失败连累。
@@ -367,8 +368,7 @@ pub(crate) async fn audio_lab_start(
             let _operation =
                 tauri::async_runtime::block_on(state.audio_lab_runtime.operation.lock());
             if state.audio_lab_runtime.fail_for(epoch, error) {
-                let _ = crate::desktop::backend_mic::release_backend_mic_inner(&state);
-                if let Err(error) = release_audio_lab_lease(&state) {
+                if let Err(error) = release_audio_lab_device_and_lease(&state, false) {
                     eprintln!("[audio-lab] 释放音频会话失败：{error}");
                 }
                 publish(&app);
@@ -384,22 +384,31 @@ fn cleanup_start_failure(state: &crate::state::RuntimeState, discard_session: bo
     if discard_session {
         state.audio_lab_runtime.abort();
     }
-    let _ = crate::desktop::backend_mic::release_backend_mic_inner(state);
-    if let Err(error) = release_audio_lab_lease(state) {
+    if let Err(error) = release_audio_lab_device_and_lease(state, false) {
         eprintln!("[audio-lab] 释放音频会话失败：{error}");
     }
 }
 
-fn release_audio_lab_lease(state: &crate::state::RuntimeState) -> Result<(), String> {
-    if let Some(lease) = state
+fn release_audio_lab_device_and_lease(
+    state: &crate::state::RuntimeState,
+    pause_first: bool,
+) -> Result<(), String> {
+    let Some(lease) = state
         .audio_lab_lease
         .lock()
         .map_err(|_| "音频会话锁失败")?
         .take()
-    {
-        state.audio_session.release(&lease)?;
-    }
-    Ok(())
+    else {
+        return Ok(());
+    };
+    let paused = if pause_first {
+        crate::desktop::backend_mic::pause_backend_mic_inner(state, &lease)
+    } else {
+        Ok(())
+    };
+    let released = crate::desktop::backend_mic::release_backend_mic_inner(state, &lease);
+    let lease_released = state.audio_session.release(&lease);
+    paused.and(released).and(lease_released)
 }
 
 #[tauri::command]
@@ -412,11 +421,9 @@ pub(crate) async fn audio_lab_stop(
     }
     // 先停止设备并关闭发送端，消费方排空尾包后才能把 recording 改为 false。
     let epoch = state.audio_lab_runtime.request_stop()?;
-    let paused = crate::desktop::backend_mic::pause_backend_mic_inner(&state);
-    let released = crate::desktop::backend_mic::release_backend_mic_inner(&state);
-    let lease_released = release_audio_lab_lease(&state);
+    let device_released = release_audio_lab_device_and_lease(&state, true);
     let drained = state.audio_lab_runtime.drain_capture().await;
-    if let Err(error) = paused.and(released).and(lease_released).and(drained) {
+    if let Err(error) = device_released.and(drained) {
         state.audio_lab_runtime.fail_for(epoch, error.clone());
         return Err(error);
     }

@@ -29,7 +29,9 @@ export function SettingsComparePanel() {
 
   useEffect(() => {
     return () => {
-      void hardAbortCompare();
+      if (useCompareStore.getState().phase !== "idle") {
+        void hardAbortCompare();
+      }
     };
   }, []);
 

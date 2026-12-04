@@ -1,3 +1,4 @@
+use crate::application::audio_session::{AudioLease, AudioOwner};
 use crate::desktop::backend_mic::{
     flush_backend_mic_buffer, interleaved_to_mono_f32_from_f32, interleaved_to_mono_f32_from_i16,
     interleaved_to_mono_f32_from_u16, push_backend_mic_samples, report_backend_mic_capture_error,
@@ -90,17 +91,47 @@ pub(crate) fn start_backend_system_audio(
     device_name: Option<String>,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<BackendMicStartResponse, String> {
-    start_backend_system_audio_inner(device_name, &state)
+    let lease = {
+        let mut current = state
+            .legacy_audio_lease
+            .lock()
+            .map_err(|_| "音频会话锁失败")?;
+        if !current
+            .as_ref()
+            .is_some_and(|lease| state.audio_session.holds(lease))
+        {
+            *current = Some(state.audio_session.acquire(AudioOwner::Legacy)?);
+        }
+        current
+            .clone()
+            .ok_or_else(|| "音频会话租约缺失".to_string())?
+    };
+    match start_backend_system_audio_inner(device_name, &state, &lease) {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            let _ = state.audio_session.release(&lease);
+            if let Ok(mut current) = state.legacy_audio_lease.lock() {
+                if current.as_ref() == Some(&lease) {
+                    *current = None;
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn start_backend_system_audio_inner(
     device_name: Option<String>,
     state: &RuntimeState,
+    lease: &AudioLease,
 ) -> Result<BackendMicStartResponse, String> {
     let _lifecycle = state
         .backend_system_audio_lifecycle
         .lock()
         .map_err(|_| "系统音频启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Err("音频会话租约已过期".into());
+    }
     let requested = device_name.and_then(|s| {
         let trimmed = s.trim().to_string();
         if trimmed.is_empty() {
@@ -424,7 +455,17 @@ pub(crate) fn attach_backend_system_audio_raw_inner(
     Ok((response, rx))
 }
 
-pub(crate) fn pause_backend_system_audio_inner(state: &RuntimeState) -> Result<(), String> {
+pub(crate) fn pause_backend_system_audio_inner(
+    state: &RuntimeState,
+    lease: &AudioLease,
+) -> Result<(), String> {
+    let _lifecycle = state
+        .backend_system_audio_lifecycle
+        .lock()
+        .map_err(|_| "系统音频启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Ok(());
+    }
     let worker = {
         let guard = state
             .backend_system_audio
@@ -457,14 +498,30 @@ pub(crate) fn pause_backend_system_audio_inner(state: &RuntimeState) -> Result<(
 pub(crate) fn release_backend_system_audio(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<(), String> {
-    release_backend_system_audio_inner(&state)
+    let lease = state
+        .legacy_audio_lease
+        .lock()
+        .map_err(|_| "音频会话锁失败")?
+        .take();
+    let Some(lease) = lease.filter(|lease| state.audio_session.holds(lease)) else {
+        return Ok(());
+    };
+    release_backend_system_audio_inner(&state, &lease)?;
+    let _ = state.audio_session.release(&lease);
+    Ok(())
 }
 
-pub(crate) fn release_backend_system_audio_inner(state: &RuntimeState) -> Result<(), String> {
+pub(crate) fn release_backend_system_audio_inner(
+    state: &RuntimeState,
+    lease: &AudioLease,
+) -> Result<(), String> {
     let _lifecycle = state
         .backend_system_audio_lifecycle
         .lock()
         .map_err(|_| "系统音频启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Ok(());
+    }
     let worker = {
         let mut guard = state
             .backend_system_audio
@@ -560,5 +617,40 @@ mod tests {
             !command.contains("guard.worker = Some(worker_tx);"),
             "不得在起线程之后再无条件覆写 worker 句柄"
         );
+    }
+
+    #[test]
+    fn stale_lease_cannot_pause_or_release_active_system_audio() {
+        use super::*;
+
+        let state = RuntimeState::default();
+        let stale = state.audio_session.acquire(AudioOwner::Legacy).unwrap();
+        let active = state.audio_session.acquire(AudioOwner::Subtitles).unwrap();
+
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        {
+            let mut audio = state.backend_system_audio.lock().unwrap();
+            audio.worker = Some(worker_tx);
+            audio.sample_rate = 48_000;
+        }
+
+        pause_backend_system_audio_inner(&state, &stale).unwrap();
+        release_backend_system_audio_inner(&state, &stale).unwrap();
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(state.backend_system_audio.lock().unwrap().worker.is_some());
+
+        let responder = std::thread::spawn(move || {
+            if let Ok(BackendMicCommand::Stop { reply }) = worker_rx.recv() {
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
+            }
+        });
+        release_backend_system_audio_inner(&state, &active).unwrap();
+        responder.join().unwrap();
+        assert!(state.backend_system_audio.lock().unwrap().worker.is_none());
     }
 }

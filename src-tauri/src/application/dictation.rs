@@ -9,7 +9,8 @@ use crate::commands::dictation::{
 use crate::commands::transcription::{transcription_cancel_inner, transcription_start_with_recording};
 use crate::desktop::{
     attach_backend_mic_raw_inner, attach_backend_mic_to_asr_inner, pause_backend_mic_inner,
-    prepare_dictation_indicator, release_backend_mic_inner, start_backend_mic_inner,
+    prepare_dictation_indicator, release_backend_mic_if_idle, release_backend_mic_inner,
+    start_backend_mic_inner,
 };
 use crate::prelude::*;
 use crate::providers::alibabacloud::TranscriptionParams;
@@ -1263,7 +1264,7 @@ async fn start_session(
     crate::desktop::native_test::end();
     let lease = state.audio_session.acquire(AudioOwner::Dictation)?;
     state.audio_session.attach(&lease, "dictation")?;
-    let mic = match start_backend_mic_inner(prefs.mic_device(), &state) {
+    let mic = match start_backend_mic_inner(prefs.mic_device(), &state, &lease) {
         Ok(mic) => mic,
         Err(error) => {
             let _ = state.audio_session.release(&lease);
@@ -1438,8 +1439,8 @@ fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
             s.active_app_context.take();
             s.lease.take()
         });
-    let _ = release_backend_mic_inner(state);
     if let Some(lease) = lease {
+        let _ = release_backend_mic_inner(state, &lease);
         let _ = state.audio_session.release(&lease);
     }
 }
@@ -1944,7 +1945,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
-    let (epoch, mode, session_id, prefs, raw_done, audio_generation, inline_follow_up, cursor_capsule, trigger, inline_demo, mid_speech) = {
+    let (epoch, mode, session_id, prefs, raw_done, lease, inline_follow_up, cursor_capsule, trigger, inline_demo, mid_speech) = {
         let mut s = state
             .dictation_runtime
             .session
@@ -1985,7 +1986,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
             s.asr_session_id.clone(),
             s.prefs.clone(),
             s.raw_done.take(),
-            s.lease.as_ref().map(|v| v.generation).unwrap_or(0),
+            s.lease.clone(),
             s.assistant_request
                 .as_ref()
                 .is_some_and(|request| request.follow_up),
@@ -1995,11 +1996,14 @@ async fn stop(app: AppHandle) -> Result<(), String> {
             mid_speech,
         )
     };
+    let audio_generation = lease.as_ref().map(|v| v.generation).unwrap_or(0);
     // 人常常在最后一个字的尾音还没落下时就按停止；这时再多录一小段，免得尾字被截掉。
     if mid_speech {
         sleep(STOP_TAIL_CAPTURE).await;
     }
-    pause_backend_mic_inner(&state)?;
+    if let Some(lease) = lease.as_ref() {
+        pause_backend_mic_inner(&state, lease)?;
+    }
     let recording = if mode == Some(DictationMode::File) {
         let result = drain_file_recording(raw_done).await;
         match result {
@@ -2021,7 +2025,9 @@ async fn stop(app: AppHandle) -> Result<(), String> {
         freeze_recorded_duration(&mut session);
     }
     if prefs.keep_alive_ms == 0 {
-        let _ = release_backend_mic_inner(&state);
+        if let Some(lease) = lease.as_ref() {
+            let _ = release_backend_mic_inner(&state, lease);
+        }
     } else {
         schedule_release(app.clone(), epoch, audio_generation, prefs.keep_alive_ms);
     }
@@ -2253,16 +2259,16 @@ async fn cancel_session(
         cancellation.cancel();
     }
     drop(active_app_context);
-    let _ = pause_backend_mic_inner(&state);
-    let _ = release_backend_mic_inner(&state);
+    if let Some(lease) = lease {
+        let _ = pause_backend_mic_inner(&state, &lease);
+        let _ = release_backend_mic_inner(&state, &lease);
+        let _ = state.audio_session.release(&lease);
+    }
     if let Some(id) = asr {
         let _ = stop_asr_stream_inner(&id, &state);
     }
     if let Some(id) = file_job {
         let _ = transcription_cancel_inner(&app, &state, &id);
-    }
-    if let Some(lease) = lease {
-        let _ = state.audio_session.release(&lease);
     }
     remove_temp(temp_path);
     hotkey::set_dictation_active(false);
@@ -3954,6 +3960,7 @@ async fn fail_internal(
     }
     drop(active_app_context);
     if let Some(lease) = lease {
+        let _ = release_backend_mic_inner(&state, &lease);
         let _ = state.audio_session.release(&lease);
     }
     remove_temp(temp_path);
@@ -3963,7 +3970,6 @@ async fn fail_internal(
     if let Some(id) = file_job {
         let _ = transcription_cancel_inner(&app, &state, &id);
     }
-    let _ = release_backend_mic_inner(&state);
     if let Some(entry) = history {
         match crate::application::history::record_or_update(&app, history_id.as_deref(), entry) {
             Ok(id) => {
@@ -4134,10 +4140,9 @@ fn schedule_release(app: AppHandle, epoch: u64, generation: u64, delay: u64) {
                         DictationPhase::Recording | DictationPhase::WaitingForVoice
                     )
             })
-            .unwrap_or(false)
-            && state.audio_session.can_release_device(generation);
+            .unwrap_or(false);
         if should {
-            let _ = release_backend_mic_inner(&state);
+            let _ = release_backend_mic_if_idle(&state, generation);
         }
     });
 }

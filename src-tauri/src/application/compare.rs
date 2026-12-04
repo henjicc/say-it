@@ -405,12 +405,12 @@ pub(crate) async fn compare_start(
 /// 用户此后再点「开始对比」只会得到「模型对比正在运行」，只能重启应用。
 fn abort_start(app: &tauri::AppHandle, state: &RuntimeState, error: String) -> String {
     let (sessions, lease) = state.compare_runtime.abort(&error);
-    let _ = release_backend_mic_inner(state);
+    if let Some(lease) = lease {
+        let _ = release_backend_mic_inner(state, &lease);
+        let _ = state.audio_session.release(&lease);
+    }
     for (session_id, _) in sessions {
         let _ = stop_asr_stream_inner(&session_id, state);
-    }
-    if let Some(lease) = lease {
-        let _ = state.audio_session.release(&lease);
     }
     publish(app);
     error
@@ -562,14 +562,14 @@ fn start_recording(
     // 一直挂在「模型对比」名下。
     let started = (|| -> Result<_, String> {
         state.audio_session.attach(&lease, "comparison")?;
-        let mic = start_backend_mic_inner(device_name, state)?;
+        let mic = start_backend_mic_inner(device_name, state, &lease)?;
         let (_, receiver) = attach_backend_mic_raw_inner(state, crate::state::AsrPreroll::Disabled)?;
         Ok((mic, receiver))
     })();
     let (mic, mut receiver) = match started {
         Ok(value) => value,
         Err(error) => {
-            let _ = release_backend_mic_inner(state);
+            let _ = release_backend_mic_inner(state, &lease);
             let _ = state.audio_session.release(&lease);
             return Err(error);
         }
@@ -579,14 +579,14 @@ fn start_recording(
         let mut compare = match state.compare_runtime.inner.lock() {
             Ok(compare) => compare,
             Err(_) => {
-                let _ = release_backend_mic_inner(state);
+                let _ = release_backend_mic_inner(state, &lease);
                 let _ = state.audio_session.release(&lease);
                 return Err("模型对比状态锁失败".into());
             }
         };
         if state.compare_runtime.epoch.load(Ordering::Acquire) != epoch {
             drop(compare);
-            let _ = release_backend_mic_inner(state);
+            let _ = release_backend_mic_inner(state, &lease);
             let _ = state.audio_session.release(&lease);
             return Err("模型对比已取消".into());
         }
@@ -682,12 +682,12 @@ fn fail_recording_capture(app: &tauri::AppHandle, epoch: u64, error: String) {
         }
         (std::mem::take(&mut compare.sessions), compare.lease.take())
     };
-    let _ = release_backend_mic_inner(&state);
+    if let Some(lease) = lease {
+        let _ = release_backend_mic_inner(&state, &lease);
+        let _ = state.audio_session.release(&lease);
+    }
     for (session_id, _) in sessions {
         let _ = stop_asr_stream_inner(&session_id, &state);
-    }
-    if let Some(lease) = lease {
-        let _ = state.audio_session.release(&lease);
     }
     publish(app);
 }
@@ -699,8 +699,17 @@ pub(crate) async fn compare_stop(app: tauri::AppHandle) -> Result<CompareSnapsho
     let epoch = state.compare_runtime.epoch.load(Ordering::Acquire);
     let snapshot = state.compare_runtime.snapshot();
     if snapshot.phase == "recording" {
-        pause_backend_mic_inner(&state)?;
-        release_backend_mic_inner(&state)?;
+        let lease = state
+            .compare_runtime
+            .inner
+            .lock()
+            .map_err(|_| "模型对比状态锁失败")?
+            .lease
+            .clone();
+        if let Some(lease) = lease.as_ref() {
+            pause_backend_mic_inner(&state, lease)?;
+            release_backend_mic_inner(&state, lease)?;
+        }
         let recording_drain = state
             .compare_runtime
             .inner
@@ -795,13 +804,23 @@ async fn drain_recording(
 #[tauri::command]
 pub(crate) fn compare_cancel(app: tauri::AppHandle) -> Result<CompareSnapshot, String> {
     let state = app.state::<RuntimeState>();
-    state.compare_runtime.epoch.fetch_add(1, Ordering::AcqRel);
-    let (sessions, jobs) = {
+    let (sessions, jobs, lease) = {
         let mut compare = state
             .compare_runtime
             .inner
             .lock()
             .map_err(|_| "模型对比状态锁失败")?;
+        let idle = matches!(compare.phase.as_str(), "" | "idle")
+            && compare.sessions.is_empty()
+            && compare.jobs.is_empty()
+            && compare.lease.is_none()
+            && compare.recording_drain.is_none()
+            && !compare.preparing_file;
+        if idle {
+            drop(compare);
+            return Ok(state.compare_runtime.snapshot());
+        }
+        state.compare_runtime.epoch.fetch_add(1, Ordering::AcqRel);
         compare.phase = "idle".into();
         compare.recording_drain = None;
         compare.release_recording_buffer();
@@ -809,10 +828,14 @@ pub(crate) fn compare_cancel(app: tauri::AppHandle) -> Result<CompareSnapshot, S
         (
             std::mem::take(&mut compare.sessions),
             std::mem::take(&mut compare.jobs),
+            compare.lease.take(),
         )
     };
-    let _ = pause_backend_mic_inner(&state);
-    let _ = release_backend_mic_inner(&state);
+    if let Some(lease) = lease {
+        let _ = pause_backend_mic_inner(&state, &lease);
+        let _ = release_backend_mic_inner(&state, &lease);
+        let _ = state.audio_session.release(&lease);
+    }
     for (id, index) in sessions {
         let _ = stop_asr_stream_inner(&id, &state);
         state
@@ -825,7 +848,6 @@ pub(crate) fn compare_cancel(app: tauri::AppHandle) -> Result<CompareSnapshot, S
             .compare_runtime
             .update_cell(index, "error", None, Some("已取消".into()));
     }
-    release_lease(&state);
     publish(&app);
     Ok(state.compare_runtime.snapshot())
 }
@@ -1046,13 +1068,6 @@ fn write_wav(samples: &[f32], sample_rate: u32) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| "临时文件路径无效".into())
-}
-fn release_lease(state: &RuntimeState) {
-    if let Ok(mut compare) = state.compare_runtime.inner.lock() {
-        if let Some(lease) = compare.lease.take() {
-            let _ = state.audio_session.release(&lease);
-        }
-    }
 }
 fn settle(state: &RuntimeState) {
     if let Ok(mut compare) = state.compare_runtime.inner.lock() {

@@ -1,3 +1,4 @@
+use crate::application::audio_session::{AudioLease, AudioOwner};
 use crate::prelude::*;
 use crate::state::*;
 
@@ -288,22 +289,20 @@ pub(crate) fn start_backend_mic(
             .as_ref()
             .is_some_and(|lease| state.audio_session.holds(lease))
         {
-            *current = Some(
-                state
-                    .audio_session
-                    .acquire(crate::application::audio_session::AudioOwner::Legacy)?,
-            );
+            *current = Some(state.audio_session.acquire(AudioOwner::Legacy)?);
         }
-        current.clone()
+        current
+            .clone()
+            .ok_or_else(|| "音频会话租约缺失".to_string())?
     };
-    match start_backend_mic_inner(device_name, &state) {
+    match start_backend_mic_inner(device_name, &state, &lease) {
         Ok(response) => Ok(response),
         Err(error) => {
-            if let Some(lease) = lease {
-                let _ = state.audio_session.release(&lease);
-            }
+            let _ = state.audio_session.release(&lease);
             if let Ok(mut current) = state.legacy_audio_lease.lock() {
-                *current = None;
+                if current.as_ref() == Some(&lease) {
+                    *current = None;
+                }
             }
             Err(error)
         }
@@ -341,6 +340,7 @@ fn prepare_backend_mic_input(
 pub(crate) fn start_backend_mic_inner(
     device_name: Option<String>,
     state: &RuntimeState,
+    lease: &AudioLease,
 ) -> Result<BackendMicStartResponse, String> {
     // 没有授权时 CoreAudio 不报错，只送静音，必须在打开设备前查清。首次会等用户在系统
     // 授权框里作答，所以放在启停锁之外，等待期间其他会话照常停止和释放麦克风。
@@ -350,6 +350,9 @@ pub(crate) fn start_backend_mic_inner(
         .backend_mic_lifecycle
         .lock()
         .map_err(|_| "麦克风启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Err("音频会话租约已过期".into());
+    }
     let requested = device_name.and_then(|s| {
         let trimmed = s.trim().to_string();
         if trimmed.is_empty() {
@@ -653,7 +656,17 @@ pub(crate) fn attach_backend_mic_to_asr_inner(
         .map_err(|_| "后端麦克风绑定超时".to_string())?
 }
 
-pub(crate) fn pause_backend_mic_inner(state: &RuntimeState) -> Result<(), String> {
+pub(crate) fn pause_backend_mic_inner(
+    state: &RuntimeState,
+    lease: &AudioLease,
+) -> Result<(), String> {
+    let _lifecycle = state
+        .backend_mic_lifecycle
+        .lock()
+        .map_err(|_| "麦克风启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Ok(());
+    }
     let worker = {
         let guard = state
             .backend_mic
@@ -694,16 +707,42 @@ pub(crate) fn release_backend_mic(state: tauri::State<'_, RuntimeState>) -> Resu
     let Some(lease) = lease.filter(|lease| state.audio_session.holds(lease)) else {
         return Ok(());
     };
-    release_backend_mic_inner(&state)?;
+    release_backend_mic_inner(&state, &lease)?;
     let _ = state.audio_session.release(&lease);
     Ok(())
 }
 
-pub(crate) fn release_backend_mic_inner(state: &RuntimeState) -> Result<(), String> {
+pub(crate) fn release_backend_mic_inner(
+    state: &RuntimeState,
+    lease: &AudioLease,
+) -> Result<(), String> {
     let _lifecycle = state
         .backend_mic_lifecycle
         .lock()
         .map_err(|_| "麦克风启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Ok(());
+    }
+    release_backend_mic_locked(state)
+}
+
+/// 延迟保活到期后释放闲置麦克风：在启停锁内原子确认协调器仍处于同一代空闲状态，
+/// 防止与刚启动的新会话发生竞态误停。
+pub(crate) fn release_backend_mic_if_idle(
+    state: &RuntimeState,
+    generation: u64,
+) -> Result<(), String> {
+    let _lifecycle = state
+        .backend_mic_lifecycle
+        .lock()
+        .map_err(|_| "麦克风启停锁失败")?;
+    if !state.audio_session.can_release_device(generation) {
+        return Ok(());
+    }
+    release_backend_mic_locked(state)
+}
+
+fn release_backend_mic_locked(state: &RuntimeState) -> Result<(), String> {
     let worker = {
         let mut guard = state
             .backend_mic
@@ -1009,6 +1048,103 @@ mod tests {
 
         // 释放预览句柄后，后台线程可立即退出。
         mic.lock().unwrap().processed_preview = None;
+    }
+
+    #[test]
+    fn stale_lease_cannot_pause_or_release_active_microphone() {
+        let state = RuntimeState::default();
+        let stale = state.audio_session.acquire(AudioOwner::Legacy).unwrap();
+        let active = state.audio_session.acquire(AudioOwner::Dictation).unwrap();
+
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        let (raw_tx, _raw_rx) = RawAudioReceiver::channel();
+        {
+            let mut mic = state.backend_mic.lock().unwrap();
+            mic.worker = Some(worker_tx);
+            mic.sample_rate = 48_000;
+            mic.raw_txs.push(BackendMicRawSubscriber {
+                tx: raw_tx,
+                preroll: AsrPreroll::Enabled,
+            });
+        }
+
+        // 过期租约无权暂停或释放当前由听写持有的麦克风。
+        pause_backend_mic_inner(&state, &stale).unwrap();
+        release_backend_mic_inner(&state, &stale).unwrap();
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        {
+            let mic = state.backend_mic.lock().unwrap();
+            assert!(mic.worker.is_some());
+            assert_eq!(mic.raw_txs.len(), 1);
+            assert_eq!(mic.sample_rate, 48_000);
+        }
+
+        // 有效租约可正常暂停并释放设备。
+        let responder = std::thread::spawn(move || {
+            for _ in 0..2 {
+                match worker_rx.recv().unwrap() {
+                    BackendMicCommand::Pause { reply } => {
+                        let _ = reply.send(Ok(0));
+                    }
+                    BackendMicCommand::Stop { reply } => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(());
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        pause_backend_mic_inner(&state, &active).unwrap();
+        release_backend_mic_inner(&state, &active).unwrap();
+        responder.join().unwrap();
+        let mic = state.backend_mic.lock().unwrap();
+        assert!(mic.worker.is_none());
+        assert!(mic.raw_txs.is_empty());
+    }
+
+    #[test]
+    fn idle_release_does_not_stop_a_newer_session() {
+        let state = RuntimeState::default();
+        let previous = state.audio_session.acquire(AudioOwner::Dictation).unwrap();
+        state.audio_session.release(&previous).unwrap();
+        let newer = state.audio_session.acquire(AudioOwner::Dictation).unwrap();
+
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        let (raw_tx, _raw_rx) = RawAudioReceiver::channel();
+        {
+            let mut mic = state.backend_mic.lock().unwrap();
+            mic.worker = Some(worker_tx);
+            mic.raw_txs.push(BackendMicRawSubscriber {
+                tx: raw_tx,
+                preroll: AsrPreroll::Disabled,
+            });
+        }
+
+        // 新会话已开始，旧会话的延迟释放不得触碰设备。
+        release_backend_mic_if_idle(&state, previous.generation).unwrap();
+        assert!(matches!(
+            worker_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(state.backend_mic.lock().unwrap().worker.is_some());
+
+        // 新会话归还租约后，同代空闲释放才会真正停掉 worker。
+        state.audio_session.release(&newer).unwrap();
+        let responder = std::thread::spawn(move || {
+            if let Ok(BackendMicCommand::Stop { reply }) = worker_rx.recv() {
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
+            }
+        });
+        release_backend_mic_if_idle(&state, newer.generation).unwrap();
+        responder.join().unwrap();
+        assert!(state.backend_mic.lock().unwrap().worker.is_none());
     }
 }
 

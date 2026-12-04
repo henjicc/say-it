@@ -1,3 +1,4 @@
+use crate::application::audio_session::{AudioLease, AudioOwner};
 use crate::desktop::backend_mic::{flush_backend_mic_buffer, push_backend_mic_samples};
 use crate::prelude::*;
 use crate::state::*;
@@ -76,17 +77,47 @@ pub(crate) fn start_backend_system_audio(
     device_name: Option<String>,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<BackendMicStartResponse, String> {
-    start_backend_system_audio_inner(device_name, &state)
+    let lease = {
+        let mut current = state
+            .legacy_audio_lease
+            .lock()
+            .map_err(|_| "音频会话锁失败")?;
+        if !current
+            .as_ref()
+            .is_some_and(|lease| state.audio_session.holds(lease))
+        {
+            *current = Some(state.audio_session.acquire(AudioOwner::Legacy)?);
+        }
+        current
+            .clone()
+            .ok_or_else(|| "音频会话租约缺失".to_string())?
+    };
+    match start_backend_system_audio_inner(device_name, &state, &lease) {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            let _ = state.audio_session.release(&lease);
+            if let Ok(mut current) = state.legacy_audio_lease.lock() {
+                if current.as_ref() == Some(&lease) {
+                    *current = None;
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn start_backend_system_audio_inner(
     _device_name: Option<String>,
     state: &RuntimeState,
+    lease: &AudioLease,
 ) -> Result<BackendMicStartResponse, String> {
     let _lifecycle = state
         .backend_system_audio_lifecycle
         .lock()
         .map_err(|_| "系统音频启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Err("音频会话租约已过期".into());
+    }
     {
         let guard = state
             .backend_system_audio
@@ -289,7 +320,17 @@ pub(crate) fn attach_backend_system_audio_raw_inner(
     Ok((response, rx))
 }
 
-pub(crate) fn pause_backend_system_audio_inner(state: &RuntimeState) -> Result<(), String> {
+pub(crate) fn pause_backend_system_audio_inner(
+    state: &RuntimeState,
+    lease: &AudioLease,
+) -> Result<(), String> {
+    let _lifecycle = state
+        .backend_system_audio_lifecycle
+        .lock()
+        .map_err(|_| "系统音频启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Ok(());
+    }
     let worker = state
         .backend_system_audio
         .lock()
@@ -312,14 +353,30 @@ pub(crate) fn pause_backend_system_audio_inner(state: &RuntimeState) -> Result<(
 pub(crate) fn release_backend_system_audio(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<(), String> {
-    release_backend_system_audio_inner(&state)
+    let lease = state
+        .legacy_audio_lease
+        .lock()
+        .map_err(|_| "音频会话锁失败")?
+        .take();
+    let Some(lease) = lease.filter(|lease| state.audio_session.holds(lease)) else {
+        return Ok(());
+    };
+    release_backend_system_audio_inner(&state, &lease)?;
+    let _ = state.audio_session.release(&lease);
+    Ok(())
 }
 
-pub(crate) fn release_backend_system_audio_inner(state: &RuntimeState) -> Result<(), String> {
+pub(crate) fn release_backend_system_audio_inner(
+    state: &RuntimeState,
+    lease: &AudioLease,
+) -> Result<(), String> {
     let _lifecycle = state
         .backend_system_audio_lifecycle
         .lock()
         .map_err(|_| "系统音频启停锁失败")?;
+    if !state.audio_session.holds(lease) {
+        return Ok(());
+    }
     let worker = state
         .backend_system_audio
         .lock()

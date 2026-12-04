@@ -220,7 +220,7 @@ pub(crate) async fn meeting_start(
     let recording = match start_capture(&state, lease.clone(), &dir) {
         Ok(recording) => recording,
         Err(error) => {
-            release_devices(&state);
+            release_devices(&state, &lease);
             let _ = state.audio_session.release(&lease);
             return Err(error);
         }
@@ -274,8 +274,8 @@ fn start_capture(state: &RuntimeState, lease: AudioLease, dir: &Path) -> Result<
         .as_millis() as u64;
     let stem = format!("meeting-{started_at_ms}");
     let mic_device = crate::application::dictation::preferred_mic_device(state)?;
-    let mic = start_backend_mic_inner(mic_device, state)?;
-    let system = start_backend_system_audio_inner(None, state)
+    let mic = start_backend_mic_inner(mic_device, state, &lease)?;
+    let system = start_backend_system_audio_inner(None, state, &lease)
         .map_err(|error| format!("无法录制电脑播放的声音：{error}"))?;
     // 重采样器和分轨文件都先建好，失败就当场报错，不会显示「录制中」却什么也没录。
     let mut prepared = Vec::new();
@@ -359,11 +359,11 @@ fn spawn_track(
     drained
 }
 
-fn release_devices(state: &RuntimeState) {
-    let _ = pause_backend_mic_inner(state);
-    let _ = release_backend_mic_inner(state);
-    let _ = pause_backend_system_audio_inner(state);
-    let _ = release_backend_system_audio_inner(state);
+fn release_devices(state: &RuntimeState, lease: &AudioLease) {
+    let _ = pause_backend_mic_inner(state, lease);
+    let _ = release_backend_mic_inner(state, lease);
+    let _ = pause_backend_system_audio_inner(state, lease);
+    let _ = release_backend_system_audio_inner(state, lease);
 }
 
 #[tauri::command]
@@ -404,7 +404,7 @@ async fn save_and_transcribe(
     recording: Recording,
 ) -> Result<MeetingRecordingFile, String> {
     // 释放设备后发送端关闭，各路写完尾包才退出。
-    release_devices(state);
+    release_devices(state, &recording.lease);
     for drain in recording.drains {
         let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
     }
