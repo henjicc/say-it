@@ -283,7 +283,7 @@ function LocalPlanSection({
                   {plan.disabled ? (
                     <span className="text-[var(--color-fg-faint)]">需 ≥ 6 GB 显存</span>
                   ) : (
-                    <div className="inline-flex rounded-[7px] border border-[var(--color-line-strong)] bg-[var(--color-track)] p-[2px]">
+                    <div className="inline-flex rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]">
                       {(["0.6b", "1.7b"] as const).map((tier) => {
                         const active = asrTier === tier;
                         return (
@@ -295,10 +295,10 @@ function LocalPlanSection({
                               onAsrTier(tier);
                             }}
                             className={cn(
-                              "cursor-pointer rounded-[5px] px-2.5 py-0.5 transition-colors",
+                              "cursor-pointer rounded-[5px] border px-2.5 py-0.5 transition-colors",
                               active
-                                ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
-                                : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
                             )}
                           >
                             {LOCAL_FULL_ASR_TIERS[tier].label}
@@ -386,7 +386,7 @@ function HybridPlanSection({
         <div
           role="radiogroup"
           aria-label="组合搭配方式"
-          className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line-strong)] bg-[var(--color-track)] p-[2px] text-xs"
+          className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs"
         >
           <button
             type="button"
@@ -396,11 +396,11 @@ function HybridPlanSection({
             title={localPolishBlocked ? localPolishVramHint(hardware) : undefined}
             onClick={() => onHybridDirection("onlineAsrLocalPolish")}
             className={cn(
-              "h-full rounded-[5px] px-3 transition-colors",
+              "h-full rounded-[5px] border px-3 transition-colors",
               localPolishBlocked ? "cursor-not-allowed opacity-45" : "cursor-pointer",
               isOnlineAsr
-                ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
-                : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
             )}
           >
             在线识别 + 本地润色
@@ -411,10 +411,10 @@ function HybridPlanSection({
             aria-checked={!isOnlineAsr}
             onClick={() => onHybridDirection("localAsrOnlinePolish")}
             className={cn(
-              "h-full cursor-pointer rounded-[5px] px-3 transition-colors",
+              "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
               !isOnlineAsr
-                ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
-                : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
             )}
           >
             本地识别 + 在线润色

@@ -141,7 +141,7 @@ export function PermissionStep({
     <div className={cn(permissions.needed ? "space-y-4" : "space-y-6")} aria-label="权限与目录准备">
       <div className="space-y-2 pt-1 text-center">
         <div className="mb-1 flex justify-center">
-          <AppMark size="lg" tone="mono" />
+          <AppMark size="lg" />
         </div>
         <h1 className="text-[25px] leading-tight font-semibold tracking-tight text-[var(--color-fg)]">
           你好，欢迎使用说吧！
@@ -199,7 +199,7 @@ export function PermissionStep({
               <span role="alert" className="text-xs text-[var(--color-err)]">
                 麦克风权限已被拒绝{mic.error && `：${mic.error}`}
               </span>
-              <Button size="sm" variant="primary" className="ob-btn-primary" onClick={mic.openSettings}>
+              <Button size="sm" variant="primary" onClick={mic.openSettings}>
                 打开系统设置
               </Button>
             </div>
@@ -212,7 +212,7 @@ export function PermissionStep({
                     return (
                       <span
                         key={index}
-                        className="ob-mic-bar w-[3px] rounded-full bg-[var(--color-fg)]"
+                        className="ob-mic-bar w-[3px] rounded-full bg-[var(--color-accent)]"
                         style={{ height: `${pct}%` }}
                       />
                     );
@@ -258,7 +258,7 @@ export function PermissionStep({
                 type="button"
                 disabled={!dataRoot}
                 onClick={onOpenDirPicker}
-                className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-fg)] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+                className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-accent-text)] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
               >
                 更改
               </button>
@@ -299,7 +299,7 @@ export function PermissionStep({
                       variant={item.required ? "primary" : "ghost"}
                       disabled={item.disabled}
                       onClick={item.onAction}
-                      className={cn("h-7 px-3 text-xs", item.required && "ob-btn-primary")}
+                      className="h-7 px-3 text-xs"
                     >
                       {item.actionLabel}
                     </Button>

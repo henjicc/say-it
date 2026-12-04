@@ -1,20 +1,17 @@
-/** 品牌标记：图形取自 src-tauri/icons/source/icon-small.svg，默认底板跟随用户强调色，引导页支持单色反白。 */
-export function AppMark({ size = "sm", tone = "accent" }: { size?: "sm" | "lg"; tone?: "accent" | "mono" }) {
+/** 品牌标记：图形取自 src-tauri/icons/source/icon-small.svg，底板跟随用户强调色。 */
+export function AppMark({ size = "sm" }: { size?: "sm" | "lg" }) {
   const large = size === "lg";
-  const palette = tone === "mono"
-    ? "bg-[var(--color-fg)] text-[var(--color-bg)]"
-    : "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]";
   return (
     <span
       role="img"
       aria-label="说吧！"
       className={
         large
-          ? `inline-flex h-10 w-10 flex-none items-center justify-center overflow-hidden rounded-[8px] ${palette}`
-          : `block h-4 w-4 flex-none overflow-hidden rounded-[4px] ${palette}`
+          ? "block h-9 w-9 flex-none overflow-hidden rounded-[8px] bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
+          : "block h-4 w-4 flex-none overflow-hidden rounded-[4px] bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
       }
     >
-      <svg className={large ? "h-6 w-6" : "h-full w-full"} viewBox="0 0 1024 1024" fill="currentColor" aria-hidden>
+      <svg className="h-full w-full" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden>
         <path
           opacity="0.55"
           d="M189.8 416L189.8 416C209.7 416 224.5 434.3 220.4 453.8L192.9 583.2C189.8 597.7 177 608 162.2 608L162.2 608C142.3 608 127.5 589.7 131.6 570.2L159.1 440.8C162.2 426.3 175 416 189.8 416Z"
