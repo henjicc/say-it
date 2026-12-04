@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/Button";
-import { Group, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
+import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
 import { Select } from "@/components/ui/Input";
 import { Switch } from "@/components/ui/Switch";
@@ -257,36 +257,40 @@ export function OrbSection({ page = false }: { page?: boolean }) {
           label="启用悬浮球"
         />
       </Row>
-      {page && floatingOrb.enabled && <SubRows>
-      <SliderRow
-        label="大小"
-        min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
-        max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
-        step={1}
-        defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.sizePercent}
-        inputScale={0.1}
-        value={floatingOrb.sizePercent}
-        format={(value) => `${(value / 10).toFixed(1)}%`}
-        onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
-      />
-      <SliderRow
-        label="不透明度"
-        min={FLOATING_ORB_OPACITY_RANGE.min}
-        max={FLOATING_ORB_OPACITY_RANGE.max}
-        step={1}
-        defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.opacity}
-        value={floatingOrb.opacity}
-        format={(value) => `${value}%`}
-        onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
-      />
-      <Row label="自动回车" hint="识别完成后自动发送，悬浮球上不再显示回车图标。">
-        <Switch
-          checked={floatingOrb.autoEnter}
-          onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
-          label="自动回车"
-        />
-      </Row>
-      </SubRows>}
+      {page && (
+        <Reveal open={floatingOrb.enabled}>
+          <SubRows>
+            <SliderRow
+              label="大小"
+              min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
+              max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
+              step={1}
+              defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.sizePercent}
+              inputScale={0.1}
+              value={floatingOrb.sizePercent}
+              format={(value) => `${(value / 10).toFixed(1)}%`}
+              onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
+            />
+            <SliderRow
+              label="不透明度"
+              min={FLOATING_ORB_OPACITY_RANGE.min}
+              max={FLOATING_ORB_OPACITY_RANGE.max}
+              step={1}
+              defaultValue={DEFAULT_FLOATING_ORB_APPEARANCE.opacity}
+              value={floatingOrb.opacity}
+              format={(value) => `${value}%`}
+              onChange={(opacity) => void updateFloatingOrbAppearance({ opacity }).catch(() => undefined)}
+            />
+            <Row label="自动回车" hint="识别完成后自动发送，悬浮球上不再显示回车图标。">
+              <Switch
+                checked={floatingOrb.autoEnter}
+                onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
+                label="自动回车"
+              />
+            </Row>
+          </SubRows>
+        </Reveal>
+      )}
     </Group>
   );
 }
@@ -310,47 +314,49 @@ export function GestureSection({ page = false }: { page?: boolean }) {
           label="启用鼠标手势"
         />
       </Row>
-      {mouseGesture.enabled && <SubRows>
-      <Row label="晃动后">
-        <Select
-          className={ROW_CONTROL_W}
-          aria-label="晃动后"
-          value={mouseGesture.mode}
-          onChange={(event) => void updateMouseGesture({ mode: event.target.value as "confirm" | "direct" }).catch(() => undefined)}
-        >
-          <option value="confirm">显示悬浮球，点击后开始</option>
-          <option value="direct">直接开始或停止</option>
-        </Select>
-      </Row>
-      <SliderRow
-        label="晃动灵敏度"
-        hint="数值越低越不容易误触发。"
-        min={0}
-        max={100}
-        step={5}
-        defaultValue={50}
-        value={mouseGesture.sensitivity}
-        format={(value) => `${value}%`}
-        onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
-      />
-      <Row label="左键快速连击">
-        {mouseGesture.rapidClickEnabled && (
-          <Select
-            className="w-32"
-            aria-label="连击次数"
-            value={String(mouseGesture.rapidClickCount)}
-            onChange={(event) => void updateMouseGesture({ rapidClickCount: Number(event.target.value) }).catch(() => undefined)}
-          >
-            {[3, 4, 5, 6, 7, 8, 9, 10].map((count) => <option key={count} value={String(count)}>{`连击 ${count} 次`}</option>)}
-          </Select>
-        )}
-        <Switch
-          checked={mouseGesture.rapidClickEnabled}
-          onChange={(rapidClickEnabled) => void updateMouseGesture({ rapidClickEnabled }).catch(() => undefined)}
-          label="启用左键快速连击"
-        />
-      </Row>
-      </SubRows>}
+      <Reveal open={mouseGesture.enabled}>
+        <SubRows>
+          <Row label="晃动后">
+            <Select
+              className={ROW_CONTROL_W}
+              aria-label="晃动后"
+              value={mouseGesture.mode}
+              onChange={(event) => void updateMouseGesture({ mode: event.target.value as "confirm" | "direct" }).catch(() => undefined)}
+            >
+              <option value="confirm">显示悬浮球，点击后开始</option>
+              <option value="direct">直接开始或停止</option>
+            </Select>
+          </Row>
+          <SliderRow
+            label="晃动灵敏度"
+            hint="数值越低越不容易误触发。"
+            min={0}
+            max={100}
+            step={5}
+            defaultValue={50}
+            value={mouseGesture.sensitivity}
+            format={(value) => `${value}%`}
+            onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
+          />
+          <Row label="左键快速连击">
+            {mouseGesture.rapidClickEnabled && (
+              <Select
+                className="w-32"
+                aria-label="连击次数"
+                value={String(mouseGesture.rapidClickCount)}
+                onChange={(event) => void updateMouseGesture({ rapidClickCount: Number(event.target.value) }).catch(() => undefined)}
+              >
+                {[3, 4, 5, 6, 7, 8, 9, 10].map((count) => <option key={count} value={String(count)}>{`连击 ${count} 次`}</option>)}
+              </Select>
+            )}
+            <Switch
+              checked={mouseGesture.rapidClickEnabled}
+              onChange={(rapidClickEnabled) => void updateMouseGesture({ rapidClickEnabled }).catch(() => undefined)}
+              label="启用左键快速连击"
+            />
+          </Row>
+        </SubRows>
+      </Reveal>
     </Group>
   );
 }

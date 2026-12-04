@@ -484,15 +484,15 @@ pub(crate) fn update_app_settings(
     {
         crate::application::dev_trace::initialize(&app)?;
     }
-    // 模板目录和快捷键方案分属两份持久化设置。后端在同一保存路径清理孤立引用，
-    // 即使调用方不是当前前端，也不会留下启动后才报错的快捷键方案。
+    // 模板目录和听写方案分属两份持久化设置。后端在同一保存路径清理孤立引用，
+    // 即使调用方不是当前前端，也不会留下启动后才报错的听写方案。
     let previous_dictation = if domain == "dictation" {
         let mut dictation = state
             .dictation
             .lock()
             .map_err(|_| "Dictation lock failed".to_string())?;
         let previous = dictation.clone();
-        prune_shortcut_template_references(&mut dictation, &next.dictation_prefs);
+        prune_dictation_profile_template_references(&mut dictation, &next.dictation_prefs);
         (previous != *dictation).then_some(previous)
     } else {
         None
@@ -573,7 +573,7 @@ fn settings_with_domain_value(
     Ok(next)
 }
 
-fn prune_shortcut_template_references(
+fn prune_dictation_profile_template_references(
     dictation: &mut crate::state::DictationSettings,
     prefs: &Value,
 ) {
@@ -587,7 +587,7 @@ fn prune_shortcut_template_references(
                 .collect::<std::collections::HashSet<_>>()
         })
         .unwrap_or_default();
-    for profile in &mut dictation.shortcut_profiles {
+    for profile in &mut dictation.profiles {
         if profile
             .smart_template_id
             .as_deref()
@@ -927,30 +927,19 @@ mod tests {
         assert!(valid_object(&serde_json::json!([])).is_err());
     }
     #[test]
-    fn deleting_a_template_downgrades_shortcut_override_to_inherit() {
+    fn deleting_a_template_downgrades_profile_override_to_inherit() {
         let mut dictation = crate::state::DictationSettings::default();
-        dictation
-            .shortcut_profiles
-            .push(crate::state::DictationShortcutProfile {
-                id: "shortcut".into(),
-                name: "方案".into(),
-                enabled: false,
-                key_code: String::new(),
-                ctrl: false,
-                shift: false,
-                alt: false,
-                meta: false,
-                caps_lock: false,
-                processing_mode: crate::state::ShortcutProcessingMode::FollowScene,
-                trigger_mode: crate::state::ShortcutTriggerMode::Toggle,
-                smart_template_id: Some("deleted".into()),
-                smart_processing_min_chars: None,
-                inject_method: None,
-            });
-        prune_shortcut_template_references(
+        dictation.profiles.push(crate::state::DictationProfile {
+            id: "shortcut".into(),
+            name: "方案".into(),
+            enabled: false,
+            smart_template_id: Some("deleted".into()),
+            ..Default::default()
+        });
+        prune_dictation_profile_template_references(
             &mut dictation,
             &serde_json::json!({"smartTemplates":[{"id":"remaining"}]}),
         );
-        assert!(dictation.shortcut_profiles[0].smart_template_id.is_none());
+        assert!(dictation.profiles[0].smart_template_id.is_none());
     }
 }

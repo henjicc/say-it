@@ -34,7 +34,12 @@ export function AssistantPage() {
     />
   );
   return (
-    <MasterDetail title="助手" list={<NodeList ariaLabel="助手动作" items={ITEMS} active={action} onSelect={setAction} />}>
+    <MasterDetail
+      title="助手"
+      activeKey={action}
+      keyOrder={ITEMS.map((item) => item.key)}
+      list={<NodeList ariaLabel="助手动作" items={ITEMS} active={action} onSelect={setAction} />}
+    >
       <InspectorHeader title={ITEMS.find((item) => item.key === action)?.label} />
       <AssistantFeaturePanel key={action} action={action} demo={demo} />
     </MasterDetail>

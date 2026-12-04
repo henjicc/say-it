@@ -33,6 +33,8 @@ export function SettingsPage() {
   return (
     <MasterDetail
       title="设置"
+      activeKey={section}
+      keyOrder={ITEMS.map((item) => item.key)}
       list={
         <div className="flex flex-col gap-3">
           <SettingsSearch onSelect={(item) => goToSearchHit({ id: `${item.id}:${Date.now()}`, view: item.target.view, section: item.target.section, targetText: item.targetText })} />

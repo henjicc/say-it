@@ -39,24 +39,6 @@ export interface RunningApp {
   windowTitle: string | null;
 }
 
-/**
- * 按软件覆盖后处理配置。覆盖项使用 `null` 表示继承全局配置，
- * 只有显式设过的项才覆盖——否则新建一条规则会把没配的项静默关掉。
- */
-export interface AppProfile {
-  id: string;
-  name: string;
-  /** 匹配的进程名，如 `Code.exe`；大小写不敏感。 */
-  matchers: string[];
-  enabled: boolean;
-  localRulesEnabled: boolean | null;
-  smartProcessingEnabled: boolean | null;
-  /** `null` 跟随全局，`0` 每次听写，正数表示达到该字符数才处理。 */
-  smartProcessingMinChars: number | null;
-  smartTemplateId: string | null;
-}
-
-export const MAX_APP_PROFILES = 100;
 export const DEFAULT_SMART_PROCESSING_MIN_CHARS = 140;
 export const MAX_SMART_PROCESSING_MIN_CHARS = 10_000;
 
@@ -531,62 +513,11 @@ function normalizeBlockedApps(stored: unknown): string[] {
   )].slice(0, 100);
 }
 
-/** 三态覆盖项：只有真正的布尔值才算显式覆盖，其余一律回落继承。 */
-function normalizeOverride(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null;
-}
-
 function normalizeSmartProcessingMinChars(value: unknown, fallback: number | null): number | null {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.min(
     MAX_SMART_PROCESSING_MIN_CHARS,
     Math.max(0, Math.round(value)),
-  );
-}
-
-function normalizeAppProfiles(stored: unknown): AppProfile[] {
-  if (!Array.isArray(stored)) return [];
-  return stored
-    .filter((value): value is Record<string, unknown> => Boolean(value) && typeof value === "object")
-    .map((entry) => ({
-      id: typeof entry.id === "string" && entry.id ? entry.id : crypto.randomUUID(),
-      name: typeof entry.name === "string" ? entry.name : "",
-      matchers: Array.isArray(entry.matchers)
-        ? [...new Set(
-            entry.matchers
-              .filter((value): value is string => typeof value === "string")
-              .map((value) => value.trim())
-              .filter(Boolean),
-          )]
-        : [],
-      enabled: entry.enabled !== false,
-      localRulesEnabled: normalizeOverride(entry.localRulesEnabled),
-      smartProcessingEnabled: normalizeOverride(entry.smartProcessingEnabled),
-      smartProcessingMinChars: normalizeSmartProcessingMinChars(
-        entry.smartProcessingMinChars,
-        null,
-      ),
-      smartTemplateId:
-        typeof entry.smartTemplateId === "string" && entry.smartTemplateId
-          ? entry.smartTemplateId
-          : null,
-    }))
-    .slice(0, MAX_APP_PROFILES);
-}
-
-/**
- * 模板被删除后，引用它的软件规则会指向不存在的 ID，后端保存校验会直接报错。
- * 这里把失效引用降级为"继承全局模板"，让删除模板不至于卡住整个配置的保存。
- */
-function pruneProfileTemplates(
-  profiles: AppProfile[],
-  templates: SmartTextTemplate[],
-): AppProfile[] {
-  const known = new Set(templates.map((template) => template.id));
-  return profiles.map((profile) =>
-    profile.smartTemplateId && !known.has(profile.smartTemplateId)
-      ? { ...profile, smartTemplateId: null }
-      : profile,
   );
 }
 
@@ -642,8 +573,6 @@ export interface DictPrefs extends DspParams {
   activeAppContextEnabled: boolean;
   /** 屏幕上下文文本交给模型前在本机遮蔽常见 API 密钥、手机号、证件号与银行卡号。 */
   activeAppContextRedactionEnabled: boolean;
-  /** 按软件覆盖后处理配置；顺序即优先级，取第一条命中的启用规则，没有命中时走全局配置。 */
-  appProfiles: AppProfile[];
   /** 指定麦克风设备名；空字符串表示使用系统默认输入设备。语音输入和实时字幕的"麦克风"来源共用这一设置。 */
   micDeviceId: string;
   dictationSilenceDisconnectEnabled: boolean;
@@ -688,7 +617,6 @@ function defaults(): DictPrefs {
     activeAppContextBlockedApps: [],
     activeAppContextEnabled: true,
     activeAppContextRedactionEnabled: true,
-    appProfiles: [],
     micDeviceId: "",
     dictationSilenceDisconnectEnabled: true,
     dictationSilenceDisconnectMs: 5000,
@@ -779,10 +707,6 @@ function readStored(): DictPrefs {
       .map((value) => value.trim()),
   ));
   base.activeAppContextBlockedApps = normalizeBlockedApps(base.activeAppContextBlockedApps);
-  base.appProfiles = pruneProfileTemplates(
-    normalizeAppProfiles(base.appProfiles),
-    base.smartTemplates,
-  );
   if (!base.smartTemplates.some((template) => template.id === base.smartTemplateId)) {
     base.smartTemplateId = base.smartTemplates[0]?.id ?? DEFAULT_SMART_TEMPLATE_ID;
   }
@@ -833,8 +757,8 @@ async function flushDictWrites() {
       const value = useDictPrefs.getState().prefs;
       try {
         if (pruneTemplates) {
-          const { pruneShortcutProfileTemplates } = await import("@/features/dictation/hotkeys");
-          await pruneShortcutProfileTemplates(value.smartTemplates.map((template) => template.id));
+          const { pruneDictationProfileTemplates } = await import("@/features/dictation/hotkeys");
+          await pruneDictationProfileTemplates(value.smartTemplates.map((template) => template.id));
         }
         await cmd(CMD.updateAppSettings, { domain: "dictation", value });
         savedPrefs = value;
@@ -859,10 +783,7 @@ export const useDictPrefs = create<DictPrefsState>((set, get) => ({
     if (!saving && waiters.length === 0) savedPrefs = current;
     const changes = typeof partial === "function" ? partial(current) : partial;
     const next = { ...current, ...changes };
-    // 删除模板会让引用它的软件规则变成孤儿，后端保存校验会直接拒绝整份配置。
-    // 在唯一的写入口把失效引用降级为"跟随全局"，删模板才不会卡住所有设置的保存。
     if (changes.smartTemplates) {
-      next.appProfiles = pruneProfileTemplates(next.appProfiles, next.smartTemplates);
       templatesChanged = true;
     }
     set({ prefs: next });
@@ -895,7 +816,6 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
   const storedOcrEngine = value.activeAppContextOcrEngine;
   const storedOcrModel = value.activeAppContextOcrModel;
   const storedOcrApprovals = value.activeAppContextOcrApprovedProviders;
-  const storedAppProfiles = value.appProfiles;
   const storedLocalRules = value.localRules;
   const storedSmartProcessingMinChars = value.smartProcessingMinChars;
   const storedSmartProcessingMinCharsPresent = Object.prototype.hasOwnProperty.call(
@@ -904,9 +824,10 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
   );
   const next = readStored();
   Object.assign(next, value);
-  // 已去掉的设置：读软件上下文的方式固定为先读文字再截图识别，动态上下文常开。
+  // 清理已废弃的旧字段。
   delete (next as unknown as Record<string, unknown>).activeAppContextExtractionMethod;
   delete (next as unknown as Record<string, unknown>).activeAppContextDynamic;
+  delete (next as unknown as Record<string, unknown>).appProfiles;
   if (!isSupportedDictationModel(next.asrModel)) {
     next.asrModel = DEFAULT_REALTIME_ASR_MODEL;
   }
@@ -944,10 +865,6 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
       .map((entry) => entry.trim()),
   ));
   next.activeAppContextBlockedApps = normalizeBlockedApps(next.activeAppContextBlockedApps);
-  next.appProfiles = pruneProfileTemplates(
-    normalizeAppProfiles(next.appProfiles),
-    next.smartTemplates,
-  );
   if (!next.smartTemplates.some((template) => template.id === next.smartTemplateId)) {
     next.smartTemplateId = next.smartTemplates[0]?.id ?? DEFAULT_SMART_TEMPLATE_ID;
   }
@@ -968,7 +885,6 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     storedOcrModel !== next.activeAppContextOcrModel ||
     JSON.stringify(storedOcrApprovals ?? []) !== JSON.stringify(next.activeAppContextOcrApprovedProviders) ||
     JSON.stringify(storedBlockedApps ?? []) !== JSON.stringify(next.activeAppContextBlockedApps) ||
-    JSON.stringify(storedAppProfiles ?? []) !== JSON.stringify(next.appProfiles) ||
     JSON.stringify(storedLocalRules ?? []) !== JSON.stringify(next.localRules)
   );
 }

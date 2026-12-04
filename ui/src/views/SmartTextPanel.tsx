@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/Button";
-import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
+import { Group, Reveal, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { NumberInput, Select } from "@/components/ui/Input";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
@@ -49,7 +49,7 @@ export function SmartTextPanel() {
             onChange={(checked) => void patch({ activeAppContextEnabled: checked })}
           />
         </Row>
-        {prefs.activeAppContextEnabled && (
+        <Reveal open={prefs.activeAppContextEnabled}>
           <Row
             label="屏幕内容脱敏"
             controlId="smart-text-app-context-redact"
@@ -61,7 +61,7 @@ export function SmartTextPanel() {
               onChange={(checked) => void patch({ activeAppContextRedactionEnabled: checked })}
             />
           </Row>
-        )}
+        </Reveal>
         <Row label="处理时机">
           <Select
             className={ROW_CONTROL_W}
@@ -77,7 +77,7 @@ export function SmartTextPanel() {
             <option value="minimum">达到指定长度</option>
           </Select>
         </Row>
-        {prefs.smartProcessingMinChars > 0 && (
+        <Reveal open={prefs.smartProcessingMinChars > 0}>
           <Row
             label="最少文本长度"
             hint={`少于 ${prefs.smartProcessingMinChars} 个字符时跳过智能处理，仍会执行本地处理。`}
@@ -88,11 +88,11 @@ export function SmartTextPanel() {
               min={1}
               max={MAX_SMART_PROCESSING_MIN_CHARS}
               step={10}
-              value={prefs.smartProcessingMinChars}
+              value={prefs.smartProcessingMinChars || DEFAULT_SMART_PROCESSING_MIN_CHARS}
               onValueChange={(value) => void patch({ smartProcessingMinChars: value })}
             />
           </Row>
-        )}
+        </Reveal>
         <Row label="润色模板" controlId="smart-text-template">
           <Select
             id="smart-text-template"

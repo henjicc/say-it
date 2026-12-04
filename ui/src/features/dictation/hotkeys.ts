@@ -27,27 +27,39 @@ export const EMPTY_SHORTCUT: ShortcutCombo = {
   capsLock: false,
 };
 
-export type ShortcutProcessingMode =
-  | "followScene"
+export type ProfileProcessingMode =
+  | "inherit"
   | "raw"
   | "localOnly"
   | "smartOnly"
   | "smartAndLocal";
 
 export type ShortcutTriggerMode = "toggle" | "pressHold";
+export type ProfilePolishLevel = "light" | "medium" | "high";
 
-export interface DictationShortcutProfile extends ShortcutCombo {
+export interface DictationProfile extends ShortcutCombo {
   id: string;
   name: string;
   enabled: boolean;
+  matchers: string[];
   triggerMode: ShortcutTriggerMode;
-  processingMode: ShortcutProcessingMode;
+  asrModel: string | null;
+  smartLlmProviderId: string | null;
+  smartLlmModel: string | null;
+  activeAppContextEnabled: boolean | null;
+  activeAppContextRedactionEnabled: boolean | null;
+  contextNote: string | null;
+  processingMode: ProfileProcessingMode;
+  polishLevel: ProfilePolishLevel | null;
   smartTemplateId: string | null;
+  autoIntentEnabled: boolean | null;
   smartProcessingMinChars: number | null;
   injectMethod: "paste" | "type" | null;
 }
 
+export const MAX_DICTATION_PROFILES = 100;
 export const MAX_DICTATION_SHORTCUT_PROFILES = 8;
+export const MAX_PROFILE_CONTEXT_NOTE_CHARS = 500;
 
 let hooks: HotkeyHooks = { setStatus: () => {} };
 let mainShortcut: ShortcutCombo = {
@@ -60,14 +72,14 @@ let mainShortcut: ShortcutCombo = {
 };
 let dictInjectMethod: "paste" | "type" = "paste";
 let dictPressHoldMode = false;
-let dictShortcutProfiles: DictationShortcutProfile[] = [];
+let dictProfiles: DictationProfile[] = [];
 let settingsMutationRevision = 0;
 
 interface DictationSettingsSnapshot {
   mainShortcut: ShortcutCombo;
   injectMethod: "paste" | "type";
   pressHoldMode: boolean;
-  shortcutProfiles: DictationShortcutProfile[];
+  profiles: DictationProfile[];
 }
 
 let persistedSettings: DictationSettingsSnapshot | null = null;
@@ -150,11 +162,15 @@ export function comboLabel(): string {
   return shortcutLabel(mainShortcut);
 }
 
+function cloneProfile(profile: DictationProfile): DictationProfile {
+  return { ...profile, matchers: [...profile.matchers] };
+}
+
 function publishSettingsState() {
   useDictationStore.setState({
     shortcutLabel: comboLabel(),
     shortcut: { ...mainShortcut },
-    shortcutProfiles: dictShortcutProfiles.map((profile) => ({ ...profile })),
+    profiles: dictProfiles.map(cloneProfile),
     injectMethod: dictInjectMethod,
     pressHoldMode: dictPressHoldMode,
   });
@@ -165,7 +181,7 @@ function settingsSnapshot(): DictationSettingsSnapshot {
     mainShortcut: { ...mainShortcut },
     injectMethod: dictInjectMethod,
     pressHoldMode: dictPressHoldMode,
-    shortcutProfiles: dictShortcutProfiles.map((profile) => ({ ...profile })),
+    profiles: dictProfiles.map(cloneProfile),
   };
 }
 
@@ -173,7 +189,7 @@ function applySettingsSnapshot(snapshot: DictationSettingsSnapshot) {
   mainShortcut = { ...snapshot.mainShortcut };
   dictInjectMethod = snapshot.injectMethod;
   dictPressHoldMode = snapshot.pressHoldMode;
-  dictShortcutProfiles = snapshot.shortcutProfiles.map((profile) => ({ ...profile }));
+  dictProfiles = snapshot.profiles.map(cloneProfile);
   publishSettingsState();
 }
 
@@ -188,7 +204,7 @@ async function sendDictationSettings(snapshot: DictationSettingsSnapshot) {
       caps_lock: Boolean(snapshot.mainShortcut.capsLock),
       inject_method: snapshot.injectMethod,
       press_hold_mode: snapshot.pressHoldMode,
-      shortcut_profiles: snapshot.shortcutProfiles.map((profile) => ({
+      profiles: snapshot.profiles.map((profile) => ({
         ...profile,
         capsLock: Boolean(profile.capsLock),
       })),
@@ -462,41 +478,65 @@ export async function setPressHoldMode(enabled: boolean) {
   }
 }
 
-export async function updateShortcutProfiles(next: DictationShortcutProfile[]) {
-  dictShortcutProfiles = next.map((profile) => ({ ...profile }));
+export async function updateDictationProfiles(next: DictationProfile[]) {
+  dictProfiles = next.map(cloneProfile);
   publishSettingsState();
   try {
     await persistCurrentSettings();
     hooks.setStatus("");
   } catch (error) {
-    if (!reportShortcutConflict(error)) hooks.setStatus(`快捷键方案保存失败：${String(error)}`, "err");
+    if (!reportShortcutConflict(error)) hooks.setStatus(`听写方案保存失败：${String(error)}`, "err");
     throw error;
   }
 }
 
-export async function pruneShortcutProfileTemplates(validTemplateIds: Iterable<string>) {
+export async function pruneDictationProfileTemplates(validTemplateIds: Iterable<string>) {
   const valid = new Set(validTemplateIds);
-  const next = dictShortcutProfiles.map((profile) =>
+  const next = dictProfiles.map((profile) =>
     profile.smartTemplateId && !valid.has(profile.smartTemplateId)
       ? { ...profile, smartTemplateId: null }
       : profile,
   );
-  if (next.some((profile, index) => profile !== dictShortcutProfiles[index])) {
-    await updateShortcutProfiles(next);
+  if (next.some((profile, index) => profile !== dictProfiles[index])) {
+    await updateDictationProfiles(next);
   }
 }
 
-function normalizeProfile(value: Partial<DictationShortcutProfile>): DictationShortcutProfile | null {
-  if (typeof value.id !== "string") return null;
+function normalizeOptionalString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function normalizeOptionalBool(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+function normalizeProfile(value: Partial<DictationProfile>): DictationProfile | null {
+  if (typeof value.id !== "string" || !value.id.trim()) return null;
   const mode = value.processingMode;
-  const processingMode: ShortcutProcessingMode =
+  const processingMode: ProfileProcessingMode =
     mode === "raw" || mode === "localOnly" || mode === "smartOnly" || mode === "smartAndLocal"
       ? mode
-      : "followScene";
+      : "inherit";
+  const polishLevel: ProfilePolishLevel | null =
+    value.polishLevel === "light" || value.polishLevel === "medium" || value.polishLevel === "high"
+      ? value.polishLevel
+      : null;
+  const smartLlmProviderId = normalizeOptionalString(value.smartLlmProviderId);
+  const matchers = Array.isArray(value.matchers)
+    ? Array.from(new Set(
+        value.matchers
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean),
+      ))
+    : [];
   return {
-    id: value.id,
+    id: value.id.trim(),
     name: typeof value.name === "string" ? value.name : "",
-    enabled: value.enabled === true,
+    enabled: value.enabled !== false,
+    matchers,
     triggerMode: value.triggerMode === "pressHold" ? "pressHold" : "toggle",
     keyCode: typeof value.keyCode === "string" ? value.keyCode : "",
     ctrl: value.ctrl === true,
@@ -504,8 +544,16 @@ function normalizeProfile(value: Partial<DictationShortcutProfile>): DictationSh
     alt: value.alt === true,
     meta: value.meta === true,
     capsLock: value.capsLock === true,
+    asrModel: normalizeOptionalString(value.asrModel),
+    smartLlmProviderId,
+    smartLlmModel: smartLlmProviderId ? normalizeOptionalString(value.smartLlmModel) : null,
+    activeAppContextEnabled: normalizeOptionalBool(value.activeAppContextEnabled),
+    activeAppContextRedactionEnabled: normalizeOptionalBool(value.activeAppContextRedactionEnabled),
+    contextNote: normalizeOptionalString(value.contextNote),
     processingMode,
-    smartTemplateId: typeof value.smartTemplateId === "string" && value.smartTemplateId ? value.smartTemplateId : null,
+    polishLevel,
+    smartTemplateId: normalizeOptionalString(value.smartTemplateId),
+    autoIntentEnabled: normalizeOptionalBool(value.autoIntentEnabled),
     smartProcessingMinChars:
       typeof value.smartProcessingMinChars === "number" && value.smartProcessingMinChars >= 0
         ? Math.min(10_000, Math.round(value.smartProcessingMinChars))
@@ -525,7 +573,7 @@ export async function loadDictationSettings() {
       caps_lock?: boolean;
       inject_method?: "paste" | "type";
       press_hold_mode?: boolean;
-      shortcut_profiles?: Partial<DictationShortcutProfile>[];
+      profiles?: Partial<DictationProfile>[];
     }>(CMD.getDictationSettings);
     mainShortcut = {
       keyCode: d.key_code ?? "",
@@ -537,10 +585,10 @@ export async function loadDictationSettings() {
     };
     dictInjectMethod = d.inject_method === "type" ? "type" : "paste";
     dictPressHoldMode = d.press_hold_mode === true;
-    dictShortcutProfiles = (d.shortcut_profiles ?? [])
+    dictProfiles = (d.profiles ?? [])
       .map(normalizeProfile)
-      .filter((profile): profile is DictationShortcutProfile => profile !== null)
-      .slice(0, MAX_DICTATION_SHORTCUT_PROFILES);
+      .filter((profile): profile is DictationProfile => profile !== null)
+      .slice(0, MAX_DICTATION_PROFILES);
     persistedSettings = settingsSnapshot();
     publishSettingsState();
     hooks.setStatus(mainShortcut.keyCode ? `速记就绪，主快捷键：${comboLabel()}` : "速记就绪，当前未设置主快捷键。");

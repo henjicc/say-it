@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react";
+import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { ScrollFade } from "@/components/ui/ScrollFade";
 import { cn } from "@/lib/cn";
 import { WindowDragStrip } from "./WindowDragStrip";
@@ -6,12 +7,15 @@ import { WindowDragStrip } from "./WindowDragStrip";
 /**
  * 专业模式页面骨架：中间一栏是本页的分类列表，右侧检查器展示
  * 选中条目的设置。两栏各自滚动。检查器内容默认限宽居中；wide 用于字幕编辑器这类需要铺满的内容。
+ * 传入 activeKey（及可选 keyOrder）时，右侧检查器自动应用与简易模式一致的纵向 CrossSlide 过渡。
  */
 export function MasterDetail({
   title,
   titleRight,
   list,
   listFooter,
+  activeKey,
+  keyOrder,
   wide = false,
   embedded = false,
   children,
@@ -20,10 +24,29 @@ export function MasterDetail({
   titleRight?: React.ReactNode;
   list: React.ReactNode;
   listFooter?: React.ReactNode;
+  activeKey?: string;
+  keyOrder?: readonly string[];
   wide?: boolean;
   embedded?: boolean;
   children: React.ReactNode;
 }) {
+  const [prevKey, setPrevKey] = useState(activeKey);
+  const [direction, setDirection] = useState<SlideDirection>(0);
+  if (activeKey !== undefined && prevKey !== undefined && activeKey !== prevKey) {
+    const prevIdx = keyOrder ? keyOrder.indexOf(prevKey) : -1;
+    const nextIdx = keyOrder ? keyOrder.indexOf(activeKey) : -1;
+    setPrevKey(activeKey);
+    setDirection(prevIdx >= 0 && nextIdx >= 0 ? (nextIdx > prevIdx ? 1 : -1) : 0);
+  } else if (activeKey !== prevKey) {
+    setPrevKey(activeKey);
+  }
+
+  const inspector = (
+    <ScrollFade as="main" className="h-full min-w-0 flex-1" viewportClassName="px-10 pt-5 pb-10">
+      <div className={cn("w-full", !wide && "mx-auto max-w-[var(--inspector-max-w)]")}>{children}</div>
+    </ScrollFade>
+  );
+
   return (
     <div className="flex min-h-0 flex-1">
       <section className="flex w-[var(--list-col-w)] flex-none flex-col border-r border-[var(--color-line)] bg-[var(--color-bg)]">
@@ -37,11 +60,21 @@ export function MasterDetail({
           {listFooter && <div className="mt-3 flex flex-none gap-2 [&>*]:flex-1">{listFooter}</div>}
         </div>
       </section>
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {!embedded && <WindowDragStrip />}
-        <ScrollFade as="main" className="flex-1" viewportClassName="px-10 pt-5 pb-10">
-          <div className={cn("w-full", !wide && "mx-auto max-w-[var(--inspector-max-w)]")}>{children}</div>
-        </ScrollFade>
+        {activeKey !== undefined ? (
+          <CrossSlide
+            activeKey={activeKey}
+            direction={direction}
+            axis="y"
+            layout="fill"
+            surfaceClassName="bg-[var(--color-bg)]"
+          >
+            {inspector}
+          </CrossSlide>
+        ) : (
+          inspector
+        )}
       </div>
     </div>
   );
@@ -68,6 +101,8 @@ export interface NodeItem<K extends string> {
   icon: React.ReactNode;
   /** 可整体关闭的条目处于关闭状态时，在行尾标出。 */
   off?: boolean;
+  /** 行尾轻量数字/计数标签（例如已启用方案数）。 */
+  badge?: string;
   /** 与上一条之间画分隔线，区分不同性质的条目。 */
   dividerBefore?: boolean;
   /** 本条之前的小标题，标出一组同类条目；可带一个操作按钮。 */
@@ -297,6 +332,9 @@ export function NodeList<K extends string>({
                 </span>
                 <span className="min-w-0 flex-1 truncate text-[13px]">{item.label}</span>
                 {item.off && <span className="flex-none text-[11px] text-[var(--color-fg-faint)]">已关闭</span>}
+                {!item.off && item.badge && (
+                  <span className="flex-none text-[11px] tabular-nums text-[var(--color-fg-faint)]">{item.badge}</span>
+                )}
                 {item.status && (
                   <span
                     role="img"

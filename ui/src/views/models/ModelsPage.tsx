@@ -109,6 +109,8 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
     <MasterDetail
       title="模型与服务"
       embedded={simple}
+      activeKey={active}
+      keyOrder={items.map((item) => item.key)}
       list={<NodeList ariaLabel="模型分类" items={items} active={active} onSelect={setSection} onReorder={handleReorder} />}
     >
       <div id={PANEL_ID}>

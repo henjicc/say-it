@@ -338,13 +338,19 @@ pub(crate) fn default_inject_method() -> String {
     "paste".to_string()
 }
 
+pub(crate) const MAX_DICTATION_PROFILES: usize = 100;
 pub(crate) const MAX_DICTATION_SHORTCUT_PROFILES: usize = 8;
+pub(crate) const MAX_PROFILE_CONTEXT_NOTE_CHARS: usize = 500;
+
+fn default_profile_enabled() -> bool {
+    true
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum ShortcutProcessingMode {
+pub(crate) enum ProfileProcessingMode {
     #[default]
-    FollowScene,
+    Inherit,
     Raw,
     LocalOnly,
     SmartOnly,
@@ -359,15 +365,29 @@ pub(crate) enum ShortcutTriggerMode {
     PressHold,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ProfilePolishLevel {
+    Light,
+    Medium,
+    High,
+}
+
+/// 统一的「听写方案」：支持按前台软件自动匹配、专属快捷键主动触发或二者同时启用；
+/// 所有覆写项为 `None`（或 `Inherit`）时跟随全局设置。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DictationShortcutProfile {
+pub(crate) struct DictationProfile {
     #[serde(default)]
     pub(crate) id: String,
     #[serde(default)]
     pub(crate) name: String,
-    #[serde(default)]
+    #[serde(default = "default_profile_enabled")]
     pub(crate) enabled: bool,
+    /// 按前台软件自动匹配的进程名列表，如 `Weixin.exe`，大小写不敏感。
+    #[serde(default)]
+    pub(crate) matchers: Vec<String>,
+    /// 专属快捷键主键；为空表示未绑定快捷键。
     #[serde(default)]
     pub(crate) key_code: String,
     #[serde(default)]
@@ -381,24 +401,88 @@ pub(crate) struct DictationShortcutProfile {
     #[serde(default)]
     pub(crate) caps_lock: bool,
     #[serde(default)]
-    pub(crate) processing_mode: ShortcutProcessingMode,
-    #[serde(default)]
     pub(crate) trigger_mode: ShortcutTriggerMode,
     #[serde(default)]
+    pub(crate) asr_model: Option<String>,
+    #[serde(default)]
+    pub(crate) smart_llm_provider_id: Option<String>,
+    #[serde(default)]
+    pub(crate) smart_llm_model: Option<String>,
+    #[serde(default)]
+    pub(crate) active_app_context_enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) active_app_context_redaction_enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) context_note: Option<String>,
+    #[serde(default)]
+    pub(crate) processing_mode: ProfileProcessingMode,
+    #[serde(default)]
+    pub(crate) polish_level: Option<ProfilePolishLevel>,
+    #[serde(default)]
     pub(crate) smart_template_id: Option<String>,
+    /// 自动识别意图覆盖：`None` 跟随全局，`Some(true)` 开启，`Some(false)` 仅听写。
+    #[serde(default)]
+    pub(crate) auto_intent_enabled: Option<bool>,
     #[serde(default)]
     pub(crate) smart_processing_min_chars: Option<u32>,
     #[serde(default)]
     pub(crate) inject_method: Option<String>,
 }
 
-impl DictationShortcutProfile {
+impl Default for DictationProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            matchers: Vec::new(),
+            key_code: String::new(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+            meta: false,
+            caps_lock: false,
+            trigger_mode: ShortcutTriggerMode::Toggle,
+            asr_model: None,
+            smart_llm_provider_id: None,
+            smart_llm_model: None,
+            active_app_context_enabled: None,
+            active_app_context_redaction_enabled: None,
+            context_note: None,
+            processing_mode: ProfileProcessingMode::Inherit,
+            polish_level: None,
+            smart_template_id: None,
+            auto_intent_enabled: None,
+            smart_processing_min_chars: None,
+            inject_method: None,
+        }
+    }
+}
+
+impl DictationProfile {
     pub(crate) fn mods(&self) -> u8 {
         hotkey_mods(self.ctrl, self.shift, self.alt, self.meta, self.caps_lock)
     }
 
     pub(crate) fn press_hold_mode(&self) -> bool {
         self.trigger_mode == ShortcutTriggerMode::PressHold
+    }
+
+    pub(crate) fn has_shortcut(&self) -> bool {
+        !self.key_code.trim().is_empty()
+    }
+
+    pub(crate) fn has_matchers(&self) -> bool {
+        self.matchers.iter().any(|item| !item.trim().is_empty())
+    }
+
+    pub(crate) fn matches_app(&self, identity: &crate::active_app_context::AppIdentity) -> bool {
+        let process_name = identity.process_name.to_lowercase();
+        let app_name = identity.app_name.to_lowercase();
+        self.matchers.iter().any(|matcher| {
+            let matcher = matcher.trim().to_lowercase();
+            !matcher.is_empty() && (matcher == process_name || matcher == app_name)
+        })
     }
 }
 
@@ -421,7 +505,7 @@ pub(crate) struct DictationSettings {
     #[serde(default)]
     pub(crate) press_hold_mode: bool,
     #[serde(default)]
-    pub(crate) shortcut_profiles: Vec<DictationShortcutProfile>,
+    pub(crate) profiles: Vec<DictationProfile>,
 }
 
 impl Default for DictationSettings {
@@ -435,7 +519,7 @@ impl Default for DictationSettings {
             caps_lock: false,
             inject_method: default_inject_method(),
             press_hold_mode: false,
-            shortcut_profiles: Vec::new(),
+            profiles: Vec::new(),
         }
     }
 }
@@ -478,7 +562,7 @@ pub(crate) fn hotkey_mods(
 
 /// 应用语音输入热键；key_code 为空表示未设置，直接清除即可。
 pub(crate) fn apply_dictation_hotkey(settings: &DictationSettings) -> Result<(), String> {
-    let mut bindings = Vec::with_capacity(1 + settings.shortcut_profiles.len());
+    let mut bindings = Vec::with_capacity(1 + MAX_DICTATION_SHORTCUT_PROFILES);
     if !settings.key_code.trim().is_empty() {
         let vk = hotkey::code_to_vk(&settings.key_code)
             .ok_or_else(|| format!("不支持的按键：{}", settings.key_code))?;
@@ -490,12 +574,12 @@ pub(crate) fn apply_dictation_hotkey(settings: &DictationSettings) -> Result<(),
         });
     }
     for profile in settings
-        .shortcut_profiles
+        .profiles
         .iter()
-        .filter(|profile| profile.enabled)
+        .filter(|profile| profile.enabled && profile.has_shortcut())
     {
         let vk = hotkey::code_to_vk(&profile.key_code)
-            .ok_or_else(|| format!("快捷键方案「{}」使用了不支持的按键", profile.name))?;
+            .ok_or_else(|| format!("听写方案「{}」使用了不支持的按键", profile.name))?;
         bindings.push(hotkey::HotkeyBinding {
             vk,
             mods: profile.mods(),
@@ -519,53 +603,69 @@ mod dictation_settings_tests {
     }
 
     #[test]
-    fn legacy_dictation_settings_migrate_to_no_shortcut_profiles() {
+    fn legacy_dictation_settings_default_to_empty_profiles() {
         let settings: DictationSettings = serde_json::from_value(json!({
             "key_code": "CapsLock",
             "inject_method": "paste"
         }))
         .unwrap();
         assert_eq!(settings.key_code, "CapsLock");
-        assert!(settings.shortcut_profiles.is_empty());
+        assert!(settings.profiles.is_empty());
     }
 
     #[test]
-    fn shortcut_profile_uses_camel_case_nested_contract() {
+    fn dictation_profile_uses_camel_case_nested_contract() {
         let settings: DictationSettings = serde_json::from_value(json!({
-            "shortcut_profiles": [{
-                "id": "smart",
-                "name": "智能",
+            "profiles": [{
+                "id": "private-chat",
+                "name": "私密聊天",
                 "enabled": true,
+                "matchers": ["Weixin.exe", "QQ.exe"],
                 "keyCode": "F9",
                 "processingMode": "smartOnly",
                 "triggerMode": "pressHold",
+                "asrModel": "local-sensevoice",
+                "smartLlmProviderId": "local-polish-4b",
+                "activeAppContextEnabled": false,
+                "activeAppContextRedactionEnabled": true,
+                "contextNote": "保持口语",
+                "polishLevel": "light",
+                "autoIntentEnabled": false,
                 "smartProcessingMinChars": 0,
                 "injectMethod": "type"
             }]
         }))
         .unwrap();
-        let profile = &settings.shortcut_profiles[0];
-        assert_eq!(profile.processing_mode, ShortcutProcessingMode::SmartOnly);
+        let profile = &settings.profiles[0];
+        assert_eq!(profile.matchers, vec!["Weixin.exe", "QQ.exe"]);
+        assert_eq!(profile.processing_mode, ProfileProcessingMode::SmartOnly);
         assert_eq!(profile.trigger_mode, ShortcutTriggerMode::PressHold);
+        assert_eq!(profile.asr_model.as_deref(), Some("local-sensevoice"));
+        assert_eq!(profile.smart_llm_provider_id.as_deref(), Some("local-polish-4b"));
+        assert_eq!(profile.active_app_context_enabled, Some(false));
+        assert_eq!(profile.active_app_context_redaction_enabled, Some(true));
+        assert_eq!(profile.context_note.as_deref(), Some("保持口语"));
+        assert_eq!(profile.polish_level, Some(ProfilePolishLevel::Light));
+        assert_eq!(profile.auto_intent_enabled, Some(false));
         assert_eq!(profile.smart_processing_min_chars, Some(0));
         assert_eq!(profile.inject_method.as_deref(), Some("type"));
     }
 
     #[test]
-    fn legacy_shortcut_profile_defaults_to_toggle_trigger() {
+    fn minimal_profile_defaults_to_toggle_and_inherit() {
         let settings: DictationSettings = serde_json::from_value(json!({
-            "shortcut_profiles": [{
-                "id": "legacy",
-                "name": "旧方案",
-                "enabled": false,
-                "keyCode": "F10"
+            "profiles": [{
+                "id": "minimal",
+                "name": "最简方案"
             }]
         }))
         .unwrap();
-        assert_eq!(
-            settings.shortcut_profiles[0].trigger_mode,
-            ShortcutTriggerMode::Toggle
-        );
+        let profile = &settings.profiles[0];
+        assert!(profile.enabled);
+        assert_eq!(profile.trigger_mode, ShortcutTriggerMode::Toggle);
+        assert_eq!(profile.processing_mode, ProfileProcessingMode::Inherit);
+        assert!(!profile.has_shortcut());
+        assert!(!profile.has_matchers());
     }
 }
 

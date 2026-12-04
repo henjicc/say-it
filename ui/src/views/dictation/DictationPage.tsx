@@ -1,15 +1,15 @@
 import { useState } from "react";
-import { AppWindow, Keyboard, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
+import { Layers, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Switch } from "@/components/ui/Switch";
 import { InspectorBody, InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
 import { useDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
+import { useDictationStore } from "@/store/useDictationStore";
 import { useSearchHitHighlight } from "@/features/settings/SettingsSearch";
 import { useUiStore, type DictationNodeKey } from "@/store/useUiStore";
 import { LocalRulesPanel } from "@/views/LocalRulesPanel";
 import { SmartTextPanel } from "@/views/SmartTextPanel";
-import { AppProfilesPanel } from "@/views/AppProfilesPanel";
-import { ShortcutProfilesPanel } from "@/views/ShortcutProfilesPanel";
+import { DictationProfilesPanel } from "@/views/DictationProfilesPanel";
 import { BasicsSection, GestureSection, OrbSection } from "./DictationSections";
 
 const iconProps = { strokeWidth: 1.6, "aria-hidden": true } as const;
@@ -20,17 +20,21 @@ const NODE_TITLES: Record<DictationNodeKey, string> = {
   basics: "基础",
   smart: "智能处理",
   rules: "本地规则",
-  apps: "按软件区分",
-  shortcuts: "按快捷键区分",
+  profiles: "听写方案",
   orb: "悬浮球",
   gesture: "鼠标手势",
 };
+
+const NODE_ORDER: readonly DictationNodeKey[] = ["basics", "orb", "gesture", "smart", "rules", "profiles"];
 
 export function DictationPage() {
   const node = useUiStore((s) => s.dictationNode);
   const setNode = useUiStore((s) => s.setDictationNode);
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
+  const enabledProfilesCount = useDictationStore((s) =>
+    s.profiles.filter((profile) => profile.enabled && (Boolean(profile.keyCode.trim()) || profile.matchers.length > 0)).length,
+  );
   const [saveError, setSaveError] = useState("");
   useSearchHitHighlight("dictation", node, PANEL_ID);
   const toggle = (changes: Partial<DictPrefs>) => {
@@ -40,54 +44,54 @@ export function DictationPage() {
   const errorLine = saveError && <p role="alert" className="-mt-2 mb-4 text-xs text-[var(--color-err)]">{saveError}</p>;
 
   const items: NodeItem<DictationNodeKey>[] = [
-    // 顺序即流程：怎么开始说话 → 说完默认怎么处理 → 哪些情况换一种处理。
-    // 后两项都是对默认处理的例外：快捷键方案选「跟随场景」时用按软件区分的规则，否则以快捷键方案为准。
+    // 顺序即流程：怎么开始说话 → 说完默认怎么处理 → 哪些场景或快捷键换一套方案。
     { key: "basics", label: NODE_TITLES.basics, icon: <SlidersHorizontal {...iconProps} /> },
     { key: "orb", label: NODE_TITLES.orb, icon: <FloatingOrbIcon strokeWidth={1.7} /> },
     { key: "gesture", label: NODE_TITLES.gesture, icon: <MousePointer2 {...iconProps} /> },
     { key: "smart", label: NODE_TITLES.smart, icon: <Sparkles {...iconProps} />, off: !prefs.smartProcessingEnabled, dividerBefore: true },
     { key: "rules", label: NODE_TITLES.rules, icon: <ListChecks {...iconProps} />, off: !prefs.localRulesEnabled },
-    { key: "apps", label: NODE_TITLES.apps, icon: <AppWindow {...iconProps} />, dividerBefore: true },
-    { key: "shortcuts", label: NODE_TITLES.shortcuts, icon: <Keyboard {...iconProps} /> },
+    {
+      key: "profiles",
+      label: NODE_TITLES.profiles,
+      icon: <Layers {...iconProps} />,
+      badge: enabledProfilesCount > 0 ? String(enabledProfilesCount) : undefined,
+      dividerBefore: true,
+    },
   ];
 
   return (
-    <MasterDetail title="语音输入" list={<NodeList ariaLabel="语音输入设置" items={items} active={node} onSelect={setNode} />}>
-      {node === "basics" && <><InspectorHeader title={NODE_TITLES.basics} /><InspectorBody><div id={PANEL_ID} className="contents"><BasicsSection /></div></InspectorBody></>}
-      {node === "smart" && (
-        <>
-          <InspectorHeader
-            title={NODE_TITLES.smart}
-            right={<Switch checked={prefs.smartProcessingEnabled} onChange={(value) => toggle({ smartProcessingEnabled: value })} label="启用智能处理" />}
-          />
-          {errorLine}
-          <SmartTextPanel />
-        </>
-      )}
-      {node === "rules" && (
-        <>
-          <InspectorHeader
-            title={NODE_TITLES.rules}
-            right={<Switch checked={prefs.localRulesEnabled} onChange={(value) => toggle({ localRulesEnabled: value })} label="启用本地规则" />}
-          />
-          {errorLine}
-          <LocalRulesPanel />
-        </>
-      )}
-      {node === "apps" && (
-        <>
-          <InspectorHeader title={NODE_TITLES.apps} />
-          <AppProfilesPanel />
-        </>
-      )}
-      {node === "shortcuts" && (
-        <>
-          <InspectorHeader title={NODE_TITLES.shortcuts} />
-          <ShortcutProfilesPanel />
-        </>
-      )}
-      {node === "orb" && <><InspectorHeader title={NODE_TITLES.orb} /><InspectorBody><OrbSection page /></InspectorBody></>}
-      {node === "gesture" && <><InspectorHeader title={NODE_TITLES.gesture} /><InspectorBody><GestureSection page /></InspectorBody></>}
+    <MasterDetail
+      title="语音输入"
+      activeKey={node}
+      keyOrder={NODE_ORDER}
+      list={<NodeList ariaLabel="语音输入设置" items={items} active={node} onSelect={setNode} />}
+    >
+      <div id={PANEL_ID} className="contents">
+        {node === "basics" && <><InspectorHeader title={NODE_TITLES.basics} /><InspectorBody><BasicsSection /></InspectorBody></>}
+        {node === "smart" && (
+          <>
+            <InspectorHeader
+              title={NODE_TITLES.smart}
+              right={<Switch checked={prefs.smartProcessingEnabled} onChange={(value) => toggle({ smartProcessingEnabled: value })} label="启用智能处理" />}
+            />
+            {errorLine}
+            <SmartTextPanel />
+          </>
+        )}
+        {node === "rules" && (
+          <>
+            <InspectorHeader
+              title={NODE_TITLES.rules}
+              right={<Switch checked={prefs.localRulesEnabled} onChange={(value) => toggle({ localRulesEnabled: value })} label="启用本地规则" />}
+            />
+            {errorLine}
+            <LocalRulesPanel />
+          </>
+        )}
+        {node === "profiles" && <DictationProfilesPanel />}
+        {node === "orb" && <><InspectorHeader title={NODE_TITLES.orb} /><InspectorBody><OrbSection page /></InspectorBody></>}
+        {node === "gesture" && <><InspectorHeader title={NODE_TITLES.gesture} /><InspectorBody><GestureSection page /></InspectorBody></>}
+      </div>
     </MasterDetail>
   );
 }

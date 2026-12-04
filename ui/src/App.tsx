@@ -5,6 +5,7 @@ import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
 import { useUiStore, type ViewKey } from "@/store/useUiStore";
 import { applyExternalDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
 import { Button } from "@/components/ui/Button";
+import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { ToastHost } from "@/components/ui/Toast";
 import { cn } from "@/lib/cn";
 import { CMD, EVT, cmd, on } from "@/lib/tauri";
@@ -46,6 +47,18 @@ const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
   developer: <DeveloperPage />,
 };
 
+const PRO_VIEW_ORDER: readonly ViewKey[] = [
+  "dictation",
+  "assistant",
+  "subtitles",
+  "transcription",
+  "models",
+  "lexicon",
+  "developer",
+  "history",
+  "settings",
+];
+
 type SimpleViewKey = "dictation" | "subtitles" | "transcription" | "assistant" | "settings";
 
 const SIMPLE_VIEW_KEYS: readonly SimpleViewKey[] = ["dictation", "subtitles", "transcription", "assistant", "settings"];
@@ -83,6 +96,14 @@ export default function App() {
   useLayoutMode();
 
   const activeSimpleView = resolveSimpleView(view);
+  const [prevProView, setPrevProView] = useState<ViewKey>(view);
+  const [proViewDir, setProViewDir] = useState<SlideDirection>(0);
+  if (view !== prevProView) {
+    const prevIdx = PRO_VIEW_ORDER.indexOf(prevProView);
+    const nextIdx = PRO_VIEW_ORDER.indexOf(view);
+    setPrevProView(view);
+    setProViewDir(layoutMode === "pro" && prevIdx >= 0 && nextIdx >= 0 ? (nextIdx > prevIdx ? 1 : -1) : 0);
+  }
   const [prevSimpleView, setPrevSimpleView] = useState<SimpleViewKey>(activeSimpleView);
   const [simpleTransition, setSimpleTransition] = useState<SimpleViewTransition | null>(null);
   if (activeSimpleView !== prevSimpleView) {
@@ -203,9 +224,17 @@ export default function App() {
           layoutMode === "simple" && "flex-col",
         )}>
           {layoutMode === "pro" ? (
-            <PageErrorBoundary key={`pro:${view}`}>
-              {PRO_VIEWS[view]}
-            </PageErrorBoundary>
+            <CrossSlide
+              activeKey={view}
+              direction={proViewDir}
+              axis="y"
+              layout="fill"
+              surfaceClassName="bg-[var(--color-bg)]"
+            >
+              <PageErrorBoundary key={`pro:${view}`}>
+                {PRO_VIEWS[view]}
+              </PageErrorBoundary>
+            </CrossSlide>
           ) : (
             mountedSimpleViews.map((simpleKey) => {
               const isActive = simpleKey === activeSimpleView;
