@@ -174,7 +174,7 @@ export interface SubtitleOptimizeLlmState {
 }
 
 /**
- * 单一真源解析字幕 AI 优化可用的在线大模型（严格排除本地 4B 润色模型）：
+ * 单一真源解析字幕 AI 优化可用的模型（支持本地多任务模型与在线大模型）：
  * - 选「跟随默认大模型」时严格遵循 `defaultLlmId`，不静默回退到其他供应商计费；
  * - 选定具体供应商时检查其启用状态与密钥，不可用时返回明确原因供界面提示。
  */
@@ -186,12 +186,22 @@ export function resolveSubtitleOptimizeLlmState(
   const onlineProfiles = profiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
 
   if (aiOptimize.providerId && aiOptimize.providerId !== "default") {
+    const localPicked = profiles.find(
+      (profile) => profile.enabled && profile.id === aiOptimize.providerId && profile.capabilities.includes("polish"),
+    );
+    if (localPicked) {
+      return {
+        ready: { providerId: localPicked.id, model: "" },
+        displayLabel: localPicked.displayName,
+        issue: "",
+      };
+    }
     const picked = onlineProfiles.find((profile) => profile.id === aiOptimize.providerId);
     if (!picked) {
       return {
         ready: null,
         displayLabel: aiOptimize.model || "所选模型已停用",
-        issue: "所选在线大模型供应商已停用，请重新选择或前往模型设置启用。",
+        issue: "所选模型供应商已停用，请重新选择或前往模型设置启用。",
       };
     }
     const model = aiOptimize.model || String(picked.config?.model ?? "").trim();
@@ -200,7 +210,7 @@ export function resolveSubtitleOptimizeLlmState(
       return {
         ready: null,
         displayLabel: label,
-        issue: `「${picked.displayName}」尚未配置可用密钥，请先前往模型设置填写密钥或切换其他在线模型。`,
+        issue: `「${picked.displayName}」尚未配置可用密钥，请先前往模型设置填写密钥或切换其他模型。`,
       };
     }
     return { ready: { providerId: picked.id, model }, displayLabel: label, issue: "" };

@@ -1434,10 +1434,21 @@ async fn assistant_start_for_target(
             }
             (AssistantAction::TranslateSpeech, None) => {
                 let shared = crate::application::translation::current(&state)?;
-                if shared.uses_llm() {
-                    active_template(feature_preferences(&prefs, action), "翻译输入")?;
+                let local_translate = if shared.uses_llm() {
+                    crate::application::smart_text::local_task_spec(&state, &shared.llm_provider_id)?
+                } else {
+                    None
+                };
+                if let Some(spec) = local_translate {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::providers::local_llm::prewarm(&spec).await;
+                    });
+                } else {
+                    if shared.uses_llm() {
+                        active_template(feature_preferences(&prefs, action), "翻译输入")?;
+                    }
+                    crate::application::translation::validate(&state, &shared)?;
                 }
-                crate::application::translation::validate(&state, &shared)?;
             }
             (AssistantAction::EditSelection | AssistantAction::Ask, None) => {
                 let feature = feature_preferences(&prefs, action);
@@ -1988,7 +1999,9 @@ async fn translate_speech(
     cancellation: CancellationToken,
 ) -> Result<String, String> {
     let shared = crate::application::translation::current(state)?;
-    if !shared.uses_llm() {
+    let local_translate = shared.uses_llm()
+        && crate::application::smart_text::local_task_spec(state, &shared.llm_provider_id)?.is_some();
+    if !shared.uses_llm() || local_translate {
         return crate::application::translation::translate_with(
             state,
             &shared,

@@ -22,6 +22,12 @@ const SYSTEM_PROMPT: &str =
 /// 显卡上一两秒内就有结果，处理器上整理长文可能要几十秒；等这么久说明推理进程卡住了。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const PROMPT_TAIL: &str = "</text><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+/// v12 自适应思考协议：让模型自主决定输出空思考（`\n</think>\n<tag>...`）或一句简短推理（`原因\n</think>\n<tag>...`）。
+const V12_ADAPTIVE_TAIL: &str = "</text><|im_end|>\n<|im_start|>assistant\n<think>\n";
+/// v12 固定零思考协议（强制意图或显式 `<task>` 模式）：闭合空思考后单换行紧接输出标签。
+const V12_FORCED_TAIL: &str = "</text><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
+/// v12 `<transcript>` 类显式任务（字幕优化、纪要总结）的零思考收尾。
+const V12_TRANSCRIPT_TAIL: &str = "\n</transcript><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
 /// 提示词加输出的 token 上限，够整理两三千字的一段话。
 const CONTEXT_TOKENS: u64 = 8192;
 /// 一次前向最多验证的草稿 token 数（照抄上一版结果连续全中时才用满，平常 7 个）。每多一个，
@@ -127,23 +133,143 @@ pub(crate) struct Polished {
     pub(crate) text: String,
 }
 
-fn parse_output(output: &str, intent: Option<&IntentInput>) -> Polished {
+fn strip_think_block(output: &str) -> &str {
+    match output.find("</think>") {
+        Some(end) => output[end + "</think>".len()..].trim_start(),
+        None => output.trim_start(),
+    }
+}
+
+fn parse_output(output: &str, intent: Option<&IntentInput>, adaptive_think: bool) -> Polished {
     if let Some(forced) = intent.and_then(|intent| intent.forced) {
         return Polished { intent: forced, text: output.trim().to_string() };
     }
+    let body = if adaptive_think {
+        strip_think_block(output)
+    } else {
+        output.trim()
+    };
     if intent.is_some() {
         for (intent, tag) in INTENT_TAGS {
-            if let Some(text) = output.strip_prefix(tag) {
+            if let Some(text) = body.strip_prefix(tag) {
                 return Polished { intent, text: text.trim().to_string() };
             }
         }
     }
-    Polished { intent: Intent::Dictate, text: output.to_string() }
+    Polished { intent: Intent::Dictate, text: body.trim().to_string() }
 }
 
 /// 模型包在 `modelPack.params.intentTags` 里声明输出带意图标签；1.0.2 及以前的包没有，照旧只做听写。
 pub(crate) fn supports_intent(spec: &LocalModelSpec) -> bool {
     spec.params.get("intentTags").and_then(Value::as_bool) == Some(true)
+}
+
+/// 模型包在 `modelPack.params.adaptiveThink` 里声明使用 v12 自适应思考与单换行收尾协议。
+pub(crate) fn supports_adaptive_think(spec: &LocalModelSpec) -> bool {
+    spec.params.get("adaptiveThink").and_then(Value::as_bool) == Some(true)
+}
+
+/// 模型包在 `modelPack.params.multiTask` 里声明支持字幕翻译、字幕优化与纪要总结等显式 `<task>` 模式。
+pub(crate) fn supports_tasks(spec: &LocalModelSpec) -> bool {
+    spec.params.get("multiTask").and_then(Value::as_bool) == Some(true)
+}
+
+fn polish_tail(intent: Option<&IntentInput>, adaptive_think: bool) -> String {
+    let forced = intent.and_then(|intent| intent.forced);
+    if !adaptive_think {
+        return format!("{PROMPT_TAIL}{}", forced.map_or("", Intent::tag));
+    }
+    match (intent, forced) {
+        (_, Some(forced)) => format!("{V12_FORCED_TAIL}{}", forced.tag()),
+        (Some(_), None) => V12_ADAPTIVE_TAIL.to_string(),
+        (None, None) => V12_FORCED_TAIL.to_string(),
+    }
+}
+
+/// 把客户端常用语言代码映射到 v12 训练时的中文语言名；未知值保持原样。
+pub(crate) fn task_lang_name(code: &str) -> &str {
+    match code.trim() {
+        "" | "auto" => "auto",
+        "zh" | "zh-CN" | "zh-TW" | "zh-Hans" | "zh-Hant" => "中文",
+        "en" | "en-US" | "en-GB" => "英文",
+        "ja" | "ja-JP" => "日文",
+        "ko" | "ko-KR" => "韩文",
+        "fr" | "fr-FR" => "法文",
+        "de" | "de-DE" => "德文",
+        "es" | "es-ES" => "西班牙文",
+        other => other,
+    }
+}
+
+fn subtitle_translate_prompt(text: &str, source_lang: &str, target_lang: &str) -> (String, String, String) {
+    let head = format!(
+        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n\
+         <task>subtitle_translate</task>\n\
+         <source_lang>{}</source_lang>\n\
+         <target_lang>{}</target_lang>\n\
+         <text>",
+        task_lang_name(source_lang),
+        task_lang_name(target_lang),
+    );
+    let body = plain(text.trim());
+    let tail = format!("{V12_FORCED_TAIL}<translate>");
+    (head, body, tail)
+}
+
+fn subtitle_optimize_prompt(
+    chunk: &str,
+    hotwords: &[String],
+    max_width: usize,
+    strip_punctuation: bool,
+) -> (String, String, String) {
+    let mut head = format!(
+        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n\
+         <task>subtitle_optimize</task>\n\
+         <max_width>{}</max_width>\n\
+         <strip_punctuation>{}</strip_punctuation>\n",
+        max_width.clamp(12, 36),
+        if strip_punctuation { "yes" } else { "no" },
+    );
+    let kept: Vec<&str> = hotwords
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .take(MAX_HOTWORDS)
+        .collect();
+    if !kept.is_empty() {
+        head.push_str(&format!("<hotwords>{}</hotwords>\n", plain(&kept.join("、"))));
+    }
+    head.push_str("<transcript>\n");
+    let body = plain(chunk.trim());
+    let tail = format!("{V12_TRANSCRIPT_TAIL}<subtitle>");
+    (head, body, tail)
+}
+
+fn summarize_prompt(transcript: &str, hotwords: &[String], style: &str) -> (String, String, String) {
+    let style = match style.trim() {
+        "brief" | "action_items" | "meeting_notes" => style.trim(),
+        _ => "meeting_notes",
+    };
+    let mut head = format!(
+        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n\
+         <task>summarize</task>\n\
+         <style>{style}</style>\n",
+    );
+    let kept: Vec<&str> = hotwords
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .take(MAX_HOTWORDS)
+        .collect();
+    if !kept.is_empty() {
+        head.push_str(&format!("<hotwords>{}</hotwords>\n", plain(&kept.join("、"))));
+    }
+    head.push_str("<transcript>\n");
+    let body = plain(transcript.trim());
+    let tail = format!("{V12_TRANSCRIPT_TAIL}<summarize>");
+    (head, body, tail)
 }
 
 /// 选中文字只取开头这么多字符，与训练样本一致；超出时以 … 结尾。
@@ -544,8 +670,10 @@ async fn run(
     speculative: bool,
 ) -> Result<Option<String>, String> {
     let (head, body) = input.prompt();
+    let adaptive = supports_adaptive_think(spec);
     let forced = input.intent.as_ref().and_then(|intent| intent.forced);
-    let tail = format!("{PROMPT_TAIL}{}", forced.map_or("", Intent::tag));
+    let tail = polish_tail(input.intent.as_ref(), adaptive);
+    let max_tokens = input.max_tokens() + if adaptive && forced.is_none() { 64 } else { 0 };
     let model = model_path(spec)?;
     let previous = {
         let memo = runtime().memo.lock().map_err(|_| "本地整理模型状态锁失败")?;
@@ -577,7 +705,7 @@ async fn run(
                     .filter(|intent| !intent.selection.is_empty())
                     .map_or(&body, |intent| &intent.selection),
                 "previous": previous,
-                "maxTokens": input.max_tokens(),
+                "maxTokens": max_tokens,
                 "speculative": speculative,
             }),
         ),
@@ -594,7 +722,9 @@ async fn run(
     if reply["cancelled"].as_bool() == Some(true) {
         return Ok(None);
     }
-    let output = reply["text"].as_str().unwrap_or_default().trim().to_string();
+    // 保留引擎原始输出写入缓存，让 v12 开头 `\n</think>\n<dictate>` 与下一轮草稿 token 对齐；
+    // 面向调用方的修剪由 `parse_output` 统一完成。
+    let output = reply["text"].as_str().unwrap_or_default().to_string();
     crate::application::diagnostics::event(
         "debug",
         "localLlm.run",
@@ -620,6 +750,48 @@ async fn run(
     Ok(Some(output))
 }
 
+async fn run_task(
+    spec: &LocalModelSpec,
+    head: String,
+    body: String,
+    tail: String,
+    source: &str,
+    max_tokens: usize,
+) -> Result<String, String> {
+    if let Ok(mut speculation) = runtime().speculation.lock() {
+        speculation.latest = None;
+    }
+    let (link, _) = ensure_loaded(spec).await?;
+    let reply = match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        send(
+            &link,
+            json!({
+                "op": "run",
+                "head": head,
+                "body": body,
+                "tail": tail,
+                "source": source,
+                "previous": "",
+                "maxTokens": max_tokens,
+                "speculative": false,
+            }),
+        ),
+    )
+    .await
+    {
+        Ok(reply) => reply?,
+        Err(_) => {
+            *runtime().process.lock().await = None;
+            return Err("本地模型超时没有返回".into());
+        }
+    };
+    if reply["cancelled"].as_bool() == Some(true) {
+        return Err("本地任务已取消".into());
+    }
+    Ok(reply["text"].as_str().unwrap_or_default().trim().to_string())
+}
+
 /// 整理一段听写原文。输入带意图时，结果里是模型判断的意图。
 pub(crate) async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result<Polished, String> {
     // 正式请求到了，排队等着的预先整理不用再跑；正在跑的那次，推理进程收到这条命令就会停下。
@@ -629,7 +801,44 @@ pub(crate) async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result
     let output = run(spec, input, false)
         .await?
         .ok_or_else(|| "本地整理被取消".to_string())?;
-    Ok(parse_output(&output, input.intent.as_ref()))
+    Ok(parse_output(&output, input.intent.as_ref(), supports_adaptive_think(spec)))
+}
+
+/// v12 显式任务：单句字幕/语音翻译。
+pub(crate) async fn subtitle_translate(
+    spec: &LocalModelSpec,
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<String, String> {
+    let (head, body, tail) = subtitle_translate_prompt(text, source_lang, target_lang);
+    let max_tokens = (body.chars().count() * 2 + 128).min(2048);
+    run_task(spec, head, body, tail, "", max_tokens).await
+}
+
+/// v12 显式任务：口播转写字幕语义断句与轻校对。
+pub(crate) async fn subtitle_optimize(
+    spec: &LocalModelSpec,
+    chunk: &str,
+    hotwords: &[String],
+    max_width: usize,
+    strip_punctuation: bool,
+) -> Result<String, String> {
+    let (head, body, tail) = subtitle_optimize_prompt(chunk, hotwords, max_width, strip_punctuation);
+    let max_tokens = (body.chars().count() * 2 + 256).min(3072);
+    let source = body.clone();
+    run_task(spec, head, body, tail, &source, max_tokens).await
+}
+
+/// v12 显式任务：录音/会议转写纪要总结。
+pub(crate) async fn summarize(
+    spec: &LocalModelSpec,
+    transcript: &str,
+    hotwords: &[String],
+    style: &str,
+) -> Result<String, String> {
+    let (head, body, tail) = summarize_prompt(transcript, hotwords, style);
+    run_task(spec, head, body, tail, "", 1024).await
 }
 
 /// 设置要常驻的模型包并立即加载；`None` 取消常驻，已加载的进程按闲置时间照常回收。
@@ -809,19 +1018,84 @@ mod tests {
     fn output_tag_is_parsed_only_for_intent_models() {
         let auto = PolishInput::new("chat", "", &[], "", "", "好").with_intent(true, "", "英文");
         assert_eq!(
-            parse_output("<edit>改好的文字", auto.intent.as_ref()),
+            parse_output("<edit>改好的文字", auto.intent.as_ref(), false),
             Polished { intent: Intent::Edit, text: "改好的文字".into() }
         );
-        assert_eq!(parse_output("<ask>", auto.intent.as_ref()), Polished { intent: Intent::Ask, text: String::new() });
         assert_eq!(
-            parse_output("<edit>原样", None),
+            parse_output("<ask>", auto.intent.as_ref(), false),
+            Polished { intent: Intent::Ask, text: String::new() }
+        );
+        assert_eq!(
+            parse_output("<edit>原样", None, false),
             Polished { intent: Intent::Dictate, text: "<edit>原样".into() }
         );
         // 指定了意图时输出里没有标签，开头像标签的文字也照原样保留。
         let forced = auto.forcing(Intent::Dictate);
         assert_eq!(
-            parse_output("<edit>原样", forced.intent.as_ref()),
+            parse_output("<edit>原样", forced.intent.as_ref(), false),
             Polished { intent: Intent::Dictate, text: "<edit>原样".into() }
+        );
+    }
+
+    #[test]
+    fn v12_adaptive_think_tail_and_output_parsing_match_training_protocol() {
+        let auto = PolishInput::new("chat", "", &[], "", "", "好").with_intent(true, "原文", "英文");
+        assert_eq!(polish_tail(auto.intent.as_ref(), true), V12_ADAPTIVE_TAIL);
+        let forced = auto.clone().forcing(Intent::Dictate);
+        assert_eq!(
+            polish_tail(forced.intent.as_ref(), true),
+            "</text><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n<dictate>"
+        );
+        // v12 空思考（常规听写）
+        assert_eq!(
+            parse_output("\n</think>\n<dictate>整理后的正文", auto.intent.as_ref(), true),
+            Polished { intent: Intent::Dictate, text: "整理后的正文".into() }
+        );
+        // v12 一句简短思考（复杂意图）
+        assert_eq!(
+            parse_output("有选区且要求改专业，执行改写\n</think>\n<edit>专业表达", auto.intent.as_ref(), true),
+            Polished { intent: Intent::Edit, text: "专业表达".into() }
+        );
+        assert_eq!(
+            parse_output("焦点不可输入且口述提问，交给问答\n</think>\n<ask>", auto.intent.as_ref(), true),
+            Polished { intent: Intent::Ask, text: String::new() }
+        );
+        // 强制意图模式不剥离正文里的文字
+        assert_eq!(
+            parse_output("直接续写的听写内容", forced.intent.as_ref(), true),
+            Polished { intent: Intent::Dictate, text: "直接续写的听写内容".into() }
+        );
+    }
+
+    #[test]
+    fn v12_task_prompts_match_training_format() {
+        let (h, b, t) = subtitle_translate_prompt("Hello world", "en", "zh");
+        assert_eq!(
+            format!("{h}{b}{t}"),
+            concat!(
+                "<|im_start|>system\n你是听写整理引擎：把语音识别的口述原文整理成用户真正想输出的文本，只输出整理结果。<|im_end|>\n",
+                "<|im_start|>user\n<task>subtitle_translate</task>\n<source_lang>英文</source_lang>\n<target_lang>中文</target_lang>\n",
+                "<text>Hello world</text><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n<translate>"
+            )
+        );
+        let (h, b, t) = subtitle_optimize_prompt("第一句 [停顿] 第二句", &["Codex".into()], 20, true);
+        assert_eq!(
+            format!("{h}{b}{t}"),
+            concat!(
+                "<|im_start|>system\n你是听写整理引擎：把语音识别的口述原文整理成用户真正想输出的文本，只输出整理结果。<|im_end|>\n",
+                "<|im_start|>user\n<task>subtitle_optimize</task>\n<max_width>20</max_width>\n<strip_punctuation>yes</strip_punctuation>\n",
+                "<hotwords>Codex</hotwords>\n<transcript>\n第一句 [停顿] 第二句\n</transcript><|im_end|>\n",
+                "<|im_start|>assistant\n<think>\n\n</think>\n<subtitle>"
+            )
+        );
+        let (h, b, t) = summarize_prompt("今天确定下周发布。", &[], "meeting_notes");
+        assert_eq!(
+            format!("{h}{b}{t}"),
+            concat!(
+                "<|im_start|>system\n你是听写整理引擎：把语音识别的口述原文整理成用户真正想输出的文本，只输出整理结果。<|im_end|>\n",
+                "<|im_start|>user\n<task>summarize</task>\n<style>meeting_notes</style>\n<transcript>\n今天确定下周发布。\n</transcript><|im_end|>\n",
+                "<|im_start|>assistant\n<think>\n\n</think>\n<summarize>"
+            )
         );
     }
 

@@ -281,16 +281,43 @@ pub(crate) fn summarize_transcript(
     }
     tauri::async_runtime::spawn(async move {
         let state = app.state::<crate::state::RuntimeState>();
-        let result = crate::application::smart_text::process_prompt(
-            &state,
-            SUMMARY_SYSTEM_PROMPT,
-            &format!("<transcript>\n{text}\n</transcript>"),
-            None,
-            None,
-            "transcriptSummary",
-            false,
-        )
-        .await;
+        let online_ready =
+            crate::application::smart_text::validate_available_for(&state, None, None).is_ok();
+        let result = if !online_ready {
+            if let Some(spec) = crate::application::smart_text::fallback_local_task_spec(&state) {
+                let prefs = crate::application::customization::prefs(&state);
+                let hotwords: Vec<String> = prefs
+                    .hotwords
+                    .iter()
+                    .map(|item| item.text.trim().to_string())
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                crate::providers::local_llm::summarize(&spec, &text, &hotwords, "meeting_notes")
+                    .await
+            } else {
+                crate::application::smart_text::process_prompt(
+                    &state,
+                    SUMMARY_SYSTEM_PROMPT,
+                    &format!("<transcript>\n{text}\n</transcript>"),
+                    None,
+                    None,
+                    "transcriptSummary",
+                    false,
+                )
+                .await
+            }
+        } else {
+            crate::application::smart_text::process_prompt(
+                &state,
+                SUMMARY_SYSTEM_PROMPT,
+                &format!("<transcript>\n{text}\n</transcript>"),
+                None,
+                None,
+                "transcriptSummary",
+                false,
+            )
+            .await
+        };
         let Ok(mut slot) = state.transcription_runtime.summary.lock() else {
             eprintln!("[transcription] 纪要状态锁失败，生成结果已丢弃");
             return;

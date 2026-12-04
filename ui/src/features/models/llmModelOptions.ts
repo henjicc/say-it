@@ -19,8 +19,7 @@ export const FOLLOW_DEFAULT_LLM_OPTION: ModelPickerOption = {
 };
 
 /**
- * 本地听写整理模型的选项。它只会整理听写和改写选中文字，所以只出现在听写智能处理和
- * 助手「选区编辑」里，不进其他用途的大模型列表。
+ * 本地 SayIt-Polish 模型的选项，可用于听写整理、选区编辑、翻译与字幕 AI 优化。
  */
 export function localPolishModelOptions(profiles: ProviderProfile[]): ModelPickerOption[] {
   return profiles

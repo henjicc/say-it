@@ -60,6 +60,9 @@ pub(crate) fn current(state: &RuntimeState) -> Result<TranslationPrefs, String> 
 
 pub(crate) fn validate(state: &RuntimeState, prefs: &TranslationPrefs) -> Result<(), String> {
     if prefs.uses_llm() {
+        if crate::application::smart_text::local_task_spec(state, &prefs.llm_provider_id)?.is_some() {
+            return Ok(());
+        }
         crate::application::smart_text::validate_available_for(
             state,
             Some(&prefs.llm_provider_id),
@@ -92,6 +95,16 @@ where
         return resolve_provider(state, &prefs.model)?
             .translate_streaming(&prefs.model, text, source_language, target_language, cancellation, on_delta)
             .await;
+    }
+    if let Some(spec) = crate::application::smart_text::local_task_spec(state, &prefs.llm_provider_id)? {
+        let translated = tokio::select! {
+            _ = cancellation.cancelled() => return Err("翻译已取消".into()),
+            result = crate::providers::local_llm::subtitle_translate(&spec, text, source_language, target_language) => result?,
+        };
+        if !translated.is_empty() {
+            on_delta(&translated);
+        }
+        return Ok(translated);
     }
     let payload = serde_json::json!({ "text": text, "source": source_language, "target": target_language });
     // 字幕每句一次请求：思考固定最低档，否则模型在供应商页设了高思考时每句都要先等推理。

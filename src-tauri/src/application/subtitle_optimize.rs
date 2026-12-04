@@ -228,8 +228,18 @@ pub(crate) async fn optimize_subtitles(
     }
 
     let guard = ActiveOptimizationGuard::register();
-    let system_prompt = build_system_prompt(max_width, strip_trailing_punctuation);
     let custom_prefs = customization::prefs(state);
+    let local_spec = provider_id
+        .map(|id| smart_text::local_task_spec(state, id))
+        .transpose()?
+        .flatten();
+    let local_hotwords: Vec<String> = custom_prefs
+        .hotwords
+        .iter()
+        .map(|item| item.text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .collect();
+    let system_prompt = build_system_prompt(max_width, strip_trailing_punctuation);
     let hotwords = customization::hotwords_as_text(&custom_prefs.hotwords);
 
     let mut all_lines = Vec::new();
@@ -237,23 +247,37 @@ pub(crate) async fn optimize_subtitles(
         if guard.token.is_cancelled() {
             return Err("字幕 AI 优化已取消".into());
         }
-        let user_prompt = build_user_prompt(chunk, &hotwords);
-        // 走流式接口并显式关闭深度思考：既有更充裕的流式超时，又能在用户取消/切换文件时立即中止计费请求
-        let response = smart_text::stream_prompt(
-            state,
-            &system_prompt,
-            &user_prompt,
-            provider_id,
-            model,
-            Some("zero"),
-            "subtitleOptimize",
-            false,
-            &[],
-            guard.token.clone(),
-            |_, _| {},
-        )
-        .await?;
-        all_lines.extend(parse_subtitle_lines(&response.output));
+        let raw_output = if let Some(spec) = &local_spec {
+            tokio::select! {
+                _ = guard.token.cancelled() => return Err("字幕 AI 优化已取消".into()),
+                result = crate::providers::local_llm::subtitle_optimize(
+                    spec,
+                    chunk,
+                    &local_hotwords,
+                    max_width,
+                    strip_trailing_punctuation,
+                ) => result?,
+            }
+        } else {
+            let user_prompt = build_user_prompt(chunk, &hotwords);
+            // 走流式接口并显式关闭深度思考：既有更充裕的流式超时，又能在用户取消/切换文件时立即中止计费请求
+            smart_text::stream_prompt(
+                state,
+                &system_prompt,
+                &user_prompt,
+                provider_id,
+                model,
+                Some("zero"),
+                "subtitleOptimize",
+                false,
+                &[],
+                guard.token.clone(),
+                |_, _| {},
+            )
+            .await?
+            .output
+        };
+        all_lines.extend(parse_subtitle_lines(&raw_output));
     }
 
     if guard.token.is_cancelled() {
