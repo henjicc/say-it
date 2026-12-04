@@ -8,6 +8,7 @@ import {
   FOLLOW_DEFAULT_LLM_OPTION,
   llmModelPickerOptions,
   llmModelValue,
+  localPolishModelOptions,
   unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
 import { useUsageIssue } from "@/features/models/usage";
@@ -33,12 +34,16 @@ function useOnlineLlmOptions() {
     () => allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm")),
     [allProfiles],
   );
+  const localOptions = useMemo(
+    () => localPolishModelOptions(allProfiles),
+    [allProfiles],
+  );
   const selectedValue = aiOptimize.providerId === "default"
     ? "default"
     : llmModelValue(aiOptimize.providerId, aiOptimize.model);
   const options: ModelPickerOption[] = useMemo(
-    () => [FOLLOW_DEFAULT_LLM_OPTION, ...llmModelPickerOptions(onlineProfiles, selectedValue)],
-    [onlineProfiles, selectedValue],
+    () => [FOLLOW_DEFAULT_LLM_OPTION, ...localOptions, ...llmModelPickerOptions(onlineProfiles, selectedValue)],
+    [localOptions, onlineProfiles, selectedValue],
   );
   const llmState = useMemo(
     () => resolveSubtitleOptimizeLlmState(allProfiles, defaultLlmId, aiOptimize),
@@ -84,7 +89,7 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
     : !canAlign
       ? "当前识别结果缺少逐字时间戳，请切换带时间戳的识别模型后再使用 AI 优化。"
       : llmState.ready
-        ? `使用在线大模型（${llmState.displayLabel}）结合音频停顿做语义断句与轻校对，结果支持 ${isMacOS ? "⌘Z" : "Ctrl+Z"} 撤销。`
+        ? `使用 ${llmState.displayLabel} 结合音频停顿做语义断句与轻校对，结果支持 ${isMacOS ? "⌘Z" : "Ctrl+Z"} 撤销。`
         : llmState.issue;
 
   return (
@@ -168,7 +173,7 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
   );
 }
 
-/** 专业模式与「用途」页共用的字幕 AI 优化模型行（只列在线大模型）。 */
+/** 专业模式与「用途」页共用的字幕 AI 优化模型行（支持本地多任务模型与在线大模型）。 */
 export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: string } = {}) {
   const allProfiles = useProviderStore((state) => state.profiles);
   const aiOptimize = useTranscriptionStore((state) => state.aiOptimize);
@@ -184,7 +189,7 @@ export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: s
     <Row
       label={label}
       controlId="subtitle-ai-optimize-model"
-      hint="用于录音转写字幕的 AI 语义断句与轻校对，仅使用在线大模型，结果锚定回逐字时间戳。"
+      hint="用于录音转写字幕的 AI 语义断句与轻校对，支持本地 SayIt-Polish 模型与在线大模型，结果锚定回逐字时间戳。"
       message={issue}
     >
       <div className={ROW_CONTROL_W}>

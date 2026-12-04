@@ -1149,6 +1149,52 @@ pub(crate) fn local_edit_spec(
     }
 }
 
+/// 翻译、字幕优化等显式任务选的是本地模型时返回它的规格；旧版不支持多任务的本地模型报错。
+pub(crate) fn local_task_spec(
+    state: &RuntimeState,
+    provider_id: &str,
+) -> Result<Option<crate::providers::plugin::LocalModelSpec>, String> {
+    match local_polish_spec(state, provider_id)? {
+        Some(spec) if !crate::providers::local_llm::supports_tasks(&spec) => {
+            Err("当前本地模型不支持该任务，请更新到新版 SayIt-Polish 模型包".into())
+        }
+        spec => Ok(spec),
+    }
+}
+
+/// 未配置在线默认大模型时（纯离线模式），优先复用听写选中的本地多任务模型，否则挑一个已启用且就绪的。
+pub(crate) fn fallback_local_task_spec(
+    state: &RuntimeState,
+) -> Option<crate::providers::plugin::LocalModelSpec> {
+    let preferred = state
+        .app_settings
+        .lock()
+        .ok()
+        .and_then(|settings| {
+            settings
+                .dictation_prefs
+                .get("smartLlmProviderId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    if let Some(provider_id) = preferred {
+        if let Ok(Some(spec)) = local_task_spec(state, &provider_id) {
+            return Some(spec);
+        }
+    }
+    let registry = state.plugin_registry.lock().ok()?;
+    let providers = state.providers.lock().ok()?;
+    providers
+        .profiles
+        .iter()
+        .filter(|profile| profile.enabled && profile.capabilities.iter().any(|cap| cap == "polish"))
+        .find_map(|profile| {
+            registry
+                .polish_model(&providers, &profile.id)
+                .filter(crate::providers::local_llm::supports_tasks)
+        })
+}
+
 /// 用本地整理模型按语音指令处理选中文字。模型自己分辨改写和翻译；判成听写、查词或提问时
 /// 指定按改写再来一遍，结果总是用来替换选区的文字。
 pub(crate) async fn local_edit_selection(
