@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, Search } from "lucide-react";
+import { ChevronDown, LayoutGrid, Search, Sparkles } from "lucide-react";
 import { Input } from "@/components/ui/Input";
+import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
 import {
   asrModelModeLabel,
   type AsrModelMode,
 } from "@/features/asr/modelRegistry";
+import { useProviderStore } from "@/store/useProviderStore";
 import type { ModelPrice } from "./pricing";
 import { orderModelSources, useProviderOrderStore } from "./providerOrder";
 
@@ -144,6 +146,16 @@ export function ModelPicker({
   const [providerId, setProviderId] = useState("all");
 
   const sourceOrder = useProviderOrderStore((state) => state.order);
+  const storedProfiles = useProviderStore((state) => state.profiles);
+  const profileById = useMemo(
+    () => new Map(storedProfiles.map((profile) => [profile.id, profile])),
+    [storedProfiles],
+  );
+  const renderSourceIcon = (id: string) => {
+    if (id === "all") return <LayoutGrid className="h-3.5 w-3.5 shrink-0 text-[var(--color-fg-subtle)]" strokeWidth={1.6} aria-hidden />;
+    if (id === "default") return <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--color-fg-subtle)]" strokeWidth={1.6} aria-hidden />;
+    return <ProviderIcon provider={profileById.get(id) ?? id} className="h-3.5 w-3.5" />;
+  };
   const selected = options.find((option) => option.value === value);
   const triggerText = selected?.triggerLabel
     || selected?.label
@@ -340,7 +352,10 @@ export function ModelPicker({
                       item.count === 0 && providerId !== item.id && "opacity-50",
                     )}
                   >
-                    <span className="min-w-0 truncate">{item.label}</span>
+                    <span className="flex min-w-0 items-center gap-2">
+                      {renderSourceIcon(item.id)}
+                      <span className="min-w-0 truncate">{item.label}</span>
+                    </span>
                     <span className="shrink-0 text-xs tabular-nums text-[var(--color-fg-subtle)]">{item.count}</span>
                   </button>
                 ))}
@@ -365,9 +380,12 @@ export function ModelPicker({
                 >
                   <div
                     aria-hidden
-                    className="flex items-baseline justify-between gap-3 px-3 pb-1.5 pt-3 text-xs font-medium text-[var(--color-fg-subtle)]"
+                    className="flex items-center justify-between gap-3 px-3 pb-1.5 pt-3 text-xs font-medium text-[var(--color-fg-subtle)]"
                   >
-                    <span className="min-w-0 truncate">{group.label}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {renderSourceIcon(group.id)}
+                      <span className="min-w-0 truncate">{group.label}</span>
+                    </span>
                     {group.options.some((option) => option.price?.perMillionTokens) && (
                       <span className="shrink-0">每百万 token 输入 / 输出</span>
                     )}

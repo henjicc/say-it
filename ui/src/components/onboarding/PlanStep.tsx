@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { SecretInput } from "@/components/ui/SecretInput";
 import type { HardwareSummary } from "@/features/models/localModelNeeds";
 import { useLocalModelProgress } from "@/features/models/localModels";
@@ -452,10 +453,13 @@ function HybridPlanSection({
               )}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[14.5px] font-semibold text-[var(--color-fg)]">{option.name}</span>
+                <span className="flex min-w-0 items-center gap-2">
+                  <ProviderIcon provider={option} className="h-[18px] w-[18px]" />
+                  <span className="truncate text-[14.5px] font-semibold text-[var(--color-fg)]">{option.name}</span>
+                </span>
                 <span
                   className={cn(
-                    "rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
+                    "shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
                     configured
                       ? "bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] text-[var(--color-ok)]"
                       : option.accent
@@ -474,6 +478,7 @@ function HybridPlanSection({
 
       <div className="space-y-1.5 border-t border-[var(--color-line)] pt-3">
         <div className="flex h-4 items-center gap-2 text-xs text-[var(--color-fg-muted)]">
+          <ProviderIcon provider={activeOption} className="h-3.5 w-3.5" />
           <label htmlFor={`ob-hybrid-key-${hybridDirection}-${activeOption.id}`} className="font-medium text-[var(--color-fg)]">
             {activeOption.key.label}
           </label>
@@ -557,10 +562,13 @@ function OnlinePlanSection({
               )}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[15px] font-semibold text-[var(--color-fg)]">{bundle.name}</span>
+                <span className="flex min-w-0 items-center gap-2">
+                  <ProviderIcon provider={bundle} className="h-5 w-5" />
+                  <span className="truncate text-[15px] font-semibold text-[var(--color-fg)]">{bundle.name}</span>
+                </span>
                 <span
                   className={cn(
-                    "rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
+                    "shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px] font-medium",
                     configured
                       ? "bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] text-[var(--color-ok)]"
                       : bundle.accent
@@ -579,8 +587,9 @@ function OnlinePlanSection({
 
       {/* 密钥输入区：已保存密钥直接显示点点点掩码，获取链接紧挨字段标签左侧，单/双密钥高度恒定 */}
       <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
-        <div className="flex h-5 items-center text-[13px] font-medium text-[var(--color-fg)]">
-          填写 {currentBundle.name} 密钥
+        <div className="flex h-5 items-center gap-2 text-[13px] font-medium text-[var(--color-fg)]">
+          <ProviderIcon provider={currentBundle} className="h-4 w-4" />
+          <span>填写 {currentBundle.name} 密钥</span>
         </div>
 
         <div className={cn("grid min-h-[54px] gap-3", currentBundle.keys.length > 1 ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1")}>

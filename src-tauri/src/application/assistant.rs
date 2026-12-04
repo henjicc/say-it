@@ -711,9 +711,9 @@ pub(crate) fn resolve_assistant_capabilities(
         adapter,
         "deepseek" | "openai" | "anthropic" | "gemini" | "bailian" | "volcengine" | "kimi" | "bigmodel" | "mimo" | "minimax"
     );
-    // 与 SDK WEB_SEARCH_RULES 及 google-gemini 原生 googleSearch 对齐；MiniMax 仅 Responses 型号（M3）生效。
+    // 与 SDK WEB_SEARCH_RULES 及 google-gemini 原生 googleSearch 对齐；MiniMax 仅 Responses 型号（M3 / M4）生效。
     let web_search = match adapter {
-        "minimax" => lower_model == "minimax-m3",
+        "minimax" => matches!(lower_model.as_str(), "minimax-m3" | "minimax-m4"),
         "deepseek" | "openai" | "gemini" | "bailian" | "volcengine" | "kimi" | "bigmodel" | "mimo" => true,
         _ => false,
     };
@@ -726,7 +726,10 @@ pub(crate) fn resolve_assistant_capabilities(
             || lower_model.contains("gemini")
             || lower_model.contains("glm-5v")
             || lower_model.contains("glm-5.4")
+            || lower_model.contains("glm-5-4")
             || lower_model.contains("qwen4-max")
+            || lower_model.contains("qwen4-35b-a3b")
+            || lower_model.contains("minimax-m4")
             || lower_model.contains("minimax-m3.1-flash")
             || lower_model.contains("omni")
             || lower_model.contains("vl")

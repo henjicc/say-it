@@ -12,6 +12,7 @@
       { "id": "deepseek-v4-1-flash-261017", "label": "DeepSeek V4.1 Flash" },
       { "id": "deepseek-v4-pro-ga-260813", "label": "DeepSeek V4 Pro" },
       { "id": "kimi-k3-1-pro-261024", "label": "Kimi K3.1 Pro" },
+      { "id": "glm-5-4-261123", "label": "GLM-5.4" },
       { "id": "glm-5-3-flash-260828", "label": "GLM-5.3 Flash" },
       { "id": "doubao-seed-2-0-lite-260428", "label": "Doubao Seed 2.0 Lite" },
       { "id": "doubao-seed-2-0-mini-260428", "label": "Doubao Seed 2.0 Mini" },
@@ -47,6 +48,7 @@
       { "id": "mimo-v2.6-flash", "label": "MiMo V2.6 Flash" }
     ],
     "minimax": [
+      { "id": "MiniMax-M4", "label": "MiniMax M4" },
       { "id": "MiniMax-M3", "label": "MiniMax M3" },
       { "id": "MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash" }
     ],
@@ -55,10 +57,12 @@
       { "id": "qwen3.8-omni-flash", "label": "Qwen3.8 Omni Flash" },
       { "id": "qwen3.7-plus", "label": "Qwen3.7 Plus" },
       { "id": "qwen4-max", "label": "Qwen4 Max" },
+      { "id": "qwen4-35b-a3b", "label": "Qwen4 35B A3B" },
       { "id": "qwen3.8-max", "label": "Qwen3.8 Max" },
       { "id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash" },
       { "id": "deepseek-v4-pro-0813", "label": "DeepSeek V4 Pro" },
       { "id": "kimi-k3.1-pro", "label": "Kimi K3.1 Pro" },
+      { "id": "ZHIPU/GLM-5.4", "label": "GLM-5.4" },
       { "id": "glm-5.3", "label": "GLM-5.3" },
       { "id": "MiniMax/MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash" },
       { "id": "kimi-k3", "label": "Kimi K3" },

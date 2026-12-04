@@ -9,6 +9,7 @@ import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
 import { Input, Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
+import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { RangeInput } from "@/components/ui/RangeInput";
 import { SecretInput } from "@/components/ui/SecretInput";
 import { Tabs } from "@/components/ui/Tabs";
@@ -618,7 +619,12 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
   return (
     <>
       <InspectorHeader
-        title={profile.displayName}
+        title={(
+          <span className="inline-flex items-center gap-2.5">
+            <ProviderIcon provider={profile} className="h-5 w-5" />
+            <span>{profile.displayName}</span>
+          </span>
+        )}
         right={removable && (
           <IconButton
             size="sm"

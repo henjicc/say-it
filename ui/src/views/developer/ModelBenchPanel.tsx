@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Checkbox";
 import { Group, Row } from "@/components/ui/Group";
 import { Textarea } from "@/components/ui/Input";
+import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { Tabs } from "@/components/ui/Tabs";
 import { llmModelPickerOptions, llmModelValue, llmPrice, THINKING_OPTIONS, type ThinkingLevel } from "@/features/models/llmModelOptions";
 import { adapterOf, llmModelLabel } from "@/features/models/recommendedLlmModels";
@@ -351,6 +352,7 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
   const chosen = options.filter((option) => selected.includes(option.key));
   const requests = chosen.length * Number(rounds);
   const allSelected = options.length > 0 && chosen.length === options.length;
+  const storedProfiles = useProviderStore((state) => state.profiles);
   const providers = [...new Set(options.map((option) => option.providerName))];
   const missingPrompt = source === "custom" && !prompt.trim();
 
@@ -367,10 +369,16 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
         {models.data && options.length === 0 && (
           <p className="px-3.5 py-3 text-[13px] text-[var(--color-fg-muted)]">没有可测的大模型。在「模型」页填好密钥并打开要测的模型后再来。</p>
         )}
-        {providers.map((provider) => (
+        {providers.map((provider) => {
+          const sampleOption = options.find((option) => option.providerName === provider);
+          const profile = sampleOption ? storedProfiles.find((item) => item.id === sampleOption.providerId) : undefined;
+          return (
           <div key={provider} role="group" aria-label={provider}>
-            <div className="flex items-baseline justify-between px-3.5 pb-1 pt-3 text-xs text-[var(--color-fg-subtle)]">
-              <span>{provider}</span>
+            <div className="flex items-center justify-between px-3.5 pb-1 pt-3 text-xs text-[var(--color-fg-subtle)]">
+              <span className="inline-flex items-center gap-1.5">
+                <ProviderIcon provider={profile ?? sampleOption?.providerId} className="h-3.5 w-3.5" />
+                <span>{provider}</span>
+              </span>
               {options.some((option) => option.providerName === provider && option.price) && <span>每百万 token 输入 / 输出</span>}
             </div>
             {options.filter((option) => option.providerName === provider).map((option) => {
@@ -397,7 +405,8 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
               );
             })}
           </div>
-        ))}
+          );
+        })}
       </Group>
       <Group>
         <Row label="测试内容">
