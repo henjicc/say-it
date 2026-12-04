@@ -167,7 +167,6 @@ export function PreferencesStep({
                 tabs={POLISH_LEVEL_OPTIONS}
                 active={polishLevel}
                 onChange={onPolishLevelChange}
-                className="ob-tabs"
               />
             </div>
           )}

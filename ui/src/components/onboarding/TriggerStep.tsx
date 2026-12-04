@@ -166,7 +166,7 @@ export function TriggerStep({ error }: { error: string }) {
               className={cn(
                 "flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-xs)] transition-colors",
                 demoPhase === 3
-                  ? "bg-[var(--color-fg)] text-[var(--color-bg)]"
+                  ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
                   : "bg-[var(--color-line)] text-[var(--color-fg-faint)]",
               )}
             >
@@ -191,7 +191,7 @@ export function TriggerStep({ error }: { error: string }) {
                 transform: capsuleVisible ? "translateY(0)" : "translateY(4px)",
               }}
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-ok)]" />
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-accent)]" />
               <div className="ob-demo-wave flex h-3.5 items-center gap-[3px]">
                 {DEMO_WAVE_HEIGHTS.map((height, index) => (
                   <i
@@ -214,14 +214,14 @@ export function TriggerStep({ error }: { error: string }) {
                 key={index}
                 className={cn(
                   "flex items-center gap-1.5 transition-colors",
-                  active ? "font-semibold text-[var(--color-fg)]" : "text-[var(--color-fg-muted)]",
+                  active ? "font-semibold text-[var(--color-accent-text)]" : "text-[var(--color-fg-muted)]",
                 )}
               >
                 <b
                   className={cn(
                     "inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-semibold",
                     active
-                      ? "bg-[var(--color-fg)] text-[var(--color-bg)]"
+                      ? "bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
                       : "bg-[var(--color-line)] text-[var(--color-fg-muted)]",
                   )}
                 >
@@ -251,7 +251,7 @@ export function TriggerStep({ error }: { error: string }) {
                     "h-7 cursor-pointer rounded-[5px] border px-3 font-mono text-xs transition-colors",
                     "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                     selected
-                      ? "border-[var(--color-fg)] bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
+                      ? "border-[var(--color-accent-control)] bg-[var(--color-accent-control)] font-medium text-[var(--color-accent-control-contrast)]"
                       : "border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-fg-muted)] hover:border-[var(--color-line-hover)] hover:text-[var(--color-fg)]",
                   )}
                 >
@@ -267,9 +267,9 @@ export function TriggerStep({ error }: { error: string }) {
                 "h-7 cursor-pointer rounded-[5px] border px-3 text-xs font-medium transition-colors",
                 "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
                 capturing
-                  ? "border-dashed border-[var(--color-fg)] bg-[var(--color-surface-hover)] text-[var(--color-fg)]"
+                  ? "border-dashed border-[var(--color-accent)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
                   : !activePreset
-                    ? "border-[var(--color-fg)] bg-[var(--color-fg)] text-[var(--color-bg)]"
+                    ? "border-[var(--color-accent)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]"
                     : "border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-fg-muted)] hover:border-[var(--color-line-hover)] hover:text-[var(--color-fg)]",
               )}
             >
@@ -284,17 +284,17 @@ export function TriggerStep({ error }: { error: string }) {
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line-soft)] pt-3.5">
           <span className="text-[13px] font-medium text-[var(--color-fg)]">触发方式</span>
-          <div role="radiogroup" aria-label="触发方式" className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line-strong)] bg-[var(--color-track)] p-[2px] text-xs">
+          <div role="radiogroup" aria-label="触发方式" className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs">
             <button
               type="button"
               role="radio"
               aria-checked={!pressHoldMode}
               onClick={() => void applyTriggerMode(false)}
               className={cn(
-                "h-full cursor-pointer rounded-[5px] px-3 transition-colors",
+                "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
                 !pressHoldMode
-                  ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
-                  : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
               按一下
@@ -305,10 +305,10 @@ export function TriggerStep({ error }: { error: string }) {
               aria-checked={pressHoldMode}
               onClick={() => void applyTriggerMode(true)}
               className={cn(
-                "h-full cursor-pointer rounded-[5px] px-3 transition-colors",
+                "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
                 pressHoldMode
-                  ? "bg-[var(--color-fg)] font-medium text-[var(--color-bg)]"
-                  : "text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
               按住说话

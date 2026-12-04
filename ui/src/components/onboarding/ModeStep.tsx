@@ -108,11 +108,11 @@ export function ModeStep({
                     className={cn(
                       "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
                       selected
-                        ? "border-[var(--color-fg)] bg-[var(--color-fg)]"
+                        ? "border-[var(--color-accent)] bg-[var(--color-accent)]"
                         : "border-[var(--color-line-strong)] bg-transparent",
                     )}
                   >
-                    {selected && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-bg)]" />}
+                    {selected && <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-accent-contrast)]" />}
                   </span>
                 </div>
 

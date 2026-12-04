@@ -44,14 +44,14 @@ export function PackDownloadPanel({
             全部就绪
           </span>
         ) : downloading ? (
-          <span className="text-xs font-medium text-[var(--color-fg)]">下载中…</span>
+          <span className="text-xs font-medium text-[var(--color-accent-text)]">下载中…</span>
         ) : (
           <Button
             size="sm"
             variant="primary"
             disabled={busyElsewhere || unavailable}
             onClick={() => void install(ids)}
-            className="ob-btn-primary h-7 px-3.5 text-xs"
+            className="h-7 px-3.5 text-xs"
           >
             <Download className="h-3.5 w-3.5" aria-hidden />
             {installError ? "重新下载" : "开始下载"}
@@ -92,7 +92,7 @@ export function PackDownloadPanel({
                   className="h-full rounded-full transition-[width] duration-200"
                   style={{
                     width: `${pct}%`,
-                    backgroundColor: isReady ? "var(--color-ok)" : "var(--color-fg)",
+                    backgroundColor: isReady ? "var(--color-ok)" : "var(--color-accent)",
                   }}
                 />
               </div>

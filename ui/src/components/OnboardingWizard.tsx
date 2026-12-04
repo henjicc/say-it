@@ -414,7 +414,7 @@ export function OnboardingWizard({
         <div className="flex items-center gap-2.5">
           {macPro && (
             <>
-              <AppMark tone="mono" />
+              <AppMark />
               <span className="text-[14px] font-semibold tracking-tight text-[var(--color-fg)]">说吧！</span>
             </>
           )}
@@ -500,7 +500,7 @@ export function OnboardingWizard({
                       className="h-1.5 rounded-full transition-all duration-300"
                       style={{
                         width: active ? "28px" : "8px",
-                        backgroundColor: active || passed ? "var(--color-fg)" : "var(--color-line-strong)",
+                        backgroundColor: active || passed ? "var(--color-accent)" : "var(--color-line-strong)",
                         opacity: passed ? 0.45 : 1,
                       }}
                     />
@@ -517,7 +517,7 @@ export function OnboardingWizard({
                 variant="primary"
                 disabled={!canNext}
                 onClick={() => void handleNext()}
-                className="ob-btn-primary h-9 shrink-0 rounded-[7px] px-5 text-[13.5px]"
+                className="h-9 shrink-0 rounded-[7px] px-5 text-[13.5px]"
               >
                 {nextLabel}
               </Button>
