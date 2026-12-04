@@ -13,6 +13,7 @@ import { SIMPLE_NAV } from "./navConfig";
 import { AppMark } from "./AppMark";
 
 const appWindow = getCurrentWindow();
+const POPOVER_CLOSE_MS = 125;
 
 /**
  * 标题栏。专业模式只有品牌与窗口按钮；简单模式把功能切换与末位「设置」放进标题栏中部，
@@ -33,6 +34,16 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
 
   const simple = mode === "simple" && !onboardingOpen;
   const showTip = simple && proModeTipOpen;
+  const [tipRendered, setTipRendered] = useState(showTip);
+
+  useEffect(() => {
+    if (showTip) {
+      setTipRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setTipRendered(false), POPOVER_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [showTip]);
 
   useEffect(() => {
     if (!showTip) return;
@@ -110,35 +121,41 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
                   {item.icon && <span className="h-[13.5px] w-[13.5px] flex-none">{item.icon}</span>}
                   <span>{item.label}</span>
                 </button>
-                {attachTip && (
-                  <div
-                    role="status"
-                    aria-label="专业模式切换提示"
-                    className="no-drag absolute top-[calc(100%+10px)] left-1/2 z-[var(--z-popover)] w-[264px] -translate-x-1/2 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-3.5 text-left shadow-[var(--shadow-popover)]"
-                  >
-                    <span
-                      aria-hidden
-                      className="absolute -top-[5px] left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 border-t border-l border-[var(--color-line-strong)] bg-[var(--color-overlay)]"
-                    />
-                    <p className="text-[13px] font-semibold text-[var(--color-fg)]">想尝试更多进阶功能？</p>
-                    <p className="mt-1 text-xs leading-relaxed text-[var(--color-fg-muted)]">
-                      可在「设置」里切换到专业模式，解锁听写历史、应用规则、快捷键方案与高级调试。
-                    </p>
-                    <div className="mt-3 flex items-center justify-end gap-2">
-                      <Button
-                        size="sm"
-                        variant="text"
-                        onClick={() => setView("settings")}
-                      >
-                        去设置
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        onClick={dismissProModeTip}
-                      >
-                        知道了
-                      </Button>
+                {item.view === "settings" && tipRendered && (
+                  <div className="no-drag pointer-events-none absolute top-[calc(100%+10px)] left-1/2 z-[var(--z-popover)] -translate-x-1/2">
+                    <div
+                      role="status"
+                      aria-label="专业模式切换提示"
+                      data-state={showTip ? "open" : "closed"}
+                      onAnimationEnd={() => {
+                        if (!showTip) setTipRendered(false);
+                      }}
+                      className="dropdown-menu-panel [--dropdown-origin:top] pointer-events-auto relative w-[264px] rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-3.5 text-left shadow-[var(--shadow-popover)]"
+                    >
+                      <span
+                        aria-hidden
+                        className="absolute -top-[5px] left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 border-t border-l border-[var(--color-line-strong)] bg-[var(--color-overlay)]"
+                      />
+                      <p className="text-[13px] font-semibold text-[var(--color-fg)]">想尝试更多进阶功能？</p>
+                      <p className="mt-1 text-xs leading-relaxed text-[var(--color-fg-muted)]">
+                        可在「设置」里切换到专业模式，解锁听写历史、应用规则、快捷键方案与高级调试。
+                      </p>
+                      <div className="mt-3 flex items-center justify-end gap-2">
+                        <Button
+                          size="sm"
+                          variant="text"
+                          onClick={() => setView("settings")}
+                        >
+                          去设置
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={dismissProModeTip}
+                        >
+                          知道了
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 )}

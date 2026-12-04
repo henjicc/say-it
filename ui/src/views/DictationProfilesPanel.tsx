@@ -74,9 +74,11 @@ const INJECT_TABS: TabItem<InjectMethodChoice>[] = [
   { key: "type", label: "逐字输入" },
 ];
 
+const MENU_CLOSE_MS = 125;
+
 const PROCESSING_MODES: Array<{ value: ProfileProcessingMode; label: string; short: string }> = [
   { value: "inherit", label: "跟随全局", short: "" },
-  { value: "raw", label: "原文输出（跳过润色与规则）", short: "原文直出" },
+  { value: "raw", label: "原文直出（不润色）", short: "原文直出" },
   { value: "localOnly", label: "仅本地规则", short: "仅本地规则" },
   { value: "smartOnly", label: "仅智能处理", short: "仅智能处理" },
   { value: "smartAndLocal", label: "智能 + 本地规则", short: "智能+本地" },
@@ -223,8 +225,18 @@ export function DictationProfilesPanel() {
   const [draftNames, setDraftNames] = useState<Record<string, string>>({});
   const [draftNotes, setDraftNotes] = useState<Record<string, string>>({});
   const [presetMenuOpen, setPresetMenuOpen] = useState(false);
+  const [presetMenuRendered, setPresetMenuRendered] = useState(false);
   const [saveError, setSaveError] = useState("");
   const presetMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (presetMenuOpen) {
+      setPresetMenuRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setPresetMenuRendered(false), MENU_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [presetMenuOpen]);
 
   useEffect(() => {
     if (!presetMenuOpen) return;
@@ -270,7 +282,7 @@ export function DictationProfilesPanel() {
     {
       id: "raw-direct",
       title: "原文直出",
-      desc: "纯语音识别、不润色、关读屏，适合短词与命令输入",
+      desc: "纯语音识别、不润色、关读屏",
       build: () => ({
         ...emptyProfile("原文直出"),
         processingMode: "raw",
@@ -281,7 +293,7 @@ export function DictationProfilesPanel() {
     {
       id: "private-chat",
       title: "私密聊天",
-      desc: "微信 / QQ 自动生效，优先纯本地离线并关闭读屏",
+      desc: "微信 / QQ 本地离线、关读屏",
       build: () => ({
         ...emptyProfile("私密聊天"),
         matchers: isMacOS ? ["WeChat", "QQ"] : ["Weixin.exe", "QQ.exe"],
@@ -297,7 +309,7 @@ export function DictationProfilesPanel() {
     {
       id: "formal-writing",
       title: "正式文档",
-      desc: "文档软件自动生效，开启读屏脱敏并偏书面整理",
+      desc: "文档软件自动生效、读屏脱敏",
       build: () => ({
         ...emptyProfile("正式文档"),
         matchers: isMacOS ? ["Pages", "Notion"] : ["WINWORD.EXE", "Notion.exe"],
@@ -459,14 +471,24 @@ export function DictationProfilesPanel() {
                 aria-expanded={presetMenuOpen}
                 onClick={() => setPresetMenuOpen((open) => !open)}
               >
-                从预设创建
-                <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", presetMenuOpen && "rotate-180")} aria-hidden />
+                <span className="whitespace-nowrap">从预设创建</span>
+                <ChevronDown
+                  className={cn(
+                    "h-3.5 w-3.5 transition-transform duration-[var(--dur-fast)]",
+                    presetMenuOpen && "rotate-180",
+                  )}
+                  aria-hidden
+                />
               </Button>
-              {presetMenuOpen && (
+              {presetMenuRendered && (
                 <div
                   role="menu"
                   aria-label="推荐听写方案预设"
-                  className="absolute right-0 top-[calc(100%+6px)] z-[var(--z-popover)] w-[272px] rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1 shadow-[var(--shadow-popover)]"
+                  data-state={presetMenuOpen ? "open" : "closed"}
+                  onAnimationEnd={() => {
+                    if (!presetMenuOpen) setPresetMenuRendered(false);
+                  }}
+                  className="dropdown-menu-panel absolute right-0 top-[calc(100%+6px)] z-[var(--z-popover)] min-w-[236px] w-max max-w-[340px] rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1 shadow-[var(--shadow-popover)]"
                 >
                   {presets.map((preset) => (
                     <button
@@ -476,8 +498,12 @@ export function DictationProfilesPanel() {
                       onClick={() => addFromPreset(preset)}
                       className="flex w-full cursor-pointer flex-col gap-0.5 rounded-[var(--radius-xs)] px-2.5 py-2 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
                     >
-                      <span className="text-[13px] font-medium text-[var(--color-fg)]">{preset.title}</span>
-                      <span className="text-[11px] text-[var(--color-fg-subtle)]">{preset.desc}</span>
+                      <span className="whitespace-nowrap text-[13px] font-medium text-[var(--color-fg)]">
+                        {preset.title}
+                      </span>
+                      <span className="whitespace-nowrap text-[11px] text-[var(--color-fg-subtle)]">
+                        {preset.desc}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -502,21 +528,34 @@ export function DictationProfilesPanel() {
         )}
 
         {profiles.length === 0 ? (
-          <Group title="推荐方案" description="点击即可生成对应方案，随后可任意增删软件、快捷键和覆盖项。">
-            <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-3">
+          <div className="flex flex-col gap-4">
+            <p className="text-[13px] text-[var(--color-fg-subtle)]">
+              当前还没有听写方案。可点击右上角「新建方案」自定义，或试试以下预设模板：
+            </p>
+            <div className="flex flex-col gap-2">
               {presets.map((preset) => (
                 <button
                   key={preset.id}
                   type="button"
                   onClick={() => addFromPreset(preset)}
-                  className="flex cursor-pointer flex-col items-start gap-1 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-3.5 text-left transition-colors hover:border-[var(--color-line-strong)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+                  className="group flex w-full cursor-pointer items-center justify-between gap-4 rounded-[var(--radius-md)] border border-dashed border-[var(--color-line-strong)] bg-transparent px-3.5 py-2.5 text-left transition-colors hover:border-[var(--accent-soft-border)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
                 >
-                  <span className="text-[13.5px] font-medium text-[var(--color-fg)]">{preset.title}</span>
-                  <span className="text-xs leading-relaxed text-[var(--color-fg-subtle)]">{preset.desc}</span>
+                  <span className="flex min-w-0 flex-1 items-baseline gap-2.5">
+                    <span className="shrink-0 whitespace-nowrap text-[13.5px] font-medium text-[var(--color-fg)]">
+                      {preset.title}
+                    </span>
+                    <span className="truncate whitespace-nowrap text-xs text-[var(--color-fg-subtle)]">
+                      {preset.desc}
+                    </span>
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--color-fg-muted)] transition-colors group-hover:text-[var(--color-accent-text)]">
+                    <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                    添加预设
+                  </span>
                 </button>
               ))}
             </div>
-          </Group>
+          </div>
         ) : (
           <Group>
             {profiles.map((profile, index) => {
