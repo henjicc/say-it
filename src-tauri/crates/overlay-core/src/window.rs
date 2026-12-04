@@ -270,6 +270,11 @@ pub trait OverlayModel<T: TextEngine> {
     fn content_bounds(&self) -> Option<Rect> {
         None
     }
+    /// 当前帧实际有非透明绘制内容的紧凑外接矩形（DIP，布局坐标）；None = 整窗区域。
+    /// 宿主可与上一帧的脏区求并集，只清空、光栅化并向合成器提交该子矩形，避免全窗拷贝。
+    fn dirty_bounds(&self) -> Option<Rect> {
+        self.content_bounds()
+    }
     /// 当前帧画面内容与上一帧完全相同（仅有窗口位移或整窗透明度变化，例如纯淡出退场），
     /// 宿主可直接复用上一帧已绘制表面做零重绘合成。
     fn is_static_transition(&self) -> bool {

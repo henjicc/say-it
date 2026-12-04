@@ -172,3 +172,6 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+[profile.dev.package.sayit-overlay-core]
+opt-level = 3
