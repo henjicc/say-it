@@ -60,6 +60,7 @@ export interface AssistantPrefs {
   editSelection: AssistantFeaturePreferences;
   ask: AssistantFeaturePreferences;
   autoFoldBubble: boolean;
+  autoTriggerByIntent: boolean;
   webSearchEnabled: boolean;
   screenVisionEnabled: boolean;
   autoSpeakAnswer: boolean;
@@ -149,6 +150,7 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     targetLanguage: typeof value.targetLanguage === "string" ? value.targetLanguage : "zh",
     translateSpeech: normalizeFeature(value.translateSpeech, "translateSpeech"), editSelection: edit, ask,
     autoFoldBubble: typeof value.autoFoldBubble === "boolean" ? value.autoFoldBubble : true,
+    autoTriggerByIntent: typeof value.autoTriggerByIntent === "boolean" ? value.autoTriggerByIntent : true,
     webSearchEnabled: typeof value.webSearchEnabled === "boolean" ? value.webSearchEnabled : true,
     screenVisionEnabled: typeof value.screenVisionEnabled === "boolean" ? value.screenVisionEnabled : true,
     autoSpeakAnswer: typeof value.autoSpeakAnswer === "boolean" ? value.autoSpeakAnswer : false,
@@ -162,9 +164,9 @@ function parseModel(value: string) {
   return { llmProviderId: "default", llmModel: "" };
 }
 
-export const ACTION_LABELS: Record<AssistantActionKey, string> = { translateSpeech: "翻译输入", editSelection: "选区编辑", ask: "语音助手" };
+export const ACTION_LABELS: Record<AssistantActionKey, string> = { translateSpeech: "翻译输入", editSelection: "选区编辑", ask: "智能助手" };
 
-/** 语音助手能力图标条与四个核心行为开关（专业模式与简易模式共用）。 */
+/** 智能助手能力图标条与核心行为开关（专业模式与简易模式共用）。 */
 function AskExperienceRows({ prefs, save, compact = false }: {
   prefs: AssistantPrefs;
   save: (next: AssistantPrefs) => Promise<void>;
@@ -262,6 +264,13 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           ))}
         </Select>
       </Row>
+      <Row label="允许听写时自动唤起" hint={compact ? undefined : "开启「自动识别意图」时，语音输入快捷键可将提问自动转给智能助手；关闭后仅通过专属快捷键唤起，避免听写误触发。"}>
+        <Switch
+          label="允许听写时自动唤起"
+          checked={prefs.autoTriggerByIntent}
+          onChange={(checked) => void save({ ...prefs, autoTriggerByIntent: checked })}
+        />
+      </Row>
       <Row label="自动折叠为桌面挂起气泡" hint={compact ? undefined : "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。"}>
         <Switch
           label="自动折叠为桌面挂起气泡"
@@ -290,7 +299,7 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           onChange={(checked) => void save({ ...prefs, autoSpeakAnswer: checked })}
         />
       </Row>
-      <Row label="历史记录" hint={compact ? undefined : "在语音助手弹窗中查看或继续之前的对话记录。"}>
+      <Row label="历史记录" hint={compact ? undefined : "在智能助手弹窗中查看或继续之前的对话记录。"}>
         <Button
           size="sm"
           variant="text"
@@ -542,7 +551,7 @@ function TextBlock({ label, hint, children }: { label: string; hint?: string; ch
   </label>;
 }
 
-/** 简易模式「更多功能」左侧的语音助手精简配置区：快捷键、语言/模型与模板弹窗管理。 */
+/** 简易模式「更多功能」左侧的智能助手精简配置区：快捷键、语言/模型与模板弹窗管理。 */
 export function SimpleAssistantControls({ action }: { action: AssistantActionKey }) {
   const { confirm, dialog } = useConfirm();
   const assistant = useAssistantPrefs();

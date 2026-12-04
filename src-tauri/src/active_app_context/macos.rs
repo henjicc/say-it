@@ -81,7 +81,7 @@ pub(crate) fn baseline_context(
     context
 }
 
-/// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的语音助手看屏使用。
+/// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的智能助手看屏使用。
 /// 严格遵守黑名单与受保护输入框拦截规则。
 pub(crate) fn capture_window_screenshot_data_url(
     target: ActivationTarget,

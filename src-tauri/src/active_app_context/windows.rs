@@ -188,11 +188,13 @@ pub(crate) fn focused_target_editability(target: ActivationTarget) -> Result<Opt
             let process_id = focused
                 .CurrentProcessId()
                 .map_err(|error| format!("无法确认焦点控件进程：{error}"))?;
-            if !focused_process_matches(target, process_id)
-                || !focused
-                    .CurrentIsEnabled()
-                    .map(|value| value.as_bool())
-                    .unwrap_or(false)
+            if !focused_process_matches(target, process_id) {
+                return Ok(None);
+            }
+            if !focused
+                .CurrentIsEnabled()
+                .map(|value| value.as_bool())
+                .unwrap_or(false)
             {
                 return Ok(Some(false));
             }
@@ -487,7 +489,7 @@ pub(crate) fn prepare_ocr_capture(
     }
 }
 
-/// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的语音助手看屏使用。
+/// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的智能助手看屏使用。
 /// 严格复用黑名单应用与受保护密码框拦截规则；被拦截时返回 `Ok(None)`，由调用方降级为纯文本。
 pub(crate) fn capture_window_screenshot_data_url(
     target: ActivationTarget,
@@ -910,7 +912,7 @@ fn window_title(window_handle: isize) -> Option<String> {
 }
 
 /// 判断当前前台窗口是否为截图工具的选区/蒙版窗口，避免用户按截图快捷键时
-/// 语音助手弹窗因短暂失焦而被误关。
+/// 智能助手弹窗因短暂失焦而被误关。
 pub(crate) fn foreground_is_screen_capture() -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {

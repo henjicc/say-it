@@ -1075,12 +1075,18 @@ fn local_polish_input(
         return input;
     }
     let target_lang = crate::application::assistant::intent_target_lang(state);
+    let allow_ask = crate::application::assistant::auto_trigger_ask_enabled(state);
     match intent {
-        Some(intent) => input.with_intent(
-            intent.editable,
-            intent.selection.as_ref().map_or("", |selection| selection.text.as_str()),
-            target_lang,
-        ),
+        Some(intent) => {
+            // 关闭听写自动唤起智能助手且无选区时，不把焦点不可输入传成 `<editable>no</editable>`，
+            // 避免模型按规则强判 `<ask>` 后再重跑听写。
+            let editable = intent.editable || (!allow_ask && intent.selection.is_none());
+            input.with_intent(
+                editable,
+                intent.selection.as_ref().map_or("", |selection| selection.text.as_str()),
+                target_lang,
+            )
+        }
         None => input
             .with_intent(true, "", target_lang)
             .forcing(crate::providers::local_llm::Intent::Dictate),
@@ -2212,5 +2218,63 @@ mod tests {
         assert_eq!(request["reasoning"], json!({ "enabled": false }));
         let request = plugin_llm_request(&plugin, messages(), false, false).unwrap();
         assert!(request.get("reasoning").is_none(), "没声明思考能力的插件不收思考参数");
+    }
+
+    #[test]
+    fn local_polish_input_treats_non_editable_as_editable_when_auto_ask_disabled() {
+        let state = RuntimeState::default();
+        {
+            let mut settings = state.app_settings.lock().unwrap();
+            settings.assistant_prefs = json!({ "autoTriggerByIntent": false });
+        }
+        let spec = crate::providers::plugin::LocalModelSpec {
+            manifest_version: "1".into(),
+            provider_id: "local-polish-4b".into(),
+            plugin_id: "official.llama-polish-4b".into(),
+            engine: crate::providers::local_llm::ENGINE.into(),
+            model_dir: std::path::PathBuf::new(),
+            files: Default::default(),
+            params: json!({ "intentTags": true }),
+        };
+        let no_selection = crate::application::assistant::IntentContext {
+            selection: None,
+            editable: false,
+        };
+        let input = local_polish_input(
+            &state,
+            &spec,
+            "帮我看看",
+            "",
+            "Antigravity",
+            Some(&no_selection),
+            SmartOverrides::default(),
+        );
+        assert!(input.intent.as_ref().unwrap().editable);
+
+        let with_selection = crate::application::assistant::IntentContext {
+            selection: Some(crate::application::assistant::SelectionSnapshot {
+                text: "Rust".into(),
+                app_name: "Antigravity".into(),
+                process_name: "Antigravity.exe".into(),
+                process_id: 1,
+                truncated: false,
+                editable: false,
+                secure: false,
+                method: "uia".into(),
+                bounds: None,
+                elapsed_ms: 0,
+            }),
+            editable: false,
+        };
+        let input = local_polish_input(
+            &state,
+            &spec,
+            "翻译一下",
+            "",
+            "Antigravity",
+            Some(&with_selection),
+            SmartOverrides::default(),
+        );
+        assert!(!input.intent.as_ref().unwrap().editable);
     }
 }

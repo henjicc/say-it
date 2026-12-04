@@ -363,19 +363,19 @@ async fn open_development_transport(sample_rate: u32) -> Result<SessionTransport
         .args(["--sample-rate", &sample_rate.to_string()])
         .output()
         .await
-        .map_err(|error| format!("启动 Apple 开发语音助手失败：{error}"))?;
+        .map_err(|error| format!("启动 Apple 开发语音辅助进程失败：{error}"))?;
     if !output.status.success() {
         let _ = std::fs::remove_file(&socket_path);
         return Err(format!(
-            "启动 Apple 开发语音助手失败：{}",
+            "启动 Apple 开发语音辅助进程失败：{}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     let accepted = tokio::time::timeout(Duration::from_secs(15), listener.accept()).await;
     let _ = std::fs::remove_file(&socket_path);
     let (stream, _) = accepted
-        .map_err(|_| "等待 Apple 开发语音助手连接超时".to_string())?
-        .map_err(|error| format!("Apple 开发语音助手连接失败：{error}"))?;
+        .map_err(|_| "等待 Apple 开发语音辅助进程连接超时".to_string())?
+        .map_err(|error| format!("Apple 开发语音辅助进程连接失败：{error}"))?;
     let (reader, writer) = stream.into_split();
     Ok(SessionTransport {
         writer: Some(Box::new(writer)),

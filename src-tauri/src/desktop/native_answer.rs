@@ -64,7 +64,7 @@ impl OverlaySpec for AnswerWindow {
 pub(crate) struct AssistantDockWindow;
 impl OverlaySpec for AssistantDockWindow {
     const NAME: &'static str = "sayit-native-assistant-dock";
-    const TITLE: &'static str = "说吧！语音助手气泡";
+    const TITLE: &'static str = "说吧！智能助手气泡";
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     const FOCUSABLE: bool = false;
@@ -231,7 +231,7 @@ fn show_answer_inner(
     });
 }
 
-/// 在鼠标位置附近弹出语音助手紧凑胶囊（聆听 / 思考），不抢焦点；
+/// 在鼠标位置附近弹出智能助手紧凑胶囊（聆听 / 思考），不抢焦点；
 /// 随后收到 `native_answer_show` 时将在原地丝滑形变为完整卡片。
 pub(crate) fn native_answer_show_capsule(app: &AppHandle, phase: CapsulePhase, text: &str) {
     if !native_answer_enabled() {
@@ -353,7 +353,7 @@ pub(crate) fn native_answer_show_from_dock(
     );
 }
 
-/// 直接以「历史记录」视图打开语音助手弹窗。
+/// 直接以「历史记录」视图打开智能助手弹窗。
 pub(crate) fn native_answer_show_history(
     app: &AppHandle,
     view: AnswerView,

@@ -123,7 +123,7 @@ export function SimpleSettings() {
                 <Group title="界面" right={<Button size="sm" variant="text" onClick={resetTheme}>恢复默认</Button>}>
                   <Row
                     label="界面模式"
-                    hint="专业模式提供词库、历史记录、应用规则、语音助手与高级调试。"
+                    hint="专业模式提供词库、历史记录、应用规则、智能助手与高级调试。"
                   >
                     <Tabs<"simple" | "pro">
                       variant="view"

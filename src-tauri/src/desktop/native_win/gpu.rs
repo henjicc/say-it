@@ -1,6 +1,6 @@
 //! Direct3D 11 + Direct2D 1.1 + DirectComposition GPU 硬件合成表面。
 //!
-//! 用于整窗填满卡片、无需外围透明像素点击穿透的原生窗口（如语音助手回答卡片）：
+//! 用于整窗填满卡片、无需外围透明像素点击穿透的原生窗口（如智能助手回答卡片）：
 //! 通过 `WS_EX_NOREDIRECTIONBITMAP` + `DXGI_ALPHA_MODE_PREMULTIPLIED` 翻转链直接向 DWM
 //! 提交预乘透明纹理，并将整窗淡入淡出交由 `IDCompositionEffectGroup::SetOpacity` 在 GPU
 //! 合成阶段完成，避免软件 DIB 光栅化与 CPU 位图拷贝。
