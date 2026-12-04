@@ -6,7 +6,7 @@ import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { FeatureDemo } from "@/components/FeatureDemo";
-import { AutoIntentRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
+import { SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SceneAppsModal } from "@/views/smart-text/SceneAppsModal";
 import { SmartTemplateManager } from "@/views/smart-text/SmartTemplateManager";
 import {
@@ -38,7 +38,6 @@ export function SmartTextPanel() {
       <Group>
         <FeatureDemo kind="polish" />
         <SmartLlmRow />
-        <AutoIntentRow />
         <Row
           label="软件上下文"
           controlId="smart-text-app-context"

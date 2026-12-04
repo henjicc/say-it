@@ -11,6 +11,7 @@ import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue, localP
 import { useUsageIssue } from "@/features/models/usage";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
+import { useUiStore } from "@/store/useUiStore";
 
 /** 听写智能处理用的大模型。label 是「用途」页里按功能名显示的行名。 */
 export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {}) {
@@ -52,21 +53,53 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
   );
 }
 
-/** 本地整理模型自动识别意图的开关；智能模型不是本地整理模型时不显示。 */
-export function AutoIntentRow() {
+/**
+ * 按键听写的自动识别意图开关（供语音输入页使用）。
+ * 依赖「开启智能润色 + 选用本地 SayIt-Polish + 内置润色模板」；未满足时置灰展示原因并提供跳转入口。
+ */
+export function AutoIntentRow({ onOpenPolish }: { onOpenPolish?: () => void } = {}) {
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const local = useProviderStore((state) => state.profiles).some(
     (profile) => profile.enabled && profile.id === prefs.smartLlmProviderId && profile.capabilities.includes("polish"),
   );
-  if (!local || !LOCAL_POLISH_TEMPLATES.includes(prefs.smartTemplateId)) return null;
+  const templateOk = LOCAL_POLISH_TEMPLATES.includes(prefs.smartTemplateId);
+  const available = prefs.smartProcessingEnabled && local && templateOk;
+  const openPolish = onOpenPolish ?? (() => useUiStore.getState().setDictationNode("smart"));
+
+  let unavailableHint: { text: string; action: string } | null = null;
+  if (!prefs.smartProcessingEnabled) {
+    unavailableHint = { text: "开启智能润色并选用本地 SayIt-Polish 后可用。", action: "去开启" };
+  } else if (!local) {
+    unavailableHint = { text: "需选用本地 SayIt-Polish 润色模型后可用。", action: "去切换" };
+  } else if (!templateOk) {
+    unavailableHint = { text: "需使用内置润色模板后可用。", action: "去调整" };
+  }
+
   return (
     <Row
       label="自动识别意图"
       controlId="smart-text-auto-intent"
       hint="开启后，语音输入快捷键会按你说的话自动判断是听写、改写选中文字、翻译、查词还是提问。关闭时只做听写，改写、翻译和提问用「助手」里各自的快捷键。"
+      message={unavailableHint ? (
+        <span role="status" className="text-[var(--color-fg-subtle)]">
+          {unavailableHint.text}
+          <button
+            type="button"
+            className="ml-1 text-[var(--color-accent-text)] hover:underline"
+            onClick={openPolish}
+          >
+            {unavailableHint.action}
+          </button>
+        </span>
+      ) : undefined}
     >
-      <Switch id="smart-text-auto-intent" checked={prefs.smartAutoIntent} onChange={(checked) => void patch({ smartAutoIntent: checked })} />
+      <Switch
+        id="smart-text-auto-intent"
+        checked={available && prefs.smartAutoIntent}
+        disabled={!available}
+        onChange={(checked) => void patch({ smartAutoIntent: checked })}
+      />
     </Row>
   );
 }

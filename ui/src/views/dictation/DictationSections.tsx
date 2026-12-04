@@ -31,6 +31,7 @@ import {
 } from "@/floating-orb/interaction";
 import { CMD, cmd, type SetupStatus } from "@/lib/tauri";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
+import { AutoIntentRow } from "@/views/smart-text/ModelRows";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
 
 const DEFAULT_INPUT_VALUE = "";
@@ -173,6 +174,7 @@ export function BasicsSection() {
       <Group title="触发">
         <DictateDemo />
         <ShortcutRows />
+        <AutoIntentRow />
       </Group>
       <Group title="识别">
         <MicRow />
