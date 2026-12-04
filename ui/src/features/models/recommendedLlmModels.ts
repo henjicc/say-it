@@ -1,7 +1,7 @@
 import catalog from "~shared/llm-recommended-models.json";
 import type { ProviderProfile } from "@/store/useProviderStore";
 
-type RecommendedModel = { id: string; label: string };
+type RecommendedModel = { id: string; label: string; shownByDefault?: boolean };
 
 const adapters: Record<string, RecommendedModel[] | undefined> = catalog.adapters;
 
@@ -16,16 +16,27 @@ export function adapterOf(kind: string): string {
   return BUILTIN_LLM_ADAPTERS[kind] ?? kind.replace(/^llm:/, "");
 }
 
-/** 供应商的推荐模型；后端按同一份目录把它们补进模型列表。 */
+/** 供应商的预设大模型目录；后端按同一份目录把它们补进模型列表。 */
 export function recommendedLlmModels(kind: string): RecommendedModel[] {
   return adapters[adapterOf(kind)] ?? [];
 }
 
-export function isRecommendedLlmModel(profile: ProviderProfile, name: string): boolean {
-  return recommendedLlmModels(profile.kind).some((model) => model.id === name);
+export function findRecommendedLlmModel(profile: ProviderProfile, name: string): RecommendedModel | undefined {
+  return recommendedLlmModels(profile.kind).find((model) => model.id === name);
 }
 
-/** 推荐模型用规范的显示名，其余直接显示模型 ID。 */
+/** 是否为目录登记的预设模型（不论是否默认显示）；用于区分用户手动添加的自定义模型。 */
+export function isPresetLlmModel(profile: ProviderProfile, name: string): boolean {
+  return Boolean(findRecommendedLlmModel(profile, name));
+}
+
+/** 是否为默认显示的主力推荐模型。 */
+export function isRecommendedLlmModel(profile: ProviderProfile, name: string): boolean {
+  const model = findRecommendedLlmModel(profile, name);
+  return Boolean(model) && model?.shownByDefault !== false;
+}
+
+/** 预设模型用规范的英文显示名，其余直接显示模型 ID。 */
 export function llmModelLabel(profile: ProviderProfile, name: string): string {
-  return recommendedLlmModels(profile.kind).find((model) => model.id === name)?.label ?? name;
+  return findRecommendedLlmModel(profile, name)?.label ?? name;
 }

@@ -24,6 +24,8 @@ pub struct ModelCatalogItem {
     pub supports_alignment_timestamps: bool,
     /// 已按 `category` 兜底解析，前端直接消费，不再感知"未声明"状态。
     pub emits_partial_results: bool,
+    /// 已按缺省 `true` 解析，前端据此决定该模型默认在界面中显示还是收进「添加模型」。
+    pub shown_by_default: bool,
     pub is_default_realtime: bool,
     pub is_default_file: bool,
     pub is_qwen_realtime: bool,
@@ -98,6 +100,7 @@ pub fn build_catalog(
                 supports_context: model.supports_context.unwrap_or(false),
                 supports_alignment_timestamps: model.supports_alignment_timestamps,
                 emits_partial_results: model.emits_partial_results(),
+                shown_by_default: model.shown_by_default.unwrap_or(true),
                 is_default_realtime: model.is_default_realtime,
                 is_default_file: model.is_default_file,
                 is_qwen_realtime: matches!(
@@ -152,11 +155,11 @@ mod tests {
             provider_settings_response(normalize_settings(ProviderSettings::default()), None),
             &PluginRegistry::default(),
         );
-        // 默认配置启用 4 个内置在线供应商（百炼 10 + 火山 4 + 硅基 4 + Groq 2 = 20）+ 内置 PP-OCR (1) + Apple (macOS 1)。
+        // 默认配置启用 4 个内置在线供应商（百炼 10 + 火山 2 + 硅基 4 + Groq 2 = 18）+ 内置 PP-OCR (1) + Apple (macOS 1)。
         let expected = if crate::providers::apple_speech::runtime_available() {
-            22
+            20
         } else {
-            21
+            19
         };
         assert_eq!(catalog.models.len(), expected);
         assert!(catalog

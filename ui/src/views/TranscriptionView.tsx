@@ -40,7 +40,7 @@ import {
 } from "@/features/transcription/subtitles";
 import { normalizeStoredParams, parseSpeakerCount, useTranscriptionParamsSync } from "@/features/transcription/paramsSync";
 import { FILE_ASR_MODEL_OPTIONS, supportsAlignmentTimestamps } from "@/features/asr/modelOptions";
-import { isVolcengineFileModel, useModelCatalogRevision } from "@/features/asr/modelRegistry";
+import { useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import { ModelPicker } from "@/features/models/ModelPicker";
 import { useAsrUsageIssue, useInUsagePage, useOfferedAsrOptions } from "@/features/models/usage";
 import { MeetingPanel } from "@/views/transcription/MeetingPanel";
@@ -99,9 +99,7 @@ export function TranscriptionModelRow({ label = "识别模型", forSubtitles = f
       hint="识别结果带时间戳，同时用于文稿对齐。"
       message={error
         ? <span role="alert" className="text-[var(--color-err)]">{error}</span>
-        : issue ?? (isVolcengineFileModel(model)
-          ? <span>录音最长 2 小时。需开通豆包语音极速版权限。</span>
-          : model && !supportsAlignmentTimestamps(model) && (
+        : issue ?? (model && !supportsAlignmentTimestamps(model) && (
             <span role="status">这个模型没有逐字时间，字幕整段一条、不能做文稿对齐，只适合转出文字。</span>
           ))}
     >
@@ -365,13 +363,12 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
 export function TranscriptionView() {
   const { tab, params, saveMessage, setParams } = useTranscriptionStore();
   useTranscriptionSettings();
-  const usesVolcengine = isVolcengineFileModel(params.model);
-  const languageHints = usesVolcengine && params.languageHints.length > 1 ? [] : params.languageHints;
+  const { languageHints } = params;
 
   const toggleLanguageHint = (value: string) => {
     const next = languageHints.includes(value)
       ? languageHints.filter((item) => item !== value)
-      : usesVolcengine ? [value] : [...languageHints, value];
+      : [...languageHints, value];
     setParams({ languageHints: next });
   };
 
@@ -399,7 +396,7 @@ export function TranscriptionView() {
             </Row>
           </Group>
 
-          {!usesVolcengine && <Group title="说话人">
+          <Group title="说话人">
             <Row label="说话人分离" hint="自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。">
               <Switch checked={params.diarizationEnabled} onChange={(checked) => setParams({ diarizationEnabled: checked })} label="说话人分离" />
             </Row>
@@ -416,7 +413,7 @@ export function TranscriptionView() {
                 placeholder="自动"
               />
             </Row>
-          </Group>}
+          </Group>
 
           {saveMessage && <p className="px-0.5 text-xs text-[var(--color-fg-subtle)]" role="status">{saveMessage}</p>}
         </>

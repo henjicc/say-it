@@ -327,12 +327,11 @@ fn sdk_file_asr_input(
         .collect::<Vec<_>>();
     let language = (hints.len() == 1).then(|| hints[0].clone());
     let model = params.model_id();
-    let volcengine = crate::providers::registry::is_volcengine_file_model(&model);
     let bigmodel = model == "glm-asr-2512";
     let google_file = model == "gemini-3.5-transcribe";
     let timestamps = crate::providers::registry::model_info(&model)
         .is_none_or(|info| info.supports_alignment_timestamps);
-    let options = if volcengine || google_file {
+    let options = if google_file {
         SdkFileAsrOptions::default()
     } else if bigmodel {
         // 智谱 GLM-ASR-2512 热词最多 100 项，放 options.hotwords；上下文放 options.prompt。
@@ -369,7 +368,7 @@ fn sdk_file_asr_input(
         audio: json!({ "kind": "media-ref", "ref": "input-audio" }),
         language,
         // 火山不收 hints；智谱和 Gemini 把 hints 当作热词/词表，不能混入语种提示。
-        hints: if volcengine || bigmodel || google_file {
+        hints: if bigmodel || google_file {
             Vec::new()
         } else {
             hints
@@ -1051,9 +1050,9 @@ mod tests {
     }
 
     #[test]
-    fn volcengine_file_input_sends_a_single_language_and_no_diarization_options() {
+    fn google_file_input_sends_a_single_language_and_no_diarization_options() {
         let params = crate::providers::capabilities::TranscriptionParams {
-            model: "volcengine-bigasr-file-turbo".into(),
+            model: "gemini-3.5-transcribe".into(),
             language_hints: vec!["ja".into()],
             diarization_enabled: Some(true),
             speaker_count: Some(2),

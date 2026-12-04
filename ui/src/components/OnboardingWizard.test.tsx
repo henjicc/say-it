@@ -334,7 +334,7 @@ describe("OnboardingWizard", () => {
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", expect.objectContaining({ apiKey: "sk-bailian", model: expect.any(String) })));
     expect(setDefault).toHaveBeenCalledWith("llm", "bailian");
     expect(patchDictPrefs).toHaveBeenCalledWith({
-      asrModel: "fun-asr-realtime-2026-02-28",
+      asrModel: "qwen-audio-3.1-asr-flash-streaming",
       smartProcessingEnabled: true,
       smartLlmProviderId: "default",
       smartLlmModel: "",
@@ -445,7 +445,7 @@ describe("OnboardingWizard", () => {
 
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", expect.objectContaining({ apiKey: "sk-bailian-asr" })));
     expect(patchDictPrefs).toHaveBeenCalledWith({
-      asrModel: "fun-asr-realtime-2026-02-28",
+      asrModel: "qwen-audio-3.1-asr-flash-streaming",
       smartProcessingEnabled: true,
       smartLlmProviderId: "local-polish-4b",
       smartLlmModel: "",

@@ -6,8 +6,8 @@ vi.mock("@/lib/tauri", () => ({
   CMD: { getModelCatalog: "get_model_catalog" },
   cmd: vi.fn(async () => ({
     version: 1,
-    defaultRealtimeModel: "fun-asr-realtime-2026-02-28",
-    defaultFileModel: "fun-asr-flash-2026-06-15",
+    defaultRealtimeModel: "qwen-audio-3.1-asr-flash-streaming",
+    defaultFileModel: "qwen-audio-3.1-asr-flash-filetrans",
     pricing: {
       capabilities: {
         "volcengine-speech.translation.doubao-mt": { billing: "tokens", currency: "CNY", inputPerMillionTokens: 1.8, outputPerMillionTokens: 5.4 },
@@ -79,8 +79,12 @@ describe("ASR model labels", () => {
     expect(options.every((option) => option.mode && !/[（(](?:实时|非实时)[）)]/u.test(option.label))).toBe(true);
     expect(options.find((option) => option.value === "apple-speech-transcriber-live")?.label)
       .toBe("Apple 系统本地识别");
-    expect(options.find((option) => option.value === "seedasr-2.0-realtime")?.label)
-      .toBe("SeedASR-2.0-Realtime");
+    expect(options.find((option) => option.value === "seed-asr-realtime-2.0")?.label)
+      .toBe("Seed-ASR-Realtime-2.0");
+    expect(options.find((option) => option.value === "qwen-audio-3.1-asr-flash-streaming")?.shownByDefault)
+      .toBe(true);
+    expect(options.find((option) => option.value === "fun-asr-realtime-2026-02-28")?.shownByDefault)
+      .toBe(false);
     expect(options.filter((option) => option.filterProviderId === "local").map((option) => option.value))
       .toEqual(["apple-speech-transcriber-live", "local-plugin-fixture"]);
     expect(options.filter((option) => option.filterProviderId === "local").every((option) => option.filterProviderLabel === "本地"))

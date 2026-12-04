@@ -268,6 +268,7 @@ pub fn project_models(
             supports_context: feature("context").then_some(true),
             supports_alignment_timestamps: feature("timestamps"),
             emits_partial_results: Some(realtime && feature("partial-results")),
+            shown_by_default: None,
             scenes,
             is_default_realtime: model.is_default_realtime,
             is_default_file: model.is_default_file,
@@ -422,10 +423,10 @@ mod tests {
 
         let mut realtime = capability("demo.speech-recognition.volcengine-realtime");
         realtime.provider_ids = vec!["volcengine-speech".into()];
-        realtime.model_id = "seedasr-2.0-realtime".into();
+        realtime.model_id = "seed-asr-realtime-2.0".into();
         let error = validate_registry_with_sdk(&[("demo", "demo", &[realtime])]).unwrap_err();
         assert!(
-            error.contains("volcengine.speech-recognition.seedasr-2.0-realtime"),
+            error.contains("volcengine.speech-recognition.seed-asr-realtime-2.0"),
             "{error}"
         );
     }

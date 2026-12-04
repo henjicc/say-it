@@ -22,7 +22,8 @@ vi.mock("@/features/asr/modelRegistry", async (importOriginal) => ({
   useModelCatalogRevision: () => 0,
   currentCatalog: () => ({
     models: [
-      { id: "fun-asr-realtime", label: "Fun-ASR 实时", providerId: "bailian", category: "realtime", protocol: "dashscope-duplex", scenes: [] },
+      { id: "qwen-audio-3.1-asr-flash-streaming", label: "Qwen-Audio-3.1-ASR-Flash-Streaming", providerId: "bailian", category: "realtime", protocol: "dashscope-duplex", scenes: [], shownByDefault: true },
+      { id: "fun-asr-realtime-2026-02-28", label: "Fun-ASR-Realtime", providerId: "bailian", category: "realtime", protocol: "dashscope-duplex", scenes: [], shownByDefault: false },
     ],
   }),
 }));
@@ -64,44 +65,64 @@ describe("ProviderPanel", () => {
     updateConfig.mockReset().mockImplementation(async (id: string) => profiles.find((profile) => profile.id === id));
   });
 
-  it("按模型类型筛选并搜索，搜索时展开未显示的大模型", () => {
-    profiles = [bailian({ model: "qwen3.8-max", models: [llmModel("qwen3.8-max", "remote"), llmModel("qwen-long", "remote")] })];
+  it("按模型类型筛选并搜索，搜索时直接浮现未显示的模型", () => {
+    profiles = [bailian({ model: "qwen4-max", models: [llmModel("qwen4-max", "remote"), llmModel("qwen-long", "remote")] })];
     render(<ProviderPanel profile={profiles[0]} />);
     const filter = screen.getByRole("radiogroup", { name: "按模型类型筛选" });
-    expect(within(filter).getAllByRole("radio").map((radio) => radio.textContent)).toEqual(["全部", "识别 1", "翻译 3", "大模型 2"]);
+    expect(within(filter).getAllByRole("radio").map((radio) => radio.textContent)).toEqual(["全部", "识别 1", "翻译 3", "大模型 1"]);
 
     fireEvent.click(within(filter).getByRole("radio", { name: "识别 1" }));
-    expect(screen.getByText("Fun-ASR 实时")).toBeInTheDocument();
-    expect(screen.queryByText("Qwen3.8-Max")).not.toBeInTheDocument();
+    expect(screen.getByText("Qwen-Audio-3.1-ASR-Flash-Streaming")).toBeInTheDocument();
+    expect(screen.queryByText("Qwen4-Max")).not.toBeInTheDocument();
 
     fireEvent.click(within(filter).getByRole("radio", { name: "全部" }));
     fireEvent.change(screen.getByRole("textbox", { name: "搜索模型" }), { target: { value: "long" } });
     expect(screen.getByRole("switch", { name: "在用途中显示 qwen-long" })).toBeVisible();
-    expect(screen.queryByText("Fun-ASR 实时")).not.toBeInTheDocument();
-    expect(screen.queryByText("Qwen3.8-Max")).not.toBeInTheDocument();
+    expect(screen.queryByText("Qwen-Audio-3.1-ASR-Flash-Streaming")).not.toBeInTheDocument();
+    expect(screen.queryByText("Qwen4-Max")).not.toBeInTheDocument();
   });
 
-  it("一处展示密钥、识别、翻译与大模型，开关写入显示设置", async () => {
-    profiles = [bailian({ model: "qwen3.8-max", models: [llmModel("qwen3.8-max", "remote"), llmModel("qwen3.8-flash", "remote"), llmModel("qwen-long", "remote")] })];
+  it("一处展示密钥、识别、翻译与大模型，未显示模型统一由分组顶部的「添加模型」弹窗管理", async () => {
+    profiles = [bailian({
+      model: "qwen4-max",
+      models: [llmModel("qwen4-max", "remote"), llmModel("qwen3.8-flash", "remote"), llmModel("qwen3.8-max", "manual"), llmModel("qwen-long", "remote")],
+    })];
     const { container } = render(<ProviderPanel profile={profiles[0]} />);
 
     expect(container.querySelector('[data-provider-icon="bailian"]')).toBeInTheDocument();
     expect(screen.getByLabelText("API Key")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "获取密钥：API Key" })).toHaveAttribute("href", expect.stringContaining("bailian.console.aliyun.com"));
-    expect(screen.getByRole("switch", { name: "在用途中显示 Qwen3.8-Max" })).toHaveAttribute("aria-checked", "true");
-    // 推荐模型即使来自远端列表也默认显示，并用规范的显示名；其余远端模型默认隐藏。
+    expect(screen.getByRole("switch", { name: "在用途中显示 Qwen4-Max" })).toHaveAttribute("aria-checked", "true");
+    // 主力推荐模型即使来自远端列表也默认显示；非主力预设与其余远端模型默认不出现在主列表。
     expect(screen.getByRole("switch", { name: "在用途中显示 Qwen3.8-Flash" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByText("Qwen3.8-Flash")).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "在用途中显示 qwen-long", hidden: true })).toHaveAttribute("aria-checked", "false");
-    expect(screen.getByText("未显示的模型（1）")).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "在用途中显示 Qwen3.8-Max" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "在用途中显示 qwen-long" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "在用途中显示 Fun-ASR-Realtime" })).not.toBeInTheDocument();
 
     // 识别方式不写进名称，作为名称右侧的标签显示。
-    expect(screen.getByText("Fun-ASR 实时")).toBeInTheDocument();
+    expect(screen.getByText("Qwen-Audio-3.1-ASR-Flash-Streaming")).toBeInTheDocument();
     expect(screen.getByText("实时")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("switch", { name: "在用途中显示 Fun-ASR 实时" }));
+
+    // 从识别分组顶部「添加模型 · 1」弹窗开启未显示的识别模型。
+    fireEvent.click(screen.getByRole("button", { name: "添加模型 · 1" }));
+    const asrDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(asrDialog).getByRole("switch", { name: "在用途中显示 Fun-ASR-Realtime" }));
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", {
-      modelVisibility: { "fun-asr-realtime": false },
+      modelVisibility: { "fun-asr-realtime-2026-02-28": true },
     }));
+    fireEvent.click(within(asrDialog).getByRole("button", { name: "完成" }));
+
+    // 从大模型分组顶部「添加模型 · 2」弹窗可开启隐藏模型，或输入自定义 ID 一键手动添加。
+    fireEvent.click(screen.getByRole("button", { name: "添加模型 · 2" }));
+    const llmDialog = await screen.findByRole("dialog");
+    expect(within(llmDialog).getByText("Qwen3.8-Max")).toBeInTheDocument();
+    fireEvent.change(within(llmDialog).getByRole("textbox", { name: "搜索或输入模型 ID" }), { target: { value: "my-custom-qwen" } });
+    fireEvent.click(within(llmDialog).getByRole("button", { name: "添加并启用" }));
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", expect.objectContaining({
+      modelVisibility: { "my-custom-qwen": true },
+    })));
+    fireEvent.click(within(llmDialog).getByRole("button", { name: "完成" }));
+
     fireEvent.click(screen.getByRole("switch", { name: /在用途中显示 Qwen-MT-Flash/ }));
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", {
       modelVisibility: { "qwen-mt-flash": false },
@@ -112,7 +133,7 @@ describe("ProviderPanel", () => {
     profiles = [bailian({}, false)];
     render(<ProviderPanel profile={profiles[0]} />);
 
-    expect(screen.getByRole("switch", { name: "在用途中显示 Fun-ASR 实时" })).toBeDisabled();
+    expect(screen.getByRole("switch", { name: "在用途中显示 Qwen-Audio-3.1-ASR-Flash-Streaming" })).toBeDisabled();
     fireEvent.change(screen.getByLabelText("API Key"), { target: { value: "sk-test" } });
     fireEvent.blur(screen.getByLabelText("API Key"));
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", { apiKey: "sk-test" }));
@@ -147,18 +168,18 @@ describe("大模型思考程度", () => {
   afterEach(cleanup);
 
   it("在供应商的模型列表里设置，旧的「自动」显示为不思考，只改这个模型", async () => {
-    profiles = [bailian({ model: "qwen3.8-max", models: [llmModel("qwen3.8-max", "remote"), llmModel("qwen3.8-flash", "remote")], modelVisibility: { "qwen3.8-max": true, "qwen3.8-flash": true } })];
+    profiles = [bailian({ model: "qwen4-max", models: [llmModel("qwen4-max", "remote"), llmModel("qwen3.8-flash", "remote")], modelVisibility: { "qwen4-max": true, "qwen3.8-flash": true } })];
     updateConfig.mockReset().mockResolvedValue(profiles[0]);
     render(<ProviderPanel profile={profiles[0]} />);
 
-    const picker = screen.getByRole("combobox", { name: /Qwen3\.8-Max 思考程度/ });
+    const picker = screen.getByRole("combobox", { name: /Qwen4-Max 思考程度/ });
     expect(picker).toHaveTextContent("不思考");
     fireEvent.click(picker);
     fireEvent.click(await screen.findByRole("option", { name: "思考：高" }));
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", {
       models: [
         expect.objectContaining({ name: "qwen3.8-flash", reasoningEffort: "zero" }),
-        expect.objectContaining({ name: "qwen3.8-max", reasoningEffort: "high" }),
+        expect.objectContaining({ name: "qwen4-max", reasoningEffort: "high" }),
       ],
     }));
   });
@@ -167,12 +188,12 @@ describe("大模型思考程度", () => {
 describe("llmModelPickerOptions", () => {
   it("只列已配置且设为显示的大模型，当前选中的始终保留", () => {
     const profile = bailian({
-      model: "qwen3.8-max",
-      models: [llmModel("qwen3.8-max", "remote"), llmModel("qwen3.8-flash", "remote"), llmModel("my-model", "manual"), llmModel("qwen3.7-plus", "remote")],
+      model: "qwen4-max",
+      models: [llmModel("qwen4-max", "remote"), llmModel("qwen3.8-flash", "remote"), llmModel("my-model", "manual"), llmModel("qwen3.7-plus", "manual")],
       modelVisibility: { "qwen3.7-plus": true, "my-model": false },
     });
     const selected = JSON.stringify(["bailian", "qwen3.8-flash"]);
-    expect(llmModelPickerOptions([profile], selected).map((option) => option.label)).toEqual(["Qwen3.7-Plus", "Qwen3.8-Flash", "Qwen3.8-Max"]);
+    expect(llmModelPickerOptions([profile], selected).map((option) => option.label)).toEqual(["Qwen3.7-Plus", "Qwen3.8-Flash", "Qwen4-Max"]);
     expect(llmModelPickerOptions([{ ...profile, status: { hasApiKey: false } }])).toEqual([]);
   });
 

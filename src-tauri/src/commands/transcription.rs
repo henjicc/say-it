@@ -319,11 +319,10 @@ async fn run_transcription_job(
     job_id: String,
     provider: FileRecognitionProvider,
     file_path: String,
-    mut params: TranscriptionParams,
+    params: TranscriptionParams,
     reuse_cached: bool,
     cancel: CancelFlag,
 ) -> Result<(), String> {
-    crate::providers::capabilities::normalize_file_recognition_params(&mut params);
     let model = params.model_id();
     let cache = if reuse_cached {
         let key = crate::application::transcription_cache::key(
