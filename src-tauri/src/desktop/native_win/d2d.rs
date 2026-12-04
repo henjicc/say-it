@@ -240,6 +240,8 @@ pub(crate) struct D2dResources {
     icons: HashMap<(&'static str, bool), ID2D1PathGeometry>,
     strokes: HashMap<(LineCap, LineJoin), ID2D1StrokeStyle>,
 }
+const INLINE_STACK: usize = 8;
+
 pub(crate) struct D2dCanvas<'a> {
     target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
@@ -248,7 +250,9 @@ pub(crate) struct D2dCanvas<'a> {
     factory: &'a ID2D1Factory,
     resources: &'a mut D2dResources,
     dpi: u32,
-    stack: Vec<(Matrix3x2, usize)>,
+    stack_inline: [(Matrix3x2, usize); INLINE_STACK],
+    stack_len: usize,
+    stack_overflow: Vec<(Matrix3x2, usize)>,
     clip_depth: usize,
 }
 impl<'a> D2dCanvas<'a> {
@@ -269,7 +273,9 @@ impl<'a> D2dCanvas<'a> {
             factory,
             resources,
             dpi,
-            stack: Vec::new(),
+            stack_inline: [(Matrix3x2::default(), 0); INLINE_STACK],
+            stack_len: 0,
+            stack_overflow: Vec::new(),
             clip_depth: 0,
         }
     }
@@ -411,13 +417,23 @@ impl Canvas for D2dCanvas<'_> {
         unsafe {
             self.target.GetTransform(&mut transform);
         }
-        self.stack.push((transform, self.clip_depth));
+        let entry = (transform, self.clip_depth);
+        if self.stack_len < INLINE_STACK {
+            self.stack_inline[self.stack_len] = entry;
+            self.stack_len += 1;
+        } else {
+            self.stack_overflow.push(entry);
+        }
     }
     fn restore(&mut self) {
-        let (transform, depth) = self
-            .stack
-            .pop()
-            .expect("Canvas save/restore must be nested");
+        let (transform, depth) = if let Some(entry) = self.stack_overflow.pop() {
+            entry
+        } else if self.stack_len > 0 {
+            self.stack_len -= 1;
+            self.stack_inline[self.stack_len]
+        } else {
+            panic!("Canvas save/restore must be nested");
+        };
         unsafe {
             while self.clip_depth > depth {
                 self.target.PopAxisAlignedClip();

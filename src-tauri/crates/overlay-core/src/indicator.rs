@@ -803,6 +803,31 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
     fn draw<C: Canvas<Text = T>>(&self, canvas: &mut C, now: Instant) {
         self.draw_content(canvas, now);
     }
+    fn dirty_bounds(&self) -> Option<Rect> {
+        self.state?;
+        let mut rect = self.pill_rect();
+        if self.text_alpha.x > 0.01 {
+            rect = union_rect(rect, self.text_rect());
+        }
+        if self.notice.x > 0.01 {
+            let (width, height) = self.notice_size;
+            let bottom = Self::content_bottom();
+            let notice_rect = Rect::new(
+                (LOGICAL_WIDTH - width) / 2.0,
+                bottom - height,
+                (LOGICAL_WIDTH + width) / 2.0,
+                bottom,
+            );
+            rect = union_rect(rect, notice_rect);
+        }
+        const MARGIN: f32 = 2.0;
+        Some(Rect::new(
+            (rect.left - MARGIN).max(0.0),
+            (rect.top - MARGIN).max(0.0),
+            (rect.right + MARGIN).min(LOGICAL_WIDTH),
+            (rect.bottom + MARGIN).min(LOGICAL_HEIGHT),
+        ))
+    }
     fn hit(&self) -> HitMap {
         let mut map = HitMap::new(self.dpi);
         if self.interactive && self.transition.visual() > 0.5 {
@@ -1178,6 +1203,15 @@ fn utf16_offset(text: &str, char_index: usize) -> u32 {
         .take(char_index)
         .map(|c| c.len_utf16() as u32)
         .sum()
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    Rect::new(
+        a.left.min(b.left),
+        a.top.min(b.top),
+        a.right.max(b.right),
+        a.bottom.max(b.bottom),
+    )
 }
 
 /// 静音底噪的轻微自然起伏（可复现）：组合非公度正弦波与哈希扰动，模拟真实麦克风底噪。

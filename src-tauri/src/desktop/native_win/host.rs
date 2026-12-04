@@ -14,17 +14,32 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, ERROR_CLASS_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::ID2D1Factory;
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+    TIMER_ALL_ACCESS,
+};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateWaitableTimerExW(
+        timer_attributes: *const std::ffi::c_void,
+        timer_name: PCWSTR,
+        flags: u32,
+        desired_access: u32,
+    ) -> HANDLE;
+}
 use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
     ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM,
@@ -52,8 +67,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub(crate) const FRAME_TIMER: usize = 1;
-/// DWM 不可用、DwmFlush 立即返回时的帧间隔下限。
-const FALLBACK_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+/// 高精度节拍周期上下限：60Hz 保底（16.67ms），高刷屏上限 120Hz（8.33ms），兼顾顺滑度与低 CPU 占用。
+const MAX_FRAME_PERIOD: Duration = Duration::from_nanos(16_666_667);
+const MIN_FRAME_PERIOD: Duration = Duration::from_nanos(8_333_333);
 // windows crate 将此常量放在未启用的 UI_Controls 特性中，值来自 winuser.h。
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
@@ -73,13 +89,84 @@ struct Host<W: OverlaySpec> {
     surface: OverlaySurface,
     /// 自上次完整重绘以来是否发生过非帧时钟状态变化；为 false 且模型处于静态过渡时直接零重绘上屏。
     surface_dirty: bool,
+    /// 最近一帧光栅化与上屏耗时（微秒），仅在触发 frameStall 诊断事件时上报，用于定位卡顿阶段。
+    last_draw_us: u64,
+    last_present_us: u64,
     clock: FrameClock,
     pacer: Option<PacerHandle>,
 }
 
-/// 进程级共享 VSync 帧节拍：所有原生悬浮窗共用唯一一条 DWM 节拍线程（空闲时零占用），
-/// 通过普通优先级的 `WM_FRAME_TICK` 投递帧消息，既避免为每个窗口创建独立线程，又彻底杜绝
-/// `WM_TIMER` 被连续鼠标/滚轮消息饿死导致的掉帧。
+/// 非阻塞读取 DWM 当前显示刷新周期（不调用会随 GPU/Vulkan 计算阻塞的 `DwmFlush`），
+/// 锁定在 `[8.33ms, 16.67ms]`（120Hz..60Hz）之间。
+fn display_frame_period() -> Duration {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.is_ok()
+        && info.rateRefresh.uiNumerator > 0
+        && info.rateRefresh.uiDenominator > 0
+    {
+        let nanos =
+            (1_000_000_000u128 * u128::from(info.rateRefresh.uiDenominator))
+                / u128::from(info.rateRefresh.uiNumerator);
+        let clamped = nanos.clamp(
+            MIN_FRAME_PERIOD.as_nanos(),
+            MAX_FRAME_PERIOD.as_nanos(),
+        ) as u64;
+        return Duration::from_nanos(clamped);
+    }
+    MAX_FRAME_PERIOD
+}
+
+struct HighResTimer(HANDLE);
+impl HighResTimer {
+    fn create() -> Option<Self> {
+        unsafe {
+            let mut handle = CreateWaitableTimerExW(
+                std::ptr::null(),
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            );
+            if handle.is_invalid() {
+                handle = CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    PCWSTR::null(),
+                    0,
+                    TIMER_ALL_ACCESS.0,
+                );
+            }
+            (!handle.is_invalid()).then_some(Self(handle))
+        }
+    }
+    fn wait_until(&self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        // 负值表示相对当前时刻的 100ns 单位时长。
+        let due_100ns = -((remaining.as_nanos() / 100).max(1) as i64);
+        unsafe {
+            if SetWaitableTimer(self.0, &due_100ns, 0, None, None, false).is_ok() {
+                let _ = WaitForSingleObject(self.0, INFINITE);
+            } else {
+                std::thread::sleep(remaining);
+            }
+        }
+    }
+}
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// 进程级共享高精度帧节拍：所有原生悬浮窗共用唯一一条高精度可等待定时器线程（空闲时 park 零占用），
+/// 通过非阻塞 `DwmGetCompositionTimingInfo` 对齐显示器刷新周期，彻底消除 `DwmFlush` 在本地 Vulkan
+/// 推理或高负载 GPU 场景下阻塞 200~390ms 导致的掉帧，同时通过普通优先级 `WM_FRAME_TICK` 杜绝 `WM_TIMER` 饿死。
 struct PacerSlot {
     hwnd: isize,
     active: AtomicBool,
@@ -99,19 +186,45 @@ fn shared_pacer() -> Option<&'static SharedFramePacer> {
                 .name("sayit-overlay-pacer".to_string())
                 .spawn(move || {
                     super::raise_overlay_thread_priority();
+                    let timer = HighResTimer::create();
+                    let mut next_tick: Option<Instant> = None;
+                    let mut period = display_frame_period();
+                    let mut ticks_since_refresh: u32 = 0;
                     loop {
                         let any_active = {
                             let guard = worker_slots.lock().unwrap_or_else(|e| e.into_inner());
                             guard.iter().any(|slot| slot.active.load(Ordering::Acquire))
                         };
                         if !any_active {
+                            next_tick = None;
                             std::thread::park();
                             continue;
                         }
-                        let started = Instant::now();
-                        let flushed = unsafe { DwmFlush() }.is_ok();
-                        if !flushed || started.elapsed() < std::time::Duration::from_millis(2) {
-                            std::thread::sleep(FALLBACK_FRAME.saturating_sub(started.elapsed()));
+                        ticks_since_refresh = ticks_since_refresh.wrapping_add(1);
+                        if next_tick.is_none() || ticks_since_refresh >= 120 {
+                            period = display_frame_period();
+                            ticks_since_refresh = 0;
+                        }
+                        let now = Instant::now();
+                        let target = match next_tick {
+                            Some(prev) => {
+                                let stepped = prev + period;
+                                if stepped > now {
+                                    stepped
+                                } else {
+                                    now + period
+                                }
+                            }
+                            None => now + period,
+                        };
+                        next_tick = Some(target);
+                        if let Some(timer) = &timer {
+                            timer.wait_until(target);
+                        } else {
+                            let remaining = target.saturating_duration_since(Instant::now());
+                            if !remaining.is_zero() {
+                                std::thread::sleep(remaining);
+                            }
                         }
                         let targets: Vec<Arc<PacerSlot>> = {
                             let guard = worker_slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,7 +440,7 @@ fn dispatch_batch<W: OverlaySpec>(hwnd: HWND, messages: Vec<HostMessage<Command<
         coalesce_redraws(combined)
     })
     .unwrap_or_default();
-    execute::<W>(hwnd, ops, now);
+    execute::<W>(hwnd, ops, now, Some((dpi, area)));
     finish::<W>(hwnd, now);
 }
 
@@ -354,7 +467,7 @@ fn update_inner<W: OverlaySpec>(
         )
     })
     .unwrap_or_default();
-    execute::<W>(hwnd, ops, now);
+    execute::<W>(hwnd, ops, now, Some((dpi, area)));
     finish::<W>(hwnd, now);
 }
 fn update<W: OverlaySpec>(
@@ -387,9 +500,9 @@ fn sync_timer<W: OverlaySpec>(hwnd: HWND, now: Instant) {
 fn finish<W: OverlaySpec>(hwnd: HWND, now: Instant) {
     sync_timer::<W>(hwnd, now);
 }
-fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
-    let dpi = window_dpi(hwnd);
-    let area = placement_area(W::PLACEMENT);
+fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant, cached_layout: Option<(u32, PxRect)>) {
+    let (dpi, area) = cached_layout.unwrap_or_else(|| (window_dpi(hwnd), placement_area(W::PLACEMENT)));
+    let draw_started = Instant::now();
     let presentation = with_state::<W, _>(hwnd, |state| {
         let cx = Cx {
             now,
@@ -407,9 +520,11 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
                 frame.bounds.height,
                 alpha,
             ) {
+                state.last_draw_us = 0;
                 return cached;
             }
         }
+        let dirty = state.model.dirty_bounds();
         let presented = state.surface.draw_frame(
             &state.d2d,
             frame.dpi,
@@ -418,6 +533,7 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
             frame.bounds.width,
             frame.bounds.height,
             alpha,
+            dirty,
             W::NAME,
             |target, brush, tint_brushes| {
                 let mut canvas = D2dCanvas::new(
@@ -439,21 +555,32 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
         if drew {
             state.surface_dirty = false;
         }
+        state.last_draw_us = draw_started.elapsed().as_micros() as u64;
         presented
     })
     .flatten();
     // Presentation 拥有当帧缓冲；ShowWindow/ULW 重入时窗口状态已可重新借用。
     if let Some(presentation) = presentation {
+        let present_started = Instant::now();
         presentation.present(W::NAME);
+        let present_us = present_started.elapsed().as_micros() as u64;
+        with_state::<W, _>(hwnd, |state| {
+            state.last_present_us = present_us;
+        });
     }
 }
-fn execute<W: OverlaySpec>(hwnd: HWND, ops: Ops<Action<W>>, now: Instant) {
+fn execute<W: OverlaySpec>(
+    hwnd: HWND,
+    ops: Ops<Action<W>>,
+    now: Instant,
+    cached_layout: Option<(u32, PxRect)>,
+) {
     let last_redraw = ops
         .iter()
         .rposition(|op| matches!(op, WindowOp::Redraw));
     for (idx, op) in ops.into_iter().enumerate() {
         match op {
-            WindowOp::Redraw => redraw::<W>(hwnd, now),
+            WindowOp::Redraw => redraw::<W>(hwnd, now, cached_layout),
             WindowOp::Hide => {
                 with_state::<W, _>(hwnd, |state| {
                     state.surface.mark_hidden();
@@ -708,7 +835,7 @@ fn pointer_event<W: OverlaySpec>(hwnd: HWND, event: PointerEvent, now: Instant) 
     }
     for step in steps {
         match step {
-            PointerStep::Op(op) => execute::<W>(hwnd, vec![op], now),
+            PointerStep::Op(op) => execute::<W>(hwnd, vec![op], now, None),
             PointerStep::Model(input) => update::<W>(hwnd, now, |model, cx| model.input(input, cx)),
         }
     }
@@ -767,19 +894,28 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
     let now = overlay_now();
     match message {
         WM_FRAME_TICK | WM_TIMER if message == WM_FRAME_TICK || wparam.0 == FRAME_TIMER => {
-            let dt = with_state::<W, _>(hwnd, |state| {
+            let (dt, prev_draw_us, prev_present_us) = with_state::<W, _>(hwnd, |state| {
                 if let Some(pacer) = &state.pacer {
                     pacer.frame_delivered();
                 }
-                state.clock.delta(now)
+                (
+                    state.clock.delta(now),
+                    state.last_draw_us,
+                    state.last_present_us,
+                )
             })
-            .unwrap_or(FIRST_FRAME_DT);
+            .unwrap_or((FIRST_FRAME_DT, 0, 0));
             // 开发者追踪靠它区分卡顿出在窗口出帧（这里），还是波形数据没送到（dictation.audioStall）。
             if dt >= crate::application::diagnostics::STALL_SECONDS {
                 crate::application::diagnostics::event(
                     "debug",
                     "overlay.frameStall",
-                    serde_json::json!({ "window": W::NAME, "gapMs": (dt * 1000.0) as u64 }),
+                    serde_json::json!({
+                        "window": W::NAME,
+                        "gapMs": (dt * 1000.0) as u64,
+                        "prevDrawMs": prev_draw_us / 1000,
+                        "prevPresentMs": prev_present_us / 1000,
+                    }),
                 );
             }
             update_inner::<W>(hwnd, now, false, |model, cx| model.on_frame(dt, cx));
@@ -1021,6 +1157,8 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
                 resources: Default::default(),
                 surface,
                 surface_dirty: true,
+                last_draw_us: 0,
+                last_present_us: 0,
                 clock: FrameClock::new(),
                 pacer: None,
             }));
@@ -1318,5 +1456,26 @@ mod tests {
         // 隐藏后立刻释放 DIB 与上屏快照。
         apply::<StaticFadeWindow>(window.0, FadeCmd::Hide);
         assert!(capture::<StaticFadeWindow>(window.0).is_none());
+    }
+
+    #[test]
+    fn native_host_high_res_pacer_period_and_timer_stay_within_60fps_floor() {
+        let period = display_frame_period();
+        assert!(
+            period >= MIN_FRAME_PERIOD && period <= MAX_FRAME_PERIOD,
+            "unexpected frame period: {period:?}"
+        );
+        let timer = HighResTimer::create().expect("high-resolution waitable timer");
+        let start = Instant::now();
+        let mut target = start;
+        for _ in 0..4 {
+            target += Duration::from_millis(16);
+            timer.wait_until(target);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(55) && elapsed < Duration::from_millis(200),
+            "4x16ms high-res timer elapsed unexpectedly: {elapsed:?}"
+        );
     }
 }

@@ -263,11 +263,13 @@ impl<C: Send + 'static> OverlayThread<C> {
     }
 }
 
-/// 悬浮窗的动画不能排在后台工作后面：听写一开始往往同时在加载模型、截图和识别屏幕文字，
-/// 普通优先级的绘制线程会被挤掉几帧，动画就卡一下。这些线程每帧只做很少的工作，调高不影响别处。
+/// 悬浮窗的动画不能排在后台工作后面：听写期间往往同时在跑本地 ASR/OCR/截图推理，
+/// 提高到 HIGHEST 确保每帧 <1ms 的绘制与节拍不被后台线程池挤掉帧，且空闲时阻塞不占 CPU。
 pub(crate) fn raise_overlay_thread_priority() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-    if let Err(error) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    if let Err(error) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } {
         eprintln!("[native-overlay] 调高绘制线程优先级失败：{error}");
     }
 }

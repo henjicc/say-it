@@ -1,18 +1,21 @@
 use super::gpu::{GpuPresentation, GpuSurface};
 #[cfg(test)]
 use super::test_seams;
-use super::{create_dc_render_target, rgba, Dib, RECREATE_TARGET};
+use super::{create_dc_render_target, rect_f, rgba, Dib, RECREATE_TARGET};
+use sayit_overlay_core::geom::Rect;
 use std::rc::Rc;
 use windows::core::Interface;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED,
 };
 #[cfg(test)]
 use windows::Win32::Graphics::Gdi::GdiFlush;
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ShowWindow, UpdateLayeredWindow, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    ShowWindow, UpdateLayeredWindow, UpdateLayeredWindowIndirect, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    UPDATELAYEREDWINDOWINFO,
 };
 
 /// 分层窗口的 D2D 渲染面：管理 DIB、DC 渲染目标与 UpdateLayeredWindow 上屏。
@@ -27,6 +30,8 @@ pub(crate) struct LayeredSurface {
     shown: bool,
     /// 当前 DIB 像素是否已提交给 DWM；为 true 时静态过渡帧可传 `hdcSrc = NULL` 零拷贝更新位置与透明度。
     uploaded: bool,
+    /// 上一帧在 DIB 内实际绘制的物理像素矩形；与本帧脏区求并集后即可只清空、重绘并上传局部脏区。
+    last_dirty_px: Option<RECT>,
     /// 离屏模式下最近一次本应上屏的参数；隐藏后清空，表示窗口不可见。
     #[cfg(test)]
     presented: Option<test_seams::Presented>,
@@ -45,6 +50,7 @@ impl LayeredSurface {
             tint_brushes: Vec::new(),
             shown: false,
             uploaded: false,
+            last_dirty_px: None,
             #[cfg(test)]
             presented: None,
             #[cfg(test)]
@@ -56,6 +62,7 @@ impl LayeredSurface {
     pub(crate) fn mark_hidden(&mut self) {
         self.shown = false;
         self.uploaded = false;
+        self.last_dirty_px = None;
         self.dib = None;
         #[cfg(test)]
         {
@@ -83,6 +90,7 @@ impl LayeredSurface {
     pub(crate) fn discard_dib(&mut self) {
         self.dib = None;
         self.uploaded = false;
+        self.last_dirty_px = None;
     }
 
     fn ensure_target(&mut self, d2d: &ID2D1Factory, dpi: u32, log_tag: &str) -> bool {
@@ -125,6 +133,7 @@ impl LayeredSurface {
         width: i32,
         height: i32,
         constant_alpha: u8,
+        dirty_dip: Option<Rect>,
         log_tag: &str,
         draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush, &mut Vec<ID2D1SolidColorBrush>),
     ) -> Option<Presentation> {
@@ -132,6 +141,7 @@ impl LayeredSurface {
         {
             self.frames += 1;
         }
+        let mut dib_recreated = false;
         if self
             .dib
             .as_ref()
@@ -139,6 +149,8 @@ impl LayeredSurface {
         {
             self.dib = Dib::create(width, height).map(Rc::new);
             self.uploaded = false;
+            self.last_dirty_px = None;
+            dib_recreated = true;
         }
         if !self.ensure_target(d2d, dpi, log_tag) {
             return None;
@@ -165,6 +177,23 @@ impl LayeredSurface {
             right: dib_width,
             bottom: dib_height,
         };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        let curr_dirty_px = dirty_dip.and_then(|r| dirty_rect_px(r, scale, dib_width, dib_height));
+        // 已有完整 DIB 且上下两帧都有紧凑脏区时，只清空与重绘两帧并集（超出 80% 面积则退回全窗）。
+        let partial_px = if !dib_recreated && self.uploaded {
+            match (self.last_dirty_px, curr_dirty_px) {
+                (Some(prev), Some(curr)) => {
+                    let merged = union_px_rect(prev, curr);
+                    let area =
+                        (merged.right - merged.left) as i64 * (merged.bottom - merged.top) as i64;
+                    let total = dib_width as i64 * dib_height as i64;
+                    (area > 0 && area * 5 < total * 4).then_some(merged)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         unsafe {
             target.SetDpi(dpi as f32, dpi as f32);
             if let Err(error) = target.BindDC(dib_dc, &rect) {
@@ -172,23 +201,40 @@ impl LayeredSurface {
                 return None;
             }
             target.BeginDraw();
-            target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            draw(&render_target, &brush, &mut self.tint_brushes);
+            if let Some(dirty) = partial_px {
+                let clip = rect_f(
+                    dirty.left as f32 / scale,
+                    dirty.top as f32 / scale,
+                    dirty.right as f32 / scale,
+                    dirty.bottom as f32 / scale,
+                );
+                target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                draw(&render_target, &brush, &mut self.tint_brushes);
+                target.PopAxisAlignedClip();
+            } else {
+                target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                draw(&render_target, &brush, &mut self.tint_brushes);
+            }
             match target.EndDraw(None, None) {
                 Ok(()) => {}
                 Err(error) if error.code() == RECREATE_TARGET => {
                     self.target = None;
                     self.brush = None;
                     self.tint_brushes.clear();
+                    self.last_dirty_px = None;
                     return None;
                 }
                 Err(error) => {
                     eprintln!("[{log_tag}] 结束绘制失败：{error}");
+                    self.last_dirty_px = None;
                     return None;
                 }
             }
+            self.last_dirty_px = curr_dirty_px;
             #[cfg(test)]
             if test_seams::offscreen() {
+                self.uploaded = true;
                 self.presented = Some(test_seams::Presented {
                     x,
                     y,
@@ -200,6 +246,7 @@ impl LayeredSurface {
                 return None;
             }
             let show = !self.shown;
+            let ulw_dirty = (!show && self.uploaded).then_some(partial_px).flatten();
             self.shown = true;
             self.uploaded = true;
             Some(Presentation {
@@ -212,6 +259,7 @@ impl LayeredSurface {
                 constant_alpha,
                 show,
                 pixels_unchanged: false,
+                dirty: ulw_dirty,
             })
         }
     }
@@ -259,7 +307,39 @@ impl LayeredSurface {
             constant_alpha,
             show,
             pixels_unchanged,
+            dirty: None,
         }))
+    }
+}
+
+fn dirty_rect_px(rect: Rect, scale: f32, width: i32, height: i32) -> Option<RECT> {
+    if ![rect.left, rect.top, rect.right, rect.bottom]
+        .into_iter()
+        .all(f32::is_finite)
+        || width <= 0
+        || height <= 0
+    {
+        return None;
+    }
+    const PAD_PX: i32 = 2;
+    let left = ((rect.left * scale).floor() as i32 - PAD_PX).clamp(0, width);
+    let top = ((rect.top * scale).floor() as i32 - PAD_PX).clamp(0, height);
+    let right = ((rect.right * scale).ceil() as i32 + PAD_PX).clamp(0, width);
+    let bottom = ((rect.bottom * scale).ceil() as i32 + PAD_PX).clamp(0, height);
+    (right > left && bottom > top).then_some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn union_px_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
     }
 }
 
@@ -315,12 +395,24 @@ impl OverlaySurface {
         width: i32,
         height: i32,
         constant_alpha: u8,
+        dirty_dip: Option<Rect>,
         log_tag: &str,
         draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush, &mut Vec<ID2D1SolidColorBrush>),
     ) -> Option<SurfacePresentation> {
         match self {
             Self::Software(s) => s
-                .draw_frame(d2d, dpi, x, y, width, height, constant_alpha, log_tag, draw)
+                .draw_frame(
+                    d2d,
+                    dpi,
+                    x,
+                    y,
+                    width,
+                    height,
+                    constant_alpha,
+                    dirty_dip,
+                    log_tag,
+                    draw,
+                )
                 .map(SurfacePresentation::Software),
             Self::Gpu(s) => s
                 .draw_frame(d2d, dpi, x, y, width, height, constant_alpha, log_tag, draw)
@@ -373,6 +465,7 @@ pub(crate) struct Presentation {
     constant_alpha: u8,
     show: bool,
     pixels_unchanged: bool,
+    dirty: Option<RECT>,
 }
 impl Presentation {
     pub(crate) fn present(self, log_tag: &str) {
@@ -386,6 +479,7 @@ impl Presentation {
             constant_alpha,
             show,
             pixels_unchanged,
+            dirty,
         } = self;
         unsafe {
             let destination = POINT { x, y };
@@ -414,6 +508,25 @@ impl Presentation {
                     Some(&blend),
                     ULW_ALPHA,
                 )
+            } else if let Some(dirty_rect) = dirty.filter(|_| !show) {
+                let size = SIZE {
+                    cx: width,
+                    cy: height,
+                };
+                let origin = POINT { x: 0, y: 0 };
+                let info = UPDATELAYEREDWINDOWINFO {
+                    cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                    hdcDst: HDC::default(),
+                    pptDst: &destination,
+                    psize: &size,
+                    hdcSrc: dib.dc(),
+                    pptSrc: &origin,
+                    crKey: COLORREF(0),
+                    pblend: &blend,
+                    dwFlags: ULW_ALPHA,
+                    prcDirty: &dirty_rect,
+                };
+                UpdateLayeredWindowIndirect(hwnd, &info).ok()
             } else {
                 let size = SIZE {
                     cx: width,
