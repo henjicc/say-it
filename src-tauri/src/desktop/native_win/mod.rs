@@ -69,6 +69,10 @@ pub(crate) const RECREATE_TARGET: HRESULT = HRESULT(0x8899000Cu32 as i32);
 /// 必须在消息循环里手动认领，否则命令永远堆积。
 pub(crate) const WM_COMMAND_QUEUED: u32 = WM_USER + 0x0101;
 
+/// 共享 VSync 帧节拍投递给窗口的普通优先级用户消息（区别于最低优先级的 WM_TIMER，
+/// 不会被连续 WM_MOUSEMOVE / WM_MOUSEWHEEL 饿死导致掉帧）。
+pub(crate) const WM_FRAME_TICK: u32 = WM_USER + 0x0102;
+
 /// 预乘 alpha 颜色。
 pub(crate) const fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -206,11 +210,11 @@ pub(crate) struct OverlayThread<C> {
 impl<C: Send + 'static> OverlayThread<C> {
     /// `create_window` 在 UI 线程上执行（注册窗口类、创建窗口、挂好窗口状态），
     /// 返回窗口句柄；返回 None 表示创建失败，线程直接退出，后续命令静默丢弃。
-    /// `on_command` 在 UI 线程上逐条消费命令队列。
+    /// `on_commands` 在 UI 线程上按批消费已排队的命令，合并突发重绘。
     pub(crate) fn start(
         thread_name: &str,
         create_window: impl FnOnce() -> Option<HWND> + Send + 'static,
-        on_command: fn(HWND, C),
+        on_commands: fn(HWND, Vec<C>),
     ) -> Result<Self, String> {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let thread_queue = queue.clone();
@@ -229,7 +233,7 @@ impl<C: Send + 'static> OverlayThread<C> {
                 let Some(hwnd) = create_window() else {
                     return;
                 };
-                message_loop(hwnd, &thread_queue, on_command);
+                message_loop(hwnd, &thread_queue, on_commands);
             })
             .map_err(|error| format!("创建原生窗口线程失败：{error}"))?;
         let thread_id = ready_rx
@@ -268,7 +272,7 @@ pub(crate) fn raise_overlay_thread_priority() {
     }
 }
 
-fn message_loop<C>(hwnd: HWND, queue: &Mutex<VecDeque<C>>, on_command: fn(HWND, C)) {
+fn message_loop<C>(hwnd: HWND, queue: &Mutex<VecDeque<C>>, on_commands: fn(HWND, Vec<C>)) {
     let mut message = MSG::default();
     unsafe {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -276,9 +280,15 @@ fn message_loop<C>(hwnd: HWND, queue: &Mutex<VecDeque<C>>, on_command: fn(HWND, 
             // 窗口过程，必须在消息循环里直接认领。
             if message.hwnd.is_invalid() && message.message == WM_COMMAND_QUEUED {
                 loop {
-                    let command = queue.lock().ok().and_then(|mut queue| queue.pop_front());
-                    let Some(command) = command else { break };
-                    on_command(hwnd, command);
+                    let batch: Vec<C> = queue
+                        .lock()
+                        .ok()
+                        .map(|mut queue| queue.drain(..).collect())
+                        .unwrap_or_default();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    on_commands(hwnd, batch);
                 }
                 continue;
             }

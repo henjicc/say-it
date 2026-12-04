@@ -3,6 +3,7 @@ use super::d2d::{D2dCanvas, D2dResources, DWriteText};
 use super::gpu::GpuSurface;
 use super::{
     create_d2d_factory, overlay_now, system_dpi, window_dpi, OverlaySurface, OverlayThread,
+    WM_FRAME_TICK,
 };
 use sayit_overlay_core::geom::PxRect;
 use sayit_overlay_core::look::Look;
@@ -12,7 +13,7 @@ use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
@@ -70,81 +71,119 @@ struct Host<W: OverlaySpec> {
     d2d: ID2D1Factory,
     resources: D2dResources,
     surface: OverlaySurface,
+    /// 自上次完整重绘以来是否发生过非帧时钟状态变化；为 false 且模型处于静态过渡时直接零重绘上屏。
+    surface_dirty: bool,
     clock: FrameClock,
-    pacer: Option<FramePacer>,
+    pacer: Option<PacerHandle>,
 }
 
-/// 帧节拍：独立线程跟随 DWM 合成（显示器刷新）给窗口投递帧消息。
-///
-/// SetTimer 精度约 15.6ms、优先级低，线程一忙就被推迟，动画帧率忽高忽低。
-/// 帧仍以 WM_TIMER(FRAME_TIMER) 进入窗口过程；上一帧还没处理时不再投递，消息不会堆积。
-struct FramePacer {
-    shared: std::sync::Arc<PacerShared>,
-    thread: std::thread::Thread,
-}
-struct PacerShared {
+/// 进程级共享 VSync 帧节拍：所有原生悬浮窗共用唯一一条 DWM 节拍线程（空闲时零占用），
+/// 通过普通优先级的 `WM_FRAME_TICK` 投递帧消息，既避免为每个窗口创建独立线程，又彻底杜绝
+/// `WM_TIMER` 被连续鼠标/滚轮消息饿死导致的掉帧。
+struct PacerSlot {
+    hwnd: isize,
     active: AtomicBool,
     pending: AtomicBool,
-    alive: AtomicBool,
 }
-impl FramePacer {
-    fn start(hwnd: HWND, name: &str) -> Option<Self> {
-        let shared = std::sync::Arc::new(PacerShared {
-            active: AtomicBool::new(false),
-            pending: AtomicBool::new(false),
-            alive: AtomicBool::new(true),
-        });
-        let worker = shared.clone();
-        let target = hwnd.0 as isize;
-        let handle = std::thread::Builder::new()
-            .name(format!("{name}-pacer"))
-            .spawn(move || {
-                super::raise_overlay_thread_priority();
-                let hwnd = HWND(target as *mut _);
-                while worker.alive.load(Ordering::Acquire) {
-                    if !worker.active.load(Ordering::Acquire) {
-                        std::thread::park();
-                        continue;
-                    }
-                    let started = Instant::now();
-                    let flushed = unsafe { DwmFlush() }.is_ok();
-                    if !flushed || started.elapsed() < std::time::Duration::from_millis(2) {
-                        std::thread::sleep(FALLBACK_FRAME.saturating_sub(started.elapsed()));
-                    }
-                    if worker.active.load(Ordering::Acquire)
-                        && !worker.pending.swap(true, Ordering::AcqRel)
-                    {
-                        let posted = unsafe {
-                            PostMessageW(hwnd, WM_TIMER, WPARAM(FRAME_TIMER), LPARAM(0))
+struct SharedFramePacer {
+    slots: Arc<Mutex<Vec<Arc<PacerSlot>>>>,
+    thread: std::thread::Thread,
+}
+fn shared_pacer() -> Option<&'static SharedFramePacer> {
+    static PACER: OnceLock<Option<SharedFramePacer>> = OnceLock::new();
+    PACER
+        .get_or_init(|| {
+            let slots: Arc<Mutex<Vec<Arc<PacerSlot>>>> = Arc::new(Mutex::new(Vec::new()));
+            let worker_slots = slots.clone();
+            let handle = std::thread::Builder::new()
+                .name("sayit-overlay-pacer".to_string())
+                .spawn(move || {
+                    super::raise_overlay_thread_priority();
+                    loop {
+                        let any_active = {
+                            let guard = worker_slots.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.iter().any(|slot| slot.active.load(Ordering::Acquire))
                         };
-                        if posted.is_err() {
-                            worker.pending.store(false, Ordering::Release);
+                        if !any_active {
+                            std::thread::park();
+                            continue;
+                        }
+                        let started = Instant::now();
+                        let flushed = unsafe { DwmFlush() }.is_ok();
+                        if !flushed || started.elapsed() < std::time::Duration::from_millis(2) {
+                            std::thread::sleep(FALLBACK_FRAME.saturating_sub(started.elapsed()));
+                        }
+                        let targets: Vec<Arc<PacerSlot>> = {
+                            let guard = worker_slots.lock().unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .iter()
+                                .filter(|slot| slot.active.load(Ordering::Acquire))
+                                .cloned()
+                                .collect()
+                        };
+                        for slot in targets {
+                            if slot.active.load(Ordering::Acquire)
+                                && !slot.pending.swap(true, Ordering::AcqRel)
+                            {
+                                let posted = unsafe {
+                                    PostMessageW(
+                                        HWND(slot.hwnd as *mut _),
+                                        WM_FRAME_TICK,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    )
+                                };
+                                if posted.is_err() {
+                                    slot.pending.store(false, Ordering::Release);
+                                }
+                            }
                         }
                     }
-                }
+                })
+                .map_err(|error| eprintln!("[native-overlay] 共享帧节拍线程启动失败：{error}"))
+                .ok()?;
+            Some(SharedFramePacer {
+                slots,
+                thread: handle.thread().clone(),
             })
-            .map_err(|error| eprintln!("[{name}] 帧节拍线程启动失败：{error}"))
-            .ok()?;
-        Some(Self {
-            shared,
-            thread: handle.thread().clone(),
         })
+        .as_ref()
+}
+
+struct PacerHandle {
+    slot: Arc<PacerSlot>,
+}
+impl PacerHandle {
+    fn register(hwnd: HWND) -> Option<Self> {
+        let pacer = shared_pacer()?;
+        let slot = Arc::new(PacerSlot {
+            hwnd: hwnd.0 as isize,
+            active: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+        });
+        let mut guard = pacer.slots.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(slot.clone());
+        Some(Self { slot })
     }
     fn set_active(&self, active: bool) {
-        self.shared.active.store(active, Ordering::Release);
+        self.slot.active.store(active, Ordering::Release);
         if active {
-            self.thread.unpark();
+            if let Some(pacer) = shared_pacer() {
+                pacer.thread.unpark();
+            }
         }
     }
     fn frame_delivered(&self) {
-        self.shared.pending.store(false, Ordering::Release);
+        self.slot.pending.store(false, Ordering::Release);
     }
 }
-impl Drop for FramePacer {
+impl Drop for PacerHandle {
     fn drop(&mut self) {
-        self.shared.alive.store(false, Ordering::Release);
-        self.shared.active.store(false, Ordering::Release);
-        self.thread.unpark();
+        self.slot.active.store(false, Ordering::Release);
+        if let Some(pacer) = shared_pacer() {
+            let mut guard = pacer.slots.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|s| !Arc::ptr_eq(s, &self.slot));
+        }
     }
 }
 
@@ -206,7 +245,7 @@ fn send<W: OverlaySpec>(entry: &ThreadEntry, command: Command<W>) {
 pub(crate) fn post<W: OverlaySpec>(command: Command<W>) {
     let mut threads = threads().lock().expect("overlay thread registry poisoned");
     let entry = threads.entry(TypeId::of::<W>()).or_insert_with(|| {
-        let thread = OverlayThread::start(W::NAME, create_window::<W>, dispatch_message::<W>)
+        let thread = OverlayThread::start(W::NAME, create_window::<W>, dispatch_batch::<W>)
             .map_err(|error| eprintln!("[{}] {error}", W::NAME))
             .ok();
         let look_sender = thread.as_ref().map(|thread| thread.clone_sender());
@@ -237,21 +276,73 @@ pub(crate) fn started<W: OverlaySpec>() -> bool {
         .is_some_and(Option::is_some)
 }
 
-fn dispatch_message<W: OverlaySpec>(hwnd: HWND, message: HostMessage<Command<W>>) {
-    match message {
-        HostMessage::Command(command) => apply::<W>(hwnd, command),
-        HostMessage::SetLook(look) => update::<W>(hwnd, overlay_now(), |model, _| model.set_look(&look)),
+/// 合并同一批队列命令里的冗余重绘：两次 `Redraw` 之间只要没有越过隐藏、聚焦、拖拽或回调屏障，
+/// 前一次中间态重绘即可跳过，避免突发命令在一毫秒内连续触发多次完整 D2D 光栅化。
+fn coalesce_redraws<A>(ops: Ops<A>) -> Ops<A> {
+    let mut keep = vec![true; ops.len()];
+    let mut pending_redraw: Option<usize> = None;
+    for (idx, op) in ops.iter().enumerate() {
+        match op {
+            WindowOp::Redraw => {
+                if let Some(prev) = pending_redraw {
+                    keep[prev] = false;
+                }
+                pending_redraw = Some(idx);
+            }
+            WindowOp::Hide
+            | WindowOp::Focus
+            | WindowOp::BeginSystemDrag
+            | WindowOp::Action(_) => {
+                pending_redraw = None;
+            }
+            _ => {}
+        }
     }
+    ops.into_iter()
+        .zip(keep)
+        .filter_map(|(op, k)| k.then_some(op))
+        .collect()
 }
 
-fn update<W: OverlaySpec>(
+fn dispatch_batch<W: OverlaySpec>(hwnd: HWND, messages: Vec<HostMessage<Command<W>>>) {
+    let now = overlay_now();
+    let dpi = window_dpi(hwnd);
+    let area = placement_area(W::PLACEMENT);
+    let ops = with_state::<W, _>(hwnd, |state| {
+        state.surface_dirty = true;
+        let cx = Cx {
+            now,
+            dpi,
+            area,
+            text: &state.text,
+        };
+        let mut combined = Vec::new();
+        for message in messages {
+            let step = match message {
+                HostMessage::Command(command) => state.model.apply(command, &cx),
+                HostMessage::SetLook(look) => state.model.set_look(&look),
+            };
+            combined.extend(step);
+        }
+        coalesce_redraws(combined)
+    })
+    .unwrap_or_default();
+    execute::<W>(hwnd, ops, now);
+    finish::<W>(hwnd, now);
+}
+
+fn update_inner<W: OverlaySpec>(
     hwnd: HWND,
     now: Instant,
+    mark_dirty: bool,
     f: impl FnOnce(&mut Model<W>, &Cx<'_, DWriteText>) -> Ops<Action<W>>,
 ) {
     let dpi = window_dpi(hwnd);
     let area = placement_area(W::PLACEMENT);
     let ops = with_state::<W, _>(hwnd, |state| {
+        if mark_dirty {
+            state.surface_dirty = true;
+        }
         f(
             &mut state.model,
             &Cx {
@@ -266,6 +357,14 @@ fn update<W: OverlaySpec>(
     execute::<W>(hwnd, ops, now);
     finish::<W>(hwnd, now);
 }
+fn update<W: OverlaySpec>(
+    hwnd: HWND,
+    now: Instant,
+    f: impl FnOnce(&mut Model<W>, &Cx<'_, DWriteText>) -> Ops<Action<W>>,
+) {
+    update_inner::<W>(hwnd, now, true, f);
+}
+#[cfg(test)]
 pub(crate) fn apply<W: OverlaySpec>(hwnd: HWND, command: Command<W>) {
     update::<W>(hwnd, overlay_now(), |model, cx| model.apply(command, cx));
 }
@@ -278,7 +377,7 @@ fn sync_timer<W: OverlaySpec>(hwnd: HWND, now: Instant) {
             return;
         };
         if active && state.pacer.is_none() {
-            state.pacer = FramePacer::start(hwnd, W::NAME);
+            state.pacer = PacerHandle::register(hwnd);
         }
         if let Some(pacer) = &state.pacer {
             pacer.set_active(active);
@@ -300,7 +399,7 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
         };
         let frame = state.model.prepare_frame(&cx)?;
         let alpha = (frame.alpha * 255.0).round() as u8;
-        if state.model.is_static_transition() {
+        if !state.surface_dirty && state.model.is_static_transition() {
             if let Some(cached) = state.surface.present_cached(
                 frame.bounds.x,
                 frame.bounds.y,
@@ -311,7 +410,7 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
                 return cached;
             }
         }
-        state.surface.draw_frame(
+        let presented = state.surface.draw_frame(
             &state.d2d,
             frame.dpi,
             frame.bounds.x,
@@ -320,10 +419,11 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
             frame.bounds.height,
             alpha,
             W::NAME,
-            |target, brush| {
+            |target, brush, tint_brushes| {
                 let mut canvas = D2dCanvas::new(
                     target,
                     brush,
+                    tint_brushes,
                     &state.text,
                     &state.d2d,
                     &mut state.resources,
@@ -331,7 +431,15 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant) {
                 );
                 state.model.draw(&mut canvas, now);
             },
-        )
+        );
+        #[cfg(test)]
+        let drew = presented.is_some() || super::test_seams::offscreen();
+        #[cfg(not(test))]
+        let drew = presented.is_some();
+        if drew {
+            state.surface_dirty = false;
+        }
+        presented
     })
     .flatten();
     // Presentation 拥有当帧缓冲；ShowWindow/ULW 重入时窗口状态已可重新借用。
@@ -347,7 +455,10 @@ fn execute<W: OverlaySpec>(hwnd: HWND, ops: Ops<Action<W>>, now: Instant) {
         match op {
             WindowOp::Redraw => redraw::<W>(hwnd, now),
             WindowOp::Hide => {
-                with_state::<W, _>(hwnd, |state| state.surface.mark_hidden());
+                with_state::<W, _>(hwnd, |state| {
+                    state.surface.mark_hidden();
+                    state.surface_dirty = true;
+                });
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -655,7 +766,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
 ) -> LRESULT {
     let now = overlay_now();
     match message {
-        WM_TIMER if wparam.0 == FRAME_TIMER => {
+        WM_FRAME_TICK | WM_TIMER if message == WM_FRAME_TICK || wparam.0 == FRAME_TIMER => {
             let dt = with_state::<W, _>(hwnd, |state| {
                 if let Some(pacer) = &state.pacer {
                     pacer.frame_delivered();
@@ -671,7 +782,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
                     serde_json::json!({ "window": W::NAME, "gapMs": (dt * 1000.0) as u64 }),
                 );
             }
-            update::<W>(hwnd, now, |model, cx| model.on_frame(dt, cx));
+            update_inner::<W>(hwnd, now, false, |model, cx| model.on_frame(dt, cx));
         }
         WM_MOUSEMOVE => pointer_event::<W>(
             hwnd,
@@ -784,7 +895,10 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             } else {
                 PxRect::default()
             };
-            with_state::<W, _>(hwnd, |state| state.surface.discard_dib());
+            with_state::<W, _>(hwnd, |state| {
+                state.surface.discard_dib();
+                state.surface_dirty = true;
+            });
             window_event::<W>(hwnd, WindowEvent::DpiChanged { dpi, suggested }, now);
         }
         WM_SETCURSOR if (lparam.0 & 0xffff) == HTCLIENT as isize => {
@@ -906,6 +1020,7 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
                 d2d,
                 resources: Default::default(),
                 surface,
+                surface_dirty: true,
                 clock: FrameClock::new(),
                 pacer: None,
             }));
@@ -1099,5 +1214,109 @@ mod tests {
                 })
             );
         });
+    }
+
+    #[test]
+    fn native_host_skips_redraw_on_static_transition_and_releases_dib_on_hide() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct StaticFadeModel {
+            visible: bool,
+            alpha: f32,
+            draws: Cell<usize>,
+        }
+        enum FadeCmd {
+            Show,
+            Hide,
+        }
+        impl<T: TextEngine> OverlayModel<T> for StaticFadeModel {
+            type Command = FadeCmd;
+            type Action = usize;
+            type Pointer = TestPointer;
+            fn apply(&mut self, cmd: FadeCmd, _: &Cx<'_, T>) -> Ops<usize> {
+                match cmd {
+                    FadeCmd::Show => {
+                        self.visible = true;
+                        self.alpha = 0.2;
+                        vec![WindowOp::Redraw]
+                    }
+                    FadeCmd::Hide => {
+                        self.visible = false;
+                        vec![WindowOp::Hide]
+                    }
+                }
+            }
+            fn input(&mut self, _: PointerEvent, _: &Cx<'_, T>) -> Ops<usize> {
+                Vec::new()
+            }
+            fn window_event(&mut self, _: WindowEvent, _: &Cx<'_, T>) -> Ops<usize> {
+                Vec::new()
+            }
+            fn set_look(&mut self, _: &Look) -> Ops<usize> {
+                Vec::new()
+            }
+            fn on_frame(&mut self, _: f32, _: &Cx<'_, T>) -> Ops<usize> {
+                self.alpha = (self.alpha + 0.2).min(1.0);
+                vec![WindowOp::Redraw]
+            }
+            fn wants_frames(&self, _: Instant) -> bool {
+                self.visible && self.alpha < 1.0
+            }
+            fn is_static_transition(&self) -> bool {
+                self.visible
+            }
+            fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
+                self.visible.then_some(FrameSpec {
+                    bounds: PxRect::new(10, 20, 64, 64),
+                    dpi: cx.dpi,
+                    alpha: self.alpha,
+                })
+            }
+            fn draw<C: Canvas<Text = T>>(&self, _: &mut C, _: Instant) {
+                self.draws.set(self.draws.get() + 1);
+            }
+            fn hit(&self) -> u32 {
+                0
+            }
+        }
+        struct StaticFadeWindow;
+        impl OverlaySpec for StaticFadeWindow {
+            const NAME: &'static str = "SayItOverlayStaticFadeRegression";
+            const TITLE: &'static str = "";
+            const PLACEMENT: Placement = Placement::Free;
+            const CLICK_THROUGH: bool = true;
+            type Command = FadeCmd;
+            type Action = usize;
+            type Model<T: TextEngine + 'static> = StaticFadeModel;
+            fn model<T: TextEngine + 'static>(_: u32, _: &Look) -> StaticFadeModel {
+                StaticFadeModel::default()
+            }
+            fn dispatch(_: usize) {}
+        }
+
+        let _seams = super::super::test_seams::OffscreenGuard::new(96);
+        let window = TestWindowGuard(create_window::<StaticFadeWindow>().unwrap());
+        apply::<StaticFadeWindow>(window.0, FadeCmd::Show);
+        assert_eq!(
+            with_state::<StaticFadeWindow, _>(window.0, |s| s.model.draws.get()),
+            Some(1)
+        );
+        // 后续静态过渡帧经由 WM_FRAME_TICK 推进透明度，但不得触发完整 D2D 重绘。
+        for _ in 0..3 {
+            unsafe {
+                SendMessageW(window.0, WM_FRAME_TICK, WPARAM(0), LPARAM(0));
+            }
+        }
+        assert_eq!(
+            with_state::<StaticFadeWindow, _>(window.0, |s| s.model.draws.get()),
+            Some(1),
+            "静态过渡期间应复用已有 DIB 零重绘上屏"
+        );
+        let cap = capture::<StaticFadeWindow>(window.0).expect("visible capture");
+        assert!(cap.presented.alpha > 150);
+        // 隐藏后立刻释放 DIB 与上屏快照。
+        apply::<StaticFadeWindow>(window.0, FadeCmd::Hide);
+        assert!(capture::<StaticFadeWindow>(window.0).is_none());
     }
 }

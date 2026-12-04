@@ -574,6 +574,8 @@ pub struct Answer<L> {
     capsule_fresh: Option<(u32, Instant)>,
     /// 多行聆听文本的平滑底部跟随滚动偏移。
     capsule_text_scroll: f32,
+    /// 缓存多行聆听文本的排版与测量高度，避免 60fps 下 on_frame 与 draw 重复排版。
+    capsule_wrap_layout: Option<(String, i32, L, f32)>,
     /// 与悬浮球一致的 5 柱菱形声纹平滑显示值。
     orb_wave_display: [f32; 5],
     /// 跨形态物理飞行形变（胶囊↔卡片 / 停靠气泡↔卡片），单画布像素级对齐。
@@ -773,6 +775,7 @@ impl<L: Clone> Answer<L> {
             capsule_outgoing: None,
             capsule_fresh: None,
             capsule_text_scroll: 0.0,
+            capsule_wrap_layout: None,
             orb_wave_display: [0.0; 5],
             flight: None,
             view: AnswerView::default(),
@@ -2158,7 +2161,10 @@ impl<L: Clone> Answer<L> {
         );
     }
 
-    fn draw_capsule<C: Canvas>(&self, canvas: &mut C, phase: CapsulePhase, text: &str, now: Instant) {
+    fn draw_capsule<C: Canvas>(&self, canvas: &mut C, phase: CapsulePhase, text: &str, now: Instant)
+    where
+        C::Text: TextEngine<Layout = L>,
+    {
         let palette = self.palette();
         let light = self.look.theme.tone == Tone::Light;
         let (rect, radius) = self.capsule_rect();
@@ -2243,7 +2249,9 @@ impl<L: Clone> Answer<L> {
         opacity: f32,
         apply_fresh_tint: bool,
         now: Instant,
-    ) {
+    ) where
+        C::Text: TextEngine<Layout = L>,
+    {
         if opacity <= 0.01 {
             return;
         }
@@ -2346,24 +2354,45 @@ impl<L: Clone> Answer<L> {
                         canvas.restore();
                     }
                 } else {
-                    let wrap_style = style(13.5, 21.0, 500);
-                    if let Some(layout) =
-                        canvas
-                            .text()
-                            .layout(trimmed, &wrap_style, text_box.width(), f32::MAX)
-                    {
-                        let m = canvas.text().metrics(&layout);
-                        let max_scroll = (m.height - text_box.height()).max(0.0);
+                    let width_key = (text_box.width() * 10.0).round() as i32;
+                    let cached = self
+                        .capsule_wrap_layout
+                        .as_ref()
+                        .filter(|(cached_text, cached_w, _, _)| {
+                            cached_text == trimmed && *cached_w == width_key
+                        });
+                    if let Some((_, _, layout, content_h)) = cached {
+                        let max_scroll = (*content_h - text_box.height()).max(0.0);
                         let scroll_y = self.capsule_text_scroll.clamp(0.0, max_scroll);
                         canvas.save();
                         canvas.clip_rect(text_box);
                         canvas.draw_text(
-                            &layout,
+                            layout,
                             Point::new(text_box.left + text_dx, text_box.top - scroll_y),
                             self.color(palette.fg, 0.95 * text_alpha),
                             fresh_tint,
                         );
                         canvas.restore();
+                    } else {
+                        let wrap_style = style(13.5, 21.0, 500);
+                        if let Some(layout) =
+                            canvas
+                                .text()
+                                .layout(trimmed, &wrap_style, text_box.width(), f32::MAX)
+                        {
+                            let m = canvas.text().metrics(&layout);
+                            let max_scroll = (m.height - text_box.height()).max(0.0);
+                            let scroll_y = self.capsule_text_scroll.clamp(0.0, max_scroll);
+                            canvas.save();
+                            canvas.clip_rect(text_box);
+                            canvas.draw_text(
+                                &layout,
+                                Point::new(text_box.left + text_dx, text_box.top - scroll_y),
+                                self.color(palette.fg, 0.95 * text_alpha),
+                                fresh_tint,
+                            );
+                            canvas.restore();
+                        }
                     }
                 }
             }
@@ -2538,19 +2567,36 @@ impl<L: Clone> Answer<L> {
             };
             let title_left = PAD_X + 14.0;
             let title_max_w = (right_edge - title_left - badge_reserve).max(60.0);
-            let title_w = canvas
+            let title_layout = canvas
                 .text()
-                .layout(&self.view.label, &title_style, title_max_w, HEADER)
-                .map(|l| canvas.text().metrics(&l).width)
-                .unwrap_or(48.0)
-                .min(title_max_w);
-            paint::label(
-                canvas,
-                &self.view.label,
-                &title_style,
-                Rect::new(title_left, 0.0, title_left + title_w + 4.0, HEADER),
-                self.color(palette.fg, 0.94 * opacity),
-            );
+                .layout(&self.view.label, &title_style, title_max_w, HEADER);
+            let raw_w = title_layout
+                .as_ref()
+                .map(|l| canvas.text().metrics(l).width)
+                .unwrap_or(48.0);
+            let title_w = raw_w.min(title_max_w);
+            let title_rect = Rect::new(title_left, 0.0, title_left + title_w + 4.0, HEADER);
+            if raw_w <= title_rect.width() + 0.5 {
+                if let Some(layout) = &title_layout {
+                    canvas.save();
+                    canvas.clip_rect(title_rect);
+                    canvas.draw_text(
+                        layout,
+                        Point::new(title_rect.left, title_rect.top),
+                        self.color(palette.fg, 0.94 * opacity),
+                        None,
+                    );
+                    canvas.restore();
+                }
+            } else {
+                paint::label(
+                    canvas,
+                    &self.view.label,
+                    &title_style,
+                    title_rect,
+                    self.color(palette.fg, 0.94 * opacity),
+                );
+            }
 
             let mut badge_x = title_left + title_w + 8.0;
             if self.view.has_screen && self.view.vision_supported {
@@ -2641,6 +2687,7 @@ where
                 self.capsule_outgoing = None;
                 self.capsule_fresh = None;
                 self.capsule_text_scroll = 0.0;
+                self.capsule_wrap_layout = None;
                 self.flight = None;
                 let first = !self.visible || self.exiting;
                 let switched = self.view.session_id != view.session_id;
@@ -2780,6 +2827,7 @@ where
                 self.capsule_outgoing = None;
                 self.capsule_fresh = None;
                 self.capsule_text_scroll = 0.0;
+                self.capsule_wrap_layout = None;
                 self.orb_wave_display = [0.22, 0.26, 0.30, 0.26, 0.22];
                 self.flight = None;
                 self.exiting = false;
@@ -2853,6 +2901,7 @@ where
                         self.capsule_outgoing = Some((old_phase, old_text, 0.0));
                         self.capsule_fresh = None;
                         self.capsule_text_scroll = 0.0;
+                        self.capsule_wrap_layout = None;
                         if phase == CapsulePhase::Thinking {
                             self.capsule_status_t = 0.0;
                         }
@@ -3237,11 +3286,27 @@ where
                 if rect.height() > CAPSULE_ORB_SIZE + 4.0 {
                     let text_box_w = (rect.width() - 62.0).max(40.0);
                     let text_box_h = (rect.height() - 24.0).max(20.0);
-                    let wrap_style = style(13.5, 21.0, 500);
-                    let target_scroll = cx
-                        .text
-                        .layout(text.trim(), &wrap_style, text_box_w, f32::MAX)
-                        .map(|l| (cx.text.metrics(&l).height - text_box_h).max(0.0))
+                    let trimmed = text.trim();
+                    let width_key = (text_box_w * 10.0).round() as i32;
+                    let cache_hit = self.capsule_wrap_layout.as_ref().is_some_and(
+                        |(cached_text, cached_w, _, _)| {
+                            cached_text == trimmed && *cached_w == width_key
+                        },
+                    );
+                    if !cache_hit {
+                        let wrap_style = style(13.5, 21.0, 500);
+                        self.capsule_wrap_layout = cx
+                            .text
+                            .layout(trimmed, &wrap_style, text_box_w, f32::MAX)
+                            .map(|layout| {
+                                let h = cx.text.metrics(&layout).height;
+                                (trimmed.to_string(), width_key, layout, h)
+                            });
+                    }
+                    let target_scroll = self
+                        .capsule_wrap_layout
+                        .as_ref()
+                        .map(|(_, _, _, h)| (*h - text_box_h).max(0.0))
                         .unwrap_or(0.0);
                     let (next_s, _) = approach(self.capsule_text_scroll, target_scroll, dt, 16.0, 0.25);
                     self.capsule_text_scroll = next_s;
@@ -3340,7 +3405,19 @@ where
                     || height_animating))
     }
     fn is_static_transition(&self) -> bool {
-        self.exiting && self.flight.is_none() && self.capsule.is_none()
+        if self.flight.is_some() || self.capsule.is_some() {
+            return false;
+        }
+        if self.exiting {
+            return true;
+        }
+        self.transition.is_animating()
+            && !self.view.streaming
+            && self.copied_at.is_none()
+            && self.voice.is_none()
+            && !self.scroll.is_animating()
+            && !self.history_scroll.is_animating()
+            && (self.display_height - self.height).abs() <= 0.5
     }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if cx.dpi != 0 {

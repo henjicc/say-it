@@ -95,15 +95,17 @@ pub(crate) fn take_pending_provider_plugin_imports(
 }
 
 pub fn initialize(app: &tauri::AppHandle) -> Result<(), String> {
-    // 先清理上次运行遗留的安装/预览暂存目录，再加载注册表。清理失败不阻断启动
-    // ——扫描端已经会跳过点号目录，残骸只是占磁盘，不会被当成已安装插件。
-    if let Err(error) = crate::providers::plugin::cleanup_plugin_staging(app) {
-        crate::application::diagnostics::event(
-            "warn",
-            "plugin.stagingCleanupIncomplete",
-            serde_json::json!({ "message": error }),
-        );
-    }
+    // 扫描端已经会跳过点号暂存目录，把上次遗留的暂存目录清理放到后台线程执行，避免阻塞启动首帧。
+    let cleanup_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = crate::providers::plugin::cleanup_plugin_staging(&cleanup_app) {
+            crate::application::diagnostics::event(
+                "warn",
+                "plugin.stagingCleanupIncomplete",
+                serde_json::json!({ "message": error }),
+            );
+        }
+    });
     let registry = load_registry(app)?;
     let state = app.state::<RuntimeState>();
     {

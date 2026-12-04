@@ -175,7 +175,8 @@ pub struct AssistantDock<L> {
     hover: Option<u16>,
     pressed: Option<u16>,
     epoch: Instant,
-    _layout: std::marker::PhantomData<L>,
+    /// 各气泡标题/步骤的缓存排版与内容宽度，在 `Sync` 时重建，避免 60fps 逐帧重新排版。
+    label_layouts: Vec<Option<(L, f32)>>,
 }
 
 impl<L> AssistantDock<L> {
@@ -196,8 +197,33 @@ impl<L> AssistantDock<L> {
             hover: None,
             pressed: None,
             epoch: Instant::now(),
-            _layout: std::marker::PhantomData,
+            label_layouts: Vec::new(),
         }
+    }
+
+    fn bubble_label(bubble: &DockBubble) -> &str {
+        if bubble.status == DockStatus::Running && !bubble.step.trim().is_empty() {
+            bubble.step.as_str()
+        } else if !bubble.title.trim().is_empty() {
+            bubble.title.as_str()
+        } else {
+            "新对话"
+        }
+    }
+
+    fn rebuild_label_layouts<T: TextEngine<Layout = L>>(&mut self, text: &T) {
+        self.label_layouts = self
+            .bubbles
+            .iter()
+            .map(|bubble| {
+                let label = Self::bubble_label(bubble);
+                let style = paint::label_style(12.5, if bubble.unread { 600 } else { 400 });
+                text.layout(label, &style, 10000.0, PILL_HEIGHT).map(|layout| {
+                    let width = text.metrics(&layout).width;
+                    (layout, width)
+                })
+            })
+            .collect();
     }
 
     fn scale(&self) -> f32 {
@@ -403,6 +429,7 @@ where
                         self.anims = prev_anims;
                         return vec![WindowOp::SetInteractive(false), WindowOp::Redraw];
                     }
+                    self.label_layouts.clear();
                     self.visible = false;
                     return vec![WindowOp::Hide];
                 }
@@ -413,6 +440,7 @@ where
                             .any(|old| old.id == b.id && old.hidden)
                 });
                 self.sync_anims(&prev_bubbles, &prev_anims);
+                self.rebuild_label_layouts(cx.text);
                 self.visible = true;
                 self.transition.show();
                 if revealed_handoff {
@@ -451,6 +479,7 @@ where
                 } else {
                     self.bubbles.clear();
                     self.anims.clear();
+                    self.label_layouts.clear();
                     self.visible = false;
                     vec![WindowOp::Hide]
                 }
@@ -461,6 +490,7 @@ where
                 self.add_hide_hold = 0.0;
                 self.bubbles.clear();
                 self.anims.clear();
+                self.label_layouts.clear();
                 self.visible = false;
                 self.transition = Transition::new(false);
                 vec![WindowOp::SetInteractive(false), WindowOp::Hide]
@@ -586,6 +616,7 @@ where
             self.visible = false;
             self.bubbles.clear();
             self.anims.clear();
+            self.label_layouts.clear();
             ops.push(WindowOp::Hide);
             return ops;
         }
@@ -596,6 +627,13 @@ where
     fn wants_frames(&self, _: Instant) -> bool {
         self.transition.is_animating()
             || (self.visible && (self.has_running() || self.has_unread_done() || !self.anims_settled()))
+    }
+
+    fn is_static_transition(&self) -> bool {
+        self.transition.is_animating()
+            && !self.has_running()
+            && !self.has_unread_done()
+            && self.anims_settled()
     }
 
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
@@ -733,31 +771,42 @@ where
 
             // 单行标题 / 当前步骤：不画省略号、悬停文字纹丝不动，右侧由柔和羽化遮罩自然隐去，
             // 悬停时羽化区轻柔延伸覆盖右侧，直接把关闭 × 叠放在羽化区上方。
-            let label = if bubble.status == DockStatus::Running && !bubble.step.trim().is_empty() {
-                bubble.step.as_str()
-            } else if !bubble.title.trim().is_empty() {
-                bubble.title.as_str()
-            } else {
-                "新对话"
-            };
             let text_left = if bubble.status == DockStatus::Running {
                 rect.left + 36.0
             } else {
                 rect.left + 32.0
             };
-            paint::label_feathered(
-                canvas,
-                label,
-                &paint::label_style(12.5, if bubble.unread { 600 } else { 400 }),
-                Rect::new(text_left, rect.top, rect.right - 12.0, rect.bottom),
-                Color::new(fg.r, fg.g, fg.b, fg.a * alpha),
-                bg,
-                28.0,
-                24.0 * hover,
-                rect.top + 7.5,
-                rect.bottom - 7.5,
-                rect.right - 7.5,
-            );
+            let text_rect = Rect::new(text_left, rect.top, rect.right - 12.0, rect.bottom);
+            let text_color = Color::new(fg.r, fg.g, fg.b, fg.a * alpha);
+            if let Some(Some((layout, text_w))) = self.label_layouts.get(index) {
+                paint::label_feathered_layout(
+                    canvas,
+                    layout,
+                    *text_w,
+                    text_rect,
+                    text_color,
+                    bg,
+                    28.0,
+                    24.0 * hover,
+                    rect.top + 7.5,
+                    rect.bottom - 7.5,
+                    rect.right - 7.5,
+                );
+            } else {
+                paint::label_feathered(
+                    canvas,
+                    Self::bubble_label(bubble),
+                    &paint::label_style(12.5, if bubble.unread { 600 } else { 400 }),
+                    text_rect,
+                    text_color,
+                    bg,
+                    28.0,
+                    24.0 * hover,
+                    rect.top + 7.5,
+                    rect.bottom - 7.5,
+                    rect.right - 7.5,
+                );
+            }
 
             // 悬停时右侧同心淡入轻量关闭 × 按钮。
             if hover > 0.05 {

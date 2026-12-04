@@ -142,6 +142,8 @@ struct MainHost {
     glass: RefCell<GlassView>,
     /// 已经为哪个实际缩放请求过改正；帧与实际一致后清零。模型不采用 `cx.dpi` 时不会反复请求。
     corrected_dpi: std::cell::Cell<u32>,
+    /// 上一次提交到 CALayer 的 CGImage 指针，静态过渡帧复用同一图像时跳过 setContents。
+    last_contents_ptr: std::cell::Cell<usize>,
 }
 
 pub(crate) fn attach(
@@ -158,6 +160,7 @@ pub(crate) fn attach(
             slot: slot.clone(),
             glass: RefCell::new(GlassView::default()),
             corrected_dpi: std::cell::Cell::new(0),
+            last_contents_ptr: std::cell::Cell::new(0),
         });
         HOSTS.with(|hosts| {
             let previous = hosts.borrow_mut().insert(slot.id, host);
@@ -293,15 +296,19 @@ impl MainHost {
                     );
                 }
                 if let Some(layer) = self.view.layer() {
-                    // SAFETY: CGImage 的 CALayer contents ABI 接受 CoreFoundation 对象，图像保留到 setContents 返回，layer 会 retain。
-                    let image = unsafe {
-                        CFRetained::as_ptr(&frame.image.0)
-                            .cast::<AnyObject>()
-                            .as_ref()
-                    };
-                    unsafe {
-                        layer.setContents(Some(image));
-                        layer.setContentsScale(frame.dpi as f64 / 96.0);
+                    let ptr = CFRetained::as_ptr(&frame.image.0).as_ptr() as usize;
+                    if self.last_contents_ptr.get() != ptr {
+                        // SAFETY: CGImage 的 CALayer contents ABI 接受 CoreFoundation 对象，图像保留到 setContents 返回，layer 会 retain。
+                        let image = unsafe {
+                            CFRetained::as_ptr(&frame.image.0)
+                                .cast::<AnyObject>()
+                                .as_ref()
+                        };
+                        unsafe {
+                            layer.setContents(Some(image));
+                            layer.setContentsScale(frame.dpi as f64 / 96.0);
+                        }
+                        self.last_contents_ptr.set(ptr);
                     }
                 }
                 self.glass.borrow_mut().apply(
@@ -325,6 +332,13 @@ impl MainHost {
             }
             MainOp::Hide => {
                 self.panel.orderOut(None);
+                self.last_contents_ptr.set(0);
+                if let Some(layer) = self.view.layer() {
+                    // 隐藏后清空图层内容，释放 CALayer 持有的 CGImage 像素内存。
+                    unsafe {
+                        layer.setContents(None);
+                    }
+                }
                 self.slot
                     .mirror
                     .lock()

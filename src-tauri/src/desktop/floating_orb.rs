@@ -40,6 +40,8 @@ const ORB_SUBMIT_ENTER_SPINNER_DELAY_MS: u64 = 150;
 /// 离开超过这个时长才收起。
 const ORB_ARMED_LEAVE_DISMISS_MS: u64 = 2000;
 const ORB_ARMED_POLL_MS: u64 = 100;
+/// 临时悬浮球发送回车后短暂展示“已发送回车”反馈，随后原地进入待命态以便短时间内一键续录。
+const ORB_SUBMITTED_FEEDBACK_MS: u64 = 650;
 const ORB_MOVE_DURATION_MS: u64 = 200;
 const ORB_MOVE_FRAME_MS: u64 = 16;
 const ORB_REPOSITION_SETTLE_MS: u64 = 16;
@@ -1763,12 +1765,22 @@ fn submit_enter_is_available(expires_at: Instant, now: Instant) -> bool {
     expires_at > now
 }
 
-/// 识别和智能处理中也接收指针：右键取消、拖走悬浮球。悬浮球不抢焦点，不影响随后的输出。
-fn orb_accepts_pointer_events(phase: &str, can_submit: bool) -> bool {
+/// 识别、智能处理与刚结束的短暂反馈态均接收指针：可随时右键取消/收起、拖走或一键开始下一次识别。
+/// 悬浮球不抢焦点，不影响随后的输出。
+fn orb_accepts_pointer_events(phase: &str, _can_submit: bool) -> bool {
     matches!(
         phase,
-        "idle" | "armed" | "recording" | "processing" | "smartProcessing" | "error"
-    ) || (phase == "success" && can_submit)
+        "idle"
+            | "armed"
+            | "recording"
+            | "processing"
+            | "smartProcessing"
+            | "success"
+            | "submitted"
+            | "fallback"
+            | "cancelled"
+            | "error"
+    )
 }
 
 async fn cursor_location() -> Option<(i32, i32)> {
@@ -1826,6 +1838,35 @@ async fn animate_orb_window_to(
     if start == target {
         return Ok(true);
     }
+    if matches!(ui, OrbUi::Native) {
+        // 原生悬浮球由底层 VSync 帧时钟以 60fps+ 驱动位移动画，避开 Windows 15.6ms 定时器量化。
+        crate::desktop::native_orb::native_orb_animate_to(
+            target.x,
+            target.y,
+            ORB_MOVE_DURATION_MS as u32,
+        );
+        let started = Instant::now();
+        let total = Duration::from_millis(ORB_MOVE_DURATION_MS);
+        while started.elapsed() < total {
+            if app
+                .state::<RuntimeState>()
+                .floating_orb_runtime
+                .transition_generation
+                .load(Ordering::Acquire)
+                != generation
+            {
+                return Ok(false);
+            }
+            let remaining = total.saturating_sub(started.elapsed());
+            sleep(remaining.min(Duration::from_millis(20))).await;
+        }
+        return Ok(app
+            .state::<RuntimeState>()
+            .floating_orb_runtime
+            .transition_generation
+            .load(Ordering::Acquire)
+            == generation);
+    }
     let frame_count = ORB_MOVE_DURATION_MS.div_ceil(ORB_MOVE_FRAME_MS).max(1);
     for frame in 1..=frame_count {
         if app
@@ -1876,8 +1917,10 @@ async fn place_hidden_orb_at(
     }
     ui.show()
         .map_err(|error| format!("显示手势悬浮球失败：{error}"))?;
-    // 先让透明的定位态完成一帧合成，随后前端再切到 armed/recording 做出现动画。
-    sleep(Duration::from_millis(ORB_REPOSITION_SETTLE_MS)).await;
+    if matches!(ui, OrbUi::Webview(_)) {
+        // 先让 WebView 透明的定位态完成一帧合成，随后前端再切到 armed/recording 做出现动画。
+        sleep(Duration::from_millis(ORB_REPOSITION_SETTLE_MS)).await;
+    }
     Ok(true)
 }
 
@@ -2036,7 +2079,7 @@ pub(crate) fn arm_floating_orb_submit_enter(
             .unwrap_or(false);
         if expired {
             if let Some(ui) = OrbUi::current(&timeout_app) {
-                let _ = ui.set_interactive(false);
+                let _ = ui.set_interactive(orb_accepts_pointer_events("success", false));
             }
             emit_state(&timeout_app, "success", Some("已完成并复制"));
         }
@@ -2118,6 +2161,54 @@ async fn start_mouse_gesture_dictation(
     crate::application::dictation::start_from_mouse_gesture(app, target, target_confirmed).await
 }
 
+/// 将已经可见的临时悬浮球原地切入待命态（鼠标停留常驻，离开 2s 自动收起，单击直接开始下一轮语音输入）。
+fn arm_transient_orb_in_place(
+    app: &tauri::AppHandle,
+    ui: &OrbUi,
+    target: Option<crate::active_app_context::ActivationTarget>,
+) {
+    let state = app.state::<RuntimeState>();
+    state
+        .floating_orb_runtime
+        .armed
+        .store(true, Ordering::Release);
+    if let Ok(mut current) = state.floating_orb_runtime.armed_target.lock() {
+        *current = target;
+    }
+    let generation = state
+        .floating_orb_runtime
+        .armed_generation
+        .fetch_add(1, Ordering::AcqRel)
+        + 1;
+    let _ = ui.set_interactive(true);
+    emit_state(app, "armed", Some("点击开始语音输入"));
+    let watch_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last_engaged = Instant::now();
+        loop {
+            sleep(Duration::from_millis(ORB_ARMED_POLL_MS)).await;
+            let state = watch_app.state::<RuntimeState>();
+            let runtime = &state.floating_orb_runtime;
+            if runtime.armed_generation.load(Ordering::Acquire) != generation
+                || !runtime.armed.load(Ordering::Acquire)
+            {
+                return;
+            }
+            // 拖动期间原生悬浮球的矩形要到松手才更新，指针判定会落空，单独算作停留。
+            if is_cursor_over_floating_orb(&watch_app)
+                || runtime.dragged_by_user.load(Ordering::Acquire)
+            {
+                last_engaged = Instant::now();
+            } else if last_engaged.elapsed() >= Duration::from_millis(ORB_ARMED_LEAVE_DISMISS_MS) {
+                if runtime.armed.swap(false, Ordering::AcqRel) {
+                    complete_floating_orb(watch_app, "idle", String::new(), 0);
+                }
+                return;
+            }
+        }
+    });
+}
+
 async fn show_mouse_gesture_armed(
     app: tauri::AppHandle,
     position: (i32, i32),
@@ -2134,44 +2225,7 @@ async fn show_mouse_gesture_armed(
     // 浏览器/Electron 对 contenteditable 并不稳定的 AX 可编辑性声明。
     let target = crate::active_app_context::activation_target();
     let ui = prepare_transient_orb(&app, position).await?;
-    let state = app.state::<RuntimeState>();
-    state
-        .floating_orb_runtime
-        .armed
-        .store(true, Ordering::Release);
-    if let Ok(mut current) = state.floating_orb_runtime.armed_target.lock() {
-        *current = target;
-    }
-    let generation = state
-        .floating_orb_runtime
-        .armed_generation
-        .fetch_add(1, Ordering::AcqRel)
-        + 1;
-    let _ = ui.set_interactive(true);
-    emit_state(&app, "armed", Some("点击开始语音输入"));
-    tauri::async_runtime::spawn(async move {
-        let mut last_engaged = Instant::now();
-        loop {
-            sleep(Duration::from_millis(ORB_ARMED_POLL_MS)).await;
-            let state = app.state::<RuntimeState>();
-            let runtime = &state.floating_orb_runtime;
-            if runtime.armed_generation.load(Ordering::Acquire) != generation
-                || !runtime.armed.load(Ordering::Acquire)
-            {
-                return;
-            }
-            // 拖动期间原生悬浮球的矩形要到松手才更新，指针判定会落空，单独算作停留。
-            if is_cursor_over_floating_orb(&app) || runtime.dragged_by_user.load(Ordering::Acquire)
-            {
-                last_engaged = Instant::now();
-            } else if last_engaged.elapsed() >= Duration::from_millis(ORB_ARMED_LEAVE_DISMISS_MS) {
-                if runtime.armed.swap(false, Ordering::AcqRel) {
-                    complete_floating_orb(app, "idle", String::new(), 0);
-                }
-                return;
-            }
-        }
-    });
+    arm_transient_orb_in_place(&app, &ui, target);
     Ok(())
 }
 
@@ -2263,8 +2317,19 @@ pub(crate) fn emit_floating_orb_waveform(app: &tauri::AppHandle, level: f32, pea
 #[tauri::command]
 pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), String> {
     let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
-    if runtime.armed.swap(false, Ordering::AcqRel) {
+    let was_armed = runtime.armed.swap(false, Ordering::AcqRel);
+    let is_transient = runtime.transient.load(Ordering::Acquire);
+    if was_armed || is_transient {
+        if app.state::<RuntimeState>().audio_session.is_busy()
+            || crate::application::dictation::is_active(&app)
+        {
+            return Ok(());
+        }
         runtime.armed_generation.fetch_add(1, Ordering::AcqRel);
+        runtime.transition_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut action) = runtime.post_injection_action.lock() {
+            *action = None;
+        }
         let armed_target = runtime
             .armed_target
             .lock()
@@ -2282,6 +2347,7 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
             (Some(armed), None) if crate::active_app_context::app_identity(armed).is_some() => {
                 Some(armed)
             }
+            (_, Some(current)) => Some(current),
             _ => None,
         };
         return start_mouse_gesture_dictation(app, target).await;
@@ -2305,6 +2371,9 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
             emit_state(&busy_app, "idle", None);
         });
         return Ok(());
+    }
+    if let Ok(mut action) = runtime.post_injection_action.lock() {
+        *action = None;
     }
     persist_current_position(&app)?;
     let ui = OrbUi::ensure(&app)?;
@@ -2392,12 +2461,10 @@ pub(crate) async fn floating_orb_dismiss_error(app: tauri::AppHandle) -> Result<
 /// idle，好让用户马上左键点击开始下一次识别，而不用等超时窗口结束。
 #[tauri::command]
 pub(crate) fn floating_orb_dismiss_submit_enter(app: tauri::AppHandle) -> Result<(), String> {
-    if let Ok(mut action) = app
-        .state::<RuntimeState>()
-        .floating_orb_runtime
-        .post_injection_action
-        .lock()
-    {
+    let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
+    runtime.armed.store(false, Ordering::Release);
+    runtime.armed_generation.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut action) = runtime.post_injection_action.lock() {
         *action = None;
     }
     complete_floating_orb(app, "idle", String::new(), 0);
@@ -2490,6 +2557,48 @@ async fn submit_enter_with_delayed_feedback(
     }
 }
 
+/// 发送回车成功后的统一收尾：
+/// - 立即恢复可交互并记住刚才的输入目标，用户在“已发送回车”反馈期间再点一下即可直接开下一轮识别；
+/// - 若是鼠标手势唤出的临时悬浮球，短暂反馈后原地进入待命态（鼠标停留保留、移开 2s 自动收起），
+///   方便连续多次语音输入而无需反复晃动鼠标。
+fn complete_submitted_floating_orb(
+    app: tauri::AppHandle,
+    target: crate::active_app_context::ActivationTarget,
+) {
+    let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
+    if let Ok(mut current) = runtime.armed_target.lock() {
+        *current = Some(target);
+    }
+    if !runtime.transient.load(Ordering::Acquire) {
+        complete_floating_orb(app, "submitted", "已发送回车".into(), 800);
+        return;
+    }
+    let generation = runtime
+        .transition_generation
+        .fetch_add(1, Ordering::AcqRel)
+        + 1;
+    if let Some(ui) = OrbUi::current(&app) {
+        let _ = ui.set_interactive(true);
+    }
+    emit_state(&app, "submitted", Some("已发送回车"));
+    tauri::async_runtime::spawn(async move {
+        sleep(Duration::from_millis(ORB_SUBMITTED_FEEDBACK_MS)).await;
+        let state = app.state::<RuntimeState>();
+        if state
+            .floating_orb_runtime
+            .transition_generation
+            .load(Ordering::Acquire)
+            != generation
+            || !state.floating_orb_runtime.transient.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if let Some(ui) = OrbUi::current(&app) {
+            arm_transient_orb_in_place(&app, &ui, Some(target));
+        }
+    });
+}
+
 #[tauri::command]
 pub(crate) async fn floating_orb_submit_enter(app: tauri::AppHandle) -> Result<(), String> {
     let action = app
@@ -2509,7 +2618,7 @@ pub(crate) async fn floating_orb_submit_enter(app: tauri::AppHandle) -> Result<(
     let result = submit_enter_with_delayed_feedback(&app, action.target).await;
     match result {
         Ok(()) => {
-            complete_floating_orb(app, "submitted", "已发送回车".into(), 800);
+            complete_submitted_floating_orb(app, action.target);
             Ok(())
         }
         Err(error) => {
@@ -2531,7 +2640,7 @@ pub(crate) fn auto_submit_floating_orb_enter(
             let _ = ui.set_interactive(false);
         }
         match submit_enter_with_delayed_feedback(&app, target).await {
-            Ok(()) => complete_floating_orb(app, "submitted", "已发送回车".into(), 800),
+            Ok(()) => complete_submitted_floating_orb(app, target),
             Err(error) => {
                 eprintln!("[floating-orb] 自动回车未发送: {error}");
                 complete_floating_orb(app, "error", format!("未发送回车：{error}"), 1500);
@@ -2548,13 +2657,22 @@ mod tests {
     fn orb_takes_pointer_while_dictating_but_not_during_automatic_or_passing_phases() {
         assert!(orb_accepts_pointer_events("error", false));
         assert!(orb_accepts_pointer_events("error", true));
-        for phase in ["idle", "armed", "recording", "processing", "smartProcessing"] {
-            assert!(orb_accepts_pointer_events(phase, false));
+        for phase in [
+            "idle",
+            "armed",
+            "recording",
+            "processing",
+            "smartProcessing",
+            "success",
+            "submitted",
+            "fallback",
+            "cancelled",
+        ] {
+            assert!(orb_accepts_pointer_events(phase, false), "{phase}");
         }
         assert!(orb_accepts_pointer_events("success", true));
-        assert!(!orb_accepts_pointer_events("success", false));
         for phase in ["submitting", "moving", "positioning", "busy"] {
-            assert!(!orb_accepts_pointer_events(phase, true));
+            assert!(!orb_accepts_pointer_events(phase, true), "{phase}");
         }
     }
 

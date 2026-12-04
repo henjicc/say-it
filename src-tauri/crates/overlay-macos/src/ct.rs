@@ -1,6 +1,6 @@
 //! 渲染线程内使用的 CoreText 排版；所有字符串范围均为 UTF-16。
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ptr::null;
 use std::rc::Rc;
 
@@ -23,7 +23,7 @@ use sayit_overlay_core::geom::{Color, Point};
 #[derive(Default)]
 pub struct CtText {
     // None 为系统界面字体，Some 为请求的族名；回退后的字体仍以请求键缓存。
-    fonts: RefCell<HashMap<(Option<String>, u32, u16), CFRetained<CTFont>>>,
+    fonts: RefCell<Vec<(Option<Cow<'static, str>>, u32, u16, CFRetained<CTFont>)>>,
     #[cfg(test)]
     font_resolutions: std::cell::Cell<usize>,
 }
@@ -32,17 +32,31 @@ impl CtText {
     fn font(&self, style: &TextStyle<'_>) -> Option<CFRetained<CTFont>> {
         let family = match style.family {
             FontFamily::SystemUi => None,
-            FontFamily::Named(name) => Some(name.to_owned()),
-            FontFamily::Monospace => Some(MONOSPACE.to_owned()),
+            FontFamily::Named(name) => Some(name),
+            FontFamily::Monospace => Some(MONOSPACE),
         };
-        let key = (family, style.size.to_bits(), style.weight);
-        if let Some(font) = self.fonts.borrow().get(&key) {
-            return Some(font.clone());
+        let size = style.size.to_bits();
+        {
+            let fonts = self.fonts.borrow();
+            if let Some((_, _, _, font)) = fonts.iter().find(|(k_family, k_size, k_weight, _)| {
+                *k_size == size
+                    && *k_weight == style.weight
+                    && k_family.as_deref() == family
+            }) {
+                return Some(font.clone());
+            }
         }
         #[cfg(test)]
         self.font_resolutions.set(self.font_resolutions.get() + 1);
         let font = resolve_font(style)?;
-        self.fonts.borrow_mut().insert(key, font.clone());
+        let owned_family = match style.family {
+            FontFamily::SystemUi => None,
+            FontFamily::Monospace => Some(Cow::Borrowed(MONOSPACE)),
+            FontFamily::Named(name) => Some(Cow::Owned(name.to_owned())),
+        };
+        self.fonts
+            .borrow_mut()
+            .push((owned_family, size, style.weight, font.clone()));
         Some(font)
     }
 }

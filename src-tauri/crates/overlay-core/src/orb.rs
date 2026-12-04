@@ -1,4 +1,4 @@
-use crate::anim::Transition;
+use crate::anim::{ease_out_cubic, Transition};
 use crate::canvas::{Canvas, SvgIcon, TextEngine};
 use crate::geom::{Color, Point, PxRect, Rect, Stroke, Transform};
 use crate::look::{Look, Tone};
@@ -168,6 +168,12 @@ pub enum Command {
         x: i32,
         y: i32,
     },
+    /// 在原生帧时钟上平滑移动到目标位置（VSync 60+ 帧），替代异步 sleep 循环的抖动位移。
+    AnimateTo {
+        x: i32,
+        y: i32,
+        duration_ms: u32,
+    },
     SetOpacity(f32),
     Show,
     Hide,
@@ -249,7 +255,17 @@ fn phase_style(phase: OrbPhase, hovering: bool, look: &Look) -> OrbStyle {
             border_alpha: if hovering || light { outline_strong } else { outline_base },
             ..lit
         },
-        OrbPhase::Processing | OrbPhase::SmartProcessing | OrbPhase::Submitting | OrbPhase::Success | OrbPhase::Submitted => OrbStyle {
+        OrbPhase::Processing | OrbPhase::SmartProcessing | OrbPhase::Submitting | OrbPhase::Success => OrbStyle {
+            icon: if light { accent } else { lit.icon },
+            ..lit
+        },
+        OrbPhase::Submitted if hovering => OrbStyle {
+            icon: if light { accent } else { lit.icon },
+            border: if light { accent } else { outline },
+            border_alpha: outline_strong,
+            ..lit
+        },
+        OrbPhase::Submitted => OrbStyle {
             icon: if light { accent } else { lit.icon },
             ..lit
         },
@@ -279,11 +295,14 @@ pub enum OrbClickAction {
 }
 
 /// 移植自 interaction.ts 的 floatingOrbClickAction。
+/// 回车发送完成（submitted）、无快捷回车的完成态、兜底复制或取消态均允许直接再点一次开启新一轮识别，
+/// 尤其适合鼠标手势唤出悬浮球后短时间内连续多次语音输入。
 pub fn orb_click_action(phase: &str, can_submit: bool) -> Option<OrbClickAction> {
     match phase {
-        "idle" | "armed" => Some(OrbClickAction::Activate),
+        "idle" | "armed" | "submitted" | "fallback" | "cancelled" => Some(OrbClickAction::Activate),
         "recording" => Some(OrbClickAction::Stop),
         "success" if can_submit => Some(OrbClickAction::Submit),
+        "success" => Some(OrbClickAction::Activate),
         "error" => Some(OrbClickAction::ShowError),
         _ => None,
     }
@@ -312,6 +331,10 @@ pub fn orb_context_action(
         return Some(OrbContextAction::Cancel);
     }
     if phase == "success" && can_submit {
+        return Some(OrbContextAction::DismissSubmit);
+    }
+    // 临时手势球在待命/已完成/已发送回车等态下，右键可直接秒收起，不必等离开超时。
+    if transient && matches!(phase, "armed" | "submitted" | "success" | "fallback" | "cancelled") {
         return Some(OrbContextAction::DismissSubmit);
     }
     if phase == "idle" && !transient {
@@ -381,7 +404,17 @@ mod tests {
             orb_click_action("success", true),
             Some(OrbClickAction::Submit)
         );
-        assert_eq!(orb_click_action("success", false), None);
+        assert_eq!(
+            orb_click_action("success", false),
+            Some(OrbClickAction::Activate)
+        );
+        for phase in ["submitted", "fallback", "cancelled"] {
+            assert_eq!(
+                orb_click_action(phase, false),
+                Some(OrbClickAction::Activate),
+                "{phase}"
+            );
+        }
         assert_eq!(
             orb_click_action("error", false),
             Some(OrbClickAction::ShowError)
@@ -393,9 +426,6 @@ mod tests {
             "moving",
             "positioning",
             "busy",
-            "fallback",
-            "cancelled",
-            "submitted",
         ] {
             assert_eq!(orb_click_action(phase, true), None, "{phase}");
         }
@@ -420,8 +450,16 @@ mod tests {
             orb_context_action("idle", false, false),
             Some(OrbContextAction::Menu)
         );
-        // 瞬时球（鼠标手势）的 idle 不打开菜单。
+        // 瞬时球（鼠标手势）的 idle 不打开菜单，armed/submitted 等右键可直接秒收起。
         assert_eq!(orb_context_action("idle", false, true), None);
+        assert_eq!(
+            orb_context_action("armed", false, true),
+            Some(OrbContextAction::DismissSubmit)
+        );
+        assert_eq!(
+            orb_context_action("submitted", false, true),
+            Some(OrbContextAction::DismissSubmit)
+        );
         assert_eq!(
             orb_context_action("processing", false, false),
             Some(OrbContextAction::Cancel)
@@ -575,6 +613,16 @@ impl Default for OrbMirrors {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MoveAnim {
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    elapsed_s: f32,
+    duration_s: f32,
+}
+
 pub struct Orb {
     mirrors: Option<&'static OrbMirrors>,
     phase: OrbPhase,
@@ -585,10 +633,12 @@ pub struct Orb {
     wave_level: f32,
     wave_peaks: Vec<f32>,
     wave_display: [f32; ORB_WAVE_BAR_COUNT],
+    wave_phase: f32,
     style_from: OrbStyle,
     style_target: OrbStyle,
     style_blend_start: Option<Instant>,
     spinner_angle: f32,
+    move_anim: Option<MoveAnim>,
     dpi: u32,
     bounds: PxRect,
     visible: bool,
@@ -608,10 +658,12 @@ impl Orb {
             wave_level: 0.0,
             wave_peaks: Vec::new(),
             wave_display: [0.0; ORB_WAVE_BAR_COUNT],
+            wave_phase: 0.0,
             style_from: phase_style(OrbPhase::Idle, false, look),
             style_target: phase_style(OrbPhase::Idle, false, look),
             style_blend_start: None,
             spinner_angle: 0.0,
+            move_anim: None,
             dpi,
             bounds: PxRect::new(0, 0, DEFAULT_SIZE, DEFAULT_SIZE),
             visible: false,
@@ -664,13 +716,36 @@ impl<T: TextEngine> OverlayModel<T> for Orb {
     fn apply(&mut self, command: Command, _: &Cx<'_, T>) -> Ops<OrbAction> {
         match command {
             Command::SetRect { x, y, size } => {
+                self.move_anim = None;
                 self.bounds = PxRect::new(x, y, size, size);
                 vec![WindowOp::SetBounds(self.bounds), WindowOp::Redraw]
             }
             Command::MoveTo { x, y } => {
+                self.move_anim = None;
                 self.bounds.x = x;
                 self.bounds.y = y;
                 vec![WindowOp::MoveTo { x, y }]
+            }
+            Command::AnimateTo { x, y, duration_ms } => {
+                if duration_ms == 0 || (self.bounds.x == x && self.bounds.y == y) {
+                    self.move_anim = None;
+                    self.bounds.x = x;
+                    self.bounds.y = y;
+                    if let Some(mirrors) = self.mirrors {
+                        mirrors.move_to(x, y);
+                    }
+                    vec![WindowOp::MoveTo { x, y }]
+                } else {
+                    self.move_anim = Some(MoveAnim {
+                        from_x: self.bounds.x,
+                        from_y: self.bounds.y,
+                        to_x: x,
+                        to_y: y,
+                        elapsed_s: 0.0,
+                        duration_s: (duration_ms as f32 / 1000.0).max(0.016),
+                    });
+                    Vec::new()
+                }
             }
             Command::SetOpacity(value) => {
                 self.opacity = value;
@@ -758,7 +833,19 @@ impl<T: TextEngine> OverlayModel<T> for Orb {
         vec![WindowOp::Redraw]
     }
     fn on_frame(&mut self, dt: f32, cx: &Cx<'_, T>) -> Ops<OrbAction> {
-        let target = orb_wave_levels(self.wave_level, &self.wave_peaks);
+        let mut target = orb_wave_levels(self.wave_level, &self.wave_peaks);
+        if self.phase == OrbPhase::Recording {
+            self.wave_phase += dt.clamp(0.0, 0.1);
+            // 录音且静音时给予轻微底噪微呼吸，高于 min_scale(0.18) 且低于有效语音值，不改变有声形态。
+            for (index, level) in target.iter_mut().enumerate() {
+                if *level < 0.05 {
+                    let ripple = 0.21
+                        + 0.05 * (self.wave_phase * 3.8 + index as f32 * 0.95).sin().abs()
+                        + 0.02 * (self.wave_phase * 2.1 + index as f32 * 1.7).cos();
+                    *level = ripple.clamp(ORB_WAVE_BAR_MIN_SCALE, 0.28);
+                }
+            }
+        }
         let k = 1.0 - (-dt / WAVE_SMOOTH_S).exp();
         for (display, target) in self.wave_display.iter_mut().zip(target) {
             *display += (target - *display) * k;
@@ -767,20 +854,61 @@ impl<T: TextEngine> OverlayModel<T> for Orb {
             self.style_blend_start = None;
         }
         self.spinner_angle = (self.spinner_angle + SPINNER_STEP_DEG) % 360.0;
+        let mut moved_only = false;
+        if let Some(mut anim) = self.move_anim {
+            anim.elapsed_s += dt.clamp(0.0, 0.1);
+            let t = (anim.elapsed_s / anim.duration_s).clamp(0.0, 1.0);
+            let eased = ease_out_cubic(t);
+            self.bounds.x =
+                (anim.from_x as f32 + (anim.to_x - anim.from_x) as f32 * eased).round() as i32;
+            self.bounds.y =
+                (anim.from_y as f32 + (anim.to_y - anim.from_y) as f32 * eased).round() as i32;
+            if let Some(mirrors) = self.mirrors {
+                mirrors.move_to(self.bounds.x, self.bounds.y);
+            }
+            if t >= 1.0 {
+                self.bounds.x = anim.to_x;
+                self.bounds.y = anim.to_y;
+                self.move_anim = None;
+            } else {
+                self.move_anim = Some(anim);
+            }
+            moved_only = true;
+        }
         let (_, finished) = self.transition.tick(cx.now);
         let mut ops = Vec::new();
         if finished && self.transition.is_fully_hidden() {
             self.visible = false;
+            self.move_anim = None;
             ops.push(WindowOp::Hide);
         }
-        ops.push(WindowOp::Redraw);
+        if moved_only && !self.transition.is_animating() && self.style_blend_start.is_none()
+            && !self.phase.is_spinner() && self.phase != OrbPhase::Recording
+        {
+            ops.push(WindowOp::MoveTo {
+                x: self.bounds.x,
+                y: self.bounds.y,
+            });
+        } else {
+            ops.push(WindowOp::Redraw);
+        }
         ops
     }
     fn wants_frames(&self, _: Instant) -> bool {
-        (self.visible && (self.phase.is_spinner() || self.phase == OrbPhase::Recording))
+        (self.visible
+            && (self.phase.is_spinner()
+                || self.phase == OrbPhase::Recording
+                || self.move_anim.is_some()))
             || self.transition.is_animating()
             // 到期也要保留结束帧，由 on_frame 清理过渡并重绘最终颜色。
             || self.style_blend_start.is_some()
+    }
+    /// 纯淡入淡出或平滑位移且内容像素不变时，宿主直接零重绘更新位置与整窗透明度。
+    fn is_static_transition(&self) -> bool {
+        (self.transition.is_animating() || self.move_anim.is_some())
+            && !self.phase.is_spinner()
+            && self.phase != OrbPhase::Recording
+            && self.style_blend_start.is_none()
     }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if !self.visible {
@@ -854,6 +982,7 @@ impl Orb {
                     }
                 }
             }
+            OrbPhase::Submitted if self.hovering => self.draw_mic(canvas, logical, style),
             OrbPhase::Submitted => self.draw_enter_arrow(canvas, area, style),
             OrbPhase::Fallback => self.draw_clipboard(canvas, area, style),
             OrbPhase::Cancelled => {
@@ -861,26 +990,27 @@ impl Orb {
                 self.stroke_polyline(canvas, area, &[(18.0, 6.0), (6.0, 18.0)], style);
             }
             OrbPhase::Error => self.draw_warning(canvas, area, style),
-            _ => {
-                let area = logical * MIC_RATIO;
-                let offset = (logical - area) / 2.0;
-                let scale = area / 24.0;
-                canvas.save();
-                canvas.concat_transform(Transform {
-                    scale,
-                    dx: offset,
-                    dy: offset,
-                });
-                canvas.fill_icon(
-                    &SvgIcon {
-                        key: "orb-mic",
-                        d: MIC_SVG_PATH,
-                    },
-                    self.color8(style.icon, style.icon_alpha),
-                );
-                canvas.restore();
-            }
+            _ => self.draw_mic(canvas, logical, style),
         }
+    }
+    fn draw_mic<C: Canvas>(&self, canvas: &mut C, logical: f32, style: OrbStyle) {
+        let area = logical * MIC_RATIO;
+        let offset = (logical - area) / 2.0;
+        let scale = area / 24.0;
+        canvas.save();
+        canvas.concat_transform(Transform {
+            scale,
+            dx: offset,
+            dy: offset,
+        });
+        canvas.fill_icon(
+            &SvgIcon {
+                key: "orb-mic",
+                d: MIC_SVG_PATH,
+            },
+            self.color8(style.icon, style.icon_alpha),
+        );
+        canvas.restore();
     }
     /// 警告三角形与叹号。
     fn draw_warning<C: Canvas>(&self, canvas: &mut C, area: (f32, f32, f32), style: OrbStyle) {
@@ -1302,6 +1432,15 @@ mod model_tests {
                             Some(OrbContextAction::Cancel)
                         }
                         OrbPhase::Success if can_submit => Some(OrbContextAction::DismissSubmit),
+                        OrbPhase::Armed
+                        | OrbPhase::Submitted
+                        | OrbPhase::Success
+                        | OrbPhase::Fallback
+                        | OrbPhase::Cancelled
+                            if transient =>
+                        {
+                            Some(OrbContextAction::DismissSubmit)
+                        }
                         OrbPhase::Idle if !transient => Some(OrbContextAction::Menu),
                         _ => None,
                     };

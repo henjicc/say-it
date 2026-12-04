@@ -179,14 +179,25 @@ impl FrameClock {
         }
     }
     /// 距上一帧的秒数；本轮第一帧返回 FIRST_FRAME_DT。
+    /// 后续帧按相位锁定的时间网格推进，避免定时器唤醒抖动逐帧累积导致帧率掉到 60fps 以下。
     pub fn delta(&mut self, now: Instant) -> f32 {
-        if self.is_active() {
-            self.next = Some(now + FRAME_INTERVAL);
-        }
-        self.last
+        let dt = self
+            .last
             .replace(now)
-            .map(|last| now.saturating_duration_since(last).as_secs_f32())
-            .unwrap_or(FIRST_FRAME_DT)
+            .map(|last| now.saturating_duration_since(last).as_secs_f32());
+        if let Some(prev_deadline) = self.next {
+            self.next = Some(if dt.is_some() {
+                let stepped = prev_deadline + FRAME_INTERVAL;
+                if stepped > now {
+                    stepped
+                } else {
+                    now + FRAME_INTERVAL
+                }
+            } else {
+                now + FRAME_INTERVAL
+            });
+        }
+        dt.unwrap_or(FIRST_FRAME_DT)
     }
     /// 下一帧截止时间（Mac 渲染线程 recv_timeout 用）；未激活为 None。
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -298,5 +309,23 @@ mod tests {
         let now = Instant::now();
         clock.delta(now);
         assert_eq!(clock.delta(now - Duration::from_millis(1)), 0.0);
+    }
+
+    #[test]
+    fn frame_clock_locks_phase_without_accumulating_wakeup_drift() {
+        let mut clock = FrameClock::new();
+        clock.sync(true);
+        let t0 = Instant::now();
+        // 首帧锚定到 t0 + 16ms
+        assert_eq!(clock.delta(t0), FIRST_FRAME_DT);
+        assert_eq!(clock.next_deadline(), Some(t0 + FRAME_INTERVAL));
+        // 第 2 帧晚醒了 2ms（t0 + 18ms），下一帧仍锚定在 t0 + 32ms 而非 t0 + 34ms，不累积漂移。
+        let t1 = t0 + FRAME_INTERVAL + Duration::from_millis(2);
+        let _ = clock.delta(t1);
+        assert_eq!(clock.next_deadline(), Some(t0 + FRAME_INTERVAL * 2));
+        // 落后超过一整帧时重新对齐到 now + 16ms，防止连发突刺。
+        let late = t0 + FRAME_INTERVAL * 5;
+        let _ = clock.delta(late);
+        assert_eq!(clock.next_deadline(), Some(late + FRAME_INTERVAL));
     }
 }

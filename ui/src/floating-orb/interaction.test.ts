@@ -25,12 +25,15 @@ describe("floating orb interaction", () => {
     expect(floatingOrbLabel("cancelled", "")).toBe("已取消");
   });
 
-  it("routes a successful result to Enter without starting another dictation", () => {
+  it("routes a successful result to Enter and allows instant re-trigger after submit", () => {
     expect(floatingOrbClickAction("idle", false)).toBe("activate");
     expect(floatingOrbClickAction("armed", false)).toBe("activate");
     expect(floatingOrbClickAction("recording", false)).toBe("stop");
     expect(floatingOrbClickAction("success", true)).toBe("submit");
-    expect(floatingOrbClickAction("success", false)).toBeNull();
+    expect(floatingOrbClickAction("success", false)).toBe("activate");
+    expect(floatingOrbClickAction("submitted", false)).toBe("activate");
+    expect(floatingOrbClickAction("fallback", false)).toBe("activate");
+    expect(floatingOrbClickAction("cancelled", false)).toBe("activate");
     expect(floatingOrbClickAction("processing", true)).toBeNull();
   });
 
@@ -55,6 +58,8 @@ describe("floating orb interaction", () => {
     }
     expect(floatingOrbContextAction("success", true, false)).toBe("dismissSubmit");
     expect(floatingOrbContextAction("success", false, false)).toBeNull();
+    expect(floatingOrbContextAction("armed", false, true)).toBe("dismissSubmit");
+    expect(floatingOrbContextAction("submitted", false, true)).toBe("dismissSubmit");
     expect(floatingOrbContextAction("idle", false, false)).toBe("menu");
     expect(floatingOrbContextAction("idle", false, true)).toBeNull();
     for (const phase of ["moving", "submitting"] as const) {

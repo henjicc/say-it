@@ -6,6 +6,7 @@ use super::{
 use sayit_overlay_core::canvas::*;
 use sayit_overlay_core::geom::{Color, LineCap, LineJoin, Point, Rect, Stroke, Transform};
 use sayit_overlay_core::svg::SvgSeg;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::core::{IUnknown, HSTRING};
@@ -26,9 +27,9 @@ fn text_range(start: u32, len: u32) -> DWRITE_TEXT_RANGE {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct FormatKey {
-    family: String,
+    family: Cow<'static, str>,
     size: u32,
     weight: u16,
     align: TextAlign,
@@ -37,13 +38,13 @@ struct FormatKey {
 
 pub(crate) struct DWriteText {
     factory: IDWriteFactory,
-    formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
+    formats: RefCell<Vec<(FormatKey, IDWriteTextFormat)>>,
 }
 impl DWriteText {
     pub(crate) fn new() -> Result<Self, String> {
         Ok(Self {
             factory: create_dwrite_factory()?,
-            formats: RefCell::new(HashMap::new()),
+            formats: RefCell::new(Vec::new()),
         })
     }
     fn format(&self, style: &TextStyle<'_>) -> Option<IDWriteTextFormat> {
@@ -52,15 +53,18 @@ impl DWriteText {
             FontFamily::Named(name) => name,
             FontFamily::Monospace => MONOSPACE,
         };
-        let key = FormatKey {
-            family: family.to_owned(),
-            size: style.size.to_bits(),
-            weight: style.weight,
-            align: style.align,
-            paragraph: style.paragraph,
-        };
-        if let Some(format) = self.formats.borrow().get(&key) {
-            return Some(format.clone());
+        let size = style.size.to_bits();
+        {
+            let formats = self.formats.borrow();
+            if let Some((_, format)) = formats.iter().find(|(k, _)| {
+                k.size == size
+                    && k.weight == style.weight
+                    && k.align == style.align
+                    && k.paragraph == style.paragraph
+                    && k.family.as_ref() == family
+            }) {
+                return Some(format.clone());
+            }
         }
         let format = match create_text_format_weight(
             &self.factory,
@@ -76,7 +80,21 @@ impl DWriteText {
                 return None;
             }
         };
-        self.formats.borrow_mut().insert(key, format.clone());
+        let owned_family = match style.family {
+            FontFamily::SystemUi => Cow::Borrowed("Microsoft YaHei UI"),
+            FontFamily::Monospace => Cow::Borrowed(MONOSPACE),
+            FontFamily::Named(name) => Cow::Owned(name.to_owned()),
+        };
+        self.formats.borrow_mut().push((
+            FormatKey {
+                family: owned_family,
+                size,
+                weight: style.weight,
+                align: style.align,
+                paragraph: style.paragraph,
+            },
+            format.clone(),
+        ));
         Some(format)
     }
 }
@@ -225,6 +243,7 @@ pub(crate) struct D2dResources {
 pub(crate) struct D2dCanvas<'a> {
     target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
+    tint_brushes: &'a mut Vec<ID2D1SolidColorBrush>,
     text: &'a DWriteText,
     factory: &'a ID2D1Factory,
     resources: &'a mut D2dResources,
@@ -236,6 +255,7 @@ impl<'a> D2dCanvas<'a> {
     pub(crate) fn new(
         target: &'a ID2D1RenderTarget,
         brush: &'a ID2D1SolidColorBrush,
+        tint_brushes: &'a mut Vec<ID2D1SolidColorBrush>,
         text: &'a DWriteText,
         factory: &'a ID2D1Factory,
         resources: &'a mut D2dResources,
@@ -244,6 +264,7 @@ impl<'a> D2dCanvas<'a> {
         Self {
             target,
             brush,
+            tint_brushes,
             text,
             factory,
             resources,
@@ -251,6 +272,23 @@ impl<'a> D2dCanvas<'a> {
             stack: Vec::new(),
             clip_depth: 0,
         }
+    }
+    fn tint_brush(&mut self, index: usize, color: Color) -> Option<ID2D1SolidColorBrush> {
+        let cf = color_f(color);
+        while self.tint_brushes.len() <= index {
+            match unsafe { self.target.CreateSolidColorBrush(&cf, None) } {
+                Ok(brush) => self.tint_brushes.push(brush),
+                Err(error) => {
+                    eprintln!("[native-overlay] 创建文字画刷失败：{error}");
+                    return None;
+                }
+            }
+        }
+        let brush = &self.tint_brushes[index];
+        unsafe {
+            brush.SetColor(&cf);
+        }
+        Some(brush.clone())
     }
     fn color(&self, color: Color) {
         unsafe {
@@ -500,22 +538,15 @@ impl Canvas for D2dCanvas<'_> {
         let mut transform = Matrix3x2::default();
         unsafe { self.target.GetTransform(&mut transform) };
         let origin = align_baseline_to_device(origin, &transform, self.dpi);
+        let range = tint.map(|t| DWRITE_TEXT_RANGE {
+            startPosition: t.utf16_start,
+            length: t.utf16_len,
+        });
+        let tint_brush = tint.and_then(|t| self.tint_brush(0, t.color));
         unsafe {
-            let range = tint.map(|t| DWRITE_TEXT_RANGE {
-                startPosition: t.utf16_start,
-                length: t.utf16_len,
-            });
-            if let (Some(tint), Some(range)) = (tint, range) {
-                match self
-                    .target
-                    .CreateSolidColorBrush(&color_f(tint.color), None)
-                {
-                    Ok(brush) => {
-                        if let Err(error) = layout.SetDrawingEffect(&brush, range) {
-                            eprintln!("[native-overlay] 设置文字淡入失败：{error}");
-                        }
-                    }
-                    Err(error) => eprintln!("[native-overlay] 创建文字淡入画刷失败：{error}"),
+            if let (Some(brush), Some(range)) = (tint_brush.as_ref(), range) {
+                if let Err(error) = layout.SetDrawingEffect(brush, range) {
+                    eprintln!("[native-overlay] 设置文字淡入失败：{error}");
                 }
             }
             self.target.DrawTextLayout(
@@ -542,18 +573,15 @@ impl Canvas for D2dCanvas<'_> {
         let mut transform = Matrix3x2::default();
         unsafe { self.target.GetTransform(&mut transform) };
         let origin = align_baseline_to_device(origin, &transform, self.dpi);
-        unsafe {
-            for tint in tints {
-                match self.target.CreateSolidColorBrush(&color_f(tint.color), None) {
-                    Ok(brush) => {
-                        let range = text_range(tint.utf16_start, tint.utf16_len);
-                        if let Err(error) = layout.SetDrawingEffect(&brush, range) {
-                            eprintln!("[native-overlay] 设置文字颜色失败：{error}");
-                        }
-                    }
-                    Err(error) => eprintln!("[native-overlay] 创建文字画刷失败：{error}"),
+        for (i, tint) in tints.iter().enumerate() {
+            if let Some(brush) = self.tint_brush(i, tint.color) {
+                let range = text_range(tint.utf16_start, tint.utf16_len);
+                if let Err(error) = unsafe { layout.SetDrawingEffect(&brush, range) } {
+                    eprintln!("[native-overlay] 设置文字颜色失败：{error}");
                 }
             }
+        }
+        unsafe {
             self.target.DrawTextLayout(
                 point_f(origin),
                 layout,
@@ -778,6 +806,7 @@ mod tests {
         };
         let layout = text.layout("淡入文字", &style(), 150.0, 60.0).unwrap();
         let mut resources = D2dResources::default();
+        let mut tint_brushes = Vec::new();
         let white = Color::new(1.0, 1.0, 1.0, 1.0);
         let mut frames = Vec::new();
         for tint in [
@@ -793,7 +822,7 @@ mod tests {
                 target.BeginDraw();
                 target.Clear(Some(&color_f(Color::TRANSPARENT)));
             }
-            D2dCanvas::new(&target, &brush, &text, &d2d, &mut resources, 96).draw_text(
+            D2dCanvas::new(&target, &brush, &mut tint_brushes, &text, &d2d, &mut resources, 96).draw_text(
                 &layout,
                 Point::new(0.0, 0.0),
                 white,
@@ -840,12 +869,13 @@ mod tests {
                 .unwrap()
         };
         let mut resources = D2dResources::default();
+        let mut tint_brushes = Vec::new();
         let white = Color::new(1.0, 1.0, 1.0, 1.0);
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&color_f(Color::TRANSPARENT)));
         }
-        let mut canvas = D2dCanvas::new(&target, &brush, &text, &d2d, &mut resources, 96);
+        let mut canvas = D2dCanvas::new(&target, &brush, &mut tint_brushes, &text, &d2d, &mut resources, 96);
         assert_eq!(canvas.dpi(), 96);
         canvas.save();
         canvas.clip_rect(Rect::new(0.0, 0.0, 40.0, 40.0));

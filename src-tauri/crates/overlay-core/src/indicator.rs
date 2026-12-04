@@ -62,8 +62,10 @@ const WAVE_BAR_S: f32 = 0.16;
 const WAVE_FULL_RMS: f32 = 0.25;
 /// 新柱与上一根的混合比例：相邻柱不会忽高忽低，密集说话时也不刺眼。
 const WAVE_NEIGHBOR_SMOOTH: f32 = 0.35;
-/// 低于这个柱高视为静音；整排都静音时波形停住，开口再继续滚动，不一直平移。
-const WAVE_SILENT: f32 = 0.03;
+/// 静音底噪柱高区间（0..1，映射到约 2.8..5.4 DIP）：未开口或停顿时保持极其克制的真实起伏并持续左移，
+/// 既像真实麦克风底噪又有明确行进感，与正常说话（8..22 DIP）清晰区分。
+const WAVE_AMBIENT_MIN: f32 = 0.04;
+const WAVE_AMBIENT_MAX: f32 = 0.17;
 
 /// 处理中：点阵铺满胶囊，用内缩的胶囊形状遮住，一道亮带左右扫过。
 const DOT_STEP: f32 = 3.6;
@@ -193,9 +195,14 @@ struct TextTarget {
     scroll: f32,
 }
 
-pub struct Indicator {
+pub struct Indicator<L> {
     state: Option<IndicatorState>,
     text: String,
+    /// 已缓存的实时识别文本布局与预计算 UTF-16 偏移：文本滚动/波形动画帧直接复用，零重复排版。
+    text_layout: Option<L>,
+    text_utf16_len: u32,
+    preview_utf16_start: Option<u32>,
+    fresh_utf16_start: Option<u32>,
     /// 本段已经显示过的最长文本：中间结果把末尾改短再长回来时，显示过的字不再淡入。
     seen_text: String,
     /// 文本中「新增内容」的起始字符索引，配合 fresh_started 做淡入。
@@ -205,10 +212,12 @@ pub struct Indicator {
     fresh_started: Option<Instant>,
     /// 屏幕上的波形柱（最旧在前），比可见数量多一根用于滚入。
     wave_bars: VecDeque<f32>,
+    /// 底噪序列号：保证静音时每根新柱都有自然、可复现的轻微起伏。
+    wave_seq: u32,
     /// 本根柱周期内收到的音频块柱高之和与块数。
     wave_acc_sum: f32,
     wave_acc_count: u32,
-    /// 0..1：当前柱向左滚过的比例；停住时保持 1.0。
+    /// 0..1：当前柱向左滚过的比例。
     wave_scroll: f32,
     /// 处理中扫描动画的时间轴。
     scan_t: f32,
@@ -233,25 +242,33 @@ pub struct Indicator {
     text_alpha: Spring,
     /// 通知内容：一句话，以及是警告（红色三角）还是提示（灰色对勾）。切走后保留到淡出结束。
     notice_text: String,
+    notice_layout: Option<L>,
     notice_warn: bool,
     /// 通知面板的宽高，在显示时按文字量好。
     notice_size: (f32, f32),
+    /// 悬停「直接输入」文字缓存（布局 + 宽度）。
+    skip_hint_layout: Option<(L, f32)>,
     dpi: u32,
     transition: Transition,
     notice_deadline: Option<Instant>,
     look: Look,
 }
 
-impl Indicator {
+impl<L> Indicator<L> {
     pub fn new(look: &Look) -> Self {
-        Self {
+        let mut this = Self {
             state: None,
             text: String::new(),
+            text_layout: None,
+            text_utf16_len: 0,
+            preview_utf16_start: None,
+            fresh_utf16_start: None,
             seen_text: String::new(),
             fresh_from: 0,
             preview_from: None,
             fresh_started: None,
-            wave_bars: VecDeque::from(vec![0.0; WAVE_BARS + 1]),
+            wave_bars: VecDeque::with_capacity(WAVE_BARS + 1),
+            wave_seq: 0,
             wave_acc_sum: 0.0,
             wave_acc_count: 0,
             wave_scroll: 0.0,
@@ -272,13 +289,17 @@ impl Indicator {
             text_scroll: Spring::at(0.0),
             text_alpha: Spring::at(0.0),
             notice_text: String::new(),
+            notice_layout: None,
             notice_warn: false,
             notice_size: (PILL_H, PILL_H),
+            skip_hint_layout: None,
             dpi: 96,
             transition: Transition::new(false),
             notice_deadline: None,
             look: *look,
-        }
+        };
+        this.reset_wave();
+        this
     }
     /// 宿主接通了指针事件：智能处理中允许点击胶囊跳过。
     pub fn clickable(mut self) -> Self {
@@ -286,7 +307,16 @@ impl Indicator {
         self
     }
     fn reset_wave(&mut self) {
-        self.wave_bars = VecDeque::from(vec![0.0; WAVE_BARS + 1]);
+        self.wave_bars.clear();
+        self.wave_seq = 0;
+        let mut previous = ambient_bar_level(0);
+        for _ in 0..=WAVE_BARS {
+            let target = ambient_bar_level(self.wave_seq);
+            self.wave_seq = self.wave_seq.wrapping_add(1);
+            let value = previous * WAVE_NEIGHBOR_SMOOTH + target * (1.0 - WAVE_NEIGHBOR_SMOOTH);
+            previous = value;
+            self.wave_bars.push_back(value);
+        }
         self.wave_acc_sum = 0.0;
         self.wave_acc_count = 0;
         self.wave_scroll = 0.0;
@@ -299,6 +329,10 @@ impl Indicator {
     fn clear_content(&mut self) {
         self.state = None;
         self.text.clear();
+        self.text_layout = None;
+        self.text_utf16_len = 0;
+        self.preview_utf16_start = None;
+        self.fresh_utf16_start = None;
         self.seen_text.clear();
         self.reset_text_geometry();
         self.text_alpha.snap(0.0);
@@ -378,16 +412,19 @@ impl Indicator {
         self.notice.snap(self.notice_target());
         self.hover.snap(0.0);
     }
-    fn measure_text<T: TextEngine>(&mut self, text: &T, now: Instant) {
+    fn measure_text<T: TextEngine<Layout = L>>(&mut self, text: &T, now: Instant) {
         if self.text.is_empty() {
+            self.text_layout = None;
             return;
         }
         let inner = TEXT_MAX_W - TEXT_PAD_X * 2.0;
         let Some(layout) = text.layout(&self.text, &text_style(TEXT_SIZE, false), inner, 10_000.0)
         else {
+            self.text_layout = None;
             return;
         };
         let metrics = text.metrics(&layout);
+        self.text_layout = Some(layout);
         let lines = metrics.line_count.max(1);
         let line_h = metrics.height / lines as f32;
         let visible = lines.min(TEXT_MAX_LINES);
@@ -420,6 +457,21 @@ impl Indicator {
             self.text_shrink_since.or(Some(now))
         };
     }
+    /// 缓存通知面板尺寸与最终文字布局，避免通知淡入淡出和面板展开动画每帧重复排版。
+    fn layout_notice<T: TextEngine<Layout = L>>(&mut self, text: &T) {
+        let (size, layout) = build_notice_layout(text, &self.notice_text);
+        self.notice_size = size;
+        self.notice_layout = layout;
+    }
+    fn ensure_skip_hint_layout<T: TextEngine<Layout = L>>(&mut self, text: &T) {
+        if self.skip_hint_layout.is_some() {
+            return;
+        }
+        if let Some(layout) = text.layout("直接输入", &text_style(12.0, false), 200.0, 40.0) {
+            let width = text.metrics(&layout).width;
+            self.skip_hint_layout = Some((layout, width));
+        }
+    }
     /// 变小的几何保持够久仍未长回来，才真正收拢。
     fn settle_text_shrink(&mut self, now: Instant) {
         if self.text_shrink_since.is_some_and(|since| {
@@ -439,29 +491,32 @@ impl Indicator {
         self.wave_acc_sum += bar_level(rms);
         self.wave_acc_count += 1;
     }
-    /// 到出柱时刻：周期内的平均与上一根混合后滚入；没收到数据或整排静音时停在当前位置。
-    /// 停住时 scroll 保持 1.0，与刚滚入一根时的位置完全一致，恢复时不会跳。
+    /// 到出柱时刻：周期内的平均与底噪取较大值并和上一根平滑混合后持续左移，
+    /// 静音或麦克风尚未送来首个块时仍保持轻微自然的底噪起伏与连续行进感。
     fn advance_wave(&mut self, dt: f32) {
-        self.wave_scroll += dt / WAVE_BAR_S;
-        if self.wave_scroll < 1.0 {
-            return;
+        self.wave_scroll += dt.clamp(0.0, 0.5) / WAVE_BAR_S;
+        let mut steps = 0;
+        while self.wave_scroll >= 1.0 && steps < 4 {
+            let ambient = ambient_bar_level(self.wave_seq);
+            self.wave_seq = self.wave_seq.wrapping_add(1);
+            let target = if self.wave_acc_count > 0 {
+                let raw = self.wave_acc_sum / self.wave_acc_count as f32;
+                self.wave_acc_sum = 0.0;
+                self.wave_acc_count = 0;
+                raw.max(ambient)
+            } else {
+                ambient
+            };
+            let previous = self.wave_bars.back().copied().unwrap_or(ambient);
+            let next = previous * WAVE_NEIGHBOR_SMOOTH + target * (1.0 - WAVE_NEIGHBOR_SMOOTH);
+            self.wave_bars.pop_front();
+            self.wave_bars.push_back(next);
+            self.wave_scroll -= 1.0;
+            steps += 1;
         }
-        if self.wave_acc_count == 0 {
-            self.wave_scroll = 1.0;
-            return;
+        if self.wave_scroll >= 1.0 {
+            self.wave_scroll = 0.999;
         }
-        let target = self.wave_acc_sum / self.wave_acc_count as f32;
-        self.wave_acc_sum = 0.0;
-        self.wave_acc_count = 0;
-        let previous = self.wave_bars.back().copied().unwrap_or(0.0);
-        let next = previous * WAVE_NEIGHBOR_SMOOTH + target * (1.0 - WAVE_NEIGHBOR_SMOOTH);
-        if next < WAVE_SILENT && self.wave_bars.iter().all(|bar| *bar < WAVE_SILENT) {
-            self.wave_scroll = 1.0;
-            return;
-        }
-        self.wave_bars.pop_front();
-        self.wave_bars.push_back(next);
-        self.wave_scroll = (self.wave_scroll - 1.0).min(0.999);
     }
     /// 每帧推进全部动画。
     fn tick_animations(&mut self, dt: f32, now: Instant) {
@@ -543,7 +598,7 @@ impl Indicator {
     }
 }
 
-impl<T: TextEngine> OverlayModel<T> for Indicator {
+impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
     type Command = Command;
     type Action = IndicatorAction;
     type Pointer = UiPointer<IndicatorAction>;
@@ -553,6 +608,10 @@ impl<T: TextEngine> OverlayModel<T> for Indicator {
             Command::Prepare => {
                 self.notice_deadline = None;
                 self.text.clear();
+                self.text_layout = None;
+                self.text_utf16_len = 0;
+                self.preview_utf16_start = None;
+                self.fresh_utf16_start = None;
                 self.seen_text.clear();
                 self.reset_text_geometry();
                 self.fresh_from = 0;
@@ -569,7 +628,7 @@ impl<T: TextEngine> OverlayModel<T> for Indicator {
                     self.reset_wave();
                     self.notice_text = FALLBACK_TEXT.into();
                     self.notice_warn = false;
-                    self.notice_size = notice_size(cx.text, FALLBACK_TEXT);
+                    self.layout_notice(cx.text);
                 }
                 if reappearing {
                     self.snap_geometry();
@@ -582,12 +641,13 @@ impl<T: TextEngine> OverlayModel<T> for Indicator {
             Command::SetText { text, fade, preview_from } => {
                 // 只有短追加或显式换新才淡入；修订已有内容直接替换。追加按本段显示过的最长文本算，
                 // 末尾先被改短、再长回原样的字不算新字。
+                let char_count = text.chars().count();
                 let fresh_from = if fade {
                     0
                 } else if text.starts_with(&self.seen_text) {
                     self.seen_text.chars().count()
                 } else if self.seen_text.starts_with(&text) {
-                    text.chars().count()
+                    char_count
                 } else {
                     usize::MAX
                 };
@@ -597,12 +657,20 @@ impl<T: TextEngine> OverlayModel<T> for Indicator {
                 let fresh_len = if fresh_from == usize::MAX {
                     usize::MAX
                 } else {
-                    text.chars().count().saturating_sub(fresh_from)
+                    char_count.saturating_sub(fresh_from)
                 };
                 self.fresh_from = fresh_from;
                 self.fresh_started =
                     (fresh_len > 0 && fresh_len <= TEXT_FRESH_FADE_MAX_CHARS).then_some(cx.now);
-                self.preview_from = preview_from.filter(|from| *from < text.chars().count());
+                self.preview_from = preview_from.filter(|from| *from < char_count);
+                self.text_utf16_len = text.encode_utf16().count() as u32;
+                self.preview_utf16_start = self
+                    .preview_from
+                    .map(|from| utf16_offset(&text, from))
+                    .filter(|start| *start < self.text_utf16_len);
+                self.fresh_utf16_start = (self.fresh_from < char_count)
+                    .then(|| utf16_offset(&text, self.fresh_from))
+                    .filter(|start| *start < self.text_utf16_len);
                 self.text = text;
                 self.measure_text(cx.text, cx.now);
                 if self.state.is_some() {
@@ -621,7 +689,7 @@ impl<T: TextEngine> OverlayModel<T> for Indicator {
                 self.reset_wave();
                 self.notice_text = text;
                 self.notice_warn = true;
-                self.notice_size = notice_size(cx.text, &self.notice_text);
+                self.layout_notice(cx.text);
                 let reappearing = self.transition.is_fully_hidden() || self.state.is_none();
                 self.state = Some(IndicatorState::Notice);
                 if reappearing {
@@ -705,8 +773,18 @@ impl<T: TextEngine> OverlayModel<T> for Indicator {
             || self.notice_deadline.is_some()
             || (self.state.is_some() && !self.springs_settled())
     }
+    /// 通知/兜底状态且弹簧与文字淡入都落定时，入退场仅改窗口位移与整窗透明度，宿主可直接零重绘合成。
+    fn is_static_transition(&self) -> bool {
+        self.transition.is_animating()
+            && !self.state.is_some_and(IndicatorState::is_pill)
+            && self.fresh_started.is_none()
+            && self.springs_settled()
+    }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         self.state?;
+        if self.hover.x > 0.01 || self.hovering {
+            self.ensure_skip_hint_layout(cx.text);
+        }
         let dpi = cx.dpi;
         self.dpi = dpi;
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
@@ -760,9 +838,13 @@ impl<T: TextEngine> OverlayModel<T> for Indicator {
     }
 }
 
-impl Indicator {
+impl<L> Indicator<L> {
     /// 一块面板承载全部状态：宽高用弹簧过渡，胶囊内容与通知内容交叉淡化。
-    fn draw_content<C: Canvas>(&self, canvas: &mut C, now: Instant) {
+    fn draw_content<T: TextEngine<Layout = L>, C: Canvas<Text = T>>(
+        &self,
+        canvas: &mut C,
+        now: Instant,
+    ) {
         if self.state.is_none() {
             return;
         }
@@ -787,46 +869,33 @@ impl Indicator {
             self.draw_notice(canvas, pill, notice);
         }
     }
-    fn draw_text_box<C: Canvas>(&self, canvas: &mut C, now: Instant) {
+    fn draw_text_box<T: TextEngine<Layout = L>, C: Canvas<Text = T>>(
+        &self,
+        canvas: &mut C,
+        now: Instant,
+    ) {
         let alpha = self.text_alpha.x.clamp(0.0, 1.0);
         let rect = self.text_rect();
         paint::panel(canvas, &self.look, rect, TEXT_RADIUS, alpha, 0.0);
         if self.text.is_empty() {
             return;
         }
-        // 换行宽度固定为最大宽度：框宽在动画时，已排好的行不会跟着重新折行。
-        let wrap_w = TEXT_MAX_W - TEXT_PAD_X * 2.0;
-        let Some(layout) =
-            canvas
-                .text()
-                .layout(&self.text, &text_style(TEXT_SIZE, false), wrap_w, 10_000.0)
-        else {
+        // 复用 SetText 时缓存好的排版，动画和滚动帧不再触发平台文字排版。
+        let Some(layout) = self.text_layout.as_ref() else {
             return;
         };
         let fade = self.fresh_alpha(now);
-        let utf16_from = |chars: usize| -> u32 {
-            self.text.chars().take(chars).map(|c| c.len_utf16() as u32).sum()
-        };
         // 绘制只支持一段换色：有预览时预览整段浅色、不再淡入，否则预览每次更新都会整段闪一下。
-        let tint = if let Some(preview_from) = self.preview_from {
-            let utf16_start = utf16_from(preview_from);
-            let total = self.text.encode_utf16().count() as u32;
+        let tint = if let Some(utf16_start) = self.preview_utf16_start {
             Some(TextTint {
                 utf16_start,
-                utf16_len: total - utf16_start,
+                utf16_len: self.text_utf16_len - utf16_start,
                 color: fg(&self.look, PREVIEW_TEXT_ALPHA * alpha),
             })
-        } else if fade < 1.0 && self.fresh_from < self.text.chars().count() {
-            let utf16_start: u32 = self
-                .text
-                .chars()
-                .take(self.fresh_from)
-                .map(|c| c.len_utf16() as u32)
-                .sum();
-            let total = self.text.encode_utf16().count() as u32;
-            (utf16_start < total).then_some(TextTint {
+        } else if fade < 1.0 {
+            self.fresh_utf16_start.map(|utf16_start| TextTint {
                 utf16_start,
-                utf16_len: total - utf16_start,
+                utf16_len: self.text_utf16_len - utf16_start,
                 color: fg(&self.look, fade * alpha),
             })
         } else {
@@ -841,7 +910,7 @@ impl Indicator {
         canvas.save();
         canvas.clip_rect(inner);
         canvas.draw_text(
-            &layout,
+            layout,
             Point::new(inner.left, inner.top - self.text_scroll.x),
             fg(&self.look, alpha),
             tint,
@@ -950,15 +1019,27 @@ impl Indicator {
         }
     }
     /// 悬停提示：回车图标 +「直接输入」。
-    fn draw_skip_hint<C: Canvas>(&self, canvas: &mut C, pill: Rect, alpha: f32) {
+    fn draw_skip_hint<T: TextEngine<Layout = L>, C: Canvas<Text = T>>(
+        &self,
+        canvas: &mut C,
+        pill: Rect,
+        alpha: f32,
+    ) {
         const ICON_W: f32 = 9.0;
         const ICON_GAP: f32 = 6.0;
         let color = fg(&self.look, alpha);
-        let label = canvas
-            .text()
-            .layout("直接输入", &text_style(12.0, false), 200.0, 40.0);
-        let metrics = label.as_ref().map(|layout| canvas.text().metrics(layout));
-        let text_w = metrics.as_ref().map_or(0.0, |metrics| metrics.width);
+        let fallback_layout;
+        let (layout, text_w) = if let Some((cached, w)) = self.skip_hint_layout.as_ref() {
+            (Some(cached), *w)
+        } else {
+            fallback_layout = canvas
+                .text()
+                .layout("直接输入", &text_style(12.0, false), 200.0, 40.0);
+            let w = fallback_layout
+                .as_ref()
+                .map_or(0.0, |l| canvas.text().metrics(l).width);
+            (fallback_layout.as_ref(), w)
+        };
         let total = ICON_W + ICON_GAP + text_w;
         let left = (pill.left + pill.right - total) / 2.0;
         let cy = (pill.top + pill.bottom) / 2.0;
@@ -968,17 +1049,23 @@ impl Indicator {
         canvas.line(Point::new(right, cy + 1.5), Point::new(left, cy + 1.5), color, stroke);
         canvas.line(Point::new(left, cy + 1.5), Point::new(left + 3.0, cy - 1.5), color, stroke);
         canvas.line(Point::new(left, cy + 1.5), Point::new(left + 3.0, cy + 4.5), color, stroke);
-        if let (Some(layout), Some(metrics)) = (label, metrics) {
+        if let Some(layout) = layout {
+            let height = canvas.text().metrics(layout).height;
             canvas.draw_text(
-                &layout,
-                Point::new(left + ICON_W + ICON_GAP, cy - metrics.height / 2.0),
+                layout,
+                Point::new(left + ICON_W + ICON_GAP, cy - height / 2.0),
                 color,
                 None,
             );
         }
     }
     /// 通知内容按最终尺寸排好并居中；面板比它小时用面板自身裁掉露在外面的部分。
-    fn draw_notice<C: Canvas>(&self, canvas: &mut C, pill: Rect, alpha: f32) {
+    fn draw_notice<T: TextEngine<Layout = L>, C: Canvas<Text = T>>(
+        &self,
+        canvas: &mut C,
+        pill: Rect,
+        alpha: f32,
+    ) {
         let (width, height) = self.notice_size;
         let bottom = Self::content_bottom();
         let rect = Rect::new(
@@ -1053,14 +1140,9 @@ impl Indicator {
             rect.right - NOTICE_PAD_X,
             rect.bottom,
         );
-        if let Some(layout) = canvas.text().layout(
-            &self.notice_text,
-            &text_style(NOTICE_TEXT_SIZE, true),
-            bounds.width(),
-            bounds.height(),
-        ) {
+        if let Some(layout) = self.notice_layout.as_ref() {
             canvas.draw_text(
-                &layout,
+                layout,
                 Point::new(bounds.left, bounds.top),
                 fg(&self.look, alpha),
                 None,
@@ -1072,17 +1154,42 @@ impl Indicator {
     }
 }
 
-/// 通知面板尺寸：一行放得下时和胶囊同高，宽度贴着文字；放不下时在最大宽度内换行加高。
-fn notice_size<T: TextEngine>(text: &T, content: &str) -> (f32, f32) {
+/// 通知面板尺寸与最终文字布局：一行放得下时和胶囊同高，宽度贴着文字；放不下时在最大宽度内换行加高。
+fn build_notice_layout<T: TextEngine>(
+    text: &T,
+    content: &str,
+) -> ((f32, f32), Option<T::Layout>) {
     let chrome = NOTICE_PAD_X * 2.0 + NOTICE_ICON + NOTICE_ICON_GAP;
+    let style = text_style(NOTICE_TEXT_SIZE, true);
     let metrics = text
-        .layout(content, &text_style(NOTICE_TEXT_SIZE, true), NOTICE_MAX_W - chrome, 10_000.0)
+        .layout(content, &style, NOTICE_MAX_W - chrome, 10_000.0)
         .map(|layout| text.metrics(&layout));
     let (width, height) = metrics.map_or((0.0, 0.0), |metrics| (metrics.width, metrics.height));
-    (
+    let size = (
         (width + chrome).min(NOTICE_MAX_W),
         (height + NOTICE_PAD_Y * 2.0).max(PILL_H),
-    )
+    );
+    let layout = text.layout(content, &style, (size.0 - chrome).max(1.0), size.1);
+    (size, layout)
+}
+
+fn utf16_offset(text: &str, char_index: usize) -> u32 {
+    text.chars()
+        .take(char_index)
+        .map(|c| c.len_utf16() as u32)
+        .sum()
+}
+
+/// 静音底噪的轻微自然起伏（可复现）：组合非公度正弦波与哈希扰动，模拟真实麦克风底噪。
+fn ambient_bar_level(seq: u32) -> f32 {
+    let t = seq as f32;
+    let hash = seq.wrapping_mul(2_654_435_761) >> 24;
+    let jitter = hash as f32 / 255.0;
+    let wave = 0.5
+        + 0.25 * (t * 0.73).sin()
+        + 0.15 * (t * 1.61 + 0.8).cos()
+        + 0.10 * (jitter * 2.0 - 1.0);
+    WAVE_AMBIENT_MIN + wave.clamp(0.0, 1.0) * (WAVE_AMBIENT_MAX - WAVE_AMBIENT_MIN)
 }
 
 /// 胶囊柱高：分段 RMS 线性归一后略微压缩，弱音也看得到，正常说话不会顶满。
@@ -1123,7 +1230,10 @@ mod tests {
     use super::*;
     use crate::geom::Color;
     use crate::window::{CursorShape, PointerEvent, PointerModel, PointerStep};
-    use crate::testing::{Draw, FakeText, RecordingCanvas};
+    use crate::testing::{Draw, FakeLayout, FakeText, RecordingCanvas};
+    use std::rc::Rc;
+
+    type Model = Indicator<Rc<FakeLayout>>;
 
     fn cx(now: Instant, text: &FakeText) -> Cx<'_, FakeText> {
         Cx {
@@ -1133,7 +1243,7 @@ mod tests {
             text,
         }
     }
-    fn settled(model: &mut Indicator, now: Instant, text: &FakeText) {
+    fn settled(model: &mut Model, now: Instant, text: &FakeText) {
         model.on_frame(0.016, &cx(now, text));
         model.on_frame(0.320, &cx(now + Duration::from_millis(320), text));
     }
@@ -1141,7 +1251,7 @@ mod tests {
     fn notice_deadline_starts_exit_once_and_hides_after_transition() {
         let now = Instant::now();
         let text = FakeText;
-        let mut model = Indicator::new(&Look::WINDOWS_LEGACY);
+        let mut model = Model::new(&Look::WINDOWS_LEGACY);
         assert_eq!(
             model.apply(Command::ShowNotice("通知".into()), &cx(now, &text)),
             vec![WindowOp::Redraw, WindowOp::RaiseTopmost]
@@ -1154,12 +1264,13 @@ mod tests {
             vec![WindowOp::Redraw]
         );
         assert!(model.transition.is_animating());
+        assert!(<Model as OverlayModel<FakeText>>::is_static_transition(&model));
         assert_eq!(model.notice_deadline, None);
         assert_eq!(
             model.on_frame(0.140, &cx(now + Duration::from_millis(3640), &text)),
             vec![WindowOp::Hide, WindowOp::Redraw]
         );
-        assert!(!<Indicator as OverlayModel<FakeText>>::wants_frames(
+        assert!(!<Model as OverlayModel<FakeText>>::wants_frames(
             &model, now
         ));
         assert!(model.prepare_frame(&cx(now, &text)).is_none());
@@ -1207,7 +1318,7 @@ mod tests {
         let text = FakeText;
         let mut model = Indicator::new(&Look::WINDOWS_LEGACY);
         model.apply(Command::SetState(IndicatorState::Recording), &cx(now, &text));
-        let set = |model: &mut Indicator, chars: usize, at: Instant| {
+        let set = |model: &mut Model, chars: usize, at: Instant| {
             model.apply(
                 Command::SetText { text: "字".repeat(chars), fade: false, preview_from: None },
                 &cx(at, &text),
@@ -1446,7 +1557,7 @@ mod tests {
         );
         let mut pointer = UiPointer::<IndicatorAction>::default();
         // 录音中：右键取消；左键和悬停都没有反应。
-        let hit = <Indicator as OverlayModel<FakeText>>::hit(&model);
+        let hit = <Model as OverlayModel<FakeText>>::hit(&model);
         assert_eq!(
             pointer.event(PointerEvent::RightUp { client: inside }, &hit),
             vec![PointerStep::Model(UiInput::RightClick(PILL_ID))]
@@ -1456,7 +1567,7 @@ mod tests {
             vec![WindowOp::Action(IndicatorAction::Cancel)]
         );
         model.input(UiInput::Hover(Some(PILL_ID)), &cx(now, &text));
-        let hit = <Indicator as OverlayModel<FakeText>>::hit(&model);
+        let hit = <Model as OverlayModel<FakeText>>::hit(&model);
         assert_eq!(pointer.cursor(&hit), CursorShape::Arrow);
         assert!(model.input(UiInput::Click(PILL_ID), &cx(now, &text)).is_empty());
         // 点在胶囊外不触发。
@@ -1469,7 +1580,7 @@ mod tests {
         assert!(!ops.contains(&WindowOp::SetInteractive(false)));
         settled(&mut model, now, &text);
         model.prepare_frame(&cx(now, &text));
-        let hit = <Indicator as OverlayModel<FakeText>>::hit(&model);
+        let hit = <Model as OverlayModel<FakeText>>::hit(&model);
         let steps = pointer.event(
             PointerEvent::Move { client: inside, screen: inside },
             &hit,
@@ -1477,7 +1588,7 @@ mod tests {
         assert!(steps.contains(&PointerStep::Model(UiInput::Hover(Some(PILL_ID)))));
         model.input(UiInput::Hover(Some(PILL_ID)), &cx(now, &text));
         assert_eq!(model.pill_target(), PILL_W_HOVER);
-        let hit = <Indicator as OverlayModel<FakeText>>::hit(&model);
+        let hit = <Model as OverlayModel<FakeText>>::hit(&model);
         assert_eq!(pointer.cursor(&hit), CursorShape::Hand);
         pointer.event(PointerEvent::LeftDown { client: inside, screen: inside }, &hit);
         assert!(pointer
@@ -1523,7 +1634,7 @@ mod tests {
         model.apply(Command::SetState(IndicatorState::Fallback), &cx(later, &text));
         let target = model.notice_size.0;
         assert!(target > pill_w);
-        assert!(<Indicator as OverlayModel<FakeText>>::wants_frames(&model, later));
+        assert!(<Model as OverlayModel<FakeText>>::wants_frames(&model, later));
         model.on_frame(0.016, &cx(later + Duration::from_millis(16), &text));
         let mid = model.pill_rect().width();
         assert!(mid > pill_w && mid < target, "宽度应在过渡中：{mid}");
@@ -1589,40 +1700,49 @@ mod tests {
                 &cx(now, &text),
             );
         }
+        let prev = model.wave_bars.back().copied().unwrap();
         model.on_frame(0.016, &cx(now + Duration::from_millis(16), &text));
         assert!(model.wave_scroll > 0.05 && model.wave_scroll < 0.15);
         model.on_frame(0.15, &cx(now + Duration::from_millis(166), &text));
-        let expected = (bar_level(0.05) + bar_level(0.15)) / 2.0 * (1.0 - WAVE_NEIGHBOR_SMOOTH);
+        let target = (bar_level(0.05) + bar_level(0.15)) / 2.0;
+        let expected = prev * WAVE_NEIGHBOR_SMOOTH + target * (1.0 - WAVE_NEIGHBOR_SMOOTH);
         assert!((model.wave_bars.back().copied().unwrap() - expected).abs() < 1e-5);
         assert!(model.wave_scroll < 0.1);
     }
 
-    /// 整排都静音时波形停住，开口后继续滚动。
+    /// 静音或未收到音频块时，波形仍保持轻微自然的底噪起伏并持续向前滚动；开口后立刻升高。
     #[test]
-    fn waveform_holds_still_during_silence() {
+    fn waveform_keeps_subtle_ambient_motion_during_silence() {
         let now = Instant::now();
         let text = FakeText;
-        let mut model = Indicator::new(&Look::WINDOWS_LEGACY);
+        let mut model = Model::new(&Look::WINDOWS_LEGACY);
         model.apply(
             Command::SetState(IndicatorState::Recording),
             &cx(now, &text),
         );
+        // 即使完全没有收到音频块，波形也会带着细微起伏持续前进，而不是死死停住。
+        let before = model.wave_bars.clone();
         for step in 1..=10 {
-            model.apply(
-                Command::SetWaveform { level: 0.001, peaks: vec![0.001; 6] },
-                &cx(now, &text),
-            );
             model.on_frame(0.1, &cx(now + Duration::from_millis(step * 100), &text));
         }
-        assert_eq!(model.wave_scroll, 1.0);
-        assert!(model.wave_bars.iter().all(|bar| *bar == 0.0));
+        assert_ne!(model.wave_bars, before);
+        assert!(model.wave_scroll < 1.0);
+        let min_bar = model.wave_bars.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_bar = model.wave_bars.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            min_bar >= WAVE_AMBIENT_MIN * 0.9 && max_bar <= WAVE_AMBIENT_MAX * 1.1,
+            "静音底噪应保持在克制范围内：{min_bar}..{max_bar}"
+        );
+        assert!(
+            max_bar - min_bar > 0.005,
+            "静音底噪应有轻微高低变化而非完全平直：{min_bar}..{max_bar}"
+        );
         model.apply(
             Command::SetWaveform { level: 0.1, peaks: vec![0.1; 6] },
-            &cx(now, &text),
+            &cx(now + Duration::from_millis(1000), &text),
         );
-        model.on_frame(0.016, &cx(now + Duration::from_millis(1016), &text));
-        assert!(model.wave_bars.back().copied().unwrap() > WAVE_SILENT);
-        assert!(model.wave_scroll < 0.2);
+        model.on_frame(0.16, &cx(now + Duration::from_millis(1160), &text));
+        assert!(model.wave_bars.back().copied().unwrap() > WAVE_AMBIENT_MAX * 2.0);
     }
 
     #[test]
@@ -1639,7 +1759,7 @@ mod tests {
         let now = Instant::now();
         let text = FakeText;
         let mut model = Indicator::new(&look);
-        let shapes = |model: &Indicator| <Indicator as OverlayModel<FakeText>>::glass(model);
+        let shapes = |model: &Model| <Model as OverlayModel<FakeText>>::glass(model);
         assert!(shapes(&model).is_empty());
         for state in [
             IndicatorState::Recording,
@@ -1697,9 +1817,9 @@ mod tests {
         model.draw(&mut canvas, now);
         assert!(matches!(canvas.calls[0], Draw::FillRounded(_, _, color)
             if color == Color::new(1.0, 1.0, 1.0, 0.97)));
-        <Indicator as OverlayModel<FakeText>>::set_look(&mut model, &Look::MACOS_DEFAULT);
+        <Model as OverlayModel<FakeText>>::set_look(&mut model, &Look::MACOS_DEFAULT);
         assert!(shapes(&model).is_empty());
-        <Indicator as OverlayModel<FakeText>>::set_look(
+        <Model as OverlayModel<FakeText>>::set_look(
             &mut model,
             &Look {
                 glass: look.glass,
@@ -1717,6 +1837,49 @@ mod tests {
         assert_eq!(wave_scale(1.0), 1.0);
         assert_eq!(wave_scale(2.0), 1.0);
         assert!((wave_scale(0.25) - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scrolling_live_text_reuses_cached_layout_across_frames() {
+        let now = Instant::now();
+        let text = FakeText;
+        let mut model = Model::new(&Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::SetState(IndicatorState::Recording),
+            &cx(now, &text),
+        );
+        model.apply(
+            Command::SetText {
+                text: "这是一段用来填满前两行的实时语音识别内容。".repeat(3),
+                fade: false,
+                preview_from: None,
+            },
+            &cx(now, &text),
+        );
+        settled(&mut model, now, &text);
+        let t0 = now + Duration::from_millis(340);
+        model.apply(
+            Command::SetText {
+                text: "这是一段持续增长的实时语音识别结果用来测试多行向上滚动的排版缓存。".repeat(8),
+                fade: false,
+                preview_from: None,
+            },
+            &cx(t0, &text),
+        );
+        let initial_ptr = Rc::as_ptr(model.text_layout.as_ref().expect("text layout cached"));
+        let mut t = t0;
+        for _ in 0..60 {
+            t += Duration::from_millis(16);
+            model.on_frame(0.016, &cx(t, &text));
+            let mut canvas = RecordingCanvas::new(144);
+            model.draw(&mut canvas, t);
+            assert_eq!(
+                Rc::as_ptr(model.text_layout.as_ref().expect("text layout still cached")),
+                initial_ptr,
+                "60fps 滚动期间不得重建文本排版"
+            );
+        }
+        assert!(model.text_scroll.x > 0.0);
     }
 
 }

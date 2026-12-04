@@ -112,9 +112,17 @@ export function floatingOrbClickAction(
   phase: OrbPhase,
   canSubmit: boolean,
 ): OrbClickAction | null {
-  if (phase === "idle" || phase === "armed") return "activate";
+  if (
+    phase === "idle" ||
+    phase === "armed" ||
+    phase === "submitted" ||
+    phase === "fallback" ||
+    phase === "cancelled"
+  ) {
+    return "activate";
+  }
   if (phase === "recording") return "stop";
-  if (phase === "success" && canSubmit) return "submit";
+  if (phase === "success") return canSubmit ? "submit" : "activate";
   if (phase === "error") return "showError";
   return null;
 }
@@ -133,6 +141,16 @@ export function floatingOrbContextAction(
   // 和 Esc 一样，录音、识别、智能处理中都能立刻取消。
   if (phase === "recording" || phase === "processing" || phase === "smartProcessing") return "cancel";
   if (phase === "success" && canSubmit) return "dismissSubmit";
+  if (
+    transient &&
+    (phase === "armed" ||
+      phase === "submitted" ||
+      phase === "success" ||
+      phase === "fallback" ||
+      phase === "cancelled")
+  ) {
+    return "dismissSubmit";
+  }
   if (phase === "idle" && !transient) return "menu";
   return null;
 }

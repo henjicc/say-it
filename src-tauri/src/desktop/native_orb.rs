@@ -77,6 +77,10 @@ pub(crate) fn native_orb_move_to(x: i32, y: i32) {
     post_if_started::<OrbWindow>(Command::MoveTo { x, y });
 }
 
+pub(crate) fn native_orb_animate_to(x: i32, y: i32, duration_ms: u32) {
+    post_if_started::<OrbWindow>(Command::AnimateTo { x, y, duration_ms });
+}
+
 pub(crate) fn native_orb_set_opacity(percent: u8) {
     post_if_started::<OrbWindow>(Command::SetOpacity(f32::from(percent) / 100.0));
 }

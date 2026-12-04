@@ -26,8 +26,8 @@ impl OverlaySpec for IndicatorWindow {
     const CLICK_THROUGH: bool = true;
     type Command = Command;
     type Action = IndicatorAction;
-    type Model<T: TextEngine + 'static> = Indicator;
-    fn model<T: TextEngine + 'static>(_: u32, look: &Look) -> Indicator {
+    type Model<T: TextEngine + 'static> = Indicator<T::Layout>;
+    fn model<T: TextEngine + 'static>(_: u32, look: &Look) -> Indicator<T::Layout> {
         let model = Indicator::new(look);
         // Mac 胶囊始终点击穿透，不提供智能处理中的点击跳过。
         if cfg!(windows) {
