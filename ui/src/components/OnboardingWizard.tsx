@@ -3,6 +3,7 @@ import { DataDirModal } from "@/components/onboarding/DataDirModal";
 import { ModeStep } from "@/components/onboarding/ModeStep";
 import { PermissionStep } from "@/components/onboarding/PermissionStep";
 import { PlanStep } from "@/components/onboarding/PlanStep";
+import { PreferencesStep } from "@/components/onboarding/PreferencesStep";
 import { TriggerStep } from "@/components/onboarding/TriggerStep";
 import "@/components/onboarding/Onboarding.css";
 import { AppMark } from "@/components/shell/AppMark";
@@ -38,11 +39,13 @@ import { setQueryData, useCachedQuery } from "@/hooks/useCachedQuery";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
+import { useCustomizationStore } from "@/store/useCustomizationStore";
+import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useUiStore } from "@/store/useUiStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
 
-const STEPS = ["准备", "模式", "方案", "快捷键"] as const;
+const STEPS = ["准备", "模式", "方案", "偏好", "快捷键"] as const;
 const STEP_TRANSITION_MS = 320;
 
 interface StepTransition {
@@ -93,6 +96,11 @@ export function OnboardingWizard({
   const [onlineKeys, setOnlineKeys] = useState<Record<string, Record<string, string>>>({});
   const [hybridAsrKeys, setHybridAsrKeys] = useState<Record<string, string>>({});
   const [hybridLlmKeys, setHybridLlmKeys] = useState<Record<string, string>>({});
+
+  const [screenContextEnabled, setScreenContextEnabled] = useState(true);
+  const [redactionEnabled, setRedactionEnabled] = useState(true);
+  const [polishLevel, setPolishLevel] = useState<PolishLevel>("medium");
+  const [background, setBackground] = useState("");
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -154,6 +162,8 @@ export function OnboardingWizard({
   })();
 
   const hybridOnlineAsr = hybridDirection === "onlineAsrLocalPolish";
+  const hasSmartPolish = !(mode === "local" && localPlan === "lite");
+  const polishIsLocal = (mode === "local" && localPlan === "full") || (mode === "hybrid" && hybridOnlineAsr);
   const hybridKeyReady = hybridOnlineAsr
     ? (hybridAsrAlreadyConfigured(currentHybridAsr, profiles) || Boolean((hybridAsrKeys[currentHybridAsr.id] ?? "").trim()))
     : (hybridLlmAlreadyConfigured(currentHybridLlm, profiles) || Boolean((hybridLlmKeys[currentHybridLlm.id] ?? "").trim()));
@@ -180,7 +190,7 @@ export function OnboardingWizard({
       canNext = !saving && onlineKeysReady;
       footerHint = "填好密钥即可继续";
     }
-  } else if (step === 3) {
+  } else if (step === 4) {
     nextLabel = saving ? "正在保存…" : "开始使用";
   }
 
@@ -211,6 +221,11 @@ export function OnboardingWizard({
         } else {
           await applyOnlineBundle(currentBundle, onlineKeys[currentBundle.id] ?? {});
         }
+        // 本地润色默认开启看屏识词，在线润色默认关闭并交由用户在第 4 步显式确认。
+        setScreenContextEnabled(polishIsLocal);
+        setRedactionEnabled(true);
+        setPolishLevel("medium");
+        setBackground(useCustomizationStore.getState().prefs.contextTemplate ?? "");
         goToStep(3);
       } catch (reason) {
         setError(`保存方案配置失败：${String(reason)}`);
@@ -220,6 +235,36 @@ export function OnboardingWizard({
       return;
     }
     if (step === 3) {
+      setSaving(true);
+      try {
+        const allScenes = POLISH_SCENE_GROUPS.flatMap((group) => group.scenes);
+        const existingLevels = useDictPrefs.getState().prefs.smartPolishLevels ?? {};
+        await useDictPrefs.getState().patch({
+          ...(hasSmartPolish
+            ? {
+                activeAppContextEnabled: screenContextEnabled,
+                activeAppContextRedactionEnabled: redactionEnabled,
+                smartPolishLevels: {
+                  ...existingLevels,
+                  ...Object.fromEntries(allScenes.map((scene) => [scene, polishLevel])),
+                },
+              }
+            : {}),
+        });
+        const customStore = useCustomizationStore.getState();
+        const trimmedBg = background.trim();
+        if (customStore.hydrated && trimmedBg !== customStore.prefs.contextTemplate.trim()) {
+          await customStore.patch({ contextTemplate: trimmedBg });
+        }
+        goToStep(4);
+      } catch (reason) {
+        setError(`保存偏好设置失败：${String(reason)}`);
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+    if (step === 4) {
       setSaving(true);
       try {
         // 必须落盘后再关闭，避免重启后又弹出引导。
@@ -321,6 +366,23 @@ export function OnboardingWizard({
             setError("");
             setHybridLlmKeys((prev) => ({ ...prev, [llmId]: value }));
           }}
+        />
+      );
+    }
+    if (targetStep === 3) {
+      return (
+        <PreferencesStep
+          hasSmartPolish={hasSmartPolish}
+          polishIsLocal={polishIsLocal}
+          screenContextEnabled={screenContextEnabled}
+          redactionEnabled={redactionEnabled}
+          polishLevel={polishLevel}
+          background={background}
+          error={error}
+          onScreenContextChange={setScreenContextEnabled}
+          onRedactionChange={setRedactionEnabled}
+          onPolishLevelChange={setPolishLevel}
+          onBackgroundChange={setBackground}
         />
       );
     }

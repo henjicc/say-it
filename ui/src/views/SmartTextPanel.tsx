@@ -49,6 +49,19 @@ export function SmartTextPanel() {
             onChange={(checked) => void patch({ activeAppContextEnabled: checked })}
           />
         </Row>
+        {prefs.activeAppContextEnabled && (
+          <Row
+            label="屏幕内容脱敏"
+            controlId="smart-text-app-context-redact"
+            hint="屏幕文字送出前自动遮蔽常见 API 密钥、手机号、证件号与银行卡号；不需要时可关闭。"
+          >
+            <Switch
+              id="smart-text-app-context-redact"
+              checked={prefs.activeAppContextRedactionEnabled}
+              onChange={(checked) => void patch({ activeAppContextRedactionEnabled: checked })}
+            />
+          </Row>
+        )}
         <Row label="处理时机">
           <Select
             className={ROW_CONTROL_W}

@@ -248,6 +248,20 @@ export function SimpleDictation() {
                           label="看屏识词"
                         />
                       </Row>
+                      <Reveal open={prefs.activeAppContextEnabled}>
+                        <SubRows>
+                          <Row
+                            label="屏幕隐私脱敏"
+                            hint="在屏幕文字交给模型前，自动遮蔽常见 API 密钥、手机号、证件号与银行卡号；不介意可关闭。"
+                          >
+                            <Switch
+                              checked={prefs.activeAppContextRedactionEnabled}
+                              onChange={(value) => void patchDict({ activeAppContextRedactionEnabled: value })}
+                              label="屏幕隐私脱敏"
+                            />
+                          </Row>
+                        </SubRows>
+                      </Reveal>
                     </SubRows>
                   </Reveal>
                 </Group>

@@ -235,6 +235,7 @@ struct DictationPrefs {
     smart_templates: Vec<SmartTemplate>,
     /// 智能处理时读取当前软件的文字作为上下文（含说话过程中的动态上下文、语音问答带上屏幕内容）。
     active_app_context_enabled: bool,
+    active_app_context_redaction_enabled: bool,
     active_app_context_ocr_model: String,
     active_app_context_ocr_approved_providers: Vec<String>,
     active_app_context_blocked_apps: Vec<String>,
@@ -271,6 +272,7 @@ impl Default for DictationPrefs {
             smart_template_id: String::new(),
             smart_templates: vec![],
             active_app_context_enabled: true,
+            active_app_context_redaction_enabled: true,
             active_app_context_ocr_model: String::new(),
             active_app_context_ocr_approved_providers: vec![],
             active_app_context_blocked_apps: vec![],
@@ -2833,16 +2835,22 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 // 保持会话锁直到 summary 写入完成，避免取消或新会话插在
                 // current 检查与 remember 之间，让旧会话覆盖最近上下文。
                 state.active_app_context.remember(&captured);
+                let raw_prompt = captured.format_for_prompt();
+                let prompt = if prefs.active_app_context_redaction_enabled {
+                    crate::active_app_context::redact_sensitive_text(&raw_prompt)
+                } else {
+                    raw_prompt
+                };
                 crate::development_debug_log(
                     "dictation",
                     format_args!(
-                        "本次语音输入采用的软件上下文：状态={:?}，字符数={}\n--- 上下文开始 ---\n{}\n--- 上下文结束 ---",
+                        "本次语音输入采用的软件上下文：状态={:?}，字符数={}，脱敏={}\n--- 上下文开始 ---\n{}\n--- 上下文结束 ---",
                         captured.status,
-                        captured.format_for_prompt().chars().count(),
-                        captured.format_for_prompt(),
+                        prompt.chars().count(),
+                        prefs.active_app_context_redaction_enabled,
+                        prompt,
                     ),
                 );
-                let prompt = captured.format_for_prompt();
                 referents = Some(captured);
                 prompt
             } else {
