@@ -814,6 +814,12 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 || self.view.tracks[1].animating()
                 || self.view.controls_anim.is_some())
     }
+    fn is_static_transition(&self) -> bool {
+        self.transition.is_animating()
+            && !self.view.tracks[0].animating()
+            && !self.view.tracks[1].animating()
+            && self.view.controls_anim.is_none()
+    }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if !self.placed {
             self.apply_configured_placement(cx.area);

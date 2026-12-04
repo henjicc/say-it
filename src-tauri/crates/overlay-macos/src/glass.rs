@@ -36,6 +36,11 @@ impl MaskCache {
         }
         self.image.clone()
     }
+
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.image = None;
+    }
 }
 
 pub(crate) fn valid_bitmap(width: i32, height: i32) -> bool {

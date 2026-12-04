@@ -184,9 +184,42 @@ pub fn label_feathered<C: Canvas>(
         return;
     };
     let text_w = canvas.text().metrics(&layout).width;
+    label_feathered_layout(
+        canvas,
+        &layout,
+        text_w,
+        text_rect,
+        text_color,
+        bg_color,
+        feather_w,
+        cover_tail,
+        band_top,
+        band_bottom,
+        band_right,
+    );
+}
+
+/// 复用已缓存单行布局绘制羽化渐隐文字，避免动画帧每帧重复触发平台文本排版。
+#[allow(clippy::too_many_arguments)]
+pub fn label_feathered_layout<C: Canvas>(
+    canvas: &mut C,
+    layout: &<C::Text as TextEngine>::Layout,
+    text_w: f32,
+    text_rect: Rect,
+    text_color: Color,
+    bg_color: Color,
+    feather_w: f32,
+    cover_tail: f32,
+    band_top: f32,
+    band_bottom: f32,
+    band_right: f32,
+) {
+    if text_rect.width() <= 0.0 || text_rect.height() <= 0.0 {
+        return;
+    }
     canvas.save();
     canvas.clip_rect(text_rect);
-    canvas.draw_text(&layout, Point::new(text_rect.left, text_rect.top), text_color, None);
+    canvas.draw_text(layout, Point::new(text_rect.left, text_rect.top), text_color, None);
     canvas.restore();
 
     let overflows = text_w > text_rect.width() - 2.0;

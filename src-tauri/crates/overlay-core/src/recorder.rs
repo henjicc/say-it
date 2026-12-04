@@ -297,6 +297,9 @@ impl<T: TextEngine> OverlayModel<T> for Recorder {
     fn wants_frames(&self, _: Instant) -> bool {
         self.transition.is_animating()
     }
+    fn is_static_transition(&self) -> bool {
+        self.transition.is_animating()
+    }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         if cx.dpi != 0 {
             self.dpi = cx.dpi;

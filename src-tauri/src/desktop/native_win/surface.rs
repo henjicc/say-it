@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 #[cfg(test)]
 use windows::Win32::Graphics::Gdi::GdiFlush;
-use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC};
 use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, UpdateLayeredWindow, SW_SHOWNOACTIVATE, ULW_ALPHA,
 };
@@ -21,9 +21,12 @@ pub(crate) struct LayeredSurface {
     dib: Option<Rc<Dib>>,
     target: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
+    tint_brushes: Vec<ID2D1SolidColorBrush>,
     /// UpdateLayeredWindow 不会把从未显示过的窗口摆上屏幕；
     /// 首次渲染后必须显式 ShowWindow 一次。
     shown: bool,
+    /// 当前 DIB 像素是否已提交给 DWM；为 true 时静态过渡帧可传 `hdcSrc = NULL` 零拷贝更新位置与透明度。
+    uploaded: bool,
     /// 离屏模式下最近一次本应上屏的参数；隐藏后清空，表示窗口不可见。
     #[cfg(test)]
     presented: Option<test_seams::Presented>,
@@ -39,7 +42,9 @@ impl LayeredSurface {
             dib: None,
             target: None,
             brush: None,
+            tint_brushes: Vec::new(),
             shown: false,
+            uploaded: false,
             #[cfg(test)]
             presented: None,
             #[cfg(test)]
@@ -47,9 +52,11 @@ impl LayeredSurface {
         }
     }
 
-    /// 隐藏窗口，下次上屏时需要重新 ShowWindow 一次。
+    /// 隐藏窗口并立刻释放 DIB 像素内存，下次上屏时按需重建并重新 ShowWindow 一次。
     pub(crate) fn mark_hidden(&mut self) {
         self.shown = false;
+        self.uploaded = false;
+        self.dib = None;
         #[cfg(test)]
         {
             self.presented = None;
@@ -75,6 +82,7 @@ impl LayeredSurface {
     /// DPI 变化后物理尺寸改变，强制重建 DIB。
     pub(crate) fn discard_dib(&mut self) {
         self.dib = None;
+        self.uploaded = false;
     }
 
     fn ensure_target(&mut self, d2d: &ID2D1Factory, dpi: u32, log_tag: &str) -> bool {
@@ -118,7 +126,7 @@ impl LayeredSurface {
         height: i32,
         constant_alpha: u8,
         log_tag: &str,
-        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush),
+        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush, &mut Vec<ID2D1SolidColorBrush>),
     ) -> Option<Presentation> {
         #[cfg(test)]
         {
@@ -130,6 +138,7 @@ impl LayeredSurface {
             .map_or(true, |dib| dib.width != width || dib.height != height)
         {
             self.dib = Dib::create(width, height).map(Rc::new);
+            self.uploaded = false;
         }
         if !self.ensure_target(d2d, dpi, log_tag) {
             return None;
@@ -164,12 +173,13 @@ impl LayeredSurface {
             }
             target.BeginDraw();
             target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            draw(&render_target, &brush);
+            draw(&render_target, &brush, &mut self.tint_brushes);
             match target.EndDraw(None, None) {
                 Ok(()) => {}
                 Err(error) if error.code() == RECREATE_TARGET => {
                     self.target = None;
                     self.brush = None;
+                    self.tint_brushes.clear();
                     return None;
                 }
                 Err(error) => {
@@ -191,6 +201,7 @@ impl LayeredSurface {
             }
             let show = !self.shown;
             self.shown = true;
+            self.uploaded = true;
             Some(Presentation {
                 hwnd: self.hwnd,
                 dib: self.dib.as_ref()?.clone(),
@@ -200,6 +211,7 @@ impl LayeredSurface {
                 height,
                 constant_alpha,
                 show,
+                pixels_unchanged: false,
             })
         }
     }
@@ -234,7 +246,9 @@ impl LayeredSurface {
             }
         }
         let show = !self.shown;
+        let pixels_unchanged = self.shown && self.uploaded;
         self.shown = true;
+        self.uploaded = true;
         Some(Some(Presentation {
             hwnd: self.hwnd,
             dib: dib.clone(),
@@ -244,6 +258,7 @@ impl LayeredSurface {
             height,
             constant_alpha,
             show,
+            pixels_unchanged,
         }))
     }
 }
@@ -301,7 +316,7 @@ impl OverlaySurface {
         height: i32,
         constant_alpha: u8,
         log_tag: &str,
-        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush),
+        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush, &mut Vec<ID2D1SolidColorBrush>),
     ) -> Option<SurfacePresentation> {
         match self {
             Self::Software(s) => s
@@ -357,6 +372,7 @@ pub(crate) struct Presentation {
     height: i32,
     constant_alpha: u8,
     show: bool,
+    pixels_unchanged: bool,
 }
 impl Presentation {
     pub(crate) fn present(self, log_tag: &str) {
@@ -369,15 +385,10 @@ impl Presentation {
             height,
             constant_alpha,
             show,
+            pixels_unchanged,
         } = self;
-        let dib_dc = dib.dc();
         unsafe {
             let destination = POINT { x, y };
-            let size = SIZE {
-                cx: width,
-                cy: height,
-            };
-            let origin = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -390,17 +401,38 @@ impl Presentation {
             if show {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
-            if let Err(error) = UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&destination),
-                Some(&size),
-                dib_dc,
-                Some(&origin),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            ) {
+            let result = if pixels_unchanged && !show {
+                // 像素未变且已上传给 DWM：传空 hdcSrc 仅更新坐标与整窗透明度，跳过位图拷贝。
+                UpdateLayeredWindow(
+                    hwnd,
+                    None,
+                    Some(&destination),
+                    None,
+                    HDC::default(),
+                    None,
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+            } else {
+                let size = SIZE {
+                    cx: width,
+                    cy: height,
+                };
+                let origin = POINT { x: 0, y: 0 };
+                UpdateLayeredWindow(
+                    hwnd,
+                    None,
+                    Some(&destination),
+                    Some(&size),
+                    dib.dc(),
+                    Some(&origin),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+            };
+            if let Err(error) = result {
                 eprintln!("[{log_tag}] 上屏失败：{error}");
                 return;
             }

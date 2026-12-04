@@ -17,7 +17,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::{
-    cg::CgCanvas,
+    cg::ReusableCgCanvas,
     commit::{CommitSlot, Frame},
     ct::CtText,
     glass::{Image, MaskCache},
@@ -241,6 +241,10 @@ pub(crate) struct Host<M: OverlayModel<CtText>> {
     clock: FrameClock,
     dpi: u32,
     mask: MaskCache,
+    canvas: Option<ReusableCgCanvas>,
+    /// 最近一次绘制产出的位图与玻璃遮罩，供静态出入场过渡帧零重绘复用。
+    last_frame: Option<(PxRect, u32, Image, Option<Image>)>,
+    surface_dirty: bool,
     action: fn(M::Action),
 }
 
@@ -259,11 +263,15 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             clock: FrameClock::new(),
             dpi: dpi.clamp(24, 768),
             mask: MaskCache::default(),
+            canvas: None,
+            last_frame: None,
+            surface_dirty: true,
             action,
         }
     }
 
     pub fn apply(&mut self, command: M::Command, cx: &RenderCx) {
+        self.surface_dirty = true;
         let ops = self.model.apply(
             command,
             &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
@@ -278,6 +286,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
         self
     }
     pub fn key(&mut self, input: KeyInput, cx: &RenderCx) {
+        self.surface_dirty = true;
         let ops = self.model.key(
             input,
             &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
@@ -285,6 +294,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
         self.execute(ops, cx);
     }
     pub fn wheel(&mut self, point: Point, lines: f32, cx: &RenderCx) {
+        self.surface_dirty = true;
         let ops = self.model.wheel(
             point,
             lines,
@@ -300,6 +310,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
         );
     }
     pub fn input(&mut self, input: <M::Pointer as PointerModel>::Input, cx: &RenderCx) {
+        self.surface_dirty = true;
         let ops = self.model.input(
             input,
             &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
@@ -310,7 +321,13 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
         for op in ops {
             match op {
                 WindowOp::Redraw => self.redraw(cx),
-                WindowOp::Hide => self.slot.push(MainOp::Hide),
+                WindowOp::Hide => {
+                    self.canvas = None;
+                    self.last_frame = None;
+                    self.mask.clear();
+                    self.surface_dirty = true;
+                    self.slot.push(MainOp::Hide);
+                }
                 WindowOp::RaiseTopmost => self.slot.push(MainOp::RaiseTopmost),
                 WindowOp::SetBounds(r) => self.slot.push(MainOp::SetBounds(r)),
                 WindowOp::MoveTo { x, y } => self.slot.push(MainOp::MoveTo { x, y }),
@@ -348,34 +365,64 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             eprintln!("overlay: invalid frame geometry");
             return;
         };
+        let alpha = if spec.alpha.is_finite() {
+            spec.alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !self.surface_dirty && self.model.is_static_transition() {
+            if let Some((cached_crop, cached_dpi, image, mask)) = &self.last_frame {
+                if *cached_crop == crop && *cached_dpi == spec.dpi {
+                    self.slot.push(MainOp::Present(Frame {
+                        image: image.clone(),
+                        mask: mask.clone(),
+                        bounds,
+                        layout: spec.bounds,
+                        offset: (crop.x, crop.y),
+                        dpi: spec.dpi,
+                        alpha,
+                        look: cx.look,
+                        screen,
+                    }));
+                    return;
+                }
+            }
+        }
         let scale = spec.dpi as f64 / 96.0;
-        let Some(mut canvas) = CgCanvas::new(crop.width as u32, crop.height as u32, scale) else {
+        let Some(backing) = ReusableCgCanvas::ensure(
+            &mut self.canvas,
+            crop.width as u32,
+            crop.height as u32,
+            scale,
+        ) else {
             eprintln!("overlay: bitmap allocation failed");
             return;
         };
-        canvas.concat_transform(Transform {
-            scale: 1.0,
-            dx: -(crop.x as f32) / scale as f32,
-            dy: -(crop.y as f32) / scale as f32,
-        });
-        self.model.draw(&mut canvas, cx.now);
+        {
+            let mut canvas = backing.draw(&cx.text);
+            canvas.concat_transform(Transform {
+                scale: 1.0,
+                dx: -(crop.x as f32) / scale as f32,
+                dy: -(crop.y as f32) / scale as f32,
+            });
+            self.model.draw(&mut canvas, cx.now);
+        }
+        let image = Image(backing.snapshot());
         let mask = if cx.look.glass.is_some() {
             self.mask.get(self.model.glass(), crop, spec.dpi)
         } else {
             None
         };
+        self.last_frame = Some((crop, spec.dpi, image.clone(), mask.clone()));
+        self.surface_dirty = false;
         self.slot.push(MainOp::Present(Frame {
-            image: Image(canvas.finish()),
+            image,
             mask,
             bounds,
             layout: spec.bounds,
             offset: (crop.x, crop.y),
             dpi: spec.dpi,
-            alpha: if spec.alpha.is_finite() {
-                spec.alpha.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
+            alpha,
             look: cx.look,
             screen,
         }));
@@ -432,13 +479,16 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
         self.execute(ops, cx);
     }
     fn redraw(&mut self, cx: &RenderCx) {
+        self.surface_dirty = true;
         self.execute(vec![WindowOp::Redraw], cx);
     }
     fn adopt_dpi(&mut self, dpi: u32, cx: &RenderCx) {
         self.dpi = dpi.clamp(24, 768);
+        self.surface_dirty = true;
         self.execute(vec![WindowOp::Redraw], cx);
     }
     fn look(&mut self, cx: &RenderCx) {
+        self.surface_dirty = true;
         let ops = self.model.set_look(&cx.look);
         self.execute(ops, cx);
     }
@@ -446,6 +496,7 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
         if let WindowEvent::DpiChanged { dpi, .. } = event {
             self.dpi = dpi.clamp(24, 768);
         }
+        self.surface_dirty = true;
         let ops = self.model.window_event(
             event,
             &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),

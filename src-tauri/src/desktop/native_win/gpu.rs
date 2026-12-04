@@ -6,7 +6,7 @@
 //! 合成阶段完成，避免软件 DIB 光栅化与 CPU 位图拷贝。
 
 use super::{rgba, RECREATE_TARGET};
-use windows::core::{Interface, HRESULT};
+use windows::core::{IUnknown, Interface, HRESULT};
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -46,6 +46,7 @@ struct GpuDevice {
     _d2d_device: ID2D1Device,
     dc: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
+    tint_brushes: Vec<ID2D1SolidColorBrush>,
     dcomp: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     visual: IDCompositionVisual,
@@ -114,6 +115,7 @@ impl GpuDevice {
                 _d2d_device: d2d_device,
                 dc,
                 brush,
+                tint_brushes: Vec::new(),
                 dcomp,
                 _dcomp_target: dcomp_target,
                 visual,
@@ -136,6 +138,7 @@ pub(crate) struct GpuSurface {
     chain: Option<GpuSwapChain>,
     shown: bool,
     last_bounds: Option<(i32, i32, i32, i32)>,
+    last_alpha: Option<u8>,
 }
 
 impl GpuSurface {
@@ -147,12 +150,16 @@ impl GpuSurface {
             chain: None,
             shown: false,
             last_bounds: None,
+            last_alpha: None,
         })
     }
 
     pub(crate) fn mark_hidden(&mut self) {
         self.shown = false;
         self.last_bounds = None;
+        self.last_alpha = None;
+        // 隐藏后立即解绑并释放双缓冲 DXGI 交换链（释放数 MB 显存/内存），保留 GPU 设备以便毫秒级复现。
+        self.discard_dib();
     }
 
     pub(crate) fn invalidate_bounds(&mut self) {
@@ -163,6 +170,8 @@ impl GpuSurface {
         if let Some(gpu) = &self.gpu {
             unsafe {
                 gpu.dc.SetTarget(None::<&ID2D1Image>);
+                let _ = gpu.visual.SetContent(None::<&IUnknown>);
+                let _ = gpu.dcomp.Commit();
             }
         }
         self.chain = None;
@@ -276,7 +285,7 @@ impl GpuSurface {
         height: i32,
         constant_alpha: u8,
         log_tag: &str,
-        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush),
+        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush, &mut Vec<ID2D1SolidColorBrush>),
     ) -> Option<GpuPresentation> {
         if self.gpu.is_none() {
             match GpuDevice::create(self.hwnd, d2d) {
@@ -287,7 +296,7 @@ impl GpuSurface {
                 }
             }
         }
-        let gpu = self.gpu.as_ref()?;
+        let gpu = self.gpu.as_mut()?;
         if let Err(error) = Self::ensure_chain(gpu, &mut self.chain, width, height, dpi) {
             eprintln!("[{log_tag}] {error}");
             self.reset_device();
@@ -299,7 +308,7 @@ impl GpuSurface {
             gpu.dc.SetDpi(dpi as f32, dpi as f32);
             gpu.dc.BeginDraw();
             gpu.dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            draw(&render_target, &gpu.brush);
+            draw(&render_target, &gpu.brush, &mut gpu.tint_brushes);
             match gpu.dc.EndDraw(None, None) {
                 Ok(()) => {}
                 Err(error)
@@ -325,7 +334,7 @@ impl GpuSurface {
                 return None;
             }
         }
-        Some(self.make_presentation(x, y, width, height, constant_alpha)?)
+        Some(self.make_presentation(x, y, width, height, constant_alpha, true)?)
     }
 
     /// 画面内容未变化时直接复用已有交换链，仅更新窗口位置和 GPU 合成不透明度。
@@ -341,7 +350,7 @@ impl GpuSurface {
         if chain.width != width.max(1) || chain.height != height.max(1) {
             return None;
         }
-        self.make_presentation(x, y, width, height, constant_alpha)
+        self.make_presentation(x, y, width, height, constant_alpha, false)
     }
 
     fn make_presentation(
@@ -351,11 +360,14 @@ impl GpuSurface {
         width: i32,
         height: i32,
         constant_alpha: u8,
+        need_commit: bool,
     ) -> Option<GpuPresentation> {
         let gpu = self.gpu.as_ref()?;
         let bounds = (x, y, width, height);
         let bounds_changed = self.last_bounds != Some(bounds);
         self.last_bounds = Some(bounds);
+        let alpha_changed = self.last_alpha != Some(constant_alpha);
+        self.last_alpha = Some(constant_alpha);
         let show = !self.shown;
         self.shown = true;
         Some(GpuPresentation {
@@ -367,6 +379,8 @@ impl GpuSurface {
             width,
             height,
             alpha: constant_alpha as f32 / 255.0,
+            alpha_changed: alpha_changed || show,
+            need_commit: need_commit || alpha_changed || show,
             show,
             bounds_changed,
         })
@@ -382,6 +396,8 @@ pub(crate) struct GpuPresentation {
     width: i32,
     height: i32,
     alpha: f32,
+    alpha_changed: bool,
+    need_commit: bool,
     show: bool,
     bounds_changed: bool,
 }
@@ -408,12 +424,16 @@ impl GpuPresentation {
             if self.show {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
-            if let Err(error) = self.effect_group.SetOpacity2(self.alpha) {
-                eprintln!("[{log_tag}] 设置 GPU 透明度失败：{error}");
-                return;
+            if self.alpha_changed {
+                if let Err(error) = self.effect_group.SetOpacity2(self.alpha) {
+                    eprintln!("[{log_tag}] 设置 GPU 透明度失败：{error}");
+                    return;
+                }
             }
-            if let Err(error) = self.dcomp.Commit() {
-                eprintln!("[{log_tag}] 提交 DirectComposition 帧失败：{error}");
+            if self.need_commit {
+                if let Err(error) = self.dcomp.Commit() {
+                    eprintln!("[{log_tag}] 提交 DirectComposition 帧失败：{error}");
+                }
             }
         }
     }

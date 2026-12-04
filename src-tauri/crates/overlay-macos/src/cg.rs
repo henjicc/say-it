@@ -30,13 +30,156 @@ pub(crate) fn cg_test_lock() -> std::sync::MutexGuard<'static, ()> {
 thread_local! {
     // 图标键和路径来自编译期常量；CGPath 不可变，缓存归渲染线程所有。
     static ICONS: RefCell<HashMap<(&'static str, bool), CFRetained<CGPath>>> = RefCell::new(HashMap::new());
+    static SRGB_SPACE: RefCell<Option<CFRetained<CGColorSpace>>> = const { RefCell::new(None) };
 }
 
-pub struct CgCanvas {
+fn srgb_space() -> Option<CFRetained<CGColorSpace>> {
+    SRGB_SPACE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(space) = guard.as_ref() {
+            return Some(space.clone());
+        }
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
+        *guard = Some(space.clone());
+        Some(space)
+    })
+}
+
+/// 跨帧复用的预乘 BGRA 离屏位图上下文：尺寸与缩放不变时复用内存，隐藏时由宿主丢弃立即释放。
+pub struct ReusableCgCanvas {
     ctx: CFRetained<CGContext>,
     width: u32,
     height: u32,
     scale: f64,
+}
+
+impl ReusableCgCanvas {
+    pub fn new(width_px: u32, height_px: u32, scale: f64) -> Option<Self> {
+        if width_px == 0
+            || height_px == 0
+            || !scale.is_finite()
+            || scale <= 0.0
+            || scale * 96.0 > u32::MAX as f64
+        {
+            return None;
+        }
+        let row = (width_px as usize).checked_mul(4)?;
+        let len = row.checked_mul(height_px as usize)?;
+        if len > isize::MAX as usize {
+            return None;
+        }
+        let space = srgb_space()?;
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        // SAFETY: CG 分配并管理存储，行长与尺寸已检查，像素格式为 8-bit sRGB BGRA 预乘。
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                null_mut(),
+                width_px as usize,
+                height_px as usize,
+                8,
+                row,
+                Some(&space),
+                info,
+            )
+        }?;
+        CGContext::set_should_antialias(Some(&ctx), true);
+        CGContext::set_should_smooth_fonts(Some(&ctx), false);
+        CGContext::set_allows_font_subpixel_positioning(Some(&ctx), true);
+        CGContext::set_should_subpixel_position_fonts(Some(&ctx), true);
+        // 压入一份单位矩阵基态，每帧 restore+save 回到干净的像素坐标系。
+        CGContext::save_g_state(Some(&ctx));
+        let mut this = Self {
+            ctx,
+            width: width_px,
+            height: height_px,
+            scale,
+        };
+        this.reset_frame();
+        Some(this)
+    }
+
+    /// 复用已有上下文或按新尺寸/缩放重建，并清空像素、重置为左上原点 DIP 坐标系。
+    pub fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        width_px: u32,
+        height_px: u32,
+        scale: f64,
+    ) -> Option<&'a mut Self> {
+        let reuse = slot.as_ref().is_some_and(|c| {
+            c.width == width_px && c.height == height_px && (c.scale - scale).abs() < 1e-6
+        });
+        if reuse {
+            let canvas = slot.as_mut().expect("checked reuse");
+            canvas.reset_frame();
+            return Some(canvas);
+        }
+        *slot = Self::new(width_px, height_px, scale);
+        slot.as_mut()
+    }
+
+    fn reset_frame(&mut self) {
+        let ctx = Some(&*self.ctx);
+        CGContext::restore_g_state(ctx);
+        CGContext::save_g_state(ctx);
+        CGContext::clear_rect(
+            ctx,
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(self.width as f64, self.height as f64),
+            ),
+        );
+        CGContext::translate_ctm(ctx, 0.0, self.height as f64);
+        CGContext::scale_ctm(ctx, self.scale, -self.scale);
+        CGContext::set_text_matrix(
+            ctx,
+            CGAffineTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            },
+        );
+    }
+
+    pub fn draw<'a>(&'a mut self, text: &'a CtText) -> CgDraw<'a> {
+        CgDraw {
+            ctx: &self.ctx,
+            scale: self.scale,
+            text,
+        }
+    }
+
+    pub fn snapshot(&self) -> CFRetained<CGImage> {
+        CGBitmapContextCreateImage(Some(&self.ctx))
+            .expect("bitmap context image allocation failed")
+    }
+
+    pub fn pixels(&self) -> Vec<u8> {
+        let stride = CGBitmapContextGetBytesPerRow(Some(&self.ctx));
+        let data = CGBitmapContextGetData(Some(&self.ctx)).cast::<u8>();
+        assert!(!data.is_null());
+        let mut pixels = Vec::with_capacity(self.width as usize * self.height as usize * 4);
+        for y in 0..self.height as usize {
+            // SAFETY: CGContext 的存储在 self 存活期间有效，单次只读取一行的有效像素。
+            pixels.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(data.add(y * stride), self.width as usize * 4)
+            });
+        }
+        pixels
+    }
+}
+
+/// 单帧绘制视图：借用可复用位图上下文与渲染线程共享的 `CtText` 字体缓存。
+pub struct CgDraw<'a> {
+    ctx: &'a CGContext,
+    scale: f64,
+    text: &'a CtText,
+}
+
+pub struct CgCanvas {
+    backing: ReusableCgCanvas,
     text: CtText,
 }
 
@@ -186,90 +329,28 @@ fn icon_path(icon: &SvgIcon, fill: bool) -> CFRetained<CGPath> {
 
 impl CgCanvas {
     pub fn new(width_px: u32, height_px: u32, scale: f64) -> Option<Self> {
-        if width_px == 0
-            || height_px == 0
-            || !scale.is_finite()
-            || scale <= 0.0
-            || scale * 96.0 > u32::MAX as f64
-        {
-            return None;
-        }
-        let row = (width_px as usize).checked_mul(4)?;
-        let len = row.checked_mul(height_px as usize)?;
-        if len > isize::MAX as usize {
-            return None;
-        }
-        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
-        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-        // SAFETY: CG 分配并管理存储，行长与尺寸已检查，像素格式为 8-bit sRGB BGRA 预乘。
-        let ctx = unsafe {
-            CGBitmapContextCreate(
-                null_mut(),
-                width_px as usize,
-                height_px as usize,
-                8,
-                row,
-                Some(&space),
-                info,
-            )
-        }?;
-        CGContext::clear_rect(
-            Some(&ctx),
-            CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(width_px as f64, height_px as f64),
-            ),
-        );
-        CGContext::translate_ctm(Some(&ctx), 0.0, height_px as f64);
-        CGContext::scale_ctm(Some(&ctx), scale, -scale);
-        CGContext::set_text_matrix(
-            Some(&ctx),
-            CGAffineTransform {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                tx: 0.0,
-                ty: 0.0,
-            },
-        );
-        CGContext::set_should_antialias(Some(&ctx), true);
-        CGContext::set_should_smooth_fonts(Some(&ctx), false);
-        CGContext::set_allows_font_subpixel_positioning(Some(&ctx), true);
-        CGContext::set_should_subpixel_position_fonts(Some(&ctx), true);
         Some(Self {
-            ctx,
-            width: width_px,
-            height: height_px,
-            scale,
+            backing: ReusableCgCanvas::new(width_px, height_px, scale)?,
             text: CtText::default(),
         })
     }
 
     pub fn finish(self) -> CFRetained<CGImage> {
-        CGBitmapContextCreateImage(Some(&self.ctx)).expect("bitmap context image allocation failed")
+        self.backing.snapshot()
     }
 
     /// 按顶行优先返回紧密排列的 BGRA 预乘像素，不暴露 CGContext 的存储。
     pub fn pixels(&self) -> Vec<u8> {
-        let stride = CGBitmapContextGetBytesPerRow(Some(&self.ctx));
-        let data = CGBitmapContextGetData(Some(&self.ctx)).cast::<u8>();
-        assert!(!data.is_null());
-        let mut pixels = Vec::with_capacity(self.width as usize * self.height as usize * 4);
-        for y in 0..self.height as usize {
-            // SAFETY: CGContext 的存储在 self 存活期间有效，单次只读取一行的有效像素。
-            pixels.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(data.add(y * stride), self.width as usize * 4)
-            });
-        }
-        pixels
+        self.backing.pixels()
     }
+}
 
+impl CgDraw<'_> {
     fn stroke(&self, color: Color, stroke: Stroke) -> bool {
         if !stroke.width.is_finite() || stroke.width <= 0.0 {
             return false;
         }
-        let ctx = Some(&*self.ctx);
+        let ctx = Some(self.ctx);
         let color = CGColor::new_srgb(
             color.r as f64,
             color.g as f64,
@@ -302,19 +383,19 @@ impl CgCanvas {
                 return;
             }
         } else {
-            set_fill(&self.ctx, color);
+            set_fill(self.ctx, color);
         }
-        CGContext::begin_path(Some(&self.ctx));
-        CGContext::add_path(Some(&self.ctx), Some(path));
+        CGContext::begin_path(Some(self.ctx));
+        CGContext::add_path(Some(self.ctx), Some(path));
         if stroke.is_some() {
-            CGContext::stroke_path(Some(&self.ctx));
+            CGContext::stroke_path(Some(self.ctx));
         } else {
-            CGContext::fill_path(Some(&self.ctx));
+            CGContext::fill_path(Some(self.ctx));
         }
     }
 
     fn image(&self, image: &CGImage, bounds: CGRect) {
-        let ctx = Some(&*self.ctx);
+        let ctx = Some(self.ctx);
         CGContext::save_g_state(ctx);
         CGContext::translate_ctm(ctx, bounds.origin.x, bounds.origin.y + bounds.size.height);
         CGContext::scale_ctm(ctx, 1.0, -1.0);
@@ -327,25 +408,25 @@ impl CgCanvas {
     }
 }
 
-impl Canvas for CgCanvas {
+impl Canvas for CgDraw<'_> {
     type Text = CtText;
     fn text(&self) -> &CtText {
-        &self.text
+        self.text
     }
     fn dpi(&self) -> u32 {
         (self.scale * 96.0).round() as u32
     }
     fn save(&mut self) {
-        CGContext::save_g_state(Some(&self.ctx));
+        CGContext::save_g_state(Some(self.ctx));
     }
     fn restore(&mut self) {
-        CGContext::restore_g_state(Some(&self.ctx));
+        CGContext::restore_g_state(Some(self.ctx));
     }
     fn clip_rect(&mut self, value: Rect) {
         let Some(value) = rect(value) else {
             return;
         };
-        let ctx = Some(&*self.ctx);
+        let ctx = Some(self.ctx);
         let first = CGContext::convert_point_to_device_space(ctx, value.origin);
         let last = CGContext::convert_point_to_device_space(
             ctx,
@@ -391,7 +472,7 @@ impl Canvas for CgCanvas {
             tx: value.dx as f64,
             ty: value.dy as f64,
         };
-        CGContext::concat_ctm(Some(&self.ctx), transform);
+        CGContext::concat_ctm(Some(self.ctx), transform);
     }
     fn fill_rounded_rect(&mut self, value: Rect, radius: f32, color: Color) {
         if let Some(path) = rounded(value, radius) {
@@ -413,8 +494,8 @@ impl Canvas for CgCanvas {
             center.x + radius,
             center.y + radius,
         )) {
-            set_fill(&self.ctx, color);
-            CGContext::fill_ellipse_in_rect(Some(&self.ctx), bounds);
+            set_fill(self.ctx, color);
+            CGContext::fill_ellipse_in_rect(Some(self.ctx), bounds);
         }
     }
     fn stroke_circle(&mut self, center: Point, radius: f32, color: Color, stroke: Stroke) {
@@ -427,7 +508,7 @@ impl Canvas for CgCanvas {
             center.x + radius,
             center.y + radius,
         )) {
-            CGContext::stroke_ellipse_in_rect(Some(&self.ctx), bounds);
+            CGContext::stroke_ellipse_in_rect(Some(self.ctx), bounds);
         }
     }
     fn line(&mut self, from: Point, to: Point, color: Color, stroke: Stroke) {
@@ -440,10 +521,10 @@ impl Canvas for CgCanvas {
             self.fill_circle(from, stroke.width / 2.0, color);
             return;
         }
-        CGContext::begin_path(Some(&self.ctx));
-        CGContext::move_to_point(Some(&self.ctx), from.x as f64, from.y as f64);
-        CGContext::add_line_to_point(Some(&self.ctx), to.x as f64, to.y as f64);
-        CGContext::stroke_path(Some(&self.ctx));
+        CGContext::begin_path(Some(self.ctx));
+        CGContext::move_to_point(Some(self.ctx), from.x as f64, from.y as f64);
+        CGContext::add_line_to_point(Some(self.ctx), to.x as f64, to.y as f64);
+        CGContext::stroke_path(Some(self.ctx));
     }
     fn fill_icon(&mut self, icon: &SvgIcon, color: Color) {
         self.draw_path(&icon_path(icon, true), color, None);
@@ -463,7 +544,7 @@ impl Canvas for CgCanvas {
         color: Color,
         tint: Option<TextTint>,
     ) {
-        layout.draw(&self.ctx, origin, color, tint.as_slice());
+        layout.draw(self.ctx, origin, color, tint.as_slice());
     }
     fn draw_text_tinted(
         &mut self,
@@ -472,7 +553,7 @@ impl Canvas for CgCanvas {
         color: Color,
         tints: &[TextTint],
     ) {
-        layout.draw(&self.ctx, origin, color, tints);
+        layout.draw(self.ctx, origin, color, tints);
     }
     fn draw_text_blurred(
         &mut self,
@@ -491,9 +572,9 @@ impl Canvas for CgCanvas {
         if width > u32::MAX as f64 || height > u32::MAX as f64 {
             return Err("text blur bitmap too large".into());
         }
-        let mut bitmap = Self::new(width as u32, height as u32, self.scale)
+        let mut bitmap = ReusableCgCanvas::new(width as u32, height as u32, self.scale)
             .ok_or("text blur bitmap allocation failed")?;
-        bitmap.draw_text(
+        bitmap.draw(self.text).draw_text(
             layout,
             Point::new(18.0 + offset.x, 18.0 + offset.y),
             color,
@@ -517,7 +598,7 @@ impl Canvas for CgCanvas {
                 std::ptr::copy_nonoverlapping(row.as_ptr(), data.add(y * stride), row.len());
             }
         }
-        let image = bitmap.finish();
+        let image = bitmap.snapshot();
         self.image(
             &image,
             CGRect::new(
@@ -526,6 +607,98 @@ impl Canvas for CgCanvas {
             ),
         );
         Ok(())
+    }
+}
+
+impl Canvas for CgCanvas {
+    type Text = CtText;
+    fn text(&self) -> &CtText {
+        &self.text
+    }
+    fn dpi(&self) -> u32 {
+        (self.backing.scale * 96.0).round() as u32
+    }
+    fn save(&mut self) {
+        self.backing.draw(&self.text).save();
+    }
+    fn restore(&mut self) {
+        self.backing.draw(&self.text).restore();
+    }
+    fn clip_rect(&mut self, value: Rect) {
+        self.backing.draw(&self.text).clip_rect(value);
+    }
+    fn concat_transform(&mut self, value: Transform) {
+        self.backing.draw(&self.text).concat_transform(value);
+    }
+    fn fill_rounded_rect(&mut self, value: Rect, radius: f32, color: Color) {
+        self.backing
+            .draw(&self.text)
+            .fill_rounded_rect(value, radius, color);
+    }
+    fn stroke_rounded_rect(&mut self, value: Rect, radius: f32, color: Color, stroke: Stroke) {
+        self.backing
+            .draw(&self.text)
+            .stroke_rounded_rect(value, radius, color, stroke);
+    }
+    fn fill_circle(&mut self, center: Point, radius: f32, color: Color) {
+        self.backing
+            .draw(&self.text)
+            .fill_circle(center, radius, color);
+    }
+    fn stroke_circle(&mut self, center: Point, radius: f32, color: Color, stroke: Stroke) {
+        self.backing
+            .draw(&self.text)
+            .stroke_circle(center, radius, color, stroke);
+    }
+    fn line(&mut self, from: Point, to: Point, color: Color, stroke: Stroke) {
+        self.backing.draw(&self.text).line(from, to, color, stroke);
+    }
+    fn fill_icon(&mut self, icon: &SvgIcon, color: Color) {
+        self.backing.draw(&self.text).fill_icon(icon, color);
+    }
+    fn stroke_icon(&mut self, icon: &SvgIcon, color: Color, stroke: Stroke) {
+        self.backing
+            .draw(&self.text)
+            .stroke_icon(icon, color, stroke);
+    }
+    fn stroke_path(&mut self, segments: &[SvgSeg], color: Color, stroke: Stroke) {
+        self.backing
+            .draw(&self.text)
+            .stroke_path(segments, color, stroke);
+    }
+    fn draw_text(
+        &mut self,
+        layout: &LayoutOf<Self>,
+        origin: Point,
+        color: Color,
+        tint: Option<TextTint>,
+    ) {
+        self.backing
+            .draw(&self.text)
+            .draw_text(layout, origin, color, tint);
+    }
+    fn draw_text_tinted(
+        &mut self,
+        layout: &LayoutOf<Self>,
+        origin: Point,
+        color: Color,
+        tints: &[TextTint],
+    ) {
+        self.backing
+            .draw(&self.text)
+            .draw_text_tinted(layout, origin, color, tints);
+    }
+    fn draw_text_blurred(
+        &mut self,
+        layout: &LayoutOf<Self>,
+        bounds: Rect,
+        offset: Point,
+        color: Color,
+        sigma: f32,
+    ) -> Result<(), String> {
+        self.backing
+            .draw(&self.text)
+            .draw_text_blurred(layout, bounds, offset, color, sigma)
     }
 }
 
