@@ -70,13 +70,17 @@ export function filterSettings(query: string) {
     });
 }
 
+const MENU_CLOSE_MS = 125;
+
 export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchItem) => void }) {
   const listboxId = useId().replace(/:/g, "");
   const rootRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
+  const [rendered, setRendered] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const results = useMemo(() => filterSettings(query), [query]);
+  const lastResultsRef = useRef<SettingsSearchItem[]>([]);
 
   useEffect(() => {
     if (!open) return;
@@ -114,6 +118,19 @@ export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchIt
   };
 
   const showResults = open && query.trim().length > 0;
+  if (showResults) {
+    lastResultsRef.current = results;
+  }
+  const displayResults = showResults ? results : lastResultsRef.current;
+
+  useEffect(() => {
+    if (showResults) {
+      setRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setRendered(false), MENU_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [showResults]);
 
   return (
     <div ref={rootRef} className="relative w-full max-w-[760px]">
@@ -154,16 +171,20 @@ export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchIt
           <X className="h-[18px] w-[18px]" strokeWidth={2.2} aria-hidden />
         </button>
       )}
-      {showResults && (
+      {rendered && (
         <div
           id={listboxId}
           role="listbox"
           aria-label="设置搜索结果"
-          className="absolute left-0 right-0 top-[calc(100%+0.5rem)] z-[var(--z-popover)] max-h-[min(420px,52vh)] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1.5 shadow-[var(--shadow-popover)]"
+          data-state={showResults ? "open" : "closed"}
+          onAnimationEnd={() => {
+            if (!showResults) setRendered(false);
+          }}
+          className="dropdown-menu-panel [--dropdown-origin:top] absolute left-0 right-0 top-[calc(100%+0.5rem)] z-[var(--z-popover)] max-h-[min(420px,52vh)] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1.5 shadow-[var(--shadow-popover)]"
         >
-          {results.length === 0 ? (
+          {displayResults.length === 0 ? (
             <p className="px-3 py-3 text-sm text-[var(--color-fg-subtle)]">没有匹配的设置项</p>
-          ) : results.map((item, index) => (
+          ) : displayResults.map((item, index) => (
             <button
               key={item.id}
               id={`${listboxId}-${item.id}`}

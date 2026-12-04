@@ -39,9 +39,11 @@ beforeEach(() => {
 });
 
 describe("DictationProfilesPanel", () => {
-  it("空态展示三个推荐预设，点击私密聊天即可创建并展示关键覆盖摘要", () => {
+  it("空态明确提示未配置方案并提供可添加预设，点击私密聊天即可创建并展示关键覆盖摘要", () => {
     render(<DictationProfilesPanel />);
 
+    expect(screen.getByText(/当前还没有听写方案/)).toBeTruthy();
+    expect(screen.getAllByText("添加预设")).toHaveLength(3);
     expect(screen.getByText("原文直出")).toBeTruthy();
     expect(screen.getByText("私密聊天")).toBeTruthy();
     expect(screen.getByText("正式文档")).toBeTruthy();
@@ -57,6 +59,19 @@ describe("DictationProfilesPanel", () => {
     expect(created.matchers.length).toBeGreaterThanOrEqual(2);
 
     expect(screen.getByText(/关读屏 · 智能\+本地 · 轻整理 · 仅听写/)).toBeTruthy();
+  });
+
+  it("从预设创建下拉菜单带开合动画状态，选择后收起", () => {
+    render(<DictationProfilesPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "从预设创建" }));
+    const menu = screen.getByRole("menu", { name: "推荐听写方案预设" });
+    expect(menu.className).toContain("dropdown-menu-panel");
+    expect(menu.getAttribute("data-state")).toBe("open");
+
+    fireEvent.click(screen.getByRole("menuitem", { name: /原文直出/ }));
+    expect(menu.getAttribute("data-state")).toBe("closed");
+    expect(updateDictationProfilesMock).toHaveBeenCalledTimes(1);
   });
 
   it("支持展开分组并按需覆盖输出配置", () => {
