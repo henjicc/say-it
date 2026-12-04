@@ -1,7 +1,7 @@
 [
   {
     "id": "qwen-audio-3.1-asr-flash-streaming",
-    "label": "Qwen-Audio 3.1 实时识别",
+    "label": "Qwen-Audio-3.1-ASR-Flash-Streaming",
     "providerId": "bailian",
     "category": "realtime",
     "protocol": "dashscope-duplex",
@@ -16,7 +16,7 @@
   },
   {
     "id": "qwen-audio-3.1-asr-flash-message",
-    "label": "Qwen-Audio 3.1 消息实时（去语气词）",
+    "label": "Qwen-Audio-3.1-ASR-Flash-Message",
     "providerId": "bailian",
     "category": "realtime",
     "protocol": "dashscope-duplex",
@@ -31,7 +31,7 @@
   },
   {
     "id": "qwen-audio-3.1-asr-flash",
-    "label": "Qwen-Audio 3.1 短音频识别",
+    "label": "Qwen-Audio-3.1-ASR-Flash",
     "providerId": "bailian",
     "category": "file",
     "protocol": "file-sync-funasr-flash",
@@ -46,7 +46,7 @@
   },
   {
     "id": "qwen-audio-3.1-asr-flash-filetrans",
-    "label": "Qwen-Audio 3.1 文件识别",
+    "label": "Qwen-Audio-3.1-ASR-Flash-Filetrans",
     "providerId": "bailian",
     "category": "file",
     "protocol": "file-async-oss",
@@ -73,7 +73,7 @@
   },
   {
     "id": "seedasr-2.0-realtime",
-    "label": "火山引擎 SeedASR 2.0",
+    "label": "SeedASR-2.0-Realtime",
     "providerId": "volcengine",
     "category": "realtime",
     "protocol": "sdk-capability-realtime",
@@ -88,7 +88,7 @@
   },
   {
     "id": "seed-asr-realtime-2.0",
-    "label": "火山引擎 SeedASR 2.0（JSON 实时）",
+    "label": "Seed-ASR-Realtime-2.0",
     "providerId": "volcengine",
     "category": "realtime",
     "protocol": "sdk-capability-realtime",
@@ -103,7 +103,7 @@
   },
   {
     "id": "volcengine-bigasr-file-turbo",
-    "label": "豆包录音文件识别极速版（需开通权限）",
+    "label": "BigASR-File-Turbo",
     "providerId": "volcengine",
     "category": "file",
     "protocol": "sdk-volcengine-file",
@@ -117,7 +117,7 @@
   },
   {
     "id": "volcengine-doubao-mt",
-    "label": "豆包机器翻译",
+    "label": "Doubao-MT",
     "providerId": "volcengine",
     "category": "translation",
     "protocol": "sdk-capability-translation",
@@ -216,7 +216,7 @@
   },
   {
     "id": "FunAudioLLM/SenseVoiceSmall",
-    "label": "SiliconFlow SenseVoiceSmall",
+    "label": "SenseVoiceSmall",
     "providerId": "siliconflow",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -230,7 +230,7 @@
   },
   {
     "id": "XingChenAGI/XingChenASR-V3.2-Ultra",
-    "label": "SiliconFlow XingChenASR V3.2 Ultra",
+    "label": "XingChenASR-V3.2-Ultra",
     "providerId": "siliconflow",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -244,7 +244,7 @@
   },
   {
     "id": "XingChenAGI/XingChenASR-Diarize-V3.0",
-    "label": "SiliconFlow XingChenASR Diarize V3.0（说话人分离）",
+    "label": "XingChenASR-Diarize-V3.0",
     "providerId": "siliconflow",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -258,7 +258,7 @@
   },
   {
     "id": "Qwen/Qwen3-ASR-1.7B",
-    "label": "SiliconFlow Qwen3-ASR 1.7B",
+    "label": "Qwen3-ASR-1.7B",
     "providerId": "siliconflow",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -272,7 +272,7 @@
   },
   {
     "id": "whisper-large-v3-turbo",
-    "label": "Groq Whisper Large V3 Turbo",
+    "label": "Whisper-Large-v3-Turbo",
     "providerId": "llm-groq",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -286,7 +286,7 @@
   },
   {
     "id": "whisper-large-v3",
-    "label": "Groq Whisper Large V3",
+    "label": "Whisper-Large-v3",
     "providerId": "llm-groq",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -300,7 +300,7 @@
   },
   {
     "id": "deepseek-asr",
-    "label": "DeepSeek ASR（短音频 ≤120s）",
+    "label": "DeepSeek-ASR",
     "providerId": "llm-deepseek",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -314,7 +314,7 @@
   },
   {
     "id": "mimo-v2.5-asr",
-    "label": "小米 MiMo V2.5 ASR",
+    "label": "MiMo-V2.5-ASR",
     "providerId": "llm-mimo",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -328,7 +328,7 @@
   },
   {
     "id": "glm-asr-2512",
-    "label": "智谱 GLM-ASR-2512（短音频 ≤30s）",
+    "label": "GLM-ASR-2512",
     "providerId": "llm-bigmodel",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -343,7 +343,7 @@
   },
   {
     "id": "minimax-asr-1.0",
-    "label": "MiniMax ASR 1.0（说话人分离）",
+    "label": "MiniMax-ASR-1.0",
     "providerId": "llm-minimax",
     "category": "file",
     "protocol": "sdk-capability-file",
@@ -357,7 +357,7 @@
   },
   {
     "id": "gemini-3.5-transcribe-live",
-    "label": "Google Gemini 3.5 Transcribe 实时",
+    "label": "Gemini-3.5-Transcribe-Live",
     "providerId": "llm-gemini",
     "category": "realtime",
     "protocol": "sdk-capability-realtime",
@@ -372,7 +372,7 @@
   },
   {
     "id": "gemini-3.5-transcribe",
-    "label": "Google Gemini 3.5 Transcribe",
+    "label": "Gemini-3.5-Transcribe",
     "providerId": "llm-gemini",
     "category": "file",
     "protocol": "sdk-capability-file",

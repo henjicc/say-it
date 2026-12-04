@@ -72,13 +72,13 @@ describe("ProviderPanel", () => {
 
     fireEvent.click(within(filter).getByRole("radio", { name: "识别 1" }));
     expect(screen.getByText("Fun-ASR 实时")).toBeInTheDocument();
-    expect(screen.queryByText("Qwen3.8 Max")).not.toBeInTheDocument();
+    expect(screen.queryByText("Qwen3.8-Max")).not.toBeInTheDocument();
 
     fireEvent.click(within(filter).getByRole("radio", { name: "全部" }));
     fireEvent.change(screen.getByRole("textbox", { name: "搜索模型" }), { target: { value: "long" } });
     expect(screen.getByRole("switch", { name: "在用途中显示 qwen-long" })).toBeVisible();
     expect(screen.queryByText("Fun-ASR 实时")).not.toBeInTheDocument();
-    expect(screen.queryByText("Qwen3.8 Max")).not.toBeInTheDocument();
+    expect(screen.queryByText("Qwen3.8-Max")).not.toBeInTheDocument();
   });
 
   it("一处展示密钥、识别、翻译与大模型，开关写入显示设置", async () => {
@@ -88,10 +88,10 @@ describe("ProviderPanel", () => {
     expect(container.querySelector('[data-provider-icon="bailian"]')).toBeInTheDocument();
     expect(screen.getByLabelText("API Key")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "获取密钥：API Key" })).toHaveAttribute("href", expect.stringContaining("bailian.console.aliyun.com"));
-    expect(screen.getByRole("switch", { name: "在用途中显示 Qwen3.8 Max" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("switch", { name: "在用途中显示 Qwen3.8-Max" })).toHaveAttribute("aria-checked", "true");
     // 推荐模型即使来自远端列表也默认显示，并用规范的显示名；其余远端模型默认隐藏。
-    expect(screen.getByRole("switch", { name: "在用途中显示 Qwen3.8 Flash" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByText("Qwen3.8 Flash")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "在用途中显示 Qwen3.8-Flash" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("Qwen3.8-Flash")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "在用途中显示 qwen-long", hidden: true })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText("未显示的模型（1）")).toBeInTheDocument();
 
@@ -151,7 +151,7 @@ describe("大模型思考程度", () => {
     updateConfig.mockReset().mockResolvedValue(profiles[0]);
     render(<ProviderPanel profile={profiles[0]} />);
 
-    const picker = screen.getByRole("combobox", { name: /Qwen3.8 Max 思考程度/ });
+    const picker = screen.getByRole("combobox", { name: /Qwen3\.8-Max 思考程度/ });
     expect(picker).toHaveTextContent("不思考");
     fireEvent.click(picker);
     fireEvent.click(await screen.findByRole("option", { name: "思考：高" }));
@@ -172,7 +172,7 @@ describe("llmModelPickerOptions", () => {
       modelVisibility: { "qwen3.7-plus": true, "my-model": false },
     });
     const selected = JSON.stringify(["bailian", "qwen3.8-flash"]);
-    expect(llmModelPickerOptions([profile], selected).map((option) => option.label)).toEqual(["Qwen3.7 Plus", "Qwen3.8 Flash", "Qwen3.8 Max"]);
+    expect(llmModelPickerOptions([profile], selected).map((option) => option.label)).toEqual(["Qwen3.7-Plus", "Qwen3.8-Flash", "Qwen3.8-Max"]);
     expect(llmModelPickerOptions([{ ...profile, status: { hasApiKey: false } }])).toEqual([]);
   });
 

@@ -9,7 +9,7 @@ export interface TranslationModelOption {
 export const TRANSLATION_PROVIDER_ID = "bailian";
 
 export const TRANSLATION_MODEL_OPTIONS: TranslationModelOption[] = [
-  { value: "qwen-mt-flash", label: "Qwen-MT-Flash（推荐，速度快）", supportsIncremental: true },
-  { value: "qwen-mt-plus", label: "Qwen-MT-Plus（质量最高）", supportsIncremental: false },
-  { value: "qwen-mt-lite", label: "Qwen-MT-Lite（延迟最低）", supportsIncremental: true },
+  { value: "qwen-mt-flash", label: "Qwen-MT-Flash", supportsIncremental: true },
+  { value: "qwen-mt-plus", label: "Qwen-MT-Plus", supportsIncremental: false },
+  { value: "qwen-mt-lite", label: "Qwen-MT-Lite", supportsIncremental: true },
 ];

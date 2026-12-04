@@ -2,21 +2,21 @@
   "version": 3,
   "adapters": {
     "deepseek": [
-      { "id": "deepseek-flash", "label": "DeepSeek Flash" }
+      { "id": "deepseek-flash", "label": "DeepSeek V4.1 Flash" }
     ],
     "volcengine": [
-      { "id": "doubao-seed-evolving", "label": "Doubao Seed Evolving" },
-      { "id": "doubao-seed-2-1-pro-260915", "label": "Doubao Seed 2.1 Pro" },
-      { "id": "doubao-seed-2-1-lite-260915", "label": "Doubao Seed 2.1 Lite" },
-      { "id": "doubao-seed-2-1-turbo-260628", "label": "Doubao Seed 2.1 Turbo" },
+      { "id": "doubao-seed-evolving", "label": "Doubao-Seed-Evolving" },
+      { "id": "doubao-seed-2-1-pro-260915", "label": "Doubao-Seed-2.1-Pro" },
+      { "id": "doubao-seed-2-1-lite-260915", "label": "Doubao-Seed-2.1-Lite" },
+      { "id": "doubao-seed-2-1-turbo-260628", "label": "Doubao-Seed-2.1-Turbo" },
       { "id": "deepseek-v4-1-flash-261017", "label": "DeepSeek V4.1 Flash" },
       { "id": "deepseek-v4-pro-ga-260813", "label": "DeepSeek V4 Pro" },
       { "id": "kimi-k3-1-pro-261024", "label": "Kimi K3.1 Pro" },
       { "id": "glm-5-4-261123", "label": "GLM-5.4" },
-      { "id": "glm-5-3-flash-260828", "label": "GLM-5.3 Flash" },
-      { "id": "doubao-seed-2-0-lite-260428", "label": "Doubao Seed 2.0 Lite" },
-      { "id": "doubao-seed-2-0-mini-260428", "label": "Doubao Seed 2.0 Mini" },
-      { "id": "doubao-seed-character-260628", "label": "Doubao Seed Character" },
+      { "id": "glm-5-3-flash-260828", "label": "GLM-5.3-Flash" },
+      { "id": "doubao-seed-2-0-lite-260428", "label": "Doubao-Seed-2.0-Lite" },
+      { "id": "doubao-seed-2-0-mini-260428", "label": "Doubao-Seed-2.0-Mini" },
+      { "id": "doubao-seed-character-260628", "label": "Doubao-Seed-Character" },
       { "id": "deepseek-v4-1-flash-economy-261017", "label": "DeepSeek V4.1 Flash Economy" },
       { "id": "deepseek-v4-flash-ga-260731", "label": "DeepSeek V4 Flash" },
       { "id": "glm-5-2-260617", "label": "GLM-5.2" }
@@ -26,51 +26,51 @@
       { "id": "deepseek-ai/DeepSeek-V4.1-Flash", "label": "DeepSeek V4.1 Flash" },
       { "id": "deepseek-ai/DeepSeek-V4-Pro", "label": "DeepSeek V4 Pro" },
       { "id": "zai-org/GLM-5.3", "label": "GLM-5.3" },
-      { "id": "zai-org/GLM-5.3-Flash", "label": "GLM-5.3 Flash" },
-      { "id": "Qwen/Qwen3.8-27B", "label": "Qwen3.8 27B" },
+      { "id": "zai-org/GLM-5.3-Flash", "label": "GLM-5.3-Flash" },
+      { "id": "Qwen/Qwen3.8-27B", "label": "Qwen3.8-27B" },
       { "id": "zai-org/GLM-5.2", "label": "GLM-5.2" },
       { "id": "moonshotai/Kimi-K2.7-Code", "label": "Kimi K2.7 Code" }
     ],
     "kimi": [
       { "id": "kimi-k3.1-pro", "label": "Kimi K3.1 Pro" },
-      { "id": "kimi-k3.1-pro-highspeed", "label": "Kimi K3.1 Pro HighSpeed" },
+      { "id": "kimi-k3.1-pro-highspeed", "label": "Kimi K3.1 Pro Highspeed" },
       { "id": "kimi-k3", "label": "Kimi K3" }
     ],
     "bigmodel": [
-      { "id": "glm-5.3-flash", "label": "GLM-5.3 Flash" },
+      { "id": "glm-5.3-flash", "label": "GLM-5.3-Flash" },
       { "id": "glm-5.4", "label": "GLM-5.4" },
       { "id": "glm-5.3", "label": "GLM-5.3" },
-      { "id": "glm-5.3-flashx", "label": "GLM-5.3 FlashX" },
-      { "id": "glm-5v-turbo", "label": "GLM-5V Turbo" }
+      { "id": "glm-5.3-flashx", "label": "GLM-5.3-FlashX" },
+      { "id": "glm-5v-turbo", "label": "GLM-5V-Turbo" }
     ],
     "mimo": [
-      { "id": "mimo-v2.6-pro", "label": "MiMo V2.6 Pro" },
-      { "id": "mimo-v2.6-flash", "label": "MiMo V2.6 Flash" }
+      { "id": "mimo-v2.6-pro", "label": "MiMo-V2.6-Pro" },
+      { "id": "mimo-v2.6-flash", "label": "MiMo-V2.6-Flash" }
     ],
     "minimax": [
-      { "id": "MiniMax-M4", "label": "MiniMax M4" },
-      { "id": "MiniMax-M3", "label": "MiniMax M3" },
-      { "id": "MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash" }
+      { "id": "MiniMax-M4", "label": "MiniMax-M4" },
+      { "id": "MiniMax-M3", "label": "MiniMax-M3" },
+      { "id": "MiniMax-M3.1-Flash", "label": "MiniMax-M3.1-Flash" }
     ],
     "bailian": [
-      { "id": "qwen3.8-flash", "label": "Qwen3.8 Flash" },
-      { "id": "qwen3.8-omni-flash", "label": "Qwen3.8 Omni Flash" },
-      { "id": "qwen3.7-plus", "label": "Qwen3.7 Plus" },
-      { "id": "qwen4-max", "label": "Qwen4 Max" },
-      { "id": "qwen4-35b-a3b", "label": "Qwen4 35B A3B" },
-      { "id": "qwen3.8-max", "label": "Qwen3.8 Max" },
+      { "id": "qwen3.8-flash", "label": "Qwen3.8-Flash" },
+      { "id": "qwen3.8-omni-flash", "label": "Qwen3.8-Omni-Flash" },
+      { "id": "qwen3.7-plus", "label": "Qwen3.7-Plus" },
+      { "id": "qwen4-max", "label": "Qwen4-Max" },
+      { "id": "qwen4-35b-a3b", "label": "Qwen4-35B-A3B" },
+      { "id": "qwen3.8-max", "label": "Qwen3.8-Max" },
       { "id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash" },
       { "id": "deepseek-v4-pro-0813", "label": "DeepSeek V4 Pro" },
       { "id": "kimi-k3.1-pro", "label": "Kimi K3.1 Pro" },
       { "id": "ZHIPU/GLM-5.4", "label": "GLM-5.4" },
       { "id": "glm-5.3", "label": "GLM-5.3" },
-      { "id": "MiniMax/MiniMax-M3.1-Flash", "label": "MiniMax M3.1 Flash" },
+      { "id": "MiniMax/MiniMax-M3.1-Flash", "label": "MiniMax-M3.1-Flash" },
       { "id": "kimi-k3", "label": "Kimi K3" },
-      { "id": "xiaomi/mimo-v2.6-pro-ultraspeed", "label": "MiMo V2.6 Pro UltraSpeed" },
-      { "id": "stepfun/step-5-preview", "label": "Step 5 Preview" }
+      { "id": "xiaomi/mimo-v2.6-pro-ultraspeed", "label": "MiMo-V2.6-Pro-UltraSpeed" },
+      { "id": "stepfun/step-5-preview", "label": "Step-5-Preview" }
     ],
     "groq": [
-      { "id": "qwen/qwen3.8-27b", "label": "Qwen3.8 27B" },
+      { "id": "qwen/qwen3.8-27b", "label": "Qwen3.8-27B" },
       { "id": "openai/gpt-oss-120b", "label": "GPT-OSS 120B" },
       { "id": "openai/gpt-oss-20b", "label": "GPT-OSS 20B" }
     ],
@@ -92,8 +92,8 @@
       { "id": "moonshotai/kimi-k3", "label": "Kimi K3" },
       { "id": "moonshotai/kimi-k2.6", "label": "Kimi K2.6" },
       { "id": "zai-org/glm-5.3", "label": "GLM-5.3" },
-      { "id": "xiaomimimo/mimo-v2.6-pro", "label": "MiMo V2.6 Pro" },
-      { "id": "minimax/minimax-m3.1-flash", "label": "MiniMax M3.1 Flash" }
+      { "id": "xiaomimimo/mimo-v2.6-pro", "label": "MiMo-V2.6-Pro" },
+      { "id": "minimax/minimax-m3.1-flash", "label": "MiniMax-M3.1-Flash" }
     ]
   }
 }
