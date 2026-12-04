@@ -277,8 +277,182 @@ pub(crate) const SELECTION_CHARS: usize = 2000;
 
 /// 屏幕文字只取开头这么多字符：训练样本按同样的长度截取，再长也会拖慢每次整理。
 const SCREEN_CHARS: usize = 1200;
+/// 长听写分块时保留原始屏幕文字的字符预算，为前文已润色尾段留出空间。
+const CHUNK_BASE_SCREEN_CHARS: usize = 800;
+/// 长听写滚动上下文里传入的「前文已润色尾段」上限字符数。
+const CHUNK_PREV_TAIL_CHARS: usize = 280;
+/// 1.7B / 4B 本地模型超过该长度时自动分块润色，避免长文 OOD 吞句；9B 放宽到 1000 字保留全局编号。
+const LONG_DICTATION_THRESHOLD_SMALL: usize = 420;
+const LONG_DICTATION_THRESHOLD_9B: usize = 1000;
+const CHUNK_TARGET_CHARS: usize = 280;
+const CHUNK_MIN_CHARS: usize = 160;
+const CHUNK_TOPIC_MIN_CHARS: usize = 180;
+const CHUNK_HARD_MAX_CHARS: usize = 380;
+const CHUNK_TAIL_MERGE_CHARS: usize = 90;
+const CHUNK_TAIL_MERGE_LIMIT: usize = 440;
 /// 热词数量上限，训练样本里最多几十个。
 const MAX_HOTWORDS: usize = 48;
+
+const TOPIC_START_CUES: &[&str] = &[
+    "首先",
+    "第一",
+    "第二",
+    "第三",
+    "第四",
+    "第五",
+    "另外",
+    "还有",
+    "其次",
+    "再者",
+    "最后",
+    "总结一下",
+    "总之",
+];
+
+fn long_dictation_threshold(spec: &LocalModelSpec) -> usize {
+    if let Some(custom) = spec.params.get("longChunkThreshold").and_then(Value::as_u64) {
+        return custom as usize;
+    }
+    let id_lower = spec.plugin_id.to_lowercase();
+    let model_lower = spec
+        .params
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if id_lower.contains("9b") || model_lower.contains("9b") {
+        LONG_DICTATION_THRESHOLD_9B
+    } else {
+        LONG_DICTATION_THRESHOLD_SMALL
+    }
+}
+
+fn should_chunk_dictation(spec: &LocalModelSpec, input: &PolishInput) -> bool {
+    let threshold = long_dictation_threshold(spec);
+    if threshold == 0 || input.text.chars().count() <= threshold {
+        return false;
+    }
+    match &input.intent {
+        None => true,
+        Some(intent) => {
+            intent.editable
+                && intent.selection.is_empty()
+                && matches!(intent.forced, None | Some(Intent::Dictate))
+        }
+    }
+}
+
+fn split_sentences_for_chunking(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut buf = String::new();
+    for ch in text.chars() {
+        buf.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n') {
+            if !buf.trim().is_empty() {
+                sentences.push(std::mem::take(&mut buf));
+            } else {
+                buf.clear();
+            }
+        }
+    }
+    if !buf.trim().is_empty() {
+        sentences.push(buf);
+    }
+
+    // 单句超长（例如无标点长口述）时按弱标点或硬上限拆开。
+    let mut out = Vec::with_capacity(sentences.len());
+    for sent in sentences {
+        if sent.chars().count() <= CHUNK_HARD_MAX_CHARS {
+            out.push(sent);
+            continue;
+        }
+        let mut soft = String::new();
+        let mut soft_chars = 0usize;
+        for ch in sent.chars() {
+            soft.push(ch);
+            soft_chars += 1;
+            let at_weak = matches!(ch, '，' | ',' | '；' | ';');
+            if (at_weak && soft_chars >= CHUNK_MIN_CHARS) || soft_chars >= CHUNK_HARD_MAX_CHARS {
+                out.push(std::mem::take(&mut soft));
+                soft_chars = 0;
+            }
+        }
+        if !soft.trim().is_empty() {
+            out.push(soft);
+        }
+    }
+    out
+}
+
+/// 按强句界与话题转折词把超长口述切分为每块 200~360 字的自然语义段，避免孤儿短尾。
+fn chunk_dictation_text(text: &str) -> Vec<String> {
+    let sentences = split_sentences_for_chunking(text.trim());
+    if sentences.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+
+    for sent in sentences {
+        let sent_trimmed = sent.trim();
+        let sent_chars = sent.chars().count();
+        let starts_topic = TOPIC_START_CUES.iter().any(|cue| sent_trimmed.starts_with(cue));
+        let should_flush = current_chars > 0
+            && ((current_chars >= CHUNK_MIN_CHARS && current_chars + sent_chars > CHUNK_TARGET_CHARS)
+                || (current_chars >= CHUNK_TOPIC_MIN_CHARS && starts_topic)
+                || current_chars + sent_chars > CHUNK_HARD_MAX_CHARS);
+        if should_flush {
+            let flushed = current.trim().to_string();
+            if !flushed.is_empty() {
+                chunks.push(flushed);
+            }
+            current.clear();
+            current_chars = 0;
+        }
+        current.push_str(&sent);
+        current_chars += sent_chars;
+    }
+
+    let tail = current.trim().to_string();
+    if !tail.is_empty() {
+        let tail_chars = tail.chars().count();
+        if let Some(last) = chunks.last_mut() {
+            if tail_chars < CHUNK_TAIL_MERGE_CHARS
+                && last.chars().count() + tail_chars <= CHUNK_TAIL_MERGE_LIMIT
+            {
+                last.push_str(&tail);
+                return chunks;
+            }
+        }
+        chunks.push(tail);
+    }
+    chunks
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    text.chars().skip(total - max_chars).collect()
+}
+
+/// 把原始屏幕上下文与前一块已润色尾段合并进 `<screen>` 只读参考槽，总长度不超过 `SCREEN_CHARS`。
+fn merge_rolling_screen(base_screen: &str, prev_polished: &str) -> String {
+    let prev = prev_polished.trim();
+    if prev.is_empty() {
+        return base_screen.trim().chars().take(SCREEN_CHARS).collect();
+    }
+    let prev_tail = tail_chars(prev, CHUNK_PREV_TAIL_CHARS);
+    let base: String = base_screen.trim().chars().take(CHUNK_BASE_SCREEN_CHARS).collect();
+    let combined = if base.is_empty() {
+        format!("前文已口述内容（仅供参考术语和语境，不要重复输出）：\n{prev_tail}")
+    } else {
+        format!("{base}\n前文已口述内容（仅供参考术语和语境，不要重复输出）：\n{prev_tail}")
+    };
+    combined.chars().take(SCREEN_CHARS).collect()
+}
 
 /// 模型把 `<|...|>` 当控制符解析，听写文本和屏幕文字里出现的要拆开。
 fn plain(text: &str) -> String {
@@ -793,10 +967,40 @@ async fn run_task(
 }
 
 /// 整理一段听写原文。输入带意图时，结果里是模型判断的意图。
+/// 对超出本地模型舒适区长度的纯听写，自动按句界与话题分块并经 `<screen>` 滚动传入前文尾段，防止长文吞句。
 pub(crate) async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result<Polished, String> {
     // 正式请求到了，排队等着的预先整理不用再跑；正在跑的那次，推理进程收到这条命令就会停下。
     if let Ok(mut speculation) = runtime().speculation.lock() {
         speculation.latest = None;
+    }
+    if should_chunk_dictation(spec, input) {
+        let chunks = chunk_dictation_text(&input.text);
+        if chunks.len() >= 2 {
+            let adaptive = supports_adaptive_think(spec);
+            let mut outputs = Vec::with_capacity(chunks.len());
+            let mut prev_tail_source = String::new();
+            for chunk in chunks {
+                let mut chunk_input = input.clone();
+                chunk_input.text = chunk;
+                chunk_input.screen = merge_rolling_screen(&input.screen, &prev_tail_source);
+                chunk_input = chunk_input.forcing(Intent::Dictate);
+                let raw = run(spec, &chunk_input, false)
+                    .await?
+                    .ok_or_else(|| "本地整理被取消".to_string())?;
+                let parsed = parse_output(&raw, chunk_input.intent.as_ref(), adaptive);
+                if !parsed.text.is_empty() {
+                    if !prev_tail_source.is_empty() {
+                        prev_tail_source.push('\n');
+                    }
+                    prev_tail_source.push_str(&parsed.text);
+                    outputs.push(parsed.text);
+                }
+            }
+            return Ok(Polished {
+                intent: Intent::Dictate,
+                text: outputs.join("\n\n"),
+            });
+        }
     }
     let output = run(spec, input, false)
         .await?
@@ -901,6 +1105,10 @@ pub(crate) async fn prewarm(spec: &LocalModelSpec) -> Result<(), String> {
 /// 同一时间只跑一次；跑的过程中文字又变了，就在跑完后接着整理最新的。
 /// 模型在处理器上时不做：会和语音识别抢算力。
 pub(crate) fn speculate(spec: LocalModelSpec, input: PolishInput) {
+    // 超长口述在松手后会走分块滚动润色，边说边整段预跑没有草稿复用价值。
+    if should_chunk_dictation(&spec, &input) {
+        return;
+    }
     let Ok(mut speculation) = runtime().speculation.lock() else {
         return;
     };
@@ -1097,6 +1305,48 @@ mod tests {
                 "<|im_start|>assistant\n<think>\n\n</think>\n<summarize>"
             )
         );
+    }
+
+    #[test]
+    fn long_dictation_chunking_splits_cleanly_and_merges_rolling_screen() {
+        let part1 = format!("{}。", "第一段背景说明内容".repeat(25));
+        let part2 = format!("第二，{}。", "功能细节与性能要求".repeat(25));
+        let part3 = "最后，补一句简短收尾。";
+        let full = format!("{part1}{part2}{part3}");
+
+        let chunks = chunk_dictation_text(&full);
+        assert_eq!(chunks.len(), 2, "短尾应合并入最后一块：{chunks:?}");
+        assert_eq!(chunks[0], part1);
+        assert_eq!(chunks[1], format!("{part2}{part3}"));
+
+        let merged = merge_rolling_screen(&"屏".repeat(1000), &"前".repeat(500));
+        assert!(merged.chars().count() <= SCREEN_CHARS);
+        assert!(merged.contains("前文已口述内容"));
+
+        let spec_4b = LocalModelSpec {
+            manifest_version: "3.1.0".into(),
+            plugin_id: "official.llama-polish-4b".into(),
+            provider_id: "local-polish-4b".into(),
+            engine: ENGINE.into(),
+            model_dir: PathBuf::new(),
+            files: Vec::new(),
+            params: json!({"model": "SayIt-Polish-v2-4B-Q4_K_M.gguf"}),
+        };
+        let spec_9b = LocalModelSpec {
+            plugin_id: "official.llama-polish-9b".into(),
+            provider_id: "local-polish-9b".into(),
+            params: json!({"model": "SayIt-Polish-v2-9B-Q4_K_M.gguf"}),
+            ..spec_4b.clone()
+        };
+        let long_input = PolishInput::new("assistant", "", &[], "", "", &full).with_intent(true, "", "英文");
+        assert!(should_chunk_dictation(&spec_4b, &long_input));
+        assert!(!should_chunk_dictation(&spec_9b, &long_input));
+
+        // 有选区或不可编辑时不走长文分块
+        let with_sel = PolishInput::new("assistant", "", &[], "", "", &full).with_intent(true, "选中文字", "英文");
+        assert!(!should_chunk_dictation(&spec_4b, &with_sel));
+        let non_editable = PolishInput::new("assistant", "", &[], "", "", &full).with_intent(false, "", "英文");
+        assert!(!should_chunk_dictation(&spec_4b, &non_editable));
     }
 
     /// 用真实权重走一遍进程启动、加载、整理和「同一段话越说越长」。
