@@ -58,9 +58,13 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("SmartTextPanel", () => {
-  it("隐藏自动识别意图与主页外露提示词，模板行仅保留管理模板入口", () => {
+  it("选用本地润色模型时展示自动识别意图开关，隐藏主页外露提示词，模板行仅保留管理模板入口", () => {
     render(<SmartTextPanel />);
-    expect(screen.queryByText("自动识别意图")).toBeNull();
+    const autoIntentSwitch = screen.getByRole("switch", { name: "自动识别意图" });
+    expect(autoIntentSwitch).toBeTruthy();
+    expect(autoIntentSwitch.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(autoIntentSwitch);
+    expect(useDictPrefs.getState().prefs.smartAutoIntent).toBe(true);
     expect(screen.queryByRole("textbox", { name: "提示词" })).toBeNull();
     expect(screen.queryByRole("button", { name: "新建模板" })).toBeNull();
     expect(screen.queryByRole("button", { name: "删除当前模板" })).toBeNull();
