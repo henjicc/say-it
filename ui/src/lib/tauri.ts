@@ -182,6 +182,10 @@ export const CMD = {
   clearDiagnosticLogs: "clear_diagnostic_logs",
   openDiagnosticDirectory: "open_diagnostic_directory",
   exportDiagnosticBundle: "export_diagnostic_bundle",
+  getMcpStatus: "get_mcp_status",
+  setMcpEnabled: "set_mcp_enabled",
+  getPersonaProposal: "get_persona_proposal",
+  dismissPersonaProposal: "dismiss_persona_proposal",
   // 以下命令只在开发构建注册，由开发者页面调用
   devNativeWindowTest: "dev_native_window_test",
   devNativeWindowTestStop: "dev_native_window_test_stop",
@@ -202,6 +206,30 @@ export const CMD = {
   devLocalPreload: "dev_local_preload",
   devLocalStatus: "dev_local_status",
 } as const;
+
+export interface ProposedReplaceRule {
+  find: string;
+  replacement: string;
+}
+
+export interface PersonaProposal {
+  id: string;
+  createdAt: number;
+  source: string;
+  summary: string;
+  addHotwords: string[];
+  contextTemplate?: string | null;
+  addReplaceRules: ProposedReplaceRule[];
+}
+
+export interface McpStatus {
+  enabled: boolean;
+  binaryPath: string;
+  binaryReady: boolean;
+  dataDir: string;
+  configJson: string;
+  pendingProposal?: PersonaProposal | null;
+}
 
 export type DomainRunState = "frontendOwned" | "idle" | "running" | "stopping" | "failed";
 

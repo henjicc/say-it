@@ -8,6 +8,7 @@ import { IconButton } from "@/components/ui/IconButton";
 import { Input, NumberInput, Select, Textarea } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Tabs } from "@/components/ui/Tabs";
+import { PersonaProposalBanner } from "@/views/McpIntegrationSection";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { cn } from "@/lib/cn";
 import { useProviderStore } from "@/store/useProviderStore";
@@ -289,6 +290,7 @@ export function HotwordsTab() {
       />
       <InspectorBody>
         <div className="flex flex-col gap-3">
+          <PersonaProposalBanner />
           <HotwordsAddBar ctrl={ctrl} />
           <div className="border-y border-[var(--color-line)]">
             <HotwordsTable ctrl={ctrl} rowPaddingClass="px-2" scrollClassName="max-h-[26rem]" />
@@ -471,7 +473,8 @@ export function PersonaModal({
         </Button>
       }
     >
-      <div className="shrink-0 border-b border-[var(--color-line)] px-5 py-3">
+      <div className="shrink-0 border-b border-[var(--color-line)] px-5 py-3 space-y-3">
+        <PersonaProposalBanner open={open} />
         <Tabs<"words" | "background">
           variant="view"
           ariaLabel="个性设定分页"
