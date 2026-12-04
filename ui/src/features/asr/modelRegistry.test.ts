@@ -80,7 +80,7 @@ describe("ASR model labels", () => {
     expect(options.find((option) => option.value === "apple-speech-transcriber-live")?.label)
       .toBe("Apple 系统本地识别");
     expect(options.find((option) => option.value === "seedasr-2.0-realtime")?.label)
-      .toBe("火山引擎 SeedASR 2.0");
+      .toBe("SeedASR-2.0-Realtime");
     expect(options.filter((option) => option.filterProviderId === "local").map((option) => option.value))
       .toEqual(["apple-speech-transcriber-live", "local-plugin-fixture"]);
     expect(options.filter((option) => option.filterProviderId === "local").every((option) => option.filterProviderLabel === "本地"))
@@ -91,7 +91,7 @@ describe("ASR model labels", () => {
     const options = optionsForScene("subtitleTranslation");
     expect(options.find((option) => option.value === "translation-fixture")?.label).toBe("插件翻译模型");
     expect(options.find((option) => option.value === "volcengine-doubao-mt")).toMatchObject({
-      label: "豆包机器翻译",
+      label: "Doubao-MT",
       providerId: "volcengine",
       mode: undefined,
       price: { perMillionTokens: true },
