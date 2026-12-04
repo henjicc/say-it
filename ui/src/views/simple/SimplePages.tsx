@@ -28,7 +28,7 @@ import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSe
 import { HotwordsModal } from "@/views/CustomizationView";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
-import { SmartLlmRow } from "@/views/smart-text/ModelRows";
+import { AutoIntentRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SimpleAssistantControls } from "@/views/VoiceAssistantPanel";
 import { SimpleSplit } from "./SimpleSplit";
 
@@ -240,6 +240,7 @@ export function SimpleDictation() {
                 <Reveal open={prefs.smartProcessingEnabled}>
                   <SubRows>
                     <SmartLlmRow label="润色模型" />
+                    <AutoIntentRow />
                     <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
                       <Tabs<PolishLevel>
                         variant="view"
