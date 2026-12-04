@@ -20,6 +20,7 @@ import { ModelsPage } from "@/views/models/ModelsPage";
 import { SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { DataRootSection, useStartupSettings } from "@/views/SettingsStartupPanel";
+import { McpIntegrationSection } from "@/views/McpIntegrationSection";
 
 const SECTIONS: Array<{ key: SimpleSettingsSectionKey; label: string; icon: React.ReactNode }> = [
   { key: "general", label: "通用与外观", icon: <LayoutGrid className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
@@ -200,6 +201,7 @@ export function SimpleSettings() {
                 </Group>
 
                 <DataRootSection />
+                <McpIntegrationSection />
               </>
             )}
 

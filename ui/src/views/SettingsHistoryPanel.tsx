@@ -9,6 +9,7 @@ import { useConfirm } from "@/components/ui/useConfirm";
 import { Switch } from "@/components/ui/Switch";
 import { CMD, cmd } from "@/lib/tauri";
 import { saveAppSettings, useAppSettings } from "@/store/useAppSettingsStore";
+import { McpIntegrationSection } from "@/views/McpIntegrationSection";
 
 interface HistoryPrefs {
   enabled: boolean;
@@ -193,6 +194,8 @@ export function SettingsHistoryPanel() {
           <NumberInput className="w-32" value={prefs.learningMemoryRetentionDays} min={1} max={3650} onValueChange={(learningMemoryRetentionDays) => void save({ ...prefs, learningMemoryRetentionDays })} aria-label="学习记忆保留天数" />
         </Row>
       </Group>
+
+      <McpIntegrationSection />
 
       <Group title="清理数据">
         <Row label="全部历史" message="立即删除全部历史及其纠错样本，此操作不可撤销。">

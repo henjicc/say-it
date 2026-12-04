@@ -27,6 +27,10 @@ name = "build_model_pack"
 path = "src/bin/build_model_pack.rs"
 required-features = ["model-pack-builder"]
 
+[[bin]]
+name = "sayit-mcp"
+path = "src/bin/sayit_mcp.rs"
+
 [build-dependencies]
 cc = "1"
 tauri-build = { version = "2.0.1", features = [] }
