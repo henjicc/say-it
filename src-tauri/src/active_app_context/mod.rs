@@ -1,6 +1,7 @@
 #[cfg(any(windows, target_os = "macos"))]
 mod debug;
 mod dynamic;
+mod redact;
 mod references;
 #[cfg(windows)]
 mod dynamic_monitor;
@@ -43,6 +44,7 @@ pub(crate) use model::{
     ActivationTarget, ActiveAppContextExtractionMethod, ActiveAppContextSummary, AppIdentity,
     CaptureOptions, CaptureStatus, CapturedActiveAppContext, ContextBounds,
 };
+pub(crate) use redact::redact_sensitive_text;
 
 pub(crate) fn truncate_selection_text(value: &str) -> (String, bool) {
     normalize::truncate_chars(value, model::DEFAULT_MAX_CHARS)

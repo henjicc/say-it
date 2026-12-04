@@ -98,8 +98,18 @@ vi.mock("@/store/useDictationStore", () => ({
 
 vi.mock("@/features/plugins/pluginInstaller", () => ({ refreshPluginConsumers: vi.fn() }));
 vi.mock("@/store/useDictPrefs", () => {
-  const state = { prefs: { micDeviceId: "", smartTemplateId: "context-aware-polish" }, patch: (...args: unknown[]) => patchDictPrefs(...args) };
-  return { useDictPrefs: Object.assign((selector: (s: unknown) => unknown) => selector(state), { getState: () => state }) };
+  const state = {
+    prefs: { micDeviceId: "", smartTemplateId: "context-aware-polish", smartPolishLevels: {} },
+    patch: (...args: unknown[]) => patchDictPrefs(...args),
+  };
+  return {
+    POLISH_SCENE_GROUPS: [
+      { key: "dev", label: "开发", scenes: ["AI 对话", "终端", "代码编辑器"] },
+      { key: "chat", label: "聊天", scenes: ["聊天"] },
+      { key: "general", label: "通用", scenes: ["写作", "通用"] },
+    ],
+    useDictPrefs: Object.assign((selector: (s: unknown) => unknown) => selector(state), { getState: () => state }),
+  };
 });
 vi.mock("@/store/useProviderStore", () => ({
   useProviderStore: Object.assign((selector: (s: unknown) => unknown) => selector(providerState), { getState: () => providerState }),
@@ -326,6 +336,19 @@ describe("OnboardingWizard", () => {
       smartLlmProviderId: "default",
       smartLlmModel: "",
     });
+    // 第 4 步：在线润色默认关闭「看屏识词」，可主动开启并切换脱敏开关。
+    expect(await screen.findByText("偏好与隐私")).toBeTruthy();
+    const screenSwitch = screen.getByRole("switch", { name: "看屏识词" });
+    expect(screenSwitch.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(screenSwitch);
+    const redactSwitch = screen.getByRole("switch", { name: "屏幕隐私脱敏" });
+    expect(redactSwitch.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(redactSwitch);
+    next();
+    await waitFor(() => expect(patchDictPrefs).toHaveBeenCalledWith(expect.objectContaining({
+      activeAppContextEnabled: true,
+      activeAppContextRedactionEnabled: false,
+    })));
     expect(await screen.findByText("设置你的唤起快捷键")).toBeTruthy();
   });
 
@@ -468,6 +491,10 @@ describe("OnboardingWizard", () => {
       smartLlmProviderId: "local-polish-4b",
       smartLlmModel: "",
     }));
+    // 全能本地模式默认开启看屏识词与脱敏
+    expect(await screen.findByText("偏好与隐私")).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "看屏识词" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("switch", { name: "屏幕隐私脱敏" }).getAttribute("aria-checked")).toBe("true");
   });
 
   it("disables full local plan without discrete GPU and defaults Step 4 to CapsLock toggle", async () => {
@@ -510,6 +537,8 @@ describe("OnboardingWizard", () => {
       smartProcessingEnabled: false,
       localRulesEnabled: true,
     }));
+    expect(await screen.findByText("偏好与隐私")).toBeTruthy();
+    next();
 
     expect(await screen.findByRole("radio", { name: "按一下" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "按一下" }).getAttribute("aria-checked")).toBe("true");
