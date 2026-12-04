@@ -23,7 +23,7 @@ import { useDictationStore } from "@/store/useDictationStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { useUiStore, type AssistantActionKey } from "@/store/useUiStore";
-import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
+import { AsrModelRow, MicRow, RapidClickRow, ShortcutRows } from "@/views/dictation/DictationSections";
 import { PersonaModal } from "@/views/CustomizationView";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
@@ -63,7 +63,7 @@ function SimpleReadinessFoot() {
   const asrModel = useDictPrefs((s) => s.prefs.asrModel);
   const modelIssue = useAsrUsageIssue(asrModel, DICTATION_SCENES);
   const orbEnabled = useFloatingOrbStore((s) => s.settings.enabled);
-  const gestureEnabled = useMouseGestureStore((s) => s.settings.enabled);
+  const gestureEnabled = useMouseGestureStore((s) => s.settings.enabled || s.settings.rapidClickEnabled);
   const hasOtherTrigger = orbEnabled || gestureEnabled;
   const failed = Boolean(error) && !setupStatus;
   const pending = setupStatus
@@ -137,7 +137,11 @@ export function SimpleDictation() {
 
   const mouseGesture = useMouseGestureStore((s) => s.settings);
   const mouseGestureError = useMouseGestureStore((s) => s.error);
+  const errorOnRapidClick = useMouseGestureStore((s) => s.errorTarget === "rapidClick");
   const updateMouseGesture = useMouseGestureStore((s) => s.update);
+  const gestureErrorMessage = mouseGestureError && (
+    <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>
+  );
 
   const demoKind: FeatureDemoKind = feature === "dictate"
     ? "dictate"
@@ -306,7 +310,7 @@ export function SimpleDictation() {
                 <Row
                   label="晃动鼠标唤出"
                   hint="快速左右晃动鼠标，立即在光标旁唤出悬浮球或直接开始说话。"
-                  message={mouseGestureError && <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>}
+                  message={!errorOnRapidClick ? gestureErrorMessage : undefined}
                 >
                   <Switch
                     checked={mouseGesture.enabled}
@@ -316,18 +320,6 @@ export function SimpleDictation() {
                 </Row>
                 <Reveal open={mouseGesture.enabled}>
                   <SubRows>
-                    <Row label="晃动后" hint="弹出悬浮球：先在光标旁浮现悬浮球，点击后开始；直接开始：晃动后立刻开始听写。">
-                      <Tabs<"confirm" | "direct">
-                        variant="view"
-                        ariaLabel="晃动后"
-                        tabs={[
-                          { key: "confirm", label: "弹出悬浮球" },
-                          { key: "direct", label: "直接开始" },
-                        ]}
-                        active={mouseGesture.mode}
-                        onChange={(mode) => void updateMouseGesture({ mode }).catch(() => undefined)}
-                      />
-                    </Row>
                     <SliderRow
                       label="晃动灵敏度"
                       hint="数值越低越不容易误触发。"
@@ -339,6 +331,23 @@ export function SimpleDictation() {
                       format={(value) => `${value}%`}
                       onChange={(sensitivity) => void updateMouseGesture({ sensitivity }).catch(() => undefined)}
                     />
+                  </SubRows>
+                </Reveal>
+                <RapidClickRow message={errorOnRapidClick ? gestureErrorMessage : undefined} />
+                <Reveal open={mouseGesture.enabled || mouseGesture.rapidClickEnabled}>
+                  <SubRows>
+                    <Row label="唤出后" hint="弹出悬浮球：先在光标旁浮现悬浮球，点击后开始；直接开始：触发后立刻开始听写。">
+                      <Tabs<"confirm" | "direct">
+                        variant="view"
+                        ariaLabel="唤出后"
+                        tabs={[
+                          { key: "confirm", label: "弹出悬浮球" },
+                          { key: "direct", label: "直接开始" },
+                        ]}
+                        active={mouseGesture.mode}
+                        onChange={(mode) => void updateMouseGesture({ mode }).catch(() => undefined)}
+                      />
+                    </Row>
                   </SubRows>
                 </Reveal>
                 <Row label="说完自动回车" hint="识别完成后自动发送。">

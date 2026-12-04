@@ -12,9 +12,10 @@ use std::sync::{Mutex, MutexGuard};
 
 const STATE_FILE_NAME: &str = "say-it-state.json";
 const LEGACY_APP_IDENTIFIERS: &[&str] = &["com.vibecode.sayit"];
-const CURRENT_STATE_SCHEMA_VERSION: u32 = 4;
+const CURRENT_STATE_SCHEMA_VERSION: u32 = 5;
 const FOUR_CLICK_DEFAULT_SCHEMA_VERSION: u32 = 2;
 const CREDENTIAL_MIGRATION_SCHEMA_VERSION: u32 = 4;
+const INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION: u32 = 5;
 static CREDENTIAL_MIGRATION_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
 struct CredentialMigrationLock {
@@ -235,6 +236,17 @@ fn migrate_persisted_data(data: &mut PersistedData) {
     }
     if data.schema_version < FOUR_CLICK_DEFAULT_SCHEMA_VERSION {
         data.schema_version = FOUR_CLICK_DEFAULT_SCHEMA_VERSION;
+    }
+}
+
+fn migrate_post_credential_persisted_data(data: &mut PersistedData) {
+    // v5 起左键快速连击与晃动鼠标唤出各自独立生效且默认关闭；
+    // 旧版总开关关闭时 rapid_click_enabled 曾因默认值保存为 true，迁移时一并关闭，避免升级后意外开启监听。
+    if data.schema_version < INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION {
+        if !data.mouse_gesture.enabled {
+            data.mouse_gesture.rapid_click_enabled = false;
+        }
+        data.schema_version = INDEPENDENT_RAPID_CLICK_SCHEMA_VERSION;
     }
 }
 
@@ -700,6 +712,7 @@ fn load_normalized_persisted_data(
     let mut data = load_persisted_data_from_path(source)?;
     migrate_persisted_data(&mut data);
     migrate_credentials_and_ids(source, &mut data, store)?;
+    migrate_post_credential_persisted_data(&mut data);
     crate::application::settings::migrate_loaded_settings(&mut data.app_settings);
     for profile in &mut data.dictation.profiles {
         if let Some(model) = profile.asr_model.as_deref() {
@@ -843,7 +856,7 @@ mod tests {
         assert!(!data.mouse_gesture.enabled);
         assert_eq!(data.mouse_gesture.mode, MouseGestureMode::Confirm);
         assert_eq!(data.mouse_gesture.sensitivity, 50);
-        assert!(data.mouse_gesture.rapid_click_enabled);
+        assert!(!data.mouse_gesture.rapid_click_enabled);
         assert_eq!(data.mouse_gesture.rapid_click_count, 4);
     }
 
@@ -886,6 +899,43 @@ mod tests {
         .unwrap();
         migrate_persisted_data(&mut current);
         assert_eq!(current.mouse_gesture.rapid_click_count, 3);
+    }
+
+    #[test]
+    fn schema_v4_disables_legacy_default_rapid_click_only_when_gesture_was_off() {
+        let mut legacy_off: PersistedData = serde_json::from_value(serde_json::json!({
+            "schema_version": CREDENTIAL_MIGRATION_SCHEMA_VERSION,
+            "mouse_gesture": {
+                "enabled": false,
+                "rapidClickEnabled": true
+            }
+        }))
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut legacy_off);
+        assert_eq!(legacy_off.schema_version, CURRENT_STATE_SCHEMA_VERSION);
+        assert!(!legacy_off.mouse_gesture.rapid_click_enabled);
+
+        let mut legacy_on: PersistedData = serde_json::from_value(serde_json::json!({
+            "schema_version": CREDENTIAL_MIGRATION_SCHEMA_VERSION,
+            "mouse_gesture": {
+                "enabled": true,
+                "rapidClickEnabled": true
+            }
+        }))
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut legacy_on);
+        assert!(legacy_on.mouse_gesture.rapid_click_enabled);
+
+        let mut current_rapid_only: PersistedData = serde_json::from_value(serde_json::json!({
+            "schema_version": CURRENT_STATE_SCHEMA_VERSION,
+            "mouse_gesture": {
+                "enabled": false,
+                "rapidClickEnabled": true
+            }
+        }))
+        .unwrap();
+        migrate_post_credential_persisted_data(&mut current_rapid_only);
+        assert!(current_rapid_only.mouse_gesture.rapid_click_enabled);
     }
 
     #[test]
