@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleAlert, Languages, MessageCircleQuestion, Mic, PencilLine, Sparkles } from "lucide-react";
+import { ChevronRight, CircleAlert, Languages, MessageCircleQuestion, Mic, PencilLine, Sparkles } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { Button } from "@/components/ui/Button";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
@@ -18,14 +18,13 @@ import { useAsrUsageIssue } from "@/features/models/usage";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
 import { shortcutLabel } from "@/features/dictation/hotkeys";
 import { shortcutBindingsQuery } from "@/features/hotkeys/catalog";
-import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/useDictPrefs";
 import { useDictationStore } from "@/store/useDictationStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { useUiStore, type AssistantActionKey } from "@/store/useUiStore";
 import { AsrModelRow, MicRow, ShortcutRows } from "@/views/dictation/DictationSections";
-import { HotwordsModal } from "@/views/CustomizationView";
+import { PersonaModal } from "@/views/CustomizationView";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { AutoIntentRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
@@ -112,8 +111,7 @@ export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
   const [featureDir, setFeatureDir] = useState<SlideDirection>(0);
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
-  const [hotwordsModalOpen, setHotwordsModalOpen] = useState(false);
-  const hotwordCount = useCustomizationStore((s) => s.prefs.hotwords.length);
+  const [personaModalOpen, setPersonaModalOpen] = useState(false);
 
   const selectFeature = (next: SimpleDictFeature) => {
     if (next === feature) return;
@@ -215,57 +213,78 @@ export function SimpleDictation() {
                 <AutoIntentRow onOpenPolish={() => selectFeature("polish")} />
                 <AsrModelRow />
                 <MicRow />
-                <Row
-                  label="热词词库"
-                  hint="添加容易听错的人名、品牌名或专业术语，提高语音输入与录音转写准确率。"
-                >
-                  {hotwordCount > 0 && (
-                    <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{hotwordCount} 词</span>
-                  )}
-                  <Button size="sm" variant="text" onClick={() => setHotwordsModalOpen(true)}>
-                    管理
-                  </Button>
-                </Row>
               </Group>
             )}
 
             {feature === "polish" && (
-              <Group>
-                <Row label="启用智能润色" hint="识别结束后自动去口头禅、纠正改口并补全标点。">
-                  <Switch
-                    checked={prefs.smartProcessingEnabled}
-                    onChange={(value) => void patchDict({ smartProcessingEnabled: value })}
-                    label="启用智能润色"
-                  />
-                </Row>
-                <Reveal open={prefs.smartProcessingEnabled}>
-                  <SubRows>
-                    <SmartLlmRow label="润色模型" />
-                    <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
-                      <Tabs<PolishLevel>
-                        variant="view"
-                        ariaLabel="整理程度"
-                        tabs={POLISH_LEVEL_OPTIONS}
-                        active={activePolishLevel}
-                        onChange={setAllPolishLevel}
-                      />
-                    </Row>
-                  </SubRows>
-                </Reveal>
-                <Row
-                  label="本地规则"
-                  hint="按自定义替换与正则规则清理语气词、口吃和标点。可与智能润色同时开启，润色后再执行确定性兜底。"
-                >
-                  <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
-                    管理
-                  </Button>
-                  <Switch
-                    checked={prefs.localRulesEnabled}
-                    onChange={(value) => void patchDict({ localRulesEnabled: value })}
-                    label="本地规则"
-                  />
-                </Row>
-              </Group>
+              <div className="flex flex-col gap-6">
+                <Group>
+                  <Row label="启用智能润色" hint="识别结束后自动去口头禅、纠正改口并补全标点。">
+                    <Switch
+                      checked={prefs.smartProcessingEnabled}
+                      onChange={(value) => void patchDict({ smartProcessingEnabled: value })}
+                      label="启用智能润色"
+                    />
+                  </Row>
+                  <Reveal open={prefs.smartProcessingEnabled}>
+                    <SubRows>
+                      <SmartLlmRow label="润色模型" />
+                      <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
+                        <Tabs<PolishLevel>
+                          variant="view"
+                          ariaLabel="整理程度"
+                          tabs={POLISH_LEVEL_OPTIONS}
+                          active={activePolishLevel}
+                          onChange={setAllPolishLevel}
+                        />
+                      </Row>
+                      <Row
+                        label="看屏识词"
+                        hint="结合当前窗口文字识别专有名词与指代，大幅提高准确率。使用本地模型时全程不出本机。"
+                      >
+                        <Switch
+                          checked={prefs.activeAppContextEnabled}
+                          onChange={(value) => void patchDict({ activeAppContextEnabled: value })}
+                          label="看屏识词"
+                        />
+                      </Row>
+                    </SubRows>
+                  </Reveal>
+                </Group>
+
+                <Group title="个性化与规则">
+                  <Row
+                    label="个性设定"
+                    hint="设置常用人名、专业术语与个人背景，让语音识别和润色更懂你。"
+                  >
+                    <Button
+                      size="sm"
+                      variant="text"
+                      onClick={() => setPersonaModalOpen(true)}
+                      className="pr-1.5 text-[var(--color-fg-muted)]"
+                    >
+                      <span>常用词与背景</span>
+                      <ChevronRight className="h-3.5 w-3.5 opacity-60" strokeWidth={1.75} aria-hidden />
+                    </Button>
+                  </Row>
+                  <Row
+                    label="自动替换"
+                    hint="按自定义词表或正则做确定性替换，可在润色之后作最终兜底。"
+                  >
+                    <Button
+                      size="sm"
+                      variant="text"
+                      onClick={() => setRulesModalOpen(true)}
+                      className="pr-1.5"
+                    >
+                      <span className={prefs.localRulesEnabled ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-muted)]"}>
+                        {prefs.localRulesEnabled ? "已开启" : "已关闭"}
+                      </span>
+                      <ChevronRight className="h-3.5 w-3.5 text-[var(--color-fg-muted)] opacity-60" strokeWidth={1.75} aria-hidden />
+                    </Button>
+                  </Row>
+                </Group>
+              </div>
             )}
 
             {feature === "orb" && (
@@ -380,8 +399,8 @@ export function SimpleDictation() {
         </CrossSlide>
       }
       />
-      <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
-      <HotwordsModal open={hotwordsModalOpen} onClose={() => setHotwordsModalOpen(false)} />
+      <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} title="自动替换" showToggle />
+      <PersonaModal open={personaModalOpen} onClose={() => setPersonaModalOpen(false)} />
     </>
   );
 }

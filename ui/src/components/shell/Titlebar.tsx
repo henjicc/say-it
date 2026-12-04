@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Copy, Minus, Square, X } from "lucide-react";
+import { Copy, History, Minus, Square, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import { IconButton } from "@/components/ui/IconButton";
+import { Modal } from "@/components/ui/Modal";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { useUiStore } from "@/store/useUiStore";
+import { HistoryView } from "@/views/HistoryView";
 import { SIMPLE_NAV } from "./navConfig";
 import { AppMark } from "./AppMark";
 
@@ -22,6 +26,7 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
   const dismissProModeTip = useUiStore((s) => s.dismissProModeTip);
   const tipRef = useRef<HTMLDivElement>(null);
   const [maximized, setMaximized] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   // 关闭/最小化后窗口离开视野,WebView 收不到 mouseleave,:hover 会残留;
   // 点击时先压制 hover 样式,等鼠标真正在标题栏移动时再恢复。
   const [hoverMuted, setHoverMuted] = useState(false);
@@ -145,6 +150,16 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
         <div data-tauri-drag-region className="flex-1 self-stretch" />
       )}
 
+      {simple && (
+        <div className={cn("no-drag flex items-center", isMacOS ? "pr-3" : "pr-1.5")}>
+          <Tooltip content="听写历史">
+            <IconButton label="听写历史" size="sm" onClick={() => setHistoryOpen(true)}>
+              <History className="h-[15px] w-[15px]" strokeWidth={1.7} aria-hidden />
+            </IconButton>
+          </Tooltip>
+        </div>
+      )}
+
       {!isMacOS && <div
         className="flex h-full items-stretch"
         onPointerMove={hoverMuted ? () => setHoverMuted(false) : undefined}
@@ -178,6 +193,16 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
           <X className="h-3 w-3" strokeWidth={1.4} aria-hidden />
         </TitleBtn>
       </div>}
+      {simple && (
+        <Modal
+          open={historyOpen}
+          onClose={() => setHistoryOpen(false)}
+          title="听写历史"
+          className="h-[80vh] max-h-[720px] max-w-[920px]"
+        >
+          <HistoryView />
+        </Modal>
+      )}
     </div>
   );
 }
