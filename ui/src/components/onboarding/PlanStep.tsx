@@ -473,7 +473,7 @@ function HybridPlanSection({
       </div>
 
       <div className="ob-card space-y-2 p-3.5">
-        <div className="flex h-4 items-center justify-between gap-2 text-xs text-[var(--color-fg-muted)]">
+        <div className="flex h-4 items-center gap-2.5 text-xs text-[var(--color-fg-muted)]">
           <span className="flex items-center gap-2">
             <ProviderIcon provider={activeOption} className="h-3.5 w-3.5" />
             <label htmlFor={`ob-hybrid-key-${hybridDirection}-${activeOption.id}`} className="font-medium text-[var(--color-fg)]">
@@ -581,9 +581,9 @@ function OnlinePlanSection({
         })}
       </div>
 
-      {/* 密钥输入卡片：单/双密钥高度恒定，单密钥把获取入口放到卡片右上角，双密钥各自紧贴标签 */}
+      {/* 密钥输入卡片：单密钥不重复渲染二级标签，获取链接紧贴标题；双密钥各自显示字段名与获取链接 */}
       <div className="ob-card space-y-3 p-4">
-        <div className="flex h-5 items-center justify-between gap-2 text-[13px] font-semibold text-[var(--color-fg)]">
+        <div className="flex h-5 items-center gap-2.5 text-[13px] font-semibold text-[var(--color-fg)]">
           <span className="flex items-center gap-2">
             <ProviderIcon provider={currentBundle} className="h-4 w-4" />
             <span>填写 {currentBundle.name} 密钥</span>
@@ -594,18 +594,18 @@ function OnlinePlanSection({
           })()}
         </div>
 
-        <div className={cn("grid min-h-[54px] gap-3", currentBundle.keys.length > 1 ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1")}>
+        <div className={cn("grid gap-3", currentBundle.keys.length > 1 ? "grid-cols-1 md:grid-cols-2" : "grid-cols-1")}>
           {currentBundle.keys.map((spec) => {
             const keyReady = Boolean(currentProfile && providerReady(currentProfile, spec.capability));
             const url = apiKeyUrlForBundle(currentBundle, spec, currentProfile);
             return (
-              <div key={spec.field} className="space-y-1.5">
-                <div className="flex h-4 items-center justify-between gap-2 text-xs text-[var(--color-fg-subtle)]">
-                  <label htmlFor={`ob-key-${currentBundle.id}-${spec.field}`}>{spec.label}</label>
-                  {currentBundle.keys.length > 1 && url && (
-                    <ApiKeyLink url={url} label="获取" onError={setLinkError} />
-                  )}
-                </div>
+              <div key={spec.field} className={currentBundle.keys.length > 1 ? "space-y-1.5" : undefined}>
+                {currentBundle.keys.length > 1 && (
+                  <div className="flex h-4 items-center gap-2 text-xs text-[var(--color-fg-subtle)]">
+                    <label htmlFor={`ob-key-${currentBundle.id}-${spec.field}`}>{spec.label}</label>
+                    {url && <ApiKeyLink url={url} label="获取" onError={setLinkError} />}
+                  </div>
+                )}
                 <SecretInput
                   id={`ob-key-${currentBundle.id}-${spec.field}`}
                   aria-label={`${currentBundle.name} ${spec.label}`}
