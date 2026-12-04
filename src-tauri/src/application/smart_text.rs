@@ -249,7 +249,7 @@ pub(crate) fn app_scene_for_state(state: &RuntimeState, app_name: &str) -> &'sta
         .unwrap_or_else(|| app_scene(app_name))
 }
 /// 整理程度，用户按场景选。中档就是模板（或本地整理模型）本来的尺度。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PolishLevel {
     Light,
     Medium,
@@ -273,6 +273,34 @@ impl PolishLevel {
             Self::Medium => None,
             Self::High => Some("本次整理程度为「高」，与上面的规则冲突时以这里为准：把用户真正想表达的意思清楚直接地写出来。删掉所有口头禅、铺垫、重复和改口过程，可以调整语序、合并短句、换成更简洁的说法；有两件及以上不同的事时用 1. 2. 分行列出。每个要求、条件、数值、原因、疑问都必须保留，不得添加原文没有的内容；疑问仍是疑问，不确定仍是不确定。聊天场景保持聊天的口气，不分点。"),
         }
+    }
+}
+
+impl From<crate::state::ProfilePolishLevel> for PolishLevel {
+    fn from(level: crate::state::ProfilePolishLevel) -> Self {
+        match level {
+            crate::state::ProfilePolishLevel::Light => Self::Light,
+            crate::state::ProfilePolishLevel::Medium => Self::Medium,
+            crate::state::ProfilePolishLevel::High => Self::High,
+        }
+    }
+}
+
+/// 单次听写方案对智能处理的按需覆盖。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SmartOverrides<'a> {
+    pub(crate) polish_level: Option<PolishLevel>,
+    pub(crate) context_note: Option<&'a str>,
+}
+
+fn merge_context_note(global_context: &str, profile_note: Option<&str>) -> String {
+    let global = global_context.trim();
+    let note = profile_note.map(str::trim).unwrap_or_default();
+    match (global.is_empty(), note.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => global.to_string(),
+        (true, false) => note.to_string(),
+        (false, false) => format!("{global}\n{note}"),
     }
 }
 
@@ -988,6 +1016,14 @@ fn hotword_texts(prefs: &crate::application::customization::CustomizationPrefs) 
         .collect()
 }
 
+/// 指定供应商是否为本地听写整理模型（直接消费 `PolishInput.screen`，不依赖模板占位符）。
+pub(crate) fn is_local_polish_provider(state: &RuntimeState, provider_id: &str) -> bool {
+    local_polish_spec(state, provider_id)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 /// 智能处理选的是支持意图标签的本地模型、模板也是它支持的润色模板时为真：听写开始时据此读取选区。
 pub(crate) fn local_intent_enabled(state: &RuntimeState, provider_id: &str, template_id: &str) -> bool {
     LOCAL_POLISH_TEMPLATES.contains(&template_id)
@@ -1002,14 +1038,22 @@ fn local_polish_base(
     text: &str,
     active_app_context: &str,
     active_app_name: &str,
+    overrides: SmartOverrides<'_>,
 ) -> crate::providers::local_llm::PolishInput {
     let prefs = crate::application::customization::prefs(state);
     let scene = app_scene_for_state(state, active_app_name);
+    let level = overrides
+        .polish_level
+        .unwrap_or_else(|| polish_level(state, active_app_name));
+    let merged_note = merge_context_note(
+        &crate::application::customization::render_context(&prefs),
+        overrides.context_note,
+    );
     crate::providers::local_llm::PolishInput::new(
         crate::providers::local_llm::scene_tag(scene),
-        polish_level(state, active_app_name).tag(),
+        level.tag(),
         &hotword_texts(&prefs),
-        &crate::application::customization::render_context(&prefs),
+        &merged_note,
         active_app_context,
         text,
     )
@@ -1024,8 +1068,9 @@ fn local_polish_input(
     active_app_context: &str,
     active_app_name: &str,
     intent: Option<&crate::application::assistant::IntentContext>,
+    overrides: SmartOverrides<'_>,
 ) -> crate::providers::local_llm::PolishInput {
-    let input = local_polish_base(state, text, active_app_context, active_app_name);
+    let input = local_polish_base(state, text, active_app_context, active_app_name, overrides);
     if !crate::providers::local_llm::supports_intent(spec) {
         return input;
     }
@@ -1044,22 +1089,34 @@ fn local_polish_input(
 
 /// 训练样本里与本地整理模型输入对应的设置：场景、整理程度、热词与全局上下文。
 /// 与 `local_polish_input` 同源，但不截断，留给生成标准答案的模型自己取舍。
-pub(crate) fn training_sample_settings(state: &RuntimeState, app_name: &str) -> Value {
+pub(crate) fn training_sample_settings(
+    state: &RuntimeState,
+    app_name: &str,
+    overrides: SmartOverrides<'_>,
+) -> Value {
     let prefs = crate::application::customization::prefs(state);
     let scene = app_scene_for_state(state, app_name);
+    let level = overrides
+        .polish_level
+        .unwrap_or_else(|| polish_level(state, app_name));
+    let global_context = merge_context_note(
+        &crate::application::customization::render_context(&prefs),
+        overrides.context_note,
+    );
     json!({
         "scene":scene,
         "sceneTag":crate::providers::local_llm::scene_tag(scene),
-        "polishLevel":match polish_level(state, app_name) {
+        "polishLevel":match level {
             PolishLevel::Light => "light",
             PolishLevel::Medium => "medium",
             PolishLevel::High => "high",
         },
         "hotwords":hotword_texts(&prefs),
-        "globalContext":crate::application::customization::render_context(&prefs),
+        "globalContext":global_context,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_with_local_polish(
     state: &RuntimeState,
     spec: &crate::providers::plugin::LocalModelSpec,
@@ -1068,11 +1125,20 @@ async fn process_with_local_polish(
     active_app_context: &str,
     active_app_name: &str,
     intent: Option<&crate::application::assistant::IntentContext>,
+    overrides: SmartOverrides<'_>,
 ) -> Result<(String, Option<IntentRun>), String> {
     if !LOCAL_POLISH_TEMPLATES.contains(&template_id) {
         return Err("本地听写整理模型只支持内置的润色模板，其他模板请换用大模型".into());
     }
-    let input = local_polish_input(state, spec, text, active_app_context, active_app_name, intent);
+    let input = local_polish_input(
+        state,
+        spec,
+        text,
+        active_app_context,
+        active_app_name,
+        intent,
+        overrides,
+    );
     let started = StdInstant::now();
     // 判成指令时只出标签、没有正文是正常的，交给助手功能执行。
     let result = crate::providers::local_llm::polish(spec, &input)
@@ -1117,6 +1183,7 @@ async fn process_with_local_polish(
 }
 
 /// 模型判成了指令，这次却只能按听写插入（悬浮球、要改选中却没选中）：指定按听写再整理一遍。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn local_polish_as_dictation(
     state: &RuntimeState,
     provider_id: &str,
@@ -1124,10 +1191,19 @@ pub(crate) async fn local_polish_as_dictation(
     active_app_context: &str,
     active_app_name: &str,
     intent: Option<&crate::application::assistant::IntentContext>,
+    overrides: SmartOverrides<'_>,
 ) -> Result<String, String> {
     let spec = local_polish_spec(state, provider_id)?.ok_or("智能处理没有选用本地听写整理模型")?;
-    let input = local_polish_input(state, &spec, text, active_app_context, active_app_name, intent)
-        .forcing(crate::providers::local_llm::Intent::Dictate);
+    let input = local_polish_input(
+        state,
+        &spec,
+        text,
+        active_app_context,
+        active_app_name,
+        intent,
+        overrides,
+    )
+    .forcing(crate::providers::local_llm::Intent::Dictate);
     let polished = crate::providers::local_llm::polish(&spec, &input).await?;
     match polished.text.is_empty() {
         true => Err("本地听写整理模型没有返回内容".into()),
@@ -1209,11 +1285,12 @@ pub(crate) async fn local_edit_selection(
     if selection.chars().count() > crate::providers::local_llm::SELECTION_CHARS {
         return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
     }
-    let input = local_polish_base(state, spoken_text, "", app_name).with_intent(
-        true,
-        selection,
-        crate::application::assistant::intent_target_lang(state),
-    );
+    let input = local_polish_base(state, spoken_text, "", app_name, SmartOverrides::default())
+        .with_intent(
+            true,
+            selection,
+            crate::application::assistant::intent_target_lang(state),
+        );
     let polished = crate::providers::local_llm::polish(spec, &input).await?;
     let text = match polished.intent {
         Intent::Edit | Intent::Translate if !polished.text.is_empty() => polished.text,
@@ -1226,6 +1303,7 @@ pub(crate) async fn local_edit_selection(
 }
 
 /// 边说边用本地模型整理已识别的文字，见 `local_llm::speculate`。选的不是本地模型时什么也不做。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn speculate_local_polish(
     state: &RuntimeState,
     text: &str,
@@ -1234,13 +1312,22 @@ pub(crate) fn speculate_local_polish(
     active_app_name: &str,
     provider_id: &str,
     intent: Option<&crate::application::assistant::IntentContext>,
+    overrides: SmartOverrides<'_>,
 ) {
     if !LOCAL_POLISH_TEMPLATES.contains(&template_id) {
         return;
     }
     if let Ok(Some(spec)) = local_polish_spec(state, provider_id) {
         // 屏幕文字还没识别完时先不带，松手后的正式请求带上它，这一版结果给它当草稿。
-        let input = local_polish_input(state, &spec, text, active_app_context, active_app_name, intent);
+        let input = local_polish_input(
+            state,
+            &spec,
+            text,
+            active_app_context,
+            active_app_name,
+            intent,
+            overrides,
+        );
         crate::providers::local_llm::speculate(spec, input);
     }
 }
@@ -1256,6 +1343,7 @@ pub(crate) async fn process_smart_text(
     provider_id: &str,
     model_override: &str,
     intent: Option<&crate::application::assistant::IntentContext>,
+    overrides: SmartOverrides<'_>,
 ) -> Result<SmartTextRun, String> {
     let mut run = SmartTextRun {
         template_id: template_id.to_string(),
@@ -1284,20 +1372,25 @@ pub(crate) async fn process_smart_text(
             active_app_context,
             active_app_name,
             intent,
+            overrides,
         )
         .await?;
         return Ok(run);
     }
-    let mut prompt = build_smart_prompt(
+    let mut prompt = build_smart_prompt_with_overrides(
         state,
         text,
         template,
         active_app_context,
         active_app_name,
         provider_id,
+        overrides,
     )?;
     if LOCAL_POLISH_TEMPLATES.contains(&template_id) {
-        if let Some(rules) = polish_level(state, active_app_name).rules() {
+        let level = overrides
+            .polish_level
+            .unwrap_or_else(|| polish_level(state, active_app_name));
+        if let Some(rules) = level.rules() {
             prompt.text.push_str("\n\n");
             prompt.text.push_str(rules);
         }
@@ -1331,8 +1424,31 @@ pub(crate) fn build_smart_prompt(
     active_app_name: &str,
     provider_id: &str,
 ) -> Result<SmartPrompt, String> {
+    build_smart_prompt_with_overrides(
+        state,
+        text,
+        template,
+        active_app_context,
+        active_app_name,
+        provider_id,
+        SmartOverrides::default(),
+    )
+}
+
+pub(crate) fn build_smart_prompt_with_overrides(
+    state: &RuntimeState,
+    text: &str,
+    template: &str,
+    active_app_context: &str,
+    active_app_name: &str,
+    provider_id: &str,
+    overrides: SmartOverrides<'_>,
+) -> Result<SmartPrompt, String> {
     let prefs = crate::application::customization::prefs(state);
-    let global_context = crate::application::customization::render_context(&prefs);
+    let global_context = merge_context_note(
+        &crate::application::customization::render_context(&prefs),
+        overrides.context_note,
+    );
     let hotwords = crate::application::customization::hotwords_as_text(&prefs.hotwords);
     let scene = app_scene_for_state(state, active_app_name);
     let mut prompt = render_prompt_with_scene(
@@ -1343,6 +1459,14 @@ pub(crate) fn build_smart_prompt(
         &global_context,
         &hotwords,
     )?;
+    // 自定义模板未引用 {{global_context}} 时，把方案补充背景作为只读数据附在末尾。
+    if !template.contains(GLOBAL_CONTEXT_PLACEHOLDER) {
+        if let Some(note) = overrides.context_note.map(str::trim).filter(|n| !n.is_empty()) {
+            prompt.push_str("\n\n<profile_context>\n");
+            prompt.push_str(note);
+            prompt.push_str("\n</profile_context>");
+        }
+    }
     let learning_context =
         crate::application::learning::build_context(state, text, active_app_name, provider_id);
     let chars_before_learning = prompt.chars().count();
@@ -1362,7 +1486,11 @@ pub(crate) fn build_smart_prompt(
     };
     let built = SmartPrompt {
         hotwords: used(HOTWORDS_PLACEHOLDER, &hotwords),
-        global_context: used(GLOBAL_CONTEXT_PLACEHOLDER, &global_context),
+        global_context: if template.contains(GLOBAL_CONTEXT_PLACEHOLDER) {
+            global_context
+        } else {
+            overrides.context_note.map(str::trim).unwrap_or_default().to_string()
+        },
         active_app_context: used(ACTIVE_APP_CONTEXT_PLACEHOLDER, active_app_context),
         learning_context,
         text: prompt,
@@ -1772,6 +1900,7 @@ pub(crate) async fn preview_smart_text(
         provider_id.as_deref().unwrap_or("default"),
         model.as_deref().unwrap_or_default(),
         None,
+        SmartOverrides::default(),
     )
     .await
     .map(|run| run.output)

@@ -26,6 +26,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "local-models", label: "本地模型", target: { view: "models", section: "local" }, tabLabel: "模型与密钥", section: "下载、启用与卸载", targetText: "本地模型", keywords: "离线 模型包 下载 常驻内存 启用 卸载" },
   { id: "plugins", label: "插件", target: { view: "models", section: "plugins" }, tabLabel: "模型与密钥", section: "安装、启用与卸载", targetText: "插件", keywords: "sayit 安装 扫描 启用 卸载 连接器" },
   { id: "input-device", label: "麦克风", target: { view: "dictation", section: "basics" }, tabLabel: "语音输入", section: "基础", targetText: "麦克风", keywords: "输入设备 录音设备 音频输入" },
+  { id: "dictation-profiles", label: "听写方案", target: { view: "dictation", section: "profiles" }, tabLabel: "语音输入", section: "听写方案", targetText: "听写方案", keywords: "按软件区分 按快捷键区分 方案 预设 私密聊天 原文直出 场景 覆写" },
   { id: "microphone-keepalive", label: "麦克风保活", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "麦克风", targetText: "麦克风保活", keywords: "麦克风 设备 关闭 延迟 秒" },
   { id: "audio-cues", label: "提示音", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "开始与结束提示", targetText: "提示音", keywords: "声音 开始提示音 结束提示音 自定义音效" },
   { id: "autostart", label: "开机自启", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "启动设置", targetText: "开机自启", keywords: "登录系统 自动启动 开机启动" },
@@ -217,7 +218,10 @@ export function useSearchHitHighlight(view: SettingsSearchTarget["view"], sectio
     const firstFrame = window.requestAnimationFrame(() => {
       secondFrame = window.requestAnimationFrame(() => {
         if (cancelled) return;
-        const panel = document.getElementById(panelId);
+        // CrossSlide 重叠过渡期间，退出层（aria-hidden="true"）会短暂保留同 id 旧面板，
+        // 必须取可见的活动面板，避免高亮和聚焦落到正在滑出的旧层上。
+        const panels = Array.from(document.querySelectorAll<HTMLElement>(`[id="${panelId}"]`));
+        const panel = panels.find((el) => !el.closest('[aria-hidden="true"]')) ?? panels[panels.length - 1] ?? null;
         if (!panel) return;
         const targetText = hit.targetText.trim();
         const candidates = Array.from(panel.querySelectorAll<HTMLElement>("h2, h3, label, p, span, button"));

@@ -6,7 +6,7 @@ vi.mock("@/lib/tauri", () => ({
   cmd: (...args: unknown[]) => cmd(...args),
 }));
 vi.mock("@/features/dictation/hotkeys", () => ({
-  pruneShortcutProfileTemplates: vi.fn(async () => undefined),
+  pruneDictationProfileTemplates: vi.fn(async () => undefined),
 }));
 
 const { useDictPrefs } = await import("./useDictPrefs");

@@ -221,6 +221,9 @@ where
         return Err(with_restore_failures(error, failures));
     }
 
+    drop(_operation);
+    let _ = crate::application::plugin_management::sync_resident_models(app, state);
+
     Ok(collect_all_shortcut_bindings(
         &next_dictation,
         &next_subtitle,
@@ -297,10 +300,10 @@ fn apply_binding_update(
         }
         ShortcutTarget::DictationProfile { profile_id } => {
             let profile = dictation
-                .shortcut_profiles
+                .profiles
                 .iter_mut()
                 .find(|profile| profile.id == *profile_id)
-                .ok_or_else(|| "对应的快捷键方案已不存在，请刷新后重试".to_string())?;
+                .ok_or_else(|| "对应的听写方案已不存在，请刷新后重试".to_string())?;
             profile.key_code = binding.key_code;
             profile.ctrl = binding.ctrl;
             profile.shift = binding.shift;
@@ -341,10 +344,10 @@ fn clear_binding(
         ),
         ShortcutTarget::DictationProfile { profile_id } => {
             let profile = dictation
-                .shortcut_profiles
+                .profiles
                 .iter_mut()
                 .find(|profile| profile.id == *profile_id)
-                .ok_or_else(|| "对应的快捷键方案已不存在，请刷新后重试".to_string())?;
+                .ok_or_else(|| "对应的听写方案已不存在，请刷新后重试".to_string())?;
             clear_combo(
                 &mut profile.key_code,
                 &mut profile.ctrl,
@@ -353,7 +356,9 @@ fn clear_binding(
                 &mut profile.meta,
                 &mut profile.caps_lock,
             );
-            profile.enabled = false;
+            if !profile.has_matchers() {
+                profile.enabled = false;
+            }
         }
         ShortcutTarget::Subtitles => clear_combo(
             &mut subtitle.key_code,
@@ -389,9 +394,17 @@ pub(crate) fn validate_shortcut_settings(
     subtitle: &SubtitleShortcutSettings,
     state: &RuntimeState,
 ) -> Result<(), String> {
-    if dictation.shortcut_profiles.len() > MAX_DICTATION_SHORTCUT_PROFILES {
+    if dictation.profiles.len() > MAX_DICTATION_PROFILES {
+        return Err(format!("听写方案不能超过 {MAX_DICTATION_PROFILES} 条"));
+    }
+    let shortcut_bound_count = dictation
+        .profiles
+        .iter()
+        .filter(|profile| profile.has_shortcut())
+        .count();
+    if shortcut_bound_count > MAX_DICTATION_SHORTCUT_PROFILES {
         return Err(format!(
-            "快捷键方案不能超过 {MAX_DICTATION_SHORTCUT_PROFILES} 条"
+            "绑定快捷键的听写方案不能超过 {MAX_DICTATION_SHORTCUT_PROFILES} 条"
         ));
     }
     let known_templates = state
@@ -422,16 +435,26 @@ pub(crate) fn validate_shortcut_settings(
         );
     }
 
-    for profile in &dictation.shortcut_profiles {
+    for profile in &dictation.profiles {
         if profile.id.is_empty() || !ids.insert(profile.id.clone()) {
-            return Err("快捷键方案 ID 不能为空且不能重复".to_string());
+            return Err("听写方案 ID 不能为空且不能重复".to_string());
         }
         if profile.name.is_empty() {
-            return Err("快捷键方案名称不能为空".to_string());
+            return Err("听写方案名称不能为空".to_string());
         }
         if profile.name.chars().count() > 80 {
             return Err(format!(
-                "快捷键方案「{}」名称不能超过 80 个字符",
+                "听写方案「{}」名称不能超过 80 个字符",
+                profile.name
+            ));
+        }
+        if profile
+            .context_note
+            .as_deref()
+            .is_some_and(|note| note.chars().count() > MAX_PROFILE_CONTEXT_NOTE_CHARS)
+        {
+            return Err(format!(
+                "听写方案「{}」的补充背景说明不能超过 {MAX_PROFILE_CONTEXT_NOTE_CHARS} 个字符",
                 profile.name
             ));
         }
@@ -440,34 +463,31 @@ pub(crate) fn validate_shortcut_settings(
             .is_some_and(|value| value > 10_000)
         {
             return Err(format!(
-                "快捷键方案「{}」的智能处理最少字符数不能超过 10000",
+                "听写方案「{}」的智能处理最少字符数不能超过 10000",
                 profile.name
             ));
         }
         if let Some(template_id) = &profile.smart_template_id {
             if !known_templates.contains(template_id) {
                 return Err(format!(
-                    "快捷键方案「{}」引用的智能模板不存在",
+                    "听写方案「{}」引用的智能模板不存在",
                     profile.name
                 ));
             }
         }
-        if profile.key_code.is_empty() {
-            if profile.enabled {
-                return Err(format!("快捷键方案「{}」尚未设置快捷键", profile.name));
-            }
+        if !profile.has_shortcut() {
             continue;
         }
         let vk = hotkey::code_to_vk(&profile.key_code)
-            .ok_or_else(|| format!("快捷键方案「{}」使用了不支持的按键", profile.name))?;
+            .ok_or_else(|| format!("听写方案「{}」使用了不支持的按键", profile.name))?;
         let mods = profile.mods();
-        validate_reserved_shortcut(vk, mods, &format!("快捷键方案「{}」", profile.name))?;
+        validate_reserved_shortcut(vk, mods, &format!("听写方案「{}」", profile.name))?;
         if let Some(existing) = shortcuts.insert(
             (vk, mods, profile.press_hold_mode()),
             format!("语音输入 · {}", profile.name),
         ) {
             return Err(format!(
-                "{SHORTCUT_CONFLICT_PREFIX}快捷键方案「{}」与“{existing}”使用了相同快捷键和触发方式「{}」，不能重复设置。",
+                "{SHORTCUT_CONFLICT_PREFIX}听写方案「{}」与“{existing}”使用了相同快捷键和触发方式「{}」，不能重复设置。",
                 profile.name,
                 shortcut_trigger_label(profile.press_hold_mode()),
             ));
@@ -562,9 +582,9 @@ fn collect_shortcut_bindings(
     });
     items.extend(
         dictation
-            .shortcut_profiles
+            .profiles
             .iter()
-            .filter(|profile| !profile.key_code.trim().is_empty())
+            .filter(|profile| profile.has_shortcut())
             .map(|profile| ShortcutBindingItem {
                 target: ShortcutTarget::DictationProfile {
                     profile_id: profile.id.clone(),
@@ -688,9 +708,9 @@ fn validate_assistant_shortcuts(
         }
     }
     for profile in dictation
-        .shortcut_profiles
+        .profiles
         .iter()
-        .filter(|profile| profile.enabled && !profile.key_code.trim().is_empty())
+        .filter(|profile| profile.has_shortcut())
     {
         if let Some(vk) = hotkey::code_to_vk(&profile.key_code) {
             used.insert((vk, profile.mods()), format!("语音输入 · {}", profile.name));
@@ -780,13 +800,13 @@ where
     Ok(collect_all_shortcut_bindings(&dictation, &subtitle, &next))
 }
 
-fn processing_mode_label(mode: ShortcutProcessingMode) -> &'static str {
+fn processing_mode_label(mode: ProfileProcessingMode) -> &'static str {
     match mode {
-        ShortcutProcessingMode::FollowScene => "跟随场景",
-        ShortcutProcessingMode::Raw => "原文输出",
-        ShortcutProcessingMode::LocalOnly => "仅本地处理",
-        ShortcutProcessingMode::SmartOnly => "仅智能处理",
-        ShortcutProcessingMode::SmartAndLocal => "智能处理后再本地处理",
+        ProfileProcessingMode::Inherit => "跟随全局",
+        ProfileProcessingMode::Raw => "原文输出",
+        ProfileProcessingMode::LocalOnly => "仅本地规则",
+        ProfileProcessingMode::SmartOnly => "仅智能处理",
+        ProfileProcessingMode::SmartAndLocal => "智能 + 本地规则",
     }
 }
 
@@ -798,22 +818,17 @@ mod tests {
         id: &str,
         key_code: &str,
         trigger_mode: ShortcutTriggerMode,
-    ) -> DictationShortcutProfile {
-        DictationShortcutProfile {
+    ) -> DictationProfile {
+        DictationProfile {
             id: id.into(),
             name: id.into(),
             enabled: true,
             key_code: key_code.into(),
-            ctrl: true,
-            shift: false,
-            alt: false,
-            meta: false,
-            caps_lock: false,
-            processing_mode: ShortcutProcessingMode::SmartOnly,
+            ctrl: !key_code.is_empty(),
+            processing_mode: ProfileProcessingMode::SmartOnly,
             trigger_mode,
-            smart_template_id: None,
             smart_processing_min_chars: Some(0),
-            inject_method: None,
+            ..Default::default()
         }
     }
 
@@ -825,8 +840,7 @@ mod tests {
         };
         let mut bound = profile("bound", "F9", ShortcutTriggerMode::Toggle);
         bound.enabled = false;
-        dictation.shortcut_profiles =
-            vec![bound, profile("empty", "", ShortcutTriggerMode::Toggle)];
+        dictation.profiles = vec![bound, profile("empty", "", ShortcutTriggerMode::Toggle)];
         let items = collect_shortcut_bindings(&dictation, &SubtitleShortcutSettings::default());
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].target, ShortcutTarget::DictationMain);
@@ -844,12 +858,17 @@ mod tests {
     }
 
     #[test]
-    fn clearing_profile_keeps_business_fields_and_disables_it() {
+    fn clearing_shortcut_only_profile_disables_it_while_app_profile_stays_enabled() {
+        let mut app_and_shortcut = profile("both", "F10", ShortcutTriggerMode::Toggle);
+        app_and_shortcut.matchers = vec!["Weixin.exe".into()];
         let mut dictation = DictationSettings {
-            shortcut_profiles: vec![profile("smart", "F9", ShortcutTriggerMode::PressHold)],
+            profiles: vec![
+                profile("smart", "F9", ShortcutTriggerMode::PressHold),
+                app_and_shortcut,
+            ],
             ..Default::default()
         };
-        let before = dictation.shortcut_profiles[0].processing_mode;
+        let before = dictation.profiles[0].processing_mode;
         clear_binding(
             &mut dictation,
             &mut SubtitleShortcutSettings::default(),
@@ -858,11 +877,22 @@ mod tests {
             },
         )
         .unwrap();
-        let profile = &dictation.shortcut_profiles[0];
-        assert!(profile.key_code.is_empty());
-        assert!(!profile.enabled);
-        assert_eq!(profile.processing_mode, before);
-        assert_eq!(profile.trigger_mode, ShortcutTriggerMode::PressHold);
+        let cleared = &dictation.profiles[0];
+        assert!(cleared.key_code.is_empty());
+        assert!(!cleared.enabled);
+        assert_eq!(cleared.processing_mode, before);
+        assert_eq!(cleared.trigger_mode, ShortcutTriggerMode::PressHold);
+
+        clear_binding(
+            &mut dictation,
+            &mut SubtitleShortcutSettings::default(),
+            &ShortcutTarget::DictationProfile {
+                profile_id: "both".into(),
+            },
+        )
+        .unwrap();
+        assert!(dictation.profiles[1].key_code.is_empty());
+        assert!(dictation.profiles[1].enabled);
     }
 
     #[test]
@@ -871,7 +901,7 @@ mod tests {
             let state = RuntimeState::default();
             let dictation = DictationSettings {
                 key_code: String::new(),
-                shortcut_profiles: vec![profile("profile", "F9", mode)],
+                profiles: vec![profile("profile", "F9", mode)],
                 ..Default::default()
             };
             let subtitle = SubtitleShortcutSettings {
@@ -893,7 +923,7 @@ mod tests {
         let dictation = DictationSettings {
             key_code: "F9".into(),
             ctrl: true,
-            shortcut_profiles: vec![profile("智能方案", "F9", ShortcutTriggerMode::Toggle)],
+            profiles: vec![profile("智能方案", "F9", ShortcutTriggerMode::Toggle)],
             ..Default::default()
         };
         let error =
@@ -909,7 +939,7 @@ mod tests {
         let state = RuntimeState::default();
         let dictation = DictationSettings {
             key_code: String::new(),
-            shortcut_profiles: vec![
+            profiles: vec![
                 profile("toggle", "F9", ShortcutTriggerMode::Toggle),
                 profile("hold", "F9", ShortcutTriggerMode::PressHold),
             ],
@@ -941,7 +971,7 @@ mod tests {
         item.enabled = false;
         let mut dictation = DictationSettings {
             key_code: String::new(),
-            shortcut_profiles: vec![item],
+            profiles: vec![item],
             ..Default::default()
         };
         apply_binding_update(
@@ -961,7 +991,7 @@ mod tests {
             },
         )
         .unwrap();
-        let updated = &dictation.shortcut_profiles[0];
+        let updated = &dictation.profiles[0];
         assert!(!updated.enabled);
         assert_eq!(updated.key_code, "F10");
         assert_eq!(updated.trigger_mode, ShortcutTriggerMode::PressHold);

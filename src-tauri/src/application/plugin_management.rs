@@ -146,6 +146,19 @@ pub(crate) fn sync_resident_models(
         });
         (in_use, smart_provider)
     };
+    // 启用的听写方案指定的本地识别模型也算在用（只有开了常驻开关的模型包才会被预载）。
+    if let Ok(dictation) = state.dictation.lock() {
+        for profile in dictation.profiles.iter().filter(|profile| profile.enabled) {
+            if let Some(asr) = profile
+                .asr_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                models_in_use.insert(asr.to_string());
+            }
+        }
+    }
     let registry = state
         .plugin_registry
         .lock()

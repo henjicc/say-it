@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { DictationShortcutProfile, ShortcutCombo } from "@/features/dictation/hotkeys";
+import type { DictationProfile, ShortcutCombo } from "@/features/dictation/hotkeys";
 
 type Tone = "" | "ok" | "err";
 
@@ -43,7 +43,7 @@ interface DictationState {
   recording: boolean;
   shortcutLabel: string;
   shortcut: ShortcutCombo;
-  shortcutProfiles: DictationShortcutProfile[];
+  profiles: DictationProfile[];
   injectMethod: "paste" | "type";
   pressHoldMode: boolean;
   activeAppContext?: ActiveAppContextSummary;
@@ -59,7 +59,7 @@ export const useDictationStore = create<DictationState>(() => ({
   recording: false,
   shortcutLabel: "Caps Lock",
   shortcut: { keyCode: "CapsLock", ctrl: false, shift: false, alt: false, meta: false, capsLock: false },
-  shortcutProfiles: [],
+  profiles: [],
   injectMethod: "paste",
   pressHoldMode: false,
   activeAppContext: undefined,

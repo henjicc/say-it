@@ -88,6 +88,8 @@ export function SubtitlesPage() {
     <MasterDetail
       wide={fileNode}
       title="字幕"
+      activeKey={node}
+      keyOrder={items.map((item) => item.key)}
       list={<NodeList ariaLabel="字幕设置" items={items} active={node} onSelect={setNode} />}
     >
       <InspectorHeader

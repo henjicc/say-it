@@ -454,7 +454,13 @@ export function DeveloperPage() {
   );
 
   return (
-    <MasterDetail wide title="开发者" list={<NodeList ariaLabel="开发者工具" items={items} active={active} onSelect={setActive} />}>
+    <MasterDetail
+      wide
+      title="开发者"
+      activeKey={active}
+      keyOrder={items.map((item) => item.key)}
+      list={<NodeList ariaLabel="开发者工具" items={items} active={active} onSelect={setActive} />}
+    >
       <InspectorHeader title={activeItem?.label ?? ""} right={runPicker} />
       {error && <p role="alert" className="-mt-2 mb-4 text-xs text-[var(--color-err)]">{error}</p>}
       {active === COLLECT && <CollectPanel />}

@@ -701,6 +701,14 @@ fn load_normalized_persisted_data(
     migrate_persisted_data(&mut data);
     migrate_credentials_and_ids(source, &mut data, store)?;
     crate::application::settings::migrate_loaded_settings(&mut data.app_settings);
+    for profile in &mut data.dictation.profiles {
+        if let Some(model) = profile.asr_model.as_deref() {
+            let next = crate::providers::registry::current_asr_model_id(model);
+            if next != model {
+                profile.asr_model = Some(next.to_string());
+            }
+        }
+    }
     data.providers = normalize_settings(data.providers);
     crate::application::dictation::repair_empty_asr_model(&mut data.app_settings.dictation_prefs);
     crate::application::customization::migrate_legacy_provider_hotwords(

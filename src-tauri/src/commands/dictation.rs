@@ -26,19 +26,37 @@ pub(crate) fn set_dictation_settings(
 ) -> Result<(), String> {
     settings.inject_method = normalize_inject_method(Some(&settings.inject_method))
         .unwrap_or_else(|| "paste".to_string());
-    for profile in &mut settings.shortcut_profiles {
+    for profile in &mut settings.profiles {
         profile.id = profile.id.trim().to_string();
         profile.name = profile.name.trim().to_string();
         profile.key_code = profile.key_code.trim().to_string();
-        profile.smart_template_id = profile
-            .smart_template_id
-            .take()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+        let mut seen_matchers = std::collections::HashSet::new();
+        profile.matchers = profile
+            .matchers
+            .drain(..)
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty() && seen_matchers.insert(item.to_lowercase()))
+            .collect();
+        profile.asr_model = normalize_optional_text(profile.asr_model.take());
+        profile.smart_llm_provider_id =
+            normalize_optional_text(profile.smart_llm_provider_id.take());
+        profile.smart_llm_model = if profile.smart_llm_provider_id.is_some() {
+            normalize_optional_text(profile.smart_llm_model.take())
+        } else {
+            None
+        };
+        profile.context_note = normalize_optional_text(profile.context_note.take());
+        profile.smart_template_id = normalize_optional_text(profile.smart_template_id.take());
         profile.inject_method = normalize_inject_method(profile.inject_method.as_deref());
     }
 
     crate::commands::shortcuts::replace_dictation_settings(&app, &state, settings)
+}
+
+fn normalize_optional_text(value: Option<String>) -> Option<String> {
+    value
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
 }
 
 fn normalize_inject_method(value: Option<&str>) -> Option<String> {
@@ -342,22 +360,14 @@ fn send_paste_shortcut() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn profile(id: &str, name: &str, key_code: &str) -> DictationShortcutProfile {
-        DictationShortcutProfile {
+    fn profile(id: &str, name: &str, key_code: &str) -> DictationProfile {
+        DictationProfile {
             id: id.into(),
             name: name.into(),
             enabled: true,
             key_code: key_code.into(),
-            ctrl: true,
-            shift: false,
-            alt: false,
-            meta: false,
-            caps_lock: false,
-            processing_mode: ShortcutProcessingMode::FollowScene,
-            trigger_mode: ShortcutTriggerMode::Toggle,
-            smart_template_id: None,
-            smart_processing_min_chars: None,
-            inject_method: None,
+            ctrl: !key_code.is_empty(),
+            ..Default::default()
         }
     }
 
@@ -367,7 +377,7 @@ mod tests {
         let settings = DictationSettings {
             key_code: "F9".into(),
             ctrl: true,
-            shortcut_profiles: vec![profile("one", "方案一", "F9")],
+            profiles: vec![profile("one", "方案一", "F9")],
             ..Default::default()
         };
         let error = validate_dictation_settings(&settings, &state).unwrap_err();
@@ -383,7 +393,7 @@ mod tests {
             key_code: "F9".into(),
             ctrl: true,
             press_hold_mode: false,
-            shortcut_profiles: vec![hold],
+            profiles: vec![hold],
             ..Default::default()
         };
         assert!(validate_dictation_settings(&settings, &state).is_ok());
@@ -398,7 +408,7 @@ mod tests {
         second.trigger_mode = ShortcutTriggerMode::PressHold;
         let settings = DictationSettings {
             key_code: String::new(),
-            shortcut_profiles: vec![first, second],
+            profiles: vec![first, second],
             ..Default::default()
         };
         assert!(validate_dictation_settings(&settings, &state)
@@ -407,32 +417,27 @@ mod tests {
     }
 
     #[test]
-    fn enabled_profile_requires_a_key_but_disabled_draft_does_not() {
+    fn app_only_profile_without_shortcut_is_valid_when_enabled() {
         let state = RuntimeState::default();
-        let mut draft = profile("draft", "草稿", "");
-        draft.enabled = false;
+        let mut app_profile = profile("chat", "私密聊天", "");
+        app_profile.matchers = vec!["Weixin.exe".into()];
         let settings = DictationSettings {
-            shortcut_profiles: vec![draft.clone()],
+            profiles: vec![app_profile],
             ..Default::default()
         };
         assert!(validate_dictation_settings(&settings, &state).is_ok());
-
-        draft.enabled = true;
-        let settings = DictationSettings {
-            shortcut_profiles: vec![draft],
-            ..Default::default()
-        };
-        assert!(validate_dictation_settings(&settings, &state)
-            .unwrap_err()
-            .contains("尚未设置快捷键"));
     }
 
     #[test]
     fn shortcut_profile_limits_and_ids_are_validated() {
         let state = RuntimeState::default();
+        let keys = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9"];
         let mut settings = DictationSettings {
-            shortcut_profiles: (0..=MAX_DICTATION_SHORTCUT_PROFILES)
-                .map(|index| profile(&format!("id-{index}"), &format!("方案{index}"), "F9"))
+            key_code: String::new(),
+            profiles: keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| profile(&format!("id-{index}"), &format!("方案{index}"), key))
                 .collect(),
             ..Default::default()
         };
@@ -440,7 +445,7 @@ mod tests {
             .unwrap_err()
             .contains("不能超过"));
 
-        settings.shortcut_profiles = vec![
+        settings.profiles = vec![
             profile("same", "方案一", "F9"),
             profile("same", "方案二", "F10"),
         ];

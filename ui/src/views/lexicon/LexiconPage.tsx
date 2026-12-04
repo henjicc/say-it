@@ -15,7 +15,12 @@ export function LexiconPage() {
   const setSection = useUiStore((s) => s.setLexiconSection);
 
   return (
-    <MasterDetail title="词库" list={<NodeList ariaLabel="词库分类" items={ITEMS} active={section} onSelect={setSection} />}>
+    <MasterDetail
+      title="词库"
+      activeKey={section}
+      keyOrder={ITEMS.map((item) => item.key)}
+      list={<NodeList ariaLabel="词库分类" items={ITEMS} active={section} onSelect={setSection} />}
+    >
       {section === "hotwords" ? <HotwordsTab /> : <ContextTab />}
     </MasterDetail>
   );

@@ -15,7 +15,7 @@ use crate::desktop::{
 use crate::prelude::*;
 use crate::providers::alibabacloud::TranscriptionParams;
 use crate::state::{
-    DictationShortcutProfile, RawAudioReceiver, RuntimeState, ShortcutProcessingMode,
+    DictationProfile, ProfileProcessingMode, RawAudioReceiver, RuntimeState,
 };
 use fancy_regex::{Captures, RegexBuilder};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,7 +31,6 @@ const MODEL_LOAD_WAIT: Duration = Duration::from_secs(60);
 const INTENT_CONTEXT_WAIT: Duration = Duration::from_secs(2);
 const CLIPBOARD_FALLBACK_NOTICE_MS: u64 = 3_200;
 const MAX_SMART_TEMPLATES: usize = 50;
-const MAX_APP_PROFILES: usize = 100;
 const MAX_SMART_PROCESSING_MIN_CHARS: u32 = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -155,50 +154,7 @@ struct SmartTemplate {
     prompt: String,
 }
 
-/// 按软件覆盖后处理配置。覆盖字段使用 `None` 表示继承全局，
-/// 只有显式配置过的项才覆盖，否则新建一条规则会把没配的项静默关掉。
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct AppProfile {
-    id: String,
-    name: String,
-    /// 匹配的进程名，如 `Code.exe`；大小写不敏感，语义与上下文黑名单一致。
-    matchers: Vec<String>,
-    enabled: bool,
-    local_rules_enabled: Option<bool>,
-    smart_processing_enabled: Option<bool>,
-    /// `None` 跟随全局，`0` 每次听写，正数表示达到该字符数才处理。
-    smart_processing_min_chars: Option<u32>,
-    smart_template_id: Option<String>,
-}
-
-impl Default for AppProfile {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            matchers: vec![],
-            enabled: true,
-            local_rules_enabled: None,
-            smart_processing_enabled: None,
-            smart_processing_min_chars: None,
-            smart_template_id: None,
-        }
-    }
-}
-
-impl AppProfile {
-    fn matches(&self, identity: &crate::active_app_context::AppIdentity) -> bool {
-        let process_name = identity.process_name.to_lowercase();
-        let app_name = identity.app_name.to_lowercase();
-        self.matchers.iter().any(|matcher| {
-            let matcher = matcher.trim().to_lowercase();
-            !matcher.is_empty() && (matcher == process_name || matcher == app_name)
-        })
-    }
-}
-
-/// 应用规则解析后实际生效的后处理配置。
+/// 听写方案解析后实际生效的全链路会话配置。
 #[derive(Clone, Debug)]
 struct EffectivePostProcessing {
     local_rules_enabled: bool,
@@ -206,10 +162,71 @@ struct EffectivePostProcessing {
     /// `0` 表示每次听写，正数表示达到该字符数才处理。
     smart_processing_min_chars: u32,
     smart_template_id: String,
-    /// 命中的规则名，仅用于调试日志。
+    polish_level: Option<crate::application::smart_text::PolishLevel>,
+    context_note: Option<String>,
+    active_app_context_enabled: bool,
+    /// 方案显式要求开启读屏时，覆盖普通软件黑名单（仍遵守系统级敏感密码框保护）。
+    force_allow_blocked_context: bool,
+    active_app_context_redaction_enabled: bool,
+    auto_intent_enabled: bool,
+    /// 命中的方案名，仅用于调试日志与追踪。
     matched_profile: Option<String>,
-    /// 启动本次听写的快捷键方案名，仅用于调试日志。
-    matched_shortcut_profile: Option<String>,
+    /// 是否由专属快捷键直接触发。
+    matched_via_shortcut: bool,
+}
+
+impl EffectivePostProcessing {
+    fn smart_overrides(&self) -> crate::application::smart_text::SmartOverrides<'_> {
+        crate::application::smart_text::SmartOverrides {
+            polish_level: self.polish_level,
+            context_note: self.context_note.as_deref(),
+        }
+    }
+}
+
+/// 按「专属快捷键 > 前台软件匹配（自上而下）> 全局默认」解析本次会话命中的听写方案。
+/// 当传入的快捷键方案 ID 已不存在或已停用时返回 `Err(())`，提示调用方忽略失效热键信号。
+fn select_dictation_profile<'a>(
+    profiles: &'a [DictationProfile],
+    shortcut_profile_id: Option<&str>,
+    identity: Option<&crate::active_app_context::AppIdentity>,
+) -> Result<Option<(&'a DictationProfile, bool)>, ()> {
+    if let Some(profile_id) = shortcut_profile_id {
+        let profile = profiles
+            .iter()
+            .find(|profile| profile.enabled && profile.id == profile_id)
+            .ok_or(())?;
+        return Ok(Some((profile, true)));
+    }
+    let Some(identity) = identity else {
+        return Ok(None);
+    };
+    Ok(profiles
+        .iter()
+        .find(|profile| profile.enabled && profile.matches_app(identity))
+        .map(|profile| (profile, false)))
+}
+
+/// 将命中方案的模型覆写冻结进会话级配置副本。
+fn apply_profile_model_overrides(prefs: &mut DictationPrefs, profile: Option<&DictationProfile>) {
+    let Some(profile) = profile else { return };
+    if let Some(asr) = profile.asr_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        prefs.asr_model = asr.to_string();
+    }
+    if let Some(provider_id) = profile
+        .smart_llm_provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prefs.smart_llm_provider_id = provider_id.to_string();
+        prefs.smart_llm_model = profile
+            .smart_llm_model
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+    }
 }
 fn default_flags() -> String {
     "g".into()
@@ -240,7 +257,6 @@ struct DictationPrefs {
     active_app_context_ocr_model: String,
     active_app_context_ocr_approved_providers: Vec<String>,
     active_app_context_blocked_apps: Vec<String>,
-    app_profiles: Vec<AppProfile>,
     mic_device_id: String,
     dictation_silence_disconnect_enabled: bool,
     dictation_silence_disconnect_ms: u64,
@@ -277,7 +293,6 @@ impl Default for DictationPrefs {
             active_app_context_ocr_model: String::new(),
             active_app_context_ocr_approved_providers: vec![],
             active_app_context_blocked_apps: vec![],
-            app_profiles: vec![],
             mic_device_id: String::new(),
             dictation_silence_disconnect_enabled: true,
             dictation_silence_disconnect_ms: 5_000,
@@ -290,88 +305,82 @@ impl Default for DictationPrefs {
 }
 
 impl DictationPrefs {
-    /// 解析当前前台软件生效的后处理配置。平台不支持、或没有命中启用的规则时，
-    /// 返回全局配置——所有失败路径都回落到「和现在一样」。
-    fn resolve_post_processing(
+    /// 结合命中的听写方案解析本次会话实际生效的配置；未命中方案时全部沿用全局设置。
+    fn resolve_effective(
         &self,
-        identity: Option<&crate::active_app_context::AppIdentity>,
+        matched: Option<(&DictationProfile, bool)>,
     ) -> EffectivePostProcessing {
-        let global = EffectivePostProcessing {
+        let mut effective = EffectivePostProcessing {
             local_rules_enabled: self.local_rules_enabled,
             smart_processing_enabled: self.smart_processing_enabled,
             smart_processing_min_chars: self.smart_processing_min_chars,
             smart_template_id: self.smart_template_id.clone(),
+            polish_level: None,
+            context_note: None,
+            active_app_context_enabled: self.active_app_context_enabled,
+            force_allow_blocked_context: false,
+            active_app_context_redaction_enabled: self.active_app_context_redaction_enabled,
+            auto_intent_enabled: self.smart_auto_intent,
             matched_profile: None,
-            matched_shortcut_profile: None,
+            matched_via_shortcut: false,
         };
-        let Some(identity) = identity else {
-            return global;
+        let Some((profile, via_shortcut)) = matched else {
+            return effective;
         };
-        // 顺序即优先级：取第一条命中的启用规则。
-        let Some(profile) = self
-            .app_profiles
-            .iter()
-            .find(|profile| profile.enabled && profile.matches(identity))
-        else {
-            return global;
-        };
-        let smart_processing_enabled = profile
-            .smart_processing_enabled
-            .unwrap_or(global.smart_processing_enabled);
-        EffectivePostProcessing {
-            local_rules_enabled: profile
-                .local_rules_enabled
-                .unwrap_or(global.local_rules_enabled),
-            smart_processing_enabled,
-            smart_processing_min_chars: profile
-                .smart_processing_min_chars
-                .unwrap_or(global.smart_processing_min_chars),
-            // 模板只在智能处理开启时有意义；规则没指定模板就沿用全局选择。
-            smart_template_id: profile
-                .smart_template_id
-                .clone()
-                .filter(|id| !id.is_empty())
-                .unwrap_or(global.smart_template_id),
-            matched_profile: Some(profile.name.clone()),
-            matched_shortcut_profile: None,
-        }
-    }
-}
-
-impl EffectivePostProcessing {
-    fn apply_shortcut_profile(mut self, profile: Option<&DictationShortcutProfile>) -> Self {
-        let Some(profile) = profile else { return self };
         match profile.processing_mode {
-            ShortcutProcessingMode::FollowScene => {}
-            ShortcutProcessingMode::Raw => {
-                self.local_rules_enabled = false;
-                self.smart_processing_enabled = false;
+            ProfileProcessingMode::Inherit => {}
+            ProfileProcessingMode::Raw => {
+                effective.local_rules_enabled = false;
+                effective.smart_processing_enabled = false;
             }
-            ShortcutProcessingMode::LocalOnly => {
-                self.local_rules_enabled = true;
-                self.smart_processing_enabled = false;
+            ProfileProcessingMode::LocalOnly => {
+                effective.local_rules_enabled = true;
+                effective.smart_processing_enabled = false;
             }
-            ShortcutProcessingMode::SmartOnly => {
-                self.local_rules_enabled = false;
-                self.smart_processing_enabled = true;
+            ProfileProcessingMode::SmartOnly => {
+                effective.local_rules_enabled = false;
+                effective.smart_processing_enabled = true;
             }
-            ShortcutProcessingMode::SmartAndLocal => {
-                self.local_rules_enabled = true;
-                self.smart_processing_enabled = true;
+            ProfileProcessingMode::SmartAndLocal => {
+                effective.local_rules_enabled = true;
+                effective.smart_processing_enabled = true;
             }
         }
         if let Some(min_chars) = profile.smart_processing_min_chars {
-            self.smart_processing_min_chars = min_chars;
+            effective.smart_processing_min_chars = min_chars;
         }
         if let Some(template_id) = profile
             .smart_template_id
-            .as_ref()
-            .filter(|template_id| !template_id.trim().is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
         {
-            self.smart_template_id = template_id.clone();
+            effective.smart_template_id = template_id.to_string();
         }
-        self.matched_shortcut_profile = Some(profile.name.clone());
-        self
+        if let Some(level) = profile.polish_level {
+            effective.polish_level = Some(level.into());
+        }
+        if let Some(note) = profile
+            .context_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+        {
+            effective.context_note = Some(note.to_string());
+        }
+        if let Some(enabled) = profile.active_app_context_enabled {
+            effective.active_app_context_enabled = enabled;
+            effective.force_allow_blocked_context = enabled;
+        }
+        if let Some(redaction) = profile.active_app_context_redaction_enabled {
+            effective.active_app_context_redaction_enabled = redaction;
+        }
+        if let Some(auto_intent) = profile.auto_intent_enabled {
+            effective.auto_intent_enabled = auto_intent;
+        }
+        effective.matched_profile = Some(profile.name.clone());
+        effective.matched_via_shortcut = via_shortcut;
+        effective
     }
 }
 
@@ -398,7 +407,7 @@ fn should_defer_active_app_context_ocr(effective: &EffectivePostProcessing, ocr_
 
 fn resolve_inject_method(
     global_method: &str,
-    profile: Option<&DictationShortcutProfile>,
+    profile: Option<&DictationProfile>,
 ) -> String {
     profile
         .and_then(|profile| profile.inject_method.as_deref())
@@ -1113,6 +1122,31 @@ async fn start_session(
         .clone();
     let mut prefs: DictationPrefs =
         serde_json::from_value(prefs_value).map_err(|e| format!("语音输入配置无效：{e}"))?;
+    let dictation_settings = state
+        .dictation
+        .lock()
+        .map_err(|_| "听写快捷键配置锁失败")?
+        .clone();
+    // 先解析前台软件与命中听写方案，再冻结模型与后处理配置，避免后续静音断流/读屏/预热读到未覆写的值。
+    let app_identity = activation_target.and_then(crate::active_app_context::app_identity);
+    let matched_profile = if assistant_request.is_some() {
+        None
+    } else {
+        match select_dictation_profile(
+            &dictation_settings.profiles,
+            shortcut_profile_id.as_deref(),
+            app_identity.as_ref(),
+        ) {
+            Ok(matched) => matched,
+            Err(()) => {
+                if let Some(profile_id) = shortcut_profile_id.as_deref() {
+                    dlog!("[dictation] 忽略已失效的听写方案快捷键信号：{profile_id}");
+                }
+                return Ok(());
+            }
+        }
+    };
+    apply_profile_model_overrides(&mut prefs, matched_profile.map(|(profile, _)| profile));
     if prefs.asr_model.trim().is_empty() {
         prefs.asr_model = crate::providers::registry::default_realtime_model().into();
         dlog!("[dictation] 检测到空的听写模型配置，已回退到默认实时模型");
@@ -1125,25 +1159,10 @@ async fn start_session(
     }
     validate_rules(&prefs)?;
     validate_smart_processing(&prefs)?;
-    let dictation_settings = state
-        .dictation
-        .lock()
-        .map_err(|_| "听写快捷键配置锁失败")?
-        .clone();
-    let shortcut_profile = if let Some(profile_id) = shortcut_profile_id.as_deref() {
-        let profile = dictation_settings
-            .shortcut_profiles
-            .iter()
-            .find(|profile| profile.enabled && profile.id == profile_id);
-        if profile.is_none() {
-            dlog!("[dictation] 忽略已失效的快捷键方案信号：{profile_id}");
-            return Ok(());
-        }
-        profile
-    } else {
-        None
-    };
-    let inject_method = resolve_inject_method(&dictation_settings.inject_method, shortcut_profile);
+    let inject_method = resolve_inject_method(
+        &dictation_settings.inject_method,
+        matched_profile.map(|(profile, _)| profile),
+    );
     let epoch = state
         .dictation_runtime
         .epochs
@@ -1161,25 +1180,22 @@ async fn start_session(
             "targetCaptured": activation_target.is_some(),
         }),
     );
-    // 先解析前台软件并定下生效配置，再决定是否捕获上下文正文：应用规则可能把智能
-    // 处理切到含 {{active_app_context}} 的模板，顺序反了就拿不到上下文。
-    let app_identity = activation_target.and_then(crate::active_app_context::app_identity);
-    let effective = prefs
-        .resolve_post_processing(app_identity.as_ref())
-        .apply_shortcut_profile(shortcut_profile);
+    let effective = prefs.resolve_effective(matched_profile);
     validate_effective_post_processing(&prefs, &effective)?;
     if let Some(identity) = &app_identity {
         crate::development_debug_log(
             "dictation",
             format_args!(
-                "前台软件={}（{}），命中软件规则={}，快捷键方案={}，本地处理={}，智能处理={}，最少字符数={}，模板={}，注入方式={}",
+                "前台软件={}（{}），命中方案={}（{}），ASR={}，LLM={}/{}，读屏={}，脱敏={}，本地处理={}，智能处理={}，最少字符数={}，模板={}，注入方式={}",
                 identity.app_name,
                 identity.process_name,
-                effective.matched_profile.as_deref().unwrap_or("全局配置"),
-                effective
-                    .matched_shortcut_profile
-                    .as_deref()
-                    .unwrap_or("主快捷键/手动启动"),
+                effective.matched_profile.as_deref().unwrap_or("全局默认"),
+                if effective.matched_via_shortcut { "专属快捷键" } else { "前台软件/主快捷键" },
+                prefs.asr_model,
+                prefs.smart_llm_provider_id,
+                prefs.smart_llm_model,
+                effective.active_app_context_enabled,
+                effective.active_app_context_redaction_enabled,
                 effective.local_rules_enabled,
                 effective.smart_processing_enabled,
                 effective.smart_processing_min_chars,
@@ -1191,22 +1207,32 @@ async fn start_session(
     let effective_smart_prewarm = effective.smart_processing_enabled && assistant_request.is_none();
     // 软件上下文（截图、OCR）等录音启动之后再开始，见下方 trace.recordingReady 之后。
     // Windows 上语音问答也带上说话时屏幕上的内容和动态上下文，「这里」「这个」才有着落。
-    let needs_context = prefs.active_app_context_enabled && match &assistant_request {
+    let needs_context = match &assistant_request {
         None => {
-            effective.smart_processing_enabled
-                && prefs
+            effective.active_app_context_enabled
+                && effective.smart_processing_enabled
+                && (crate::application::smart_text::is_local_polish_provider(
+                    &state,
+                    &prefs.smart_llm_provider_id,
+                ) || prefs
                     .smart_templates
                     .iter()
                     .find(|template| template.id == effective.smart_template_id)
                     .is_some_and(|template| {
                         crate::application::smart_text::requires_active_app_context(&template.prompt)
-                    })
+                    }))
         }
         Some(request) => {
-            cfg!(windows)
+            prefs.active_app_context_enabled
+                && cfg!(windows)
                 && request.action == crate::application::assistant::AssistantAction::Ask
                 && !request.follow_up
         }
+    };
+    let context_blocked_apps = if effective.force_allow_blocked_context && assistant_request.is_none() {
+        Vec::new()
+    } else {
+        prefs.active_app_context_blocked_apps.clone()
     };
     let context_capture = if needs_context {
         activation_target
@@ -1228,7 +1254,7 @@ async fn start_session(
     };
     // 悬浮球的结果总是按听写插入，不读选区。
     let intent_target = activation_target.filter(|_| {
-        prefs.smart_auto_intent
+        effective.auto_intent_enabled
             && effective.smart_processing_enabled
             && assistant_request.is_none()
             && !trigger.is_floating_orb()
@@ -1388,7 +1414,7 @@ async fn start_session(
     if let Some((target, ocr_provider, defer_ocr)) = context_capture {
         let handle = state.active_app_context.begin_dictation_capture(
             target,
-            prefs.active_app_context_blocked_apps.clone(),
+            context_blocked_apps,
             ocr_provider,
             defer_ocr,
         );
@@ -2384,6 +2410,9 @@ fn speculate_smart_processing(app: &AppHandle) {
         return;
     }
     let template_id = effective.smart_template_id.clone();
+    let polish_level = effective.polish_level;
+    let context_note = effective.context_note.clone();
+    let redact_context = effective.active_app_context_redaction_enabled;
     let provider_id = session.prefs.smart_llm_provider_id.clone();
     let app_name = session
         .app_identity
@@ -2391,11 +2420,16 @@ fn speculate_smart_processing(app: &AppHandle) {
         .map(|identity| identity.app_name.clone())
         .unwrap_or_default();
     // 上下文读到了就一起带上：放在提示词开头，松手后的正式整理只需补算新增的文字。
-    let active_app_context = session
+    let raw_context = session
         .active_app_context
         .as_mut()
         .and_then(|handle| handle.ready_for_prompt())
         .unwrap_or_default();
+    let active_app_context = if redact_context && !raw_context.is_empty() {
+        crate::active_app_context::redact_sensitive_text(&raw_context)
+    } else {
+        raw_context
+    };
     // 选区还没读完时先不整理：选区在提示词开头，带不带它的两版结果互相用不上。
     let intent = match &session.intent_context {
         Some(receiver) => match receiver.borrow().clone() {
@@ -2413,6 +2447,10 @@ fn speculate_smart_processing(app: &AppHandle) {
         &app_name,
         &provider_id,
         intent.as_ref(),
+        crate::application::smart_text::SmartOverrides {
+            polish_level,
+            context_note: context_note.as_deref(),
+        },
     );
 }
 
@@ -2626,7 +2664,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             s.prefs.clone(),
             s.effective
                 .clone()
-                .unwrap_or_else(|| s.prefs.resolve_post_processing(None)),
+                .unwrap_or_else(|| s.prefs.resolve_effective(None)),
             method,
             s.mode,
             s.lease.take(),
@@ -2669,7 +2707,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             "smartProviderId":&prefs.smart_llm_provider_id,
             "smartModel":&prefs.smart_llm_model,
             "matchedProfile":&effective.matched_profile,
-            "matchedShortcutProfile":&effective.matched_shortcut_profile,
+            "matchedViaShortcut":effective.matched_via_shortcut,
         }),
     );
     // 原文必须先落盘，再释放 ASR / 等待上下文 / 调用智能处理 / 向目标软件输入。
@@ -2842,7 +2880,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 // current 检查与 remember 之间，让旧会话覆盖最近上下文。
                 state.active_app_context.remember(&captured);
                 let raw_prompt = captured.format_for_prompt();
-                let prompt = if prefs.active_app_context_redaction_enabled {
+                let prompt = if effective.active_app_context_redaction_enabled {
                     crate::active_app_context::redact_sensitive_text(&raw_prompt)
                 } else {
                     raw_prompt
@@ -2853,7 +2891,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                         "本次语音输入采用的软件上下文：状态={:?}，字符数={}，脱敏={}\n--- 上下文开始 ---\n{}\n--- 上下文结束 ---",
                         captured.status,
                         prompt.chars().count(),
-                        prefs.active_app_context_redaction_enabled,
+                        effective.active_app_context_redaction_enabled,
                         prompt,
                     ),
                 );
@@ -3025,6 +3063,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     &prefs.smart_llm_provider_id,
                     &prefs.smart_llm_model,
                     intent_context.as_ref(),
+                    effective.smart_overrides(),
                 ) => Some(result),
             }
         })
@@ -3131,6 +3170,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                                     .map(|identity| identity.app_name.as_str())
                                     .unwrap_or_default(),
                                 intent_context.as_ref(),
+                                effective.smart_overrides(),
                             ),
                         )
                         .await
@@ -3598,6 +3638,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             "settings":crate::application::smart_text::training_sample_settings(
                 &state,
                 &identity.app_name,
+                effective.smart_overrides(),
             ),
             "asrModel":&prefs.asr_model,
             "smartApplied":smart_applied,
@@ -4257,24 +4298,8 @@ fn summarize_rms(samples: &[f32], n: usize) -> Vec<f32> {
 }
 
 /// 应用规则里显式开启该项的启用规则；用于判断某项配置是否需要校验。
-fn profiles_enabling(
-    prefs: &DictationPrefs,
-    pick: impl Fn(&AppProfile) -> Option<bool>,
-) -> impl Iterator<Item = &AppProfile> {
-    prefs
-        .app_profiles
-        .iter()
-        .filter(|profile| profile.enabled)
-        .filter(move |profile| pick(profile) == Some(true))
-}
-
 fn validate_rules(prefs: &DictationPrefs) -> Result<(), String> {
-    // 全局关闭但某条应用规则开启时，正则同样会被执行，必须一并校验。
-    let needed = prefs.local_rules_enabled
-        || profiles_enabling(prefs, |profile| profile.local_rules_enabled)
-            .next()
-            .is_some();
-    if !needed {
+    if !prefs.local_rules_enabled {
         return Ok(());
     }
     for rule in prefs.local_rules.iter().filter(|r| r.enabled) {
@@ -4293,7 +4318,12 @@ fn validate_effective_post_processing(
         }
     }
     if effective.smart_processing_enabled {
-        validate_template(prefs, &effective.smart_template_id, "本次快捷键场景")?;
+        let scope = effective
+            .matched_profile
+            .as_deref()
+            .map(|name| format!("听写方案「{name}」"))
+            .unwrap_or_else(|| "本次听写".to_string());
+        validate_template(prefs, &effective.smart_template_id, &scope)?;
     }
     Ok(())
 }
@@ -4315,28 +4345,10 @@ fn validate_smart_processing(prefs: &DictationPrefs) -> Result<(), String> {
     if prefs.smart_templates.len() > MAX_SMART_TEMPLATES {
         return Err(format!("智能处理模板不能超过 {MAX_SMART_TEMPLATES} 个"));
     }
-    if prefs.app_profiles.len() > MAX_APP_PROFILES {
-        return Err(format!("软件规则不能超过 {MAX_APP_PROFILES} 条"));
-    }
     if prefs.smart_processing_min_chars > MAX_SMART_PROCESSING_MIN_CHARS {
         return Err(format!(
             "智能处理最少字符数不能超过 {MAX_SMART_PROCESSING_MIN_CHARS}"
         ));
-    }
-    for profile in &prefs.app_profiles {
-        if profile
-            .smart_processing_min_chars
-            .is_some_and(|value| value > MAX_SMART_PROCESSING_MIN_CHARS)
-        {
-            let name = if profile.name.trim().is_empty() {
-                "软件规则"
-            } else {
-                profile.name.trim()
-            };
-            return Err(format!(
-                "软件规则「{name}」的智能处理最少字符数不能超过 {MAX_SMART_PROCESSING_MIN_CHARS}"
-            ));
-        }
     }
     if prefs.smart_processing_enabled {
         prefs
@@ -4345,22 +4357,6 @@ fn validate_smart_processing(prefs: &DictationPrefs) -> Result<(), String> {
             .find(|template| template.id == prefs.smart_template_id)
             .ok_or_else(|| "请选择有效的智能处理模板".to_string())?;
         validate_template(prefs, &prefs.smart_template_id, "全局配置")?;
-    }
-    // 规则引用的模板在保存时就要校验，否则要等到听写完成才失败。
-    for profile in profiles_enabling(prefs, |profile| profile.smart_processing_enabled) {
-        let Some(template_id) = profile
-            .smart_template_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        let name = if profile.name.trim().is_empty() {
-            "软件规则"
-        } else {
-            profile.name.trim()
-        };
-        validate_template(prefs, template_id, &format!("软件规则「{name}」"))?;
     }
     Ok(())
 }
@@ -4938,14 +4934,12 @@ mod tests {
 
     #[test]
     fn only_plugin_ocr_is_deferred_and_only_for_an_enabled_positive_minimum() {
-        let effective = EffectivePostProcessing {
-            local_rules_enabled: false,
+        let prefs = DictationPrefs {
             smart_processing_enabled: true,
             smart_processing_min_chars: 20,
-            smart_template_id: String::new(),
-            matched_profile: None,
-            matched_shortcut_profile: None,
+            ..Default::default()
         };
+        let effective = prefs.resolve_effective(None);
         assert_eq!(
             should_defer_active_app_context_ocr(&effective, true),
             cfg!(windows)
@@ -5329,25 +5323,42 @@ mod tests {
         }
     }
 
-    fn prefs_with_profiles(profiles: Vec<AppProfile>) -> DictationPrefs {
+    fn base_prefs() -> DictationPrefs {
         DictationPrefs {
+            asr_model: "global-asr".into(),
+            smart_llm_provider_id: "default".into(),
+            smart_llm_model: String::new(),
             local_rules_enabled: true,
             smart_processing_enabled: false,
             smart_processing_min_chars: 120,
             smart_template_id: "global".into(),
-            app_profiles: profiles,
+            active_app_context_enabled: true,
+            active_app_context_redaction_enabled: true,
+            smart_auto_intent: true,
+            ..Default::default()
+        }
+    }
+
+    fn make_profile(id: &str, name: &str) -> DictationProfile {
+        DictationProfile {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
             ..Default::default()
         }
     }
 
     #[test]
-    fn unmatched_app_falls_back_to_global_post_processing() {
-        let prefs = prefs_with_profiles(vec![AppProfile {
-            matchers: vec!["Code.exe".into()],
-            smart_processing_enabled: Some(true),
-            ..Default::default()
-        }]);
-        let effective = prefs.resolve_post_processing(Some(&identity("notepad.exe")));
+    fn unmatched_app_falls_back_to_global_defaults() {
+        let mut chat = make_profile("chat", "私密聊天");
+        chat.matchers = vec!["Weixin.exe".into()];
+        chat.processing_mode = ProfileProcessingMode::SmartOnly;
+
+        let profiles = [chat];
+        let matched = select_dictation_profile(&profiles, None, Some(&identity("notepad.exe"))).unwrap();
+        assert!(matched.is_none());
+
+        let effective = base_prefs().resolve_effective(matched);
         assert!(effective.local_rules_enabled);
         assert!(!effective.smart_processing_enabled);
         assert_eq!(effective.smart_template_id, "global");
@@ -5355,145 +5366,99 @@ mod tests {
     }
 
     #[test]
-    fn profile_overrides_only_the_fields_it_sets() {
-        let prefs = prefs_with_profiles(vec![AppProfile {
-            name: "编程".into(),
-            matchers: vec!["code.exe".into()],
-            smart_processing_enabled: Some(true),
-            smart_template_id: Some("coding".into()),
-            ..Default::default()
-        }]);
-        // 大小写不敏感，且未设置的本地处理仍继承全局的 true。
-        let effective = prefs.resolve_post_processing(Some(&identity("Code.exe")));
-        assert!(effective.local_rules_enabled);
-        assert!(effective.smart_processing_enabled);
-        assert_eq!(effective.smart_processing_min_chars, 120);
-        assert_eq!(effective.smart_template_id, "coding");
-        assert_eq!(effective.matched_profile.as_deref(), Some("编程"));
-    }
+    fn shortcut_trigger_takes_precedence_over_app_matcher_and_applies_full_overrides() {
+        let mut app_profile = make_profile("chat", "私密聊天");
+        app_profile.matchers = vec!["Weixin.exe".into(), "QQ.exe".into()];
+        app_profile.asr_model = Some("local-sensevoice".into());
+        app_profile.smart_llm_provider_id = Some("local-polish-4b".into());
+        app_profile.active_app_context_enabled = Some(false);
+        app_profile.active_app_context_redaction_enabled = Some(false);
+        app_profile.context_note = Some("口语自然表达".into());
+        app_profile.processing_mode = ProfileProcessingMode::SmartAndLocal;
+        app_profile.polish_level = Some(crate::state::ProfilePolishLevel::Light);
+        app_profile.smart_template_id = Some("polish".into());
+        app_profile.auto_intent_enabled = Some(false);
+        app_profile.smart_processing_min_chars = Some(0);
+        app_profile.inject_method = Some("type".into());
 
-    #[test]
-    fn profile_can_override_smart_processing_min_chars() {
-        let prefs = prefs_with_profiles(vec![AppProfile {
-            matchers: vec!["code.exe".into()],
-            smart_processing_enabled: Some(true),
-            smart_processing_min_chars: Some(0),
-            ..Default::default()
-        }]);
-        let effective = prefs.resolve_post_processing(Some(&identity("code.exe")));
+        let mut raw_profile = make_profile("raw", "原文直出");
+        raw_profile.key_code = "F9".into();
+        raw_profile.processing_mode = ProfileProcessingMode::Raw;
+        raw_profile.active_app_context_enabled = Some(false);
+        raw_profile.inject_method = Some("type".into());
+
+        let profiles = vec![app_profile, raw_profile];
+
+        // 1. 前台软件多匹配命中（大小写不敏感）
+        let by_app = select_dictation_profile(&profiles, None, Some(&identity("qq.exe")))
+            .unwrap()
+            .expect("should match QQ.exe");
+        assert!(!by_app.1);
+        let mut prefs = base_prefs();
+        apply_profile_model_overrides(&mut prefs, Some(by_app.0));
+        assert_eq!(prefs.asr_model, "local-sensevoice");
+        assert_eq!(prefs.smart_llm_provider_id, "local-polish-4b");
+        let effective = prefs.resolve_effective(Some(by_app));
+        assert_eq!(effective.matched_profile.as_deref(), Some("私密聊天"));
+        assert!(!effective.matched_via_shortcut);
+        assert!(effective.local_rules_enabled && effective.smart_processing_enabled);
         assert_eq!(effective.smart_processing_min_chars, 0);
-        assert!(should_run_smart_processing(&effective, "短句"));
-        assert!(!should_defer_active_app_context_ocr(&effective, true));
-    }
+        assert_eq!(effective.smart_template_id, "polish");
+        assert_eq!(
+            effective.polish_level,
+            Some(crate::application::smart_text::PolishLevel::Light)
+        );
+        assert_eq!(effective.context_note.as_deref(), Some("口语自然表达"));
+        assert!(!effective.active_app_context_enabled);
+        assert!(!effective.active_app_context_redaction_enabled);
+        assert!(!effective.auto_intent_enabled);
+        assert_eq!(resolve_inject_method("paste", Some(by_app.0)), "type");
 
-    fn shortcut_profile(mode: ShortcutProcessingMode) -> DictationShortcutProfile {
-        DictationShortcutProfile {
-            id: "shortcut".into(),
-            name: "临时方案".into(),
-            enabled: true,
-            key_code: "F9".into(),
-            ctrl: false,
-            shift: false,
-            alt: false,
-            meta: false,
-            caps_lock: false,
-            processing_mode: mode,
-            trigger_mode: crate::state::ShortcutTriggerMode::Toggle,
-            smart_template_id: None,
-            smart_processing_min_chars: None,
-            inject_method: None,
-        }
-    }
-
-    #[test]
-    fn shortcut_processing_modes_override_the_resolved_app_scene() {
-        let prefs = prefs_with_profiles(vec![AppProfile {
-            name: "编程".into(),
-            matchers: vec!["code.exe".into()],
-            local_rules_enabled: Some(false),
-            smart_processing_enabled: Some(true),
-            ..Default::default()
-        }]);
-        let base = prefs.resolve_post_processing(Some(&identity("code.exe")));
-        assert!(!base.local_rules_enabled && base.smart_processing_enabled);
-
-        let cases = [
-            (ShortcutProcessingMode::FollowScene, false, true),
-            (ShortcutProcessingMode::Raw, false, false),
-            (ShortcutProcessingMode::LocalOnly, true, false),
-            (ShortcutProcessingMode::SmartOnly, false, true),
-            (ShortcutProcessingMode::SmartAndLocal, true, true),
-        ];
-        for (mode, local, smart) in cases {
-            let profile = shortcut_profile(mode);
-            let effective = base.clone().apply_shortcut_profile(Some(&profile));
-            assert_eq!(effective.local_rules_enabled, local, "mode={mode:?}");
-            assert_eq!(effective.smart_processing_enabled, smart, "mode={mode:?}");
-            assert_eq!(effective.matched_profile.as_deref(), Some("编程"));
-            assert_eq!(
-                effective.matched_shortcut_profile.as_deref(),
-                Some("临时方案")
-            );
-        }
+        // 2. 专属快捷键优先于前台软件匹配，且未覆写项回落全局而非叠加软件方案
+        let by_shortcut =
+            select_dictation_profile(&profiles, Some("raw"), Some(&identity("Weixin.exe")))
+                .unwrap()
+                .expect("should match shortcut profile");
+        assert!(by_shortcut.1);
+        let mut raw_prefs = base_prefs();
+        apply_profile_model_overrides(&mut raw_prefs, Some(by_shortcut.0));
+        assert_eq!(raw_prefs.asr_model, "global-asr");
+        let raw_effective = raw_prefs.resolve_effective(Some(by_shortcut));
+        assert_eq!(raw_effective.matched_profile.as_deref(), Some("原文直出"));
+        assert!(raw_effective.matched_via_shortcut);
+        assert!(!raw_effective.local_rules_enabled && !raw_effective.smart_processing_enabled);
+        assert!(!raw_effective.active_app_context_enabled);
+        assert!(raw_effective.auto_intent_enabled);
     }
 
     #[test]
-    fn shortcut_advanced_fields_have_highest_precedence() {
-        let prefs = prefs_with_profiles(vec![AppProfile {
-            name: "编程".into(),
-            matchers: vec!["code.exe".into()],
-            smart_processing_enabled: Some(true),
-            smart_processing_min_chars: Some(80),
-            smart_template_id: Some("app".into()),
-            ..Default::default()
-        }]);
-        let mut profile = shortcut_profile(ShortcutProcessingMode::FollowScene);
-        profile.smart_processing_min_chars = Some(0);
-        profile.smart_template_id = Some("shortcut-template".into());
-        let effective = prefs
-            .resolve_post_processing(Some(&identity("code.exe")))
-            .apply_shortcut_profile(Some(&profile));
-        assert_eq!(effective.smart_processing_min_chars, 0);
-        assert_eq!(effective.smart_template_id, "shortcut-template");
-        assert!(should_run_smart_processing(&effective, "短句"));
+    fn first_enabled_matching_app_profile_wins_and_disabled_shortcut_is_ignored() {
+        let mut disabled = make_profile("off", "停用的");
+        disabled.enabled = false;
+        disabled.matchers = vec!["code.exe".into()];
+        disabled.key_code = "F9".into();
+
+        let mut first = make_profile("first", "第一条");
+        first.matchers = vec!["code.exe".into()];
+        first.smart_template_id = Some("first-tpl".into());
+
+        let mut second = make_profile("second", "第二条");
+        second.matchers = vec!["code.exe".into()];
+        second.smart_template_id = Some("second-tpl".into());
+
+        let profiles = vec![disabled, first, second];
+        assert!(select_dictation_profile(&profiles, Some("off"), None).is_err());
+
+        let matched = select_dictation_profile(&profiles, None, Some(&identity("Code.exe")))
+            .unwrap()
+            .unwrap();
+        let effective = base_prefs().resolve_effective(Some(matched));
+        assert_eq!(effective.matched_profile.as_deref(), Some("第一条"));
+        assert_eq!(effective.smart_template_id, "first-tpl");
     }
 
     #[test]
-    fn shortcut_injection_method_overrides_global_and_can_be_frozen_in_session() {
-        let mut profile = shortcut_profile(ShortcutProcessingMode::Raw);
-        assert_eq!(resolve_inject_method("paste", Some(&profile)), "paste");
-        profile.inject_method = Some("type".into());
-        let frozen = resolve_inject_method("paste", Some(&profile));
-        assert_eq!(frozen, "type");
-        let session = Session {
-            inject_method: frozen,
-            ..Default::default()
-        };
-        assert_eq!(session.inject_method, "type");
-    }
-
-    #[test]
-    fn raw_and_local_shortcuts_never_defer_or_submit_ocr() {
-        let prefs = DictationPrefs {
-            smart_processing_enabled: true,
-            smart_processing_min_chars: 100,
-            ..Default::default()
-        };
-        for mode in [
-            ShortcutProcessingMode::Raw,
-            ShortcutProcessingMode::LocalOnly,
-        ] {
-            let profile = shortcut_profile(mode);
-            let effective = prefs
-                .resolve_post_processing(None)
-                .apply_shortcut_profile(Some(&profile));
-            assert!(!effective.smart_processing_enabled);
-            assert!(!should_defer_active_app_context_ocr(&effective, true));
-        }
-    }
-
-    #[test]
-    fn shortcut_enabled_processing_is_validated_even_when_global_switches_are_off() {
+    fn profile_processing_modes_and_validation_work_when_global_switches_are_off() {
         let mut prefs = DictationPrefs {
             local_rules_enabled: false,
             smart_processing_enabled: false,
@@ -5515,124 +5480,31 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_rules(&prefs).is_ok());
-        let local = prefs
-            .resolve_post_processing(None)
-            .apply_shortcut_profile(Some(&shortcut_profile(ShortcutProcessingMode::LocalOnly)));
-        assert!(validate_effective_post_processing(&prefs, &local).is_err());
+
+        let mut local_only = make_profile("local", "仅本地");
+        local_only.processing_mode = ProfileProcessingMode::LocalOnly;
+        let effective_local = prefs.resolve_effective(Some((&local_only, true)));
+        assert!(effective_local.local_rules_enabled && !effective_local.smart_processing_enabled);
+        assert!(validate_effective_post_processing(&prefs, &effective_local).is_err());
 
         prefs.local_rules.clear();
-        let smart = prefs
-            .resolve_post_processing(None)
-            .apply_shortcut_profile(Some(&shortcut_profile(ShortcutProcessingMode::SmartOnly)));
-        assert!(validate_effective_post_processing(&prefs, &smart).is_ok());
+        let mut smart_only = make_profile("smart", "仅智能");
+        smart_only.processing_mode = ProfileProcessingMode::SmartOnly;
+        let effective_smart = prefs.resolve_effective(Some((&smart_only, true)));
+        assert!(!effective_smart.local_rules_enabled && effective_smart.smart_processing_enabled);
+        assert!(validate_effective_post_processing(&prefs, &effective_smart).is_ok());
     }
 
     #[test]
     fn smart_processing_min_chars_uses_unicode_character_boundary() {
-        let effective = EffectivePostProcessing {
-            local_rules_enabled: false,
+        let prefs = DictationPrefs {
             smart_processing_enabled: true,
             smart_processing_min_chars: 4,
-            smart_template_id: String::new(),
-            matched_profile: None,
-            matched_shortcut_profile: None,
+            ..Default::default()
         };
+        let effective = prefs.resolve_effective(None);
         assert!(!should_run_smart_processing(&effective, " 你好世 "));
         assert!(should_run_smart_processing(&effective, " 你好世界 "));
-    }
-
-    #[test]
-    fn smart_processing_min_chars_is_validated_for_profiles() {
-        let prefs = prefs_with_profiles(vec![AppProfile {
-            name: "编程".into(),
-            smart_processing_min_chars: Some(MAX_SMART_PROCESSING_MIN_CHARS + 1),
-            ..Default::default()
-        }]);
-        let error = validate_smart_processing(&prefs).unwrap_err();
-        assert!(error.contains("编程"));
-    }
-
-    #[test]
-    fn first_enabled_matching_profile_wins() {
-        let prefs = prefs_with_profiles(vec![
-            AppProfile {
-                name: "停用的".into(),
-                matchers: vec!["code.exe".into()],
-                enabled: false,
-                local_rules_enabled: Some(false),
-                ..Default::default()
-            },
-            AppProfile {
-                name: "第一条".into(),
-                matchers: vec!["code.exe".into()],
-                smart_template_id: Some("first".into()),
-                ..Default::default()
-            },
-            AppProfile {
-                name: "第二条".into(),
-                matchers: vec!["code.exe".into()],
-                smart_template_id: Some("second".into()),
-                ..Default::default()
-            },
-        ]);
-        let effective = prefs.resolve_post_processing(Some(&identity("code.exe")));
-        assert_eq!(effective.matched_profile.as_deref(), Some("第一条"));
-        assert_eq!(effective.smart_template_id, "first");
-    }
-
-    #[test]
-    fn profiles_are_ignored_when_disabled_or_identity_is_unknown() {
-        let mut prefs = prefs_with_profiles(vec![AppProfile {
-            matchers: vec!["code.exe".into()],
-            local_rules_enabled: Some(false),
-            ..Default::default()
-        }]);
-        // 平台拿不到前台软件时回落全局。
-        assert!(prefs.resolve_post_processing(None).local_rules_enabled);
-        prefs.app_profiles[0].enabled = false;
-        assert!(
-            prefs
-                .resolve_post_processing(Some(&identity("code.exe")))
-                .local_rules_enabled
-        );
-    }
-
-    #[test]
-    fn profile_referenced_template_must_exist() {
-        let mut prefs = prefs_with_profiles(vec![AppProfile {
-            name: "编程".into(),
-            matchers: vec!["code.exe".into()],
-            smart_processing_enabled: Some(true),
-            smart_template_id: Some("missing".into()),
-            ..Default::default()
-        }]);
-        prefs.smart_templates = vec![SmartTemplate {
-            id: "global".into(),
-            name: "全局".into(),
-            prompt: format!("处理：{}", crate::application::smart_text::TEXT_PLACEHOLDER),
-        }];
-        let error = validate_smart_processing(&prefs).unwrap_err();
-        assert!(error.contains("编程"), "错误信息应指出是哪条规则：{error}");
-    }
-
-    #[test]
-    fn local_rules_are_validated_when_only_a_profile_enables_them() {
-        let mut prefs = prefs_with_profiles(vec![AppProfile {
-            matchers: vec!["code.exe".into()],
-            local_rules_enabled: Some(true),
-            ..Default::default()
-        }]);
-        prefs.local_rules_enabled = false;
-        prefs.local_rules = vec![LocalRule {
-            id: "bad".into(),
-            enabled: true,
-            mode: String::new(),
-            find: String::new(),
-            pattern: "([".into(),
-            flags: "g".into(),
-            replacement: String::new(),
-        }];
-        assert!(validate_rules(&prefs).is_err());
     }
 
     #[test]
