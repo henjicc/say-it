@@ -9,7 +9,7 @@ import type { ModelPickerOption } from "./ModelPicker";
 import { isModelOffered } from "./providerModels";
 import { sdkPricing } from "@/features/asr/modelRegistry";
 import { tokenPrice } from "./pricing";
-import { adapterOf, isRecommendedLlmModel, llmModelLabel } from "./recommendedLlmModels";
+import { adapterOf, findRecommendedLlmModel, llmModelLabel } from "./recommendedLlmModels";
 
 export const FOLLOW_DEFAULT_LLM_OPTION: ModelPickerOption = {
   value: "default",
@@ -82,11 +82,12 @@ export function llmModelsFromProfile(profile: ProviderProfile): LlmModelConfig[]
   return models.sort((left, right) => left.name.localeCompare(right.name));
 }
 
-/** 大模型列表可能有上百个，没设过显示开关时只显示手动添加的、推荐的和供应商当前模型。 */
+/** 大模型列表可能有上百个，没设过显示开关时只显示当前模型、主力推荐项与用户手动添加的自定义模型。 */
 export function llmModelShownByDefault(profile: ProviderProfile, model: LlmModelConfig): boolean {
-  return model.source === "manual"
-    || isRecommendedLlmModel(profile, model.name)
-    || String(profile.config?.model ?? "").trim() === model.name;
+  if (String(profile.config?.model ?? "").trim() === model.name) return true;
+  const preset = findRecommendedLlmModel(profile, model.name);
+  if (preset) return preset.shownByDefault !== false;
+  return model.source === "manual";
 }
 
 export const llmModelValue = (providerId: string, model: string) => JSON.stringify([providerId, model]);

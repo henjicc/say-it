@@ -6,7 +6,7 @@ import { API_KEY_URLS_BY_ADAPTER } from "@/features/settings/apiKeyLinks";
  */
 export const LLM_PROVIDER_PRESETS = [
   { adapter: "openai", name: "OpenAI", model: "gpt-4o-mini", apiKeyUrl: API_KEY_URLS_BY_ADAPTER.openai },
-  { adapter: "anthropic", name: "Anthropic", model: "claude-haiku-4-5", apiKeyUrl: API_KEY_URLS_BY_ADAPTER.anthropic },
+  { adapter: "anthropic", name: "Anthropic", model: "claude-haiku-5-5", apiKeyUrl: API_KEY_URLS_BY_ADAPTER.anthropic },
   { adapter: "gemini", name: "Google Gemini", apiKeyUrl: API_KEY_URLS_BY_ADAPTER.gemini },
   { adapter: "kimi", name: "Kimi", apiKeyUrl: API_KEY_URLS_BY_ADAPTER.kimi },
   { adapter: "bigmodel", name: "智谱 GLM", apiKeyUrl: API_KEY_URLS_BY_ADAPTER.bigmodel },

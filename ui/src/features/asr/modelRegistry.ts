@@ -5,7 +5,7 @@ import { audioPrice, FREE_PRICE, tokenPrice, type ModelPrice, type SdkPricing } 
 export interface ModelInfo {
   id: string; label: string; providerId: string; category: string; protocol: string;
   supportsVocabulary: boolean; supportsContext: boolean; supportsAlignmentTimestamps: boolean;
-  emitsPartialResults: boolean; scenes: string[];
+  emitsPartialResults: boolean; shownByDefault?: boolean; scenes: string[];
   isDefaultRealtime: boolean; isDefaultFile: boolean; isQwenRealtime: boolean;
   isQwenFile: boolean; isQwenShortAudioFile: boolean; isFunasrFlashFile: boolean;
   capabilityId?: string;
@@ -22,6 +22,7 @@ export interface AsrModelOption {
   filterProviderLabel?: string;
   mode?: AsrModelMode;
   price?: ModelPrice;
+  shownByDefault?: boolean;
 }
 export interface OcrModelOption extends AsrModelOption {
   providerId: string;
@@ -112,6 +113,7 @@ export function optionsForScene(scene: string): AsrModelOption[] {
       filterProviderLabel: local ? "本地" : undefined,
       mode: asrModelMode(item),
       price: catalogModelPrice(item),
+      shownByDefault: item.shownByDefault ?? true,
     };
   });
 }
@@ -144,7 +146,6 @@ export function ocrOptionsForScene(scene: string): OcrModelOption[] {
   return [...implicit, ...explicit];
 }
 export const supportsAlignmentTimestamps = (id: string) => modelInfo(id)?.supportsAlignmentTimestamps ?? false;
-export const isVolcengineFileModel = (id: string) => modelInfo(id)?.protocol === "sdk-volcengine-file";
 /** 场景内可用于文稿对齐的模型名，供提示文案直接列举，避免硬编码供应商名。 */
 export function timestampCapableLabels(scene: string): string[] {
   return currentCatalog()

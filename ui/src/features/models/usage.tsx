@@ -27,7 +27,7 @@ export function useOfferedAsrOptions(options: readonly AsrModelOption[], selecte
   useModelCatalogRevision();
   const profiles = useProviderStore((state) => state.profiles);
   return options.filter((option) => option.value === selected
-    || isModelOffered(profiles.find((profile) => profile.id === option.providerId), option.value, true, "asr"));
+    || isModelOffered(profiles.find((profile) => profile.id === option.providerId), option.value, option.shownByDefault ?? true, "asr"));
 }
 
 /**

@@ -59,25 +59,6 @@ pub enum FileRecognitionProvider {
     },
 }
 
-/// 缓存和执行使用模型实际接受的参数。保存的转写设置仍供其他模型使用。
-pub(crate) fn normalize_file_recognition_params(params: &mut TranscriptionParams) {
-    if !super::registry::is_volcengine_file_model(&params.model_id()) {
-        return;
-    }
-    params.language_hints.retain(|hint| !hint.trim().is_empty());
-    if let [hint] = params.language_hints.as_mut_slice() {
-        *hint = hint.trim().to_ascii_lowercase().replace('_', "-");
-        if matches!(hint.as_str(), "zh" | "zh-hans" | "cmn" | "auto") {
-            params.language_hints.clear();
-        }
-    } else {
-        params.language_hints.clear();
-    }
-    params.diarization_enabled = None;
-    params.speaker_count = None;
-    params.channel_id = None;
-    params.special_word_filter.clear();
-}
 #[cfg(test)]
 pub fn file_recognition_for(
     profile: &ProviderProfile,

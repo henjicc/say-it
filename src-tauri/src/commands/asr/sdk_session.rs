@@ -426,11 +426,11 @@ mod tests {
     #[test]
     fn realtime_routes_come_from_the_shared_model_catalog() {
         let route =
-            crate::providers::registry::builtin_sdk_asr_route("seedasr-2.0-realtime").unwrap();
+            crate::providers::registry::builtin_sdk_asr_route("seed-asr-realtime-2.0").unwrap();
         assert_eq!(route.source, "volcengine-speech-recognition-realtime");
         assert_eq!(
             route.module_id,
-            "volcengine.speech-recognition.seedasr-2.0-realtime"
+            "volcengine.speech-recognition.seed-asr-realtime-2.0"
         );
     }
 
@@ -459,7 +459,7 @@ mod tests {
     fn volcengine_realtime_input_only_contains_supported_audio_contract() {
         let input = realtime_input(
             &crate::providers::volcengine_profile(),
-            "seedasr-2.0-realtime",
+            "seed-asr-realtime-2.0",
         );
         assert_eq!(
             input,
@@ -475,7 +475,7 @@ mod tests {
         };
         let input = realtime_input_with_customization(
             &crate::providers::volcengine_profile(),
-            "seedasr-2.0-realtime",
+            "seed-asr-realtime-2.0",
             &customization,
         );
         assert_eq!(input["options"], json!({ "hotwords": ["说吧"] }));

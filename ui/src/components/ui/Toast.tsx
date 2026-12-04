@@ -32,6 +32,19 @@ export function ToastHost() {
           )}
         >
           <span className="min-w-0 max-h-32 overflow-y-auto break-words">{toast.text}</span>
+          {toast.action && (
+            <button
+              type="button"
+              className="flex-none cursor-pointer font-medium text-[var(--color-accent-text)] hover:underline"
+              onClick={() => {
+                const action = toast.action;
+                dismiss(toast.id);
+                action?.onClick();
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
           {toast.tone === "err" && (
             <IconButton size="sm" label="关闭提示" className="flex-none" onClick={() => dismiss(toast.id)}>
               <ClearIcon />

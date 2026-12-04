@@ -55,6 +55,10 @@ pub struct ModelInfo {
     /// 之前签名的插件载荷都会改变，签名集体验证失败。新增可选字段一律照此处理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emits_partial_results: Option<bool>,
+    /// 模型是否默认在界面和用途下拉框中显示；缺省视为 `true`。
+    /// 必须 `skip_serializing_if` 以保持既有插件签名载荷稳定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_by_default: Option<bool>,
     pub scenes: Vec<String>,
     pub is_default_realtime: bool,
     pub is_default_file: bool,
@@ -106,10 +110,6 @@ pub fn builtin_sdk_asr_route(model: &str) -> Option<BuiltinSdkAsrRoute> {
 
 pub fn builtin_translation_model(model: &str) -> Option<&'static ModelInfo> {
     model_info(model).filter(|info| info.category == "translation")
-}
-
-pub fn is_volcengine_file_model(model: &str) -> bool {
-    model_info(model).is_some_and(|info| info.protocol == "sdk-volcengine-file")
 }
 
 /// 判断模型的实时识别协议族。表内模型直接查表，表外模型按前缀兜底。
@@ -208,6 +208,7 @@ const SUPERSEDED_ASR_MODELS: &[(&str, &str)] = &[
     ("qwen-audio-3.0-asr-flash-streaming", "qwen-audio-3.1-asr-flash-streaming"),
     ("qwen-audio-3.0-asr-flash", "qwen-audio-3.1-asr-flash"),
     ("qwen-audio-3.0-asr-flash-filetrans", "qwen-audio-3.1-asr-flash-filetrans"),
+    ("seedasr-2.0-realtime", "seed-asr-realtime-2.0"),
 ];
 
 /// 已下架模型 ID 对应的当前模型；其他 ID 原样返回。
@@ -224,7 +225,7 @@ pub fn default_realtime_model() -> &'static str {
         .iter()
         .find(|info| info.is_default_realtime)
         .map(|info| info.id.as_str())
-        .unwrap_or("fun-asr-realtime-2026-02-28")
+        .unwrap_or("qwen-audio-3.1-asr-flash-streaming")
 }
 
 /// 获取默认的文件识别模型 ID。
@@ -233,7 +234,7 @@ pub fn default_file_model() -> &'static str {
         .iter()
         .find(|info| info.is_default_file)
         .map(|info| info.id.as_str())
-        .unwrap_or("fun-asr")
+        .unwrap_or("qwen-audio-3.1-asr-flash-filetrans")
 }
 
 #[cfg(test)]
@@ -249,13 +250,13 @@ mod tests {
 
     #[test]
     fn builtin_sdk_routes_are_declared_by_model_catalog() {
-        let volcengine = builtin_sdk_asr_route("seedasr-2.0-realtime").unwrap();
+        let volcengine = builtin_sdk_asr_route("seed-asr-realtime-2.0").unwrap();
         assert_eq!(
             volcengine,
             BuiltinSdkAsrRoute {
                 provider_id: "volcengine".into(),
                 source: "volcengine-speech-recognition-realtime".into(),
-                module_id: "volcengine.speech-recognition.seedasr-2.0-realtime".into(),
+                module_id: "volcengine.speech-recognition.seed-asr-realtime-2.0".into(),
                 realtime: true,
             }
         );
@@ -282,8 +283,8 @@ mod tests {
 
     #[test]
     fn test_model_count() {
-        // 10 个百炼、4 个火山、4 个硅基、2 个 Groq、6 个可添加云端 ASR、Apple 本地实时与内置 PP-OCR。
-        assert_eq!(REGISTRY.len(), 28, "当前应有 28 个模型");
+        // 10 个百炼、2 个火山（Seed-ASR 实时 + 豆包翻译）、4 个硅基、2 个 Groq、6 个可添加云端 ASR、Apple 本地实时与内置 PP-OCR。
+        assert_eq!(REGISTRY.len(), 26, "当前应有 26 个模型");
     }
 
     #[test]
@@ -412,14 +413,22 @@ mod tests {
             current_asr_model_id("qwen-audio-3.0-asr-flash-streaming"),
             "qwen-audio-3.1-asr-flash-streaming"
         );
+        assert!(model_info("seedasr-2.0-realtime").is_none());
+        assert_eq!(
+            current_asr_model_id("seedasr-2.0-realtime"),
+            "seed-asr-realtime-2.0"
+        );
     }
 
     #[test]
     fn test_default_models() {
         // 默认实时模型
-        assert_eq!(default_realtime_model(), "fun-asr-realtime-2026-02-28");
+        assert_eq!(
+            default_realtime_model(),
+            "qwen-audio-3.1-asr-flash-streaming"
+        );
         // 默认文件模型
-        assert_eq!(default_file_model(), "fun-asr-flash-2026-06-15");
+        assert_eq!(default_file_model(), "qwen-audio-3.1-asr-flash-filetrans");
     }
 
     #[test]

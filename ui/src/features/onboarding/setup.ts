@@ -164,7 +164,7 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     tag: "推荐 · 1 把密钥",
     accent: true,
     line: "实时边说边出字，识别润色一站搞定",
-    asrModel: "fun-asr-realtime-2026-02-28",
+    asrModel: "qwen-audio-3.1-asr-flash-streaming",
     keys: [
       { capability: "asr", field: "apiKey", label: "百炼 API Key", placeholder: "sk-..." },
     ],
@@ -176,7 +176,7 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     name: "火山引擎",
     tag: "2 把密钥",
     line: "豆包实时语音，配火山方舟大模型",
-    asrModel: "seedasr-2.0-realtime",
+    asrModel: "seed-asr-realtime-2.0",
     keys: [
       { capability: "asr", field: "apiKey", label: "语音服务密钥", placeholder: "粘贴语音 API Key" },
       { capability: "llm", field: "arkApiKey", label: "方舟大模型 API Key", placeholder: "粘贴方舟 API Key" },
@@ -230,7 +230,7 @@ export const HYBRID_ASR_OPTIONS: readonly HybridAsrOption[] = [
     tag: "推荐",
     accent: true,
     line: "实时边说边出字，国内直连稳定",
-    asrModel: "fun-asr-realtime-2026-02-28",
+    asrModel: "qwen-audio-3.1-asr-flash-streaming",
     key: { capability: "asr", field: "apiKey", label: "百炼 API Key", placeholder: "sk-..." },
   },
   {
@@ -240,7 +240,7 @@ export const HYBRID_ASR_OPTIONS: readonly HybridAsrOption[] = [
     name: "火山引擎",
     tag: "中文极准",
     line: "豆包实时语音识别，只需语音密钥",
-    asrModel: "seedasr-2.0-realtime",
+    asrModel: "seed-asr-realtime-2.0",
     key: { capability: "asr", field: "apiKey", label: "语音服务密钥", placeholder: "粘贴语音 API Key" },
   },
   {

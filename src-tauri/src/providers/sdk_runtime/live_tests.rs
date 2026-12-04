@@ -357,7 +357,7 @@ fn p0_catalog_exposes_only_runnable_say_it_routes() {
         .iter()
         .filter_map(|model| model.get("id").and_then(Value::as_str))
         .collect::<Vec<_>>();
-    assert!(ids.contains(&"seedasr-2.0-realtime"));
+    assert!(ids.contains(&"seed-asr-realtime-2.0"));
     assert!(!ids.contains(&"seedasr-2.0-file"));
     assert!(ids.contains(&"FunAudioLLM/SenseVoiceSmall"));
     assert!(!ids.contains(&"TeleAI/TeleSpeechASR"));

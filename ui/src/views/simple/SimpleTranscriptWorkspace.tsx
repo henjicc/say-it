@@ -25,7 +25,7 @@ import { ScrollFade } from "@/components/ui/ScrollFade";
 import { Switch } from "@/components/ui/Switch";
 import { cn } from "@/lib/cn";
 import { CMD, cmd, type MeetingRecordingFile, type MeetingStatus } from "@/lib/tauri";
-import { isVolcengineFileModel, useModelCatalogRevision } from "@/features/asr/modelRegistry";
+import { useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import {
   adoptTranscriptionJob,
   cancelTranscription,
@@ -553,7 +553,6 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
   };
 
   const running = stage === "uploading" || stage === "recognizing";
-  const usesVolcengine = isVolcengineFileModel(params.model);
   const fileIssue = selectedFile ? fileRecognitionIssue(selectedFile, params.model) : null;
   const activeError = errorMessage || fileIssue || fileMessage || meetingError;
   const hasContent = segments.length > 0;
@@ -674,15 +673,13 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
 
                   <Group title="转写设置">
                     <TranscriptionModelRow />
-                    {!usesVolcengine && (
-                      <Row label="区分说话人" hint="自动识别并区分不同发言人，方便会议与电话录音按对话阅读与批量改名。">
-                        <Switch
-                          checked={params.diarizationEnabled}
-                          onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
-                          label="区分说话人"
-                        />
-                      </Row>
-                    )}
+                    <Row label="区分说话人" hint="自动识别并区分不同发言人，方便会议与电话录音按对话阅读与批量改名。">
+                      <Switch
+                        checked={params.diarizationEnabled}
+                        onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
+                        label="区分说话人"
+                      />
+                    </Row>
                     <Row label="本地规则" hint="转写完成后自动清理语气词、口吃与自定义替换词，零费用且保留时间戳。">
                       <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
                         管理
@@ -707,15 +704,13 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                       <span className="text-xs text-[var(--color-fg-muted)]">麦克风 + 系统音频</span>
                     </Row>
                     <TranscriptionModelRow />
-                    {!usesVolcengine && (
-                      <Row label="录后区分说话人" hint="停止录制后自动以文件模式转写并区分发言人。">
-                        <Switch
-                          checked={params.diarizationEnabled}
-                          onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
-                          label="录后区分说话人"
-                        />
-                      </Row>
-                    )}
+                    <Row label="录后区分说话人" hint="停止录制后自动以文件模式转写并区分发言人。">
+                      <Switch
+                        checked={params.diarizationEnabled}
+                        onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
+                        label="录后区分说话人"
+                      />
+                    </Row>
                     <Row label="录音文件夹">
                       <Button
                         size="sm"

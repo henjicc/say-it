@@ -4,7 +4,7 @@ import { notify } from "@/store/useToastStore";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Collapse } from "@/components/ui/Collapse";
-import { CheckField, Field } from "@/components/ui/Field";
+import { CheckField } from "@/components/ui/Field";
 import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
 import { Input, Select } from "@/components/ui/Input";
@@ -35,7 +35,7 @@ import {
   manualLlmModel,
 } from "@/features/models/llmModelOptions";
 import { isModelVisible, modelVisibilityPatch, providerReady } from "@/features/models/providerModels";
-import { isRecommendedLlmModel, llmModelLabel } from "@/features/models/recommendedLlmModels";
+import { isPresetLlmModel, llmModelLabel } from "@/features/models/recommendedLlmModels";
 import { enqueueProviderTask, useProviderConfigQueue } from "@/features/models/providerConfigQueue";
 import { TRANSLATION_MODEL_OPTIONS, TRANSLATION_PROVIDER_ID } from "@/features/translation/models";
 import { CMD, cmd } from "@/lib/tauri";
@@ -208,6 +208,7 @@ function matchesQuery(query: string, ...texts: string[]): boolean {
 interface CatalogModelRow {
   id: string;
   label: string;
+  shownByDefault: boolean;
   mode?: AsrModelMode;
   price?: ModelPrice;
 }
@@ -234,8 +235,10 @@ function ModelMeta({ price, mode }: { price?: ModelPrice; mode?: AsrModelMode })
 }
 
 type ModelCategory = "all" | "asr" | "translation" | "llm";
+type CatalogModalFilter = "hidden" | "all" | AsrModelMode;
+type LlmModalFilter = "hidden" | "all";
 
-/** 识别、翻译模型：每个模型一个开关，决定它是否出现在用途下拉框里。 */
+/** 识别、翻译模型：主列表展示已启用项，未显示的识别模型收进分组标题栏右侧的「添加模型」弹窗。 */
 function ModelSwitchGroup({ title, capability, profile, models, query }: {
   title: string;
   capability: "asr" | "translation";
@@ -245,30 +248,174 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
 }) {
   const queue = useProviderConfigQueue(profile.id);
   const [error, setError] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [modalQuery, setModalQuery] = useState("");
+  const [modalFilter, setModalFilter] = useState<CatalogModalFilter>("hidden");
   const ready = providerReady(profile, capability);
-  const shown = models.filter((model) => matchesQuery(query, model.label, model.id));
-  if (!shown.length) return null;
-  const toggle = (id: string, visible: boolean) => {
+  const isShown = (model: CatalogModelRow) => isModelVisible(profile, model.id, model.shownByDefault);
+  const allShown = models.filter(isShown);
+  const allHidden = models.filter((model) => !isShown(model));
+  const searching = Boolean(query.trim());
+  const rows = searching
+    ? models.filter((model) => matchesQuery(query, model.label, model.id))
+    : allShown;
+
+  if (searching && !rows.length) return null;
+
+  const toggle = (model: CatalogModelRow, visible: boolean, allowUndo = false) => {
     setError("");
-    queue((latest) => modelVisibilityPatch(latest, id, visible)).catch((reason) => setError(`保存失败：${String(reason)}`));
+    queue((latest) => modelVisibilityPatch(latest, model.id, visible))
+      .then(() => {
+        if (!visible && allowUndo && capability === "asr") {
+          notify(`已隐藏 ${model.label}`, "info", {
+            label: "撤销",
+            onClick: () => toggle(model, true, false),
+          });
+        }
+      })
+      .catch((reason) => setError(`保存失败：${String(reason)}`));
   };
+
+  const openPicker = () => {
+    setModalQuery("");
+    setModalFilter(allHidden.length > 0 ? "hidden" : "all");
+    setPickerOpen(true);
+  };
+
+  const hasBothModes = models.some((model) => model.mode === "realtime")
+    && models.some((model) => model.mode === "nonRealtime");
+  const modalTabs: Array<{ key: CatalogModalFilter; label: string }> = [
+    { key: "hidden", label: `未显示 ${allHidden.length}` },
+    { key: "all", label: `全部 ${models.length}` },
+    ...(hasBothModes
+      ? [
+          { key: "realtime" as const, label: "实时" },
+          { key: "nonRealtime" as const, label: "非实时" },
+        ]
+      : []),
+  ];
+  const modalRows = models.filter((model) => {
+    if (modalFilter === "hidden" && isShown(model)) return false;
+    if ((modalFilter === "realtime" || modalFilter === "nonRealtime") && model.mode !== modalFilter) return false;
+    return matchesQuery(modalQuery, model.label, model.id);
+  });
+
+  const canManageMore = capability === "asr" && (allHidden.length > 0 || models.length > 1);
+
   return (
     <Group
       title={title}
-      right={shown.some((model) => model.price?.perMillionTokens) && <span className="text-xs text-[var(--color-fg-subtle)]">{PER_MILLION_TOKENS}</span>}
+      right={(
+        <>
+          {rows.some((model) => model.price?.perMillionTokens) && (
+            <span className="text-xs text-[var(--color-fg-subtle)]">{PER_MILLION_TOKENS}</span>
+          )}
+          {canManageMore && (
+            <Button size="sm" variant="link" disabled={!ready} onClick={openPicker}>
+              <Plus className="h-3.5 w-3.5" aria-hidden />
+              {allHidden.length > 0 ? `添加模型 · ${allHidden.length}` : "添加模型"}
+            </Button>
+          )}
+        </>
+      )}
     >
-      {shown.map((model) => (
-        <Row key={model.id} label={model.label} disabled={!ready}>
-          <ModelMeta price={model.price} mode={model.mode} />
-          <Switch
-            checked={isModelVisible(profile, model.id, true)}
+      {rows.map((model) => {
+        const visible = isShown(model);
+        return (
+          <Row
+            key={model.id}
+            label={(
+              <span className="flex items-center gap-2">
+                <span>{model.label}</span>
+                {!visible && (
+                  <span className="rounded-[var(--radius-xs)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
+                    未显示
+                  </span>
+                )}
+              </span>
+            )}
             disabled={!ready}
-            onChange={(visible) => toggle(model.id, visible)}
-            label={`在用途中显示 ${model.label}`}
-          />
-        </Row>
-      ))}
+          >
+            <ModelMeta price={model.price} mode={model.mode} />
+            <Switch
+              checked={visible}
+              disabled={!ready}
+              onChange={(next) => toggle(model, next, !searching)}
+              label={`在用途中显示 ${model.label}`}
+            />
+          </Row>
+        );
+      })}
+      {!rows.length && !searching && (
+        <Row label={ready ? "暂未启用识别模型，点右上「添加模型」开启" : "填写密钥后可启用模型"} disabled />
+      )}
       <ErrorLine text={error} />
+      {canManageMore && (
+        <Modal
+          open={pickerOpen}
+          onClose={() => setPickerOpen(false)}
+          title={`${profile.displayName} · 添加识别模型`}
+          padded={false}
+          className="max-w-xl"
+          footer={(
+            <>
+              <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">开启后将立即出现在用途下拉框中</span>
+              <Button size="sm" variant="primary" onClick={() => setPickerOpen(false)}>完成</Button>
+            </>
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] px-5 py-3">
+            <div className="relative min-w-[180px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--color-fg-faint)]" aria-hidden />
+              <Input
+                value={modalQuery}
+                autoFocus
+                aria-label="搜索可添加的识别模型"
+                placeholder="搜索识别模型名称或 ID…"
+                onChange={(event) => setModalQuery(event.target.value)}
+                className="pl-8"
+              />
+            </div>
+            <Tabs<CatalogModalFilter>
+              variant="view"
+              ariaLabel="筛选识别模型"
+              tabs={modalTabs}
+              active={modalFilter}
+              onChange={setModalFilter}
+            />
+          </div>
+          <div className="flex flex-col gap-0.5 px-5 py-2.5">
+            {modalRows.map((model) => {
+              const visible = isShown(model);
+              return (
+                <Row
+                  key={model.id}
+                  label={(
+                    <span className="flex min-w-0 flex-col">
+                      <span className="truncate">{model.label}</span>
+                      {model.label !== model.id && (
+                        <span className="truncate font-mono text-[11px] text-[var(--color-fg-faint)]">{model.id}</span>
+                      )}
+                    </span>
+                  )}
+                >
+                  <ModelMeta price={model.price} mode={model.mode} />
+                  <Switch
+                    checked={visible}
+                    onChange={(next) => toggle(model, next, false)}
+                    label={`在用途中显示 ${model.label}`}
+                  />
+                </Row>
+              );
+            })}
+            {!modalRows.length && (
+              <p className="py-8 text-center text-xs text-[var(--color-fg-subtle)]">
+                {modalFilter === "hidden" && !modalQuery.trim() ? "所有可用识别模型均已开启" : "没有匹配的识别模型"}
+              </p>
+            )}
+          </div>
+        </Modal>
+      )}
     </Group>
   );
 }
@@ -277,22 +424,27 @@ function formatTimestamp(value: unknown): string {
   return typeof value === "number" && Number.isFinite(value) ? new Date(value).toLocaleString() : "尚未获取";
 }
 
-/** 大模型列表：显示开关、推理强度、手动添加与刷新。列表通常很长，未显示的收起来。 */
+/** 大模型列表：主列表展示已启用项，未显示模型与手动添加统一收进标题栏右侧「添加模型」弹窗。 */
 function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: string }) {
   const refreshModels = useProviderStore((state) => state.refreshLlmModels);
   const defaults = useProviderStore((state) => state.defaults);
   const queue = useProviderConfigQueue(profile.id);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
-  const [manualOpen, setManualOpen] = useState(false);
-  const [manualName, setManualName] = useState("");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [modalQuery, setModalQuery] = useState("");
+  const [modalFilter, setModalFilter] = useState<LlmModalFilter>("hidden");
   const autoRefreshStartedRef = useRef(Boolean(profile.config?.modelListAttemptedAt));
   const ready = providerReady(profile, "llm");
   const isPlugin = profile.kind.startsWith("plugin:");
   const models = llmModelsFromProfile(profile);
-  const matched = models.filter((model) => matchesQuery(query, llmModelLabel(profile, model.name), model.name));
-  const visible = matched.filter((model) => isModelVisible(profile, model.name, llmModelShownByDefault(profile, model)));
-  const hidden = matched.filter((model) => !visible.includes(model));
+  const isShown = (model: LlmModelConfig) => isModelVisible(profile, model.name, llmModelShownByDefault(profile, model));
+  const allShown = models.filter(isShown);
+  const allHidden = models.filter((model) => !isShown(model));
+  const searching = Boolean(query.trim());
+  const rows = searching
+    ? models.filter((model) => matchesQuery(query, llmModelLabel(profile, model.name), model.name))
+    : allShown;
 
   const refresh = async () => {
     setRefreshing(true);
@@ -320,20 +472,29 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
       .catch((reason) => setError(`保存失败：${String(reason)}`));
   };
 
-  const toggle = (name: string, show: boolean) => {
+  const toggle = (name: string, show: boolean, allowUndo = false) => {
     setError("");
-    queue((latest) => modelVisibilityPatch(latest, name, show)).catch((reason) => setError(`保存失败：${String(reason)}`));
+    const label = llmModelLabel(profile, name);
+    queue((latest) => modelVisibilityPatch(latest, name, show))
+      .then(() => {
+        if (!show && allowUndo) {
+          notify(`已隐藏 ${label}`, "info", {
+            label: "撤销",
+            onClick: () => toggle(name, true, false),
+          });
+        }
+      })
+      .catch((reason) => setError(`保存失败：${String(reason)}`));
   };
 
-  const addManual = async () => {
-    const name = manualName.trim();
+  const addManual = async (rawName: string) => {
+    const name = rawName.trim();
     if (!name) return;
     await saveModels(
       (current) => current.some((model) => model.name === name) ? current : [...current, manualLlmModel(name)],
       (latest) => modelVisibilityPatch(latest, name, true),
     );
-    setManualName("");
-    setManualOpen(false);
+    setModalQuery("");
   };
 
   const removeManual = (name: string) => {
@@ -349,14 +510,40 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
   const setThinking = (name: string, reasoningEffort: ThinkingLevel) =>
     void saveModels((current) => current.map((item) => item.name === name ? { ...item, reasoningEffort } : item));
 
+  const openPicker = () => {
+    setModalQuery("");
+    setModalFilter(allHidden.length > 0 ? "hidden" : "all");
+    setPickerOpen(true);
+  };
+
+  const trimmedModalQuery = modalQuery.trim();
+  const exactExists = Boolean(trimmedModalQuery) && models.some((model) =>
+    model.name.toLocaleLowerCase() === trimmedModalQuery.toLocaleLowerCase()
+    || llmModelLabel(profile, model.name).toLocaleLowerCase() === trimmedModalQuery.toLocaleLowerCase(),
+  );
+  const modalRows = models.filter((model) => {
+    if (modalFilter === "hidden" && isShown(model)) return false;
+    return matchesQuery(modalQuery, llmModelLabel(profile, model.name), model.name);
+  });
+
   const renderRow = (model: LlmModelConfig, shown: boolean) => {
     const label = llmModelLabel(profile, model.name);
-    // 推荐模型不提供删除：删了也会随远端列表回来，用显示开关隐藏即可。
-    const userAdded = model.source === "manual" && !isRecommendedLlmModel(profile, model.name);
+    // 预设目录里的模型不提供删除：用显示开关隐藏即可，随时可从「添加模型」加回。
+    const userAdded = model.source === "manual" && !isPresetLlmModel(profile, model.name);
     return (
       <Row
         key={model.name}
-        label={<span className="flex items-center gap-2">{label}{userAdded && <span className="text-xs text-[var(--color-fg-faint)]">手动</span>}</span>}
+        label={(
+          <span className="flex items-center gap-2">
+            <span>{label}</span>
+            {userAdded && <span className="text-xs text-[var(--color-fg-faint)]">手动</span>}
+            {!shown && (
+              <span className="rounded-[var(--radius-xs)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
+                未显示
+              </span>
+            )}
+          </span>
+        )}
         disabled={!ready}
         message={shown && model.availability === "missing" && <span className="text-[var(--color-warn)]">最新列表里没有这个模型，能否调用取决于供应商。</span>}
       >
@@ -377,7 +564,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
             <Trash2 className="h-3.5 w-3.5" aria-hidden />
           </IconButton>
         )}
-        <Switch checked={shown} disabled={!ready} onChange={(show) => toggle(model.name, show)} label={`在用途中显示 ${label}`} />
+        <Switch checked={shown} disabled={!ready} onChange={(show) => toggle(model.name, show, !searching)} label={`在用途中显示 ${label}`} />
       </Row>
     );
   };
@@ -387,52 +574,111 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
       title="大模型"
       right={!isPlugin && (
         <>
-          <span className="text-xs text-[var(--color-fg-subtle)]">{PER_MILLION_TOKENS} · 列表更新于 {formatTimestamp(profile.config?.modelsFetchedAt)}</span>
-          <Button size="sm" disabled={!ready} onClick={() => setManualOpen(true)}><Plus className="h-3.5 w-3.5" aria-hidden />手动添加</Button>
-          <Button size="sm" disabled={!ready || refreshing} onClick={() => void refresh()}>
+          <span className="text-xs text-[var(--color-fg-subtle)]">{PER_MILLION_TOKENS} · 更新于 {formatTimestamp(profile.config?.modelsFetchedAt)}</span>
+          <Button size="sm" variant="text" disabled={!ready || refreshing} onClick={() => void refresh()}>
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} aria-hidden />{refreshing ? "正在获取" : "刷新"}
+          </Button>
+          <Button size="sm" variant="link" disabled={!ready} onClick={openPicker}>
+            <Plus className="h-3.5 w-3.5" aria-hidden />
+            {allHidden.length > 0 ? `添加模型 · ${allHidden.length}` : "添加模型"}
           </Button>
         </>
       )}
     >
-      {visible.map((model) => renderRow(model, true))}
-      {!models.length && <Row label={ready ? "还没有模型，点「刷新」获取列表" : "填写密钥后可获取模型列表"} disabled />}
-      {models.length > 0 && !matched.length && <Row label="没有匹配的模型" disabled />}
-      {hidden.length > 0 && (
-        <Collapse
-          key={query.trim() ? "searching" : "browsing"}
-          defaultOpen={Boolean(query.trim())}
-          title={`未显示的模型（${hidden.length}）`}
-          className="rounded-none border-0 bg-transparent"
-          headerClassName="min-h-[var(--row-h)] px-0 py-2.5 text-[13px] text-[var(--color-fg-muted)]"
-          bodyClassName="px-0 py-0 [&>*+*]:border-t [&>*+*]:border-[var(--color-line)]"
-        >
-          {hidden.map((model) => renderRow(model, false))}
-        </Collapse>
+      {rows.map((model) => renderRow(model, isShown(model)))}
+      {!models.length && <Row label={ready ? "还没有模型，点「刷新」获取列表或点「添加模型」手动添加" : "填写密钥后可获取模型列表"} disabled />}
+      {models.length > 0 && !rows.length && (
+        <Row label={searching ? "没有匹配的模型" : "暂未启用大模型，点右上「添加模型」开启"} disabled />
       )}
       <ErrorLine text={error} />
-      <Modal
-        open={manualOpen}
-        onClose={() => setManualOpen(false)}
-        title="手动添加模型"
-        className="max-w-md"
-        footer={
-          <>
-            <Button size="sm" onClick={() => setManualOpen(false)}>取消</Button>
-            <Button size="sm" variant="primary" disabled={!manualName.trim()} onClick={() => void addManual()}>添加</Button>
-          </>
-        }
-      >
-        <Field label="模型名称" hint="填写服务商提供的完整模型名称">
-          <Input
-            value={manualName}
-            autoFocus
-            placeholder="例如 qwen/qwen3.8-27b"
-            onChange={(event) => setManualName(event.target.value)}
-            onKeyDown={(event) => { if (event.key === "Enter") void addManual(); }}
-          />
-        </Field>
-      </Modal>
+      {!isPlugin && (
+        <Modal
+          open={pickerOpen}
+          onClose={() => setPickerOpen(false)}
+          title={`${profile.displayName} · 添加大模型`}
+          padded={false}
+          className="max-w-xl"
+          footer={(
+            <>
+              <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">{PER_MILLION_TOKENS}</span>
+              <Button size="sm" variant="primary" onClick={() => setPickerOpen(false)}>完成</Button>
+            </>
+          )}
+        >
+          <div className="flex flex-col gap-2.5 border-b border-[var(--color-line)] px-5 py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-[180px] flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--color-fg-faint)]" aria-hidden />
+                <Input
+                  value={modalQuery}
+                  autoFocus
+                  aria-label="搜索或输入模型 ID"
+                  placeholder="搜索预设/远端模型，或输入自定义模型 ID…"
+                  onChange={(event) => setModalQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && trimmedModalQuery && !exactExists) {
+                      event.preventDefault();
+                      void addManual(trimmedModalQuery);
+                    }
+                  }}
+                  className="pl-8"
+                />
+              </div>
+              <Tabs<LlmModalFilter>
+                variant="view"
+                ariaLabel="筛选大模型"
+                tabs={[
+                  { key: "hidden", label: `未显示 ${allHidden.length}` },
+                  { key: "all", label: `全部 ${models.length}` },
+                ]}
+                active={modalFilter}
+                onChange={setModalFilter}
+              />
+            </div>
+            {trimmedModalQuery && !exactExists && (
+              <div className="flex items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-bg)] px-3 py-2 text-xs">
+                <span className="min-w-0 truncate text-[var(--color-fg)]">
+                  未在列表中找到，可手动添加 <span className="font-mono font-medium">{trimmedModalQuery}</span>
+                </span>
+                <Button size="sm" variant="link" onClick={() => void addManual(trimmedModalQuery)}>
+                  添加并启用
+                </Button>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-col gap-0.5 px-5 py-2.5">
+            {modalRows.map((model) => {
+              const label = llmModelLabel(profile, model.name);
+              const visible = isShown(model);
+              return (
+                <Row
+                  key={model.name}
+                  label={(
+                    <span className="flex min-w-0 flex-col">
+                      <span className="truncate">{label}</span>
+                      {label !== model.name && (
+                        <span className="truncate font-mono text-[11px] text-[var(--color-fg-faint)]">{model.name}</span>
+                      )}
+                    </span>
+                  )}
+                >
+                  <ModelMeta price={llmPrice(adapterOf(profile.kind), model.name)} />
+                  <Switch
+                    checked={visible}
+                    onChange={(next) => toggle(model.name, next, false)}
+                    label={`在用途中显示 ${label}`}
+                  />
+                </Row>
+              );
+            })}
+            {!modalRows.length && (
+              <p className="py-8 text-center text-xs text-[var(--color-fg-subtle)]">
+                {modalFilter === "hidden" && !trimmedModalQuery ? "所有模型均已开启，可直接输入模型 ID 手动添加" : "没有匹配的模型"}
+              </p>
+            )}
+          </div>
+        </Modal>
+      )}
     </Group>
   );
 }
@@ -582,22 +828,53 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
     .map((model) => ({
       id: model.id,
       label: asrModelBaseLabel(model),
+      shownByDefault: model.shownByDefault ?? true,
       mode: asrModelMode(model),
       price: catalogModelPrice(model),
     }));
   const translationModels = [
-    ...(profile.id === TRANSLATION_PROVIDER_ID ? TRANSLATION_MODEL_OPTIONS.map((option) => ({ id: option.value, label: option.label, price: translationPrice(option.value) })) : []),
-    ...catalog.filter((model) => model.category === "translation").map((model) => ({ id: model.id, label: model.label, price: catalogModelPrice(model) })),
+    ...(profile.id === TRANSLATION_PROVIDER_ID
+      ? TRANSLATION_MODEL_OPTIONS.map((option) => ({
+          id: option.value,
+          label: option.label,
+          shownByDefault: true,
+          price: translationPrice(option.value),
+        }))
+      : []),
+    ...catalog
+      .filter((model) => model.category === "translation")
+      .map((model) => ({
+        id: model.id,
+        label: model.label,
+        shownByDefault: model.shownByDefault ?? true,
+        price: catalogModelPrice(model),
+      })),
   ];
   const removable = profile.kind.startsWith("llm:") && profile.id !== "llm-groq";
   const hasLlm = profile.capabilities.includes("llm");
+  const llmModels = hasLlm ? llmModelsFromProfile(profile) : [];
   const [category, setCategory] = useState<ModelCategory>("all");
   const [query, setQuery] = useState("");
   const categories = [
-    { key: "asr" as const, label: "识别", count: asrModels.length },
-    { key: "translation" as const, label: "翻译", count: translationModels.length },
-    { key: "llm" as const, label: "大模型", count: hasLlm ? llmModelsFromProfile(profile).length : 0 },
-  ].filter((item) => item.count > 0 || (item.key === "llm" && hasLlm));
+    {
+      key: "asr" as const,
+      label: "识别",
+      total: asrModels.length,
+      shown: asrModels.filter((model) => isModelVisible(profile, model.id, model.shownByDefault)).length,
+    },
+    {
+      key: "translation" as const,
+      label: "翻译",
+      total: translationModels.length,
+      shown: translationModels.filter((model) => isModelVisible(profile, model.id, model.shownByDefault)).length,
+    },
+    {
+      key: "llm" as const,
+      label: "大模型",
+      total: llmModels.length,
+      shown: llmModels.filter((model) => isModelVisible(profile, model.name, llmModelShownByDefault(profile, model))).length,
+    },
+  ].filter((item) => item.total > 0 || (item.key === "llm" && hasLlm));
   const showCategory = (key: ModelCategory) => category === "all" || category === key;
 
   const remove = async () => {
@@ -645,7 +922,7 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
               <Tabs<ModelCategory>
                 variant="view"
                 ariaLabel="按模型类型筛选"
-                tabs={[{ key: "all", label: "全部" }, ...categories.map((item) => ({ key: item.key, label: `${item.label} ${item.count}` }))]}
+                tabs={[{ key: "all", label: "全部" }, ...categories.map((item) => ({ key: item.key, label: `${item.label} ${item.shown}` }))]}
                 active={category}
                 onChange={setCategory}
               />

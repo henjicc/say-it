@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
-import { isVolcengineFileModel } from "@/features/asr/modelRegistry";
 import { adoptTranscriptionJob } from "@/features/transcription/controller";
 import { useFilePick } from "@/features/transcription/filePicker";
 import { CMD, cmd, type MeetingRecordingFile, type MeetingStatus } from "@/lib/tauri";
@@ -132,7 +131,7 @@ export function MeetingPanel({ simple = false }: { simple?: boolean } = {}) {
           <Button size="sm" variant="primary" disabled={busy || !status || status.stopping} onClick={() => void start()}>开始录制</Button>
         )}
       </Row>
-      {!simple && !isVolcengineFileModel(model) && (
+      {!simple && (
         <Row label="区分说话人">
           <Button size="sm" variant="text" onClick={() => setTab("settings")}>{diarizationEnabled ? "已开启" : "未开启"}</Button>
         </Row>

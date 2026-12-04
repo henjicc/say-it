@@ -711,9 +711,16 @@ pub fn missing_llm_api_key_message(profile: &ProviderProfile) -> String {
     format!("请先为 {} 设置 {label}", profile.display_name)
 }
 
-/// 供应商模型列表里主动隐藏的模型（DeepSeek 主界面只保留 Flash，不展示 V4 Pro）。
+/// 供应商模型列表里主动隐藏的模型（含 SDK 已退市/下线的旧模型，以及 DeepSeek 主界面隐藏的 V4 Pro）。
 pub(crate) fn is_hidden_llm_model(profile: &ProviderProfile, model_name: &str) -> bool {
-    llm_adapter(profile) == Some("deepseek") && model_name.eq_ignore_ascii_case("deepseek-v4-pro")
+    match llm_adapter(profile) {
+        Some("deepseek") => model_name.eq_ignore_ascii_case("deepseek-v4-pro"),
+        Some("siliconflow") => model_name.eq_ignore_ascii_case("moonshotai/Kimi-K2.7-Code"),
+        Some("ppio") => model_name.eq_ignore_ascii_case("moonshotai/kimi-k2.6"),
+        Some("gemini") => model_name.eq_ignore_ascii_case("gemini-4-argon"),
+        Some("anthropic") => model_name.eq_ignore_ascii_case("claude-sonnet-4-5-20250929"),
+        _ => false,
+    }
 }
 
 fn normalize_llm_profile_config(profile: &mut ProviderProfile) {
@@ -1324,7 +1331,7 @@ mod tests {
                     LlmModelConfig::manual("deepseek-flash"),
                     LlmModelConfig::manual("deepseek-v4-pro"),
                 ],
-                "recommendedModelsVersion": 2,
+                "recommendedModelsVersion": 4,
             }),
             config_fields: vec![],
             actions: vec![],
@@ -1338,6 +1345,28 @@ mod tests {
         assert_eq!(profile.config["model"], "deepseek-flash");
         assert!(is_hidden_llm_model(&profile, "deepseek-v4-pro"));
         assert!(!is_hidden_llm_model(&profile, "deepseek-flash"));
+
+        let mut ppio = ProviderProfile {
+            keep_loaded: false,
+            id: "llm-ppio".into(),
+            kind: "llm:ppio".into(),
+            display_name: "派欧云".into(),
+            auth_kind: "api-key".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            config: json!({
+                "model": "moonshotai/kimi-k2.6",
+                "models": [LlmModelConfig::manual("moonshotai/kimi-k2.6")],
+                "recommendedModelsVersion": 4,
+            }),
+            config_fields: vec![],
+            actions: vec![],
+        };
+        normalize_llm_profile_config(&mut ppio);
+        assert_eq!(ppio.config["model"], "deepseek/deepseek-v4.1-flash");
+        assert!(!llm_models_from_config(&ppio.config)
+            .iter()
+            .any(|model| model.name == "moonshotai/kimi-k2.6"));
     }
 
     #[test]

@@ -11,7 +11,7 @@
     "supportsAlignmentTimestamps": false,
     "emitsPartialResults": true,
     "scenes": ["dictationRealtime", "subtitles"],
-    "isDefaultRealtime": false,
+    "isDefaultRealtime": true,
     "isDefaultFile": false
   },
   {
@@ -25,6 +25,7 @@
     "supportsVocabulary": true,
     "supportsAlignmentTimestamps": false,
     "emitsPartialResults": true,
+    "shownByDefault": false,
     "scenes": ["dictationRealtime", "subtitles"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -40,6 +41,7 @@
     "supportsVocabulary": true,
     "supportsContext": true,
     "supportsAlignmentTimestamps": true,
+    "shownByDefault": false,
     "scenes": ["dictationFile"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -56,7 +58,7 @@
     "supportsAlignmentTimestamps": true,
     "scenes": ["dictationFile", "transcription"],
     "isDefaultRealtime": false,
-    "isDefaultFile": false
+    "isDefaultFile": true
   },
   {
     "id": "apple-speech-transcriber-live",
@@ -65,21 +67,6 @@
     "category": "realtime",
     "protocol": "builtin-macos-speech",
     "supportsVocabulary": false,
-    "supportsAlignmentTimestamps": false,
-    "emitsPartialResults": true,
-    "scenes": ["dictationRealtime", "subtitles"],
-    "isDefaultRealtime": false,
-    "isDefaultFile": false
-  },
-  {
-    "id": "seedasr-2.0-realtime",
-    "label": "SeedASR-2.0-Realtime",
-    "providerId": "volcengine",
-    "category": "realtime",
-    "protocol": "sdk-capability-realtime",
-    "capabilityId": "volcengine.speech-recognition.seedasr-2.0-realtime",
-    "sdkCapabilitySource": "volcengine-speech-recognition-realtime",
-    "supportsVocabulary": true,
     "supportsAlignmentTimestamps": false,
     "emitsPartialResults": true,
     "scenes": ["dictationRealtime", "subtitles"],
@@ -98,20 +85,6 @@
     "supportsAlignmentTimestamps": false,
     "emitsPartialResults": true,
     "scenes": ["dictationRealtime", "subtitles"],
-    "isDefaultRealtime": false,
-    "isDefaultFile": false
-  },
-  {
-    "id": "volcengine-bigasr-file-turbo",
-    "label": "BigASR-File-Turbo",
-    "providerId": "volcengine",
-    "category": "file",
-    "protocol": "sdk-volcengine-file",
-    "capabilityId": "volcengine.speech-recognition.bigasr-file-turbo",
-    "sdkCapabilitySource": "volcengine-speech-recognition",
-    "supportsVocabulary": false,
-    "supportsAlignmentTimestamps": true,
-    "scenes": ["transcription"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
   },
@@ -139,8 +112,9 @@
     "sdkCapabilitySource": "bailian-speech-recognition-realtime",
     "supportsVocabulary": true,
     "supportsAlignmentTimestamps": false,
+    "shownByDefault": false,
     "scenes": ["dictationRealtime", "subtitles"],
-    "isDefaultRealtime": true,
+    "isDefaultRealtime": false,
     "isDefaultFile": false
   },
   {
@@ -153,6 +127,7 @@
     "sdkCapabilitySource": "bailian-speech-recognition-realtime",
     "supportsVocabulary": false,
     "supportsAlignmentTimestamps": false,
+    "shownByDefault": false,
     "scenes": ["dictationRealtime", "subtitles"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -168,9 +143,10 @@
     "supportsVocabulary": false,
     "supportsContext": true,
     "supportsAlignmentTimestamps": true,
+    "shownByDefault": false,
     "scenes": ["dictationFile", "transcription"],
     "isDefaultRealtime": false,
-    "isDefaultFile": true
+    "isDefaultFile": false
   },
   {
     "id": "qwen3-asr-flash-2026-02-10",
@@ -182,6 +158,7 @@
     "sdkCapabilitySource": "bailian-speech-recognition",
     "supportsVocabulary": false,
     "supportsAlignmentTimestamps": false,
+    "shownByDefault": false,
     "scenes": ["dictationFile"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -196,6 +173,7 @@
     "sdkCapabilitySource": "bailian-speech-recognition",
     "supportsVocabulary": true,
     "supportsAlignmentTimestamps": true,
+    "shownByDefault": false,
     "scenes": ["dictationFile", "transcription"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -210,6 +188,7 @@
     "sdkCapabilitySource": "bailian-speech-recognition",
     "supportsVocabulary": false,
     "supportsAlignmentTimestamps": true,
+    "shownByDefault": false,
     "scenes": ["dictationFile", "transcription"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -224,6 +203,7 @@
     "sdkCapabilitySource": "siliconflow-speech-recognition",
     "supportsVocabulary": false,
     "supportsAlignmentTimestamps": false,
+    "shownByDefault": false,
     "scenes": ["dictationFile", "transcription"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -252,6 +232,7 @@
     "sdkCapabilitySource": "siliconflow-speech-recognition",
     "supportsVocabulary": false,
     "supportsAlignmentTimestamps": false,
+    "shownByDefault": false,
     "scenes": ["transcription"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -266,6 +247,7 @@
     "sdkCapabilitySource": "siliconflow-speech-recognition",
     "supportsVocabulary": false,
     "supportsAlignmentTimestamps": false,
+    "shownByDefault": false,
     "scenes": ["dictationFile", "transcription"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
@@ -294,6 +276,7 @@
     "sdkCapabilitySource": "groq-speech-recognition",
     "supportsVocabulary": false,
     "supportsAlignmentTimestamps": true,
+    "shownByDefault": false,
     "scenes": ["dictationFile", "transcription"],
     "isDefaultRealtime": false,
     "isDefaultFile": false
