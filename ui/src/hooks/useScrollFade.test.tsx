@@ -128,4 +128,26 @@ describe("useScrollFade", () => {
     expect(shell.dataset.fadeTop).toBe("true");
     expect(shell.dataset.fadeBottom).toBeUndefined();
   });
+
+  it("defers data-fade-ready until after initial paint frames so mount does not trigger mask transition", () => {
+    const queue: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      queue.push(cb);
+      return queue.length;
+    });
+
+    const { getByTestId } = render(<Demo scrollHeight={500} clientHeight={200} initialTop={0} />);
+    const el = getByTestId("scroller");
+    expect(el.dataset.scrollable).toBe("true");
+    expect(el.dataset.fadeBottom).toBe("true");
+    expect(el.dataset.fadeReady).toBeUndefined();
+
+    // 第一帧回调仍在首帧绘制前，不应提前开启过渡
+    queue.shift()?.(16);
+    expect(el.dataset.fadeReady).toBeUndefined();
+
+    // 第二帧后启用后续滚动的平滑过渡
+    queue.shift()?.(32);
+    expect(el.dataset.fadeReady).toBe("true");
+  });
 });

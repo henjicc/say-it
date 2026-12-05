@@ -305,9 +305,13 @@ code {
 }
 
 [data-system-glass="true"] [role="listbox"],
-[data-system-glass="true"] [role="dialog"] {
-  -webkit-backdrop-filter: blur(18px);
-  backdrop-filter: blur(18px);
+[data-system-glass="true"] [role="dialog"]:not(.ob-shell) {
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+[data-system-glass="true"] [role="dialog"] [role="listbox"] {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 /* Tauri 拖拽区域 */
@@ -351,7 +355,8 @@ code {
   initial-value: 1;
 }
 
-.scroll-fade-viewport {
+/* 仅在首次挂载测量并绘制完成后才启用边缘羽化过渡，避免弹窗打开或切页首帧触发 320ms mask-image 主线程逐帧重绘。 */
+.scroll-fade-shell[data-fade-ready="true"] > .scroll-fade-viewport {
   transition:
     --scroll-fade-top 320ms var(--ease-out),
     --scroll-fade-bottom 320ms var(--ease-out),
@@ -417,6 +422,9 @@ code {
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
+}
+
+.scroll-fade-shell[data-fade-ready="true"] > .scroll-fade-chevron {
   transition:
     opacity 280ms var(--ease-out),
     color var(--dur-fast) ease;
@@ -543,11 +551,11 @@ input[type="radio"] {
 @keyframes dropdown-in {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.98);
+    transform: translate3d(0, -4px, 0) scale(0.98);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
@@ -578,11 +586,11 @@ input[type="radio"] {
 @keyframes dropdown-out {
   from {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
   to {
     opacity: 0;
-    transform: translateY(-4px) scale(0.98);
+    transform: translate3d(0, -4px, 0) scale(0.98);
   }
 }
 
@@ -717,6 +725,33 @@ input[type="radio"] {
   }
 }
 
+/* 模态弹窗遮罩与面板拆分为同级独立合成层，且只动画纯合成器属性（opacity / transform），
+ * 避免全屏 backdrop-filter 与可变半径 filter: blur() 在每帧触发整屏拷贝、离屏卷积与大量重光栅化。 */
+.modal-scrim {
+  will-change: opacity;
+}
+
+.modal-scrim[data-state="open"] {
+  animation: modal-overlay-in 160ms var(--ease-out) both;
+}
+
+.modal-scrim[data-state="closed"] {
+  animation: modal-overlay-out 140ms ease-in both;
+}
+
+.modal-panel {
+  backface-visibility: hidden;
+  will-change: opacity, transform;
+}
+
+.modal-panel[data-state="open"] {
+  animation: modal-panel-in 180ms var(--ease-out) both;
+}
+
+.modal-panel[data-state="closed"] {
+  animation: modal-panel-out 140ms ease-in both;
+}
+
 @keyframes modal-overlay-in {
   from {
     opacity: 0;
@@ -738,26 +773,22 @@ input[type="radio"] {
 @keyframes modal-panel-in {
   from {
     opacity: 0;
-    transform: translateY(8px) scale(0.97);
-    filter: blur(6px);
+    transform: translate3d(0, 8px, 0) scale(0.975);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
-    filter: blur(0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes modal-panel-out {
   from {
     opacity: 1;
-    transform: translateY(0) scale(1);
-    filter: blur(0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
   to {
     opacity: 0;
-    transform: translateY(6px) scale(0.98);
-    filter: blur(3px);
+    transform: translate3d(0, 5px, 0) scale(0.985);
   }
 }
 
@@ -1081,8 +1112,8 @@ input[type="radio"] {
   .cross-slide-out-fade,
   .weave-block,
   .weave-playhead,
-  [class*="modal-overlay-"],
-  [class*="modal-panel-"] {
+  .modal-scrim,
+  .modal-panel {
     animation-duration: 1ms !important;
   }
 
