@@ -12,8 +12,8 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSPanel,
-    NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
+    NSPanel, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSViewLayerContentsRedrawPolicy, NSWindow, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
@@ -24,7 +24,7 @@ use objc2_foundation::{
 use sayit_overlay_core::{
     geom::{Point, PxRect},
     screen::{self, QPoint, QRect},
-    window::{Key, KeyInput, Modifiers, PointerEvent, WindowEvent},
+    window::{CursorShape, Key, KeyInput, Modifiers, PointerEvent, WindowEvent},
 };
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -333,6 +333,27 @@ impl OverlayView {
             input.event(event, &cx);
         }
         cx.run();
+        self.update_cursor();
+    }
+    fn update_cursor(&self) {
+        let Some(window) = self.window() else { return };
+        if !window.isVisible() || window.ignoresMouseEvents() {
+            return;
+        }
+        let shape = self
+            .ivars()
+            .input
+            .borrow()
+            .as_ref()
+            .map(|input| input.cursor())
+            .unwrap_or(CursorShape::Arrow);
+        let cursor = match shape {
+            CursorShape::Arrow => NSCursor::arrowCursor(),
+            CursorShape::Hand => NSCursor::pointingHandCursor(),
+            CursorShape::Text => NSCursor::IBeamCursor(),
+            CursorShape::Move => NSCursor::openHandCursor(),
+        };
+        cursor.set();
     }
     fn coordinates(&self, event: &NSEvent) -> Option<((i32, i32), (i32, i32))> {
         let window = self.window()?;
@@ -517,7 +538,7 @@ pub(crate) fn create(
     panel.setCanHide(false);
     panel.setExcludedFromWindowsMenu(true);
     panel.setMovableByWindowBackground(false);
-    panel.setIgnoresMouseEvents(true);
+    panel.setIgnoresMouseEvents(slot.click_through);
     panel.setAcceptsMouseMovedEvents(true);
     panel.setLevel(NSFloatingWindowLevel);
     panel.setCollectionBehavior(COLLECTION);

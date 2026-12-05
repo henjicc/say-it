@@ -100,16 +100,17 @@ fn microphone_check() -> SetupCheckResult {
     }
 }
 
-fn permission_check() -> SetupCheckResult {
+fn permission_check(app: &AppHandle) -> SetupCheckResult {
     #[cfg(target_os = "macos")]
     {
         let permissions = crate::macos_native::context_ocr_permissions(false);
         let ready = permissions.accessibility;
-        // 启动时没有权限的话 Caps Lock / Fn 监听没起来；用户授权后回到软件即补上，不必重启。
+        // 启动时没有权限的话 Caps Lock / Fn 与鼠标手势监听没起来；用户授权后回到软件即补上，不必重启。
         if ready {
             if let Err(error) = crate::hotkey::refresh_keyboard_tap() {
                 eprintln!("[hotkey] 授权后启动键盘监听失败：{error}");
             }
+            crate::desktop::mouse_gesture::refresh_after_permission_change(app);
         }
         let message = match permissions.accessibility {
             true => "文字输入权限已授予".to_string(),
@@ -125,6 +126,7 @@ fn permission_check() -> SetupCheckResult {
     }
     #[cfg(windows)]
     {
+        let _ = app;
         check(
             "permissions",
             "ready",
@@ -135,6 +137,7 @@ fn permission_check() -> SetupCheckResult {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        let _ = app;
         check(
             "permissions",
             "warning",
@@ -161,23 +164,31 @@ fn screen_recording_check(_state: &RuntimeState) -> Option<SetupCheckResult> {
     })
 }
 
-/// 有快捷键用了 Caps Lock 时才需要输入监控。
+/// 已授予输入监控时始终返回就绪并补齐键盘监听；未授予时仅在绑定了 Caps Lock 时标为阻断。
 #[cfg(target_os = "macos")]
 fn input_monitoring_check() -> Option<SetupCheckResult> {
+    if crate::macos_native::input_monitoring_granted() {
+        if let Err(error) = crate::hotkey::refresh_keyboard_tap() {
+            eprintln!("[hotkey] 输入监控授权后刷新键盘监听失败：{error}");
+        }
+        return Some(check(
+            "inputMonitoring",
+            "ready",
+            "输入监控权限",
+            "Caps Lock 快捷键所需的权限已授予",
+            None,
+        ));
+    }
     if !crate::hotkey::has_caps_lock_binding() {
         return None;
     }
-    Some(if crate::macos_native::input_monitoring_granted() {
-        check("inputMonitoring", "ready", "输入监控权限", "Caps Lock 快捷键所需的权限已授予", None)
-    } else {
-        check(
-            "inputMonitoring",
-            "blocked",
-            "输入监控权限",
-            "没有输入监控权限时 Caps Lock 快捷键无法使用",
-            Some("privacy:input-monitoring"),
-        )
-    })
+    Some(check(
+        "inputMonitoring",
+        "blocked",
+        "输入监控权限",
+        "没有输入监控权限时 Caps Lock 快捷键无法使用",
+        Some("privacy:input-monitoring"),
+    ))
 }
 
 fn provider_check(state: &RuntimeState) -> SetupCheckResult {
@@ -273,12 +284,14 @@ fn shortcut_check(state: &RuntimeState) -> SetupCheckResult {
     }
 }
 
-fn collect(state: &RuntimeState) -> Vec<SetupCheckResult> {
+fn collect(app: &AppHandle, state: &RuntimeState) -> Vec<SetupCheckResult> {
     let mut checks = vec![microphone_check()];
     // Windows 基础听写没有需要用户处理的授权步骤，不在首次引导里展示一条
     // “已通过”的技术性权限检查。macOS 和尚未正式支持的平台仍保留检查。
     #[cfg(not(windows))]
-    checks.push(permission_check());
+    checks.push(permission_check(app));
+    #[cfg(windows)]
+    let _ = app;
     #[cfg(target_os = "macos")]
     checks.extend(screen_recording_check(state).into_iter().chain(input_monitoring_check()));
     checks.push(provider_check(state));
@@ -316,13 +329,16 @@ fn persist_result(
 // macOS 上权限检查会刷新键盘监听，保留原有调用方式。
 #[cfg_attr(windows, tauri::command(async))]
 #[cfg_attr(not(windows), tauri::command)]
-pub(crate) fn get_setup_status(state: State<'_, RuntimeState>) -> Result<SetupStatus, String> {
+pub(crate) fn get_setup_status(
+    app: AppHandle,
+    state: State<'_, RuntimeState>,
+) -> Result<SetupStatus, String> {
     let onboarding_version = state
         .app_settings
         .lock()
         .map_err(|_| "应用配置锁失败")?
         .onboarding_version;
-    let checks = collect(&state);
+    let checks = collect(&app, &state);
     Ok(SetupStatus {
         onboarding_version,
         required_version: ONBOARDING_VERSION,
@@ -339,7 +355,13 @@ pub(crate) fn run_setup_check(
 ) -> Result<SetupCheckResult, String> {
     let result = match id.as_str() {
         "microphone" => Ok(microphone_check()),
-        "permissions" => Ok(permission_check()),
+        "permissions" => Ok(permission_check(&app)),
+        #[cfg(target_os = "macos")]
+        "screenRecording" => screen_recording_check(&state)
+            .ok_or_else(|| "当前平台无需屏幕录制权限检查".to_string()),
+        #[cfg(target_os = "macos")]
+        "inputMonitoring" => input_monitoring_check()
+            .ok_or_else(|| "当前平台无需输入监控权限检查".to_string()),
         "provider" => Ok(provider_check(&state)),
         "shortcut" => Ok(shortcut_check(&state)),
         _ => Err(format!("未知体检项目：{id}")),
@@ -357,7 +379,7 @@ pub(crate) fn request_setup_permissions(
     {
         let _ = crate::macos_native::prepare_accessibility_permission(true);
     }
-    let result = permission_check();
+    let result = permission_check(&app);
     persist_result(&app, &state, &result)?;
     Ok(result)
 }
@@ -442,7 +464,7 @@ pub(crate) fn complete_onboarding(
     if !next.setup_results.is_object() {
         next.setup_results = serde_json::json!({});
     }
-    for result in collect(&state) {
+    for result in collect(&app, &state) {
         next.setup_results[&result.id] = serde_json::json!({
             "version": ONBOARDING_VERSION,
             "result": result,
@@ -450,5 +472,5 @@ pub(crate) fn complete_onboarding(
     }
     save_persisted_state_with_app_settings(&app, &state, Some(&next))?;
     *state.app_settings.lock().map_err(|_| "应用配置锁失败")? = next;
-    get_setup_status(state)
+    get_setup_status(app, state)
 }

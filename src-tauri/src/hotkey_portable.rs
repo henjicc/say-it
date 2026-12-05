@@ -38,6 +38,8 @@ struct RegisteredSet {
 struct PortablePressState {
     pressed: AtomicBool,
     started: AtomicBool,
+    /// 按下时听写已经在进行，延迟到松手时停止一次，避免按下与松手各停一次。
+    stop_on_release: AtomicBool,
     sequence: AtomicU32,
 }
 
@@ -56,15 +58,17 @@ struct CapsLockBinding {
 
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
-struct FnDictationBinding {
+struct FnDictationGroup {
     mods: u8,
-    profile_id: Option<String>,
-    press_hold_mode: bool,
+    toggle_profile_id: Option<Option<String>>,
+    press_hold_profile_id: Option<Option<String>>,
+    press_state: Arc<PortablePressState>,
 }
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 struct FnAssistantBinding {
+    mods: u8,
     action: crate::application::assistant::AssistantAction,
     trigger_mode: crate::state::ShortcutTriggerMode,
 }
@@ -82,18 +86,23 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 static DICTATION_SHORTCUTS: OnceLock<Mutex<RegisteredSet>> = OnceLock::new();
 static SUBTITLE_SHORTCUT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static CONTEXT_DEBUG_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
-static CAPS_LOCK_BINDING: OnceLock<Mutex<Option<CapsLockBinding>>> = OnceLock::new();
+static CAPS_LOCK_BINDINGS: OnceLock<Mutex<Vec<CapsLockBinding>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
-static FN_DICTATION_BINDING: OnceLock<Mutex<Option<FnDictationBinding>>> = OnceLock::new();
+static FN_DICTATION_GROUPS: OnceLock<Mutex<Vec<FnDictationGroup>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
-static FN_ASSISTANT_BINDING: OnceLock<Mutex<Option<FnAssistantBinding>>> = OnceLock::new();
+static FN_ASSISTANT_BINDINGS: OnceLock<Mutex<Vec<FnAssistantBinding>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static FN_ACTIVE_DICTATION: OnceLock<Mutex<Option<u8>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static FN_ACTIVE_ASSISTANT: OnceLock<
+    Mutex<Option<(crate::application::assistant::AssistantAction, crate::state::ShortcutTriggerMode)>>,
+> = OnceLock::new();
 #[cfg(target_os = "macos")]
 static KEYBOARD_TAP: OnceLock<Mutex<Option<KeyboardTapHandle>>> = OnceLock::new();
-#[cfg(target_os = "macos")]
-static CAPTURING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static ESCAPE_TRIGGERED: AtomicBool = AtomicBool::new(false);
 
@@ -103,11 +112,17 @@ pub fn init(app: AppHandle) {
     let _ = SUBTITLE_SHORTCUT.set(Mutex::new(None));
     #[cfg(target_os = "macos")]
     {
-        let _ = CAPS_LOCK_BINDING.set(Mutex::new(None));
-        let _ = FN_DICTATION_BINDING.set(Mutex::new(None));
-        let _ = FN_ASSISTANT_BINDING.set(Mutex::new(None));
+        let _ = CAPS_LOCK_BINDINGS.set(Mutex::new(Vec::new()));
+        let _ = FN_DICTATION_GROUPS.set(Mutex::new(Vec::new()));
+        let _ = FN_ASSISTANT_BINDINGS.set(Mutex::new(Vec::new()));
+        let _ = FN_ACTIVE_DICTATION.set(Mutex::new(None));
+        let _ = FN_ACTIVE_ASSISTANT.set(Mutex::new(None));
         let _ = KEYBOARD_TAP.set(Mutex::new(None));
     }
+}
+
+pub(crate) fn is_capturing() -> bool {
+    CAPTURING.load(Ordering::SeqCst)
 }
 
 pub fn set_dictation_active(active: bool) {
@@ -159,6 +174,9 @@ fn set_macos_context_debug_active(active: bool) -> Result<(), String> {
         if let Err(error) =
             app.global_shortcut()
                 .on_shortcut(CONTEXT_DEBUG_SHORTCUT, |app, _, event| {
+                    if is_capturing() {
+                        return;
+                    }
                     if event.state == ShortcutState::Pressed
                         && CONTEXT_DEBUG_ACTIVE.load(Ordering::SeqCst)
                     {
@@ -178,12 +196,76 @@ fn set_macos_context_debug_active(active: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn dispatch_dictation_group_key(
+    app: &AppHandle,
+    pressed: bool,
+    press_state: &Arc<PortablePressState>,
+    toggle_profile_id: &Option<Option<String>>,
+    press_hold_profile_id: &Option<Option<String>>,
+) {
+    if pressed {
+        if press_hold_profile_id.is_none() {
+            if let Some(profile_id) = toggle_profile_id.clone() {
+                crate::application::dictation::request_toggle_with_profile(
+                    app.clone(),
+                    profile_id,
+                );
+            }
+            return;
+        }
+        if press_state.pressed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        press_state.started.store(false, Ordering::SeqCst);
+        press_state.stop_on_release.store(false, Ordering::SeqCst);
+        let sequence = press_state
+            .sequence
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        let profile_id = press_hold_profile_id
+            .clone()
+            .expect("press-hold profile exists");
+        if DICTATION_ACTIVE.load(Ordering::SeqCst) {
+            press_state.stop_on_release.store(true, Ordering::SeqCst);
+            return;
+        }
+        if toggle_profile_id.is_none() {
+            press_state.started.store(true, Ordering::SeqCst);
+            crate::application::dictation::request_start_with_profile(app.clone(), profile_id);
+            return;
+        }
+        let delayed_app = app.clone();
+        let delayed_state = press_state.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(260));
+            if delayed_state.pressed.load(Ordering::SeqCst)
+                && delayed_state.sequence.load(Ordering::SeqCst) == sequence
+            {
+                delayed_state.started.store(true, Ordering::SeqCst);
+                crate::application::dictation::request_start_with_profile(delayed_app, profile_id);
+            }
+        });
+    } else {
+        if press_hold_profile_id.is_none() || !press_state.pressed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        press_state.sequence.fetch_add(1, Ordering::SeqCst);
+        if press_state.stop_on_release.swap(false, Ordering::SeqCst)
+            || press_state.started.swap(false, Ordering::SeqCst)
+        {
+            crate::application::dictation::request_stop(app.clone());
+        } else if let Some(profile_id) = toggle_profile_id.clone() {
+            crate::application::dictation::request_toggle_with_profile(app.clone(), profile_id);
+        }
+    }
+}
+
 fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<String>, String> {
     let mut groups = Vec::<PortableBindingGroup>::new();
     #[cfg(target_os = "macos")]
-    let mut caps_lock_binding = None;
+    let mut caps_lock_bindings = Vec::<CapsLockBinding>::new();
     #[cfg(target_os = "macos")]
-    let mut fn_binding = None;
+    let mut fn_groups = Vec::<FnDictationGroup>::new();
     for binding in bindings {
         if binding.mods & MOD_CAPSLOCK != 0 {
             return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
@@ -193,10 +275,10 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
             if binding.press_hold_mode {
                 return Err("macOS 的 Caps Lock 仅支持按一下开关模式".into());
             }
-            if caps_lock_binding.is_some() {
+            if caps_lock_bindings.iter().any(|item| item.mods == binding.mods) {
                 return Err("Caps Lock 开关快捷键重复".into());
             }
-            caps_lock_binding = Some(CapsLockBinding {
+            caps_lock_bindings.push(CapsLockBinding {
                 mods: binding.mods,
                 profile_id: binding.profile_id.clone(),
             });
@@ -204,14 +286,26 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
         }
         #[cfg(target_os = "macos")]
         if binding.vk == VK_FN {
-            if fn_binding.is_some() {
-                return Err("Fn 快捷键重复".into());
+            let group = if let Some(group) = fn_groups.iter_mut().find(|group| group.mods == binding.mods) {
+                group
+            } else {
+                fn_groups.push(FnDictationGroup {
+                    mods: binding.mods,
+                    toggle_profile_id: None,
+                    press_hold_profile_id: None,
+                    press_state: Arc::new(PortablePressState::default()),
+                });
+                fn_groups.last_mut().expect("fn dictation group")
+            };
+            let target = if binding.press_hold_mode {
+                &mut group.press_hold_profile_id
+            } else {
+                &mut group.toggle_profile_id
+            };
+            if target.is_some() {
+                return Err("Fn 快捷键的相同触发方式重复".into());
             }
-            fn_binding = Some(FnDictationBinding {
-                mods: binding.mods,
-                profile_id: binding.profile_id.clone(),
-                press_hold_mode: binding.press_hold_mode,
-            });
+            *target = Some(binding.profile_id.clone());
             continue;
         }
         let shortcut = shortcut_string(binding.vk, binding.mods)
@@ -246,67 +340,17 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
         let press_state = Arc::new(PortablePressState::default());
         if let Err(error) =
             app.global_shortcut()
-                .on_shortcut(shortcut.as_str(), move |app, _, event| match event.state {
-                    ShortcutState::Pressed => {
-                        if press_hold_profile_id.is_none() {
-                            if let Some(profile_id) = toggle_profile_id.clone() {
-                                crate::application::dictation::request_toggle_with_profile(
-                                    app.clone(),
-                                    profile_id,
-                                );
-                            }
-                            return;
-                        }
-                        if press_state.pressed.swap(true, Ordering::SeqCst) {
-                            return;
-                        }
-                        press_state.started.store(false, Ordering::SeqCst);
-                        let sequence = press_state
-                            .sequence
-                            .fetch_add(1, Ordering::SeqCst)
-                            .wrapping_add(1);
-                        let profile_id = press_hold_profile_id
-                            .clone()
-                            .expect("press-hold profile exists");
-                        if DICTATION_ACTIVE.load(Ordering::SeqCst) {
-                            press_state.started.store(true, Ordering::SeqCst);
-                            crate::application::dictation::request_start_with_profile(
-                                app.clone(),
-                                profile_id,
-                            );
-                            return;
-                        }
-                        let delayed_app = app.clone();
-                        let delayed_state = press_state.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(260));
-                            if delayed_state.pressed.load(Ordering::SeqCst)
-                                && delayed_state.sequence.load(Ordering::SeqCst) == sequence
-                            {
-                                delayed_state.started.store(true, Ordering::SeqCst);
-                                crate::application::dictation::request_start_with_profile(
-                                    delayed_app,
-                                    profile_id,
-                                );
-                            }
-                        });
+                .on_shortcut(shortcut.as_str(), move |app, _, event| {
+                    if is_capturing() {
+                        return;
                     }
-                    ShortcutState::Released => {
-                        if press_hold_profile_id.is_none()
-                            || !press_state.pressed.swap(false, Ordering::SeqCst)
-                        {
-                            return;
-                        }
-                        press_state.sequence.fetch_add(1, Ordering::SeqCst);
-                        if press_state.started.swap(false, Ordering::SeqCst) {
-                            crate::application::dictation::request_stop(app.clone());
-                        } else if let Some(profile_id) = toggle_profile_id.clone() {
-                            crate::application::dictation::request_toggle_with_profile(
-                                app.clone(),
-                                profile_id,
-                            );
-                        }
-                    }
+                    dispatch_dictation_group_key(
+                        app,
+                        event.state == ShortcutState::Pressed,
+                        &press_state,
+                        &toggle_profile_id,
+                        &press_hold_profile_id,
+                    );
                 })
         {
             unregister_shortcuts(app, &shortcuts);
@@ -315,13 +359,13 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
         shortcuts.push(shortcut);
     }
     #[cfg(target_os = "macos")]
-    if let Err(error) = configure_caps_lock(caps_lock_binding) {
+    if let Err(error) = configure_caps_lock(caps_lock_bindings) {
         unregister_shortcuts(app, &shortcuts);
         return Err(error);
     }
     #[cfg(target_os = "macos")]
-    if let Err(error) = configure_fn_dictation(fn_binding) {
-        let _ = configure_caps_lock(None);
+    if let Err(error) = configure_fn_dictation(fn_groups) {
+        let _ = configure_caps_lock(Vec::new());
         unregister_shortcuts(app, &shortcuts);
         return Err(error);
     }
@@ -348,9 +392,9 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
     let previous = current.clone();
     unregister_shortcuts(app, &previous.shortcuts);
     #[cfg(target_os = "macos")]
-    configure_caps_lock(None)?;
+    configure_caps_lock(Vec::new())?;
     #[cfg(target_os = "macos")]
-    configure_fn_dictation(None)?;
+    configure_fn_dictation(Vec::new())?;
     match register_bindings(app, bindings) {
         Ok(shortcuts) => {
             *current = RegisteredSet {
@@ -380,6 +424,9 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
 fn register_subtitle_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
     app.global_shortcut()
         .on_shortcut(shortcut, |app, _, event| {
+            if is_capturing() {
+                return;
+            }
             if event.state == ShortcutState::Pressed {
                 crate::application::subtitles::request_toggle(app.clone());
             }
@@ -435,13 +482,14 @@ pub fn clear_subtitle_hotkey() {
 }
 
 pub fn set_capturing(active: bool) {
+    CAPTURING.store(active, Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     {
-        CAPTURING.store(active, Ordering::SeqCst);
+        if active {
+            clear_active_fn_state();
+        }
         let _ = refresh_keyboard_tap();
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = active;
 }
 
 pub fn code_to_vk(code: &str) -> Option<u16> {
@@ -498,40 +546,63 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         value if value.starts_with('F') => value[1..]
             .parse::<u16>()
             .ok()
-            .filter(|value| (1..=20).contains(value))
+            .filter(|value| (1..=24).contains(value))
             .map(|value| 0x70 + value - 1),
         _ => None,
     }
 }
 
 #[cfg(target_os = "macos")]
-fn configure_caps_lock(binding: Option<CapsLockBinding>) -> Result<(), String> {
-    let storage = CAPS_LOCK_BINDING
+fn clear_active_fn_state() {
+    if let Some(slot) = FN_ACTIVE_DICTATION.get() {
+        if let Ok(mut active) = slot.lock() {
+            *active = None;
+        }
+    }
+    if let Some(slot) = FN_ACTIVE_ASSISTANT.get() {
+        if let Ok(mut active) = slot.lock() {
+            *active = None;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_caps_lock(bindings: Vec<CapsLockBinding>) -> Result<(), String> {
+    let require_caps_lock = !bindings.is_empty();
+    let storage = CAPS_LOCK_BINDINGS
         .get()
         .ok_or_else(|| "Caps Lock 快捷键状态尚未初始化".to_string())?;
     *storage
         .lock()
-        .map_err(|_| "Caps Lock 快捷键状态锁失败".to_string())? = binding;
+        .map_err(|_| "Caps Lock 快捷键状态锁失败".to_string())? = bindings;
     if let Err(error) = refresh_keyboard_tap() {
         if let Ok(mut current) = storage.lock() {
-            *current = None;
+            current.clear();
         }
         return Err(error);
+    }
+    if require_caps_lock && !crate::macos_native::input_monitoring_granted() {
+        if let Ok(mut current) = storage.lock() {
+            current.clear();
+        }
+        let _ = refresh_keyboard_tap();
+        return Err("快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权，随后重启说吧！".into());
     }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn configure_fn_dictation(binding: Option<FnDictationBinding>) -> Result<(), String> {
-    let storage = FN_DICTATION_BINDING
+fn configure_fn_dictation(groups: Vec<FnDictationGroup>) -> Result<(), String> {
+    clear_active_fn_state();
+    let storage = FN_DICTATION_GROUPS
         .get()
         .ok_or_else(|| "Fn 快捷键状态尚未初始化".to_string())?;
     *storage
         .lock()
-        .map_err(|_| "Fn 快捷键状态锁失败".to_string())? = binding;
+        .map_err(|_| "Fn 快捷键状态锁失败".to_string())? = groups;
     if let Err(error) = refresh_keyboard_tap() {
         if let Ok(mut current) = storage.lock() {
-            *current = None;
+            current.clear();
         }
         return Err(error);
     }
@@ -539,25 +610,30 @@ fn configure_fn_dictation(binding: Option<FnDictationBinding>) -> Result<(), Str
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn set_assistant_fn_binding(
-    binding: Option<(
+pub(crate) fn set_assistant_fn_bindings(
+    bindings: Vec<(
+        u8,
         crate::application::assistant::AssistantAction,
         crate::state::ShortcutTriggerMode,
     )>,
 ) -> Result<(), String> {
-    let storage = FN_ASSISTANT_BINDING
+    let storage = FN_ASSISTANT_BINDINGS
         .get()
         .ok_or_else(|| "智能助手 Fn 快捷键状态尚未初始化".to_string())?;
-    let previous = *storage
+    let previous = storage
         .lock()
-        .map_err(|_| "智能助手 Fn 快捷键状态锁失败".to_string())?;
+        .map_err(|_| "智能助手 Fn 快捷键状态锁失败".to_string())?
+        .clone();
     *storage
         .lock()
-        .map_err(|_| "智能助手 Fn 快捷键状态锁失败".to_string())? =
-        binding.map(|(action, trigger_mode)| FnAssistantBinding {
+        .map_err(|_| "智能助手 Fn 快捷键状态锁失败".to_string())? = bindings
+        .into_iter()
+        .map(|(mods, action, trigger_mode)| FnAssistantBinding {
+            mods,
             action,
             trigger_mode,
-        });
+        })
+        .collect();
     if let Err(error) = refresh_keyboard_tap() {
         if let Ok(mut current) = storage.lock() {
             *current = previous;
@@ -584,10 +660,10 @@ fn keyboard_tap_requirements(
 /// 主快捷键或任一已启用的快捷键方案用了 Caps Lock。
 #[cfg(target_os = "macos")]
 pub(crate) fn has_caps_lock_binding() -> bool {
-    CAPS_LOCK_BINDING
+    CAPS_LOCK_BINDINGS
         .get()
-        .and_then(|binding| binding.lock().ok())
-        .is_some_and(|binding| binding.is_some())
+        .and_then(|bindings| bindings.lock().ok())
+        .is_some_and(|bindings| !bindings.is_empty())
 }
 
 /// 按当前绑定启动、调整或停止事件过滤器；所需状态与运行中的一致时无操作。
@@ -595,20 +671,30 @@ pub(crate) fn has_caps_lock_binding() -> bool {
 #[cfg(target_os = "macos")]
 pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
     let has_caps_lock_binding = has_caps_lock_binding();
-    let has_fn_binding = FN_DICTATION_BINDING
+    let has_fn_binding = FN_DICTATION_GROUPS
         .get()
-        .and_then(|binding| binding.lock().ok())
-        .is_some_and(|binding| binding.is_some())
-        || FN_ASSISTANT_BINDING
+        .and_then(|groups| groups.lock().ok())
+        .is_some_and(|groups| !groups.is_empty())
+        || FN_ASSISTANT_BINDINGS
             .get()
-            .and_then(|binding| binding.lock().ok())
-            .is_some_and(|binding| binding.is_some());
-    let (monitor_caps_lock, monitor_fn_key, monitor_escape) = keyboard_tap_requirements(
+            .and_then(|bindings| bindings.lock().ok())
+            .is_some_and(|bindings| !bindings.is_empty());
+    let (want_caps_lock, monitor_fn_key, monitor_escape) = keyboard_tap_requirements(
         CAPTURING.load(Ordering::SeqCst),
         has_caps_lock_binding,
         has_fn_binding,
         DICTATION_ACTIVE.load(Ordering::SeqCst),
     );
+    // 缺少输入监控权限时若还需要监听 Fn 或 Esc，先按实际可用能力启动 tap 并如实记录状态，
+    // 避免连带瘫痪 Fn 录制和 Esc 取消；授予输入监控权限后再次调用即可重建补上 Caps Lock。
+    let monitor_caps_lock = if want_caps_lock
+        && (monitor_fn_key || monitor_escape)
+        && !crate::macos_native::input_monitoring_granted()
+    {
+        false
+    } else {
+        want_caps_lock
+    };
     let storage = KEYBOARD_TAP
         .get()
         .ok_or_else(|| "macOS 键盘事件过滤器尚未初始化".to_string())?;
@@ -664,64 +750,113 @@ unsafe extern "C" fn handle_fn_key_event(
         }
         return true;
     }
-    if let Some(binding) = FN_DICTATION_BINDING
-        .get()
-        .and_then(|binding| binding.lock().ok())
-        .and_then(|binding| binding.clone())
-    {
-        if macos_modifiers(flags) != binding.mods {
-            return true;
-        }
-        if let Some(app) = APP.get() {
-            if binding.press_hold_mode {
-                if pressed {
-                    crate::application::dictation::request_start_with_profile(
-                        app.clone(),
-                        binding.profile_id,
-                    );
-                } else {
-                    crate::application::dictation::request_stop(app.clone());
-                }
-            } else if pressed {
-                crate::application::dictation::request_toggle_with_profile(
-                    app.clone(),
-                    binding.profile_id,
+    let mods = macos_modifiers(flags);
+    if !pressed {
+        let active_dictation = FN_ACTIVE_DICTATION
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|mut slot| slot.take());
+        if let Some(active_mods) = active_dictation {
+            let group = FN_DICTATION_GROUPS
+                .get()
+                .and_then(|groups| groups.lock().ok())
+                .and_then(|groups| groups.iter().find(|g| g.mods == active_mods).cloned());
+            if let (Some(group), Some(app)) = (group, APP.get()) {
+                dispatch_dictation_group_key(
+                    app,
+                    false,
+                    &group.press_state,
+                    &group.toggle_profile_id,
+                    &group.press_hold_profile_id,
                 );
             }
+            return true;
+        }
+        let active_assistant = FN_ACTIVE_ASSISTANT
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|mut slot| slot.take());
+        if let Some((action, trigger_mode)) = active_assistant {
+            if let Some(app) = APP.get() {
+                crate::application::assistant::handle_native_fn_shortcut(
+                    app.clone(),
+                    action,
+                    trigger_mode,
+                    false,
+                );
+            }
+            return true;
+        }
+        return false;
+    }
+    if let Some(group) = FN_DICTATION_GROUPS
+        .get()
+        .and_then(|groups| groups.lock().ok())
+        .and_then(|groups| groups.iter().find(|g| g.mods == mods).cloned())
+    {
+        if let Some(slot) = FN_ACTIVE_DICTATION.get() {
+            if let Ok(mut active) = slot.lock() {
+                *active = Some(group.mods);
+            }
+        }
+        if let Some(app) = APP.get() {
+            dispatch_dictation_group_key(
+                app,
+                true,
+                &group.press_state,
+                &group.toggle_profile_id,
+                &group.press_hold_profile_id,
+            );
         }
         return true;
     }
-    if let Some(binding) = FN_ASSISTANT_BINDING
+    if let Some(binding) = FN_ASSISTANT_BINDINGS
         .get()
-        .and_then(|binding| binding.lock().ok())
-        .and_then(|binding| *binding)
+        .and_then(|bindings| bindings.lock().ok())
+        .and_then(|bindings| bindings.iter().find(|b| b.mods == mods).copied())
     {
+        if let Some(slot) = FN_ACTIVE_ASSISTANT.get() {
+            if let Ok(mut active) = slot.lock() {
+                *active = Some((binding.action, binding.trigger_mode));
+            }
+        }
         if let Some(app) = APP.get() {
             crate::application::assistant::handle_native_fn_shortcut(
                 app.clone(),
                 binding.action,
                 binding.trigger_mode,
-                pressed,
+                true,
             );
-        }
-    }
-    true
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn handle_caps_lock_event(_context: *mut std::ffi::c_void, flags: u64) -> bool {
-    if CAPTURING.load(Ordering::SeqCst) {
-        if let Some(app) = APP.get() {
-            let _ = app.emit("hotkey-capture-lock-key", serde_json::json!({ "vk": 0x14 }));
         }
         return true;
     }
-    let binding = CAPS_LOCK_BINDING
+    false
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn handle_caps_lock_event(
+    _context: *mut std::ffi::c_void,
+    flags: u64,
+    trigger: bool,
+) -> bool {
+    if CAPTURING.load(Ordering::SeqCst) {
+        if trigger {
+            if let Some(app) = APP.get() {
+                let _ = app.emit("hotkey-capture-lock-key", serde_json::json!({ "vk": 0x14 }));
+            }
+        }
+        return true;
+    }
+    let mods = macos_modifiers(flags);
+    let binding = CAPS_LOCK_BINDINGS
         .get()
-        .and_then(|binding| binding.lock().ok())
-        .and_then(|binding| binding.clone());
-    if let (Some(binding), Some(app)) = (binding, APP.get()) {
-        if macos_modifiers(flags) == binding.mods {
+        .and_then(|bindings| bindings.lock().ok())
+        .and_then(|bindings| bindings.iter().find(|item| item.mods == mods).cloned());
+    let Some(binding) = binding else {
+        return false;
+    };
+    if trigger {
+        if let Some(app) = APP.get() {
             crate::application::dictation::request_toggle_with_profile(
                 app.clone(),
                 binding.profile_id,
@@ -767,7 +902,7 @@ fn macos_modifiers(flags: u64) -> u8 {
     mods
 }
 
-fn shortcut_string(vk: u16, mods: u8) -> Option<String> {
+pub(crate) fn shortcut_string(vk: u16, mods: u8) -> Option<String> {
     if mods & MOD_CAPSLOCK != 0 {
         return None;
     }
@@ -782,7 +917,10 @@ fn shortcut_string(vk: u16, mods: u8) -> Option<String> {
         parts.push("Alt".to_string());
     }
     if mods & MOD_WIN != 0 {
+        #[cfg(target_os = "macos")]
         parts.push("CommandOrControl".to_string());
+        #[cfg(not(target_os = "macos"))]
+        parts.push("Super".to_string());
     }
     let key = match vk {
         0x20 => "Space".to_string(),
@@ -821,7 +959,7 @@ fn shortcut_string(vk: u16, mods: u8) -> Option<String> {
         0x6f => "NumpadDivide".to_string(),
         0x41..=0x5a => char::from_u32(u32::from(vk))?.to_string(),
         0x30..=0x39 => char::from_u32(u32::from(vk))?.to_string(),
-        0x70..=0x83 => format!("F{}", vk - 0x70 + 1),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
         _ => return None,
     };
     parts.push(key);
@@ -849,6 +987,7 @@ mod tests {
             ("ArrowLeft", "ArrowLeft"),
             ("PageDown", "PageDown"),
             ("F20", "F20"),
+            ("F24", "F24"),
         ] {
             let vk = code_to_vk(code).expect("supported browser key code");
             assert_eq!(shortcut_string(vk, 0).as_deref(), Some(expected));

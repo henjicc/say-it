@@ -468,13 +468,17 @@ export async function setInjectMethod(method: "paste" | "type") {
 }
 
 export async function setPressHoldMode(enabled: boolean) {
+  const previous = dictPressHoldMode;
   dictPressHoldMode = enabled;
   publishSettingsState();
   try {
     await persistCurrentSettings();
     hooks.setStatus("");
   } catch (error) {
+    dictPressHoldMode = previous;
+    publishSettingsState();
     if (!reportShortcutConflict(error)) hooks.setStatus(`保存失败：${String(error)}`, "err");
+    throw error;
   }
 }
 

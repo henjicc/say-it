@@ -16,7 +16,7 @@ import { useAudioDevices } from "@/features/audio/devices";
 import { setInjectMethod, setMainShortcut, setPressHoldMode } from "@/features/dictation/controller";
 import { EMPTY_SHORTCUT } from "@/features/dictation/hotkeys";
 import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
-import { isWindows } from "@/lib/platform";
+import { isMacOS, isWindows } from "@/lib/platform";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { useDictationStore } from "@/store/useDictationStore";
 import { useDictPrefs } from "@/store/useDictPrefs";
@@ -40,6 +40,7 @@ const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];
 /** 主快捷键 + 触发方式，两种模式共用。 */
 export function ShortcutRows() {
   const { shortcut, pressHoldMode } = useDictationStore();
+  const capsHoldUnsupported = isMacOS && shortcut.keyCode === "CapsLock";
   return (
     <>
       <Row
@@ -56,13 +57,26 @@ export function ShortcutRows() {
           />
         </div>
       </Row>
-      <Row label="触发方式" hint="按一下：按一次开始，再按一次结束；按住：按住说话，松开结束。">
+      <Row
+        label="触发方式"
+        hint={capsHoldUnsupported
+          ? "macOS 的 Caps Lock 仅支持按一下开关模式；如需按住说话请改用 Fn 或其他快捷键。"
+          : "按一下：按一次开始，再按一次结束；按住：按住说话，松开结束。"}
+      >
         <Tabs
           variant="view"
           ariaLabel="触发方式"
-          tabs={[{ key: "toggle", label: "按一下" }, { key: "hold", label: "按住" }]}
+          tabs={[
+            { key: "toggle", label: "按一下" },
+            {
+              key: "hold",
+              label: "按住",
+              disabled: capsHoldUnsupported && !pressHoldMode,
+              title: capsHoldUnsupported ? "macOS 的 Caps Lock 仅支持按一下开关模式" : undefined,
+            },
+          ]}
           active={pressHoldMode ? "hold" : "toggle"}
-          onChange={(key) => setPressHoldMode(key === "hold")}
+          onChange={(key) => { void setPressHoldMode(key === "hold").catch(() => {}); }}
         />
       </Row>
     </>

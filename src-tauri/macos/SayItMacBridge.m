@@ -2,6 +2,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <AVFoundation/AVFoundation.h>
+#import <Carbon/Carbon.h>
 #import <CoreMedia/CoreMedia.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDKeys.h>
@@ -25,7 +26,7 @@
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-typedef bool (*SayItCapsLockCallback)(void *context, uint64_t flags);
+typedef bool (*SayItCapsLockCallback)(void *context, uint64_t flags, bool trigger);
 typedef bool (*SayItFnKeyCallback)(void *context, bool pressed, uint64_t flags);
 typedef bool (*SayItEscapeCallback)(void *context, bool pressed);
 typedef void (*SayItAudioCallback)(void *context, const float *samples, size_t count);
@@ -996,17 +997,46 @@ char *sayit_macos_application_bundle_json(const char *path, char **error) {
     }
 }
 
+static void SayItAXEnableEnhancedUI(AXUIElementRef application) {
+    if (application == NULL) return;
+    // Chromium/Electron may not publish its accessibility tree until these
+    // application attributes are enabled.
+    AXUIElementSetAttributeValue(application, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+    AXUIElementSetAttributeValue(application, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+}
+
 int32_t sayit_macos_focused_input_security(uint32_t processId, char **error) {
     if (!AXIsProcessTrusted()) {
         SayItSetError(error, @"检查密码输入区域需要辅助功能权限");
         return -1;
     }
+    // 系统密码框、密码管理器与终端密码输入会开启 Secure Event Input，优先直接拦截。
+    if (IsSecureEventInputEnabled()) {
+        return 1;
+    }
     AXUIElementRef application = AXUIElementCreateApplication((pid_t)processId);
     AXUIElementSetMessagingTimeout(application, 0.5f);
     CFTypeRef focused = NULL;
     AXError focusedError = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute, &focused);
+    if (focusedError == kAXErrorNoValue
+        || focusedError == kAXErrorAttributeUnsupported
+        || (focusedError == kAXErrorSuccess && focused == NULL)) {
+        if (focused != NULL) {
+            CFRelease(focused);
+            focused = NULL;
+        }
+        SayItAXEnableEnhancedUI(application);
+        focusedError = AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute, &focused);
+    }
     CFRelease(application);
+    if (focusedError == kAXErrorNoValue
+        || focusedError == kAXErrorAttributeUnsupported
+        || (focusedError == kAXErrorSuccess && focused == NULL)) {
+        // 已确认未开启 Secure Event Input 且窗口无焦点输入控件（如 Finder、PDF、纯阅读页）。
+        return 0;
+    }
     if (focusedError != kAXErrorSuccess || focused == NULL) {
+        if (focused != NULL) CFRelease(focused);
         SayItSetError(error, @"无法确认当前输入区域是否受保护，已停止 OCR 截图");
         return -1;
     }
@@ -1015,6 +1045,7 @@ int32_t sayit_macos_focused_input_security(uint32_t processId, char **error) {
     CFRelease(focused);
     if (roleError == kAXErrorAttributeUnsupported || roleError == kAXErrorNoValue) return 0;
     if (roleError != kAXErrorSuccess || role == NULL) {
+        if (role != NULL) CFRelease(role);
         SayItSetError(error, @"无法读取当前输入区域类型，已停止 OCR 截图");
         return -1;
     }
@@ -1139,6 +1170,27 @@ static NSDictionary<NSString *, NSNumber *> *SayItAXSelectionBounds(AXUIElementR
     };
 }
 
+static bool SayItAXRoleIsExplicitlyNonEditable(NSString *role) {
+    if (role.length == 0) return false;
+    static NSSet<NSString *> *roles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        roles = [NSSet setWithArray:@[
+            @"AXStaticText",
+            @"AXButton",
+            @"AXCheckBox",
+            @"AXRadioButton",
+            @"AXPopUpButton",
+            @"AXLink",
+            @"AXImage",
+            @"AXMenuItem",
+            @"AXTabGroup",
+            @"AXToolbar",
+        ]];
+    });
+    return [roles containsObject:role];
+}
+
 static NSNumber *SayItAXSelectionEditable(AXUIElementRef element) {
     CFTypeRef enabledValue = NULL;
     AXError enabledError = AXUIElementCopyAttributeValue(element, kAXEnabledAttribute, &enabledValue);
@@ -1160,9 +1212,12 @@ static NSNumber *SayItAXSelectionEditable(AXUIElementRef element) {
     );
     if ((valueError == kAXErrorSuccess && valueSettable)
         || (selectionError == kAXErrorSuccess && selectionSettable)) return @YES;
+    NSString *role = SayItAXStringAttribute(element, kAXRoleAttribute);
+    if (SayItAXRoleIsExplicitlyNonEditable(role)) return @NO;
     return nil;
 }
 
+// 返回值：1 = 确定可编辑，0 = 确定不可编辑，2 = 无法判断（如容器/自绘/未暴露 AX），-1 = 权限或系统错误。
 int32_t sayit_macos_focused_input_editable(uint32_t processId, char **error) {
     if (!AXIsProcessTrusted()) {
         SayItSetError(error, @"检查焦点输入区域需要辅助功能权限");
@@ -1176,17 +1231,28 @@ int32_t sayit_macos_focused_input_editable(uint32_t processId, char **error) {
         kAXFocusedUIElementAttribute,
         &focusedValue
     );
+    if (focusedError != kAXErrorSuccess || focusedValue == NULL) {
+        if (focusedValue != NULL) {
+            CFRelease(focusedValue);
+            focusedValue = NULL;
+        }
+        SayItAXEnableEnhancedUI(application);
+        focusedError = AXUIElementCopyAttributeValue(
+            application,
+            kAXFocusedUIElementAttribute,
+            &focusedValue
+        );
+    }
     CFRelease(application);
     if (focusedError != kAXErrorSuccess || focusedValue == NULL) {
         if (focusedValue != NULL) CFRelease(focusedValue);
-        SayItSetError(error, @"无法读取当前焦点控件");
-        return -1;
+        return 2;
     }
     AXUIElementRef focused = (AXUIElementRef)focusedValue;
     AXUIElementSetMessagingTimeout(focused, 0.15f);
     NSNumber *editable = SayItAXSelectionEditable(focused);
     CFRelease(focusedValue);
-    if (editable == nil) return 0;
+    if (editable == nil) return 2;
     return editable.boolValue ? 1 : 0;
 }
 
@@ -1319,10 +1385,7 @@ static char *SayItAccessibilityContextJSON(
     AXUIElementRef selectedElement = NULL;
     NSString *selectedText = SayItAXSelectedTextWithAncestors(focused, &selectedElement);
     if (selectedText.length == 0) {
-        // Chromium/Electron may not publish its accessibility tree until these
-        // application attributes are enabled. selection-hook uses the same pair.
-        AXUIElementSetAttributeValue(application, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
-        AXUIElementSetAttributeValue(application, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+        SayItAXEnableEnhancedUI(application);
         selectedText = SayItAXSelectedTextWithAncestors(focused, &selectedElement);
     }
     NSString *focusedText = SayItAXStringAttribute(focused, kAXValueAttribute);
@@ -1897,7 +1960,7 @@ static void SayItHIDInputValueCallback(
     bool pressed = IOHIDValueGetIntegerValue(value) != 0;
     if (pressed && !owner.rawCapsLockPressed && owner.capsLockCallback != NULL) {
         CGEventFlags flags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
-        owner.capsLockCallback(owner.context, (uint64_t)flags);
+        owner.capsLockCallback(owner.context, (uint64_t)flags, true);
     }
     owner.rawCapsLockPressed = pressed;
 }
@@ -1925,17 +1988,18 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
         return swallow ? NULL : event;
     }
     if (!owner.monitorCapsLock || type != kCGEventFlagsChanged || keyCode != 57) return event;
-    // Session 级事件过滤器收到 Caps Lock 时，系统锁定状态已经发生变化；仅返回 NULL
-    // 只能阻止事件继续投递，不能把大小写和键盘灯恢复。这里显式写回关闭。
-    if (owner.hidConnection != IO_OBJECT_NULL) {
-        IOHIDSetModifierLockState(owner.hidConnection, kIOHIDCapsLockState, false);
-    }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     bool duplicated = owner.lastCapsLockEventAt > 0 && now - owner.lastCapsLockEventAt < 0.12;
     owner.lastCapsLockEventAt = now;
-    bool swallow = true;
-    if (!owner.rawCapsLockActive && !duplicated && owner.capsLockCallback != NULL) {
-        swallow = owner.capsLockCallback(owner.context, (uint64_t)CGEventGetFlags(event));
+    bool swallow = false;
+    if (owner.capsLockCallback != NULL) {
+        // HID 已负责触发听写时仅依据当前事件修饰键查询是否需要吞掉事件，避免跨 RunLoop Source 乱序。
+        bool trigger = !owner.rawCapsLockActive && !duplicated;
+        swallow = owner.capsLockCallback(owner.context, (uint64_t)CGEventGetFlags(event), trigger);
+    }
+    // 只有命中 Caps Lock 绑定被吞掉时才强行写回关闭大写锁灯，未匹配的修饰组合保留系统行为。
+    if (swallow && owner.hidConnection != IO_OBJECT_NULL) {
+        IOHIDSetModifierLockState(owner.hidConnection, kIOHIDCapsLockState, false);
     }
     return swallow ? NULL : event;
 }
@@ -1979,6 +2043,13 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
             );
             IOReturn opened = IOHIDManagerOpen(self.hidManager, kIOHIDOptionsTypeNone);
             if (opened != kIOReturnSuccess) {
+                IOHIDManagerUnscheduleFromRunLoop(
+                    self.hidManager,
+                    CFRunLoopGetCurrent(),
+                    kCFRunLoopCommonModes
+                );
+                CFRelease(self.hidManager);
+                self.hidManager = NULL;
                 self.startupError = @"无法打开 macOS 原始键盘监听器，请确认已授予输入监控权限";
                 dispatch_semaphore_signal(self.ready);
                 return;
@@ -2000,6 +2071,14 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
             (__bridge void *)self
         );
         if (self.tap == NULL) {
+            if (self.hidManager != NULL) {
+                IOHIDManagerUnscheduleFromRunLoop(
+                    self.hidManager,
+                    CFRunLoopGetCurrent(),
+                    kCFRunLoopCommonModes
+                );
+                IOHIDManagerClose(self.hidManager, kIOHIDOptionsTypeNone);
+            }
             self.startupError = @"无法创建 macOS 键盘事件过滤器，请在系统设置中授予辅助功能权限";
             dispatch_semaphore_signal(self.ready);
             return;
@@ -2077,8 +2156,7 @@ void *sayit_macos_keyboard_tap_start(
         SayItSetError(error, @"macOS 键盘监听没有指定目标按键");
         return NULL;
     }
-    NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
-    if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options)) {
+    if (!AXIsProcessTrusted()) {
         SayItSetError(error, @"监听 Caps Lock、Fn 或 Esc 需要辅助功能权限；授权后请重启说吧！");
         return NULL;
     }
@@ -2144,7 +2222,9 @@ static CGEventRef SayItMouseMonitorEventCallback(
     CGPoint point = CGEventGetLocation(event);
     bool leftDown = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft);
     bool rightDown = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight);
-    bool otherDown = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonCenter);
+    bool otherDown = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonCenter)
+        || CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, (CGMouseButton)3)
+        || CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, (CGMouseButton)4);
     // CGEventSourceButtonState 在 mouseUp 回调内可能仍是上一拍的状态，以当前事件沿为准修正。
     if (type == kCGEventLeftMouseDown) leftDown = true;
     if (type == kCGEventLeftMouseUp) leftDown = false;
@@ -2225,8 +2305,7 @@ void *sayit_macos_mouse_monitor_start(
         SayItSetError(error, @"macOS 鼠标监听回调无效");
         return NULL;
     }
-    NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
-    if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options)) {
+    if (!AXIsProcessTrusted()) {
         SayItSetError(error, @"鼠标手势需要辅助功能权限；授权后请重启说吧！");
         return NULL;
     }

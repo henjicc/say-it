@@ -109,10 +109,10 @@ export function PermissionStep({
     },
     {
       id: "inputMonitoring",
-      title: "输入监控",
+      title: permissions.check("inputMonitoring") ? "输入监控" : "输入监控（可选）",
       desc: "支持使用 CapsLock 快捷键触发听写",
       ready: permissions.check("inputMonitoring")?.status === "ready",
-      required: true,
+      required: Boolean(permissions.check("inputMonitoring")),
       pending: permissions.check("inputMonitoring") && permissions.check("inputMonitoring")?.status !== "ready"
         ? "未授权时 CapsLock 快捷键无法使用"
         : "",

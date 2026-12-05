@@ -60,7 +60,8 @@ fn register<S: OverlaySpec>() -> WindowId {
                 dpi,
                 S::dispatch,
             )
-            .focusable(S::FOCUSABLE);
+            .focusable(S::FOCUSABLE)
+            .click_through(S::CLICK_THROUGH);
             host.attach();
             Box::new(host)
         }),

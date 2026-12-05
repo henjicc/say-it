@@ -4,6 +4,8 @@ import { cn } from "@/lib/cn";
 export interface TabItem<K extends string = string> {
   key: K;
   label: ReactNode;
+  disabled?: boolean;
+  title?: string;
 }
 
 /**
@@ -68,17 +70,25 @@ export function Tabs<K extends string>({
 
   const moveFocus = (nextIndex: number) => {
     const target = tabs[nextIndex];
-    if (!target) return;
+    if (!target || target.disabled) return;
     onChange(target.key);
     window.requestAnimationFrame(() => buttonRefs.current[nextIndex]?.focus());
   };
 
+  const findEnabled = (start: number, step: 1 | -1) => {
+    for (let offset = 0; offset < tabs.length; offset += 1) {
+      const idx = (start + offset * step + tabs.length) % tabs.length;
+      if (!tabs[idx]?.disabled) return idx;
+    }
+    return undefined;
+  };
+
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | undefined;
-    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
-    if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
-    if (event.key === "Home") nextIndex = 0;
-    if (event.key === "End") nextIndex = tabs.length - 1;
+    if (event.key === "ArrowRight") nextIndex = findEnabled((index + 1) % tabs.length, 1);
+    if (event.key === "ArrowLeft") nextIndex = findEnabled((index - 1 + tabs.length) % tabs.length, -1);
+    if (event.key === "Home") nextIndex = findEnabled(0, 1);
+    if (event.key === "End") nextIndex = findEnabled(tabs.length - 1, -1);
     if (nextIndex === undefined) return;
     event.preventDefault();
     moveFocus(nextIndex);
@@ -104,14 +114,18 @@ export function Tabs<K extends string>({
             aria-checked={choice ? isActive : undefined}
             aria-controls={!choice && id ? `${tabsId}-${tab.key}-panel` : undefined}
             tabIndex={isActive ? 0 : -1}
-            onClick={() => onChange(tab.key)}
+            disabled={tab.disabled}
+            title={tab.title}
+            onClick={() => { if (!tab.disabled) onChange(tab.key); }}
             onKeyDown={(event) => handleKeyDown(event, index)}
             className={cn(
               styles.button,
               "transition-colors duration-[var(--dur-fast)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
-              isActive
-                ? styles.active
-                : styles.inactive,
+              tab.disabled
+                ? "cursor-not-allowed border-transparent text-[var(--color-fg-faint)] opacity-55"
+                : isActive
+                  ? styles.active
+                  : styles.inactive,
             )}
           >
             {tab.label}
