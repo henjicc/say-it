@@ -117,13 +117,6 @@ describe("AssistantPage", () => {
     render(<AssistantPage />);
     expect(screen.getAllByRole("heading", { name: "智能助手" }).length).toBeGreaterThan(0);
     expect(await screen.findByLabelText("自动启用能力图标")).toBeInTheDocument();
-    const autoTriggerSwitch = screen.getByRole("switch", { name: "允许听写时自动唤起" });
-    expect(autoTriggerSwitch).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(autoTriggerSwitch);
-    await waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", expect.objectContaining({
-      domain: "assistant",
-      value: expect.objectContaining({ autoTriggerByIntent: false }),
-    })));
     const foldSwitch = screen.getByRole("switch", { name: "自动折叠为桌面挂起气泡" });
     expect(foldSwitch).toHaveAttribute("aria-checked", "true");
     fireEvent.click(foldSwitch);

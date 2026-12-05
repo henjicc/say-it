@@ -16,22 +16,23 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationValuePattern,
-    UIA_ButtonControlTypeId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationTextEditPattern,
+    IUIAutomationTextPattern2, IUIAutomationValuePattern, UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
     UIA_EditControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollBarControlTypeId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
-    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
-    UIA_CONTROLTYPE_ID, UIA_ValuePatternId,
+    UIA_ImageControlTypeId, UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_SliderControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId,
+    UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsHungAppWindow, IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, SetForegroundWindow,
+    GUITHREADINFO, GUI_CARETBLINKING, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use super::model::{
@@ -124,8 +125,9 @@ pub(crate) fn activate_target(target: ActivationTarget) -> Result<(), String> {
     }
 }
 
-/// 能确定不是输入框的控件；窗口、面板、文档、分组、自定义控件里可能自绘着输入框，不在其中。
-const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 21] = [
+/// 能确定不是输入框的纯交互控件；窗口、面板、文档、分组、文本与自定义控件里可能自绘着
+/// 输入框或终端（例如 Windows Terminal 的 TermControl 上报为 Text），不能断言为不可输入。
+const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 20] = [
     UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId,
@@ -143,7 +145,6 @@ const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 21] = [
     UIA_SplitButtonControlTypeId,
     UIA_TabItemControlTypeId,
     UIA_TableControlTypeId,
-    UIA_TextControlTypeId,
     UIA_ToolBarControlTypeId,
     UIA_TreeControlTypeId,
     UIA_TreeItemControlTypeId,
@@ -172,6 +173,30 @@ pub(super) fn create_uia_automation(context: &str) -> Result<IUIAutomation, Stri
 fn target_is_hung(target: ActivationTarget) -> bool {
     let window = HWND(target.window_handle as *mut std::ffi::c_void);
     !window.0.is_null() && unsafe { IsHungAppWindow(window).as_bool() }
+}
+
+fn target_window_has_win32_caret(target: ActivationTarget) -> bool {
+    let window = HWND(target.window_handle as *mut std::ffi::c_void);
+    if window.0.is_null() {
+        return false;
+    }
+    let thread_id = unsafe { GetWindowThreadProcessId(window, None) };
+    if thread_id == 0 {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(thread_id, &mut info).is_err() } {
+        return false;
+    }
+    if info.hwndCaret.0.is_null() || info.hwndCaret != info.hwndFocus {
+        return false;
+    }
+    let blinking = (info.flags.0 & GUI_CARETBLINKING.0) != 0;
+    let has_rect = info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top;
+    blinking || has_rect
 }
 
 pub(crate) fn focused_target_editability(target: ActivationTarget) -> Result<Option<bool>, String> {
@@ -209,13 +234,43 @@ pub(crate) fn focused_target_editability(target: ActivationTarget) -> Result<Opt
             let control_type = focused
                 .CurrentControlType()
                 .map_err(|error| format!("无法读取焦点控件类型：{error}"))?;
-            Ok(if control_type == UIA_EditControlTypeId {
-                Some(true)
-            } else if NON_INPUT_CONTROL_TYPES.contains(&control_type) {
-                Some(false)
-            } else {
-                None
-            })
+            if control_type == UIA_EditControlTypeId {
+                return Ok(Some(true));
+            }
+            // 先排除明确的纯交互非输入控件，避免线程级残留光标误翻为可编辑。
+            if NON_INPUT_CONTROL_TYPES.contains(&control_type) {
+                return Ok(Some(false));
+            }
+            // 协议级通用正向信号：支持文本编辑/IME 组合接口，或明确非只读的 UIA/Win32 活跃光标。
+            if focused
+                .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+                .is_ok()
+            {
+                return Ok(Some(true));
+            }
+            if let Ok(text2) =
+                focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            {
+                let mut is_active = BOOL(0);
+                if let Ok(range) = text2.GetCaretRange(&mut is_active) {
+                    if is_active.as_bool() {
+                        if let Ok(read_only) = range
+                            .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                            .ok()
+                            .and_then(|value| bool::try_from(&value).ok())
+                            .ok_or(())
+                        {
+                            if !read_only {
+                                return Ok(Some(true));
+                            }
+                        }
+                    }
+                }
+            }
+            if target_window_has_win32_caret(target) {
+                return Ok(Some(true));
+            }
+            Ok(None)
         })();
         if initialized_here {
             CoUninitialize();

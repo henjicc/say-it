@@ -619,9 +619,6 @@ pub(crate) struct AssistantPreferences {
     /// 智能助手卡片失焦时自动折叠为右侧桌面挂起气泡，不中断后台回答。
     #[serde(default = "default_true")]
     pub(crate) auto_fold_bubble: bool,
-    /// 允许听写快捷键通过自动意图识别将提问转给智能助手；关闭后仅通过专属快捷键唤起。
-    #[serde(default = "default_true")]
-    pub(crate) auto_trigger_by_intent: bool,
     /// 智能助手提问时默认启用联网搜索与网页读取（翻译与选区编辑默认关闭）。
     #[serde(default = "default_true")]
     pub(crate) web_search_enabled: bool,
@@ -646,7 +643,6 @@ impl Default for AssistantPreferences {
             edit_selection: default_edit_feature(),
             ask: default_ask_feature(),
             auto_fold_bubble: true,
-            auto_trigger_by_intent: true,
             web_search_enabled: true,
             screen_vision_enabled: true,
             auto_speak_answer: false,
@@ -1326,17 +1322,6 @@ pub(crate) async fn recheck_editable_if_needed(
     }
 }
 
-/// 是否允许听写快捷键通过自动意图识别将提问转给智能助手。
-pub(crate) fn auto_trigger_ask_enabled(state: &RuntimeState) -> bool {
-    state
-        .app_settings
-        .lock()
-        .ok()
-        .and_then(|settings| preferences_from_value(&settings.assistant_prefs).ok())
-        .map(|prefs| prefs.auto_trigger_by_intent)
-        .unwrap_or(true)
-}
-
 /// 本地意图模型的 `<target_lang>`：中文内容默认译成翻译输入的目标语言。目标是中文、
 /// 或是训练时没有的语言时用英文。
 pub(crate) fn intent_target_lang(state: &RuntimeState) -> &'static str {
@@ -1359,9 +1344,12 @@ pub(crate) fn intent_target_lang(state: &RuntimeState) -> &'static str {
 fn resolve_intent_action(
     intent: crate::providers::local_llm::Intent,
     has_selection: bool,
-    allow_ask: bool,
+    intent_allowed: bool,
 ) -> Option<AssistantAction> {
     use crate::providers::local_llm::Intent;
+    if !intent_allowed {
+        return None;
+    }
     match intent {
         Intent::Dictate => None,
         Intent::Edit if !has_selection => None,
@@ -1369,7 +1357,6 @@ fn resolve_intent_action(
         Intent::Translate if has_selection => Some(AssistantAction::EditSelection),
         Intent::Translate => Some(AssistantAction::TranslateSpeech),
         Intent::Define if !has_selection => None,
-        Intent::Ask if !allow_ask => None,
         Intent::Define | Intent::Ask => Some(AssistantAction::Ask),
     }
 }
@@ -1390,11 +1377,8 @@ pub(crate) async fn dispatch_intent(
 ) -> Option<(AssistantRequest, Result<ProcessedAssistant, String>)> {
     use crate::providers::local_llm::Intent;
     let has_selection = context.selection.is_some();
-    let allow_ask = auto_trigger_ask_enabled(state);
-    if intent == Intent::Define && local_output.is_empty() && !allow_ask {
-        return None;
-    }
-    let action = resolve_intent_action(intent, has_selection, allow_ask)?;
+    let intent_allowed = crate::application::dictation::auto_intent_allows(state, intent);
+    let action = resolve_intent_action(intent, has_selection, intent_allowed)?;
     // 本地模型只看到选区的前一段；改写、译文拿去替换整段选区会丢掉后面的内容。
     let selection_cut = context.selection.as_ref().is_some_and(|selection| {
         selection.truncated || selection.text.chars().count() > crate::providers::local_llm::SELECTION_CHARS
@@ -4792,33 +4776,31 @@ mod tests {
     fn assistant_preferences_defaults_enable_fold_web_vision_and_disable_auto_speak() {
         let prefs = preferences_from_value(&serde_json::json!({})).unwrap();
         assert!(prefs.auto_fold_bubble);
-        assert!(prefs.auto_trigger_by_intent);
         assert!(prefs.web_search_enabled);
         assert!(prefs.screen_vision_enabled);
         assert!(!prefs.auto_speak_answer);
         assert_eq!(prefs.reasoning_effort, "low");
-
-        let disabled =
-            preferences_from_value(&serde_json::json!({"autoTriggerByIntent": false})).unwrap();
-        assert!(!disabled.auto_trigger_by_intent);
     }
 
     #[test]
-    fn resolve_intent_action_blocks_auto_ask_when_disabled() {
+    fn resolve_intent_action_respects_intent_allow_flag() {
         use crate::providers::local_llm::Intent;
         assert_eq!(resolve_intent_action(Intent::Ask, false, true), Some(AssistantAction::Ask));
         assert_eq!(resolve_intent_action(Intent::Ask, false, false), None);
         assert_eq!(resolve_intent_action(Intent::Ask, true, false), None);
-        assert_eq!(resolve_intent_action(Intent::Define, true, false), Some(AssistantAction::Ask));
-        assert_eq!(resolve_intent_action(Intent::Define, false, false), None);
+        assert_eq!(resolve_intent_action(Intent::Define, true, true), Some(AssistantAction::Ask));
+        assert_eq!(resolve_intent_action(Intent::Define, true, false), None);
+        assert_eq!(resolve_intent_action(Intent::Define, false, true), None);
         assert_eq!(
-            resolve_intent_action(Intent::Edit, true, false),
+            resolve_intent_action(Intent::Edit, true, true),
             Some(AssistantAction::EditSelection)
         );
+        assert_eq!(resolve_intent_action(Intent::Edit, true, false), None);
         assert_eq!(
-            resolve_intent_action(Intent::Translate, false, false),
+            resolve_intent_action(Intent::Translate, false, true),
             Some(AssistantAction::TranslateSpeech)
         );
+        assert_eq!(resolve_intent_action(Intent::Translate, false, false), None);
     }
 
     #[test]

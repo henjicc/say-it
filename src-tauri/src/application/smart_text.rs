@@ -1075,7 +1075,10 @@ fn local_polish_input(
         return input;
     }
     let target_lang = crate::application::assistant::intent_target_lang(state);
-    let allow_ask = crate::application::assistant::auto_trigger_ask_enabled(state);
+    let allow_ask = crate::application::dictation::auto_intent_allows(
+        state,
+        crate::providers::local_llm::Intent::Ask,
+    );
     match intent {
         Some(intent) => {
             // 关闭听写自动唤起智能助手且无选区时，不把焦点不可输入传成 `<editable>no</editable>`，
@@ -2225,7 +2228,7 @@ mod tests {
         let state = RuntimeState::default();
         {
             let mut settings = state.app_settings.lock().unwrap();
-            settings.assistant_prefs = json!({ "autoTriggerByIntent": false });
+            settings.dictation_prefs = json!({ "smartAutoIntentDisabled": ["ask"] });
         }
         let spec = crate::providers::plugin::LocalModelSpec {
             manifest_version: "1".into(),

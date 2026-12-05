@@ -503,6 +503,10 @@ function migrateSmartTemplateSelection(
     : templateId;
 }
 
+export type AutoIntentAction = "edit" | "translate" | "define" | "ask";
+export const AUTO_INTENT_ACTIONS: readonly AutoIntentAction[] = ["edit", "translate", "define", "ask"];
+export const DEFAULT_AUTO_INTENT_DISABLED: AutoIntentAction[] = ["ask"];
+
 function normalizeBlockedApps(stored: unknown): string[] {
   if (!Array.isArray(stored)) return [];
   return [...new Set(
@@ -511,6 +515,17 @@ function normalizeBlockedApps(stored: unknown): string[] {
       .map((value) => value.trim().toLowerCase())
       .filter(Boolean),
   )].slice(0, 100);
+}
+
+function normalizeAutoIntentDisabled(stored: unknown): AutoIntentAction[] {
+  if (!Array.isArray(stored)) return [...DEFAULT_AUTO_INTENT_DISABLED];
+  const valid = new Set<string>(AUTO_INTENT_ACTIONS);
+  return [...new Set(
+    stored
+      .filter((value): value is string => typeof value === "string")
+      .map((value) => value.trim().toLowerCase())
+      .filter((value): value is AutoIntentAction => valid.has(value)),
+  )];
 }
 
 function normalizeSmartProcessingMinChars(value: unknown, fallback: number | null): number | null {
@@ -582,6 +597,10 @@ export interface DictPrefs extends DspParams {
   localPunctuationEnabled: boolean;
   /** 听写快捷键让本地整理模型自动识别改写、翻译、查词和提问；关闭时只做听写。 */
   smartAutoIntent: boolean;
+  /** 自动识别意图排除触发的能力，默认排除智能助手（ask）。 */
+  smartAutoIntentDisabled: AutoIntentAction[];
+  /** 忽略自动意图识别的软件名单（命中时仅做听写）。 */
+  smartAutoIntentBlockedApps: string[];
   subtitleSilenceDisconnectEnabled: boolean;
   subtitleSilenceDisconnectMs: number;
   subtitleSilenceThreshold: number;
@@ -623,6 +642,8 @@ function defaults(): DictPrefs {
     dictationSilenceThreshold: 0.0001,
     localPunctuationEnabled: true,
     smartAutoIntent: false,
+    smartAutoIntentDisabled: [...DEFAULT_AUTO_INTENT_DISABLED],
+    smartAutoIntentBlockedApps: [],
     subtitleSilenceDisconnectEnabled: true,
     subtitleSilenceDisconnectMs: 5000,
     subtitleSilenceThreshold: 0.0001,
@@ -707,6 +728,8 @@ function readStored(): DictPrefs {
       .map((value) => value.trim()),
   ));
   base.activeAppContextBlockedApps = normalizeBlockedApps(base.activeAppContextBlockedApps);
+  base.smartAutoIntentDisabled = normalizeAutoIntentDisabled(base.smartAutoIntentDisabled);
+  base.smartAutoIntentBlockedApps = normalizeBlockedApps(base.smartAutoIntentBlockedApps);
   if (!base.smartTemplates.some((template) => template.id === base.smartTemplateId)) {
     base.smartTemplateId = base.smartTemplates[0]?.id ?? DEFAULT_SMART_TEMPLATE_ID;
   }
@@ -813,6 +836,8 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     ? value.smartTemplateCatalogVersion
     : 1;
   const storedBlockedApps = value.activeAppContextBlockedApps;
+  const storedAutoIntentDisabled = value.smartAutoIntentDisabled;
+  const storedAutoIntentBlockedApps = value.smartAutoIntentBlockedApps;
   const storedOcrEngine = value.activeAppContextOcrEngine;
   const storedOcrModel = value.activeAppContextOcrModel;
   const storedOcrApprovals = value.activeAppContextOcrApprovedProviders;
@@ -865,6 +890,8 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
       .map((entry) => entry.trim()),
   ));
   next.activeAppContextBlockedApps = normalizeBlockedApps(next.activeAppContextBlockedApps);
+  next.smartAutoIntentDisabled = normalizeAutoIntentDisabled(value.smartAutoIntentDisabled);
+  next.smartAutoIntentBlockedApps = normalizeBlockedApps(next.smartAutoIntentBlockedApps);
   if (!next.smartTemplates.some((template) => template.id === next.smartTemplateId)) {
     next.smartTemplateId = next.smartTemplates[0]?.id ?? DEFAULT_SMART_TEMPLATE_ID;
   }
@@ -885,6 +912,8 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     storedOcrModel !== next.activeAppContextOcrModel ||
     JSON.stringify(storedOcrApprovals ?? []) !== JSON.stringify(next.activeAppContextOcrApprovedProviders) ||
     JSON.stringify(storedBlockedApps ?? []) !== JSON.stringify(next.activeAppContextBlockedApps) ||
+    JSON.stringify(storedAutoIntentDisabled) !== JSON.stringify(next.smartAutoIntentDisabled) ||
+    JSON.stringify(storedAutoIntentBlockedApps ?? []) !== JSON.stringify(next.smartAutoIntentBlockedApps) ||
     JSON.stringify(storedLocalRules ?? []) !== JSON.stringify(next.localRules)
   );
 }
