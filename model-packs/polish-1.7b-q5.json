@@ -1,0 +1,56 @@
+{
+  "manifest": {
+    "apiVersion": 5,
+    "id": "official.llama-polish-1.7b",
+    "name": "SayIt-Polish 1.7B（轻量）",
+    "version": "2.1.0",
+    "provider": {
+      "id": "local-polish-1.7b",
+      "displayName": "本地 SayIt-Polish 1.7B",
+      "authKind": "none",
+      "capabilities": [
+        "polish"
+      ],
+      "config": {}
+    },
+    "source": {
+      "namespace": "official.llama-polish-1.7b"
+    },
+    "capabilities": [],
+    "models": [],
+    "runtime": {
+      "kind": "model-pack"
+    },
+    "modelPack": {
+      "engine": "llama-cpp",
+      "files": [
+        {
+          "path": "SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf",
+          "sha256": "dd7d753715d37181649832effa392e48a9387bdebd897942a96e1c46dc067e62",
+          "sizeBytes": 1257880064,
+          "download": {
+            "url": "https://modelscope.cn/models/henjicc/SayIt-Polish-v2.1-preview/resolve/master/SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf"
+          }
+        },
+        {
+          "path": "LICENSE-Qwen3.txt",
+          "sha256": "50cbab8a892c5f2993b8c7351a99182507472def3b1374558308605d99b86b32",
+          "sizeBytes": 11343,
+          "download": {
+            "url": "https://modelscope.cn/models/henjicc/SayIt-Polish-v2.1-preview/resolve/master/LICENSE-Qwen3.txt"
+          }
+        }
+      ],
+      "params": {
+        "model": "SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf",
+        "intentTags": true,
+        "adaptiveThink": true,
+        "multiTask": true
+      }
+    }
+  },
+  "sources": {
+    "SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf": "files/polish-1.7b/SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf",
+    "LICENSE-Qwen3.txt": "files/polish-1.7b/LICENSE-Qwen3.txt"
+  }
+}
