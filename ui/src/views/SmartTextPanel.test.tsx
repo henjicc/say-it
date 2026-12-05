@@ -96,6 +96,41 @@ describe("SmartTextPanel", () => {
     expect(onOpenPolish).toHaveBeenCalledTimes(1);
   });
 
+  it("AutoIntentRow 专业模式可配置触发范围与忽略软件名单，简易模式仅显示触发范围", () => {
+    useDictPrefs.setState({
+      prefs: {
+        ...useDictPrefs.getState().prefs,
+        smartProcessingEnabled: true,
+        smartAutoIntent: true,
+        smartAutoIntentDisabled: ["ask"],
+        smartAutoIntentBlockedApps: [],
+      },
+    });
+    const { unmount } = render(<AutoIntentRow />);
+    fireEvent.click(screen.getByRole("button", { name: "配置" }));
+    const askSwitch = screen.getByRole("switch", { name: "智能助手" });
+    expect(askSwitch).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(askSwitch);
+    expect(useDictPrefs.getState().prefs.smartAutoIntentDisabled).toEqual([]);
+
+    const defineSwitch = screen.getByRole("switch", { name: "查词" });
+    fireEvent.click(defineSwitch);
+    expect(useDictPrefs.getState().prefs.smartAutoIntentDisabled).toEqual(["define"]);
+
+    const appInput = screen.getByRole("textbox", { name: "手动输入忽略软件名" });
+    fireEvent.change(appInput, { target: { value: "WindowsTerminal.exe" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    expect(useDictPrefs.getState().prefs.smartAutoIntentBlockedApps).toEqual(["windowsterminal.exe"]);
+    fireEvent.click(screen.getByRole("button", { name: "移除 windowsterminal.exe" }));
+    expect(useDictPrefs.getState().prefs.smartAutoIntentBlockedApps).toEqual([]);
+    unmount();
+
+    render(<AutoIntentRow simple />);
+    fireEvent.click(screen.getByRole("button", { name: "触发范围" }));
+    expect(screen.getByRole("switch", { name: "智能助手" })).toBeTruthy();
+    expect(screen.queryByRole("textbox", { name: "手动输入忽略软件名" })).toBeNull();
+  });
+
   it("在管理模板弹窗中可新建模板、高亮占位符、编辑标题并显示回收站", async () => {
     render(<SmartTextPanel />);
     fireEvent.click(screen.getByRole("button", { name: "管理模板" }));

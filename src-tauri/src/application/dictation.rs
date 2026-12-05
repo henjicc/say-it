@@ -169,6 +169,8 @@ struct EffectivePostProcessing {
     force_allow_blocked_context: bool,
     active_app_context_redaction_enabled: bool,
     auto_intent_enabled: bool,
+    /// 方案显式要求开启自动意图识别时，覆盖全局忽略软件名单。
+    force_allow_blocked_auto_intent: bool,
     /// 命中的方案名，仅用于调试日志与追踪。
     matched_profile: Option<String>,
     /// 是否由专属快捷键直接触发。
@@ -232,6 +234,88 @@ fn default_flags() -> String {
     "g".into()
 }
 
+fn default_smart_auto_intent_disabled() -> Vec<String> {
+    vec!["ask".into()]
+}
+
+fn intent_action_key(intent: crate::providers::local_llm::Intent) -> Option<&'static str> {
+    use crate::providers::local_llm::Intent;
+    match intent {
+        Intent::Dictate => None,
+        Intent::Edit => Some("edit"),
+        Intent::Translate => Some("translate"),
+        Intent::Define => Some("define"),
+        Intent::Ask => Some("ask"),
+    }
+}
+
+fn intent_disabled_in_list(disabled: &[String], key: &str) -> bool {
+    disabled.iter().any(|item| item.trim().eq_ignore_ascii_case(key))
+}
+
+fn all_auto_intents_disabled(disabled: &[String]) -> bool {
+    ["edit", "translate", "define", "ask"]
+        .iter()
+        .all(|key| intent_disabled_in_list(disabled, key))
+}
+
+fn normalize_app_token(raw: &str) -> String {
+    let trimmed = raw.trim().to_lowercase();
+    trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".app"))
+        .unwrap_or(&trimmed)
+        .trim()
+        .to_string()
+}
+
+fn app_matches_auto_intent_blocklist(
+    identity: Option<&crate::active_app_context::AppIdentity>,
+    blocked_apps: &[String],
+) -> bool {
+    let Some(identity) = identity else {
+        return false;
+    };
+    let app = normalize_app_token(&identity.app_name);
+    let process = normalize_app_token(&identity.process_name);
+    if app.is_empty() && process.is_empty() {
+        return false;
+    }
+    blocked_apps.iter().any(|entry| {
+        let token = normalize_app_token(entry);
+        !token.is_empty() && (token == app || token == process)
+    })
+}
+
+/// 当前听写设置是否允许该意图由自动意图识别触发（`dictationPrefs.smartAutoIntentDisabled`）。
+/// 缺省排除 `ask`（智能助手），避免焦点误判或口述陈述句被劫持为智能助手提问。
+pub(crate) fn auto_intent_allows(
+    state: &RuntimeState,
+    intent: crate::providers::local_llm::Intent,
+) -> bool {
+    let Some(key) = intent_action_key(intent) else {
+        return true;
+    };
+    let disabled = state
+        .app_settings
+        .lock()
+        .ok()
+        .and_then(|settings| {
+            settings
+                .dictation_prefs
+                .get("smartAutoIntentDisabled")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+        })
+        .unwrap_or_else(default_smart_auto_intent_disabled);
+    !intent_disabled_in_list(&disabled, key)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct DictationPrefs {
@@ -266,6 +350,12 @@ struct DictationPrefs {
     /// 听写快捷键是否让本地整理模型自动识别改写、翻译、查词和提问。关闭时只做听写，
     /// 这些操作走助手各自的快捷键。
     smart_auto_intent: bool,
+    /// 自动识别意图排除触发的能力（`edit` / `translate` / `define` / `ask`），默认排除 `ask`。
+    #[serde(default = "default_smart_auto_intent_disabled")]
+    smart_auto_intent_disabled: Vec<String>,
+    /// 忽略自动意图识别的软件名单（进程名或应用名），命中时仅做听写。
+    #[serde(default)]
+    smart_auto_intent_blocked_apps: Vec<String>,
     #[serde(flatten)]
     dsp: DspParams,
 }
@@ -299,6 +389,8 @@ impl Default for DictationPrefs {
             dictation_silence_threshold: 0.0001,
             local_punctuation_enabled: true,
             smart_auto_intent: false,
+            smart_auto_intent_disabled: default_smart_auto_intent_disabled(),
+            smart_auto_intent_blocked_apps: vec![],
             dsp: DspParams::default(),
         }
     }
@@ -321,6 +413,7 @@ impl DictationPrefs {
             force_allow_blocked_context: false,
             active_app_context_redaction_enabled: self.active_app_context_redaction_enabled,
             auto_intent_enabled: self.smart_auto_intent,
+            force_allow_blocked_auto_intent: false,
             matched_profile: None,
             matched_via_shortcut: false,
         };
@@ -377,6 +470,7 @@ impl DictationPrefs {
         }
         if let Some(auto_intent) = profile.auto_intent_enabled {
             effective.auto_intent_enabled = auto_intent;
+            effective.force_allow_blocked_auto_intent = auto_intent;
         }
         effective.matched_profile = Some(profile.name.clone());
         effective.matched_via_shortcut = via_shortcut;
@@ -1251,9 +1345,16 @@ async fn start_session(
     } else {
         None
     };
-    // 悬浮球的结果总是按听写插入，不读选区。
+    // 悬浮球的结果总是按听写插入，不读选区；命中忽略软件名单或全部意图均已排除时同样按纯听写处理。
+    let auto_intent_blocked_by_app = !effective.force_allow_blocked_auto_intent
+        && app_matches_auto_intent_blocklist(
+            app_identity.as_ref(),
+            &prefs.smart_auto_intent_blocked_apps,
+        );
     let intent_target = activation_target.filter(|_| {
         effective.auto_intent_enabled
+            && !auto_intent_blocked_by_app
+            && !all_auto_intents_disabled(&prefs.smart_auto_intent_disabled)
             && effective.smart_processing_enabled
             && assistant_request.is_none()
             && !trigger.is_floating_orb()
@@ -5349,6 +5450,39 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn auto_intent_defaults_exclude_ask_and_blocklist_matches_app_or_process() {
+        use crate::providers::local_llm::Intent;
+        let state = RuntimeState::default();
+        assert!(auto_intent_allows(&state, Intent::Edit));
+        assert!(auto_intent_allows(&state, Intent::Translate));
+        assert!(auto_intent_allows(&state, Intent::Define));
+        assert!(!auto_intent_allows(&state, Intent::Ask));
+
+        {
+            let mut settings = state.app_settings.lock().unwrap();
+            settings.dictation_prefs = serde_json::json!({
+                "smartAutoIntentDisabled": ["define", "translate"],
+            });
+        }
+        assert!(auto_intent_allows(&state, Intent::Ask));
+        assert!(auto_intent_allows(&state, Intent::Edit));
+        assert!(!auto_intent_allows(&state, Intent::Define));
+        assert!(!auto_intent_allows(&state, Intent::Translate));
+        assert!(!all_auto_intents_disabled(&["define".into(), "translate".into()]));
+        assert!(all_auto_intents_disabled(&[
+            "edit".into(),
+            "translate".into(),
+            "define".into(),
+            "ask".into(),
+        ]));
+
+        let wt = identity("WindowsTerminal.exe");
+        assert!(app_matches_auto_intent_blocklist(Some(&wt), &["windowsterminal".into()]));
+        assert!(app_matches_auto_intent_blocklist(Some(&wt), &["WindowsTerminal.exe".into()]));
+        assert!(!app_matches_auto_intent_blocklist(Some(&wt), &["Antigravity.exe".into()]));
     }
 
     #[test]

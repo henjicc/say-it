@@ -60,7 +60,6 @@ export interface AssistantPrefs {
   editSelection: AssistantFeaturePreferences;
   ask: AssistantFeaturePreferences;
   autoFoldBubble: boolean;
-  autoTriggerByIntent: boolean;
   webSearchEnabled: boolean;
   screenVisionEnabled: boolean;
   autoSpeakAnswer: boolean;
@@ -150,7 +149,6 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     targetLanguage: typeof value.targetLanguage === "string" ? value.targetLanguage : "zh",
     translateSpeech: normalizeFeature(value.translateSpeech, "translateSpeech"), editSelection: edit, ask,
     autoFoldBubble: typeof value.autoFoldBubble === "boolean" ? value.autoFoldBubble : true,
-    autoTriggerByIntent: typeof value.autoTriggerByIntent === "boolean" ? value.autoTriggerByIntent : true,
     webSearchEnabled: typeof value.webSearchEnabled === "boolean" ? value.webSearchEnabled : true,
     screenVisionEnabled: typeof value.screenVisionEnabled === "boolean" ? value.screenVisionEnabled : true,
     autoSpeakAnswer: typeof value.autoSpeakAnswer === "boolean" ? value.autoSpeakAnswer : false,
@@ -263,13 +261,6 @@ function AskExperienceRows({ prefs, save, compact = false }: {
             <option key={item.value} value={item.value}>{item.label}</option>
           ))}
         </Select>
-      </Row>
-      <Row label="允许听写时自动唤起" hint={compact ? undefined : "开启「自动识别意图」时，语音输入快捷键可将提问自动转给智能助手；关闭后仅通过专属快捷键唤起，避免听写误触发。"}>
-        <Switch
-          label="允许听写时自动唤起"
-          checked={prefs.autoTriggerByIntent}
-          onChange={(checked) => void save({ ...prefs, autoTriggerByIntent: checked })}
-        />
       </Row>
       <Row label="自动折叠为桌面挂起气泡" hint={compact ? undefined : "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。"}>
         <Switch

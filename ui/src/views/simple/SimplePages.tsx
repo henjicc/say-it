@@ -214,7 +214,7 @@ export function SimpleDictation() {
             {feature === "dictate" && (
               <Group>
                 <ShortcutRows />
-                <AutoIntentRow onOpenPolish={() => selectFeature("polish")} />
+                <AutoIntentRow simple onOpenPolish={() => selectFeature("polish")} />
                 <AsrModelRow />
                 <MicRow />
               </Group>
