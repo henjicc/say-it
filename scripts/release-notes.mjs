@@ -20,7 +20,36 @@ export function extractReleaseNotes(changelog, version) {
   if (!match) {
     throw new Error(`Release notes for version ${version} were not found in CHANGELOG.md.`);
   }
-  return match[0].trim();
+  const section = match[0].trim();
+  const body = extractSectionBody(section);
+  if (!hasSubstantiveReleaseNotes(body)) {
+    throw new Error(`Release notes for version ${version} in CHANGELOG.md must contain non-empty entries.`);
+  }
+  return section;
+}
+
+/** 去掉首行 `## [x.y.z]` 标题，供应用内更新弹窗直接渲染该版本变更内容。 */
+export function extractReleaseNotesBody(changelog, version) {
+  return extractSectionBody(extractReleaseNotes(changelog, version));
+}
+
+function extractSectionBody(section) {
+  const newlineIndex = section.indexOf("\n");
+  if (newlineIndex < 0) return "";
+  return section.slice(newlineIndex + 1).trim();
+}
+
+function hasSubstantiveReleaseNotes(body) {
+  const withoutComments = body.replace(/<!--[\s\S]*?-->/g, "");
+  return withoutComments.split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+    if (/^#{1,6}\s+/.test(trimmed)) return false;
+    if (/^[-*_]{3,}$/.test(trimmed)) return false;
+    if (/^[-*+]\s*$/.test(trimmed)) return false;
+    if (/^(?:[-*+]\s+)?(?:todo|tbd|待补充|暂无|占位)\.?$/i.test(trimmed)) return false;
+    return true;
+  });
 }
 
 /** 发布说明 = 该版本的 CHANGELOG 小节 + 模型包说明。 */

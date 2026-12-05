@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getName, getVersion } from "@tauri-apps/api/app";
+import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
 import { ClearIcon } from "@/components/ui/icons";
@@ -8,6 +9,7 @@ import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
 import { cmd, CMD } from "@/lib/tauri";
 import { useDeveloperStore } from "@/store/useDeveloperStore";
+import { useUpdaterStore } from "@/store/useUpdaterStore";
 import appIcon from "../../../src-tauri/icons/source/icon.svg";
 
 const AUTHOR_NAME = "痕继痕迹";
@@ -31,6 +33,9 @@ export function AboutDialog({
   const [error, setError] = useState("");
   const developer = useDeveloperStore((s) => s.enabled);
   const setDeveloper = useDeveloperStore((s) => s.setEnabled);
+  const updaterSnapshot = useUpdaterStore((s) => s.snapshot);
+  const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
+  const openUpdateModal = useUpdaterStore((s) => s.openModal);
   const taps = useRef({ count: 0, at: 0 });
   const iconRef = useRef<HTMLButtonElement>(null);
 
@@ -132,6 +137,45 @@ export function AboutDialog({
             >
               {AUTHOR_NAME}
             </button>
+          </Row>
+          <Row label="软件更新">
+            {updaterSnapshot?.available ? (
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  onClose();
+                  openUpdateModal();
+                }}
+              >
+                {updaterSnapshot.phase === "ready" ? "立即安装" : `新版本 v${updaterSnapshot.available.version}`}
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                disabled={updaterSnapshot?.phase === "checking"}
+                onClick={() => {
+                  setError("");
+                  setMessage("");
+                  void checkForUpdates(true).then((snap) => {
+                    if (!snap) {
+                      const err = useUpdaterStore.getState().actionError || useUpdaterStore.getState().snapshot?.error;
+                      if (err) setError(err);
+                      return;
+                    }
+                    if (snap.available) {
+                      onClose();
+                    } else if (snap.phase === "upToDate") {
+                      setMessage("当前已是最新版本");
+                    } else if (snap.error) {
+                      setError(snap.error);
+                    }
+                  });
+                }}
+              >
+                {updaterSnapshot?.phase === "checking" ? "检查中…" : "检查更新"}
+              </Button>
+            )}
           </Row>
           {developer && !import.meta.env.DEV && (
             <Row label="开发者模式" controlId="about-developer-mode">

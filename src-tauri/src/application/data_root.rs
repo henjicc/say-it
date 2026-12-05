@@ -45,6 +45,8 @@ const MIGRATABLE_DIRS: &[&str] = &[
     "meetings",
     // 录音识别结果缓存，含识别出的文字。
     "transcription-cache",
+    // 应用内更新下载的安装包缓存。
+    "updates",
 ];
 
 pub(crate) const MIGRATION_EVENT: &str = "data-root-migration";
@@ -219,6 +221,9 @@ fn can_switch_immediately(app: &AppHandle) -> bool {
         return false;
     }
     let state = app.state::<crate::state::RuntimeState>();
+    if state.updater_runtime.has_active_download() {
+        return false;
+    }
     let onboarding_incomplete = state
         .app_settings
         .lock()
@@ -380,6 +385,9 @@ pub(crate) async fn migrate_data_root(
     }
     // 会议分轨正在写进 `meetings/`，迁移会把它们复制成半截文件并删掉原文件。
     let state = app.state::<crate::state::RuntimeState>();
+    if state.updater_runtime.has_active_download() {
+        return Err("正在下载应用更新，请等待下载完成后再更改数据目录".into());
+    }
     let _meeting = state.meeting_runtime.hold_idle_for_migration().await?;
 
     let worker_app = app.clone();

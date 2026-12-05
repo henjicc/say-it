@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 
-import { buildReleaseNotes, extractReleaseNotes } from "./release-notes.mjs";
+import { buildReleaseNotes, extractReleaseNotes, extractReleaseNotesBody } from "./release-notes.mjs";
 
 const CHANGELOG = [
   "# 更新日志",
@@ -55,6 +55,24 @@ test("找不到版本时明确失败，不静默产出空说明", () => {
 test("拼上模型包说明", () => {
   const output = buildReleaseNotes(CHANGELOG, "0.4.0", "  模型包说明  ");
   assert.match(output, /- 第二条。\n\n---\n\n模型包说明\n$/);
+});
+
+test("只有标题、分组标题或占位文字时拒绝发布", () => {
+  assert.throws(
+    () => extractReleaseNotes("## [1.0.0] - 2026-12-06\n\n### 新功能\n\n", "1.0.0"),
+    /non-empty/,
+  );
+  assert.throws(
+    () => extractReleaseNotes("## [1.0.0] - 2026-12-06\n\n- 待补充\n", "1.0.0"),
+    /non-empty/,
+  );
+});
+
+test("提取给应用内更新展示的正文时去掉顶部版本标题行", () => {
+  const body = extractReleaseNotesBody(CHANGELOG, "0.4.0");
+  assert.ok(!body.includes("## [0.4.0]"));
+  assert.match(body, /^### 分组标题/);
+  assert.match(body, /- 第一条。/);
 });
 
 // 真实仓库内容的回归：实测旧正则在这里只能提取出 23 个字符。

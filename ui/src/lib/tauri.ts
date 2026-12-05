@@ -175,6 +175,13 @@ export const CMD = {
   setAssistantAnswerPinned: "set_assistant_answer_pinned",
   closeAssistantAnswer: "close_assistant_answer",
   getPerformanceMetrics: "get_performance_metrics",
+  getUpdaterStatus: "get_updater_status",
+  checkForUpdates: "check_for_updates",
+  downloadAppUpdate: "download_app_update",
+  cancelAppUpdateDownload: "cancel_app_update_download",
+  dismissAppUpdatePrompt: "dismiss_app_update_prompt",
+  installAppUpdate: "install_app_update",
+  revealAppUpdateFile: "reveal_app_update_file",
   getUsageSummary: "get_usage_summary",
   clearUsageSummary: "clear_usage_summary",
   getDiagnosticStatus: "get_diagnostic_status",
@@ -293,6 +300,7 @@ export interface AppSettings {
   transcriptionPrefs?: Record<string, unknown>;
   historyPrefs: Record<string, unknown>;
   diagnosticsPrefs: Record<string, unknown>;
+  updaterPrefs?: Record<string, unknown>;
   onboardingVersion: number;
   setupResults: Record<string, unknown>;
   theme: Record<string, unknown>;
@@ -338,6 +346,7 @@ export const EVT = {
   dictationPrefsChangedExternally: "dictation-prefs-changed-externally",
   themeChanged: "app-theme-changed",
   floatingOrbConfig: "floating-orb-config",
+  updaterStateChanged: "updater-state-changed",
 } as const;
 
 export interface HistoryEntry {
@@ -522,4 +531,45 @@ export interface TranscriptSummary {
   running: boolean;
   text: string;
   error: string | null;
+}
+
+export type UpdaterChannel = "stable" | "beta";
+export type UpdaterPhase =
+  | "idle"
+  | "checking"
+  | "upToDate"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "error";
+
+export interface AvailableUpdate {
+  version: string;
+  tag: string;
+  pubDate: string;
+  prerelease: boolean;
+  notes: string;
+  releaseUrl: string;
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  urls: string[];
+}
+
+export interface UpdaterSnapshot {
+  currentVersion: string;
+  effectiveChannel: UpdaterChannel;
+  channelPreference?: UpdaterChannel | null;
+  autoCheck: boolean;
+  ignoredVersion?: string | null;
+  promptedVersion?: string | null;
+  phase: UpdaterPhase;
+  lastCheckedAtMs?: number | null;
+  source?: "cnb" | "github" | null;
+  available?: AvailableUpdate | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadedPath?: string | null;
+  error?: string | null;
 }

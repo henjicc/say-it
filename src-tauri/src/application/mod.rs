@@ -36,4 +36,5 @@ pub(crate) mod subtitles;
 pub(crate) mod transcription;
 pub(crate) mod transcription_cache;
 pub(crate) mod translation;
+pub(crate) mod updater;
 pub(crate) mod window_lifecycle;

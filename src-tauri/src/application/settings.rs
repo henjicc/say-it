@@ -35,6 +35,8 @@ pub(crate) struct AppSettings {
     pub(crate) history_prefs: Value,
     #[serde(default = "default_diagnostics_prefs")]
     pub(crate) diagnostics_prefs: Value,
+    #[serde(default = "default_updater_prefs")]
+    pub(crate) updater_prefs: Value,
     #[serde(default)]
     pub(crate) onboarding_version: u32,
     #[serde(default = "empty_object")]
@@ -114,6 +116,9 @@ fn default_history_prefs() -> Value {
 fn default_diagnostics_prefs() -> Value {
     serde_json::json!({"verboseLogging":false})
 }
+fn default_updater_prefs() -> Value {
+    crate::application::updater::default_updater_prefs_value()
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -131,6 +136,7 @@ impl Default for AppSettings {
             transcription_prefs: empty_object(),
             history_prefs: default_history_prefs(),
             diagnostics_prefs: default_diagnostics_prefs(),
+            updater_prefs: default_updater_prefs(),
             onboarding_version: 0,
             setup_results: empty_object(),
             theme: default_theme(),
@@ -472,11 +478,15 @@ pub(crate) fn update_app_settings(
     {
         return Err("诊断开关必须是布尔值".into());
     }
+    if domain == "updater" {
+        crate::application::updater::validate_updater_prefs_patch(&value)?;
+    }
     let current = state
         .app_settings
         .lock()
         .map_err(|_| "应用配置锁失败")?
         .clone();
+    let previous_updater_channel = current.updater_prefs.get("channel").cloned();
     let next = settings_with_domain_value(current, &domain, value)?;
     // 开发者模式要先建好追踪目录；建不了就报错，不把打不开的开关存下来。
     if domain == "diagnostics"
@@ -535,6 +545,10 @@ pub(crate) fn update_app_settings(
         crate::desktop::floating_orb::sync_floating_orb_theme(&app, &next.theme);
         let _ = app.emit("app-theme-changed", next.theme.clone());
     }
+    if domain == "updater" {
+        let updater_channel_changed = previous_updater_channel != next.updater_prefs.get("channel").cloned();
+        crate::application::updater::notify_prefs_changed(&app, &state, updater_channel_changed);
+    }
     Ok(next)
 }
 
@@ -564,6 +578,16 @@ fn settings_with_domain_value(
                 next.diagnostics_prefs = serde_json::json!({});
             }
             let prefs = next.diagnostics_prefs.as_object_mut().expect("诊断设置刚确保为对象");
+            prefs.extend(patch);
+        }
+        "updater" => {
+            let Value::Object(patch) = value else {
+                return Err("更新设置必须是对象".into());
+            };
+            if !next.updater_prefs.is_object() {
+                next.updater_prefs = default_updater_prefs();
+            }
+            let prefs = next.updater_prefs.as_object_mut().expect("更新设置刚确保为对象");
             prefs.extend(patch);
         }
         "theme" => next.theme = value,
@@ -821,6 +845,15 @@ mod tests {
         .unwrap();
         assert_eq!(with_transcription.transcription_prefs["aiOptimizeProviderId"], "deepseek");
         assert_eq!(with_transcription.transcription_prefs["aiOptimizeModel"], "deepseek-flash");
+
+        let with_updater = settings_with_domain_value(
+            with_transcription,
+            "updater",
+            serde_json::json!({"channel":"beta"}),
+        )
+        .unwrap();
+        assert_eq!(with_updater.updater_prefs["autoCheck"], true);
+        assert_eq!(with_updater.updater_prefs["channel"], "beta");
     }
     #[test]
     fn translation_models_merge_into_shared_prefs() {

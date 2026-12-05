@@ -5820,7 +5820,7 @@ dependencies = [
 
 [[package]]
 name = "say-it"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 dependencies = [
  "aes-gcm",
  "arboard",
