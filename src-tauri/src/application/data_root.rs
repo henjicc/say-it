@@ -30,6 +30,8 @@ const MIGRATABLE_FILES: &[&str] = &[
     "history.sqlite3-shm",
     "history.sqlite3-wal",
     "history-recovery.json",
+    "mcp-config.json",
+    "persona-proposal.json",
 ];
 const MIGRATABLE_DIRS: &[&str] = &[
     "plugins",

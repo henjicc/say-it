@@ -137,6 +137,10 @@ impl<P: PointerModel + 'static> ViewInput for PointerBridge<P> {
                                 id,
                                 sayit_overlay_core::present::MainOp::MoveTo { x, y },
                             ),
+                            WindowOp::Focus => crate::commit::apply_immediate(
+                                id,
+                                sayit_overlay_core::present::MainOp::Focus,
+                            ),
                             WindowOp::Redraw => {
                                 render::run_on_host(id, Box::new(|host, cx| host.redraw(cx)))
                             }

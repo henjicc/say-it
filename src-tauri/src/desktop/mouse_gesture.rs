@@ -209,6 +209,8 @@ struct RapidClickRecognizer {
     press: Option<PointerSample>,
     dragged: bool,
     cooldown_until: Option<Instant>,
+    /// 重置后忽略系统仍在延续的旧 clickState 序列，直到新的单击序列（clickCount <= 1）开始。
+    ignore_stale_native_clicks: bool,
 }
 
 impl RapidClickRecognizer {
@@ -221,6 +223,7 @@ impl RapidClickRecognizer {
     fn reset_all(&mut self) {
         self.reset();
         self.cooldown_until = None;
+        self.ignore_stale_native_clicks = true;
     }
 
     fn push(&mut self, sample: PointerSample, required_clicks: u8) -> Option<(i32, i32)> {
@@ -275,7 +278,10 @@ impl RapidClickRecognizer {
 
         let required_clicks =
             required_clicks.clamp(MIN_MOUSE_RAPID_CLICK_COUNT, MAX_MOUSE_RAPID_CLICK_COUNT);
-        if sample.native_click_count >= required_clicks {
+        if sample.native_click_count <= 1 {
+            self.ignore_stale_native_clicks = false;
+        }
+        if !self.ignore_stale_native_clicks && sample.native_click_count >= required_clicks {
             self.reset();
             self.cooldown_until = Some(sample.at + COOLDOWN);
             return Some((sample.x.round() as i32, sample.y.round() as i32));
@@ -338,6 +344,33 @@ fn apply_monitor_health(app: &tauri::AppHandle, health: Result<(), String>) {
         .lock()
     {
         *error = health.err();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_after_permission_change(app: &tauri::AppHandle) {
+    let monitoring = app
+        .state::<RuntimeState>()
+        .mouse_gesture
+        .lock()
+        .map(|settings| settings.monitoring_enabled())
+        .unwrap_or(false);
+    if !monitoring {
+        return;
+    }
+    let listening = app
+        .state::<RuntimeState>()
+        .mouse_gesture_runtime
+        .listening
+        .load(Ordering::Acquire);
+    if MONITOR_STARTED.load(Ordering::Acquire) && listening && platform::ensure_enabled().is_ok() {
+        return;
+    }
+    if MONITOR_STARTED.swap(false, Ordering::AcqRel) {
+        platform::stop();
+    }
+    if let Err(error) = set_monitor_enabled(app, true) {
+        crate::dlog!("[mouse-gesture] 授权后恢复全局鼠标监听失败: {error}");
     }
 }
 
@@ -1537,5 +1570,79 @@ mod tests {
         settings.rapid_click_enabled = false;
         settings.enabled = true;
         assert!(settings.monitoring_enabled());
+    }
+
+    #[test]
+    fn reset_all_ignores_stale_native_click_count_until_new_click_sequence() {
+        let start = Instant::now();
+        let mut recognizer = RapidClickRecognizer::default();
+        recognizer.reset_all();
+        // 系统在双击时间窗内继续递增 clickState（如 3、4），重置后的单次点击不得误触发。
+        assert_eq!(
+            recognizer.push(
+                PointerSample {
+                    x: 80.0,
+                    y: 80.0,
+                    at: start,
+                    button_down: true,
+                    left_pressed: true,
+                    left_released: false,
+                    native_click_count: 3,
+                },
+                3,
+            ),
+            None,
+        );
+        assert_eq!(
+            recognizer.push(
+                PointerSample {
+                    x: 80.0,
+                    y: 80.0,
+                    at: start + Duration::from_millis(30),
+                    button_down: false,
+                    left_pressed: false,
+                    left_released: true,
+                    native_click_count: 3,
+                },
+                3,
+            ),
+            None,
+        );
+        // 超过单次连击间隔后，新的单击序列（click_count == 1）重新建立，第 3 连击恢复正常触发。
+        for (idx, count) in [1u8, 2, 3].into_iter().enumerate() {
+            let at = start + Duration::from_millis(600 + idx as u64 * 120);
+            assert_eq!(
+                recognizer.push(
+                    PointerSample {
+                        x: 80.0,
+                        y: 80.0,
+                        at,
+                        button_down: true,
+                        left_pressed: true,
+                        left_released: false,
+                        native_click_count: count,
+                    },
+                    3,
+                ),
+                None,
+            );
+            let res = recognizer.push(
+                PointerSample {
+                    x: 80.0,
+                    y: 80.0,
+                    at: at + Duration::from_millis(30),
+                    button_down: false,
+                    left_pressed: false,
+                    left_released: true,
+                    native_click_count: count,
+                },
+                3,
+            );
+            if count < 3 {
+                assert_eq!(res, None);
+            } else {
+                assert_eq!(res, Some((80, 80)));
+            }
+        }
     }
 }

@@ -173,7 +173,13 @@ function LocalPlanSection({
     {
       key: "full" as const,
       title: "全能本地",
-      badge: gpuFits ? "推荐" : fullDisabled ? "需要独立显卡" : "高配推荐",
+      badge: gpuFits
+        ? "推荐"
+        : fullDisabled
+          ? hardware?.unifiedMemory
+            ? "内存余量不足"
+            : "需要独立显卡"
+          : "高配推荐",
       disabled: fullDisabled,
       size: asrTier === "1.7b" ? "约 4.0 GB" : "约 3.2 GB",
       points: [
@@ -281,7 +287,9 @@ function LocalPlanSection({
                 >
                   <span className="text-[var(--color-fg-muted)]">听写底座</span>
                   {plan.disabled ? (
-                    <span className="text-[var(--color-fg-faint)]">需 ≥ 6 GB 显存</span>
+                    <span className="text-[var(--color-fg-faint)]">
+                      {hardware?.unifiedMemory ? "需 ≥ 6 GB 统一内存" : "需 ≥ 6 GB 显存"}
+                    </span>
                   ) : (
                     <div className="inline-flex rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]">
                       {(["0.6b", "1.7b"] as const).map((tier) => {

@@ -55,6 +55,7 @@ fn build_macos_native_bridge() {
         "ApplicationServices",
         "AudioToolbox",
         "AVFoundation",
+        "Carbon",
         "CoreAudio",
         "CoreGraphics",
         "CoreMedia",

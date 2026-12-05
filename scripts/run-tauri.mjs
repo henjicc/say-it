@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import { withMacBuildEnv } from "./macos-build-env.mjs";
-import { buildWithFreshRelease } from "./rust-cache-guard.mjs";
+import { buildWithFreshRelease, replacesLocalRelease } from "./rust-cache-guard.mjs";
 
 const [command, ...args] = process.argv.slice(2);
 if (!command) throw new Error("缺少 Tauri 子命令");
@@ -33,7 +33,12 @@ const runTauri = () =>
 const result = command === "build" ? buildWithFreshRelease(args, runTauri) : runTauri();
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);
-if (process.platform === "darwin" && command === "build" && !args.includes("--no-bundle")) {
+if (
+  process.platform === "darwin" &&
+  command === "build" &&
+  replacesLocalRelease(args) &&
+  !args.includes("--no-bundle")
+) {
   const validation = spawnSync(
     process.execPath,
     ["scripts/validate-macos-bundle.mjs"],

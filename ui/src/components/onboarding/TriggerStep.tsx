@@ -77,6 +77,7 @@ export function TriggerStep({ error }: { error: string }) {
   const activePreset = presets.find((preset) => matchesShortcut(shortcut, preset.combo));
   const capText = activePreset?.cap || shortcutLabel(shortcut) || "CapsLock";
   const isCaps = activePreset?.isCaps || matchesShortcut(shortcut, { keyCode: "CapsLock", ...EMPTY_MODS });
+  const capsHoldUnsupported = isMacOS && shortcut.keyCode === "CapsLock";
 
   const applyPreset = async (preset: KeyPreset) => {
     cancelRef.current?.();
@@ -119,9 +120,17 @@ export function TriggerStep({ error }: { error: string }) {
   };
 
   const applyTriggerMode = async (hold: boolean) => {
+    if (hold && capsHoldUnsupported) {
+      setSaveError("macOS 的 Caps Lock 仅支持按一下开关模式，如需按住说话请改用 Fn 或 ⌥ + Space");
+      return;
+    }
     setSaveError("");
     setDemoPhase(1);
-    await setPressHoldMode(hold);
+    try {
+      await setPressHoldMode(hold);
+    } catch (reason) {
+      setSaveError(String(reason));
+    }
   };
 
   const isPressed = pressHoldMode ? (demoPhase === 1 || demoPhase === 2) : demoPhase === 1;
@@ -303,12 +312,16 @@ export function TriggerStep({ error }: { error: string }) {
               type="button"
               role="radio"
               aria-checked={pressHoldMode}
+              disabled={capsHoldUnsupported && !pressHoldMode}
+              title={capsHoldUnsupported ? "macOS 的 Caps Lock 仅支持按一下开关模式" : undefined}
               onClick={() => void applyTriggerMode(true)}
               className={cn(
-                "h-full cursor-pointer rounded-[5px] border px-3 transition-colors",
-                pressHoldMode
-                  ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
-                  : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+                "h-full rounded-[5px] border px-3 transition-colors",
+                capsHoldUnsupported && !pressHoldMode
+                  ? "cursor-not-allowed border-transparent text-[var(--color-fg-faint)] opacity-55"
+                  : pressHoldMode
+                    ? "cursor-pointer border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)]"
+                    : "cursor-pointer border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
               按住说话

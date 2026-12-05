@@ -1206,7 +1206,7 @@ async fn start_session(
     }
     let effective_smart_prewarm = effective.smart_processing_enabled && assistant_request.is_none();
     // 软件上下文（截图、OCR）等录音启动之后再开始，见下方 trace.recordingReady 之后。
-    // Windows 上语音问答也带上说话时屏幕上的内容和动态上下文，「这里」「这个」才有着落。
+    // 语音问答在开启软件上下文时一并采集当前窗口内容（Windows 另含动态上下文），让无视觉模型或关截图时有回退。
     let needs_context = match &assistant_request {
         None => {
             effective.active_app_context_enabled
@@ -1224,7 +1224,6 @@ async fn start_session(
         }
         Some(request) => {
             prefs.active_app_context_enabled
-                && cfg!(windows)
                 && request.action == crate::application::assistant::AssistantAction::Ask
                 && !request.follow_up
         }

@@ -126,35 +126,18 @@ fn accelerator(shortcut: &AssistantShortcut) -> Result<Option<String>, String> {
     if shortcut.caps_lock {
         return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
     }
-    let key = if let Some(value) = code.strip_prefix("Key").filter(|value| value.len() == 1) {
-        value.to_string()
-    } else if let Some(value) = code.strip_prefix("Digit").filter(|value| value.len() == 1) {
-        value.to_string()
-    } else if code.starts_with('F') && code[1..].parse::<u8>().is_ok() {
-        code.to_string()
-    } else {
-        match code {
-            "Space" => "Space".into(),
-            "Enter" => "Enter".into(),
-            "Tab" => "Tab".into(),
-            _ => return Err(format!("智能助手不支持按键 {code}")),
-        }
-    };
-    let mut parts = Vec::new();
-    if shortcut.ctrl {
-        parts.push("Control");
-    }
-    if shortcut.shift {
-        parts.push("Shift");
-    }
-    if shortcut.alt {
-        parts.push("Alt");
-    }
-    if shortcut.meta {
-        parts.push("Super");
-    }
-    parts.push(&key);
-    Ok(Some(parts.join("+")))
+    let vk = crate::hotkey::code_to_vk(code)
+        .ok_or_else(|| format!("智能助手不支持按键 {code}"))?;
+    let mods = crate::state::hotkey_mods(
+        shortcut.ctrl,
+        shortcut.shift,
+        shortcut.alt,
+        shortcut.meta,
+        shortcut.caps_lock,
+    );
+    crate::hotkey::shortcut_string(vk, mods)
+        .map(Some)
+        .ok_or_else(|| format!("智能助手不支持按键 {code}"))
 }
 
 static LAST_SHORTCUT_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -242,29 +225,35 @@ fn set_shortcuts_inner(
 
     // 第一步：只解析，不注册。
     //
-    // 解析失败必须发生在动过任何注册之前。`accelerator` 只接受
-    // KeyX/DigitN/F1..F24/Space/Enter/Tab，而上游 `validate_assistant_shortcuts` 用的是
-    // `hotkey::code_to_vk`（还接受 CapsLock/Home/End/Arrow*/Comma 等），两者不等价，
-    // 所以"校验通过但解析失败"是常态而非边缘情况。旧实现在循环里边解析边注册，
-    // 解析到第二、三条才失败时，前面已经注册进 OS 的组合既不会被注销、也不会进
-    // 应用侧的表——旧键从此变成幽灵热键在全局误触发，而任何后续保存都会在重新
-    // 注册该组合时拿到 AlreadyRegistered，助手快捷键设置被永久锁死，只能重启。
+    // 解析失败必须发生在动过任何注册之前（例如 CapsLock 或不支持的按键），
+    // 否则前面已注册进 OS 的组合会变成幽灵热键，后续保存时会收到 AlreadyRegistered。
     let mut planned: Vec<(AssistantAction, String, crate::state::ShortcutTriggerMode)> =
         Vec::new();
     #[cfg(target_os = "macos")]
-    let mut fn_binding = None;
+    let mut fn_bindings: Vec<(u8, AssistantAction, crate::state::ShortcutTriggerMode)> = Vec::new();
     for action in [
         AssistantAction::TranslateSpeech,
         AssistantAction::EditSelection,
         AssistantAction::Ask,
     ] {
-        if settings.get(action).key_code.trim() == "Fn" {
+        let binding = settings.get(action);
+        if binding.key_code.trim() == "Fn" {
             #[cfg(target_os = "macos")]
             {
-                if fn_binding.is_some() {
+                if binding.caps_lock {
+                    return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
+                }
+                let mods = crate::state::hotkey_mods(
+                    binding.ctrl,
+                    binding.shift,
+                    binding.alt,
+                    binding.meta,
+                    false,
+                );
+                if fn_bindings.iter().any(|(existing_mods, _, _)| *existing_mods == mods) {
                     return Err("智能助手 Fn 快捷键重复".into());
                 }
-                fn_binding = Some((action, settings.get(action).trigger_mode));
+                fn_bindings.push((mods, action, binding.trigger_mode));
                 continue;
             }
             #[cfg(not(target_os = "macos"))]
@@ -273,10 +262,9 @@ fn set_shortcuts_inner(
                     .into(),
             );
         }
-        let Some(shortcut) = accelerator(settings.get(action))? else {
+        let Some(shortcut) = accelerator(binding)? else {
             continue;
         };
-        let binding = settings.get(action);
         planned.push((action, shortcut, binding.trigger_mode));
     }
 
@@ -286,37 +274,42 @@ fn set_shortcuts_inner(
         let _ = app.global_shortcut().unregister(shortcut.as_str());
     }
     #[cfg(target_os = "macos")]
-    crate::hotkey::set_assistant_fn_binding(None)?;
+    crate::hotkey::set_assistant_fn_bindings(Vec::new())?;
 
     let mut guard = RegistrationGuard::new(app);
     for (action, shortcut, trigger_mode) in planned {
         let callback_action = action;
         let pressed = Arc::new(AtomicBool::new(false));
         app.global_shortcut()
-            .on_shortcut(shortcut.as_str(), move |app, _, event| match event.state {
-                ShortcutState::Pressed => {
-                    if pressed.swap(true, Ordering::SeqCst) {
-                        return;
-                    }
-                    // 必须在全局快捷键回调内同步冻结前台窗口。回调返回后 macOS
-                    // 可能把本应用短暂视为活跃进程，异步任务再查询就会丢失原选区。
-                    let target = crate::active_app_context::activation_target();
-                    request_shortcut(app.clone(), callback_action, target);
+            .on_shortcut(shortcut.as_str(), move |app, _, event| {
+                if crate::hotkey::is_capturing() {
+                    return;
                 }
-                ShortcutState::Released => {
-                    if !pressed.swap(false, Ordering::SeqCst)
-                        || trigger_mode != crate::state::ShortcutTriggerMode::PressHold
-                    {
-                        return;
+                match event.state {
+                    ShortcutState::Pressed => {
+                        if pressed.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        // 必须在全局快捷键回调内同步冻结前台窗口。回调返回后 macOS
+                        // 可能把本应用短暂视为活跃进程，异步任务再查询就会丢失原选区。
+                        let target = crate::active_app_context::activation_target();
+                        request_shortcut(app.clone(), callback_action, target);
                     }
-                    request_shortcut_release(app.clone());
+                    ShortcutState::Released => {
+                        if !pressed.swap(false, Ordering::SeqCst)
+                            || trigger_mode != crate::state::ShortcutTriggerMode::PressHold
+                        {
+                            return;
+                        }
+                        request_shortcut_release(app.clone());
+                    }
                 }
             })
             .map_err(|error| format!("注册智能助手快捷键 {shortcut} 失败：{error}"))?;
         guard.push(shortcut);
     }
     #[cfg(target_os = "macos")]
-    crate::hotkey::set_assistant_fn_binding(fn_binding)?;
+    crate::hotkey::set_assistant_fn_bindings(fn_bindings)?;
 
     let next = guard.commit();
     *registered = next;
@@ -4854,12 +4847,8 @@ mod tests {
     }
 
     /// `set_shortcuts` 现在依赖「先全部解析、再动手注册」：解析必须是纯函数且能对
-    /// 不支持的按键明确报错，否则 parse-first 就失去意义。
-    ///
-    /// 注意 `accelerator` 接受的集合**窄于**上游校验用的 `hotkey::code_to_vk`
-    /// （后者还接受 CapsLock/Home/End/Arrow*/Comma 等），所以"校验通过但解析失败"
-    /// 是常态。旧实现边解析边注册，解析到第二、三条才失败时，前面已注册进 OS 的
-    /// 组合会变成幽灵热键并把助手快捷键设置永久锁死。
+    /// 解析阶段对齐听写快捷键支持的键集合；无法由 global_shortcut 注册的按键（如 CapsLock 或未知键）
+    /// 必须在解析阶段明确报错，确保 parse-first 不留幽灵热键。
     #[cfg(not(windows))]
     #[test]
     fn accelerator_accepts_only_the_supported_key_set() {
@@ -4867,17 +4856,19 @@ mod tests {
         assert_eq!(accelerator(&shortcut("Digit1")).unwrap().as_deref(), Some("Control+1"));
         assert_eq!(accelerator(&shortcut("F9")).unwrap().as_deref(), Some("Control+F9"));
         assert_eq!(accelerator(&shortcut("Space")).unwrap().as_deref(), Some("Control+Space"));
+        assert_eq!(accelerator(&shortcut("Home")).unwrap().as_deref(), Some("Control+Home"));
+        assert_eq!(accelerator(&shortcut("End")).unwrap().as_deref(), Some("Control+End"));
+        assert_eq!(accelerator(&shortcut("Comma")).unwrap().as_deref(), Some("Control+Comma"));
+        assert_eq!(
+            accelerator(&shortcut("ArrowLeft")).unwrap().as_deref(),
+            Some("Control+ArrowLeft")
+        );
 
         // 空按键表示未绑定，跳过而不是报错。
         assert!(accelerator(&shortcut("")).unwrap().is_none());
 
-        // 这几个 code_to_vk 都接受，accelerator 必须明确拒绝——正是它们让
-        // 「校验通过、注册途中失败」成为常见路径。
-        for key in ["Home", "End", "CapsLock", "Comma", "ArrowLeft"] {
-            assert!(
-                crate::hotkey::code_to_vk(key).is_some(),
-                "用例前提：{key} 应当能通过上游校验"
-            );
+        // CapsLock 不走 global_shortcut，未知键不在键表中，必须在解析阶段明确拒绝。
+        for key in ["CapsLock", "UnknownKey"] {
             assert!(
                 accelerator(&shortcut(key)).is_err(),
                 "{key} 不在 accelerator 支持范围内，必须在解析阶段就报错"

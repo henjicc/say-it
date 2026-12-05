@@ -21,8 +21,7 @@ pub trait OverlaySpec: 'static {
     /// 窗口标题，只出现在系统的窗口列表里。
     const TITLE: &'static str;
     const PLACEMENT: Placement;
-    /// 建窗时是否点击穿透（Windows 的扩展样式）。macOS 面板建好时一律穿透，
-    /// 由模型输出 `SetInteractive(true)` 打开。
+    /// 建窗时的初始点击穿透状态（Windows 与 macOS 均按此初始化，运行中可由 `SetInteractive` 动态切换）。
     const CLICK_THROUGH: bool;
     /// 能否取得键盘焦点。false：Windows 加 WS_EX_NOACTIVATE，macOS 面板不成为 key；
     /// true：点击会激活窗口，模型可收到键盘输入并用 `WindowOp::Focus` 主动取得焦点。

@@ -123,12 +123,13 @@ fn monitor_work_and_scale(app: &AppHandle, point: (i32, i32)) -> (PxRect, f64) {
         .unwrap_or((PxRect::default(), 1.0))
 }
 
-fn dock_motion_for_work(work: PxRect) -> MotionKind {
+fn dock_motion_for_work(work: PxRect, scale: f64) -> MotionKind {
+    let half_dock_w = (122.0 * scale.max(1.0)).round() as i32;
     let center_x = DOCK_CUSTOM_POS
         .lock()
         .ok()
         .and_then(|g| *g)
-        .map(|(x, _)| x + 122)
+        .map(|(x, _)| x + half_dock_w)
         .or_else(|| {
             DOCK_BOUNDS
                 .lock()
@@ -335,12 +336,19 @@ pub(crate) fn native_answer_show_from_dock(
     dock_rect: Option<PxRect>,
     remaining_docked: usize,
 ) {
+    let anchor = dock_rect
+        .or_else(|| DOCK_BOUNDS.lock().ok().and_then(|g| *g))
+        .map(|r| (r.x + r.width / 2, r.y + r.height / 2))
+        .or_else(|| DOCK_CUSTOM_POS.lock().ok().and_then(|g| *g))
+        .unwrap_or_default();
+    let (detected_work, scale) = monitor_work_and_scale(app, anchor);
     let work = DOCK_WORK
         .lock()
         .ok()
         .and_then(|g| *g)
-        .unwrap_or_else(|| current_work_area(app));
-    let motion = dock_motion_for_work(work);
+        .filter(|w| w.width > 0 && w.height > 0)
+        .unwrap_or(detected_work);
+    let motion = dock_motion_for_work(work, scale);
     show_answer_inner(
         app,
         view,
@@ -447,7 +455,7 @@ pub(crate) fn predict_fold_target_rect(
         .and_then(|g| *g)
         .filter(|w| w.width > 0 && w.height > 0)
         .unwrap_or(detected_work);
-    let motion = dock_motion_for_work(work);
+    let motion = dock_motion_for_work(work, scale);
     let rect = predict_dock_pill_screen_rect(custom_pos, work, new_count, slot, scale);
     (rect, motion)
 }

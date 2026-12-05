@@ -285,6 +285,13 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             .focusable = focusable;
         self
     }
+    /// 声明建窗时的初始点击穿透状态；只在 `attach` 之前调用。
+    pub fn click_through(mut self, click_through: bool) -> Self {
+        Arc::get_mut(&mut self.slot)
+            .expect("commit slot shared before attach")
+            .click_through = click_through;
+        self
+    }
     pub fn key(&mut self, input: KeyInput, cx: &RenderCx) {
         self.surface_dirty = true;
         let ops = self.model.key(

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -77,8 +77,12 @@ test("cleanLocal 检测到目录联接点/符号链接时立即中止且不删�
     assert.equal(existsSync(path.join(protectedDir, "keep.txt")), true);
     assert.equal(existsSync(linkPath), true);
 
-    // 先断开联接点后再清理临时目录，避免测试清理误触源目录。
-    rmSync(linkPath, { recursive: false, force: true });
+    // 先断开联接点/符号链接后再清理临时目录，避免测试清理误触源目录。
+    if (process.platform === "win32") {
+      rmdirSync(linkPath);
+    } else {
+      unlinkSync(linkPath);
+    }
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

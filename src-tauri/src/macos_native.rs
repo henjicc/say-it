@@ -131,7 +131,7 @@ struct NativeOcrBlock {
     bottom: f32,
 }
 
-pub(crate) type CapsLockCallback = unsafe extern "C" fn(*mut c_void, u64) -> bool;
+pub(crate) type CapsLockCallback = unsafe extern "C" fn(*mut c_void, u64, bool) -> bool;
 pub(crate) type FnKeyCallback = unsafe extern "C" fn(*mut c_void, bool, u64) -> bool;
 pub(crate) type EscapeCallback = unsafe extern "C" fn(*mut c_void, bool) -> bool;
 pub(crate) type AudioCallback = unsafe extern "C" fn(*mut c_void, *const f32, usize);
@@ -430,12 +430,13 @@ pub(crate) fn focused_input_is_secure(process_id: u32) -> Result<bool, String> {
     }
 }
 
-pub(crate) fn focused_input_is_editable(process_id: u32) -> Result<bool, String> {
+pub(crate) fn focused_input_is_editable(process_id: u32) -> Result<Option<bool>, String> {
     let mut error = ptr::null_mut();
     let result = unsafe { sayit_macos_focused_input_editable(process_id, &mut error) };
     match result {
-        0 => Ok(false),
-        1 => Ok(true),
+        0 => Ok(Some(false)),
+        1 => Ok(Some(true)),
+        2 => Ok(None),
         _ => Err(unsafe {
             take_string(error).unwrap_or_else(|| "无法确认当前焦点控件是否可编辑".into())
         }),
