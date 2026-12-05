@@ -105,6 +105,7 @@ components:
 - **桌面交互与光标**：全局默认 `user-select: none; cursor: default;`，界面标签与设置行不出现文字输入光标（I-beam）；仅文本输入控件、`pre/code` 与显式 `.select-text` 内容区允许选中与文字光标。
 - **弹窗（`Modal`）**：
   - 视口级弹窗（默认 `scope="viewport"`）必须由底层 `Modal` 统一通过 `createPortal(..., document.body)` 挂载到 `document.body`，避免落入 `ScrollFade`（`mask-image`）或 `CrossSlide`（`transform`）的局部层叠上下文与裁剪范围。
+  - 遮罩层（`.modal-scrim`）与面板层（`.modal-panel`）拆分为同级独立合成层，进退场动效仅使用纯合成器属性（`opacity` / `transform: translate3d + scale`），**禁止**给全屏遮罩叠加 `backdrop-filter: blur(...)` 或在弹窗动效中插值 `filter: blur(...)`。
   - 标题栏、默认正文区、工具栏与底栏统一 `px-5`（`20px`）水平对齐基准，禁止标题与正文留白错位。
   - **标准留白弹窗（默认 `padded={true}`）**：用于确认、提示、配置表单，由 `Modal` 默认提供 `p-5` 内边距，操作按钮统一传入 `footer` 槽位（`1px` 顶分割线 + `px-5 py-3`），调用方不再手写 `<div className="p-5">` 或散落底栏。
   - **通栏工作台弹窗（显式 `padded={false}`）**：用于工具栏 + 编辑区/列表的多区弹窗（如文稿对齐、模板管理、软件场景名单），区域间仅用 `1px` 细线分隔；大文本编辑区通体铺满透明底，不在弹窗内部再套带边框的灰底输入框。

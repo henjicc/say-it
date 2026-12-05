@@ -2,6 +2,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Modal } from "./Modal";
 
+const ANIMATION_END = "AnimationEvent" in window ? "animationend" : "webkitAnimationEnd";
+
 describe("Modal body layout", () => {
   afterEach(cleanup);
 
@@ -43,6 +45,31 @@ describe("Modal body layout", () => {
     view.rerender(<Modal open={false} onClose={() => undefined}><p>已关闭</p></Modal>);
     expect(screen.getByText("固定布局").parentElement).toBe(body);
     expect(body).toHaveClass("overflow-hidden");
+  });
+  it("keeps scrim and panel as sibling compositor layers without backdrop blur and unmounts on exit animation end", () => {
+    const view = render(
+      <Modal open onClose={() => undefined} ariaLabel="独立层弹窗">
+        <p>内容</p>
+      </Modal>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "独立层弹窗" });
+    const host = dialog.parentElement!;
+    const scrim = host.querySelector(".modal-scrim")!;
+    expect(scrim).toBeInTheDocument();
+    expect(scrim.contains(dialog)).toBe(false);
+    expect(scrim.className).not.toContain("backdrop-blur");
+    expect(host.className).not.toContain("backdrop-blur");
+    expect(dialog).toHaveAttribute("data-state", "open");
+
+    view.rerender(
+      <Modal open={false} onClose={() => undefined} ariaLabel="独立层弹窗">
+        <p>内容</p>
+      </Modal>,
+    );
+    expect(host).toHaveClass("pointer-events-none");
+    expect(dialog).toHaveAttribute("data-state", "closed");
+    fireEvent(dialog, new Event(ANIMATION_END, { bubbles: true }));
+    expect(screen.queryByRole("dialog", { name: "独立层弹窗" })).not.toBeInTheDocument();
   });
 });
 

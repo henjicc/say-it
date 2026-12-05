@@ -6,6 +6,7 @@ import { IconButton } from "./IconButton";
 import { ScrollFade } from "./ScrollFade";
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]';
+const EXIT_FALLBACK_MS = 260;
 
 /** 已打开的弹窗按打开顺序排列；Esc 只交给最上面那个，它关不掉时也不往下传。 */
 const openModals: object[] = [];
@@ -49,6 +50,8 @@ export function Modal({
   ariaLabel?: string;
 }) {
   const [rendered, setRendered] = useState(open);
+  // 打开当帧即同步挂载，避免经由 useEffect 晚一帧才进入入场动画。
+  if (open && !rendered) setRendered(true);
   const visualState = {
     title,
     footer,
@@ -96,13 +99,16 @@ export function Modal({
   }, [open, onClose]);
 
   // 打开时把焦点移进对话框（内容里有 autoFocus 的保留它），关闭后还给打开前的元素。
+  // 均传 preventScroll，避免关闭恢复焦点时触发底层页面意外滚动重绘。
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!open || !rendered || !dialog) return;
-    if (!dialog.contains(document.activeElement)) (focusableIn(dialog)[0] ?? dialog).focus();
+    if (!dialog.contains(document.activeElement)) {
+      (focusableIn(dialog)[0] ?? dialog).focus({ preventScroll: true });
+    }
     const previous = restoreFocus.current;
     return () => {
-      if (previous?.isConnected) previous.focus();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
   }, [open, rendered]);
 
@@ -126,40 +132,46 @@ export function Modal({
     }
   };
 
+  // 退场优先由 panel 的 animationend 驱动卸载，兜底定时器仅防止无动画环境（如测试）残留 DOM。
   useEffect(() => {
-    if (open) {
-      setRendered(true);
-      return;
-    }
-    const timer = window.setTimeout(() => setRendered(false), 180);
+    if (open || !rendered) return;
+    const timer = window.setTimeout(() => setRendered(false), EXIT_FALLBACK_MS);
     return () => window.clearTimeout(timer);
-  }, [open]);
+  }, [open, rendered]);
 
   if (!rendered) return null;
 
   const visuals = open ? visualState : lastOpenVisualState.current;
   const shouldShowHeader = visuals.showHeader ?? Boolean(visuals.title);
+  const state = open ? "open" : "closed";
 
   const overlay = (
     <div
       className={cn(
-        "inset-0 z-[var(--z-modal)] grid place-items-center bg-[var(--color-scrim)] p-6 backdrop-blur-[3px]",
-        open ? "animate-[modal-overlay-in_160ms_var(--ease-out)_both]" : "animate-[modal-overlay-out_160ms_ease-in_both]",
+        "inset-0 z-[var(--z-modal)] grid place-items-center p-6",
+        !open && "pointer-events-none",
         visuals.scope === "viewport" ? "fixed" : "absolute",
         visuals.overlayClassName,
       )}
       onClick={onClose}
     >
       <div
+        aria-hidden="true"
+        data-state={state}
+        className="modal-scrim absolute inset-0 bg-[var(--color-scrim)]"
+      />
+      <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         tabIndex={-1}
         aria-label={visuals.ariaLabel}
+        data-state={state}
+        onAnimationEnd={(event) => {
+          if (event.target === event.currentTarget && !open) setRendered(false);
+        }}
         className={cn(
-          "flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] shadow-[var(--shadow-popover)]",
-          open ? "animate-[modal-panel-in_180ms_var(--ease-out)_both]" : "animate-[modal-panel-out_140ms_ease-in_both]",
-          "outline-none",
+          "modal-panel relative z-[1] flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] shadow-[var(--shadow-popover)] outline-none",
           visuals.className,
         )}
         onClick={(e) => e.stopPropagation()}

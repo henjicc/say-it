@@ -221,9 +221,13 @@ export function Select({
     setInternalValue(options[0].value);
   }, [options, selectedValue]);
 
+  if (open && !rendered) setRendered(true);
+
   useEffect(() => {
-    if (open) setRendered(true);
-  }, [open]);
+    if (open || !rendered) return;
+    const timer = window.setTimeout(() => setRendered(false), 180);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
 
   useEffect(() => {
     if (!open) return;
@@ -388,8 +392,9 @@ export function Select({
           id={listboxId}
           role="listbox"
           aria-labelledby={buttonId}
-          onAnimationEnd={() => {
-            if (!open) setRendered(false);
+          data-state={open ? "open" : "closed"}
+          onAnimationEnd={(event) => {
+            if (event.target === event.currentTarget && !open) setRendered(false);
           }}
           style={{
             right: popoverLayout.right,
@@ -402,11 +407,8 @@ export function Select({
             transformOrigin: popoverLayout.openUpward ? "bottom" : "top",
           }}
           className={cn(
-            "fixed z-[var(--z-portal-popover)] flex overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] shadow-[var(--shadow-popover)]",
+            "dropdown-menu-panel fixed z-[var(--z-portal-popover)] flex overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] shadow-[var(--shadow-popover)]",
             popoverLayout.openUpward ? "flex-col-reverse" : "flex-col",
-            open
-              ? "animate-[dropdown-in_140ms_var(--ease-out)]"
-              : "pointer-events-none animate-[dropdown-out_110ms_var(--ease-out)_forwards]",
           )}
         >
           {searchable && (
