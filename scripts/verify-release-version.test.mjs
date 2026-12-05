@@ -48,3 +48,19 @@ test("只读 Cargo.toml 中 [package] 小节的版本号", () => {
   const toml = '[workspace]\nmembers = ["a"]\n\n[package]\nname = "say-it"\nauthors = [\n  "x",\n]\nversion = "0.5.0-beta.4"\n\n[dependencies]\nfoo = { version = "1.0.0" }\n';
   assert.equal(cargoPackageVersion(toml), "0.5.0-beta.4");
 });
+
+test("传入 CHANGELOG 时同时强制校验该版本有非空更新日志", () => {
+  const versions = { "package.json": "2.0.0" };
+  assert.throws(
+    () => verifyReleaseVersion("v2.0.0", versions, "# 更新日志\n\n## [1.0.0] - 2026-01-01\n\n- 旧版本。\n"),
+    /not found in CHANGELOG\.md/,
+  );
+  assert.throws(
+    () => verifyReleaseVersion("v2.0.0", versions, "# 更新日志\n\n## [2.0.0] - 2026-12-06\n\n### 新功能\n"),
+    /non-empty/,
+  );
+  assert.equal(
+    verifyReleaseVersion("v2.0.0", versions, "# 更新日志\n\n## [2.0.0] - 2026-12-06\n\n- 正式版发布。\n"),
+    "2.0.0",
+  );
+});

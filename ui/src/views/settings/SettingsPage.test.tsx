@@ -5,6 +5,7 @@ import { useUiStore } from "@/store/useUiStore";
 vi.mock("@/views/PluginManagerPanel", () => ({ LocalModelsPanel: () => <section><h2>本地模型</h2></section>, PluginsPanel: () => <section><h2>插件</h2><button>安装插件</button></section> }));
 vi.mock("@/views/SettingsMicCuePanel", () => ({ SettingsMicCuePanel: () => <section><h2>提示音</h2><button>启用音频提示</button></section> }));
 vi.mock("@/views/SettingsStartupPanel", () => ({ useStartupSettings: () => ({ startup: {}, startupMsg: "", saveStartup: vi.fn() }), SettingsStartupPanel: () => <section><h2>启动设置</h2><div><p>开机自启</p><button>切换开机自启</button></div></section> }));
+vi.mock("@/views/SettingsUpdateSection", () => ({ SettingsUpdateSection: () => <section><h2>软件更新</h2><button>检查更新</button></section> }));
 vi.mock("@/views/SettingsSetupPanel", () => ({ SettingsSetupPanel: () => <section><h2>使用引导</h2><button>重新运行</button></section> }));
 vi.mock("@/views/SettingsAppearancePanel", () => ({ SettingsAppearancePanel: () => <section><h2>外观</h2><label><span>强调色</span><input aria-label="强调色值" /></label></section> }));
 vi.mock("@/views/SettingsHistoryPanel", () => ({ SettingsHistoryPanel: () => <section><h2>本地历史</h2><button>保存历史</button></section> }));

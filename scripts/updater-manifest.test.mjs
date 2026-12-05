@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import test from "node:test";
+
+import {
+  buildAssetUrls,
+  compareSemver,
+  isPrerelease,
+  mergeReleaseIntoManifest,
+  selectCnbReleasesToPrune,
+  signManifestPayload,
+  verifySignedManifest,
+} from "./updater-manifest.mjs";
+
+function makeRelease(version) {
+  return {
+    version,
+    tag: `v${version}`,
+    pubDate: "2026-12-06T00:00:00.000Z",
+    prerelease: isPrerelease(version),
+    notes: `- 版本 ${version}`,
+    releaseUrl: `https://github.com/henjicc/say-it/releases/tag/v${version}`,
+    assets: {},
+  };
+}
+
+test("语义化版本比较正确处理正式版、测试版与多位数序号", () => {
+  assert.equal(compareSemver("2.0.0", "2.0.0-beta.1"), 1);
+  assert.equal(compareSemver("2.0.0-beta.2", "2.0.0-beta.1"), 1);
+  assert.equal(compareSemver("2.0.0-beta.10", "2.0.0-beta.2"), 1);
+  assert.equal(compareSemver("2.0.1-beta.1", "2.0.0"), 1);
+  assert.equal(compareSemver("2.0.0", "2.0.0"), 0);
+});
+
+test("发布 beta 不覆盖已有正式版；发布更高正式版同时推进 beta 通道", () => {
+  const step1 = mergeReleaseIntoManifest(null, makeRelease("2.0.0"));
+  assert.equal(step1.channels.stable.version, "2.0.0");
+  assert.equal(step1.channels.beta.version, "2.0.0");
+
+  const step2 = mergeReleaseIntoManifest(step1, makeRelease("2.0.1-beta.1"));
+  assert.equal(step2.channels.stable.version, "2.0.0");
+  assert.equal(step2.channels.beta.version, "2.0.1-beta.1");
+
+  const step3 = mergeReleaseIntoManifest(step2, makeRelease("2.0.1"));
+  assert.equal(step3.channels.stable.version, "2.0.1");
+  assert.equal(step3.channels.beta.version, "2.0.1");
+
+  const step4 = mergeReleaseIntoManifest(step2, makeRelease("2.0.0"));
+  assert.equal(step4.channels.stable.version, "2.0.0");
+  assert.equal(step4.channels.beta.version, "2.0.1-beta.1");
+});
+
+test("下载地址优先 CNB 国内直链，其次 GitHub 兜底", () => {
+  const urls = buildAssetUrls({ tag: "v2.0.0", filename: "SayIt_2.0.0_x64-setup.exe", includeCnb: true });
+  assert.deepEqual(urls, [
+    "https://cnb.cool/henjicc/say-it/-/releases/download/v2.0.0/SayIt_2.0.0_x64-setup.exe",
+    "https://github.com/henjicc/say-it/releases/download/v2.0.0/SayIt_2.0.0_x64-setup.exe",
+  ]);
+});
+
+test("更新清单 Ed25519 签名可被公钥验过，篡改正文即失败", () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const spki = publicKey.export({ type: "spki", format: "der" });
+  const pubBase64 = spki.subarray(spki.length - 32).toString("base64");
+
+  const payload = mergeReleaseIntoManifest(null, makeRelease("2.0.0"), "2026-12-06T00:00:00.000Z");
+  const signed = signManifestPayload(payload, pem);
+  const verified = verifySignedManifest(signed, pubBase64);
+  assert.deepEqual(verified, payload);
+
+  const tampered = { ...signed, payload: signed.payload.replace("2.0.0", "2.0.9") };
+  assert.throws(() => verifySignedManifest(tampered, pubBase64), /签名验证失败/);
+});
+
+test("CNB 清理策略保留清单、最近两个正式版和最近两个测试版", () => {
+  const releases = [
+    { id: "m", tag_name: "update-manifest", prerelease: true },
+    { id: "s3", tag_name: "v2.2.0", prerelease: false },
+    { id: "s2", tag_name: "v2.1.0", prerelease: false },
+    { id: "s1", tag_name: "v2.0.0", prerelease: false },
+    { id: "b3", tag_name: "v2.3.0-beta.3", prerelease: true },
+    { id: "b2", tag_name: "v2.3.0-beta.2", prerelease: true },
+    { id: "b1", tag_name: "v2.3.0-beta.1", prerelease: true },
+  ];
+  const manifest = {
+    channels: {
+      stable: { tag: "v2.2.0" },
+      beta: { tag: "v2.3.0-beta.3" },
+    },
+  };
+  const pruned = selectCnbReleasesToPrune(releases, manifest, { keepStable: 2, keepBeta: 2 });
+  assert.deepEqual(
+    pruned.map((item) => item.id).sort(),
+    ["b1", "s1"],
+  );
+});

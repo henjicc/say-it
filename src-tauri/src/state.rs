@@ -55,6 +55,7 @@ pub(crate) struct RuntimeState {
     pub(crate) mouse_gesture_runtime: MouseGestureRuntime,
     pub(crate) obs_overlay_settings: Mutex<ObsOverlaySettings>,
     pub(crate) obs_overlay_runtime: ObsOverlayRuntime,
+    pub(crate) updater_runtime: crate::application::updater::UpdaterRuntime,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -20,6 +20,7 @@ import { ModelsPage } from "@/views/models/ModelsPage";
 import { SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { DataRootSection, useStartupSettings } from "@/views/SettingsStartupPanel";
+import { SettingsUpdateSection } from "@/views/SettingsUpdateSection";
 import { McpIntegrationSection } from "@/views/McpIntegrationSection";
 
 const SECTIONS: Array<{ key: SimpleSettingsSectionKey; label: string; icon: React.ReactNode }> = [
@@ -278,6 +279,8 @@ export function SimpleSettings() {
                     </Button>
                   </Row>
                 </Group>
+
+                <SettingsUpdateSection />
 
                 <Group title="软件信息">
                   <Row label={`说吧！${appVersion ? ` v${appVersion}` : ""}`}>

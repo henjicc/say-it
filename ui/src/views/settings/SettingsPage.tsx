@@ -4,6 +4,7 @@ import { SettingsSearch, useSearchHitHighlight } from "@/features/settings/Setti
 import { useUiStore, type SettingsSectionKey } from "@/store/useUiStore";
 import { SettingsStartupPanel } from "@/views/SettingsStartupPanel";
 import { SettingsSetupPanel } from "@/views/SettingsSetupPanel";
+import { SettingsUpdateSection } from "@/views/SettingsUpdateSection";
 import { SettingsAppearancePanel } from "@/views/SettingsAppearancePanel";
 import { SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
 import { SettingsKeyBindingsPanel } from "@/views/SettingsKeyBindingsPanel";
@@ -53,7 +54,7 @@ export function SettingsPage() {
     >
       <InspectorHeader title={ITEMS.find((item) => item.key === section)?.label} />
       <div id={PANEL_ID}>
-        {section === "general" && <InspectorBody className="gap-8"><SettingsStartupPanel /><SettingsAppearancePanel /><SettingsSetupPanel /></InspectorBody>}
+        {section === "general" && <InspectorBody className="gap-8"><SettingsStartupPanel /><SettingsAppearancePanel /><SettingsUpdateSection /><SettingsSetupPanel /></InspectorBody>}
         {section === "audio" && <div className="flex flex-col gap-4"><SettingsMicCuePanel /><AudioProcessingPanel /></div>}
         {section === "keys" && <SettingsKeyBindingsPanel />}
         {section === "history" && <SettingsHistoryPanel />}

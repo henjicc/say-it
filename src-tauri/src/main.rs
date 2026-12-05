@@ -97,6 +97,10 @@ use application::subtitles::{
 use application::transcription::{
     get_transcript_summary, get_transcription_runtime, summarize_transcript,
 };
+use application::updater::{
+    cancel_app_update_download, check_for_updates, dismiss_app_update_prompt, download_app_update,
+    get_updater_status, install_app_update, reveal_app_update_file,
+};
 use commands::*;
 use desktop::*;
 use obs_overlay::*;
@@ -622,6 +626,7 @@ fn main() {
                 }
             }
             application::dictation::apply_cue_output(app.handle());
+            application::updater::schedule_startup_check(app.handle().clone());
             #[cfg(feature = "performance-acceptance")]
             application::performance_acceptance::start(app.handle().clone());
             Ok(())
@@ -844,6 +849,13 @@ fn main() {
             set_assistant_answer_pinned,
             close_assistant_answer,
             get_performance_metrics,
+            get_updater_status,
+            check_for_updates,
+            download_app_update,
+            cancel_app_update_download,
+            dismiss_app_update_prompt,
+            install_app_update,
+            reveal_app_update_file,
             crate::application::mcp_bridge::get_mcp_status,
             crate::application::mcp_bridge::set_mcp_enabled,
             crate::application::mcp_bridge::get_persona_proposal,

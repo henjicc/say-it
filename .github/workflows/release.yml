@@ -22,9 +22,13 @@ jobs:
         with:
           node-version: lts/*
 
-      - name: verify tag matches the recorded version
-        if: github.event_name == 'push'
-        run: node scripts/verify-release-version.mjs "${{ github.ref_name }}"
+      - name: verify version and changelog
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            node scripts/verify-release-version.mjs "${{ github.ref_name }}"
+          else
+            node scripts/verify-release-version.mjs
+          fi
 
   build-windows:
     needs: verify-version
@@ -232,7 +236,18 @@ jobs:
             gh release delete "${{ github.ref_name }}" --yes
           fi
           version="$(node -p "require('./package.json').version")"
+          release_flags=(--latest)
+          if [[ "$version" == *-* ]]; then
+            release_flags=(--prerelease --latest=false)
+          fi
           gh release create "${{ github.ref_name }}" "${assets[@]}" \
             --title "说吧！ v$version" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
-            --latest
+            "${release_flags[@]}"
+
+      - name: publish CNB mirror and signed update manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          UPDATER_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATER_SIGNING_PRIVATE_KEY }}
+        run: node scripts/publish-update-mirror.mjs release-assets "$RUNNER_TEMP/release-notes.md"

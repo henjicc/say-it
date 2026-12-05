@@ -30,10 +30,12 @@ import { DeveloperPage } from "@/views/developer/DeveloperPage";
 import { SimpleDictation, SimpleMore, SimpleSettings, SimpleSubtitles, SimpleTranscription } from "@/views/simple/SimplePages";
 import { useLayoutMode } from "@/hooks/useLayoutMode";
 import { AboutDialog } from "@/views/AboutView";
+import { AppUpdateDialog } from "@/components/AppUpdateDialog";
 import { PluginDropInstaller } from "@/components/PluginDropInstaller";
 import { ShortcutConflictDialog } from "@/features/hotkeys/ShortcutConflictDialog";
 import { OnboardingWizard } from "@/components/OnboardingWizard";
 import { isMacOS } from "@/lib/platform";
+import { subscribeUpdaterEvents, useUpdaterStore } from "@/store/useUpdaterStore";
 
 const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
   dictation: <DictationPage />,
@@ -189,14 +191,26 @@ export default function App() {
 
   // 托盘、指示窗等窗口外入口要打开的页面：窗口新建时请求先记在后端，加载后取走；已打开时收到通知再取。
   useEffect(() => {
+    let active = true;
     const unlisteners: Array<() => void> = [];
+    const register = (promise: Promise<() => void>) => {
+      void promise.then((unlisten) => {
+        if (active) unlisteners.push(unlisten);
+        else unlisten();
+      });
+    };
     const openRequested = () => {
       void cmd<ViewKey | null>(CMD.takePendingMainView).then((requested) => { if (requested) setView(requested); });
     };
     openRequested();
-    void on(EVT.openMainView, openRequested).then((value) => { unlisteners.push(value); });
-    void on<Partial<DictPrefs>>(EVT.dictationPrefsChangedExternally, applyExternalDictPrefs).then((value) => { unlisteners.push(value); });
-    return () => unlisteners.forEach((unlisten) => unlisten());
+    register(on(EVT.openMainView, openRequested));
+    register(on<Partial<DictPrefs>>(EVT.dictationPrefsChangedExternally, applyExternalDictPrefs));
+    register(subscribeUpdaterEvents());
+    void useUpdaterStore.getState().refresh();
+    return () => {
+      active = false;
+      unlisteners.forEach((unlisten) => unlisten());
+    };
   }, [setView]);
 
   return (
@@ -276,6 +290,7 @@ export default function App() {
           )}
         </div>
         <AboutDialog open={aboutOpen} onClose={closeAbout} />
+        <AppUpdateDialog suppressed={setup !== "closed"} />
         <PluginDropInstaller />
         <ShortcutConflictDialog />
         <ToastHost />
