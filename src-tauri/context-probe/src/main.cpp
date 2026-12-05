@@ -68,7 +68,7 @@ struct Request {
     int64_t hwnd = 0;
     uint32_t pid = 0;
     size_t maxChars = 3000;
-    bool deepClipboard = true;
+    bool deepClipboard = false;
     bool selectionOnly = false;
     uint32_t readerBudgetMs = 650;
     bool hasCursor = false;
@@ -224,7 +224,7 @@ std::optional<Request> parseRequest(const std::string& json) {
     request.hwnd = static_cast<int64_t>(*hwnd);
     request.pid = static_cast<uint32_t>(*pid);
     request.maxChars = std::clamp<size_t>(static_cast<size_t>(*maxChars), 1, 6000);
-    request.deepClipboard = jsonBool(json, "deepClipboard", true);
+    request.deepClipboard = jsonBool(json, "deepClipboard", false);
     request.selectionOnly = jsonBool(json, "selectionOnly", false);
     request.readerBudgetMs = static_cast<uint32_t>(std::clamp<uint64_t>(readerBudgetMs.value_or(650), 50, 700));
     if (cursorX && cursorY
@@ -1157,99 +1157,6 @@ bool waitForClipboardSelection(
     return changed && !text.empty();
 }
 
-bool readClipboardDeep(HWND target, IUIAutomationElement* focused, Result& result) {
-    if (GetForegroundWindow() != target) return false;
-    CONTROLTYPEID controlType = 0;
-    if (!focused || FAILED(focused->get_CurrentControlType(&controlType))) return false;
-    if (controlType == UIA_EditControlTypeId || controlType == UIA_ComboBoxControlTypeId) return false;
-
-    ComPtr<IUIAutomationTextRange> originalSelection;
-    ComPtr<IUIAutomationTextPattern> selectionPattern;
-    if (SUCCEEDED(focused->GetCurrentPatternAs(UIA_TextPatternId, __uuidof(IUIAutomationTextPattern), reinterpret_cast<void**>(selectionPattern.put()))) && selectionPattern) {
-        ComPtr<IUIAutomationTextRangeArray> originalRanges;
-        if (SUCCEEDED(selectionPattern->GetSelection(originalRanges.put())) && originalRanges) {
-            int count = 0;
-            if (SUCCEEDED(originalRanges->get_Length(&count)) && count > 0) {
-                ComPtr<IUIAutomationTextRange> current;
-                if (SUCCEEDED(originalRanges->GetElement(0, current.put())) && current) {
-                    current->Clone(originalSelection.put());
-                }
-            }
-        }
-    }
-
-    bool clipboardWasEmpty = false;
-    if (!clipboardEmpty(clipboardWasEmpty)) {
-        result.diagnostics.push_back(L"无法检查剪贴板状态，已跳过深度读取。 ");
-        return false;
-    }
-    ClipboardSnapshot backup;
-    if (!backup.capture() && !clipboardWasEmpty) {
-        result.diagnostics.push_back(L"无法完整备份剪贴板，已跳过深度读取。 ");
-        return false;
-    }
-    const DWORD before = GetClipboardSequenceNumber();
-    sendChord('A');
-    Sleep(15);
-    sendChord('C');
-
-    std::wstring text;
-    DWORD copiedSequence = before;
-    for (int attempt = 0; attempt < 25; ++attempt) {
-        if (GetForegroundWindow() != target) break;
-        if (GetClipboardSequenceNumber() != before) {
-            copiedSequence = GetClipboardSequenceNumber();
-            text = clipboardUnicodeText();
-            if (!text.empty()) break;
-        }
-        Sleep(10);
-    }
-
-    const bool targetStillForeground = GetForegroundWindow() == target;
-    if (!targetStillForeground) {
-        text.clear();
-        result.diagnostics.push_back(L"深度读取期间目标窗口失去焦点，已放弃结果。 ");
-    }
-    const bool clipboardUnchangedSinceCopy = GetClipboardSequenceNumber() == copiedSequence;
-    if (clipboardUnchangedSinceCopy) {
-        if (!backup.empty()) {
-            if (!backup.restore()) {
-                text.clear();
-                result.diagnostics.push_back(L"恢复剪贴板失败，已放弃深度读取结果。 ");
-            }
-        } else if (clipboardWasEmpty && OpenClipboard(nullptr)) {
-            EmptyClipboard();
-            CloseClipboard();
-        }
-    } else {
-        text.clear();
-        result.diagnostics.push_back(L"复制期间检测到其他剪贴板修改，已放弃深度读取且未覆盖新内容。 ");
-    }
-
-    // 优先利用 UIA 清除 Ctrl+A 产生的临时选择；无法操作时发送 Esc，避免留下整页高亮。
-    if (targetStillForeground && selectionPattern) {
-        ComPtr<IUIAutomationTextRangeArray> ranges;
-        if (SUCCEEDED(selectionPattern->GetSelection(ranges.put())) && ranges) {
-            int count = 0;
-            if (SUCCEEDED(ranges->get_Length(&count))) {
-                for (int index = 0; index < count; ++index) {
-                    ComPtr<IUIAutomationTextRange> range;
-                    if (SUCCEEDED(ranges->GetElement(index, range.put())) && range) range->RemoveFromSelection();
-                }
-            }
-        }
-        if (originalSelection) originalSelection->AddToSelection();
-    } else if (targetStillForeground) {
-        sendKey(VK_ESCAPE, true);
-        sendKey(VK_ESCAPE, false);
-    }
-
-    if (text.empty()) return false;
-    pushUnique(result.documentText, text);
-    result.source = "clipboardDeep";
-    return true;
-}
-
 bool readClipboardSelection(HWND target, Result& result) {
     if (GetForegroundWindow() != target) return false;
     bool clipboardWasEmpty = false;
@@ -1436,7 +1343,6 @@ Result capture(const Request& request) {
     // 全局 GetFocusedElement 在 Chromium/Electron 中偶尔会被其多进程辅助功能桥拖慢。
     // 快捷键刚触发时鼠标通常仍位于用户点击的编辑区，先用定点 MSAA/IA2 读取，可绕开全局焦点查询。
     const bool cursorOnTarget = request.hasCursor && pointBelongsToTarget(target, request.cursor);
-    ComPtr<IUIAutomationElement> pointed;
     if (cursorOnTarget) {
         const size_t before = textSize(result);
         const auto pointStarted = Clock::now();
@@ -1467,7 +1373,7 @@ Result capture(const Request& request) {
         return result;
     }
     if (cursorOnTarget && textSize(result) < kMinimumUsefulChars && Clock::now() < readerDeadline) {
-        pointed = elementAtPoint(request.cursor, actualPid, process);
+        ComPtr<IUIAutomationElement> pointed = elementAtPoint(request.cursor, actualPid, process);
         if (pointed && elementIsPassword(pointed.get())) {
             result.status = "sensitive";
             result.diagnostics.push_back(L"鼠标所在 UIA 控件为受保护输入框，已停止读取。 ");
@@ -1557,13 +1463,6 @@ Result capture(const Request& request) {
             result.diagnostics.push_back(L"复用了 2 秒内的限长文档正文缓存。 ");
         }
     }
-    // Chromium/Electron 窗口禁止模拟 Ctrl+A / Ctrl+C 深度复制，避免切窗或大 DOM 下干扰焦点与状态。
-    if (request.deepClipboard && !browser && textSize(result) < kMinimumUsefulChars && Clock::now() < readerDeadline) {
-        readClipboardDeep(target, focused ? focused.get() : pointed.get(), result);
-    } else if (request.deepClipboard && !browser && textSize(result) < kMinimumUsefulChars) {
-        result.diagnostics.push_back(L"原生读取预算已用尽，跳过深度剪贴板读取。 ");
-    }
-
     enforceBudget(result, request.maxChars);
     if (!result.documentText.empty()) {
         gDocumentCache[process] = DocumentCache{target, title, result.documentText, Clock::now() + std::chrono::seconds(2)};
@@ -1617,7 +1516,10 @@ int runSelfTests() {
     if (!request || request->requestId != 42 || request->hwnd != 123 || request->pid != 456
         || request->maxChars != 3000 || !request->deepClipboard || !request->selectionOnly || !request->hasCursor
         || request->cursor.x != -320 || request->cursor.y != 480) return 10;
-    if (parseRequest(R"({"protocolVersion":1})")) return 11;
+    const auto defaults = parseRequest(
+        R"({"protocolVersion":1,"requestId":43,"hwnd":123,"pid":456,"maxChars":3000})");
+    if (!defaults || defaults->deepClipboard || defaults->selectionOnly) return 11;
+    if (parseRequest(R"({"protocolVersion":1})")) return 15;
 
     Result budget;
     budget.requestId = 42;

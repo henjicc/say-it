@@ -84,7 +84,8 @@ pub(crate) struct CaptureOptions {
     pub(crate) method: ActiveAppContextExtractionMethod,
     pub(crate) ocr_provider: crate::providers::capabilities::OcrProvider,
     pub(crate) selection_only: bool,
-    /// 读不到选区时能否按复制键从剪贴板读。说话过程中不能按：用户可能还按着快捷键。
+    /// 仅在 `selection_only` 下生效：无障碍读不到选区时能否按复制键从剪贴板回退。
+    /// 默认关闭，听写启动与说话过程中绝不模拟按键或碰剪贴板，避免干扰前台窗口与当前按键。
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) copy_selection: bool,
     /// 仅调试窗口会设置：覆盖截图长边像素上限（默认见 `screen_capture::MAX_CAPTURE_SIDE`）。
@@ -104,7 +105,7 @@ impl CaptureOptions {
             method,
             ocr_provider,
             selection_only: false,
-            copy_selection: true,
+            copy_selection: false,
             max_capture_side_override: None,
         }
     }
@@ -603,6 +604,13 @@ mod tests {
         };
         assert!(!context.use_metadata_fallback("不应使用"));
         assert!(context.format_for_prompt().is_empty());
+    }
+
+    #[test]
+    fn default_capture_options_never_simulate_copy_keys() {
+        let context = CaptureOptions::for_context(crate::providers::capabilities::OcrProvider::default_local());
+        assert!(!context.selection_only);
+        assert!(!context.copy_selection);
     }
 
     #[test]
