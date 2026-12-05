@@ -1214,7 +1214,9 @@ async fn capture_selection_for_target(
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
     let state = app.state::<RuntimeState>();
-    let handle = state.active_app_context.begin_selection_capture(target);
+    let handle = state
+        .active_app_context
+        .begin_selection_capture(target, clipboard_fallback);
     let captured = state.active_app_context.resolve_for_selection(handle).await;
     let current_target = crate::active_app_context::activation_target()
         .ok_or_else(|| "选区读取完成前目标窗口已丢失".to_string())?;
@@ -1235,8 +1237,6 @@ async fn capture_selection_for_target(
         .source
         .map(|source| format!("{source:?}"))
         .unwrap_or_else(|| "unavailable".into());
-    #[cfg(not(target_os = "macos"))]
-    let _ = clipboard_fallback;
     #[cfg(target_os = "macos")]
     if text.is_empty() && !secure && clipboard_fallback {
         if let Ok(value) = crate::macos_native::copy_selection_text(target.process_id) {

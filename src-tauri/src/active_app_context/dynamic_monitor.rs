@@ -345,8 +345,7 @@ fn watch_content(shared: Arc<Shared>, initial: ActivationTarget) {
 
 fn read_window(shared: &Shared, target: ActivationTarget, switched: bool) {
     let at_ms = shared.elapsed_ms();
-    let mut options = CaptureOptions::for_context(OcrProvider::default_local());
-    options.copy_selection = false;
+    let options = CaptureOptions::for_context(OcrProvider::default_local());
     let ocr_options = options.as_ocr(OcrProvider::default_local());
     let context = WindowsActiveAppContextProvider.capture(target, &shared.blocked_apps, options, &shared.closed);
     // 软件文字不够时截图识别补上，和听写开头那次一样。
@@ -378,7 +377,6 @@ fn read_selection(shared: &Shared, target: ActivationTarget) {
         OcrProvider::default_local(),
     );
     options.selection_only = true;
-    options.copy_selection = false;
     let context = WindowsActiveAppContextProvider.capture(target, &shared.blocked_apps, options, &shared.closed);
     if let Some(text) = context
         .selected_text

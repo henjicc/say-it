@@ -336,12 +336,17 @@ impl ContextCaptureService {
         }
     }
 
-    pub(crate) fn begin_selection_capture(&self, target: ActivationTarget) -> ContextCaptureHandle {
+    pub(crate) fn begin_selection_capture(
+        &self,
+        target: ActivationTarget,
+        copy_selection: bool,
+    ) -> ContextCaptureHandle {
         let mut options = CaptureOptions::for_method(
             ActiveAppContextExtractionMethod::NativeText,
             crate::providers::capabilities::OcrProvider::default_local(),
         );
         options.selection_only = true;
+        options.copy_selection = copy_selection;
         self.begin_capture_inner(target, Vec::new(), options, Supplement::No)
     }
 

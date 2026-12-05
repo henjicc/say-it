@@ -256,10 +256,13 @@ pub(crate) fn capture(
     if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
         return Ok(CaptureStatus::TimedOut);
     }
-    // 探针会按复制键读选中文字；上一次粘贴还没还原剪贴板时先等它，免得读到注入的文字。
-    crate::windows_native::wait_clipboard_restored();
-    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-        return Ok(CaptureStatus::TimedOut);
+    let use_clipboard_selection = selection_only && copy_selection;
+    if use_clipboard_selection {
+        // 探针会按复制键读选中文字；上一次粘贴还没还原剪贴板时先等它，免得读到注入的文字。
+        crate::windows_native::wait_clipboard_restored();
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Ok(CaptureStatus::TimedOut);
+        }
     }
     let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let request = ProbeRequest {
@@ -268,7 +271,7 @@ pub(crate) fn capture(
         hwnd: target.window_handle as i64,
         pid: target.process_id,
         max_chars,
-        deep_clipboard: copy_selection,
+        deep_clipboard: use_clipboard_selection,
         selection_only,
         // 给管道回传和 Rust 的终止/重启留出余量，避免末尾的深度读取挤占整个 800ms 硬截止。
         reader_budget_ms: 650,
