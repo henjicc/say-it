@@ -5,6 +5,7 @@ import { PermissionStep } from "@/components/onboarding/PermissionStep";
 import { PlanStep } from "@/components/onboarding/PlanStep";
 import { PreferencesStep } from "@/components/onboarding/PreferencesStep";
 import { TriggerStep } from "@/components/onboarding/TriggerStep";
+import { WelcomeStep } from "@/components/onboarding/WelcomeStep";
 import "@/components/onboarding/Onboarding.css";
 import { Button } from "@/components/ui/Button";
 import { useHardware } from "@/features/models/localModelNeeds";
@@ -43,7 +44,7 @@ import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/use
 import { useProviderStore } from "@/store/useProviderStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
 
-const STEPS = ["准备", "模式", "方案", "偏好", "快捷键"] as const;
+const STEPS = ["欢迎", "准备", "模式", "方案", "偏好", "快捷键"] as const;
 const STEP_TRANSITION_MS = 380;
 
 interface StepTransition {
@@ -54,7 +55,7 @@ interface StepTransition {
 }
 
 /**
- * 覆盖主窗口的一体式 4 步用户引导。
+ * 覆盖主窗口的一体式 6 步用户引导。
  * 首次启动（`required`）时走完才可进入主界面；从设置页重新运行时可随时按 Esc 或点「关闭」退出。
  */
 export function OnboardingWizard({
@@ -169,7 +170,7 @@ export function OnboardingWizard({
   let footerHint = "";
   let nextLabel = "下一步 →";
 
-  if (step === 2) {
+  if (step === 3) {
     if (mode === "local") {
       canNext = !saving && packProgress.ready;
       footerHint = packProgress.downloading ? "下载完成后即可继续" : "先点击「开始下载」准备模型";
@@ -187,7 +188,7 @@ export function OnboardingWizard({
       canNext = !saving && onlineKeysReady;
       footerHint = "填好密钥即可继续";
     }
-  } else if (step === 4) {
+  } else if (step === 5) {
     nextLabel = saving ? "正在保存…" : "开始使用";
   }
 
@@ -204,7 +205,7 @@ export function OnboardingWizard({
 
   const handleNext = async () => {
     setError("");
-    if (step === 2) {
+    if (step === 3) {
       setSaving(true);
       try {
         if (mode === "local") {
@@ -218,12 +219,12 @@ export function OnboardingWizard({
         } else {
           await applyOnlineBundle(currentBundle, onlineKeys[currentBundle.id] ?? {});
         }
-        // 本地润色默认开启看屏识词，在线润色默认关闭并交由用户在第 4 步显式确认。
+        // 本地润色默认开启看屏识词，在线润色默认关闭并交由用户在第 5 步显式确认。
         setScreenContextEnabled(polishIsLocal);
         setRedactionEnabled(true);
         setPolishLevel("medium");
         setBackground(useCustomizationStore.getState().prefs.contextTemplate ?? "");
-        goToStep(3);
+        goToStep(4);
       } catch (reason) {
         setError(`保存方案配置失败：${String(reason)}`);
       } finally {
@@ -231,7 +232,7 @@ export function OnboardingWizard({
       }
       return;
     }
-    if (step === 3) {
+    if (step === 4) {
       setSaving(true);
       try {
         const allScenes = POLISH_SCENE_GROUPS.flatMap((group) => group.scenes);
@@ -253,7 +254,7 @@ export function OnboardingWizard({
         if (customStore.hydrated && trimmedBg !== customStore.prefs.contextTemplate.trim()) {
           await customStore.patch({ contextTemplate: trimmedBg });
         }
-        goToStep(4);
+        goToStep(5);
       } catch (reason) {
         setError(`保存偏好设置失败：${String(reason)}`);
       } finally {
@@ -261,7 +262,7 @@ export function OnboardingWizard({
       }
       return;
     }
-    if (step === 4) {
+    if (step === 5) {
       setSaving(true);
       try {
         // 必须落盘后再关闭，避免重启后又弹出引导。
@@ -285,6 +286,9 @@ export function OnboardingWizard({
 
   const renderStepContent = (targetStep: number) => {
     if (targetStep === 0) {
+      return <WelcomeStep />;
+    }
+    if (targetStep === 1) {
       return (
         <PermissionStep
           dataRoot={dataRoot}
@@ -292,7 +296,7 @@ export function OnboardingWizard({
         />
       );
     }
-    if (targetStep === 1) {
+    if (targetStep === 2) {
       return (
         <ModeStep
           mode={mode}
@@ -304,7 +308,7 @@ export function OnboardingWizard({
         />
       );
     }
-    if (targetStep === 2) {
+    if (targetStep === 3) {
       return (
         <PlanStep
           mode={mode}
@@ -364,7 +368,7 @@ export function OnboardingWizard({
         />
       );
     }
-    if (targetStep === 3) {
+    if (targetStep === 4) {
       return (
         <PreferencesStep
           hasSmartPolish={hasSmartPolish}
@@ -417,9 +421,9 @@ export function OnboardingWizard({
         </header>
       )}
 
-      {/* 固定高度居中舞台：各页内容严格顶部对齐、底栏按钮与步骤点位置全程不变 */}
-      <div className="flex min-h-0 flex-1 flex-col items-center overflow-hidden px-6 pb-5 sm:px-10">
-        <div className="my-auto flex h-full max-h-[636px] w-full max-w-[760px] flex-col">
+      {/* 固定高度居中舞台：底栏按钮与步骤点位置全程不变，各页在舞台内保持均衡垂直留白 */}
+      <div className="flex min-h-0 flex-1 flex-col items-center overflow-hidden px-6 pt-1 pb-6 sm:px-10">
+        <div className="my-auto flex h-full max-h-[580px] w-full max-w-[760px] flex-col">
           <div className="relative min-h-0 flex-1 overflow-hidden">
             {visibleSteps.map((pageStep) => {
               const isActive = pageStep === step;
@@ -440,7 +444,7 @@ export function OnboardingWizard({
                     setStepTransition((current) => (current?.seq === transitionSeq ? null : current));
                   } : undefined}
                   className={cn(
-                    "ob-step-pane px-1 pt-1 pb-1",
+                    "ob-step-pane px-1 pt-2 pb-2",
                     isEntering && `z-[2] ${motionClass}`,
                     isExiting && `pointer-events-none z-[1] ${motionClass}`,
                   )}
@@ -452,7 +456,7 @@ export function OnboardingWizard({
           </div>
 
           {/* 固定底栏：minmax(0,1fr) 保证左右列严格等宽，步骤进度点在任何文案与窗口宽度下绝对居中 */}
-          <footer className="grid flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 pt-4">
+          <footer className="grid flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 pt-5">
             <div className="flex items-center justify-start">
               {step > 0 && (
                 <Button variant="text" onClick={handleBack} disabled={saving}>

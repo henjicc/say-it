@@ -188,23 +188,30 @@ describe("OnboardingWizard", () => {
     useMicLevelSpy.mockClear();
   });
 
-  it("hides macOS permissions, Windows hint and hardware badge on Windows, and places step dots in footer", async () => {
+  it("splits welcome intro and permission/dir setup into Step 1 and Step 2, hiding macOS permissions on Windows", async () => {
     const { container, unmount } = render(<OnboardingWizard open required onClose={vi.fn()} />);
+    expect(screen.getByText("独家本地模型")).toBeTruthy();
+    expect(screen.getByText("功能一站配齐")).toBeTruthy();
+    expect(screen.getByText("本地云端自由组合")).toBeTruthy();
+    expect(screen.queryByText("macOS 系统权限")).toBeNull();
+    expect(screen.queryByText("数据存放位置")).toBeNull();
+    expect(useMicLevelSpy).not.toHaveBeenCalled();
+    const footer = container.querySelector("footer");
+    const stepNav = footer?.querySelector('nav[aria-label="设置步骤"]');
+    expect(stepNav).toBeTruthy();
+    expect(stepNav?.querySelectorAll("button")).toHaveLength(6);
+
+    // 切页采用与简易模式一致的左右滑动过渡，切到第 2 步才挂载麦克风测音与目录配置。
+    next();
+    expect(container.querySelector(".simple-view-enter-right")).toBeTruthy();
+    expect(container.querySelector(".simple-view-exit-left")).toBeTruthy();
     expect(screen.queryByText("macOS 系统权限")).toBeNull();
     expect(screen.queryByText(/Windows 无需额外系统授权/)).toBeNull();
     expect(screen.queryByText(/选任意目录或磁盘根目录/)).toBeNull();
     expect(screen.queryByText(/独显/)).toBeNull();
-    expect(screen.getByText("独家本地模型")).toBeTruthy();
-    expect(screen.getByText("功能一站配齐")).toBeTruthy();
-    expect(screen.getByText("本地云端自由组合")).toBeTruthy();
+    expect(screen.getByText("数据存放位置")).toBeTruthy();
     expect(useMicLevelSpy).toHaveBeenCalledWith("", { processed: true });
-    const footer = container.querySelector("footer");
-    expect(footer?.querySelector('nav[aria-label="设置步骤"]')).toBeTruthy();
 
-    // 切页采用与简易模式一致的左右滑动过渡。
-    next();
-    expect(container.querySelector(".simple-view-enter-right")).toBeTruthy();
-    expect(container.querySelector(".simple-view-exit-left")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /上一步/ }));
     expect(container.querySelector(".simple-view-enter-left")).toBeTruthy();
     expect(container.querySelector(".simple-view-exit-right")).toBeTruthy();
@@ -233,6 +240,8 @@ describe("OnboardingWizard", () => {
       return undefined;
     });
     render(<OnboardingWizard open required onClose={vi.fn()} />);
+    expect(screen.queryByText("macOS 系统权限")).toBeNull();
+    next();
     expect(await screen.findByText("macOS 系统权限")).toBeTruthy();
     expect(screen.getByText("辅助功能")).toBeTruthy();
     expect(screen.getByText("输入监控")).toBeTruthy();
@@ -246,6 +255,7 @@ describe("OnboardingWizard", () => {
     Object.assign(mic, { level: 0, startError: "" });
     invoke.mockImplementation(async (name: string) => name === "microphone_permission_denied" ? true : undefined);
     render(<OnboardingWizard open required onClose={vi.fn()} />);
+    next();
     fireEvent.click(await screen.findByRole("button", { name: "打开系统设置" }));
     expect(invoke).toHaveBeenCalledWith("open_privacy_settings", { kind: "microphone" });
     invoke.mockImplementation(async () => false);
@@ -253,7 +263,7 @@ describe("OnboardingWizard", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "打开系统设置" })).toBeNull());
   });
 
-  it("previews SayItData subfolder and migrates data root from Step 1", async () => {
+  it("previews SayItData subfolder and migrates data root from Step 2", async () => {
     invoke.mockImplementation(async (name: string, args?: { target?: string }) => {
       if (name === "get_data_root_status") {
         return {
@@ -277,6 +287,7 @@ describe("OnboardingWizard", () => {
       return undefined;
     });
     render(<OnboardingWizard open required onClose={vi.fn()} />);
+    next();
     fireEvent.click(await screen.findByRole("button", { name: "更改" }));
     const input = await screen.findByLabelText("目录路径");
     fireEvent.change(input, { target: { value: "D:\\" } });
@@ -301,6 +312,7 @@ describe("OnboardingWizard", () => {
 
   it("configures Bailian ASR + LLM in one step from online bundle and supports DeepSeek + mask", async () => {
     render(<OnboardingWizard open required onClose={vi.fn()} />);
+    next();
     next();
     expect(screen.getByText("后续可在设置中进行更细致的调整")).toBeTruthy();
     const modeRadios = screen.getAllByRole("radio");
@@ -384,6 +396,7 @@ describe("OnboardingWizard", () => {
 
     render(<OnboardingWizard open required onClose={vi.fn()} />);
     next();
+    next();
     fireEvent.click(screen.getByRole("radio", { name: /自由组合/ }));
     next();
 
@@ -432,6 +445,7 @@ describe("OnboardingWizard", () => {
 
     render(<OnboardingWizard open required onClose={vi.fn()} />);
     next();
+    next();
     fireEvent.click(screen.getByRole("radio", { name: /自由组合/ }));
     next();
 
@@ -477,6 +491,7 @@ describe("OnboardingWizard", () => {
     });
 
     render(<OnboardingWizard open required onClose={vi.fn()} />);
+    next();
     next();
     await waitFor(() => expect(screen.getByRole("radio", { name: /离线模式/ }).getAttribute("aria-checked")).toBe("true"));
     next();
@@ -528,6 +543,7 @@ describe("OnboardingWizard", () => {
 
     const onClose = vi.fn();
     render(<OnboardingWizard open required onClose={onClose} />);
+    next();
     next();
     await waitFor(() => expect(screen.getByRole("radio", { name: /在线服务/ }).getAttribute("aria-checked")).toBe("true"));
     fireEvent.click(screen.getByRole("radio", { name: /离线模式/ }));

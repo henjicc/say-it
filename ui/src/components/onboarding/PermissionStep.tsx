@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { AppMark } from "@/components/shell/AppMark";
 import { Button } from "@/components/ui/Button";
 import { useMicLevel } from "@/features/audio/useMicLevel";
 import { useSetupPermissions } from "@/features/onboarding/permissions";
@@ -9,31 +8,6 @@ import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
 
 const WAVE_WEIGHTS = [0.42, 0.72, 0.56, 1, 0.78, 0.52, 0.64];
-
-const PRODUCT_HIGHLIGHTS = [
-  {
-    id: "exclusive-model",
-    index: "01",
-    title: "独家本地模型",
-    desc: (
-      <>
-        基于 Qwen 专项训练的 <span className="whitespace-nowrap">SayIt-Polish</span>，实现完全免费离线的语音识别润色优化
-      </>
-    ),
-  },
-  {
-    id: "all-in-one",
-    index: "02",
-    title: "功能一站配齐",
-    desc: "听写输入、实时字幕、录音转写、翻译、选区改写与智能助手全覆盖",
-  },
-  {
-    id: "flexible-combo",
-    index: "03",
-    title: "本地云端自由组合",
-    desc: "离线引擎与主流云端服务随意混搭，不绑死单一厂商",
-  },
-] as const;
 
 /**
  * 麦克风被系统拒绝（macOS 授权、Windows 隐私设置）后只能去系统设置里打开。
@@ -67,9 +41,9 @@ function useMicPermissionDenied(startError: string) {
 }
 
 /**
- * 第 1 步 · 权限与目录准备（严格区分 Windows 与 macOS）：
+ * 第 2 步 · 权限与目录准备（严格区分 Windows 与 macOS）：
  * - Windows：仅展示「麦克风实时测音」与「数据存放位置」；
- * - macOS：额外展示 3 项真实系统权限（辅助功能、输入监控、屏幕录制可选）。
+ * - macOS：额外展示 3 张等高独立的真实系统权限卡（辅助功能、输入监控、屏幕录制）。
  */
 export function PermissionStep({
   dataRoot,
@@ -93,11 +67,14 @@ export function PermissionStep({
 
   const micReady = !mic.denied && !startError && micHeard;
   const activeDir = dataRoot?.configuredRoot ?? "读取中…";
+  const inputMonitoringCheck = permissions.check("inputMonitoring");
+  const screenRecordingCheck = permissions.check("screenRecording");
 
   const macPermCards = [
     {
       id: "permissions",
       title: "辅助功能",
+      tag: "必选",
       desc: "把整理好的文字自动输入当前软件",
       ready: permissions.textInputReady,
       required: true,
@@ -109,11 +86,12 @@ export function PermissionStep({
     },
     {
       id: "inputMonitoring",
-      title: permissions.check("inputMonitoring") ? "输入监控" : "输入监控（可选）",
+      title: "输入监控",
+      tag: inputMonitoringCheck ? "推荐" : "可选",
       desc: "支持使用 CapsLock 快捷键触发听写",
-      ready: permissions.check("inputMonitoring")?.status === "ready",
-      required: Boolean(permissions.check("inputMonitoring")),
-      pending: permissions.check("inputMonitoring") && permissions.check("inputMonitoring")?.status !== "ready"
+      ready: inputMonitoringCheck?.status === "ready",
+      required: false,
+      pending: inputMonitoringCheck && inputMonitoringCheck.status !== "ready"
         ? "未授权时 CapsLock 快捷键无法使用"
         : "",
       error: permissions.errors.inputMonitoring,
@@ -123,11 +101,12 @@ export function PermissionStep({
     },
     {
       id: "screenRecording",
-      title: "屏幕录制（可选）",
+      title: "屏幕录制",
+      tag: "可选",
       desc: "参考当前窗口文字，专有名词更准",
-      ready: permissions.check("screenRecording")?.status === "ready",
+      ready: screenRecordingCheck?.status === "ready",
       required: false,
-      pending: permissions.check("screenRecording") && permissions.check("screenRecording")?.status !== "ready"
+      pending: screenRecordingCheck && screenRecordingCheck.status !== "ready"
         ? "允许后要重启说吧！才生效"
         : "",
       error: permissions.errors.screenRecording,
@@ -138,183 +117,174 @@ export function PermissionStep({
   ];
 
   return (
-    <div className={cn(permissions.needed ? "space-y-3" : "space-y-5")} aria-label="权限与目录准备">
-      <div className={cn("text-center", permissions.needed ? "space-y-1.5" : "space-y-2 pt-1")}>
-        <div className="mb-0.5 flex justify-center">
-          <AppMark size="lg" />
+    <div className="flex min-h-full flex-col justify-center pb-4" aria-label="权限与目录准备">
+      <div className="space-y-6">
+        <div className="space-y-1.5 text-center">
+          <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
+            {permissions.needed ? "权限与目录准备" : "收音与目录准备"}
+          </h1>
+          <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
+            {permissions.needed
+              ? "先确认麦克风收音、数据存放位置与系统权限，后续可随时在设置中调整"
+              : "先确认麦克风正常收音，并选择模型权重与听写记录的存放位置"}
+          </p>
         </div>
-        <h1 className="text-[23px] leading-tight font-semibold tracking-tight text-[var(--color-fg)]">
-          你好，欢迎使用说吧！
-        </h1>
-        <p className="flex min-h-[20px] items-center justify-center text-[13px] leading-[1.5] text-[var(--color-fg-muted)]">
-          {permissions.needed
-            ? "沉稳、精准的桌面语音工作台，先完成基础权限与目录设置即可开始"
-            : "沉稳、精准的桌面语音工作台，先确认麦克风与文件存放位置即可开始"}
-        </p>
-      </div>
 
-      {/* 去卡片化开放三栏：等宽序号 + 标题，零边框、零彩色图标干扰 */}
-      <div
-        aria-label="核心特性"
-        className={cn("grid grid-cols-1 gap-x-6 gap-y-3 px-2 md:grid-cols-3", !permissions.needed && "py-1")}
-      >
-        {PRODUCT_HIGHLIGHTS.map((item) => (
-          <div key={item.id} className="space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-[10.5px] text-[var(--color-fg-faint)]" aria-hidden>
-                {item.index}
-              </span>
-              <span className="text-[13.5px] font-semibold text-[var(--color-fg)]">{item.title}</span>
-            </div>
-            <p className="text-[12px] leading-snug text-[var(--color-fg-muted)]">{item.desc}</p>
-          </div>
-        ))}
-      </div>
-
-      <div
-        className={cn(
-          "grid grid-cols-1 items-stretch gap-3.5 border-t border-[var(--color-line)] md:grid-cols-2",
-          permissions.needed ? "pt-3.5" : "pt-4",
-        )}
-      >
-        {/* 麦克风实时测音面板（单层极简卡片） */}
-        <div className={cn("ob-card flex flex-col justify-between", permissions.needed ? "gap-2.5 p-3.5" : "gap-3.5 p-4")}>
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="text-[14px] font-semibold text-[var(--color-fg)]">麦克风</div>
-              <div className="mt-0.5 text-xs text-[var(--color-fg-muted)]">说句话确认正常收音</div>
-            </div>
-            {mic.denied ? (
-              <span className="rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-err)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-err)]">
-                未授权
-              </span>
-            ) : micReady ? (
-              <span className="rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-ok)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-ok)]">
-                已就绪
-              </span>
-            ) : (
-              <span className="rounded-[var(--radius-xs)] bg-[var(--color-line)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-fg-subtle)]">
-                等待收音
-              </span>
-            )}
-          </div>
-
-          {mic.denied ? (
-            <div className={cn("flex min-h-[28px] items-center justify-between gap-3 border-t border-[var(--color-line)]", permissions.needed ? "pt-2.5" : "pt-3")}>
-              <span role="alert" className="text-xs text-[var(--color-err)]">
-                麦克风权限已被拒绝{mic.error && `：${mic.error}`}
-              </span>
-              <Button size="sm" variant="primary" onClick={mic.openSettings}>
-                打开系统设置
-              </Button>
-            </div>
-          ) : (
-            <div className={cn("flex min-h-[28px] flex-col justify-center space-y-1.5 border-t border-[var(--color-line)]", permissions.needed ? "pt-2.5" : "pt-3")}>
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex h-4 items-end gap-1.5" aria-label="麦克风实时音量">
-                  {WAVE_WEIGHTS.map((weight, index) => {
-                    const pct = Math.max(18, Math.min(100, Math.round(18 + fraction * 82 * weight)));
-                    return (
-                      <span
-                        key={index}
-                        className="ob-mic-bar w-[3px] rounded-full bg-[var(--color-accent)]"
-                        style={{ height: `${pct}%` }}
-                      />
-                    );
-                  })}
-                </div>
-                <span className="text-xs text-[var(--color-fg-muted)]">
-                  {micReady ? "收音正常" : "对着麦克风说句话"}
-                </span>
+        {/* 麦克风与数据目录：去掉卡片内部多余分割线，两段式舒展排版 */}
+        <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
+          <div className="ob-card flex flex-col justify-between gap-4 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-baseline gap-2">
+                <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">麦克风</span>
+                <span className="truncate text-xs text-[var(--color-fg-subtle)]">说句话确认正常收音</span>
               </div>
-              {startError && (
-                <p role="alert" className="text-xs text-[var(--color-err)]">
-                  无法使用麦克风：{startError}
-                </p>
+              {mic.denied ? (
+                <span className="shrink-0 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-err)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-err)]">
+                  未授权
+                </span>
+              ) : micReady ? (
+                <span className="shrink-0 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-ok)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-ok)]">
+                  已就绪
+                </span>
+              ) : (
+                <span className="shrink-0 rounded-[var(--radius-xs)] bg-[var(--color-line)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-fg-subtle)]">
+                  等待收音
+                </span>
               )}
             </div>
-          )}
-        </div>
 
-        {/* 数据与模型存放目录面板（单层极简卡片） */}
-        <div className={cn("ob-card flex flex-col justify-between", permissions.needed ? "gap-2.5 p-3.5" : "gap-3.5 p-4")}>
-          <div>
-            <div className="text-[14px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
-            <div className="mt-0.5 text-xs text-[var(--color-fg-muted)]">模型权重与听写记录均存于此</div>
-          </div>
-
-          <div className={cn("flex min-h-[28px] items-center justify-between gap-2 border-t border-[var(--color-line)]", permissions.needed ? "pt-2.5" : "pt-3")}>
-            <div className="min-w-0 truncate font-mono text-xs text-[var(--color-fg-muted)]" title={activeDir}>
-              {activeDir}
-            </div>
-            {dataRoot?.restartRequired ? (
-              <span className="inline-flex shrink-0 items-center gap-2 text-xs text-[var(--color-warn)]">
-                <span>重启后生效</span>
-                <button
-                  type="button"
-                  onClick={() => void cmd(CMD.restartApp)}
-                  className="cursor-pointer font-medium underline"
-                >
-                  立即重启
-                </button>
-              </span>
+            {mic.denied ? (
+              <div className="flex min-h-[28px] items-center justify-between gap-3">
+                <span role="alert" className="text-xs text-[var(--color-err)]">
+                  麦克风权限已被拒绝{mic.error && `：${mic.error}`}
+                </span>
+                <Button size="sm" variant="primary" onClick={mic.openSettings}>
+                  打开系统设置
+                </Button>
+              </div>
             ) : (
-              <button
-                type="button"
-                disabled={!dataRoot}
-                onClick={onOpenDirPicker}
-                className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-accent-text)] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                更改
-              </button>
+              <div className="flex min-h-[28px] flex-col justify-center gap-1.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex h-4 items-end gap-1.5" aria-label="麦克风实时音量">
+                    {WAVE_WEIGHTS.map((weight, index) => {
+                      const pct = Math.max(18, Math.min(100, Math.round(18 + fraction * 82 * weight)));
+                      return (
+                        <span
+                          key={index}
+                          className="ob-mic-bar w-[3px] rounded-full bg-[var(--color-accent)]"
+                          style={{ height: `${pct}%` }}
+                        />
+                      );
+                    })}
+                  </div>
+                  <span className="text-xs text-[var(--color-fg-muted)]">
+                    {micReady ? "收音正常" : "对着麦克风说句话"}
+                  </span>
+                </div>
+                {startError && (
+                  <p role="alert" className="text-xs text-[var(--color-err)]">
+                    无法使用麦克风：{startError}
+                  </p>
+                )}
+              </div>
             )}
           </div>
-        </div>
-      </div>
 
-      {permissions.needed && (
-        <div className="space-y-2.5 border-t border-[var(--color-line)] pt-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-[13px] font-semibold text-[var(--color-fg)]">macOS 系统权限</div>
-            <span className="text-xs text-[var(--color-fg-muted)]">授权后回到窗口将自动刷新</span>
-          </div>
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-            {macPermCards.map((item) => (
-              <div
-                key={item.id}
-                className="ob-card flex flex-col justify-between gap-2.5 p-3"
-              >
-                <div>
-                  <div className="text-[13px] font-medium text-[var(--color-fg)]">{item.title}</div>
-                  <div className="mt-0.5 text-xs leading-snug text-[var(--color-fg-muted)]">{item.desc}</div>
-                  {item.error ? (
-                    <p role="alert" className="mt-1 text-[11px] leading-snug text-[var(--color-err)]">{item.error}</p>
-                  ) : (
-                    !item.ready && item.pending && (
-                      <p className="mt-1 text-[11px] leading-snug text-[var(--color-warn)]">{item.pending}</p>
-                    )
-                  )}
-                </div>
-                <div className="flex items-center justify-between">
-                  {item.ready ? (
-                    <span className="text-xs font-medium text-[var(--color-ok)]">✓ 已授权</span>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant={item.required ? "primary" : "ghost"}
-                      disabled={item.disabled}
-                      onClick={item.onAction}
-                      className="h-7 px-3 text-xs"
-                    >
-                      {item.actionLabel}
-                    </Button>
-                  )}
-                </div>
+          <div className="ob-card flex flex-col justify-between gap-4 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-baseline gap-2">
+                <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">数据存放位置</span>
+                <span className="truncate text-xs text-[var(--color-fg-subtle)]">模型权重与听写记录</span>
               </div>
-            ))}
+              {dataRoot?.restartRequired ? (
+                <span className="inline-flex shrink-0 items-center gap-2 text-xs text-[var(--color-warn)]">
+                  <span>重启后生效</span>
+                  <button
+                    type="button"
+                    onClick={() => void cmd(CMD.restartApp)}
+                    className="cursor-pointer font-medium underline"
+                  >
+                    立即重启
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!dataRoot}
+                  onClick={onOpenDirPicker}
+                  className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-accent-text)] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  更改
+                </button>
+              )}
+            </div>
+
+            <div className="flex min-h-[28px] items-center">
+              <div className="min-w-0 truncate font-mono text-xs text-[var(--color-fg-muted)]" title={activeDir}>
+                {activeDir}
+              </div>
+            </div>
           </div>
         </div>
-      )}
+
+        {/* macOS 系统权限：3 张独立等高卡片，标题与必选/可选标签齐平，底部操作行严格对齐 */}
+        {permissions.needed && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <div className="text-[13px] font-semibold text-[var(--color-fg)]">macOS 系统权限</div>
+              <span className="text-xs text-[var(--color-fg-subtle)]">授权后回到窗口将自动刷新</span>
+            </div>
+            <div className="grid grid-cols-1 items-stretch gap-3.5 md:grid-cols-3">
+              {macPermCards.map((item) => (
+                <div
+                  key={item.id}
+                  className="ob-card flex flex-col justify-between gap-4 p-4"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[13.5px] font-semibold text-[var(--color-fg)]">{item.title}</span>
+                      <span
+                        className={cn(
+                          "shrink-0 text-[11px]",
+                          item.required ? "font-medium text-[var(--color-accent-text)]" : "text-[var(--color-fg-faint)]",
+                        )}
+                      >
+                        {item.tag}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-[1.5] text-[var(--color-fg-muted)]">{item.desc}</p>
+                    {item.error ? (
+                      <p role="alert" className="pt-0.5 text-[11px] leading-snug text-[var(--color-err)]">
+                        {item.error}
+                      </p>
+                    ) : (
+                      !item.ready && item.pending && (
+                        <p className="pt-0.5 text-[11px] leading-snug text-[var(--color-warn)]">{item.pending}</p>
+                      )
+                    )}
+                  </div>
+
+                  <div className="flex min-h-[28px] items-center justify-between">
+                    {item.ready ? (
+                      <span className="text-xs font-medium text-[var(--color-ok)]">✓ 已授权</span>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant={item.required ? "primary" : "ghost"}
+                        disabled={item.disabled}
+                        onClick={item.onAction}
+                        className="h-7 px-3 text-xs"
+                      >
+                        {item.actionLabel}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

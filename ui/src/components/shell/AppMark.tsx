@@ -7,7 +7,7 @@ export function AppMark({ size = "sm" }: { size?: "sm" | "lg" }) {
       aria-label="说吧！"
       className={
         large
-          ? "block h-9 w-9 flex-none overflow-hidden rounded-[8px] bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
+          ? "block h-12 w-12 flex-none overflow-hidden rounded-[11px] bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
           : "block h-4 w-4 flex-none overflow-hidden rounded-[4px] bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"
       }
     >
