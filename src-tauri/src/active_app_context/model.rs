@@ -74,6 +74,14 @@ pub(crate) struct ActivationTarget {
     pub(crate) cursor_position: Option<(i32, i32)>,
 }
 
+/// 注入前对当前焦点控件的检查结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TargetInjectionCheck {
+    pub(crate) is_sensitive: bool,
+    /// `Some(true)` 可输入，`Some(false)` 确定不可输入，`None` 无法判断（保守放行）。
+    pub(crate) editable: Option<bool>,
+}
+
 #[derive(Clone)]
 pub(crate) struct CaptureOptions {
     pub(crate) deadline: Instant,

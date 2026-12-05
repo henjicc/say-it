@@ -256,7 +256,11 @@ pub(crate) async fn inject_text_with_policy(
             {
                 return crate::macos_native::paste_current_clipboard();
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            {
+                return crate::windows_native::send_paste_shortcut();
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
             return send_keep_result_paste_shortcut();
         }
         if method == "type" {
@@ -322,7 +326,7 @@ pub(crate) async fn inject_text_with_policy(
     result
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn send_keep_result_paste_shortcut() -> Result<(), String> {
     use enigo::{Direction, Enigo, Key, Keyboard, Settings};
     let mut enigo = Enigo::new(&Settings::default()).map_err(|e| format!("初始化输入失败: {e}"))?;
@@ -340,7 +344,7 @@ fn send_keep_result_paste_shortcut() -> Result<(), String> {
     release
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn send_paste_shortcut() -> Result<(), String> {
     let mut enigo =
         Enigo::new(&EnigoSettings::default()).map_err(|e| format!("初始化输入失败: {e}"))?;

@@ -16,9 +16,9 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationTextEditPattern,
-    IUIAutomationTextPattern2, IUIAutomationValuePattern, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    IUIAutomationTextEditPattern, IUIAutomationTextPattern2, IUIAutomationValuePattern,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_DataItemControlTypeId,
     UIA_EditControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
     UIA_ImageControlTypeId, UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
     UIA_ListItemControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::model::{
     ActivationTarget, ActiveAppContextExtractionMethod, AppIdentity, CaptureOptions, CaptureStatus,
-    CapturedActiveAppContext, ContextSource,
+    CapturedActiveAppContext, ContextSource, TargetInjectionCheck,
 };
 use super::normalize::{enforce_selection_budget, enforce_total_budget, normalize_text};
 use super::{native_probe, ocr, screen_capture, ActiveAppContextProvider};
@@ -125,12 +125,11 @@ pub(crate) fn activate_target(target: ActivationTarget) -> Result<(), String> {
     }
 }
 
-/// 能确定不是输入框的纯交互控件；窗口、面板、文档、分组、文本与自定义控件里可能自绘着
-/// 输入框或终端（例如 Windows Terminal 的 TermControl 上报为 Text），不能断言为不可输入。
-const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 20] = [
+/// 能确定不是输入框的纯交互控件；窗口、面板、文档、分组、文本、组合框与自定义控件里可能自绘着
+/// 输入框或终端（例如 Windows Terminal 的 TermControl、contenteditable role="combobox"），不能一刀切判为不可输入。
+const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 19] = [
     UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId,
     UIA_DataItemControlTypeId,
     UIA_HeaderItemControlTypeId,
     UIA_HyperlinkControlTypeId,
@@ -199,6 +198,69 @@ fn target_window_has_win32_caret(target: ActivationTarget) -> bool {
     blinking || has_rect
 }
 
+fn focused_element_editability(
+    target: ActivationTarget,
+    focused: &IUIAutomationElement,
+) -> Result<Option<bool>, String> {
+    unsafe {
+        if !focused
+            .CurrentIsEnabled()
+            .map_err(|error| format!("无法确认焦点控件是否可用：{error}"))?
+            .as_bool()
+        {
+            return Ok(Some(false));
+        }
+        let control_type = focused
+            .CurrentControlType()
+            .map_err(|error| format!("无法读取焦点控件类型：{error}"))?;
+        // 先排除明确的纯交互非输入控件，避免滑块/滚动条的 ValuePattern 或线程级残留光标误翻为可编辑。
+        if NON_INPUT_CONTROL_TYPES.contains(&control_type) {
+            return Ok(Some(false));
+        }
+        if let Ok(pattern) =
+            focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        {
+            return pattern
+                .CurrentIsReadOnly()
+                .map(|value| Some(!value.as_bool()))
+                .map_err(|error| format!("无法确认输入控件是否只读：{error}"));
+        }
+        if control_type == UIA_EditControlTypeId {
+            return Ok(Some(true));
+        }
+        // 协议级通用正向信号：支持文本编辑/IME 组合接口，或明确非只读的 UIA/Win32 活跃光标。
+        if focused
+            .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+            .is_ok()
+        {
+            return Ok(Some(true));
+        }
+        if let Ok(text2) =
+            focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+        {
+            let mut is_active = BOOL(0);
+            if let Ok(range) = text2.GetCaretRange(&mut is_active) {
+                if is_active.as_bool() {
+                    if let Ok(read_only) = range
+                        .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                        .ok()
+                        .and_then(|value| bool::try_from(&value).ok())
+                        .ok_or(())
+                    {
+                        if !read_only {
+                            return Ok(Some(true));
+                        }
+                    }
+                }
+            }
+        }
+        if target_window_has_win32_caret(target) {
+            return Ok(Some(true));
+        }
+        Ok(None)
+    }
+}
+
 pub(crate) fn focused_target_editability(target: ActivationTarget) -> Result<Option<bool>, String> {
     if target_is_hung(target) {
         return Err("目标窗口无响应，已跳过焦点可编辑检查".into());
@@ -216,61 +278,53 @@ pub(crate) fn focused_target_editability(target: ActivationTarget) -> Result<Opt
             if !focused_process_matches(target, process_id) {
                 return Ok(None);
             }
-            if !focused
-                .CurrentIsEnabled()
+            focused_element_editability(target, &focused)
+        })();
+        if initialized_here {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// 单次 UIA 查询同时读取密码框标志与焦点可编辑性，避免注入前重复跨进程往返。
+pub(super) fn inspect_target_for_injection(
+    target: ActivationTarget,
+) -> Result<TargetInjectionCheck, String> {
+    if target_is_hung(target) {
+        return Err("目标窗口无响应，已跳过焦点检查".into());
+    }
+    unsafe {
+        let initialized_here = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let result = (|| {
+            let automation = create_uia_automation("UI Automation 注入前焦点检查")?;
+            let focused = automation
+                .GetFocusedElement()
+                .map_err(|error| format!("无法读取焦点控件用于注入检查：{error}"))?;
+            let process_id = focused
+                .CurrentProcessId()
+                .map_err(|error| format!("无法确认焦点控件进程：{error}"))?;
+            if !focused_process_matches(target, process_id) {
+                return Ok(TargetInjectionCheck {
+                    is_sensitive: false,
+                    editable: None,
+                });
+            }
+            let is_sensitive = focused
+                .CurrentIsPassword()
                 .map(|value| value.as_bool())
-                .unwrap_or(false)
-            {
-                return Ok(Some(false));
+                .map_err(|error| format!("无法检查焦点控件是否受保护：{error}"))?;
+            if is_sensitive {
+                return Ok(TargetInjectionCheck {
+                    is_sensitive: true,
+                    editable: Some(false),
+                });
             }
-            if let Ok(pattern) =
-                focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            {
-                return pattern
-                    .CurrentIsReadOnly()
-                    .map(|value| Some(!value.as_bool()))
-                    .map_err(|error| format!("无法确认输入控件是否只读：{error}"));
-            }
-            let control_type = focused
-                .CurrentControlType()
-                .map_err(|error| format!("无法读取焦点控件类型：{error}"))?;
-            if control_type == UIA_EditControlTypeId {
-                return Ok(Some(true));
-            }
-            // 先排除明确的纯交互非输入控件，避免线程级残留光标误翻为可编辑。
-            if NON_INPUT_CONTROL_TYPES.contains(&control_type) {
-                return Ok(Some(false));
-            }
-            // 协议级通用正向信号：支持文本编辑/IME 组合接口，或明确非只读的 UIA/Win32 活跃光标。
-            if focused
-                .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
-                .is_ok()
-            {
-                return Ok(Some(true));
-            }
-            if let Ok(text2) =
-                focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
-            {
-                let mut is_active = BOOL(0);
-                if let Ok(range) = text2.GetCaretRange(&mut is_active) {
-                    if is_active.as_bool() {
-                        if let Ok(read_only) = range
-                            .GetAttributeValue(UIA_IsReadOnlyAttributeId)
-                            .ok()
-                            .and_then(|value| bool::try_from(&value).ok())
-                            .ok_or(())
-                        {
-                            if !read_only {
-                                return Ok(Some(true));
-                            }
-                        }
-                    }
-                }
-            }
-            if target_window_has_win32_caret(target) {
-                return Ok(Some(true));
-            }
-            Ok(None)
+            let editable = focused_element_editability(target, &focused).unwrap_or(None);
+            Ok(TargetInjectionCheck {
+                is_sensitive: false,
+                editable,
+            })
         })();
         if initialized_here {
             CoUninitialize();

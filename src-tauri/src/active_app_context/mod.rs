@@ -42,7 +42,7 @@ pub(crate) use debug::{
 };
 pub(crate) use model::{
     ActivationTarget, ActiveAppContextExtractionMethod, ActiveAppContextSummary, AppIdentity,
-    CaptureOptions, CaptureStatus, CapturedActiveAppContext, ContextBounds,
+    CaptureOptions, CaptureStatus, CapturedActiveAppContext, ContextBounds, TargetInjectionCheck,
 };
 pub(crate) use redact::redact_sensitive_text;
 
@@ -917,6 +917,38 @@ pub(crate) fn target_is_sensitive(target: ActivationTarget) -> Result<bool, Stri
     {
         let _ = target;
         Ok(false)
+    }
+}
+
+pub(crate) fn inspect_target_for_injection(
+    target: ActivationTarget,
+) -> Result<TargetInjectionCheck, String> {
+    #[cfg(windows)]
+    {
+        return windows::inspect_target_for_injection(target);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let is_sensitive = crate::macos_native::focused_input_is_secure(target.process_id)?;
+        if is_sensitive {
+            return Ok(TargetInjectionCheck {
+                is_sensitive: true,
+                editable: Some(false),
+            });
+        }
+        let editable = macos::focused_target_editability(target).unwrap_or(None);
+        return Ok(TargetInjectionCheck {
+            is_sensitive: false,
+            editable,
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = target;
+        Ok(TargetInjectionCheck {
+            is_sensitive: false,
+            editable: None,
+        })
     }
 }
 
