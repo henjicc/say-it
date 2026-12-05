@@ -33,7 +33,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "silent-start", label: "静默启动", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "启动设置", targetText: "静默启动", keywords: "托盘 不弹窗口 后台启动" },
   { id: "data-root", label: "数据目录", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "存储位置", targetText: "数据目录", keywords: "存储位置 迁移 恢复默认 模型目录 插件目录" },
   { id: "setup", label: "使用引导与环境状态", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "使用引导", targetText: "使用引导", keywords: "首次使用 环境检查 权限 引导" },
-  { id: "tone", label: "整体色调", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "整体色调", keywords: "暗色 亮色 主题 明暗" },
+  { id: "tone", label: "整体色调", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "整体色调", keywords: "跟随系统 自动 深色 浅色 暗色 亮色 主题 明暗 外观色调" },
   { id: "accent", label: "强调色", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "强调色", keywords: "主题色 按钮 选中项 焦点 滑块 颜色" },
   { id: "background", label: "背景基色", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "背景色", keywords: "背景 柔和背景 自定义 主题 颜色" },
   { id: "glass", label: "全局系统毛玻璃", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "全局系统毛玻璃", keywords: "透明 模糊 材质 底色强度 边框强度" },

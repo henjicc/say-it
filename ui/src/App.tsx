@@ -84,6 +84,7 @@ export default function App() {
   const setView = useUiStore((s) => s.setView);
   const showProModeTip = useUiStore((s) => s.showProModeTip);
   const theme = useThemeStore((s) => s.theme);
+  const systemTone = useThemeStore((s) => s.systemTone);
   const systemGlass = useFloatingOrbStore((s) => s.settings);
   const [settingsReady, setSettingsReady] = useState(false);
   // 首次启动必须走完引导；从设置页重新运行的可以随时关闭。
@@ -163,8 +164,8 @@ export default function App() {
 
   // 布局阶段写入主题令牌：之后运行的各处 effect（如波形画布重绘）读到的已是新主题。
   useLayoutEffect(() => {
-    applyThemeToDocument(theme);
-  }, [theme]);
+    applyThemeToDocument(theme, document, systemTone);
+  }, [theme, systemTone]);
 
   useEffect(() => {
     applySystemGlassToDocument(systemGlass);

@@ -251,6 +251,7 @@ pub(crate) fn ensure_main_window(app: &tauri::AppHandle) -> Result<(), String> {
                     .ok_or_else(|| "Tauri 配置中缺少 main 窗口".to_string())?;
                 let builder = WebviewWindowBuilder::from_config(app, &config)
                     .map_err(|error| format!("读取主窗口配置失败: {error}"))?
+                    .theme(crate::desktop::floating_orb::current_window_theme(app))
                     .visible(false);
                 #[cfg(windows)]
                 let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);

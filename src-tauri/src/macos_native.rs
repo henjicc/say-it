@@ -139,6 +139,7 @@ pub(crate) type AudioErrorCallback = unsafe extern "C" fn(*mut c_void, *const c_
 pub(crate) type MouseMonitorCallback =
     unsafe extern "C" fn(*mut c_void, f64, f64, bool, bool, bool, u8);
 pub(crate) type FinalDraftObserverCallback = unsafe extern "C" fn(*mut c_void, i32, *const c_char);
+pub(crate) type ThemeChangedCallback = unsafe extern "C" fn(*mut c_void);
 
 unsafe extern "C" {
     fn sayit_macos_free_string(value: *mut c_char);
@@ -157,6 +158,8 @@ unsafe extern "C" {
     fn sayit_macos_input_monitoring_granted() -> bool;
     fn sayit_macos_request_input_monitoring();
     fn sayit_macos_request_screen_capture();
+    fn sayit_macos_system_is_dark() -> bool;
+    fn sayit_macos_observe_theme_changes(callback: ThemeChangedCallback, context: *mut c_void);
     fn sayit_macos_hardware(
         memory: *mut u64,
         gpu_name: *mut *mut c_char,
@@ -553,6 +556,14 @@ pub(crate) fn request_input_monitoring() {
 
 pub(crate) fn request_screen_capture() {
     unsafe { sayit_macos_request_screen_capture() }
+}
+
+pub(crate) fn system_is_dark() -> bool {
+    unsafe { sayit_macos_system_is_dark() }
+}
+
+pub(crate) fn observe_system_theme_changes(callback: ThemeChangedCallback) {
+    unsafe { sayit_macos_observe_theme_changes(callback, ptr::null_mut()) };
 }
 
 pub(crate) fn microphone_authorization() -> MicrophoneAuthorization {

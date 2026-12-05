@@ -29,19 +29,40 @@ describe("theme store", () => {
     cmd.mockClear();
     emitEvent.mockClear();
     localStorage.clear();
-    useThemeStore.setState({ theme: defaultAccentTheme });
+    useThemeStore.setState({ theme: defaultAccentTheme, systemTone: "light" });
   });
 
-  it("uses the product default light accent and base background", () => {
+  it("uses system tone by default and follows OS light/dark appearance", () => {
     expect(defaultAccentTheme).toEqual({
-      tone: "light",
+      tone: "system",
       accent: "#2563EB",
       backgroundMode: "custom",
       background: "#F8F9FB",
     });
-    applyThemeToDocument(defaultAccentTheme);
+    applyThemeToDocument(defaultAccentTheme, document, "light");
+    expect(document.documentElement.dataset.uiTone).toBe("light");
     expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#F8F9FB");
     expect(document.documentElement.style.getPropertyValue("--color-accent")).toBe("#2563EB");
+
+    applyThemeToDocument(defaultAccentTheme, document, "dark");
+    expect(document.documentElement.dataset.uiTone).toBe("dark");
+    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#121212");
+  });
+
+  it("preserves custom background under system tone across dark-mode hydration and accent updates", () => {
+    useThemeStore.setState({ systemTone: "dark" });
+    hydrateTheme({ tone: "system", accent: "#2563EB", backgroundMode: "custom", background: "#EFF6FF" });
+    expect(useThemeStore.getState().theme.background).toBe("#EFF6FF");
+    expect(cmd).not.toHaveBeenCalled();
+
+    applyThemeToDocument(useThemeStore.getState().theme, document, "dark");
+    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#121212");
+
+    useThemeStore.getState().patch({ accent: "#059669" });
+    expect(useThemeStore.getState().theme.background).toBe("#EFF6FF");
+
+    applyThemeToDocument(useThemeStore.getState().theme, document, "light");
+    expect(document.documentElement.style.getPropertyValue("--theme-bg")).toBe("#EFF6FF");
   });
 
   it("switches a light custom background to the dark default when the tone turns dark", () => {

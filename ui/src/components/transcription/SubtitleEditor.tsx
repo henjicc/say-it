@@ -683,8 +683,9 @@ export function SubtitleEditor({
     if (audioRef.current) audioRef.current.muted = muted;
   }, [muted]);
 
-  // 画布颜色读自主题令牌，切换主题后也要重绘。
+  // 画布颜色读自主题令牌，切换主题或系统深浅色后也要重绘。
   const theme = useThemeStore((s) => s.theme);
+  const systemTone = useThemeStore((s) => s.systemTone);
   // 画布只覆盖时间轴的可视窗口，跟随横向滚动平移重绘。详见 waveform.ts 的说明：
   // 跟随整条时间轴会在十几分钟的音频上触及浏览器画布上限，整块波形静默变空白。
   const redrawWaveform = useCallback(() => {
@@ -700,7 +701,7 @@ export function SubtitleEditor({
       container.scrollLeft,
       timelineWidth,
     );
-  }, [theme, timelineWidth, waveformColumns, waveformZoom]);
+  }, [theme, systemTone, timelineWidth, waveformColumns, waveformZoom]);
 
   useEffect(() => {
     redrawWaveform();

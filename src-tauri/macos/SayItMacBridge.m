@@ -31,6 +31,7 @@ typedef bool (*SayItFnKeyCallback)(void *context, bool pressed, uint64_t flags);
 typedef bool (*SayItEscapeCallback)(void *context, bool pressed);
 typedef void (*SayItAudioCallback)(void *context, const float *samples, size_t count);
 typedef void (*SayItAudioErrorCallback)(void *context, const char *message);
+typedef void (*SayItThemeChangedCallback)(void *context);
 typedef void (*SayItFinalDraftObserverCallback)(void *context, int32_t eventType, const char *value);
 typedef void (*SayItMouseMonitorCallback)(
     void *context,
@@ -2140,6 +2141,31 @@ static bool SayItOpenHIDSystem(io_connect_t *connection, NSString **message) {
         return false;
     }
     return true;
+}
+
+bool sayit_macos_system_is_dark(void) {
+    CFPropertyListRef style = CFPreferencesCopyAppValue(
+        CFSTR("AppleInterfaceStyle"),
+        kCFPreferencesAnyApplication
+    );
+    if (style == NULL) return false;
+    bool isDark = CFGetTypeID(style) == CFStringGetTypeID()
+        && CFStringCompare((CFStringRef)style, CFSTR("Dark"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+    CFRelease(style);
+    return isDark;
+}
+
+void sayit_macos_observe_theme_changes(SayItThemeChangedCallback callback, void *context) {
+    if (callback == NULL) return;
+    static id observer = nil;
+    if (observer != nil) return;
+    observer = [[NSDistributedNotificationCenter defaultCenter]
+        addObserverForName:@"AppleInterfaceThemeChangedNotification"
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+                    callback(context);
+                }];
 }
 
 void *sayit_macos_keyboard_tap_start(

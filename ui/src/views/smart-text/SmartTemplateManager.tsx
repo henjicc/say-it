@@ -51,7 +51,7 @@ import {
   type SmartTextTemplate,
 } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
-import { useThemeStore } from "@/store/useThemeStore";
+import { resolveThemeTone, useThemeStore } from "@/store/useThemeStore";
 
 type ManagerTab = "templates" | "trash";
 type Notice = { tone: "ok" | "err"; text: string };
@@ -234,7 +234,7 @@ export function SmartTemplateManager({
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const profiles = useProviderStore((state) => state.profiles);
-  const isDark = useThemeStore((state) => state.theme.tone === "dark");
+  const isDark = useThemeStore((state) => resolveThemeTone(state.theme.tone, state.systemTone) === "dark");
   const templates = prefs.smartTemplates;
   const trash = prefs.smartTemplateTrash;
 

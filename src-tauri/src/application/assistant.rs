@@ -4476,6 +4476,7 @@ fn ensure_answer_window(app: &AppHandle) -> Result<(), String> {
     .always_on_top(false)
     .shadow(false)
     .transparent(true)
+    .theme(crate::desktop::floating_orb::current_window_theme(app))
     .visible(false);
     #[cfg(windows)]
     let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);

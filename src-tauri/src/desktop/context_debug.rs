@@ -40,7 +40,8 @@ fn ensure_context_debug_window(app: &tauri::AppHandle) -> Result<tauri::WebviewW
     .skip_taskbar(false)
     .focused(true)
     .visible(false)
-    .shadow(true);
+    .shadow(true)
+    .theme(crate::desktop::floating_orb::current_window_theme(app));
     #[cfg(windows)]
     let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
     let window = builder

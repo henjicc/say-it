@@ -1,10 +1,10 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { CMD, EVT, cmd, type AppSnapshot } from "@/lib/tauri";
-import { applyThemeToDocument, type AccentTheme } from "@/store/useThemeStore";
+import { applyThemeToDocument, subscribeSystemTone, type AccentTheme } from "@/store/useThemeStore";
 
 /**
- * 给主窗口以外的独立入口初始化主题，并跟随后续的主题变更。
+ * 给主窗口以外的独立入口初始化主题，并跟随后续的主题变更与系统深浅色切换。
  *
  * 主题是运行时切换的：亮色令牌靠 `<html data-ui-tone="light">` 生效，强调色靠覆写
  * `--color-*` 生效，而这两件事只有 `App.tsx` 在做。任何不初始化主题的入口都会一直按
@@ -13,10 +13,21 @@ import { applyThemeToDocument, type AccentTheme } from "@/store/useThemeStore";
  * 每个独立入口都是自己的 document，所以初始化必须逐窗做一次，不能靠主窗口代劳。
  */
 export function useEntryTheme() {
+  const latestThemeRef = useRef<Partial<AccentTheme>>({});
+
+  const apply = useCallback((theme: Partial<AccentTheme>) => {
+    latestThemeRef.current = theme;
+    applyThemeToDocument(theme);
+  }, []);
+
   useEffect(() => {
     void cmd<AppSnapshot>(CMD.getAppSnapshot)
-      .then((snapshot) => applyThemeToDocument(snapshot.settings.theme as Partial<AccentTheme>))
+      .then((snapshot) => apply(snapshot.settings.theme as Partial<AccentTheme>))
       .catch(() => undefined);
-  }, []);
-  useTauriEvent<Partial<AccentTheme>>(EVT.themeChanged, applyThemeToDocument);
+    return subscribeSystemTone((systemTone) => {
+      applyThemeToDocument(latestThemeRef.current, document, systemTone);
+    });
+  }, [apply]);
+
+  useTauriEvent<Partial<AccentTheme>>(EVT.themeChanged, apply);
 }
