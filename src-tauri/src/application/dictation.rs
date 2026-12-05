@@ -2627,6 +2627,18 @@ fn history_provider_id(state: &RuntimeState, model: &str) -> String {
         .unwrap_or_default()
 }
 
+fn validate_injection_target(
+    check: crate::active_app_context::TargetInjectionCheck,
+) -> Result<(), String> {
+    if check.is_sensitive {
+        return Err("当前焦点是安全输入框，结果已保留但未注入".into());
+    }
+    if check.editable == Some(false) {
+        return Err("当前焦点不在输入框内，结果已保留但未注入".into());
+    }
+    Ok(())
+}
+
 async fn prepare_target_for_injection(
     target: crate::active_app_context::ActivationTarget,
 ) -> Result<(), String> {
@@ -2637,10 +2649,12 @@ async fn prepare_target_for_injection(
     if !crate::active_app_context::same_activation_target(current, target) {
         return Err("原目标窗口已变化，结果已保留但未注入".into());
     }
-    if crate::active_app_context::target_is_sensitive(current)? {
-        return Err("当前焦点是安全输入框，结果已保留但未注入".into());
-    }
-    Ok(())
+    let check = tauri::async_runtime::spawn_blocking(move || {
+        crate::active_app_context::inspect_target_for_injection(current)
+    })
+    .await
+    .map_err(|error| format!("检查注入目标焦点失败：{error}"))??;
+    validate_injection_target(check)
 }
 
 /// 在停止录音时冻结采样时长，不能把后续上传/转写等待算作说话时长。
@@ -5108,6 +5122,32 @@ mod tests {
             clipboard_delivery_outcome("目标窗口已关闭".into(), Err("剪贴板被占用".into())),
             DeliveryOutcome::Failed("目标窗口已关闭；写入剪贴板也失败：剪贴板被占用".into())
         );
+    }
+
+    #[test]
+    fn validate_injection_target_rejects_sensitive_and_confirmed_non_editable_only() {
+        use crate::active_app_context::TargetInjectionCheck;
+
+        assert!(validate_injection_target(TargetInjectionCheck {
+            is_sensitive: true,
+            editable: Some(true),
+        })
+        .is_err());
+        assert!(validate_injection_target(TargetInjectionCheck {
+            is_sensitive: false,
+            editable: Some(false),
+        })
+        .is_err());
+        assert!(validate_injection_target(TargetInjectionCheck {
+            is_sensitive: false,
+            editable: Some(true),
+        })
+        .is_ok());
+        assert!(validate_injection_target(TargetInjectionCheck {
+            is_sensitive: false,
+            editable: None,
+        })
+        .is_ok());
     }
 
     #[test]

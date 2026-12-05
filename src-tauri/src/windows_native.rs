@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use enigo::{Direction, Enigo, Key, Keyboard, Settings as EnigoSettings};
 use windows::core::w;
 use windows::Win32::Foundation::{
     GlobalFree, SetLastError, BOOL, HANDLE, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM,
@@ -20,6 +19,11 @@ use windows::Win32::System::Ole::{
     OleDuplicateData, OleInitialize, OleUninitialize, ReleaseStgMedium, CF_BITMAP, CF_DSPBITMAP,
     CF_DSPENHMETAFILE, CF_DSPMETAFILEPICT, CF_ENHMETAFILE, CF_GDIOBJFIRST, CF_GDIOBJLAST,
     CF_METAFILEPICT, CF_PALETTE, CF_UNICODETEXT, CLIPBOARD_FORMAT,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW,
@@ -242,12 +246,36 @@ const PASTE_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 const PASTE_SETTLE: Duration = Duration::from_millis(100);
 /// 写好剪贴板后稍等再按粘贴键，部分软件在剪贴板刚变化时还在处理通知。
 const PASTE_KEY_DELAY: Duration = Duration::from_millis(60);
+/// 模拟 Ctrl+V 前若 Alt/Shift/Win 仍按着（如刚切回窗口），最多短暂等待其松开，避免误发组合键。
+const MODIFIER_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
+const MODIFIER_WAIT_POLL: Duration = Duration::from_millis(10);
 
-/// 这次粘贴交出的文字。按键之前的读取来自剪贴板监视程序，不算目标软件读过。
+/// 这次粘贴交出的文字。区分按键前被剪贴板监视程序预渲染、按键后目标软件读取，以及全程无人读取。
 struct OfferedText {
     utf16: Vec<u16>,
     keys_sent: bool,
-    read: bool,
+    rendered_before_keys: bool,
+    rendered_after_keys: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteRenderOutcome {
+    ReadAfterKeys,
+    PreRenderedBeforeKeys,
+    NeverRendered,
+}
+
+fn paste_render_outcome(
+    rendered_before_keys: bool,
+    rendered_after_keys: bool,
+) -> PasteRenderOutcome {
+    if rendered_after_keys {
+        PasteRenderOutcome::ReadAfterKeys
+    } else if rendered_before_keys {
+        PasteRenderOutcome::PreRenderedBeforeKeys
+    } else {
+        PasteRenderOutcome::NeverRendered
+    }
 }
 
 thread_local! {
@@ -257,7 +285,7 @@ thread_local! {
 /// 告诉剪贴板历史与剪贴板管理器不要记录这段临时文字（Windows 剪贴板历史、云剪贴板与
 /// 遵守 `ExcludeClipboardContentFromMonitorProcessing` 约定的第三方工具）。
 const TRANSIENT_MARKERS: [(windows::core::PCWSTR, &[u8]); 3] = [
-    (w!("ExcludeClipboardContentFromMonitorProcessing"), &[0]),
+    (w!("ExcludeClipboardContentFromMonitorProcessing"), &[0, 0, 0, 0]),
     (w!("CanIncludeInClipboardHistory"), &[0, 0, 0, 0]),
     (w!("CanUploadToCloudClipboard"), &[0, 0, 0, 0]),
 ];
@@ -283,7 +311,11 @@ unsafe extern "system" fn paste_window_proc(
 fn render_offered_text() {
     let utf16 = OFFERED.with_borrow_mut(|offered| {
         offered.as_mut().map(|offered| {
-            offered.read |= offered.keys_sent;
+            if offered.keys_sent {
+                offered.rendered_after_keys = true;
+            } else {
+                offered.rendered_before_keys = true;
+            }
             offered.utf16.clone()
         })
     });
@@ -302,14 +334,56 @@ fn render_offered_text() {
 /// 把还没交出的文字真正放上剪贴板。粘贴线程不处理消息时，剪贴板上不能留着要等它交出数据的格式，
 /// 否则其他程序一读剪贴板就卡住，读到的还是空的。
 fn hand_over_offered_text(window: HWND) {
-    let Ok(_clipboard) = ClipboardGuard::open(window) else { return };
+    let Ok(_clipboard) = ClipboardGuard::open(window) else {
+        crate::application::diagnostics::event(
+            "warn",
+            "clipboard.handOverFailed",
+            serde_json::json!({ "reason": "openClipboardFailed" }),
+        );
+        return;
+    };
     if unsafe { GetClipboardOwner() }.ok() == Some(window) {
         render_offered_text();
     }
 }
 
+/// 粘贴全程无人读取且本窗口仍是所有者时，把文字作为普通剪贴板内容实体化（清掉临时排除标记），
+/// 供用户直接 Ctrl+V 或从剪贴板历史找回；若已被其他程序接管则直接返回 `Ok(false)`。
+fn materialize_unread_text(window: HWND) -> Result<bool, String> {
+    if unsafe { GetClipboardOwner() }.ok() != Some(window) {
+        return Ok(false);
+    }
+    let Some(utf16) = OFFERED.with_borrow(|offered| offered.as_ref().map(|item| item.utf16.clone()))
+    else {
+        return Ok(false);
+    };
+    let _clipboard = ClipboardGuard::open(window)?;
+    if unsafe { GetClipboardOwner() }.ok() != Some(window) {
+        return Ok(false);
+    }
+    unsafe {
+        EmptyClipboard().map_err(|error| format!("清空临时 Windows 剪贴板失败：{error}"))?;
+    }
+    let bytes: Vec<u8> = utf16.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
+    set_clipboard_bytes(CF_UNICODETEXT.0.into(), &bytes)?;
+    Ok(true)
+}
+
 fn offered_text_read() -> bool {
-    OFFERED.with_borrow(|offered| offered.as_ref().is_some_and(|offered| offered.read))
+    OFFERED.with_borrow(|offered| {
+        offered
+            .as_ref()
+            .is_some_and(|offered| offered.rendered_after_keys)
+    })
+}
+
+fn offered_render_outcome() -> PasteRenderOutcome {
+    OFFERED.with_borrow(|offered| match offered.as_ref() {
+        Some(offered) => {
+            paste_render_outcome(offered.rendered_before_keys, offered.rendered_after_keys)
+        }
+        None => PasteRenderOutcome::NeverRendered,
+    })
 }
 
 fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
@@ -425,24 +499,55 @@ fn run_paste_worker(jobs: std::sync::mpsc::Receiver<PasteJob>) {
         let _ = job.pasted.send(result);
         if let Some((window, backup)) = pending_restore {
             pump_messages_until(Instant::now() + PASTE_READ_TIMEOUT, offered_text_read);
-            let read = offered_text_read();
-            if read {
-                pump_messages_until(Instant::now() + PASTE_SETTLE, || false);
-            } else {
-                // 一直没等到读取：可能是剪贴板监视程序在按键前读走了数据，真机上据此判断出现频率。
-                crate::application::diagnostics::event(
-                    "info",
-                    "clipboard.pasteReadTimeout",
-                    serde_json::json!({}),
-                );
-            }
-            if let Err(error) = restore_if_owned(backup, window) {
-                hand_over_offered_text(window);
-                crate::application::diagnostics::event(
-                    "warn",
-                    "clipboard.restoreFailed",
-                    serde_json::json!({ "error": error }),
-                );
+            match offered_render_outcome() {
+                PasteRenderOutcome::ReadAfterKeys => {
+                    pump_messages_until(Instant::now() + PASTE_SETTLE, || false);
+                    if let Err(error) = restore_if_owned(backup, window) {
+                        hand_over_offered_text(window);
+                        crate::application::diagnostics::event(
+                            "warn",
+                            "clipboard.restoreFailed",
+                            serde_json::json!({ "error": error }),
+                        );
+                    }
+                }
+                PasteRenderOutcome::PreRenderedBeforeKeys => {
+                    // 按键前已被监视程序或 Chromium 预渲染，无法再通过 WM_RENDERFORMAT 判断粘贴是否读取。
+                    crate::application::diagnostics::event(
+                        "info",
+                        "clipboard.pasteReadTimeout",
+                        serde_json::json!({ "renderedBeforeKeys": true }),
+                    );
+                    if let Err(error) = restore_if_owned(backup, window) {
+                        hand_over_offered_text(window);
+                        crate::application::diagnostics::event(
+                            "warn",
+                            "clipboard.restoreFailed",
+                            serde_json::json!({ "error": error }),
+                        );
+                    }
+                }
+                PasteRenderOutcome::NeverRendered => {
+                    // 全程没有任何进程读取过文字，说明粘贴确定未生效：若本窗口仍是剪贴板所有者，
+                    // 把文字作为普通剪贴板内容实体化留存，不再用旧剪贴板覆盖。
+                    match materialize_unread_text(window) {
+                        Ok(true) => {
+                            crate::application::diagnostics::event(
+                                "warn",
+                                "clipboard.pasteUnread",
+                                serde_json::json!({ "renderedBeforeKeys": false }),
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            crate::application::diagnostics::event(
+                                "warn",
+                                "clipboard.handOverFailed",
+                                serde_json::json!({ "error": error }),
+                            );
+                        }
+                    }
+                }
             }
         }
         OFFERED.set(None);
@@ -456,6 +561,7 @@ fn paste_once(window: HWND, text: &str) -> Result<ClipboardSnapshot, String> {
     let pasted = offer_text(window, text).and_then(|()| {
         // 等待期间照常处理消息：剪贴板监视程序这时来读，不能让它卡住。
         pump_messages_until(Instant::now() + PASTE_KEY_DELAY, || false);
+        wait_interfering_modifiers_released(true)?;
         OFFERED.with_borrow_mut(|offered| {
             if let Some(offered) = offered {
                 offered.keys_sent = true;
@@ -475,25 +581,88 @@ fn paste_once(window: HWND, text: &str) -> Result<ClipboardSnapshot, String> {
     }
 }
 
+fn interfering_modifier_down() -> bool {
+    const INTERFERING: [VIRTUAL_KEY; 4] = [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN];
+    INTERFERING
+        .iter()
+        .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
+}
+
+fn wait_interfering_modifiers_released(pump_messages: bool) -> Result<(), String> {
+    if !interfering_modifier_down() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + MODIFIER_WAIT_TIMEOUT;
+    while interfering_modifier_down() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("当前仍有 Alt/Shift/Win 键未松开，已取消模拟粘贴".into());
+        }
+        let step_end = (now + MODIFIER_WAIT_POLL).min(deadline);
+        if pump_messages {
+            pump_messages_until(step_end, || false);
+        } else {
+            std::thread::sleep(step_end.saturating_duration_since(now));
+        }
+    }
+    Ok(())
+}
+
+fn key_input(vk: VIRTUAL_KEY, scan: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// 构造显式虚拟键 Ctrl+V 序列（不设 `KEYEVENTF_SCANCODE`，避免键盘布局/IME 导致扫描码失效或退化为 Unicode 字符输入）。
+fn build_paste_inputs(ctrl_scan: u16, v_scan: u16) -> [INPUT; 4] {
+    [
+        key_input(VK_CONTROL, ctrl_scan, false),
+        key_input(VK_V, v_scan, false),
+        key_input(VK_V, v_scan, true),
+        key_input(VK_CONTROL, ctrl_scan, true),
+    ]
+}
+
 fn press_paste_keys() -> Result<(), String> {
-    let mut enigo =
-        Enigo::new(&EnigoSettings::default()).map_err(|error| format!("初始化输入失败：{error}"))?;
-    enigo
-        .key(Key::Control, Direction::Press)
-        .map_err(|error| format!("模拟粘贴失败：{error}"))?;
-    let click = enigo
-        .key(Key::Unicode('v'), Direction::Click)
-        .map_err(|error| format!("模拟粘贴失败：{error}"));
-    let release = enigo
-        .key(Key::Control, Direction::Release)
-        .map_err(|error| format!("释放粘贴按键失败：{error}"));
-    click.and(release)
+    let ctrl_scan = unsafe { MapVirtualKeyW(u32::from(VK_CONTROL.0), MAPVK_VK_TO_VSC) } as u16;
+    let v_scan = unsafe { MapVirtualKeyW(u32::from(VK_V.0), MAPVK_VK_TO_VSC) } as u16;
+    let inputs = build_paste_inputs(ctrl_scan, v_scan);
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err("模拟粘贴按键被系统拦截（目标窗口可能处于更高权限）".into());
+    }
+    Ok(())
+}
+
+/// 用于无需还原剪贴板的粘贴路径（如悬浮球），复用同一套修饰键等待与原生 Ctrl+V 发送逻辑。
+pub(crate) fn send_paste_shortcut() -> Result<(), String> {
+    wait_interfering_modifiers_released(false)?;
+    press_paste_keys()
 }
 
 /// 剪贴板上只登记文字格式，数据等读取时再交出；临时标记直接写入。
 fn offer_text(window: HWND, text: &str) -> Result<(), String> {
     let utf16 = text.encode_utf16().chain(std::iter::once(0)).collect();
-    OFFERED.set(Some(OfferedText { utf16, keys_sent: false, read: false }));
+    OFFERED.set(Some(OfferedText {
+        utf16,
+        keys_sent: false,
+        rendered_before_keys: false,
+        rendered_after_keys: false,
+    }));
     let _clipboard = ClipboardGuard::open(window)?;
     unsafe {
         EmptyClipboard().map_err(|error| format!("清空 Windows 剪贴板失败：{error}"))?;
@@ -574,5 +743,34 @@ mod tests {
             ClipboardMedium::Gdi
         );
         assert_eq!(ClipboardMedium::for_format(13), ClipboardMedium::Global);
+    }
+
+    #[test]
+    fn paste_render_outcome_distinguishes_after_before_and_unread() {
+        assert_eq!(paste_render_outcome(false, true), PasteRenderOutcome::ReadAfterKeys);
+        assert_eq!(paste_render_outcome(true, true), PasteRenderOutcome::ReadAfterKeys);
+        assert_eq!(
+            paste_render_outcome(true, false),
+            PasteRenderOutcome::PreRenderedBeforeKeys
+        );
+        assert_eq!(paste_render_outcome(false, false), PasteRenderOutcome::NeverRendered);
+    }
+
+    #[test]
+    fn build_paste_inputs_uses_explicit_vk_control_and_v_without_scancode_flag() {
+        let inputs = build_paste_inputs(0x1D, 0x2F);
+        let events: Vec<(VIRTUAL_KEY, u16, u32)> = inputs
+            .iter()
+            .map(|input| unsafe { (input.Anonymous.ki.wVk, input.Anonymous.ki.wScan, input.Anonymous.ki.dwFlags.0) })
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (VK_CONTROL, 0x1D, 0),
+                (VK_V, 0x2F, 0),
+                (VK_V, 0x2F, KEYEVENTF_KEYUP.0),
+                (VK_CONTROL, 0x1D, KEYEVENTF_KEYUP.0),
+            ]
+        );
     }
 }
