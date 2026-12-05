@@ -1,8 +1,11 @@
 import { create } from "zustand";
 import { CMD, EVT, cmd, emitEvent } from "@/lib/tauri";
 
+export type TonePreference = "system" | "dark" | "light";
+export type ResolvedTone = "dark" | "light";
+
 export interface AccentTheme {
-  tone: "dark" | "light";
+  tone: TonePreference;
   accent: string;
   backgroundMode: "followAccent" | "custom";
   background: string;
@@ -10,13 +13,37 @@ export interface AccentTheme {
 
 interface ThemeState {
   theme: AccentTheme;
+  systemTone: ResolvedTone;
   patch: (partial: Partial<AccentTheme>) => void;
   reset: () => void;
 }
 
 const THEME_KEY = "sayItAccentTheme";
+const DARK_MEDIA_QUERY = "(prefers-color-scheme: dark)";
 
-type Tone = AccentTheme["tone"];
+type Tone = ResolvedTone;
+
+export function getSystemTone(): ResolvedTone {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return "light";
+  return window.matchMedia(DARK_MEDIA_QUERY).matches ? "dark" : "light";
+}
+
+export function resolveThemeTone(
+  tone: TonePreference | undefined,
+  systemTone: ResolvedTone = getSystemTone(),
+): ResolvedTone {
+  if (tone === "dark") return "dark";
+  if (tone === "light") return "light";
+  return systemTone;
+}
+
+export function subscribeSystemTone(listener: (tone: ResolvedTone) => void) {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+  const media = window.matchMedia(DARK_MEDIA_QUERY);
+  const handleChange = () => listener(media.matches ? "dark" : "light");
+  media.addEventListener("change", handleChange);
+  return () => media.removeEventListener("change", handleChange);
+}
 
 /** 每种色调的默认背景基色：亮色纯净冷白、暗色沉稳纯黑深灰；自定义背景不适合当前色调时也回落到这里。 */
 const TONE_BACKGROUND: Record<Tone, string> = {
@@ -31,7 +58,7 @@ const LEGACY_DEFAULT_BACKGROUNDS: Record<Tone, ReadonlySet<string>> = {
 };
 
 export const defaultAccentTheme: AccentTheme = {
-  tone: "light",
+  tone: "system",
   accent: "#2563EB",
   backgroundMode: "custom",
   background: TONE_BACKGROUND.light,
@@ -106,14 +133,30 @@ function normalizeHex(value: string, fallback: string) {
   return full ? `#${full[1].toUpperCase()}` : fallback;
 }
 
+function normalizeTonePreference(value: unknown): TonePreference {
+  if (value === "dark" || value === "light" || value === "system") return value;
+  return "light";
+}
+
 function normalizeTheme(theme: Partial<AccentTheme>): AccentTheme {
-  const tone: Tone = theme.tone === "dark" ? "dark" : "light";
+  const tone = normalizeTonePreference(theme.tone);
+  const accent = normalizeHex(theme.accent || "", defaultAccentTheme.accent);
+  const backgroundMode = theme.backgroundMode === "custom" ? "custom" : "followAccent";
+  if (tone === "system") {
+    const rawBackground = normalizeHex(theme.background || "", TONE_BACKGROUND.light);
+    const bgTone = backgroundTone(rawBackground);
+    // 跟随系统时保留用户的自定义背景色，仅迁移旧版默认底色；系统切到相反色调时在渲染期按当前色调回落。
+    const background = LEGACY_DEFAULT_BACKGROUNDS[bgTone].has(rawBackground)
+      ? TONE_BACKGROUND[bgTone]
+      : rawBackground;
+    return { tone, accent, backgroundMode, background };
+  }
   const rawBackground = normalizeHex(theme.background || "", TONE_BACKGROUND[tone]);
   const background = LEGACY_DEFAULT_BACKGROUNDS[tone].has(rawBackground) ? TONE_BACKGROUND[tone] : rawBackground;
   return {
     tone,
-    accent: normalizeHex(theme.accent || "", defaultAccentTheme.accent),
-    backgroundMode: theme.backgroundMode === "custom" ? "custom" : "followAccent",
+    accent,
+    backgroundMode,
     // 背景基色只属于一种色调：深色背景放进亮色调（或反过来）会让整套层级和文字失效，
     // 所以明暗与当前色调相反的背景换成该色调的默认背景。
     background: backgroundTone(background) === tone ? background : TONE_BACKGROUND[tone],
@@ -300,23 +343,33 @@ function accentTextColor(accent: string, tone: Tone, layers: ThemeLayers) {
     .reduce((color, against) => ensureContrast(color, against, toward), accent);
 }
 
-export function themeBackground(themeValue: Partial<AccentTheme>) {
+export function themeBackground(themeValue: Partial<AccentTheme>, systemTone: ResolvedTone = getSystemTone()) {
   const theme = normalizeTheme(themeValue);
-  if (theme.backgroundMode === "custom") return theme.background;
-  return mix(theme.accent, theme.tone === "light" ? "#F8F9FB" : "#121212", 0.98);
+  const effectiveTone = resolveThemeTone(theme.tone, systemTone);
+  if (theme.backgroundMode === "custom") {
+    return backgroundTone(theme.background) === effectiveTone
+      ? theme.background
+      : TONE_BACKGROUND[effectiveTone];
+  }
+  return mix(theme.accent, effectiveTone === "light" ? "#F8F9FB" : "#121212", 0.98);
 }
 
-export function applyThemeToDocument(themeValue: Partial<AccentTheme>, target = document) {
+export function applyThemeToDocument(
+  themeValue: Partial<AccentTheme>,
+  target = document,
+  systemTone: ResolvedTone = getSystemTone(),
+) {
   const theme = normalizeTheme(themeValue);
-  const light = theme.tone === "light";
-  const background = themeBackground(theme);
-  const layers = themeLayers(background, theme.tone);
+  const effectiveTone = resolveThemeTone(theme.tone, systemTone);
+  const light = effectiveTone === "light";
+  const background = themeBackground(theme, systemTone);
+  const layers = themeLayers(background, effectiveTone);
   const root = target.documentElement;
   const set = (name: string, value: string) => root.style.setProperty(name, value);
-  root.dataset.uiTone = theme.tone;
+  root.dataset.uiTone = effectiveTone;
   // 原生部件（文本框拖拽角、日期选择等）跟随色调，否则深色界面里会画成浅色。
   root.style.colorScheme = light ? "light" : "dark";
-  for (const [name, value] of Object.entries(TONE_PALETTE[theme.tone])) set(name, value);
+  for (const [name, value] of Object.entries(TONE_PALETTE[effectiveTone])) set(name, value);
 
   set("--color-accent", theme.accent);
   set("--color-accent-light", accentLight(theme.accent));
@@ -327,7 +380,7 @@ export function applyThemeToDocument(themeValue: Partial<AccentTheme>, target = 
   set("--color-accent-control-hover", control.hover);
   set("--color-accent-control-active", control.active);
   set("--color-accent-control-contrast", control.foreground);
-  set("--color-accent-text", accentTextColor(theme.accent, theme.tone, layers));
+  set("--color-accent-text", accentTextColor(theme.accent, effectiveTone, layers));
   set("--color-seg-active-fg", light ? "var(--color-accent-text)" : "var(--color-fg)");
   set("--accent-soft", `color-mix(in srgb, var(--color-accent) ${ACCENT_SOFT}%, transparent)`);
   set("--accent-soft-strong", `color-mix(in srgb, var(--color-accent) ${ACCENT_SOFT_STRONG}%, transparent)`);
@@ -361,6 +414,7 @@ export function applySystemGlassToDocument(
 
 export const useThemeStore = create<ThemeState>((set, get) => ({
   theme: readStored(),
+  systemTone: getSystemTone(),
   patch: (partial) => {
     const next = normalizeTheme({ ...get().theme, ...partial });
     persist(next);
@@ -376,11 +430,15 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
   },
 }));
 
+subscribeSystemTone((systemTone) => {
+  useThemeStore.setState({ systemTone });
+});
+
 export function hydrateTheme(value: Record<string, unknown>) {
   const next = normalizeTheme(value as Partial<AccentTheme>);
   persist(next);
   useThemeStore.setState({ theme: next });
   // 早期版本可能存下了不适合当前色调的背景；原生窗口的材质色直接读后端里的主题，
   // 所以被替换后要回写一次，让两边一致。
-  if (next.background !== value.background) persistToBackend(next);
+  if (next.tone !== "system" && next.background !== value.background) persistToBackend(next);
 }

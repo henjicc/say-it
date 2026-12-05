@@ -429,6 +429,18 @@ fn main() {
                 .map(|settings| settings.theme.clone())
                 .unwrap_or_default();
             desktop::floating_orb::sync_floating_orb_theme(app.handle(), &initial_theme);
+            #[cfg(target_os = "macos")]
+            {
+                static THEME_SYNC_APP: std::sync::OnceLock<tauri::AppHandle> =
+                    std::sync::OnceLock::new();
+                unsafe extern "C" fn on_macos_theme_changed(_context: *mut std::ffi::c_void) {
+                    if let Some(handle) = THEME_SYNC_APP.get() {
+                        desktop::floating_orb::sync_system_glass_windows(handle);
+                    }
+                }
+                let _ = THEME_SYNC_APP.set(app.handle().clone());
+                macos_native::observe_system_theme_changes(on_macos_theme_changed);
+            }
 
             let verbose_logging = app
                 .state::<RuntimeState>()
@@ -615,6 +627,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::ThemeChanged(_)) {
+                desktop::floating_orb::sync_system_glass_windows(&window.app_handle());
+                return;
+            }
             if window.label() == "main" {
                 match event {
                     WindowEvent::Moved(_) | WindowEvent::Resized(_) => {

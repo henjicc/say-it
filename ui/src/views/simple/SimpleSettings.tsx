@@ -13,7 +13,7 @@ import { cn } from "@/lib/cn";
 import { cueLabel, previewCue } from "@/lib/cues";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
 import { useDictPrefs } from "@/store/useDictPrefs";
-import { useThemeStore } from "@/store/useThemeStore";
+import { useThemeStore, type TonePreference } from "@/store/useThemeStore";
 import { useUiStore, type SimpleSettingsSectionKey } from "@/store/useUiStore";
 import { MicRow } from "@/views/dictation/DictationSections";
 import { ModelsPage } from "@/views/models/ModelsPage";
@@ -137,12 +137,13 @@ export function SimpleSettings() {
                     />
                   </Row>
                   <Row label="外观色调">
-                    <Tabs<"dark" | "light">
+                    <Tabs<TonePreference>
                       variant="view"
                       ariaLabel="外观色调"
                       tabs={[
-                        { key: "dark", label: "深色" },
+                        { key: "system", label: "跟随系统" },
                         { key: "light", label: "浅色" },
+                        { key: "dark", label: "深色" },
                       ]}
                       active={theme.tone}
                       onChange={(tone) => patchTheme({ tone })}

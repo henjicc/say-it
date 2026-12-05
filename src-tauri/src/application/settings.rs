@@ -62,10 +62,10 @@ fn empty_object() -> Value {
 }
 fn default_theme() -> Value {
     serde_json::json!({
-        "tone":"light",
+        "tone":"system",
         "accent":"#2563EB",
         "backgroundMode":"custom",
-        "background":"#F6F8FB"
+        "background":"#F8F9FB"
     })
 }
 /// 旧版暗色默认主题：供 schema < 9 升级与旧 localStorage 导入保持暗色一致，不把老用户静默切亮。
@@ -779,10 +779,10 @@ mod tests {
         assert_eq!(v.schema_version, SETTINGS_SCHEMA_VERSION);
         assert!(v.dictation_prefs.is_object());
         assert_eq!(v.history_prefs["retentionDays"], 30);
-        assert_eq!(v.theme["tone"], "light");
+        assert_eq!(v.theme["tone"], "system");
         assert_eq!(v.theme["accent"], "#2563EB");
         assert_eq!(v.theme["backgroundMode"], "custom");
-        assert_eq!(v.theme["background"], "#F6F8FB");
+        assert_eq!(v.theme["background"], "#F8F9FB");
         assert!(v.assistant_prefs.get("translationModel").is_none());
         assert!(v.translation_prefs.is_object());
         assert_eq!(AppSettings::default().translation_prefs["engine"], "llm");

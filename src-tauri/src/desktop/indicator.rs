@@ -132,7 +132,8 @@ pub(crate) fn ensure_indicator_window(
     .focused(false)
     .visible(false)
     .shadow(false)
-    .transparent(true);
+    .transparent(true)
+    .theme(crate::desktop::floating_orb::current_window_theme(app));
     #[cfg(windows)]
     let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
     let window = builder

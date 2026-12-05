@@ -56,13 +56,62 @@ fn normalized_orb_opacity(opacity: u8) -> u8 {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn theme_from_json(value: &serde_json::Value) -> Theme {
-    let tone = if value.get("tone").and_then(Value::as_str) == Some("dark") {
-        Tone::Dark
-    } else {
-        Tone::Light
+fn system_is_dark() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_native::system_is_dark()
+    }
+    #[cfg(windows)]
+    {
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"))
+            .is_ok_and(|value| value == 0)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn rgb_is_light(rgb: [u8; 3]) -> bool {
+    let channel = |c: u8| {
+        let v = f64::from(c) / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
     };
-    let default_bg = if tone == Tone::Light {
+    let luminance = 0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2]);
+    let black_contrast = (luminance + 0.05) / 0.05;
+    let white_contrast = 1.05 / (luminance + 0.05);
+    black_contrast >= white_contrast
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn theme_from_json_with_system_dark(value: &serde_json::Value, system_dark: bool) -> Theme {
+    let raw_tone = value.get("tone").and_then(Value::as_str);
+    let follow_system = raw_tone == Some("system");
+    let tone = match raw_tone {
+        Some("dark") => Tone::Dark,
+        Some("system") => {
+            if system_dark {
+                Tone::Dark
+            } else {
+                Tone::Light
+            }
+        }
+        _ => Tone::Light,
+    };
+    let default_bg = if follow_system {
+        if tone == Tone::Light {
+            [248, 249, 251]
+        } else {
+            [18, 18, 18]
+        }
+    } else if tone == Tone::Light {
         [246, 248, 251]
     } else {
         [17, 19, 24]
@@ -73,10 +122,20 @@ fn theme_from_json(value: &serde_json::Value) -> Theme {
             .unwrap_or(Theme::DEFAULT.accent),
         custom_background: (value.get("backgroundMode").and_then(Value::as_str) == Some("custom"))
             .then(|| {
-                Theme::parse_hex_rgb(value.get("background").and_then(Value::as_str))
-                    .unwrap_or(default_bg)
+                let parsed = Theme::parse_hex_rgb(value.get("background").and_then(Value::as_str));
+                match parsed {
+                    Some(rgb) if !follow_system || rgb_is_light(rgb) == (tone == Tone::Light) => {
+                        rgb
+                    }
+                    _ => default_bg,
+                }
             }),
     }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn theme_from_json(value: &serde_json::Value) -> Theme {
+    theme_from_json_with_system_dark(value, system_is_dark())
 }
 
 #[cfg(windows)]
@@ -306,6 +365,7 @@ pub(crate) fn sync_system_glass_windows(app: &tauri::AppHandle) {
         FLOATING_ORB_MENU_LABEL,
         "dictation-indicator",
         "assistant-answer",
+        crate::desktop::context_debug::CONTEXT_DEBUG_WINDOW_LABEL,
     ] {
         if let Some(window) = app.get_webview_window(label) {
             sync_system_glass_window(&window);
@@ -1013,7 +1073,7 @@ pub(crate) fn ensure_floating_orb_window(
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .theme(Some(current_window_theme(app)))
+    .theme(current_window_theme(app))
     .focusable(false)
     .focused(false)
     .visible(false)
@@ -1411,7 +1471,7 @@ fn ensure_floating_orb_menu_window(app: &tauri::AppHandle) -> Result<tauri::Webv
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .theme(Some(current_window_theme(app)))
+    .theme(current_window_theme(app))
     .focusable(true)
     .focused(false)
     .visible(false)
@@ -1445,20 +1505,20 @@ fn ensure_floating_orb_menu_window(app: &tauri::AppHandle) -> Result<tauri::Webv
     Ok(window)
 }
 
-fn window_theme(value: &serde_json::Value) -> tauri::Theme {
-    if value.get("tone").and_then(serde_json::Value::as_str) == Some("dark") {
-        tauri::Theme::Dark
-    } else {
-        tauri::Theme::Light
+fn window_theme(value: &serde_json::Value) -> Option<tauri::Theme> {
+    match value.get("tone").and_then(serde_json::Value::as_str) {
+        Some("dark") => Some(tauri::Theme::Dark),
+        Some("system") => None,
+        _ => Some(tauri::Theme::Light),
     }
 }
 
-fn current_window_theme(app: &tauri::AppHandle) -> tauri::Theme {
+pub(crate) fn current_window_theme(app: &tauri::AppHandle) -> Option<tauri::Theme> {
     app.state::<RuntimeState>()
         .app_settings
         .lock()
-        .map(|settings| window_theme(&settings.theme))
-        .unwrap_or(tauri::Theme::Light)
+        .ok()
+        .and_then(|settings| window_theme(&settings.theme))
 }
 
 pub(crate) fn sync_floating_orb_theme(app: &tauri::AppHandle, value: &serde_json::Value) {
@@ -1469,9 +1529,10 @@ pub(crate) fn sync_floating_orb_theme(app: &tauri::AppHandle, value: &serde_json
         FLOATING_ORB_MENU_LABEL,
         "dictation-indicator",
         "assistant-answer",
+        crate::desktop::context_debug::CONTEXT_DEBUG_WINDOW_LABEL,
     ] {
         if let Some(window) = app.get_webview_window(label) {
-            if let Err(error) = window.set_theme(Some(theme)) {
+            if let Err(error) = window.set_theme(theme) {
                 eprintln!("[theme] 同步窗口主题失败: {error}");
             }
         }
@@ -2746,12 +2807,39 @@ mod tests {
     fn window_theme_follows_the_persisted_tone() {
         assert!(matches!(
             window_theme(&serde_json::json!({"tone": "light"})),
-            tauri::Theme::Light
+            Some(tauri::Theme::Light)
         ));
         assert!(matches!(
             window_theme(&serde_json::json!({"tone": "dark"})),
-            tauri::Theme::Dark
+            Some(tauri::Theme::Dark)
         ));
+        assert!(window_theme(&serde_json::json!({"tone": "system"})).is_none());
+    }
+
+    #[test]
+    fn system_tone_tracks_os_appearance_and_guards_mismatched_custom_background() {
+        let payload = serde_json::json!({
+            "tone": "system",
+            "accent": "#2563EB",
+            "backgroundMode": "custom",
+            "background": "#F8F9FB"
+        });
+        assert_eq!(
+            theme_from_json_with_system_dark(&payload, false),
+            Theme {
+                tone: Tone::Light,
+                accent: [37, 99, 235],
+                custom_background: Some([248, 249, 251]),
+            }
+        );
+        assert_eq!(
+            theme_from_json_with_system_dark(&payload, true),
+            Theme {
+                tone: Tone::Dark,
+                accent: [37, 99, 235],
+                custom_background: Some([18, 18, 18]),
+            }
+        );
     }
 
     #[test]

@@ -8,7 +8,13 @@ import { RangeInput } from "@/components/ui/RangeInput";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
-import { backgroundSupportsText, useThemeStore } from "@/store/useThemeStore";
+import {
+  backgroundSupportsText,
+  resolveThemeTone,
+  themeBackground,
+  useThemeStore,
+  type TonePreference,
+} from "@/store/useThemeStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useUiStore } from "@/store/useUiStore";
 import {
@@ -88,8 +94,11 @@ export function SettingsAppearancePanel() {
   const layoutMode = useUiStore((s) => s.layoutMode);
   const switchLayoutMode = useUiStore((s) => s.switchLayoutMode);
   const theme = useThemeStore((s) => s.theme);
+  const systemTone = useThemeStore((s) => s.systemTone);
   const patch = useThemeStore((s) => s.patch);
   const reset = useThemeStore((s) => s.reset);
+  const resolvedTone = resolveThemeTone(theme.tone, systemTone);
+  const effectiveBackground = themeBackground(theme, systemTone);
   const floatingOrb = useFloatingOrbStore((s) => s.settings);
   const floatingOrbError = useFloatingOrbStore((s) => s.error);
   const updateFloatingOrbAppearance = useFloatingOrbStore((s) => s.updateAppearance);
@@ -107,13 +116,17 @@ export function SettingsAppearancePanel() {
             onChange={(mode) => switchLayoutMode(mode)}
           />
         </Row>
-        <Row label="整体色调" hint="选择深色或浅色界面。">
-          <Tabs
+        <Row label="整体色调" hint="跟随系统自动切换，或固定使用浅色/深色界面。">
+          <Tabs<TonePreference>
             variant="view"
             ariaLabel="整体色调"
-            tabs={[{ key: "dark", label: "暗色调" }, { key: "light", label: "亮色调" }]}
+            tabs={[
+              { key: "system", label: "跟随系统" },
+              { key: "light", label: "亮色调" },
+              { key: "dark", label: "暗色调" },
+            ]}
             active={theme.tone}
-            onChange={(tone) => patch({ tone: tone as "dark" | "light" })}
+            onChange={(tone) => patch({ tone })}
           />
         </Row>
         <ThemeColorRow
@@ -133,13 +146,13 @@ export function SettingsAppearancePanel() {
         </Row>
         {theme.backgroundMode === "custom" && (
           <ThemeColorRow
-            value={theme.background}
+            value={effectiveBackground}
             onChange={(value) => patch({ background: value })}
             label="背景基色"
             description="用于主窗口、侧栏与悬浮窗口的基础背景"
-            validate={(value) => backgroundSupportsText(value, theme.tone)
+            validate={(value) => backgroundSupportsText(value, resolvedTone)
               ? undefined
-              : theme.tone === "light"
+              : resolvedTone === "light"
                 ? "亮色调需要足够浅的背景，这个颜色下文字会看不清。"
                 : "暗色调需要足够深的背景，这个颜色下文字会看不清。"}
           />

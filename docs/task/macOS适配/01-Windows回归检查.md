@@ -51,3 +51,9 @@ npm run check
 - [x] `CHANGELOG.md` 缺 `0.5.0-beta.4` 的更新日志，导致 `npm run test:scripts` 失败。
 - [x] `src-tauri/Cargo.toml` 的 `version` 是 `0.4.0`，与 `package.json`、`tauri.conf.json` 的 `0.5.0-beta.4` 不一致（参见 `docs/experience/发布版本时同步更新 Cargo 与前端版本号.md`）。
 - [x] `components/ui/Modal.tsx` 打开后不把键盘焦点移进对话框，也不把焦点限制在对话框内，不满足无障碍基线。
+
+## 外观色调「跟随系统」（2026-12-05）
+
+- [ ] 全新配置或点击外观「恢复默认」后，整体色调默认选中「跟随系统」，主窗口、上下文调试窗及原生悬浮窗在 Windows 浅色/深色应用主题（`AppsUseLightTheme`）下初始色调正确，暗色回落底色为 `#121212`。
+- [ ] 在 Windows 个性化设置中切换浅色/深色模式，打开主窗口与独立 WebView 窗口时界面实时跟随切换，WebView2 原生样式与系统毛玻璃（Acrylic）无串色。
+- [ ] 主窗口关闭退到托盘后切换 Windows 系统深浅色，检查常驻原生悬浮球/字幕条及随后弹出的原生窗口色调表现（若常驻窗口需在无主窗口时即时响应 `WM_SETTINGCHANGE`，另行补齐）。

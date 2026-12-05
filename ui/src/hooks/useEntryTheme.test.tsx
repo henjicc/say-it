@@ -71,4 +71,30 @@ describe("独立入口的主题初始化", () => {
 
     expect(document.documentElement.dataset.uiTone).toBe("dark");
   });
+
+  it("跟随系统色调时响应系统深浅色切换", async () => {
+    let matches = false;
+    const listeners = new Set<() => void>();
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn(() => ({
+      get matches() { return matches; },
+      media: "(prefers-color-scheme: dark)",
+      addEventListener: (_event: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_event: string, listener: () => void) => listeners.delete(listener),
+    })) as unknown as typeof window.matchMedia;
+    cmd.mockImplementation(async (name: string) => {
+      if (name === "getAppSnapshot") return { settings: { theme: { tone: "system", accent: "#2563EB" } } };
+      return undefined;
+    });
+    try {
+      render(<Bare />);
+      await waitFor(() => expect(document.documentElement.dataset.uiTone).toBe("light"));
+
+      matches = true;
+      for (const listener of listeners) listener();
+      expect(document.documentElement.dataset.uiTone).toBe("dark");
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 });

@@ -9,7 +9,7 @@ import {
 } from "@henjicc/ai-sdk/icons";
 import { Cloud, HardDrive } from "lucide-react";
 import { cn } from "@/lib/cn";
-import { useThemeStore } from "@/store/useThemeStore";
+import { resolveThemeTone, useThemeStore } from "@/store/useThemeStore";
 
 export type ProviderIconTarget =
   | string
@@ -135,7 +135,7 @@ export function ProviderIcon({
   fallback,
   className = "h-4 w-4",
 }: ProviderIconProps) {
-  const tone = useThemeStore((state) => state.theme.tone);
+  const tone = useThemeStore((state) => resolveThemeTone(state.theme.tone, state.systemTone));
   const resolvedTheme: BrandIconTheme = theme ?? tone;
   const rawId = useId();
   const idPrefix = useMemo(() => `pi_${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`, [rawId]);
