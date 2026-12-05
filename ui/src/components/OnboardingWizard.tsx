@@ -6,7 +6,6 @@ import { PlanStep } from "@/components/onboarding/PlanStep";
 import { PreferencesStep } from "@/components/onboarding/PreferencesStep";
 import { TriggerStep } from "@/components/onboarding/TriggerStep";
 import "@/components/onboarding/Onboarding.css";
-import { AppMark } from "@/components/shell/AppMark";
 import { Button } from "@/components/ui/Button";
 import { useHardware } from "@/features/models/localModelNeeds";
 import { useLocalModelProgress } from "@/features/models/localModels";
@@ -42,7 +41,6 @@ import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
-import { useUiStore } from "@/store/useUiStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
 
 const STEPS = ["准备", "模式", "方案", "偏好", "快捷键"] as const;
@@ -73,7 +71,6 @@ export function OnboardingWizard({
   const [step, setStep] = useState(0);
   const [stepTransition, setStepTransition] = useState<StepTransition | null>(null);
   const hardware = useHardware();
-  const layoutMode = useUiStore((state) => state.layoutMode);
   const { data: dataRoot } = useCachedQuery(dataRootQuery);
   const [dirModalOpen, setDirModalOpen] = useState(false);
 
@@ -286,8 +283,6 @@ export function OnboardingWizard({
     goToStep(Math.max(0, step - 1));
   };
 
-  const macPro = isMacOS && layoutMode === "pro";
-
   const renderStepContent = (targetStep: number) => {
     if (targetStep === 0) {
       return (
@@ -400,29 +395,18 @@ export function OnboardingWizard({
       aria-label="首次使用设置"
       className={cn(
         "ob-shell fixed inset-x-0 bottom-0 z-[var(--z-modal)] flex flex-col overflow-hidden",
-        macPro ? "top-0" : "top-[var(--titlebar-h)]",
+        isMacOS ? "top-0" : "top-[var(--titlebar-h)]",
       )}
     >
-      {/* 极简顶栏：macOS 专业模式承载品牌拖动区；非首次启动提供关闭入口；其余简洁首次模式直接复用外层 Titlebar 避免双顶栏 */}
-      {(macPro || !required) && (
+      {/* 极简顶栏：macOS 无论简易/专业模式统一覆盖至顶部避让红绿灯并支持拖窗，消除双顶栏；Windows 仅非首次启动提供关闭入口 */}
+      {(isMacOS || !required) && (
         <header
-          data-tauri-drag-region={macPro ? "" : undefined}
+          data-tauri-drag-region={isMacOS ? "" : undefined}
           className={cn(
-            "flex flex-none items-center justify-between gap-4 px-6 select-none",
-            macPro ? "h-12 pt-2 pl-[86px]" : "h-10",
+            "flex flex-none items-center justify-end gap-4 select-none",
+            isMacOS ? "h-10 pr-5 pl-[86px]" : "h-9 px-6",
           )}
         >
-          <div data-tauri-drag-region={macPro ? "" : undefined} className="flex items-center gap-2.5">
-            {macPro && (
-              <>
-                <AppMark />
-                <span data-tauri-drag-region className="text-[14px] font-semibold tracking-tight text-[var(--color-fg)]">
-                  说吧！
-                </span>
-              </>
-            )}
-          </div>
-
           <div className="no-drag flex items-center justify-end gap-2">
             {!required && (
               <Button variant="text" size="sm" onClick={onClose}>
@@ -434,8 +418,8 @@ export function OnboardingWizard({
       )}
 
       {/* 固定高度居中舞台：各页内容严格顶部对齐、底栏按钮与步骤点位置全程不变 */}
-      <div className="flex min-h-0 flex-1 flex-col items-center overflow-hidden px-6 pt-1 pb-6 sm:px-10">
-        <div className="my-auto flex h-full max-h-[580px] w-full max-w-[760px] flex-col">
+      <div className="flex min-h-0 flex-1 flex-col items-center overflow-hidden px-6 pb-5 sm:px-10">
+        <div className="my-auto flex h-full max-h-[636px] w-full max-w-[760px] flex-col">
           <div className="relative min-h-0 flex-1 overflow-hidden">
             {visibleSteps.map((pageStep) => {
               const isActive = pageStep === step;
@@ -456,7 +440,7 @@ export function OnboardingWizard({
                     setStepTransition((current) => (current?.seq === transitionSeq ? null : current));
                   } : undefined}
                   className={cn(
-                    "ob-step-pane px-1 pt-3 pb-2",
+                    "ob-step-pane px-1 pt-1 pb-1",
                     isEntering && `z-[2] ${motionClass}`,
                     isExiting && `pointer-events-none z-[1] ${motionClass}`,
                   )}
@@ -468,7 +452,7 @@ export function OnboardingWizard({
           </div>
 
           {/* 固定底栏：minmax(0,1fr) 保证左右列严格等宽，步骤进度点在任何文案与窗口宽度下绝对居中 */}
-          <footer className="grid flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 pt-5">
+          <footer className="grid flex-none grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 pt-4">
             <div className="flex items-center justify-start">
               {step > 0 && (
                 <Button variant="text" onClick={handleBack} disabled={saving}>

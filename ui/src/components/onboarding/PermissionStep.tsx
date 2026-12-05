@@ -138,15 +138,15 @@ export function PermissionStep({
   ];
 
   return (
-    <div className={cn(permissions.needed ? "space-y-4" : "space-y-6")} aria-label="权限与目录准备">
-      <div className="space-y-2 pt-1 text-center">
-        <div className="mb-1 flex justify-center">
+    <div className={cn(permissions.needed ? "space-y-3" : "space-y-5")} aria-label="权限与目录准备">
+      <div className={cn("text-center", permissions.needed ? "space-y-1.5" : "space-y-2 pt-1")}>
+        <div className="mb-0.5 flex justify-center">
           <AppMark size="lg" />
         </div>
-        <h1 className="text-[25px] leading-tight font-semibold tracking-tight text-[var(--color-fg)]">
+        <h1 className="text-[23px] leading-tight font-semibold tracking-tight text-[var(--color-fg)]">
           你好，欢迎使用说吧！
         </h1>
-        <p className="flex min-h-[22px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
+        <p className="flex min-h-[20px] items-center justify-center text-[13px] leading-[1.5] text-[var(--color-fg-muted)]">
           {permissions.needed
             ? "沉稳、精准的桌面语音工作台，先完成基础权限与目录设置即可开始"
             : "沉稳、精准的桌面语音工作台，先确认麦克风与文件存放位置即可开始"}
@@ -156,7 +156,7 @@ export function PermissionStep({
       {/* 去卡片化开放三栏：等宽序号 + 标题，零边框、零彩色图标干扰 */}
       <div
         aria-label="核心特性"
-        className="grid grid-cols-1 gap-x-6 gap-y-4 px-2 py-1 md:grid-cols-3"
+        className={cn("grid grid-cols-1 gap-x-6 gap-y-3 px-2 md:grid-cols-3", !permissions.needed && "py-1")}
       >
         {PRODUCT_HIGHLIGHTS.map((item) => (
           <div key={item.id} className="space-y-1">
@@ -164,19 +164,24 @@ export function PermissionStep({
               <span className="font-mono text-[10.5px] text-[var(--color-fg-faint)]" aria-hidden>
                 {item.index}
               </span>
-              <span className="text-[14px] font-semibold text-[var(--color-fg)]">{item.title}</span>
+              <span className="text-[13.5px] font-semibold text-[var(--color-fg)]">{item.title}</span>
             </div>
-            <p className="text-[12.5px] leading-relaxed text-[var(--color-fg-muted)]">{item.desc}</p>
+            <p className="text-[12px] leading-snug text-[var(--color-fg-muted)]">{item.desc}</p>
           </div>
         ))}
       </div>
 
-      <div className="grid grid-cols-1 items-stretch gap-4 border-t border-[var(--color-line)] pt-5 md:grid-cols-2">
+      <div
+        className={cn(
+          "grid grid-cols-1 items-stretch gap-3.5 border-t border-[var(--color-line)] md:grid-cols-2",
+          permissions.needed ? "pt-3.5" : "pt-4",
+        )}
+      >
         {/* 麦克风实时测音面板（单层极简卡片） */}
-        <div className="ob-card flex flex-col justify-between gap-4 p-4">
+        <div className={cn("ob-card flex flex-col justify-between", permissions.needed ? "gap-2.5 p-3.5" : "gap-3.5 p-4")}>
           <div className="flex items-start justify-between gap-3">
             <div>
-              <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">麦克风</div>
+              <div className="text-[14px] font-semibold text-[var(--color-fg)]">麦克风</div>
               <div className="mt-0.5 text-xs text-[var(--color-fg-muted)]">说句话确认正常收音</div>
             </div>
             {mic.denied ? (
@@ -195,7 +200,7 @@ export function PermissionStep({
           </div>
 
           {mic.denied ? (
-            <div className="flex min-h-[30px] items-center justify-between gap-3 border-t border-[var(--color-line)] pt-3">
+            <div className={cn("flex min-h-[28px] items-center justify-between gap-3 border-t border-[var(--color-line)]", permissions.needed ? "pt-2.5" : "pt-3")}>
               <span role="alert" className="text-xs text-[var(--color-err)]">
                 麦克风权限已被拒绝{mic.error && `：${mic.error}`}
               </span>
@@ -204,7 +209,7 @@ export function PermissionStep({
               </Button>
             </div>
           ) : (
-            <div className="flex min-h-[30px] flex-col justify-center space-y-2 border-t border-[var(--color-line)] pt-3">
+            <div className={cn("flex min-h-[28px] flex-col justify-center space-y-1.5 border-t border-[var(--color-line)]", permissions.needed ? "pt-2.5" : "pt-3")}>
               <div className="flex items-center justify-between gap-3">
                 <div className="flex h-4 items-end gap-1.5" aria-label="麦克风实时音量">
                   {WAVE_WEIGHTS.map((weight, index) => {
@@ -232,13 +237,13 @@ export function PermissionStep({
         </div>
 
         {/* 数据与模型存放目录面板（单层极简卡片） */}
-        <div className="ob-card flex flex-col justify-between gap-4 p-4">
+        <div className={cn("ob-card flex flex-col justify-between", permissions.needed ? "gap-2.5 p-3.5" : "gap-3.5 p-4")}>
           <div>
-            <div className="text-[14.5px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
+            <div className="text-[14px] font-semibold text-[var(--color-fg)]">数据存放位置</div>
             <div className="mt-0.5 text-xs text-[var(--color-fg-muted)]">模型权重与听写记录均存于此</div>
           </div>
 
-          <div className="flex min-h-[30px] items-center justify-between gap-2 border-t border-[var(--color-line)] pt-3">
+          <div className={cn("flex min-h-[28px] items-center justify-between gap-2 border-t border-[var(--color-line)]", permissions.needed ? "pt-2.5" : "pt-3")}>
             <div className="min-w-0 truncate font-mono text-xs text-[var(--color-fg-muted)]" title={activeDir}>
               {activeDir}
             </div>
@@ -268,25 +273,25 @@ export function PermissionStep({
       </div>
 
       {permissions.needed && (
-        <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
+        <div className="space-y-2.5 border-t border-[var(--color-line)] pt-3.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="text-[13.5px] font-semibold text-[var(--color-fg)]">macOS 系统权限</div>
+            <div className="text-[13px] font-semibold text-[var(--color-fg)]">macOS 系统权限</div>
             <span className="text-xs text-[var(--color-fg-muted)]">授权后回到窗口将自动刷新</span>
           </div>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             {macPermCards.map((item) => (
               <div
                 key={item.id}
-                className="ob-card flex flex-col justify-between gap-3 p-4"
+                className="ob-card flex flex-col justify-between gap-2.5 p-3"
               >
                 <div>
                   <div className="text-[13px] font-medium text-[var(--color-fg)]">{item.title}</div>
                   <div className="mt-0.5 text-xs leading-snug text-[var(--color-fg-muted)]">{item.desc}</div>
                   {item.error ? (
-                    <p role="alert" className="mt-1.5 text-[11px] text-[var(--color-err)]">{item.error}</p>
+                    <p role="alert" className="mt-1 text-[11px] leading-snug text-[var(--color-err)]">{item.error}</p>
                   ) : (
                     !item.ready && item.pending && (
-                      <p className="mt-1.5 text-[11px] text-[var(--color-warn)]">{item.pending}</p>
+                      <p className="mt-1 text-[11px] leading-snug text-[var(--color-warn)]">{item.pending}</p>
                     )
                   )}
                 </div>
