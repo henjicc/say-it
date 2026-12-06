@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cwctype>
 #include <limits>
 #include <optional>
@@ -1027,9 +1028,11 @@ public:
     bool capture() {
         releaseRemaining();
         if (!OpenClipboard(nullptr)) return false;
+        const auto transient = transientMarkerFormats();
         bool ok = true;
         UINT format = 0;
         while ((format = EnumClipboardFormats(format)) != 0) {
+            if (isTransientFormat(format, transient)) continue;
             HANDLE source = GetClipboardData(format);
             if (!source) continue;  // 某些格式只在渲染时才有句柄，跳过即可。
             HANDLE copy = OleDuplicateData(source, static_cast<CLIPFORMAT>(format), GMEM_MOVEABLE);
@@ -1053,15 +1056,19 @@ public:
             CloseClipboard();
             return false;
         }
+        bool restoredAny = false;
         bool ok = true;
         for (auto& entry : entries_) {
             if (!entry.handle) continue;
             if (SetClipboardData(entry.format, entry.handle)) {
                 entry.handle = nullptr;  // 所有权已转交
+                restoredAny = true;
             } else {
                 ok = false;
             }
         }
+        // 还原的是原有剪贴板内容而非新复制，附上标准瞬态标记避免剪贴板管理器重复捕获或弹窗。
+        if (restoredAny) writeTransientMarkers();
         CloseClipboard();
         releaseRemaining();
         return ok;
@@ -1072,6 +1079,43 @@ private:
         UINT format;
         HANDLE handle;
     };
+
+    static std::vector<UINT> transientMarkerFormats() {
+        static constexpr const wchar_t* kNames[] = {
+            L"ExcludeClipboardContentFromMonitorProcessing",
+            L"CanIncludeInClipboardHistory",
+            L"CanUploadToCloudClipboard",
+        };
+        std::vector<UINT> out;
+        out.reserve(3);
+        for (const wchar_t* name : kNames) {
+            const UINT fmt = RegisterClipboardFormatW(name);
+            if (fmt != 0) out.push_back(fmt);
+        }
+        return out;
+    }
+
+    static bool isTransientFormat(UINT format, const std::vector<UINT>& transient) {
+        return std::find(transient.begin(), transient.end(), format) != transient.end();
+    }
+
+    static void writeTransientMarkers() {
+        static constexpr BYTE kZeroDword[4] = {0, 0, 0, 0};
+        for (const UINT fmt : transientMarkerFormats()) {
+            HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, sizeof(kZeroDword));
+            if (!mem) continue;
+            void* ptr = GlobalLock(mem);
+            if (!ptr) {
+                GlobalFree(mem);
+                continue;
+            }
+            std::memcpy(ptr, kZeroDword, sizeof(kZeroDword));
+            GlobalUnlock(mem);
+            if (!SetClipboardData(fmt, mem)) {
+                GlobalFree(mem);
+            }
+        }
+    }
 
     // 未转交出去的副本必须按 tymed 释放，否则每次深度读取都会泄漏一份剪贴板数据。
     static void releaseEntry(const Entry& entry) {

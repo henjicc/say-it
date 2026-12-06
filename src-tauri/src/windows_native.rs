@@ -211,7 +211,9 @@ impl ClipboardSnapshot {
             }
             available.push(format);
         }
-        let formats = duplicate_available(&available, |format| {
+        let transient = transient_marker_formats();
+        let capturable = exclude_formats(&available, &transient);
+        let formats = duplicate_available(&capturable, |format| {
             let source = unsafe { GetClipboardData(format) }
                 .map_err(|error| format!("读取 Windows 剪贴板格式 {format} 失败：{error}"))?;
             OwnedClipboardFormat::duplicate(format, source)
@@ -223,7 +225,22 @@ impl ClipboardSnapshot {
         let _clipboard = ClipboardGuard::open(HWND::default())?;
         unsafe { EmptyClipboard() }
             .map_err(|error| format!("清空临时 Windows 剪贴板失败：{error}"))?;
-        transfer_all(&mut self.formats, |format| format.transfer_to_clipboard())
+        let mut restored_any = false;
+        let transfer_result = transfer_all(&mut self.formats, |format| {
+            format.transfer_to_clipboard().inspect(|()| restored_any = true)
+        });
+        // 还原的是用户先前已在剪贴板中的旧内容，并非新复制动作；附上标准瞬态标记，
+        // 避免 Windows 剪贴板历史和剪贴板管理器将其当作新复制重复入库或弹出提示。
+        if restored_any {
+            if let Err(error) = write_transient_markers() {
+                crate::application::diagnostics::event(
+                    "warn",
+                    "clipboard.restoreMarkerFailed",
+                    serde_json::json!({ "error": error }),
+                );
+            }
+        }
+        transfer_result
     }
 }
 
@@ -282,13 +299,41 @@ thread_local! {
     static OFFERED: RefCell<Option<OfferedText>> = const { RefCell::new(None) };
 }
 
-/// 告诉剪贴板历史与剪贴板管理器不要记录这段临时文字（Windows 剪贴板历史、云剪贴板与
+/// 告诉剪贴板历史与剪贴板管理器不要记录这段临时或还原内容（Windows 剪贴板历史、云剪贴板与
 /// 遵守 `ExcludeClipboardContentFromMonitorProcessing` 约定的第三方工具）。
 const TRANSIENT_MARKERS: [(windows::core::PCWSTR, &[u8]); 3] = [
     (w!("ExcludeClipboardContentFromMonitorProcessing"), &[0, 0, 0, 0]),
     (w!("CanIncludeInClipboardHistory"), &[0, 0, 0, 0]),
     (w!("CanUploadToCloudClipboard"), &[0, 0, 0, 0]),
 ];
+
+fn transient_marker_formats() -> [u32; 3] {
+    TRANSIENT_MARKERS.map(|(name, _)| unsafe { RegisterClipboardFormatW(name) })
+}
+
+fn exclude_formats(formats: &[u32], excluded: &[u32]) -> Vec<u32> {
+    formats
+        .iter()
+        .copied()
+        .filter(|format| *format != 0 && !excluded.contains(format))
+        .collect()
+}
+
+fn write_transient_markers() -> Result<(), String> {
+    let mut first_error = None;
+    for (name, data) in TRANSIENT_MARKERS {
+        let format = unsafe { RegisterClipboardFormatW(name) };
+        let result = if format == 0 {
+            Err(format!("注册 Windows 剪贴板瞬态格式失败：{}", windows::core::Error::from_win32()))
+        } else {
+            set_clipboard_bytes(format, data)
+        };
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
 
 unsafe extern "system" fn paste_window_proc(
     hwnd: HWND,
@@ -673,9 +718,7 @@ fn offer_text(window: HWND, text: &str) -> Result<(), String> {
                 return Err(format!("写入 Windows 剪贴板失败：{error}"));
             }
         }
-        for (name, data) in TRANSIENT_MARKERS {
-            set_clipboard_bytes(RegisterClipboardFormatW(name), data)?;
-        }
+        write_transient_markers()?;
     }
     Ok(())
 }
@@ -772,5 +815,11 @@ mod tests {
                 (VK_CONTROL, 0x1D, KEYEVENTF_KEYUP.0),
             ]
         );
+    }
+
+    #[test]
+    fn exclude_formats_strips_transient_markers_without_dropping_user_formats() {
+        let kept = exclude_formats(&[13, 49200, 15, 49201, 49202], &[49200, 49201, 49202]);
+        assert_eq!(kept, vec![13, 15]);
     }
 }
