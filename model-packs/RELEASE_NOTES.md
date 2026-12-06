@@ -9,9 +9,9 @@
 | Paraformer Online INT8 | 本地语音识别（实时流式，中英双语） | 226 MB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.sherpa-paraformer-online/official.sherpa-paraformer-online-1.0.1-manifest.sayit) |
 | Qwen3-ASR-0.6B | 本地语音识别（整句听写、录音转写，自带标点，有显卡时更快） | 616 MB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-qwen3-asr-0.6b/official.transcribe-qwen3-asr-0.6b-1.0.0-manifest.sayit) |
 | Qwen3-ASR-1.7B | 本地语音识别（整句听写、录音转写，自带标点，准确率更高，建议有显卡） | 1.41 GB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-qwen3-asr-1.7b/official.transcribe-qwen3-asr-1.7b-1.0.0-manifest.sayit) |
-| SayIt-Polish 1.7B（轻量） | 本地听写整理与多任务（去口误、补标点、选区改写/翻译/查词，速度极快，建议 4 GB+ 显存） | 1.17 GB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.llama-polish-1.7b/official.llama-polish-1.7b-2.1.0-manifest.sayit) |
-| SayIt-Polish 4B（均衡） | 本地听写整理与多任务（去口误、同音纠错、长段重组与选区改写翻译更稳，推荐首选，建议 6 GB+ 显存） | 2.52 GB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.llama-polish-4b/official.llama-polish-4b-2.1.0-manifest.sayit) |
-| SayIt-Polish 9B（旗舰） | 旗舰级本地听写整理与多任务（复杂改口、语境纠错与长文忠实度最高，建议 8 GB+ 显存） | 5.29 GB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.llama-polish-9b/official.llama-polish-9b-2.1.0-manifest.sayit) |
+| SayIt-Polish 1.7B（轻量） | 本地听写整理与多任务（去口误、补标点、选区改写/翻译/查词，速度极快，建议 4 GB+ 显存） | 1.17 GB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.llama-polish-1.7b/official.llama-polish-1.7b-2.2.0-manifest.sayit) |
+| SayIt-Polish 4B（均衡） | 本地听写整理与多任务（去口误、同音纠错、长段重组与选区改写翻译更稳，推荐首选，建议 6 GB+ 显存） | 2.52 GB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.llama-polish-4b/official.llama-polish-4b-2.2.0-manifest.sayit) |
+| SayIt-Polish 9B（旗舰） | 旗舰级本地听写整理与多任务（复杂改口、语境纠错与长文忠实度最高，建议 8 GB+ 显存） | 5.29 GB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.llama-polish-9b/official.llama-polish-9b-2.2.0-manifest.sayit) |
 | CT-Transformer 中英标点 INT8 | 给本地语音识别的结果自动加标点 | 72 MB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.sherpa-ct-punct-zh-en/official.sherpa-ct-punct-zh-en-1.0.1-manifest.sayit) |
 | PP-OCRv6 Tiny | 本地 OCR（屏幕取词、上下文识别） | 3 MB | 已随应用内置，无需安装模型包 |
 
