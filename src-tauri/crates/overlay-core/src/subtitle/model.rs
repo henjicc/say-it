@@ -56,10 +56,12 @@ pub enum Command {
 /// 一路文本轨道（useTextTrack 移植）：原文/译文各一份。
 struct TextTrack<L> {
     displayed: String,
+    displayed_utf16_len: u32,
     layout: Option<L>,
     content_size: (f32, f32),
-    /// 「新增内容」的起始字符索引；usize::MAX 表示本轮没有新增区间。
+    /// 「新增内容」的起始字符索引与预计算的 UTF-16 偏移；usize::MAX 表示本轮没有新增区间。
     fresh_from: usize,
+    fresh_utf16_start: Option<u32>,
     fresh_started: Option<Instant>,
     /// swapText（fade=true）：整段换新并播 swapIn。
     swap_started: Option<Instant>,
@@ -73,9 +75,11 @@ impl<L> Default for TextTrack<L> {
     fn default() -> Self {
         Self {
             displayed: String::new(),
+            displayed_utf16_len: 0,
             layout: None,
             content_size: (0.0, 0.0),
             fresh_from: usize::MAX,
+            fresh_utf16_start: None,
             fresh_started: None,
             swap_started: None,
             offset: 0.0,
@@ -103,6 +107,8 @@ impl<L> TextTrack<L> {
 /// 字幕内容、控件与逻辑尺寸；不持有平台绘制资源。
 struct SubtitleView<L> {
     config: SubtitleConfig,
+    bg_color: (u8, u8, u8, f32),
+    text_color: (u8, u8, u8, f32),
     // SetLayout 是窗口几何的权威；config 里的同名字段供「重置位置」恢复。
     layout_w: f32,
     layout_h: f32,
@@ -263,15 +269,24 @@ impl<L: Clone> SubtitleView<L> {
         let was_empty = self.tracks[index].displayed.is_empty();
         {
             let track = &mut self.tracks[index];
+            let displayed_utf16_len = next.encode_utf16().count() as u32;
             if fade {
                 // swapText：整段换新，不做前缀 diff，播 swapIn。
                 track.fresh_from = usize::MAX;
+                track.fresh_utf16_start = None;
                 track.fresh_started = None;
                 track.swap_started = Some(now);
             } else {
                 let overlap = overlap_chars(&track.displayed, &next);
-                let fresh_len = next.chars().count().saturating_sub(overlap);
+                let char_count = next.chars().count();
+                let fresh_len = char_count.saturating_sub(overlap);
                 track.fresh_from = overlap;
+                track.fresh_utf16_start = (overlap < char_count).then(|| {
+                    next.chars()
+                        .take(overlap)
+                        .map(|c| c.len_utf16() as u32)
+                        .sum()
+                });
                 track.fresh_started = (fresh_len > 0
                     && fresh_len <= FRESH_FADE_MAX_CHARS
                     && self.config.fade_enabled
@@ -280,6 +295,7 @@ impl<L: Clone> SubtitleView<L> {
                 track.swap_started = None;
             }
             track.displayed = next;
+            track.displayed_utf16_len = displayed_utf16_len;
             track.layout = None;
         }
         self.update_track_offset(index, was_empty, text, now);
@@ -389,8 +405,7 @@ impl<L: Clone> SubtitleView<L> {
     ) {
         let translation = index == 1;
         let alpha_scale = if translation { 0.92 } else { 1.0 };
-        let (bg_r, bg_g, bg_b, bg_a) =
-            parse_css_color(&self.config.background_color).unwrap_or((5, 7, 10, 0.72));
+        let (bg_r, bg_g, bg_b, bg_a) = self.bg_color;
         let radius = self.config.rounded as f32;
         canvas.fill_rounded_rect(
             rect,
@@ -437,8 +452,7 @@ impl<L: Clone> SubtitleView<L> {
             rect.right - PAD_X - BORDER,
             rect.top + pad_top + BORDER + self.flow_height(),
         );
-        let (text_r, text_g, text_b, text_a) =
-            parse_css_color(&self.config.text_color).unwrap_or((255, 255, 255, 1.0));
+        let (text_r, text_g, text_b, text_a) = self.text_color;
         let swap_alpha = track
             .swap_started
             .map(|start| {
@@ -464,16 +478,8 @@ impl<L: Clone> SubtitleView<L> {
                     / self.config.fade_duration_ms.max(1) as f32)
                     .min(1.0),
             );
-            if track.fresh_from >= track.displayed.chars().count() {
-                return None;
-            }
-            let utf16_start = track
-                .displayed
-                .chars()
-                .take(track.fresh_from)
-                .map(|c| c.len_utf16() as u32)
-                .sum();
-            let total = track.displayed.encode_utf16().count() as u32;
+            let utf16_start = track.fresh_utf16_start?;
+            let total = track.displayed_utf16_len;
             (utf16_start < total).then_some(TextTint {
                 utf16_start,
                 utf16_len: total - utf16_start,
@@ -610,6 +616,8 @@ pub struct Subtitle<L> {
 impl<L: Clone> Subtitle<L> {
     pub fn new(dpi: u32, _look: &Look) -> Self {
         let config = SubtitleConfig::default();
+        let bg_color = parse_css_color(&config.background_color).unwrap_or((5, 7, 10, 0.72));
+        let text_color = parse_css_color(&config.text_color).unwrap_or((255, 255, 255, 1.0));
         Self {
             view: SubtitleView {
                 layout_w: config.window_width as f32,
@@ -617,6 +625,8 @@ impl<L: Clone> Subtitle<L> {
                 anchor: config.anchor.clone(),
                 offset_y: config.offset_y as f32,
                 config,
+                bg_color,
+                text_color,
                 locked: false,
                 tracks: [TextTrack::default(), TextTrack::default()],
                 hovering_block: false,
@@ -688,6 +698,10 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 let mode_changed = self.view.config.display_mode != config.display_mode;
                 let flow_changed = self.view.config.width != config.width
                     || self.view.config.line_count != config.line_count;
+                self.view.bg_color =
+                    parse_css_color(&config.background_color).unwrap_or((5, 7, 10, 0.72));
+                self.view.text_color =
+                    parse_css_color(&config.text_color).unwrap_or((255, 255, 255, 1.0));
                 self.view.config = *config;
                 if font_changed || mode_changed || flow_changed {
                     self.view.reflow_tracks(cx.text, cx.now);

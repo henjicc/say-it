@@ -1,3 +1,4 @@
+use super::d2d::{BlurScratch, SharedSoftwareResources, SharedSoftwareTarget};
 use super::gpu::{GpuPresentation, GpuSurface};
 #[cfg(test)]
 use super::test_seams;
@@ -5,10 +6,10 @@ use super::{create_dc_render_target, rect_f, rgba, Dib, RECREATE_TARGET};
 use sayit_overlay_core::geom::Rect;
 use std::rc::Rc;
 use windows::core::Interface;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_ALIASED,
+    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED,
 };
 #[cfg(test)]
 use windows::Win32::Graphics::Gdi::GdiFlush;
@@ -18,18 +19,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UPDATELAYEREDWINDOWINFO,
 };
 
-/// 分层窗口的 D2D 渲染面：管理 DIB、DC 渲染目标与 UpdateLayeredWindow 上屏。
+/// 分层窗口的 D2D 渲染面：管理本窗 DIB 与 UpdateLayeredWindow 上屏，
+/// 复用同线程共享的 WARP `ID2D1DCRenderTarget` 与画刷池。
 pub(crate) struct LayeredSurface {
     hwnd: HWND,
     dib: Option<Rc<Dib>>,
-    target: Option<ID2D1DCRenderTarget>,
-    brush: Option<ID2D1SolidColorBrush>,
-    tint_brushes: Vec<ID2D1SolidColorBrush>,
     /// UpdateLayeredWindow 不会把从未显示过的窗口摆上屏幕；
     /// 首次渲染后必须显式 ShowWindow 一次。
     shown: bool,
-    /// 当前 DIB 像素是否已提交给 DWM；为 true 时静态过渡帧可传 `hdcSrc = NULL` 零拷贝更新位置与透明度。
+    /// 当前帧像素是否已提交给 DWM；为 true 时静态过渡帧可传 `hdcSrc = NULL` 零拷贝更新位置与透明度，
+    /// 即使闲置阶段已释放本地 DIB 也能继续零重绘淡出/移动。
     uploaded: bool,
+    uploaded_size: Option<(i32, i32)>,
     /// 上一帧在 DIB 内实际绘制的物理像素矩形；与本帧脏区求并集后即可只清空、重绘并上传局部脏区。
     last_dirty_px: Option<RECT>,
     /// 离屏模式下最近一次本应上屏的参数；隐藏后清空，表示窗口不可见。
@@ -45,11 +46,9 @@ impl LayeredSurface {
         Self {
             hwnd,
             dib: None,
-            target: None,
-            brush: None,
-            tint_brushes: Vec::new(),
             shown: false,
             uploaded: false,
+            uploaded_size: None,
             last_dirty_px: None,
             #[cfg(test)]
             presented: None,
@@ -62,12 +61,27 @@ impl LayeredSurface {
     pub(crate) fn mark_hidden(&mut self) {
         self.shown = false;
         self.uploaded = false;
+        self.uploaded_size = None;
         self.last_dirty_px = None;
         self.dib = None;
         #[cfg(test)]
         {
             self.presented = None;
         }
+    }
+
+    /// 闲置裁剪：已上传到 DWM 的静止窗口释放本地 DIB，保留 `uploaded` 与尺寸记录。
+    pub(crate) fn trim_idle(&mut self) -> bool {
+        #[cfg(test)]
+        if test_seams::offscreen() {
+            return false;
+        }
+        if self.uploaded && self.dib.is_some() {
+            self.dib = None;
+            self.last_dirty_px = None;
+            return true;
+        }
+        false
     }
 
     /// 离屏模式下最近一帧的上屏参数与 DIB 像素副本；窗口隐藏或尚未上屏时为 None。
@@ -90,22 +104,28 @@ impl LayeredSurface {
     pub(crate) fn discard_dib(&mut self) {
         self.dib = None;
         self.uploaded = false;
+        self.uploaded_size = None;
         self.last_dirty_px = None;
     }
 
-    fn ensure_target(&mut self, d2d: &ID2D1Factory, dpi: u32, log_tag: &str) -> bool {
-        if self.target.is_some() {
+    fn ensure_shared_target(
+        d2d: &ID2D1Factory,
+        shared: &mut SharedSoftwareResources,
+        dpi: u32,
+        log_tag: &str,
+    ) -> bool {
+        if shared.target.is_some() {
             return true;
         }
-        let target = create_dc_render_target(d2d, dpi as f32);
-        match target {
+        match create_dc_render_target(d2d, dpi as f32) {
             Ok(target) => {
-                let brush =
-                    unsafe { target.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.0), None) };
-                match brush {
+                match unsafe { target.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, 0.0), None) } {
                     Ok(brush) => {
-                        self.brush = Some(brush);
-                        self.target = Some(target);
+                        shared.target = Some(SharedSoftwareTarget {
+                            target,
+                            brush,
+                            tint_brushes: Vec::new(),
+                        });
                         true
                     }
                     Err(error) => {
@@ -127,6 +147,7 @@ impl LayeredSurface {
     pub(crate) fn draw_frame(
         &mut self,
         d2d: &ID2D1Factory,
+        shared: &mut SharedSoftwareResources,
         dpi: u32,
         x: i32,
         y: i32,
@@ -135,7 +156,12 @@ impl LayeredSurface {
         constant_alpha: u8,
         dirty_dip: Option<Rect>,
         log_tag: &str,
-        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush, &mut Vec<ID2D1SolidColorBrush>),
+        draw: impl FnOnce(
+            &ID2D1RenderTarget,
+            &ID2D1SolidColorBrush,
+            &mut Vec<ID2D1SolidColorBrush>,
+            &mut Option<BlurScratch>,
+        ),
     ) -> Option<Presentation> {
         #[cfg(test)]
         {
@@ -148,28 +174,21 @@ impl LayeredSurface {
             .map_or(true, |dib| dib.width != width || dib.height != height)
         {
             self.dib = Dib::create(width, height).map(Rc::new);
-            self.uploaded = false;
             self.last_dirty_px = None;
             dib_recreated = true;
         }
-        if !self.ensure_target(d2d, dpi, log_tag) {
+        if !Self::ensure_shared_target(d2d, shared, dpi, log_tag) {
             return None;
         }
-        // COM 克隆只增加引用计数、HDC 可复制；局部值不借用 self，
-        // 允许 EndDraw 失败时就地丢弃渲染目标。
-        let (dib_dc, dib_width, dib_height, target, brush) = {
-            let (Some(dib), Some(target), Some(brush)) = (&self.dib, &self.target, &self.brush)
-            else {
-                return None;
-            };
-            (
-                dib.dc(),
-                dib.width,
-                dib.height,
-                target.clone(),
-                brush.clone(),
-            )
-        };
+        let dib = self.dib.as_ref()?;
+        let (dib_dc, dib_width, dib_height) = (dib.dc(), dib.width, dib.height);
+        let SharedSoftwareResources {
+            target: shared_target,
+            blur_scratch,
+        } = shared;
+        let st = shared_target.as_mut()?;
+        let target = st.target.clone();
+        let brush = st.brush.clone();
         let render_target: ID2D1RenderTarget = target.cast().ok()?;
         let rect = RECT {
             left: 0,
@@ -201,6 +220,7 @@ impl LayeredSurface {
                 return None;
             }
             target.BeginDraw();
+            target.SetTransform(&Matrix3x2::identity());
             if let Some(dirty) = partial_px {
                 let clip = rect_f(
                     dirty.left as f32 / scale,
@@ -210,18 +230,16 @@ impl LayeredSurface {
                 );
                 target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
                 target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-                draw(&render_target, &brush, &mut self.tint_brushes);
+                draw(&render_target, &brush, &mut st.tint_brushes, blur_scratch);
                 target.PopAxisAlignedClip();
             } else {
                 target.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-                draw(&render_target, &brush, &mut self.tint_brushes);
+                draw(&render_target, &brush, &mut st.tint_brushes, blur_scratch);
             }
             match target.EndDraw(None, None) {
                 Ok(()) => {}
                 Err(error) if error.code() == RECREATE_TARGET => {
-                    self.target = None;
-                    self.brush = None;
-                    self.tint_brushes.clear();
+                    *shared_target = None;
                     self.last_dirty_px = None;
                     return None;
                 }
@@ -232,6 +250,7 @@ impl LayeredSurface {
                 }
             }
             self.last_dirty_px = curr_dirty_px;
+            self.uploaded_size = Some((dib_width, dib_height));
             #[cfg(test)]
             if test_seams::offscreen() {
                 self.uploaded = true;
@@ -251,7 +270,7 @@ impl LayeredSurface {
             self.uploaded = true;
             Some(Presentation {
                 hwnd: self.hwnd,
-                dib: self.dib.as_ref()?.clone(),
+                dib: Some(dib.clone()),
                 x,
                 y,
                 width,
@@ -264,8 +283,9 @@ impl LayeredSurface {
         }
     }
 
-    /// 复用已有 DIB 上屏（跳过 D2D 重绘），用于尺寸与内容未变、仅位置或透明度变化的帧。
-    /// 返回 `None` 表示缓存尺寸不匹配需要完整重绘；`Some(None)` 表示离屏测试已更新上屏参数。
+    /// 复用已有 DIB 或已上传到 DWM 的位图上屏（跳过 D2D 重绘），用于尺寸与内容未变、
+    /// 仅位置或透明度变化的帧。返回 `None` 表示缓存不可用需要完整重绘；
+    /// `Some(None)` 表示离屏测试已更新上屏参数。
     pub(crate) fn present_cached(
         &mut self,
         x: i32,
@@ -274,14 +294,19 @@ impl LayeredSurface {
         height: i32,
         constant_alpha: u8,
     ) -> Option<Option<Presentation>> {
-        let dib = self.dib.as_ref()?;
-        if dib.width != width || dib.height != height {
+        let cached_size = self
+            .dib
+            .as_ref()
+            .map(|dib| (dib.width, dib.height))
+            .or(self.uploaded_size)?;
+        if cached_size != (width, height) {
             return None;
         }
         #[cfg(test)]
         {
-            self.frames += 1;
             if test_seams::offscreen() {
+                let _ = self.dib.as_ref()?;
+                self.frames += 1;
                 self.presented = Some(test_seams::Presented {
                     x,
                     y,
@@ -295,11 +320,18 @@ impl LayeredSurface {
         }
         let show = !self.shown;
         let pixels_unchanged = self.shown && self.uploaded;
+        if !pixels_unchanged && self.dib.is_none() {
+            return None;
+        }
         self.shown = true;
         self.uploaded = true;
         Some(Some(Presentation {
             hwnd: self.hwnd,
-            dib: dib.clone(),
+            dib: if pixels_unchanged {
+                None
+            } else {
+                self.dib.clone()
+            },
             x,
             y,
             width,
@@ -372,6 +404,13 @@ impl OverlaySurface {
         }
     }
 
+    pub(crate) fn trim_idle(&mut self) -> bool {
+        match self {
+            Self::Software(s) => s.trim_idle(),
+            Self::Gpu(s) => s.trim_idle(),
+        }
+    }
+
     pub(crate) fn invalidate_bounds(&mut self) {
         if let Self::Gpu(s) = self {
             s.invalidate_bounds();
@@ -389,6 +428,7 @@ impl OverlaySurface {
     pub(crate) fn draw_frame(
         &mut self,
         d2d: &ID2D1Factory,
+        shared: &mut SharedSoftwareResources,
         dpi: u32,
         x: i32,
         y: i32,
@@ -397,12 +437,18 @@ impl OverlaySurface {
         constant_alpha: u8,
         dirty_dip: Option<Rect>,
         log_tag: &str,
-        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush, &mut Vec<ID2D1SolidColorBrush>),
+        draw: impl FnOnce(
+            &ID2D1RenderTarget,
+            &ID2D1SolidColorBrush,
+            &mut Vec<ID2D1SolidColorBrush>,
+            &mut Option<BlurScratch>,
+        ),
     ) -> Option<SurfacePresentation> {
         match self {
             Self::Software(s) => s
                 .draw_frame(
                     d2d,
+                    shared,
                     dpi,
                     x,
                     y,
@@ -415,7 +461,18 @@ impl OverlaySurface {
                 )
                 .map(SurfacePresentation::Software),
             Self::Gpu(s) => s
-                .draw_frame(d2d, dpi, x, y, width, height, constant_alpha, log_tag, draw)
+                .draw_frame(
+                    d2d,
+                    &mut shared.blur_scratch,
+                    dpi,
+                    x,
+                    y,
+                    width,
+                    height,
+                    constant_alpha,
+                    log_tag,
+                    draw,
+                )
                 .map(SurfacePresentation::Gpu),
         }
     }
@@ -457,7 +514,7 @@ impl SurfacePresentation {
 /// 此值不借用窗口状态；只能在状态借用结束后上屏。
 pub(crate) struct Presentation {
     hwnd: HWND,
-    dib: Rc<Dib>,
+    dib: Option<Rc<Dib>>,
     x: i32,
     y: i32,
     width: i32,
@@ -508,42 +565,47 @@ impl Presentation {
                     Some(&blend),
                     ULW_ALPHA,
                 )
-            } else if let Some(dirty_rect) = dirty.filter(|_| !show) {
-                let size = SIZE {
-                    cx: width,
-                    cy: height,
-                };
-                let origin = POINT { x: 0, y: 0 };
-                let info = UPDATELAYEREDWINDOWINFO {
-                    cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
-                    hdcDst: HDC::default(),
-                    pptDst: &destination,
-                    psize: &size,
-                    hdcSrc: dib.dc(),
-                    pptSrc: &origin,
-                    crKey: COLORREF(0),
-                    pblend: &blend,
-                    dwFlags: ULW_ALPHA,
-                    prcDirty: &dirty_rect,
-                };
-                UpdateLayeredWindowIndirect(hwnd, &info).ok()
             } else {
-                let size = SIZE {
-                    cx: width,
-                    cy: height,
+                let Some(dib) = dib else {
+                    return;
                 };
-                let origin = POINT { x: 0, y: 0 };
-                UpdateLayeredWindow(
-                    hwnd,
-                    None,
-                    Some(&destination),
-                    Some(&size),
-                    dib.dc(),
-                    Some(&origin),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                )
+                if let Some(dirty_rect) = dirty.filter(|_| !show) {
+                    let size = SIZE {
+                        cx: width,
+                        cy: height,
+                    };
+                    let origin = POINT { x: 0, y: 0 };
+                    let info = UPDATELAYEREDWINDOWINFO {
+                        cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                        hdcDst: HDC::default(),
+                        pptDst: &destination,
+                        psize: &size,
+                        hdcSrc: dib.dc(),
+                        pptSrc: &origin,
+                        crKey: COLORREF(0),
+                        pblend: &blend,
+                        dwFlags: ULW_ALPHA,
+                        prcDirty: &dirty_rect,
+                    };
+                    UpdateLayeredWindowIndirect(hwnd, &info).ok()
+                } else {
+                    let size = SIZE {
+                        cx: width,
+                        cy: height,
+                    };
+                    let origin = POINT { x: 0, y: 0 };
+                    UpdateLayeredWindow(
+                        hwnd,
+                        None,
+                        Some(&destination),
+                        Some(&size),
+                        dib.dc(),
+                        Some(&origin),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    )
+                }
             };
             if let Err(error) = result {
                 eprintln!("[{log_tag}] 上屏失败：{error}");

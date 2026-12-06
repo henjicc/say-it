@@ -1,8 +1,7 @@
 //! Windows 原生分层窗口的共享基础设施。
 //!
-//! 听写指示器、悬浮球与实时字幕条共用同一套
-//! 「独立 UI 线程 + 命令队列 + UpdateLayeredWindow + Direct2D/DirectWrite」
-//! 骨架；本模块只承载与业务无关的部分，窗口样式取自各窗口的 `OverlaySpec`，
+//! 全部原生悬浮窗共用唯一一条高优先级 Win32 UI 线程与一套 Direct2D/DirectWrite
+//! 共享图形资源；本模块只承载与业务无关的部分，窗口样式取自各窗口的 `OverlaySpec`，
 //! 绘制内容与鼠标交互在 overlay-core 的模型里。
 
 #![cfg(windows)]
@@ -26,12 +25,10 @@ pub(crate) use surface::OverlaySurface;
 mod snapshot;
 
 use sayit_overlay_core::svg::{parse_svg_path, SvgSeg};
-use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::core::{w, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING,
@@ -55,23 +52,21 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
-    TranslateMessage, MSG, PM_NOREMOVE, WM_USER,
-};
+use windows::Win32::UI::WindowsAndMessaging::WM_USER;
 
 /// EndDraw 返回的设备丢失错误码：丢弃渲染目标，下一帧重建。
 pub(crate) const RECREATE_TARGET: HRESULT = HRESULT(0x8899000Cu32 as i32);
 
-/// 命令入队后投递给 UI 线程的线程消息。线程消息（hwnd 为空）不经过窗口过程，
-/// 必须在消息循环里手动认领，否则命令永远堆积。
+/// 命令入队后投递给共享 UI 线程消息窗的唤醒消息。
 pub(crate) const WM_COMMAND_QUEUED: u32 = WM_USER + 0x0101;
 
-/// 共享 VSync 帧节拍投递给窗口的普通优先级用户消息（区别于最低优先级的 WM_TIMER，
+/// 共享高精度帧节拍投递给窗口的普通优先级用户消息（区别于最低优先级的 WM_TIMER，
 /// 不会被连续 WM_MOUSEMOVE / WM_MOUSEWHEEL 饿死导致掉帧）。
 pub(crate) const WM_FRAME_TICK: u32 = WM_USER + 0x0102;
+
+/// 请求共享 UI 线程在无动画时立即回收闲置渲染目标、DIB 与隐藏 GPU 设备。
+pub(crate) const WM_IDLE_TRIM: u32 = WM_USER + 0x0103;
 
 /// 预乘 alpha 颜色。
 pub(crate) const fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -201,68 +196,6 @@ impl Drop for Dib {
     }
 }
 
-/// 一个常驻的原生 UI 线程：持有一个分层窗口与一条命令队列。
-pub(crate) struct OverlayThread<C> {
-    thread_id: u32,
-    queue: Arc<Mutex<VecDeque<C>>>,
-}
-
-impl<C: Send + 'static> OverlayThread<C> {
-    /// `create_window` 在 UI 线程上执行（注册窗口类、创建窗口、挂好窗口状态），
-    /// 返回窗口句柄；返回 None 表示创建失败，线程直接退出，后续命令静默丢弃。
-    /// `on_commands` 在 UI 线程上按批消费已排队的命令，合并突发重绘。
-    pub(crate) fn start(
-        thread_name: &str,
-        create_window: impl FnOnce() -> Option<HWND> + Send + 'static,
-        on_commands: fn(HWND, Vec<C>),
-    ) -> Result<Self, String> {
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let thread_queue = queue.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name(thread_name.to_string())
-            .spawn(move || {
-                // 先强制创建线程消息队列，否则 ready 之前到达的
-                // PostThreadMessageW 会被系统直接丢弃。
-                let mut message = MSG::default();
-                unsafe {
-                    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-                    let _ = ready_tx.send(GetCurrentThreadId());
-                }
-                raise_overlay_thread_priority();
-                let Some(hwnd) = create_window() else {
-                    return;
-                };
-                message_loop(hwnd, &thread_queue, on_commands);
-            })
-            .map_err(|error| format!("创建原生窗口线程失败：{error}"))?;
-        let thread_id = ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "启动原生窗口线程超时".to_string())?;
-        Ok(Self { thread_id, queue })
-    }
-
-    /// 复制一份句柄供外部按类型无关方式投递消息（如主题广播）。
-    pub(crate) fn clone_sender(&self) -> Self {
-        Self {
-            thread_id: self.thread_id,
-            queue: self.queue.clone(),
-        }
-    }
-
-    /// 任意线程可调用：命令入队并唤醒 UI 线程。
-    pub(crate) fn post(&self, command: C) {
-        let Ok(mut queue) = self.queue.lock() else {
-            return;
-        };
-        queue.push_back(command);
-        drop(queue);
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_COMMAND_QUEUED, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
 /// 悬浮窗的动画不能排在后台工作后面：听写期间往往同时在跑本地 ASR/OCR/截图推理，
 /// 提高到 HIGHEST 确保每帧 <1ms 的绘制与节拍不被后台线程池挤掉帧，且空闲时阻塞不占 CPU。
 pub(crate) fn raise_overlay_thread_priority() {
@@ -271,34 +204,6 @@ pub(crate) fn raise_overlay_thread_priority() {
     };
     if let Err(error) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } {
         eprintln!("[native-overlay] 调高绘制线程优先级失败：{error}");
-    }
-}
-
-fn message_loop<C>(hwnd: HWND, queue: &Mutex<VecDeque<C>>, on_commands: fn(HWND, Vec<C>)) {
-    let mut message = MSG::default();
-    unsafe {
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            // PostThreadMessageW 投递的是线程消息（hwnd 为空），不会经过
-            // 窗口过程，必须在消息循环里直接认领。
-            if message.hwnd.is_invalid() && message.message == WM_COMMAND_QUEUED {
-                loop {
-                    let batch: Vec<C> = queue
-                        .lock()
-                        .ok()
-                        .map(|mut queue| queue.drain(..).collect())
-                        .unwrap_or_default();
-                    if batch.is_empty() {
-                        break;
-                    }
-                    on_commands(hwnd, batch);
-                }
-                continue;
-            }
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-        // 原型不做优雅退出；进程退出时这里一般不会执行到。
-        let _ = DestroyWindow(hwnd);
     }
 }
 

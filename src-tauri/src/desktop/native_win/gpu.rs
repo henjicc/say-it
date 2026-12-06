@@ -5,8 +5,10 @@
 //! 提交预乘透明纹理，并将整窗淡入淡出交由 `IDCompositionEffectGroup::SetOpacity` 在 GPU
 //! 合成阶段完成，避免软件 DIB 光栅化与 CPU 位图拷贝。
 
+use super::d2d::BlurScratch;
 use super::{rgba, RECREATE_TARGET};
 use windows::core::{IUnknown, Interface, HRESULT};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -29,8 +31,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -41,19 +43,29 @@ const DXGI_ERROR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A0005u32 as i32);
 const DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A0007u32 as i32);
 
 struct GpuDevice {
-    _d3d: ID3D11Device,
-    dxgi_factory: IDXGIFactory2,
-    _d2d_device: ID2D1Device,
-    dc: ID2D1DeviceContext,
-    brush: ID2D1SolidColorBrush,
-    tint_brushes: Vec<ID2D1SolidColorBrush>,
-    dcomp: IDCompositionDevice,
-    _dcomp_target: IDCompositionTarget,
-    visual: IDCompositionVisual,
+    // 声明顺序即析构顺序：先释放 DirectComposition 与 D2D 子对象，最后释放 D3D11 设备。
     effect_group: IDCompositionEffectGroup,
+    visual: IDCompositionVisual,
+    _dcomp_target: IDCompositionTarget,
+    dcomp: IDCompositionDevice,
+    tint_brushes: Vec<ID2D1SolidColorBrush>,
+    brush: ID2D1SolidColorBrush,
+    dc: ID2D1DeviceContext,
+    _d2d_device: ID2D1Device,
+    dxgi_factory: IDXGIFactory2,
+    dxgi_device: IDXGIDevice,
+    _d3d: ID3D11Device,
 }
 
 impl GpuDevice {
+    fn trim(&self) {
+        if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
+    }
+
     fn create(hwnd: HWND, d2d: &ID2D1Factory) -> Result<Self, String> {
         unsafe {
             let mut d3d = None;
@@ -110,16 +122,17 @@ impl GpuDevice {
                 .SetRoot(&visual)
                 .map_err(|e| format!("设置 DirectComposition 根节点失败：{e}"))?;
             Ok(Self {
-                _d3d: d3d,
-                dxgi_factory,
-                _d2d_device: d2d_device,
-                dc,
-                brush,
-                tint_brushes: Vec::new(),
-                dcomp,
-                _dcomp_target: dcomp_target,
-                visual,
                 effect_group,
+                visual,
+                _dcomp_target: dcomp_target,
+                dcomp,
+                tint_brushes: Vec::new(),
+                brush,
+                dc,
+                _d2d_device: d2d_device,
+                dxgi_factory,
+                dxgi_device,
+                _d3d: d3d,
             })
         }
     }
@@ -179,7 +192,26 @@ impl GpuSurface {
 
     fn reset_device(&mut self) {
         self.discard_dib();
+        if let Some(gpu) = &self.gpu {
+            gpu.trim();
+        }
         self.gpu = None;
+    }
+
+    /// 闲置裁剪：窗口隐藏时整套释放 D3D11/D2D/DirectComposition 设备以归还显存与驱动私内存；
+    /// 窗口可见且静止时调用 `IDXGIDevice3::Trim` 通知驱动收缩暂存缓冲。
+    pub(crate) fn trim_idle(&mut self) -> bool {
+        if !self.shown {
+            if self.gpu.is_some() || self.chain.is_some() {
+                self.reset_device();
+                return true;
+            }
+            return false;
+        }
+        if let Some(gpu) = &self.gpu {
+            gpu.trim();
+        }
+        false
     }
 
     fn ensure_chain(
@@ -278,6 +310,7 @@ impl GpuSurface {
     pub(crate) fn draw_frame(
         &mut self,
         d2d: &ID2D1Factory,
+        blur_scratch: &mut Option<BlurScratch>,
         dpi: u32,
         x: i32,
         y: i32,
@@ -285,7 +318,12 @@ impl GpuSurface {
         height: i32,
         constant_alpha: u8,
         log_tag: &str,
-        draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush, &mut Vec<ID2D1SolidColorBrush>),
+        draw: impl FnOnce(
+            &ID2D1RenderTarget,
+            &ID2D1SolidColorBrush,
+            &mut Vec<ID2D1SolidColorBrush>,
+            &mut Option<BlurScratch>,
+        ),
     ) -> Option<GpuPresentation> {
         if self.gpu.is_none() {
             match GpuDevice::create(self.hwnd, d2d) {
@@ -307,8 +345,14 @@ impl GpuSurface {
         unsafe {
             gpu.dc.SetDpi(dpi as f32, dpi as f32);
             gpu.dc.BeginDraw();
+            gpu.dc.SetTransform(&Matrix3x2::identity());
             gpu.dc.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-            draw(&render_target, &gpu.brush, &mut gpu.tint_brushes);
+            draw(
+                &render_target,
+                &gpu.brush,
+                &mut gpu.tint_brushes,
+                blur_scratch,
+            );
             match gpu.dc.EndDraw(None, None) {
                 Ok(()) => {}
                 Err(error)

@@ -1,22 +1,26 @@
-//! Canvas / TextEngine 的 Direct2D 软件渲染实现；资源只属于当前窗口线程。
+//! Canvas / TextEngine 的 Direct2D 渲染实现；图形工厂、字体格式与软件渲染目标在同一 UI 线程上共享。
 use super::{
-    create_dc_render_target, create_dwrite_factory, create_text_format_weight, path_geometry,
-    svg_path_geometry, svg_path_geometry_stroke, Dib,
+    create_d2d_factory, create_dc_render_target, create_dwrite_factory, create_text_format_weight,
+    path_geometry, svg_path_geometry, svg_path_geometry_stroke, Dib, RECREATE_TARGET,
 };
 use sayit_overlay_core::canvas::*;
 use sayit_overlay_core::geom::{Color, LineCap, LineJoin, Point, Rect, Stroke, Transform};
 use sayit_overlay_core::svg::SvgSeg;
+use sayit_overlay_core::window::CursorShape;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use windows::core::{IUnknown, HSTRING};
-use windows::Win32::Foundation::BOOL;
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{BOOL, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::WindowsAndMessaging::{
+    LoadCursorW, HCURSOR, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+};
 
 const MONOSPACE: &str = "Consolas";
 
@@ -39,13 +43,23 @@ struct FormatKey {
 pub(crate) struct DWriteText {
     factory: IDWriteFactory,
     formats: RefCell<Vec<(FormatKey, IDWriteTextFormat)>>,
+    wide_scratch: RefCell<Vec<u16>>,
+    monospace: HSTRING,
 }
 impl DWriteText {
     pub(crate) fn new() -> Result<Self, String> {
         Ok(Self {
             factory: create_dwrite_factory()?,
             formats: RefCell::new(Vec::new()),
+            wide_scratch: RefCell::new(Vec::new()),
+            monospace: HSTRING::from(MONOSPACE),
         })
+    }
+    pub(crate) fn trim_scratch(&self) {
+        let mut wide = self.wide_scratch.borrow_mut();
+        if wide.capacity() > 1024 {
+            *wide = Vec::new();
+        }
     }
     fn format(&self, style: &TextStyle<'_>) -> Option<IDWriteTextFormat> {
         let family = match style.family {
@@ -108,7 +122,9 @@ impl TextEngine for DWriteText {
         max_height: f32,
     ) -> Option<Self::Layout> {
         let format = self.format(style)?;
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide = self.wide_scratch.borrow_mut();
+        wide.clear();
+        wide.extend(text.encode_utf16());
         let result = unsafe {
             (|| -> windows::core::Result<_> {
                 let layout = self
@@ -157,7 +173,6 @@ impl TextEngine for DWriteText {
         max_height: f32,
     ) -> Option<Self::Layout> {
         let layout = self.layout(text, style, max_width, max_height)?;
-        let monospace = HSTRING::from(MONOSPACE);
         let result = unsafe {
             (|| -> windows::core::Result<()> {
                 for run in runs {
@@ -169,7 +184,7 @@ impl TextEngine for DWriteText {
                         layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)?;
                     }
                     if run.mono {
-                        layout.SetFontFamilyName(&monospace, range)?;
+                        layout.SetFontFamilyName(&self.monospace, range)?;
                     }
                     if run.underline {
                         layout.SetUnderline(true, range)?;
@@ -234,12 +249,120 @@ impl TextEngine for DWriteText {
     }
 }
 
-/// 设备无关几何跨帧缓存；画刷和渲染目标由 LayeredSurface 持有。
+/// 设备无关几何跨帧缓存；画刷和渲染目标由线程共享软件资源或 GPU 表面持有。
 #[derive(Default)]
 pub(crate) struct D2dResources {
     icons: HashMap<(&'static str, bool), ID2D1PathGeometry>,
     strokes: HashMap<(LineCap, LineJoin), ID2D1StrokeStyle>,
 }
+
+/// 字幕模糊入场复用的临时软件渲染目标与 DIB，空闲后整套释放。
+pub(crate) struct BlurScratch {
+    dib: Dib,
+    target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+}
+
+/// 同线程全部软件分层窗口共享的唯一 WARP D2D 渲染目标与画刷池，空闲后整套释放。
+pub(crate) struct SharedSoftwareTarget {
+    pub(crate) target: ID2D1DCRenderTarget,
+    pub(crate) brush: ID2D1SolidColorBrush,
+    pub(crate) tint_brushes: Vec<ID2D1SolidColorBrush>,
+}
+
+#[derive(Default)]
+pub(crate) struct SharedSoftwareResources {
+    pub(crate) target: Option<SharedSoftwareTarget>,
+    pub(crate) blur_scratch: Option<BlurScratch>,
+}
+
+#[derive(Default)]
+struct CachedCursors {
+    arrow: Option<HCURSOR>,
+    hand: Option<HCURSOR>,
+    text: Option<HCURSOR>,
+    move_all: Option<HCURSOR>,
+}
+
+impl CachedCursors {
+    fn get(&mut self, shape: CursorShape) -> Option<HCURSOR> {
+        let (slot, id) = match shape {
+            CursorShape::Arrow => (&mut self.arrow, IDC_ARROW),
+            CursorShape::Hand => (&mut self.hand, IDC_HAND),
+            CursorShape::Text => (&mut self.text, IDC_IBEAM),
+            CursorShape::Move => (&mut self.move_all, IDC_SIZEALL),
+        };
+        if let Some(cursor) = *slot {
+            return Some(cursor);
+        }
+        let loaded = unsafe { LoadCursorW(None, id) }.ok()?;
+        *slot = Some(loaded);
+        Some(loaded)
+    }
+}
+
+/// 单线程内全部原生悬浮窗共享的 D2D/DWrite 基础设施；通过线程局部 `Weak` 复用，
+/// 所有窗口销毁后自动释放，并行快照测试在各自测试线程上天然隔离。
+pub(crate) struct SharedGraphics {
+    pub(crate) d2d: ID2D1Factory,
+    pub(crate) text: DWriteText,
+    pub(crate) resources: RefCell<D2dResources>,
+    pub(crate) software: RefCell<SharedSoftwareResources>,
+    cursors: RefCell<CachedCursors>,
+}
+
+thread_local! {
+    static THREAD_GRAPHICS: RefCell<Weak<SharedGraphics>> = const { RefCell::new(Weak::new()) };
+}
+
+impl SharedGraphics {
+    pub(crate) fn for_current_thread() -> Result<Rc<Self>, String> {
+        if let Some(existing) = THREAD_GRAPHICS.with(|slot| slot.borrow().upgrade()) {
+            return Ok(existing);
+        }
+        let created = Rc::new(Self {
+            d2d: create_d2d_factory()?,
+            text: DWriteText::new()?,
+            resources: RefCell::new(D2dResources::default()),
+            software: RefCell::new(SharedSoftwareResources::default()),
+            cursors: RefCell::new(CachedCursors::default()),
+        });
+        THREAD_GRAPHICS.with(|slot| *slot.borrow_mut() = Rc::downgrade(&created));
+        Ok(created)
+    }
+
+    pub(crate) fn cursor(&self, shape: CursorShape) -> Option<HCURSOR> {
+        self.cursors.borrow_mut().get(shape)
+    }
+
+    /// 释放当前线程上可按需重建的软件渲染目标（WARP）、模糊暂存区与宽字符缓冲。
+    pub(crate) fn trim_idle_current_thread() -> bool {
+        let Some(graphics) = THREAD_GRAPHICS.with(|slot| slot.borrow().upgrade()) else {
+            return false;
+        };
+        let mut trimmed = false;
+        if let Ok(mut sw) = graphics.software.try_borrow_mut() {
+            if sw.target.is_some() {
+                sw.target = None;
+                trimmed = true;
+            }
+            if sw.blur_scratch.is_some() {
+                sw.blur_scratch = None;
+                trimmed = true;
+            }
+        }
+        graphics.text.trim_scratch();
+        trimmed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_software_target_on_current_thread() -> bool {
+        THREAD_GRAPHICS
+            .with(|slot| slot.borrow().upgrade())
+            .is_some_and(|g| g.software.borrow().target.is_some())
+    }
+}
+
 const INLINE_STACK: usize = 8;
 
 pub(crate) struct D2dCanvas<'a> {
@@ -249,7 +372,10 @@ pub(crate) struct D2dCanvas<'a> {
     text: &'a DWriteText,
     factory: &'a ID2D1Factory,
     resources: &'a mut D2dResources,
+    blur_scratch: Option<&'a mut Option<BlurScratch>>,
     dpi: u32,
+    current_transform: Matrix3x2,
+    last_color: Option<Color>,
     stack_inline: [(Matrix3x2, usize); INLINE_STACK],
     stack_len: usize,
     stack_overflow: Vec<(Matrix3x2, usize)>,
@@ -272,12 +398,19 @@ impl<'a> D2dCanvas<'a> {
             text,
             factory,
             resources,
+            blur_scratch: None,
             dpi,
+            current_transform: Matrix3x2::identity(),
+            last_color: None,
             stack_inline: [(Matrix3x2::default(), 0); INLINE_STACK],
             stack_len: 0,
             stack_overflow: Vec::new(),
             clip_depth: 0,
         }
+    }
+    pub(crate) fn with_blur_scratch(mut self, blur_scratch: &'a mut Option<BlurScratch>) -> Self {
+        self.blur_scratch = Some(blur_scratch);
+        self
     }
     fn tint_brush(&mut self, index: usize, color: Color) -> Option<ID2D1SolidColorBrush> {
         let cf = color_f(color);
@@ -296,7 +429,11 @@ impl<'a> D2dCanvas<'a> {
         }
         Some(brush.clone())
     }
-    fn color(&self, color: Color) {
+    fn color(&mut self, color: Color) {
+        if self.last_color == Some(color) {
+            return;
+        }
+        self.last_color = Some(color);
         unsafe {
             self.brush.SetColor(&color_f(color));
         }
@@ -413,11 +550,7 @@ impl Canvas for D2dCanvas<'_> {
         self.dpi
     }
     fn save(&mut self) {
-        let mut transform = Matrix3x2::default();
-        unsafe {
-            self.target.GetTransform(&mut transform);
-        }
-        let entry = (transform, self.clip_depth);
+        let entry = (self.current_transform, self.clip_depth);
         if self.stack_len < INLINE_STACK {
             self.stack_inline[self.stack_len] = entry;
             self.stack_len += 1;
@@ -439,7 +572,10 @@ impl Canvas for D2dCanvas<'_> {
                 self.target.PopAxisAlignedClip();
                 self.clip_depth -= 1;
             }
-            self.target.SetTransform(&transform);
+            if self.current_transform != transform {
+                self.current_transform = transform;
+                self.target.SetTransform(&transform);
+            }
         }
     }
     fn clip_rect(&mut self, rect: Rect) {
@@ -450,17 +586,20 @@ impl Canvas for D2dCanvas<'_> {
         self.clip_depth += 1;
     }
     fn concat_transform(&mut self, t: Transform) {
-        let mut old = Matrix3x2::default();
-        unsafe {
-            self.target.GetTransform(&mut old);
-            self.target.SetTransform(&Matrix3x2 {
-                M11: t.scale * old.M11,
-                M12: t.scale * old.M12,
-                M21: t.scale * old.M21,
-                M22: t.scale * old.M22,
-                M31: t.dx * old.M11 + t.dy * old.M21 + old.M31,
-                M32: t.dx * old.M12 + t.dy * old.M22 + old.M32,
-            });
+        let old = self.current_transform;
+        let next = Matrix3x2 {
+            M11: t.scale * old.M11,
+            M12: t.scale * old.M12,
+            M21: t.scale * old.M21,
+            M22: t.scale * old.M22,
+            M31: t.dx * old.M11 + t.dy * old.M21 + old.M31,
+            M32: t.dx * old.M12 + t.dy * old.M22 + old.M32,
+        };
+        if next != old {
+            self.current_transform = next;
+            unsafe {
+                self.target.SetTransform(&next);
+            }
         }
     }
     fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
@@ -551,9 +690,7 @@ impl Canvas for D2dCanvas<'_> {
         tint: Option<TextTint>,
     ) {
         self.color(color);
-        let mut transform = Matrix3x2::default();
-        unsafe { self.target.GetTransform(&mut transform) };
-        let origin = align_baseline_to_device(origin, &transform, self.dpi);
+        let origin = align_baseline_to_device(origin, &self.current_transform, self.dpi);
         let range = tint.map(|t| DWRITE_TEXT_RANGE {
             startPosition: t.utf16_start,
             length: t.utf16_len,
@@ -586,9 +723,7 @@ impl Canvas for D2dCanvas<'_> {
         tints: &[TextTint],
     ) {
         self.color(color);
-        let mut transform = Matrix3x2::default();
-        unsafe { self.target.GetTransform(&mut transform) };
-        let origin = align_baseline_to_device(origin, &transform, self.dpi);
+        let origin = align_baseline_to_device(origin, &self.current_transform, self.dpi);
         for (i, tint) in tints.iter().enumerate() {
             if let Some(brush) = self.tint_brush(i, tint.color) {
                 let range = text_range(tint.utf16_start, tint.utf16_len);
@@ -620,8 +755,12 @@ impl Canvas for D2dCanvas<'_> {
         color: Color,
         sigma: f32,
     ) -> Result<(), String> {
+        let mut fallback = None;
+        let scratch = self.blur_scratch.as_deref_mut().unwrap_or(&mut fallback);
         let (bitmap, destination) = blurred_text_bitmap(
             self.target,
+            self.factory,
+            scratch,
             layout,
             &rect_f(bounds),
             (offset.x, offset.y),
@@ -644,6 +783,8 @@ impl Canvas for D2dCanvas<'_> {
 
 fn blurred_text_bitmap(
     target: &ID2D1RenderTarget,
+    factory: &ID2D1Factory,
+    scratch: &mut Option<BlurScratch>,
     layout: &IDWriteTextLayout,
     flow: &D2D_RECT_F,
     offset: (f32, f32),
@@ -657,34 +798,58 @@ fn blurred_text_bitmap(
         let scale = dpi_x / 96.0;
         let width = ((flow.right - flow.left + 2.0 * PAD) * scale).ceil() as u32;
         let height = ((flow.bottom - flow.top + 2.0 * PAD) * scale).ceil() as u32;
-        let dib = Dib::create(width as i32, height as i32)
-            .ok_or_else(windows::core::Error::from_win32)?;
-        let scratch = create_dc_render_target(&target.GetFactory()?, dpi_x)?;
-        scratch.BindDC(
-            dib.dc(),
+        let (w_i32, h_i32) = (width as i32, height as i32);
+        let entry = match scratch.as_mut() {
+            Some(existing) => {
+                if existing.dib.width != w_i32 || existing.dib.height != h_i32 {
+                    existing.dib = Dib::create(w_i32, h_i32)
+                        .ok_or_else(windows::core::Error::from_win32)?;
+                }
+                existing.target.SetDpi(dpi_x, dpi_x);
+                existing.brush.SetColor(color);
+                existing
+            }
+            None => {
+                let dib =
+                    Dib::create(w_i32, h_i32).ok_or_else(windows::core::Error::from_win32)?;
+                let dc_target = create_dc_render_target(factory, dpi_x)?;
+                let brush = dc_target.CreateSolidColorBrush(color, None)?;
+                scratch.insert(BlurScratch {
+                    dib,
+                    target: dc_target,
+                    brush,
+                })
+            }
+        };
+        entry.target.BindDC(
+            entry.dib.dc(),
             &RECT {
                 left: 0,
                 top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                right: w_i32,
+                bottom: h_i32,
             },
         )?;
-        let brush = scratch.CreateSolidColorBrush(color, None)?;
-        scratch.BeginDraw();
-        scratch.Clear(Some(&color_f(Color::TRANSPARENT)));
-        scratch.DrawTextLayout(
+        entry.target.BeginDraw();
+        entry.target.Clear(Some(&color_f(Color::TRANSPARENT)));
+        entry.target.DrawTextLayout(
             D2D_POINT_2F {
                 x: PAD + offset.0,
                 y: PAD + offset.1,
             },
             layout,
-            &brush,
+            &entry.brush,
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
         );
-        scratch.EndDraw(None, None)?;
+        if let Err(error) = entry.target.EndDraw(None, None) {
+            if error.code() == RECREATE_TARGET {
+                *scratch = None;
+            }
+            return Err(error);
+        }
         // BGRA 与 RGBA 的通道顺序不影响逐通道卷积；保留预乘 alpha 避免黑边。
         let blurred = sayit_overlay_core::blur::fast_blur_premultiplied(
-            dib.pixels().to_vec(),
+            entry.dib.pixels().to_vec(),
             width,
             height,
             sigma * scale,

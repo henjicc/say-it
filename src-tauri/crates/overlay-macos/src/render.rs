@@ -348,7 +348,12 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             }
         }
         *self.hit.lock().expect("overlay hit poisoned") = self.model.hit();
-        self.clock.sync(self.model.wants_frames(cx.now));
+        let want_frames = self.model.wants_frames(cx.now);
+        self.clock.sync(want_frames);
+        let wakeup = (!want_frames)
+            .then(|| self.model.next_wakeup(cx.now))
+            .flatten();
+        self.clock.sync_wakeup(wakeup);
     }
     fn redraw(&mut self, cx: &RenderCx) {
         let fallback = self.slot.snapshot().screen;
@@ -478,6 +483,7 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
         self.clock.next_deadline()
     }
     fn frame(&mut self, cx: &RenderCx) {
+        self.clock.clear_wakeup();
         let dt = self.clock.delta(cx.now);
         let ops = self.model.on_frame(
             dt,

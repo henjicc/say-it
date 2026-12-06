@@ -153,12 +153,14 @@ pub struct Cx<'a, T> {
 #[derive(Debug, Default)]
 pub struct FrameClock {
     next: Option<Instant>,
+    wakeup: Option<Instant>,
     last: Option<Instant>,
 }
 impl FrameClock {
     pub const fn new() -> Self {
         Self {
             next: None,
+            wakeup: None,
             last: None,
         }
     }
@@ -169,14 +171,32 @@ impl FrameClock {
     pub fn sync(&mut self, want: bool) -> Option<bool> {
         if want && !self.is_active() {
             self.last = None;
+            self.wakeup = None;
             self.next = Some(Instant::now() + FRAME_INTERVAL);
             Some(true)
         } else if !want && self.is_active() {
             self.next = None;
+            self.last = None;
             Some(false)
         } else {
             None
         }
+    }
+    /// 同步一次性定时唤醒（仅在未运行连续帧时钟时生效）。返回 `Some(next)` 表示唤醒目标变化。
+    pub fn sync_wakeup(&mut self, wakeup: Option<Instant>) -> Option<Option<Instant>> {
+        let effective = if self.is_active() { None } else { wakeup };
+        if self.wakeup == effective {
+            None
+        } else {
+            self.wakeup = effective;
+            Some(effective)
+        }
+    }
+    pub fn clear_wakeup(&mut self) {
+        self.wakeup = None;
+    }
+    pub fn wakeup_due(&self, now: Instant) -> bool {
+        self.wakeup.is_some_and(|w| w <= now)
     }
     /// 距上一帧的秒数；本轮第一帧返回 FIRST_FRAME_DT。
     /// 后续帧按相位锁定的时间网格推进，避免定时器唤醒抖动逐帧累积导致帧率掉到 60fps 以下。
@@ -199,9 +219,9 @@ impl FrameClock {
         }
         dt.unwrap_or(FIRST_FRAME_DT)
     }
-    /// 下一帧截止时间（Mac 渲染线程 recv_timeout 用）；未激活为 None。
+    /// 下一帧或一次性唤醒截止时间（Mac 渲染线程 recv_timeout 用）；未激活为 None。
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.next
+        self.next.or(self.wakeup)
     }
 }
 
@@ -257,6 +277,11 @@ pub trait OverlayModel<T: TextEngine> {
     fn on_frame(&mut self, dt: f32, cx: &Cx<'_, T>) -> Ops<Self::Action>;
     /// 是否需要帧定时器（各窗口 sync_timer 的 want）。
     fn wants_frames(&self, now: Instant) -> bool;
+    /// 没有连续动画、但需要在未来某个时刻触发状态变更（如通知自动隐藏、复制反馈复位）时
+    /// 返回唤醒截止时间；宿主在该时刻前不启动高频帧时钟。
+    fn next_wakeup(&self, _now: Instant) -> Option<Instant> {
+        None
+    }
     /// 可见时返回本帧上屏参数；允许更新只在上屏时生效的状态（悬浮球样式过渡目标、字幕布局）。
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec>;
     fn draw<C: Canvas<Text = T>>(&self, canvas: &mut C, now: Instant);
@@ -332,5 +357,21 @@ mod tests {
         let late = t0 + FRAME_INTERVAL * 5;
         let _ = clock.delta(late);
         assert_eq!(clock.next_deadline(), Some(late + FRAME_INTERVAL));
+    }
+
+    #[test]
+    fn frame_clock_schedules_one_shot_wakeup_without_active_frame_loop() {
+        let mut clock = FrameClock::new();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        assert_eq!(clock.sync_wakeup(Some(deadline)), Some(Some(deadline)));
+        assert!(!clock.is_active());
+        assert_eq!(clock.next_deadline(), Some(deadline));
+        assert!(!clock.wakeup_due(now + Duration::from_secs(2)));
+        assert!(clock.wakeup_due(deadline));
+        assert_eq!(clock.sync_wakeup(Some(deadline)), None);
+        // 启动连续帧时钟时自动清除一次性唤醒。
+        assert_eq!(clock.sync(true), Some(true));
+        assert!(!clock.wakeup_due(deadline));
     }
 }

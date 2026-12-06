@@ -374,6 +374,13 @@ struct ContentRect {
     shown: bool,
 }
 
+struct HistoryItemLayout<L> {
+    time_w: f32,
+    time: Option<L>,
+    title: Option<L>,
+    preview: Option<L>,
+}
+
 /// 正文在内容坐标中的排布（相对正文左上角，滚动前）。
 struct Content<L> {
     earlier_row: ContentRect,
@@ -383,6 +390,7 @@ struct Content<L> {
     steps_summary: ContentRect,
     steps_top: Option<f32>,
     steps_count: usize,
+    step_layouts: Vec<Option<L>>,
     reasoning_row: ContentRect,
     reasoning_text: Option<(L, f32)>,
     answer_top: f32,
@@ -391,7 +399,7 @@ struct Content<L> {
     regenerate: ContentRect,
     copy: ContentRect,
     insert: ContentRect,
-    citations: Vec<(ContentRect, String, String)>,
+    citations: Vec<(ContentRect, String, Option<L>, String)>,
     height: f32,
 }
 
@@ -404,6 +412,7 @@ impl<L> Default for Content<L> {
             steps_summary: ContentRect::default(),
             steps_top: None,
             steps_count: 0,
+            step_layouts: Vec::new(),
             reasoning_row: ContentRect::default(),
             reasoning_text: None,
             answer_top: 0.0,
@@ -591,7 +600,9 @@ pub struct Answer<L> {
     history_scroll: Scroll,
     history_open: bool,
     history_items: Vec<HistoryItem>,
+    history_layouts: Vec<HistoryItemLayout<L>>,
     history_loading: bool,
+    header_title_layout: Option<(String, i32, L, f32)>,
     content: Content<L>,
     /// 目标窗口高度与当前动画插值高度（DIP）。
     height: f32,
@@ -788,7 +799,9 @@ impl<L: Clone> Answer<L> {
             history_scroll: Scroll::default(),
             history_open: false,
             history_items: Vec::new(),
+            history_layouts: Vec::new(),
             history_loading: false,
+            header_title_layout: None,
             content: Content::default(),
             height: MIN_HEIGHT,
             display_height: MIN_HEIGHT,
@@ -1119,10 +1132,132 @@ impl<L: Clone> Answer<L> {
         Rect::new(0.0, top, WIDTH - PAD_X * 2.0, top + HISTORY_ROW_H)
     }
 
+    fn header_title_max_w(&self) -> f32 {
+        let (history, fold, pin, _) = header_buttons(self.view.can_fold);
+        let right_edge = history
+            .or(fold)
+            .map(|r| r.left - 8.0)
+            .unwrap_or(pin.left - 8.0);
+        let badge_reserve = if self.view.has_screen
+            && self.view.vision_supported
+            && self.view.has_web
+            && self.view.web_supported
+        {
+            42.0
+        } else if (self.view.has_screen && self.view.vision_supported)
+            || (self.view.has_web && self.view.web_supported)
+        {
+            24.0
+        } else {
+            4.0
+        };
+        let title_left = PAD_X + 14.0;
+        (right_edge - title_left - badge_reserve).max(60.0)
+    }
+
+    fn prepare_header_title_layout<T: TextEngine<Layout = L>>(&mut self, engine: &T) {
+        let title_max_w = self.header_title_max_w();
+        let width_key = (title_max_w * 10.0).round() as i32;
+        if self
+            .header_title_layout
+            .as_ref()
+            .is_some_and(|(label, w, _, _)| label == &self.view.label && *w == width_key)
+        {
+            return;
+        }
+        let title_style = paint::label_style(13.5, 600);
+        let initial = engine.layout(&self.view.label, &title_style, title_max_w, HEADER);
+        let raw_w = initial
+            .as_ref()
+            .map(|l| engine.metrics(l).width)
+            .unwrap_or(48.0);
+        let title_w = raw_w.min(title_max_w);
+        let rect_w = title_w + 4.0;
+        let fitted = if raw_w <= rect_w + 0.5 {
+            initial
+        } else {
+            paint::layout_label(engine, &self.view.label, &title_style, rect_w, HEADER)
+        };
+        self.header_title_layout =
+            fitted.map(|layout| (self.view.label.clone(), width_key, layout, title_w));
+    }
+
+    fn prepare_history_layouts<T: TextEngine<Layout = L>>(&mut self, engine: &T) {
+        if self.history_layouts.len() == self.history_items.len() {
+            return;
+        }
+        let row_w = WIDTH - PAD_X * 2.0;
+        let title_style = paint::label_style(13.0, 600);
+        let time_style = paint::label_style(11.0, 400);
+        let preview_style = paint::label_style(12.0, 400);
+        self.history_layouts = self
+            .history_items
+            .iter()
+            .map(|item| {
+                let raw_time = engine.layout(&item.time_label, &time_style, 100.0, 22.0);
+                let time_w = raw_time
+                    .as_ref()
+                    .map(|l| engine.metrics(l).width)
+                    .unwrap_or(44.0)
+                    .min(96.0);
+                let time_left = row_w - 10.0 - time_w;
+                let title_w = ((time_left - 8.0).max(40.0) - 10.0).max(0.0);
+                let time_box_w = (row_w - 10.0 - time_left).max(0.0);
+                let time = if raw_time
+                    .as_ref()
+                    .is_some_and(|l| engine.metrics(l).width <= time_box_w + 0.5)
+                {
+                    raw_time
+                } else {
+                    paint::layout_label(engine, &item.time_label, &time_style, time_box_w, 22.0)
+                };
+                let title = paint::layout_label(engine, &item.title, &title_style, title_w, 22.0);
+                let preview = paint::layout_label(
+                    engine,
+                    &item.preview,
+                    &preview_style,
+                    (row_w - 20.0).max(0.0),
+                    (HISTORY_ROW_H - 36.0).max(0.0),
+                );
+                HistoryItemLayout {
+                    time_w,
+                    time,
+                    title,
+                    preview,
+                }
+            })
+            .collect();
+    }
+
+    /// 窗口最终隐藏后释放重量级文本布局、富文本段落与历史列表，避免隐藏态长期占用 DirectWrite/CoreText 内存。
+    fn release_hidden_resources(&mut self) {
+        self.visible = false;
+        self.exiting = false;
+        self.capsule = None;
+        self.capsule_outgoing = None;
+        self.capsule_wrap_layout = None;
+        self.capsule_fresh = None;
+        self.flight = None;
+        self.view = AnswerView::default();
+        self.last_text_len = 0;
+        self.rich = RichText::default();
+        self.earlier_rich = Vec::new();
+        self.content = Content::default();
+        self.history_open = false;
+        self.history_loading = false;
+        self.history_items = Vec::new();
+        self.history_layouts = Vec::new();
+        self.header_title_layout = None;
+        self.field.clear_layout();
+        self.copied = false;
+        self.copied_at = None;
+    }
+
     /// 按当前快照重排正文与输入区，更新目标窗口高度；返回目标矩形是否变了。
     fn relayout<T: TextEngine<Layout = L>>(&mut self, engine: &T, fade_now: Option<Instant>) -> bool {
         let before = self.bounds();
         if self.history_open {
+            self.prepare_history_layouts(engine);
             let content_h = self.history_content_height();
             self.height = (HEADER + content_h).clamp(HISTORY_MIN_HEIGHT, HISTORY_MAX_HEIGHT);
             self.display_height = self.height;
@@ -1131,6 +1266,8 @@ impl<L: Clone> Answer<L> {
                 .set_extent(content_h, self.body.height(), false);
             return before != self.bounds();
         }
+        self.history_layouts.clear();
+        self.prepare_header_title_layout(engine);
 
         let prev_answer_top = self.content.answer_top;
         let inner = WIDTH - PAD_X * 2.0;
@@ -1185,6 +1322,16 @@ impl<L: Clone> Answer<L> {
             if self.show_steps_expanded() {
                 content.steps_top = Some(y);
                 content.steps_count = self.view.steps.len();
+                let step_style = paint::label_style(CAPTION_SIZE, 400);
+                let step_w = (inner - 20.0).max(0.0);
+                content.step_layouts = self
+                    .view
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        paint::layout_label(engine, &step.label, &step_style, step_w, STEP_ROW)
+                    })
+                    .collect();
                 y += self.view.steps.len() as f32 * STEP_ROW + 6.0;
             }
         }
@@ -1262,7 +1409,8 @@ impl<L: Clone> Answer<L> {
 
             // 右侧紧凑展示来源域名芯片（最多 3 个）。
             let mut cx_right = inner;
-            let mut placed: Vec<(ContentRect, String, String)> = Vec::new();
+            let mut placed: Vec<(ContentRect, String, Option<L>, String)> = Vec::new();
+            let chip_style = paint::label_style(11.0, 400);
             for cite in self.view.citations.iter().take(MAX_CITATIONS).rev() {
                 let host = if cite.host.is_empty() {
                     cite.title.as_str()
@@ -1270,15 +1418,25 @@ impl<L: Clone> Answer<L> {
                     cite.host.as_str()
                 };
                 let chip_text: String = host.chars().take(20).collect();
-                let chip_w = engine
-                    .layout(&chip_text, &paint::label_style(11.0, 400), 140.0, 22.0)
-                    .map(|l| engine.metrics(&l).width + 14.0)
+                let measured_layout = engine.layout(&chip_text, &chip_style, 140.0, 22.0);
+                let text_w = measured_layout.as_ref().map(|l| engine.metrics(l).width);
+                let chip_w = text_w
+                    .map(|w| w + 14.0)
                     .unwrap_or(68.0)
                     .clamp(48.0, 148.0);
                 if cx_right - chip_w < x {
                     break;
                 }
                 let chip_rect = Rect::new(cx_right - chip_w, y + 3.0, cx_right, y + BUTTON - 3.0);
+                let inner_w = (chip_rect.width() - 14.0).max(0.0);
+                let inner_h = chip_rect.height();
+                let chip_layout = if text_w.is_some_and(|w| w <= inner_w + 0.5)
+                    && (inner_h - 22.0).abs() < 0.01
+                {
+                    measured_layout
+                } else {
+                    paint::layout_label(engine, &chip_text, &chip_style, inner_w, inner_h)
+                };
                 cx_right -= chip_w + 5.0;
                 placed.push((
                     ContentRect {
@@ -1286,6 +1444,7 @@ impl<L: Clone> Answer<L> {
                         shown: true,
                     },
                     chip_text,
+                    chip_layout,
                     cite.url.clone(),
                 ));
             }
@@ -1329,6 +1488,16 @@ impl<L: Clone> Answer<L> {
         // 先同步最新窗口高度与正文视口，再更新滚动范围，避免流式增高期间用旧视口高度算错滚动位置导致跳动。
         self.display_height = self.height;
         self.sync_rects_for_height(self.display_height);
+        if self.voice.is_none() && self.view.can_follow_up && self.field.is_empty() {
+            let placeholder = self.placeholder();
+            self.field.prepare_placeholder(
+                engine,
+                &placeholder,
+                &style(SMALL_SIZE, SMALL_LINE, 400),
+                self.field_text.width(),
+                self.field_text.height(),
+            );
+        }
         let stick = self.view.streaming && self.follow_bottom;
         let top_delta = self.content.answer_top - prev_answer_top;
         let anchor_shift = !stick && self.scroll.offset() > 0.5 && top_delta.abs() > 0.5;
@@ -1412,7 +1581,7 @@ impl<L: Clone> Answer<L> {
         }
         if (ID_CITATION_BASE..ID_CITATION_BASE + MAX_CITATIONS as u16).contains(&id) {
             let idx = (id - ID_CITATION_BASE) as usize;
-            if let Some((_, _, url)) = self.content.citations.get(idx) {
+            if let Some((_, _, _, url)) = self.content.citations.get(idx) {
                 ops.push(WindowOp::Action(AnswerAction::OpenLink(url.clone())));
             }
             return;
@@ -1674,13 +1843,19 @@ impl<L: Clone> Answer<L> {
                     StepState::Done => palette.subtle,
                     StepState::Pending => palette.faint,
                 };
-                paint::label(
-                    canvas,
-                    &step.label,
-                    &paint::label_style(CAPTION_SIZE, 400),
-                    Rect::new(row_rect.left + 20.0, row_rect.top, row_rect.right, row_rect.bottom),
-                    self.color(text_color, dim),
-                );
+                let step_rect =
+                    Rect::new(row_rect.left + 20.0, row_rect.top, row_rect.right, row_rect.bottom);
+                if let Some(Some(layout)) = content.step_layouts.get(idx) {
+                    paint::draw_label_layout(canvas, layout, step_rect, self.color(text_color, dim));
+                } else {
+                    paint::label(
+                        canvas,
+                        &step.label,
+                        &paint::label_style(CAPTION_SIZE, 400),
+                        step_rect,
+                        self.color(text_color, dim),
+                    );
+                }
             }
         }
 
@@ -1798,7 +1973,7 @@ impl<L: Clone> Answer<L> {
                 dim,
             );
         }
-        for (idx, (chip, host, _)) in content.citations.iter().enumerate() {
+        for (idx, (chip, host, chip_layout, _)) in content.citations.iter().enumerate() {
             let chip_id = ID_CITATION_BASE + idx as u16;
             let r = at(chip.rect);
             let hovered = self.hover == Some(chip_id);
@@ -1814,13 +1989,20 @@ impl<L: Clone> Answer<L> {
                     } * dim,
                 ),
             );
-            paint::label(
-                canvas,
-                host,
-                &paint::label_style(11.0, 400),
-                Rect::new(r.left + 7.0, r.top, r.right - 7.0, r.bottom),
-                self.color(if hovered { palette.accent_text } else { palette.subtle }, dim),
-            );
+            let label_rect = Rect::new(r.left + 7.0, r.top, r.right - 7.0, r.bottom);
+            let label_color =
+                self.color(if hovered { palette.accent_text } else { palette.subtle }, dim);
+            if let Some(layout) = chip_layout {
+                paint::draw_label_layout(canvas, layout, label_rect, label_color);
+            } else {
+                paint::label(
+                    canvas,
+                    host,
+                    &paint::label_style(11.0, 400),
+                    label_rect,
+                    label_color,
+                );
+            }
         }
 
         canvas.restore();
@@ -1828,7 +2010,10 @@ impl<L: Clone> Answer<L> {
             .draw(canvas, self.body, self.color(palette.border, palette.border_alpha * opacity));
     }
 
-    fn draw_history<C: Canvas>(&self, canvas: &mut C, opacity: f32) {
+    fn draw_history<C: Canvas>(&self, canvas: &mut C, opacity: f32)
+    where
+        C::Text: TextEngine<Layout = L>,
+    {
         let palette = self.palette();
         let origin = Point::new(PAD_X, self.body.top - self.history_scroll.display_offset());
         canvas.save();
@@ -1881,34 +2066,44 @@ impl<L: Clone> Answer<L> {
                         ),
                     );
                 }
-                let time_w = canvas
-                    .text()
-                    .layout(&item.time_label, &time_style, 100.0, 22.0)
-                    .map(|l| canvas.text().metrics(&l).width)
-                    .unwrap_or(44.0)
-                    .min(96.0);
+                let cached = self.history_layouts.get(idx);
+                let time_w = cached.map(|c| c.time_w).unwrap_or_else(|| {
+                    canvas
+                        .text()
+                        .layout(&item.time_label, &time_style, 100.0, 22.0)
+                        .map(|l| canvas.text().metrics(&l).width)
+                        .unwrap_or(44.0)
+                        .min(96.0)
+                });
                 let time_left = rect.right - 10.0 - time_w;
-                paint::label(
-                    canvas,
-                    &item.title,
-                    &title_style,
-                    Rect::new(rect.left + 10.0, rect.top + 6.0, (time_left - 8.0).max(rect.left + 40.0), rect.top + 28.0),
-                    self.color(palette.fg, 0.94 * opacity),
+                let title_rect = Rect::new(
+                    rect.left + 10.0,
+                    rect.top + 6.0,
+                    (time_left - 8.0).max(rect.left + 40.0),
+                    rect.top + 28.0,
                 );
-                paint::label(
-                    canvas,
-                    &item.time_label,
-                    &time_style,
-                    Rect::new(time_left, rect.top + 6.0, rect.right - 10.0, rect.top + 28.0),
-                    self.color(palette.faint, 0.95 * opacity),
-                );
-                paint::label(
-                    canvas,
-                    &item.preview,
-                    &preview_style,
-                    Rect::new(rect.left + 10.0, rect.top + 29.0, rect.right - 10.0, rect.bottom - 7.0),
-                    self.color(if hovered { palette.muted } else { palette.subtle }, 0.92 * opacity),
-                );
+                let time_rect = Rect::new(time_left, rect.top + 6.0, rect.right - 10.0, rect.top + 28.0);
+                let preview_rect =
+                    Rect::new(rect.left + 10.0, rect.top + 29.0, rect.right - 10.0, rect.bottom - 7.0);
+                let title_color = self.color(palette.fg, 0.94 * opacity);
+                let time_color = self.color(palette.faint, 0.95 * opacity);
+                let preview_color =
+                    self.color(if hovered { palette.muted } else { palette.subtle }, 0.92 * opacity);
+                if let Some(layout) = cached.and_then(|c| c.title.as_ref()) {
+                    paint::draw_label_layout(canvas, layout, title_rect, title_color);
+                } else {
+                    paint::label(canvas, &item.title, &title_style, title_rect, title_color);
+                }
+                if let Some(layout) = cached.and_then(|c| c.time.as_ref()) {
+                    paint::draw_label_layout(canvas, layout, time_rect, time_color);
+                } else {
+                    paint::label(canvas, &item.time_label, &time_style, time_rect, time_color);
+                }
+                if let Some(layout) = cached.and_then(|c| c.preview.as_ref()) {
+                    paint::draw_label_layout(canvas, layout, preview_rect, preview_color);
+                } else {
+                    paint::label(canvas, &item.preview, &preview_style, preview_rect, preview_color);
+                }
             }
         }
 
@@ -2132,10 +2327,10 @@ impl<L: Clone> Answer<L> {
             return;
         };
         let style = paint::label_style(11.0, 400);
-        let tw = canvas
-            .text()
-            .layout(text, &style, 260.0, 22.0)
-            .map(|l| canvas.text().metrics(&l).width + 14.0)
+        let layout = canvas.text().layout(text, &style, 260.0, 22.0);
+        let tw = layout
+            .as_ref()
+            .map(|l| canvas.text().metrics(l).width + 14.0)
             .unwrap_or(72.0);
         let th = 22.0;
         let x = (center(anchor).x - tw * 0.5).clamp(8.0, WIDTH - tw - 8.0);
@@ -2152,13 +2347,12 @@ impl<L: Clone> Answer<L> {
             Color::new(1.0, 1.0, 1.0, 0.12),
             Stroke::plain(1.0),
         );
-        paint::label(
-            canvas,
-            text,
-            &style,
-            Rect::new(box_rect.left + 7.0, box_rect.top, box_rect.right - 7.0, box_rect.bottom),
-            Color::new(0.96, 0.97, 0.99, 0.96),
-        );
+        let text_rect =
+            Rect::new(box_rect.left + 7.0, box_rect.top, box_rect.right - 7.0, box_rect.bottom);
+        let text_color = Color::new(0.96, 0.97, 0.99, 0.96);
+        if let Some(layout) = layout {
+            paint::draw_label_layout(canvas, &layout, text_rect, text_color);
+        }
     }
 
     fn draw_capsule<C: Canvas>(&self, canvas: &mut C, phase: CapsulePhase, text: &str, now: Instant)
@@ -2547,56 +2741,38 @@ impl<L: Clone> Answer<L> {
             canvas.fill_circle(dot_pos, 3.5, dot_color);
 
             let (history, fold, pin, close) = header_buttons(self.view.can_fold);
-            let right_edge = history
-                .or(fold)
-                .map(|r| r.left - 8.0)
-                .unwrap_or(pin.left - 8.0);
-            let title_style = paint::label_style(13.5, 600);
-            let badge_reserve = if self.view.has_screen
-                && self.view.vision_supported
-                && self.view.has_web
-                && self.view.web_supported
-            {
-                42.0
-            } else if (self.view.has_screen && self.view.vision_supported)
-                || (self.view.has_web && self.view.web_supported)
-            {
-                24.0
-            } else {
-                4.0
-            };
             let title_left = PAD_X + 14.0;
-            let title_max_w = (right_edge - title_left - badge_reserve).max(60.0);
-            let title_layout = canvas
-                .text()
-                .layout(&self.view.label, &title_style, title_max_w, HEADER);
-            let raw_w = title_layout
+            let title_max_w = self.header_title_max_w();
+            let width_key = (title_max_w * 10.0).round() as i32;
+            let title_color = self.color(palette.fg, 0.94 * opacity);
+            let title_w = if let Some((_, _, layout, title_w)) = self
+                .header_title_layout
                 .as_ref()
-                .map(|l| canvas.text().metrics(l).width)
-                .unwrap_or(48.0);
-            let title_w = raw_w.min(title_max_w);
-            let title_rect = Rect::new(title_left, 0.0, title_left + title_w + 4.0, HEADER);
-            if raw_w <= title_rect.width() + 0.5 {
-                if let Some(layout) = &title_layout {
-                    canvas.save();
-                    canvas.clip_rect(title_rect);
-                    canvas.draw_text(
-                        layout,
-                        Point::new(title_rect.left, title_rect.top),
-                        self.color(palette.fg, 0.94 * opacity),
-                        None,
-                    );
-                    canvas.restore();
-                }
+                .filter(|(label, w, _, _)| label == &self.view.label && *w == width_key)
+            {
+                let rect = Rect::new(title_left, 0.0, title_left + *title_w + 4.0, HEADER);
+                paint::draw_label_layout(canvas, layout, rect, title_color);
+                *title_w
             } else {
-                paint::label(
-                    canvas,
-                    &self.view.label,
-                    &title_style,
-                    title_rect,
-                    self.color(palette.fg, 0.94 * opacity),
-                );
-            }
+                let title_style = paint::label_style(13.5, 600);
+                let title_layout = canvas
+                    .text()
+                    .layout(&self.view.label, &title_style, title_max_w, HEADER);
+                let raw_w = title_layout
+                    .as_ref()
+                    .map(|l| canvas.text().metrics(l).width)
+                    .unwrap_or(48.0);
+                let title_w = raw_w.min(title_max_w);
+                let rect = Rect::new(title_left, 0.0, title_left + title_w + 4.0, HEADER);
+                if raw_w <= rect.width() + 0.5 {
+                    if let Some(layout) = &title_layout {
+                        paint::draw_label_layout(canvas, layout, rect, title_color);
+                    }
+                } else {
+                    paint::label(canvas, &self.view.label, &title_style, rect, title_color);
+                }
+                title_w
+            };
 
             let mut badge_x = title_left + title_w + 8.0;
             if self.view.has_screen && self.view.vision_supported {
@@ -2953,6 +3129,7 @@ where
             }
             Command::SetHistory(items) => {
                 self.history_items = items;
+                self.history_layouts.clear();
                 self.history_loading = false;
             }
             Command::Voice {
@@ -3048,10 +3225,7 @@ where
                 return if self.transition.hide() {
                     vec![WindowOp::SetInteractive(false), WindowOp::Redraw]
                 } else {
-                    self.visible = false;
-                    self.exiting = false;
-                    self.capsule = None;
-                    self.capsule_outgoing = None;
+                    self.release_hidden_resources();
                     vec![WindowOp::Hide]
                 };
             }
@@ -3343,9 +3517,7 @@ where
                 let was_fold = flight.is_fold();
                 self.flight = None;
                 if was_fold {
-                    self.visible = false;
-                    self.exiting = false;
-                    self.capsule = None;
+                    self.release_hidden_resources();
                     self.transition = Transition::new(false);
                     extra_ops.push(WindowOp::Action(AnswerAction::FoldLanded));
                     extra_ops.push(WindowOp::Hide);
@@ -3371,10 +3543,7 @@ where
         }
         let mut ops = extra_ops;
         if finished && self.transition.is_fully_hidden() && !self.is_folding_to_dock() {
-            self.visible = false;
-            self.exiting = false;
-            self.capsule = None;
-            self.capsule_outgoing = None;
+            self.release_hidden_resources();
             ops.push(WindowOp::Hide);
             return ops;
         }
@@ -3382,9 +3551,6 @@ where
         ops
     }
     fn wants_frames(&self, now: Instant) -> bool {
-        let copied_active = self.copied_at.is_some_and(|at| {
-            now.saturating_duration_since(at) < Duration::from_millis(COPIED_FEEDBACK_MS)
-        });
         let height_animating =
             self.capsule.is_none() && !self.is_folding_to_dock() && (self.display_height - self.height).abs() > 0.5;
         let capsule_animating = self.capsule_t < 0.999
@@ -3401,8 +3567,12 @@ where
                     || scroll_animating
                     || text_fading
                     || self.view.streaming
-                    || copied_active
                     || height_animating))
+    }
+    fn next_wakeup(&self, _: Instant) -> Option<Instant> {
+        self.visible
+            .then(|| self.copied_at.map(|at| at + Duration::from_millis(COPIED_FEEDBACK_MS)))
+            .flatten()
     }
     fn is_static_transition(&self) -> bool {
         if self.flight.is_some() || self.capsule.is_some() {
@@ -3633,7 +3803,7 @@ where
                 map.push(id, rect, HitKind::Button);
             }
         }
-        for (idx, (chip, _, _)) in content.citations.iter().enumerate() {
+        for (idx, (chip, _, _, _)) in content.citations.iter().enumerate() {
             if let Some(rect) = self.on_screen(*chip) {
                 map.push(ID_CITATION_BASE + idx as u16, rect, HitKind::Button);
             }

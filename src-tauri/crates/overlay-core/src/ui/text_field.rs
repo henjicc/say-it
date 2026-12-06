@@ -37,6 +37,7 @@ pub struct TextField<L> {
     compose: Option<(String, u32)>,
     max_length: usize,
     layout: Option<(L, String, f32)>,
+    placeholder_layout: Option<(L, String, f32)>,
     scroll: f32,
 }
 
@@ -49,7 +50,33 @@ impl<L: Clone> TextField<L> {
             compose: None,
             max_length,
             layout: None,
+            placeholder_layout: None,
             scroll: 0.0,
+        }
+    }
+    pub fn clear_layout(&mut self) {
+        self.layout = None;
+        self.placeholder_layout = None;
+    }
+    pub fn prepare_placeholder<T: TextEngine<Layout = L>>(
+        &mut self,
+        engine: &T,
+        placeholder: &str,
+        style: &TextStyle<'_>,
+        width: f32,
+        height: f32,
+    ) {
+        if !self.is_empty() || placeholder.is_empty() {
+            return;
+        }
+        let reuse = self
+            .placeholder_layout
+            .as_ref()
+            .is_some_and(|(_, text, w)| text == placeholder && (w - width).abs() < 0.01);
+        if !reuse {
+            self.placeholder_layout = engine
+                .layout(placeholder, style, width, height)
+                .map(|layout| (layout, placeholder.to_owned(), width));
         }
     }
     pub fn text(&self) -> &str {
@@ -303,7 +330,18 @@ impl<L: Clone> TextField<L> {
         canvas.clip_rect(rect);
         let origin = Point::new(rect.left, rect.top - self.scroll);
         if self.is_empty() {
-            if let Some(layout) = canvas
+            if let Some((layout, _, _)) = self
+                .placeholder_layout
+                .as_ref()
+                .filter(|(_, text, w)| text == placeholder && (w - rect.width()).abs() < 0.01)
+            {
+                canvas.draw_text(
+                    layout,
+                    Point::new(rect.left, rect.top),
+                    colors.placeholder,
+                    None,
+                );
+            } else if let Some(layout) = canvas
                 .text()
                 .layout(placeholder, style, rect.width(), rect.height())
             {

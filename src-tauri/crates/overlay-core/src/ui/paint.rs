@@ -94,6 +94,44 @@ pub fn label_style(size: f32, weight: u16) -> TextStyle<'static> {
     }
 }
 
+/// 按与 `label` 完全一致的规则生成单行文字排版（超出宽度时自动二分截断并追加 `…`），
+/// 供模型跨帧缓存，避免动画与平滑滚动每帧重复排版。
+pub fn layout_label<T: TextEngine>(
+    engine: &T,
+    text: &str,
+    style: &TextStyle<'_>,
+    width: f32,
+    height: f32,
+) -> Option<T::Layout> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let mut layout = engine.layout(text, style, width, height)?;
+    if !style.wrap && engine.metrics(&layout).width > width + 0.5 {
+        let rect = Rect::new(0.0, 0.0, width, height);
+        if let Some(fitted) = fit_single_line_ellipsis(engine, text, style, rect) {
+            layout = fitted;
+        }
+    }
+    Some(layout)
+}
+
+/// 绘制由 `layout_label` 预排版好的文字布局，并做矩形裁剪兜底。
+pub fn draw_label_layout<C: Canvas>(
+    canvas: &mut C,
+    layout: &<C::Text as TextEngine>::Layout,
+    rect: Rect,
+    color: Color,
+) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    canvas.save();
+    canvas.clip_rect(rect);
+    canvas.draw_text(layout, Point::new(rect.left, rect.top), color, None);
+    canvas.restore();
+}
+
 /// 在 rect 内画一行文字。单行不换行模式（`!style.wrap`）超出宽度时自动按字宽截断并追加 `…`，
 /// 同时用 `clip_rect(rect)` 硬边界兜底，确保任何字形或高 DPI 缩放都不会溢出矩形或压盖相邻按钮。
 pub fn label<C: Canvas>(
@@ -103,24 +141,10 @@ pub fn label<C: Canvas>(
     rect: Rect,
     color: Color,
 ) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
-    let Some(mut layout) = canvas
-        .text()
-        .layout(text, style, rect.width(), rect.height())
-    else {
+    let Some(layout) = layout_label(canvas.text(), text, style, rect.width(), rect.height()) else {
         return;
     };
-    if !style.wrap && canvas.text().metrics(&layout).width > rect.width() + 0.5 {
-        if let Some(fitted) = fit_single_line_ellipsis(canvas.text(), text, style, rect) {
-            layout = fitted;
-        }
-    }
-    canvas.save();
-    canvas.clip_rect(rect);
-    canvas.draw_text(&layout, Point::new(rect.left, rect.top), color, None);
-    canvas.restore();
+    draw_label_layout(canvas, &layout, rect, color);
 }
 
 fn fit_single_line_ellipsis<T: TextEngine>(

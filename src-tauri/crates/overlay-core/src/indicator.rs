@@ -328,12 +328,15 @@ impl<L> Indicator<L> {
     }
     fn clear_content(&mut self) {
         self.state = None;
-        self.text.clear();
+        self.text = String::new();
         self.text_layout = None;
         self.text_utf16_len = 0;
         self.preview_utf16_start = None;
         self.fresh_utf16_start = None;
-        self.seen_text.clear();
+        self.seen_text = String::new();
+        self.notice_text = String::new();
+        self.notice_layout = None;
+        self.skip_hint_layout = None;
         self.reset_text_geometry();
         self.text_alpha.snap(0.0);
         self.reset_wave();
@@ -765,13 +768,16 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
         ops.push(WindowOp::Redraw);
         ops
     }
-    /// 录音波形与处理中扫描持续动画；其余状态只在弹簧、淡入、倒计时或入退场未完成时要帧。
+    /// 录音波形与处理中扫描持续动画；其余状态只在弹簧、淡入或入退场未完成时要帧。
+    /// 通知静止倒计时交给 `next_wakeup` 一次性唤醒，不在等待期间 60~120fps 空转。
     fn wants_frames(&self, _: Instant) -> bool {
         self.transition.is_animating()
             || self.state.is_some_and(IndicatorState::is_pill)
             || self.fresh_started.is_some()
-            || self.notice_deadline.is_some()
             || (self.state.is_some() && !self.springs_settled())
+    }
+    fn next_wakeup(&self, _: Instant) -> Option<Instant> {
+        self.notice_deadline
     }
     /// 通知/兜底状态且弹簧与文字淡入都落定时，入退场仅改窗口位移与整窗透明度，宿主可直接零重绘合成。
     fn is_static_transition(&self) -> bool {

@@ -131,6 +131,7 @@ async fn run(app: AppHandle) -> Result<(), String> {
         let result = tauri::async_runtime::spawn_blocking(move || {
             if eligible(&target.state::<RuntimeState>()) {
                 let started = Instant::now();
+                crate::desktop::native_win::host::trim_idle();
                 reclaim_heap()?;
                 #[cfg(feature = "performance-acceptance")]
                 COMPLETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
