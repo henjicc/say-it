@@ -3,7 +3,7 @@
     "apiVersion": 5,
     "id": "official.llama-polish-1.7b",
     "name": "SayIt-Polish 1.7B（轻量）",
-    "version": "2.1.0",
+    "version": "2.2.0",
     "provider": {
       "id": "local-polish-1.7b",
       "displayName": "本地 SayIt-Polish 1.7B",
@@ -25,11 +25,11 @@
       "engine": "llama-cpp",
       "files": [
         {
-          "path": "SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf",
-          "sha256": "dd7d753715d37181649832effa392e48a9387bdebd897942a96e1c46dc067e62",
+          "path": "SayIt-Polish-v2.2-1.7B-Q5_K_M.gguf",
+          "sha256": "ecca85ae428abf7f386ecfbcb949b2991214b425e087822407a8f35e870c86bf",
           "sizeBytes": 1257880064,
           "download": {
-            "url": "https://modelscope.cn/models/henjicc/SayIt-Polish-v2.1-preview/resolve/master/SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf"
+            "url": "https://modelscope.cn/models/henjicc/SayIt-Polish-v2.2/resolve/master/SayIt-Polish-v2.2-1.7B-Q5_K_M.gguf"
           }
         },
         {
@@ -37,12 +37,12 @@
           "sha256": "50cbab8a892c5f2993b8c7351a99182507472def3b1374558308605d99b86b32",
           "sizeBytes": 11343,
           "download": {
-            "url": "https://modelscope.cn/models/henjicc/SayIt-Polish-v2.1-preview/resolve/master/LICENSE-Qwen3.txt"
+            "url": "https://modelscope.cn/models/henjicc/SayIt-Polish-v2.2/resolve/master/LICENSE-Qwen3.txt"
           }
         }
       ],
       "params": {
-        "model": "SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf",
+        "model": "SayIt-Polish-v2.2-1.7B-Q5_K_M.gguf",
         "intentTags": true,
         "adaptiveThink": true,
         "multiTask": true
@@ -50,7 +50,7 @@
     }
   },
   "sources": {
-    "SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf": "files/polish-1.7b/SayIt-Polish-v2.1-1.7B-Q5_K_M.gguf",
+    "SayIt-Polish-v2.2-1.7B-Q5_K_M.gguf": "files/polish-1.7b/SayIt-Polish-v2.2-1.7B-Q5_K_M.gguf",
     "LICENSE-Qwen3.txt": "files/polish-1.7b/LICENSE-Qwen3.txt"
   }
 }
