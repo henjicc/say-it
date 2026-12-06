@@ -18,17 +18,22 @@ export function useMicLevel(deviceName: string, options?: { processed?: boolean 
     let cancelled = false;
     let timer = 0;
     let ownsMic = false;
+    let lastStartAttempt = 0;
     const tick = async () => {
-      try {
-        await cmd(CMD.startBackendMic, { deviceName: deviceName || undefined });
-        ownsMic = true;
-        if (!cancelled) setStartError("");
-      } catch (error) {
-        if (!cancelled) setStartError(String(error));
-      }
-      if (cancelled) {
-        if (ownsMic) cmdSilent(CMD.releaseBackendMic);
-        return;
+      const now = performance.now();
+      if (!ownsMic && (lastStartAttempt === 0 || now - lastStartAttempt >= 500)) {
+        lastStartAttempt = now;
+        try {
+          await cmd(CMD.startBackendMic, { deviceName: deviceName || undefined });
+          ownsMic = true;
+          if (!cancelled) setStartError("");
+        } catch (error) {
+          if (!cancelled) setStartError(String(error));
+        }
+        if (cancelled) {
+          if (ownsMic) cmdSilent(CMD.releaseBackendMic);
+          return;
+        }
       }
       const value = await cmd<number>(
         CMD.getBackendMicLevel,

@@ -3,11 +3,13 @@ use ocr_rs::{DetOptions, MemoryMode, OcrEngine, OcrEngineConfig};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 use super::{normalize_text, NormalizedRegion, OcrTextBlock};
 static MODEL_ROOT: OnceLock<PathBuf> = OnceLock::new();
+type VerifiedStamp = (PathBuf, [(u64, Option<SystemTime>); 3]);
+static VERIFIED_MODELS: OnceLock<Mutex<Option<VerifiedStamp>>> = OnceLock::new();
 const MODEL_FILES: &[(&str, u64, &str)] = &[
     (
         "PP-OCRv6_tiny_det.mnn",
@@ -53,7 +55,30 @@ fn select_model_root(configured: Option<&Path>, test_fallback: bool) -> Result<P
     Err("内置 PP-OCR 资源目录尚未初始化".into())
 }
 
+fn current_model_stamp(root: &Path) -> Option<VerifiedStamp> {
+    let mut stamps = [(0u64, None); 3];
+    for (idx, &(name, size, _)) in MODEL_FILES.iter().enumerate() {
+        let meta = std::fs::metadata(root.join(name)).ok()?;
+        if meta.len() != size {
+            return None;
+        }
+        stamps[idx] = (meta.len(), meta.modified().ok());
+    }
+    Some((root.to_path_buf(), stamps))
+}
+
 fn verify_models(root: &Path) -> Result<(), String> {
+    let stamp = current_model_stamp(root);
+    if let Some(ref current) = stamp {
+        if VERIFIED_MODELS
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .is_some_and(|cached| cached.as_ref() == Some(current))
+        {
+            return Ok(());
+        }
+    }
     for &(name, size, sha256) in MODEL_FILES {
         let path = root.join(name);
         let bytes = std::fs::read(&path).map_err(|error| {
@@ -67,6 +92,11 @@ fn verify_models(root: &Path) -> Result<(), String> {
                 "内置 PP-OCR 文件完整性校验失败：{}；请重新安装应用",
                 path.display()
             ));
+        }
+    }
+    if let Some(current) = stamp {
+        if let Ok(mut cached) = VERIFIED_MODELS.get_or_init(|| Mutex::new(None)).lock() {
+            *cached = Some(current);
         }
     }
     Ok(())

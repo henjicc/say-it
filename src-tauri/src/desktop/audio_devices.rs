@@ -49,6 +49,16 @@ pub(crate) fn list_audio_devices() -> Result<AudioDeviceList, String> {
     Ok(AudioDeviceList { inputs, outputs })
 }
 
+/// 仅枚举麦克风输入设备名称（供托盘菜单使用，跳过无关的播放输出设备枚举）。
+pub(crate) fn list_input_device_names() -> Result<Vec<String>, String> {
+    let host = cpal::default_host();
+    Ok(host
+        .input_devices()
+        .map_err(|e| format!("枚举麦克风设备失败: {e}"))?
+        .filter_map(|device| device.name().ok())
+        .collect())
+}
+
 /// 系统「隐私 → 麦克风」里关掉了整机或桌面应用的麦克风访问。关掉后设备照样列得出来，
 /// 录到的却全是静音。「允许应用访问」那个总开关在 Windows 10 上只管应用商店应用，不算在内。
 #[cfg(windows)]

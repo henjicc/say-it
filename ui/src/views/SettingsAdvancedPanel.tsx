@@ -255,6 +255,8 @@ function SubtitleLevelRow() {
     let cancelled = false;
     let timer = 0;
     let ownsSystemAudio = false;
+    let systemAudioStarted = false;
+    let lastStartAttempt = 0;
     const { kind, deviceName } = parseSubtitleSource(source);
     const tick = async () => {
       try {
@@ -262,12 +264,17 @@ function SubtitleLevelRow() {
           const value = await cmd<number>(CMD.getBackendMicLevel);
           if (!cancelled) setLevel(value || 0);
         } else {
-          const started = await cmd<{ reused?: boolean }>(CMD.startBackendSystemAudio, { deviceName });
-          if (cancelled) {
-            if (!started.reused) cmdSilent(CMD.releaseBackendSystemAudio);
-            return;
+          const now = performance.now();
+          if (!systemAudioStarted && (lastStartAttempt === 0 || now - lastStartAttempt >= 500)) {
+            lastStartAttempt = now;
+            const started = await cmd<{ reused?: boolean }>(CMD.startBackendSystemAudio, { deviceName });
+            if (cancelled) {
+              if (!started.reused) cmdSilent(CMD.releaseBackendSystemAudio);
+              return;
+            }
+            systemAudioStarted = true;
+            if (!started.reused) ownsSystemAudio = true;
           }
-          if (!started.reused) ownsSystemAudio = true;
           const value = await cmd<number>(CMD.getBackendSystemAudioLevel);
           if (!cancelled) setLevel(value || 0);
         }

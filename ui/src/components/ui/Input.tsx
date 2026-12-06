@@ -274,7 +274,7 @@ export function Select({
     const availableHeight = openUpward ? spaceAbove : spaceBelow;
     const maxHeight = Math.min(preferredHeight, availableHeight);
 
-    setPopoverLayout({
+    const nextLayout: SelectPopoverLayout = {
       right: window.innerWidth - rect.right,
       top: openUpward ? undefined : rect.bottom + triggerGap,
       bottom: openUpward ? window.innerHeight - rect.top + triggerGap : undefined,
@@ -282,17 +282,33 @@ export function Select({
       maxWidth: Math.max(rect.width, rect.right - viewportMargin),
       maxHeight,
       openUpward,
-    });
+    };
+    setPopoverLayout((prev) => (
+      prev
+      && prev.right === nextLayout.right
+      && prev.top === nextLayout.top
+      && prev.bottom === nextLayout.bottom
+      && prev.minWidth === nextLayout.minWidth
+      && prev.maxWidth === nextLayout.maxWidth
+      && prev.maxHeight === nextLayout.maxHeight
+      && prev.openUpward === nextLayout.openUpward
+        ? prev
+        : nextLayout
+    ));
   }, [searchable]);
 
   useEffect(() => {
     if (!open) return;
     measurePopover();
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && popoverRef.current?.contains(event.target)) return;
+      measurePopover();
+    };
     window.addEventListener("resize", measurePopover);
-    window.addEventListener("scroll", measurePopover, true);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       window.removeEventListener("resize", measurePopover);
-      window.removeEventListener("scroll", measurePopover, true);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [measurePopover, open]);
 

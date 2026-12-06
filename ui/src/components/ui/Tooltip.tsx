@@ -11,20 +11,25 @@ export function Tooltip({ content, children }: {
   const popup = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [open, setOpen] = useState(false);
+  const [armed, setArmed] = useState(false);
   const [rendered, setRendered] = useState(false);
   const [position, setPosition] = useState({ left: 0, top: 0 });
   // 用户已经在这个控件上按下（开始操作了），提示就别再冒出来挡住弹出的列表或输入框，直到指针离开。
   const interacting = useRef(false);
   const clearTimer = () => { clearTimeout(timer.current); };
-  const close = () => { clearTimer(); setOpen(false); };
+  const close = () => { clearTimer(); setArmed(false); setOpen(false); };
   const schedule = (element: HTMLElement) => {
     if (!content || interacting.current) return;
     setOpen(false);
+    setArmed(true);
     anchor.current = element;
     clearTimer();
     timer.current = setTimeout(() => {
       // 控件自己的下拉或弹层正开着时不显示。
-      if (element.matches('[aria-expanded="true"]') || element.querySelector('[aria-expanded="true"]')) return;
+      if (element.matches('[aria-expanded="true"]') || element.querySelector('[aria-expanded="true"]')) {
+        setArmed(false);
+        return;
+      }
       setRendered(true);
       setOpen(true);
     }, 500);
@@ -33,11 +38,16 @@ export function Tooltip({ content, children }: {
     interacting.current = false;
     clearTimer();
     if (anchor.current?.contains(document.activeElement)) return;
-    timer.current = setTimeout(() => setOpen(false), 120);
+    if (!open) {
+      setArmed(false);
+      return;
+    }
+    timer.current = setTimeout(() => { setArmed(false); setOpen(false); }, 120);
   };
 
   useEffect(() => () => clearTimeout(timer.current), []);
   useEffect(() => {
+    if (!open && !armed) return;
     const dismiss = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         // 第一次 Esc 只关提示，不连带关闭所在弹窗。
@@ -58,7 +68,7 @@ export function Tooltip({ content, children }: {
       window.removeEventListener("resize", close);
       window.removeEventListener("blur", close);
     };
-  }, [open]);
+  }, [open, armed]);
 
   useEffect(() => {
     if (!open) return;

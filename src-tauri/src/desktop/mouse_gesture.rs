@@ -316,6 +316,8 @@ enum MonitorEvent {
 
 static EVENT_SENDER: OnceLock<Sender<MonitorEvent>> = OnceLock::new();
 static MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
+static SHAKE_ENABLED: AtomicBool = AtomicBool::new(false);
+static SETTINGS_DIRTY: AtomicBool = AtomicBool::new(true);
 static BUTTON_DOWN: AtomicBool = AtomicBool::new(false);
 static MONITOR_STARTED_AT: OnceLock<Instant> = OnceLock::new();
 static LAST_SAMPLE_US: AtomicU64 = AtomicU64::new(0);
@@ -327,6 +329,7 @@ pub(crate) fn reset_detection() {
 }
 
 fn notify_monitor_changed() {
+    SETTINGS_DIRTY.store(true, Ordering::Release);
     if let Some(sender) = EVENT_SENDER.get() {
         let _ = sender.send(MonitorEvent::Changed);
     }
@@ -480,12 +483,15 @@ fn run_recognizer(app: tauri::AppHandle, receiver: Receiver<MonitorEvent>) {
             rapid_clicks.reset_all();
             reset_generation = requested_reset;
         }
-        settings = app
-            .state::<RuntimeState>()
-            .mouse_gesture
-            .lock()
-            .map(|settings| settings.clone())
-            .unwrap_or_default();
+        if SETTINGS_DIRTY.swap(false, Ordering::AcqRel) {
+            settings = app
+                .state::<RuntimeState>()
+                .mouse_gesture
+                .lock()
+                .map(|settings| settings.clone())
+                .unwrap_or_default();
+            SHAKE_ENABLED.store(settings.enabled, Ordering::Release);
+        }
         if !settings.monitoring_enabled() || !MONITOR_STARTED.load(Ordering::Acquire) {
             recognizer.reset_all();
             rapid_clicks.reset_all();
@@ -565,20 +571,26 @@ pub(crate) fn snapshot(state: &RuntimeState) -> Result<MouseGestureSnapshot, Str
     })
 }
 
-pub(crate) fn initialize(app: &tauri::AppHandle) -> Result<(), String> {
-    if EVENT_SENDER.get().is_none() {
+fn ensure_recognizer_started(app: &tauri::AppHandle) {
+    EVENT_SENDER.get_or_init(|| {
         let (sender, receiver) = channel();
-        let _ = EVENT_SENDER.set(sender);
         let worker_app = app.clone();
-        std::thread::spawn(move || run_recognizer(worker_app, receiver));
-    }
-    let monitoring = app
+        let _ = std::thread::Builder::new()
+            .name("mouse-gesture".into())
+            .spawn(move || run_recognizer(worker_app, receiver));
+        sender
+    });
+}
+
+pub(crate) fn initialize(app: &tauri::AppHandle) -> Result<(), String> {
+    let settings = app
         .state::<RuntimeState>()
         .mouse_gesture
         .lock()
         .map_err(|_| "鼠标手势配置锁失败".to_string())?
-        .monitoring_enabled();
-    if monitoring {
+        .clone();
+    SHAKE_ENABLED.store(settings.enabled, Ordering::Release);
+    if settings.monitoring_enabled() {
         set_monitor_enabled(app, true)?;
     }
     Ok(())
@@ -586,6 +598,9 @@ pub(crate) fn initialize(app: &tauri::AppHandle) -> Result<(), String> {
 
 fn set_monitor_enabled(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     BUTTON_DOWN.store(false, Ordering::Release);
+    if enabled {
+        ensure_recognizer_started(app);
+    }
     if enabled && !MONITOR_STARTED.swap(true, Ordering::AcqRel) {
         if let Err(error) = platform::start(send_pointer_sample) {
             MONITOR_STARTED.store(false, Ordering::Release);
@@ -657,6 +672,7 @@ pub(crate) fn set_mouse_gesture_settings(
             .map_err(|_| "鼠标手势配置锁失败".to_string())?;
         *settings = next;
     }
+    SHAKE_ENABLED.store(enabled, Ordering::Release);
     notify_monitor_changed();
     if let Err(error) = crate::persistence::save_persisted_state(&app, &state) {
         if let Ok(mut settings) = state.mouse_gesture.lock() {
@@ -834,6 +850,10 @@ mod platform {
             // 无法还原排队期间的按下/释放。连击边沿必须以当前原始输入包为准。
             match read_mouse_button_flags(lparam) {
                 Ok(Some(flags)) => {
+                    // 未开启晃动手势时，纯移动包（flags == 0）直接跳过 GetCursorPos 与跨线程投递。
+                    if flags == 0 && !SHAKE_ENABLED.load(Ordering::Relaxed) {
+                        return DefWindowProcW(window, message, wparam, lparam);
+                    }
                     let mut point = POINT::default();
                     let position = GetCursorPos(&mut point);
                     BUTTONS.with(|buttons| {

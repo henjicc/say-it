@@ -3,6 +3,9 @@
 //! 勾选状态、字幕运行状态和麦克风列表在指针移到托盘图标上时重新读取，再整份重建菜单；
 //! 枚举音频设备可能要几百毫秒，放在后台线程做，不卡事件循环。
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
@@ -44,8 +47,11 @@ fn smart_enabled(app: &AppHandle) -> bool {
 fn read_state(app: &AppHandle, list_microphones: bool) -> MenuState {
     let state = app.state::<RuntimeState>();
     let mic = dictation_pref(app, |prefs| prefs.get("micDeviceId").and_then(Value::as_str).unwrap_or("").to_string());
-    let inputs = match list_microphones.then(super::audio_devices::list_audio_devices).transpose() {
-        Ok(list) => list.map(|list| list.inputs.into_iter().map(|device| device.name).collect()).unwrap_or_default(),
+    let inputs = match list_microphones
+        .then(super::audio_devices::list_input_device_names)
+        .transpose()
+    {
+        Ok(list) => list.unwrap_or_default(),
         Err(error) => {
             crate::application::diagnostics::event("warn", "tray.listMicrophonesFailed", json!({ "error": error }));
             Vec::new()
@@ -97,19 +103,45 @@ pub(crate) fn initial_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     build(app, &read_state(app, false))
 }
 
-/// 重新读取状态并换上新菜单。
+static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_REFRESH_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const REFRESH_COOLDOWN: Duration = Duration::from_millis(1200);
+
+/// 重新读取状态并换上新菜单（合并并发触发并防抖，避免反复划过托盘图标并发枚举 WASAPI）。
 pub(crate) fn refresh(app: &AppHandle) {
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let state = read_state(&app, true);
-        let result = build(&app, &state).and_then(|menu| match app.tray_by_id(TRAY_ID) {
-            Some(tray) => tray.set_menu(Some(menu)),
-            None => Ok(()),
-        });
-        if let Err(error) = result {
-            eprintln!("[tray] 更新托盘菜单失败: {error}");
+    let last_lock = LAST_REFRESH_AT.get_or_init(|| Mutex::new(None));
+    if let Ok(last) = last_lock.lock() {
+        if last.is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN) {
+            return;
         }
-    });
+    }
+    if REFRESH_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    if std::thread::Builder::new()
+        .name("tray-refresh".into())
+        .spawn(move || {
+            let state = read_state(&app, true);
+            let result = build(&app, &state).and_then(|menu| match app.tray_by_id(TRAY_ID) {
+                Some(tray) => tray.set_menu(Some(menu)),
+                None => Ok(()),
+            });
+            if let Err(error) = result {
+                eprintln!("[tray] 更新托盘菜单失败: {error}");
+            }
+            if let Ok(mut last) = LAST_REFRESH_AT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+            {
+                *last = Some(Instant::now());
+            }
+            REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) fn handle(app: &AppHandle, id: &str) {

@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useRef, useState } from "react";
+import { memo, StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Copy, CornerDownLeft, Mic, Pin, RefreshCw, SendHorizontal, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
@@ -66,11 +66,13 @@ const EMPTY_ANSWER: Answer = {
   pinned: false,
 };
 
-function SafeMarkdown({ text }: { text: string }) {
+const REMARK_PLUGINS = [remarkGfm];
+
+const SafeMarkdown = memo(function SafeMarkdown({ text }: { text: string }) {
   return <div className="assistant-markdown text-sm leading-6 text-[var(--color-fg)]">
-    <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+    <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{text}</ReactMarkdown>
   </div>;
-}
+});
 
 function VoiceWave({ frame }: { frame: VoiceWaveform }) {
   const barsRef = useRef<Array<HTMLSpanElement | null>>([]);

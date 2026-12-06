@@ -167,8 +167,9 @@ mod output {
         failed: Arc<AtomicBool>,
     }
 
+    static SENDER: OnceLock<Option<Sender<Command>>> = OnceLock::new();
+
     fn sender() -> Option<&'static Sender<Command>> {
-        static SENDER: OnceLock<Option<Sender<Command>>> = OnceLock::new();
         SENDER
             .get_or_init(|| {
                 let (tx, rx) = channel();
@@ -189,6 +190,10 @@ mod output {
     }
 
     pub(super) fn configure(enabled: bool, hold: CueHold) {
+        // 未启用且输出线程尚未创建时不再空起常驻音频线程。
+        if !enabled && SENDER.get().is_none() {
+            return;
+        }
         send(Command::Configure(enabled, hold));
     }
 
@@ -227,8 +232,11 @@ mod output {
                     if !enabled || hold == CueHold::Off {
                         output = None;
                         close_at = None;
-                    } else {
+                    } else if hold == CueHold::Forever {
                         ensure_output(&mut output);
+                        close_at = None;
+                    } else if output.is_some() {
+                        // 按时长保持（CueHold::For）只在已播过或预热过输出流后维持，不在应用启动时白开 10 分钟静音流。
                         close_at = deadline(hold, Duration::ZERO);
                     }
                 }

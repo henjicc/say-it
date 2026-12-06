@@ -617,10 +617,14 @@ pub(crate) fn capture_window_screenshot_data_url(
     }
     let captured = screen_capture::capture_window(target.window_handle, None, Some(max_side))?;
     let mut png = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut png);
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
     captured
         .image
-        .write_to(&mut cursor, image::ImageFormat::Png)
+        .write_with_encoder(encoder)
         .map_err(|error| format!("编码窗口截图失败：{error}"))?;
     use base64::Engine;
     Ok(Some(format!(

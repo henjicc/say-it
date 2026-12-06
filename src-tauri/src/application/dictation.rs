@@ -1817,7 +1817,11 @@ fn spawn_raw_consumer(
                 inline_demo,
             )) = waveform_config
             {
-                let dsp = waveform_dsp.get_or_insert_with(|| StreamDsp::new(params, sample_rate));
+                let dsp = waveform_dsp.get_or_insert_with(|| {
+                    let mut meter_params = params;
+                    meter_params.denoise_enabled = false;
+                    StreamDsp::new(meter_params, sample_rate)
+                });
                 let processed = pcm16le_to_f32(&dsp.process(&samples));
                 if !processed.is_empty() {
                     // 波形经过自动增益，安静时底噪会被放大撑满；按原始电平相对底噪的高度压掉。

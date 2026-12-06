@@ -22,7 +22,10 @@ export function Meter({
       aria-valuenow={percent}
       className={cn("h-1.5 overflow-hidden rounded-full bg-[var(--color-surface-strong)]", className)}
     >
-      <span className="block h-full rounded-full bg-[var(--color-accent)] transition-[width] duration-75" style={{ width: `${percent}%` }} />
+      <span
+        className="block h-full w-full origin-left rounded-full bg-[var(--color-accent)] transition-transform duration-75"
+        style={{ transform: `scaleX(${percent / 100})` }}
+      />
     </div>
   );
 }

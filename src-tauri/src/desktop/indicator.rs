@@ -332,6 +332,9 @@ pub(crate) fn set_indicator_state(app: tauri::AppHandle, state: String) -> Resul
                 if let Some(window) = app.get_webview_window(DICTATION_INDICATOR_LABEL) {
                     let _ = window.emit("dictation-indicator-state", json!({ "state": state }));
                     let _ = window.set_ignore_cursor_events(true);
+                    #[cfg(windows)]
+                    let _ = window.destroy();
+                    #[cfg(not(windows))]
                     window
                         .hide()
                         .map_err(|error| format!("隐藏指示器窗口失败: {error}"))?;
@@ -352,6 +355,9 @@ fn set_indicator_state_webview(app: &tauri::AppHandle, state: &str) -> Result<()
         if let Some(window) = app.get_webview_window(DICTATION_INDICATOR_LABEL) {
             let _ = window.emit("dictation-indicator-state", json!({ "state": state }));
             let _ = window.set_ignore_cursor_events(true);
+            #[cfg(windows)]
+            let _ = window.destroy();
+            #[cfg(not(windows))]
             window
                 .hide()
                 .map_err(|error| format!("隐藏指示器窗口失败: {error}"))?;

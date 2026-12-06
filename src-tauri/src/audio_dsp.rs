@@ -395,7 +395,7 @@ pub fn process_offline(input: &[f32], in_rate: u32, params: &DspParams) -> Offli
 /// 内部维持降噪状态、动量响度计与平滑增益，跨多次 `process` 连续。
 pub struct StreamDsp {
     params: DspParams,
-    denoise: Box<DenoiseState<'static>>,
+    denoise: Option<Box<DenoiseState<'static>>>,
     eq: ShelfEq,
     meter: EbuR128,
     gain: f32,
@@ -639,9 +639,10 @@ impl StreamDsp {
         let peak_lin = db_to_lin(params.peak_limit_dbfs);
         let in_rate = if in_rate == 0 { RATE_48K } else { in_rate };
         let eq = ShelfEq::new(RATE_48K as f32, params.bass_gain_db, params.treble_gain_db);
+        let denoise = params.denoise_enabled.then(DenoiseState::new);
         Self {
             params,
-            denoise: DenoiseState::new(),
+            denoise,
             eq,
             meter,
             gain: 1.0,
@@ -784,12 +785,11 @@ impl StreamDsp {
     fn process_frame(&mut self, bytes: &mut Vec<u8>) {
         debug_assert_eq!(self.filled48, FRAME);
         if self.params.denoise_enabled {
+            let denoise = self.denoise.get_or_insert_with(DenoiseState::new);
             for j in 0..FRAME {
                 self.denoise_input[j] = self.buf48[j] * 32768.0;
             }
-            let vad = self
-                .denoise
-                .process_frame(&mut self.denoise_output, &self.denoise_input);
+            let vad = denoise.process_frame(&mut self.denoise_output, &self.denoise_input);
             let vadg = if self.params.vad_gate > 0.0 && vad < self.params.vad_gate {
                 0.0
             } else {

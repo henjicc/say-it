@@ -198,14 +198,25 @@ export function ModelPicker({
       ? false
       : spaceAbove >= preferredHeight || spaceAbove > spaceBelow;
     const availableHeight = openUpward ? spaceAbove : spaceBelow;
-    setLayout({
+    const nextLayout = {
       left,
       top: openUpward ? undefined : rect.bottom + triggerGap,
       bottom: openUpward ? window.innerHeight - rect.top + triggerGap : undefined,
       width,
       height: Math.max(180, Math.min(preferredHeight, availableHeight)),
       openUpward,
-    });
+    };
+    setLayout((prev) => (
+      prev
+      && prev.left === nextLayout.left
+      && prev.top === nextLayout.top
+      && prev.bottom === nextLayout.bottom
+      && prev.width === nextLayout.width
+      && prev.height === nextLayout.height
+      && prev.openUpward === nextLayout.openUpward
+        ? prev
+        : nextLayout
+    ));
   }, []);
 
   useEffect(() => {
@@ -214,12 +225,16 @@ export function ModelPicker({
     setRendered(true);
     measurePanel();
     const frame = window.requestAnimationFrame(() => searchRef.current?.focus());
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
+      measurePanel();
+    };
     window.addEventListener("resize", measurePanel);
-    window.addEventListener("scroll", measurePanel, true);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener("resize", measurePanel);
-      window.removeEventListener("scroll", measurePanel, true);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [measurePanel, open]);
 
