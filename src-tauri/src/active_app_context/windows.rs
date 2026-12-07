@@ -508,10 +508,9 @@ pub(crate) fn rapid_click_input_verdict(
                     // 未暴露标准编辑模式的独立子控件若本身挂有 Win32 Caret（例如部分自定义 Edit），
                     // 仅在不是大容器窗口/面板且点击落在该控件范围内时才直接放行；大容器留给工字光标裁决。
                     let focused_type = focused.CurrentControlType().ok();
-                    let is_container = matches!(
-                        focused_type,
-                        Some(UIA_WindowControlTypeId | UIA_PaneControlTypeId)
-                    );
+                    let is_container = focused_type.is_some_and(|kind| {
+                        kind == UIA_WindowControlTypeId || kind == UIA_PaneControlTypeId
+                    });
                     if !is_container && target_window_has_win32_caret(target) {
                         if let Ok(rect) = focused.CurrentBoundingRectangle() {
                             let el_rect = [rect.left, rect.top, rect.right, rect.bottom];
