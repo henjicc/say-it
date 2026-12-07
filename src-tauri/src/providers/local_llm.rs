@@ -275,10 +275,10 @@ fn summarize_prompt(transcript: &str, hotwords: &[String], style: &str) -> (Stri
 /// 选中文字只取开头这么多字符，与训练样本一致；超出时以 … 结尾。
 pub(crate) const SELECTION_CHARS: usize = 2000;
 
-/// 屏幕文字只取开头这么多字符：训练样本按同样的长度截取，再长也会拖慢每次整理。
-const SCREEN_CHARS: usize = 1200;
-/// 长听写分块时保留原始屏幕文字的字符预算，为前文已润色尾段留出空间。
-const CHUNK_BASE_SCREEN_CHARS: usize = 800;
+/// 屏幕文字上限（对齐窗口 OCR 的 2000 字预算）；超出时保留头部元信息与正文末尾最新内容。
+const SCREEN_CHARS: usize = 2000;
+/// 长听写分块时保留原始屏幕文字的字符预算，为前文已润色尾段与分隔标题留出空间。
+const CHUNK_BASE_SCREEN_CHARS: usize = 1600;
 /// 长听写滚动上下文里传入的「前文已润色尾段」上限字符数。
 const CHUNK_PREV_TAIL_CHARS: usize = 280;
 /// 1.7B / 4B 本地模型超过该长度时自动分块润色，避免长文 OOD 吞句；9B 放宽到 1000 字保留全局编号。
@@ -438,14 +438,51 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
     text.chars().skip(total - max_chars).collect()
 }
 
+/// 窗口正文的起始行标记（顺序与 `active_app_context::model::format_with_dynamic` 一致）。
+const SCREEN_BODY_MARKERS: [&str; 3] = ["当前可见文字：", "当前文档文字：", "窗口可见文字："];
+
+fn find_screen_body_start(text: &str) -> Option<(usize, &'static str)> {
+    let mut offset = 0;
+    for line in text.split('\n') {
+        for marker in SCREEN_BODY_MARKERS {
+            if line.starts_with(marker) {
+                return Some((offset, marker));
+            }
+        }
+        offset += line.len() + 1;
+    }
+    None
+}
+
+/// 屏幕上下文超长时保留开头的固定元信息与动态操作（应用、窗口、选区、输入区、说话时的操作），
+/// 对后面的大段窗口正文优先保留末尾（屏幕靠下方、最新的内容）。
+fn truncate_screen(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    if let Some((body_start, marker)) = find_screen_body_start(trimmed) {
+        let prefix_len = body_start + marker.len();
+        let prefix = &trimmed[..prefix_len];
+        let prefix_chars = prefix.chars().count();
+        if prefix_chars < max_chars {
+            let tail = tail_chars(&trimmed[prefix_len..], max_chars - prefix_chars);
+            return format!("{prefix}{tail}");
+        }
+        // 元信息本身已占满预算时退回头部截取，保住应用、窗口与动态操作。
+        return trimmed.chars().take(max_chars).collect();
+    }
+    tail_chars(trimmed, max_chars)
+}
+
 /// 把原始屏幕上下文与前一块已润色尾段合并进 `<screen>` 只读参考槽，总长度不超过 `SCREEN_CHARS`。
 fn merge_rolling_screen(base_screen: &str, prev_polished: &str) -> String {
     let prev = prev_polished.trim();
     if prev.is_empty() {
-        return base_screen.trim().chars().take(SCREEN_CHARS).collect();
+        return truncate_screen(base_screen, SCREEN_CHARS);
     }
     let prev_tail = tail_chars(prev, CHUNK_PREV_TAIL_CHARS);
-    let base: String = base_screen.trim().chars().take(CHUNK_BASE_SCREEN_CHARS).collect();
+    let base = truncate_screen(base_screen, CHUNK_BASE_SCREEN_CHARS);
     let combined = if base.is_empty() {
         format!("前文已口述内容（仅供参考术语和语境，不要重复输出）：\n{prev_tail}")
     } else {
@@ -473,7 +510,7 @@ impl PolishInput {
             level,
             hotwords: hotwords.iter().take(MAX_HOTWORDS).cloned().collect(),
             note: note.trim().to_string(),
-            screen: screen.trim().chars().take(SCREEN_CHARS).collect(),
+            screen: truncate_screen(screen, SCREEN_CHARS),
             intent: None,
             text: text.trim().to_string(),
         }
@@ -1574,6 +1611,35 @@ mod tests {
     }
 
     #[test]
+    fn screen_truncation_keeps_2000_chars_and_prefers_body_tail_when_exceeded() {
+        let within_budget = format!(
+            "应用：Editor\n窗口：会话\n窗口可见文字：{}尾部专有名词",
+            "甲".repeat(1500)
+        );
+        let kept = PolishInput::new("assistant", "", &[], "", &within_budget, "测试");
+        assert_eq!(kept.screen, within_budget);
+
+        let oversized = format!(
+            "应用：Editor\n窗口：会话\n选中文本：重点\n说话时的操作：[1.0秒] 鼠标指着：按钮\n窗口可见文字：开头旧内容{}底部最新内容",
+            "乙".repeat(2200)
+        );
+        let truncated = PolishInput::new("assistant", "", &[], "", &oversized, "测试");
+        assert_eq!(truncated.screen.chars().count(), SCREEN_CHARS);
+        assert!(truncated.screen.starts_with("应用：Editor\n窗口：会话\n选中文本：重点\n说话时的操作：[1.0秒] 鼠标指着：按钮\n窗口可见文字："));
+        assert!(truncated.screen.ends_with("底部最新内容"));
+        assert!(!truncated.screen.contains("开头旧内容"));
+
+        let huge_meta = format!("应用：Editor\n选中文本：{}\n窗口可见文字：正文", "丙".repeat(2100));
+        let fallback = PolishInput::new("assistant", "", &[], "", &huge_meta, "测试");
+        assert_eq!(fallback.screen.chars().count(), SCREEN_CHARS);
+        assert!(fallback.screen.starts_with("应用：Editor\n选中文本："));
+
+        let plain_body = format!("最旧{}最新", "丁".repeat(2100));
+        assert_eq!(truncate_screen(&plain_body, SCREEN_CHARS).chars().count(), SCREEN_CHARS);
+        assert!(truncate_screen(&plain_body, SCREEN_CHARS).ends_with("最新"));
+    }
+
+    #[test]
     fn output_tag_is_parsed_only_for_intent_models() {
         let auto = PolishInput::new("chat", "", &[], "", "", "好").with_intent(true, "", "英文");
         assert_eq!(
@@ -1670,8 +1736,13 @@ mod tests {
         assert_eq!(chunks[0], part1);
         assert_eq!(chunks[1], format!("{part2}{part3}"));
 
-        let merged = merge_rolling_screen(&"屏".repeat(1000), &"前".repeat(500));
+        let merged = merge_rolling_screen(
+            &format!("应用：Code\n窗口可见文字：{}{}", "旧".repeat(1800), "最新术语"),
+            &"前".repeat(500),
+        );
         assert!(merged.chars().count() <= SCREEN_CHARS);
+        assert!(merged.starts_with("应用：Code\n窗口可见文字："));
+        assert!(merged.contains("最新术语"));
         assert!(merged.contains("前文已口述内容"));
 
         let spec_4b = LocalModelSpec {
