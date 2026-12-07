@@ -1506,6 +1506,32 @@ impl SessionManager {
                                             }
                                         }
                                     } else if !is_release
+                                        && active.state.composing
+                                        && is_composition_breaking_shortcut(&payload)
+                                    {
+                                        // 组合态下用户按下 Ctrl+A/X/V/Z/Y：同步清空输入法组合串并放行给宿主，
+                                        // TSF 侧会在放行前先结束并清掉内联拼音，随后宿主执行全选/删除等操作。
+                                        active.clear_ai_transient();
+                                        let key_rev = active.bump_revision();
+                                        let mut data =
+                                            engine.clear_composition(&mut active.state);
+                                        data.eaten = false;
+                                        data.commit.clear();
+                                        active.last_response = None;
+                                        let recent = active.fresh_recent_committed(now);
+                                        KeyOutcome::Normal {
+                                            data: data.clone(),
+                                            caret: active.state.caret_rect,
+                                            ai_hint: AiHintState::None,
+                                            event: Some(SessionEvent::KeyActivity {
+                                                session: active.state.clone(),
+                                                key_revision: key_rev,
+                                                response: data,
+                                                recent_committed: recent,
+                                                suppress_rerank: true,
+                                            }),
+                                        }
+                                    } else if !is_release
                                         && no_mods
                                         && active.state.composing
                                         && active.ai_candidates_override.is_some()
@@ -2065,6 +2091,23 @@ impl ImeCommitBridge for SessionManager {
         // 取消允许在焦点切离后仍清理原会话的残留组合串，但严格只发往原 `session_id`。
         self.send_push_to_session(session_id, false, ServerPush::cancel_composition)
     }
+}
+
+/// 判断是否为会改写宿主选区或文档内容的快捷键（Ctrl+A/X/V/Z/Y）。
+/// 组合态下命中时先清空输入法组合串再放行给宿主，确保输入框选区/删除与输入法两端同步。
+fn is_composition_breaking_shortcut(key: &KeyEventPayload) -> bool {
+    let has_ctrl = (key.mask & IBUS_CONTROL_MASK) != 0;
+    let has_other_mod = (key.mask & (IBUS_ALT_MASK | IBUS_SUPER_MASK | IBUS_SHIFT_MASK)) != 0;
+    has_ctrl
+        && !has_other_mod
+        && matches!(
+            key.keycode,
+            0x61 | 0x41 // Ctrl+A
+                | 0x78 | 0x58 // Ctrl+X
+                | 0x76 | 0x56 // Ctrl+V
+                | 0x7a | 0x5a // Ctrl+Z
+                | 0x79 | 0x59 // Ctrl+Y
+        )
 }
 
 #[cfg(test)]
@@ -2854,5 +2897,66 @@ mod tests {
             last_event.lock().unwrap().as_ref(),
             Some(&("那你说这个有可能通过微调".to_string(), true))
         );
+    }
+
+    #[test]
+    fn ctrl_a_clears_composition_and_passes_through_for_backspace() {
+        let mgr = SessionManager::default();
+        mgr.set_enabled(true);
+        let ui_updates: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let ui_ref = Arc::clone(&ui_updates);
+        mgr.set_candidate_observer(Some(Arc::new(move |u| {
+            ui_ref.lock().unwrap().push(matches!(u, CandidateUiUpdate::Hide));
+        })));
+
+        let (tx, _rx) = mpsc::channel(8);
+        let mut conn_sid = None;
+        let start = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "app.exe", "hwnd": 701 })),
+            &tx,
+            &mut conn_sid,
+        );
+        let sid = start.data["session_id"].as_u64().unwrap();
+        mgr.handle_request(
+            req(2, sid, "focus_in", serde_json::json!({ "hwnd": 701, "is_password": false })),
+            &tx,
+            &mut conn_sid,
+        );
+
+        for (i, ch) in "nihao".bytes().enumerate() {
+            let r = mgr.handle_request(
+                req(3 + i as u32, sid, "key_event", serde_json::json!({ "keycode": ch as u32, "mask": 0 })),
+                &tx,
+                &mut conn_sid,
+            );
+            assert_eq!(r.data["composing"], true);
+        }
+
+        // 组合态下按 Ctrl+A：清空输入法组合串、隐藏候选栏，并放行（eaten = false）给宿主执行全选。
+        let ctrl_a = mgr.handle_request(
+            req(
+                10,
+                sid,
+                "key_event",
+                serde_json::json!({ "keycode": b'a' as u32, "mask": IBUS_CONTROL_MASK }),
+            ),
+            &tx,
+            &mut conn_sid,
+        );
+        assert!(ctrl_a.ok);
+        assert_eq!(ctrl_a.data["eaten"], false);
+        assert_eq!(ctrl_a.data["composing"], false);
+        assert_eq!(ctrl_a.data["preedit"], "");
+        assert_eq!(ctrl_a.data["status"]["composing"], false);
+        assert_eq!(ui_updates.lock().unwrap().last().copied(), Some(true));
+
+        // 紧接着按 Backspace：组合态已清空，必须放行给宿主删除全选内容而非被输入法吞掉。
+        let bs = mgr.handle_request(
+            req(11, sid, "key_event", serde_json::json!({ "keycode": IBUS_BACKSPACE, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(bs.data["eaten"], false);
+        assert_eq!(bs.data["composing"], false);
     }
 }
