@@ -31,22 +31,41 @@
     },
     "librime": {
       "id": "rime-librime",
-      "status": "planned",
+      "status": "ready",
       "license": "BSD-3-Clause",
       "upstreamRepo": "https://github.com/rime/librime",
-      "sourceCommit": null,
-      "version": null,
-      "files": []
+      "sourceCommit": "1c0a468e7fff2b2763400abe1e892ed66d08b00e",
+      "version": "1.18.0",
+      "releaseUrl": "https://github.com/rime/librime/releases/tag/1.18.0",
+      "files": [
+        {
+          "arch": "x64",
+          "filename": "rime-1.18.0-Windows-clang-x64.7z",
+          "extractTarget": "dist/lib/rime.dll",
+          "url": "https://github.com/rime/librime/releases/download/1.18.0/rime-1.18.0-Windows-clang-x64.7z",
+          "sha256": "9e4ae245deb58a3e74b54ef340d794e8297063b01332c366a7966702387582ab",
+          "size": 1545708
+        }
+      ]
     },
     "dictionary": {
       "id": "rime-ice",
       "displayName": "雾凇拼音词库",
-      "status": "planned",
+      "status": "ready",
       "license": "GPL-3.0",
       "sourceRepo": "https://github.com/iDvel/rime-ice",
-      "sourceCommit": null,
-      "version": null,
-      "files": []
+      "sourceCommit": "6810e8916d160498620a16fef2135956fecbd485",
+      "version": "2026.06.30",
+      "releaseUrl": "https://github.com/iDvel/rime-ice/releases/tag/2026.06.30",
+      "files": [
+        {
+          "arch": "any",
+          "filename": "full.zip",
+          "url": "https://github.com/iDvel/rime-ice/releases/download/2026.06.30/full.zip",
+          "sha256": "675d23b070be00e1b800f9a6db033ef98f4493cd5b568ed8aa3b3541769c46ac",
+          "size": 16050491
+        }
+      ]
     }
   }
 }

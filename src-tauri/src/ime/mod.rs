@@ -1,4 +1,7 @@
+pub(crate) mod dictionary;
 pub(crate) mod protocol;
+pub(crate) mod rime;
+pub(crate) mod rime_ffi;
 pub(crate) mod session;
 
 #[cfg(windows)]
@@ -13,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
-use crate::ime::session::{ImeCommitBridge, SessionManager};
+use crate::ime::rime::RimeEngine;
+use crate::ime::session::{
+    CandidateUiUpdate, ImeCommitBridge, LoopbackEngine, SessionManager,
+};
 use crate::persistence::save_persisted_state;
 use crate::state::{ImeSettings, RuntimeState};
 
@@ -47,6 +53,7 @@ pub(crate) struct ImeStatusSnapshot {
 
 pub(crate) struct ImeRuntime {
     pub(crate) sessions: Arc<SessionManager>,
+    rime_engine: Mutex<Option<Arc<RimeEngine>>>,
     #[cfg(windows)]
     server: Mutex<Option<ipc_windows::IpcServerHandle>>,
     /// 串行化启停与提权注册/注销操作，防止并发写 `.part` 与重复弹出 UAC。
@@ -60,6 +67,7 @@ impl Default for ImeRuntime {
     fn default() -> Self {
         Self {
             sessions: Arc::new(SessionManager::default()),
+            rime_engine: Mutex::new(None),
             #[cfg(windows)]
             server: Mutex::new(None),
             lifecycle_op: tokio::sync::Mutex::new(()),
@@ -97,10 +105,208 @@ impl ImeRuntime {
     }
 
     /// 供听写交付层查询焦点会话并推送语音原生流式预览与提交文本。
-    #[allow(dead_code)]
     pub(crate) fn commit_bridge(&self) -> Arc<dyn ImeCommitBridge> {
         self.sessions.clone()
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_rime_engine(&self) -> Option<Arc<RimeEngine>> {
+        self.rime_engine.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 数据目录迁移期间独占 IME 生命周期锁，防止并发启停/重载改写 `<data_root>/ime/`。
+    pub(crate) async fn hold_for_data_root_migration(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lifecycle_op.lock().await
+    }
+}
+
+/// 进程内 `librime` 单例安全替换：严格保证先彻底释放旧实例，再打开新实例，
+/// 避免同进程共享的 `rime.dll` 全局态被延迟释放的旧实例 `finalize()` 销毁。
+fn replace_engine_slot<E, R, O>(
+    slot: &Mutex<Option<E>>,
+    release_old: R,
+    open_new: O,
+) -> Result<(), String>
+where
+    R: FnOnce(E),
+    O: FnOnce() -> Result<E, String>,
+{
+    let old = slot
+        .lock()
+        .map_err(|_| "Rime 引擎槽锁不可用".to_string())?
+        .take();
+    if let Some(prev) = old {
+        release_old(prev);
+    }
+    let next = open_new()?;
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "Rime 引擎槽锁不可用".to_string())?;
+    *guard = Some(next);
+    Ok(())
+}
+
+fn attach_candidate_bar(app: &tauri::AppHandle, sessions: &Arc<SessionManager>) {
+    // 仅在挂载时同步一次主题外观，避免按键热路径广播全悬浮窗 SetLook。
+    crate::desktop::native_candidate::sync_initial_look(app);
+    let sessions_for_action = sessions.clone();
+    crate::desktop::native_candidate::set_action_handler(Some(Arc::new(move |action| {
+        sessions_for_action.handle_candidate_bar_action(action);
+    })));
+    sessions.set_candidate_observer(Some(Arc::new(move |update| match update {
+        CandidateUiUpdate::Sync { response, caret } => {
+            crate::desktop::native_candidate::sync_candidate_bar(&response, caret);
+        }
+        CandidateUiUpdate::MoveCaret(rect) => {
+            crate::desktop::native_candidate::move_candidate_bar_caret(rect);
+        }
+        CandidateUiUpdate::Hide => {
+            crate::desktop::native_candidate::hide_candidate_bar();
+        }
+    })));
+}
+
+fn detach_candidate_bar(sessions: &Arc<SessionManager>) {
+    sessions.set_candidate_observer(None);
+    crate::desktop::native_candidate::set_action_handler(None);
+    crate::desktop::native_candidate::hide_candidate_bar();
+}
+
+/// 数据目录迁移或重置前暂停 IME 服务并彻底释放 `librime` 文件句柄，
+/// 返回暂停前是否处于启用且已加载引擎的运行态，供迁移失败时回滚恢复。
+pub(crate) fn suspend_for_migration(app: &tauri::AppHandle) -> bool {
+    let state = app.state::<RuntimeState>();
+    let was_active = state.ime.lock().map(|g| g.enabled).unwrap_or(false)
+        && (state.ime_runtime.active_rime_engine().is_some()
+            || state.ime_runtime.sessions.is_enabled());
+    #[cfg(windows)]
+    {
+        stop_ipc_sync(&state.ime_runtime);
+    }
+    #[cfg(not(windows))]
+    {
+        state.ime_runtime.sessions.set_enabled(false);
+    }
+    release_engine_on_runtime(&state.ime_runtime);
+    if was_active {
+        state.ime_runtime.set_phase("disabled");
+    }
+    was_active
+}
+
+/// 数据目录迁移失败或原地热切后恢复 IME 引擎与 IPC；若恢复失败则显式停服并进入错误态，
+/// 绝不悄然停留在 `LoopbackEngine` 回环调试态。
+pub(crate) fn restore_after_failed_migration(app: &tauri::AppHandle, was_active: bool) {
+    if !was_active {
+        return;
+    }
+    let state = app.state::<RuntimeState>();
+    let settings = state
+        .ime
+        .lock()
+        .map(|g| g.clone().normalized())
+        .unwrap_or_default();
+    if !settings.enabled {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if !installer_windows::is_tsf_registered() {
+            state.ime_runtime.set_phase("unregistered");
+            emit_status(app, &state);
+            return;
+        }
+        match try_load_cached_rime_engine(app, &state.ime_runtime, &settings) {
+            Ok(true) => {
+                attach_candidate_bar(app, &state.ime_runtime.sessions);
+                state.ime_runtime.sessions.set_enabled(true);
+                if let Err(err) = ensure_ipc_started(&state.ime_runtime) {
+                    release_engine_on_runtime(&state.ime_runtime);
+                    state.ime_runtime.sessions.set_enabled(false);
+                    state.ime_runtime.set_phase("error");
+                    state.ime_runtime.set_error(Some(err));
+                } else {
+                    state.ime_runtime.set_phase("ready");
+                    state.ime_runtime.set_error(None);
+                }
+            }
+            Ok(false) => {
+                release_engine_on_runtime(&state.ime_runtime);
+                state.ime_runtime.sessions.set_enabled(false);
+                state.ime_runtime.set_phase("error");
+                state.ime_runtime.set_error(Some(
+                    "恢复输入法引擎失败：未找到已缓存的词库或运行库".to_string(),
+                ));
+            }
+            Err(err) => {
+                release_engine_on_runtime(&state.ime_runtime);
+                state.ime_runtime.sessions.set_enabled(false);
+                state.ime_runtime.set_phase("error");
+                state.ime_runtime.set_error(Some(format!("恢复输入法引擎失败：{err}")));
+            }
+        }
+        emit_status(app, &state);
+    }
+}
+
+fn release_engine_on_runtime(runtime: &ImeRuntime) {
+    detach_candidate_bar(&runtime.sessions);
+    runtime
+        .sessions
+        .set_engine(Arc::new(LoopbackEngine::default()));
+    let existing = runtime
+        .rime_engine
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(engine) = existing {
+        engine.release();
+    }
+}
+
+#[cfg(windows)]
+fn take_existing_rime_engine(runtime: &ImeRuntime) -> Option<Arc<RimeEngine>> {
+    runtime
+        .sessions
+        .set_engine(Arc::new(LoopbackEngine::default()));
+    runtime
+        .rime_engine
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+#[cfg(windows)]
+fn try_load_cached_rime_engine(
+    app: &tauri::AppHandle,
+    runtime: &ImeRuntime,
+    settings: &ImeSettings,
+) -> Result<bool, String> {
+    let data_root = crate::application::data_root::data_root(app)?;
+    let manifest = dictionary::load_ime_pack_manifest()?;
+    let dict_ver = manifest
+        .components
+        .dictionary
+        .version
+        .as_deref()
+        .unwrap_or_default();
+    let dirs = dictionary::default_ime_dirs(&data_root)?;
+    if !dirs.rime_dll_path.is_file() || !dictionary::is_dictionary_extracted(&dirs.shared_dir, dict_ver)
+    {
+        return Ok(false);
+    }
+    runtime
+        .sessions
+        .set_engine(Arc::new(LoopbackEngine::default()));
+    replace_engine_slot(
+        &runtime.rime_engine,
+        |old| old.release(),
+        || RimeEngine::open(dirs, settings.clone()).map(Arc::new),
+    )?;
+    if let Some(engine) = runtime.active_rime_engine() {
+        runtime.sessions.set_engine(engine);
+    }
+    Ok(true)
 }
 
 fn emit_status_with_registered(
@@ -207,13 +413,30 @@ pub(crate) fn initialize_if_enabled(app: &tauri::AppHandle) {
             return;
         }
         state.ime_runtime.sessions.set_enabled(true);
+        attach_candidate_bar(app, &state.ime_runtime.sessions);
+        match try_load_cached_rime_engine(app, &state.ime_runtime, &settings) {
+            Ok(true) => {}
+            Ok(false) => {
+                state.ime_runtime.set_error(Some(
+                    "输入法核心词库尚未就绪，请在设置中重新启用以补全词库".to_string(),
+                ));
+            }
+            Err(err) => {
+                crate::application::diagnostics::event(
+                    "warn",
+                    "ime.rime.initFailed",
+                    serde_json::json!({ "error": err }),
+                );
+                state.ime_runtime.set_error(Some(err));
+            }
+        }
         if let Err(err) = ensure_ipc_started(&state.ime_runtime) {
+            release_engine_on_runtime(&state.ime_runtime);
             state.ime_runtime.sessions.set_enabled(false);
             state.ime_runtime.set_phase("error");
             state.ime_runtime.set_error(Some(err));
         } else {
             state.ime_runtime.set_phase("ready");
-            state.ime_runtime.set_error(None);
         }
     }
 }
@@ -279,6 +502,7 @@ pub(crate) fn shutdown(app: &tauri::AppHandle) {
     {
         state.ime_runtime.sessions.set_enabled(false);
     }
+    release_engine_on_runtime(&state.ime_runtime);
 }
 
 pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapshot, String> {
@@ -314,6 +538,20 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
             err
         })?;
 
+        let ime_dirs = dictionary::ensure_runtime_and_dictionary_ready(app, |progress| {
+            state.ime_runtime.set_progress(Some(progress));
+            emit_status_with_registered(app, &state, Some(initial_registered));
+        })
+        .await
+        .map_err(|err| {
+            state.ime_runtime.sessions.set_enabled(prev_enabled);
+            state.ime_runtime.set_phase("error");
+            state.ime_runtime.set_progress(None);
+            state.ime_runtime.set_error(Some(err.clone()));
+            emit_status_with_registered(app, &state, Some(initial_registered));
+            err
+        })?;
+
         state.ime_runtime.set_progress(None);
         state.ime_runtime.set_phase("registering");
         emit_status_with_registered(app, &state, Some(initial_registered));
@@ -333,8 +571,46 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
             return Err(err);
         }
 
+        state.ime_runtime.set_phase("deploying");
+        emit_status(app, &state);
+        let settings_snapshot = state
+            .ime
+            .lock()
+            .map(|g| g.clone().normalized())
+            .unwrap_or_default();
+        // 先取出旧实例并在后台线程彻底释放，再打开新实例，避免进程内 librime 单例互相 finalize。
+        let previous_engine = take_existing_rime_engine(&state.ime_runtime);
+        let rime_result = tokio::task::spawn_blocking(move || {
+            if let Some(old) = previous_engine {
+                old.release();
+            }
+            RimeEngine::open(ime_dirs, settings_snapshot).map(Arc::new)
+        })
+        .await
+        .map_err(|e| format!("等待部署 Rime 引擎失败：{e}"))
+        .and_then(|inner| inner);
+        match rime_result {
+            Ok(engine) => {
+                if let Ok(mut guard) = state.ime_runtime.rime_engine.lock() {
+                    *guard = Some(engine.clone());
+                }
+                state.ime_runtime.sessions.set_engine(engine);
+            }
+            Err(err) => {
+                stop_ipc_async(&state.ime_runtime).await;
+                release_engine_on_runtime(&state.ime_runtime);
+                state.ime_runtime.sessions.set_enabled(false);
+                state.ime_runtime.set_phase("error");
+                state.ime_runtime.set_error(Some(err.clone()));
+                emit_status(app, &state);
+                return Err(err);
+            }
+        }
+
+        attach_candidate_bar(app, &state.ime_runtime.sessions);
         state.ime_runtime.sessions.set_enabled(true);
         if let Err(err) = ensure_ipc_started(&state.ime_runtime) {
+            release_engine_on_runtime(&state.ime_runtime);
             state.ime_runtime.sessions.set_enabled(prev_enabled);
             state.ime_runtime.set_phase("error");
             state.ime_runtime.set_error(Some(err.clone()));
@@ -359,6 +635,7 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
             }
             if !prev_enabled {
                 stop_ipc_async(&state.ime_runtime).await;
+                release_engine_on_runtime(&state.ime_runtime);
             }
             state.ime_runtime.set_phase("error");
             state.ime_runtime.set_error(Some(err.clone()));
@@ -410,6 +687,7 @@ pub(crate) async fn disable_ime(
             }
         }
         stop_ipc_async(&state.ime_runtime).await;
+        release_engine_on_runtime(&state.ime_runtime);
     }
 
     #[cfg(not(windows))]
@@ -448,8 +726,15 @@ pub(crate) fn update_settings(
     state: &tauri::State<'_, RuntimeState>,
     next: ImeSettings,
 ) -> Result<ImeStatusSnapshot, String> {
+    crate::application::data_root::ensure_writable(app)?;
+    let _op_guard = state
+        .ime_runtime
+        .lifecycle_op
+        .try_lock()
+        .map_err(|_| "输入法正在启停或数据目录迁移中，请稍后再试".to_string())?;
+
     let normalized = next.normalized();
-    let keep_enabled = {
+    let (keep_enabled, merged_settings) = {
         let mut guard = state
             .ime
             .lock()
@@ -462,13 +747,21 @@ pub(crate) fn update_settings(
             .ime_runtime
             .sessions
             .set_shift_toggle_en(merged.shift_toggle_en);
-        *guard = merged;
-        current_enabled
+        *guard = merged.clone();
+        (current_enabled, merged)
     };
     save_persisted_state(app, state)?;
 
     #[cfg(windows)]
     if keep_enabled && installer_windows::is_tsf_registered() {
+        if let Some(engine) = state.ime_runtime.active_rime_engine() {
+            if let Err(err) = engine.reconfigure(merged_settings) {
+                state.ime_runtime.set_error(Some(err.clone()));
+                emit_status(app, state);
+                return Err(err);
+            }
+        }
+        attach_candidate_bar(app, &state.ime_runtime.sessions);
         state.ime_runtime.sessions.set_enabled(true);
         if let Err(err) = ensure_ipc_started(&state.ime_runtime) {
             state.ime_runtime.sessions.set_enabled(false);
@@ -481,9 +774,60 @@ pub(crate) fn update_settings(
         state.ime_runtime.set_error(None);
     }
     #[cfg(not(windows))]
-    let _ = keep_enabled;
+    let _ = (keep_enabled, merged_settings);
 
     let snapshot = build_status_snapshot(state);
     emit_status(app, state);
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_engine_releases_old_before_opening_new() {
+        let slot: Mutex<Option<&'static str>> = Mutex::new(Some("old-engine"));
+        let log: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        replace_engine_slot(
+            &slot,
+            |old| {
+                log.lock().unwrap().push(format!("release:{old}"));
+            },
+            || {
+                log.lock().unwrap().push("open:new-engine".to_string());
+                Ok("new-engine")
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["release:old-engine", "open:new-engine"]
+        );
+        assert_eq!(*slot.lock().unwrap(), Some("new-engine"));
+    }
+
+    #[test]
+    fn replace_engine_failure_leaves_slot_empty_after_releasing_old() {
+        let slot: Mutex<Option<&'static str>> = Mutex::new(Some("old-engine"));
+        let log: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        let err = replace_engine_slot(
+            &slot,
+            |old| {
+                log.lock().unwrap().push(format!("release:{old}"));
+            },
+            || {
+                log.lock().unwrap().push("open:fail".to_string());
+                Err("boom".to_string())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err, "boom");
+        assert_eq!(*log.lock().unwrap(), vec!["release:old-engine", "open:fail"]);
+        assert_eq!(*slot.lock().unwrap(), None);
+    }
 }

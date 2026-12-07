@@ -1,6 +1,6 @@
-# 关键决策记录（第一阶段）
+# 关键决策记录
 
-本文档记录第一阶段（`1.1`～`1.3`）实施过程中落地的架构与实现决策（前置 7 项顶层决策见 `重要记录.md`）。
+本文档记录第一、二阶段（`1.1`～`2.3`）实施过程中落地的架构与实现决策（前置 7 项顶层决策见 `重要记录.md`）。
 
 ## 决策 101：`sayit-weasel` 剥离 Boost 与 `WeaselUI`，采用纯 Win32 + C++17 构建极薄 TSF DLL
 
@@ -40,3 +40,41 @@
   2. `install_dir()` 通过 `SHGetKnownFolderPath(FOLDERID_ProgramData)` 获取受信任目录（不读可变环境变量）；`execute_elevated_register` 先建目录并锁紧 ACL，复制到受保护目录后再按内置清单直接重算复验 SHA256（消除 TOCTOU）；
   3. 卸载钩子置于 `nsis-installer.nsi` 的 `CheckIfAppIsRunning` 之后且限定 `$UpdateMode <> 1`，分别检查 64 位与 32 位注册表视图（CLSID 与 `CTF\TIP`），避免覆盖升级误触发 UAC 注销；
   4. `Cargo.toml` 保留 `Win32_System_Registry` 特性：在 `windows = "0.58"` 中，`SHELLEXECUTEINFOW.hkeyClass` 依赖 `HKEY`，移除该特性会导致 `ShellExecuteExW`/`SHELLEXECUTEINFOW` 编译报错 `E0432`。
+
+
+## 决策 201：选用官方 `librime 1.18.0`（Windows clang x64 静态构建）+ `rime-ice 2026.06.30` 固定发行包
+
+- **日期**：2026-12-07
+- **背景**：`rime/librime` 官方 `1.18.0` 同时提供 `Windows-msvc-x64.7z`（8.05 MB，内含 53 MB `rime.pdb`）与 `Windows-clang-x64.7z`（1.54 MB，不含 PDB）；`iDvel/rime-ice` 的 `nightly` 标签每晚变动，无法做固定 SHA256 校验。
+- **决定**：
+  1. `librime` 选用 `1.18.0` 的 `rime-1.18.0-Windows-clang-x64.7z`（Commit `1c0a468e7fff2b2763400abe1e892ed66d08b00e`）：体积仅 1.54 MB，经 PE 导入表核验其 `dist/lib/rime.dll` 仅依赖 `KERNEL32.dll` / `USER32.dll` / `ADVAPI32.dll`（零 VC++ 运行库依赖），且官方已编译内置 `librime-lua`、`librime-octagram`、`librime-predict` 插件；
+  2. 词库锁定 `iDvel/rime-ice` 固定日期发行版 `2026.06.30` 的 `full.zip`（Commit `6810e8916d160498620a16fef2135956fecbd485`），确保 SHA256 长期稳定可复现；
+  3. 仅在 Windows 目标下引入纯 Rust、Apache-2.0 的 `sevenz-rust = "0.6.1"`（`default-features = false`）用于从官方 `.7z` 固实归档顺序解压 `dist/lib/rime.dll`（跳过前置条目时顺序排空至 `io::sink()` 以满足固实块 CRC 校验）。
+
+## 决策 202：内存级屏幕热词合并策略与 Rime 按键掩码归一化
+
+- **日期**：2026-12-07
+- **背景**：第三阶段 `3.1` 需在窗口切换后将当前屏幕专词零延迟呈现在候选首位，若每次切窗重写 userdb 并重部署会引发磁盘抖动与延迟；同时 `librime` 使用 `kReleaseMask = 1 << 30`，而 TSF/协议层同时携带 `is_key_up` 与历史 `1 << 14` 释放位。
+- **决定**：
+  1. 在 `RimeEngine` 内置 `RwLock<SessionHotwordStore>`（内存级拼音键索引），仅在第 0 页按 `rime_api.get_input` 做零磁盘 I/O 匹配并叠加最多 2 条去重热词（标记 `CandidateSource::ScreenHotword`），同时拦截首页数字选词/空格选词/点击选词完成热词上屏与 Rime 组合串清理；
+  2. 在 `rime.rs` 的 `to_rime_mask` 中统一将 `is_key_up`、`1 << 14` 与 `1 << 30` 归一化为 `librime` 的 `kReleaseMask = 1 << 30`，确保 Shift 松手切换中英与实测行为一致；
+  3. `data_root.rs` 在 `migrate_blocking` 收集迁移清单前与 `request_data_reset` 重启前先调用 `ime::release_engine()`，彻底关闭 LevelDB `userdb` 文件锁并 `FreeLibrary`。
+
+## 决策 203：原生候选条零抢焦加固与语音听写 RAII 双轨守卫
+
+- **日期**：2026-12-07
+- **背景**：候选条允许鼠标点击选词与翻页，但 Windows 下仅靠 `WS_EX_NOACTIVATE` 在部分宿主中仍可能触发激活消息；语音听写 `finalize` 存在多条提前返回分支（取消、超时、助手分流、智能处理失败），需保证绝不残留输入法下划线预览或卡住候选条互斥标志。
+- **决定**：
+  1. `CandidateWindow` 设 `FOCUSABLE = false`，同时在共享 `desktop/native_win/host.rs` 的 `window_proc` 中对 `!W::FOCUSABLE` 窗口拦截 `WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`；
+  2. `SessionManager` 在释放会话锁后通过回调通知 `native_candidate`，并接收候选条点选/翻页回调再以 `ServerPush` 驱动 TSF 上屏，不阻塞按键响应；
+  3. 听写 `finalize` 采用 `FinalizeImeGuard` RAII 守卫托管 `VoiceImeController` 与 `native_candidate::end_voice_dictation_suppression(epoch)`，确保任意早退或失败分支自动清理组合串并按 `epoch` 安全恢复候选条显示；轨道 A 任意异常或会话失活立即无缝降级轨道 B（`inject_text_inner`），保证永不丢字。
+
+## 决策 204：高风险复审加固（引擎单例生命周期、会话精准绑定与 UI 线程解耦）
+
+- **日期**：2026-12-07
+- **背景**：第二阶段高风险审查指出 6 类边界缺陷：`librime` 为进程级单例（新旧实例并存时旧 `Drop` 会调用 `finalize` 销毁新实例）、数据目录迁移与 IME 启停/设参可能并发或回滚滞留回环引擎、听写失败回退或助手分流前可能残留组合串、过期听写可能清除新轮互斥或误推新聚焦会话、第 0 页热词去重后按简单偏移算错 Rime 索引且空格重置高亮、按键热路径广播 `SetLook` 且候选条点击阻塞共享 Win32 UI 线程。
+- **决定**：
+  1. `ime/mod.rs` 引入 `replace_engine_slot` 强制先释放旧 `RimeEngine` 再打开新实例；`migrate_data_root` 持有 `ImeRuntime::hold_for_data_root_migration()` 互斥锁，迁移前调用 `suspend_for_migration`，失败时调用 `restore_after_failed_migration` 恢复原数据目录引擎或显式切入 `"error"` 停服态；`update_settings` 校验 `data_root::ensure_writable` 与迁移互斥；
+  2. `ImeCommitBridge` 与 `SessionManager::send_push_to_session` 强制绑定轨道 A 启动时锁定的 `session_id`，推/提交要求仍聚焦且非受保护态，取消仅定向发送给原绑定会话；`native_candidate` 听写互斥改用 `ACTIVE_VOICE_EPOCH` 原子 CAS；`dictation.rs` 在全部 `fail_with_raw_fallback` 与 `assistant_processed` 分流前显式 `cancel_preview()`；
+  3. `RimeEngine` 第 0 页为每条展示候选维护精确映射 `PageEntrySource::{Hotword, Rime(usize)}` 及合成高亮位 `merged_highlight`，彻底消除去重偏移错选与空格只选首项问题；
+  4. `native_candidate` 仅在挂载时同步一次主题，并将鼠标点击/翻页动作通过专用后台工作线程派发，绝不在共享 Win32 UI 线程等待业务锁。

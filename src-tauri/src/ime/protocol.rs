@@ -145,6 +145,15 @@ impl Default for ImeConfigPayload {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CandidateSource {
+    #[default]
+    Normal,
+    ScreenHotword,
+    AiReranked,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CandidatePayload {
     pub(crate) text: String,
@@ -152,6 +161,8 @@ pub(crate) struct CandidatePayload {
     pub(crate) comment: String,
     #[serde(default)]
     pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) source: CandidateSource,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +363,7 @@ mod tests {
                     text: "你好".into(),
                     comment: String::new(),
                     label: "1".into(),
+                    source: CandidateSource::Normal,
                 }],
                 ..Default::default()
             })

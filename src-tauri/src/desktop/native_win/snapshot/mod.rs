@@ -14,6 +14,7 @@
 //! 场景测试函数名一律以 `native_snapshot_` 开头，过滤器 `native_snapshot` 即可选中全部。
 
 mod answer;
+mod candidate;
 mod indicator;
 mod orb;
 mod orb_menu;

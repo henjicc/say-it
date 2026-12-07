@@ -8,6 +8,8 @@
 
 #[cfg(test)]
 pub(crate) mod answer;
+#[cfg(test)]
+pub(crate) mod candidate;
 pub(crate) mod d2d;
 mod gpu;
 pub(crate) mod host;

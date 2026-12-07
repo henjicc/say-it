@@ -5,6 +5,7 @@ pub mod assistant_dock;
 pub mod blur;
 pub mod canvas;
 pub mod geom;
+pub mod ime_candidate;
 pub mod indicator;
 pub mod look;
 pub mod markdown;

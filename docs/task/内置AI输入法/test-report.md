@@ -65,3 +65,59 @@
 5. **一键注销与 DLL 占用延迟清理验证**
    - 在记事本/Edge 仍打开（可能持有 DLL 句柄）的状态下调用 `disable_ime`。
    - 验证点：注销命令返回成功不报文件占用错误；语言栏中「说吧输入法」消失；若旧 DLL 正被占用，同目录生成 `.old.<timestamp>` 文件并写入 `PendingFileRenameOperations`，重启系统后自动清除。
+
+
+---
+
+# 第二阶段测试与验收报告
+
+## 一、自动化验证结果（已执行并全部通过）
+
+1. **`overlay-core` 单元测试**：
+   - 命令：`cargo test --manifest-path src-tauri/Cargo.toml -p sayit-overlay-core`
+   - 结果：**168 项全部通过（0 失败，0 告警）**，新增覆盖 `ime_candidate` 多屏混合 DPI（含负坐标副屏）防溢出定位、高 DPI 命中测试与点击/翻页动作、亮/暗主题含屏幕热词/AI 微标与 Tab 灰字续写绘制，以及复审补充回归 `update_clears_pressed_and_out_of_bounds_hover_and_derives_dark_accent`（`Update` 清理 `pressed`/越界 `hover`、暗色高亮文字由 `look.theme.accent` 派生、`8px = 4px + 4px` 同心圆角）。
+2. **`ime::` 模块单元测试 + 真实 `librime 1.18.0` / `rime-ice 2026.06.30` 端到端测试**：
+   - 命令：`cargo test --manifest-path src-tauri/Cargo.toml --bin say-it -- ime::`（共运行 107 项含 `runtime::`，其中 `ime::` 全部 **33 项**全通过，0 失败）
+   - 覆盖清单：
+     - `ime::tests::replace_engine_releases_old_before_opening_new` & `replace_engine_failure_leaves_slot_empty_after_releasing_old`（复审回归：验证 `librime` 进程单例先释放旧实例再打开新实例，失败时不残留旧实例）
+     - `ime::dictionary::tests::manifest_contains_ready_librime_and_dictionary_with_real_hashes`
+     - `ime::dictionary::tests::schema_resolution_supports_full_and_shuangpin_schemes`
+     - `ime::dictionary::tests::sync_user_patches_generates_default_and_toggles_fuzzy_cleanly`
+     - `ime::dictionary::tests::extract_dictionary_zip_unpacks_files_and_writes_version_stamp`
+     - `ime::dictionary::tests::extract_rime_dll_from_real_7z_when_env_provided`（验证纯 Rust `sevenz-rust` 从官方固实 `.7z` 完整提取 `dist/lib/rime.dll`，耗时 0.31s）
+     - `ime::rime_ffi::tests::rime_structs_initialize_data_size_correctly` & `load_missing_dll_fails_gracefully`
+     - `ime::rime::tests::session_hotword_store_matches_exact_and_prefix_sorted_by_priority`
+     - `ime::rime::tests::merge_hotwords_preserves_exact_rime_indices_after_deduplication`（复审回归：验证第 0 页热词重名去重后精确条目映射、选中第 3 项普通候选及高亮保持与空格上屏）
+     - `ime::rime::tests::key_mask_maps_legacy_and_is_key_up_to_rime_release_bit`
+     - `ime::rime::tests::real_librime_end_to_end_when_env_provided`（真实 `rime.dll 1.18.0` + `rime-ice 2026.06.30` 端到端验证）
+     - `ime::session::tests::voice_push_bound_to_session_never_affects_newly_focused_session`（复审回归：验证语音推送/取消严格绑定目标 `session_id`，不误清后续新聚焦会话）
+     - 既有 19 项第一阶段 `protocol` / `session` / `ipc_windows` / `installer_windows` 单测全部通过。
+3. **`dictation::` 模块单元测试**：
+   - 命令：`cargo test --manifest-path src-tauri/Cargo.toml --bin say-it -- dictation::`
+   - 结果：**67 项全部通过（0 失败）**，其中 `application::dictation::ime_bridge::tests` 5 项测试覆盖轨道 A 40ms 节流推送 + 原生 Commit、`cancel_clears_only_bound_session_even_after_focus_switches_to_new_session`（复审回归：切焦后仅清理原绑定会话）、断连自动降级轨道 B、Commit 异常自动降级、输入法关闭时零桥接活动。
+4. **原生候选条控制器、离屏渲染快照与数据根测试**：
+   - 命令：`cargo test --manifest-path src-tauri/Cargo.toml --bin say-it -- native_candidate`、`native_snapshot_ime_candidate`、`application::data_root::tests`
+   - 结果：**18 项全部通过（0 失败）**：
+     - `desktop::native_candidate::tests`（3 项）：`view_model_maps_badges_and_pagination_flags`、复审回归 `stale_epoch_end_does_not_clear_newer_voice_suppression`（过期 `epoch` 绝不破坏新听写互斥）、复审回归 `candidate_dispatch_runs_off_caller_thread`（鼠标动作异步派发不阻塞共享 Win32 UI 线程）；
+     - `desktop::native_win::snapshot::candidate::native_snapshot_ime_candidate`（1 项，含 Smoke 模式 6 个用例）；
+     - `application::data_root::tests`（14 项全部通过）。
+5. **隐私防线检查**：
+   - 命令：`npm run check:private`
+   - 结果：**通过（0 违规）**。
+
+## 二、待用户真机手动 UI/交互验收清单（第二阶段）
+
+1. **多屏混合 DPI 与边缘防溢出定位**
+   - 在 100% / 125% / 150% 混合缩放双屏间拖动记事本或 VS Code，在屏幕最底边与最右边连续输入拼音。
+   - 验证点：候选条贴近光标下方出现，底边空间不足时自动翻转到光标上方，右边越界时贴边夹紧，无裁切、不错位、不闪烁。
+2. **鼠标点击选词与翻页不抢焦点**
+   - 在微信、Chrome、VS Code 中输入拼音弹出候选条，用鼠标左键点击第 2 候选词及翻页箭头，再用鼠标滚轮翻页。
+   - 验证点：候选词直接上屏且目标输入框光标始终保持激活状态，标题栏不失焦。
+3. **语音听写原生流式上屏与双轨自动降级**
+   - 准备：先在剪贴板复制一段固定文字（如 `CLIPBOARD_GUARD`）。
+   - 场景 A：切换为「说吧输入法」，在记事本/VS Code 发起语音听写并说话、松手润色。验证点：说话期间输入框实时显示下划线预览，候选条自动隐藏不与语音胶囊打架；松手润色后原地提交最终文本，按 `Ctrl+V` 确认剪贴板仍是 `CLIPBOARD_GUARD`。
+   - 场景 B：说话中途按 `Esc` 取消听写。验证点：输入框内下划线预览瞬间清空无残留。
+   - 场景 C：切回系统微软拼音或搜狗输入法发起听写。验证点：自动回退既有粘贴交付，行为与改动前完全一致。
+4. **数据目录迁移无锁验证**
+   - 启用说吧输入法并打字选词产生 `rime_ice.userdb` 后，在设置中更改数据目录位置。
+   - 验证点：迁移过程顺畅无文件占用报错，旧 `<data_root>/ime/` 清理干净。

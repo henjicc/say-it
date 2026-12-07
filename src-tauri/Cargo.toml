@@ -129,6 +129,7 @@ windows = { version = "0.58", features = [
     "Foundation_Numerics",
 ] }
 winreg = "0.52"
+sevenz-rust = { version = "0.6.1", default-features = false }
 # 后端按运行时可加载模块发布：各档 CPU 指令集与 Vulkan 各一个 DLL，由 transcribe.dll 按本机挑选。
 transcribe-cpp = { version = "0.4.1", default-features = false, features = ["vulkan", "dynamic-backends"] }
 

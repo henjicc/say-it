@@ -24,6 +24,7 @@ use tauri::AppHandle;
 const DOMAIN_EVENT: &str = "domain-event";
 mod processing;
 mod delivery;
+mod ime_bridge;
 const FINALIZE_TIMEOUT_MS: u64 = 8_000;
 /// 停止时识别模型还在加载：音频在排队，最多再等这么久让它加载完。
 const MODEL_LOAD_WAIT: Duration = Duration::from_secs(60);
@@ -565,6 +566,8 @@ struct Session {
     intent_context: Option<tokio::sync::watch::Receiver<Option<crate::application::assistant::IntentContext>>>,
     /// 在主窗口演示区原地试说时为真：不弹出桌面听写胶囊，实时波形改发主窗口驱动演示胶囊。
     inline_demo: bool,
+    /// 内置输入法原生流式上屏与双轨降级控制器。
+    ime_bridge: Option<ime_bridge::VoiceImeController>,
 }
 
 #[derive(Clone, Debug)]
@@ -1401,6 +1404,15 @@ async fn start_session(
     let inline_demo = !inline_follow_up
         && state.dictation_runtime.inline_demo.load(Ordering::Acquire)
         && activation_target.is_some_and(|target| target.process_id == std::process::id());
+    let allow_native_ime =
+        assistant_request.is_none() && !trigger.is_floating_orb() && !inline_demo;
+    let ime_target_hwnd = activation_target.map(|t| t.window_handle as u64);
+    let ime_controller = ime_bridge::VoiceImeController::new(
+        state.ime_runtime.commit_bridge(),
+        ime_target_hwnd,
+        allow_native_ime,
+    );
+    crate::desktop::native_candidate::begin_voice_dictation_suppression(epoch);
     {
         let mut s = state
             .dictation_runtime
@@ -1408,6 +1420,9 @@ async fn start_session(
             .lock()
             .map_err(|_| "听写状态锁失败")?;
         s.processing_cancellation.cancel();
+        if let Some(mut prev_ime) = s.ime_bridge.take() {
+            prev_ime.cancel();
+        }
         *s = Session {
             epoch,
             phase: if mode == DictationMode::Realtime && prefs.dictation_silence_disconnect_enabled
@@ -1432,6 +1447,7 @@ async fn start_session(
             history_allowed,
             silence_streaming: false,
             inline_demo,
+            ime_bridge: Some(ime_controller),
             ..Session::default()
         };
     }
@@ -1563,8 +1579,12 @@ fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
                 cancellation.cancel();
             }
             s.active_app_context.take();
+            if let Some(mut ime_ctrl) = s.ime_bridge.take() {
+                ime_ctrl.cancel();
+            }
             s.lease.take()
         });
+    crate::desktop::native_candidate::end_voice_dictation_suppression(epoch);
     if let Some(lease) = lease {
         let _ = release_backend_mic_inner(state, &lease);
         let _ = state.audio_session.release(&lease);
@@ -2370,6 +2390,10 @@ async fn cancel_session(
         s.assistant_request = None;
         s.trigger = DictationTrigger::Standard;
         s.inline_demo = false;
+        if let Some(mut ime_ctrl) = s.ime_bridge.take() {
+            ime_ctrl.cancel();
+        }
+        crate::desktop::native_candidate::end_voice_dictation_suppression(cancelled_epoch);
         ids
     };
     if let Some((id, duration)) = history {
@@ -2754,6 +2778,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
         trigger,
         inline_demo,
         intent_receiver,
+        ime_bridge_ctrl,
     ) = {
         let state = app.state::<RuntimeState>();
         let Ok(mut s) = state.dictation_runtime.session.lock() else {
@@ -2803,7 +2828,29 @@ async fn finalize(app: AppHandle, epoch: u64) {
             s.trigger,
             s.inline_demo,
             s.intent_context.take(),
+            s.ime_bridge.take(),
         )
+    };
+    struct FinalizeImeGuard {
+        epoch: u64,
+        ctrl: Option<ime_bridge::VoiceImeController>,
+    }
+    impl FinalizeImeGuard {
+        fn cancel_preview(&mut self) {
+            if let Some(mut ctrl) = self.ctrl.take() {
+                ctrl.cancel();
+            }
+        }
+    }
+    impl Drop for FinalizeImeGuard {
+        fn drop(&mut self) {
+            self.cancel_preview();
+            crate::desktop::native_candidate::end_voice_dictation_suppression(self.epoch);
+        }
+    }
+    let mut ime_guard = FinalizeImeGuard {
+        epoch,
+        ctrl: ime_bridge_ctrl,
     };
     let should_process_smart_text = should_run_smart_processing(&effective, &text);
     if !history_allowed {
@@ -2923,6 +2970,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
     crate::application::dev_trace::mark("trace.indicatorUpdated", serde_json::json!({}));
     drop(begin_guard);
     if let Err(error) = initial_history {
+        ime_guard.cancel_preview();
         cleanup_stale_finalize(&state, lease, temp_path);
         let _ = fail_with_raw_fallback(
             app,
@@ -3138,6 +3186,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             remove_temp(temp_path.clone());
             let fallback =
                 smart_failure_fallback_text(&state, &prefs, &effective, text.clone()).await;
+            ime_guard.cancel_preview();
             let _ = fail_with_raw_fallback(
                 app,
                 epoch,
@@ -3244,6 +3293,8 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     };
                     let as_dictation = match dispatched {
                         Some((request, Ok(processed))) => {
+                            // 意图转助手分流前先清空原生下划线预览，避免回答窗或剪贴板替换撞上未结束组合串。
+                            ime_guard.cancel_preview();
                             output = processed.output.clone();
                             assistant_processed = Some(processed);
                             assistant_request = Some(request);
@@ -3253,6 +3304,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                         // 有选中时按听写插入会覆盖选区，只报错；没有选中时插入不会弄丢任何内容，
                         // 而判成指令却执行失败的多半本来就是听写，按听写插入。
                         Some((request, Err(error))) if request.selection.is_some() => {
+                            ime_guard.cancel_preview();
                             if let Some(lease) = &lease {
                                 let _ = state.audio_session.release(lease);
                             }
@@ -3307,6 +3359,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                                     let _ = state.audio_session.release(lease);
                                 }
                                 remove_temp(temp_path.clone());
+                                ime_guard.cancel_preview();
                                 let _ = fail_with_raw_fallback(
                                     app,
                                     epoch,
@@ -3330,6 +3383,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 remove_temp(temp_path.clone());
                 let fallback =
                     smart_failure_fallback_text(&state, &prefs, &effective, text.clone()).await;
+                ime_guard.cancel_preview();
                 let _ = fail_with_raw_fallback(
                     app,
                     epoch,
@@ -3375,6 +3429,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     let _ = state.audio_session.release(lease);
                 }
                 remove_temp(temp_path.clone());
+                ime_guard.cancel_preview();
                 let _ = fail_with_raw_fallback(
                     app,
                     epoch,
@@ -3467,8 +3522,10 @@ async fn finalize(app: AppHandle, epoch: u64) {
     // 普通听写在粘贴前就收起胶囊，结束音跟着在那里发出，收尾处不再重复。
     let mut end_cue_played = false;
     let injection_result = if acceptance_delivery || processed.is_empty() {
+        ime_guard.cancel_preview();
         Ok(())
     } else if trigger.is_floating_orb() {
+        ime_guard.cancel_preview();
         match write_clipboard_text_inner(processed.clone()).await {
             Err(error) => Err(error),
             Ok(()) if !trigger.target_confirmed() => {
@@ -3526,6 +3583,8 @@ async fn finalize(app: AppHandle, epoch: u64) {
     } else if let (Some(request), Some(assistant)) =
         (assistant_request.as_ref(), assistant_processed.as_ref())
     {
+        // 助手分流（弹回答窗或剪贴板注入替换选区）前必须确保原生组合串已清空。
+        ime_guard.cancel_preview();
         if assistant.show_answer {
             crate::application::assistant::publish_answer_with_reasoning(
                 &app,
@@ -3586,8 +3645,51 @@ async fn finalize(app: AppHandle, epoch: u64) {
                             let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
                         }
                     }
-                    let injection_result =
-                        inject_text_inner(processed.clone(), Some(method.clone())).await;
+                    // 轨道 A：前台仍处于说吧输入法非密码框会话时，直接原生 Commit 上屏（不动剪贴板）；
+                    // 会话断开或推送失败时自动无缝降级至轨道 B（现有 inject_text_inner）。
+                    let committed_via_ime = if let Some(ctrl) = ime_guard.ctrl.as_mut() {
+                        if ctrl.is_native() {
+                            match ctrl.try_commit(&processed) {
+                                Ok(true) => {
+                                    ime_guard.ctrl = None;
+                                    true
+                                }
+                                Ok(false) => {
+                                    ime_guard.cancel_preview();
+                                    crate::application::diagnostics::event(
+                                        "info",
+                                        "dictation.imeFallbackToClipboard",
+                                        serde_json::json!({
+                                            "sessionId": epoch,
+                                            "reason": "sessionInactiveOrSwitched"
+                                        }),
+                                    );
+                                    false
+                                }
+                                Err(err) => {
+                                    ime_guard.cancel_preview();
+                                    crate::application::diagnostics::event(
+                                        "warn",
+                                        "dictation.imeFallbackToClipboard",
+                                        serde_json::json!({
+                                            "sessionId": epoch,
+                                            "reason": err
+                                        }),
+                                    );
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let injection_result = if committed_via_ime {
+                        Ok(())
+                    } else {
+                        inject_text_inner(processed.clone(), Some(method.clone())).await
+                    };
                     if injection_result.is_ok() {
                         crate::application::assistant::record_delivery(
                             &state, target, &processed,
@@ -3697,6 +3799,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             return;
         }
         // fail 负责在同一把 operation 锁下提交失败终态，避免与 start/cancel 交错。
+        ime_guard.cancel_preview();
         drop(_guard);
         let _ = fail_with_raw_fallback(
             app,
@@ -4099,6 +4202,9 @@ async fn fail_internal(
             pending_fallback.as_ref(),
         );
         let floating = s.trigger.is_floating_orb();
+        if let Some(mut ime_ctrl) = s.ime_bridge.take() {
+            ime_ctrl.cancel();
+        }
         s.mark_failed(
             error.clone(),
             if floating { None } else { pending_fallback },
@@ -4158,6 +4264,7 @@ async fn fail_internal(
         }
     }
     hotkey::set_dictation_active(false);
+    crate::desktop::native_candidate::end_voice_dictation_suppression(epoch);
     crate::desktop::native_answer::native_answer_hide_capsule_if_active();
     if floating {
         let (phase, message, delay) = floating_feedback.unwrap_or(("error", error.clone(), 3000));

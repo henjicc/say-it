@@ -292,6 +292,7 @@ pub(crate) fn restart_app(app: AppHandle) {
 /// 凭据库（`credentials/`）和数据根位置指针（`data-root.json`）不受影响。
 #[tauri::command]
 pub(crate) fn request_data_reset(app: AppHandle) -> Result<(), String> {
+    let _ = crate::ime::suspend_for_migration(&app);
     let marker = default_root(&app)?.join(RESET_MARKER_FILE);
     std::fs::write(&marker, b"").map_err(|error| format!("创建重置标记失败：{error}"))?;
     app.restart();
@@ -391,6 +392,8 @@ pub(crate) async fn migrate_data_root(
         return Err("正在下载应用更新，请等待下载完成后再更改数据目录".into());
     }
     let _meeting = state.meeting_runtime.hold_idle_for_migration().await?;
+    // 迁移期间互斥 IME 启停与设置热重载，防止并发写入 `<data_root>/ime/` 或重开 `rime.dll`。
+    let _ime = state.ime_runtime.hold_for_data_root_migration().await;
 
     let worker_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || migrate_blocking(&worker_app, &target))
@@ -511,18 +514,22 @@ fn migrate_blocking(app: &AppHandle, target: &str) -> Result<(), String> {
         cleanup_new_dirs(&created_dirs);
         return Err(error);
     }
-    // 暂停之后的每一条失败路径都必须先恢复写入，否则历史会一直停在暂停态直到重启。
+    // 收集复制清单与清理旧目录前先停服并释放 librime 引擎句柄，防止 Windows 下 LevelDB 文件锁阻塞迁移。
+    let ime_was_active = crate::ime::suspend_for_migration(app);
+    // 暂停之后的每一条失败路径都必须先恢复历史写入与 IME 引擎，避免停留在暂停/回环态。
     let plan = match collect_migration_plan(&current) {
         Ok(plan) => plan,
         Err(error) => {
             cleanup_new_dirs(&created_dirs);
             crate::application::history::resume_after_data_root_migration();
+            crate::ime::restore_after_failed_migration(app, ime_was_active);
             return Err(error);
         }
     };
     if let Err(error) = ensure_free_space(&target, plan.total_bytes) {
         cleanup_new_dirs(&created_dirs);
         crate::application::history::resume_after_data_root_migration();
+        crate::ime::restore_after_failed_migration(app, ime_was_active);
         return Err(error);
     }
 
@@ -549,6 +556,7 @@ fn migrate_blocking(app: &AppHandle, target: &str) -> Result<(), String> {
         cleanup_partial_target(&target);
         cleanup_new_dirs(&created_dirs);
         crate::application::history::resume_after_data_root_migration();
+        crate::ime::restore_after_failed_migration(app, ime_was_active);
         return Err(error);
     }
 
@@ -558,12 +566,14 @@ fn migrate_blocking(app: &AppHandle, target: &str) -> Result<(), String> {
             cleanup_partial_target(&target);
             cleanup_new_dirs(&created_dirs);
             crate::application::history::resume_after_data_root_migration();
+            crate::ime::restore_after_failed_migration(app, ime_was_active);
             return Err(error);
         }
     } else if let Err(error) = write_pointer(&default, &target) {
         cleanup_partial_target(&target);
         cleanup_new_dirs(&created_dirs);
         crate::application::history::resume_after_data_root_migration();
+        crate::ime::restore_after_failed_migration(app, ime_was_active);
         return Err(error);
     }
 
@@ -577,6 +587,7 @@ fn migrate_blocking(app: &AppHandle, target: &str) -> Result<(), String> {
             eprintln!("[data-root] 更新开发追踪目录失败：{error}");
         }
         crate::application::history::resume_after_data_root_migration();
+        crate::ime::restore_after_failed_migration(app, ime_was_active);
     } else {
         crate::providers::local_asr::cache::disable_until_restart()?;
         crate::providers::local_llm::release(None);

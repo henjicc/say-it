@@ -37,3 +37,34 @@
 - 分支：`sayit`（Commit `b2d8cd9c134af6fd03231bcf11eaa942d651e5bb`，上游基线 `rime/weasel@78ca35b4d2bacd8066ac4379b8ba5b2182b5ada7`）
 - 新增：`CMakeLists.txt`、`.github/workflows/build-sayit-tsf.yml`、`include/SayItIPC.h`、`WeaselIPC/SayItClient.cpp`、`SAYIT_README.md`
 - 最小修改：`include/WeaselConstants.h`、`include/WeaselUtility.h`、`include/WeaselIPCData.h`、`WeaselTSF/`（独立 CLSID/Profile/语言栏/显示名/Pipe 名、移除 `WeaselUI` 与 `WeaselServer.exe` 拉起、80ms 快速超时与冷却直通、密码框检测、STA `HWND_MESSAGE` 语音推送上屏）、`.gitignore`、`.github/workflows/ci.yml`
+
+
+---
+
+# 第二阶段变更文件清单
+
+## 一、第二阶段新增文件（`say-it`，待主控验收提交）
+
+- `src-tauri/src/ime/rime_ffi.rs`：`librime` C ABI 结构绑定与 Windows `LoadLibraryW` 按需动态加载（未启用零加载）
+- `src-tauri/src/ime/dictionary.rs`：`librime` `.7z` 固实提取、雾凇词库 `.zip` 安全解压、SHA256 校验下载（含 `flush`/`rename` 异常分支 `.part` 清理）、`<data_root>/ime/` 目录布局与 `ImeSettings -> default.custom.yaml` / 模糊音补丁生成
+- `src-tauri/src/ime/rime.rs`：`RimeEngine`（实现 `ImeEngine` trait：全拼、小鹤/自然码/微软双拼、模糊音、Shift 中英切换、用户词频持久化、`reconfigure` 同步更新方案元信息、`select_labels` 边界保护、第 0 页内存级屏幕热词精确条目索引映射 `PageEntrySource` 与高亮保持、及真实 `librime` 端到端测试）
+- `src-tauri/crates/overlay-core/src/ime_candidate.rs`：原生输入法候选条跨平台模型、点击命中测试（`Update` 清理 `pressed`/越界 `hover`）、亮/暗双主题（暗色高亮文字由 `look.theme.accent` 派生）、`DESIGN.md` 同心圆角视觉（`8px = 4px + 4px`）、屏幕热词/AI 重排微标、灰字 Tab 续写槽位与多屏混合 DPI 防溢出定位纯函数
+- `src-tauri/src/desktop/native_candidate.rs`：Windows 原生候选条窗口控制器（`FOCUSABLE = false` 不抢焦点、首次挂载同步主题而不在按键热路径广播 `SetLook`、鼠标动作异步工作线程派发、多屏工作区与 DPI 查询、基于 `epoch` CAS 的原生语音指示器互斥协调）
+- `src-tauri/src/desktop/native_win/candidate.rs`：候选条离屏快照测试驱动
+- `src-tauri/src/desktop/native_win/snapshot/candidate.rs`：候选条离屏渲染快照场景（亮/暗主题、96/144 DPI、微标、Tab 续写、长候选与边缘定位）
+- `src-tauri/src/application/dictation/ime_bridge.rs`：语音听写原生流式上屏与双轨自动降级控制器（绑定轨道 A 启动时锁定的目标 `session_id`、40 ms 节流预览、原地 Commit 不动剪贴板、取消仅清理原绑定会话、断连/失焦无缝回退轨道 B）
+
+## 二、第二阶段修改文件（`say-it`，待主控验收提交）
+
+- `ime-packs/windows-ime.json`：回填官方 `librime 1.18.0`（`rime-1.18.0-Windows-clang-x64.7z`）与 `iDvel/rime-ice 2026.06.30`（`full.zip`）真实下载 URL、Commit、文件大小与 SHA256
+- `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`：Windows 目标下新增纯 Rust `sevenz-rust = "0.6.1"`（`default-features = false`）用于解压官方 `librime` `.7z`
+- `src-tauri/src/ime/protocol.rs`：`CandidatePayload` 扩展向后兼容的 `#[serde(default)] source: CandidateSource`
+- `src-tauri/src/ime/session.rs`：`ImeEngine` 增加 `sync_mode`（`schema_id`/`schema_name` 返回拥有型 `String`），`SessionManager` 增加轻量 `CandidateUiObserver` 通知回调、精确目标 `session_id` 校验语音推送（`send_push_to_session`）与候选条点击/翻页动作回传（`handle_candidate_bar_action`）
+- `src-tauri/src/ime/ipc_windows.rs`：桥接目标会话语音推送（`active_ime_session_for_foreground`、`push/commit/cancel_voice_*` 绑定 `session_id`）
+- `src-tauri/src/ime/mod.rs`：接入 `RimeEngine` 先释旧后开新的安全替换（`replace_engine_slot`）、数据目录迁移互斥与失败回滚/显式错误态（`hold_for_data_root_migration`、`suspend_for_migration`、`restore_after_failed_migration`）、`update_settings` 可写性与迁移互斥校验、以及 `native_candidate` 双向绑定
+- `src-tauri/src/application/data_root.rs`：在 `migrate_data_root` 全程持有 IME 生命周期互斥锁，迁移前调用 `ime::suspend_for_migration` 释放 IPC 与 LevelDB 句柄，任意失败路径调用 `ime::restore_after_failed_migration` 恢复原目录引擎（`request_data_reset` 重启前同步释放）
+- `src-tauri/crates/overlay-core/src/lib.rs`：导出 `ime_candidate` 模块
+- `src-tauri/src/desktop/mod.rs`、`src-tauri/src/desktop/native_win/mod.rs`、`src-tauri/src/desktop/native_win/snapshot/mod.rs`：注册 `native_candidate` 与候选条快照模块
+- `src-tauri/src/desktop/native_win/host.rs`：对 `!W::FOCUSABLE` 窗口拦截 `WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，并补充测试期 `set_window_look`
+- `src-tauri/src/application/dictation.rs`、`src-tauri/src/application/dictation/delivery.rs`：启动时判定双轨并以听写 `epoch` 抑制候选条、识别结果更新时按绑定 `session_id` 节流推送原生下划线预览、在 `fail_with_raw_fallback` 粘贴回退与意图转助手分流前显式取消组合串、松手提交优先原生 Commit 失败自动降级轨道 B、取消/报错/早退通过 RAII 守卫清空组合串并按 `epoch` 安全释放候选条互斥
+- `docs/task/内置AI输入法/` 下总览、进度、决策、交接、变更清单、测试报告及 `2.1`～`2.3` 任务文件

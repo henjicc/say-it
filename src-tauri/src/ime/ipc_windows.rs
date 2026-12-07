@@ -562,7 +562,7 @@ mod tests {
         let raw = read_frame(&mut creader).await.unwrap().unwrap();
         let focus_resp: ServerResponse = serde_json::from_slice(&raw).unwrap();
         assert!(focus_resp.ok);
-        assert!(sessions.has_active_ime_session_for_foreground(Some(4096)));
+        assert_eq!(sessions.active_ime_session_for_foreground(Some(4096)), Some(sid));
 
         let key_a = ClientRequest {
             v: PROTOCOL_VERSION,
@@ -579,14 +579,14 @@ mod tests {
         assert_eq!(resp_a.data["eaten"], true);
         assert_eq!(resp_a.data["preedit"], "a");
 
-        sessions.push_voice_composition("你好世界", -1).unwrap();
+        sessions.push_voice_composition(sid, "你好世界", -1).unwrap();
         let raw = read_frame(&mut creader).await.unwrap().unwrap();
         let push: ServerPush = serde_json::from_slice(&raw).unwrap();
         assert_eq!(push.kind, "push");
         assert_eq!(push.op, "set_composition");
         assert_eq!(push.payload["text"], "你好世界");
 
-        sessions.commit_voice_text("你好，说吧！").unwrap();
+        sessions.commit_voice_text(sid, "你好，说吧！").unwrap();
         let raw = read_frame(&mut creader).await.unwrap().unwrap();
         let push_commit: ServerPush = serde_json::from_slice(&raw).unwrap();
         assert_eq!(push_commit.op, "commit_text");

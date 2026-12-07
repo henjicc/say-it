@@ -7,11 +7,11 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::ime::protocol::{
-    CandidatePayload, ClientRequest, FocusInPayload, FocusOutPayload, ImeConfigPayload,
-    ImeStatusPayload, InputRect, KeyEventPayload, KeyResponseData, ServerPush, ServerResponse,
-    StartSessionPayload, UpdateInputPosPayload, ERR_IME_DISABLED, ERR_INTERNAL, ERR_INVALID_FRAME,
-    ERR_PROTECTED_FIELD, ERR_SESSION_NOT_FOUND, ERR_UNKNOWN_OP, ERR_UNSUPPORTED_VERSION,
-    PROTOCOL_VERSION,
+    CandidatePayload, CandidateSource, ClientRequest, FocusInPayload, FocusOutPayload,
+    ImeConfigPayload, ImeStatusPayload, InputRect, KeyEventPayload, KeyResponseData, ServerPush,
+    ServerResponse, StartSessionPayload, UpdateInputPosPayload, ERR_IME_DISABLED, ERR_INTERNAL,
+    ERR_INVALID_FRAME, ERR_PROTECTED_FIELD, ERR_SESSION_NOT_FOUND, ERR_UNKNOWN_OP,
+    ERR_UNSUPPORTED_VERSION, PROTOCOL_VERSION,
 };
 
 const IBUS_SPACE: u32 = 0x0020;
@@ -65,8 +65,8 @@ impl ImeSessionState {
 
 /// 平台无关的输入法核心引擎接口。
 pub(crate) trait ImeEngine: Send + Sync {
-    fn schema_id(&self) -> &str;
-    fn schema_name(&self) -> &str;
+    fn schema_id(&self) -> String;
+    fn schema_name(&self) -> String;
 
     fn process_key(
         &self,
@@ -81,16 +81,38 @@ pub(crate) trait ImeEngine: Send + Sync {
     fn highlight_candidate(&self, session: &mut ImeSessionState, index: usize) -> KeyResponseData;
     fn change_page(&self, session: &mut ImeSessionState, backward: bool) -> KeyResponseData;
 
+    /// 将前端/协议层的模式开关同步回底层引擎（如中英文或全半角切换）。
+    fn sync_mode(&self, _session: &mut ImeSessionState) {}
+
     /// 会话关闭、过期清理或被替换时释放该会话在引擎内持有的辅助状态。
     fn on_session_removed(&self, _session_id: u64) {}
 }
 
-/// 平台无关的语音原生流式上屏桥接契约，供听写交付层判断与推送原生组合串。
+/// 驱动原生候选条的轻量状态通知事件（在会话锁外异步投递，绝不阻塞按键 IPC 返回）。
+#[derive(Clone, Debug)]
+pub(crate) enum CandidateUiUpdate {
+    Sync {
+        response: KeyResponseData,
+        caret: Option<InputRect>,
+    },
+    MoveCaret(InputRect),
+    Hide,
+}
+
+pub(crate) type CandidateUiObserver = Arc<dyn Fn(CandidateUiUpdate) + Send + Sync>;
+
+/// 平台无关的语音原生流式上屏桥接契约：所有推送/提交/取消均绑定目标 `session_id`，
+/// 绝不盲发给任意当前聚焦会话。
 pub(crate) trait ImeCommitBridge: Send + Sync {
-    fn has_active_ime_session_for_foreground(&self, foreground_hwnd: Option<u64>) -> bool;
-    fn push_voice_composition(&self, text: &str, cursor: i32) -> Result<(), String>;
-    fn commit_voice_text(&self, text: &str) -> Result<(), String>;
-    fn cancel_voice_composition(&self) -> Result<(), String>;
+    fn active_ime_session_for_foreground(&self, foreground_hwnd: Option<u64>) -> Option<u64>;
+    fn is_ime_session_active_for_foreground(
+        &self,
+        session_id: u64,
+        foreground_hwnd: Option<u64>,
+    ) -> bool;
+    fn push_voice_composition(&self, session_id: u64, text: &str, cursor: i32) -> Result<(), String>;
+    fn commit_voice_text(&self, session_id: u64, text: &str) -> Result<(), String>;
+    fn cancel_voice_composition(&self, session_id: u64) -> Result<(), String>;
 }
 
 /// 内置调试回环引擎：脱离外部词库独立验证 TSF 与主进程全链路通信。
@@ -110,11 +132,13 @@ impl LoopbackEngine {
                 text: preedit.to_string(),
                 comment: "回环原文".to_string(),
                 label: "1".to_string(),
+                source: CandidateSource::Normal,
             },
             CandidatePayload {
                 text: format!("[说吧]{preedit}"),
                 comment: "联调验证".to_string(),
                 label: "2".to_string(),
+                source: CandidateSource::Normal,
             },
         ]
     }
@@ -125,8 +149,8 @@ impl LoopbackEngine {
             composing: session.composing,
             disabled: false,
             full_shape: session.full_shape,
-            schema_id: self.schema_id().to_string(),
-            schema_name: self.schema_name().to_string(),
+            schema_id: self.schema_id(),
+            schema_name: self.schema_name(),
         }
     }
 
@@ -161,12 +185,12 @@ impl LoopbackEngine {
 }
 
 impl ImeEngine for LoopbackEngine {
-    fn schema_id(&self) -> &str {
-        "sayit_loopback"
+    fn schema_id(&self) -> String {
+        "sayit_loopback".to_string()
     }
 
-    fn schema_name(&self) -> &str {
-        "说吧输入法（联调回环）"
+    fn schema_name(&self) -> String {
+        "说吧输入法（联调回环）".to_string()
     }
 
     fn on_session_removed(&self, session_id: u64) {
@@ -332,6 +356,7 @@ pub(crate) struct SessionManager {
     enabled: AtomicBool,
     shift_toggle_en: AtomicBool,
     engine: Mutex<Arc<dyn ImeEngine>>,
+    ui_observer: Mutex<Option<CandidateUiObserver>>,
 }
 
 impl Default for SessionManager {
@@ -342,6 +367,7 @@ impl Default for SessionManager {
             enabled: AtomicBool::new(false),
             shift_toggle_en: AtomicBool::new(true),
             engine: Mutex::new(Arc::new(LoopbackEngine::default())),
+            ui_observer: Mutex::new(None),
         }
     }
 }
@@ -359,6 +385,9 @@ fn verify_connection_owns_session(
 impl SessionManager {
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.notify_ui(CandidateUiUpdate::Hide);
+        }
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -369,10 +398,89 @@ impl SessionManager {
         self.shift_toggle_en.store(value, Ordering::Release);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_engine(&self, engine: Arc<dyn ImeEngine>) {
         if let Ok(mut guard) = self.engine.lock() {
             *guard = engine;
+        }
+    }
+
+    pub(crate) fn set_candidate_observer(&self, observer: Option<CandidateUiObserver>) {
+        if let Ok(mut guard) = self.ui_observer.lock() {
+            *guard = observer;
+        }
+    }
+
+    fn notify_ui(&self, update: CandidateUiUpdate) {
+        let observer = self.ui_observer.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = observer {
+            cb(update);
+        }
+    }
+
+    /// 处理用户在原生候选条上鼠标点选候选项、悬停高亮或点击翻页的回调（不抢焦点）。
+    pub(crate) fn handle_candidate_bar_action(
+        &self,
+        action: sayit_overlay_core::ime_candidate::CandidateAction,
+    ) {
+        use sayit_overlay_core::ime_candidate::CandidateAction;
+        if !self.is_enabled() {
+            return;
+        }
+        let engine = self.current_engine();
+        let outcome = {
+            let Ok(mut table) = self.table.lock() else {
+                return;
+            };
+            let Some(sid) = table.focused_session_id else {
+                return;
+            };
+            let Some(active) = table.sessions.get_mut(&sid) else {
+                return;
+            };
+            if active.state.is_protected() {
+                return;
+            }
+            active.state.last_active_ms = now_ms();
+            let resp = match action {
+                CandidateAction::SelectCandidate(idx) => {
+                    engine.select_candidate(&mut active.state, idx)
+                }
+                CandidateAction::HoverCandidate(idx) => {
+                    engine.highlight_candidate(&mut active.state, idx)
+                }
+                CandidateAction::PrevPage => engine.change_page(&mut active.state, true),
+                CandidateAction::NextPage => engine.change_page(&mut active.state, false),
+            };
+            Some((sid, active.push_tx.clone(), active.state.caret_rect, resp))
+        };
+
+        if let Some((sid, push_tx, caret, resp)) = outcome {
+            if !resp.commit.is_empty() {
+                let _ = push_tx.try_send(ServerPush::commit_text(sid, &resp.commit));
+            }
+            if resp.composing && !resp.preedit.is_empty() {
+                if matches!(
+                    action,
+                    CandidateAction::SelectCandidate(_)
+                        | CandidateAction::PrevPage
+                        | CandidateAction::NextPage
+                ) {
+                    let _ = push_tx.try_send(ServerPush::set_composition(
+                        sid,
+                        &resp.preedit,
+                        resp.cursor,
+                    ));
+                }
+                self.notify_ui(CandidateUiUpdate::Sync {
+                    response: resp,
+                    caret,
+                });
+            } else {
+                if resp.commit.is_empty() && matches!(action, CandidateAction::SelectCandidate(_)) {
+                    let _ = push_tx.try_send(ServerPush::cancel_composition(sid));
+                }
+                self.notify_ui(CandidateUiUpdate::Hide);
+            }
         }
     }
 
@@ -394,13 +502,21 @@ impl SessionManager {
     }
 
     pub(crate) fn remove_session(&self, session_id: u64) {
-        if let Ok(mut table) = self.table.lock() {
+        let was_focused = if let Ok(mut table) = self.table.lock() {
             table.sessions.remove(&session_id);
             if table.focused_session_id == Some(session_id) {
                 table.focused_session_id = None;
+                true
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
         self.current_engine().on_session_removed(session_id);
+        if was_focused {
+            self.notify_ui(CandidateUiUpdate::Hide);
+        }
     }
 
     pub(crate) fn prune_stale_sessions(&self, max_idle_ms: u64) -> usize {
@@ -486,8 +602,8 @@ impl SessionManager {
                     composing: state.composing,
                     disabled: false,
                     full_shape: state.full_shape,
-                    schema_id: engine.schema_id().to_string(),
-                    schema_name: engine.schema_name().to_string(),
+                    schema_id: engine.schema_id(),
+                    schema_name: engine.schema_name(),
                 };
                 let replaced_prev = {
                     let Ok(mut table) = self.table.lock() else {
@@ -629,6 +745,7 @@ impl SessionManager {
                 };
                 if entered_protected {
                     engine.on_session_removed(sid);
+                    self.notify_ui(CandidateUiUpdate::Hide);
                 }
                 ServerResponse::ok(
                     req.id,
@@ -649,13 +766,21 @@ impl SessionManager {
                 };
                 let _payload: FocusOutPayload =
                     serde_json::from_value(req.payload).unwrap_or_default();
-                if let Ok(mut table) = self.table.lock() {
+                let lost_focus = if let Ok(mut table) = self.table.lock() {
                     if let Some(active) = table.sessions.get_mut(&sid) {
                         active.state.last_active_ms = now_ms();
                     }
                     if table.focused_session_id == Some(sid) {
                         table.focused_session_id = None;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if lost_focus {
+                    self.notify_ui(CandidateUiUpdate::Hide);
                 }
                 ServerResponse::ok(req.id, serde_json::json!({}))
             }
@@ -678,19 +803,29 @@ impl SessionManager {
                         );
                     }
                 };
-                if let Ok(mut table) = self.table.lock() {
+                let moved_rect = if let Ok(mut table) = self.table.lock() {
+                    let is_focused = table.focused_session_id == Some(sid);
                     if let Some(active) = table.sessions.get_mut(&sid) {
-                        active.state.caret_rect = Some(InputRect {
+                        let rect = InputRect {
                             left: payload.left,
                             top: payload.top,
                             right: payload.right,
                             bottom: payload.bottom,
-                        });
+                        };
+                        active.state.caret_rect = Some(rect);
                         if payload.hwnd != 0 {
                             active.state.hwnd = payload.hwnd;
                         }
                         active.state.last_active_ms = now_ms();
+                        (is_focused && active.state.composing).then_some(rect)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(rect) = moved_rect {
+                    self.notify_ui(CandidateUiUpdate::MoveCaret(rect));
                 }
                 ServerResponse::ok(req.id, serde_json::json!({}))
             }
@@ -713,21 +848,32 @@ impl SessionManager {
                         );
                     }
                 };
-                let Ok(mut table) = self.table.lock() else {
-                    return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                let (data, caret) = {
+                    let Ok(mut table) = self.table.lock() else {
+                        return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                    };
+                    let Some(active) = table.sessions.get_mut(&sid) else {
+                        return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
+                    };
+                    active.state.last_active_ms = now_ms();
+                    if active.state.is_protected() {
+                        return ServerResponse::err(
+                            req.id,
+                            ERR_PROTECTED_FIELD,
+                            "密码框或只读字段禁止处理按键",
+                        );
+                    }
+                    let data = engine.process_key(&mut active.state, payload, shift_toggle);
+                    (data, active.state.caret_rect)
                 };
-                let Some(active) = table.sessions.get_mut(&sid) else {
-                    return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
-                };
-                active.state.last_active_ms = now_ms();
-                if active.state.is_protected() {
-                    return ServerResponse::err(
-                        req.id,
-                        ERR_PROTECTED_FIELD,
-                        "密码框或只读字段禁止处理按键",
-                    );
-                }
-                let data = engine.process_key(&mut active.state, payload, shift_toggle);
+                self.notify_ui(if data.composing {
+                    CandidateUiUpdate::Sync {
+                        response: data.clone(),
+                        caret,
+                    }
+                } else {
+                    CandidateUiUpdate::Hide
+                });
                 ServerResponse::ok(
                     req.id,
                     serde_json::to_value(data).unwrap_or(Value::Object(Default::default())),
@@ -742,14 +888,17 @@ impl SessionManager {
                         "会话不存在或不属于当前连接",
                     );
                 };
-                let Ok(mut table) = self.table.lock() else {
-                    return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                let data = {
+                    let Ok(mut table) = self.table.lock() else {
+                        return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                    };
+                    let Some(active) = table.sessions.get_mut(&sid) else {
+                        return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
+                    };
+                    active.state.last_active_ms = now_ms();
+                    engine.commit_composition(&mut active.state)
                 };
-                let Some(active) = table.sessions.get_mut(&sid) else {
-                    return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
-                };
-                active.state.last_active_ms = now_ms();
-                let data = engine.commit_composition(&mut active.state);
+                self.notify_ui(CandidateUiUpdate::Hide);
                 ServerResponse::ok(
                     req.id,
                     serde_json::to_value(data).unwrap_or(Value::Object(Default::default())),
@@ -764,14 +913,17 @@ impl SessionManager {
                         "会话不存在或不属于当前连接",
                     );
                 };
-                let Ok(mut table) = self.table.lock() else {
-                    return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                let data = {
+                    let Ok(mut table) = self.table.lock() else {
+                        return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                    };
+                    let Some(active) = table.sessions.get_mut(&sid) else {
+                        return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
+                    };
+                    active.state.last_active_ms = now_ms();
+                    engine.clear_composition(&mut active.state)
                 };
-                let Some(active) = table.sessions.get_mut(&sid) else {
-                    return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
-                };
-                active.state.last_active_ms = now_ms();
-                let data = engine.clear_composition(&mut active.state);
+                self.notify_ui(CandidateUiUpdate::Hide);
                 ServerResponse::ok(
                     req.id,
                     serde_json::to_value(data).unwrap_or(Value::Object(Default::default())),
@@ -791,14 +943,25 @@ impl SessionManager {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
-                let Ok(mut table) = self.table.lock() else {
-                    return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                let (data, caret) = {
+                    let Ok(mut table) = self.table.lock() else {
+                        return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                    };
+                    let Some(active) = table.sessions.get_mut(&sid) else {
+                        return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
+                    };
+                    active.state.last_active_ms = now_ms();
+                    let data = engine.select_candidate(&mut active.state, idx);
+                    (data, active.state.caret_rect)
                 };
-                let Some(active) = table.sessions.get_mut(&sid) else {
-                    return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
-                };
-                active.state.last_active_ms = now_ms();
-                let data = engine.select_candidate(&mut active.state, idx);
+                self.notify_ui(if data.composing {
+                    CandidateUiUpdate::Sync {
+                        response: data.clone(),
+                        caret,
+                    }
+                } else {
+                    CandidateUiUpdate::Hide
+                });
                 ServerResponse::ok(
                     req.id,
                     serde_json::to_value(data).unwrap_or(Value::Object(Default::default())),
@@ -818,14 +981,23 @@ impl SessionManager {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
-                let Ok(mut table) = self.table.lock() else {
-                    return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                let (data, caret) = {
+                    let Ok(mut table) = self.table.lock() else {
+                        return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                    };
+                    let Some(active) = table.sessions.get_mut(&sid) else {
+                        return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
+                    };
+                    active.state.last_active_ms = now_ms();
+                    let data = engine.highlight_candidate(&mut active.state, idx);
+                    (data, active.state.caret_rect)
                 };
-                let Some(active) = table.sessions.get_mut(&sid) else {
-                    return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
-                };
-                active.state.last_active_ms = now_ms();
-                let data = engine.highlight_candidate(&mut active.state, idx);
+                if data.composing {
+                    self.notify_ui(CandidateUiUpdate::Sync {
+                        response: data.clone(),
+                        caret,
+                    });
+                }
                 ServerResponse::ok(
                     req.id,
                     serde_json::to_value(data).unwrap_or(Value::Object(Default::default())),
@@ -845,14 +1017,23 @@ impl SessionManager {
                     .get("backward")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let Ok(mut table) = self.table.lock() else {
-                    return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                let (data, caret) = {
+                    let Ok(mut table) = self.table.lock() else {
+                        return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                    };
+                    let Some(active) = table.sessions.get_mut(&sid) else {
+                        return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
+                    };
+                    active.state.last_active_ms = now_ms();
+                    let data = engine.change_page(&mut active.state, backward);
+                    (data, active.state.caret_rect)
                 };
-                let Some(active) = table.sessions.get_mut(&sid) else {
-                    return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
-                };
-                active.state.last_active_ms = now_ms();
-                let data = engine.change_page(&mut active.state, backward);
+                if data.composing {
+                    self.notify_ui(CandidateUiUpdate::Sync {
+                        response: data.clone(),
+                        caret,
+                    });
+                }
                 ServerResponse::ok(
                     req.id,
                     serde_json::to_value(data).unwrap_or(Value::Object(Default::default())),
@@ -867,96 +1048,116 @@ impl SessionManager {
                         "会话不存在或不属于当前连接",
                     );
                 };
-                let Ok(mut table) = self.table.lock() else {
-                    return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                let status = {
+                    let Ok(mut table) = self.table.lock() else {
+                        return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
+                    };
+                    let Some(active) = table.sessions.get_mut(&sid) else {
+                        return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
+                    };
+                    if let Some(ascii) = req.payload.get("ascii_mode").and_then(Value::as_bool) {
+                        active.state.ascii_mode = ascii;
+                    }
+                    if let Some(full) = req.payload.get("full_shape").and_then(Value::as_bool) {
+                        active.state.full_shape = full;
+                    }
+                    active.state.last_active_ms = now_ms();
+                    engine.sync_mode(&mut active.state);
+                    ImeStatusPayload {
+                        ascii_mode: active.state.ascii_mode,
+                        composing: active.state.composing,
+                        disabled: active.state.is_protected(),
+                        full_shape: active.state.full_shape,
+                        schema_id: engine.schema_id().to_string(),
+                        schema_name: engine.schema_name().to_string(),
+                    }
                 };
-                let Some(active) = table.sessions.get_mut(&sid) else {
-                    return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
-                };
-                if let Some(ascii) = req.payload.get("ascii_mode").and_then(Value::as_bool) {
-                    active.state.ascii_mode = ascii;
+                if status.ascii_mode {
+                    self.notify_ui(CandidateUiUpdate::Hide);
                 }
-                if let Some(full) = req.payload.get("full_shape").and_then(Value::as_bool) {
-                    active.state.full_shape = full;
-                }
-                active.state.last_active_ms = now_ms();
-                let status = ImeStatusPayload {
-                    ascii_mode: active.state.ascii_mode,
-                    composing: active.state.composing,
-                    disabled: active.state.is_protected(),
-                    full_shape: active.state.full_shape,
-                    schema_id: engine.schema_id().to_string(),
-                    schema_name: engine.schema_name().to_string(),
-                };
                 ServerResponse::ok(req.id, serde_json::json!({ "status": status }))
             }
             other => ServerResponse::err(req.id, ERR_UNKNOWN_OP, format!("未知指令：{other}")),
         }
     }
 
-    fn send_push_to_focused<F>(&self, build: F) -> Result<(), String>
+    fn send_push_to_session<F>(
+        &self,
+        target_sid: u64,
+        require_focused: bool,
+        build: F,
+    ) -> Result<(), String>
     where
         F: FnOnce(u64) -> ServerPush,
     {
         if !self.is_enabled() {
             return Err("输入法未启用".to_string());
         }
-        let (sid, tx) = {
+        let tx = {
             let table = self
                 .table
                 .lock()
                 .map_err(|_| "会话锁不可用".to_string())?;
-            let sid = table
-                .focused_session_id
-                .ok_or_else(|| "当前没有已聚焦的说吧输入法会话".to_string())?;
+            if require_focused && table.focused_session_id != Some(target_sid) {
+                return Err("目标输入法会话已失去焦点".to_string());
+            }
             let active = table
                 .sessions
-                .get(&sid)
-                .ok_or_else(|| "焦点输入法会话已断开".to_string())?;
-            if active.state.is_protected() {
-                return Err("当前聚焦窗口处于密码框或只读受保护态".to_string());
+                .get(&target_sid)
+                .ok_or_else(|| "目标输入法会话已断开".to_string())?;
+            if active.push_tx.is_closed() {
+                return Err("目标输入法会话连接已关闭".to_string());
             }
-            (sid, active.push_tx.clone())
+            if active.state.is_protected() {
+                return Err("目标输入法会话处于密码框或只读受保护态".to_string());
+            }
+            active.push_tx.clone()
         };
-        let push = build(sid);
+        let push = build(target_sid);
         tx.try_send(push)
             .map_err(|_| "向输入法外壳推送消息失败（连接已断开或队列满）".to_string())
     }
 }
 
 impl ImeCommitBridge for SessionManager {
-    fn has_active_ime_session_for_foreground(&self, foreground_hwnd: Option<u64>) -> bool {
+    fn active_ime_session_for_foreground(&self, foreground_hwnd: Option<u64>) -> Option<u64> {
         if !self.is_enabled() {
-            return false;
+            return None;
         }
-        let Ok(table) = self.table.lock() else {
-            return false;
-        };
-        let Some(sid) = table.focused_session_id else {
-            return false;
-        };
-        let Some(active) = table.sessions.get(&sid) else {
-            return false;
-        };
+        let table = self.table.lock().ok()?;
+        let sid = table.focused_session_id?;
+        let active = table.sessions.get(&sid)?;
         if active.push_tx.is_closed() || active.state.is_protected() {
-            return false;
+            return None;
         }
-        match foreground_hwnd {
+        let hwnd_matches = match foreground_hwnd {
             Some(fg) if fg != 0 && active.state.hwnd != 0 => active.state.hwnd == fg,
             _ => true,
-        }
+        };
+        hwnd_matches.then_some(sid)
     }
 
-    fn push_voice_composition(&self, text: &str, cursor: i32) -> Result<(), String> {
-        self.send_push_to_focused(|sid| ServerPush::set_composition(sid, text, cursor))
+    fn is_ime_session_active_for_foreground(
+        &self,
+        session_id: u64,
+        foreground_hwnd: Option<u64>,
+    ) -> bool {
+        self.active_ime_session_for_foreground(foreground_hwnd) == Some(session_id)
     }
 
-    fn commit_voice_text(&self, text: &str) -> Result<(), String> {
-        self.send_push_to_focused(|sid| ServerPush::commit_text(sid, text))
+    fn push_voice_composition(&self, session_id: u64, text: &str, cursor: i32) -> Result<(), String> {
+        self.send_push_to_session(session_id, true, |sid| {
+            ServerPush::set_composition(sid, text, cursor)
+        })
     }
 
-    fn cancel_voice_composition(&self) -> Result<(), String> {
-        self.send_push_to_focused(ServerPush::cancel_composition)
+    fn commit_voice_text(&self, session_id: u64, text: &str) -> Result<(), String> {
+        self.send_push_to_session(session_id, true, |sid| ServerPush::commit_text(sid, text))
+    }
+
+    fn cancel_voice_composition(&self, session_id: u64) -> Result<(), String> {
+        // 取消允许在焦点切离后仍清理原会话的残留组合串，但严格只发往原 `session_id`。
+        self.send_push_to_session(session_id, false, ServerPush::cancel_composition)
     }
 }
 
@@ -1007,8 +1208,8 @@ mod tests {
             &mut conn_sid,
         );
         assert!(focus.ok);
-        assert!(mgr.has_active_ime_session_for_foreground(Some(1001)));
-        assert!(!mgr.has_active_ime_session_for_foreground(Some(9999)));
+        assert_eq!(mgr.active_ime_session_for_foreground(Some(1001)), Some(sid));
+        assert_eq!(mgr.active_ime_session_for_foreground(Some(9999)), None);
 
         let k1 = mgr.handle_request(
             req(3, sid, "key_event", serde_json::json!({ "keycode": b'h' as u32, "mask": 0 })),
@@ -1034,17 +1235,17 @@ mod tests {
         assert_eq!(space.data["commit"], "hi");
         assert_eq!(space.data["composing"], false);
 
-        mgr.push_voice_composition("语音预览", -1).unwrap();
+        mgr.push_voice_composition(sid, "语音预览", -1).unwrap();
         let p1 = rx.try_recv().unwrap();
         assert_eq!(p1.op, "set_composition");
         assert_eq!(p1.payload["text"], "语音预览");
 
-        mgr.commit_voice_text("最终润色文本").unwrap();
+        mgr.commit_voice_text(sid, "最终润色文本").unwrap();
         let p2 = rx.try_recv().unwrap();
         assert_eq!(p2.op, "commit_text");
         assert_eq!(p2.payload["text"], "最终润色文本");
 
-        mgr.cancel_voice_composition().unwrap();
+        mgr.cancel_voice_composition(sid).unwrap();
         let p3 = rx.try_recv().unwrap();
         assert_eq!(p3.op, "cancel_composition");
     }
@@ -1084,7 +1285,7 @@ mod tests {
         assert_eq!(pwd_focus.data["status"]["composing"], false);
         assert_eq!(mgr.focused_session_snapshot().unwrap().preedit, "");
 
-        assert!(!mgr.has_active_ime_session_for_foreground(Some(2002)));
+        assert_eq!(mgr.active_ime_session_for_foreground(Some(2002)), None);
         let key = mgr.handle_request(
             req(5, sid, "key_event", serde_json::json!({ "keycode": b'b' as u32, "mask": 0 })),
             &tx,
@@ -1092,7 +1293,7 @@ mod tests {
         );
         assert!(!key.ok);
         assert_eq!(key.code, ERR_PROTECTED_FIELD);
-        assert!(mgr.push_voice_composition("secret", -1).is_err());
+        assert!(mgr.push_voice_composition(sid, "secret", -1).is_err());
     }
 
     #[test]
@@ -1176,5 +1377,51 @@ mod tests {
         drop(rx);
         assert_eq!(mgr.prune_stale_sessions(DEFAULT_STALE_SESSION_MS), 1);
         assert_eq!(mgr.active_session_count(), 0);
+    }
+
+    #[test]
+    fn voice_push_bound_to_session_never_affects_newly_focused_session() {
+        let mgr = SessionManager::default();
+        mgr.set_enabled(true);
+        let (tx1, mut rx1) = mpsc::channel(8);
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let mut conn1 = None;
+        let mut conn2 = None;
+
+        let s1 = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "a.exe", "hwnd": 100 })),
+            &tx1,
+            &mut conn1,
+        );
+        let sid1 = s1.data["session_id"].as_u64().unwrap();
+        let s2 = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "b.exe", "hwnd": 200 })),
+            &tx2,
+            &mut conn2,
+        );
+        let sid2 = s2.data["session_id"].as_u64().unwrap();
+
+        mgr.handle_request(
+            req(2, sid1, "focus_in", serde_json::json!({ "hwnd": 100 })),
+            &tx1,
+            &mut conn1,
+        );
+        assert_eq!(mgr.active_ime_session_for_foreground(Some(100)), Some(sid1));
+
+        // 焦点切到会话 2（用户在新窗口手动打字或开始新听写）
+        mgr.handle_request(
+            req(2, sid2, "focus_in", serde_json::json!({ "hwnd": 200 })),
+            &tx2,
+            &mut conn2,
+        );
+        // 绑定到 sid1 的预览/提交被拒绝，且绝不会落到 sid2。
+        assert!(mgr.push_voice_composition(sid1, "旧预览", -1).is_err());
+        assert!(mgr.commit_voice_text(sid1, "旧文本").is_err());
+        assert!(rx2.try_recv().is_err());
+
+        // 绑定到 sid1 的取消只发往 sid1，绝不误清 sid2 的组合串。
+        mgr.cancel_voice_composition(sid1).unwrap();
+        assert_eq!(rx1.try_recv().unwrap().op, "cancel_composition");
+        assert!(rx2.try_recv().is_err());
     }
 }
