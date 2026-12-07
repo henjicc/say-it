@@ -122,6 +122,10 @@ pub(crate) fn should_trigger_rerank(
     if !response.composing || response.page != 0 || response.candidates.len() < 2 {
         return false;
     }
+    // 用户已经主动移动候选高亮离开首位时，绝不再触发重排把高亮闪回首位。
+    if response.highlighted != 0 {
+        return false;
+    }
     // 首位已命中屏幕热词时礼让屏幕专词，避免被通用语言模型压下去。
     if response.candidates[0].source == CandidateSource::ScreenHotword {
         return false;
@@ -506,6 +510,11 @@ mod tests {
         sess.is_password = true;
         assert!(!should_trigger_rerank(&settings, &sess, &normal));
         sess.is_password = false;
+
+        // 用户移动候选高亮后不再触发重排，避免把高亮闪回首位
+        let mut moved = normal.clone();
+        moved.highlighted = 1;
+        assert!(!should_trigger_rerank(&settings, &sess, &moved));
 
         // 首位已是屏幕热词时不覆盖
         let hw_first = sample_response("shuoba", &["说吧", "说话"], CandidateSource::ScreenHotword);

@@ -138,6 +138,7 @@ export const CMD = {
   enableIme: "enable_ime",
   disableIme: "disable_ime",
   updateImeSettings: "update_ime_settings",
+  setImeGrammarModel: "set_ime_grammar_model",
   queryHistory: "query_history",
   updateHistoryText: "update_history_text",
   confirmHistoryFinalText: "confirm_history_final_text",
@@ -603,6 +604,7 @@ export interface ImeSettings {
   aiRerankEnabled: boolean;
   aiCompletionEnabled: boolean;
   aiCorrectionEnabled: boolean;
+  grammarModelEnabled: boolean;
 }
 
 export interface ImeDownloadProgress {

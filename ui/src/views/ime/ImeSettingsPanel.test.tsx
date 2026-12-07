@@ -13,6 +13,7 @@ vi.mock("@/lib/tauri", () => ({
     enableIme: "enable_ime",
     disableIme: "disable_ime",
     updateImeSettings: "update_ime_settings",
+    setImeGrammarModel: "set_ime_grammar_model",
   },
   IME_STATUS_CHANGED_EVENT: "ime-status-changed",
   cmd: (...args: unknown[]) => invoke(...args),
@@ -222,10 +223,11 @@ describe("ImeSettingsPanel", () => {
     expect(screen.getByText(/仅在本地 GPU 模型已驻留时自动生效/)).toBeTruthy();
     expect(screen.getByText(/强内核反作弊游戏/)).toBeTruthy();
 
-    // 默认 AI 三项与 Rust ImeSettings::default() 一致，均为 false
+    // 默认增强项与 Rust ImeSettings::default() 一致，均为 false
+    expect(screen.getByRole("switch", { name: "离线语法语言模型" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.getByRole("switch", { name: "候选语义重排" }).getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByRole("switch", { name: "停顿灰字续写（Tab 补全）" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.getByRole("switch", { name: "错拼整句纠错（Ctrl + Enter）" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByRole("switch", { name: "停顿灰字续写（Tab 补全）" })).toBeNull();
 
     // 切换拼音方案为小鹤双拼
     fireEvent.click(screen.getByRole("combobox", { name: "拼音方案" }));

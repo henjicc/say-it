@@ -23,6 +23,7 @@ export const DEFAULT_IME_SETTINGS: ImeSettings = {
   aiRerankEnabled: false,
   aiCompletionEnabled: false,
   aiCorrectionEnabled: false,
+  grammarModelEnabled: false,
 };
 
 export function isImeBusyPhase(phase?: ImePhase | null): boolean {
@@ -75,6 +76,7 @@ interface ImeStoreState {
   enable: () => Promise<boolean>;
   disable: (unregister?: boolean) => Promise<boolean>;
   updateSettings: (patch: Partial<ImeSettings>) => Promise<boolean>;
+  setGrammarModelEnabled: (enabled: boolean) => Promise<boolean>;
   clearError: () => void;
 }
 
@@ -177,6 +179,24 @@ export const useImeStore = create<ImeStoreState>((set, get) => ({
     set((prev) => ({ busyAction: "saving", actionError: null, version: prev.version + 1 }));
     try {
       const status = await cmd<ImeStatus>(CMD.updateImeSettings, { settings: nextSettings });
+      set((prev) => ({ status, busyAction: null, actionError: null, version: prev.version + 1 }));
+      return true;
+    } catch (error) {
+      set((prev) => ({
+        busyAction: null,
+        actionError: formatImeError(String(error), "update"),
+        version: prev.version + 1,
+      }));
+      void get().refresh({ preserveError: true, silent: true });
+      return false;
+    }
+  },
+
+  setGrammarModelEnabled: async (enabled) => {
+    if (!get().status || get().busyAction !== null) return false;
+    set((prev) => ({ busyAction: "saving", actionError: null, version: prev.version + 1 }));
+    try {
+      const status = await cmd<ImeStatus>(CMD.setImeGrammarModel, { enabled });
       set((prev) => ({ status, busyAction: null, actionError: null, version: prev.version + 1 }));
       return true;
     } catch (error) {

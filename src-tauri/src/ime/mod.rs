@@ -223,10 +223,14 @@ fn attach_candidate_bar(app: &tauri::AppHandle, runtime: &ImeRuntime) {
             key_revision,
             response,
             recent_committed,
+            suppress_rerank,
         } => {
             reranker.bump_generation(session.session_id);
             completer.bump_generation(session.session_id);
             corrector.bump_generation(session.session_id);
+            if suppress_rerank {
+                return;
+            }
             let state = app_handle.state::<RuntimeState>();
             if session.is_protected()
                 || screen_context::is_session_blocked(&state, &session.app_name)
@@ -247,22 +251,6 @@ fn attach_candidate_bar(app: &tauri::AppHandle, runtime: &ImeRuntime) {
                     recent_committed,
                     move |sid, rev, result| {
                         let _ = sessions_cb.apply_ai_rerank(sid, rev, result);
-                    },
-                );
-            } else if ai_completion::should_trigger_completion(
-                &settings,
-                &session,
-                &recent_committed,
-                cached_screen.as_ref(),
-            ) {
-                let sessions_cb = Arc::clone(&sessions_ref);
-                completer.schedule(
-                    session.session_id,
-                    key_revision,
-                    recent_committed,
-                    cached_screen,
-                    move |sid, rev, ghost| {
-                        let _ = sessions_cb.apply_ai_completion(sid, rev, ghost);
                     },
                 );
             }
@@ -883,10 +871,12 @@ pub(crate) fn update_settings(
             .ime
             .lock()
             .map_err(|_| "IME 设置锁不可用".to_string())?;
-        // 启停系统注册必须显式走 enable_ime / disable_ime，避免普通设置更新静默修改开关态。
+        // 启停系统注册与离线语法模型下载必须走专用异步命令，避免普通设置同步覆盖。
         let current_enabled = guard.enabled;
+        let current_grammar = guard.grammar_model_enabled;
         let mut merged = normalized;
         merged.enabled = current_enabled;
+        merged.grammar_model_enabled = current_grammar;
         state
             .ime_runtime
             .sessions
@@ -933,6 +923,112 @@ pub(crate) fn update_settings(
     let snapshot = build_status_snapshot(state);
     emit_status(app, state);
     Ok(snapshot)
+}
+
+/// 异步启用或停用离线万象语法语言模型（开启时按需下载并 SHA256 校验，随后重载 Rime 方案）。
+pub(crate) async fn set_grammar_model_enabled(
+    app: &tauri::AppHandle,
+    enabled: bool,
+) -> Result<ImeStatusSnapshot, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app, enabled);
+        return Err("当前平台暂不支持内置输入法离线语法语言模型".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        let state = app.state::<RuntimeState>();
+        let _op_guard = state.ime_runtime.lifecycle_op.lock().await;
+        crate::application::data_root::ensure_writable(app)?;
+
+        let prev_phase = state.ime_runtime.phase();
+        let prev_grammar = state
+            .ime
+            .lock()
+            .map(|g| g.grammar_model_enabled)
+            .unwrap_or(false);
+
+        if enabled {
+            state.ime_runtime.set_error(None);
+            state.ime_runtime.set_phase("downloading");
+            emit_status(app, &state);
+            if let Err(err) = dictionary::ensure_grammar_model_ready(app, |progress| {
+                state.ime_runtime.set_progress(Some(progress));
+                emit_status(app, &state);
+            })
+            .await
+            {
+                state.ime_runtime.set_progress(None);
+                state.ime_runtime.set_phase(&prev_phase);
+                state.ime_runtime.set_error(Some(err.clone()));
+                emit_status(app, &state);
+                return Err(err);
+            }
+            state.ime_runtime.set_progress(None);
+        }
+
+        let next_settings = {
+            let mut guard = state
+                .ime
+                .lock()
+                .map_err(|_| "IME 设置锁不可用".to_string())?;
+            guard.grammar_model_enabled = enabled;
+            let cloned = guard.clone().normalized();
+            state.ime_runtime.sessions.set_settings(cloned.clone());
+            cloned
+        };
+
+        if let Some(engine) = state.ime_runtime.active_rime_engine() {
+            state.ime_runtime.set_phase("deploying");
+            emit_status(app, &state);
+            let settings_for_reconfig = next_settings.clone();
+            let reconfig_res = tokio::task::spawn_blocking(move || {
+                engine.reconfigure(settings_for_reconfig)
+            })
+            .await
+            .map_err(|e| format!("等待重载语法语言模型失败：{e}"))
+            .and_then(|inner| inner);
+            if let Err(err) = reconfig_res {
+                if let Ok(mut guard) = state.ime.lock() {
+                    guard.grammar_model_enabled = prev_grammar;
+                    state
+                        .ime_runtime
+                        .sessions
+                        .set_settings(guard.clone().normalized());
+                }
+                state.ime_runtime.set_phase(&prev_phase);
+                state.ime_runtime.set_error(Some(err.clone()));
+                emit_status(app, &state);
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = save_persisted_state(app, &state) {
+            if let Ok(mut guard) = state.ime.lock() {
+                guard.grammar_model_enabled = prev_grammar;
+                state
+                    .ime_runtime
+                    .sessions
+                    .set_settings(guard.clone().normalized());
+            }
+            state.ime_runtime.set_phase(&prev_phase);
+            state.ime_runtime.set_error(Some(err.clone()));
+            emit_status(app, &state);
+            return Err(err);
+        }
+
+        let restored_phase = if next_settings.enabled && is_ipc_alive(&state.ime_runtime) {
+            "ready".to_string()
+        } else {
+            prev_phase
+        };
+        state.ime_runtime.set_phase(&restored_phase);
+        state.ime_runtime.set_error(None);
+        let snapshot = build_status_snapshot(&state);
+        emit_status(app, &state);
+        Ok(snapshot)
+    }
 }
 
 #[cfg(test)]

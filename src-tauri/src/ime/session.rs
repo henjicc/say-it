@@ -21,6 +21,8 @@ use crate::ime::protocol::{
 use crate::state::ImeSettings;
 
 const IBUS_SPACE: u32 = 0x0020;
+const IBUS_MINUS: u32 = 0x002D;
+const IBUS_EQUAL: u32 = 0x003D;
 const IBUS_BACKSPACE: u32 = 0xFF08;
 const IBUS_TAB: u32 = 0xFF09;
 const IBUS_RETURN: u32 = 0xFF0D;
@@ -30,6 +32,8 @@ const IBUS_LEFT: u32 = 0xFF51;
 const IBUS_UP: u32 = 0xFF52;
 const IBUS_RIGHT: u32 = 0xFF53;
 const IBUS_DOWN: u32 = 0xFF54;
+const IBUS_PAGE_UP: u32 = 0xFF55;
+const IBUS_PAGE_DOWN: u32 = 0xFF56;
 const IBUS_SHIFT_L: u32 = 0xFFE1;
 const IBUS_SHIFT_R: u32 = 0xFFE2;
 
@@ -127,6 +131,8 @@ pub(crate) enum SessionEvent {
         key_revision: u64,
         response: KeyResponseData,
         recent_committed: String,
+        /// 用户正在使用方向键/翻页键挑选候选时为真：取消在途 AI 重排且不再触发新一轮重排，避免高亮闪回首位。
+        suppress_rerank: bool,
     },
     CorrectionRequested {
         session: ImeSessionState,
@@ -392,6 +398,9 @@ struct ActiveSession {
     /// 最近已上屏的纯内存前文缓存（切窗/密码框/超时自动清空，绝不落盘）。
     recent_committed: String,
     recent_committed_at_ms: u64,
+    /// TSF 直接读取到的输入框光标前真实上文（非密码框），优先于内存拼接缓存使用。
+    surrounding_before: String,
+    surrounding_before_at_ms: u64,
     /// 最近一次组合态响应快照，供异步 AI 重排与纠错回填使用。
     last_response: Option<KeyResponseData>,
     /// 当 AI 重排或纠错调整了第 0 页展示候选顺序时，保存与展示位一一对应的选词目标。
@@ -399,6 +408,25 @@ struct ActiveSession {
     ai_highlighted: usize,
     /// 当前正在展示的句末灰字续写文本；仅在此字段为 `Some` 且无修饰键按 `Tab` 时才采纳。
     active_completion: Option<String>,
+}
+
+fn sanitize_surrounding_before(raw: &str) -> String {
+    // 仅保留光标所在当前行尾部最多 60 字，并剔除 U+FFFC（图片等嵌入式占位符）与控制字符。
+    let last_line = raw
+        .rsplit(|c| c == '\n' || c == '\r')
+        .next()
+        .unwrap_or(raw);
+    let cleaned: String = last_line
+        .chars()
+        .filter(|&c| c != '\u{FFFC}' && (!c.is_control() || c == ' '))
+        .collect();
+    let trimmed = cleaned.trim_start();
+    let count = trimmed.chars().count();
+    if count > 60 {
+        trimmed.chars().skip(count - 60).collect()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 impl ActiveSession {
@@ -409,6 +437,8 @@ impl ActiveSession {
             key_revision: 0,
             recent_committed: String::new(),
             recent_committed_at_ms: 0,
+            surrounding_before: String::new(),
+            surrounding_before_at_ms: 0,
             last_response: None,
             ai_candidates_override: None,
             ai_highlighted: 0,
@@ -430,6 +460,24 @@ impl ActiveSession {
     fn clear_recent_committed(&mut self) {
         self.recent_committed.clear();
         self.recent_committed_at_ms = 0;
+        self.surrounding_before.clear();
+        self.surrounding_before_at_ms = 0;
+    }
+
+    fn update_surrounding_before(&mut self, raw: &str, now: u64) {
+        if self.state.is_protected() {
+            self.surrounding_before.clear();
+            self.surrounding_before_at_ms = 0;
+            return;
+        }
+        let cleaned = sanitize_surrounding_before(raw);
+        if cleaned.is_empty() {
+            self.surrounding_before.clear();
+            self.surrounding_before_at_ms = 0;
+        } else {
+            self.surrounding_before = cleaned;
+            self.surrounding_before_at_ms = now;
+        }
     }
 
     fn record_commit(&mut self, text: &str, now: u64) {
@@ -454,13 +502,23 @@ impl ActiveSession {
     }
 
     fn fresh_recent_committed(&mut self, now: u64) -> String {
+        if !self.surrounding_before.is_empty() {
+            if self.surrounding_before_at_ms > 0
+                && now.saturating_sub(self.surrounding_before_at_ms) <= RECENT_COMMIT_TTL_MS
+            {
+                return self.surrounding_before.clone();
+            }
+            self.surrounding_before.clear();
+            self.surrounding_before_at_ms = 0;
+        }
         if self.recent_committed.is_empty() {
             return String::new();
         }
         if self.recent_committed_at_ms > 0
             && now.saturating_sub(self.recent_committed_at_ms) > RECENT_COMMIT_TTL_MS
         {
-            self.clear_recent_committed();
+            self.recent_committed.clear();
+            self.recent_committed_at_ms = 0;
             return String::new();
         }
         self.recent_committed.clone()
@@ -846,6 +904,10 @@ impl SessionManager {
                     key_revision: key_rev,
                     response: resp,
                     recent_committed: recent,
+                    suppress_rerank: matches!(
+                        action,
+                        CandidateAction::PrevPage | CandidateAction::NextPage
+                    ),
                 });
             }
         }
@@ -1196,7 +1258,11 @@ impl SessionManager {
                         if payload.hwnd != 0 {
                             active.state.hwnd = payload.hwnd;
                         }
-                        active.state.last_active_ms = now_ms();
+                        let now = now_ms();
+                        active.state.last_active_ms = now;
+                        if let Some(before) = payload.before_caret.as_deref() {
+                            active.update_surrounding_before(before, now);
+                        }
                         (is_focused
                             && (active.state.composing || active.active_completion.is_some()))
                             .then_some(rect)
@@ -1300,6 +1366,7 @@ impl SessionManager {
                                                     key_revision: key_rev,
                                                     response: data,
                                                     recent_committed: recent,
+                                                    suppress_rerank: false,
                                                 }),
                                             }
                                         } else if payload.keycode == IBUS_ESCAPE && no_mods {
@@ -1327,6 +1394,7 @@ impl SessionManager {
                                                     key_revision: key_rev,
                                                     response: data,
                                                     recent_committed: recent,
+                                                    suppress_rerank: false,
                                                 }),
                                             }
                                         } else {
@@ -1353,6 +1421,7 @@ impl SessionManager {
                                                     key_revision: key_rev,
                                                     response: data,
                                                     recent_committed: recent,
+                                                    suppress_rerank: false,
                                                 }),
                                             }
                                         }
@@ -1432,6 +1501,7 @@ impl SessionManager {
                                                     key_revision: key_rev,
                                                     response: data,
                                                     recent_committed: recent,
+                                                    suppress_rerank: false,
                                                 }),
                                             }
                                         }
@@ -1517,6 +1587,7 @@ impl SessionManager {
                                                         key_revision: key_rev,
                                                         response: data,
                                                         recent_committed: recent,
+                                                        suppress_rerank: false,
                                                     }),
                                                 }
                                             } else {
@@ -1542,12 +1613,27 @@ impl SessionManager {
                                                         key_revision: key_rev,
                                                         response: data,
                                                         recent_committed: recent,
+                                                        suppress_rerank: false,
                                                     }),
                                                 }
                                             }
                                         }
                                     } else {
                                         // 5. 常规 L0 实时击键路径（零 AI 阻塞，< 5ms）。
+                                        let is_candidate_nav = !is_release
+                                            && active.state.composing
+                                            && no_mods
+                                            && matches!(
+                                                payload.keycode,
+                                                IBUS_LEFT
+                                                    | IBUS_UP
+                                                    | IBUS_RIGHT
+                                                    | IBUS_DOWN
+                                                    | IBUS_PAGE_UP
+                                                    | IBUS_PAGE_DOWN
+                                                    | IBUS_MINUS
+                                                    | IBUS_EQUAL
+                                            );
                                         if !is_release {
                                             active.clear_ai_transient();
                                         }
@@ -1576,6 +1662,7 @@ impl SessionManager {
                                                 key_revision: key_rev,
                                                 response: data.clone(),
                                                 recent_committed: recent,
+                                                suppress_rerank: is_candidate_nav,
                                             }
                                         });
                                         KeyOutcome::Normal {
@@ -1961,7 +2048,17 @@ impl ImeCommitBridge for SessionManager {
     }
 
     fn commit_voice_text(&self, session_id: u64, text: &str) -> Result<(), String> {
-        self.send_push_to_session(session_id, true, |sid| ServerPush::commit_text(sid, text))
+        let res = self.send_push_to_session(session_id, true, |sid| {
+            ServerPush::commit_text(sid, text)
+        });
+        if res.is_ok() && !text.is_empty() {
+            if let Ok(mut table) = self.table.lock() {
+                if let Some(active) = table.sessions.get_mut(&session_id) {
+                    active.record_commit(text, now_ms());
+                }
+            }
+        }
+        res
     }
 
     fn cancel_voice_composition(&self, session_id: u64) -> Result<(), String> {
@@ -2689,5 +2786,73 @@ mod tests {
             &mut conn_sid,
         );
         assert_eq!(space.data["commit"], "我想");
+    }
+
+    #[test]
+    fn surrounding_before_caret_feeds_context_and_nav_keys_suppress_rerank() {
+        let mgr = SessionManager::default();
+        mgr.set_enabled(true);
+
+        let last_event: Arc<Mutex<Option<(String, bool)>>> = Arc::new(Mutex::new(None));
+        let last_event_ref = Arc::clone(&last_event);
+        mgr.set_event_observer(Some(Arc::new(move |ev| {
+            if let SessionEvent::KeyActivity {
+                recent_committed,
+                suppress_rerank,
+                ..
+            } = ev
+            {
+                *last_event_ref.lock().unwrap() = Some((recent_committed, suppress_rerank));
+            }
+        })));
+
+        let (tx, _rx) = mpsc::channel(8);
+        let mut conn_sid = None;
+        let start = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "app.exe", "hwnd": 700 })),
+            &tx,
+            &mut conn_sid,
+        );
+        let sid = start.data["session_id"].as_u64().unwrap();
+        mgr.handle_request(
+            req(2, sid, "focus_in", serde_json::json!({ "hwnd": 700, "is_password": false })),
+            &tx,
+            &mut conn_sid,
+        );
+        // 模拟 TSF 携带嵌入式图片占位符与多行历史的光标前真实上文
+        mgr.handle_request(
+            req(
+                3,
+                sid,
+                "update_input_pos",
+                serde_json::json!({
+                    "left": 100, "top": 200, "right": 102, "bottom": 220, "hwnd": 700,
+                    "before_caret": "上一行内容\n\u{FFFC}那你说这个有可能通过微调"
+                }),
+            ),
+            &tx,
+            &mut conn_sid,
+        );
+
+        mgr.handle_request(
+            req(4, sid, "key_event", serde_json::json!({ "keycode": b'b' as u32, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(
+            last_event.lock().unwrap().as_ref(),
+            Some(&("那你说这个有可能通过微调".to_string(), false))
+        );
+
+        // 组合态按右方向键：必须标记 suppress_rerank = true，防止异步重排把高亮闪回首位。
+        mgr.handle_request(
+            req(5, sid, "key_event", serde_json::json!({ "keycode": IBUS_RIGHT, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(
+            last_event.lock().unwrap().as_ref(),
+            Some(&("那你说这个有可能通过微调".to_string(), true))
+        );
     }
 }

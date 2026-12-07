@@ -40,11 +40,16 @@ pub(crate) struct ImePackManifest {
     pub(crate) components: ImePackComponents,
 }
 
+pub(crate) const GRAMMAR_MODEL_LANGUAGE: &str = "wanxiang-lts-zh-hans";
+pub(crate) const GRAMMAR_MODEL_FILENAME: &str = "wanxiang-lts-zh-hans.gram";
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImePackComponents {
     pub(crate) librime: ComponentManifest,
     pub(crate) dictionary: ComponentManifest,
+    #[serde(default)]
+    pub(crate) grammar_model: Option<ComponentManifest>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -192,37 +197,76 @@ pub(crate) fn generate_default_custom_yaml(settings: &ImeSettings) -> String {
     out
 }
 
-/// 生成方案级模糊音补丁（`<schema_id>.custom.yaml`）。
-pub(crate) fn generate_fuzzy_custom_yaml(schema_id: &str, fuzzy_enabled: bool) -> Option<String> {
-    if !fuzzy_enabled {
-        return None;
-    }
-    // 仅对拼音系方案附加常见前后鼻音与平翘舌模糊音派生规则。
+/// 检查共享词库目录是否已就绪万象离线语法语言模型（`.gram`）。
+pub(crate) fn is_grammar_model_present(shared_dir: &Path) -> bool {
+    shared_dir.join(GRAMMAR_MODEL_FILENAME).is_file()
+}
+
+/// 生成方案级自定义补丁（`<schema_id>.custom.yaml`）：
+/// - 全拼 `rime_ice` 始终附加零冲突 QWERTY 邻键纠错规则（如 `shiuo → shuo`）；
+/// - 开启模糊音时叠加平翘舌与前后鼻音规则；
+/// - 启用且存在万象 `.gram` 模型时挂载 `librime-octagram` 同步语法语言模型（1~2ms 不跳动）。
+pub(crate) fn generate_schema_custom_yaml(
+    schema_id: &str,
+    fuzzy_enabled: bool,
+    grammar_enabled: bool,
+) -> Option<String> {
     if !MANAGED_PINYIN_SCHEMAS.contains(&schema_id) {
         return None;
     }
+    let mut algebra_rules: Vec<&'static str> = Vec::new();
+    // 全拼补充零冲突的 uo/ue 邻键误触容错（`i` 紧邻 `u`/`o`，如 `na ni shiu o` → `那你说`）。
+    if schema_id == "rime_ice" {
+        algebra_rules.extend_from_slice(&[
+            "derive/^([dtnlgkhzcs]h?)uo$/$1iuo/",
+            "derive/^([dtnlgkhzcs]h?)uo$/$1uio/",
+            "derive/^([jqxy])ue$/$1iue/",
+            "derive/^([jqxy])ue$/$1uie/",
+        ]);
+    }
+    if fuzzy_enabled {
+        algebra_rules.extend_from_slice(&[
+            "derive/^([zcs])h/$1/",
+            "derive/^([zcs])([^h])/$1h$2/",
+            "derive/^l/n/",
+            "derive/^n/l/",
+            "derive/^f/h/",
+            "derive/^h/f/",
+            "derive/ang$/an/",
+            "derive/an$/ang/",
+            "derive/eng$/en/",
+            "derive/en$/eng/",
+            "derive/in$/ing/",
+            "derive/ing$/in/",
+            "derive/ian$/iang/",
+            "derive/iang$/ian/",
+            "derive/uan$/uang/",
+            "derive/uang$/uan/",
+        ]);
+    }
+    if algebra_rules.is_empty() && !grammar_enabled {
+        return None;
+    }
+
     let mut out = String::from(MANAGED_HEADER);
     out.push_str("patch:\n");
-    out.push_str("  \"speller/algebra/+\":\n");
-    for rule in [
-        "derive/^([zcs])h/$1/",
-        "derive/^([zcs])([^h])/$1h$2/",
-        "derive/^l/n/",
-        "derive/^n/l/",
-        "derive/^f/h/",
-        "derive/^h/f/",
-        "derive/ang$/an/",
-        "derive/an$/ang/",
-        "derive/eng$/en/",
-        "derive/en$/eng/",
-        "derive/in$/ing/",
-        "derive/ing$/in/",
-        "derive/ian$/iang/",
-        "derive/iang$/ian/",
-        "derive/uan$/uang/",
-        "derive/uang$/uan/",
-    ] {
-        out.push_str(&format!("    - {rule}\n"));
+    if !algebra_rules.is_empty() {
+        out.push_str("  \"speller/algebra/+\":\n");
+        for rule in algebra_rules {
+            out.push_str(&format!("    - {rule}\n"));
+        }
+    }
+    if grammar_enabled {
+        out.push_str(&format!("  grammar/language: {GRAMMAR_MODEL_LANGUAGE}\n"));
+        out.push_str("  grammar/collocation_max_length: 6\n");
+        out.push_str("  grammar/collocation_min_length: 2\n");
+        out.push_str("  grammar/collocation_penalty: -14\n");
+        out.push_str("  grammar/non_collocation_penalty: -6\n");
+        out.push_str("  grammar/weak_collocation_penalty: -100\n");
+        out.push_str("  grammar/rear_penalty: -18\n");
+        out.push_str("  translator/contextual_suggestions: true\n");
+        out.push_str("  translator/max_homophones: 8\n");
+        out.push_str("  translator/max_homographs: 8\n");
     }
     Some(out)
 }
@@ -254,7 +298,11 @@ fn remove_if_managed(path: &Path) -> Result<bool, String> {
 }
 
 /// 将 `ImeSettings` 同步为 `<data_root>/ime/user/` 下的 YAML 补丁；返回是否有文件变更。
-pub(crate) fn sync_user_patches(user_dir: &Path, settings: &ImeSettings) -> Result<bool, String> {
+pub(crate) fn sync_user_patches(
+    user_dir: &Path,
+    shared_dir: &Path,
+    settings: &ImeSettings,
+) -> Result<bool, String> {
     fs::create_dir_all(user_dir)
         .map_err(|e| format!("创建输入法用户目录 {} 失败：{e}", user_dir.display()))?;
 
@@ -263,11 +311,14 @@ pub(crate) fn sync_user_patches(user_dir: &Path, settings: &ImeSettings) -> Resu
     changed |= write_if_changed(&user_dir.join("default.custom.yaml"), &default_yaml)?;
 
     let active_schema = resolve_effective_schema_id(settings);
+    let grammar_active = settings.grammar_model_enabled && is_grammar_model_present(shared_dir);
     for &schema in MANAGED_PINYIN_SCHEMAS {
         let patch_path = user_dir.join(format!("{schema}.custom.yaml"));
         if schema == active_schema {
-            if let Some(fuzzy_yaml) = generate_fuzzy_custom_yaml(schema, settings.fuzzy_pinyin) {
-                changed |= write_if_changed(&patch_path, &fuzzy_yaml)?;
+            if let Some(schema_yaml) =
+                generate_schema_custom_yaml(schema, settings.fuzzy_pinyin, grammar_active)
+            {
+                changed |= write_if_changed(&patch_path, &schema_yaml)?;
             } else {
                 changed |= remove_if_managed(&patch_path)?;
             }
@@ -649,6 +700,54 @@ where
     Ok(dirs)
 }
 
+/// 按需下载并 SHA256 校验万象离线语法语言模型到 `<data_root>/ime/shared/wanxiang-lts-zh-hans.gram`。
+/// 若本地已存在且校验通过则秒级复用，不重复下载。
+#[cfg(windows)]
+pub(crate) async fn ensure_grammar_model_ready<F>(
+    app: &tauri::AppHandle,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(ImeDownloadProgress),
+{
+    crate::application::data_root::ensure_writable(app)?;
+    let data_root = crate::application::data_root::data_root(app)?;
+    let manifest = load_ime_pack_manifest()?;
+    let grammar = manifest
+        .components
+        .grammar_model
+        .as_ref()
+        .filter(|g| g.status == "ready")
+        .ok_or_else(|| "清单中未配置可用的离线语法语言模型".to_string())?;
+    let gram_file = grammar
+        .files
+        .first()
+        .ok_or_else(|| "离线语法语言模型清单缺少文件项".to_string())?;
+    let dirs = default_ime_dirs(&data_root)?;
+    fs::create_dir_all(&dirs.shared_dir)
+        .map_err(|e| format!("创建共享词库目录失败：{e}"))?;
+    let dest = dirs.shared_dir.join(&gram_file.filename);
+
+    let client = reqwest::Client::builder()
+        .user_agent("SayIt-IME-Downloader")
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(900))
+        .build()
+        .map_err(|e| format!("创建离线语法模型下载客户端失败：{e}"))?;
+
+    download_verified_file(
+        &client,
+        gram_file,
+        &dest,
+        0,
+        gram_file.size,
+        &mut on_progress,
+    )
+    .await?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,17 +793,19 @@ mod tests {
     }
 
     #[test]
-    fn sync_user_patches_generates_default_and_toggles_fuzzy_cleanly() {
+    fn sync_user_patches_generates_default_typo_fuzzy_and_grammar_cleanly() {
         let dir = std::env::temp_dir().join(format!("sayit-ime-patch-{}", uuid::Uuid::new_v4()));
+        let shared = dir.join("shared");
+        fs::create_dir_all(&shared).unwrap();
         let mut settings = ImeSettings::default();
         settings.page_size = 7;
         settings.shuangpin_scheme = Some("flypy".into());
         settings.fuzzy_pinyin = true;
         settings.shift_toggle_en = false;
 
-        assert!(sync_user_patches(&dir, &settings).unwrap());
+        assert!(sync_user_patches(&dir, &shared, &settings).unwrap());
         // 第二次相同配置应为幂等（无文件变更，不触发多余重部署）。
-        assert!(!sync_user_patches(&dir, &settings).unwrap());
+        assert!(!sync_user_patches(&dir, &shared, &settings).unwrap());
 
         let default_yaml = fs::read_to_string(dir.join("default.custom.yaml")).unwrap();
         assert!(default_yaml.contains("- schema: double_pinyin_flypy"));
@@ -716,10 +817,25 @@ mod tests {
         let fuzzy_yaml = fs::read_to_string(&fuzzy_path).unwrap();
         assert!(fuzzy_yaml.contains("derive/^([zcs])h/$1/"));
 
-        // 关闭模糊音后自动清理托管补丁文件。
+        // 关闭模糊音后双拼托管补丁文件自动清理。
         settings.fuzzy_pinyin = false;
-        assert!(sync_user_patches(&dir, &settings).unwrap());
+        assert!(sync_user_patches(&dir, &shared, &settings).unwrap());
         assert!(!fuzzy_path.exists());
+
+        // 切回全拼时默认自带零冲突邻键纠错（shiuo → shuo），且仅在 .gram 文件存在时启用语法模型。
+        settings.shuangpin_scheme = None;
+        settings.grammar_model_enabled = true;
+        assert!(sync_user_patches(&dir, &shared, &settings).unwrap());
+        let ice_path = dir.join("rime_ice.custom.yaml");
+        let ice_without_gram = fs::read_to_string(&ice_path).unwrap();
+        assert!(ice_without_gram.contains("derive/^([dtnlgkhzcs]h?)uo$/$1iuo/"));
+        assert!(!ice_without_gram.contains("grammar/language:"));
+
+        fs::write(shared.join(GRAMMAR_MODEL_FILENAME), b"stub").unwrap();
+        assert!(sync_user_patches(&dir, &shared, &settings).unwrap());
+        let ice_with_gram = fs::read_to_string(&ice_path).unwrap();
+        assert!(ice_with_gram.contains("grammar/language: wanxiang-lts-zh-hans"));
+        assert!(ice_with_gram.contains("translator/contextual_suggestions: true"));
 
         let _ = fs::remove_dir_all(&dir);
     }

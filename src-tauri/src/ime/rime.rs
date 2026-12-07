@@ -20,10 +20,14 @@ use crate::ime::session::{ImeEngine, ImeSessionState};
 use crate::state::ImeSettings;
 
 const IBUS_SPACE: u32 = 0x0020;
+const IBUS_MINUS: u32 = 0x002D;
+const IBUS_EQUAL: u32 = 0x003D;
 const IBUS_LEFT: u32 = 0xFF51;
 const IBUS_UP: u32 = 0xFF52;
 const IBUS_RIGHT: u32 = 0xFF53;
 const IBUS_DOWN: u32 = 0xFF54;
+const IBUS_PAGE_UP: u32 = 0xFF55;
+const IBUS_PAGE_DOWN: u32 = 0xFF56;
 const IBUS_SHIFT_L: u32 = 0xFFE1;
 const IBUS_SHIFT_R: u32 = 0xFFE2;
 const IBUS_RELEASE_MASK_LEGACY: u32 = 1 << 14;
@@ -600,7 +604,7 @@ impl RimeEngine {
         std::fs::create_dir_all(&dirs.log_dir)
             .map_err(|e| format!("创建输入法日志目录失败：{e}"))?;
 
-        let patches_changed = sync_user_patches(&dirs.user_dir, &normalized)?;
+        let patches_changed = sync_user_patches(&dirs.user_dir, &dirs.shared_dir, &normalized)?;
         let lib = RimeLibrary::load(&dirs.rime_dll_path)?;
 
         let c_shared = path_to_cstring(&dirs.shared_dir)?;
@@ -700,7 +704,7 @@ impl RimeEngine {
             .inner
             .lock()
             .map_err(|_| "Rime 引擎锁不可用".to_string())?;
-        let changed = sync_user_patches(&inner.dirs.user_dir, &normalized)?;
+        let changed = sync_user_patches(&inner.dirs.user_dir, &inner.dirs.shared_dir, &normalized)?;
         let next_schema = resolve_effective_schema_id(&normalized);
         let next_name = schema_display_name(&next_schema).to_string();
         inner.settings = normalized;
@@ -790,7 +794,8 @@ impl ImeEngine for RimeEngine {
             || (key.mask & IBUS_RELEASE_MASK_LEGACY) != 0
             || (key.mask & RIME_RELEASE_MASK) != 0;
 
-        // 第 0 页存在合并热词时，按精确展示位映射处理数字选词、空格上屏与方向键移动高亮。
+        // 组合态下无修饰键的方向键统一用于横向候选条切换高亮（含边缘自动翻页），
+        // 无论是否叠加屏幕热词，行为保持完全一致。
         if !is_release && session.composing && (key.mask & RIME_BASIC_MOD_MASK) == 0 {
             let entries = inner
                 .page_entries
@@ -822,9 +827,31 @@ impl ImeEngine for RimeEngine {
                         .get(&session.session_id)
                         .copied()
                         .unwrap_or(0);
-                    let next = match key.keycode {
-                        IBUS_LEFT | IBUS_UP => cur.saturating_sub(1),
-                        _ => (cur + 1).min(entries.len().saturating_sub(1)),
+                    let moving_prev = matches!(key.keycode, IBUS_LEFT | IBUS_UP);
+                    if !moving_prev && cur + 1 >= entries.len() {
+                        // 在第 0 页末尾按右/下键时尝试翻到下一页。
+                        if let Some(lib) = inner.library.as_ref() {
+                            let api = lib.api();
+                            if api.has_field(&api.change_page) {
+                                if let Some(change) = api.change_page {
+                                    if unsafe { change(rime_sid, RIME_FALSE) != RIME_FALSE } {
+                                        inner.clear_merged_state(session.session_id);
+                                        return inner.read_snapshot(
+                                            session,
+                                            rime_sid,
+                                            true,
+                                            String::new(),
+                                            &hotwords,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let next = if moving_prev {
+                        cur.saturating_sub(1)
+                    } else {
+                        (cur + 1).min(entries.len().saturating_sub(1))
                     };
                     inner.merged_highlight.insert(session.session_id, next);
                     if let Some(PageEntrySource::Rime(rime_idx)) = entries.get(next) {
@@ -839,6 +866,63 @@ impl ImeEngine for RimeEngine {
                     }
                     return inner.read_snapshot(session, rime_sid, true, String::new(), &hotwords);
                 }
+            } else if matches!(key.keycode, IBUS_LEFT | IBUS_UP | IBUS_RIGHT | IBUS_DOWN) {
+                // 纯 Rime 候选页同样让 ←/→/↑/↓ 稳定移动候选高亮并在页边翻页，
+                // 避免 rime-ice 默认把 ←/→ 当成移动拼音串光标导致无法用左右键选词。
+                if let Some(lib) = inner.library.as_ref() {
+                    let api = lib.api();
+                    let mut ctx_raw = RimeContext::default();
+                    let has_ctx = api
+                        .get_context
+                        .map(|f| unsafe { f(rime_sid, &mut ctx_raw) != RIME_FALSE })
+                        .unwrap_or(false);
+                    if has_ctx {
+                        let num = ctx_raw.menu.num_candidates.max(0) as usize;
+                        let cur = (ctx_raw.menu.highlighted_candidate_index.max(0) as usize)
+                            .min(num.saturating_sub(1));
+                        let page = ctx_raw.menu.page_no.max(0) as usize;
+                        let is_last = ctx_raw.menu.is_last_page != RIME_FALSE;
+                        if let Some(free_ctx) = api.free_context {
+                            unsafe { free_ctx(&mut ctx_raw) };
+                        }
+                        if num > 0 {
+                            let moving_prev = matches!(key.keycode, IBUS_LEFT | IBUS_UP);
+                            if moving_prev && cur == 0 && page > 0 {
+                                if api.has_field(&api.change_page) {
+                                    if let Some(change) = api.change_page {
+                                        unsafe { change(rime_sid, RIME_TRUE) };
+                                    }
+                                }
+                            } else if !moving_prev && cur + 1 >= num && !is_last {
+                                if api.has_field(&api.change_page) {
+                                    if let Some(change) = api.change_page {
+                                        unsafe { change(rime_sid, RIME_FALSE) };
+                                    }
+                                }
+                            } else {
+                                let next = if moving_prev {
+                                    cur.saturating_sub(1)
+                                } else {
+                                    (cur + 1).min(num.saturating_sub(1))
+                                };
+                                if api.has_field(&api.highlight_candidate_on_current_page) {
+                                    if let Some(hl) = api.highlight_candidate_on_current_page {
+                                        unsafe { hl(rime_sid, next) };
+                                    }
+                                }
+                            }
+                            return inner.read_snapshot(
+                                session,
+                                rime_sid,
+                                true,
+                                String::new(),
+                                &hotwords,
+                            );
+                        }
+                    }
+                }
+            } else if matches!(key.keycode, IBUS_MINUS | IBUS_EQUAL | IBUS_PAGE_UP | IBUS_PAGE_DOWN) {
+                // 保留给下方 Rime 原生翻页处理，不拦截。
             }
         }
 

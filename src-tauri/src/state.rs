@@ -298,6 +298,9 @@ pub(crate) struct ImeSettings {
     pub(crate) ai_completion_enabled: bool,
     #[serde(default)]
     pub(crate) ai_correction_enabled: bool,
+    /// 是否启用离线万象语法语言模型（`wanxiang-lts-zh-hans.gram`，按需下载，同步 1~2ms 提升上下文首选）。
+    #[serde(default)]
+    pub(crate) grammar_model_enabled: bool,
 }
 
 impl Default for ImeSettings {
@@ -313,6 +316,7 @@ impl Default for ImeSettings {
             ai_rerank_enabled: false,
             ai_completion_enabled: false,
             ai_correction_enabled: false,
+            grammar_model_enabled: false,
         }
     }
 }

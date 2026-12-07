@@ -225,6 +225,9 @@ pub(crate) struct UpdateInputPosPayload {
     pub(crate) bottom: i32,
     #[serde(default)]
     pub(crate) hwnd: u64,
+    /// 可选：TSF 在非密码框内读取到的光标前真实上文（最多 48 字符，供上下文重排与纠错使用）。
+    #[serde(default)]
+    pub(crate) before_caret: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

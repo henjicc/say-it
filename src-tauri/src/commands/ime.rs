@@ -27,3 +27,11 @@ pub(crate) fn update_ime_settings(
 ) -> Result<ImeStatusSnapshot, String> {
     crate::ime::update_settings(&app, &state, settings)
 }
+
+#[tauri::command]
+pub(crate) async fn set_ime_grammar_model(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<ImeStatusSnapshot, String> {
+    crate::ime::set_grammar_model_enabled(&app, enabled).await
+}

@@ -817,6 +817,7 @@ fn main() {
             enable_ime,
             disable_ime,
             update_ime_settings,
+            set_ime_grammar_model,
             query_history,
             update_history_text,
             confirm_history_final_text,
