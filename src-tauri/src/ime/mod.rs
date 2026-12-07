@@ -1,7 +1,12 @@
+pub(crate) mod ai_completion;
+pub(crate) mod ai_correction;
+pub(crate) mod ai_rerank;
 pub(crate) mod dictionary;
+pub(crate) mod hotword_extractor;
 pub(crate) mod protocol;
 pub(crate) mod rime;
 pub(crate) mod rime_ffi;
+pub(crate) mod screen_context;
 pub(crate) mod session;
 
 #[cfg(windows)]
@@ -16,9 +21,13 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
+use crate::ime::ai_completion::ImeAiCompleter;
+use crate::ime::ai_correction::ImeAiCorrector;
+use crate::ime::ai_rerank::ImeAiReranker;
 use crate::ime::rime::RimeEngine;
+use crate::ime::screen_context::ImeScreenContextService;
 use crate::ime::session::{
-    CandidateUiUpdate, ImeCommitBridge, LoopbackEngine, SessionManager,
+    CandidateUiUpdate, ImeCommitBridge, LoopbackEngine, SessionEvent, SessionManager,
 };
 use crate::persistence::save_persisted_state;
 use crate::state::{ImeSettings, RuntimeState};
@@ -53,6 +62,10 @@ pub(crate) struct ImeStatusSnapshot {
 
 pub(crate) struct ImeRuntime {
     pub(crate) sessions: Arc<SessionManager>,
+    pub(crate) screen_context: Arc<ImeScreenContextService>,
+    pub(crate) ai_reranker: Arc<ImeAiReranker>,
+    pub(crate) ai_completer: Arc<ImeAiCompleter>,
+    pub(crate) ai_corrector: Arc<ImeAiCorrector>,
     rime_engine: Mutex<Option<Arc<RimeEngine>>>,
     #[cfg(windows)]
     server: Mutex<Option<ipc_windows::IpcServerHandle>>,
@@ -67,6 +80,10 @@ impl Default for ImeRuntime {
     fn default() -> Self {
         Self {
             sessions: Arc::new(SessionManager::default()),
+            screen_context: Arc::new(ImeScreenContextService::default()),
+            ai_reranker: Arc::new(ImeAiReranker::default()),
+            ai_completer: Arc::new(ImeAiCompleter::default()),
+            ai_corrector: Arc::new(ImeAiCorrector::default()),
             rime_engine: Mutex::new(None),
             #[cfg(windows)]
             server: Mutex::new(None),
@@ -146,7 +163,8 @@ where
     Ok(())
 }
 
-fn attach_candidate_bar(app: &tauri::AppHandle, sessions: &Arc<SessionManager>) {
+fn attach_candidate_bar(app: &tauri::AppHandle, runtime: &ImeRuntime) {
+    let sessions = &runtime.sessions;
     // 仅在挂载时同步一次主题外观，避免按键热路径广播全悬浮窗 SetLook。
     crate::desktop::native_candidate::sync_initial_look(app);
     let sessions_for_action = sessions.clone();
@@ -154,8 +172,12 @@ fn attach_candidate_bar(app: &tauri::AppHandle, sessions: &Arc<SessionManager>) 
         sessions_for_action.handle_candidate_bar_action(action);
     })));
     sessions.set_candidate_observer(Some(Arc::new(move |update| match update {
-        CandidateUiUpdate::Sync { response, caret } => {
-            crate::desktop::native_candidate::sync_candidate_bar(&response, caret);
+        CandidateUiUpdate::Sync {
+            response,
+            caret,
+            ai_hint,
+        } => {
+            crate::desktop::native_candidate::sync_candidate_bar(&response, caret, ai_hint);
         }
         CandidateUiUpdate::MoveCaret(rect) => {
             crate::desktop::native_candidate::move_candidate_bar_caret(rect);
@@ -164,10 +186,115 @@ fn attach_candidate_bar(app: &tauri::AppHandle, sessions: &Arc<SessionManager>) 
             crate::desktop::native_candidate::hide_candidate_bar();
         }
     })));
+
+    let app_handle = app.clone();
+    let sessions_ref = Arc::clone(sessions);
+    let screen_ctx = Arc::clone(&runtime.screen_context);
+    let reranker = Arc::clone(&runtime.ai_reranker);
+    let completer = Arc::clone(&runtime.ai_completer);
+    let corrector = Arc::clone(&runtime.ai_corrector);
+    sessions.set_event_observer(Some(Arc::new(move |event| match event {
+        SessionEvent::FocusIn(sess) => {
+            reranker.bump_generation(sess.session_id);
+            completer.bump_generation(sess.session_id);
+            corrector.bump_generation(sess.session_id);
+            screen_ctx.on_session_focus_in(&app_handle, &sess);
+        }
+        SessionEvent::FocusOut(sid) => {
+            reranker.bump_generation(sid);
+            completer.bump_generation(sid);
+            corrector.bump_generation(sid);
+            screen_ctx.on_focus_lost();
+        }
+        SessionEvent::SessionRemoved(sid) => {
+            reranker.clear_session(sid);
+            completer.clear_session(sid);
+            corrector.clear_session(sid);
+        }
+        SessionEvent::KeyActivity {
+            session,
+            key_revision,
+            response,
+            recent_committed,
+        } => {
+            reranker.bump_generation(session.session_id);
+            completer.bump_generation(session.session_id);
+            corrector.bump_generation(session.session_id);
+            let state = app_handle.state::<RuntimeState>();
+            if session.is_protected()
+                || screen_context::is_session_blocked(&state, &session.app_name)
+            {
+                let rime = state.ime_runtime.active_rime_engine();
+                screen_ctx.clear_all(rime.as_deref());
+                return;
+            }
+            let settings = sessions_ref.current_settings();
+            let cached_screen = screen_ctx.cached_context();
+            if ai_rerank::should_trigger_rerank(&settings, &session, &response) {
+                let sessions_cb = Arc::clone(&sessions_ref);
+                reranker.schedule(
+                    session.session_id,
+                    key_revision,
+                    response,
+                    cached_screen,
+                    recent_committed,
+                    move |sid, rev, result| {
+                        let _ = sessions_cb.apply_ai_rerank(sid, rev, result);
+                    },
+                );
+            } else if ai_completion::should_trigger_completion(
+                &settings,
+                &session,
+                &recent_committed,
+                cached_screen.as_ref(),
+            ) {
+                let sessions_cb = Arc::clone(&sessions_ref);
+                completer.schedule(
+                    session.session_id,
+                    key_revision,
+                    recent_committed,
+                    cached_screen,
+                    move |sid, rev, ghost| {
+                        let _ = sessions_cb.apply_ai_completion(sid, rev, ghost);
+                    },
+                );
+            }
+        }
+        SessionEvent::CorrectionRequested {
+            session,
+            key_revision,
+            input,
+        } => {
+            reranker.bump_generation(session.session_id);
+            completer.bump_generation(session.session_id);
+            let state = app_handle.state::<RuntimeState>();
+            if session.is_protected()
+                || screen_context::is_session_blocked(&state, &session.app_name)
+            {
+                let rime = state.ime_runtime.active_rime_engine();
+                screen_ctx.clear_all(rime.as_deref());
+                let _ = sessions_ref.apply_ai_correction(session.session_id, key_revision, None);
+                return;
+            }
+            let cached_screen = screen_ctx.cached_context();
+            let sessions_cb = Arc::clone(&sessions_ref);
+            corrector.trigger(
+                session.session_id,
+                key_revision,
+                input,
+                cached_screen,
+                move |sid, rev, suggestion| {
+                    let _ = sessions_cb.apply_ai_correction(sid, rev, suggestion);
+                },
+            );
+        }
+    })));
 }
 
-fn detach_candidate_bar(sessions: &Arc<SessionManager>) {
-    sessions.set_candidate_observer(None);
+fn detach_candidate_bar(runtime: &ImeRuntime) {
+    runtime.sessions.set_event_observer(None);
+    runtime.sessions.set_candidate_observer(None);
+    runtime.screen_context.clear_all(None);
     crate::desktop::native_candidate::set_action_handler(None);
     crate::desktop::native_candidate::hide_candidate_bar();
 }
@@ -218,7 +345,8 @@ pub(crate) fn restore_after_failed_migration(app: &tauri::AppHandle, was_active:
         }
         match try_load_cached_rime_engine(app, &state.ime_runtime, &settings) {
             Ok(true) => {
-                attach_candidate_bar(app, &state.ime_runtime.sessions);
+                state.ime_runtime.sessions.set_settings(settings.clone());
+                attach_candidate_bar(app, &state.ime_runtime);
                 state.ime_runtime.sessions.set_enabled(true);
                 if let Err(err) = ensure_ipc_started(&state.ime_runtime) {
                     release_engine_on_runtime(&state.ime_runtime);
@@ -250,7 +378,7 @@ pub(crate) fn restore_after_failed_migration(app: &tauri::AppHandle, was_active:
 }
 
 fn release_engine_on_runtime(runtime: &ImeRuntime) {
-    detach_candidate_bar(&runtime.sessions);
+    detach_candidate_bar(runtime);
     runtime
         .sessions
         .set_engine(Arc::new(LoopbackEngine::default()));
@@ -295,6 +423,7 @@ fn try_load_cached_rime_engine(
     {
         return Ok(false);
     }
+    let shared_dir_for_pinyin = dirs.shared_dir.clone();
     runtime
         .sessions
         .set_engine(Arc::new(LoopbackEngine::default()));
@@ -303,6 +432,9 @@ fn try_load_cached_rime_engine(
         |old| old.release(),
         || RimeEngine::open(dirs, settings.clone()).map(Arc::new),
     )?;
+    runtime
+        .screen_context
+        .reload_pinyin_table(&shared_dir_for_pinyin);
     if let Some(engine) = runtime.active_rime_engine() {
         runtime.sessions.set_engine(engine);
     }
@@ -404,7 +536,7 @@ pub(crate) fn initialize_if_enabled(app: &tauri::AppHandle) {
         state
             .ime_runtime
             .sessions
-            .set_shift_toggle_en(settings.shift_toggle_en);
+            .set_settings(settings.clone());
         if !installer_windows::is_tsf_registered() {
             state.ime_runtime.set_phase("unregistered");
             state.ime_runtime.set_error(Some(
@@ -413,7 +545,7 @@ pub(crate) fn initialize_if_enabled(app: &tauri::AppHandle) {
             return;
         }
         state.ime_runtime.sessions.set_enabled(true);
-        attach_candidate_bar(app, &state.ime_runtime.sessions);
+        attach_candidate_bar(app, &state.ime_runtime);
         match try_load_cached_rime_engine(app, &state.ime_runtime, &settings) {
             Ok(true) => {}
             Ok(false) => {
@@ -578,6 +710,7 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
             .lock()
             .map(|g| g.clone().normalized())
             .unwrap_or_default();
+        let shared_dir_for_pinyin = ime_dirs.shared_dir.clone();
         // 先取出旧实例并在后台线程彻底释放，再打开新实例，避免进程内 librime 单例互相 finalize。
         let previous_engine = take_existing_rime_engine(&state.ime_runtime);
         let rime_result = tokio::task::spawn_blocking(move || {
@@ -595,6 +728,10 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
                     *guard = Some(engine.clone());
                 }
                 state.ime_runtime.sessions.set_engine(engine);
+                state
+                    .ime_runtime
+                    .screen_context
+                    .reload_pinyin_table(&shared_dir_for_pinyin);
             }
             Err(err) => {
                 stop_ipc_async(&state.ime_runtime).await;
@@ -607,7 +744,7 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
             }
         }
 
-        attach_candidate_bar(app, &state.ime_runtime.sessions);
+        attach_candidate_bar(app, &state.ime_runtime);
         state.ime_runtime.sessions.set_enabled(true);
         if let Err(err) = ensure_ipc_started(&state.ime_runtime) {
             release_engine_on_runtime(&state.ime_runtime);
@@ -627,7 +764,7 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
             state
                 .ime_runtime
                 .sessions
-                .set_shift_toggle_en(guard.shift_toggle_en);
+                .set_settings(guard.clone());
         }
         if let Err(err) = save_persisted_state(app, &state) {
             if let Ok(mut guard) = state.ime.lock() {
@@ -746,7 +883,7 @@ pub(crate) fn update_settings(
         state
             .ime_runtime
             .sessions
-            .set_shift_toggle_en(merged.shift_toggle_en);
+            .set_settings(merged.clone());
         *guard = merged.clone();
         (current_enabled, merged)
     };
@@ -755,13 +892,23 @@ pub(crate) fn update_settings(
     #[cfg(windows)]
     if keep_enabled && installer_windows::is_tsf_registered() {
         if let Some(engine) = state.ime_runtime.active_rime_engine() {
-            if let Err(err) = engine.reconfigure(merged_settings) {
+            if let Err(err) = engine.reconfigure(merged_settings.clone()) {
                 state.ime_runtime.set_error(Some(err.clone()));
                 emit_status(app, state);
                 return Err(err);
             }
+            if !merged_settings.screen_hotwords_enabled {
+                state
+                    .ime_runtime
+                    .screen_context
+                    .clear_all(Some(engine.as_ref()));
+                state
+                    .ime_runtime
+                    .screen_context
+                    .refresh_personal_hotwords_only(state, engine.as_ref());
+            }
         }
-        attach_candidate_bar(app, &state.ime_runtime.sessions);
+        attach_candidate_bar(app, &state.ime_runtime);
         state.ime_runtime.sessions.set_enabled(true);
         if let Err(err) = ensure_ipc_started(&state.ime_runtime) {
             state.ime_runtime.sessions.set_enabled(false);

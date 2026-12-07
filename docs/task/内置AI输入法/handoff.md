@@ -1,28 +1,31 @@
-# 阶段交接说明（第二阶段 -> 第三阶段）
+# 阶段交接说明（第三阶段 -> 第四阶段）
 
-## 第二阶段已完成交付
+## 第三阶段已完成交付
 
-第二阶段（`2.1` 嵌入 `librime` 拼音引擎与雾凇词库托管、`2.2` 基于 `overlay-core` 的原生输入法候选条、`2.3` 语音听写原生流式上屏与双轨自动降级）代码实现与自动化验证已全部完成。
+第三阶段（`3.1` 屏幕上下文热词提取与零延迟动态注入、`3.2` `sayit-llm` 低延迟候选打分重排与前缀缓存复用、`3.3` 屏幕感知续写与触发式错拼音整句纠错）代码实现、sidecar 编译与自动化验证已全部完成。
 
-- **组件清单（真实哈希）**：`ime-packs/windows-ime.json` 已全部就绪：
-  - `tsfShell`：`henjicc/sayit-weasel@v0.1.1`（x64 / x86）
-  - `librime`：`rime/librime@1.18.0`（`rime-1.18.0-Windows-clang-x64.7z`，Commit `1c0a468e7fff2b2763400abe1e892ed66d08b00e`）
-  - `dictionary`：`iDvel/rime-ice@2026.06.30`（`full.zip`，Commit `6810e8916d160498620a16fef2135956fecbd485`）
-- **Rime 核心引擎与词库托管**：`src-tauri/src/ime/{rime_ffi.rs,rime.rs,dictionary.rs}` 已接入 `ImeRuntime` 与 `SessionManager`，支持全拼/小鹤/自然码/微软双拼、模糊音自动补丁、Shift 中英切换、用户词频持久化与 `data_root.rs` 迁移/重置前优雅释放句柄；默认 `enabled == false` 时零加载 `rime.dll`。
-- **原生候选条**：`src-tauri/crates/overlay-core/src/ime_candidate.rs` 与 `src-tauri/src/desktop/native_candidate.rs` 复用共享高优先级 UI 线程与 D2D 渲染，支持亮/暗双主题、多屏混合 DPI 防溢出定位、不抢焦点鼠标点选/翻页、来源微标与灰字 Tab 续写槽位，并与原生语音指示器互斥协调。
-- **语音原生流式上屏**：`src-tauri/src/application/dictation/ime_bridge.rs` 接入 `dictation.rs` 与 `delivery.rs`，实现前台激活非密码框说吧输入法时的轨道 A 流式下划线预览 + 原生 Commit（不动剪贴板）以及断连/切窗/关闭输入法时的无缝轨道 B 降级。
+- **3.1 屏幕上下文热词提取与动态注入**：
+  - 新增 `src-tauri/src/ime/hotword_extractor.rs` 与 `src-tauri/src/ime/screen_context.rs`，并从 `active_app_context/mod.rs` 导出轻量 `capture_for_ime_context`（固定本地 OCR，绝不调用收费云端 OCR）。
+  - 仅在 `ImeSettings.enabled` 且存在活跃非受保护会话时事件驱动运行：窗口切换 UIA 优先，UIA 文字不足时防抖 800ms + 5s 节流本地 OCR 补全；命中密码框、只读框、用户黑名单或内置密码管理器名单时立即清空屏幕摘要与会话热词。
+  - 支持从 `rime-ice` 共享目录加载 `8105.dict.yaml` 补全单字拼音映射，融合 `customization.rs` 全局热词与 `learning.rs` 已确认 `active` 规则，经 2 窗口 180s 衰减队列零延迟注入 `RimeEngine`。
+- **3.2 `sayit-llm` 候选打分重排与前缀快照复用**：
+  - 扩展 `src-tauri/llm-engine/src/{main.rs,engine.rs}` 新增 `warm_prefix`、`score` 命令及 `run` 的 `stop`/`prefixKey` 参数，使用独立 `ime_prefix_checkpoint` 槽位与 RAII `SamplerSuspendGuard` 计算平均 token logprob，`npm run llm-engine:build` 编译通过。
+  - 扩展 `src-tauri/src/providers/local_llm.rs` 实现 `PriorityArbiter`（语音正式整理 > 边说边整理 > 主动纠错 > 续写 > 自动重排 > 前缀预热）及非冷加载门控（自动重排/预热/续写仅在 GPU/Apple Silicon 就绪驻留时运行）。
+  - 新增 `src-tauri/src/ime/ai_rerank.rs`（防抖、80ms 硬超时、击键版本取消、0.65 logprob 差值阈值防跳动、首项屏幕热词礼让），经 `SessionManager` 覆盖层保证选词与候选条展示完全一致。
+- **3.3 屏幕感知续写与触发式错拼音整句纠错**：
+  - 新增 `src-tauri/src/ime/ai_completion.rs`（组合拼音为空 + 刚上屏前文 ≥ 3 字 + 停顿 300ms + 非代码编辑器 + GPU 就绪时生成 ≤ 20 token 灰字续写；按 `Tab` 原生 Commit，无续写可见时 100% 放行 `Tab`，任意他键或 `Esc` 静默取消）。
+  - 新增 `src-tauri/src/ime/ai_correction.rs`（`Ctrl+Enter` 触发错拼音/同音专词整句纠错，立即展示 `CorrectionPending` 不阻塞按键 IPC，就绪后注入首位候选并展示 `CorrectionReady`）。
+  - 同步微调 `overlay-core/src/ime_candidate.rs` 与 `desktop/native_candidate.rs`，支持纯 `AiHintState` 态（无 `preedit` 时）独立渲染灰字续写与纠错提示条。
 
-## 供第三阶段直接复用的扩展点（严格对齐边界）
+## 供第四阶段直接对接的配置与契约
 
-1. **任务 3.1（屏幕上下文热词提取与零延迟动态注入）**
-   - 直接通过 `state.ime_runtime.active_rime_engine()` 获取 `Arc<RimeEngine>`，调用 `set_session_hotwords(Vec<SessionHotwordEntry>)` / `clear_session_hotwords()` 实时更新内存热词；击键时第 0 页自动零开销合并、带 `CandidateSource::ScreenHotword` 标记并渲染绿色「屏」微标，无需改动 `rime.rs` 或候选条渲染代码。
-2. **任务 3.2（`sayit-llm` 低延迟候选打分重排与前缀缓存复用）**
-   - `CandidatePayload.source` 已支持 `CandidateSource::AiReranked`，`overlay-core` 原生候选条已内置对应的蓝色「AI」微标样式；重排结果只需更新 `KeyResponseData.candidates` 并触发 `native_candidate::sync_candidate_bar` 即可原地刷新。
-3. **任务 3.3（屏幕感知续写与触发式错拼音整句纠错）**
-   - `sayit_overlay_core::ime_candidate::AiHintState` 已预留 `CompletionPreview { ghost_text }`（灰字 + `Tab` 键帽）、`CorrectionPending`（“AI 纠错中…”）与 `CorrectionReady { suggestion }` 三种渲染态，直接喂入 `ImeCandidateViewModel.ai_hint` 即可呈现，无需重构 UI。
+1. **输入法开关与细分项（已全部持久化并接入后端实时生效）**：
+   - `ImeSettings` 现有全部字段（`enabled`、`schemaId`、`shuangpinScheme`、`fuzzyPinyin`、`shiftToggleEn`、`pageSize`、`screenHotwordsEnabled`、`aiRerankEnabled`、`aiCompletionEnabled`、`aiCorrectionEnabled`）均已在 `ime/mod.rs`、`session.rs`、`screen_context.rs`、`ai_rerank.rs`、`ai_completion.rs`、`ai_correction.rs` 中实际生效；
+   - 第四阶段 `4.1` 只需在前端设置页与引导页绑定已有 `get_ime_status` / `enable_ime` / `disable_ime` / `update_ime_settings` 命令与 `ime-status-changed` 事件即可，无需改动后端契约。
+2. **本地模型驻留提示**：
+   - 前端设置页在展示「AI 候选重排 / Tab 句末续写 / Ctrl+Enter 错拼纠错」开关时，建议提示用户：自动重排与续写仅在本地润色模型已启用 GPU 常驻（或驻留期内）时自动生效，不会在后台偷占显存。
 
 ## 下一阶段注意事项
 
-1. **高风险审查与提交**：本阶段改动涉及 `application/data_root.rs`（迁移/重置前释放引擎）、`Cargo.toml` 新增依赖 `sevenz-rust` 与 `ime/` 远程下载解压逻辑，请主控复核 diff 并统一提交推送。
-2. **密码框与资源仲裁红线**：第三阶段接入屏幕上下文热词与 `sayit-llm` 时，务必复用 `SessionManager::focused_session_snapshot()` 的 `is_protected()` 判断，密码框内严禁采集热词或发起推理，且语音润色任务优先抢占 `sayit-llm`。
-3. **真机交互验收**：多屏混合 DPI 候选条跟随、点击选词不抢焦点、以及微信/VS Code/Chrome 下语音原生流式上屏不动剪贴板等真机体验项已汇总至 [test-report.md](test-report.md)，建议用户在真机一并确认。
+1. **主控审查与提交**：本阶段改动涉及 `src-tauri/src/providers/local_llm.rs` 与 `src-tauri/llm-engine/`，请主控复核 diff 后统一提交推送；注意 `npm run llm-engine:build` 已更新 `src-tauri/binaries/sayit-llm-*.exe`（已 gitignore，不入库）。
+2. **真机与真实 GGUF 权重实测**：因自动化测试不加载外部 GGUF 权重文件且不模拟跨窗口键鼠操作，30/50 条真实 GGUF 重排/续写/纠错延迟与精度实测、以及多应用真机打字手感验收已沉淀至 [test-report.md](test-report.md)，建议与第四阶段 `4.2` 真机总回归一并完成。

@@ -83,6 +83,37 @@ pub(crate) fn capture_window_screenshot_data_url(
     }
 }
 
+/// 面向内置输入法的同步轻量上下文采样入口：复用现有平台探针、黑名单与密码框拦截，
+/// 始终仅使用本地 OCR（绝不调用收费云端 OCR），不改变语音听写采样链路。
+pub(crate) fn capture_for_ime_context(
+    target: ActivationTarget,
+    blocked_apps: &[String],
+    method: ActiveAppContextExtractionMethod,
+    cancelled: &Arc<AtomicBool>,
+) -> CapturedActiveAppContext {
+    let options = CaptureOptions::for_method(
+        method,
+        crate::providers::capabilities::OcrProvider::default_local(),
+    );
+    #[cfg(windows)]
+    {
+        windows::WindowsActiveAppContextProvider.capture(target, blocked_apps, options, cancelled)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::MacActiveAppContextProvider.capture(target, blocked_apps, options, cancelled)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        unsupported::UnsupportedActiveAppContextProvider.capture(
+            target,
+            blocked_apps,
+            options,
+            cancelled,
+        )
+    }
+}
+
 pub(crate) trait ActiveAppContextProvider: Send + Sync + 'static {
     fn capture(
         &self,

@@ -68,3 +68,26 @@
 - `src-tauri/src/desktop/native_win/host.rs`：对 `!W::FOCUSABLE` 窗口拦截 `WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，并补充测试期 `set_window_look`
 - `src-tauri/src/application/dictation.rs`、`src-tauri/src/application/dictation/delivery.rs`：启动时判定双轨并以听写 `epoch` 抑制候选条、识别结果更新时按绑定 `session_id` 节流推送原生下划线预览、在 `fail_with_raw_fallback` 粘贴回退与意图转助手分流前显式取消组合串、松手提交优先原生 Commit 失败自动降级轨道 B、取消/报错/早退通过 RAII 守卫清空组合串并按 `epoch` 安全释放候选条互斥
 - `docs/task/内置AI输入法/` 下总览、进度、决策、交接、变更清单、测试报告及 `2.1`～`2.3` 任务文件
+
+
+---
+
+# 第三阶段变更文件清单
+
+## 一、第三阶段新增文件（`say-it`，待主控验收提交）
+
+- `src-tauri/src/ime/hotword_extractor.rs`：内置高频单字拼音表（无重复键、`尾 -> wei`）+ 按需加载 `rime-ice` `8105.dict.yaml`、强制脱敏中文专词/实体与英文驼峰/下划线/数字标识符抽取（上限 240 条）、融合 `customization.rs` 全局热词与 `learning.rs` 已确认 `active` 规则（上限 300 条）及单元测试
+- `src-tauri/src/ime/screen_context.rs`：面向输入法的低功耗事件驱动屏幕上下文监听（UIA 优先 + 仅开启屏幕热词时 800ms 防抖 / 5s 节流本地 OCR、合并内置密码管理器黑名单传入探针并复验 `process_name`/`app_name`、`commit_lock` + 过期 `gen`/焦点/黑名单锁内复核、最近 2 窗口 180s 衰减队列、1000 字符脱敏摘要缓存与 GPU 前缀预热触发）及单元测试
+- `src-tauri/src/ime/ai_rerank.rs`：候选语义打分重排调度器（短/长句防抖、80ms 硬超时、`AbortHandle` 即时中止在途任务、输出原始引擎索引 `orig_indices`、0.65 logprob 显著差值阈值防跳动、首项屏幕热词礼让）及单元测试
+- `src-tauri/src/ime/ai_completion.rs`：屏幕感知句末灰字续写控制器（空组合态 + 刚上屏 ≥ 3 字 + 300ms 停顿 + 非代码编辑器门控、≤ 20 token 极短生成、`AbortHandle` 即时取消、标签与重叠前缀清洗过滤）及单元测试
+- `src-tauri/src/ime/ai_correction.rs`：触发式错拼音/同音专词整句纠错控制器（严格限定组合态 `Ctrl+Enter` 触发、携带拼音串 + Rime 候选 + 屏幕上下文、1500ms 超时、`AbortHandle` 即时取消、首位合成整句与其余原索引映射）及单元测试
+
+## 二、第三阶段修改文件（`say-it`，待主控验收提交）
+
+- `src-tauri/src/active_app_context/mod.rs`：导出轻量同步采样接口 `capture_for_ime_context`（固定本地 OCR，复用黑名单与密码框拦截，不改变听写链路）
+- `src-tauri/llm-engine/src/engine.rs`、`src-tauri/llm-engine/src/main.rs`：新增 `warm_prefix` 与 `score` 命令（独立 `ime_prefix_checkpoint` 槽位、懒切换解绑/重建全新 greedy sampler 避免 `GGML_ASSERT(is_init == false)` 与重复 `sched_reserve`、按引用恢复状态零拷贝且不以整段 prompt 覆写屏幕前缀、显式 `ime: bool` 隔离听写检查点、`pending` 集防迟到 `cancel` 累积），扩展 `run` 支持可选 `stop` 与 `prefixKey` 并补充单测
+- `src-tauri/src/providers/local_llm.rs`：新增 `TaskPriority` 与锁内复查竞态消除的 `PriorityArbiter`（语音正式整理 > 边说边整理 > 主动纠错 > 续写 > 自动重排 > 前缀预热）、非冷加载 `get_ready_link` 门控与输入法异步封装（显式传 `ime: true` 与 `screenPrefix`）及单测
+- `src-tauri/src/ime/session.rs`：扩展 `SessionManager` 维护 `key_revision`、内存态 `recent_committed`、`CandidateOverrideTarget` 覆盖层选词（重排委托 `select_candidate(orig_idx)` 保留剩余拼音与词频学习，仅纠错合成整句清空提交）、无修饰键 `Tab` 采纳续写（放行 `Shift+Tab`）、严格限定组合态 `Ctrl+Enter` 纠错（非组合态 100% 放行）、`prune_stale_sessions` 同步派发 `SessionRemoved` 及完整回归单测
+- `src-tauri/src/ime/mod.rs`：注册第三阶段 5 个新模块，在 `ImeRuntime` 托管屏幕上下文与 AI 调度器，`KeyActivity`/`CorrectionRequested` 强制校验黑名单应用并随输入法启停、设置更新与迁移重置同步加载/清理
+- `src-tauri/crates/overlay-core/src/ime_candidate.rs`、`src-tauri/src/desktop/native_candidate.rs`：使 `ImeCandidateViewModel::is_empty()` 与 `sync_candidate_bar` 支持无 `preedit` 时的独立 `AiHintState`（灰字 Tab 续写与非拼音态纠错建议）渲染与布局
+- `docs/task/内置AI输入法/` 下总览、进度、决策、交接、变更清单、测试报告及 `3.1`～`3.3` 任务文件

@@ -46,6 +46,62 @@ pub(crate) struct RunRequest {
     pub(crate) max_tokens: usize,
     /// 边说边做的预先整理：正式请求一到就让路。
     pub(crate) speculative: bool,
+    /// 可选停止序列：生成文本命中任一序列时立即截断并返回。
+    #[serde(default)]
+    pub(crate) stop: Vec<String>,
+    /// 可选命名检查点键：命中时优先从 `ime_prefix` 状态快照恢复。
+    #[serde(default)]
+    pub(crate) prefix_key: Option<String>,
+    /// 标记为输入法侧请求：绝不覆写听写专用的 `HEAD`/`BODY` 检查点。
+    #[serde(default)]
+    pub(crate) ime: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WarmPrefixRequest {
+    pub(crate) prefix_key: String,
+    pub(crate) prefix: String,
+    #[serde(default = "default_true")]
+    pub(crate) speculative: bool,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WarmPrefixOutcome {
+    pub(crate) cancelled: bool,
+    pub(crate) hit: bool,
+    pub(crate) prefix_tokens: usize,
+    pub(crate) elapsed_ms: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScoreRequest {
+    #[serde(default)]
+    pub(crate) prefix_key: Option<String>,
+    /// 可选纯屏幕上下文前缀：未命中缓存时仅以此前缀写入命名检查点，
+    /// 防止把含前文与 `assistant` 尾部的完整打分串覆写进共享屏幕前缀快照。
+    #[serde(default)]
+    pub(crate) screen_prefix: Option<String>,
+    pub(crate) prefix: String,
+    pub(crate) candidates: Vec<String>,
+    #[serde(default = "default_true")]
+    pub(crate) speculative: bool,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScoreOutcome {
+    pub(crate) cancelled: bool,
+    pub(crate) scores: Vec<f32>,
+    pub(crate) prefix_hit: bool,
+    pub(crate) prefix_tokens: usize,
+    pub(crate) elapsed_ms: f64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize, Default)]
@@ -67,13 +123,18 @@ pub(crate) struct Engine {
     model: *mut sys::llama_model,
     context: *mut sys::llama_context,
     vocab: *const sys::llama_vocab,
+    /// 当前绑定在 `WORK` 序列上的 backend greedy sampler；`score` 解绑时立即释放并在切回 `run` 时重建，
+    /// 避免重复传入 `is_init == true` 的 sampler 触发 `llama_sampler_chain_backend_init` 断言崩溃。
     sampler: *mut sys::llama_sampler,
+    sampler_attached: bool,
     vocab_size: usize,
     batch: sys::llama_batch,
     context_tokens: usize,
     draft_tokens: usize,
     on_gpu: bool,
     checkpoints: [Checkpoint; 2],
+    /// 供输入法屏幕上下文复用的独立命名状态快照，不干扰听写 `HEAD/BODY` 检查点。
+    ime_prefix_checkpoint: Option<NamedCheckpoint>,
     /// 加载各阶段的耗时（毫秒）：读权重并传到显卡、建推理上下文、预热。
     load_stages: [u64; 3],
 }
@@ -83,6 +144,116 @@ pub(crate) struct Engine {
 struct Checkpoint {
     tokens: Vec<i32>,
     state: Vec<u8>,
+}
+
+/// 带业务键的前缀状态快照；保存纯屏幕上下文前缀算完时的状态（便于 `score` 与 `run` 共同复用）。
+struct NamedCheckpoint {
+    key: String,
+    tokens: Vec<i32>,
+    state: Vec<u8>,
+}
+
+/// 创建全新未初始化（`is_init == false`）的 greedy sampler chain。
+unsafe fn create_greedy_sampler() -> *mut sys::llama_sampler {
+    let sampler = sys::llama_sampler_chain_init(sys::llama_sampler_chain_default_params());
+    sys::llama_sampler_chain_add(sampler, sys::llama_sampler_init_greedy());
+    sampler
+}
+
+/// `score` 时决定如何基于已有 `ime_prefix_checkpoint` 与可选 `screen_prefix` 计划增量评估：
+/// 仅在缓存未命中且提供了 `screen_prefix` 时更新命名检查点，已命中同窗口屏幕前缀时绝不覆写。
+#[derive(Debug, PartialEq, Eq)]
+enum ScorePrefixPlan {
+    /// 精确命中或前缀命中已有命名检查点：先恢复 `restored_len`，再增量评估剩余 token，不覆写检查点。
+    ReuseExisting { restored_len: usize },
+    /// 未命中缓存但提供了纯屏幕前缀：先评估 `save_len` 写入命名检查点，再评估剩余 token。
+    BuildAndCacheScreen { save_len: usize },
+    /// 无可缓存屏幕前缀：直接从头评估全部 `cache_tokens`，不改动命名检查点。
+    EvaluateWithoutCaching,
+}
+
+fn plan_score_prefix(
+    existing: Option<(&str, &[i32])>,
+    prefix_key: Option<&str>,
+    cache_tokens: &[i32],
+    screen_tokens: Option<&[i32]>,
+) -> ScorePrefixPlan {
+    if let Some((saved_key, saved_tokens)) = existing {
+        let key_ok = prefix_key.is_none_or(|k| saved_key == k);
+        if key_ok && !saved_tokens.is_empty() && cache_tokens.starts_with(saved_tokens) {
+            return ScorePrefixPlan::ReuseExisting {
+                restored_len: saved_tokens.len(),
+            };
+        }
+    }
+    if prefix_key.is_some() {
+        if let Some(st) = screen_tokens {
+            let shared = common_prefix(cache_tokens, st);
+            if shared > 0 {
+                return ScorePrefixPlan::BuildAndCacheScreen { save_len: shared };
+            }
+        }
+    }
+    ScorePrefixPlan::EvaluateWithoutCaching
+}
+
+/// 从全词表 logits 中计算目标 token 的数值稳定 log-softmax。
+fn log_softmax_target(logits: &[f32], target: usize) -> f32 {
+    if logits.is_empty() || target >= logits.len() {
+        return f32::NEG_INFINITY;
+    }
+    let mut max_val = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() && v > max_val {
+            max_val = v;
+        }
+    }
+    if !max_val.is_finite() {
+        return f32::NEG_INFINITY;
+    }
+    let target_val = logits[target];
+    if !target_val.is_finite() {
+        return f32::NEG_INFINITY;
+    }
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        if v.is_finite() {
+            sum_exp += ((v - max_val) as f64).exp();
+        }
+    }
+    if sum_exp <= 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    (target_val - max_val) - (sum_exp.ln() as f32)
+}
+
+/// 若文本命中任一停止序列，返回最早命中位置并截断之前的内容。
+fn trim_at_stop_sequence<'a>(text: &'a str, stops: &[String]) -> Option<&'a str> {
+    if stops.is_empty() {
+        return None;
+    }
+    let mut earliest: Option<usize> = None;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text.find(stop.as_str()) {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(pos),
+                None => pos,
+            });
+        }
+    }
+    earliest.map(|idx| &text[..idx])
+}
+
+/// 将前缀切分为「可持久化的检查点前缀（少 1 个 token）」与「尾 token」，
+/// 便于恢复状态后以单次前向直接获得首候选 token 的 logits。
+fn split_prefix_for_scoring(tokens: &[i32]) -> (&[i32], Option<i32>) {
+    match tokens.split_last() {
+        Some((&last, head)) => (head, Some(last)),
+        None => (&[], None),
+    }
 }
 
 unsafe extern "C" fn log_warnings(
@@ -148,8 +319,7 @@ impl Engine {
             params.n_threads_batch = request.threads;
             params.no_perf = true;
             // 取最大值放在显卡上做：每个位置只读回一个 token，不用把整张词表的分数拷回内存。
-            let sampler = sys::llama_sampler_chain_init(sys::llama_sampler_chain_default_params());
-            sys::llama_sampler_chain_add(sampler, sys::llama_sampler_init_greedy());
+            let sampler = create_greedy_sampler();
             let mut sampler_config = sys::llama_sampler_seq_config {
                 seq_id: WORK,
                 sampler,
@@ -161,6 +331,7 @@ impl Engine {
             params.n_outputs_max = request.draft_tokens + 1;
             let context = sys::llama_init_from_model(model, params);
             if context.is_null() {
+                sys::llama_sampler_free(sampler);
                 sys::llama_model_free(model);
                 return Err("创建推理上下文失败".into());
             }
@@ -170,12 +341,14 @@ impl Engine {
                 context,
                 vocab,
                 sampler,
+                sampler_attached: true,
                 vocab_size: sys::llama_vocab_n_tokens(vocab) as usize,
                 batch: sys::llama_batch_init(request.context_tokens as i32, 0, 1),
                 context_tokens: request.context_tokens as usize,
                 draft_tokens: request.draft_tokens as usize,
                 on_gpu,
                 checkpoints: Default::default(),
+                ime_prefix_checkpoint: None,
                 load_stages: [model_ms, started.elapsed().as_millis() as u64 - model_ms, 0],
             };
             let warm_started = Instant::now();
@@ -284,12 +457,56 @@ impl Engine {
         best as i32
     }
 
-    fn save_checkpoint(&mut self, slot: usize, tokens: &[i32]) {
+    /// 懒解绑 GPU backend sampler：仅在当前处于绑定态时解绑并释放旧 sampler（`is_init == true` 不可复用）。
+    fn detach_backend_sampler(&mut self) {
+        if !self.sampler_attached {
+            return;
+        }
+        unsafe {
+            sys::llama_set_sampler(self.context, WORK, std::ptr::null_mut());
+            if !self.sampler.is_null() {
+                sys::llama_sampler_free(self.sampler);
+                self.sampler = std::ptr::null_mut();
+            }
+        }
+        self.sampler_attached = false;
+    }
+
+    /// 懒重建并绑定全新 greedy sampler（`is_init == false`），保证切回 `run` 时听写吞吐零回归且不触发断言崩溃。
+    fn ensure_backend_sampler(&mut self) {
+        if self.sampler_attached {
+            return;
+        }
+        unsafe {
+            let fresh = create_greedy_sampler();
+            sys::llama_set_sampler(self.context, WORK, fresh);
+            self.sampler = fresh;
+        }
+        self.sampler_attached = true;
+    }
+
+    fn capture_work_state(&self) -> Vec<u8> {
         let mut state = vec![0u8; unsafe { sys::llama_state_seq_get_size(self.context, WORK) }];
         let written = unsafe {
             sys::llama_state_seq_get_data(self.context, state.as_mut_ptr(), state.len(), WORK)
         };
         state.truncate(written);
+        state
+    }
+
+    /// 按指针引用恢复状态字节，避免每次恢复拷贝几十 MB 检查点缓冲。
+    fn restore_state_raw(context: *mut sys::llama_context, state: &[u8]) -> bool {
+        if state.is_empty() {
+            return false;
+        }
+        unsafe {
+            sys::llama_memory_clear(sys::llama_get_memory(context), false);
+            sys::llama_state_seq_set_data(context, state.as_ptr(), state.len(), WORK) > 0
+        }
+    }
+
+    fn save_checkpoint(&mut self, slot: usize, tokens: &[i32]) {
+        let state = self.capture_work_state();
         self.checkpoints[slot] = Checkpoint {
             tokens: tokens.to_vec(),
             state,
@@ -297,7 +514,20 @@ impl Engine {
     }
 
     /// 让模型回到与 `prompt` 前缀一致的最长检查点，返回已有的 token 数。
-    fn restore(&mut self, prompt: &[i32]) -> usize {
+    fn restore(&mut self, prompt: &[i32], prefix_key: Option<&str>) -> usize {
+        if let Some(key) = prefix_key {
+            if let Some(saved) = self.ime_prefix_checkpoint.as_ref() {
+                if saved.key == key
+                    && !saved.state.is_empty()
+                    && !saved.tokens.is_empty()
+                    && prompt.starts_with(&saved.tokens)
+                    && prompt.len() > saved.tokens.len()
+                    && Self::restore_state_raw(self.context, &saved.state)
+                {
+                    return saved.tokens.len();
+                }
+            }
+        }
         unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
         for slot in [BODY, HEAD] {
             let saved = &self.checkpoints[slot];
@@ -319,12 +549,277 @@ impl Engine {
         0
     }
 
+    /// 预热并缓存纯屏幕上下文前缀的状态快照，供后续 `score` 与极短续写/纠错共同复用。
+    pub(crate) fn warm_prefix(
+        &mut self,
+        request: &WarmPrefixRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<WarmPrefixOutcome, String> {
+        let started = Instant::now();
+        if cancelled() {
+            return Ok(WarmPrefixOutcome {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        let tokens = self.tokenize(&request.prefix);
+        if tokens.len() + 64 > self.context_tokens {
+            return Err("屏幕上下文前缀超出本地模型上下文上限".into());
+        }
+        let cache_tokens = &tokens[..tokens.len().saturating_sub(HEAD_MARGIN)];
+        if let Some(existing) = self.ime_prefix_checkpoint.as_ref() {
+            if existing.key == request.prefix_key && existing.tokens == cache_tokens {
+                return Ok(WarmPrefixOutcome {
+                    cancelled: false,
+                    hit: true,
+                    prefix_tokens: tokens.len(),
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+        }
+        unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
+        if !cache_tokens.is_empty() {
+            if cancelled() {
+                return Ok(WarmPrefixOutcome {
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
+            self.decode(cache_tokens, 0, false)?;
+            let state = self.capture_work_state();
+            self.ime_prefix_checkpoint = Some(NamedCheckpoint {
+                key: request.prefix_key.clone(),
+                tokens: cache_tokens.to_vec(),
+                state,
+            });
+        } else {
+            self.ime_prefix_checkpoint = None;
+        }
+        Ok(WarmPrefixOutcome {
+            cancelled: false,
+            hit: false,
+            prefix_tokens: tokens.len(),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// 复用屏幕前缀状态快照对 Top-K 候选做单次前向平均 token logprob 打分（不执行自回归解码）。
+    pub(crate) fn score(
+        &mut self,
+        request: &ScoreRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ScoreOutcome, String> {
+        let started = Instant::now();
+        if request.candidates.is_empty() {
+            return Ok(ScoreOutcome::default());
+        }
+        if cancelled() {
+            return Ok(ScoreOutcome {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+
+        let prefix_tokens = self.tokenize(&request.prefix);
+        if prefix_tokens.is_empty() {
+            return Err("打分前缀为空".into());
+        }
+        if prefix_tokens.len() + 64 > self.context_tokens {
+            return Err("打分前缀超出本地模型上下文上限".into());
+        }
+
+        let (cache_tokens, last_prefix_opt) = split_prefix_for_scoring(&prefix_tokens);
+        let last_prefix_token = last_prefix_opt.ok_or("打分前缀缺少末尾 token")?;
+
+        let screen_tokens_owned = request.screen_prefix.as_deref().map(|s| {
+            let t = self.tokenize(s);
+            let keep = t.len().saturating_sub(HEAD_MARGIN);
+            t[..keep].to_vec()
+        });
+        let plan = plan_score_prefix(
+            self.ime_prefix_checkpoint
+                .as_ref()
+                .filter(|c| !c.state.is_empty())
+                .map(|c| (c.key.as_str(), c.tokens.as_slice())),
+            request.prefix_key.as_deref(),
+            cache_tokens,
+            screen_tokens_owned.as_deref(),
+        );
+
+        // 1. 懒解绑 GPU backend sampler（连续 score 零重建，绝不二次 init 同一 sampler）。
+        self.detach_backend_sampler();
+
+        // 2. 按计划恢复或构建共享屏幕前缀，再增量评估本次前文/尾部得到局部 `eval_state`，
+        //    绝不把带前文与 assistant 尾部的整段 prompt 覆写进 `ime_prefix_checkpoint`。
+        let mut prefix_hit = false;
+        let eval_state: Vec<u8> = match plan {
+            ScorePrefixPlan::ReuseExisting { restored_len } => {
+                let restored_ok = self
+                    .ime_prefix_checkpoint
+                    .as_ref()
+                    .is_some_and(|saved| Self::restore_state_raw(self.context, &saved.state));
+                if restored_ok {
+                    prefix_hit = true;
+                    if cache_tokens.len() > restored_len {
+                        if cancelled() {
+                            return Ok(ScoreOutcome {
+                                cancelled: true,
+                                ..Default::default()
+                            });
+                        }
+                        self.decode(&cache_tokens[restored_len..], restored_len, false)?;
+                    }
+                    self.capture_work_state()
+                } else {
+                    unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
+                    if !cache_tokens.is_empty() {
+                        if cancelled() {
+                            return Ok(ScoreOutcome {
+                                cancelled: true,
+                                ..Default::default()
+                            });
+                        }
+                        self.decode(cache_tokens, 0, false)?;
+                    }
+                    self.capture_work_state()
+                }
+            }
+            ScorePrefixPlan::BuildAndCacheScreen { save_len } => {
+                unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
+                if cancelled() {
+                    return Ok(ScoreOutcome {
+                        cancelled: true,
+                        ..Default::default()
+                    });
+                }
+                self.decode(&cache_tokens[..save_len], 0, false)?;
+                let screen_state = self.capture_work_state();
+                if let Some(key) = request.prefix_key.as_ref() {
+                    self.ime_prefix_checkpoint = Some(NamedCheckpoint {
+                        key: key.clone(),
+                        tokens: cache_tokens[..save_len].to_vec(),
+                        state: screen_state,
+                    });
+                }
+                if cache_tokens.len() > save_len {
+                    if cancelled() {
+                        return Ok(ScoreOutcome {
+                            cancelled: true,
+                            ..Default::default()
+                        });
+                    }
+                    self.decode(&cache_tokens[save_len..], save_len, false)?;
+                }
+                self.capture_work_state()
+            }
+            ScorePrefixPlan::EvaluateWithoutCaching => {
+                unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
+                if !cache_tokens.is_empty() {
+                    if cancelled() {
+                        return Ok(ScoreOutcome {
+                            cancelled: true,
+                            ..Default::default()
+                        });
+                    }
+                    self.decode(cache_tokens, 0, false)?;
+                }
+                self.capture_work_state()
+            }
+        };
+
+        // 3. 逐候选恢复局部 `eval_state` 并按分块读取完整词表 logits 计算平均 token logprob。
+        let max_outputs = (self.draft_tokens + 1).max(1);
+        let mut scores = Vec::with_capacity(request.candidates.len());
+
+        for candidate in &request.candidates {
+            if cancelled() {
+                return Ok(ScoreOutcome {
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
+            let cand_tokens = self.tokenize(candidate);
+            if cand_tokens.is_empty() {
+                scores.push(f32::NEG_INFINITY);
+                continue;
+            }
+            if prefix_tokens.len() + cand_tokens.len() >= self.context_tokens {
+                scores.push(f32::NEG_INFINITY);
+                continue;
+            }
+
+            if !cache_tokens.is_empty() {
+                if !Self::restore_state_raw(self.context, &eval_state) {
+                    return Err("恢复前缀状态快照失败".into());
+                }
+            } else {
+                unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
+            }
+
+            // 构造输入序列 `[last_prefix_token, c_0, c_1, ..., c_{m-2}]` 预测目标 `[c_0, c_1, ..., c_{m-1}]`。
+            let mut input_seq = Vec::with_capacity(cand_tokens.len());
+            input_seq.push(last_prefix_token);
+            if cand_tokens.len() > 1 {
+                input_seq.extend_from_slice(&cand_tokens[..cand_tokens.len() - 1]);
+            }
+
+            let mut total_logprob = 0.0f64;
+            let mut evaluated = 0usize;
+            let mut offset = 0usize;
+            while offset < input_seq.len() {
+                if cancelled() {
+                    return Ok(ScoreOutcome {
+                        cancelled: true,
+                        ..Default::default()
+                    });
+                }
+                let chunk_len = (input_seq.len() - offset).min(max_outputs);
+                let chunk = &input_seq[offset..offset + chunk_len];
+                self.decode(chunk, cache_tokens.len() + offset, true)?;
+                for j in 0..chunk_len {
+                    let target_tok = cand_tokens[offset + j];
+                    if target_tok < 0 || (target_tok as usize) >= self.vocab_size {
+                        continue;
+                    }
+                    let logits_ptr = unsafe { sys::llama_get_logits_ith(self.context, j as i32) };
+                    if logits_ptr.is_null() {
+                        return Err("读取候选打分 logits 失败".into());
+                    }
+                    let logits =
+                        unsafe { std::slice::from_raw_parts(logits_ptr, self.vocab_size) };
+                    let lp = log_softmax_target(logits, target_tok as usize);
+                    if lp.is_finite() {
+                        total_logprob += lp as f64;
+                        evaluated += 1;
+                    }
+                }
+                offset += chunk_len;
+            }
+            let avg = if evaluated > 0 {
+                (total_logprob / evaluated as f64) as f32
+            } else {
+                f32::NEG_INFINITY
+            };
+            scores.push(avg);
+        }
+
+        Ok(ScoreOutcome {
+            cancelled: false,
+            scores,
+            prefix_hit,
+            prefix_tokens: prefix_tokens.len(),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
     pub(crate) fn run(
         &mut self,
         request: &RunRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<RunOutcome, String> {
         let started = Instant::now();
+        // 从 score 切回 run 时按需绑定全新的 GPU greedy sampler；连续 run 零切换开销。
+        self.ensure_backend_sampler();
         let head_and_body = format!("{}{}", request.head, request.body);
         let prompt = self.tokenize(&format!("{head_and_body}{}", request.tail));
         if prompt.len() + request.max_tokens + self.draft_tokens + 1 > self.context_tokens {
@@ -336,11 +831,12 @@ impl Engine {
             .saturating_sub(BODY_MARGIN)
             .max(head_end);
 
-        let restored = self.restore(&prompt);
+        let restored = self.restore(&prompt, request.prefix_key.as_deref());
         let mut position = restored;
+        let save_dictation_slots = !request.ime;
         for (slot, end) in [
-            (Some(HEAD), head_end),
-            (Some(BODY), body_end),
+            (save_dictation_slots.then_some(HEAD), head_end),
+            (save_dictation_slots.then_some(BODY), body_end),
             (None, prompt.len()),
         ] {
             if end > position {
@@ -372,11 +868,13 @@ impl Engine {
         let mut source = Reference::new(&source_tokens);
         let mut previous = Reference::new(&previous_tokens);
         let mut output: Vec<i32> = Vec::new();
+        let mut output_bytes: Vec<u8> = Vec::new();
         // 检查点都留了余量，提示词的最后几个 token 每次都会重新计算，这里一定有输出可读。
         let mut next = self.argmax(-1);
         let mut step: Vec<i32> = Vec::with_capacity(self.draft_tokens + 1);
         // 上一次前向用的是上一版结果的草稿，并且全中。
         let mut previous_streak = false;
+        let has_stop = !request.stop.is_empty();
         loop {
             let finished = unsafe { sys::llama_vocab_is_eog(self.vocab, next) };
             if finished || output.len() >= request.max_tokens {
@@ -387,6 +885,14 @@ impl Engine {
                 break;
             }
             output.push(next);
+            if has_stop {
+                self.append_piece(next, &mut output_bytes);
+                if trim_at_stop_sequence(&String::from_utf8_lossy(&output_bytes), &request.stop)
+                    .is_some()
+                {
+                    break;
+                }
+            }
             let room = request.max_tokens - output.len();
             // 照抄原文的草稿平均两三个 token 就被标点或改字打断。显卡上多验证几个位置只比算一个贵一点；
             // 处理器上每个位置都要实打实地算，猜不中就是白算，所以只在照抄上一版结果时才猜。
@@ -416,8 +922,17 @@ impl Engine {
             next = self.argmax(0);
             while accepted < draft.len() && draft[accepted] == next {
                 output.push(next);
+                if has_stop {
+                    self.append_piece(next, &mut output_bytes);
+                }
                 accepted += 1;
                 next = self.argmax(accepted as i32);
+            }
+            if has_stop
+                && trim_at_stop_sequence(&String::from_utf8_lossy(&output_bytes), &request.stop)
+                    .is_some()
+            {
+                break;
             }
             previous_streak = proposal.as_ref().is_some_and(|proposal| proposal.from_previous)
                 && !draft.is_empty()
@@ -430,11 +945,19 @@ impl Engine {
                 }
             }
         }
-        let mut bytes = Vec::new();
-        for token in &output {
-            self.append_piece(*token, &mut bytes);
-        }
-        outcome.text = String::from_utf8_lossy(&bytes).into_owned();
+        let raw_text = if has_stop {
+            String::from_utf8_lossy(&output_bytes).into_owned()
+        } else {
+            let mut bytes = Vec::new();
+            for token in &output {
+                self.append_piece(*token, &mut bytes);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        outcome.text = match trim_at_stop_sequence(&raw_text, &request.stop) {
+            Some(trimmed) => trimmed.to_string(),
+            None => raw_text,
+        };
         outcome.output_tokens = output.len();
         outcome.generate_ms = generation_started.elapsed().as_secs_f64() * 1000.0;
         Ok(outcome)
@@ -444,10 +967,85 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
+            if self.sampler_attached {
+                sys::llama_set_sampler(self.context, WORK, std::ptr::null_mut());
+            }
             sys::llama_batch_free(self.batch);
             sys::llama_free(self.context);
-            sys::llama_sampler_free(self.sampler);
+            if !self.sampler.is_null() {
+                sys::llama_sampler_free(self.sampler);
+            }
             sys::llama_model_free(self.model);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_softmax_target_is_numerically_stable_and_normalized() {
+        let logits = [1000.0f32, 1002.0, 999.0];
+        let p0 = log_softmax_target(&logits, 0).exp();
+        let p1 = log_softmax_target(&logits, 1).exp();
+        let p2 = log_softmax_target(&logits, 2).exp();
+        assert!((p0 + p1 + p2 - 1.0).abs() < 1e-5);
+        assert!(p1 > p0 && p0 > p2);
+        assert!(log_softmax_target(&logits, 99).is_infinite());
+    }
+
+    #[test]
+    fn trim_at_stop_sequence_picks_earliest_match() {
+        let stops = vec!["。".to_string(), "\n".to_string()];
+        assert_eq!(
+            trim_at_stop_sequence("今天天气很好。明天见\n", &stops),
+            Some("今天天气很好")
+        );
+        assert_eq!(
+            trim_at_stop_sequence("第一行\n第二句。", &stops),
+            Some("第一行")
+        );
+        assert_eq!(trim_at_stop_sequence("未命中停止符", &stops), None);
+    }
+
+    #[test]
+    fn split_prefix_for_scoring_preserves_last_token_for_first_candidate_logits() {
+        let (head, last) = split_prefix_for_scoring(&[10, 20, 30]);
+        assert_eq!(head, &[10, 20]);
+        assert_eq!(last, Some(30));
+
+        let (head1, last1) = split_prefix_for_scoring(&[42]);
+        assert!(head1.is_empty());
+        assert_eq!(last1, Some(42));
+
+        let (head0, last0) = split_prefix_for_scoring(&[]);
+        assert!(head0.is_empty());
+        assert_eq!(last0, None);
+    }
+
+    #[test]
+    fn plan_score_prefix_reuses_screen_checkpoint_without_overwriting() {
+        // 已命中同窗口屏幕前缀：只复用不覆写
+        let plan = plan_score_prefix(
+            Some(("win1", &[1, 2, 3])),
+            Some("win1"),
+            &[1, 2, 3, 4, 5],
+            Some(&[1, 2, 3]),
+        );
+        assert_eq!(plan, ScorePrefixPlan::ReuseExisting { restored_len: 3 });
+
+        // 切窗口未命中但提供纯屏幕前缀：仅缓存公共纯屏幕前缀，不含后段前文
+        let plan2 = plan_score_prefix(
+            Some(("win1", &[1, 2, 3])),
+            Some("win2"),
+            &[7, 8, 9, 10, 11],
+            Some(&[7, 8, 9]),
+        );
+        assert_eq!(plan2, ScorePrefixPlan::BuildAndCacheScreen { save_len: 3 });
+
+        // 无屏幕上下文时直接评估，不覆写检查点
+        let plan3 = plan_score_prefix(Some(("win1", &[1, 2, 3])), None, &[9, 10], None);
+        assert_eq!(plan3, ScorePrefixPlan::EvaluateWithoutCaching);
     }
 }

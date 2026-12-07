@@ -158,7 +158,10 @@ fn monitor_work_and_dpi_for_caret(_caret: PxRect) -> (PxRect, Option<u32>) {
     (PxRect::new(0, 0, 1920, 1040), Some(96))
 }
 
-pub(crate) fn view_model_from_response(resp: &KeyResponseData) -> ImeCandidateViewModel {
+pub(crate) fn view_model_from_response(
+    resp: &KeyResponseData,
+    ai_hint: AiHintState,
+) -> ImeCandidateViewModel {
     let candidates = resp
         .candidates
         .iter()
@@ -174,7 +177,7 @@ pub(crate) fn view_model_from_response(resp: &KeyResponseData) -> ImeCandidateVi
         has_prev_page: resp.page > 0,
         has_next_page: !resp.is_last_page,
         ascii_mode: resp.status.ascii_mode,
-        ai_hint: AiHintState::None,
+        ai_hint,
     }
 }
 
@@ -196,16 +199,20 @@ fn candidate_item_from_payload(c: &CandidatePayload, idx: usize) -> CandidateIte
     }
 }
 
-/// 根据会话最新候选快照与光标位置显示/更新/隐藏原生候选条（零全窗主题广播）。
-pub(crate) fn sync_candidate_bar(resp: &KeyResponseData, caret: Option<InputRect>) {
-    if is_voice_suppressing()
-        || !resp.composing
-        || (resp.preedit.is_empty() && resp.candidates.is_empty())
-    {
+/// 根据会话最新候选快照、AI 辅助提示（灰字续写 / 纠错态）与光标位置显示/更新/隐藏原生候选条。
+pub(crate) fn sync_candidate_bar(
+    resp: &KeyResponseData,
+    caret: Option<InputRect>,
+    ai_hint: AiHintState,
+) {
+    let has_ai_hint = ai_hint != AiHintState::None;
+    let has_composition =
+        resp.composing && (!resp.preedit.is_empty() || !resp.candidates.is_empty());
+    if is_voice_suppressing() || (!has_composition && !has_ai_hint) {
         hide_candidate_bar();
         return;
     }
-    let view = view_model_from_response(resp);
+    let view = view_model_from_response(resp, ai_hint);
     let caret_px = caret.map(input_rect_to_px);
     let was_visible = VISIBLE.swap(true, Ordering::AcqRel);
     match (was_visible, caret_px) {
@@ -295,12 +302,20 @@ mod tests {
             page: 1,
             is_last_page: false,
         };
-        let vm = view_model_from_response(&resp);
+        let vm = view_model_from_response(&resp, AiHintState::None);
         assert_eq!(vm.preedit, "shuo ba");
         assert!(vm.has_prev_page);
         assert!(vm.has_next_page);
         assert_eq!(vm.candidates[0].badge, CandidateBadge::ScreenHotword);
         assert_eq!(vm.candidates[1].badge, CandidateBadge::AiReranked);
+
+        let ghost_vm = view_model_from_response(
+            &KeyResponseData::default(),
+            AiHintState::CompletionPreview {
+                ghost_text: "一起讨论一下".into(),
+            },
+        );
+        assert!(!ghost_vm.is_empty());
     }
 
     #[test]

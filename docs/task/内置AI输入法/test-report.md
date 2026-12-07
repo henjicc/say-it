@@ -121,3 +121,53 @@
 4. **数据目录迁移无锁验证**
    - 启用说吧输入法并打字选词产生 `rime_ice.userdb` 后，在设置中更改数据目录位置。
    - 验证点：迁移过程顺畅无文件占用报错，旧 `<data_root>/ime/` 清理干净。
+
+
+---
+
+# 第三阶段测试与验收报告
+
+## 一、自动化验证结果（已执行并全部通过）
+
+1. **`ime::` 模块单元测试（含 3.1 / 3.2 / 3.3 与复审回归共 21 项新增单测）**：
+   - 命令：`cargo test --manifest-path src-tauri/Cargo.toml --bin say-it -- ime::`
+   - 结果：**131 passed, 0 failed**（2 ignored，无新增编译告警）
+   - 本阶段新增与复审回归覆盖清单：
+     - `ime::hotword_extractor::tests`（5 项）：中文实体与英文标识符抽取、敏感信息脱敏、全局热词与 `active` 学习规则融合、`8105.dict.yaml` 增量加载、复审回归 `builtin_tables_have_no_duplicate_keys_and_map_wei_correctly`（无重复拼音/停用词键且 `尾 -> wei`）；
+     - `ime::screen_context::tests`（5 项）：最近 2 窗口衰减队列与 180s 超期自动清理、黑名单与内置密码管理器拦截、`clear_all` 立即清空、脱敏截断、复审回归 `effective_blocked_apps_always_includes_builtin_sensitive_apps_and_blocks_stale_gen`（合并内置黑名单与过期 `gen` 拦截）；
+     - `ime::ai_rerank::tests`（4 项）：显著 logprob 阈值（`>= 0.65`）与原始索引 `orig_indices`、密码框/短拼音/首项屏幕热词门控、`screen_prefix` 对齐构造、复审回归 `bump_generation_aborts_inflight_rerank_task_immediately`（`bump_generation` 立即 `abort()` 在途异步任务）；
+     - `ime::ai_completion::tests`（2 项）：密码框/组合态/短前文/句末标点/代码编辑器门控、思考标签与重叠前缀清洗过滤；
+     - `ime::ai_correction::tests`（3 项）：严格限定组合态触发与密码框/英文模式拦截、首位纠错候选注入与其余原索引保留、输出清洗；
+     - `ime::session::tests`（5 项新增）：无续写 100% 放行 `Tab` + 有续写 `Tab` 原生 Commit + `Esc`/字母键静默取消、AI 重排覆盖层选词一致、复审回归 `rerank_selection_delegates_to_engine_preserving_remaining_preedit`（长句重排选前缀词保留剩余拼音并委托 `select_candidate(orig_idx)`）、复审回归 `shift_tab_never_commits_completion_and_non_composing_ctrl_enter_passes_through`（放行 `Shift+Tab` 与非组合态 `Ctrl+Enter`）、`Ctrl+Enter` 触发 `CorrectionPending` -> `CorrectionReady` 回填及空格上屏。
+2. **`local_llm` 优先级仲裁与非冷加载单测**：
+   - 命令：`cargo test --manifest-path src-tauri/Cargo.toml --bin say-it -- local_llm`
+   - 结果：**8 passed, 0 failed**（1 ignored，真实权重手工用例）
+   - 新增与复审回归验证：`priority_arbiter_preempts_ime_for_dictation_and_orders_ime_tasks`（含锁内复查 `active_dictation` 竞态验证）、`ime_helpers_never_cold_load_when_model_not_resident`。
+3. **`sayit-llm-engine` 单元测试与 Release Sidecar 构建**：
+   - 命令：`cargo test --manifest-path src-tauri/Cargo.toml -p sayit-llm-engine`
+   - 结果：**8 passed, 0 failed**（新增 `log_softmax_target`、`trim_at_stop_sequence`、`split_prefix_for_scoring` 及复审回归 `plan_score_prefix_reuses_screen_checkpoint_without_overwriting`）；
+   - 命令：`npm run llm-engine:build`
+   - 结果：**构建成功（1.98s，0 错误 0 告警）**，已产出并同步 release sidecar。
+4. **`active_app_context`、`native_candidate` 与 `overlay-core` 回归测试**：
+   - `cargo test --manifest-path src-tauri/Cargo.toml --bin say-it -- active_app_context`：**63 passed, 0 failed**；
+   - `cargo test --manifest-path src-tauri/Cargo.toml --bin say-it -- native_candidate`：**3 passed, 0 failed**（含纯 `CompletionPreview` 非空视图验证）；
+   - `cargo test --manifest-path src-tauri/Cargo.toml -p sayit-overlay-core`：**168 passed, 0 failed**。
+5. **隐私防线检查**：
+   - 命令：`npm run check:private`
+   - 结果：**通过（0 违规）**。
+
+## 二、待用户真机与真实 GGUF 模型验收清单（第三阶段）
+
+> 自动化测试不加载外部 GGUF 权重文件且不模拟跨窗口键鼠交互，以下体验与精度项留待真机实测（建议随第四阶段 `4.2` 总回归一并验收）：
+
+1. **屏幕热词零延迟首显与密码框清缓存**
+   - 打开含生僻中文专词/人名或驼峰英文标识符（如 `PostgreSQL`、`useEffect`）的文档或聊天窗，切换焦点后直接敲拼音或小写字母，确认候选前两位出现带绿色「屏」微标的对应词条；
+   - 切入浏览器密码框或黑名单应用（如密码管理器），确认不弹出屏幕热词且不触发任何截图/OCR；
+   - 连续切换 3 个以上窗口，确认旧窗口一次性词条自动衰减清除且未污染持久化个人词库。
+2. **GPU 驻留模型下的候选重排延迟与语音抢占**
+   - 启用本地 `SayIt-Polish` 1.7B / 4B 常驻（GPU），开启输入法 AI 候选重排，连续输入含同音歧义的长拼音停顿 ~120ms，确认候选条在无明显卡顿下平滑刷新带蓝色「AI」微标的首选词且按空格/1 准确上屏该词；
+   - 在输入法触发 AI 任务期间按下语音听写快捷键，确认语音润色立即抢占、延迟无回归；关闭本地常驻模型后打字确认不会在后台冷加载大模型。
+3. **停顿 `Tab` 灰字续写与 `Ctrl+Enter` 错拼音整句纠错**
+   - 在微信/记事本等非代码编辑器中打完半句话（≥ 3 字）停顿约 300ms，确认光标旁弹出灰字 + `Tab` 键帽预览，按 `Tab` 原生上屏；无续写预览时按 `Tab` 确认 100% 保持原缩进/切焦行为；
+   - 故意输入含漏字母/错序的长拼音并按 `Ctrl+Enter`，确认立即显示「AI 纠错中…」且不卡键，就绪后 1 号位显示纠错整句并支持空格一键上屏。
+   - 在实机加载本地 GGUF 权重后，补做 30～50 条脱敏同音歧义/错拼音/续写离线准确率与延迟基线记录。

@@ -1,11 +1,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sayit_overlay_core::ime_candidate::AiHintState;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::ime::ai_correction::{
+    can_trigger_correction, inject_correction_candidate, CorrectionInput,
+};
+use crate::ime::ai_rerank::RerankResult;
 use crate::ime::protocol::{
     CandidatePayload, CandidateSource, ClientRequest, FocusInPayload, FocusOutPayload,
     ImeConfigPayload, ImeStatusPayload, InputRect, KeyEventPayload, KeyResponseData, ServerPush,
@@ -13,12 +18,18 @@ use crate::ime::protocol::{
     ERR_INVALID_FRAME, ERR_PROTECTED_FIELD, ERR_SESSION_NOT_FOUND, ERR_UNKNOWN_OP,
     ERR_UNSUPPORTED_VERSION, PROTOCOL_VERSION,
 };
+use crate::state::ImeSettings;
 
 const IBUS_SPACE: u32 = 0x0020;
 const IBUS_BACKSPACE: u32 = 0xFF08;
+const IBUS_TAB: u32 = 0xFF09;
 const IBUS_RETURN: u32 = 0xFF0D;
 const IBUS_KP_ENTER: u32 = 0xFF8D;
 const IBUS_ESCAPE: u32 = 0xFF1B;
+const IBUS_LEFT: u32 = 0xFF51;
+const IBUS_UP: u32 = 0xFF52;
+const IBUS_RIGHT: u32 = 0xFF53;
+const IBUS_DOWN: u32 = 0xFF54;
 const IBUS_SHIFT_L: u32 = 0xFFE1;
 const IBUS_SHIFT_R: u32 = 0xFFE2;
 
@@ -27,8 +38,11 @@ const IBUS_CONTROL_MASK: u32 = 1 << 2;
 const IBUS_ALT_MASK: u32 = 1 << 3;
 const IBUS_SUPER_MASK: u32 = 1 << 10;
 const IBUS_RELEASE_MASK: u32 = 1 << 14;
+const RIME_RELEASE_MASK: u32 = 1 << 30;
 
 const DEFAULT_STALE_SESSION_MS: u64 = 30 * 60 * 1000;
+const RECENT_COMMIT_MAX_CHARS: usize = 80;
+const RECENT_COMMIT_TTL_MS: u64 = 60 * 1000;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -94,12 +108,34 @@ pub(crate) enum CandidateUiUpdate {
     Sync {
         response: KeyResponseData,
         caret: Option<InputRect>,
+        ai_hint: AiHintState,
     },
     MoveCaret(InputRect),
     Hide,
 }
 
 pub(crate) type CandidateUiObserver = Arc<dyn Fn(CandidateUiUpdate) + Send + Sync>;
+
+/// 会话级生命周期与按键活动事件（锁外异步派发给屏幕上下文与 AI 调度器）。
+#[derive(Clone, Debug)]
+pub(crate) enum SessionEvent {
+    FocusIn(ImeSessionState),
+    FocusOut(u64),
+    SessionRemoved(u64),
+    KeyActivity {
+        session: ImeSessionState,
+        key_revision: u64,
+        response: KeyResponseData,
+        recent_committed: String,
+    },
+    CorrectionRequested {
+        session: ImeSessionState,
+        key_revision: u64,
+        input: CorrectionInput,
+    },
+}
+
+pub(crate) type SessionEventObserver = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
 /// 平台无关的语音原生流式上屏桥接契约：所有推送/提交/取消均绑定目标 `session_id`，
 /// 绝不盲发给任意当前聚焦会话。
@@ -338,9 +374,97 @@ impl ImeEngine for LoopbackEngine {
     }
 }
 
+/// AI 重排/纠错覆盖层中每个展示位对应的真实选词动作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CandidateOverrideTarget {
+    /// 指向底层引擎当前页的原始候选索引：选中时委托 `engine.select_candidate(idx)`，
+    /// 保留长句剩余拼音并触发 Rime 用户词频学习。
+    EngineIndex(usize),
+    /// 仅用于 AI 纠错生成的整句替换结果：选中时清空组合串并提交合成文本。
+    CommitSynthesized(String),
+}
+
 struct ActiveSession {
     state: ImeSessionState,
     push_tx: mpsc::Sender<ServerPush>,
+    /// 单调递增的版本号：每次按键、选词、翻页、切焦或模式变更递增，用于丢弃过期 AI 回调。
+    key_revision: u64,
+    /// 最近已上屏的纯内存前文缓存（切窗/密码框/超时自动清空，绝不落盘）。
+    recent_committed: String,
+    recent_committed_at_ms: u64,
+    /// 最近一次组合态响应快照，供异步 AI 重排与纠错回填使用。
+    last_response: Option<KeyResponseData>,
+    /// 当 AI 重排或纠错调整了第 0 页展示候选顺序时，保存与展示位一一对应的选词目标。
+    ai_candidates_override: Option<Vec<CandidateOverrideTarget>>,
+    ai_highlighted: usize,
+    /// 当前正在展示的句末灰字续写文本；仅在此字段为 `Some` 且无修饰键按 `Tab` 时才采纳。
+    active_completion: Option<String>,
+}
+
+impl ActiveSession {
+    fn new(state: ImeSessionState, push_tx: mpsc::Sender<ServerPush>) -> Self {
+        Self {
+            state,
+            push_tx,
+            key_revision: 0,
+            recent_committed: String::new(),
+            recent_committed_at_ms: 0,
+            last_response: None,
+            ai_candidates_override: None,
+            ai_highlighted: 0,
+            active_completion: None,
+        }
+    }
+
+    fn bump_revision(&mut self) -> u64 {
+        self.key_revision = self.key_revision.wrapping_add(1);
+        self.key_revision
+    }
+
+    fn clear_ai_transient(&mut self) {
+        self.ai_candidates_override = None;
+        self.ai_highlighted = 0;
+        self.active_completion = None;
+    }
+
+    fn clear_recent_committed(&mut self) {
+        self.recent_committed.clear();
+        self.recent_committed_at_ms = 0;
+    }
+
+    fn record_commit(&mut self, text: &str, now: u64) {
+        if text.is_empty() || self.state.is_protected() {
+            return;
+        }
+        if self.recent_committed_at_ms > 0
+            && now.saturating_sub(self.recent_committed_at_ms) > RECENT_COMMIT_TTL_MS
+        {
+            self.recent_committed.clear();
+        }
+        self.recent_committed.push_str(text);
+        let char_count = self.recent_committed.chars().count();
+        if char_count > RECENT_COMMIT_MAX_CHARS {
+            self.recent_committed = self
+                .recent_committed
+                .chars()
+                .skip(char_count - RECENT_COMMIT_MAX_CHARS)
+                .collect();
+        }
+        self.recent_committed_at_ms = now;
+    }
+
+    fn fresh_recent_committed(&mut self, now: u64) -> String {
+        if self.recent_committed.is_empty() {
+            return String::new();
+        }
+        if self.recent_committed_at_ms > 0
+            && now.saturating_sub(self.recent_committed_at_ms) > RECENT_COMMIT_TTL_MS
+        {
+            self.clear_recent_committed();
+            return String::new();
+        }
+        self.recent_committed.clone()
+    }
 }
 
 #[derive(Default)]
@@ -349,14 +473,16 @@ struct SessionTable {
     focused_session_id: Option<u64>,
 }
 
-/// 统一管理多宿主应用 TSF 会话、焦点追踪与语音主动推送通道。
+/// 统一管理多宿主应用 TSF 会话、焦点追踪、AI 增强交互仲裁与语音主动推送通道。
 pub(crate) struct SessionManager {
     table: Mutex<SessionTable>,
     next_session_id: AtomicU64,
     enabled: AtomicBool,
     shift_toggle_en: AtomicBool,
+    settings: RwLock<ImeSettings>,
     engine: Mutex<Arc<dyn ImeEngine>>,
     ui_observer: Mutex<Option<CandidateUiObserver>>,
+    event_observer: Mutex<Option<SessionEventObserver>>,
 }
 
 impl Default for SessionManager {
@@ -366,8 +492,10 @@ impl Default for SessionManager {
             next_session_id: AtomicU64::new(1),
             enabled: AtomicBool::new(false),
             shift_toggle_en: AtomicBool::new(true),
+            settings: RwLock::new(ImeSettings::default()),
             engine: Mutex::new(Arc::new(LoopbackEngine::default())),
             ui_observer: Mutex::new(None),
+            event_observer: Mutex::new(None),
         }
     }
 }
@@ -394,8 +522,20 @@ impl SessionManager {
         self.enabled.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_shift_toggle_en(&self, value: bool) {
-        self.shift_toggle_en.store(value, Ordering::Release);
+    pub(crate) fn set_settings(&self, next: ImeSettings) {
+        let normalized = next.normalized();
+        self.shift_toggle_en
+            .store(normalized.shift_toggle_en, Ordering::Release);
+        if let Ok(mut guard) = self.settings.write() {
+            *guard = normalized;
+        }
+    }
+
+    pub(crate) fn current_settings(&self) -> ImeSettings {
+        self.settings
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_engine(&self, engine: Arc<dyn ImeEngine>) {
@@ -410,11 +550,175 @@ impl SessionManager {
         }
     }
 
+    pub(crate) fn set_event_observer(&self, observer: Option<SessionEventObserver>) {
+        if let Ok(mut guard) = self.event_observer.lock() {
+            *guard = observer;
+        }
+    }
+
     fn notify_ui(&self, update: CandidateUiUpdate) {
         let observer = self.ui_observer.lock().ok().and_then(|g| g.clone());
         if let Some(cb) = observer {
             cb(update);
         }
+    }
+
+    fn notify_event(&self, event: SessionEvent) {
+        let observer = self.event_observer.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = observer {
+            cb(event);
+        }
+    }
+
+    /// 后台 AI 重排完成后的异步回填：严格校验会话聚焦、非受保护态且击键版本未过期。
+    pub(crate) fn apply_ai_rerank(
+        &self,
+        session_id: u64,
+        key_revision: u64,
+        result: RerankResult,
+    ) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let ui_update = {
+            let Ok(mut table) = self.table.lock() else {
+                return false;
+            };
+            if table.focused_session_id != Some(session_id) {
+                return false;
+            }
+            let Some(active) = table.sessions.get_mut(&session_id) else {
+                return false;
+            };
+            if active.state.is_protected()
+                || active.state.ascii_mode
+                || !active.state.composing
+                || active.key_revision != key_revision
+            {
+                return false;
+            }
+            active.ai_candidates_override = Some(
+                result
+                    .orig_indices
+                    .into_iter()
+                    .map(CandidateOverrideTarget::EngineIndex)
+                    .collect(),
+            );
+            active.ai_highlighted = result.response.highlighted;
+            active.last_response = Some(result.response.clone());
+            CandidateUiUpdate::Sync {
+                response: result.response,
+                caret: active.state.caret_rect,
+                ai_hint: AiHintState::None,
+            }
+        };
+        self.notify_ui(ui_update);
+        true
+    }
+
+    /// 后台停顿灰字续写就绪后的异步回填：严格校验组合拼音为空且击键版本未过期。
+    pub(crate) fn apply_ai_completion(
+        &self,
+        session_id: u64,
+        key_revision: u64,
+        ghost_text: String,
+    ) -> bool {
+        if !self.is_enabled() || ghost_text.is_empty() {
+            return false;
+        }
+        let ui_update = {
+            let Ok(mut table) = self.table.lock() else {
+                return false;
+            };
+            if table.focused_session_id != Some(session_id) {
+                return false;
+            }
+            let Some(active) = table.sessions.get_mut(&session_id) else {
+                return false;
+            };
+            if active.state.is_protected()
+                || active.state.ascii_mode
+                || active.state.composing
+                || !active.state.preedit.is_empty()
+                || active.key_revision != key_revision
+            {
+                return false;
+            }
+            active.active_completion = Some(ghost_text.clone());
+            CandidateUiUpdate::Sync {
+                response: KeyResponseData::default(),
+                caret: active.state.caret_rect,
+                ai_hint: AiHintState::CompletionPreview { ghost_text },
+            }
+        };
+        self.notify_ui(ui_update);
+        true
+    }
+
+    /// 后台触发式错拼音/同音专词整句纠错完成后的异步回填。
+    pub(crate) fn apply_ai_correction(
+        &self,
+        session_id: u64,
+        key_revision: u64,
+        suggestion: Option<String>,
+    ) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let ui_update = {
+            let Ok(mut table) = self.table.lock() else {
+                return false;
+            };
+            if table.focused_session_id != Some(session_id) {
+                return false;
+            }
+            let Some(active) = table.sessions.get_mut(&session_id) else {
+                return false;
+            };
+            if active.state.is_protected()
+                || active.state.ascii_mode
+                || !active.state.composing
+                || active.key_revision != key_revision
+            {
+                return false;
+            }
+            match suggestion {
+                Some(text) if !text.is_empty() => {
+                    let base = active
+                        .last_response
+                        .clone()
+                        .unwrap_or_else(|| KeyResponseData {
+                            eaten: true,
+                            preedit: active.state.preedit.clone(),
+                            cursor: active.state.preedit.chars().count() as i32,
+                            composing: true,
+                            ..Default::default()
+                        });
+                    let (updated, targets) = inject_correction_candidate(&base, &text);
+                    active.ai_candidates_override = Some(targets);
+                    active.ai_highlighted = 0;
+                    active.last_response = Some(updated.clone());
+                    CandidateUiUpdate::Sync {
+                        response: updated,
+                        caret: active.state.caret_rect,
+                        ai_hint: AiHintState::CorrectionReady { suggestion: text },
+                    }
+                }
+                _ => {
+                    if let Some(base) = active.last_response.clone() {
+                        CandidateUiUpdate::Sync {
+                            response: base,
+                            caret: active.state.caret_rect,
+                            ai_hint: AiHintState::None,
+                        }
+                    } else {
+                        CandidateUiUpdate::Hide
+                    }
+                }
+            }
+        };
+        self.notify_ui(ui_update);
+        true
     }
 
     /// 处理用户在原生候选条上鼠标点选候选项、悬停高亮或点击翻页的回调（不抢焦点）。
@@ -440,21 +744,75 @@ impl SessionManager {
             if active.state.is_protected() {
                 return;
             }
-            active.state.last_active_ms = now_ms();
+            let now = now_ms();
+            active.state.last_active_ms = now;
             let resp = match action {
                 CandidateAction::SelectCandidate(idx) => {
-                    engine.select_candidate(&mut active.state, idx)
+                    let target = active
+                        .ai_candidates_override
+                        .as_ref()
+                        .and_then(|list| list.get(idx))
+                        .cloned();
+                    active.clear_ai_transient();
+                    active.bump_revision();
+                    match target {
+                        Some(CandidateOverrideTarget::EngineIndex(orig_idx)) => {
+                            engine.select_candidate(&mut active.state, orig_idx)
+                        }
+                        Some(CandidateOverrideTarget::CommitSynthesized(chosen)) => {
+                            let mut cleared = engine.clear_composition(&mut active.state);
+                            cleared.eaten = true;
+                            cleared.commit = chosen;
+                            cleared
+                        }
+                        None => engine.select_candidate(&mut active.state, idx),
+                    }
                 }
                 CandidateAction::HoverCandidate(idx) => {
-                    engine.highlight_candidate(&mut active.state, idx)
+                    if let Some(override_list) = active.ai_candidates_override.as_ref() {
+                        if idx < override_list.len() {
+                            active.ai_highlighted = idx;
+                            if let Some(last) = active.last_response.as_mut() {
+                                last.highlighted = idx;
+                            }
+                            active.last_response.clone().unwrap_or_default()
+                        } else {
+                            active.last_response.clone().unwrap_or_default()
+                        }
+                    } else {
+                        engine.highlight_candidate(&mut active.state, idx)
+                    }
                 }
-                CandidateAction::PrevPage => engine.change_page(&mut active.state, true),
-                CandidateAction::NextPage => engine.change_page(&mut active.state, false),
+                CandidateAction::PrevPage => {
+                    active.clear_ai_transient();
+                    active.bump_revision();
+                    engine.change_page(&mut active.state, true)
+                }
+                CandidateAction::NextPage => {
+                    active.clear_ai_transient();
+                    active.bump_revision();
+                    engine.change_page(&mut active.state, false)
+                }
             };
-            Some((sid, active.push_tx.clone(), active.state.caret_rect, resp))
+            if !resp.commit.is_empty() {
+                active.record_commit(&resp.commit, now);
+            }
+            active.last_response = resp.composing.then(|| resp.clone());
+            let key_rev = active.key_revision;
+            let recent = active.fresh_recent_committed(now);
+            let sess_snap = active.state.clone();
+            Some((
+                sid,
+                active.push_tx.clone(),
+                active.state.caret_rect,
+                resp,
+                key_rev,
+                recent,
+                sess_snap,
+            ))
         };
 
-        if let Some((sid, push_tx, caret, resp)) = outcome {
+        if let Some((sid, push_tx, caret, resp, key_rev, recent, sess_snap)) = outcome {
             if !resp.commit.is_empty() {
                 let _ = push_tx.try_send(ServerPush::commit_text(sid, &resp.commit));
             }
@@ -472,14 +830,23 @@ impl SessionManager {
                     ));
                 }
                 self.notify_ui(CandidateUiUpdate::Sync {
-                    response: resp,
+                    response: resp.clone(),
                     caret,
+                    ai_hint: AiHintState::None,
                 });
             } else {
                 if resp.commit.is_empty() && matches!(action, CandidateAction::SelectCandidate(_)) {
                     let _ = push_tx.try_send(ServerPush::cancel_composition(sid));
                 }
                 self.notify_ui(CandidateUiUpdate::Hide);
+            }
+            if !matches!(action, CandidateAction::HoverCandidate(_)) {
+                self.notify_event(SessionEvent::KeyActivity {
+                    session: sess_snap,
+                    key_revision: key_rev,
+                    response: resp,
+                    recent_committed: recent,
+                });
             }
         }
     }
@@ -514,6 +881,7 @@ impl SessionManager {
             false
         };
         self.current_engine().on_session_removed(session_id);
+        self.notify_event(SessionEvent::SessionRemoved(session_id));
         if was_focused {
             self.notify_ui(CandidateUiUpdate::Hide);
         }
@@ -542,6 +910,7 @@ impl SessionManager {
         let engine = self.current_engine();
         for id in &stale_ids {
             engine.on_session_removed(*id);
+            self.notify_event(SessionEvent::SessionRemoved(*id));
         }
         stale_ids.len()
     }
@@ -618,10 +987,7 @@ impl SessionManager {
                     }
                     table.sessions.insert(
                         sid,
-                        ActiveSession {
-                            state,
-                            push_tx: push_tx.clone(),
-                        },
+                        ActiveSession::new(state, push_tx.clone()),
                     );
                     *conn_session_id = Some(sid);
                     prev
@@ -709,13 +1075,15 @@ impl SessionManager {
                         );
                     }
                 };
-                let (status, entered_protected) = {
+                let (status, entered_protected, focused_snap) = {
                     let Ok(mut table) = self.table.lock() else {
                         return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
                     };
                     let Some(active) = table.sessions.get_mut(&sid) else {
                         return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
                     };
+                    let window_changed = active.state.hwnd != payload.hwnd
+                        || (payload.pid != 0 && active.state.pid != payload.pid);
                     active.state.hwnd = payload.hwnd;
                     if payload.pid != 0 {
                         active.state.pid = payload.pid;
@@ -728,9 +1096,15 @@ impl SessionManager {
                     active.state.is_immersive = payload.is_immersive;
                     active.state.last_active_ms = now_ms();
                     let protected = active.state.is_protected();
+                    active.clear_ai_transient();
+                    active.bump_revision();
+                    if protected || window_changed {
+                        active.clear_recent_committed();
+                    }
                     if protected {
                         active.state.preedit.clear();
                         active.state.composing = false;
+                        active.last_response = None;
                     }
                     let status = ImeStatusPayload {
                         ascii_mode: active.state.ascii_mode,
@@ -740,13 +1114,15 @@ impl SessionManager {
                         schema_id: engine.schema_id().to_string(),
                         schema_name: engine.schema_name().to_string(),
                     };
+                    let focused_snap = active.state.clone();
                     table.focused_session_id = Some(sid);
-                    (status, protected)
+                    (status, protected, focused_snap)
                 };
                 if entered_protected {
                     engine.on_session_removed(sid);
                     self.notify_ui(CandidateUiUpdate::Hide);
                 }
+                self.notify_event(SessionEvent::FocusIn(focused_snap));
                 ServerResponse::ok(
                     req.id,
                     serde_json::json!({
@@ -769,6 +1145,9 @@ impl SessionManager {
                 let lost_focus = if let Ok(mut table) = self.table.lock() {
                     if let Some(active) = table.sessions.get_mut(&sid) {
                         active.state.last_active_ms = now_ms();
+                        active.clear_ai_transient();
+                        active.clear_recent_committed();
+                        active.bump_revision();
                     }
                     if table.focused_session_id == Some(sid) {
                         table.focused_session_id = None;
@@ -781,6 +1160,7 @@ impl SessionManager {
                 };
                 if lost_focus {
                     self.notify_ui(CandidateUiUpdate::Hide);
+                    self.notify_event(SessionEvent::FocusOut(sid));
                 }
                 ServerResponse::ok(req.id, serde_json::json!({}))
             }
@@ -817,7 +1197,9 @@ impl SessionManager {
                             active.state.hwnd = payload.hwnd;
                         }
                         active.state.last_active_ms = now_ms();
-                        (is_focused && active.state.composing).then_some(rect)
+                        (is_focused
+                            && (active.state.composing || active.active_completion.is_some()))
+                            .then_some(rect)
                     } else {
                         None
                     }
@@ -848,36 +1230,406 @@ impl SessionManager {
                         );
                     }
                 };
-                let (data, caret) = {
-                    let Ok(mut table) = self.table.lock() else {
+                let settings_snapshot = self.current_settings();
+                let is_release = payload.is_key_up
+                    || (payload.mask & (IBUS_RELEASE_MASK | RIME_RELEASE_MASK)) != 0;
+                let has_cmd_mod =
+                    (payload.mask & (IBUS_CONTROL_MASK | IBUS_ALT_MASK | IBUS_SUPER_MASK)) != 0;
+                let is_ctrl_enter = !is_release
+                    && matches!(payload.keycode, IBUS_RETURN | IBUS_KP_ENTER)
+                    && (payload.mask & IBUS_CONTROL_MASK) != 0
+                    && (payload.mask & (IBUS_ALT_MASK | IBUS_SUPER_MASK)) == 0;
+
+                enum KeyOutcome {
+                    Normal {
+                        data: KeyResponseData,
+                        caret: Option<InputRect>,
+                        ai_hint: AiHintState,
+                        event: Option<SessionEvent>,
+                    },
+                    Protected,
+                    NotFound,
+                    LockErr,
+                }
+
+                let outcome = {
+                    match self.table.lock() {
+                        Err(_) => KeyOutcome::LockErr,
+                        Ok(mut table) => match table.sessions.get_mut(&sid) {
+                            None => KeyOutcome::NotFound,
+                            Some(active) => {
+                                let now = now_ms();
+                                active.state.last_active_ms = now;
+                                if active.state.is_protected() {
+                                    active.clear_ai_transient();
+                                    active.clear_recent_committed();
+                                    active.bump_revision();
+                                    KeyOutcome::Protected
+                                } else {
+                                    // 1. 句末灰字续写仲裁：仅当有续写可见且无任何修饰键（含 Shift）按 Tab 才采纳；
+                                    //    无续写时或 Shift+Tab 时 100% 放行不误上屏。
+                                    let no_mods =
+                                        !has_cmd_mod && (payload.mask & IBUS_SHIFT_MASK) == 0;
+                                    if !is_release && active.active_completion.is_some() {
+                                        if payload.keycode == IBUS_TAB && no_mods {
+                                            let ghost =
+                                                active.active_completion.take().unwrap_or_default();
+                                            active.clear_ai_transient();
+                                            let key_rev = active.bump_revision();
+                                            active.record_commit(&ghost, now);
+                                            let data = KeyResponseData {
+                                                eaten: true,
+                                                commit: ghost,
+                                                status: ImeStatusPayload {
+                                                    ascii_mode: active.state.ascii_mode,
+                                                    composing: false,
+                                                    disabled: false,
+                                                    full_shape: active.state.full_shape,
+                                                    schema_id: engine.schema_id(),
+                                                    schema_name: engine.schema_name(),
+                                                },
+                                                ..Default::default()
+                                            };
+                                            let recent = active.fresh_recent_committed(now);
+                                            KeyOutcome::Normal {
+                                                data: data.clone(),
+                                                caret: active.state.caret_rect,
+                                                ai_hint: AiHintState::None,
+                                                event: Some(SessionEvent::KeyActivity {
+                                                    session: active.state.clone(),
+                                                    key_revision: key_rev,
+                                                    response: data,
+                                                    recent_committed: recent,
+                                                }),
+                                            }
+                                        } else if payload.keycode == IBUS_ESCAPE && no_mods {
+                                            active.clear_ai_transient();
+                                            let key_rev = active.bump_revision();
+                                            let data = KeyResponseData {
+                                                eaten: true,
+                                                status: ImeStatusPayload {
+                                                    ascii_mode: active.state.ascii_mode,
+                                                    composing: false,
+                                                    disabled: false,
+                                                    full_shape: active.state.full_shape,
+                                                    schema_id: engine.schema_id(),
+                                                    schema_name: engine.schema_name(),
+                                                },
+                                                ..Default::default()
+                                            };
+                                            let recent = active.fresh_recent_committed(now);
+                                            KeyOutcome::Normal {
+                                                data: data.clone(),
+                                                caret: active.state.caret_rect,
+                                                ai_hint: AiHintState::None,
+                                                event: Some(SessionEvent::KeyActivity {
+                                                    session: active.state.clone(),
+                                                    key_revision: key_rev,
+                                                    response: data,
+                                                    recent_committed: recent,
+                                                }),
+                                            }
+                                        } else {
+                                            // 任意其他键（含 Shift+Tab）静默取消续写并继续正常处理原键。
+                                            active.active_completion = None;
+                                            let key_rev = active.bump_revision();
+                                            let data = engine.process_key(
+                                                &mut active.state,
+                                                payload,
+                                                shift_toggle,
+                                            );
+                                            if !data.commit.is_empty() {
+                                                active.record_commit(&data.commit, now);
+                                            }
+                                            active.last_response =
+                                                data.composing.then(|| data.clone());
+                                            let recent = active.fresh_recent_committed(now);
+                                            KeyOutcome::Normal {
+                                                data: data.clone(),
+                                                caret: active.state.caret_rect,
+                                                ai_hint: AiHintState::None,
+                                                event: Some(SessionEvent::KeyActivity {
+                                                    session: active.state.clone(),
+                                                    key_revision: key_rev,
+                                                    response: data,
+                                                    recent_committed: recent,
+                                                }),
+                                            }
+                                        }
+                                    } else if is_ctrl_enter {
+                                        // 2. Ctrl+Enter 仅在组合态触发错拼音/同音专词整句纠错，
+                                        //    非组合态 100% 放行不劫持聊天发送快捷键。
+                                        if can_trigger_correction(&settings_snapshot, &active.state)
+                                        {
+                                            let recent = active.fresh_recent_committed(now);
+                                            let key_rev = active.bump_revision();
+                                            let rime_candidates = active
+                                                .last_response
+                                                .as_ref()
+                                                .map(|r| {
+                                                    r.candidates
+                                                        .iter()
+                                                        .take(3)
+                                                        .map(|c| c.text.clone())
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let input = CorrectionInput {
+                                                preedit: active.state.preedit.clone(),
+                                                rime_candidates,
+                                                recent_committed: recent,
+                                            };
+                                            let mut data = active
+                                                .last_response
+                                                .clone()
+                                                .unwrap_or_else(|| KeyResponseData {
+                                                    composing: active.state.composing,
+                                                    preedit: active.state.preedit.clone(),
+                                                    cursor: active.state.preedit.chars().count()
+                                                        as i32,
+                                                    status: ImeStatusPayload {
+                                                        ascii_mode: active.state.ascii_mode,
+                                                        composing: active.state.composing,
+                                                        disabled: false,
+                                                        full_shape: active.state.full_shape,
+                                                        schema_id: engine.schema_id(),
+                                                        schema_name: engine.schema_name(),
+                                                    },
+                                                    ..Default::default()
+                                                });
+                                            data.eaten = true;
+                                            data.commit.clear();
+                                            KeyOutcome::Normal {
+                                                data,
+                                                caret: active.state.caret_rect,
+                                                ai_hint: AiHintState::CorrectionPending,
+                                                event: Some(SessionEvent::CorrectionRequested {
+                                                    session: active.state.clone(),
+                                                    key_revision: key_rev,
+                                                    input,
+                                                }),
+                                            }
+                                        } else {
+                                            active.clear_ai_transient();
+                                            let key_rev = active.bump_revision();
+                                            let data = engine.process_key(
+                                                &mut active.state,
+                                                payload,
+                                                shift_toggle,
+                                            );
+                                            if !data.commit.is_empty() {
+                                                active.record_commit(&data.commit, now);
+                                            }
+                                            active.last_response =
+                                                data.composing.then(|| data.clone());
+                                            let recent = active.fresh_recent_committed(now);
+                                            KeyOutcome::Normal {
+                                                data: data.clone(),
+                                                caret: active.state.caret_rect,
+                                                ai_hint: AiHintState::None,
+                                                event: Some(SessionEvent::KeyActivity {
+                                                    session: active.state.clone(),
+                                                    key_revision: key_rev,
+                                                    response: data,
+                                                    recent_committed: recent,
+                                                }),
+                                            }
+                                        }
+                                    } else if !is_release
+                                        && no_mods
+                                        && active.state.composing
+                                        && active.ai_candidates_override.is_some()
+                                        && (payload.keycode == IBUS_SPACE
+                                            || (0x31..=0x39).contains(&payload.keycode)
+                                            || matches!(
+                                                payload.keycode,
+                                                IBUS_LEFT | IBUS_UP | IBUS_RIGHT | IBUS_DOWN
+                                            ))
+                                    {
+                                        // 3. AI 重排/纠错覆盖层生效时的选词与方向键高亮一致性仲裁：
+                                        //    重排项委托 engine.select_candidate(orig_idx) 保留剩余拼音与词频学习，
+                                        //    仅纠错合成整句才清空组合串提交。
+                                        let list = active
+                                            .ai_candidates_override
+                                            .clone()
+                                            .unwrap_or_default();
+                                        if matches!(
+                                            payload.keycode,
+                                            IBUS_LEFT | IBUS_UP | IBUS_RIGHT | IBUS_DOWN
+                                        ) {
+                                            let cur = active.ai_highlighted;
+                                            let next = match payload.keycode {
+                                                IBUS_LEFT | IBUS_UP => cur.saturating_sub(1),
+                                                _ => (cur + 1).min(list.len().saturating_sub(1)),
+                                            };
+                                            active.ai_highlighted = next;
+                                            if let Some(last) = active.last_response.as_mut() {
+                                                last.highlighted = next;
+                                            }
+                                            let mut data =
+                                                active.last_response.clone().unwrap_or_default();
+                                            data.eaten = true;
+                                            data.commit.clear();
+                                            KeyOutcome::Normal {
+                                                data,
+                                                caret: active.state.caret_rect,
+                                                ai_hint: AiHintState::None,
+                                                event: None,
+                                            }
+                                        } else {
+                                            let pick_idx = if payload.keycode == IBUS_SPACE {
+                                                active.ai_highlighted
+                                            } else {
+                                                (payload.keycode - 0x31) as usize
+                                            };
+                                            if let Some(target) = list.get(pick_idx).cloned() {
+                                                active.clear_ai_transient();
+                                                let key_rev = active.bump_revision();
+                                                let data = match target {
+                                                    CandidateOverrideTarget::EngineIndex(
+                                                        orig_idx,
+                                                    ) => engine.select_candidate(
+                                                        &mut active.state,
+                                                        orig_idx,
+                                                    ),
+                                                    CandidateOverrideTarget::CommitSynthesized(
+                                                        chosen,
+                                                    ) => {
+                                                        let mut cleared = engine
+                                                            .clear_composition(&mut active.state);
+                                                        cleared.eaten = true;
+                                                        cleared.commit = chosen;
+                                                        cleared
+                                                    }
+                                                };
+                                                if !data.commit.is_empty() {
+                                                    active.record_commit(&data.commit, now);
+                                                }
+                                                active.last_response =
+                                                    data.composing.then(|| data.clone());
+                                                let recent = active.fresh_recent_committed(now);
+                                                KeyOutcome::Normal {
+                                                    data: data.clone(),
+                                                    caret: active.state.caret_rect,
+                                                    ai_hint: AiHintState::None,
+                                                    event: Some(SessionEvent::KeyActivity {
+                                                        session: active.state.clone(),
+                                                        key_revision: key_rev,
+                                                        response: data,
+                                                        recent_committed: recent,
+                                                    }),
+                                                }
+                                            } else {
+                                                active.clear_ai_transient();
+                                                let key_rev = active.bump_revision();
+                                                let data = engine.process_key(
+                                                    &mut active.state,
+                                                    payload,
+                                                    shift_toggle,
+                                                );
+                                                if !data.commit.is_empty() {
+                                                    active.record_commit(&data.commit, now);
+                                                }
+                                                active.last_response =
+                                                    data.composing.then(|| data.clone());
+                                                let recent = active.fresh_recent_committed(now);
+                                                KeyOutcome::Normal {
+                                                    data: data.clone(),
+                                                    caret: active.state.caret_rect,
+                                                    ai_hint: AiHintState::None,
+                                                    event: Some(SessionEvent::KeyActivity {
+                                                        session: active.state.clone(),
+                                                        key_revision: key_rev,
+                                                        response: data,
+                                                        recent_committed: recent,
+                                                    }),
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        // 5. 常规 L0 实时击键路径（零 AI 阻塞，< 5ms）。
+                                        if !is_release {
+                                            active.clear_ai_transient();
+                                        }
+                                        let key_rev = if !is_release {
+                                            active.bump_revision()
+                                        } else {
+                                            active.key_revision
+                                        };
+                                        let data = engine.process_key(
+                                            &mut active.state,
+                                            payload,
+                                            shift_toggle,
+                                        );
+                                        if !data.commit.is_empty() {
+                                            active.record_commit(&data.commit, now);
+                                        }
+                                        if active.state.ascii_mode {
+                                            active.clear_recent_committed();
+                                        }
+                                        active.last_response =
+                                            data.composing.then(|| data.clone());
+                                        let recent = active.fresh_recent_committed(now);
+                                        let event = (!is_release).then(|| {
+                                            SessionEvent::KeyActivity {
+                                                session: active.state.clone(),
+                                                key_revision: key_rev,
+                                                response: data.clone(),
+                                                recent_committed: recent,
+                                            }
+                                        });
+                                        KeyOutcome::Normal {
+                                            data,
+                                            caret: active.state.caret_rect,
+                                            ai_hint: AiHintState::None,
+                                            event,
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                };
+
+                match outcome {
+                    KeyOutcome::LockErr => {
                         return ServerResponse::err(req.id, ERR_INTERNAL, "会话锁不可用");
-                    };
-                    let Some(active) = table.sessions.get_mut(&sid) else {
+                    }
+                    KeyOutcome::NotFound => {
                         return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
-                    };
-                    active.state.last_active_ms = now_ms();
-                    if active.state.is_protected() {
+                    }
+                    KeyOutcome::Protected => {
+                        self.notify_ui(CandidateUiUpdate::Hide);
                         return ServerResponse::err(
                             req.id,
                             ERR_PROTECTED_FIELD,
                             "密码框或只读字段禁止处理按键",
                         );
                     }
-                    let data = engine.process_key(&mut active.state, payload, shift_toggle);
-                    (data, active.state.caret_rect)
-                };
-                self.notify_ui(if data.composing {
-                    CandidateUiUpdate::Sync {
-                        response: data.clone(),
+                    KeyOutcome::Normal {
+                        data,
                         caret,
+                        ai_hint,
+                        event,
+                    } => {
+                        self.notify_ui(if data.composing || ai_hint != AiHintState::None {
+                            CandidateUiUpdate::Sync {
+                                response: data.clone(),
+                                caret,
+                                ai_hint,
+                            }
+                        } else {
+                            CandidateUiUpdate::Hide
+                        });
+                        if let Some(ev) = event {
+                            self.notify_event(ev);
+                        }
+                        ServerResponse::ok(
+                            req.id,
+                            serde_json::to_value(data).unwrap_or(Value::Object(Default::default())),
+                        )
                     }
-                } else {
-                    CandidateUiUpdate::Hide
-                });
-                ServerResponse::ok(
-                    req.id,
-                    serde_json::to_value(data).unwrap_or(Value::Object(Default::default())),
-                )
+                }
             }
             "commit_composition" => {
                 let Some(sid) = verify_connection_owns_session(req.session_id, *conn_session_id)
@@ -895,8 +1647,16 @@ impl SessionManager {
                     let Some(active) = table.sessions.get_mut(&sid) else {
                         return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
                     };
-                    active.state.last_active_ms = now_ms();
-                    engine.commit_composition(&mut active.state)
+                    let now = now_ms();
+                    active.state.last_active_ms = now;
+                    active.clear_ai_transient();
+                    active.bump_revision();
+                    let data = engine.commit_composition(&mut active.state);
+                    if !data.commit.is_empty() {
+                        active.record_commit(&data.commit, now);
+                    }
+                    active.last_response = None;
+                    data
                 };
                 self.notify_ui(CandidateUiUpdate::Hide);
                 ServerResponse::ok(
@@ -921,6 +1681,9 @@ impl SessionManager {
                         return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
                     };
                     active.state.last_active_ms = now_ms();
+                    active.clear_ai_transient();
+                    active.bump_revision();
+                    active.last_response = None;
                     engine.clear_composition(&mut active.state)
                 };
                 self.notify_ui(CandidateUiUpdate::Hide);
@@ -950,14 +1713,38 @@ impl SessionManager {
                     let Some(active) = table.sessions.get_mut(&sid) else {
                         return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
                     };
-                    active.state.last_active_ms = now_ms();
-                    let data = engine.select_candidate(&mut active.state, idx);
+                    let now = now_ms();
+                    active.state.last_active_ms = now;
+                    let target = active
+                        .ai_candidates_override
+                        .as_ref()
+                        .and_then(|list| list.get(idx))
+                        .cloned();
+                    active.clear_ai_transient();
+                    active.bump_revision();
+                    let data = match target {
+                        Some(CandidateOverrideTarget::EngineIndex(orig_idx)) => {
+                            engine.select_candidate(&mut active.state, orig_idx)
+                        }
+                        Some(CandidateOverrideTarget::CommitSynthesized(chosen)) => {
+                            let mut cleared = engine.clear_composition(&mut active.state);
+                            cleared.eaten = true;
+                            cleared.commit = chosen;
+                            cleared
+                        }
+                        None => engine.select_candidate(&mut active.state, idx),
+                    };
+                    if !data.commit.is_empty() {
+                        active.record_commit(&data.commit, now);
+                    }
+                    active.last_response = data.composing.then(|| data.clone());
                     (data, active.state.caret_rect)
                 };
                 self.notify_ui(if data.composing {
                     CandidateUiUpdate::Sync {
                         response: data.clone(),
                         caret,
+                        ai_hint: AiHintState::None,
                     }
                 } else {
                     CandidateUiUpdate::Hide
@@ -989,13 +1776,26 @@ impl SessionManager {
                         return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
                     };
                     active.state.last_active_ms = now_ms();
-                    let data = engine.highlight_candidate(&mut active.state, idx);
+                    let data = if let Some(list) = active.ai_candidates_override.as_ref() {
+                        if idx < list.len() {
+                            active.ai_highlighted = idx;
+                            if let Some(last) = active.last_response.as_mut() {
+                                last.highlighted = idx;
+                            }
+                        }
+                        active.last_response.clone().unwrap_or_default()
+                    } else {
+                        let d = engine.highlight_candidate(&mut active.state, idx);
+                        active.last_response = d.composing.then(|| d.clone());
+                        d
+                    };
                     (data, active.state.caret_rect)
                 };
                 if data.composing {
                     self.notify_ui(CandidateUiUpdate::Sync {
                         response: data.clone(),
                         caret,
+                        ai_hint: AiHintState::None,
                     });
                 }
                 ServerResponse::ok(
@@ -1025,13 +1825,17 @@ impl SessionManager {
                         return ServerResponse::err(req.id, ERR_SESSION_NOT_FOUND, "会话不存在");
                     };
                     active.state.last_active_ms = now_ms();
+                    active.clear_ai_transient();
+                    active.bump_revision();
                     let data = engine.change_page(&mut active.state, backward);
+                    active.last_response = data.composing.then(|| data.clone());
                     (data, active.state.caret_rect)
                 };
                 if data.composing {
                     self.notify_ui(CandidateUiUpdate::Sync {
                         response: data.clone(),
                         caret,
+                        ai_hint: AiHintState::None,
                     });
                 }
                 ServerResponse::ok(
@@ -1057,6 +1861,11 @@ impl SessionManager {
                     };
                     if let Some(ascii) = req.payload.get("ascii_mode").and_then(Value::as_bool) {
                         active.state.ascii_mode = ascii;
+                        if ascii {
+                            active.clear_ai_transient();
+                            active.clear_recent_committed();
+                            active.bump_revision();
+                        }
                     }
                     if let Some(full) = req.payload.get("full_shape").and_then(Value::as_bool) {
                         active.state.full_shape = full;
@@ -1423,5 +2232,462 @@ mod tests {
         mgr.cancel_voice_composition(sid1).unwrap();
         assert_eq!(rx1.try_recv().unwrap().op, "cancel_composition");
         assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn tab_passes_through_without_completion_and_commits_ghost_when_visible() {
+        let mgr = SessionManager::default();
+        mgr.set_enabled(true);
+        let (tx, _rx) = mpsc::channel(8);
+        let mut conn_sid = None;
+
+        let start = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "notepad.exe", "hwnd": 300 })),
+            &tx,
+            &mut conn_sid,
+        );
+        let sid = start.data["session_id"].as_u64().unwrap();
+        mgr.handle_request(
+            req(2, sid, "focus_in", serde_json::json!({ "hwnd": 300, "is_password": false })),
+            &tx,
+            &mut conn_sid,
+        );
+
+        // 1. 无续写可见时：Tab 100% 放行（eaten == false）。
+        let tab_free = mgr.handle_request(
+            req(3, sid, "key_event", serde_json::json!({ "keycode": IBUS_TAB, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert!(tab_free.ok);
+        assert_eq!(tab_free.data["eaten"], false);
+        assert_eq!(tab_free.data["commit"], "");
+
+        let rev = mgr.table.lock().unwrap().sessions.get(&sid).unwrap().key_revision;
+
+        // 2. 过期版本续写回填被拒绝。
+        assert!(!mgr.apply_ai_completion(sid, rev.wrapping_sub(1), "过期文本".into()));
+
+        // 3. 当前版本续写回填成功；按 Tab 直接原生 Commit 续写文本。
+        assert!(mgr.apply_ai_completion(sid, rev, "一起确认细节".into()));
+        let tab_commit = mgr.handle_request(
+            req(4, sid, "key_event", serde_json::json!({ "keycode": IBUS_TAB, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(tab_commit.data["eaten"], true);
+        assert_eq!(tab_commit.data["commit"], "一起确认细节");
+
+        // 4. 采纳后再按 Tab 恢复 100% 放行。
+        let tab_after = mgr.handle_request(
+            req(5, sid, "key_event", serde_json::json!({ "keycode": IBUS_TAB, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(tab_after.data["eaten"], false);
+
+        // 5. 有续写可见时按普通字母键：静默取消续写并正常进入拼音组合。
+        let rev2 = mgr.table.lock().unwrap().sessions.get(&sid).unwrap().key_revision;
+        assert!(mgr.apply_ai_completion(sid, rev2, "取消我".into()));
+        let letter = mgr.handle_request(
+            req(6, sid, "key_event", serde_json::json!({ "keycode": b'a' as u32, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(letter.data["eaten"], true);
+        assert_eq!(letter.data["preedit"], "a");
+        assert_eq!(letter.data["commit"], "");
+
+        // 6. 清空组合后再次展示续写，按 Esc 静默取消。
+        mgr.handle_request(req(7, sid, "clear_composition", serde_json::json!({})), &tx, &mut conn_sid);
+        let rev3 = mgr.table.lock().unwrap().sessions.get(&sid).unwrap().key_revision;
+        assert!(mgr.apply_ai_completion(sid, rev3, "按Esc取消".into()));
+        let esc = mgr.handle_request(
+            req(8, sid, "key_event", serde_json::json!({ "keycode": IBUS_ESCAPE, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(esc.data["eaten"], true);
+        assert_eq!(esc.data["commit"], "");
+    }
+
+    #[test]
+    fn ai_rerank_overlay_commits_reordered_candidate_and_rejects_stale_revision() {
+        let mgr = SessionManager::default();
+        mgr.set_enabled(true);
+        let (tx, _rx) = mpsc::channel(8);
+        let mut conn_sid = None;
+
+        let start = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "notepad.exe", "hwnd": 400 })),
+            &tx,
+            &mut conn_sid,
+        );
+        let sid = start.data["session_id"].as_u64().unwrap();
+        mgr.handle_request(
+            req(2, sid, "focus_in", serde_json::json!({ "hwnd": 400 })),
+            &tx,
+            &mut conn_sid,
+        );
+        for (i, ch) in "hi".bytes().enumerate() {
+            mgr.handle_request(
+                req(3 + i as u32, sid, "key_event", serde_json::json!({ "keycode": ch as u32, "mask": 0 })),
+                &tx,
+                &mut conn_sid,
+            );
+        }
+
+        let rev = mgr.table.lock().unwrap().sessions.get(&sid).unwrap().key_revision;
+        let reranked = RerankResult {
+            response: KeyResponseData {
+                eaten: true,
+                preedit: "hi".into(),
+                cursor: 2,
+                composing: true,
+                candidates: vec![
+                    CandidatePayload {
+                        text: "[说吧]hi".into(),
+                        comment: "语义".into(),
+                        label: "1".into(),
+                        source: CandidateSource::AiReranked,
+                    },
+                    CandidatePayload {
+                        text: "hi".into(),
+                        comment: String::new(),
+                        label: "2".into(),
+                        source: CandidateSource::Normal,
+                    },
+                ],
+                highlighted: 0,
+                page: 0,
+                is_last_page: true,
+                ..Default::default()
+            },
+            orig_indices: vec![1, 0],
+        };
+
+        assert!(!mgr.apply_ai_rerank(sid, rev.wrapping_sub(1), reranked.clone()));
+        assert!(mgr.apply_ai_rerank(sid, rev, reranked));
+
+        // 按空格必须通过原索引 orig_idx=1 委托引擎上屏 "[说吧]hi"，而不是原首位 "hi"。
+        let space = mgr.handle_request(
+            req(10, sid, "key_event", serde_json::json!({ "keycode": IBUS_SPACE, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(space.data["commit"], "[说吧]hi");
+        assert_eq!(space.data["composing"], false);
+    }
+
+    #[test]
+    fn rerank_selection_delegates_to_engine_preserving_remaining_preedit() {
+        /// 模拟长句多词拼音引擎：输入 "woxiangqu"，第 1 候选(idx=1)为前缀词 "我想"，
+        /// 选中 idx=1 后仅消费前 7 字母，保留剩余拼音 "qu" 继续组合（绝不清空整串）。
+        struct PartialSelectEngine {
+            selected_indices: Mutex<Vec<usize>>,
+        }
+        impl ImeEngine for PartialSelectEngine {
+            fn schema_id(&self) -> String { "mock".into() }
+            fn schema_name(&self) -> String { "Mock".into() }
+            fn process_key(
+                &self,
+                session: &mut ImeSessionState,
+                key: KeyEventPayload,
+                _: bool,
+            ) -> KeyResponseData {
+                if (0x61..=0x7A).contains(&key.keycode) {
+                    session.preedit.push(key.keycode as u8 as char);
+                    session.composing = true;
+                }
+                KeyResponseData {
+                    eaten: true,
+                    preedit: session.preedit.clone(),
+                    cursor: session.preedit.len() as i32,
+                    composing: session.composing,
+                    candidates: vec![
+                        CandidatePayload {
+                            text: "我香去".into(),
+                            label: "1".into(),
+                            ..Default::default()
+                        },
+                        CandidatePayload {
+                            text: "我想".into(),
+                            label: "2".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }
+            }
+            fn commit_composition(&self, s: &mut ImeSessionState) -> KeyResponseData {
+                self.clear_composition(s)
+            }
+            fn clear_composition(&self, s: &mut ImeSessionState) -> KeyResponseData {
+                s.preedit.clear();
+                s.composing = false;
+                KeyResponseData { eaten: true, ..Default::default() }
+            }
+            fn select_candidate(
+                &self,
+                session: &mut ImeSessionState,
+                index: usize,
+            ) -> KeyResponseData {
+                self.selected_indices.lock().unwrap().push(index);
+                if index == 1 && session.preedit == "woxiangqu" {
+                    // 选中前缀词“我想”，保留剩余拼音 "qu" 继续处于组合态。
+                    session.preedit = "我想qu".into();
+                    session.composing = true;
+                    KeyResponseData {
+                        eaten: true,
+                        preedit: session.preedit.clone(),
+                        cursor: session.preedit.chars().count() as i32,
+                        composing: true,
+                        candidates: vec![CandidatePayload {
+                            text: "去".into(),
+                            label: "1".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                } else {
+                    self.clear_composition(session)
+                }
+            }
+            fn highlight_candidate(&self, _: &mut ImeSessionState, _: usize) -> KeyResponseData {
+                KeyResponseData::default()
+            }
+            fn change_page(&self, _: &mut ImeSessionState, _: bool) -> KeyResponseData {
+                KeyResponseData::default()
+            }
+        }
+
+        let mock = Arc::new(PartialSelectEngine {
+            selected_indices: Mutex::new(Vec::new()),
+        });
+        let mgr = SessionManager::default();
+        mgr.set_engine(mock.clone());
+        mgr.set_enabled(true);
+        let (tx, _rx) = mpsc::channel(8);
+        let mut conn_sid = None;
+
+        let start = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "notepad.exe", "hwnd": 401 })),
+            &tx,
+            &mut conn_sid,
+        );
+        let sid = start.data["session_id"].as_u64().unwrap();
+        mgr.handle_request(
+            req(2, sid, "focus_in", serde_json::json!({ "hwnd": 401 })),
+            &tx,
+            &mut conn_sid,
+        );
+        for (i, ch) in "woxiangqu".bytes().enumerate() {
+            mgr.handle_request(
+                req(3 + i as u32, sid, "key_event", serde_json::json!({ "keycode": ch as u32, "mask": 0 })),
+                &tx,
+                &mut conn_sid,
+            );
+        }
+        let rev = mgr.table.lock().unwrap().sessions.get(&sid).unwrap().key_revision;
+        let reranked = RerankResult {
+            response: KeyResponseData {
+                eaten: true,
+                preedit: "woxiangqu".into(),
+                cursor: 9,
+                composing: true,
+                candidates: vec![
+                    CandidatePayload {
+                        text: "我想".into(),
+                        label: "1".into(),
+                        source: CandidateSource::AiReranked,
+                        ..Default::default()
+                    },
+                    CandidatePayload {
+                        text: "我香去".into(),
+                        label: "2".into(),
+                        ..Default::default()
+                    },
+                ],
+                highlighted: 0,
+                ..Default::default()
+            },
+            orig_indices: vec![1, 0],
+        };
+        assert!(mgr.apply_ai_rerank(sid, rev, reranked));
+
+        // 空格选中重排首位（orig_idx=1）：必须调用 engine.select_candidate(1) 且保留剩余拼音 "qu"。
+        let space = mgr.handle_request(
+            req(20, sid, "key_event", serde_json::json!({ "keycode": IBUS_SPACE, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(*mock.selected_indices.lock().unwrap(), vec![1]);
+        assert_eq!(space.data["composing"], true);
+        assert_eq!(space.data["preedit"], "我想qu");
+        assert_eq!(space.data["commit"], "");
+    }
+
+    #[test]
+    fn shift_tab_never_commits_completion_and_non_composing_ctrl_enter_passes_through() {
+        let mgr = SessionManager::default();
+        let mut settings = ImeSettings::default();
+        settings.enabled = true;
+        settings.ai_completion_enabled = true;
+        settings.ai_correction_enabled = true;
+        mgr.set_settings(settings);
+        mgr.set_enabled(true);
+
+        let corr_fired = Arc::new(AtomicBool::new(false));
+        let corr_fired_ref = Arc::clone(&corr_fired);
+        mgr.set_event_observer(Some(Arc::new(move |ev| {
+            if matches!(ev, SessionEvent::CorrectionRequested { .. }) {
+                corr_fired_ref.store(true, Ordering::SeqCst);
+            }
+        })));
+
+        let (tx, _rx) = mpsc::channel(8);
+        let mut conn_sid = None;
+        let start = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "wechat.exe", "hwnd": 501 })),
+            &tx,
+            &mut conn_sid,
+        );
+        let sid = start.data["session_id"].as_u64().unwrap();
+        mgr.handle_request(
+            req(2, sid, "focus_in", serde_json::json!({ "hwnd": 501, "is_password": false })),
+            &tx,
+            &mut conn_sid,
+        );
+
+        // 1. 续写可见时按 Shift+Tab：不得提交续写，静默取消并 100% 放行 Shift+Tab。
+        let rev = mgr.table.lock().unwrap().sessions.get(&sid).unwrap().key_revision;
+        assert!(mgr.apply_ai_completion(sid, rev, "不要误上屏".into()));
+        let shift_tab = mgr.handle_request(
+            req(
+                3,
+                sid,
+                "key_event",
+                serde_json::json!({ "keycode": IBUS_TAB, "mask": IBUS_SHIFT_MASK }),
+            ),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(shift_tab.data["eaten"], false);
+        assert_eq!(shift_tab.data["commit"], "");
+        assert!(mgr
+            .table
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&sid)
+            .unwrap()
+            .active_completion
+            .is_none());
+
+        // 2. 非组合态即使已有上屏前文，按 Ctrl+Enter 也必须 100% 放行不劫持聊天发送键。
+        {
+            let mut table = mgr.table.lock().unwrap();
+            table
+                .sessions
+                .get_mut(&sid)
+                .unwrap()
+                .record_commit("今天下午开会", now_ms());
+        }
+        let ctrl_enter = mgr.handle_request(
+            req(
+                4,
+                sid,
+                "key_event",
+                serde_json::json!({ "keycode": IBUS_RETURN, "mask": IBUS_CONTROL_MASK }),
+            ),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(ctrl_enter.data["eaten"], false);
+        assert_eq!(ctrl_enter.data["commit"], "");
+        assert!(!corr_fired.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ctrl_enter_triggers_correction_pending_and_ready_commit_but_skips_password() {
+        let mgr = SessionManager::default();
+        let mut settings = ImeSettings::default();
+        settings.enabled = true;
+        settings.ai_correction_enabled = true;
+        mgr.set_settings(settings);
+        mgr.set_enabled(true);
+
+        let ui_hints: Arc<Mutex<Vec<AiHintState>>> = Arc::new(Mutex::new(Vec::new()));
+        let ui_hints_ref = Arc::clone(&ui_hints);
+        mgr.set_candidate_observer(Some(Arc::new(move |u| {
+            if let CandidateUiUpdate::Sync { ai_hint, .. } = u {
+                ui_hints_ref.lock().unwrap().push(ai_hint);
+            }
+        })));
+
+        let triggered: Arc<Mutex<Option<(u64, CorrectionInput)>>> = Arc::new(Mutex::new(None));
+        let triggered_ref = Arc::clone(&triggered);
+        mgr.set_event_observer(Some(Arc::new(move |ev| {
+            if let SessionEvent::CorrectionRequested {
+                key_revision,
+                input,
+                ..
+            } = ev
+            {
+                *triggered_ref.lock().unwrap() = Some((key_revision, input));
+            }
+        })));
+
+        let (tx, _rx) = mpsc::channel(8);
+        let mut conn_sid = None;
+        let start = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "notepad.exe", "hwnd": 500 })),
+            &tx,
+            &mut conn_sid,
+        );
+        let sid = start.data["session_id"].as_u64().unwrap();
+        mgr.handle_request(
+            req(2, sid, "focus_in", serde_json::json!({ "hwnd": 500, "is_password": false })),
+            &tx,
+            &mut conn_sid,
+        );
+        for (i, ch) in "woxang".bytes().enumerate() {
+            mgr.handle_request(
+                req(3 + i as u32, sid, "key_event", serde_json::json!({ "keycode": ch as u32, "mask": 0 })),
+                &tx,
+                &mut conn_sid,
+            );
+        }
+
+        // Ctrl+Enter 触发纠错：立即返回且 UI 收到 CorrectionPending。
+        let ctrl_enter = mgr.handle_request(
+            req(
+                20,
+                sid,
+                "key_event",
+                serde_json::json!({ "keycode": IBUS_RETURN, "mask": IBUS_CONTROL_MASK }),
+            ),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(ctrl_enter.data["eaten"], true);
+        let (corr_rev, corr_input) = triggered.lock().unwrap().take().expect("应发出纠错事件");
+        assert_eq!(corr_input.preedit, "woxang");
+        assert!(ui_hints.lock().unwrap().contains(&AiHintState::CorrectionPending));
+
+        // 后台纠错返回后注入首位候选并呈现 CorrectionReady，按空格上屏纠错整句。
+        assert!(mgr.apply_ai_correction(sid, corr_rev, Some("我想".into())));
+        assert!(ui_hints
+            .lock()
+            .unwrap()
+            .contains(&AiHintState::CorrectionReady {
+                suggestion: "我想".into()
+            }));
+        let space = mgr.handle_request(
+            req(21, sid, "key_event", serde_json::json!({ "keycode": IBUS_SPACE, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(space.data["commit"], "我想");
     }
 }

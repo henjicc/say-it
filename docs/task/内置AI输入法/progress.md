@@ -2,9 +2,9 @@
 
 ## 当前阶段
 
-- **阶段**：第二阶段：Rime 核心引擎、原生候选条与语音一体上屏
-- **阶段状态**：代码与自动化验证已完成（待主控验收、高风险审查提交及用户真机交互验收）
-- **已完成任务**：`1.1`、`1.2`、`1.3`、`2.1`、`2.2`、`2.3`（6 / 11）
+- **阶段**：第三阶段：屏幕上下文赋能与本地 AI 预测纠错
+- **阶段状态**：代码与自动化验证已完成（待主控验收提交后进入第四阶段）
+- **已完成任务**：`1.1`、`1.2`、`1.3`、`2.1`、`2.2`、`2.3`、`3.1`、`3.2`、`3.3`（9 / 11）
 
 ## 任务进度明细
 
@@ -16,9 +16,17 @@
 | 2.1 | 嵌入 `librime` 拼音引擎与词库包托管 | 已完成 | 回填官方 `librime 1.18.0` 与 `rime-ice 2026.06.30` 真实 URL/SHA256；实现 `rime_ffi.rs`、`rime.rs`、`dictionary.rs`、`data_root.rs` 句柄释放及内存热词合并接口；真实 `rime.dll` 端到端与 P95 < 5ms 验证通过 |
 | 2.2 | 基于 `overlay-core` 的原生输入法候选条 | 已完成 | 实现 `overlay-core/src/ime_candidate.rs`、`desktop/native_candidate.rs`、`host.rs` `MA_NOACTIVATE`、语音指示器互斥协调与 `native_win/snapshot/candidate.rs` 离屏渲染快照测试 |
 | 2.3 | 语音听写原生流式上屏与双轨自动降级 | 已完成 | 新增 `application/dictation/ime_bridge.rs`，接入 `dictation.rs` 与 `delivery.rs` 实现轨道 A 流式下划线预览/原生 Commit/取消清空与断连自动降级轨道 B |
-| 3.1～4.2 | 第三至第四阶段任务 | 待开始 | 等待第二阶段审查提交后进入第三阶段 |
+| 3.1 | 屏幕上下文热词提取与零延迟动态注入 | 已完成 | 新增 `hotword_extractor.rs` 与 `screen_context.rs`；UIA 优先 + 800ms 防抖/5s 节流本地 OCR、黑名单/密码框强制清空、最近 2 窗衰减队列零延迟注入 `RimeEngine` 并融合全局热词与已确认学习规则 |
+| 3.2 | `sayit-llm` 低延迟候选打分重排与前缀缓存复用 | 已完成 | 扩展 `sayit-llm` 新增 `warm_prefix` 与 `score`（临时解绑 backend sampler 读全词表 logprob、支持即时取消与抢占），`local_llm.rs` 实现语音优先仲裁且严禁冷加载，新增 `ai_rerank.rs` 80ms 超时与阈值防跳动重排 |
+| 3.3 | 屏幕感知续写与触发式错拼音整句纠错 | 已完成 | 扩展 `sayit-llm` `run` 支持 `stop` 与 `prefixKey` 复用；新增 `ai_completion.rs`（空组合态停顿 300ms 极短灰字 Tab 续写、无续写 100% 放行 Tab）与 `ai_correction.rs`（`Ctrl+Enter` 触发整句纠错与 `CorrectionPending`/`CorrectionReady` 回填） |
+| 4.1～4.2 | 第四阶段任务 | 待开始 | 等待第三阶段审查提交后进入第四阶段 |
 
 ## 2026-12-07 执行摘要
+
+### 第三阶段
+1. 新增 `src-tauri/src/ime/hotword_extractor.rs`（内置常用字拼音表 + 按需加载 `rime-ice` `8105.dict.yaml` 补全 8105 规范汉字、脱敏专词与驼峰/下划线/数字代码标识符抽取上限 240 条、融合 `customization.rs` 全局热词与 `learning.rs` `active` 规则上限 300 条）与 `src-tauri/src/ime/screen_context.rs`（低功耗焦点事件驱动、UIA 优先 + 800ms 防抖/5s 节流本地 OCR、密码框/黑名单/内置密码管理器立即清缓存、2 窗口 180s 衰减队列与 1000 字符脱敏摘要缓存）。
+2. 扩展 `src-tauri/llm-engine/src/{main.rs,engine.rs}` 新增 `warm_prefix`、`score` 命令及 `run` 的 `stop` / `prefixKey` 参数：使用独立 `ime_prefix_checkpoint` 槽位避免干扰听写 `HEAD/BODY` 检查点、通过 RAII `SamplerSuspendGuard` 在打分期临时解绑 GPU backend sampler 获取完整词表 logits 并计算数值稳定平均 token logprob；`npm run llm-engine:build` 编译通过。
+3. 扩展 `src-tauri/src/providers/local_llm.rs` 实现 `PriorityArbiter`（`DictationFinal` > `DictationSpeculative` > `ImeCorrection` > `ImeCompletion` > `ImeRerank` > `ImeWarmPrefix`）及 `get_ready_link` 严禁冷加载门控；新增 `ai_rerank.rs`、`ai_completion.rs`、`ai_correction.rs` 并接入 `session.rs`、`ime/mod.rs`、`overlay-core/src/ime_candidate.rs` 与 `native_candidate.rs`，确保 AI 重排/纠错覆盖层选词一致、无续写 100% 放行 `Tab`、任意击键/切窗/密码框即时取消。
 
 ### 第二阶段
 1. 核实并回填 `ime-packs/windows-ime.json`：`rime/librime` 官方 `1.18.0`（Commit `1c0a468e7fff2b2763400abe1e892ed66d08b00e`，`rime-1.18.0-Windows-clang-x64.7z`，仅 1.54 MB，静态链接仅依赖 3 个系统 DLL，内置 Lua/Octagram/Predict 插件）及 `iDvel/rime-ice` 固定版本 `2026.06.30`（Commit `6810e8916d160498620a16fef2135956fecbd485`，`full.zip`）的真实 SHA256 与字节大小。

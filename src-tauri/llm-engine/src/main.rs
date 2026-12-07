@@ -18,9 +18,9 @@ fn main() {
     // 命令按到达顺序编号。让一次整理提前结束有两种情况：主程序点名取消它；
     // 或者它是边说边做的预先整理，而后面来了正式请求。正式请求之间互不打断，按顺序执行。
     let latest_final = Arc::new(AtomicU64::new(0));
-    let withdrawn = Arc::new(Mutex::new(HashSet::<u64>::new()));
+    let cancel_state = Arc::new(Mutex::new((HashSet::<u64>::new(), HashSet::<u64>::new())));
     let (sender, receiver) = mpsc::channel::<(u64, Value)>();
-    let (reader_final, reader_withdrawn) = (latest_final.clone(), withdrawn.clone());
+    let (reader_final, reader_cancel) = (latest_final.clone(), cancel_state.clone());
     std::thread::spawn(move || {
         let mut order = 0;
         for line in std::io::stdin().lock().lines() {
@@ -31,10 +31,13 @@ fn main() {
             order += 1;
             match command["op"].as_str() {
                 Some("cancel") => {
-                    if let (Some(target), Ok(mut withdrawn)) =
-                        (command["target"].as_u64(), reader_withdrawn.lock())
+                    if let (Some(target), Ok(mut guard)) =
+                        (command["target"].as_u64(), reader_cancel.lock())
                     {
-                        withdrawn.insert(target);
+                        // 仅登记尚未完成的请求，防止迟到 cancel 帧在集合中永久累积。
+                        if guard.0.contains(&target) {
+                            guard.1.insert(target);
+                        }
                     }
                     continue;
                 }
@@ -42,6 +45,9 @@ fn main() {
                     reader_final.store(order, Ordering::SeqCst);
                 }
                 _ => {}
+            }
+            if let (Some(req_id), Ok(mut guard)) = (command["id"].as_u64(), reader_cancel.lock()) {
+                guard.0.insert(req_id);
             }
             if sender.send((order, command)).is_err() {
                 break;
@@ -52,6 +58,14 @@ fn main() {
     let mut engine: Option<engine::Engine> = None;
     for (order, command) in receiver {
         let id = command["id"].clone();
+        let req_id = id.as_u64();
+        let is_withdrawn = || {
+            req_id.is_some_and(|id| {
+                cancel_state
+                    .lock()
+                    .is_ok_and(|guard| guard.1.contains(&id))
+            })
+        };
         let result: Result<Value, String> = match command["op"].as_str() {
             Some("load") => serde_json::from_value::<engine::LoadRequest>(command)
                 .map_err(|error| error.to_string())
@@ -71,14 +85,38 @@ fn main() {
                     let engine = engine.as_mut().ok_or("模型尚未加载")?;
                     let outcome = engine.run(&request, &|| {
                         (request.speculative && latest_final.load(Ordering::SeqCst) > order)
-                            || withdrawn
-                                .lock()
-                                .is_ok_and(|withdrawn| id.as_u64().is_some_and(|id| withdrawn.contains(&id)))
+                            || is_withdrawn()
+                    })?;
+                    serde_json::to_value(outcome).map_err(|error| error.to_string())
+                }),
+            Some("warm_prefix") => serde_json::from_value::<engine::WarmPrefixRequest>(command)
+                .map_err(|error| error.to_string())
+                .and_then(|request| {
+                    let engine = engine.as_mut().ok_or("模型尚未加载")?;
+                    let outcome = engine.warm_prefix(&request, &|| {
+                        (request.speculative && latest_final.load(Ordering::SeqCst) > order)
+                            || is_withdrawn()
+                    })?;
+                    serde_json::to_value(outcome).map_err(|error| error.to_string())
+                }),
+            Some("score") => serde_json::from_value::<engine::ScoreRequest>(command)
+                .map_err(|error| error.to_string())
+                .and_then(|request| {
+                    let engine = engine.as_mut().ok_or("模型尚未加载")?;
+                    let outcome = engine.score(&request, &|| {
+                        (request.speculative && latest_final.load(Ordering::SeqCst) > order)
+                            || is_withdrawn()
                     })?;
                     serde_json::to_value(outcome).map_err(|error| error.to_string())
                 }),
             _ => Err("未知命令".into()),
         };
+        if let Some(done_id) = req_id {
+            if let Ok(mut guard) = cancel_state.lock() {
+                guard.0.remove(&done_id);
+                guard.1.remove(&done_id);
+            }
+        }
         let mut reply = match result {
             Ok(value) => value,
             Err(error) => json!({"error": error}),

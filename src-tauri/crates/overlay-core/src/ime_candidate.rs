@@ -89,7 +89,9 @@ pub struct ImeCandidateViewModel {
 
 impl ImeCandidateViewModel {
     pub fn is_empty(&self) -> bool {
-        self.preedit.is_empty() && self.candidates.is_empty()
+        self.preedit.is_empty()
+            && self.candidates.is_empty()
+            && self.ai_hint == AiHintState::None
     }
 }
 
@@ -479,7 +481,11 @@ fn compute_layout<T: TextEngine>(view: &ImeCandidateViewModel, engine: &T) -> La
 
     match &view.ai_hint {
         AiHintState::CompletionPreview { ghost_text } if !ghost_text.is_empty() => {
-            let g_left = preedit_rect.right + 4.0;
+            let g_left = if view.preedit.is_empty() {
+                card.left + CARD_PAD_X + 2.0
+            } else {
+                preedit_rect.right + 4.0
+            };
             let avail = row1_right_limit - g_left - tab_cap_w - 6.0;
             if avail > 12.0 {
                 let gw = ghost_w.min(avail);

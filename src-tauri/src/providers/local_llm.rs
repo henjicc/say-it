@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -585,6 +585,119 @@ struct Speculation {
     load_failed: bool,
 }
 
+/// `sayit-llm` 任务调度优先级：语音正式整理最高，输入法后台预热最低。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TaskPriority {
+    ImeWarmPrefix = 1,
+    ImeRerank = 2,
+    ImeCompletion = 3,
+    ImeCorrection = 4,
+    DictationSpeculative = 5,
+    DictationFinal = 6,
+}
+
+#[derive(Clone)]
+struct ActiveImeTask {
+    req_id: u64,
+    priority: TaskPriority,
+    cancel_tx: mpsc::UnboundedSender<String>,
+}
+
+/// 进程内任务优先级仲裁器：语音任务无条件抢占并取消在途输入法任务，
+/// 高优先级或更新的输入法任务取消旧输入法任务。
+#[derive(Default)]
+struct PriorityArbiter {
+    active_dictation: AtomicUsize,
+    active_ime: Mutex<Option<ActiveImeTask>>,
+}
+
+impl PriorityArbiter {
+    fn enter_dictation(&self, priority: TaskPriority) -> DictationPriorityGuard<'_> {
+        debug_assert!(priority >= TaskPriority::DictationSpeculative);
+        // 在持有 active_ime 锁内更新计数并抢占取消在途输入法任务，
+        // 与 try_enter_ime 锁内复查配合彻底消除并发竞态。
+        let victim = {
+            let mut slot = self.active_ime.lock().ok();
+            self.active_dictation.fetch_add(1, Ordering::SeqCst);
+            slot.as_mut().and_then(|s| {
+                if s.as_ref().is_some_and(|task| task.priority < priority) {
+                    s.take()
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(task) = victim {
+            let _ = task
+                .cancel_tx
+                .send(json!({"op": "cancel", "target": task.req_id}).to_string());
+        }
+        DictationPriorityGuard { arbiter: self }
+    }
+
+    fn try_enter_ime(
+        &self,
+        req_id: u64,
+        priority: TaskPriority,
+        cancel_tx: mpsc::UnboundedSender<String>,
+    ) -> Option<ImeTaskGuard<'_>> {
+        if self.active_dictation.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let mut slot = self.active_ime.lock().ok()?;
+        // 持锁后再次复查 active_dictation，防止在加锁间隙已有语音听写进入。
+        if self.active_dictation.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        if let Some(current) = slot.as_ref() {
+            if current.priority > priority {
+                return None;
+            }
+            let _ = current
+                .cancel_tx
+                .send(json!({"op": "cancel", "target": current.req_id}).to_string());
+        }
+        *slot = Some(ActiveImeTask {
+            req_id,
+            priority,
+            cancel_tx,
+        });
+        Some(ImeTaskGuard {
+            arbiter: self,
+            req_id,
+        })
+    }
+
+    fn has_active_dictation(&self) -> bool {
+        self.active_dictation.load(Ordering::Acquire) > 0
+    }
+}
+
+struct DictationPriorityGuard<'a> {
+    arbiter: &'a PriorityArbiter,
+}
+
+impl Drop for DictationPriorityGuard<'_> {
+    fn drop(&mut self) {
+        self.arbiter.active_dictation.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ImeTaskGuard<'a> {
+    arbiter: &'a PriorityArbiter,
+    req_id: u64,
+}
+
+impl Drop for ImeTaskGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.arbiter.active_ime.lock() {
+            if slot.as_ref().is_some_and(|t| t.req_id == self.req_id) {
+                *slot = None;
+            }
+        }
+    }
+}
+
 struct Runtime {
     process: tokio::sync::Mutex<Option<Process>>,
     memo: Mutex<Option<Memo>>,
@@ -592,6 +705,7 @@ struct Runtime {
     next_id: AtomicU64,
     last_used: Mutex<Instant>,
     resident: Mutex<Resident>,
+    arbiter: PriorityArbiter,
 }
 
 /// 用户要求常驻的模型包：加载着就不因闲置回收。
@@ -610,6 +724,7 @@ fn runtime() -> &'static Runtime {
         next_id: AtomicU64::new(1),
         last_used: Mutex::new(Instant::now()),
         resident: Mutex::default(),
+        arbiter: PriorityArbiter::default(),
     })
 }
 
@@ -629,7 +744,12 @@ fn inference_threads() -> usize {
 }
 
 /// 发出一条命令并等它的回复。调用方中途放弃等待（用户取消、跳过、超时）时点名让推理进程停下这一条。
-async fn send(link: &Link, mut command: Value) -> Result<Value, String> {
+async fn send(link: &Link, command: Value) -> Result<Value, String> {
+    let id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
+    send_with_id(link, id, command).await
+}
+
+async fn send_with_id(link: &Link, id: u64, mut command: Value) -> Result<Value, String> {
     struct Withdraw<'a> {
         link: &'a Link,
         id: u64,
@@ -648,7 +768,6 @@ async fn send(link: &Link, mut command: Value) -> Result<Value, String> {
             }
         }
     }
-    let id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
     command["id"] = json!(id);
     let (sender, receiver) = oneshot::channel();
     link.replies
@@ -669,6 +788,229 @@ async fn send(link: &Link, mut command: Value) -> Result<Value, String> {
         Some(error) => Err(error.to_string()),
         None => Ok(reply),
     }
+}
+
+/// 非阻塞检查已驻留的 `sayit-llm` 进程（绝不触发冷加载）。
+/// 当 `require_gpu` 为真时仅在 GPU/Apple Silicon 就绪时返回句柄，避免纯 CPU 环境下拖慢输入。
+fn get_ready_link(require_gpu: bool) -> Option<Link> {
+    let mut slot = runtime().process.try_lock().ok()?;
+    let process = slot.as_mut()?;
+    if !matches!(process.child.try_wait(), Ok(None)) {
+        return None;
+    }
+    if require_gpu && !process.on_gpu {
+        return None;
+    }
+    Some(process.link.clone())
+}
+
+/// 供输入法自动增强（重排/续写/前缀预热）判断是否已有 GPU 本地模型就绪驻留。
+pub(crate) fn is_ime_gpu_ready() -> bool {
+    !runtime().arbiter.has_active_dictation() && get_ready_link(true).is_some()
+}
+
+/// 供输入法主动快捷键纠错判断是否已有本地模型进程就绪驻留（不冷加载）。
+pub(crate) fn is_ime_model_ready() -> bool {
+    !runtime().arbiter.has_active_dictation() && get_ready_link(false).is_some()
+}
+
+/// 低优先级预热屏幕上下文前缀状态快照（仅 GPU 就绪驻留时执行，不刷新闲置回收时间戳以外的资源占用）。
+pub(crate) async fn warm_ime_prefix(prefix_key: String, prefix: String) -> Result<bool, String> {
+    let Some(link) = get_ready_link(true) else {
+        return Ok(false);
+    };
+    let req_id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
+    let Some(_guard) =
+        runtime()
+            .arbiter
+            .try_enter_ime(req_id, TaskPriority::ImeWarmPrefix, link.commands.clone())
+    else {
+        return Ok(false);
+    };
+    let reply = match tokio::time::timeout(
+        Duration::from_millis(400),
+        send_with_id(
+            &link,
+            req_id,
+            json!({
+                "op": "warm_prefix",
+                "prefixKey": prefix_key,
+                "prefix": prefix,
+                "speculative": true,
+            }),
+        ),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => return Ok(false),
+    };
+    Ok(reply["cancelled"].as_bool() != Some(true))
+}
+
+/// 复用屏幕前缀状态快照对 Top-K 候选执行单次前向平均 logprob 打分。
+/// 仅在模型已在 GPU/Apple Silicon 就绪驻留且无语音抢占时运行；超时或被抢占直接返回 `Ok(None)`。
+pub(crate) async fn score_ime_candidates(
+    prefix_key: Option<String>,
+    screen_prefix: Option<String>,
+    prefix: String,
+    candidates: Vec<String>,
+    timeout: Duration,
+) -> Result<Option<Vec<f32>>, String> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let Some(link) = get_ready_link(true) else {
+        return Ok(None);
+    };
+    let req_id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
+    let Some(_guard) =
+        runtime()
+            .arbiter
+            .try_enter_ime(req_id, TaskPriority::ImeRerank, link.commands.clone())
+    else {
+        return Ok(None);
+    };
+    let reply = match tokio::time::timeout(
+        timeout,
+        send_with_id(
+            &link,
+            req_id,
+            json!({
+                "op": "score",
+                "prefixKey": prefix_key,
+                "screenPrefix": screen_prefix,
+                "prefix": prefix,
+                "candidates": candidates,
+                "speculative": true,
+            }),
+        ),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => return Ok(None),
+    };
+    if reply["cancelled"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let scores = reply["scores"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|v| v.as_f64().map(|f| f as f32).unwrap_or(f32::NEG_INFINITY))
+                .collect::<Vec<f32>>()
+        })
+        .unwrap_or_default();
+    if scores.len() != candidates.len() {
+        return Ok(None);
+    }
+    Ok(Some(scores))
+}
+
+/// 复用屏幕前缀快照执行极短句末灰字续写（12~24 token + 停用标点截断，仅 GPU 驻留时触发）。
+pub(crate) async fn complete_ime_text(
+    prefix_key: Option<String>,
+    head: String,
+    body: String,
+    tail: String,
+    max_tokens: usize,
+    stop: Vec<String>,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    let Some(link) = get_ready_link(true) else {
+        return Ok(None);
+    };
+    let req_id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
+    let Some(_guard) =
+        runtime()
+            .arbiter
+            .try_enter_ime(req_id, TaskPriority::ImeCompletion, link.commands.clone())
+    else {
+        return Ok(None);
+    };
+    let reply = match tokio::time::timeout(
+        timeout,
+        send_with_id(
+            &link,
+            req_id,
+            json!({
+                "op": "run",
+                "head": head,
+                "body": body,
+                "tail": tail,
+                "source": "",
+                "previous": "",
+                "maxTokens": max_tokens.clamp(8, 32),
+                "speculative": true,
+                "stop": stop,
+                "prefixKey": prefix_key,
+                "ime": true,
+            }),
+        ),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => return Ok(None),
+    };
+    if reply["cancelled"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let text = reply["text"].as_str().unwrap_or_default().to_string();
+    Ok((!text.trim().is_empty()).then_some(text))
+}
+
+/// 用户主动按快捷键触发的错拼音/同音专词整句纠错（高于自动重排与续写，低于语音听写，不冷加载）。
+pub(crate) async fn correct_ime_sentence(
+    prefix_key: Option<String>,
+    head: String,
+    body: String,
+    tail: String,
+    max_tokens: usize,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    let Some(link) = get_ready_link(false) else {
+        return Ok(None);
+    };
+    let req_id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
+    let Some(_guard) =
+        runtime()
+            .arbiter
+            .try_enter_ime(req_id, TaskPriority::ImeCorrection, link.commands.clone())
+    else {
+        return Ok(None);
+    };
+    let reply = match tokio::time::timeout(
+        timeout,
+        send_with_id(
+            &link,
+            req_id,
+            json!({
+                "op": "run",
+                "head": head,
+                "body": body,
+                "tail": tail,
+                "source": "",
+                "previous": "",
+                "maxTokens": max_tokens.clamp(16, 128),
+                "speculative": true,
+                "stop": ["\n", "<|im_end|>"],
+                "prefixKey": prefix_key,
+                "ime": true,
+            }),
+        ),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => return Ok(None),
+    };
+    if reply["cancelled"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let text = reply["text"].as_str().unwrap_or_default().trim().to_string();
+    Ok((!text.is_empty()).then_some(text))
 }
 
 async fn spawn(spec: &LocalModelSpec) -> Result<Process, String> {
@@ -932,6 +1274,9 @@ async fn run_task(
     source: &str,
     max_tokens: usize,
 ) -> Result<String, String> {
+    let _dictation_guard = runtime()
+        .arbiter
+        .enter_dictation(TaskPriority::DictationFinal);
     if let Ok(mut speculation) = runtime().speculation.lock() {
         speculation.latest = None;
     }
@@ -969,6 +1314,9 @@ async fn run_task(
 /// 整理一段听写原文。输入带意图时，结果里是模型判断的意图。
 /// 对超出本地模型舒适区长度的纯听写，自动按句界与话题分块并经 `<screen>` 滚动传入前文尾段，防止长文吞句。
 pub(crate) async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result<Polished, String> {
+    let _dictation_guard = runtime()
+        .arbiter
+        .enter_dictation(TaskPriority::DictationFinal);
     // 正式请求到了，排队等着的预先整理不用再跑；正在跑的那次，推理进程收到这条命令就会停下。
     if let Ok(mut speculation) = runtime().speculation.lock() {
         speculation.latest = None;
@@ -1129,6 +1477,9 @@ pub(crate) fn speculate(spec: LocalModelSpec, input: PolishInput) {
                 next
             });
             let Some((spec, input)) = next else { break };
+            let _dictation_guard = runtime()
+                .arbiter
+                .enter_dictation(TaskPriority::DictationSpeculative);
             let loaded = ensure_loaded(&spec).await;
             if !loaded.as_ref().is_ok_and(|(_, on_gpu)| *on_gpu) {
                 if let Ok(mut speculation) = runtime().speculation.lock() {
@@ -1347,6 +1698,111 @@ mod tests {
         assert!(!should_chunk_dictation(&spec_4b, &with_sel));
         let non_editable = PolishInput::new("assistant", "", &[], "", "", &full).with_intent(false, "", "英文");
         assert!(!should_chunk_dictation(&spec_4b, &non_editable));
+    }
+
+    #[test]
+    fn priority_arbiter_preempts_ime_for_dictation_and_orders_ime_tasks() {
+        let arbiter = PriorityArbiter::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+        // 1. 启动一个低优先级 ImeWarmPrefix，随后被 ImeRerank 抢占并发送 cancel。
+        let g_warm = arbiter
+            .try_enter_ime(101, TaskPriority::ImeWarmPrefix, tx.clone())
+            .expect("空闲时应允许进入预热任务");
+        let g_rerank = arbiter
+            .try_enter_ime(102, TaskPriority::ImeRerank, tx.clone())
+            .expect("更高优先级的重排应抢占预热");
+        let cancel_msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(cancel_msg["op"], "cancel");
+        assert_eq!(cancel_msg["target"], 101);
+        drop(g_warm);
+
+        // 2. 低优先级预热不得抢占正在运行的 ImeRerank。
+        assert!(arbiter
+            .try_enter_ime(103, TaskPriority::ImeWarmPrefix, tx.clone())
+            .is_none());
+
+        // 3. ImeCorrection（主动纠错）可抢占 ImeRerank。
+        let g_corr = arbiter
+            .try_enter_ime(104, TaskPriority::ImeCorrection, tx.clone())
+            .expect("主动纠错应抢占自动重排");
+        let cancel_rerank: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(cancel_rerank["target"], 102);
+        drop(g_rerank);
+
+        // 4. 语音听写到达时无条件抢占并取消 ImeCorrection，听写期间拒绝一切输入法任务。
+        let g_dict = arbiter.enter_dictation(TaskPriority::DictationFinal);
+        let cancel_corr: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(cancel_corr["target"], 104);
+        assert!(arbiter.has_active_dictation());
+        assert!(arbiter
+            .try_enter_ime(105, TaskPriority::ImeCorrection, tx.clone())
+            .is_none());
+        drop(g_corr);
+        drop(g_dict);
+
+        // 5. 语音听写结束后恢复允许输入法任务进入。
+        assert!(!arbiter.has_active_dictation());
+        assert!(arbiter
+            .try_enter_ime(106, TaskPriority::ImeRerank, tx.clone())
+            .is_some());
+
+        // 6. 锁内复查：当 active_dictation > 0 时即使尚未发生抢占，try_enter_ime 也必须立即拒绝且不残留槽位。
+        arbiter.active_dictation.store(1, Ordering::SeqCst);
+        assert!(arbiter
+            .try_enter_ime(107, TaskPriority::ImeCorrection, tx)
+            .is_none());
+        assert!(arbiter.active_ime.lock().unwrap().is_none());
+        arbiter.active_dictation.store(0, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn ime_helpers_never_cold_load_when_model_not_resident() {
+        assert!(!is_ime_gpu_ready());
+        assert!(!is_ime_model_ready());
+        assert_eq!(
+            warm_ime_prefix("k".into(), "prefix".into()).await.unwrap(),
+            false
+        );
+        assert_eq!(
+            score_ime_candidates(
+                Some("k".into()),
+                Some("screen".into()),
+                "prefix".into(),
+                vec!["你好".into(), "拟好".into()],
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            complete_ime_text(
+                Some("k".into()),
+                "h".into(),
+                "b".into(),
+                "t".into(),
+                16,
+                vec!["。".into()],
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            correct_ime_sentence(
+                Some("k".into()),
+                "h".into(),
+                "b".into(),
+                "t".into(),
+                48,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap(),
+            None
+        );
     }
 
     /// 用真实权重走一遍进程启动、加载、整理和「同一段话越说越长」。

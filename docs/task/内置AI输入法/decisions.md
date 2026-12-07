@@ -78,3 +78,23 @@
   2. `ImeCommitBridge` 与 `SessionManager::send_push_to_session` 强制绑定轨道 A 启动时锁定的 `session_id`，推/提交要求仍聚焦且非受保护态，取消仅定向发送给原绑定会话；`native_candidate` 听写互斥改用 `ACTIVE_VOICE_EPOCH` 原子 CAS；`dictation.rs` 在全部 `fail_with_raw_fallback` 与 `assistant_processed` 分流前显式 `cancel_preview()`；
   3. `RimeEngine` 第 0 页为每条展示候选维护精确映射 `PageEntrySource::{Hotword, Rime(usize)}` 及合成高亮位 `merged_highlight`，彻底消除去重偏移错选与空格只选首项问题；
   4. `native_candidate` 仅在挂载时同步一次主题，并将鼠标点击/翻页动作通过专用后台工作线程派发，绝不在共享 Win32 UI 线程等待业务锁。
+
+## 决策 301：`sayit-llm` 懒切换新建 backend sampler 与只读共享屏幕前缀检查点
+
+- **日期**：2026-12-07
+- **背景**：核查 `llama-cpp-sys-2`（`llama-sampler.cpp:740`）源码确认 `llama_sampler_chain_backend_init` 断言 `GGML_ASSERT(chain->is_init == false)`，将已初始化的同一 sampler 再次传入 `llama_set_sampler` 必触发 abort 崩溃；同时 `llama-context.cpp:1739/1758` 每次真正增删 sampler 均置 `sched_need_reserve = true`；此外 `score()` 不得用含前文与 `assistant` 尾部的整段 prompt 覆写 `ime_prefix_checkpoint`，输入法侧 `run` 亦不得覆写听写 `HEAD/BODY` 检查点。
+- **决定**：
+  1. 在 `Engine` 中维护 `sampler_attached: bool` 懒切换状态：`detach_backend_sampler()` 仅在首次进入 `score` 时解绑并 `llama_sampler_free` 释放旧 sampler；`ensure_backend_sampler()` 仅在切回 `run` 时构造全新 `is_init == false` 的 greedy sampler 并绑定。
+     - **性能影响**：连续听写 `run` 始终处于 `sampler_attached == true`，零切换、零 `sched_reserve`，吞吐 100% 零回归；同窗口连续 `score` 始终处于 `sampler_attached == false`，零重复 `sched_reserve`；仅在 `score`↔`run` 跨模式边界触发单次 `sched_reserve`；
+  2. `ScoreRequest` 增加 `screenPrefix`：命中同窗口 `ime_prefix_checkpoint` 时直接按引用恢复（零 `.clone()`）并仅在局部 `eval_state` 增量计算前文与尾部，绝不覆写共享屏幕前缀快照；未命中时仅缓存纯屏幕前缀；
+  3. `RunRequest` 新增显式 `ime: bool` 字段：输入法侧请求一律显式设 `ime: true` 跳过听写 `HEAD/BODY` 写入；`main.rs` 引入 `pending` 请求集合过滤迟到 `cancel`，消除 `withdrawn` 累积。
+
+## 决策 302：输入法 AI 资源仲裁严禁冷加载、覆盖层原索引委托与边界防护加固
+
+- **日期**：2026-12-07
+- **背景**：审查指出 5 类关键交互与安全边界问题：AI 重排选词直接 `clear_composition` 会丢弃长句剩余拼音并跳过 Rime 词频学习；非组合态 `Ctrl+Enter` 纠错会劫持微信/飞书发送快捷键；`Shift+Tab` 在续写可见时会误上屏；在途 AI 任务未 `abort()` 且 `PriorityArbiter` 存在锁外检查竞态；黑名单校验存在漏检与旧窗口提交竞态。
+- **决定**：
+  1. `SessionManager` 引入 `CandidateOverrideTarget::{EngineIndex(usize), CommitSynthesized(String)}`：AI 重排项选中时统一委托 `engine.select_candidate(orig_idx)` 保留长句剩余拼音并触发 Rime 词频学习，仅 AI 纠错合成整句走 `clear_composition + commit`；
+  2. `Ctrl+Enter` 纠错严格限定在组合态（`composing && !preedit.is_empty()`），非组合态 100% 放行；续写采纳严格校验无 Shift/Ctrl/Alt/Super 修饰键，100% 放行 `Shift+Tab`；
+  3. 三个 AI 调度器保存每个 `session_id` 在途 `AbortHandle`，在 `bump_generation`/`clear_session` 时立即 `abort()` 触发 `Withdraw::drop` 发送 `cancel`；`PriorityArbiter` 在持有 `active_ime` 锁内同步复查 `active_dictation` 彻底消除竞态；
+  4. `screen_context.rs` 合并用户黑名单与 `BUILTIN_SENSITIVE_APPS` 传入底层探针，复验探针返回的 `process_name`/`app_name`，并以 `commit_lock` + 过期 `gen`/焦点/受保护/黑名单复核兜底；`ime/mod.rs` 在 `KeyActivity` 与 `CorrectionRequested` 前同步校验黑名单。
