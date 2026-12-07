@@ -83,13 +83,15 @@ fn current_user_sid_string() -> Result<String, String> {
     }
 }
 
-/// 构造允许当前用户、SYSTEM、管理员与 ALL APPLICATION PACKAGES (S-1-15-2-1)
-/// 连接并读写数据的管道安全描述符（含 Low Mandatory Level SACL 以兼容 Edge/UWP 沙盒，
-/// 同时排除 FILE_CREATE_PIPE_INSTANCE 防止外部抢注同名管道实例）。
+/// 构造允许当前用户（服务端自身创建后续监听实例需要 `GA`）、SYSTEM、管理员与
+/// ALL APPLICATION PACKAGES (S-1-15-2-1) 连接并读写数据的管道安全描述符。
+/// 仅对 AppContainer (`AC`) 排除 FILE_CREATE_PIPE_INSTANCE (0x0004) 防沙盒抢注；
+/// 当前用户 SID 必须保留创建实例权限，否则非提权桌面进程在首个客户端接入后无法创建
+/// 第二个管道实例而导致监听循环退出。
 pub(crate) fn build_pipe_sddl() -> Result<String, String> {
     let user_sid = current_user_sid_string()?;
     Ok(format!(
-        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;{PIPE_CLIENT_ACCESS_MASK};;;{user_sid})(A;;{PIPE_CLIENT_ACCESS_MASK};;;AC)S:(ML;;NW;;;LW)"
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})(A;;{PIPE_CLIENT_ACCESS_MASK};;;AC)S:(ML;;NW;;;LW)"
     ))
 }
 
@@ -498,7 +500,9 @@ mod tests {
     #[test]
     fn pipe_sddl_excludes_create_pipe_instance_bit() {
         let sddl = build_pipe_sddl().unwrap();
-        assert!(sddl.contains(PIPE_CLIENT_ACCESS_MASK));
+        let user_sid = current_user_sid_string().unwrap();
+        assert!(sddl.contains(&format!("(A;;GA;;;{user_sid})")));
+        assert!(sddl.contains(&format!("(A;;{PIPE_CLIENT_ACCESS_MASK};;;AC)")));
         assert!(!sddl.contains("GRGW"));
         assert!(sddl.contains("S:(ML;;NW;;;LW)"));
     }
@@ -543,6 +547,15 @@ mod tests {
         assert!(start_resp.ok);
         let sid = start_resp.data["session_id"].as_u64().unwrap();
         assert!(sid > 0);
+
+        // 首个连接保持打开时，非提权服务端必须已成功创建第二个管道实例并持续存活。
+        assert!(server.is_alive());
+        let second_client = ClientOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_name)
+            .expect("服务端在首个连接接入后应能继续接受第二个并发客户端");
+        drop(second_client);
 
         let focus_req = ClientRequest {
             v: PROTOCOL_VERSION,

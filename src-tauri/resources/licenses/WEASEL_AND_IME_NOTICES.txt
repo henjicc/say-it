@@ -1,7 +1,7 @@
 Weasel (Rime for Windows) & SayIt IME Shell
 Upstream: https://github.com/rime/weasel (commit 78ca35b4d2bacd8066ac4379b8ba5b2182b5ada7)
-Modified TSF Shell Source: https://github.com/henjicc/sayit-weasel (v0.1.1, commit b2d8cd9c134af6fd03231bcf11eaa942d651e5bb)
-Release: https://github.com/henjicc/sayit-weasel/releases/tag/v0.1.1
+Modified TSF Shell Source: https://github.com/henjicc/sayit-weasel (v0.1.2, commit bee43a7e969fb8946550a7e8f0a2b93a5d79052f)
+Release: https://github.com/henjicc/sayit-weasel/releases/tag/v0.1.2
 Licensed under the GNU General Public License v3.0 (GPL-3.0). See GPL-3.0.txt.
 
 librime (Rime Input Method Engine)

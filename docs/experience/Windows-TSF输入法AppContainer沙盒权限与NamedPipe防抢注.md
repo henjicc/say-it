@@ -14,9 +14,12 @@
    - 通过 `SHGetKnownFolderPath(FOLDERID_ProgramData)` 获取受信任路径（不依赖可变环境变量），在 `%ProgramData%\SayItIME` 部署 64/32 位 DLL；
    - 先创建目录并调用 `SetNamedSecurityInfoW` 明确授予 `SYSTEM`/`Administrators` 完全控制、`ALL APPLICATION PACKAGES (S-1-15-2-1)` 与 `Users` 只读执行（`GENERIC_READ | GENERIC_EXECUTE`），再复制文件并在受保护目录目标位按内置清单重算 SHA256，消除 TOCTOU；
    - 分别调用 `System32\regsvr32.exe /s` 与 `SysWOW64\regsvr32.exe /s` 注册 64 位与 32 位 COM/TSF Profile。
-2. **精确位掩码 SDDL + 同会话校验**：
+2. **精确位掩码 SDDL + 同会话校验 + 客户端显式权限**：
    - 管道名按 `ProcessIdToSessionId` 隔离（`\\.\pipe\SayItImePipe_<session_id>`），避免 AppContainer 下用户名解析不一致；
-   - SDDL 采用 `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;{user_sid})(A;;0x0012019B;;;AC)S:(ML;;NW;;;LW)`：权限掩码 `0x0012019B`（`READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_EA`）精确允许双向读写但排除 `FILE_CREATE_PIPE_INSTANCE (0x0004)`；
+   - SDDL 采用 `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})(A;;0x0012019B;;;AC)S:(ML;;NW;;;LW)`：
+     - **当前用户 `{user_sid}` 必须保留 `GA`（含 `FILE_CREATE_PIPE_INSTANCE`）**，否则非提权运行的主进程在首个客户端接入后尝试创建第二个管道实例时，Windows 内核会拒绝主进程自身（`ERROR_ACCESS_DENIED`）导致监听循环直接退出、管道从系统消失；
+     - 仅对 `AC`（AppContainer 沙盒）限定 `0x0012019B`（排除 `FILE_CREATE_PIPE_INSTANCE = 0x0004`）防止沙盒抢注；
+   - **C++ 客户端 `CreateFileW` 绝不能传 `GENERIC_WRITE`**（Windows 内核会将其隐式展开包含 `0x0004`，导致 AppContainer 客户端连接 `0x0012019B` 管道时直接 `ERROR_ACCESS_DENIED`），必须显式请求 `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA | SYNCHRONIZE | READ_CONTROL`（即 `0x0012019B`）；
    - 启用 `reject_remote_clients(true)`，并在每次 `connect()` 后用 `GetNamedPipeClientProcessId` + `ProcessIdToSessionId` 校验客户端与服务端同属当前桌面会话。
 3. **占用文件延迟清理**：
    - 注销 TSF Profile 阻止新宿主加载后，若删除旧 DLL 失败，将其重命名为同目录 `.old.<timestamp>` 并调用 `MoveFileExW(path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)`；清理历史 `.old.*` 时跳过本次刚生成的延迟条目，避免二次重命名。
