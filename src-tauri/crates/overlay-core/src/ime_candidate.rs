@@ -21,8 +21,8 @@ const CAND_ROW_H: f32 = 28.0;
 const CAND_GAP: f32 = 4.0;
 const CAND_PAD_X: f32 = 7.0;
 const MIN_CARD_W: f32 = 160.0;
-const MAX_CARD_W: f32 = 560.0;
-const MAX_ITEM_TEXT_W: f32 = 180.0;
+const MAX_CARD_W: f32 = 680.0;
+const MAX_ITEM_TEXT_W: f32 = 220.0;
 const MAX_COMMENT_W: f32 = 72.0;
 const PAGER_BTN_SIZE: f32 = 20.0;
 const PAGER_GAP: f32 = 2.0;
@@ -333,10 +333,12 @@ fn badge_label(badge: CandidateBadge) -> Option<&'static str> {
 fn compute_layout<T: TextEngine>(view: &ImeCandidateViewModel, engine: &T) -> Layout {
     let preedit_style = text_style(12.5, 500);
     let label_style = text_style(11.5, 500);
-    let cand_style = text_style(13.5, 400);
+    // 按高亮时的最宽字重（600）测量候选词，避免高亮态加粗比 400 宽出 1~2px 触发省略号截断，
+    // 且切换高亮时整条候选窗宽度保持稳定不跳动。
+    let cand_style = text_style(13.5, 600);
     let comment_style = text_style(11.0, 400);
     let badge_style = text_style(10.0, 600);
-    let hint_style = text_style(11.5, 400);
+    let hint_style = text_style(11.5, 500);
 
     let show_pager = view.has_prev_page || view.has_next_page;
     let pager_w = if show_pager {
@@ -346,7 +348,8 @@ fn compute_layout<T: TextEngine>(view: &ImeCandidateViewModel, engine: &T) -> La
     };
 
     // 1. 计算第一行（preedit + 可选 AI 提示 / Tab 续写预览 + 翻页按钮）所需宽度
-    let preedit_w = measure_width(engine, &view.preedit, &preedit_style, 260.0).min(260.0);
+    let preedit_w = (measure_width(engine, &view.preedit, &preedit_style, 280.0).ceil() + 2.0)
+        .min(280.0);
     let mut top_extra_w = 0.0;
     let mut ghost_w = 0.0;
     let mut tab_cap_w = 0.0;
@@ -355,18 +358,20 @@ fn compute_layout<T: TextEngine>(view: &ImeCandidateViewModel, engine: &T) -> La
     match &view.ai_hint {
         AiHintState::None => {}
         AiHintState::CompletionPreview { ghost_text } if !ghost_text.is_empty() => {
-            ghost_w = measure_width(engine, ghost_text, &hint_style, 180.0).min(180.0);
-            tab_cap_w = measure_width(engine, "Tab", &badge_style, 40.0) + 10.0;
+            ghost_w = (measure_width(engine, ghost_text, &hint_style, 200.0).ceil() + 2.0)
+                .min(200.0);
+            tab_cap_w = measure_width(engine, "Tab", &badge_style, 40.0).ceil() + 10.0;
             top_extra_w = 4.0 + ghost_w + 6.0 + tab_cap_w;
         }
         AiHintState::CompletionPreview { .. } => {}
         AiHintState::CorrectionPending => {
-            status_hint_w = measure_width(engine, "AI 纠错中…", &hint_style, 120.0);
+            status_hint_w = measure_width(engine, "AI 纠错中…", &hint_style, 120.0).ceil() + 2.0;
             top_extra_w = 10.0 + status_hint_w;
         }
         AiHintState::CorrectionReady { suggestion } if !suggestion.is_empty() => {
             let text = format!("纠错：{suggestion}");
-            status_hint_w = measure_width(engine, &text, &hint_style, 180.0).min(180.0);
+            status_hint_w =
+                (measure_width(engine, &text, &hint_style, 200.0).ceil() + 2.0).min(200.0);
             top_extra_w = 10.0 + status_hint_w;
         }
         AiHintState::CorrectionReady { .. } => {}
@@ -388,16 +393,16 @@ fn compute_layout<T: TextEngine>(view: &ImeCandidateViewModel, engine: &T) -> La
         } else {
             item.label.clone()
         };
-        let label_w = measure_width(engine, &lbl, &label_style, 24.0).max(8.0);
-        let text_w = measure_width(engine, &item.text, &cand_style, MAX_ITEM_TEXT_W)
-            .clamp(12.0, MAX_ITEM_TEXT_W);
+        let label_w = (measure_width(engine, &lbl, &label_style, 24.0).ceil() + 1.0).max(9.0);
+        let text_w = (measure_width(engine, &item.text, &cand_style, MAX_ITEM_TEXT_W).ceil() + 3.0)
+            .clamp(14.0, MAX_ITEM_TEXT_W);
         let badge_w = badge_label(item.badge)
-            .map(|b| measure_width(engine, b, &badge_style, 32.0) + 8.0)
+            .map(|b| measure_width(engine, b, &badge_style, 32.0).ceil() + 10.0)
             .unwrap_or(0.0);
         let comment_w = if item.comment.is_empty() || badge_w > 0.0 {
             0.0
         } else {
-            measure_width(engine, &item.comment, &comment_style, MAX_COMMENT_W)
+            (measure_width(engine, &item.comment, &comment_style, MAX_COMMENT_W).ceil() + 2.0)
                 .min(MAX_COMMENT_W)
         };
         let mut total_w = CAND_PAD_X * 2.0 + label_w + 4.0 + text_w;
@@ -1315,5 +1320,74 @@ mod tests {
         );
         assert_eq!(model.pressed, None);
         assert_eq!(model.hover, None);
+    }
+
+    #[test]
+    fn highlighted_short_item_with_badge_keeps_enough_width_for_bold_text() {
+        // 模拟 600 字重比 400 字重宽 15% 的真实字体差异，确保高亮短词带微标不会触发省略号。
+        struct BoldWiderText;
+        impl TextEngine for BoldWiderText {
+            type Layout = f32;
+            fn layout(
+                &self,
+                text: &str,
+                style: &TextStyle<'_>,
+                _max_width: f32,
+                _max_height: f32,
+            ) -> Option<f32> {
+                let factor = if style.weight >= 600 { 0.72 } else { 0.6 };
+                Some(text.chars().count() as f32 * style.size * factor)
+            }
+            fn metrics(&self, layout: &f32) -> crate::canvas::TextMetrics {
+                crate::canvas::TextMetrics {
+                    left: 0.0,
+                    top: 0.0,
+                    width: *layout,
+                    height: 16.0,
+                    line_count: 1,
+                }
+            }
+            fn layout_rich(
+                &self,
+                text: &str,
+                style: &TextStyle<'_>,
+                _runs: &[crate::canvas::TextRun],
+                max_width: f32,
+                max_height: f32,
+            ) -> Option<f32> {
+                self.layout(text, style, max_width, max_height)
+            }
+        }
+
+        let engine = BoldWiderText;
+        let view = ImeCandidateViewModel {
+            preedit: "vs".into(),
+            cursor: 2,
+            candidates: vec![
+                CandidateItem {
+                    label: "1".into(),
+                    text: "VS".into(),
+                    comment: String::new(),
+                    badge: CandidateBadge::ScreenHotword,
+                },
+                CandidateItem {
+                    label: "2".into(),
+                    text: "Vs.".into(),
+                    comment: String::new(),
+                    badge: CandidateBadge::None,
+                },
+            ],
+            highlighted: 0,
+            ..Default::default()
+        };
+        let layout = compute_layout(&view, &engine);
+        let bold_w = measure_width(&engine, "VS", &text_style(13.5, 600), MAX_ITEM_TEXT_W);
+        assert!(
+            layout.items[0].text_rect.width() >= bold_w + 1.0,
+            "高亮候选宽度 {} 应大于 600 字重宽度 {}",
+            layout.items[0].text_rect.width(),
+            bold_w
+        );
+        assert!(layout.items[0].badge_rect.is_some());
     }
 }

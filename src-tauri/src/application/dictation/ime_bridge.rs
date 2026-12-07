@@ -67,7 +67,25 @@ impl VoiceImeController {
         self.track == DeliveryTrack::NativeIme && self.bound_session_id.is_some()
     }
 
-    /// 将实时识别的组合文本节流推送为原生下划线预览。
+    pub(super) fn bound_session_id(&self) -> Option<u64> {
+        self.bound_session_id
+    }
+
+    pub(super) fn has_pushed_preview(&self) -> bool {
+        self.has_pushed_preview
+    }
+
+    /// 宿主输入框失焦或切换输入焦点时，立刻清空原会话未定下划线预览并降级为轨道 B，
+    /// 返回 `true` 表示发生了从轨道 A 到轨道 B 的切换（调用方应立刻把已识别文本切回悬浮胶囊）。
+    pub(super) fn downgrade_on_focus_loss(&mut self) -> bool {
+        if self.track != DeliveryTrack::NativeIme {
+            return false;
+        }
+        self.downgrade_to_clipboard();
+        true
+    }
+
+    /// 将实时识别的组合文本节流推送为原生下划线预览（多行中间态折叠为空格以适配 TSF 单行组合串）。
     /// 若中途原绑定会话断开、切换输入法或切入密码框，自动清理原会话预览并降级为轨道 B。
     pub(super) fn push_preview(&mut self, text: &str, now: Instant) -> bool {
         if self.track != DeliveryTrack::NativeIme {
@@ -77,10 +95,11 @@ impl VoiceImeController {
             self.track = DeliveryTrack::Clipboard;
             return false;
         };
-        if text == self.last_pushed_text {
+        let normalized = normalize_single_line_preview(text);
+        if normalized == self.last_pushed_text {
             return true;
         }
-        let edge_transition = self.last_pushed_text.is_empty() || text.is_empty();
+        let edge_transition = self.last_pushed_text.is_empty() || normalized.is_empty();
         if !edge_transition {
             if let Some(prev) = self.last_push_at {
                 if now.saturating_duration_since(prev) < self.min_push_interval {
@@ -95,12 +114,12 @@ impl VoiceImeController {
             self.downgrade_to_clipboard();
             return false;
         }
-        match self.bridge.push_voice_composition(sid, text, -1) {
+        match self.bridge.push_voice_composition(sid, &normalized, -1) {
             Ok(()) => {
                 self.last_pushed_text.clear();
-                self.last_pushed_text.push_str(text);
+                self.last_pushed_text.push_str(&normalized);
                 self.last_push_at = Some(now);
-                self.has_pushed_preview = !text.is_empty();
+                self.has_pushed_preview = !normalized.is_empty();
                 true
             }
             Err(_) => {
@@ -111,8 +130,10 @@ impl VoiceImeController {
     }
 
     /// 尝试经轨道 A 原生提交最终润色文本（不触碰剪贴板）。
+    /// - 若最终文本包含换行（`\n`/`\r`），Chromium/Electron 等宿主的 TSF `SetText` 会截断首行之后的内容，
+    ///   因此先清空未定下划线预览并降级返回 `Ok(false)`，交由轨道 B 剪贴板粘贴完整多行文本；
     /// - `Ok(true)`：已原生提交完成，调用方无需再走剪贴板粘贴；
-    /// - `Ok(false)`：当前不在轨道 A 或原绑定会话已切换，调用方应无缝走轨道 B；
+    /// - `Ok(false)`：当前不在轨道 A、含换行需走剪贴板或原绑定会话已切换，调用方应无缝走轨道 B；
     /// - `Err(msg)`：原生提交失败（已自动清理并降级为轨道 B），调用方应记日志并立即降级走轨道 B。
     pub(super) fn try_commit(&mut self, final_text: &str) -> Result<bool, String> {
         if self.track != DeliveryTrack::NativeIme {
@@ -125,6 +146,10 @@ impl VoiceImeController {
         if final_text.is_empty() {
             self.cancel();
             return Ok(true);
+        }
+        if final_text.contains('\n') || final_text.contains('\r') {
+            self.downgrade_to_clipboard();
+            return Ok(false);
         }
         if !self
             .bridge
@@ -170,6 +195,17 @@ impl VoiceImeController {
         self.last_pushed_text.clear();
         self.last_push_at = None;
     }
+}
+
+fn normalize_single_line_preview(text: &str) -> String {
+    if !text.contains('\n') && !text.contains('\r') {
+        return text.to_string();
+    }
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -339,5 +375,37 @@ mod tests {
         assert_eq!(ctrl.try_commit("测试").unwrap(), false);
         ctrl.cancel();
         assert!(bridge.events().is_empty());
+    }
+
+    #[test]
+    fn multiline_final_text_cancels_preview_and_falls_back_to_clipboard() {
+        let bridge = MockBridge::new(true, 1, Some(1001));
+        let mut ctrl = VoiceImeController::new(bridge.clone(), Some(1001), true);
+        let t0 = Instant::now();
+        assert!(ctrl.push_preview("第一行\n第二行", t0));
+
+        // 含换行的最终润色文本必须先清空未定组合串，再交由轨道 B 粘贴全部行。
+        assert_eq!(ctrl.try_commit("第一行\n第二行\n第三行").unwrap(), false);
+        assert_eq!(ctrl.track(), DeliveryTrack::Clipboard);
+        assert_eq!(
+            bridge.events(),
+            vec!["sid1:comp:第一行 第二行:-1", "sid1:cancel"]
+        );
+    }
+
+    #[test]
+    fn focus_loss_clears_only_uncommitted_preview_and_switches_to_clipboard() {
+        let bridge = MockBridge::new(true, 1, Some(1001));
+        let mut ctrl = VoiceImeController::new(bridge.clone(), Some(1001), true);
+        assert!(ctrl.push_preview("未定语音预览", Instant::now()));
+        assert!(ctrl.is_native());
+
+        assert!(ctrl.downgrade_on_focus_loss());
+        assert!(!ctrl.is_native());
+        assert!(!ctrl.downgrade_on_focus_loss());
+        assert_eq!(
+            bridge.events(),
+            vec!["sid1:comp:未定语音预览:-1", "sid1:cancel"]
+        );
     }
 }

@@ -199,17 +199,24 @@ fn attach_candidate_bar(app: &tauri::AppHandle, runtime: &ImeRuntime) {
             completer.bump_generation(sess.session_id);
             corrector.bump_generation(sess.session_id);
             screen_ctx.on_session_focus_in(&app_handle, &sess);
+            crate::application::dictation::on_ime_focus_lost(
+                &app_handle,
+                None,
+                Some(sess.session_id),
+            );
         }
         SessionEvent::FocusOut(sid) => {
             reranker.bump_generation(sid);
             completer.bump_generation(sid);
             corrector.bump_generation(sid);
             screen_ctx.on_focus_lost();
+            crate::application::dictation::on_ime_focus_lost(&app_handle, Some(sid), None);
         }
         SessionEvent::SessionRemoved(sid) => {
             reranker.clear_session(sid);
             completer.clear_session(sid);
             corrector.clear_session(sid);
+            crate::application::dictation::on_ime_focus_lost(&app_handle, Some(sid), None);
         }
         SessionEvent::KeyActivity {
             session,
