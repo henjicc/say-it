@@ -134,6 +134,10 @@ export const CMD = {
   connectObs: "connect_obs",
   installObsOverlay: "install_obs_overlay",
   uninstallObsOverlay: "uninstall_obs_overlay",
+  getImeStatus: "get_ime_status",
+  enableIme: "enable_ime",
+  disableIme: "disable_ime",
+  updateImeSettings: "update_ime_settings",
   queryHistory: "query_history",
   updateHistoryText: "update_history_text",
   confirmHistoryFinalText: "confirm_history_final_text",
@@ -573,4 +577,51 @@ export interface UpdaterSnapshot {
   totalBytes: number;
   downloadedPath?: string | null;
   error?: string | null;
+}
+
+export const IME_STATUS_CHANGED_EVENT = "ime-status-changed";
+
+export type ImePhase =
+  | "disabled"
+  | "downloading"
+  | "registering"
+  | "unregistering"
+  | "unregistered"
+  | "ready"
+  | "error"
+  | "unsupported";
+
+export interface ImeSettings {
+  enabled: boolean;
+  schemaId: string;
+  shuangpinScheme: string | null;
+  fuzzyPinyin: boolean;
+  shiftToggleEn: boolean;
+  pageSize: number;
+  screenHotwordsEnabled: boolean;
+  aiRerankEnabled: boolean;
+  aiCompletionEnabled: boolean;
+  aiCorrectionEnabled: boolean;
+}
+
+export interface ImeDownloadProgress {
+  filename: string;
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
+export interface ImeStatus {
+  supported: boolean;
+  enabled: boolean;
+  registered: boolean;
+  ipcRunning: boolean;
+  pipeName: string | null;
+  phase: ImePhase;
+  activeSessions: number;
+  focusedApp: string | null;
+  asciiMode: boolean;
+  protectedField: boolean;
+  downloadProgress: ImeDownloadProgress | null;
+  lastError: string | null;
+  settings: ImeSettings;
 }

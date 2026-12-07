@@ -16,6 +16,7 @@ mod hotkey;
 #[cfg(not(windows))]
 #[path = "hotkey_portable.rs"]
 mod hotkey;
+mod ime;
 #[cfg(target_os = "macos")]
 mod macos_native;
 mod obs_overlay;
@@ -232,6 +233,10 @@ fn exit_with_dev_launcher() {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
+        std::process::exit(code);
+    }
     #[cfg(target_os = "macos")]
     exit_with_dev_launcher();
     #[cfg(all(windows, feature = "performance-acceptance"))]
@@ -419,6 +424,12 @@ fn main() {
                     *mouse_gesture = persisted.mouse_gesture.normalized();
                 }
                 {
+                    let mut ime = state.ime.lock().map_err(|_| {
+                        std::io::Error::other("IME settings lock failed while loading persisted data")
+                    })?;
+                    *ime = persisted.ime.normalized();
+                }
+                {
                     let mut position = state.meeting_bar_position.lock().map_err(|_| {
                         std::io::Error::other("meeting bar position lock failed while loading persisted data")
                     })?;
@@ -505,6 +516,7 @@ fn main() {
             crate::desktop::floating_orb::start_floating_orb_hover_watcher(app.handle().clone());
             application::subtitles::initialize(app.handle().clone());
             application::compare::initialize(app.handle().clone());
+            ime::initialize_if_enabled(&app.handle());
             // 默认主窗口按需创建；若外部配置显式预创建窗口，仍在设置加载后同步材质。
             // 后续创建的窗口由 `ensure_main_window` 同步。
             crate::desktop::floating_orb::sync_system_glass_windows(&app.handle());
@@ -801,6 +813,10 @@ fn main() {
             connect_obs,
             install_obs_overlay,
             uninstall_obs_overlay,
+            get_ime_status,
+            enable_ime,
+            disable_ime,
+            update_ime_settings,
             query_history,
             update_history_text,
             confirm_history_final_text,
@@ -915,14 +931,14 @@ fn main() {
                     }
                 }
             }
-            event => handle_exit_events(event),
+            event => handle_exit_events(app, event),
         });
         active_app_context::shutdown();
         std::process::exit(exit_code);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        app.run(|_, event| handle_exit_events(event));
+        app.run(|app, event| handle_exit_events(app, event));
         active_app_context::shutdown();
     }
 }
@@ -930,10 +946,11 @@ fn main() {
 /// 主窗口「关闭即销毁」，原生悬浮窗又不是 Tauri 窗口，关掉主窗口后应用可能一个窗口都不剩，运行时会请求退出
 /// （`code` 为 None，只在最后一个窗口销毁时发出）——阻止它，应用留在托盘 / 菜单栏。托盘「退出」、
 /// `app.restart()` 带退出码，macOS 的 Cmd+Q 走系统的终止流程，都不受影响。
-fn handle_exit_events(event: tauri::RunEvent) {
+fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
     match event {
         tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         tauri::RunEvent::Exit => {
+            ime::shutdown(app);
             providers::local_llm::release(None);
             #[cfg(debug_assertions)]
             application::dev_local_model::shutdown();

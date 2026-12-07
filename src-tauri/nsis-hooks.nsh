@@ -44,6 +44,32 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; 仅在真正卸载（非覆盖升级）时检测说吧系统输入法（TSF）注册痕迹；
+  ; NSIS 卸载器本身为 32 位进程，需分别检查 64 位视图（CLSID 与 CTF TIP）及 32 位 WOW6432Node 视图。
+  ${If} $UpdateMode <> 1
+    StrCpy $R1 ""
+    SetRegView 64
+    ReadRegStr $R2 HKLM "SOFTWARE\Classes\CLSID\{7C4A91E2-8D35-4F0B-9A6E-2E5B1C8D4A10}\InprocServer32" ""
+    ${If} $R2 != ""
+      StrCpy $R1 "1"
+    ${EndIf}
+    EnumRegKey $R3 HKLM "SOFTWARE\Microsoft\CTF\TIP\{7C4A91E2-8D35-4F0B-9A6E-2E5B1C8D4A10}" 0
+    ${If} $R3 != ""
+      StrCpy $R1 "1"
+    ${EndIf}
+    SetRegView 32
+    ReadRegStr $R4 HKLM "SOFTWARE\Classes\CLSID\{7C4A91E2-8D35-4F0B-9A6E-2E5B1C8D4A10}\InprocServer32" ""
+    ${If} $R4 != ""
+      StrCpy $R1 "1"
+    ${EndIf}
+    SetRegView lastused
+
+    ${If} $R1 != ""
+      IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 +2
+        ExecShellWait "runas" "$INSTDIR\${MAINBINARYNAME}.exe" "--ime-unregister" SW_HIDE
+    ${EndIf}
+  ${EndIf}
+
   Delete "$INSTDIR\onnxruntime.dll"
   Delete "$INSTDIR\onnxruntime_providers_shared.dll"
   Delete "$INSTDIR\sherpa-onnx-c-api.dll"

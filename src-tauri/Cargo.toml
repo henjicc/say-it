@@ -120,6 +120,12 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    # SHELLEXECUTEINFOW.hkeyClass 需要 HKEY 定义，windows 0.58 要求此特性才能导出 ShellExecuteExW。
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_UI_Shell",
     "Foundation_Numerics",
 ] }
 winreg = "0.52"

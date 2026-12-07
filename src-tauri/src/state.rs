@@ -55,6 +55,8 @@ pub(crate) struct RuntimeState {
     pub(crate) mouse_gesture_runtime: MouseGestureRuntime,
     pub(crate) obs_overlay_settings: Mutex<ObsOverlaySettings>,
     pub(crate) obs_overlay_runtime: ObsOverlayRuntime,
+    pub(crate) ime: Mutex<ImeSettings>,
+    pub(crate) ime_runtime: crate::ime::ImeRuntime,
     pub(crate) updater_runtime: crate::application::updater::UpdaterRuntime,
 }
 
@@ -249,6 +251,89 @@ impl MouseGestureSettings {
 pub(crate) struct MouseGestureRuntime {
     pub(crate) listening: std::sync::atomic::AtomicBool,
     pub(crate) error: Mutex<Option<String>>,
+}
+
+pub(crate) const DEFAULT_IME_SCHEMA_ID: &str = "rime_ice";
+pub(crate) const DEFAULT_IME_PAGE_SIZE: u8 = 5;
+pub(crate) const MIN_IME_PAGE_SIZE: u8 = 3;
+pub(crate) const MAX_IME_PAGE_SIZE: u8 = 9;
+
+fn default_ime_schema_id() -> String {
+    DEFAULT_IME_SCHEMA_ID.to_string()
+}
+
+fn default_ime_shift_toggle_en() -> bool {
+    true
+}
+
+fn default_ime_page_size() -> u8 {
+    DEFAULT_IME_PAGE_SIZE
+}
+
+fn default_ime_screen_hotwords_enabled() -> bool {
+    true
+}
+
+/// 内置 AI 输入法持久化设置；默认关闭，不启用时不注册 TSF 也不启动 IPC。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImeSettings {
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    #[serde(default = "default_ime_schema_id")]
+    pub(crate) schema_id: String,
+    #[serde(default)]
+    pub(crate) shuangpin_scheme: Option<String>,
+    #[serde(default)]
+    pub(crate) fuzzy_pinyin: bool,
+    #[serde(default = "default_ime_shift_toggle_en")]
+    pub(crate) shift_toggle_en: bool,
+    #[serde(default = "default_ime_page_size")]
+    pub(crate) page_size: u8,
+    #[serde(default = "default_ime_screen_hotwords_enabled")]
+    pub(crate) screen_hotwords_enabled: bool,
+    #[serde(default)]
+    pub(crate) ai_rerank_enabled: bool,
+    #[serde(default)]
+    pub(crate) ai_completion_enabled: bool,
+    #[serde(default)]
+    pub(crate) ai_correction_enabled: bool,
+}
+
+impl Default for ImeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            schema_id: default_ime_schema_id(),
+            shuangpin_scheme: None,
+            fuzzy_pinyin: false,
+            shift_toggle_en: true,
+            page_size: DEFAULT_IME_PAGE_SIZE,
+            screen_hotwords_enabled: true,
+            ai_rerank_enabled: false,
+            ai_completion_enabled: false,
+            ai_correction_enabled: false,
+        }
+    }
+}
+
+impl ImeSettings {
+    pub(crate) fn normalized(mut self) -> Self {
+        let trimmed_schema = self.schema_id.trim();
+        self.schema_id = if trimmed_schema.is_empty() {
+            default_ime_schema_id()
+        } else {
+            trimmed_schema.to_string()
+        };
+        self.shuangpin_scheme = self
+            .shuangpin_scheme
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        self.page_size = self.page_size.clamp(MIN_IME_PAGE_SIZE, MAX_IME_PAGE_SIZE);
+        self
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -4,13 +4,30 @@
   "components": {
     "tsfShell": {
       "id": "sayit-weasel-tsf",
-      "status": "planned",
+      "status": "ready",
       "license": "GPL-3.0",
       "upstreamRepo": "https://github.com/rime/weasel",
+      "upstreamCommit": "78ca35b4d2bacd8066ac4379b8ba5b2182b5ada7",
       "sourceRepo": "https://github.com/henjicc/sayit-weasel",
-      "sourceCommit": null,
-      "version": null,
-      "files": []
+      "sourceCommit": "b2d8cd9c134af6fd03231bcf11eaa942d651e5bb",
+      "version": "0.1.1",
+      "releaseUrl": "https://github.com/henjicc/sayit-weasel/releases/tag/v0.1.1",
+      "files": [
+        {
+          "arch": "x64",
+          "filename": "sayit-tsf-x64.dll",
+          "url": "https://github.com/henjicc/sayit-weasel/releases/download/v0.1.1/sayit-tsf-x64.dll",
+          "sha256": "c45cb916fe743a58af0a216f33beeeec5de90dfaf9cace9c520ce2da3c6365ed",
+          "size": 590336
+        },
+        {
+          "arch": "x86",
+          "filename": "sayit-tsf-x86.dll",
+          "url": "https://github.com/henjicc/sayit-weasel/releases/download/v0.1.1/sayit-tsf-x86.dll",
+          "sha256": "74f1e5652ebfe738c5565f7dfadacca6c9f43d28602b86cea40980a09fa817db",
+          "size": 522240
+        }
+      ]
     },
     "librime": {
       "id": "rime-librime",

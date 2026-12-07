@@ -47,6 +47,8 @@ const MIGRATABLE_DIRS: &[&str] = &[
     "transcription-cache",
     // 应用内更新下载的安装包缓存。
     "updates",
+    // 内置输入法外壳与词库等按需下载组件缓存。
+    "ime",
 ];
 
 pub(crate) const MIGRATION_EVENT: &str = "data-root-migration";

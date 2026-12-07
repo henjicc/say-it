@@ -85,6 +85,8 @@ pub(crate) struct PersistedData {
     #[serde(default)]
     pub(crate) mouse_gesture: MouseGestureSettings,
     #[serde(default)]
+    pub(crate) ime: ImeSettings,
+    #[serde(default)]
     pub(crate) meeting_bar_position: Option<crate::state::FloatingOrbPosition>,
 }
 
@@ -159,6 +161,12 @@ pub(crate) fn save_persisted_state_with_app_settings(
         .lock()
         .map_err(|_| "Mouse gesture settings lock failed".to_string())?
         .clone();
+    let ime = state
+        .ime
+        .lock()
+        .map_err(|_| "IME settings lock failed".to_string())?
+        .clone()
+        .normalized();
     let meeting_bar_position = *state
         .meeting_bar_position
         .lock()
@@ -184,6 +192,7 @@ pub(crate) fn save_persisted_state_with_app_settings(
         obs_overlay,
         floating_orb,
         mouse_gesture,
+        ime,
         meeting_bar_position,
     };
     let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
@@ -1516,5 +1525,24 @@ mod tests {
             assert!(!error.contains("must-not-persist"));
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn legacy_state_without_ime_defaults_to_disabled() {
+        let raw = serde_json::json!({
+            "schema_version": CURRENT_STATE_SCHEMA_VERSION,
+            "app_settings": {}
+        });
+        let loaded: PersistedData = serde_json::from_value(raw).unwrap();
+        assert!(!loaded.ime.enabled);
+        assert_eq!(loaded.ime.schema_id, DEFAULT_IME_SCHEMA_ID);
+        assert_eq!(loaded.ime.shuangpin_scheme, None);
+        assert!(!loaded.ime.fuzzy_pinyin);
+        assert!(loaded.ime.shift_toggle_en);
+        assert_eq!(loaded.ime.page_size, DEFAULT_IME_PAGE_SIZE);
+        assert!(loaded.ime.screen_hotwords_enabled);
+        assert!(!loaded.ime.ai_rerank_enabled);
+        assert!(!loaded.ime.ai_completion_enabled);
+        assert!(!loaded.ime.ai_correction_enabled);
     }
 }
