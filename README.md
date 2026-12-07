@@ -303,7 +303,10 @@ say-it/
 
 ## 📄 许可证
 
-本项目采用 [MIT](LICENSE) 开源许可证。
+本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源许可证。
+
+- Windows 可选内置输入法接入壳衍生自 [rime/weasel](https://github.com/rime/weasel)（GPL-3.0），对应修改源码独立维护于 [henjicc/sayit-weasel](https://github.com/henjicc/sayit-weasel)。
+- 第三方组件完整许可声明见 [`src-tauri/resources/licenses/`](src-tauri/resources/licenses/)。
 
 ---
 

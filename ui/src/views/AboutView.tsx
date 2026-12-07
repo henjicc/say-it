@@ -14,6 +14,7 @@ import appIcon from "../../../src-tauri/icons/source/icon.svg";
 
 const AUTHOR_NAME = "痕继痕迹";
 const AUTHOR_HOME = "https://space.bilibili.com/39337803";
+const REPO_HOME = "https://github.com/henjicc/say-it";
 /** 连点图标这么多次打开开发者模式；从第 3 次起提示还差几次。 */
 const DEVELOPER_TAPS = 7;
 const DEVELOPER_HINT_FROM = 3;
@@ -79,10 +80,10 @@ export function AboutDialog({
       .catch((reason) => setError(`关闭开发者模式失败：${String(reason)}`));
   };
 
-  const openAuthorHome = () => {
+  const openExternal = (url: string, label: string) => {
     setError("");
-    cmd(CMD.openExternalLink, { url: AUTHOR_HOME }).catch((reason) => {
-      setError(`打开主页失败：${String(reason)}`);
+    cmd(CMD.openExternalLink, { url }).catch((reason) => {
+      setError(`打开${label}失败：${String(reason)}`);
     });
   };
 
@@ -132,10 +133,19 @@ export function AboutDialog({
           <Row label="作者">
             <button
               type="button"
-              onClick={openAuthorHome}
+              onClick={() => openExternal(AUTHOR_HOME, "主页")}
               className="-mr-2 rounded-[var(--radius-sm)] px-2 py-1 text-[13px] text-[var(--color-accent-text)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
             >
               {AUTHOR_NAME}
+            </button>
+          </Row>
+          <Row label="开源协议">
+            <button
+              type="button"
+              onClick={() => openExternal(REPO_HOME, "源码仓库")}
+              className="-mr-2 rounded-[var(--radius-sm)] px-2 py-1 text-[13px] text-[var(--color-accent-text)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+            >
+              GPL-3.0
             </button>
           </Row>
           <Row label="软件更新">

@@ -39,4 +39,16 @@ describe("关于", () => {
       value: { developerMode: true },
     });
   });
+
+  it("展示 GPL-3.0 开源协议并可打开源码仓库", async () => {
+    cmd.mockResolvedValue(undefined);
+    render(<AboutDialog open onClose={() => {}} />);
+    const licenseBtn = screen.getByRole("button", { name: "GPL-3.0" });
+    fireEvent.click(licenseBtn);
+    await waitFor(() =>
+      expect(cmd).toHaveBeenCalledWith("openExternalLink", {
+        url: "https://github.com/henjicc/say-it",
+      }),
+    );
+  });
 });

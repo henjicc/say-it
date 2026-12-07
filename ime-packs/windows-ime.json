@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "platform": "windows",
+  "components": {
+    "tsfShell": {
+      "id": "sayit-weasel-tsf",
+      "status": "planned",
+      "license": "GPL-3.0",
+      "upstreamRepo": "https://github.com/rime/weasel",
+      "sourceRepo": "https://github.com/henjicc/sayit-weasel",
+      "sourceCommit": null,
+      "version": null,
+      "files": []
+    },
+    "librime": {
+      "id": "rime-librime",
+      "status": "planned",
+      "license": "BSD-3-Clause",
+      "upstreamRepo": "https://github.com/rime/librime",
+      "sourceCommit": null,
+      "version": null,
+      "files": []
+    },
+    "dictionary": {
+      "id": "rime-ice",
+      "displayName": "雾凇拼音词库",
+      "status": "planned",
+      "license": "GPL-3.0",
+      "sourceRepo": "https://github.com/iDvel/rime-ice",
+      "sourceCommit": null,
+      "version": null,
+      "files": []
+    }
+  }
+}
