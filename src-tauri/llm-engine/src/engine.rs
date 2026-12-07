@@ -616,7 +616,8 @@ impl Engine {
         })
     }
 
-    /// 复用屏幕前缀状态快照对 Top-K 候选做单次前向平均 token logprob 打分（不执行自回归解码）。
+    /// 复用屏幕前缀状态快照对 Top-K 候选计算完整串对数概率（total logprob，不按 token 数平均）。
+    /// 按 token 数平均会因 BPE 把生僻字/emoji 拆成多字节 token 而人为拉高其均值。
     pub(crate) fn score(
         &mut self,
         request: &ScoreRequest,
@@ -844,12 +845,12 @@ impl Engine {
                     offset += chunk_len;
                 }
             }
-            let avg = if evaluated > 0 {
-                (total_logprob / evaluated as f64) as f32
+            let total = if evaluated > 0 {
+                total_logprob as f32
             } else {
                 f32::NEG_INFINITY
             };
-            scores.push(avg);
+            scores.push(total);
         }
 
         Ok(ScoreOutcome {

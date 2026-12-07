@@ -16,8 +16,12 @@ use crate::state::ImeSettings;
 pub(crate) const MAX_RERANK_CANDIDATES: usize = 5;
 /// 候选打分硬超时预算：后台异步执行不阻塞按键，超时直接丢弃回退纯 Rime。
 pub(crate) const RERANK_TIMEOUT: Duration = Duration::from_millis(400);
-/// 显著置信度阈值（平均 token logprob 差值）：防止势均力敌时候选反复跳动误选。
-pub(crate) const MIN_SCORE_MARGIN: f32 = 0.65;
+/// 显著置信度阈值（完整候选串总 logprob 差值下限）：防止势均力敌时候选反复跳动误选。
+pub(crate) const MIN_TOTAL_SCORE_MARGIN: f32 = 2.0;
+/// 每字平均 logprob 最小增益：确保长短句场景下提升均具备清晰语义优势。
+pub(crate) const MIN_PER_CHAR_SCORE_MARGIN: f32 = 0.65;
+/// Rime 原始排位先验惩罚（每落后 1 位所需额外总 logprob 优势），尊重基础词频与用户习惯。
+const RANK_PRIOR_PENALTY_PER_SLOT: f32 = 0.5;
 /// 触发自动重排的最小拼音字母数（约 2 音节以上）。
 const MIN_PINYIN_LETTERS: usize = 4;
 /// 视为长句歧义的拼音字母数阈值（达到后使用更短防抖）。
@@ -41,6 +45,69 @@ fn pinyin_letter_count(preedit: &str) -> usize {
         .count()
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+    )
+}
+
+fn is_emoji_or_pictograph(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x2600..=0x27BF
+            | 0xFE00..=0xFE0F
+            | 0x1F000..=0x1FAFF
+            | 0x200D
+    )
+}
+
+/// 仅允许真实中英文词句参与语义重排，绝不把 emoji 或纯符号提升到首位。
+pub(crate) fn is_rerankable_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut has_word_char = false;
+    for ch in trimmed.chars() {
+        if is_emoji_or_pictograph(ch) {
+            return false;
+        }
+        if is_cjk_char(ch) || ch.is_ascii_alphanumeric() {
+            has_word_char = true;
+        }
+    }
+    has_word_char
+}
+
+/// 筛选真正可与首位候选竞争的同跨度语义候选项索引（第 0 项始终为基准）：
+/// 过滤 emoji/纯符号以及字数短于首位的局部切分词（例如不拿 2 字词替换 8 字整句）。
+pub(crate) fn eligible_rerank_indices(base: &KeyResponseData) -> Vec<usize> {
+    let k = base.candidates.len().min(MAX_RERANK_CANDIDATES);
+    if k < 2 || !is_rerankable_text(&base.candidates[0].text) {
+        return Vec::new();
+    }
+    let base_chars = base.candidates[0].text.trim().chars().count();
+    let mut indices = Vec::with_capacity(k);
+    indices.push(0);
+    for (idx, cand) in base.candidates.iter().enumerate().take(k).skip(1) {
+        if !is_rerankable_text(&cand.text) {
+            continue;
+        }
+        let cand_chars = cand.text.trim().chars().count();
+        if cand_chars < base_chars {
+            continue;
+        }
+        indices.push(idx);
+    }
+    if indices.len() < 2 {
+        Vec::new()
+    } else {
+        indices
+    }
+}
+
 pub(crate) fn should_trigger_rerank(
     settings: &ImeSettings,
     session: &ImeSessionState,
@@ -59,7 +126,10 @@ pub(crate) fn should_trigger_rerank(
     if response.candidates[0].source == CandidateSource::ScreenHotword {
         return false;
     }
-    pinyin_letter_count(&response.preedit) >= MIN_PINYIN_LETTERS
+    if pinyin_letter_count(&response.preedit) < MIN_PINYIN_LETTERS {
+        return false;
+    }
+    eligible_rerank_indices(response).len() >= 2
 }
 
 pub(crate) fn rerank_debounce_delay(preedit: &str) -> Duration {
@@ -90,8 +160,9 @@ pub(crate) fn build_rerank_prefix(
     };
     let prev = recent_committed.trim().replace("<|", "< |");
     let full_prefix = if prev.is_empty() {
+        // 无前文时补齐润色模型的 `<dictate>` 起始标记，避免首 token 期望协议标签导致中文候选分数整体塌陷。
         format!(
-            "{head}请续写用户正在输入的词语。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+            "{head}请续写用户正在输入的词语。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n<dictate>"
         )
     } else {
         format!(
@@ -101,46 +172,76 @@ pub(crate) fn build_rerank_prefix(
     (prefix_key, screen_prefix, full_prefix)
 }
 
-/// 根据 `score` 返回的 Top-K 平均 logprob 决定是否执行克制重排。
-/// 仅当某非首位候选得分比原首位高出 `MIN_SCORE_MARGIN` 时，将其提升至首位并标 `AiReranked`。
-pub(crate) fn apply_rerank_scores(
+/// 根据 `score` 返回的完整串 total logprob 与对应候选索引列表决定是否执行克制重排。
+/// 仅当某非首位合法候选在总分与字均分上均显著超越原首位（并计入 Rime 排位先验）时才提升至首位。
+pub(crate) fn apply_rerank_scores_for_indices(
     base: &KeyResponseData,
+    scored_indices: &[usize],
     scores: &[f32],
 ) -> Option<RerankResult> {
-    let k = base.candidates.len().min(MAX_RERANK_CANDIDATES);
-    if k < 2 || scores.len() < k {
+    if scored_indices.len() < 2
+        || scored_indices[0] != 0
+        || scores.len() < scored_indices.len()
+    {
         return None;
     }
     let baseline = scores[0];
     if !baseline.is_finite() {
         return None;
     }
+    let base_chars = base.candidates.first()?.text.trim().chars().count().max(1) as f32;
+    let baseline_per_char = baseline / base_chars;
 
-    let mut best_idx = 0usize;
-    let mut best_score = baseline;
-    for (idx, &score) in scores.iter().enumerate().take(k).skip(1) {
-        if score.is_finite() && score > best_score {
-            best_score = score;
-            best_idx = idx;
+    let mut best_orig_idx = 0usize;
+    let mut best_advantage = 0.0f32;
+
+    for (&orig_idx, &score) in scored_indices.iter().zip(scores.iter()).skip(1) {
+        if !score.is_finite() {
+            continue;
+        }
+        let Some(cand) = base.candidates.get(orig_idx) else {
+            continue;
+        };
+        if !is_rerankable_text(&cand.text) {
+            continue;
+        }
+        let cand_chars = cand.text.trim().chars().count();
+        if (cand_chars as f32) < base_chars {
+            continue;
+        }
+        let per_char_gain = (score / cand_chars.max(1) as f32) - baseline_per_char;
+        let total_gain = if cand_chars == base_chars as usize {
+            score - baseline
+        } else {
+            per_char_gain * base_chars
+        };
+        let required_total =
+            MIN_TOTAL_SCORE_MARGIN + (orig_idx as f32) * RANK_PRIOR_PENALTY_PER_SLOT;
+        if total_gain >= required_total
+            && per_char_gain >= MIN_PER_CHAR_SCORE_MARGIN
+            && total_gain > best_advantage
+        {
+            best_advantage = total_gain;
+            best_orig_idx = orig_idx;
         }
     }
 
-    if best_idx == 0 || (best_score - baseline) < MIN_SCORE_MARGIN {
+    if best_orig_idx == 0 {
         return None;
     }
 
     let mut reordered: Vec<CandidatePayload> = Vec::with_capacity(base.candidates.len());
     let mut orig_indices: Vec<usize> = Vec::with_capacity(base.candidates.len());
-    let mut promoted = base.candidates[best_idx].clone();
+    let mut promoted = base.candidates[best_orig_idx].clone();
     promoted.source = CandidateSource::AiReranked;
     if promoted.comment.is_empty() {
         promoted.comment = "语义".to_string();
     }
     reordered.push(promoted);
-    orig_indices.push(best_idx);
+    orig_indices.push(best_orig_idx);
 
     for (idx, cand) in base.candidates.iter().enumerate() {
-        if idx != best_idx {
+        if idx != best_orig_idx {
             reordered.push(cand.clone());
             orig_indices.push(idx);
         }
@@ -157,6 +258,17 @@ pub(crate) fn apply_rerank_scores(
         response: updated,
         orig_indices,
     })
+}
+
+/// 便捷重载：当 `scores` 对应前 `k` 个连续候选时直接调用 `apply_rerank_scores_for_indices`。
+#[cfg(test)]
+pub(crate) fn apply_rerank_scores(
+    base: &KeyResponseData,
+    scores: &[f32],
+) -> Option<RerankResult> {
+    let k = base.candidates.len().min(MAX_RERANK_CANDIDATES).min(scores.len());
+    let indices: Vec<usize> = (0..k).collect();
+    apply_rerank_scores_for_indices(base, &indices, &scores[..k])
 }
 
 /// 每个会话的重排版本号与在途任务句柄管理：任意新击键、翻页、选词、失焦或进入密码框
@@ -229,15 +341,14 @@ impl ImeAiReranker {
             if !crate::providers::local_llm::is_ime_gpu_ready() {
                 return;
             }
-            let candidates: Vec<String> = base_response
-                .candidates
-                .iter()
-                .take(MAX_RERANK_CANDIDATES)
-                .map(|c| c.text.clone())
-                .collect();
-            if candidates.len() < 2 {
+            let scored_indices = eligible_rerank_indices(&base_response);
+            if scored_indices.len() < 2 {
                 return;
             }
+            let candidates: Vec<String> = scored_indices
+                .iter()
+                .map(|&idx| base_response.candidates[idx].text.clone())
+                .collect();
             let started = std::time::Instant::now();
             let (prefix_key, screen_prefix, prefix) =
                 build_rerank_prefix(screen.as_ref(), &recent_committed);
@@ -272,7 +383,9 @@ impl ImeAiReranker {
                 return;
             }
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            if let Some(result) = apply_rerank_scores(&base_response, &scores) {
+            if let Some(result) =
+                apply_rerank_scores_for_indices(&base_response, &scored_indices, &scores)
+            {
                 let promoted_from = result.orig_indices.first().copied().unwrap_or(0);
                 crate::application::diagnostics::event(
                     "info",
@@ -343,17 +456,39 @@ mod tests {
     fn rerank_promotes_candidate_only_when_score_margin_is_significant() {
         let base = sample_response("shengyin", &["生因", "声音", "省银"], CandidateSource::Normal);
 
-        // 差值不足阈值（0.3 < 0.65）：克制不跳动。
-        assert!(apply_rerank_scores(&base, &[-2.0, -1.7, -3.5]).is_none());
+        // 总分差值不足阈值（1.0 < 2.5）：克制不跳动。
+        assert!(apply_rerank_scores(&base, &[-6.0, -5.0, -9.5]).is_none());
 
-        // 差值超过阈值（1.2 >= 0.65）：将“声音”提升到首位并标记 AiReranked，重编序号。
-        let reranked = apply_rerank_scores(&base, &[-2.8, -1.6, -3.5]).expect("应触发重排");
+        // 总分差值与字均增益均超过阈值（+4.0 >= 2.5，字均 +2.0 >= 0.65）：提升“声音”到首位。
+        let reranked = apply_rerank_scores(&base, &[-8.0, -4.0, -9.5]).expect("应触发重排");
         assert_eq!(reranked.response.candidates[0].text, "声音");
         assert_eq!(reranked.response.candidates[0].source, CandidateSource::AiReranked);
         assert_eq!(reranked.response.candidates[0].label, "1");
         assert_eq!(reranked.response.candidates[1].text, "生因");
         assert_eq!(reranked.response.candidates[1].label, "2");
         assert_eq!(reranked.orig_indices, vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn rerank_blocks_emojis_and_shorter_partial_candidates() {
+        // 整句 8 字候选绝不被 2 字局部词或 emoji 顶掉。
+        let full_sentence = sample_response(
+            "ganjuexiaoguobushihenhao",
+            &["感觉效果不是很好", "感觉", "肝厥", "柑橘", "🍊"],
+            CandidateSource::Normal,
+        );
+        assert!(eligible_rerank_indices(&full_sentence).is_empty());
+        assert!(apply_rerank_scores(&full_sentence, &[-20.0, -4.0, -6.0, -5.0, -2.0]).is_none());
+
+        // 同长度 2 字候选中剔除 emoji，仅在真实汉字词间比较。
+        let two_char = sample_response(
+            "ganjue",
+            &["感觉", "肝厥", "柑橘", "🍊", "甘菊"],
+            CandidateSource::Normal,
+        );
+        assert_eq!(eligible_rerank_indices(&two_char), vec![0, 1, 2, 4]);
+        // 即使给 emoji 人为高分也绝不提升。
+        assert!(apply_rerank_scores(&two_char, &[-8.0, -20.0, -14.0, -1.0, -19.0]).is_none());
     }
 
     #[test]
