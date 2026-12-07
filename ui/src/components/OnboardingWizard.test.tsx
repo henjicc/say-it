@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hardwareQuery } from "@/features/models/localModelNeeds";
 import { resolveDataDirPreview } from "@/features/onboarding/setup";
 import { setQueryData } from "@/hooks/useCachedQuery";
+import { DEFAULT_IME_SETTINGS, useImeStore } from "@/store/useImeStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
 import { OnboardingWizard } from "./OnboardingWizard";
 
@@ -68,7 +69,12 @@ vi.mock("@/lib/tauri", () => ({
     getDataRootStatus: "get_data_root_status",
     migrateDataRoot: "migrate_data_root",
     restartApp: "restart_app",
+    getImeStatus: "get_ime_status",
+    enableIme: "enable_ime",
+    disableIme: "disable_ime",
+    updateImeSettings: "update_ime_settings",
   },
+  IME_STATUS_CHANGED_EVENT: "ime-status-changed",
   EVT: { modelPackProgress: "model-pack-progress" },
   cmd: (...args: unknown[]) => invoke(...args),
   cmdSilent: vi.fn(),
@@ -137,6 +143,7 @@ describe("OnboardingWizard", () => {
   afterEach(cleanup);
   beforeEach(() => {
     platform.isMacOS = false;
+    useImeStore.setState({ status: null, loading: false, busyAction: null, actionError: null });
     setQueryData(hardwareQuery, undefined as never);
     setQueryData(dataRootQuery, undefined as never);
     bailian = makeProfile("bailian", "sdk:bailian", "阿里云百炼");
@@ -166,6 +173,23 @@ describe("OnboardingWizard", () => {
       }
       if (name === "detect_hardware") {
         return { gpuName: null, gpuMemoryMb: 0, memoryMb: 16384, unifiedMemory: false };
+      }
+      if (name === "get_ime_status") {
+        return {
+          supported: true,
+          enabled: false,
+          registered: false,
+          ipcRunning: false,
+          pipeName: null,
+          phase: "disabled",
+          activeSessions: 0,
+          focusedApp: null,
+          asciiMode: false,
+          protectedField: false,
+          downloadProgress: null,
+          lastError: null,
+          settings: { ...DEFAULT_IME_SETTINGS },
+        };
       }
       return undefined;
     });
@@ -574,6 +598,79 @@ describe("OnboardingWizard", () => {
     expect(setPressHoldMode).toHaveBeenCalledWith(true);
 
     fireEvent.click(screen.getByRole("button", { name: "开始使用" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("complete_onboarding"));
+    expect(invoke).not.toHaveBeenCalledWith("enable_ime");
+    expect(invoke).not.toHaveBeenCalledWith("enable_ime", undefined);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("offers opt-in IME card on final step and never blocks onboarding when UAC is cancelled", async () => {
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "detect_hardware") return { gpuName: null, gpuMemoryMb: 0, memoryMb: 16384, unifiedMemory: false };
+      if (name === "list_provider_plugins") {
+        return {
+          apiVersion: 5,
+          errors: [],
+          plugins: ["official.sherpa-funasr-nano-ctc", "official.sherpa-ct-punct-zh-en"]
+            .map((id) => ({ id, modelPack: { state: "ready" } })),
+        };
+      }
+      if (name === "list_official_model_packs") return [];
+      if (name === "get_data_root_status") {
+        return {
+          activeRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          configuredRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          defaultRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          isCustom: false,
+          restartRequired: false,
+        };
+      }
+      if (name === "get_ime_status") {
+        return {
+          supported: true,
+          enabled: false,
+          registered: false,
+          ipcRunning: false,
+          pipeName: null,
+          phase: "disabled",
+          activeSessions: 0,
+          focusedApp: null,
+          asciiMode: false,
+          protectedField: false,
+          downloadProgress: null,
+          lastError: null,
+          settings: { ...DEFAULT_IME_SETTINGS },
+        };
+      }
+      if (name === "enable_ime") {
+        throw new Error("用户取消了管理员授权 1223");
+      }
+      return undefined;
+    });
+
+    const onClose = vi.fn();
+    render(<OnboardingWizard open required onClose={onClose} />);
+    next();
+    next();
+    fireEvent.click(screen.getByRole("radio", { name: /离线模式/ }));
+    next();
+    await screen.findByText("全部就绪");
+    next();
+    expect(await screen.findByText("偏好与隐私")).toBeTruthy();
+    next();
+
+    expect(await screen.findByText("想顺便试试说吧输入法？")).toBeTruthy();
+    const enableBtn = screen.getByRole("button", { name: "立即启用" }) as HTMLButtonElement;
+    await waitFor(() => expect(enableBtn.disabled).toBe(false));
+    fireEvent.click(enableBtn);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/已取消系统管理员授权/);
+    expect(screen.getByRole("button", { name: "稍后再说" })).toBeTruthy();
+
+    // UAC 取消后仍可直接点击「开始使用」顺利完成引导，绝不阻塞
+    const finishBtn = screen.getByRole("button", { name: "开始使用" }) as HTMLButtonElement;
+    expect(finishBtn.disabled).toBe(false);
+    fireEvent.click(finishBtn);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("complete_onboarding"));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });

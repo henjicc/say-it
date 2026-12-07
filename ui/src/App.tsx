@@ -35,6 +35,7 @@ import { PluginDropInstaller } from "@/components/PluginDropInstaller";
 import { ShortcutConflictDialog } from "@/features/hotkeys/ShortcutConflictDialog";
 import { OnboardingWizard } from "@/components/OnboardingWizard";
 import { isMacOS } from "@/lib/platform";
+import { retainImeEventSubscription, useImeStore } from "@/store/useImeStore";
 import { subscribeUpdaterEvents, useUpdaterStore } from "@/store/useUpdaterStore";
 
 const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
@@ -207,8 +208,11 @@ export default function App() {
     register(on<Partial<DictPrefs>>(EVT.dictationPrefsChangedExternally, applyExternalDictPrefs));
     register(subscribeUpdaterEvents());
     void useUpdaterStore.getState().refresh();
+    const releaseIme = retainImeEventSubscription();
+    void useImeStore.getState().refresh({ silent: true });
     return () => {
       active = false;
+      releaseIme();
       unlisteners.forEach((unlisten) => unlisten());
     };
   }, [setView]);

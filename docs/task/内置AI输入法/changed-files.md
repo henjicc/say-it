@@ -91,3 +91,34 @@
 - `src-tauri/src/ime/mod.rs`：注册第三阶段 5 个新模块，在 `ImeRuntime` 托管屏幕上下文与 AI 调度器，`KeyActivity`/`CorrectionRequested` 强制校验黑名单应用并随输入法启停、设置更新与迁移重置同步加载/清理
 - `src-tauri/crates/overlay-core/src/ime_candidate.rs`、`src-tauri/src/desktop/native_candidate.rs`：使 `ImeCandidateViewModel::is_empty()` 与 `sync_candidate_bar` 支持无 `preedit` 时的独立 `AiHintState`（灰字 Tab 续写与非拼音态纠错建议）渲染与布局
 - `docs/task/内置AI输入法/` 下总览、进度、决策、交接、变更清单、测试报告及 `3.1`～`3.3` 任务文件
+
+
+---
+
+# 第四阶段变更文件清单
+
+## 一、第四阶段新增文件（`say-it`，待主控验收提交）
+
+- `ui/src/store/useImeStore.ts`：输入法状态与进度事件 Zustand Store（对接 `get_ime_status`、`enable_ime`、`disable_ime`、`update_ime_settings` 与 `ime-status-changed`，引用计数订阅失败自动重试、单调版本号防乱序回写、静默刷新保错、启停双方向 UAC 取消友好文案及与 Rust `ImeSettings::default()` 对齐的默认值）
+- `ui/src/views/ime/ImeSettingsPanel.tsx`：遵循 `DESIGN.md` 的默认关闭输入法设置主面板（总开关与进度/UAC 反馈无空行高占位、全拼及 7 种双拼方案、模糊音、Shift 中英切换、每页候选词数、屏幕动态热词/候选语义重排/Tab 灰字续写/Ctrl+Enter 错拼纠错、GPU 驻留说明、重新部署与反作弊游戏限制提示、非 Windows 优雅提示）
+- `ui/src/views/ime/ImeSettingsPanel.test.tsx`：输入法设置面板与 Store Vitest + RTL 单元测试（6 项，含关闭取消 UAC 不被 `ready` 冲掉与异步乱序 `refresh()` 回归）
+- `scripts/fetch-ime-assets.mjs`：`ime-packs/windows-ime.json` 清单结构/SHA256/40 位 Commit/安全单段 `filename` 与 `version`/目标子树越界校验及许可溯源核验（统一 `sourceRepo || upstreamRepo`），流式下载支持 `AbortController` 超时与字节上限 `Transform` 即时中止并清理 `.part`
+- `scripts/fetch-ime-assets.test.mjs`：清单与许可校验、路径穿越/超限流/超时截断与缓存复用单测（4 项）
+- `docs/experience/Windows-TSF输入法AppContainer沙盒权限与NamedPipe防抢注.md`：Windows TSF 沙盒权限、SDDL 防抢注与占用 DLL 延迟清理脱敏经验
+- `docs/experience/llama-cpp-backend-sampler重复绑定触发GGML_ASSERT与懒切换方案.md`：`sayit-llm` `sampler_attached` 懒切换防崩溃与只读屏幕前缀检查点脱敏经验
+
+## 二、第四阶段修改文件（`say-it`，待主控验收提交）
+
+- `ui/src/lib/tauri.ts`：`ImePhase` 补齐 `"deploying"`
+- `ui/src/store/useUiStore.ts`：`DictationNodeKey` 增加 `"ime"`
+- `ui/src/App.tsx`、`ui/src/App.test.tsx`：挂载 `retainImeEventSubscription()` 与启动状态同步并补齐对应单测 mock
+- `ui/src/views/dictation/DictationPage.tsx`：专业模式「输入」中栏接入「输入法」节点
+- `ui/src/views/simple/SimpleSettings.tsx`：简单模式「设置 → 通用与外观」挂载 `ImeSettingsPanel`
+- `ui/src/features/settings/SettingsSearch.tsx`：设置搜索登记「说吧输入法」条目
+- `ui/src/components/onboarding/TriggerStep.tsx`：新手引导最后一步嵌入默认关闭的可选输入法体验卡（仅 Windows，不阻塞完成引导）
+- `ui/src/components/OnboardingWizard.test.tsx`：补充完成引导零触发输入法断言及 UAC 取消不阻塞引导回归用例
+- `src-tauri/resources/licenses/WEASEL_AND_IME_NOTICES.txt`：补齐 `sayit-weasel`、`rime/weasel`、`librime`、`rime-ice` 精确版本、Commit 与 Release 溯源链接
+- `package.json`：`test:scripts` 纳入 `scripts/fetch-ime-assets.test.mjs`，新增 `verify:ime` 命令
+- `scripts/verify-release-version.mjs`：发版校验同步执行 `verifyImeManifestAndLicenses`
+- `.github/workflows/ci.yml`：CI `verify` job 补充 `npm run test:scripts` 与 `npm run verify:ime`
+- `docs/task/内置AI输入法/` 下总览、进度、决策、交接、变更清单、测试报告及 `4.1`、`4.2` 任务文件

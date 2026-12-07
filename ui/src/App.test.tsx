@@ -12,8 +12,15 @@ const { invoke, initializeSettings, state } = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/tauri", () => ({
-  CMD: { getSetupStatus: "get_setup_status", getSessionStatus: "get_session_status", mainWindowReady: "main_window_ready", takePendingMainView: "take_pending_main_view" },
+  CMD: {
+    getSetupStatus: "get_setup_status",
+    getSessionStatus: "get_session_status",
+    mainWindowReady: "main_window_ready",
+    takePendingMainView: "take_pending_main_view",
+    getImeStatus: "get_ime_status",
+  },
   EVT: { openMainView: "open-main-view", dictationPrefsChangedExternally: "dictation-prefs-changed-externally" },
+  IME_STATUS_CHANGED_EVENT: "ime-status-changed",
   cmd: invoke,
   on: vi.fn().mockResolvedValue(() => {}),
 }));

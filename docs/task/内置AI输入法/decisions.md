@@ -98,3 +98,13 @@
   2. `Ctrl+Enter` 纠错严格限定在组合态（`composing && !preedit.is_empty()`），非组合态 100% 放行；续写采纳严格校验无 Shift/Ctrl/Alt/Super 修饰键，100% 放行 `Shift+Tab`；
   3. 三个 AI 调度器保存每个 `session_id` 在途 `AbortHandle`，在 `bump_generation`/`clear_session` 时立即 `abort()` 触发 `Withdraw::drop` 发送 `cancel`；`PriorityArbiter` 在持有 `active_ime` 锁内同步复查 `active_dictation` 彻底消除竞态；
   4. `screen_context.rs` 合并用户黑名单与 `BUILTIN_SENSITIVE_APPS` 传入底层探针，复验探针返回的 `process_name`/`app_name`，并以 `commit_lock` + 过期 `gen`/焦点/受保护/黑名单复核兜底；`ime/mod.rs` 在 `KeyActivity` 与 `CorrectionRequested` 前同步校验黑名单。
+
+## 决策 401：前端双模式设置整合、引导非阻塞可选入口与发版许可溯源门禁
+
+- **日期**：2026-12-07
+- **背景**：需要让默认关闭的输入法在专业模式、简单模式与新手引导中均可顺畅触达且不打扰纯语音用户；同时必须防止后续升级 TSF / `librime` / 词库版本时清单与发版内置许可文件脱节。
+- **决定**：
+  1. `useImeStore.ts` 采用引用计数式 `IME_STATUS_CHANGED_EVENT` 订阅与失败刷新保留错误语义（`refresh({ preserveError: true })`），避免开启/保存失败后状态回拉擦除用户可见报错；
+  2. `ImeSettingsPanel.tsx` 复用 `DESIGN.md` 纯留白无线 `Group`/`Row`/`Reveal` 结构，零暴露 Rime 术语；挂载于专业模式「输入 → 输入法」、简单模式「设置 → 通用与外观」与设置搜索索引；
+  3. 引导最后一步（`TriggerStep.tsx`）仅在 Windows 渲染默认关闭的可选输入法体验卡，点击「立即启用」内联展示下载进度与 UAC 说明，取消/失败可一键退回且绝不阻塞「开始使用」；
+  4. 新增 `scripts/fetch-ime-assets.mjs` 并在 `scripts/verify-release-version.mjs` 与 `.github/workflows/ci.yml` 强制执行 `--verify-manifest` 离线校验，把 `ime-packs/windows-ime.json` 的 40 位 Commit / SHA256 与 `LICENSE` / `GPL-3.0.txt` / `LIBRIME_BSD-3-Clause.txt` / `WEASEL_AND_IME_NOTICES.txt` 双向绑定，资产拉取缓存限定落盘 `.local/ime-assets/`。

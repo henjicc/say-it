@@ -1,12 +1,15 @@
 Weasel (Rime for Windows) & SayIt IME Shell
-Upstream: https://github.com/rime/weasel
-Modified TSF Shell Source: https://github.com/henjicc/sayit-weasel
+Upstream: https://github.com/rime/weasel (commit 78ca35b4d2bacd8066ac4379b8ba5b2182b5ada7)
+Modified TSF Shell Source: https://github.com/henjicc/sayit-weasel (v0.1.1, commit b2d8cd9c134af6fd03231bcf11eaa942d651e5bb)
+Release: https://github.com/henjicc/sayit-weasel/releases/tag/v0.1.1
 Licensed under the GNU General Public License v3.0 (GPL-3.0). See GPL-3.0.txt.
 
 librime (Rime Input Method Engine)
-Upstream: https://github.com/rime/librime
+Upstream: https://github.com/rime/librime (v1.18.0, commit 1c0a468e7fff2b2763400abe1e892ed66d08b00e)
+Release: https://github.com/rime/librime/releases/tag/1.18.0
 Licensed under the BSD 3-Clause License. See LIBRIME_BSD-3-Clause.txt.
 
 rime-ice (雾凇拼音词库)
-Upstream: https://github.com/iDvel/rime-ice
+Upstream: https://github.com/iDvel/rime-ice (2026.06.30, commit 6810e8916d160498620a16fef2135956fecbd485)
+Release: https://github.com/iDvel/rime-ice/releases/tag/2026.06.30
 Licensed under the GNU General Public License v3.0 (GPL-3.0). See GPL-3.0.txt.

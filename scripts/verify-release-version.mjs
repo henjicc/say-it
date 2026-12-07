@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { verifyImeManifestAndLicenses } from "./fetch-ime-assets.mjs";
 import { extractReleaseNotes } from "./release-notes.mjs";
 
 /**
@@ -61,7 +62,8 @@ function main() {
     },
     changelog,
   );
-  process.stdout.write(`版本与更新日志校验通过：${version}\n`);
+  verifyImeManifestAndLicenses(root);
+  process.stdout.write(`版本、更新日志与 IME 清单/许可校验通过：${version}\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -1,31 +1,22 @@
-# 阶段交接说明（第三阶段 -> 第四阶段）
+# 最终阶段交接说明（第四阶段收口 -> 主控审查与真机验收）
 
-## 第三阶段已完成交付
+## 第四阶段已完成交付
 
-第三阶段（`3.1` 屏幕上下文热词提取与零延迟动态注入、`3.2` `sayit-llm` 低延迟候选打分重排与前缀缓存复用、`3.3` 屏幕感知续写与触发式错拼音整句纠错）代码实现、sidecar 编译与自动化验证已全部完成。
+第四阶段（`4.1` 前端输入法设置页、引导可选入口与状态联动、`4.2` Windows 兼容性回归验收与发版构建接入）已全部完成，至此「内置 AI 输入法」全部 4 个阶段 / 11 个任务编码与自动化验证均已闭环。
 
-- **3.1 屏幕上下文热词提取与动态注入**：
-  - 新增 `src-tauri/src/ime/hotword_extractor.rs` 与 `src-tauri/src/ime/screen_context.rs`，并从 `active_app_context/mod.rs` 导出轻量 `capture_for_ime_context`（固定本地 OCR，绝不调用收费云端 OCR）。
-  - 仅在 `ImeSettings.enabled` 且存在活跃非受保护会话时事件驱动运行：窗口切换 UIA 优先，UIA 文字不足时防抖 800ms + 5s 节流本地 OCR 补全；命中密码框、只读框、用户黑名单或内置密码管理器名单时立即清空屏幕摘要与会话热词。
-  - 支持从 `rime-ice` 共享目录加载 `8105.dict.yaml` 补全单字拼音映射，融合 `customization.rs` 全局热词与 `learning.rs` 已确认 `active` 规则，经 2 窗口 180s 衰减队列零延迟注入 `RimeEngine`。
-- **3.2 `sayit-llm` 候选打分重排与前缀快照复用**：
-  - 扩展 `src-tauri/llm-engine/src/{main.rs,engine.rs}` 新增 `warm_prefix`、`score` 命令及 `run` 的 `stop`/`prefixKey` 参数，使用独立 `ime_prefix_checkpoint` 槽位与 RAII `SamplerSuspendGuard` 计算平均 token logprob，`npm run llm-engine:build` 编译通过。
-  - 扩展 `src-tauri/src/providers/local_llm.rs` 实现 `PriorityArbiter`（语音正式整理 > 边说边整理 > 主动纠错 > 续写 > 自动重排 > 前缀预热）及非冷加载门控（自动重排/预热/续写仅在 GPU/Apple Silicon 就绪驻留时运行）。
-  - 新增 `src-tauri/src/ime/ai_rerank.rs`（防抖、80ms 硬超时、击键版本取消、0.65 logprob 差值阈值防跳动、首项屏幕热词礼让），经 `SessionManager` 覆盖层保证选词与候选条展示完全一致。
-- **3.3 屏幕感知续写与触发式错拼音整句纠错**：
-  - 新增 `src-tauri/src/ime/ai_completion.rs`（组合拼音为空 + 刚上屏前文 ≥ 3 字 + 停顿 300ms + 非代码编辑器 + GPU 就绪时生成 ≤ 20 token 灰字续写；按 `Tab` 原生 Commit，无续写可见时 100% 放行 `Tab`，任意他键或 `Esc` 静默取消）。
-  - 新增 `src-tauri/src/ime/ai_correction.rs`（`Ctrl+Enter` 触发错拼音/同音专词整句纠错，立即展示 `CorrectionPending` 不阻塞按键 IPC，就绪后注入首位候选并展示 `CorrectionReady`）。
-  - 同步微调 `overlay-core/src/ime_candidate.rs` 与 `desktop/native_candidate.rs`，支持纯 `AiHintState` 态（无 `preedit` 时）独立渲染灰字续写与纠错提示条。
+- **4.1 前端设置页与引导可选入口**：
+  - `ui/src/store/useImeStore.ts`：完整对接 `get_ime_status`、`enable_ime`、`disable_ime`、`update_ime_settings` 与 `ime-status-changed`（无需改动后端契约）；引用计数订阅事件，UAC 取消错误友好转换且刷新不擦除当前报错。
+  - `ui/src/views/ime/ImeSettingsPanel.tsx`：遵循 `DESIGN.md` 纯留白无线 `Group`/`Row`/`Reveal` 体系，默认关闭清爽零干扰，开启后平滑展开「输入方案」「屏幕与 AI 增强」「状态与维护」，非 Windows 优雅提示；同时挂载在专业模式「输入 → 输入法」、简单模式「设置 → 通用与外观」与设置搜索索引。
+  - `ui/src/components/onboarding/TriggerStep.tsx`：最后一步嵌入仅 Windows 展示、默认关闭的可选输入法体验卡，点击「立即启用」内联展示下载进度与 UAC 授权说明，取消或失败可退回且绝不阻塞完成引导。
+  - Vitest + RTL 覆盖 `ImeSettingsPanel.test.tsx`（4 项）与 `OnboardingWizard.test.tsx`（11 项）。
+- **4.2 发版构建校验、许可溯源与经验沉淀**：
+  - `scripts/fetch-ime-assets.mjs` & `scripts/fetch-ime-assets.test.mjs`：校验 `ime-packs/windows-ime.json` 结构/SHA256/40 位 Commit 与 `LICENSE` / `GPL-3.0.txt` / `LIBRIME_BSD-3-Clause.txt` / `WEASEL_AND_IME_NOTICES.txt` 双向绑定，支持 `--verify-manifest` 离线校验与按需安全缓存拉取至 `.local/ime-assets/`。
+  - 已接入 `package.json`（`test:scripts`、`verify:ime`）、`scripts/verify-release-version.mjs` 与 `.github/workflows/ci.yml`。
+  - 已沉淀两篇脱敏工程经验至 `docs/experience/`：《Windows TSF 输入法 AppContainer 沙盒权限与 Named Pipe 防抢注》与《llama.cpp backend sampler 重复绑定触发 GGML_ASSERT 与懒切换方案》。
+  - 已在 `docs/task/内置AI输入法/test-report.md` 汇总完整的 Windows 真机全场景兼容性总验收清单。
 
-## 供第四阶段直接对接的配置与契约
+## 后续收口注意事项
 
-1. **输入法开关与细分项（已全部持久化并接入后端实时生效）**：
-   - `ImeSettings` 现有全部字段（`enabled`、`schemaId`、`shuangpinScheme`、`fuzzyPinyin`、`shiftToggleEn`、`pageSize`、`screenHotwordsEnabled`、`aiRerankEnabled`、`aiCompletionEnabled`、`aiCorrectionEnabled`）均已在 `ime/mod.rs`、`session.rs`、`screen_context.rs`、`ai_rerank.rs`、`ai_completion.rs`、`ai_correction.rs` 中实际生效；
-   - 第四阶段 `4.1` 只需在前端设置页与引导页绑定已有 `get_ime_status` / `enable_ime` / `disable_ime` / `update_ime_settings` 命令与 `ime-status-changed` 事件即可，无需改动后端契约。
-2. **本地模型驻留提示**：
-   - 前端设置页在展示「AI 候选重排 / Tab 句末续写 / Ctrl+Enter 错拼纠错」开关时，建议提示用户：自动重排与续写仅在本地润色模型已启用 GPU 常驻（或驻留期内）时自动生效，不会在后台偷占显存。
-
-## 下一阶段注意事项
-
-1. **主控审查与提交**：本阶段改动涉及 `src-tauri/src/providers/local_llm.rs` 与 `src-tauri/llm-engine/`，请主控复核 diff 后统一提交推送；注意 `npm run llm-engine:build` 已更新 `src-tauri/binaries/sayit-llm-*.exe`（已 gitignore，不入库）。
-2. **真机与真实 GGUF 权重实测**：因自动化测试不加载外部 GGUF 权重文件且不模拟跨窗口键鼠操作，30/50 条真实 GGUF 重排/续写/纠错延迟与精度实测、以及多应用真机打字手感验收已沉淀至 [test-report.md](test-report.md)，建议与第四阶段 `4.2` 真机总回归一并完成。
+1. **主控提交前高风险审查**：本阶段修改涉及 `.github/workflows/ci.yml`、`scripts/verify-release-version.mjs` 与发版许可溯源校验，命中 `AGENTS.md` 发版类高风险必审范围，请主控按规范复核 diff 并审查后统一执行 `git commit` 与 `git push`（本 sub agent 未执行任何提交或推送）。
+2. **Windows 真机手动总验收**：请按 [test-report.md](test-report.md) 第二节清单在 Windows 真机完成 UAC 提权、主流宿主软件打字、多屏混合 DPI、原版小狼毫共存、主进程强杀英文直通、语音流式上屏剪贴板保护、真实 GGUF 精度/延迟及 NSIS 完整生命周期实测。
+3. **后续规划（独立专题）**：macOS 端 `Squirrel`（IMK）与 `overlay-macos` 候选条适配按方案留待后续专题立项，Rust `ime` 模块与前端平台降级界面均已预留干净边界。

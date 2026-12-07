@@ -54,6 +54,8 @@ jobs:
         run: node scripts/build-macos-speech.mjs --require-sdk-26
       - run: npm run typecheck
       - run: npm run test:ui
+      - run: npm run test:scripts
+      - run: npm run verify:ime
       - run: npm run ui:build
       - run: npm run test:rust
       - name: Build and test Windows context probe

@@ -585,6 +585,7 @@ export type ImePhase =
   | "disabled"
   | "downloading"
   | "registering"
+  | "deploying"
   | "unregistering"
   | "unregistered"
   | "ready"
