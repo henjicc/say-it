@@ -42,6 +42,11 @@ pub(crate) struct ImePackManifest {
 
 pub(crate) const GRAMMAR_MODEL_LANGUAGE: &str = "wanxiang-lts-zh-hans";
 pub(crate) const GRAMMAR_MODEL_FILENAME: &str = "wanxiang-lts-zh-hans.gram";
+/// 优先加载的专属轻量输入法模型文件名（顺序代表优先级）。
+const PREFERRED_DEDICATED_IME_MODELS: &[&str] = &[
+    "SayIt-IME-v1.1-0.6B-Q5_K_M.gguf",
+    "SayIt-IME-v1.1-0.6B-Q4_K_M.gguf",
+];
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +88,7 @@ pub(crate) struct ImeDirs {
     pub(crate) shared_dir: PathBuf,
     pub(crate) user_dir: PathBuf,
     pub(crate) log_dir: PathBuf,
+    pub(crate) models_dir: PathBuf,
     pub(crate) rime_dll_path: PathBuf,
 }
 
@@ -97,6 +103,7 @@ pub(crate) fn ime_dirs(data_root: &Path, librime_version: &str) -> ImeDirs {
     let shared_dir = root.join("shared");
     let user_dir = root.join("user");
     let log_dir = root.join("logs");
+    let models_dir = root.join("models");
     let rime_dll_path = runtime_dir.join("rime.dll");
     ImeDirs {
         root,
@@ -104,8 +111,39 @@ pub(crate) fn ime_dirs(data_root: &Path, librime_version: &str) -> ImeDirs {
         shared_dir,
         user_dir,
         log_dir,
+        models_dir,
         rime_dll_path,
     }
+}
+
+/// 在 `<data_root>/ime/models/` 中查找已部署的专属轻量输入法 GGUF 模型。
+pub(crate) fn find_dedicated_ime_model(models_dir: &Path) -> Option<PathBuf> {
+    if !models_dir.is_dir() {
+        return None;
+    }
+    for name in PREFERRED_DEDICATED_IME_MODELS {
+        let candidate = models_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let mut others: Vec<PathBuf> = fs::read_dir(models_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with("sayit-ime-"))
+        })
+        .collect();
+    others.sort();
+    others.pop()
 }
 
 pub(crate) fn default_ime_dirs(data_root: &Path) -> Result<ImeDirs, String> {
@@ -859,6 +897,27 @@ mod tests {
         extract_dictionary_zip(&zip_path, &shared, "2026.06.30").unwrap();
         assert!(is_dictionary_extracted(&shared, "2026.06.30"));
         assert!(!is_dictionary_extracted(&shared, "other-version"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_dedicated_ime_model_prefers_v11_q5_and_falls_back_to_latest_sayit_ime_gguf() {
+        let dir = std::env::temp_dir().join(format!("sayit-ime-models-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(find_dedicated_ime_model(&dir), None);
+
+        let fallback = dir.join("SayIt-IME-v1.0-0.6B-Q4_K_M.gguf");
+        fs::write(&fallback, b"stub").unwrap();
+        assert_eq!(find_dedicated_ime_model(&dir), Some(fallback));
+
+        let q4 = dir.join("SayIt-IME-v1.1-0.6B-Q4_K_M.gguf");
+        fs::write(&q4, b"stub").unwrap();
+        assert_eq!(find_dedicated_ime_model(&dir), Some(q4));
+
+        let q5 = dir.join("SayIt-IME-v1.1-0.6B-Q5_K_M.gguf");
+        fs::write(&q5, b"stub").unwrap();
+        assert_eq!(find_dedicated_ime_model(&dir), Some(q5));
 
         let _ = fs::remove_dir_all(&dir);
     }

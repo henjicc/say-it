@@ -57,6 +57,7 @@ pub(crate) struct ImeStatusSnapshot {
     pub(crate) protected_field: bool,
     pub(crate) download_progress: Option<ImeDownloadProgress>,
     pub(crate) last_error: Option<String>,
+    pub(crate) dedicated_model: Option<String>,
     pub(crate) settings: ImeSettings,
 }
 
@@ -310,6 +311,7 @@ pub(crate) fn suspend_for_migration(app: &tauri::AppHandle) -> bool {
         state.ime_runtime.sessions.set_enabled(false);
     }
     release_engine_on_runtime(&state.ime_runtime);
+    crate::providers::local_llm::release_ime_model();
     if was_active {
         state.ime_runtime.set_phase("disabled");
     }
@@ -351,6 +353,7 @@ pub(crate) fn restore_after_failed_migration(app: &tauri::AppHandle, was_active:
                 } else {
                     state.ime_runtime.set_phase("ready");
                     state.ime_runtime.set_error(None);
+                    sync_dedicated_ime_model(app, &settings);
                 }
             }
             Ok(false) => {
@@ -397,6 +400,39 @@ fn take_existing_rime_engine(runtime: &ImeRuntime) -> Option<Arc<RimeEngine>> {
         .lock()
         .ok()
         .and_then(|mut guard| guard.take())
+}
+
+#[cfg(windows)]
+fn sync_dedicated_ime_model(app: &tauri::AppHandle, settings: &ImeSettings) {
+    let should_run =
+        settings.enabled && (settings.ai_rerank_enabled || settings.ai_correction_enabled);
+    if !should_run {
+        tauri::async_runtime::spawn_blocking(crate::providers::local_llm::release_ime_model);
+        return;
+    }
+    let model_path = crate::application::data_root::data_root(app)
+        .ok()
+        .and_then(|root| dictionary::default_ime_dirs(&root).ok())
+        .and_then(|dirs| dictionary::find_dedicated_ime_model(&dirs.models_dir));
+    let Some(model_path) = model_path else {
+        return;
+    };
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        match crate::providers::local_llm::ensure_ime_model_loaded(model_path).await {
+            Ok(_) => {
+                let state = app_handle.state::<RuntimeState>();
+                emit_status(&app_handle, &state);
+            }
+            Err(err) => {
+                crate::application::diagnostics::event(
+                    "warn",
+                    "imeLlm.loadFailed",
+                    serde_json::json!({ "error": err }),
+                );
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -509,6 +545,8 @@ fn build_status_snapshot_with_registered(
             protected_field: focused.as_ref().is_some_and(|s| s.is_protected()),
             download_progress,
             last_error,
+            dedicated_model: crate::providers::local_llm::active_ime_model_name()
+                .map(|(name, _)| name),
             settings,
         }
     }
@@ -564,6 +602,7 @@ pub(crate) fn initialize_if_enabled(app: &tauri::AppHandle) {
             state.ime_runtime.set_error(Some(err));
         } else {
             state.ime_runtime.set_phase("ready");
+            sync_dedicated_ime_model(app, &settings);
         }
     }
 }
@@ -777,6 +816,9 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
 
         state.ime_runtime.set_phase("ready");
         state.ime_runtime.set_error(None);
+        if let Ok(guard) = state.ime.lock() {
+            sync_dedicated_ime_model(app, &guard);
+        }
         let snapshot = build_status_snapshot(&state);
         emit_status(app, &state);
         Ok(snapshot)
@@ -820,6 +862,7 @@ pub(crate) async fn disable_ime(
         }
         stop_ipc_async(&state.ime_runtime).await;
         release_engine_on_runtime(&state.ime_runtime);
+        let _ = tokio::task::spawn_blocking(crate::providers::local_llm::release_ime_model).await;
     }
 
     #[cfg(not(windows))]
@@ -916,6 +959,7 @@ pub(crate) fn update_settings(
         }
         state.ime_runtime.set_phase("ready");
         state.ime_runtime.set_error(None);
+        sync_dedicated_ime_model(app, &merged_settings);
     }
     #[cfg(not(windows))]
     let _ = (keep_enabled, merged_settings);

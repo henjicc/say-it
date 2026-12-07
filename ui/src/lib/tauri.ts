@@ -626,5 +626,6 @@ export interface ImeStatus {
   protectedField: boolean;
   downloadProgress: ImeDownloadProgress | null;
   lastError: string | null;
+  dedicatedModel?: string | null;
   settings: ImeSettings;
 }

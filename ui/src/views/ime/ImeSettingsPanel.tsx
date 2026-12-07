@@ -107,7 +107,6 @@ export function ImeSettingsPanel() {
   const enable = useImeStore((s) => s.enable);
   const disable = useImeStore((s) => s.disable);
   const updateSettings = useImeStore((s) => s.updateSettings);
-  const setGrammarModelEnabled = useImeStore((s) => s.setGrammarModelEnabled);
 
   useEffect(() => {
     const release = retainImeEventSubscription();
@@ -169,13 +168,6 @@ export function ImeSettingsPanel() {
 
   const handleSettingChange = (patch: Partial<ImeSettings>) => {
     void updateSettings(patch);
-  };
-
-  const handleGrammarModelToggle = async (next: boolean) => {
-    const ok = await setGrammarModelEnabled(next);
-    if (ok) {
-      notify(next ? "已启用离线语法语言模型，长句与上下文首选已生效" : "已关闭离线语法语言模型");
-    }
   };
 
   const showDetails = supported && enabled;
@@ -302,18 +294,6 @@ export function ImeSettingsPanel() {
 
           <Group title="屏幕与 AI 增强">
             <Row
-              label="离线语法语言模型（万象 · 364 MB）"
-              hint="在拼音引擎内同步运行（1~2ms，绝不跳动），显著提升长句整句与上下文同音词的首选准确率；首次开启将按需下载并校验离线模型。"
-            >
-              <Switch
-                checked={settings.grammarModelEnabled}
-                disabled={busy}
-                label="离线语法语言模型"
-                onChange={(value) => void handleGrammarModelToggle(value)}
-              />
-            </Row>
-
-            <Row
               label="屏幕动态热词"
               hint="窗口切换时提取当前屏幕中的专有名词、人名与代码标识符，零延迟展示在候选栏第 2~3 位；切到说吧输入法时语音听写同步走原生流式上屏，不覆写剪贴板；密码框与隐私黑名单应用内自动静默。"
             >
@@ -327,8 +307,12 @@ export function ImeSettingsPanel() {
 
             <Row
               label="候选语义重排"
-              hint="输入长拼音短暂停顿时，利用已驻留的本地 GPU 模型结合光标前上文与屏幕内容微调同音候选排序；超时自动跳过，绝不阻塞按键。"
-              message="自动重排仅在本地 GPU 模型已驻留时自动生效，不会在后台偷占显存。"
+              hint="输入长拼音短暂停顿时，利用本地 GPU 模型结合光标前上文与屏幕内容微调同音候选排序；超时自动跳过，绝不阻塞按键。"
+              message={
+                status?.dedicatedModel
+                  ? `已启用独立轻量输入法模型（${status.dedicatedModel}），无需常驻大润色模型即可毫秒级响应。`
+                  : "自动重排仅在本地 GPU 模型已驻留时自动生效，不会在后台偷占显存。"
+              }
             >
               <Switch
                 checked={settings.aiRerankEnabled}

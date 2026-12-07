@@ -30,6 +30,8 @@ const V12_FORCED_TAIL: &str = "</text><|im_end|>\n<|im_start|>assistant\n<think>
 const V12_TRANSCRIPT_TAIL: &str = "\n</transcript><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
 /// 提示词加输出的 token 上限，够整理两三千字的一段话。
 const CONTEXT_TOKENS: u64 = 8192;
+/// 专属轻量输入法模型（0.6B）的上下文上限：覆写屏幕摘要 + 候选重排/纠错，显存更省。
+const IME_CONTEXT_TOKENS: u64 = 2048;
 /// 一次前向最多验证的草稿 token 数（照抄上一版结果连续全中时才用满，平常 7 个）。每多一个，
 /// 要多留一份循环状态快照（4B 约 50 MB）。Apple 芯片上批量 16 每个 token 比批量 8 便宜约四分之一；
 /// Vulkan 上超过 8 个单次前向明显变贵。实测见 `docs/experience/本地听写整理模型的选型提速与显存实测.md`。
@@ -737,12 +739,15 @@ impl Drop for ImeTaskGuard<'_> {
 
 struct Runtime {
     process: tokio::sync::Mutex<Option<Process>>,
+    /// 输入法专属轻量模型（如 `SayIt-IME-v1.1-0.6B`）独立进程：与听写润色模型互不抢占、无需常驻大模型。
+    ime_process: tokio::sync::Mutex<Option<Process>>,
     memo: Mutex<Option<Memo>>,
     speculation: Mutex<Speculation>,
     next_id: AtomicU64,
     last_used: Mutex<Instant>,
     resident: Mutex<Resident>,
     arbiter: PriorityArbiter,
+    ime_arbiter: PriorityArbiter,
 }
 
 /// 用户要求常驻的模型包：加载着就不因闲置回收。
@@ -756,12 +761,14 @@ fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| Runtime {
         process: tokio::sync::Mutex::new(None),
+        ime_process: tokio::sync::Mutex::new(None),
         memo: Mutex::new(None),
         speculation: Mutex::new(Speculation::default()),
         next_id: AtomicU64::new(1),
         last_used: Mutex::new(Instant::now()),
         resident: Mutex::default(),
         arbiter: PriorityArbiter::default(),
+        ime_arbiter: PriorityArbiter::default(),
     })
 }
 
@@ -841,26 +848,98 @@ fn get_ready_link(require_gpu: bool) -> Option<Link> {
     Some(process.link.clone())
 }
 
+/// 非阻塞获取输入法可用的推理句柄：优先使用已加载的专属轻量输入法进程（不受语音听写抢占），
+/// 未加载时回退到已驻留的听写整理模型进程。返回 `(link, is_dedicated)`。
+fn get_ime_ready_link(require_gpu: bool) -> Option<(Link, bool)> {
+    if let Ok(mut slot) = runtime().ime_process.try_lock() {
+        if let Some(process) = slot.as_mut() {
+            if matches!(process.child.try_wait(), Ok(None)) && (!require_gpu || process.on_gpu) {
+                return Some((process.link.clone(), true));
+            }
+        }
+    }
+    if runtime().arbiter.has_active_dictation() {
+        return None;
+    }
+    get_ready_link(require_gpu).map(|link| (link, false))
+}
+
+fn ime_arbiter_for(is_dedicated: bool) -> &'static PriorityArbiter {
+    if is_dedicated {
+        &runtime().ime_arbiter
+    } else {
+        &runtime().arbiter
+    }
+}
+
+/// 查询当前已加载的专属轻量输入法模型名称与是否运行在 GPU 上（非阻塞）。
+pub(crate) fn active_ime_model_name() -> Option<(String, bool)> {
+    let mut slot = runtime().ime_process.try_lock().ok()?;
+    let process = slot.as_mut()?;
+    if !matches!(process.child.try_wait(), Ok(None)) {
+        return None;
+    }
+    Some((process.plugin_id.clone(), process.on_gpu))
+}
+
+/// 加载并常驻专属轻量输入法模型（独立 `sayit-llm` 子进程，2048 上下文、低显存占用）。
+pub(crate) async fn ensure_ime_model_loaded(model: PathBuf) -> Result<(String, bool), String> {
+    let mut slot = runtime().ime_process.lock().await;
+    let reusable = slot
+        .as_mut()
+        .is_some_and(|process| process.model == model && matches!(process.child.try_wait(), Ok(None)));
+    if !reusable {
+        *slot = None;
+        let model_name = model
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("SayIt-IME")
+            .to_string();
+        *slot = Some(
+            spawn_process(
+                model_name,
+                model,
+                IME_CONTEXT_TOKENS,
+                DRAFT_TOKENS,
+                "imeLlm.loaded",
+            )
+            .await?,
+        );
+    }
+    let process = slot.as_ref().expect("上面刚确保输入法模型进程存在");
+    Ok((process.plugin_id.clone(), process.on_gpu))
+}
+
+/// 同步释放专属轻量输入法模型进程并回收显存。
+pub(crate) fn release_ime_model() {
+    let process = std::thread::scope(|scope| {
+        scope
+            .spawn(|| runtime().ime_process.blocking_lock().take())
+            .join()
+            .ok()
+            .flatten()
+    });
+    terminate_process_sync(process);
+}
+
 /// 供输入法自动增强（重排/续写/前缀预热）判断是否已有 GPU 本地模型就绪驻留。
 pub(crate) fn is_ime_gpu_ready() -> bool {
-    !runtime().arbiter.has_active_dictation() && get_ready_link(true).is_some()
+    get_ime_ready_link(true).is_some()
 }
 
 /// 供输入法主动快捷键纠错判断是否已有本地模型进程就绪驻留（不冷加载）。
 pub(crate) fn is_ime_model_ready() -> bool {
-    !runtime().arbiter.has_active_dictation() && get_ready_link(false).is_some()
+    get_ime_ready_link(false).is_some()
 }
 
 /// 低优先级预热屏幕上下文前缀状态快照（仅 GPU 就绪驻留时执行，不刷新闲置回收时间戳以外的资源占用）。
 pub(crate) async fn warm_ime_prefix(prefix_key: String, prefix: String) -> Result<bool, String> {
-    let Some(link) = get_ready_link(true) else {
+    let Some((link, is_dedicated)) = get_ime_ready_link(true) else {
         return Ok(false);
     };
     let req_id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
     let Some(_guard) =
-        runtime()
-            .arbiter
-            .try_enter_ime(req_id, TaskPriority::ImeWarmPrefix, link.commands.clone())
+        ime_arbiter_for(is_dedicated).try_enter_ime(req_id, TaskPriority::ImeWarmPrefix, link.commands.clone())
     else {
         return Ok(false);
     };
@@ -897,14 +976,12 @@ pub(crate) async fn score_ime_candidates(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let Some(link) = get_ready_link(true) else {
+    let Some((link, is_dedicated)) = get_ime_ready_link(true) else {
         return Ok(None);
     };
     let req_id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
     let Some(_guard) =
-        runtime()
-            .arbiter
-            .try_enter_ime(req_id, TaskPriority::ImeRerank, link.commands.clone())
+        ime_arbiter_for(is_dedicated).try_enter_ime(req_id, TaskPriority::ImeRerank, link.commands.clone())
     else {
         return Ok(None);
     };
@@ -955,14 +1032,12 @@ pub(crate) async fn complete_ime_text(
     stop: Vec<String>,
     timeout: Duration,
 ) -> Result<Option<String>, String> {
-    let Some(link) = get_ready_link(true) else {
+    let Some((link, is_dedicated)) = get_ime_ready_link(true) else {
         return Ok(None);
     };
     let req_id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
     let Some(_guard) =
-        runtime()
-            .arbiter
-            .try_enter_ime(req_id, TaskPriority::ImeCompletion, link.commands.clone())
+        ime_arbiter_for(is_dedicated).try_enter_ime(req_id, TaskPriority::ImeCompletion, link.commands.clone())
     else {
         return Ok(None);
     };
@@ -1007,14 +1082,12 @@ pub(crate) async fn correct_ime_sentence(
     max_tokens: usize,
     timeout: Duration,
 ) -> Result<Option<String>, String> {
-    let Some(link) = get_ready_link(false) else {
+    let Some((link, is_dedicated)) = get_ime_ready_link(false) else {
         return Ok(None);
     };
     let req_id = runtime().next_id.fetch_add(1, Ordering::Relaxed);
     let Some(_guard) =
-        runtime()
-            .arbiter
-            .try_enter_ime(req_id, TaskPriority::ImeCorrection, link.commands.clone())
+        ime_arbiter_for(is_dedicated).try_enter_ime(req_id, TaskPriority::ImeCorrection, link.commands.clone())
     else {
         return Ok(None);
     };
@@ -1051,8 +1124,25 @@ pub(crate) async fn correct_ime_sentence(
 }
 
 async fn spawn(spec: &LocalModelSpec) -> Result<Process, String> {
-    let engine = ENGINE_PATH.get().ok_or("本地整理模型的推理程序未配置")?;
     let model = model_path(spec)?;
+    spawn_process(
+        spec.plugin_id.clone(),
+        model,
+        CONTEXT_TOKENS,
+        DRAFT_TOKENS,
+        "localLlm.loaded",
+    )
+    .await
+}
+
+async fn spawn_process(
+    plugin_id: String,
+    model: PathBuf,
+    context_tokens: u64,
+    draft_tokens: u64,
+    log_event: &'static str,
+) -> Result<Process, String> {
+    let engine = ENGINE_PATH.get().ok_or("本地整理模型的推理程序未配置")?;
     // 推理程序要用 Vulkan 运行库（随显卡驱动安装），缺了它一初始化就会崩溃。
     #[cfg(windows)]
     if !std::env::var_os("SystemRoot")
@@ -1123,20 +1213,20 @@ async fn spawn(spec: &LocalModelSpec) -> Result<Process, String> {
             "model": model.to_string_lossy(),
             "gpu": true,
             "threads": inference_threads(),
-            "contextTokens": CONTEXT_TOKENS,
-            "draftTokens": DRAFT_TOKENS,
+            "contextTokens": context_tokens,
+            "draftTokens": draft_tokens,
         }),
     )
     .await?;
     let on_gpu = loaded["gpu"].as_bool() == Some(true);
     crate::application::diagnostics::event(
         "info",
-        "localLlm.loaded",
-        json!({"pluginId":spec.plugin_id,"loadMs":loaded["loadMs"],"stagesMs":loaded["stagesMs"],"gpu":on_gpu}),
+        log_event,
+        json!({"pluginId":plugin_id,"loadMs":loaded["loadMs"],"stagesMs":loaded["stagesMs"],"gpu":on_gpu}),
     );
     Ok(Process {
         child,
-        plugin_id: spec.plugin_id.clone(),
+        plugin_id,
         model,
         on_gpu,
         link,
@@ -1532,10 +1622,24 @@ pub(crate) fn speculate(spec: LocalModelSpec, input: PolishInput) {
     });
 }
 
+fn terminate_process_sync(process: Option<Process>) {
+    let Some(mut process) = process else {
+        return;
+    };
+    let _ = process.child.start_kill();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while matches!(process.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// 结束推理进程并等它真正退出：它内存映射着模型文件，不退出的话文件删不掉也换不了。
 /// 卸载、停用、重装、重新下载模型包和迁移数据目录之前调用；应用退出时也调用。
 /// 给了 `plugin_id` 时只在加载的正是这个模型包时才动。
 pub(crate) fn release(plugin_id: Option<&str>) {
+    if plugin_id.is_none() {
+        release_ime_model();
+    }
     // 进程锁是异步锁，同步调用方借一个临时线程去等它（正在加载模型时要等加载完）。
     let process = std::thread::scope(|scope| {
         scope
@@ -1550,14 +1654,7 @@ pub(crate) fn release(plugin_id: Option<&str>) {
             .ok()
             .flatten()
     });
-    let Some(mut process) = process else {
-        return;
-    };
-    let _ = process.child.start_kill();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while matches!(process.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    terminate_process_sync(process);
 }
 
 #[cfg(test)]

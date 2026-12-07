@@ -39,6 +39,7 @@ function makeStatus(overrides: Partial<ImeStatus> = {}, settingsOverrides: Parti
     protectedField: false,
     downloadProgress: null,
     lastError: null,
+    dedicatedModel: null,
     settings: { ...DEFAULT_IME_SETTINGS, ...settingsOverrides },
     ...overrides,
   };
@@ -223,8 +224,8 @@ describe("ImeSettingsPanel", () => {
     expect(screen.getByText(/仅在本地 GPU 模型已驻留时自动生效/)).toBeTruthy();
     expect(screen.getByText(/强内核反作弊游戏/)).toBeTruthy();
 
-    // 默认增强项与 Rust ImeSettings::default() 一致，均为 false
-    expect(screen.getByRole("switch", { name: "离线语法语言模型" }).getAttribute("aria-checked")).toBe("false");
+    // 默认增强项与 Rust ImeSettings::default() 一致，均为 false；已隐藏万象与灰字续写入口
+    expect(screen.queryByRole("switch", { name: "离线语法语言模型" })).toBeNull();
     expect(screen.getByRole("switch", { name: "候选语义重排" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.getByRole("switch", { name: "错拼整句纠错（Ctrl + Enter）" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.queryByRole("switch", { name: "停顿灰字续写（Tab 补全）" })).toBeNull();
@@ -279,5 +280,23 @@ describe("ImeSettingsPanel", () => {
     expect(await screen.findByText(/当前平台暂未开放系统级内置输入法/)).toBeTruthy();
     const master = screen.getByRole("switch", { name: "启用说吧输入法" }) as HTMLButtonElement;
     expect(master.disabled).toBe(true);
+  });
+
+  it("displays dedicated 0.6B IME model status when loaded", async () => {
+    invoke.mockResolvedValueOnce(
+      makeStatus(
+        {
+          enabled: true,
+          registered: true,
+          ipcRunning: true,
+          phase: "ready",
+          dedicatedModel: "SayIt-IME-v1.1-0.6B-Q5_K_M",
+        },
+        { enabled: true, aiRerankEnabled: true },
+      ),
+    );
+    render(<ImeSettingsPanel />);
+
+    expect(await screen.findByText(/SayIt-IME-v1\.1-0\.6B-Q5_K_M/)).toBeTruthy();
   });
 });
