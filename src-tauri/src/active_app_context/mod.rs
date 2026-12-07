@@ -885,6 +885,67 @@ pub(crate) fn activate_target(target: ActivationTarget) -> Result<(), String> {
     }
 }
 
+/// 连击点击处的可编辑性判定结果：明确可输入、明确不可输入，或系统无法确定（交由工字光标兜底）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputHitEditability {
+    Editable,
+    NotEditable,
+    Unknown,
+}
+
+pub(crate) fn should_trigger_rapid_click_input(
+    verdict: InputHitEditability,
+    cursor_is_ibeam: bool,
+) -> bool {
+    match verdict {
+        InputHitEditability::Editable => true,
+        InputHitEditability::NotEditable => false,
+        InputHitEditability::Unknown => cursor_is_ibeam,
+    }
+}
+
+/// 判断鼠标快速连击的位置是否处于文字输入区域。
+/// 明确可编辑时放行，明确非输入控件/只读区/密码框拦截，系统无法判断时结合工字光标智能放行。
+pub(crate) fn target_accepts_rapid_click_input(
+    target: Option<ActivationTarget>,
+    position: (i32, i32),
+    cursor_is_ibeam: bool,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(target) = target else {
+            return false;
+        };
+        let verdict = windows::rapid_click_input_verdict(target, position);
+        return should_trigger_rapid_click_input(verdict, cursor_is_ibeam);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let process_id = target.map_or(0, |value| value.process_id);
+        let verdict = macos::rapid_click_input_verdict(process_id, position);
+        let ibeam = matches!(verdict, InputHitEditability::Unknown)
+            && (cursor_is_ibeam || crate::macos_native::cursor_is_ibeam());
+        return should_trigger_rapid_click_input(verdict, ibeam);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (target, position);
+        cursor_is_ibeam
+    }
+}
+
+/// 跨进程控件树检查超时时的快速兜底：直接依据系统工字光标裁决，不阻塞悬浮球唤出。
+pub(crate) fn rapid_click_timeout_fallback(cursor_is_ibeam: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return cursor_is_ibeam || crate::macos_native::cursor_is_ibeam();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cursor_is_ibeam
+    }
+}
+
 /// 焦点能否输入文字：`Some(true)` 能，`Some(false)` 确定不能，`None` 判断不了。
 /// 不暴露无障碍控件的软件（如 Qt 写的微信）焦点永远是整个窗口，只能判为 `None`；
 /// 调用方按误判的代价自己决定把 `None` 当成哪一边。
@@ -1280,5 +1341,15 @@ mod tests {
         assert!(try_acquire_capture(&in_flight).is_none());
         drop(permits);
         assert!(try_acquire_capture(&in_flight).is_some());
+    }
+
+    #[test]
+    fn rapid_click_input_gate_uses_ibeam_only_for_unknown_verdict() {
+        assert!(should_trigger_rapid_click_input(InputHitEditability::Editable, false));
+        assert!(should_trigger_rapid_click_input(InputHitEditability::Editable, true));
+        assert!(!should_trigger_rapid_click_input(InputHitEditability::NotEditable, false));
+        assert!(!should_trigger_rapid_click_input(InputHitEditability::NotEditable, true));
+        assert!(!should_trigger_rapid_click_input(InputHitEditability::Unknown, false));
+        assert!(should_trigger_rapid_click_input(InputHitEditability::Unknown, true));
     }
 }

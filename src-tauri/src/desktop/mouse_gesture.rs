@@ -25,6 +25,7 @@ pub(crate) struct MouseGestureSnapshot {
     pub(crate) sensitivity: u8,
     pub(crate) rapid_click_enabled: bool,
     pub(crate) rapid_click_count: u8,
+    pub(crate) rapid_click_input_only: bool,
     pub(crate) available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
@@ -39,6 +40,13 @@ struct PointerSample {
     left_pressed: bool,
     left_released: bool,
     native_click_count: u8,
+    cursor_is_ibeam: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RapidClickTrigger {
+    position: (i32, i32),
+    cursor_is_ibeam: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,7 +234,7 @@ impl RapidClickRecognizer {
         self.ignore_stale_native_clicks = true;
     }
 
-    fn push(&mut self, sample: PointerSample, required_clicks: u8) -> Option<(i32, i32)> {
+    fn push(&mut self, sample: PointerSample, required_clicks: u8) -> Option<RapidClickTrigger> {
         if self
             .cooldown_until
             .is_some_and(|deadline| sample.at < deadline)
@@ -262,7 +270,11 @@ impl RapidClickRecognizer {
         None
     }
 
-    fn finish_click(&mut self, sample: PointerSample, required_clicks: u8) -> Option<(i32, i32)> {
+    fn finish_click(
+        &mut self,
+        sample: PointerSample,
+        required_clicks: u8,
+    ) -> Option<RapidClickTrigger> {
         let Some(press) = self.press.take() else {
             self.clicks.clear();
             return None;
@@ -276,6 +288,10 @@ impl RapidClickRecognizer {
             return None;
         }
 
+        let trigger = RapidClickTrigger {
+            position: (sample.x.round() as i32, sample.y.round() as i32),
+            cursor_is_ibeam: press.cursor_is_ibeam || sample.cursor_is_ibeam,
+        };
         let required_clicks =
             required_clicks.clamp(MIN_MOUSE_RAPID_CLICK_COUNT, MAX_MOUSE_RAPID_CLICK_COUNT);
         if sample.native_click_count <= 1 {
@@ -284,7 +300,7 @@ impl RapidClickRecognizer {
         if !self.ignore_stale_native_clicks && sample.native_click_count >= required_clicks {
             self.reset();
             self.cooldown_until = Some(sample.at + COOLDOWN);
-            return Some((sample.x.round() as i32, sample.y.round() as i32));
+            return Some(trigger);
         }
 
         if self.clicks.back().is_some_and(|last| {
@@ -305,7 +321,7 @@ impl RapidClickRecognizer {
 
         self.reset();
         self.cooldown_until = Some(sample.at + COOLDOWN);
-        Some((sample.x.round() as i32, sample.y.round() as i32))
+        Some(trigger)
     }
 }
 
@@ -397,6 +413,7 @@ fn send_pointer_sample(
     left_pressed: bool,
     left_released: bool,
     native_click_count: u8,
+    cursor_is_ibeam: bool,
 ) {
     BUTTON_DOWN.store(button_down, Ordering::Release);
     let started = MONITOR_STARTED_AT.get_or_init(Instant::now);
@@ -417,6 +434,7 @@ fn send_pointer_sample(
             left_pressed,
             left_released,
             native_click_count,
+            cursor_is_ibeam,
         }));
     }
 }
@@ -508,7 +526,7 @@ fn run_recognizer(app: tauri::AppHandle, receiver: Receiver<MonitorEvent>) {
             next_health_check = Instant::now() + MONITOR_HEALTH_INTERVAL;
             apply_monitor_health(&app, platform::ensure_enabled());
         }
-        if let Some(position) = sample.and_then(|sample| {
+        if let Some(trigger) = sample.and_then(|sample| {
             settings
                 .rapid_click_enabled
                 .then(|| rapid_clicks.push(sample, settings.rapid_click_count))
@@ -517,8 +535,12 @@ fn run_recognizer(app: tauri::AppHandle, receiver: Receiver<MonitorEvent>) {
             if !crate::desktop::floating_orb::is_cursor_over_floating_orb(&app) {
                 crate::desktop::floating_orb::request_mouse_gesture(
                     app.clone(),
-                    position,
+                    trigger.position,
                     settings.mode,
+                    crate::desktop::floating_orb::MouseGestureTrigger::RapidClick {
+                        input_only: settings.rapid_click_input_only,
+                        cursor_is_ibeam: trigger.cursor_is_ibeam,
+                    },
                 );
             }
             recognizer.reset();
@@ -539,6 +561,7 @@ fn run_recognizer(app: tauri::AppHandle, receiver: Receiver<MonitorEvent>) {
                 app.clone(),
                 position,
                 settings.mode,
+                crate::desktop::floating_orb::MouseGestureTrigger::Shake,
             );
         }
     }
@@ -563,6 +586,7 @@ pub(crate) fn snapshot(state: &RuntimeState) -> Result<MouseGestureSnapshot, Str
         sensitivity: settings.sensitivity,
         rapid_click_enabled: settings.rapid_click_enabled,
         rapid_click_count: settings.rapid_click_count,
+        rapid_click_input_only: settings.rapid_click_input_only,
         available: state
             .mouse_gesture_runtime
             .listening
@@ -649,6 +673,7 @@ pub(crate) fn set_mouse_gesture_settings(
     sensitivity: u8,
     rapid_click_enabled: bool,
     rapid_click_count: u8,
+    rapid_click_input_only: bool,
 ) -> Result<MouseGestureSnapshot, String> {
     let next = MouseGestureSettings {
         enabled,
@@ -656,6 +681,7 @@ pub(crate) fn set_mouse_gesture_settings(
         sensitivity: sensitivity.min(100),
         rapid_click_enabled,
         rapid_click_count,
+        rapid_click_input_only,
     }
     .normalized();
     set_monitor_enabled(&app, next.monitoring_enabled())?;
@@ -691,7 +717,7 @@ mod platform {
     use std::ffi::c_void;
     use std::sync::Mutex;
 
-    type Callback = fn(f64, f64, bool, bool, bool, u8);
+    type Callback = fn(f64, f64, bool, bool, bool, u8, bool);
     static CALLBACK: OnceLock<Callback> = OnceLock::new();
     static HANDLE: Mutex<Option<usize>> = Mutex::new(None);
 
@@ -705,7 +731,7 @@ mod platform {
         click_count: u8,
     ) {
         if let Some(callback) = CALLBACK.get() {
-            callback(x, y, button_down, left_pressed, left_released, click_count);
+            callback(x, y, button_down, left_pressed, left_released, click_count, false);
         }
     }
 
@@ -750,14 +776,29 @@ mod platform {
         RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, PostThreadMessageW, RegisterClassW, TranslateMessage, CW_USEDEFAULT,
-        HWND_MESSAGE, MSG, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN,
-        RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-        RI_MOUSE_RIGHT_BUTTON_DOWN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorInfo,
+        GetCursorPos, GetMessageW, LoadCursorW, PostThreadMessageW, RegisterClassW,
+        TranslateMessage, CURSORINFO, CURSOR_SHOWING, CW_USEDEFAULT, HWND_MESSAGE, IDC_IBEAM, MSG,
+        RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN,
+        RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WNDCLASSW,
     };
 
-    type Callback = fn(f64, f64, bool, bool, bool, u8);
+    type Callback = fn(f64, f64, bool, bool, bool, u8, bool);
+
+    fn cursor_is_ibeam() -> bool {
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut info) }.is_err() {
+            return false;
+        }
+        if (info.flags.0 & CURSOR_SHOWING.0) == 0 || info.hCursor.0.is_null() {
+            return false;
+        }
+        unsafe { LoadCursorW(None, IDC_IBEAM) }.is_ok_and(|ibeam| info.hCursor == ibeam)
+    }
     static CALLBACK: OnceLock<Callback> = OnceLock::new();
     static THREAD_ID: Mutex<Option<u32>> = Mutex::new(None);
     thread_local! {
@@ -860,6 +901,7 @@ mod platform {
                         buttons.borrow_mut().push(flags, |down, pressed, released| {
                             if position.is_ok() {
                                 if let Some(callback) = CALLBACK.get() {
+                                    let ibeam = (pressed || released) && cursor_is_ibeam();
                                     callback(
                                         point.x as f64,
                                         point.y as f64,
@@ -867,6 +909,7 @@ mod platform {
                                         pressed,
                                         released,
                                         0,
+                                        ibeam,
                                     );
                                 }
                             }
@@ -1014,18 +1057,21 @@ mod platform {
                 .unwrap();
             let mut result = None;
             buttons.push(flags, |down, pressed, released| {
-                let detected = recognizer.push(
-                    PointerSample {
-                        x,
-                        y: 80.0,
-                        at,
-                        button_down: down,
-                        left_pressed: pressed,
-                        left_released: released,
-                        native_click_count: 0,
-                    },
-                    count,
-                );
+                let detected = recognizer
+                    .push(
+                        PointerSample {
+                            x,
+                            y: 80.0,
+                            at,
+                            button_down: down,
+                            left_pressed: pressed,
+                            left_released: released,
+                            native_click_count: 0,
+                            cursor_is_ibeam: false,
+                        },
+                        count,
+                    )
+                    .map(|trigger| trigger.position);
                 if detected.is_some() {
                     assert!(result.is_none(), "同一输入包不能重复触发");
                     result = detected;
@@ -1192,7 +1238,7 @@ mod platform {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
-    type Callback = fn(f64, f64, bool, bool, bool, u8);
+    type Callback = fn(f64, f64, bool, bool, bool, u8, bool);
     pub(super) fn start(_callback: Callback) -> Result<(), String> {
         Err("当前平台不支持鼠标手势".into())
     }
@@ -1215,6 +1261,7 @@ mod tests {
             left_pressed: false,
             left_released: false,
             native_click_count: 0,
+            cursor_is_ibeam: false,
         }
     }
 
@@ -1234,21 +1281,25 @@ mod tests {
                 left_pressed: true,
                 left_released: false,
                 native_click_count: 0,
+                cursor_is_ibeam: false,
             },
             required_clicks,
         );
-        recognizer.push(
-            PointerSample {
-                x,
-                y,
-                at: at + Duration::from_millis(45),
-                button_down: false,
-                left_pressed: false,
-                left_released: true,
-                native_click_count: 0,
-            },
-            required_clicks,
-        )
+        recognizer
+            .push(
+                PointerSample {
+                    x,
+                    y,
+                    at: at + Duration::from_millis(45),
+                    button_down: false,
+                    left_pressed: false,
+                    left_released: true,
+                    native_click_count: 0,
+                    cursor_is_ibeam: false,
+                },
+                required_clicks,
+            )
+            .map(|trigger| trigger.position)
     }
 
     #[test]
@@ -1294,6 +1345,7 @@ mod tests {
             left_pressed: false,
             left_released: false,
             native_click_count: 0,
+            cursor_is_ibeam: false,
         });
         assert!(recognizer.samples.is_empty());
     }
@@ -1467,6 +1519,7 @@ mod tests {
                 left_pressed: true,
                 left_released: false,
                 native_click_count: 0,
+                cursor_is_ibeam: false,
             },
             3,
         );
@@ -1479,6 +1532,7 @@ mod tests {
                 left_pressed: false,
                 left_released: false,
                 native_click_count: 0,
+                cursor_is_ibeam: false,
             },
             3,
         );
@@ -1492,6 +1546,7 @@ mod tests {
                     left_pressed: false,
                     left_released: true,
                     native_click_count: 0,
+                    cursor_is_ibeam: false,
                 },
                 3,
             ),
@@ -1516,6 +1571,7 @@ mod tests {
                         left_pressed: true,
                         left_released: false,
                         native_click_count: 0,
+                        cursor_is_ibeam: false,
                     },
                     3,
                 ),
@@ -1530,13 +1586,20 @@ mod tests {
                     left_pressed: false,
                     left_released: true,
                     native_click_count: 0,
+                    cursor_is_ibeam: false,
                 },
                 3,
             );
             if index < 2 {
                 assert_eq!(result, None);
             } else {
-                assert_eq!(result, Some((50, 50)));
+                assert_eq!(
+                    result,
+                    Some(RapidClickTrigger {
+                        position: (50, 50),
+                        cursor_is_ibeam: false,
+                    })
+                );
             }
         }
     }
@@ -1555,6 +1618,7 @@ mod tests {
                     left_pressed: true,
                     left_released: false,
                     native_click_count: 3,
+                    cursor_is_ibeam: true,
                 },
                 3,
             ),
@@ -1570,10 +1634,14 @@ mod tests {
                     left_pressed: false,
                     left_released: true,
                     native_click_count: 3,
+                    cursor_is_ibeam: false,
                 },
                 3,
             ),
-            Some((75, 90)),
+            Some(RapidClickTrigger {
+                position: (75, 90),
+                cursor_is_ibeam: true,
+            }),
         );
     }
 
@@ -1582,6 +1650,7 @@ mod tests {
         let mut settings = MouseGestureSettings::default();
         assert!(!settings.enabled);
         assert!(!settings.rapid_click_enabled);
+        assert!(settings.rapid_click_input_only);
         assert!(!settings.monitoring_enabled());
 
         settings.rapid_click_enabled = true;
@@ -1608,6 +1677,7 @@ mod tests {
                     left_pressed: true,
                     left_released: false,
                     native_click_count: 3,
+                    cursor_is_ibeam: false,
                 },
                 3,
             ),
@@ -1623,6 +1693,7 @@ mod tests {
                     left_pressed: false,
                     left_released: true,
                     native_click_count: 3,
+                    cursor_is_ibeam: false,
                 },
                 3,
             ),
@@ -1641,6 +1712,7 @@ mod tests {
                         left_pressed: true,
                         left_released: false,
                         native_click_count: count,
+                        cursor_is_ibeam: false,
                     },
                     3,
                 ),
@@ -1655,13 +1727,20 @@ mod tests {
                     left_pressed: false,
                     left_released: true,
                     native_click_count: count,
+                    cursor_is_ibeam: false,
                 },
                 3,
             );
             if count < 3 {
                 assert_eq!(res, None);
             } else {
-                assert_eq!(res, Some((80, 80)));
+                assert_eq!(
+                    res,
+                    Some(RapidClickTrigger {
+                        position: (80, 80),
+                        cursor_is_ibeam: false,
+                    })
+                );
             }
         }
     }

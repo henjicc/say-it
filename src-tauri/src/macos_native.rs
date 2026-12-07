@@ -185,6 +185,13 @@ unsafe extern "C" {
     ) -> *mut c_char;
     fn sayit_macos_focused_input_security(process_id: u32, error: *mut *mut c_char) -> i32;
     fn sayit_macos_focused_input_editable(process_id: u32, error: *mut *mut c_char) -> i32;
+    fn sayit_macos_rapid_click_input_verdict(
+        process_id: u32,
+        x: f64,
+        y: f64,
+        error: *mut *mut c_char,
+    ) -> i32;
+    fn sayit_macos_cursor_is_ibeam() -> bool;
     fn sayit_macos_copy_selection_text(process_id: u32, error: *mut *mut c_char) -> *mut c_char;
     fn sayit_macos_accessibility_context_json(
         process_id: u32,
@@ -444,6 +451,33 @@ pub(crate) fn focused_input_is_editable(process_id: u32) -> Result<Option<bool>,
             take_string(error).unwrap_or_else(|| "无法确认当前焦点控件是否可编辑".into())
         }),
     }
+}
+
+pub(crate) fn rapid_click_input_verdict(
+    process_id: u32,
+    position: (i32, i32),
+) -> Result<Option<bool>, String> {
+    let mut error = ptr::null_mut();
+    let result = unsafe {
+        sayit_macos_rapid_click_input_verdict(
+            process_id,
+            position.0 as f64,
+            position.1 as f64,
+            &mut error,
+        )
+    };
+    match result {
+        0 => Ok(Some(false)),
+        1 => Ok(Some(true)),
+        2 => Ok(None),
+        _ => Err(unsafe {
+            take_string(error).unwrap_or_else(|| "无法确认连击位置是否处于输入区域".into())
+        }),
+    }
+}
+
+pub(crate) fn cursor_is_ibeam() -> bool {
+    unsafe { sayit_macos_cursor_is_ibeam() }
 }
 
 pub(crate) fn copy_selection_text(process_id: u32) -> Result<String, String> {

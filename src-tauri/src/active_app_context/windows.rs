@@ -19,13 +19,16 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
     IUIAutomationTextEditPattern, IUIAutomationTextPattern2, IUIAutomationValuePattern,
     UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_DataItemControlTypeId,
-    UIA_EditControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_SliderControlTypeId,
-    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId,
-    UIA_TextEditPatternId, UIA_TextPattern2Id, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID, UIA_ValuePatternId,
+    UIA_EditControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsReadOnlyAttributeId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId,
+    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextEditPatternId,
+    UIA_TextPattern2Id, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId,
+    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
@@ -39,6 +42,7 @@ use super::model::{
     ActivationTarget, ActiveAppContextExtractionMethod, AppIdentity, CaptureOptions, CaptureStatus,
     CapturedActiveAppContext, ContextSource, TargetInjectionCheck,
 };
+use super::InputHitEditability;
 use super::normalize::{enforce_selection_budget, enforce_total_budget, normalize_text};
 use super::{native_probe, ocr, screen_capture, ActiveAppContextProvider};
 
@@ -149,6 +153,22 @@ const NON_INPUT_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 19] = [
     UIA_TreeItemControlTypeId,
 ];
 
+/// 连击命中时额外排除的窗口框架与纯装饰控件，避免在标题栏、状态栏、菜单栏或分隔线上误触发。
+const RAPID_CLICK_CHROME_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 6] = [
+    UIA_HeaderControlTypeId,
+    UIA_MenuBarControlTypeId,
+    UIA_SeparatorControlTypeId,
+    UIA_StatusBarControlTypeId,
+    UIA_ThumbControlTypeId,
+    UIA_TitleBarControlTypeId,
+];
+
+/// 富文本（如 contenteditable）点击时焦点可能落在内部文本子节点，仅向上看有限几层即可命中可编辑容器，
+/// 绝不向上遍历整棵 DOM 树，避免 Electron/Chromium 跨进程卡死。
+const RAPID_CLICK_ANCESTOR_DEPTH: usize = 3;
+const RAPID_CLICK_RECT_TOLERANCE_PX: i32 = 8;
+const HIDDEN_PROXY_MAX_SIDE_PX: i32 = 12;
+
 /// 限制每次 UIA 跨进程调用的事务与连接超时（毫秒），防止目标窗口（尤其是 Electron/Chromium）
 /// 繁忙或切换焦点时让调用方和目标 UI 线程长时间互相卡死（Windows 默认 10～20 秒）。
 const UIA_TIMEOUT_MS: u32 = 400;
@@ -258,6 +278,261 @@ fn focused_element_editability(
             return Ok(Some(true));
         }
         Ok(None)
+    }
+}
+
+fn is_rapid_click_non_input_control(control_type: UIA_CONTROLTYPE_ID) -> bool {
+    NON_INPUT_CONTROL_TYPES.contains(&control_type)
+        || RAPID_CLICK_CHROME_CONTROL_TYPES.contains(&control_type)
+}
+
+fn rect_contains_with_tolerance(rect: [i32; 4], x: i32, y: i32, tolerance: i32) -> bool {
+    rect[2] > rect[0]
+        && rect[3] > rect[1]
+        && x >= rect[0].saturating_sub(tolerance)
+        && x <= rect[2].saturating_add(tolerance)
+        && y >= rect[1].saturating_sub(tolerance)
+        && y <= rect[3].saturating_add(tolerance)
+}
+
+/// 隐藏代理输入框（例如 VS Code Monaco / Google Docs 的 1px 隐藏 textarea）本身尺寸极小或位于窗口外，
+/// 点击坐标落在编辑区画布上时不会落进它的矩形内。
+fn rect_is_hidden_proxy(rect: [i32; 4], window_rect: Option<[i32; 4]>) -> bool {
+    let width = rect[2] - rect[0];
+    let height = rect[3] - rect[1];
+    if width <= HIDDEN_PROXY_MAX_SIDE_PX || height <= HIDDEN_PROXY_MAX_SIDE_PX {
+        return true;
+    }
+    if let Some(window) = window_rect {
+        let disjoint = rect[2] <= window[0]
+            || rect[0] >= window[2]
+            || rect[3] <= window[1]
+            || rect[1] >= window[3];
+        if disjoint {
+            return true;
+        }
+    }
+    false
+}
+
+fn target_window_rect(target: ActivationTarget) -> Option<[i32; 4]> {
+    let window = HWND(target.window_handle as *mut std::ffi::c_void);
+    if window.0.is_null() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }
+        .is_ok()
+        .then_some([rect.left, rect.top, rect.right, rect.bottom])
+}
+
+/// 单个 UIA 元素的快速连击可编辑性判定（不含整窗 Win32 Caret，避免把自绘大窗口误判为全窗可输入）。
+fn rapid_click_element_editability(element: &IUIAutomationElement) -> Result<Option<bool>, String> {
+    unsafe {
+        if element.CurrentIsPassword().is_ok_and(|value| value.as_bool()) {
+            return Ok(Some(false));
+        }
+        if !element
+            .CurrentIsEnabled()
+            .map_err(|error| format!("无法确认控件是否可用：{error}"))?
+            .as_bool()
+        {
+            return Ok(Some(false));
+        }
+        let control_type = element
+            .CurrentControlType()
+            .map_err(|error| format!("无法读取控件类型：{error}"))?;
+        if is_rapid_click_non_input_control(control_type) {
+            return Ok(Some(false));
+        }
+        if element
+            .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+            .is_ok()
+        {
+            return Ok(Some(true));
+        }
+        if let Ok(text2) =
+            element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+        {
+            let mut is_active = BOOL(0);
+            if let Ok(range) = text2.GetCaretRange(&mut is_active) {
+                if is_active.as_bool() {
+                    if let Ok(read_only) = range
+                        .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+                        .ok()
+                        .and_then(|value| bool::try_from(&value).ok())
+                        .ok_or(())
+                    {
+                        if !read_only {
+                            return Ok(Some(true));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(pattern) =
+            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        {
+            return pattern
+                .CurrentIsReadOnly()
+                .map(|value| Some(!value.as_bool()))
+                .map_err(|error| format!("无法确认控件是否只读：{error}"));
+        }
+        if control_type == UIA_EditControlTypeId {
+            return Ok(Some(true));
+        }
+        Ok(None)
+    }
+}
+
+fn resolve_focused_with_shallow_ancestors(
+    automation: &IUIAutomation,
+    focused: &IUIAutomationElement,
+) -> (Option<bool>, Option<IUIAutomationElement>) {
+    match rapid_click_element_editability(focused) {
+        Ok(Some(true)) => return (Some(true), Some(focused.clone())),
+        Ok(Some(false)) => return (Some(false), None),
+        Ok(None) | Err(_) => {}
+    }
+    let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+        return (None, None);
+    };
+    let root = unsafe { automation.GetRootElement() }.ok();
+    let mut current = focused.clone();
+    for _ in 0..RAPID_CLICK_ANCESTOR_DEPTH {
+        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
+            break;
+        };
+        if let Some(root) = &root {
+            if unsafe { automation.CompareElements(&parent, root) }
+                .is_ok_and(|same| same.as_bool())
+            {
+                break;
+            }
+        }
+        if unsafe { parent.CurrentControlType() }.ok() == Some(UIA_WindowControlTypeId) {
+            break;
+        }
+        match rapid_click_element_editability(&parent) {
+            Ok(Some(true)) => return (Some(true), Some(parent)),
+            Ok(Some(false)) => return (Some(false), None),
+            Ok(None) | Err(_) => current = parent,
+        }
+    }
+    (None, None)
+}
+
+fn verdict_from_point_editability(point_editability: Option<bool>) -> InputHitEditability {
+    match point_editability {
+        Some(true) => InputHitEditability::Editable,
+        Some(false) => InputHitEditability::NotEditable,
+        None => InputHitEditability::Unknown,
+    }
+}
+
+pub(crate) fn rapid_click_input_verdict(
+    target: ActivationTarget,
+    position: (i32, i32),
+) -> InputHitEditability {
+    if target_is_hung(target) {
+        return InputHitEditability::Unknown;
+    }
+    let window_rect = target_window_rect(target);
+    unsafe {
+        let initialized_here = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let verdict = (|| {
+            let Ok(automation) = create_uia_automation("UI Automation 连击输入区检查") else {
+                return InputHitEditability::Unknown;
+            };
+            let point_el = automation
+                .ElementFromPoint(POINT {
+                    x: position.0,
+                    y: position.1,
+                })
+                .ok();
+            let point_matches_target = point_el
+                .as_ref()
+                .and_then(|el| el.CurrentProcessId().ok())
+                .is_some_and(|pid| focused_process_matches(target, pid));
+            let point_editability = point_el
+                .as_ref()
+                .and_then(|el| rapid_click_element_editability(el).ok())
+                .flatten();
+            if point_editability == Some(false) {
+                return InputHitEditability::NotEditable;
+            }
+            let trusted_point_editability = point_matches_target
+                .then_some(point_editability)
+                .flatten();
+
+            let Ok(focused) = automation.GetFocusedElement() else {
+                return verdict_from_point_editability(trusted_point_editability);
+            };
+            let Ok(focused_pid) = focused.CurrentProcessId() else {
+                return verdict_from_point_editability(trusted_point_editability);
+            };
+            if !focused_process_matches(target, focused_pid) {
+                return verdict_from_point_editability(trusted_point_editability);
+            }
+
+            match resolve_focused_with_shallow_ancestors(&automation, &focused) {
+                (Some(false), _) => InputHitEditability::NotEditable,
+                (Some(true), Some(editable_el)) => {
+                    let Ok(rect) = editable_el.CurrentBoundingRectangle() else {
+                        return InputHitEditability::Editable;
+                    };
+                    let el_rect = [rect.left, rect.top, rect.right, rect.bottom];
+                    if rect_is_hidden_proxy(el_rect, window_rect) {
+                        let in_window = window_rect.is_none_or(|win| {
+                            rect_contains_with_tolerance(win, position.0, position.1, 0)
+                        });
+                        if in_window && (point_el.is_none() || point_matches_target) {
+                            return InputHitEditability::Editable;
+                        }
+                        return InputHitEditability::NotEditable;
+                    }
+                    if rect_contains_with_tolerance(
+                        el_rect,
+                        position.0,
+                        position.1,
+                        RAPID_CLICK_RECT_TOLERANCE_PX,
+                    ) || trusted_point_editability == Some(true)
+                    {
+                        InputHitEditability::Editable
+                    } else {
+                        InputHitEditability::NotEditable
+                    }
+                }
+                (Some(true), None) => InputHitEditability::Editable,
+                (None, _) => {
+                    // 未暴露标准编辑模式的独立子控件若本身挂有 Win32 Caret（例如部分自定义 Edit），
+                    // 仅在不是大容器窗口/面板且点击落在该控件范围内时才直接放行；大容器留给工字光标裁决。
+                    let focused_type = focused.CurrentControlType().ok();
+                    let is_container = matches!(
+                        focused_type,
+                        Some(UIA_WindowControlTypeId | UIA_PaneControlTypeId)
+                    );
+                    if !is_container && target_window_has_win32_caret(target) {
+                        if let Ok(rect) = focused.CurrentBoundingRectangle() {
+                            let el_rect = [rect.left, rect.top, rect.right, rect.bottom];
+                            if rect_contains_with_tolerance(
+                                el_rect,
+                                position.0,
+                                position.1,
+                                RAPID_CLICK_RECT_TOLERANCE_PX,
+                            ) {
+                                return InputHitEditability::Editable;
+                            }
+                        }
+                    }
+                    verdict_from_point_editability(trusted_point_editability)
+                }
+            }
+        })();
+        if initialized_here {
+            CoUninitialize();
+        }
+        verdict
     }
 }
 
@@ -1193,5 +1468,21 @@ mod tests {
         assert!(!is_screen_capture_window("WeChat.exe", "WeChatMainWndForPC", "微信", false));
         assert!(!is_screen_capture_window("chrome.exe", "Chrome_WidgetWin_1", "Google Chrome", false));
         assert!(!is_screen_capture_window("explorer.exe", "Shell_TrayWnd", "", true));
+    }
+
+    #[test]
+    fn rapid_click_rect_helpers_distinguish_visible_inputs_and_hidden_proxies() {
+        let window = Some([100, 100, 900, 700]);
+        let normal_input = [200, 500, 700, 560];
+        assert!(!rect_is_hidden_proxy(normal_input, window));
+        assert!(rect_contains_with_tolerance(normal_input, 450, 530, 8));
+        assert!(rect_contains_with_tolerance(normal_input, 194, 530, 8));
+        assert!(!rect_contains_with_tolerance(normal_input, 450, 300, 8));
+
+        // Monaco / Google Docs 常见 1px 或 0px 隐藏 textarea
+        assert!(rect_is_hidden_proxy([320, 240, 321, 260], window));
+        assert!(rect_is_hidden_proxy([0, 0, 0, 0], window));
+        // 移出窗口外的离屏代理输入框
+        assert!(rect_is_hidden_proxy([-9999, -9999, -9900, -9950], window));
     }
 }

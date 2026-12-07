@@ -271,6 +271,7 @@ export interface MouseGestureSnapshot {
   sensitivity: number;
   rapidClickEnabled: boolean;
   rapidClickCount: number;
+  rapidClickInputOnly: boolean;
   available: boolean;
   error?: string | null;
 }

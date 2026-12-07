@@ -9,6 +9,7 @@ fn motion(x: f64, at: Instant) -> PointerSample {
         left_pressed: false,
         left_released: false,
         native_click_count: 0,
+        cursor_is_ibeam: false,
     }
 }
 

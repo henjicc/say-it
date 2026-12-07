@@ -30,6 +30,17 @@ pub(crate) fn focused_target_editability(target: ActivationTarget) -> Result<Opt
     crate::macos_native::focused_input_is_editable(target.process_id)
 }
 
+pub(crate) fn rapid_click_input_verdict(
+    process_id: u32,
+    position: (i32, i32),
+) -> super::InputHitEditability {
+    match crate::macos_native::rapid_click_input_verdict(process_id, position) {
+        Ok(Some(true)) => super::InputHitEditability::Editable,
+        Ok(Some(false)) => super::InputHitEditability::NotEditable,
+        Ok(None) | Err(_) => super::InputHitEditability::Unknown,
+    }
+}
+
 pub(crate) fn app_identity(target: ActivationTarget) -> Option<AppIdentity> {
     let info =
         crate::macos_native::window_info(target.window_handle as u32, target.process_id).ok()?;

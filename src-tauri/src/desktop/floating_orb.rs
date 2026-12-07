@@ -2290,10 +2290,20 @@ async fn show_mouse_gesture_armed(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MouseGestureTrigger {
+    Shake,
+    RapidClick {
+        input_only: bool,
+        cursor_is_ibeam: bool,
+    },
+}
+
 async fn handle_mouse_gesture(
     app: tauri::AppHandle,
     position: (i32, i32),
     mode: MouseGestureMode,
+    trigger: MouseGestureTrigger,
 ) -> Result<(), String> {
     crate::desktop::native_test::end();
     if app
@@ -2313,6 +2323,31 @@ async fn handle_mouse_gesture(
     if crate::application::dictation::is_active(&app) {
         return Ok(());
     }
+    if let MouseGestureTrigger::RapidClick {
+        input_only: true,
+        cursor_is_ibeam,
+    } = trigger
+    {
+        let target = crate::active_app_context::activation_target();
+        let task = tauri::async_runtime::spawn_blocking(move || {
+            crate::active_app_context::target_accepts_rapid_click_input(
+                target,
+                position,
+                cursor_is_ibeam,
+            )
+        });
+        let accepted = match tokio::time::timeout(Duration::from_millis(250), task).await {
+            Ok(Ok(accepted)) => accepted,
+            _ => tauri::async_runtime::spawn_blocking(move || {
+                crate::active_app_context::rapid_click_timeout_fallback(cursor_is_ibeam)
+            })
+            .await
+            .unwrap_or(cursor_is_ibeam),
+        };
+        if !accepted {
+            return Ok(());
+        }
+    }
     if app.state::<RuntimeState>().audio_session.is_busy() {
         prepare_transient_orb(&app, position).await?;
         complete_floating_orb(app, "busy", "当前有其他音频任务".into(), 1500);
@@ -2330,9 +2365,10 @@ pub(crate) fn request_mouse_gesture(
     app: tauri::AppHandle,
     position: (i32, i32),
     mode: MouseGestureMode,
+    trigger: MouseGestureTrigger,
 ) {
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = handle_mouse_gesture(app.clone(), position, mode).await {
+        if let Err(error) = handle_mouse_gesture(app.clone(), position, mode, trigger).await {
             complete_floating_orb(app, "error", error, 3000);
         }
     });

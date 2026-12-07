@@ -858,6 +858,7 @@ mod tests {
         assert_eq!(data.mouse_gesture.sensitivity, 50);
         assert!(!data.mouse_gesture.rapid_click_enabled);
         assert_eq!(data.mouse_gesture.rapid_click_count, 4);
+        assert!(data.mouse_gesture.rapid_click_input_only);
     }
 
     #[test]
@@ -875,6 +876,13 @@ mod tests {
         assert_eq!(settings.mode, MouseGestureMode::Direct);
         assert!(settings.rapid_click_enabled);
         assert_eq!(settings.rapid_click_count, 10);
+        assert!(settings.rapid_click_input_only);
+
+        let disabled: MouseGestureSettings = serde_json::from_value(serde_json::json!({
+            "rapidClickInputOnly": false
+        }))
+        .unwrap();
+        assert!(!disabled.rapid_click_input_only);
     }
 
     #[test]

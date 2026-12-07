@@ -15,6 +15,7 @@ const defaults = {
   sensitivity: 50,
   rapidClickEnabled: false,
   rapidClickCount: 4,
+  rapidClickInputOnly: true,
   available: false,
   error: null,
 };
@@ -32,6 +33,7 @@ describe("mouse gesture store", () => {
       sensitivity: 75,
       rapidClickEnabled: true,
       rapidClickCount: 4,
+      rapidClickInputOnly: false,
       available: true,
       error: null,
     });
@@ -41,6 +43,7 @@ describe("mouse gesture store", () => {
       sensitivity: 75,
       rapidClickEnabled: true,
       rapidClickCount: 4,
+      rapidClickInputOnly: false,
     });
   });
 
@@ -51,6 +54,7 @@ describe("mouse gesture store", () => {
       sensitivity: 100,
       rapidClickEnabled: true,
       rapidClickCount: 10,
+      rapidClickInputOnly: false,
       available: true,
       error: null,
     });
@@ -59,6 +63,7 @@ describe("mouse gesture store", () => {
       sensitivity: 140,
       rapidClickEnabled: true,
       rapidClickCount: 99,
+      rapidClickInputOnly: false,
     });
     expect(cmd).toHaveBeenCalledWith("set_mouse_gesture_settings", {
       enabled: true,
@@ -66,6 +71,7 @@ describe("mouse gesture store", () => {
       sensitivity: 100,
       rapidClickEnabled: true,
       rapidClickCount: 10,
+      rapidClickInputOnly: false,
     });
   });
 

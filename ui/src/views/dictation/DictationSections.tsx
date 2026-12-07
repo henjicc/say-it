@@ -316,27 +316,43 @@ export function RapidClickRow({ message }: { message?: React.ReactNode } = {}) {
   const updateMouseGesture = useMouseGestureStore((state) => state.update);
 
   return (
-    <Row
-      label="左键快速连击"
-      hint="在任意位置连续快速点击鼠标左键，立即在光标旁唤出悬浮球或直接开始说话。"
-      message={message}
-    >
-      {mouseGesture.rapidClickEnabled && (
-        <Select
-          className="w-28"
-          aria-label="连击次数"
-          value={String(mouseGesture.rapidClickCount)}
-          onChange={(event) => void updateMouseGesture({ rapidClickCount: Number(event.target.value) }).catch(() => undefined)}
-        >
-          {RAPID_CLICK_COUNTS.map((count) => <option key={count} value={String(count)}>{`连击 ${count} 次`}</option>)}
-        </Select>
-      )}
-      <Switch
-        checked={mouseGesture.rapidClickEnabled}
-        onChange={(rapidClickEnabled) => void updateMouseGesture({ rapidClickEnabled }).catch(() => undefined)}
+    <>
+      <Row
         label="左键快速连击"
-      />
-    </Row>
+        hint="连续快速点击鼠标左键，立即在光标旁唤出悬浮球或直接开始说话。"
+        message={message}
+      >
+        {mouseGesture.rapidClickEnabled && (
+          <Select
+            className="w-28"
+            aria-label="连击次数"
+            value={String(mouseGesture.rapidClickCount)}
+            onChange={(event) => void updateMouseGesture({ rapidClickCount: Number(event.target.value) }).catch(() => undefined)}
+          >
+            {RAPID_CLICK_COUNTS.map((count) => <option key={count} value={String(count)}>{`连击 ${count} 次`}</option>)}
+          </Select>
+        )}
+        <Switch
+          checked={mouseGesture.rapidClickEnabled}
+          onChange={(rapidClickEnabled) => void updateMouseGesture({ rapidClickEnabled }).catch(() => undefined)}
+          label="左键快速连击"
+        />
+      </Row>
+      <Reveal open={mouseGesture.rapidClickEnabled}>
+        <SubRows>
+          <Row
+            label="仅在输入框内触发"
+            hint="只在文字输入区域连击生效，避免点按钮、空白处或玩游戏时误触发；自绘输入框与终端会结合文字光标自动识别。"
+          >
+            <Switch
+              checked={mouseGesture.rapidClickInputOnly}
+              onChange={(rapidClickInputOnly) => void updateMouseGesture({ rapidClickInputOnly }).catch(() => undefined)}
+              label="仅在输入框内触发"
+            />
+          </Row>
+        </SubRows>
+      </Reveal>
+    </>
   );
 }
 

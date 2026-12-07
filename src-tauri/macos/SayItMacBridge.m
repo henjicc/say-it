@@ -1257,6 +1257,294 @@ int32_t sayit_macos_focused_input_editable(uint32_t processId, char **error) {
     return editable.boolValue ? 1 : 0;
 }
 
+static bool SayItAXRapidClickRoleIsExplicitlyNonEditable(NSString *role) {
+    if (role.length == 0) return false;
+    // 不把 AXStaticText 列入硬排除，避免富文本/contenteditable 已有文字处跳过祖先回溯与工字光标兜底。
+    static NSSet<NSString *> *roles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        roles = [NSSet setWithArray:@[
+            @"AXButton",
+            @"AXCheckBox",
+            @"AXRadioButton",
+            @"AXPopUpButton",
+            @"AXLink",
+            @"AXImage",
+            @"AXMenuItem",
+            @"AXMenuBar",
+            @"AXMenuBarItem",
+            @"AXTabGroup",
+            @"AXToolbar",
+            @"AXScrollBar",
+            @"AXSlider",
+        ]];
+    });
+    return [roles containsObject:role];
+}
+
+// 合并密码框、禁用态、可写性与非输入 role 检查，单次读取 kAXRoleAttribute 减少跨进程 IPC。
+static NSNumber *SayItAXRapidClickElementEditable(
+    AXUIElementRef element,
+    NSString **outRole
+) {
+    if (element == NULL) return nil;
+    CFTypeRef subrole = NULL;
+    if (AXUIElementCopyAttributeValue(element, kAXSubroleAttribute, &subrole) == kAXErrorSuccess && subrole != NULL) {
+        bool secure = CFGetTypeID(subrole) == CFStringGetTypeID() && CFEqual(subrole, kAXSecureTextFieldSubrole);
+        CFRelease(subrole);
+        if (secure) return @NO;
+    }
+    NSString *role = SayItAXStringAttribute(element, kAXRoleAttribute);
+    if (outRole != NULL) *outRole = role;
+    if ([role isEqualToString:(NSString *)kAXSecureTextFieldSubrole]) {
+        return @NO;
+    }
+    CFTypeRef enabledValue = NULL;
+    AXError enabledError = AXUIElementCopyAttributeValue(element, kAXEnabledAttribute, &enabledValue);
+    if (enabledError == kAXErrorSuccess
+        && enabledValue != NULL
+        && CFGetTypeID(enabledValue) == CFBooleanGetTypeID()
+        && !CFBooleanGetValue((CFBooleanRef)enabledValue)) {
+        CFRelease(enabledValue);
+        return @NO;
+    }
+    if (enabledValue != NULL) CFRelease(enabledValue);
+    if (SayItAXRapidClickRoleIsExplicitlyNonEditable(role)) return @NO;
+
+    Boolean valueSettable = false;
+    Boolean selectionSettable = false;
+    AXError valueError = AXUIElementIsAttributeSettable(element, kAXValueAttribute, &valueSettable);
+    AXError selectionError = AXUIElementIsAttributeSettable(
+        element,
+        kAXSelectedTextAttribute,
+        &selectionSettable
+    );
+    if ((valueError == kAXErrorSuccess && valueSettable)
+        || (selectionError == kAXErrorSuccess && selectionSettable)) {
+        return @YES;
+    }
+    return nil;
+}
+
+static bool SayItAXElementRect(AXUIElementRef element, CGRect *outRect) {
+    if (element == NULL || outRect == NULL) return false;
+    CFTypeRef posValue = NULL;
+    CFTypeRef sizeValue = NULL;
+    if (AXUIElementCopyAttributeValue(element, kAXPositionAttribute, &posValue) != kAXErrorSuccess || posValue == NULL) {
+        if (posValue != NULL) CFRelease(posValue);
+        return false;
+    }
+    if (AXUIElementCopyAttributeValue(element, kAXSizeAttribute, &sizeValue) != kAXErrorSuccess || sizeValue == NULL) {
+        CFRelease(posValue);
+        if (sizeValue != NULL) CFRelease(sizeValue);
+        return false;
+    }
+    CGPoint origin = CGPointZero;
+    CGSize size = CGSizeZero;
+    bool ok = CFGetTypeID(posValue) == AXValueGetTypeID()
+        && CFGetTypeID(sizeValue) == AXValueGetTypeID()
+        && AXValueGetType((AXValueRef)posValue) == kAXValueCGPointType
+        && AXValueGetType((AXValueRef)sizeValue) == kAXValueCGSizeType
+        && AXValueGetValue((AXValueRef)posValue, kAXValueCGPointType, &origin)
+        && AXValueGetValue((AXValueRef)sizeValue, kAXValueCGSizeType, &size)
+        && isfinite(origin.x) && isfinite(origin.y)
+        && isfinite(size.width) && isfinite(size.height);
+    CFRelease(posValue);
+    CFRelease(sizeValue);
+    if (!ok) return false;
+    *outRect = CGRectMake(origin.x, origin.y, size.width, size.height);
+    return true;
+}
+
+static bool SayItAXFocusedWindowRect(AXUIElementRef application, CGRect *outRect) {
+    if (application == NULL || outRect == NULL) return false;
+    CFTypeRef windowValue = NULL;
+    AXError error = AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute, &windowValue);
+    if (error != kAXErrorSuccess || windowValue == NULL || CFGetTypeID(windowValue) != AXUIElementGetTypeID()) {
+        if (windowValue != NULL) CFRelease(windowValue);
+        return false;
+    }
+    AXUIElementRef window = (AXUIElementRef)windowValue;
+    AXUIElementSetMessagingTimeout(window, 0.08f);
+    bool ok = SayItAXElementRect(window, outRect);
+    CFRelease(windowValue);
+    return ok;
+}
+
+static bool SayItOwnAppHasActiveWindowOnMainThread(void) {
+    __block bool hasKeyWindow = false;
+    void (^check)(void) = ^{
+        hasKeyWindow = (NSApp != nil && NSApp.keyWindow != nil);
+    };
+    if ([NSThread isMainThread]) {
+        check();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), check);
+    }
+    return hasKeyWindow;
+}
+
+static bool SayItCursorMatchesIBeamOnMainThread(void) {
+    @autoreleasepool {
+        NSCursor *current = [NSCursor currentSystemCursor];
+        if (current == nil) return false;
+        NSCursor *ibeam = [NSCursor IBeamCursor];
+        NSCursor *vibeam = [NSCursor IBeamCursorForVerticalLayout];
+        if ([current isEqual:ibeam] || (vibeam != nil && [current isEqual:vibeam])) {
+            return true;
+        }
+        NSData *currentTiff = current.image.TIFFRepresentation;
+        if (currentTiff.length == 0) return false;
+        NSData *ibeamTiff = ibeam.image.TIFFRepresentation;
+        if (ibeamTiff.length > 0 && [currentTiff isEqualToData:ibeamTiff]) {
+            return true;
+        }
+        NSData *vibeamTiff = vibeam.image.TIFFRepresentation;
+        return vibeamTiff.length > 0 && [currentTiff isEqualToData:vibeamTiff];
+    }
+}
+
+bool sayit_macos_cursor_is_ibeam(void) {
+    if ([NSThread isMainThread]) {
+        return SayItCursorMatchesIBeamOnMainThread();
+    }
+    __block bool matched = false;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        matched = SayItCursorMatchesIBeamOnMainThread();
+    });
+    return matched;
+}
+
+// 返回值：1 = 确定可编辑，0 = 确定不可编辑，2 = 无法判断（交由工字光标兜底），-1 = 权限或系统错误。
+int32_t sayit_macos_rapid_click_input_verdict(
+    uint32_t processId,
+    double x,
+    double y,
+    char **error
+) {
+    @autoreleasepool {
+        // 终端密码输入与系统密码框会开启 Secure Event Input，直接拦截避免被工字光标放行。
+        if (IsSecureEventInputEnabled()) {
+            return 0;
+        }
+        if (processId == 0) {
+            NSRunningApplication *frontmost = NSWorkspace.sharedWorkspace.frontmostApplication;
+            if (frontmost != nil
+                && frontmost.processIdentifier == NSProcessInfo.processInfo.processIdentifier
+                && SayItOwnAppHasActiveWindowOnMainThread()) {
+                // 说吧！主窗口前台（含试说框）不跨 Mach port 自查同进程 AX，直接交由工字光标判定。
+                return 2;
+            }
+            return 0;
+        }
+        if (!AXIsProcessTrusted()) {
+            SayItSetError(error, @"检查连击输入区域需要辅助功能权限");
+            return -1;
+        }
+        AXUIElementRef application = AXUIElementCreateApplication((pid_t)processId);
+        AXUIElementSetMessagingTimeout(application, 0.08f);
+
+        NSNumber *pointEditable = nil;
+        AXUIElementRef pointElement = NULL;
+        if (AXUIElementCopyElementAtPosition(application, (float)x, (float)y, &pointElement) == kAXErrorSuccess
+            && pointElement != NULL) {
+            AXUIElementSetMessagingTimeout(pointElement, 0.08f);
+            pointEditable = SayItAXRapidClickElementEditable(pointElement, NULL);
+            CFRelease(pointElement);
+            if (pointEditable != nil && !pointEditable.boolValue) {
+                CFRelease(application);
+                return 0;
+            }
+        }
+
+        CGRect windowRect = CGRectZero;
+        bool hasWindowRect = SayItAXFocusedWindowRect(application, &windowRect);
+
+        CFTypeRef focusedValue = NULL;
+        AXError focusedError = AXUIElementCopyAttributeValue(
+            application,
+            kAXFocusedUIElementAttribute,
+            &focusedValue
+        );
+        if (focusedError != kAXErrorSuccess || focusedValue == NULL) {
+            if (focusedValue != NULL) {
+                CFRelease(focusedValue);
+                focusedValue = NULL;
+            }
+            SayItAXEnableEnhancedUI(application);
+            focusedError = AXUIElementCopyAttributeValue(
+                application,
+                kAXFocusedUIElementAttribute,
+                &focusedValue
+            );
+        }
+        CFRelease(application);
+
+        if (focusedError != kAXErrorSuccess || focusedValue == NULL) {
+            if (focusedValue != NULL) CFRelease(focusedValue);
+            if (pointEditable != nil) return pointEditable.boolValue ? 1 : 0;
+            return 2;
+        }
+
+        AXUIElementRef current = (AXUIElementRef)focusedValue;
+        NSNumber *verdict = nil;
+        AXUIElementRef matchedEditable = NULL;
+        for (NSUInteger depth = 0; current != NULL && depth <= 3; depth += 1) {
+            AXUIElementSetMessagingTimeout(current, 0.08f);
+            NSString *role = nil;
+            NSNumber *editable = SayItAXRapidClickElementEditable(current, &role);
+            if (editable != nil) {
+                verdict = editable;
+                if (editable.boolValue) {
+                    matchedEditable = (AXUIElementRef)CFRetain(current);
+                }
+                break;
+            }
+            if (depth == 3 || [role isEqualToString:@"AXWindow"]) {
+                break;
+            }
+            CFTypeRef parentValue = NULL;
+            AXError parentError = AXUIElementCopyAttributeValue(current, kAXParentAttribute, &parentValue);
+            CFRelease(current);
+            current = NULL;
+            if (parentError != kAXErrorSuccess || parentValue == NULL || CFGetTypeID(parentValue) != AXUIElementGetTypeID()) {
+                if (parentValue != NULL) CFRelease(parentValue);
+                break;
+            }
+            current = (AXUIElementRef)parentValue;
+        }
+        if (current != NULL) CFRelease(current);
+
+        if (verdict != nil && !verdict.boolValue) {
+            if (matchedEditable != NULL) CFRelease(matchedEditable);
+            return 0;
+        }
+        if (verdict != nil && verdict.boolValue) {
+            CGRect rect = CGRectZero;
+            bool hasRect = matchedEditable != NULL && SayItAXElementRect(matchedEditable, &rect);
+            if (matchedEditable != NULL) CFRelease(matchedEditable);
+            if (!hasRect) {
+                return 1;
+            }
+            bool isHiddenProxy = rect.size.width <= 12.0
+                || rect.size.height <= 12.0
+                || (hasWindowRect && !CGRectIntersectsRect(rect, windowRect));
+            if (isHiddenProxy) {
+                return (!hasWindowRect || CGRectContainsPoint(windowRect, CGPointMake(x, y))) ? 1 : 0;
+            }
+            CGRect expanded = CGRectInset(rect, -8.0, -8.0);
+            if (CGRectContainsPoint(expanded, CGPointMake(x, y))
+                || (pointEditable != nil && pointEditable.boolValue)) {
+                return 1;
+            }
+            return 0;
+        }
+        if (matchedEditable != NULL) CFRelease(matchedEditable);
+        if (pointEditable != nil) return pointEditable.boolValue ? 1 : 0;
+        return 2;
+    }
+}
+
 static NSString *SayItAXSelectedTextInTree(
     AXUIElementRef element,
     NSUInteger depth,
