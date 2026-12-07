@@ -12,8 +12,8 @@ use crate::ime::screen_context::{format_llm_screen_prefix, CachedScreenContext};
 use crate::ime::session::{CandidateOverrideTarget, ImeSessionState};
 use crate::state::ImeSettings;
 
-/// 主动整句纠错的硬超时预算。
-pub(crate) const CORRECTION_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// 主动整句纠错的硬超时预算（含首次从打分模式切回生成模式时的显卡图构建余量）。
+pub(crate) const CORRECTION_TIMEOUT: Duration = Duration::from_millis(3_000);
 const CORRECTION_MAX_TOKENS: usize = 64;
 
 /// 纠错请求上下文快照（仅用于拼音组合态错拼与同音专词整句纠错）。
@@ -66,15 +66,15 @@ pub(crate) fn build_correction_prompt(
         .collect::<Vec<_>>()
         .join(" / ");
     let mut body = String::from(
-        "用户可能误敲了错拼音或存在同音专词歧义，请结合屏幕内容输出最准确的整句中文（只输出结果本身）：\n",
+        "请结合屏幕内容修正下面输入法候选词中的同音字或错拼（只输出修正后的中文，不要扩写）：\n",
     );
     if !prev.is_empty() {
         body.push_str(&format!("上文：{prev}\n"));
     }
-    body.push_str(&format!("原始拼音：{raw_pinyin}\n"));
     if !refs.is_empty() {
-        body.push_str(&format!("输入法参考候选：{refs}\n"));
+        body.push_str(&format!("候选：{refs}\n"));
     }
+    body.push_str(&format!("拼音：{raw_pinyin}\n"));
 
     let tail = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n".to_string();
     (prefix_key, head, body, tail)
@@ -193,6 +193,7 @@ impl ImeAiCorrector {
                 }
                 return;
             }
+            let started = std::time::Instant::now();
             let (prefix_key, head, body, tail) = build_correction_prompt(&input, screen.as_ref());
             let suggestion = match crate::providers::local_llm::correct_ime_sentence(
                 prefix_key,
@@ -204,9 +205,20 @@ impl ImeAiCorrector {
             )
             .await
             {
-                Ok(Some(raw)) => sanitize_correction(&raw),
+                Ok(Some(raw)) => sanitize_correction(&raw).filter(|s| {
+                    // 拒绝模型把原始拼音原样回显当作“纠错结果”。
+                    !s.eq_ignore_ascii_case(input.preedit.trim())
+                }),
                 _ => None,
             };
+            crate::application::diagnostics::event(
+                "info",
+                "ime.ai.correctionFinished",
+                serde_json::json!({
+                    "hasSuggestion": suggestion.is_some(),
+                    "elapsedMs": started.elapsed().as_millis() as u64,
+                }),
+            );
             if corrector.is_current(session_id, gen) {
                 on_finished(session_id, key_revision, suggestion);
             }

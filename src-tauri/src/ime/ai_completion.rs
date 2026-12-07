@@ -16,7 +16,7 @@ pub(crate) const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 极短生成 token 上限（位于 12~24 token 区间）。
 pub(crate) const COMPLETION_MAX_TOKENS: usize = 20;
 /// 续写推理硬超时预算。
-pub(crate) const COMPLETION_TIMEOUT: Duration = Duration::from_millis(350);
+pub(crate) const COMPLETION_TIMEOUT: Duration = Duration::from_millis(500);
 /// 触发续写所需的最小已上屏前文字数。
 pub(crate) const MIN_CONTEXT_CHARS: usize = 3;
 /// 展示给用户的灰字续写最大字符数，避免视觉过长干扰打字。
@@ -71,6 +71,7 @@ pub(crate) fn should_trigger_completion(
 }
 
 /// 构造复用屏幕前缀快照的极短续写三段式提示词 `(prefix_key, head, body, tail)`。
+/// 将已上屏前文预填到 `assistant` 续写开头，避免润色微调模型复述原文而不往下续写。
 pub(crate) fn build_completion_prompt(
     screen: Option<&CachedScreenContext>,
     recent_committed: &str,
@@ -82,13 +83,13 @@ pub(crate) fn build_completion_prompt(
         ),
         _ => (
             None,
-            "<|im_start|>system\n你是中文输入法句末续写助手，只输出紧接前文的简短自然续写，不要重复前文。<|im_end|>\n<|im_start|>user\n"
+            "<|im_start|>system\n你是中文输入法句末续写助手，参考上下文自然补全用户未说完的半句话。<|im_end|>\n<|im_start|>user\n"
                 .to_string(),
         ),
     };
     let prev = recent_committed.trim().replace("<|", "< |");
-    let body = format!("请只输出紧接下面半句话之后的简短续写（不超过15字，不要重复已有文字）：\n{prev}");
-    let tail = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n".to_string();
+    let body = "用户正在输入内容，请接着把当前这句话自然说完（简短续写，不超过15字）。".to_string();
+    let tail = format!("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n{prev}");
     (prefix_key, head, body, tail)
 }
 
@@ -218,9 +219,10 @@ impl ImeAiCompleter {
             if !crate::providers::local_llm::is_ime_gpu_ready() {
                 return;
             }
+            let started = std::time::Instant::now();
             let (prefix_key, head, body, tail) =
                 build_completion_prompt(screen.as_ref(), &recent_committed);
-            let Ok(Some(raw)) = crate::providers::local_llm::complete_ime_text(
+            let raw = match crate::providers::local_llm::complete_ime_text(
                 prefix_key,
                 head,
                 body,
@@ -230,14 +232,48 @@ impl ImeAiCompleter {
                 COMPLETION_TIMEOUT,
             )
             .await
-            else {
-                return;
+            {
+                Ok(Some(raw)) => raw,
+                Ok(None) => {
+                    crate::application::diagnostics::event(
+                        "debug",
+                        "ime.ai.completionSkipped",
+                        serde_json::json!({ "elapsedMs": started.elapsed().as_millis() as u64 }),
+                    );
+                    return;
+                }
+                Err(_) => {
+                    crate::application::diagnostics::event(
+                        "warn",
+                        "ime.ai.completionFailed",
+                        serde_json::json!({ "elapsedMs": started.elapsed().as_millis() as u64 }),
+                    );
+                    return;
+                }
             };
             if !completer.is_current(session_id, gen) {
                 return;
             }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             if let Some(ghost) = sanitize_completion(&raw, &recent_committed) {
+                crate::application::diagnostics::event(
+                    "info",
+                    "ime.ai.completionReady",
+                    serde_json::json!({
+                        "ghostChars": ghost.chars().count(),
+                        "elapsedMs": elapsed_ms,
+                    }),
+                );
                 on_ready(session_id, key_revision, ghost);
+            } else {
+                crate::application::diagnostics::event(
+                    "debug",
+                    "ime.ai.completionFiltered",
+                    serde_json::json!({
+                        "rawChars": raw.chars().count(),
+                        "elapsedMs": elapsed_ms,
+                    }),
+                );
             }
         });
         if let Ok(mut map) = self.inflight.lock() {
@@ -291,6 +327,13 @@ mod tests {
             "我们明天下午",
             Some(&code_ctx)
         ));
+    }
+
+    #[test]
+    fn completion_prompt_prefills_recent_text_in_assistant_turn() {
+        let (_, _, body, tail) = build_completion_prompt(None, "我们明天下午");
+        assert!(!body.contains("我们明天下午"));
+        assert!(tail.ends_with("</think>\n我们明天下午"));
     }
 
     #[test]

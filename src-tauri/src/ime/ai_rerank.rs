@@ -1,6 +1,6 @@
 //! 本地 AI 候选语义打分重排调度器（L2 异步层）：
 //! - 纯 CPU `librime` 永远 < 5ms 先出候选，本模块仅在后台防抖触发 `sayit-llm` `score`；
-//! - 严格延迟预算（80ms 超时即丢弃）、击键版本号防过期、显著置信度阈值防候选跳动；
+//! - 严格异步延迟预算（400ms 超时即丢弃，绝不阻塞按键）、击键版本号防过期、显著置信度阈值防候选跳动；
 //! - 严禁冷加载大模型：仅在 GPU/Apple Silicon 模型已驻留且无语音抢占时运行。
 
 use std::collections::HashMap;
@@ -14,8 +14,8 @@ use crate::state::ImeSettings;
 
 /// 参与 logprob 打分的最大候选数（Top-K）。
 pub(crate) const MAX_RERANK_CANDIDATES: usize = 5;
-/// 候选打分硬超时预算：超时直接丢弃回退纯 Rime，绝不拖慢打字。
-pub(crate) const RERANK_TIMEOUT: Duration = Duration::from_millis(80);
+/// 候选打分硬超时预算：后台异步执行不阻塞按键，超时直接丢弃回退纯 Rime。
+pub(crate) const RERANK_TIMEOUT: Duration = Duration::from_millis(400);
 /// 显著置信度阈值（平均 token logprob 差值）：防止势均力敌时候选反复跳动误选。
 pub(crate) const MIN_SCORE_MARGIN: f32 = 0.65;
 /// 触发自动重排的最小拼音字母数（约 2 音节以上）。
@@ -238,9 +238,10 @@ impl ImeAiReranker {
             if candidates.len() < 2 {
                 return;
             }
+            let started = std::time::Instant::now();
             let (prefix_key, screen_prefix, prefix) =
                 build_rerank_prefix(screen.as_ref(), &recent_committed);
-            let Ok(Some(scores)) = crate::providers::local_llm::score_ime_candidates(
+            let scores = match crate::providers::local_llm::score_ime_candidates(
                 prefix_key,
                 screen_prefix,
                 prefix,
@@ -248,14 +249,50 @@ impl ImeAiReranker {
                 RERANK_TIMEOUT,
             )
             .await
-            else {
-                return;
+            {
+                Ok(Some(scores)) => scores,
+                Ok(None) => {
+                    crate::application::diagnostics::event(
+                        "debug",
+                        "ime.ai.rerankSkipped",
+                        serde_json::json!({ "elapsedMs": started.elapsed().as_millis() as u64 }),
+                    );
+                    return;
+                }
+                Err(_) => {
+                    crate::application::diagnostics::event(
+                        "warn",
+                        "ime.ai.rerankFailed",
+                        serde_json::json!({ "elapsedMs": started.elapsed().as_millis() as u64 }),
+                    );
+                    return;
+                }
             };
             if !reranker.is_current(session_id, gen) {
                 return;
             }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             if let Some(result) = apply_rerank_scores(&base_response, &scores) {
+                let promoted_from = result.orig_indices.first().copied().unwrap_or(0);
+                crate::application::diagnostics::event(
+                    "info",
+                    "ime.ai.rerankApplied",
+                    serde_json::json!({
+                        "promotedFrom": promoted_from,
+                        "candidateCount": scores.len(),
+                        "elapsedMs": elapsed_ms,
+                    }),
+                );
                 on_ready(session_id, key_revision, result);
+            } else {
+                crate::application::diagnostics::event(
+                    "debug",
+                    "ime.ai.rerankKeptBase",
+                    serde_json::json!({
+                        "candidateCount": scores.len(),
+                        "elapsedMs": elapsed_ms,
+                    }),
+                );
             }
         });
         if let Ok(mut map) = self.inflight.lock() {

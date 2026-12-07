@@ -197,10 +197,11 @@ fn plan_score_prefix(
     ScorePrefixPlan::EvaluateWithoutCaching
 }
 
-/// 从全词表 logits 中计算目标 token 的数值稳定 log-softmax。
-fn log_softmax_target(logits: &[f32], target: usize) -> f32 {
-    if logits.is_empty() || target >= logits.len() {
-        return f32::NEG_INFINITY;
+/// 计算全词表 logits 的数值稳定 `(max_val, ln(sum(exp(v - max_val))))`。
+/// 保留两项分离避免大 `max_val` 下的 `f32` 精度损失；跳过小于 `max_val - 25.0` 的极小项。
+fn log_sum_exp_parts(logits: &[f32]) -> Option<(f32, f32)> {
+    if logits.is_empty() {
+        return None;
     }
     let mut max_val = f32::NEG_INFINITY;
     for &v in logits {
@@ -209,22 +210,34 @@ fn log_softmax_target(logits: &[f32], target: usize) -> f32 {
         }
     }
     if !max_val.is_finite() {
+        return None;
+    }
+    let cutoff = max_val - 25.0;
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        if v >= cutoff && v.is_finite() {
+            sum_exp += ((v - max_val) as f64).exp();
+        }
+    }
+    if sum_exp <= 0.0 {
+        return None;
+    }
+    Some((max_val, sum_exp.ln() as f32))
+}
+
+/// 从全词表 logits 中计算目标 token 的数值稳定 log-softmax。
+fn log_softmax_target(logits: &[f32], target: usize) -> f32 {
+    if logits.is_empty() || target >= logits.len() {
         return f32::NEG_INFINITY;
     }
     let target_val = logits[target];
     if !target_val.is_finite() {
         return f32::NEG_INFINITY;
     }
-    let mut sum_exp = 0.0f64;
-    for &v in logits {
-        if v.is_finite() {
-            sum_exp += ((v - max_val) as f64).exp();
-        }
-    }
-    if sum_exp <= 0.0 {
+    let Some((max_val, ln_sum_exp)) = log_sum_exp_parts(logits) else {
         return f32::NEG_INFINITY;
-    }
-    (target_val - max_val) - (sum_exp.ln() as f32)
+    };
+    (target_val - max_val) - ln_sum_exp
 }
 
 /// 若文本命中任一停止序列，返回最早命中位置并截断之前的内容。
@@ -649,10 +662,11 @@ impl Engine {
         // 1. 懒解绑 GPU backend sampler（连续 score 零重建，绝不二次 init 同一 sampler）。
         self.detach_backend_sampler();
 
-        // 2. 按计划恢复或构建共享屏幕前缀，再增量评估本次前文/尾部得到局部 `eval_state`，
+        // 2. 按计划恢复或构建共享屏幕前缀，再增量评估剩余前缀直至倒数第 1 个 token，
+        //    最后单次前向解码 `last_prefix_token` 复用所有候选共享的首 token logits 分布；
         //    绝不把带前文与 assistant 尾部的整段 prompt 覆写进 `ime_prefix_checkpoint`。
         let mut prefix_hit = false;
-        let eval_state: Vec<u8> = match plan {
+        match plan {
             ScorePrefixPlan::ReuseExisting { restored_len } => {
                 let restored_ok = self
                     .ime_prefix_checkpoint
@@ -669,7 +683,6 @@ impl Engine {
                         }
                         self.decode(&cache_tokens[restored_len..], restored_len, false)?;
                     }
-                    self.capture_work_state()
                 } else {
                     unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
                     if !cache_tokens.is_empty() {
@@ -681,7 +694,6 @@ impl Engine {
                         }
                         self.decode(cache_tokens, 0, false)?;
                     }
-                    self.capture_work_state()
                 }
             }
             ScorePrefixPlan::BuildAndCacheScreen { save_len } => {
@@ -710,7 +722,6 @@ impl Engine {
                     }
                     self.decode(&cache_tokens[save_len..], save_len, false)?;
                 }
-                self.capture_work_state()
             }
             ScorePrefixPlan::EvaluateWithoutCaching => {
                 unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
@@ -723,77 +734,115 @@ impl Engine {
                     }
                     self.decode(cache_tokens, 0, false)?;
                 }
-                self.capture_work_state()
             }
+        }
+
+        // 3. 对 `last_prefix_token` 仅做一次前向，直接读取共享的首候选 token logprob 分布。
+        if cancelled() {
+            return Ok(ScoreOutcome {
+                cancelled: true,
+                ..Default::default()
+            });
+        }
+        self.decode(&[last_prefix_token], cache_tokens.len(), true)?;
+        let first_logits_ptr = unsafe { sys::llama_get_logits_ith(self.context, 0) };
+        if first_logits_ptr.is_null() {
+            return Err("读取候选打分首 token logits 失败".into());
+        }
+        let first_logits_slice =
+            unsafe { std::slice::from_raw_parts(first_logits_ptr, self.vocab_size) };
+        let first_lse_parts = log_sum_exp_parts(first_logits_slice);
+
+        // 预分词所有候选并直接查表得到每个候选的首 token logprob；
+        // 单 token 候选无需任何状态保存/恢复或额外前向。
+        let tokenized_cands: Vec<Vec<i32>> = request
+            .candidates
+            .iter()
+            .map(|c| self.tokenize(c))
+            .collect();
+        let first_token_lps: Vec<Option<f32>> = tokenized_cands
+            .iter()
+            .map(|toks| {
+                let (max_val, ln_sum_exp) = first_lse_parts?;
+                let first_tok = *toks.first()?;
+                if first_tok < 0 || (first_tok as usize) >= self.vocab_size {
+                    return None;
+                }
+                let raw = first_logits_slice[first_tok as usize];
+                raw.is_finite().then_some((raw - max_val) - ln_sum_exp)
+            })
+            .collect();
+
+        let needs_multi_token = tokenized_cands
+            .iter()
+            .any(|t| t.len() > 1 && prefix_tokens.len() + t.len() < self.context_tokens);
+        let eval_state_with_last = if needs_multi_token {
+            Some(self.capture_work_state())
+        } else {
+            None
         };
 
-        // 3. 逐候选恢复局部 `eval_state` 并按分块读取完整词表 logits 计算平均 token logprob。
+        // 4. 仅对多 token 候选恢复 `eval_state_with_last` 并增量计算后续 token 的 logprob。
         let max_outputs = (self.draft_tokens + 1).max(1);
-        let mut scores = Vec::with_capacity(request.candidates.len());
+        let mut scores = Vec::with_capacity(tokenized_cands.len());
 
-        for candidate in &request.candidates {
+        for (cand_idx, cand_tokens) in tokenized_cands.iter().enumerate() {
             if cancelled() {
                 return Ok(ScoreOutcome {
                     cancelled: true,
                     ..Default::default()
                 });
             }
-            let cand_tokens = self.tokenize(candidate);
-            if cand_tokens.is_empty() {
+            if cand_tokens.is_empty() || prefix_tokens.len() + cand_tokens.len() >= self.context_tokens {
                 scores.push(f32::NEG_INFINITY);
                 continue;
-            }
-            if prefix_tokens.len() + cand_tokens.len() >= self.context_tokens {
-                scores.push(f32::NEG_INFINITY);
-                continue;
-            }
-
-            if !cache_tokens.is_empty() {
-                if !Self::restore_state_raw(self.context, &eval_state) {
-                    return Err("恢复前缀状态快照失败".into());
-                }
-            } else {
-                unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), false) };
-            }
-
-            // 构造输入序列 `[last_prefix_token, c_0, c_1, ..., c_{m-2}]` 预测目标 `[c_0, c_1, ..., c_{m-1}]`。
-            let mut input_seq = Vec::with_capacity(cand_tokens.len());
-            input_seq.push(last_prefix_token);
-            if cand_tokens.len() > 1 {
-                input_seq.extend_from_slice(&cand_tokens[..cand_tokens.len() - 1]);
             }
 
             let mut total_logprob = 0.0f64;
             let mut evaluated = 0usize;
-            let mut offset = 0usize;
-            while offset < input_seq.len() {
-                if cancelled() {
-                    return Ok(ScoreOutcome {
-                        cancelled: true,
-                        ..Default::default()
-                    });
-                }
-                let chunk_len = (input_seq.len() - offset).min(max_outputs);
-                let chunk = &input_seq[offset..offset + chunk_len];
-                self.decode(chunk, cache_tokens.len() + offset, true)?;
-                for j in 0..chunk_len {
-                    let target_tok = cand_tokens[offset + j];
-                    if target_tok < 0 || (target_tok as usize) >= self.vocab_size {
-                        continue;
-                    }
-                    let logits_ptr = unsafe { sys::llama_get_logits_ith(self.context, j as i32) };
-                    if logits_ptr.is_null() {
-                        return Err("读取候选打分 logits 失败".into());
-                    }
-                    let logits =
-                        unsafe { std::slice::from_raw_parts(logits_ptr, self.vocab_size) };
-                    let lp = log_softmax_target(logits, target_tok as usize);
-                    if lp.is_finite() {
-                        total_logprob += lp as f64;
-                        evaluated += 1;
+            if let Some(lp0) = first_token_lps[cand_idx] {
+                total_logprob += lp0 as f64;
+                evaluated += 1;
+            }
+
+            if cand_tokens.len() > 1 {
+                if let Some(saved) = eval_state_with_last.as_deref() {
+                    if !Self::restore_state_raw(self.context, saved) {
+                        return Err("恢复前缀状态快照失败".into());
                     }
                 }
-                offset += chunk_len;
+                // 输入 `[c_0, ..., c_{m-2}]` 位于 `prefix_tokens.len()` 之后，预测 `[c_1, ..., c_{m-1}]`。
+                let input_seq = &cand_tokens[..cand_tokens.len() - 1];
+                let mut offset = 0usize;
+                while offset < input_seq.len() {
+                    if cancelled() {
+                        return Ok(ScoreOutcome {
+                            cancelled: true,
+                            ..Default::default()
+                        });
+                    }
+                    let chunk_len = (input_seq.len() - offset).min(max_outputs);
+                    let chunk = &input_seq[offset..offset + chunk_len];
+                    self.decode(chunk, prefix_tokens.len() + offset, true)?;
+                    for j in 0..chunk_len {
+                        let target_tok = cand_tokens[offset + j + 1];
+                        if target_tok < 0 || (target_tok as usize) >= self.vocab_size {
+                            continue;
+                        }
+                        let logits_ptr = unsafe { sys::llama_get_logits_ith(self.context, j as i32) };
+                        if logits_ptr.is_null() {
+                            return Err("读取候选打分 logits 失败".into());
+                        }
+                        let logits =
+                            unsafe { std::slice::from_raw_parts(logits_ptr, self.vocab_size) };
+                        let lp = log_softmax_target(logits, target_tok as usize);
+                        if lp.is_finite() {
+                            total_logprob += lp as f64;
+                            evaluated += 1;
+                        }
+                    }
+                    offset += chunk_len;
+                }
             }
             let avg = if evaluated > 0 {
                 (total_logprob / evaluated as f64) as f32

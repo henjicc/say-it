@@ -828,7 +828,7 @@ pub(crate) async fn warm_ime_prefix(prefix_key: String, prefix: String) -> Resul
         return Ok(false);
     };
     let reply = match tokio::time::timeout(
-        Duration::from_millis(400),
+        Duration::from_millis(2_500),
         send_with_id(
             &link,
             req_id,

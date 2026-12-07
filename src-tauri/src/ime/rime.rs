@@ -57,6 +57,40 @@ fn normalize_code(raw: &str) -> String {
         .collect()
 }
 
+/// 命中输入编码的热词结果，显式区分完全匹配与前缀匹配。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatchedHotword {
+    pub(crate) entry: SessionHotwordEntry,
+    pub(crate) exact: bool,
+}
+
+fn is_ascii_only(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii())
+}
+
+fn matches_prefix_strict(raw_input: &str, query: &str, key: &str, entry_text: &str) -> bool {
+    // 2 字符极短输入（如 "AI"、"vs"、"ni"）不做前缀发散，避免把长标识符挤进候选栏。
+    if query.len() < 3 || !key.starts_with(query) {
+        return false;
+    }
+    // 3 字符输入要求至少覆盖目标编码一半，4 字符及以上允许更长专词补全。
+    if query.len() < 4 && query.len() * 2 < key.len() {
+        return false;
+    }
+    // 用户显式输入全大写缩写（如 "GPU"、"TSF"）时，不匹配纯小写蛇形代码标识符（如 "gpu_layers"）。
+    let raw_letters: Vec<u8> = raw_input
+        .bytes()
+        .filter(|b| b.is_ascii_alphabetic())
+        .collect();
+    if !raw_letters.is_empty() && raw_letters.iter().all(|b| b.is_ascii_uppercase()) {
+        let entry_has_upper = entry_text.bytes().any(|b| b.is_ascii_uppercase());
+        if is_ascii_only(entry_text) && !entry_has_upper {
+            return false;
+        }
+    }
+    true
+}
+
 /// 内存级热词索引，按规整后拼音键查询精确与前缀匹配。
 #[derive(Default)]
 pub(crate) struct SessionHotwordStore {
@@ -89,7 +123,7 @@ impl SessionHotwordStore {
         self.entries.clear();
     }
 
-    pub(crate) fn match_input(&self, raw_input: &str, limit: usize) -> Vec<SessionHotwordEntry> {
+    pub(crate) fn match_input(&self, raw_input: &str, limit: usize) -> Vec<MatchedHotword> {
         if self.entries.is_empty() || limit == 0 {
             return Vec::new();
         }
@@ -103,7 +137,7 @@ impl SessionHotwordStore {
             .filter_map(|(key, entry)| {
                 if key == &query {
                     Some((true, entry.weight, entry))
-                } else if query.len() >= 2 && key.starts_with(&query) {
+                } else if matches_prefix_strict(raw_input, &query, key, &entry.text) {
                     Some((false, entry.weight, entry))
                 } else {
                     None
@@ -117,9 +151,12 @@ impl SessionHotwordStore {
         });
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (_, _, entry) in matched {
+        for (exact, _, entry) in matched {
             if seen.insert(entry.text.as_str()) {
-                out.push(entry.clone());
+                out.push(MatchedHotword {
+                    entry: entry.clone(),
+                    exact,
+                });
                 if out.len() >= limit {
                     break;
                 }
@@ -129,10 +166,13 @@ impl SessionHotwordStore {
     }
 }
 
-/// 将内存级热词合并到第 0 页候选头部，去重、重编序号，并返回与展示位一一对应的精确来源映射。
+/// 将内存级热词合并到第 0 页候选列表中，保护首位常规词不被盲目抢占：
+/// - 若存在基础候选，默认保留 Rime 首位（第 1 项），将屏幕热词插入第 2~3 位；
+/// - 屏幕热词与已有基础候选重名时去重并保留精确原始 Rime 索引；
+/// - 仅当基础候选为空时才将屏幕热词放在首位。
 pub(crate) fn merge_hotwords_into_candidates(
     base: Vec<CandidatePayload>,
-    hotwords: &[SessionHotwordEntry],
+    hotwords: &[MatchedHotword],
     page: usize,
     page_size: usize,
 ) -> (Vec<CandidatePayload>, Vec<PageEntrySource>) {
@@ -143,11 +183,21 @@ pub(crate) fn merge_hotwords_into_candidates(
     let mut merged = Vec::with_capacity(cap);
     let mut sources = Vec::with_capacity(cap);
     let mut seen = HashSet::new();
+    let mut base_iter = base.into_iter().enumerate();
 
-    for hw in hotwords.iter().take(MAX_MERGED_HOTWORDS) {
-        if merged.len() >= cap {
+    // 始终优先保留 Rime 第 1 候选以保护空格选词肌肉记忆，避免屏幕热词盲目顶掉常规词或精确英文输入。
+    if let Some((orig_rime_idx, first_base)) = base_iter.next() {
+        seen.insert(first_base.text.clone());
+        sources.push(PageEntrySource::Rime(orig_rime_idx));
+        merged.push(first_base);
+    }
+
+    let mut inserted_hw = 0usize;
+    for matched in hotwords {
+        if merged.len() >= cap || inserted_hw >= MAX_MERGED_HOTWORDS {
             break;
         }
+        let hw = &matched.entry;
         if seen.insert(hw.text.clone()) {
             sources.push(PageEntrySource::Hotword(hw.text.clone()));
             merged.push(CandidatePayload {
@@ -156,10 +206,11 @@ pub(crate) fn merge_hotwords_into_candidates(
                 label: String::new(),
                 source: CandidateSource::ScreenHotword,
             });
+            inserted_hw += 1;
         }
     }
 
-    for (orig_rime_idx, cand) in base.into_iter().enumerate() {
+    for (orig_rime_idx, cand) in base_iter {
         if merged.len() >= cap {
             break;
         }
@@ -1027,6 +1078,16 @@ mod tests {
                 weight: 5,
             },
             SessionHotwordEntry {
+                text: "ai_completion".into(),
+                code: "aicompletion".into(),
+                weight: 90,
+            },
+            SessionHotwordEntry {
+                text: "ai_correction".into(),
+                code: "aicorrection".into(),
+                weight: 80,
+            },
+            SessionHotwordEntry {
                 text: "测试词".into(),
                 code: "ceshici".into(),
                 weight: 20,
@@ -1035,14 +1096,25 @@ mod tests {
 
         let exact = store.match_input("shuo'ba", 3);
         assert_eq!(exact.len(), 2);
-        assert_eq!(exact[0].text, "说吧");
-        assert_eq!(exact[1].text, "说吧应用");
+        assert_eq!(exact[0].entry.text, "说吧");
+        assert!(exact[0].exact);
+        assert_eq!(exact[1].entry.text, "说吧应用");
+        assert!(!exact[1].exact);
+
+        // 2 字符输入 "AI" 不触发长标识符前缀发散，避免挤占精确英文输入。
+        assert!(store.match_input("AI", 3).is_empty());
+        // 4 字符前缀 "aico" 允许命中 snake_case 标识符。
+        let prefix4 = store.match_input("aico", 3);
+        assert_eq!(prefix4.len(), 2);
+        assert_eq!(prefix4[0].entry.text, "ai_completion");
+        // 全大写输入 "AICO" 不匹配纯小写代码标识符。
+        assert!(store.match_input("AICO", 3).is_empty());
     }
 
     #[test]
-    fn merge_hotwords_preserves_exact_rime_indices_after_deduplication() {
-        // Rime 原始第 0 项 "说吧" 与热词重名被去重；后续普通候选 "说话"(原 1) 与 "说白"(原 2)
-        // 必须保留各自精确原始 Rime 索引，避免选第 3 项时偏移错位选错词。
+    fn merge_hotwords_keeps_rime_first_slot_and_preserves_exact_indices() {
+        // Rime 首位（第 1 项）始终保留在首位保护空格选词，屏幕热词插在第 2~3 位；
+        // 重名热词与 Rime 首位去重，后续普通候选仍保留精确原始 Rime 索引。
         let base = vec![
             CandidatePayload {
                 text: "说吧".into(),
@@ -1070,15 +1142,21 @@ mod tests {
             },
         ];
         let hw = vec![
-            SessionHotwordEntry {
-                text: "说吧".into(),
-                code: "shuoba".into(),
-                weight: 100,
+            MatchedHotword {
+                entry: SessionHotwordEntry {
+                    text: "说吧".into(),
+                    code: "shuoba".into(),
+                    weight: 100,
+                },
+                exact: true,
             },
-            SessionHotwordEntry {
-                text: "硕霸".into(),
-                code: "shuoba".into(),
-                weight: 50,
+            MatchedHotword {
+                entry: SessionHotwordEntry {
+                    text: "硕霸".into(),
+                    code: "shuoba".into(),
+                    weight: 50,
+                },
+                exact: true,
             },
         ];
 
@@ -1086,29 +1164,30 @@ mod tests {
         assert_eq!(
             sources,
             vec![
-                PageEntrySource::Hotword("说吧".into()),
+                PageEntrySource::Rime(0),
                 PageEntrySource::Hotword("硕霸".into()),
                 PageEntrySource::Rime(1),
                 PageEntrySource::Rime(2),
             ]
         );
         assert_eq!(merged[0].text, "说吧");
-        assert_eq!(merged[0].source, CandidateSource::ScreenHotword);
+        assert_eq!(merged[0].source, CandidateSource::Normal);
         assert_eq!(merged[1].text, "硕霸");
+        assert_eq!(merged[1].source, CandidateSource::ScreenHotword);
         assert_eq!(merged[2].text, "说话");
         assert_eq!(merged[2].source, CandidateSource::Normal);
         assert_eq!(merged[3].text, "说白");
         assert_eq!(merged[3].label, "4");
 
-        // 高亮普通候选（第 3 项，展示下标 2）时在同输入下保持高亮，不被重置回 0；
-        // 按空格应解析为 Rime(1)（"说话"），而不是热词 0（"说吧"）。
+        // 高亮第 3 项（展示下标 2）时在同输入下保持高亮，不被重置回 0；
+        // 按空格应解析为 Rime(1)（"说话"）。
         let kept_hi = resolve_merged_highlight(Some(2), false, sources.len());
         assert_eq!(kept_hi, 2);
         assert_eq!(
             resolve_entry_selection(&sources, kept_hi),
             Some(PageEntrySource::Rime(1))
         );
-        // 选第 4 项（展示下标 3）解析为 Rime(2)（"说白"），而非错误减法得出的 Rime(1)。
+        // 选第 4 项（展示下标 3）解析为 Rime(2)（"说白"）。
         assert_eq!(
             resolve_entry_selection(&sources, 3),
             Some(PageEntrySource::Rime(2))
@@ -1120,6 +1199,46 @@ mod tests {
         let (page1, sources1) = merge_hotwords_into_candidates(base, &hw, 1, 4);
         assert!(sources1.is_empty());
         assert_eq!(page1[0].source, CandidateSource::Normal);
+    }
+
+    #[test]
+    fn merge_hotwords_never_hijacks_exact_english_or_common_first_candidate() {
+        let base = vec![
+            CandidatePayload {
+                text: "AI".into(),
+                comment: String::new(),
+                label: "1".into(),
+                source: CandidateSource::Normal,
+            },
+            CandidatePayload {
+                text: "AID".into(),
+                comment: String::new(),
+                label: "2".into(),
+                source: CandidateSource::Normal,
+            },
+        ];
+        let hw = vec![MatchedHotword {
+            entry: SessionHotwordEntry {
+                text: "ai_completion".into(),
+                code: "aicompletion".into(),
+                weight: 100,
+            },
+            exact: false,
+        }];
+        let (merged, sources) = merge_hotwords_into_candidates(base, &hw, 0, 5);
+        assert_eq!(merged[0].text, "AI");
+        assert_eq!(merged[0].source, CandidateSource::Normal);
+        assert_eq!(merged[1].text, "ai_completion");
+        assert_eq!(merged[1].source, CandidateSource::ScreenHotword);
+        assert_eq!(merged[2].text, "AID");
+        assert_eq!(
+            sources,
+            vec![
+                PageEntrySource::Rime(0),
+                PageEntrySource::Hotword("ai_completion".into()),
+                PageEntrySource::Rime(1),
+            ]
+        );
     }
 
     #[test]
