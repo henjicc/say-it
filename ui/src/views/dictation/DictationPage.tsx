@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Keyboard, Layers, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
 import { FloatingOrbIcon } from "@/components/ui/icons";
+import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
 import { InspectorBody, InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
 import { useDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
@@ -65,6 +66,7 @@ export function DictationPage() {
       key: "ime",
       label: NODE_TITLES.ime,
       icon: <Keyboard {...iconProps} />,
+      tag: "Beta",
       off: !imeEnabled,
       dividerBefore: true,
     },
@@ -104,7 +106,14 @@ export function DictationPage() {
         {node === "gesture" && <><InspectorHeader title={NODE_TITLES.gesture} /><InspectorBody><GestureSection page /></InspectorBody></>}
         {node === "ime" && (
           <>
-            <InspectorHeader title={NODE_TITLES.ime} />
+            <InspectorHeader
+              title={(
+                <span className="inline-flex items-center gap-2">
+                  <span>{NODE_TITLES.ime}</span>
+                  <Pill className="px-1.5 py-0 text-[11px] font-medium">Beta</Pill>
+                </span>
+              )}
+            />
             <InspectorBody>
               <ImeSettingsPanel />
             </InspectorBody>

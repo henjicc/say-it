@@ -103,6 +103,8 @@ export interface NodeItem<K extends string> {
   off?: boolean;
   /** 行尾轻量数字/计数标签（例如已启用方案数）。 */
   badge?: string;
+  /** 名称旁的轻量标签（例如 Beta），不受 off 状态影响。 */
+  tag?: string;
   /** 与上一条之间画分隔线，区分不同性质的条目。 */
   dividerBefore?: boolean;
   /** 本条之前的小标题，标出一组同类条目；可带一个操作按钮。 */
@@ -330,7 +332,14 @@ export function NodeList<K extends string>({
                 <span aria-hidden className={cn("inline-flex h-[15px] w-[15px] flex-none items-center justify-center [&>svg]:h-full [&>svg]:w-full", selected ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-subtle)]")}>
                   {item.icon}
                 </span>
-                <span className="min-w-0 flex-1 truncate text-[13px]">{item.label}</span>
+                <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="truncate text-[13px]">{item.label}</span>
+                  {item.tag && (
+                    <span className="flex-none rounded-[var(--radius-xs)] border border-[var(--color-line)] bg-[var(--color-surface)] px-1.5 py-[1px] text-[10px] font-medium leading-[1.3] text-[var(--color-fg-subtle)]">
+                      {item.tag}
+                    </span>
+                  )}
+                </span>
                 {item.off && <span className="flex-none text-[11px] text-[var(--color-fg-faint)]">已关闭</span>}
                 {!item.off && item.badge && (
                   <span className="flex-none text-[11px] tabular-nums text-[var(--color-fg-faint)]">{item.badge}</span>

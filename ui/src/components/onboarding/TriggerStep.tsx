@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Check } from "lucide-react";
-import { Button } from "@/components/ui/Button";
-import { Pill } from "@/components/ui/Pill";
+import { ArrowUp } from "lucide-react";
 import {
   beginShortcutCapture,
   setMainShortcut,
@@ -12,13 +10,6 @@ import {
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { useDictationStore } from "@/store/useDictationStore";
-import {
-  formatImeBytes,
-  formatImeError,
-  isImeBusyPhase,
-  retainImeEventSubscription,
-  useImeStore,
-} from "@/store/useImeStore";
 
 interface KeyPreset {
   id: string;
@@ -339,135 +330,11 @@ export function TriggerStep({ error }: { error: string }) {
         </div>
       </div>
 
-      {!isMacOS && <OnboardingImeCard />}
-
       {(saveError || error) && (
         <p role="alert" className="text-center text-xs text-[var(--color-err)]">
           {saveError || error}
         </p>
       )}
     </div>
-  );
-}
-
-/** 引导末尾默认关闭的可选输入法体验卡：不阻塞完成引导，取消 UAC 或失败可一键退回。 */
-function OnboardingImeCard() {
-  const status = useImeStore((s) => s.status);
-  const busyAction = useImeStore((s) => s.busyAction);
-  const actionError = useImeStore((s) => s.actionError);
-  const refresh = useImeStore((s) => s.refresh);
-  const enable = useImeStore((s) => s.enable);
-  const clearError = useImeStore((s) => s.clearError);
-  const [dismissedError, setDismissedError] = useState(false);
-
-  useEffect(() => {
-    const release = retainImeEventSubscription();
-    void refresh();
-    return release;
-  }, [refresh]);
-
-  if (status && (!status.supported || status.phase === "unsupported")) {
-    return null;
-  }
-
-  const enabled = Boolean(status?.enabled && status.phase === "ready");
-  const busy = busyAction === "enabling" || isImeBusyPhase(status?.phase);
-  const progress = status?.downloadProgress;
-  const percent = progress && progress.totalBytes > 0
-    ? Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100))
-    : null;
-  const rawError = actionError || formatImeError(status?.lastError, status?.enabled ? "disable" : "enable");
-  const visibleError = dismissedError ? "" : rawError;
-  const canEnable = Boolean(status && status.supported && status.phase !== "unsupported");
-
-  const handleEnable = async () => {
-    setDismissedError(false);
-    await enable();
-  };
-
-  const handleDismiss = () => {
-    setDismissedError(true);
-    clearError();
-  };
-
-  return (
-    <section
-      aria-label="可选启用说吧输入法"
-      className="ob-card px-4 py-3"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="flex items-center gap-2">
-            <span className="text-[13px] font-medium text-[var(--color-fg)]">想顺便试试说吧输入法？</span>
-            <Pill className="px-1.5 py-0 text-[11px]">可选 · Beta</Pill>
-          </div>
-          <p className="text-xs leading-relaxed text-[var(--color-fg-muted)]">
-            看懂屏幕优先出专词，语音听写原生流式上屏不占剪贴板；默认关闭，可随时在设置中开启。
-          </p>
-        </div>
-
-        <div className="flex flex-none items-center gap-2">
-          {enabled ? (
-            <span
-              role="status"
-              className="inline-flex items-center gap-1 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-ok)_14%,transparent)] px-2 py-1 text-xs font-medium text-[var(--color-ok)]"
-            >
-              <Check className="h-3.5 w-3.5" strokeWidth={2.2} aria-hidden />
-              已启用
-            </span>
-          ) : (
-            <>
-              {visibleError && !busy && (
-                <Button size="sm" variant="text" onClick={handleDismiss}>
-                  稍后再说
-                </Button>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={busy || !canEnable}
-                onClick={() => void handleEnable()}
-              >
-                {busy ? "启用中…" : visibleError ? "重试启用" : "立即启用"}
-              </Button>
-            </>
-          )}
-        </div>
-      </div>
-
-      {busy && (
-        <div role="status" aria-live="polite" className="mt-2.5 space-y-1.5 border-t border-[var(--color-line-soft)] pt-2.5 text-xs text-[var(--color-fg-subtle)]">
-          {status?.phase === "downloading" ? (
-            <>
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate">
-                  {progress && progress.totalBytes > 0
-                    ? `正在下载 ${progress.filename}（${formatImeBytes(progress.downloadedBytes)} / ${formatImeBytes(progress.totalBytes)}）`
-                    : "正在下载输入法组件与词库…"}
-                </span>
-                {percent !== null && <span className="shrink-0 tabular-nums">{percent}%</span>}
-              </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--color-surface-strong)]">
-                <div
-                  className="h-full rounded-full bg-[var(--color-accent)] transition-[width] duration-150"
-                  style={{ width: `${percent ?? 12}%` }}
-                />
-              </div>
-              <p>下载完成后将弹出一次 Windows 管理员授权窗口，取消授权不会影响进入主界面。</p>
-            </>
-          ) : status?.phase === "registering" ? (
-            <p>请在弹出的 Windows 管理员授权窗口中点击「是」完成系统输入法注册，取消不会影响进入主界面。</p>
-          ) : (
-            <p>正在初始化拼音词库引擎，马上就绪…</p>
-          )}
-        </div>
-      )}
-
-      {!busy && visibleError && (
-        <p role="alert" className="mt-2 border-t border-[var(--color-line-soft)] pt-2 text-xs text-[var(--color-err)]">
-          {visibleError}
-        </p>
-      )}
-    </section>
   );
 }

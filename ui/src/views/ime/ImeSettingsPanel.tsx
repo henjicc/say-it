@@ -97,7 +97,7 @@ function phaseProgressMessage(status: ImeStatus | null): string | null {
 
 /**
  * 说吧输入法设置面板（默认关闭，开启后平滑展开二级配置）。
- * 专业模式（语音输入 → 输入法）与简单模式（设置 → 通用与外观）共用。
+ * 仅在专业模式（语音输入 → 输入法 · Beta）中提供。
  */
 export function ImeSettingsPanel() {
   const status = useImeStore((s) => s.status);

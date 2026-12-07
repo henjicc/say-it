@@ -22,7 +22,6 @@ import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel"
 import { DataRootSection, useStartupSettings } from "@/views/SettingsStartupPanel";
 import { SettingsUpdateSection } from "@/views/SettingsUpdateSection";
 import { McpIntegrationSection } from "@/views/McpIntegrationSection";
-import { ImeSettingsPanel } from "@/views/ime/ImeSettingsPanel";
 
 const SECTIONS: Array<{ key: SimpleSettingsSectionKey; label: string; icon: React.ReactNode }> = [
   { key: "general", label: "通用与外观", icon: <LayoutGrid className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
@@ -205,7 +204,6 @@ export function SimpleSettings() {
 
                 <DataRootSection />
                 <McpIntegrationSection />
-                <ImeSettingsPanel />
               </>
             )}
 
