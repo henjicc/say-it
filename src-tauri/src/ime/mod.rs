@@ -420,9 +420,29 @@ fn sync_dedicated_ime_model(app: &tauri::AppHandle, settings: &ImeSettings) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         match crate::providers::local_llm::ensure_ime_model_loaded(model_path).await {
-            Ok(_) => {
+            Ok((_, on_gpu)) => {
                 let state = app_handle.state::<RuntimeState>();
                 emit_status(&app_handle, &state);
+                if on_gpu {
+                    let (warm_key, warm_prefix) = state
+                        .ime_runtime
+                        .screen_context
+                        .cached_context()
+                        .filter(|ctx| !ctx.summary.is_empty())
+                        .map(|ctx| {
+                            (
+                                ctx.context_key,
+                                screen_context::format_llm_screen_prefix(&ctx.summary),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                ai_rerank::DEFAULT_RERANK_PREFIX_KEY.to_string(),
+                                ai_rerank::DEFAULT_RERANK_HEAD.to_string(),
+                            )
+                        });
+                    let _ = crate::providers::local_llm::warm_ime_prefix(warm_key, warm_prefix).await;
+                }
             }
             Err(err) => {
                 crate::application::diagnostics::event(
@@ -466,6 +486,7 @@ fn try_load_cached_rime_engine(
     runtime
         .screen_context
         .reload_pinyin_table(&shared_dir_for_pinyin);
+    runtime.ai_reranker.reload_lexicon(&shared_dir_for_pinyin);
     if let Some(engine) = runtime.active_rime_engine() {
         runtime.sessions.set_engine(engine);
     }
@@ -766,6 +787,10 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
                     .ime_runtime
                     .screen_context
                     .reload_pinyin_table(&shared_dir_for_pinyin);
+                state
+                    .ime_runtime
+                    .ai_reranker
+                    .reload_lexicon(&shared_dir_for_pinyin);
             }
             Err(err) => {
                 stop_ipc_async(&state.ime_runtime).await;

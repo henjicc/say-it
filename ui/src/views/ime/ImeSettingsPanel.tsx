@@ -245,7 +245,7 @@ export function ImeSettingsPanel() {
 
             <Row
               label="模糊音"
-              hint="开启后对常见平翘舌（zh/z、ch/c、sh/s）与前后鼻音（ang/an、eng/en、ing/in）进行容错匹配。"
+              hint="开启后对前后鼻音（ang/an、eng/en、ing/in、ian/iang、uan/uang）进行容错匹配；不混同平翘舌与 l/n，避免高频误词。"
             >
               <Switch
                 checked={settings.fuzzyPinyin}

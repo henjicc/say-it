@@ -655,13 +655,7 @@ impl SessionManager {
             {
                 return false;
             }
-            active.ai_candidates_override = Some(
-                result
-                    .orig_indices
-                    .into_iter()
-                    .map(CandidateOverrideTarget::EngineIndex)
-                    .collect(),
-            );
+            active.ai_candidates_override = Some(result.targets);
             active.ai_highlighted = result.response.highlighted;
             active.last_response = Some(result.response.clone());
             CandidateUiUpdate::Sync {
@@ -2503,7 +2497,10 @@ mod tests {
                 is_last_page: true,
                 ..Default::default()
             },
-            orig_indices: vec![1, 0],
+            targets: vec![
+                CandidateOverrideTarget::EngineIndex(1),
+                CandidateOverrideTarget::EngineIndex(0),
+            ],
         };
 
         assert!(!mgr.apply_ai_rerank(sid, rev.wrapping_sub(1), reranked.clone()));
@@ -2651,7 +2648,10 @@ mod tests {
                 highlighted: 0,
                 ..Default::default()
             },
-            orig_indices: vec![1, 0],
+            targets: vec![
+                CandidateOverrideTarget::EngineIndex(1),
+                CandidateOverrideTarget::EngineIndex(0),
+            ],
         };
         assert!(mgr.apply_ai_rerank(sid, rev, reranked));
 

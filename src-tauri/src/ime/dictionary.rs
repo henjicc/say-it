@@ -242,7 +242,7 @@ pub(crate) fn is_grammar_model_present(shared_dir: &Path) -> bool {
 
 /// 生成方案级自定义补丁（`<schema_id>.custom.yaml`）：
 /// - 全拼 `rime_ice` 始终附加零冲突 QWERTY 邻键纠错规则（如 `shiuo → shuo`）；
-/// - 开启模糊音时叠加平翘舌与前后鼻音规则；
+/// - 开启模糊音时仅叠加前后鼻音容错（不混同零惩罚声母 `z/zh`、`l/n`、`f/h`，避免高频误词）；
 /// - 启用且存在万象 `.gram` 模型时挂载 `librime-octagram` 同步语法语言模型（1~2ms 不跳动）。
 pub(crate) fn generate_schema_custom_yaml(
     schema_id: &str,
@@ -263,13 +263,9 @@ pub(crate) fn generate_schema_custom_yaml(
         ]);
     }
     if fuzzy_enabled {
+        // 仅保留前后鼻音容错：Rime 的 `derive` 无权重惩罚，若把 z/zh、c/ch、s/sh、l/n、f/h
+        // 一刀切混同，会导致 `zongyou→中有`、`gongneng→功率` 等高频词被强高频异声母字碾压。
         algebra_rules.extend_from_slice(&[
-            "derive/^([zcs])h/$1/",
-            "derive/^([zcs])([^h])/$1h$2/",
-            "derive/^l/n/",
-            "derive/^n/l/",
-            "derive/^f/h/",
-            "derive/^h/f/",
             "derive/ang$/an/",
             "derive/an$/ang/",
             "derive/eng$/en/",
@@ -853,7 +849,9 @@ mod tests {
         let fuzzy_path = dir.join("double_pinyin_flypy.custom.yaml");
         assert!(fuzzy_path.is_file());
         let fuzzy_yaml = fs::read_to_string(&fuzzy_path).unwrap();
-        assert!(fuzzy_yaml.contains("derive/^([zcs])h/$1/"));
+        assert!(fuzzy_yaml.contains("derive/ang$/an/"));
+        assert!(!fuzzy_yaml.contains("derive/^([zcs])h/$1/"));
+        assert!(!fuzzy_yaml.contains("derive/^l/n/"));
 
         // 关闭模糊音后双拼托管补丁文件自动清理。
         settings.fuzzy_pinyin = false;
