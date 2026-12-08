@@ -95,12 +95,6 @@ impl DictationRuntime {
                     if is_final {
                         commit_current_segment(&mut session);
                     }
-                    if changed || is_final {
-                        let preview = format!("{}{}", session.committed, session.segment);
-                        if let Some(ime_ctrl) = session.ime_bridge.as_mut() {
-                            ime_ctrl.push_preview(&preview, std::time::Instant::now());
-                        }
-                    }
                 }
             }
             "opened" => session.delivery.opened_at = Some(std::time::Instant::now()),

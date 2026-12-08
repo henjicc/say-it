@@ -1420,9 +1420,7 @@ async fn start_session(
             .lock()
             .map_err(|_| "听写状态锁失败")?;
         s.processing_cancellation.cancel();
-        if let Some(mut prev_ime) = s.ime_bridge.take() {
-            prev_ime.cancel();
-        }
+        s.ime_bridge = None;
         *s = Session {
             epoch,
             phase: if mode == DictationMode::Realtime && prefs.dictation_silence_disconnect_enabled
@@ -1579,9 +1577,7 @@ fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
                 cancellation.cancel();
             }
             s.active_app_context.take();
-            if let Some(mut ime_ctrl) = s.ime_bridge.take() {
-                ime_ctrl.cancel();
-            }
+            s.ime_bridge = None;
             s.lease.take()
         });
     crate::desktop::native_candidate::end_voice_dictation_suppression(epoch);
@@ -2390,9 +2386,7 @@ async fn cancel_session(
         s.assistant_request = None;
         s.trigger = DictationTrigger::Standard;
         s.inline_demo = false;
-        if let Some(mut ime_ctrl) = s.ime_bridge.take() {
-            ime_ctrl.cancel();
-        }
+        s.ime_bridge = None;
         crate::desktop::native_candidate::end_voice_dictation_suppression(cancelled_epoch);
         ids
     };
@@ -2835,16 +2829,9 @@ async fn finalize(app: AppHandle, epoch: u64) {
         epoch: u64,
         ctrl: Option<ime_bridge::VoiceImeController>,
     }
-    impl FinalizeImeGuard {
-        fn cancel_preview(&mut self) {
-            if let Some(mut ctrl) = self.ctrl.take() {
-                ctrl.cancel();
-            }
-        }
-    }
     impl Drop for FinalizeImeGuard {
         fn drop(&mut self) {
-            self.cancel_preview();
+            self.ctrl = None;
             crate::desktop::native_candidate::end_voice_dictation_suppression(self.epoch);
         }
     }
@@ -2970,7 +2957,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
     crate::application::dev_trace::mark("trace.indicatorUpdated", serde_json::json!({}));
     drop(begin_guard);
     if let Err(error) = initial_history {
-        ime_guard.cancel_preview();
         cleanup_stale_finalize(&state, lease, temp_path);
         let _ = fail_with_raw_fallback(
             app,
@@ -3186,7 +3172,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
             remove_temp(temp_path.clone());
             let fallback =
                 smart_failure_fallback_text(&state, &prefs, &effective, text.clone()).await;
-            ime_guard.cancel_preview();
             let _ = fail_with_raw_fallback(
                 app,
                 epoch,
@@ -3293,8 +3278,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     };
                     let as_dictation = match dispatched {
                         Some((request, Ok(processed))) => {
-                            // 意图转助手分流前先清空原生下划线预览，避免回答窗或剪贴板替换撞上未结束组合串。
-                            ime_guard.cancel_preview();
                             output = processed.output.clone();
                             assistant_processed = Some(processed);
                             assistant_request = Some(request);
@@ -3304,7 +3287,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
                         // 有选中时按听写插入会覆盖选区，只报错；没有选中时插入不会弄丢任何内容，
                         // 而判成指令却执行失败的多半本来就是听写，按听写插入。
                         Some((request, Err(error))) if request.selection.is_some() => {
-                            ime_guard.cancel_preview();
                             if let Some(lease) = &lease {
                                 let _ = state.audio_session.release(lease);
                             }
@@ -3359,7 +3341,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
                                     let _ = state.audio_session.release(lease);
                                 }
                                 remove_temp(temp_path.clone());
-                                ime_guard.cancel_preview();
                                 let _ = fail_with_raw_fallback(
                                     app,
                                     epoch,
@@ -3383,7 +3364,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 remove_temp(temp_path.clone());
                 let fallback =
                     smart_failure_fallback_text(&state, &prefs, &effective, text.clone()).await;
-                ime_guard.cancel_preview();
                 let _ = fail_with_raw_fallback(
                     app,
                     epoch,
@@ -3429,7 +3409,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     let _ = state.audio_session.release(lease);
                 }
                 remove_temp(temp_path.clone());
-                ime_guard.cancel_preview();
                 let _ = fail_with_raw_fallback(
                     app,
                     epoch,
@@ -3522,10 +3501,8 @@ async fn finalize(app: AppHandle, epoch: u64) {
     // 普通听写在粘贴前就收起胶囊，结束音跟着在那里发出，收尾处不再重复。
     let mut end_cue_played = false;
     let injection_result = if acceptance_delivery || processed.is_empty() {
-        ime_guard.cancel_preview();
         Ok(())
     } else if trigger.is_floating_orb() {
-        ime_guard.cancel_preview();
         match write_clipboard_text_inner(processed.clone()).await {
             Err(error) => Err(error),
             Ok(()) if !trigger.target_confirmed() => {
@@ -3583,8 +3560,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
     } else if let (Some(request), Some(assistant)) =
         (assistant_request.as_ref(), assistant_processed.as_ref())
     {
-        // 助手分流（弹回答窗或剪贴板注入替换选区）前必须确保原生组合串已清空。
-        ime_guard.cancel_preview();
         if assistant.show_answer {
             crate::application::assistant::publish_answer_with_reasoning(
                 &app,
@@ -3645,20 +3620,17 @@ async fn finalize(app: AppHandle, epoch: u64) {
                             let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
                         }
                     }
-                    // 轨道 A：前台仍处于说吧输入法非密码框会话且为单行文本时，直接原生 Commit 上屏（不动剪贴板）；
-                    // 含换行、会话断开或推送失败时先清空未定预览，等待 TSF STA 完成清理后无缝降级至轨道 B。
-                    let mut cleared_ime_preview_for_fallback = false;
+                    // 轨道 A：前台仍处于原绑定的说吧输入法非密码框会话且为单行文本时，直接原生 Commit 上屏（不动剪贴板）；
+                    // 含换行、焦点已切走或推送失败时无缝降级至轨道 B 剪贴板粘贴。
                     let committed_via_ime = if let Some(ctrl) = ime_guard.ctrl.as_mut() {
                         if ctrl.is_native() {
-                            let had_preview = ctrl.has_pushed_preview();
                             match ctrl.try_commit(&processed) {
                                 Ok(true) => {
                                     ime_guard.ctrl = None;
                                     true
                                 }
                                 Ok(false) => {
-                                    ime_guard.cancel_preview();
-                                    cleared_ime_preview_for_fallback = had_preview;
+                                    ime_guard.ctrl = None;
                                     crate::application::diagnostics::event(
                                         "info",
                                         "dictation.imeFallbackToClipboard",
@@ -3674,8 +3646,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                                     false
                                 }
                                 Err(err) => {
-                                    ime_guard.cancel_preview();
-                                    cleared_ime_preview_for_fallback = had_preview;
+                                    ime_guard.ctrl = None;
                                     crate::application::diagnostics::event(
                                         "warn",
                                         "dictation.imeFallbackToClipboard",
@@ -3693,9 +3664,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     } else {
                         false
                     };
-                    if !committed_via_ime && cleared_ime_preview_for_fallback {
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
                     let injection_result = if committed_via_ime {
                         Ok(())
                     } else {
@@ -3810,7 +3778,6 @@ async fn finalize(app: AppHandle, epoch: u64) {
             return;
         }
         // fail 负责在同一把 operation 锁下提交失败终态，避免与 start/cancel 交错。
-        ime_guard.cancel_preview();
         drop(_guard);
         let _ = fail_with_raw_fallback(
             app,
@@ -4213,9 +4180,7 @@ async fn fail_internal(
             pending_fallback.as_ref(),
         );
         let floating = s.trigger.is_floating_orb();
-        if let Some(mut ime_ctrl) = s.ime_bridge.take() {
-            ime_ctrl.cancel();
-        }
+        s.ime_bridge = None;
         s.mark_failed(
             error.clone(),
             if floating { None } else { pending_fallback },
@@ -4428,48 +4393,6 @@ fn schedule_release(app: AppHandle, epoch: u64, generation: u64, delay: u64) {
     });
 }
 
-/// 当说吧输入法会话失焦、断开或焦点切换到其他输入框时，若当前正在走轨道 A 原生流式上屏，
-/// 立刻清空旧输入框中我们未定的下划线预览并降级为轨道 B，把已识别文本无缝切回悬浮胶囊显示。
-pub(crate) fn on_ime_focus_lost(
-    app: &AppHandle,
-    lost_session_id: Option<u64>,
-    new_focused_session_id: Option<u64>,
-) {
-    let downgraded = app
-        .state::<RuntimeState>()
-        .dictation_runtime
-        .session
-        .lock()
-        .map(|mut s| {
-            if !matches!(
-                s.phase,
-                DictationPhase::Recording | DictationPhase::WaitingForVoice | DictationPhase::Finishing
-            ) {
-                return false;
-            }
-            let Some(ctrl) = s.ime_bridge.as_mut() else {
-                return false;
-            };
-            if !ctrl.is_native() {
-                return false;
-            }
-            let Some(bound) = ctrl.bound_session_id() else {
-                return false;
-            };
-            let should_downgrade = lost_session_id == Some(bound)
-                || new_focused_session_id.is_some_and(|new_sid| new_sid != bound);
-            if should_downgrade {
-                ctrl.downgrade_on_focus_loss()
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
-    if downgraded {
-        publish_state(app, None);
-    }
-}
-
 fn publish_state(app: &AppHandle, error: Option<String>) {
     let ((text, preview_from), show_in_indicator, error) = app
         .state::<RuntimeState>()
@@ -4477,15 +4400,11 @@ fn publish_state(app: &AppHandle, error: Option<String>) {
         .session
         .lock()
         .map(|s| {
-            // 轨道 A 正在直接往目标输入框流式显示未定预览时，悬浮胶囊不再重复展示文字，
-            // 仅保留紧凑状态/波形；一旦失焦降级回轨道 B，立即恢复在悬浮胶囊展示实时文本。
-            let native_ime_streaming = s.ime_bridge.as_ref().is_some_and(|b| b.is_native());
             (
                 (format!("{}{}", s.committed, s.segment), Some(s.committed.chars().count())),
                 !s.trigger.is_floating_orb()
                     && !s.inline_demo
-                    && should_show_final_text_in_indicator(s.mode)
-                    && !native_ime_streaming,
+                    && should_show_final_text_in_indicator(s.mode),
                 error.or_else(|| s.error.clone()),
             )
         })

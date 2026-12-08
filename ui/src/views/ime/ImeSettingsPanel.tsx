@@ -295,7 +295,7 @@ export function ImeSettingsPanel() {
           <Group title="屏幕与 AI 增强">
             <Row
               label="屏幕动态热词"
-              hint="窗口切换时提取当前屏幕中的专有名词、人名与代码标识符，零延迟展示在候选栏第 2~3 位；切到说吧输入法时语音听写同步走原生流式上屏，不覆写剪贴板；密码框与隐私黑名单应用内自动静默。"
+              hint="窗口切换时提取当前屏幕中的专有名词、人名与代码标识符，零延迟展示在候选栏第 2~3 位；切到说吧输入法时语音听写单行终稿优先原生直出上屏，不覆写剪贴板；密码框与隐私黑名单应用内自动静默。"
             >
               <Switch
                 checked={settings.screenHotwordsEnabled}
