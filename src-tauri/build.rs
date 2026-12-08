@@ -98,25 +98,42 @@ fn distribute_runtime_libs() {
     if target_os == "windows" && runtime_dir.is_none() {
         panic!("transcribe-cpp 没有给出运行库目录；Windows 必须以 dynamic-backends 形态构建");
     }
+    let mut transcribe_sources: Vec<std::path::PathBuf> = Vec::new();
     if let Some(runtime_dir) = runtime_dir {
         let entries = std::fs::read_dir(&runtime_dir).expect("无法读取 transcribe.cpp 运行库目录");
-        sources.extend(
+        transcribe_sources.extend(
             entries
                 .flatten()
                 .map(|entry| entry.path())
                 .filter(|path| path.extension() == Some(std::ffi::OsStr::new("dll"))),
         );
+        sources.extend(transcribe_sources.iter().cloned());
+    }
+    // Windows 开发态（tauri dev / cargo run）的 say-it.exe 运行在 target/<profile> 下；
+    // 当全局配置了 build.build-dir 时，OUT_DIR 对应的 profile_dir 与 manifest_dir/target/<profile>
+    // 是两个目录，两处都需要同步最新 transcribe.dll 与 ggml*.dll，避免可执行文件加载到旧版本 DLL。
+    let manifest_dir = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("Cargo 缺少 CARGO_MANIFEST_DIR"),
+    );
+    if target_os == "windows" && !transcribe_sources.is_empty() {
+        let transcribe_names: Vec<&std::ffi::OsStr> = transcribe_sources
+            .iter()
+            .map(|path| path.file_name().expect("运行库路径缺少文件名"))
+            .collect();
+        sync_transcribe_libs(&profile_dir, &transcribe_sources, &transcribe_names);
+        let manifest_profile_dir = manifest_dir.join("target").join(&profile);
+        if manifest_profile_dir != profile_dir {
+            std::fs::create_dir_all(&manifest_profile_dir)
+                .expect("无法创建 target/<profile> 运行库目录");
+            sync_transcribe_libs(&manifest_profile_dir, &transcribe_sources, &transcribe_names);
+        }
     }
     let names: Vec<&std::ffi::OsStr> = sources
         .iter()
         .map(|path| path.file_name().expect("运行库路径缺少文件名"))
         .collect();
     // 打包配置的路径相对 src-tauri 解析，所以固定写到清单目录下的 target，而不是实际 target 目录。
-    let stage_dir = std::path::Path::new(
-        &std::env::var("CARGO_MANIFEST_DIR").expect("Cargo 缺少 CARGO_MANIFEST_DIR"),
-    )
-    .join("target")
-    .join("runtime-libs");
+    let stage_dir = manifest_dir.join("target").join("runtime-libs");
     std::fs::create_dir_all(&stage_dir).expect("无法创建 target/runtime-libs");
     // Windows 打包资源按通配符取整个目录，从清单移除的旧库不能留在这里。
     for entry in std::fs::read_dir(&stage_dir)
@@ -133,6 +150,30 @@ fn distribute_runtime_libs() {
             panic!("缺少运行库 {}，无法准备打包", source.display());
         }
         copy_if_changed(source, &stage_dir.join(name));
+    }
+}
+
+fn sync_transcribe_libs(
+    dest_dir: &std::path::Path,
+    sources: &[std::path::PathBuf],
+    names: &[&std::ffi::OsStr],
+) {
+    if let Ok(entries) = std::fs::read_dir(dest_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name_lossy = file_name.to_string_lossy();
+            let is_transcribe_dll = name_lossy.eq_ignore_ascii_case("transcribe.dll")
+                || (name_lossy.to_ascii_lowercase().starts_with("ggml")
+                    && name_lossy.to_ascii_lowercase().ends_with(".dll"));
+            if is_transcribe_dll && !names.contains(&file_name.as_os_str()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    for (source, name) in sources.iter().zip(names) {
+        if source.is_file() {
+            copy_if_changed(source, &dest_dir.join(name));
+        }
     }
 }
 
