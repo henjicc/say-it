@@ -432,6 +432,127 @@ fn chunk_dictation_text(text: &str) -> Vec<String> {
     chunks
 }
 
+fn parse_numbered_prefix(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let digit_end = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_end == 0 {
+        return None;
+    }
+    let rest = &trimmed[digit_end..];
+    let body = rest.strip_prefix(". ")?;
+    let num = trimmed[..digit_end].parse::<usize>().ok()?;
+    Some((num, body))
+}
+
+fn last_numbered_item(text: &str) -> Option<usize> {
+    let mut last_num = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((num, _)) = parse_numbered_prefix(trimmed) {
+            last_num = Some(num);
+        } else {
+            last_num = None;
+        }
+    }
+    last_num
+}
+
+fn ensure_non_final_chunk_punctuation(chunk: &str) -> String {
+    let trimmed = chunk.trim_end();
+    let Some(last) = trimmed.chars().last() else {
+        return String::new();
+    };
+    if matches!(
+        last,
+        '。' | '！' | '？' | '!' | '?' | '：' | ':' | '…' | '；' | ';' | '.'
+    ) {
+        return trimmed.to_string();
+    }
+    let has_cjk = trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    format!("{trimmed}{}", if has_cjk { '。' } else { '.' })
+}
+
+fn fix_orphan_leading_numbering(chunk: &str, prev_last_num: Option<usize>) -> String {
+    let lines: Vec<&str> = chunk.lines().collect();
+    let Some(first_idx) = lines.iter().position(|line| !line.trim().is_empty()) else {
+        return String::new();
+    };
+    let Some((first_num, _)) = parse_numbered_prefix(lines[first_idx]) else {
+        return chunk.to_string();
+    };
+    if first_num <= 1 || prev_last_num == Some(first_num - 1) {
+        return chunk.to_string();
+    }
+    // 找出块首连续的有序列表项区间（允许与后续非列表正文分开）。
+    let mut seq_indices = Vec::new();
+    let mut expected = first_num;
+    for (idx, line) in lines.iter().enumerate().skip(first_idx) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((num, _)) = parse_numbered_prefix(trimmed) {
+            if num == expected {
+                seq_indices.push(idx);
+                expected += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if seq_indices.is_empty() {
+        return chunk.to_string();
+    }
+    let mut rebuilt: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+    if seq_indices.len() == 1 {
+        let idx = seq_indices[0];
+        if let Some((_, body)) = parse_numbered_prefix(lines[idx]) {
+            rebuilt[idx] = body.to_string();
+        }
+    } else {
+        for (offset, idx) in seq_indices.into_iter().enumerate() {
+            if let Some((_, body)) = parse_numbered_prefix(lines[idx]) {
+                rebuilt[idx] = format!("{}. {body}", offset + 1);
+            }
+        }
+    }
+    rebuilt.join("\n")
+}
+
+/// 拼接长听写分块输出：
+/// 1. `assistant` 场景下模型会省略单次输出末尾句号，拼接非末块时补全终结标点，避免中间段落缺句号；
+/// 2. 切块若把“第二”等词劈到后块开头且前块没有对应有序列表，清理孤立编号或从 `1.` 重排。
+fn join_polished_chunks(outputs: &[String]) -> String {
+    let non_empty: Vec<&str> = outputs
+        .iter()
+        .map(|raw| raw.trim())
+        .filter(|trimmed| !trimmed.is_empty())
+        .collect();
+    let total = non_empty.len();
+    let mut result: Vec<String> = Vec::with_capacity(total);
+    let mut prev_last_num: Option<usize> = None;
+
+    for (idx, trimmed) in non_empty.into_iter().enumerate() {
+        let fixed_num = fix_orphan_leading_numbering(trimmed, prev_last_num);
+        let is_last = idx + 1 == total;
+        let final_chunk = if is_last {
+            fixed_num
+        } else {
+            ensure_non_final_chunk_punctuation(&fixed_num)
+        };
+        prev_last_num = last_numbered_item(&final_chunk);
+        result.push(final_chunk);
+    }
+
+    result.join("\n\n")
+}
+
 fn tail_chars(text: &str, max_chars: usize) -> String {
     let total = text.chars().count();
     if total <= max_chars {
@@ -1473,7 +1594,7 @@ pub(crate) async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result
             }
             return Ok(Polished {
                 intent: Intent::Dictate,
-                text: outputs.join("\n\n"),
+                text: join_polished_chunks(&outputs),
             });
         }
     }
@@ -1866,6 +1987,44 @@ mod tests {
         assert!(!should_chunk_dictation(&spec_4b, &with_sel));
         let non_editable = PolishInput::new("assistant", "", &[], "", "", &full).with_intent(false, "", "英文");
         assert!(!should_chunk_dictation(&spec_4b, &non_editable));
+    }
+
+    #[test]
+    fn join_polished_chunks_restores_mid_punctuation_and_fixes_orphan_numbering() {
+        // 非末块缺句号时补句号，末块保持原样，已有问号不重复补。
+        let joined = join_polished_chunks(&[
+            "第一块末尾没带句号".into(),
+            "第二块末尾是问号吗？".into(),
+            "第三块是结尾不强制补句号".into(),
+        ]);
+        assert_eq!(
+            joined,
+            "第一块末尾没带句号。\n\n第二块末尾是问号吗？\n\n第三块是结尾不强制补句号"
+        );
+
+        // 前块无列表、后块孤立 "2. " 开头时剥离孤立编号。
+        let orphan_single = join_polished_chunks(&[
+            "你可以在风格预览画布里给我看".into(),
+            "2. 新建一个画布，专门用来做决策\n\n如果缺少功能就完善一下".into(),
+        ]);
+        assert_eq!(
+            orphan_single,
+            "你可以在风格预览画布里给我看。\n\n新建一个画布，专门用来做决策\n\n如果缺少功能就完善一下"
+        );
+
+        // 前块无列表、后块连续 "2. " / "3. " 时重排为 "1. " / "2. "。
+        let orphan_multi = join_polished_chunks(&[
+            "前面是纯段落背景".into(),
+            "2. 先修缓存\n3. 再改界面".into(),
+        ]);
+        assert_eq!(orphan_multi, "前面是纯段落背景。\n\n1. 先修缓存\n2. 再改界面");
+
+        // 前块末尾已是 "1. " 时，后块 "2. " 为合法续号，原样保留。
+        let continued = join_polished_chunks(&[
+            "主要问题：\n1. 启动闪烁".into(),
+            "2. 拖动掉帧".into(),
+        ]);
+        assert_eq!(continued, "主要问题：\n1. 启动闪烁。\n\n2. 拖动掉帧");
     }
 
     #[test]
