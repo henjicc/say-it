@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { GitCompareArrows, HardDrive, Plus, Puzzle, SlidersHorizontal } from "lucide-react";
+import { GitCompareArrows, Plus, Puzzle, SlidersHorizontal } from "lucide-react";
 import { InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
 import { IconButton } from "@/components/ui/IconButton";
 import { ProviderIcon } from "@/components/ui/ProviderIcon";
@@ -38,7 +38,7 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
       item: {
         key: "local",
         label: "本地模型",
-        icon: <HardDrive {...iconProps} />,
+        icon: <ProviderIcon provider="local" className="h-full w-full" />,
         draggableGroup: "sources",
       },
     },

@@ -7,7 +7,8 @@ import {
   type BrandIconTheme,
   type BrandIconVariant,
 } from "@henjicc/ai-sdk/icons";
-import { Cloud, HardDrive } from "lucide-react";
+import { Cloud } from "lucide-react";
+import { LocalModelIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
 import { resolveThemeTone, useThemeStore } from "@/store/useThemeStore";
 
@@ -179,7 +180,18 @@ export function ProviderIcon({
   }
 
   if (isLocalProviderTarget(provider)) {
-    return <HardDrive className={cn("shrink-0", className)} strokeWidth={1.6} aria-hidden />;
+    return (
+      <span
+        aria-hidden
+        data-provider-icon="local"
+        className={cn(
+          "inline-flex shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full",
+          className,
+        )}
+      >
+        <LocalModelIcon theme={resolvedTheme} variant={variant} />
+      </span>
+    );
   }
   return <Cloud className={cn("shrink-0", className)} strokeWidth={1.6} aria-hidden />;
 }

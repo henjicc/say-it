@@ -158,7 +158,7 @@ describe("ModelPicker", () => {
     const combobox = screen.getByRole("combobox", { name: "智能模型" });
     expect(combobox).toHaveTextContent("Qwen3-1.7B 听写微调");
     expect(combobox).not.toHaveTextContent("本地");
-    expect(combobox.querySelector("svg.lucide-hard-drive")).not.toBeNull();
+    expect(combobox.querySelector('[data-provider-icon="local"]')).not.toBeNull();
     fireEvent.click(combobox);
     const dialog = await screen.findByRole("dialog", { name: "选择智能模型" });
     const rail = within(dialog).getByRole("group", { name: "按供应商筛选" });
@@ -298,7 +298,7 @@ describe("ModelPicker", () => {
     );
     const defaultCombobox = screen.getByRole("combobox", { name: "默认大模型" });
     expect(defaultCombobox).toHaveTextContent("跟随默认大模型");
-    expect(defaultCombobox.querySelector("[data-provider-icon], svg.lucide-hard-drive, svg.lucide-cloud")).toBeNull();
+    expect(defaultCombobox.querySelector("[data-provider-icon], svg.lucide-cloud")).toBeNull();
 
     rerender(
       <ModelPicker

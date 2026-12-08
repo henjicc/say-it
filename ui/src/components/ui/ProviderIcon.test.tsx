@@ -67,6 +67,19 @@ describe("ProviderIcon", () => {
     expect(sfDarkSvg).not.toBe(sfLightSvg);
   });
 
+  it("renders filled two-tone local model icon and responds to dark/light tone", () => {
+    useThemeStore.setState((state) => ({ theme: { ...state.theme, tone: "light" } }));
+    const { container, rerender } = render(<ProviderIcon provider="local" />);
+    const lightHtml = container.querySelector('[data-provider-icon="local"]')?.innerHTML;
+    expect(lightHtml).toContain("#059669");
+
+    useThemeStore.setState((state) => ({ theme: { ...state.theme, tone: "dark" } }));
+    rerender(<ProviderIcon provider="local" />);
+    const darkHtml = container.querySelector('[data-provider-icon="local"]')?.innerHTML;
+    expect(darkHtml).toContain("#10B981");
+    expect(darkHtml).not.toBe(lightHtml);
+  });
+
   it("falls back to vector icon when provider has no brand asset", () => {
     const { container } = render(<ProviderIcon provider={{ adapter: "custom" }} />);
     expect(container.querySelector("[data-provider-icon]")).toBeNull();

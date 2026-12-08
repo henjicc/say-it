@@ -46,3 +46,36 @@ export function SubtitleTrackIcon({ className, strokeWidth = 1.75 }: { className
     </svg>
   );
 }
+
+/**
+ * 本地模型面性双色图标（24×24 光学平衡）：
+ * 顶面亮翠绿斜切 + 正面深翠绿实体机身 + 精工面板指示槽与状态圆点，
+ * 与品牌面性图标保持同等视觉份量，并以翠绿色明确区分本机离线算力与云端服务商。
+ */
+export function LocalModelIcon({
+  theme = "light",
+  variant = "color",
+  className,
+}: {
+  theme?: "light" | "dark";
+  variant?: "color" | "mono";
+  className?: string;
+}) {
+  const mono = variant === "mono";
+  const topFill = mono ? "currentColor" : theme === "dark" ? "#6EE7B7" : "#34D399";
+  const bodyFill = mono ? "currentColor" : theme === "dark" ? "#10B981" : "#059669";
+  const detailFill = mono ? "var(--color-bg)" : theme === "dark" ? "#ECFDF5" : "#FFFFFF";
+
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path
+        d="M7.2 4.2H16.8C17.95 4.2 18.95 4.94 19.27 6.04L21.5 13.8H2.5L4.73 6.04C5.05 4.94 6.05 4.2 7.2 4.2Z"
+        fill={topFill}
+        fillOpacity={mono ? 0.55 : 1}
+      />
+      <rect x="2.5" y="11.2" width="19" height="8.8" rx="2.6" fill={bodyFill} />
+      <rect x="5.5" y="14.6" width="5.8" height="2" rx="1" fill={detailFill} fillOpacity={mono ? 1 : 0.92} />
+      <circle cx="17.2" cy="15.6" r="1.35" fill={detailFill} />
+    </svg>
+  );
+}
