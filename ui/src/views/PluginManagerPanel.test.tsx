@@ -206,7 +206,20 @@ describe("官方模型", () => {
     cmd.mockResolvedValue({ apiVersion: 5, errors: [], plugins: [plugin({ version: "1.0.9" }), plugin({ id: "official.old", name: "旧目录", version: "1.0.1" })] });
     render(<LocalModelsPanel />);
     expect(await screen.findByRole("button", { name: "更新本地测试" })).toBeInTheDocument();
+    expect(screen.getByText("v1.0.9 → v1.0.10")).toBeInTheDocument();
+    expect(screen.getByText("v1.0.1")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^(下载|更新|继续下载)旧目录$/ })).toBeNull();
+  });
+
+  it("已下载和可下载的本地模型都显示版本号", async () => {
+    officialPacks.push(
+      { id: "official.test", name: "本地测试", description: "测试", version: "2.3.0", sizeBytes: 100 },
+      { id: "official.punct", name: "标点", description: "加标点", version: "1.2.0", sizeBytes: 100 },
+    );
+    cmd.mockResolvedValue(snapshot(plugin({ version: "2.3.0" })));
+    render(<LocalModelsPanel />);
+    expect(await screen.findByText("v2.3.0")).toBeInTheDocument();
+    expect(screen.getByText("v1.2.0")).toBeInTheDocument();
   });
 
   it("已下载的排在可下载之前", async () => {

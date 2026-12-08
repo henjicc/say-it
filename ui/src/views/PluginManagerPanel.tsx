@@ -64,6 +64,12 @@ function isNewerVersion(candidate: string, installed: string) {
   return false;
 }
 
+function formatVersion(version?: string) {
+  const trimmed = version?.trim();
+  if (!trimmed) return "";
+  return /^v/i.test(trimmed) ? trimmed : `v${trimmed}`;
+}
+
 function formatBytes(value: number) {
   if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
   if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
@@ -245,14 +251,20 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
   const totalBytes = update?.sizeBytes ?? pack?.totalBytes ?? 0;
   const progress = pack && manager.downloadProgress(plugin.id, totalBytes);
   const downloadLabel = pack?.state === "partial" ? "继续下载" : "下载模型";
+  const versionText = formatVersion(plugin.version);
+  const updateVersionText = update ? formatVersion(update.version) : "";
   return (
     <div className="py-3">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <p className="text-[13px] font-medium text-[var(--color-fg)]">{plugin.name}</p>
-            {update && <span className="text-xs text-[var(--color-fg-subtle)]">v{plugin.version} → v{update.version}</span>}
-            {pack?.state === "ready" && <span className="text-xs text-[var(--color-fg-subtle)]">{formatBytes(pack.totalBytes)}</span>}
+            {(versionText || updateVersionText) && (
+              <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
+                {updateVersionText ? (versionText ? `${versionText} → ${updateVersionText}` : updateVersionText) : versionText}
+              </span>
+            )}
+            {pack?.state === "ready" && <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{formatBytes(pack.totalBytes)}</span>}
             {plugin.trust !== "trusted" && <span className="text-xs text-[var(--color-warn)]">{TRUST_LABEL[plugin.trust]}</span>}
             <ModelFit pluginId={plugin.id} hardware={hardware} />
           </div>
@@ -340,13 +352,15 @@ function AvailableRow({ pack, manager, hardware, description }: {
   description?: string;
 }) {
   const progress = manager.downloadProgress(pack.id, pack.sizeBytes);
+  const versionText = formatVersion(pack.version);
   return (
     <div className="py-3">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <p className="text-[13px] font-medium text-[var(--color-fg)]">{pack.name}</p>
-            <span className="text-xs text-[var(--color-fg-subtle)]">{formatBytes(pack.sizeBytes)}</span>
+            {versionText && <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{versionText}</span>}
+            <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{formatBytes(pack.sizeBytes)}</span>
             <ModelFit pluginId={pack.id} hardware={hardware} />
           </div>
           <RowDescription text={description} />
