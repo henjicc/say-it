@@ -157,6 +157,14 @@ export function ModelPicker({
     return <ProviderIcon provider={profileById.get(id) ?? id} className="h-3.5 w-3.5" />;
   };
   const selected = options.find((option) => option.value === value);
+  const triggerIconTarget = useMemo(() => {
+    if (!selected) return null;
+    const sourceId = selected.filterProviderId === "local" ? "local" : selected.providerId;
+    if (!sourceId || sourceId === "default" || sourceId === "none" || sourceId === "all" || sourceId === "other") {
+      return null;
+    }
+    return sourceId === "local" ? "local" : (profileById.get(sourceId) ?? sourceId);
+  }, [profileById, selected]);
   const triggerText = selected?.triggerLabel
     || selected?.label
     || fallbackLabel
@@ -496,8 +504,16 @@ export function ModelPicker({
           disabled && "cursor-not-allowed opacity-50",
         )}
       >
-        <span className={cn("min-w-0 truncate", unavailableSelection && "text-[var(--color-fg-subtle)]")}>
-          {triggerText}
+        <span className="flex min-w-0 items-center gap-2">
+          {triggerIconTarget && (
+            <ProviderIcon
+              provider={triggerIconTarget}
+              className="h-[15px] w-[15px] text-[var(--color-fg-subtle)]"
+            />
+          )}
+          <span className={cn("min-w-0 truncate", unavailableSelection && "text-[var(--color-fg-subtle)]")}>
+            {triggerText}
+          </span>
         </span>
         <ChevronDown
           className={cn("h-4 w-4 shrink-0 text-[var(--color-fg-subtle)] transition-transform", open && "rotate-180")}

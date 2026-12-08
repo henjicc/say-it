@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelPicker, type ModelPickerOption } from "./ModelPicker";
-import { localPolishModelOptions, unavailableLlmLabel } from "./llmModelOptions";
+import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, localPolishModelOptions, unavailableLlmLabel } from "./llmModelOptions";
 import { LOCAL_SOURCE_KEY, useProviderOrderStore } from "./providerOrder";
 import type { ProviderProfile } from "@/store/useProviderStore";
 
@@ -155,7 +155,11 @@ describe("ModelPicker", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("combobox", { name: "智能模型" }));
+    const combobox = screen.getByRole("combobox", { name: "智能模型" });
+    expect(combobox).toHaveTextContent("Qwen3-1.7B 听写微调");
+    expect(combobox).not.toHaveTextContent("本地");
+    expect(combobox.querySelector("svg.lucide-hard-drive")).not.toBeNull();
+    fireEvent.click(combobox);
     const dialog = await screen.findByRole("dialog", { name: "选择智能模型" });
     const rail = within(dialog).getByRole("group", { name: "按供应商筛选" });
     expect(within(rail).getAllByRole("button").map((button) => button.getAttribute("aria-label")))
@@ -254,5 +258,58 @@ describe("ModelPicker", () => {
     const listbox = within(dialog).getByRole("listbox", { name: "语音识别模型" });
     const groupLabels = within(listbox).getAllByRole("group").map((el) => el.getAttribute("aria-label"));
     expect(groupLabels).toEqual(["默认", "Groq", "阿里云百炼", "本地"]);
+  });
+
+  it("renders leading provider icon in trigger without provider name prefix, and omits icon for meta options", () => {
+    const bailianProfile: ProviderProfile = {
+      id: "bailian",
+      kind: "sdk:bailian",
+      displayName: "阿里云百炼",
+      authKind: "apiKey",
+      capabilities: ["llm"],
+      enabled: true,
+      configFields: [],
+      config: { model: "qwen3.8-flash" },
+      status: { configured: true, hasApiKey: true },
+    };
+    const llmOptions = [FOLLOW_DEFAULT_LLM_OPTION, ...llmModelPickerOptions([bailianProfile])];
+    const llmValue = llmOptions[1].value;
+
+    const { rerender } = render(
+      <ModelPicker
+        value={llmValue}
+        options={llmOptions}
+        aria-label="默认大模型"
+        onChange={() => undefined}
+      />,
+    );
+    const llmCombobox = screen.getByRole("combobox", { name: "默认大模型" });
+    expect(llmCombobox).toHaveTextContent("Qwen3.8-Flash");
+    expect(llmCombobox).not.toHaveTextContent("阿里云百炼");
+    expect(llmCombobox.querySelector("[data-provider-icon]")).not.toBeNull();
+
+    rerender(
+      <ModelPicker
+        value="default"
+        options={llmOptions}
+        aria-label="默认大模型"
+        onChange={() => undefined}
+      />,
+    );
+    const defaultCombobox = screen.getByRole("combobox", { name: "默认大模型" });
+    expect(defaultCombobox).toHaveTextContent("跟随默认大模型");
+    expect(defaultCombobox.querySelector("[data-provider-icon], svg.lucide-hard-drive, svg.lucide-cloud")).toBeNull();
+
+    rerender(
+      <ModelPicker
+        value="qwen-live"
+        options={asrOptions}
+        aria-label="识别模型"
+        onChange={() => undefined}
+      />,
+    );
+    const asrCombobox = screen.getByRole("combobox", { name: "识别模型" });
+    expect(asrCombobox).toHaveTextContent("Qwen Realtime");
+    expect(asrCombobox.querySelector("[data-provider-icon]")).not.toBeNull();
   });
 });

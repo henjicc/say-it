@@ -26,9 +26,8 @@ export function localPolishModelOptions(profiles: ProviderProfile[]): ModelPicke
     .filter((profile) => profile.enabled && profile.capabilities.includes("polish"))
     .map((profile) => ({
       value: llmModelValue(profile.id, ""),
-      // 已经列在「本地」分组下，条目里不再重复这两个字。
+      // 触发按钮与分组里都用图标/分组标识本地来源，名称不再重复「本地」前缀。
       label: profile.displayName.replace(/^本地\s*/u, "") || profile.displayName,
-      triggerLabel: profile.displayName,
       providerId: profile.id,
       providerLabel: "本地",
       filterProviderId: "local",
@@ -127,7 +126,6 @@ export function llmModelPickerOptions(profiles: readonly ProviderProfile[], sele
     .map((model) => ({
       value: llmModelValue(profile.id, model.name),
       label: llmModelLabel(profile, model.name),
-      triggerLabel: `${profile.displayName} · ${llmModelLabel(profile, model.name)}`,
       providerId: profile.id,
       providerLabel: profile.displayName,
       price: llmPrice(adapterOf(profile.kind), model.name),

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Select } from "@/components/ui/Input";
+import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { Switch } from "@/components/ui/Switch";
 import { Modal } from "@/components/ui/Modal";
 import { ocrOptionsForScene, useModelCatalogRevision, type OcrModelOption } from "@/features/asr/modelRegistry";
@@ -129,6 +130,7 @@ export function OcrModelRow({ label = "OCR 模型" }: { label?: string } = {}) {
   useModelCatalogRevision();
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
+  const profiles = useProviderStore((state) => state.profiles);
   const [message, setMessage] = useState("");
   const [pending, setPending] = useState<OcrModelOption>();
   const models = ocrOptionsForScene("activeAppContext");
@@ -183,6 +185,14 @@ export function OcrModelRow({ label = "OCR 模型" }: { label?: string } = {}) {
           className={ROW_CONTROL_W}
           aria-label={label}
           value={prefs.activeAppContextOcrModel}
+          renderOptionIcon={(optionValue) => {
+            const option = models.find((item) => item.value === optionValue);
+            if (!option) return null;
+            const target = option.remote
+              ? (profiles.find((profile) => profile.id === option.providerId) ?? option.providerId)
+              : "local";
+            return <ProviderIcon provider={target} className="h-[15px] w-[15px] text-[var(--color-fg-subtle)]" />;
+          }}
           onChange={(event) => {
             const model = models.find((option) => option.value === event.target.value);
             if (model) void select(model);
