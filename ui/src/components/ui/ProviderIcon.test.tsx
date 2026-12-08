@@ -71,12 +71,14 @@ describe("ProviderIcon", () => {
     useThemeStore.setState((state) => ({ theme: { ...state.theme, tone: "light" } }));
     const { container, rerender } = render(<ProviderIcon provider="local" />);
     const lightHtml = container.querySelector('[data-provider-icon="local"]')?.innerHTML;
-    expect(lightHtml).toContain("#059669");
+    expect(lightHtml).toContain("#1E293B");
+    expect(lightHtml).toContain("#10B981");
 
     useThemeStore.setState((state) => ({ theme: { ...state.theme, tone: "dark" } }));
     rerender(<ProviderIcon provider="local" />);
     const darkHtml = container.querySelector('[data-provider-icon="local"]')?.innerHTML;
-    expect(darkHtml).toContain("#10B981");
+    expect(darkHtml).toContain("#52525B");
+    expect(darkHtml).toContain("#34D399");
     expect(darkHtml).not.toBe(lightHtml);
   });
 
