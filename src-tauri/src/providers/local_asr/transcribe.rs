@@ -5,16 +5,29 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use transcribe_cpp::{
-    Backend, CancelToken, DeviceType, Error, Model, ModelOptions, RunOptions, Session,
-    SessionOptions,
+    Backend, CancelToken, DeviceType, Error, Feature, Model, ModelOptions, RunOptions, Session,
+    SessionOptions, TimestampKind, Transcript, TranscriptStyle,
 };
 
-use super::{check_cancel, ensure_ready, int_param, param_path, string_param, SAMPLE_RATE};
+use super::{
+    bool_param, check_cancel, ensure_ready, int_param, param_path, string_param, SAMPLE_RATE,
+};
 use crate::cancellation::CancellationFlag;
 use crate::providers::plugin::LocalModelSpec;
 use crate::providers::RequestCustomization;
 
 const CANCELLED: &str = "本地语音识别已取消";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RunMode {
+    Realtime,
+    File,
+}
+
+pub(super) struct TranscribeOutput {
+    pub text: String,
+    pub words: Vec<(String, i64, i64)>,
+}
 
 pub struct TranscribeRecognizer {
     // 会话持有模型引用；一个会话同一时刻只能跑一次识别。
@@ -22,6 +35,13 @@ pub struct TranscribeRecognizer {
     cancel: CancelToken,
     language: Option<String>,
     on_gpu: bool,
+    cpu_preview: bool,
+    supports_vocabulary: bool,
+    supports_context: bool,
+    supports_transcript_style: bool,
+    supports_word_timestamps: bool,
+    realtime_style: TranscriptStyle,
+    file_style: TranscriptStyle,
 }
 
 /// 后端模块只能在进程内登记一次，且必须早于任何模型加载。
@@ -61,6 +81,15 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
         .device()
         .map_err(|error| format!("读取本地推理设备失败：{error}"))?;
     let on_gpu = matches!(device.device_type, DeviceType::Gpu | DeviceType::Igpu);
+    let supports_vocabulary = model.supports(Feature::Vocabulary);
+    let supports_context = model.supports(Feature::ContextPrompt);
+    let supports_transcript_style = model.supports(Feature::TranscriptStyle);
+    let supports_word_timestamps = model.capabilities().ok().is_some_and(|caps| {
+        matches!(
+            caps.max_timestamp_kind,
+            TimestampKind::Word | TimestampKind::Token
+        )
+    });
     let mut session = model
         .session_with(&SessionOptions {
             n_threads: int_param(&spec.params, "numThreads", 0),
@@ -75,48 +104,102 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
         cancel,
         language,
         on_gpu,
+        cpu_preview: bool_param(&spec.params, "cpuPreview", false),
+        supports_vocabulary,
+        supports_context,
+        supports_transcript_style,
+        supports_word_timestamps,
+        realtime_style: parse_transcript_style(&string_param(
+            &spec.params,
+            "realtimeTranscriptStyle",
+            "default",
+        )),
+        file_style: parse_transcript_style(&string_param(
+            &spec.params,
+            "fileTranscriptStyle",
+            "default",
+        )),
     };
     // GPU 后端在第一次推理时编译着色器，新装显卡驱动后首次可达十秒。放在加载阶段做，
     // 与用户说话的时间重叠，而不是压在松开快捷键之后。
-    recognizer.recognize(
-        &vec![0.0; SAMPLE_RATE as usize],
-        &RequestCustomization::default(),
-        &[],
-        "",
-        None,
-    )?;
+    // 预热静音固定走 auto 语种与无时间戳，避免小参数多语模型在显式语种下对纯静音产生复读。
+    {
+        let mut session = recognizer.session.lock().map_err(|_| "本地识别器锁失败")?;
+        let warmup_options = RunOptions {
+            timestamps: TimestampKind::None,
+            ..Default::default()
+        };
+        run_session_once(
+            &mut session,
+            &recognizer.cancel,
+            &vec![0.0; SAMPLE_RATE as usize],
+            &warmup_options,
+            None,
+        )?;
+    }
     Ok(recognizer)
 }
 
 impl TranscribeRecognizer {
     /// 整句识别只要几百毫秒，可以在说话过程中反复识别当前这句话来给出预览。
     pub(super) fn fast_enough_for_preview(&self) -> bool {
-        self.on_gpu
+        self.on_gpu || self.cpu_preview
     }
 
     pub(super) fn recognize(
         &self,
         samples: &[f32],
+        mode: RunMode,
         customization: &RequestCustomization,
         dynamic_vocab: &[String],
         rolling_context: &str,
         cancel: Option<&CancellationFlag>,
-    ) -> Result<String, String> {
+    ) -> Result<TranscribeOutput, String> {
         let mut session = self.session.lock().map_err(|_| "本地识别器锁失败")?;
         check_cancel(cancel)?;
-        let options = RunOptions {
-            language: self.language.clone(),
-            vocabulary: merge_vocabulary(
+        let want_words = mode == RunMode::File && self.supports_word_timestamps;
+        let timestamps = if want_words {
+            TimestampKind::Word
+        } else {
+            TimestampKind::None
+        };
+        let transcript_style = if self.supports_transcript_style {
+            match mode {
+                RunMode::Realtime => self.realtime_style,
+                RunMode::File => self.file_style,
+            }
+        } else {
+            TranscriptStyle::Default
+        };
+        let vocabulary = if self.supports_vocabulary {
+            merge_vocabulary(
                 customization.hotwords.iter().map(|item| item.text.as_str()),
                 dynamic_vocab,
-            ),
-            prompt: merge_prompt_context(&customization.context, rolling_context),
+            )
+        } else {
+            Vec::new()
+        };
+        let prompt = if self.supports_context {
+            merge_prompt_context(&customization.context, rolling_context)
+        } else {
+            None
+        };
+        let options = RunOptions {
+            language: self.language.clone(),
+            timestamps,
+            transcript_style,
+            vocabulary,
+            prompt,
             ..Default::default()
         };
-        let text = run_session_once(&mut session, &self.cancel, samples, &options, cancel)?;
+        let mut output = run_session_once(&mut session, &self.cancel, samples, &options, cancel)?;
         // 小参数自回归 ASR（如 Qwen3-ASR-0.6B）在短句/低信噪比下偶发直接复读热词词表或滚动上文；
         // 检出后立刻清掉热词与上下文重跑同一段音频，既救回真实口述又防止噪声污染下游整理。
-        if let Some(reason) = detect_prompt_echo(&text, &options.vocabulary, rolling_context) {
+        if (!options.vocabulary.is_empty() || options.prompt.is_some())
+            && detect_prompt_echo(&output.text, &options.vocabulary, rolling_context).is_some()
+        {
+            let reason = detect_prompt_echo(&output.text, &options.vocabulary, rolling_context)
+                .unwrap_or("prompt_echo");
             crate::application::diagnostics::event(
                 "warn",
                 "localAsr.vocabEchoRetry",
@@ -124,19 +207,79 @@ impl TranscribeRecognizer {
                     "reason": reason,
                     "vocabCount": options.vocabulary.len(),
                     "rollingContextChars": rolling_context.chars().count(),
-                    "echoChars": text.chars().count(),
+                    "echoChars": output.text.chars().count(),
                 }),
             );
             check_cancel(cancel)?;
             let clean_options = RunOptions {
                 language: self.language.clone(),
+                timestamps,
+                transcript_style,
                 vocabulary: Vec::new(),
                 prompt: None,
                 ..Default::default()
             };
-            return run_session_once(&mut session, &self.cancel, samples, &clean_options, cancel);
+            output = run_session_once(&mut session, &self.cancel, samples, &clean_options, cancel)?;
         }
-        Ok(text)
+        // Cohere Transcribe 2 在 auto 语种下按空格切词，中文/日文整句会被合为单个超长词块；
+        // 文件模式检测到此类粘连时按文字语种显式补跑一次，既保留多语种自动识别又产出逐字时间。
+        if want_words && self.language.is_none() {
+            if let Some(explicit_lang) = cjk_auto_word_retry_lang(&output.text, &output.words) {
+                check_cancel(cancel)?;
+                let explicit_options = RunOptions {
+                    language: Some(explicit_lang.to_string()),
+                    timestamps: TimestampKind::Word,
+                    transcript_style,
+                    vocabulary: Vec::new(),
+                    prompt: None,
+                    ..Default::default()
+                };
+                if let Ok(retried) =
+                    run_session_once(&mut session, &self.cancel, samples, &explicit_options, cancel)
+                {
+                    if !retried.text.is_empty() && retried.words.len() > output.words.len() {
+                        output = retried;
+                    }
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+fn parse_transcript_style(raw: &str) -> TranscriptStyle {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "clean" => TranscriptStyle::Clean,
+        "verbatim" => TranscriptStyle::Verbatim,
+        _ => TranscriptStyle::Default,
+    }
+}
+
+/// 当词级时间戳里出现包含 ≥6 个无空格汉字/假名的单个词块时，说明对齐器未能对 CJK 文本分词。
+fn cjk_auto_word_retry_lang(text: &str, words: &[(String, i64, i64)]) -> Option<&'static str> {
+    let has_merged_cjk = words
+        .iter()
+        .any(|(word, _, _)| word.chars().filter(|ch| is_cjk(*ch) || is_kana(*ch)).count() >= 6);
+    if !has_merged_cjk {
+        return None;
+    }
+    let has_kana = text.chars().any(is_kana);
+    Some(if has_kana { "ja" } else { "zh" })
+}
+
+fn is_kana(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF)
+}
+
+fn transcript_to_output(transcript: Transcript) -> TranscribeOutput {
+    let words = transcript
+        .words
+        .into_iter()
+        .map(|word| (word.text, word.t0_ms, word.t1_ms))
+        .collect();
+    TranscribeOutput {
+        text: transcript.text.trim().to_string(),
+        words,
     }
 }
 
@@ -146,7 +289,7 @@ fn run_session_once(
     samples: &[f32],
     options: &RunOptions,
     cancel: Option<&CancellationFlag>,
-) -> Result<String, String> {
+) -> Result<TranscribeOutput, String> {
     cancel_token.reset();
     let done = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
@@ -170,7 +313,7 @@ fn run_session_once(
         result
     });
     match result {
-        Ok(transcript) => Ok(transcript.text.trim().to_string()),
+        Ok(transcript) => Ok(transcript_to_output(transcript)),
         Err(Error::Aborted { .. }) => Err(CANCELLED.into()),
         // 生成预算用尽或输出开始重复时，已得到的部分仍是有效文本。
         Err(error @ (Error::OutputTruncated { .. } | Error::OutputRepetition { .. })) => {
@@ -181,8 +324,12 @@ fn run_session_once(
             );
             Ok(error
                 .partial()
-                .map(|transcript| transcript.text.trim().to_string())
-                .unwrap_or_default())
+                .cloned()
+                .map(transcript_to_output)
+                .unwrap_or(TranscribeOutput {
+                    text: String::new(),
+                    words: Vec::new(),
+                }))
         }
         Err(error) => Err(format!("本地语音识别失败：{error}")),
     }
@@ -540,6 +687,36 @@ mod tests {
         assert_eq!(
             detect_prompt_echo("本地客户端上装完以后记得重启一下看看效果", &vocab, rolling),
             None,
+        );
+    }
+
+    #[test]
+    fn detects_merged_cjk_words_for_auto_timestamp_retry() {
+        assert_eq!(
+            cjk_auto_word_retry_lang("今天天气不错。", &[("今天天气不错。".into(), 0, 1200)]),
+            Some("zh")
+        );
+        assert_eq!(
+            cjk_auto_word_retry_lang(
+                "今日はとても良い天気です。",
+                &[("今日はとても良い天気です。".into(), 0, 2000)],
+            ),
+            Some("ja")
+        );
+        // 已经拆成单字或英文分词时不需要重跑。
+        assert_eq!(
+            cjk_auto_word_retry_lang(
+                "今天天气不错。",
+                &[("今".into(), 0, 150), ("天".into(), 150, 300)],
+            ),
+            None
+        );
+        assert_eq!(
+            cjk_auto_word_retry_lang(
+                "Hello world from Cohere.",
+                &[("Hello".into(), 0, 200), ("world".into(), 200, 500)],
+            ),
+            None
         );
     }
 }

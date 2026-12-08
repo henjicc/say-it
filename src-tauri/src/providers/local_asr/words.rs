@@ -54,6 +54,70 @@ pub(super) fn words_from_tokens(tokens: &[(String, f32)], begin_ms: u64, end_ms:
     words
 }
 
+/// 把 `transcribe-cpp` 的词级起止时间（相对句段起点的毫秒）转成整段音频里的 `LocalWord`。
+/// 某些模型（如 Cohere Transcribe 2 的中文模式）词表不带标点，按 `full_text` 线性回挂紧随的标点。
+pub(super) fn words_from_timed_words(
+    timed: &[(String, i64, i64)],
+    full_text: &str,
+    begin_ms: u64,
+    end_ms: u64,
+) -> Vec<LocalWord> {
+    let mut words: Vec<LocalWord> = Vec::new();
+    let mut cursor = 0usize;
+    for (raw, t0, t1) in timed {
+        let piece = raw.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        if piece.chars().all(is_punctuation) {
+            if let Some(last) = words.last_mut() {
+                last.punctuation.get_or_insert_with(String::new).push_str(piece);
+            }
+            continue;
+        }
+        let split_at = piece
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| is_punctuation(*ch))
+            .last()
+            .map_or(piece.len(), |(idx, _)| idx);
+        let core = &piece[..split_at];
+        let mut punct = piece[split_at..].to_string();
+        if core.is_empty() {
+            if let Some(last) = words.last_mut() {
+                last.punctuation.get_or_insert_with(String::new).push_str(&punct);
+            }
+            continue;
+        }
+
+        if let Some(rel) = full_text[cursor..].find(piece) {
+            cursor += rel + piece.len();
+            if punct.is_empty() {
+                let tail: String = full_text[cursor..]
+                    .chars()
+                    .take_while(|ch| is_punctuation(*ch))
+                    .collect();
+                cursor += tail.len();
+                punct = tail;
+            }
+        }
+
+        let w_begin = begin_ms
+            .saturating_add((*t0).max(0) as u64)
+            .min(end_ms);
+        let w_end = begin_ms
+            .saturating_add((*t1).max(0) as u64)
+            .clamp(w_begin, end_ms);
+        words.push(LocalWord {
+            text: core.to_string(),
+            begin_ms: w_begin,
+            end_ms: w_end,
+            punctuation: (!punct.is_empty()).then_some(punct),
+        });
+    }
+    words
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +157,41 @@ mod tests {
         );
         let texts: Vec<_> = words.iter().map(|w| (w.text.as_str(), w.begin_ms, w.punctuation.as_deref())).collect();
         assert_eq!(texts, [("hello", 0, None), ("world", 500, Some("!")), ("ok", 1_000, None)]);
+    }
+
+    #[test]
+    fn timed_words_reattach_chinese_punctuation_from_full_text_and_clamp_bounds() {
+        let timed = vec![
+            ("今".into(), 120, 260),
+            ("天".into(), 260, 400),
+            ("好".into(), 600, 950),
+        ];
+        let words = words_from_timed_words(&timed, "今天，好。", 10_000, 10_900);
+        let summary: Vec<_> = words
+            .iter()
+            .map(|w| (w.text.as_str(), w.begin_ms, w.end_ms, w.punctuation.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("今", 10_120, 10_260, None),
+                ("天", 10_260, 10_400, Some("，")),
+                ("好", 10_600, 10_900, Some("。")),
+            ]
+        );
+    }
+
+    #[test]
+    fn timed_words_split_trailing_punctuation_for_english_words() {
+        let timed = vec![("Hello,".into(), 0, 320), ("world!".into(), 340, 780)];
+        let words = words_from_timed_words(&timed, "Hello, world!", 0, 1_000);
+        let summary: Vec<_> = words
+            .iter()
+            .map(|w| (w.text.as_str(), w.begin_ms, w.end_ms, w.punctuation.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [("Hello", 0, 320, Some(",")), ("world", 340, 780, Some("!"))]
+        );
     }
 }

@@ -1,0 +1,96 @@
+{
+  "manifest": {
+    "apiVersion": 5,
+    "id": "official.transcribe-cohere-2.0",
+    "name": "Cohere Transcribe 2",
+    "version": "1.0.0",
+    "provider": {
+      "id": "local-cohere-transcribe-2.0",
+      "displayName": "本地 Cohere Transcribe 2",
+      "authKind": "none",
+      "capabilities": ["asr"],
+      "config": {}
+    },
+    "source": { "namespace": "official.transcribe-cohere-2.0" },
+    "capabilities": [],
+    "models": [
+      {
+        "id": "local-cohere-transcribe-2.0-sentence-q5",
+        "label": "Cohere Transcribe 2 整句",
+        "providerId": "local-cohere-transcribe-2.0",
+        "category": "realtime",
+        "protocol": "local-transcribe",
+        "supportsVocabulary": false,
+        "supportsContext": false,
+        "supportsAlignmentTimestamps": false,
+        "emitsPartialResults": true,
+        "scenes": ["dictationRealtime", "subtitles"],
+        "isDefaultRealtime": false,
+        "isDefaultFile": false
+      },
+      {
+        "id": "local-cohere-transcribe-2.0-file-q5",
+        "label": "Cohere Transcribe 2 文件识别",
+        "providerId": "local-cohere-transcribe-2.0",
+        "category": "file",
+        "protocol": "local-transcribe",
+        "supportsVocabulary": false,
+        "supportsContext": false,
+        "supportsAlignmentTimestamps": true,
+        "emitsPartialResults": false,
+        "scenes": ["dictationFile", "transcription"],
+        "isDefaultRealtime": false,
+        "isDefaultFile": false
+      }
+    ],
+    "runtime": { "kind": "model-pack" },
+    "modelPack": {
+      "engine": "transcribe-cpp",
+      "files": [
+        {
+          "path": "cohere-transcribe-2.0-Q5_K_M.gguf",
+          "sha256": "dc4636fdfaee6f073eedc9f596277571b0d8ae978d5cb350aea1b68f9b1d6c72",
+          "sizeBytes": 1660023168,
+          "download": { "url": "https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-cohere-2.0/cohere-transcribe-2.0-Q5_K_M.gguf" }
+        },
+        {
+          "path": "silero_vad.onnx",
+          "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+          "sizeBytes": 643854,
+          "download": { "url": "https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-cohere-2.0/silero_vad.onnx" }
+        },
+        {
+          "path": "LICENSE-Cohere-Transcribe-2.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "sizeBytes": 11358,
+          "download": { "url": "https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-cohere-2.0/LICENSE-Cohere-Transcribe-2.txt" }
+        },
+        {
+          "path": "LICENSE-silero-vad.txt",
+          "sha256": "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b",
+          "sizeBytes": 1075,
+          "download": { "url": "https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.transcribe-cohere-2.0/LICENSE-silero-vad.txt" }
+        }
+      ],
+      "params": {
+        "model": "cohere-transcribe-2.0-Q5_K_M.gguf",
+        "vadModel": "silero_vad.onnx",
+        "language": "auto",
+        "realtimeTranscriptStyle": "clean",
+        "fileTranscriptStyle": "verbatim",
+        "wordTimestamps": true,
+        "vadThreshold": 0.5,
+        "vadMinSilenceDuration": 1.2,
+        "vadMinSpeechDuration": 0.25,
+        "vadWindowSize": 512,
+        "vadMaxSpeechDuration": 30.0
+      }
+    }
+  },
+  "sources": {
+    "cohere-transcribe-2.0-Q5_K_M.gguf": "files/cohere-transcribe-2.0/cohere-transcribe-2.0-Q5_K_M.gguf",
+    "silero_vad.onnx": "files/cohere-transcribe-2.0/silero_vad.onnx",
+    "LICENSE-Cohere-Transcribe-2.txt": "files/cohere-transcribe-2.0/LICENSE-Cohere-Transcribe-2.txt",
+    "LICENSE-silero-vad.txt": "files/cohere-transcribe-2.0/LICENSE-silero-vad.txt"
+  }
+}

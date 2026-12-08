@@ -27,6 +27,16 @@ export interface LocalModelNeed {
 
 // Mac 上这些模型都用芯片自带的显卡跑，占的是共用的内存。
 export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
+  "official.transcribe-cohere-2.0": {
+    description: "高精度 14 语种本地识别，自带标点、听写自动去口水词，并支持 10ms 逐字时间与文稿对齐；不支持热词。",
+    summary: isMacOS ? "占约 1.7 GB 内存，用显卡运行" : "占约 1.7 GB 显存；没有显卡时用处理器，占约 1.9 GB 内存",
+    gpuMemoryMb: 4 * 1024,
+    gpu: "preferred",
+  },
+  "official.transcribe-cohere-2.0-nano": {
+    description: "轻量 14 语种本地识别，纯处理器也流畅，自带标点、去口水词与 10ms 逐字时间，支持字幕与文稿对齐。",
+    summary: isMacOS ? "占约 600 MB 内存，用显卡运行" : "占约 600 MB 显存；只用处理器也流畅，占约 800 MB 内存",
+  },
   "official.transcribe-qwen3-asr-1.7b": {
     description: "最准的本地识别，自带标点，支持热词和上下文；没有逐字时间，不能生成字幕。",
     summary: isMacOS ? "占约 1.8 GB 内存，用显卡运行" : "占约 1.8 GB 显存；没有显卡时用处理器，占约 2.5 GB 内存",
@@ -82,7 +92,9 @@ export function localModelDescription(id: string): string | undefined {
 
 /** 「本地模型」页的显示顺序，按推荐程度手动排。 */
 const LOCAL_MODEL_ORDER = [
+  "official.transcribe-cohere-2.0",
   "official.transcribe-qwen3-asr-1.7b",
+  "official.transcribe-cohere-2.0-nano",
   "official.llama-polish-9b",
   "official.llama-polish-4b",
   "official.llama-polish-1.7b",

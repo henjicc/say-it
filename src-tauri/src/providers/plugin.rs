@@ -858,12 +858,18 @@ fn validate_manifest(root: &Path, manifest: &PluginManifest) -> Result<(), Strin
 
 fn project_manifest_models(manifest: &PluginManifest) -> Result<Vec<ModelInfo>, String> {
     if manifest.runtime.kind == "model-pack" {
-        // 逐字时间由宿主的引擎产出，能不能给出看引擎，不看清单声明：transcribe.cpp 的
-        // Qwen3-ASR 只出文字，句段起止时间撑不起字幕拆句与文稿对齐。
-        let word_timestamps = manifest
-            .model_pack
-            .as_ref()
-            .is_some_and(|pack| pack.engine == "sherpa-onnx-offline");
+        // 逐字时间由宿主的引擎产出，能不能给出看引擎与模型架构能力，不单看清单声明：
+        // sherpa 离线模型一律支持；transcribe.cpp 需由支持词级时间戳的模型架构声明 `wordTimestamps: true`
+        //（如 Cohere Transcribe 2），Qwen3-ASR 等不产词级时间的模型仍保持 false。
+        let word_timestamps = manifest.model_pack.as_ref().is_some_and(|pack| {
+            pack.engine == "sherpa-onnx-offline"
+                || (pack.engine == "transcribe-cpp"
+                    && pack
+                        .params
+                        .get("wordTimestamps")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false))
+        });
         return manifest
             .models
             .iter()
@@ -2478,8 +2484,13 @@ mod tests {
                 .supports_alignment_timestamps
         };
         let qwen = include_str!("../../../model-packs/qwen3-asr-1.7b-q5.json");
+        let cohere = include_str!("../../../model-packs/cohere-transcribe-2.0-q5.json");
+        let cohere_nano = include_str!("../../../model-packs/cohere-transcribe-2.0-nano-q8.json");
         let sensevoice = include_str!("../../../model-packs/sensevoice-small-int8.json");
         assert!(!project(qwen, true));
+        assert!(project(cohere, true));
+        assert!(!project(cohere, false));
+        assert!(project(cohere_nano, true));
         assert!(project(sensevoice, true));
         assert!(!project(sensevoice, false));
     }

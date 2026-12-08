@@ -52,10 +52,16 @@ pub struct LocalWord {
     pub punctuation: Option<String>,
 }
 
-/// 整句识别的文字，以及 token 与它在输入里的起始秒数（引擎给不出时为空）。
+/// 整句识别的文字与时间粒度（引擎给不出时为空）。
 struct Recognized {
     text: String,
-    tokens: Vec<(String, f32)>,
+    timing: RecognizedTiming,
+}
+
+enum RecognizedTiming {
+    None,
+    SherpaTokens(Vec<(String, f32)>),
+    TimedWords(Vec<(String, i64, i64)>),
 }
 
 pub struct OnlineSession {
@@ -190,6 +196,7 @@ pub(super) enum SegmentRecognizer {
 
 pub struct OfflineEngine {
     recognizer: SegmentRecognizer,
+    run_mode: transcribe::RunMode,
     customization: RequestCustomization,
     dynamic_vocab: Option<Arc<Mutex<Vec<String>>>>,
 }
@@ -205,6 +212,7 @@ impl OfflineEngine {
         };
         Ok(Self {
             recognizer: recognizer.clone(),
+            run_mode: transcribe::RunMode::Realtime,
             customization,
             dynamic_vocab: None,
         })
@@ -224,6 +232,7 @@ impl OfflineEngine {
     ) -> Result<Self, String> {
         Ok(Self {
             recognizer: create_segment_recognizer(spec)?,
+            run_mode: transcribe::RunMode::File,
             customization,
             dynamic_vocab: None,
         })
@@ -234,18 +243,22 @@ impl OfflineEngine {
         samples: &[f32],
         cancel: Option<&CancellationFlag>,
     ) -> Result<String, String> {
-        self.recognize_timed(samples, "", cancel)
+        self.recognize_timed(samples, self.run_mode, "", cancel)
             .map(|result| result.text)
     }
 
     fn recognize_timed(
         &self,
         samples: &[f32],
+        mode: transcribe::RunMode,
         rolling_context: &str,
         cancel: Option<&CancellationFlag>,
     ) -> Result<Recognized, String> {
         if samples.is_empty() {
-            return Ok(Recognized { text: String::new(), tokens: Vec::new() });
+            return Ok(Recognized {
+                text: String::new(),
+                timing: RecognizedTiming::None,
+            });
         }
         match &self.recognizer {
             SegmentRecognizer::Sherpa(recognizer) => {
@@ -262,7 +275,10 @@ impl OfflineEngine {
                     }
                     _ => Vec::new(),
                 };
-                Ok(Recognized { text: result.text.trim().to_string(), tokens })
+                Ok(Recognized {
+                    text: result.text.trim().to_string(),
+                    timing: RecognizedTiming::SherpaTokens(tokens),
+                })
             }
             SegmentRecognizer::Transcribe(recognizer) => {
                 let dynamic_terms = self
@@ -270,15 +286,22 @@ impl OfflineEngine {
                     .as_ref()
                     .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()))
                     .unwrap_or_default();
+                let output = recognizer.recognize(
+                    samples,
+                    mode,
+                    &self.customization,
+                    &dynamic_terms,
+                    rolling_context,
+                    cancel,
+                )?;
+                let timing = if output.words.is_empty() {
+                    RecognizedTiming::None
+                } else {
+                    RecognizedTiming::TimedWords(output.words)
+                };
                 Ok(Recognized {
-                    text: recognizer.recognize(
-                        samples,
-                        &self.customization,
-                        &dynamic_terms,
-                        rolling_context,
-                        cancel,
-                    )?,
-                    tokens: Vec::new(),
+                    text: output.text,
+                    timing,
                 })
             }
         }
@@ -483,7 +506,12 @@ impl OfflineVadSession {
         let started = std::time::Instant::now();
         let text = self
             .engine
-            .recognize_timed(&preview.speech, &self.recent_context, cancel)?
+            .recognize_timed(
+                &preview.speech,
+                transcribe::RunMode::Realtime,
+                &self.recent_context,
+                cancel,
+            )?
             .text;
         preview.last_cost = started.elapsed();
         trace_recognition("localAsr.preview", preview.speech.len(), preview.last_cost);
@@ -521,9 +549,12 @@ impl OfflineVadSession {
         let mut results = Vec::new();
         while let Some(segment) = self.vad.front() {
             let started = std::time::Instant::now();
-            let Recognized { text, tokens } =
-                self.engine
-                    .recognize_timed(segment.samples(), &self.recent_context, cancel)?;
+            let Recognized { text, timing } = self.engine.recognize_timed(
+                segment.samples(),
+                self.engine.run_mode,
+                &self.recent_context,
+                cancel,
+            )?;
             trace_recognition("localAsr.segment", segment.samples().len(), started.elapsed());
             if let Some(preview) = &mut self.preview {
                 preview.sentence_finished(!text.is_empty());
@@ -533,11 +564,20 @@ impl OfflineVadSession {
                 let start = self.base_samples + segment.start().max(0) as u64;
                 let end = start + segment.n().max(0) as u64;
                 let (begin_ms, end_ms) = (samples_to_ms(start), samples_to_ms(end));
+                let words = match timing {
+                    RecognizedTiming::None => Vec::new(),
+                    RecognizedTiming::SherpaTokens(tokens) => {
+                        words::words_from_tokens(&tokens, begin_ms, end_ms)
+                    }
+                    RecognizedTiming::TimedWords(timed) => {
+                        words::words_from_timed_words(&timed, &text, begin_ms, end_ms)
+                    }
+                };
                 results.push(LocalSegment {
                     text,
                     begin_ms,
                     end_ms,
-                    words: words::words_from_tokens(&tokens, begin_ms, end_ms),
+                    words,
                 });
             }
             drop(segment);
@@ -1030,6 +1070,56 @@ mod tests {
         );
         println!("预览: {previews:#?}");
         println!("Qwen3-ASR 整段: {direct}\nQwen3-ASR 分段: {segmented}");
+    }
+
+    #[test]
+    #[ignore = "需要 SAYIT_COHERE_ASR_POC_DIR 指向 Cohere Transcribe 2 权重、silero_vad.onnx 与中文 test.wav"]
+    fn recognizes_cohere_transcribe_2_with_word_timestamps_through_vad() {
+        let model_dir = PathBuf::from(std::env::var("SAYIT_COHERE_ASR_POC_DIR").unwrap());
+        let descriptor = std::env::var("SAYIT_COHERE_ASR_DESCRIPTOR")
+            .unwrap_or_else(|_| "model-packs/cohere-transcribe-2.0-nano-q8.json".into());
+        let value: Value =
+            serde_json::from_slice(&std::fs::read(&descriptor).unwrap()).unwrap();
+        let manifest: crate::providers::plugin::PluginManifest =
+            serde_json::from_value(value["manifest"].clone()).unwrap();
+        let pack = manifest.model_pack.unwrap();
+        let spec = LocalModelSpec {
+            manifest_version: manifest.version,
+            plugin_id: manifest.id,
+            provider_id: manifest.provider.id,
+            engine: pack.engine,
+            model_dir: model_dir.clone(),
+            files: pack.files,
+            params: pack.params,
+        };
+        let wave_path = model_dir.join("test.wav");
+        let wave = sherpa_onnx::Wave::read(wave_path.to_str().unwrap()).unwrap();
+        let segments = recognize_file_segments(&spec, wave.samples()).unwrap();
+        let text = joined(&segments);
+        assert!(
+            !text.trim().is_empty(),
+            "Cohere Transcribe 2 文件分段识别应输出文本"
+        );
+        assert_timeline(&segments, samples_to_ms(wave.samples().len() as u64));
+        assert_word_timeline(&segments);
+        let word_count: usize = segments.iter().map(|s| s.words.len()).sum();
+        assert!(
+            word_count >= 5,
+            "Cohere Transcribe 2 中文在 auto 模式下也应自动拆出逐字时间戳，实际 {word_count} 词：{segments:?}"
+        );
+        // 实时模式默认 clean 且不产出词级时间，带预览。
+        let mut session =
+            OfflineVadSession::create_realtime(&spec, RequestCustomization::default()).unwrap();
+        let mut realtime = Vec::new();
+        for chunk in wave.samples().chunks(1_600) {
+            realtime.extend(session.accept(chunk, None).unwrap());
+        }
+        realtime.extend(session.finish(None).unwrap());
+        assert!(!joined(&realtime).trim().is_empty(), "实时模式应输出文本");
+        assert!(
+            realtime.iter().all(|s| s.words.is_empty()),
+            "实时模式应跳过词级时间戳以节省耗时"
+        );
     }
 
     fn joined(segments: &[LocalSegment]) -> String {
