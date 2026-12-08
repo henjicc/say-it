@@ -1,16 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Download, Trash2 } from "lucide-react";
 import { Meter } from "@/components/ui/Meter";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
-import { CheckField } from "@/components/ui/Field";
 import { Group } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
 import { Modal } from "@/components/ui/Modal";
 import { Pill } from "@/components/ui/Pill";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { Switch } from "@/components/ui/Switch";
+import { cn } from "@/lib/cn";
 import {
   refreshPluginConsumers,
   type OfficialModelPack,
@@ -65,6 +65,18 @@ function formatBytes(value: number) {
   return `${Math.max(0, value / 1024).toFixed(1)} KB`;
 }
 
+type ModelMode = "off" | "on_demand" | "pinned";
+
+interface PendingRelease {
+  plugin: PluginSummary;
+  targetMode: "off" | "on_demand";
+}
+
+function modelMode(plugin: PluginSummary): ModelMode {
+  if (!plugin.enabled) return "off";
+  return plugin.modelPack?.keepLoaded ? "pinned" : "on_demand";
+}
+
 /**
  * 插件与模型包的各项操作；快照和模型下载状态在 useLocalModels 里，与引导共用，
  * 下载期间切走再回来也能接上进度。withOfficialCatalog 时同时读取官方模型目录。
@@ -81,7 +93,7 @@ function usePluginManager(withOfficialCatalog: boolean) {
   const [busyPluginId, setBusyPluginId] = useState("");
   const [scanning, setScanning] = useState(false);
   const [pendingUninstall, setPendingUninstall] = useState<PluginSummary>();
-  const [pendingRelease, setPendingRelease] = useState<PluginSummary>();
+  const [pendingRelease, setPendingRelease] = useState<PendingRelease>();
   /** 启用、常驻、卸载失败的原因，显示在对应那一行下面；下载失败在 installError 里。 */
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const enqueueImport = usePluginImportStore((state) => state.enqueue);
@@ -158,14 +170,71 @@ function usePluginManager(withOfficialCatalog: boolean) {
     }
   };
 
-  const setKeepLoaded = async (plugin: PluginSummary, keepLoaded: boolean, releaseNow = false) => {
+  const setMode = async (plugin: PluginSummary, nextMode: ModelMode) => {
+    const pack = plugin.modelPack;
+    if (!pack) return;
+    if (nextMode !== "pinned" && pack.keepLoaded && plugin.enabled) {
+      setPendingRelease({ plugin, targetMode: nextMode });
+      return;
+    }
+
     setBusyPluginId(plugin.id);
     clearRowError(plugin.id);
+    let consumersDirty = false;
     try {
-      setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderModelKeepLoaded, { pluginId: plugin.id, keepLoaded, releaseNow }));
+      if (nextMode === "off") {
+        if (pack.keepLoaded) {
+          setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderModelKeepLoaded, { pluginId: plugin.id, keepLoaded: false, releaseNow: false }));
+        }
+        if (plugin.enabled) {
+          setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderPluginEnabled, { pluginId: plugin.id, enabled: false }));
+          consumersDirty = true;
+        }
+      } else if (nextMode === "on_demand") {
+        if (pack.keepLoaded) {
+          setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderModelKeepLoaded, { pluginId: plugin.id, keepLoaded: false, releaseNow: false }));
+        }
+        if (!plugin.enabled) {
+          setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderPluginEnabled, { pluginId: plugin.id, enabled: true }));
+          consumersDirty = true;
+        }
+      } else {
+        if (!plugin.enabled) {
+          setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderPluginEnabled, { pluginId: plugin.id, enabled: true }));
+          consumersDirty = true;
+        }
+        if (!pack.keepLoaded) {
+          setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderModelKeepLoaded, { pluginId: plugin.id, keepLoaded: true, releaseNow: false }));
+        }
+      }
+      if (consumersDirty) await refreshPluginConsumers();
+    } catch (error) {
+      if (consumersDirty) await refreshPluginConsumers();
+      failRow(plugin.id, nextMode === "pinned" ? `更新常驻内存失败：${String(error)}` : `更新插件状态失败：${String(error)}`);
+    } finally {
+      setBusyPluginId("");
+    }
+  };
+
+  const confirmRelease = async (pending: PendingRelease, releaseNow = false) => {
+    setBusyPluginId(pending.plugin.id);
+    clearRowError(pending.plugin.id);
+    try {
+      setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderModelKeepLoaded, {
+        pluginId: pending.plugin.id,
+        keepLoaded: false,
+        releaseNow,
+      }));
+      if (pending.targetMode === "off" && pending.plugin.enabled) {
+        setSnapshot(await cmd<PluginSnapshot>(CMD.setProviderPluginEnabled, {
+          pluginId: pending.plugin.id,
+          enabled: false,
+        }));
+        await refreshPluginConsumers();
+      }
       setPendingRelease(undefined);
     } catch (error) {
-      failRow(plugin.id, `更新常驻内存失败：${String(error)}`);
+      failRow(pending.plugin.id, `更新常驻内存失败：${String(error)}`);
     } finally {
       setBusyPluginId("");
     }
@@ -189,7 +258,7 @@ function usePluginManager(withOfficialCatalog: boolean) {
 
   return {
     snapshot, loadError, packsError, busyPluginId, scanning, rowErrors, officialPacks, pendingUninstall, setPendingUninstall, pendingRelease, setPendingRelease,
-    reload, install, setEnabled, setKeepLoaded, uninstall, downloadProgress,
+    reload, install, setEnabled, setMode, confirmRelease, uninstall, downloadProgress,
     /** 同一时刻只下载一批；下载期间其他下载按钮不可用。 */
     downloadBusy: installing.length > 0 || scanning,
     downloadError: (id: string) => (installError?.ids.includes(id) ? installError.message : undefined),
@@ -227,6 +296,108 @@ function RowError({ text }: { text?: string }) {
   return text ? <p role="alert" className="mt-1 break-words text-xs text-[var(--color-err)]">{text}</p> : null;
 }
 
+const MODE_ORDER: readonly ModelMode[] = ["off", "on_demand", "pinned"];
+
+/** 支持常驻的本地模型三态分段控制器：将启用与常驻收敛为互斥三态，消除控件粘连与无效组合。 */
+function ModelModeControl({ plugin, busy, onSelect }: {
+  plugin: PluginSummary;
+  busy: boolean;
+  onSelect: (mode: ModelMode) => void;
+}) {
+  const pack = plugin.modelPack!;
+  const mode = modelMode(plugin);
+  const activeIndex = MODE_ORDER.indexOf(mode);
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pinDisabled = busy || (!pack.keepLoaded && pack.state !== "ready");
+  const options: Array<{ key: ModelMode; label: string; disabled: boolean; tip: string }> = [
+    { key: "off", label: "停用", disabled: busy, tip: "停用该模型，不出现在可用模型列表中" },
+    { key: "on_demand", label: "按需", disabled: busy, tip: "按需加载：启用模型，用时自动载入，闲置几分钟后自动释放内存" },
+    {
+      key: "pinned",
+      label: "常驻",
+      disabled: pinDisabled,
+      tip: pack.engine === "sherpa-onnx-punctuation"
+        ? "常驻内存：标点模型一直留在内存里，每次语音输入不用再等加载。"
+        : "常驻内存：模型一直留在内存里，语音输入和字幕不用再等加载；文件识别单独加载。处理长音频时占用会更多。",
+    },
+  ];
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let step: 1 | -1 | undefined;
+    let start = index;
+    if (event.key === "ArrowRight") { start = (index + 1) % options.length; step = 1; }
+    else if (event.key === "ArrowLeft") { start = (index - 1 + options.length) % options.length; step = -1; }
+    else if (event.key === "Home") { start = 0; step = 1; }
+    else if (event.key === "End") { start = options.length - 1; step = -1; }
+    if (!step) return;
+
+    event.preventDefault();
+    for (let offset = 0; offset < options.length; offset += 1) {
+      const idx = (start + offset * step + options.length) % options.length;
+      const target = options[idx];
+      if (target && !target.disabled) {
+        if (target.key !== mode) onSelect(target.key);
+        window.requestAnimationFrame(() => buttonRefs.current[idx]?.focus());
+        return;
+      }
+    }
+  };
+
+  return (
+    <div
+      role="radiogroup"
+      aria-label={`${plugin.name}运行模式`}
+      className="relative inline-grid h-[28px] flex-none grid-cols-3 items-center rounded-[7px] border border-[var(--color-line-soft)] bg-[var(--color-track)] p-[2px]"
+    >
+      <span
+        aria-hidden
+        style={{ transform: `translateX(${activeIndex * 46}px)` }}
+        className={cn(
+          "pointer-events-none absolute top-[2px] left-[2px] h-[22px] w-[46px] rounded-[5px] transition-[transform,background-color,box-shadow] duration-[var(--dur-base)] ease-[var(--ease-out)]",
+          mode === "pinned"
+            ? "bg-[var(--color-accent-control)] shadow-[0_1px_3px_color-mix(in_srgb,var(--color-accent-control)_30%,transparent)]"
+            : "bg-[var(--color-seg-active)] shadow-[var(--shadow-sm)] ring-1 ring-[var(--color-line)]",
+        )}
+      />
+      {options.map((option, index) => {
+        const checked = option.key === mode;
+        return (
+          <Tooltip key={option.key} content={option.tip}>
+            <span className="flex h-[22px] w-[46px]">
+              <button
+                ref={(node) => { buttonRefs.current[index] = node; }}
+                type="button"
+                role="radio"
+                aria-checked={checked}
+                tabIndex={checked ? 0 : -1}
+                disabled={option.disabled}
+                onClick={() => { if (!option.disabled && option.key !== mode) onSelect(option.key); }}
+                onKeyDown={(event) => handleKeyDown(event, index)}
+                className={cn(
+                  "relative z-10 flex h-full w-full items-center justify-center rounded-[5px] text-xs transition-colors duration-[var(--dur-fast)]",
+                  "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                  option.disabled
+                    ? "cursor-not-allowed opacity-45"
+                    : "cursor-pointer",
+                  checked
+                    ? mode === "pinned"
+                      ? "font-medium text-[var(--color-accent-control-contrast)]"
+                      : mode === "off"
+                        ? "font-medium text-[var(--color-fg-muted)]"
+                        : "font-medium text-[var(--color-fg)]"
+                    : "text-[var(--color-fg-subtle)] hover:text-[var(--color-fg)]",
+                )}
+              >
+                {option.label}
+              </button>
+            </span>
+          </Tooltip>
+        );
+      })}
+    </div>
+  );
+}
+
 /** 已安装的一行：模型包或连接器插件。update 是官方目录里更新的版本。 */
 function InstalledRow({ plugin, manager, hardware, update, description }: {
   plugin: PluginSummary;
@@ -242,12 +413,13 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
   const downloadLabel = pack?.state === "partial" ? "继续下载" : "下载模型";
   const versionText = formatVersion(plugin.version);
   const updateVersionText = update ? formatVersion(update.version) : "";
+  const dimmed = !plugin.enabled && pack?.state !== "superseded";
   return (
-    <div className="py-3">
+    <div className="group/model-row -mx-3 rounded-[var(--radius-sm)] px-3 py-3 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <div className="min-w-0 flex-1">
+        <div className={cn("min-w-0 flex-1 transition-opacity duration-[var(--dur-fast)]", dimmed && "opacity-55")}>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <p className="text-[13px] font-medium text-[var(--color-fg)]">{plugin.name}</p>
+            <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{plugin.name}</p>
             {(versionText || updateVersionText) && (
               <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
                 {updateVersionText ? (versionText ? `${versionText} → ${updateVersionText}` : updateVersionText) : versionText}
@@ -269,7 +441,7 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
             </p>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {progress !== undefined && <DownloadMeter name={plugin.name} progress={progress} totalBytes={totalBytes} />}
           {progress === undefined && update && (
             <Button size="sm" variant="link" aria-label={`更新${plugin.name}`} disabled={manager.downloadBusy || busy} onClick={() => manager.download(plugin.id, true)}>
@@ -283,36 +455,28 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
               {downloadLabel}
             </Button>
           )}
-          {pack?.residency && (
-            <Tooltip content={pack.engine === "sherpa-onnx-punctuation"
-              ? "开启后标点模型一直留在内存里，每次语音输入不用再等加载。"
-              : "开启后模型一直留在内存里，语音输入和字幕不用再等加载；文件识别单独加载。处理长音频时占用会更多。关闭时，模型用过后还会保留几分钟，方便连续语音输入。"}>
-              {/* 用复选框而不是开关：右侧紧挨着的开关是「启用」，两个开关并排分不清各管什么。 */}
-              <span>
-                <CheckField
-                  className="text-xs"
-                  checked={pack.keepLoaded}
-                  disabled={busy || (!pack.keepLoaded && (!plugin.enabled || pack.state !== "ready"))}
-                  onChange={(keepLoaded) => keepLoaded ? void manager.setKeepLoaded(plugin, true) : manager.setPendingRelease(plugin)}
-                >
-                  常驻
-                </CheckField>
-              </span>
-            </Tooltip>
-          )}
           {pack?.state !== "superseded" && (
-            <Switch
-              checked={plugin.enabled}
-              disabled={busy}
-              label={`启用${plugin.name}`}
-              onChange={(enabled) => void manager.setEnabled(plugin, enabled)}
-            />
+            pack?.residency ? (
+              <ModelModeControl
+                plugin={plugin}
+                busy={busy}
+                onSelect={(nextMode) => void manager.setMode(plugin, nextMode)}
+              />
+            ) : (
+              <Switch
+                checked={plugin.enabled}
+                disabled={busy}
+                label={`启用${plugin.name}`}
+                onChange={(enabled) => void manager.setEnabled(plugin, enabled)}
+              />
+            )
           )}
           <IconButton
             size="sm"
             variant="dangerText"
             disabled={busy}
             label={`卸载${plugin.name}`}
+            className="opacity-45 transition-opacity duration-[var(--dur-fast)] group-hover/model-row:opacity-100 focus-visible:opacity-100"
             onClick={() => manager.setPendingUninstall(plugin)}
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -343,11 +507,11 @@ function AvailableRow({ pack, manager, hardware, description }: {
   const progress = manager.downloadProgress(pack.id, pack.sizeBytes);
   const versionText = formatVersion(pack.version);
   return (
-    <div className="py-3">
+    <div className="-mx-3 rounded-[var(--radius-sm)] px-3 py-3 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <p className="text-[13px] font-medium text-[var(--color-fg)]">{pack.name}</p>
+            <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{pack.name}</p>
             {versionText && <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{versionText}</span>}
             <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{formatBytes(pack.sizeBytes)}</span>
             <ModelFit pluginId={pack.id} hardware={hardware} />
@@ -379,24 +543,26 @@ function ManagerFooter({ manager }: { manager: Manager }) {
       <Modal
         open={Boolean(pendingRelease)}
         onClose={() => !busyPluginId && manager.setPendingRelease(undefined)}
-        title="取消常驻"
-        ariaLabel="取消常驻"
+        title={pendingRelease?.targetMode === "off" ? "停用并取消常驻" : "取消常驻"}
+        ariaLabel={pendingRelease?.targetMode === "off" ? "停用并取消常驻" : "取消常驻"}
         showCloseButton={false}
         className="max-w-[430px]"
         footer={
           <>
             <Button size="sm" disabled={Boolean(busyPluginId)} onClick={() => manager.setPendingRelease(undefined)}>取消</Button>
-            <Button size="sm" disabled={Boolean(busyPluginId)} onClick={() => pendingRelease && void manager.setKeepLoaded(pendingRelease, false)}>仅取消常驻</Button>
-            <Button size="sm" variant="primary" disabled={Boolean(busyPluginId)} onClick={() => pendingRelease && void manager.setKeepLoaded(pendingRelease, false, true)}>
-              {busyPluginId ? "正在处理…" : "立即释放"}
+            <Button size="sm" disabled={Boolean(busyPluginId)} onClick={() => pendingRelease && void manager.confirmRelease(pendingRelease, false)}>
+              {pendingRelease?.targetMode === "off" ? "仅停用" : "仅取消常驻"}
+            </Button>
+            <Button size="sm" variant="primary" disabled={Boolean(busyPluginId)} onClick={() => pendingRelease && void manager.confirmRelease(pendingRelease, true)}>
+              {busyPluginId ? "正在处理…" : pendingRelease?.targetMode === "off" ? "停用并释放" : "立即释放"}
             </Button>
           </>
         }
       >
         <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-          要立即释放“{pendingRelease?.name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。
+          要立即释放“{pendingRelease?.plugin.name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。
         </p>
-        <RowError text={pendingRelease && manager.rowErrors[pendingRelease.id]} />
+        <RowError text={pendingRelease && manager.rowErrors[pendingRelease.plugin.id]} />
       </Modal>
       <Modal
         open={Boolean(pendingUninstall)}

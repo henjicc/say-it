@@ -49,71 +49,108 @@ describe("插件常驻内存", () => {
   beforeEach(() => { cmd.mockReset(); listeners.clear(); resetDownloads(); });
   afterEach(cleanup);
 
-  it("立即保存，等待期间禁用开关，完成后无成功提示", async () => {
+  it("立即保存，等待期间禁用分段按钮，完成后无成功提示", async () => {
     cmd.mockResolvedValueOnce(snapshot());
     let finish: (value: PluginSnapshot) => void = () => {};
     cmd.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     render(<LocalModelsPanel />);
-    const toggle = await screen.findByRole("checkbox", { name: "常驻" });
-    expect(toggle).not.toBeChecked();
-    fireEvent.click(toggle);
+    const pinned = await screen.findByRole("radio", { name: "常驻" });
+    expect(pinned).not.toBeChecked();
+    expect(screen.getByRole("radio", { name: "按需" })).toBeChecked();
+    fireEvent.click(pinned);
     await waitFor(() => expect(cmd).toHaveBeenLastCalledWith("set_provider_model_keep_loaded", { pluginId: "official.test", keepLoaded: true, releaseNow: false }));
-    expect(toggle).toBeDisabled();
+    expect(pinned).toBeDisabled();
     const loaded = plugin();
     loaded.modelPack!.keepLoaded = true;
     loaded.modelPack!.residency = { state: "loaded" };
     finish(snapshot(loaded));
-    await waitFor(() => expect(toggle).toBeChecked());
+    await waitFor(() => expect(pinned).toBeChecked());
     expect(screen.queryByText(/成功|已保存/)).not.toBeInTheDocument();
   });
 
-  it.each(["disabled", "pending"])("%s 时禁止开启", async (state) => {
-    const item = plugin();
-    if (state === "disabled") item.enabled = false;
-    else item.modelPack!.state = "pending";
-    cmd.mockResolvedValue(snapshot(item));
+  it("停用状态可直接一键切到常驻，先启用再开启常驻", async () => {
+    const disabled = plugin({ enabled: false });
+    const enabled = plugin({ enabled: true });
+    const pinned = plugin({ enabled: true });
+    pinned.modelPack!.keepLoaded = true;
+    pinned.modelPack!.residency = { state: "loaded" };
+    cmd
+      .mockResolvedValueOnce(snapshot(disabled))
+      .mockResolvedValueOnce(snapshot(enabled))
+      .mockResolvedValueOnce(snapshot(pinned));
     render(<LocalModelsPanel />);
-    expect(await screen.findByRole("checkbox", { name: "常驻" })).toBeDisabled();
+    expect(await screen.findByRole("radio", { name: "停用" })).toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "常驻" }));
+    await waitFor(() => expect(cmd).toHaveBeenNthCalledWith(2, "set_provider_plugin_enabled", { pluginId: "official.test", enabled: true }));
+    await waitFor(() => expect(cmd).toHaveBeenNthCalledWith(3, "set_provider_model_keep_loaded", { pluginId: "official.test", keepLoaded: true, releaseNow: false }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: "常驻" })).toBeChecked());
   });
 
-  it.each(["disabled", "pending"])("%s 时已开启仍可关闭", async (state) => {
+  it("未就绪模型禁止切到常驻", async () => {
+    const item = plugin();
+    item.modelPack!.state = "pending";
+    cmd.mockResolvedValue(snapshot(item));
+    render(<LocalModelsPanel />);
+    expect(await screen.findByRole("radio", { name: "常驻" })).toBeDisabled();
+  });
+
+  it("未就绪模型已开启常驻时仍可切回按需关闭，之后常驻禁用", async () => {
     const item = plugin();
     item.modelPack!.keepLoaded = true;
-    if (state === "disabled") item.enabled = false;
-    else item.modelPack!.state = "pending";
+    item.modelPack!.state = "pending";
     const closed = structuredClone(item);
     closed.modelPack!.keepLoaded = false;
     cmd.mockResolvedValueOnce(snapshot(item)).mockResolvedValueOnce(snapshot(closed));
     render(<LocalModelsPanel />);
-    const toggle = await screen.findByRole("checkbox", { name: "常驻" });
-    expect(toggle).toBeEnabled();
-    fireEvent.click(toggle);
+    const pinned = await screen.findByRole("radio", { name: "常驻" });
+    expect(pinned).toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "按需" }));
     fireEvent.click(await screen.findByRole("button", { name: "仅取消常驻" }));
     await waitFor(() => expect(cmd).toHaveBeenLastCalledWith("set_provider_model_keep_loaded", { pluginId: "official.test", keepLoaded: false, releaseNow: false }));
-    await waitFor(() => expect(toggle).not.toBeChecked());
-    expect(toggle).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("radio", { name: "按需" })).toBeChecked());
+    expect(pinned).toBeDisabled();
   });
 
-  it("OCR 模型没有常驻开关", async () => {
+  it("OCR 模型没有三态常驻分段，仅显示启用开关", async () => {
     const ocr = plugin({ modelPack: { engine: "ppocr-mnn", state: "ready", totalBytes: 1, readyBytes: 1, downloadable: false, keepLoaded: false } });
     cmd.mockResolvedValue(snapshot(ocr));
     render(<LocalModelsPanel />);
-    await screen.findByText("本地测试");
-    expect(screen.queryByRole("checkbox", { name: /常驻内存/ })).not.toBeInTheDocument();
+    expect(await screen.findByRole("switch", { name: "启用本地测试" })).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "常驻" })).not.toBeInTheDocument();
   });
 
-  it("取消常驻先确认，取消弹窗保留常驻且不发请求", async () => {
+  it("从常驻切回按需先确认，取消弹窗保留常驻且不发请求", async () => {
     const item = plugin();
     item.modelPack!.keepLoaded = true;
     cmd.mockResolvedValue(snapshot(item));
     render(<LocalModelsPanel />);
-    const toggle = await screen.findByRole("checkbox", { name: "常驻" });
-    fireEvent.click(toggle);
+    const pinned = await screen.findByRole("radio", { name: "常驻" });
+    expect(pinned).toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "按需" }));
     expect(await screen.findByRole("dialog", { name: "取消常驻" })).toHaveTextContent("模型文件会保留");
     expect(cmd).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(toggle).toBeChecked();
+    expect(pinned).toBeChecked();
     expect(cmd).toHaveBeenCalledTimes(1);
+  });
+
+  it("从常驻切到停用先确认，确认后取消常驻并停用模型", async () => {
+    const item = plugin();
+    item.modelPack!.keepLoaded = true;
+    const unpinned = plugin();
+    const disabled = plugin({ enabled: false });
+    cmd
+      .mockResolvedValueOnce(snapshot(item))
+      .mockResolvedValueOnce(snapshot(unpinned))
+      .mockResolvedValueOnce(snapshot(disabled));
+    render(<LocalModelsPanel />);
+    await screen.findByRole("radio", { name: "常驻" });
+    fireEvent.click(screen.getByRole("radio", { name: "停用" }));
+    expect(await screen.findByRole("dialog", { name: "停用并取消常驻" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "停用并释放" }));
+    await waitFor(() => expect(cmd).toHaveBeenNthCalledWith(2, "set_provider_model_keep_loaded", { pluginId: "official.test", keepLoaded: false, releaseNow: true }));
+    await waitFor(() => expect(cmd).toHaveBeenNthCalledWith(3, "set_provider_plugin_enabled", { pluginId: "official.test", enabled: false }));
+    await waitFor(() => expect(screen.getByRole("radio", { name: "停用" })).toBeChecked());
   });
 
   it("立即释放在同一次请求里取消常驻，等待期间禁用操作", async () => {
@@ -123,13 +160,13 @@ describe("插件常驻内存", () => {
     let finish!: (value: PluginSnapshot) => void;
     cmd.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     render(<LocalModelsPanel />);
-    const toggle = await screen.findByRole("checkbox", { name: "常驻" });
-    fireEvent.click(toggle);
+    await screen.findByRole("radio", { name: "常驻" });
+    fireEvent.click(screen.getByRole("radio", { name: "按需" }));
     fireEvent.click(await screen.findByRole("button", { name: "立即释放" }));
     expect(cmd).toHaveBeenLastCalledWith("set_provider_model_keep_loaded", { pluginId: "official.test", keepLoaded: false, releaseNow: true });
     expect(screen.getByRole("button", { name: "正在处理…" })).toBeDisabled();
     finish(snapshot());
-    await waitFor(() => expect(toggle).not.toBeChecked());
+    await waitFor(() => expect(screen.getByRole("radio", { name: "按需" })).toBeChecked());
   });
 
   it("释放失败时弹窗保留并显示错误，允许重试", async () => {
@@ -137,20 +174,22 @@ describe("插件常驻内存", () => {
     item.modelPack!.keepLoaded = true;
     cmd.mockResolvedValueOnce(snapshot(item)).mockRejectedValueOnce(new Error("缓存锁失败"));
     render(<LocalModelsPanel />);
-    fireEvent.click(await screen.findByRole("checkbox", { name: "常驻" }));
+    await screen.findByRole("radio", { name: "常驻" });
+    fireEvent.click(screen.getByRole("radio", { name: "按需" }));
     fireEvent.click(await screen.findByRole("button", { name: "立即释放" }));
     await waitFor(() => expect(screen.getByRole("dialog")).toHaveTextContent("缓存锁失败"));
     expect(screen.getByRole("button", { name: "立即释放" })).toBeEnabled();
   });
 
-  it("保存失败保留关闭状态，错误可见", async () => {
+  it("保存失败保留原状态，错误可见", async () => {
     cmd.mockResolvedValueOnce(snapshot()).mockRejectedValueOnce(new Error("磁盘只读"));
     render(<LocalModelsPanel />);
-    const toggle = await screen.findByRole("checkbox", { name: "常驻" });
-    fireEvent.click(toggle);
+    const pinned = await screen.findByRole("radio", { name: "常驻" });
+    fireEvent.click(pinned);
     expect(await screen.findByText(/更新常驻内存失败：.*磁盘只读/)).toBeInTheDocument();
-    expect(toggle).not.toBeChecked();
-    expect(toggle).toBeEnabled();
+    expect(pinned).not.toBeChecked();
+    expect(screen.getByRole("radio", { name: "按需" })).toBeChecked();
+    expect(pinned).toBeEnabled();
   });
 
   it("加载失败原因持续可见", async () => {
@@ -195,7 +234,7 @@ describe("官方模型", () => {
     fireEvent.click(await screen.findByRole("button", { name: "下载标点" }));
     await waitFor(() => expect(cmd).toHaveBeenCalledWith("install_official_model_pack", { packId: "official.punct" }));
     expect(screen.queryByRole("button", { name: /^(下载|更新|继续下载)本地测试$/ })).toBeNull();
-    expect(screen.getByRole("switch", { name: "启用本地测试" })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "本地测试运行模式" })).toBeInTheDocument();
   });
 
   it("目录版本更高才显示更新", async () => {
