@@ -114,14 +114,16 @@ impl TranscribeRecognizer {
             ..Default::default()
         };
         let text = run_session_once(&mut session, &self.cancel, samples, &options, cancel)?;
-        // 小参数自回归 ASR（如 Qwen3-ASR-0.6B）在短句/低信噪比下偶发直接复读热词词表；
-        // 检出后立刻清掉热词与上下文重跑同一段音频，既救回真实口述又防止噪声污染下游问答。
-        if !options.vocabulary.is_empty() && is_vocabulary_echo(&text, &options.vocabulary) {
+        // 小参数自回归 ASR（如 Qwen3-ASR-0.6B）在短句/低信噪比下偶发直接复读热词词表或滚动上文；
+        // 检出后立刻清掉热词与上下文重跑同一段音频，既救回真实口述又防止噪声污染下游整理。
+        if let Some(reason) = detect_prompt_echo(&text, &options.vocabulary, rolling_context) {
             crate::application::diagnostics::event(
                 "warn",
                 "localAsr.vocabEchoRetry",
                 serde_json::json!({
+                    "reason": reason,
                     "vocabCount": options.vocabulary.len(),
+                    "rollingContextChars": rolling_context.chars().count(),
                     "echoChars": text.chars().count(),
                 }),
             );
@@ -186,9 +188,27 @@ fn run_session_once(
     }
 }
 
+/// 检测本地 ASR 输出是否触发了 Prompt 复读幻觉（热词词表泄露或滚动上文原样复读）。
+pub(super) fn detect_prompt_echo(
+    text: &str,
+    vocabulary: &[String],
+    rolling_context: &str,
+) -> Option<&'static str> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    if !vocabulary.is_empty() && is_vocabulary_echo(text, vocabulary) {
+        return Some("vocabulary_echo");
+    }
+    if !rolling_context.trim().is_empty() && is_rolling_context_echo(text, rolling_context) {
+        return Some("rolling_context_echo");
+    }
+    None
+}
+
 /// 检测本地 ASR 输出是否为“复读注入热词列表”的幻觉结果。
-/// 正常口语夹带 2~3 个热词会伴随大量非热词实词/虚词；热词复读则是几乎全由词表项拼成，
-/// 或连续 4 个以上词表项按注入顺序依次出现。
+/// 正常口语夹带 2~3 个热词会伴随大量非热词实词/虚词；热词复读则是几乎全由词表项拼成、
+/// 高比例按序复现，或连续密集按注入顺序倾泻 5 个以上热词（即便后面还拼接了复读上文）。
 pub(super) fn is_vocabulary_echo(text: &str, vocabulary: &[String]) -> bool {
     if vocabulary.len() < 3 || text.trim().is_empty() {
         return false;
@@ -207,6 +227,12 @@ pub(super) fn is_vocabulary_echo(text: &str, vocabulary: &[String]) -> bool {
         return false;
     }
 
+    enum ClassifiedToken {
+        Vocab(usize),
+        NonVocab { cjk_chars: usize },
+    }
+
+    let mut classified = Vec::with_capacity(tokens.len());
     let mut matched_count = 0usize;
     let mut matched_indices = Vec::new();
     let mut non_vocab_ascii = 0usize;
@@ -216,10 +242,14 @@ pub(super) fn is_vocabulary_echo(text: &str, vocabulary: &[String]) -> bool {
         if let Some(idx) = match_vocab_index(tok, &vocab_lower) {
             matched_count += 1;
             matched_indices.push(idx);
+            classified.push(ClassifiedToken::Vocab(idx));
         } else if tok.chars().any(is_cjk) {
-            non_vocab_cjk_chars += tok.chars().filter(|c| is_cjk(*c)).count();
+            let cjk_chars = tok.chars().filter(|c| is_cjk(*c)).count();
+            non_vocab_cjk_chars += cjk_chars;
+            classified.push(ClassifiedToken::NonVocab { cjk_chars });
         } else {
             non_vocab_ascii += 1;
+            classified.push(ClassifiedToken::NonVocab { cjk_chars: 0 });
         }
     }
 
@@ -237,8 +267,92 @@ pub(super) fn is_vocabulary_echo(text: &str, vocabulary: &[String]) -> bool {
     // 规则 B：至少 4 个词按注入词表顺序复现，且热词占比 >= 75%。
     let ordered_echo =
         in_order_run >= 4 && matched_count.saturating_mul(4) >= (matched_count + non_vocab_units).saturating_mul(3);
+    // 规则 C：局部高密度按注入顺序连续倾泻 >= 5 个热词（区间内最多允许 2 个非词表残片/汉字）。
+    // 专门拦截「先背整串热词、紧接着再背滚动上文」导致整段热词占比被稀释的复合幻觉。
+    let mut ordered_burst = false;
+    for start in 0..classified.len() {
+        let ClassifiedToken::Vocab(mut last_idx) = classified[start] else {
+            continue;
+        };
+        let mut run = 1usize;
+        let mut gap_tokens = 0usize;
+        let mut gap_cjk = 0usize;
+        let mut total_non_vocab_tokens = 0usize;
+        let mut total_non_vocab_cjk = 0usize;
+        for token in &classified[start + 1..] {
+            match *token {
+                ClassifiedToken::Vocab(idx) if idx > last_idx => {
+                    run += 1;
+                    last_idx = idx;
+                    gap_tokens = 0;
+                    gap_cjk = 0;
+                    if run >= 5 {
+                        ordered_burst = true;
+                        break;
+                    }
+                }
+                ClassifiedToken::Vocab(_) => break,
+                ClassifiedToken::NonVocab { cjk_chars } => {
+                    gap_tokens += 1;
+                    gap_cjk += cjk_chars;
+                    total_non_vocab_tokens += 1;
+                    total_non_vocab_cjk += cjk_chars;
+                    if gap_tokens > 1
+                        || gap_cjk > 2
+                        || total_non_vocab_tokens > 2
+                        || total_non_vocab_cjk > 2
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        if ordered_burst {
+            break;
+        }
+    }
 
-    almost_all_vocab || ordered_echo
+    almost_all_vocab || ordered_echo || ordered_burst
+}
+
+/// 检测本地 ASR 是否直接照抄前一段传入的 `rolling_context`（去标点与空白后比对最长公共子串）。
+pub(super) fn is_rolling_context_echo(text: &str, rolling_context: &str) -> bool {
+    let text_chars = normalize_echo_chars(text);
+    let ctx_chars = normalize_echo_chars(rolling_context);
+    if text_chars.len() < 12 || ctx_chars.len() < 12 {
+        return false;
+    }
+    let lcs = longest_common_substring_len(&text_chars, &ctx_chars);
+    lcs >= 18 || (lcs >= 12 && lcs.saturating_mul(2) >= text_chars.len())
+}
+
+fn normalize_echo_chars(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || is_cjk(*ch))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn longest_common_substring_len(a: &[char], b: &[char]) -> usize {
+    let mut prev = vec![0usize; b.len() + 1];
+    let mut curr = vec![0usize; b.len() + 1];
+    let mut best = 0usize;
+    for &ca in a {
+        for (j, &cb) in b.iter().enumerate() {
+            if ca == cb {
+                let len = prev[j] + 1;
+                curr[j + 1] = len;
+                if len > best {
+                    best = len;
+                }
+            } else {
+                curr[j + 1] = 0;
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+        curr.fill(0);
+    }
+    best
 }
 
 fn match_vocab_index(tok: &str, vocab_lower: &[String]) -> Option<usize> {
@@ -385,5 +499,47 @@ mod tests {
         assert!(!is_vocabulary_echo("How does Nova use WorkSpace Artifacts", &vocab));
         // 仅提及 2 个热词的短语不误判。
         assert!(!is_vocabulary_echo("Nova WorkSpace", &vocab));
+        // 正常句子按序提及 5 个热词但由正常中文实词连接，不误判。
+        assert!(!is_vocabulary_echo(
+            "帮我在 AlphaOS 里用 Agent 打开工具箱查看 Artifacts 再回到 WorkSpace",
+            &vocab,
+        ));
+    }
+
+    #[test]
+    fn detects_compound_vocab_and_rolling_context_echo_without_false_positives() {
+        let vocab: Vec<String> = [
+            "AlphaOS", "Agent", "工具箱", "Artifacts", "WorkSpace", "Nova", "Redesign",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let rolling = "看看有没有一个插件可以装在本地客户端上实现很方便的操作并且要真的顺手那种";
+
+        // 复合幻觉：连续按序吐出热词，紧接着复读大段滚动上文（整段热词占比远低于 75%）。
+        assert_eq!(
+            detect_prompt_echo(
+                "AlphaOS Agent 工具箱 Artifacts WorkSpace Nova Redesign 看看有没有一个插件可以装在本地客户端上实现很方便的操作",
+                &vocab,
+                rolling,
+            ),
+            Some("vocabulary_echo"),
+        );
+
+        // 纯滚动上文复读（无热词）：照抄前一段 20+ 字。
+        assert_eq!(
+            detect_prompt_echo(
+                "有没有一个插件可以装在本地客户端上实现很方便的操作，或者别的方案？",
+                &vocab,
+                rolling,
+            ),
+            Some("rolling_context_echo"),
+        );
+
+        // 正常续说仅复用了前一段中的短名词短语（< 12 字），绝不误判。
+        assert_eq!(
+            detect_prompt_echo("本地客户端上装完以后记得重启一下看看效果", &vocab, rolling),
+            None,
+        );
     }
 }

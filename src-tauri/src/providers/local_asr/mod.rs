@@ -596,6 +596,22 @@ fn append_rolling_context(buf: &mut String, segment_text: &str, max_chars: usize
         if let Some((byte_idx, _)) = buf.char_indices().nth(total - max_chars) {
             buf.drain(..byte_idx);
         }
+        // 若截断点落在一句话中间，尽量推进到前 20 字内的子句分隔符后，避免向 ASR 注入残词开头。
+        let min_keep = max_chars / 2;
+        if let Some(cut_after) = buf
+            .char_indices()
+            .take(20)
+            .find_map(|(idx, ch)| {
+                matches!(ch, '。' | '？' | '！' | '，' | '；' | '\n')
+                    .then_some(idx + ch.len_utf8())
+            })
+        {
+            let rest = buf[cut_after..].trim_start();
+            if rest.chars().count() >= min_keep {
+                let trim_offset = buf.len() - rest.len();
+                buf.drain(..trim_offset);
+            }
+        }
     }
 }
 
@@ -734,6 +750,14 @@ mod tests {
         let before = buf.clone();
         append_rolling_context(&mut buf, "   ", 10);
         assert_eq!(buf, before);
+
+        let mut punctuated = String::new();
+        append_rolling_context(
+            &mut punctuated,
+            "前面铺垫了一大段关于本地客户端架构的背景说明，然后进入正题：我想知道扩展插件能不能直接完成自动操作。",
+            36,
+        );
+        assert!(punctuated.starts_with("然后进入正题"));
     }
 
     #[test]
