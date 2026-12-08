@@ -31,12 +31,14 @@ import { SimpleDictation, SimpleMore, SimpleSettings, SimpleSubtitles, SimpleTra
 import { useLayoutMode } from "@/hooks/useLayoutMode";
 import { AboutDialog } from "@/views/AboutView";
 import { AppUpdateDialog } from "@/components/AppUpdateDialog";
+import { UpdateFloatingCard } from "@/components/UpdateFloatingCard";
 import { PluginDropInstaller } from "@/components/PluginDropInstaller";
 import { ShortcutConflictDialog } from "@/features/hotkeys/ShortcutConflictDialog";
 import { OnboardingWizard } from "@/components/OnboardingWizard";
 import { isMacOS } from "@/lib/platform";
 import { retainImeEventSubscription, useImeStore } from "@/store/useImeStore";
 import { subscribeUpdaterEvents, useUpdaterStore } from "@/store/useUpdaterStore";
+import { useLocalModels } from "@/features/models/localModels";
 
 const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
   dictation: <DictationPage />,
@@ -201,7 +203,16 @@ export default function App() {
       });
     };
     const openRequested = () => {
-      void cmd<ViewKey | null>(CMD.takePendingMainView).then((requested) => { if (requested) setView(requested); });
+      void cmd<string | null>(CMD.takePendingMainView).then((requested) => {
+        if (!requested) return;
+        if (requested === "updates") {
+          void useUpdaterStore.getState().refresh();
+          void useLocalModels.getState().hydrateCached();
+          useUpdaterStore.getState().openModal();
+        } else {
+          setView(requested as ViewKey);
+        }
+      });
     };
     openRequested();
     register(on(EVT.openMainView, openRequested));
@@ -294,6 +305,7 @@ export default function App() {
           )}
         </div>
         <AboutDialog open={aboutOpen} onClose={closeAbout} />
+        <UpdateFloatingCard suppressed={setup !== "closed"} />
         <AppUpdateDialog suppressed={setup !== "closed"} />
         <PluginDropInstaller />
         <ShortcutConflictDialog />

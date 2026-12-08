@@ -6,11 +6,12 @@ import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
 import type { UpdaterChannel } from "@/lib/tauri";
 import { isMacOS } from "@/lib/platform";
-import { formatBytes, formatUpdateSource, useUpdaterStore } from "@/store/useUpdaterStore";
+import { formatBytes, formatUpdateSource, useAvailableUpdates, useUpdaterStore } from "@/store/useUpdaterStore";
 
 export function SettingsUpdateSection() {
   const snapshot = useUpdaterStore((s) => s.snapshot);
   const actionError = useUpdaterStore((s) => s.actionError);
+  const catalogCheckError = useUpdaterStore((s) => s.catalogCheckError);
   const busyAction = useUpdaterStore((s) => s.busyAction);
   const refresh = useUpdaterStore((s) => s.refresh);
   const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
@@ -19,33 +20,40 @@ export function SettingsUpdateSection() {
   const setAutoCheck = useUpdaterStore((s) => s.setAutoCheck);
   const setChannel = useUpdaterStore((s) => s.setChannel);
   const openModal = useUpdaterStore((s) => s.openModal);
+  const { appUpdate, modelUpdates } = useAvailableUpdates();
 
   useEffect(() => {
     if (!snapshot) void refresh();
   }, [refresh, snapshot]);
 
   const phase = snapshot?.phase ?? "idle";
-  const available = snapshot?.available ?? null;
   const checking = phase === "checking";
   const downloading = phase === "downloading";
   const verifying = phase === "verifying";
   const ready = phase === "ready";
-  const totalBytes = snapshot?.totalBytes || available?.sizeBytes || 0;
+  const activeAvailable = (downloading || verifying || ready) ? (snapshot?.available ?? null) : appUpdate;
+  const totalBytes = snapshot?.totalBytes || activeAvailable?.sizeBytes || 0;
   const percent = totalBytes > 0
     ? Math.min(100, Math.round(((snapshot?.downloadedBytes ?? 0) / totalBytes) * 100))
     : 0;
-  const errorText = actionError || snapshot?.error || "";
+  const errorText = actionError || snapshot?.error || catalogCheckError || "";
   const sourceLabel = formatUpdateSource(snapshot?.source);
 
   const statusMessage = errorText
     ? <span role="alert" className="text-[var(--color-err)]">{errorText}</span>
-    : ready && available
-      ? `v${available.version} 安装包已就绪，点击即可安装`
-      : available && phase === "available"
-        ? `发现新版本 v${available.version}（${formatBytes(available.sizeBytes)}）`
-        : phase === "upToDate"
-          ? `已是当前通道最新版本${sourceLabel ? ` · ${sourceLabel}` : ""}`
-          : undefined;
+    : ready && activeAvailable
+      ? `v${activeAvailable.version} 安装包已就绪，点击即可安装`
+      : activeAvailable && phase === "available"
+        ? modelUpdates.length > 0
+          ? `发现新版本 v${activeAvailable.version} 及 ${modelUpdates.length} 个本地模型更新`
+          : `发现新版本 v${activeAvailable.version}（${formatBytes(activeAvailable.sizeBytes)}）`
+        : modelUpdates.length > 0
+          ? phase === "upToDate"
+            ? `软件已是最新 · ${modelUpdates.length} 个本地模型可更新`
+            : `发现 ${modelUpdates.length} 个本地模型可更新`
+          : phase === "upToDate"
+            ? `软件与本地模型均已是当前通道最新${sourceLabel ? ` · ${sourceLabel}` : ""}`
+            : undefined;
 
   return (
     <Group title="软件更新">
@@ -72,7 +80,7 @@ export function SettingsUpdateSection() {
           <Button size="sm" disabled>
             正在校验…
           </Button>
-        ) : ready && available ? (
+        ) : ready && activeAvailable ? (
           <>
             <Button size="sm" onClick={openModal}>
               查看日志
@@ -86,9 +94,13 @@ export function SettingsUpdateSection() {
               {isMacOS ? "打开安装包" : "立即安装"}
             </Button>
           </>
-        ) : available ? (
+        ) : activeAvailable ? (
           <Button size="sm" variant="primary" onClick={openModal}>
-            查看 v{available.version}
+            {modelUpdates.length > 0 ? "查看更新" : `查看 v${activeAvailable.version}`}
+          </Button>
+        ) : modelUpdates.length > 0 ? (
+          <Button size="sm" variant="primary" onClick={openModal}>
+            查看 {modelUpdates.length} 个模型更新
           </Button>
         ) : (
           <Button size="sm" disabled={checking} onClick={() => void checkForUpdates(true)}>
@@ -131,12 +143,12 @@ export function SettingsUpdateSection() {
       </Row>
 
       <Row
-        label="启动时自动检查更新"
-        hint="应用启动后在后台静默检查新版本，不打断当前工作。"
+        label="自动检查更新"
+        hint="默认开启。启动时及后台定期静默检查软件本体与已安装本地模型，不打断当前工作。"
       >
         <Switch
           checked={snapshot?.autoCheck ?? true}
-          label="启动时自动检查更新"
+          label="自动检查更新"
           onChange={(checked) => void setAutoCheck(checked)}
         />
       </Row>

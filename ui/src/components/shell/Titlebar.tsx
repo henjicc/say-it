@@ -8,6 +8,7 @@ import { Tooltip } from "@/components/ui/Tooltip";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { useUiStore } from "@/store/useUiStore";
+import { useAvailableUpdates, useUpdaterStore } from "@/store/useUpdaterStore";
 import { HistoryView } from "@/views/HistoryView";
 import { SIMPLE_NAV } from "./navConfig";
 import { AppMark } from "./AppMark";
@@ -25,6 +26,8 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
   const setView = useUiStore((s) => s.setView);
   const proModeTipOpen = useUiStore((s) => s.proModeTipOpen);
   const dismissProModeTip = useUiStore((s) => s.dismissProModeTip);
+  const openUpdateModal = useUpdaterStore((s) => s.openModal);
+  const { hasAny: hasAvailableUpdate } = useAvailableUpdates();
   const tipRef = useRef<HTMLDivElement>(null);
   const [maximized, setMaximized] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -168,7 +171,18 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
       )}
 
       {simple && (
-        <div className={cn("no-drag flex items-center", isMacOS ? "pr-3" : "pr-1.5")}>
+        <div className={cn("no-drag flex items-center gap-1.5", isMacOS ? "pr-3" : "pr-1.5")}>
+          {hasAvailableUpdate && (
+            <button
+              type="button"
+              aria-label="查看可用更新"
+              onClick={openUpdateModal}
+              className="inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--accent-soft-border)] bg-[var(--accent-soft)] px-2.5 text-xs font-medium text-[var(--color-accent-text)] transition-colors duration-[var(--dur-fast)] hover:bg-[var(--accent-soft-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+            >
+              <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-[var(--color-accent)]" />
+              <span>有更新</span>
+            </button>
+          )}
           <Tooltip content="听写历史">
             <IconButton label="听写历史" size="sm" onClick={() => setHistoryOpen(true)}>
               <History className="h-[15px] w-[15px]" strokeWidth={1.7} aria-hidden />

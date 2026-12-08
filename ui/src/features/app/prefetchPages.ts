@@ -2,6 +2,7 @@ import { fetchQuery, type Query } from "@/hooks/useCachedQuery";
 import { audioDevicesQuery } from "@/features/audio/devices";
 import { shortcutBindingsQuery } from "@/features/hotkeys/catalog";
 import { useLocalModels } from "@/features/models/localModels";
+import { useUpdaterStore } from "@/store/useUpdaterStore";
 import { hardwareQuery } from "@/features/models/localModelNeeds";
 import { historyFirstPageQuery, historyLearningQuery } from "@/views/HistoryView";
 import { usageSummaryQuery } from "@/views/history/UsageSummaryLine";
@@ -44,5 +45,10 @@ export async function prefetchPageData() {
   void prefetchSubtitlePreviewAssets();
   const queries = useDeveloperStore.getState().enabled ? [...PAGE_QUERIES, ...DEVELOPER_QUERIES] : PAGE_QUERIES;
   for (const query of queries) await fetchQuery(query).catch(() => undefined);
-  await useLocalModels.getState().load().catch(() => undefined);
+  const updater = useUpdaterStore.getState().snapshot ?? await useUpdaterStore.getState().refresh();
+  if (updater?.autoCheck === false) {
+    await useLocalModels.getState().hydrateCached().catch(() => undefined);
+  } else {
+    await useLocalModels.getState().load().catch(() => undefined);
+  }
 }

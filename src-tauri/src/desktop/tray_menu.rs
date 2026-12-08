@@ -16,6 +16,7 @@ pub(crate) const TRAY_ID: &str = "main";
 pub(crate) const DICTATION_PREFS_CHANGED_EVENT: &str = "dictation-prefs-changed-externally";
 
 const SHOW: &str = "show";
+const UPDATES: &str = "updates";
 const SUBTITLES: &str = "subtitles";
 const ORB: &str = "orb";
 const SMART: &str = "smart";
@@ -27,6 +28,7 @@ const QUIT: &str = "quit";
 const VIEWS: [(&str, &str); 3] = [("transcription", "转写录音…"), ("history", "历史记录"), ("settings", "设置…")];
 
 struct MenuState {
+    update_label: Option<String>,
     subtitles_running: bool,
     orb_enabled: bool,
     smart_enabled: bool,
@@ -58,6 +60,7 @@ fn read_state(app: &AppHandle, list_microphones: bool) -> MenuState {
         }
     };
     MenuState {
+        update_label: crate::application::updater::tray_update_summary(&state),
         subtitles_running: crate::application::subtitles::is_running(&state),
         orb_enabled: state.floating_orb.lock().map(|orb| orb.enabled).unwrap_or(false),
         smart_enabled: smart_enabled(app),
@@ -80,8 +83,11 @@ fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
                 .build(app)?,
         );
     }
-    let mut menu = MenuBuilder::new(app)
-        .text(SHOW, "打开说吧！")
+    let mut menu = MenuBuilder::new(app).text(SHOW, "打开说吧！");
+    if let Some(label) = &state.update_label {
+        menu = menu.text(UPDATES, label);
+    }
+    menu = menu
         .separator()
         .item(&MenuItemBuilder::with_id(
             SUBTITLES,
@@ -104,39 +110,56 @@ pub(crate) fn initial_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 }
 
 static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static REFRESH_DIRTY: AtomicBool = AtomicBool::new(false);
 static LAST_REFRESH_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 const REFRESH_COOLDOWN: Duration = Duration::from_millis(1200);
 
-/// 重新读取状态并换上新菜单（合并并发触发并防抖，避免反复划过托盘图标并发枚举 WASAPI）。
-pub(crate) fn refresh(app: &AppHandle) {
-    let last_lock = LAST_REFRESH_AT.get_or_init(|| Mutex::new(None));
-    if let Ok(last) = last_lock.lock() {
-        if last.is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN) {
-            return;
+fn spawn_refresh(app: &AppHandle, respect_cooldown: bool) {
+    if respect_cooldown {
+        let last_lock = LAST_REFRESH_AT.get_or_init(|| Mutex::new(None));
+        if let Ok(last) = last_lock.lock() {
+            if last.is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN) {
+                return;
+            }
         }
     }
     if REFRESH_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        if !respect_cooldown {
+            REFRESH_DIRTY.store(true, Ordering::Release);
+        }
         return;
     }
     let app = app.clone();
     if std::thread::Builder::new()
         .name("tray-refresh".into())
         .spawn(move || {
-            let state = read_state(&app, true);
-            let result = build(&app, &state).and_then(|menu| match app.tray_by_id(TRAY_ID) {
-                Some(tray) => tray.set_menu(Some(menu)),
-                None => Ok(()),
-            });
-            if let Err(error) = result {
-                eprintln!("[tray] 更新托盘菜单失败: {error}");
+            loop {
+                REFRESH_DIRTY.store(false, Ordering::Release);
+                let state = read_state(&app, true);
+                let result = build(&app, &state).and_then(|menu| match app.tray_by_id(TRAY_ID) {
+                    Some(tray) => tray.set_menu(Some(menu)),
+                    None => Ok(()),
+                });
+                if let Err(error) = result {
+                    eprintln!("[tray] 更新托盘菜单失败: {error}");
+                }
+                if let Ok(mut last) = LAST_REFRESH_AT
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                {
+                    *last = Some(Instant::now());
+                }
+                if !REFRESH_DIRTY.swap(false, Ordering::AcqRel) {
+                    REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+                    // 避免在清除 IN_FLIGHT 前的一瞬间又被标脏而漏刷一次。
+                    if REFRESH_DIRTY.swap(false, Ordering::AcqRel)
+                        && !REFRESH_IN_FLIGHT.swap(true, Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    break;
+                }
             }
-            if let Ok(mut last) = LAST_REFRESH_AT
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-            {
-                *last = Some(Instant::now());
-            }
-            REFRESH_IN_FLIGHT.store(false, Ordering::Release);
         })
         .is_err()
     {
@@ -144,9 +167,20 @@ pub(crate) fn refresh(app: &AppHandle) {
     }
 }
 
+/// 悬停防抖刷新：避免反复划过托盘图标并发枚举音频设备。
+pub(crate) fn refresh(app: &AppHandle) {
+    spawn_refresh(app, true);
+}
+
+/// 状态变更后的立即刷新：跳过悬停冷却；若正在刷新则记脏并在本轮结束后补刷一次。
+pub(crate) fn refresh_now(app: &AppHandle) {
+    spawn_refresh(app, false);
+}
+
 pub(crate) fn handle(app: &AppHandle, id: &str) {
     let result = match id {
         SHOW => super::ensure_main_window(app),
+        UPDATES => super::open_main_view(app, "updates"),
         SUBTITLES => {
             crate::application::subtitles::request_toggle(app.clone());
             Ok(())

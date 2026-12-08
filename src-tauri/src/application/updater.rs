@@ -32,6 +32,8 @@ const UPDATER_PUBLIC_KEY_BASE64: &str = "iO29iBDxg1JKC8L5At9Y953MrChEX0sSjdaLZFI
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 1024 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(8);
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 const MANIFEST_SOURCES: &[(&str, &str)] = &[
     (
@@ -51,6 +53,7 @@ pub(crate) struct UpdaterPrefs {
     pub(crate) auto_check: bool,
     pub(crate) channel: Option<String>,
     pub(crate) ignored_version: Option<String>,
+    pub(crate) ignored_model_versions: HashMap<String, String>,
 }
 
 impl Default for UpdaterPrefs {
@@ -59,6 +62,7 @@ impl Default for UpdaterPrefs {
             auto_check: true,
             channel: None,
             ignored_version: None,
+            ignored_model_versions: HashMap::new(),
         }
     }
 }
@@ -67,7 +71,8 @@ pub(crate) fn default_updater_prefs_value() -> Value {
     serde_json::json!({
         "autoCheck": true,
         "channel": null,
-        "ignoredVersion": null
+        "ignoredVersion": null,
+        "ignoredModelVersions": {}
     })
 }
 
@@ -92,6 +97,16 @@ pub(crate) fn validate_updater_prefs_patch(value: &Value) -> Result<(), String> 
             return Err("忽略版本号必须是字符串或空".into());
         }
     }
+    if let Some(v) = obj.get("ignoredModelVersions") {
+        let Some(map) = v.as_object() else {
+            return Err("忽略的模型版本必须是映射对象".into());
+        };
+        for (pack_id, ver) in map {
+            if pack_id.trim().is_empty() || !ver.is_string() {
+                return Err("忽略的模型版本条目格式无效".into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -111,10 +126,28 @@ fn parse_updater_prefs(value: &Value) -> UpdaterPrefs {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let ignored_model_versions = value
+        .get("ignoredModelVersions")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim();
+                    let val = v.as_str()?.trim();
+                    if key.is_empty() || val.is_empty() {
+                        None
+                    } else {
+                        Some((key.to_owned(), val.to_owned()))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     UpdaterPrefs {
         auto_check,
         channel,
         ignored_version,
+        ignored_model_versions,
     }
 }
 
@@ -155,6 +188,7 @@ pub(crate) struct UpdaterSnapshot {
     pub(crate) channel_preference: Option<String>,
     pub(crate) auto_check: bool,
     pub(crate) ignored_version: Option<String>,
+    pub(crate) ignored_model_versions: HashMap<String, String>,
     pub(crate) prompted_version: Option<String>,
     pub(crate) phase: String,
     pub(crate) last_checked_at_ms: Option<u64>,
@@ -599,6 +633,7 @@ fn build_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<UpdaterSnapsh
         channel_preference: prefs.channel,
         auto_check: prefs.auto_check,
         ignored_version: prefs.ignored_version,
+        ignored_model_versions: prefs.ignored_model_versions,
         prompted_version: guard.prompted_version.clone(),
         phase: guard.phase.clone(),
         last_checked_at_ms: guard.last_checked_at_ms,
@@ -849,6 +884,7 @@ async fn run_check_for_updates(app: &AppHandle, manual: bool) -> Result<UpdaterS
 
     if applied {
         let snapshot = emit_snapshot(app, &state)?;
+        crate::desktop::tray_menu::refresh_now(app);
         if let Err(error) = result {
             if manual {
                 return Err(error);
@@ -1395,9 +1431,34 @@ pub(crate) fn notify_prefs_changed(app: &AppHandle, state: &RuntimeState, channe
         }
     }
     let _ = emit_snapshot(app, state);
+    crate::desktop::tray_menu::refresh_now(app);
 }
 
-/// 启动后延迟执行一次静默更新检查；网络在异步任务中创建，不阻塞同步启动。
+/// 供系统托盘菜单展示的聚合更新摘要（不发网络请求、不阻塞）。
+pub(crate) fn tray_update_summary(state: &RuntimeState) -> Option<String> {
+    let prefs = read_prefs_from_state(state);
+    let app_version = state.updater_runtime.inner.lock().ok().and_then(|guard| {
+        if guard.phase != "available" && guard.phase != "ready" {
+            return None;
+        }
+        let version = guard.available.as_ref()?.version.clone();
+        if prefs.ignored_version.as_deref() == Some(version.as_str()) {
+            None
+        } else {
+            Some(version)
+        }
+    });
+    let model_count =
+        crate::application::official_models::count_available_model_updates(state, &prefs.ignored_model_versions);
+    match (app_version, model_count) {
+        (Some(_), n) if n > 0 => Some(format!("发现可用更新（软件 + {n} 个模型）…")),
+        (Some(ver), 0) => Some(format!("发现软件新版本 v{ver}…")),
+        (None, n) if n > 0 => Some(format!("发现 {n} 个本地模型更新…")),
+        _ => None,
+    }
+}
+
+/// 启动后延迟执行一次静默更新检查，并在长驻期间每 24 小时后台复查软件与已安装本地模型。
 pub(crate) fn schedule_startup_check(app: AppHandle) {
     #[cfg(feature = "performance-acceptance")]
     {
@@ -1406,15 +1467,26 @@ pub(crate) fn schedule_startup_check(app: AppHandle) {
     }
     #[cfg(not(feature = "performance-acceptance"))]
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-        let auto_check = {
-            let state = app.state::<RuntimeState>();
-            read_prefs_from_state(&state).auto_check
-        };
-        if !auto_check {
-            return;
+        tokio::time::sleep(STARTUP_CHECK_DELAY).await;
+        loop {
+            let (auto_check, has_local_models) = {
+                let state = app.state::<RuntimeState>();
+                let auto = read_prefs_from_state(&state).auto_check;
+                let has_models = state
+                    .plugin_registry
+                    .lock()
+                    .map(|registry| !registry.installed_model_pack_versions().is_empty())
+                    .unwrap_or(false);
+                (auto, has_models)
+            };
+            if auto_check {
+                let _ = run_check_for_updates(&app, false).await;
+                if has_local_models {
+                    let _ = crate::application::official_models::refresh_official_catalog(&app).await;
+                }
+            }
+            tokio::time::sleep(BACKGROUND_CHECK_INTERVAL).await;
         }
-        let _ = run_check_for_updates(&app, false).await;
     });
 }
 
@@ -1544,5 +1616,26 @@ mod tests {
         assert!(validate_safe_installer_filename("SayIt_2.0.0_x64-setup.exe", ".exe").is_ok());
         assert!(validate_safe_installer_filename("../SayIt.exe", ".exe").is_err());
         assert!(validate_safe_installer_filename("SayIt.dmg", ".exe").is_err());
+    }
+
+    #[test]
+    fn validates_and_parses_ignored_model_versions() {
+        let valid = serde_json::json!({
+            "ignoredModelVersions": {
+                "official.llama-polish-4b": "2.3.0"
+            }
+        });
+        assert!(validate_updater_prefs_patch(&valid).is_ok());
+        let parsed = parse_updater_prefs(&valid);
+        assert_eq!(
+            parsed.ignored_model_versions.get("official.llama-polish-4b").map(String::as_str),
+            Some("2.3.0")
+        );
+        assert!(validate_updater_prefs_patch(&serde_json::json!({
+            "ignoredModelVersions": "bad"
+        })).is_err());
+        assert!(validate_updater_prefs_patch(&serde_json::json!({
+            "ignoredModelVersions": { "": "2.3.0" }
+        })).is_err());
     }
 }

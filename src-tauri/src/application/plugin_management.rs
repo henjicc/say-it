@@ -238,6 +238,7 @@ pub(crate) fn reload_provider_plugins(
         .map_err(|_| "插件注册表锁失败".to_string())?
         .snapshot_with_provider_settings(Some(&providers));
     save_persisted_state(&app, &state)?;
+    crate::desktop::tray_menu::refresh_now(&app);
     Ok(snapshot)
 }
 
@@ -372,6 +373,7 @@ pub(crate) fn set_provider_plugin_enabled(
         .map_err(|_| "插件注册表锁失败".to_string())?
         .snapshot_with_provider_settings(Some(&providers));
     save_persisted_state(&app, &state)?;
+    crate::desktop::tray_menu::refresh_now(&app);
     Ok(snapshot)
 }
 

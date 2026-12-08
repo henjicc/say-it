@@ -1406,6 +1406,17 @@ impl PluginRegistry {
         }
     }
 
+    /// 已安装的本地模型包 ID 与版本号（排除已被内置替代的旧包，不访问磁盘）。
+    pub(crate) fn installed_model_pack_versions(&self) -> Vec<(String, String)> {
+        self.plugins
+            .iter()
+            .filter(|plugin| {
+                plugin.manifest.model_pack.is_some() && !is_superseded_ppocr(&plugin.manifest)
+            })
+            .map(|plugin| (plugin.manifest.id.clone(), plugin.manifest.version.clone()))
+            .collect()
+    }
+
     pub fn models(&self) -> impl Iterator<Item = &ModelInfo> {
         self.plugins
             .iter()

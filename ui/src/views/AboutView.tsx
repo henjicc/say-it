@@ -9,7 +9,7 @@ import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
 import { cmd, CMD } from "@/lib/tauri";
 import { useDeveloperStore } from "@/store/useDeveloperStore";
-import { useUpdaterStore } from "@/store/useUpdaterStore";
+import { useAvailableUpdates, useUpdaterStore } from "@/store/useUpdaterStore";
 import appIcon from "../../../src-tauri/icons/source/icon.svg";
 
 const AUTHOR_NAME = "痕继痕迹";
@@ -37,6 +37,10 @@ export function AboutDialog({
   const updaterSnapshot = useUpdaterStore((s) => s.snapshot);
   const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
   const openUpdateModal = useUpdaterStore((s) => s.openModal);
+  const { appUpdate, modelUpdates } = useAvailableUpdates();
+  const activeAppUpdate = (updaterSnapshot?.phase === "downloading" || updaterSnapshot?.phase === "verifying" || updaterSnapshot?.phase === "ready")
+    ? (updaterSnapshot.available ?? null)
+    : appUpdate;
   const taps = useRef({ count: 0, at: 0 });
   const iconRef = useRef<HTMLButtonElement>(null);
 
@@ -149,7 +153,7 @@ export function AboutDialog({
             </button>
           </Row>
           <Row label="软件更新">
-            {updaterSnapshot?.available ? (
+            {activeAppUpdate || modelUpdates.length > 0 ? (
               <Button
                 size="sm"
                 variant="primary"
@@ -158,7 +162,13 @@ export function AboutDialog({
                   openUpdateModal();
                 }}
               >
-                {updaterSnapshot.phase === "ready" ? "立即安装" : `新版本 v${updaterSnapshot.available.version}`}
+                {updaterSnapshot?.phase === "ready"
+                  ? "立即安装"
+                  : activeAppUpdate && modelUpdates.length > 0
+                    ? "查看更新"
+                    : activeAppUpdate
+                      ? `新版本 v${activeAppUpdate.version}`
+                      : `${modelUpdates.length} 个模型可更新`}
               </Button>
             ) : (
               <Button
@@ -168,15 +178,18 @@ export function AboutDialog({
                   setError("");
                   setMessage("");
                   void checkForUpdates(true).then((snap) => {
+                    const store = useUpdaterStore.getState();
                     if (!snap) {
-                      const err = useUpdaterStore.getState().actionError || useUpdaterStore.getState().snapshot?.error;
+                      const err = store.actionError || store.snapshot?.error;
                       if (err) setError(err);
                       return;
                     }
-                    if (snap.available) {
+                    if (store.modalOpen) {
                       onClose();
-                    } else if (snap.phase === "upToDate") {
-                      setMessage("当前已是最新版本");
+                    } else if (store.catalogCheckError) {
+                      setError(store.catalogCheckError);
+                    } else if (snap.phase === "upToDate" || snap.phase === "available") {
+                      setMessage("软件与本地模型均已是最新版本");
                     } else if (snap.error) {
                       setError(snap.error);
                     }

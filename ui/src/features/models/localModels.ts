@@ -3,8 +3,53 @@ import {
   refreshPluginConsumers,
   type OfficialModelPack,
   type PluginSnapshot,
+  type PluginSummary,
 } from "@/features/plugins/pluginInstaller";
 import { CMD, EVT, cmd, on } from "@/lib/tauri";
+
+/** 按点分数字段比较模型包版本号，只有目录版本更高才算有更新。 */
+export function isNewerModelVersion(candidate: string, installed: string) {
+  const parse = (raw: string) => raw.trim().replace(/^v/i, "").split(".").map((part) => Number(part) || 0);
+  const left = parse(candidate);
+  const right = parse(installed);
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) return difference > 0;
+  }
+  return false;
+}
+
+export interface AvailableModelUpdate {
+  plugin: PluginSummary;
+  pack: OfficialModelPack;
+}
+
+/**
+ * 列出已安装且官方目录有更高版本、且未被忽略该版本的本地模型。
+ * 正在通过更新流程下载权重的模型即使清单已先行切到新版本号也保留在列表中，避免下载中途从更新弹窗消失。
+ */
+export function computeAvailableModelUpdates(
+  snapshot: PluginSnapshot | undefined,
+  packs: readonly OfficialModelPack[] | undefined,
+  ignoredModelVersions?: Record<string, string>,
+  updatingIds?: readonly string[],
+): AvailableModelUpdate[] {
+  if (!snapshot || !packs?.length) return [];
+  const results: AvailableModelUpdate[] = [];
+  for (const plugin of snapshot.plugins) {
+    if (plugin.runtimeKind !== "model-pack") continue;
+    if (plugin.modelPack?.state === "superseded") continue;
+    const pack = packs.find((entry) => entry.id === plugin.id);
+    if (!pack) continue;
+    const isUpdating = Boolean(updatingIds?.includes(plugin.id));
+    if (!isUpdating) {
+      if (!isNewerModelVersion(pack.version, plugin.version)) continue;
+      if (ignoredModelVersions?.[plugin.id] === pack.version) continue;
+    }
+    results.push({ plugin, pack });
+  }
+  return results;
+}
 
 function packState(snapshot: PluginSnapshot | undefined, id: string) {
   return snapshot?.plugins.find((plugin) => plugin.id === id)?.modelPack?.state;
@@ -14,14 +59,23 @@ function packState(snapshot: PluginSnapshot | undefined, id: string) {
  * 依次装好这几个模型包；已装好的跳过，清单已装但权重没下完的续传（后端按 Range 接着下）。
  * update 时一律重装官方清单包，用于目录里有更新版本的情况。
  */
-export async function installLocalPacks(ids: readonly string[], update = false): Promise<PluginSnapshot> {
+export async function installLocalPacks(
+  ids: readonly string[],
+  update = false,
+  onActiveChange?: (id: string | null) => void,
+): Promise<PluginSnapshot> {
   let snapshot = await cmd<PluginSnapshot>(CMD.listProviderPlugins);
-  for (const id of ids) {
-    const installed = snapshot.plugins.find((plugin) => plugin.id === id);
-    if (installed?.modelPack?.state === "ready" && !update) continue;
-    snapshot = installed?.modelPack && !update
-      ? await cmd<PluginSnapshot>(CMD.downloadProviderModelPack, { pluginId: id })
-      : await cmd<PluginSnapshot>(CMD.installOfficialModelPack, { packId: id });
+  try {
+    for (const id of ids) {
+      const installed = snapshot.plugins.find((plugin) => plugin.id === id);
+      if (installed?.modelPack?.state === "ready" && !update) continue;
+      onActiveChange?.(id);
+      snapshot = installed?.modelPack && !update
+        ? await cmd<PluginSnapshot>(CMD.downloadProviderModelPack, { pluginId: id })
+        : await cmd<PluginSnapshot>(CMD.installOfficialModelPack, { packId: id });
+    }
+  } finally {
+    onActiveChange?.(null);
   }
   await refreshPluginConsumers();
   return snapshot;
@@ -36,6 +90,10 @@ interface LocalModelsState {
   downloaded: Record<string, number>;
   /** 正在安装的那几个包；没有在装时为空。同一时刻只装一批。 */
   installing: readonly string[];
+  /** 正在执行「更新」的包 ID（用于下载中途保留在更新弹窗内）。 */
+  updatingIds: readonly string[];
+  /** 串行安装批次中当前真正正在下载的那个包 ID。 */
+  activeInstallingId: string | null;
   /** 读插件快照失败；下一次读到快照时清掉。 */
   loadError: string;
   /** 读官方模型目录失败；只有重新读目录才会清掉。 */
@@ -44,6 +102,12 @@ interface LocalModelsState {
   installError?: { ids: readonly string[]; message: string };
   /** 读插件快照、模型目录并订阅进度；目录先用本次运行读到过的，再联网刷新一次。重复调用只刷新快照。 */
   load: () => Promise<void>;
+  /** 仅读取本地插件快照与后端已缓存目录，不发网络请求。 */
+  hydrateCached: () => Promise<void>;
+  /** 强制联网刷新官方模型目录并同步插件快照（用于手动「检查更新」）。 */
+  reloadCatalog: () => Promise<OfficialModelPack[]>;
+  /** 收到后端后台检查推送的新目录时写入状态。 */
+  applyCatalog: (packs: OfficialModelPack[]) => void;
   /** 只刷新插件快照。 */
   refresh: () => Promise<void>;
   install: (ids: readonly string[], update?: boolean) => Promise<void>;
@@ -60,6 +124,13 @@ const POLL_MS = 2000;
  * 别处发起的（例如窗口重建前开始的下载）在下载中低频轮询。
  */
 export const useLocalModels = create<LocalModelsState>((set, get) => {
+  const ensureProgressSubscribed = () => {
+    if (subscribed) return;
+    subscribed = true;
+    void on<{ pluginId: string; packDownloadedBytes: number }>(EVT.modelPackProgress, (event) => {
+      set((state) => ({ downloaded: { ...state.downloaded, [event.pluginId]: event.packDownloadedBytes } }));
+    });
+  };
   const refresh = async () => {
     const snapshot = await cmd<PluginSnapshot>(CMD.listProviderPlugins);
     set({ snapshot, loadError: "" });
@@ -68,50 +139,76 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
       && snapshot.plugins.some((plugin) => plugin.modelPack?.state === "downloading");
     if (external) pollTimer = window.setTimeout(() => void refresh().catch(() => undefined), POLL_MS);
   };
+  const hydrateCached = async () => {
+    ensureProgressSubscribed();
+    try {
+      await refresh();
+    } catch (reason) {
+      set({ loadError: `读取插件列表失败：${String(reason)}` });
+    }
+    if (!get().packs) {
+      try {
+        const cached = await cmd<OfficialModelPack[] | null>(CMD.cachedOfficialModelPacks);
+        if (Array.isArray(cached)) set({ packs: cached });
+      } catch {
+        /* 仅缓存读取，失败不报错 */
+      }
+    }
+  };
   return {
     downloaded: {},
     packsFresh: false,
     installing: [],
+    updatingIds: [],
+    activeInstallingId: null,
     loadError: "",
     packsError: "",
     refresh,
+    hydrateCached,
     load: async () => {
-      if (!subscribed) {
-        subscribed = true;
-        void on<{ pluginId: string; packDownloadedBytes: number }>(EVT.modelPackProgress, (event) => {
-          set((state) => ({ downloaded: { ...state.downloaded, [event.pluginId]: event.packDownloadedBytes } }));
-        });
-      }
-      try {
-        await refresh();
-      } catch (reason) {
-        set({ loadError: `读取插件列表失败：${String(reason)}` });
-      }
+      await hydrateCached();
       if (get().packsFresh) return;
       try {
-        if (!get().packs) {
-          const cached = await cmd<OfficialModelPack[] | null>(CMD.cachedOfficialModelPacks);
-          if (cached) set({ packs: cached });
-        }
         set({ packs: await cmd<OfficialModelPack[]>(CMD.listOfficialModelPacks), packsFresh: true, packsError: "" });
       } catch (reason) {
         set({ packsError: `读取官方模型列表失败：${String(reason)}` });
       }
     },
+    reloadCatalog: async () => {
+      ensureProgressSubscribed();
+      await refresh().catch(() => undefined);
+      const packs = await cmd<OfficialModelPack[]>(CMD.listOfficialModelPacks);
+      if (Array.isArray(packs)) {
+        set({ packs, packsFresh: true, packsError: "" });
+        return packs;
+      }
+      return get().packs ?? [];
+    },
+    applyCatalog: (packs) => {
+      ensureProgressSubscribed();
+      set({ packs, packsFresh: true, packsError: "" });
+      void refresh().catch(() => undefined);
+    },
     install: async (ids, update) => {
       if (get().installing.length) return;
+      ensureProgressSubscribed();
       // 上一轮留下的字节数不能当作这一轮的进度，否则重下或更新时进度条一开始就是满的。
       set((state) => ({
         installing: ids,
+        updatingIds: update ? ids : [],
+        activeInstallingId: ids[0] ?? null,
         installError: undefined,
         downloaded: Object.fromEntries(Object.entries(state.downloaded).filter(([id]) => !ids.includes(id))),
       }));
       try {
-        set({ snapshot: await installLocalPacks(ids, update) });
+        const snapshot = await installLocalPacks(ids, update, (activeId) => {
+          set({ activeInstallingId: activeId });
+        });
+        set({ snapshot });
       } catch (reason) {
         set({ installError: { ids, message: `下载失败：${String(reason)}` } });
       } finally {
-        set({ installing: [] });
+        set({ installing: [], updatingIds: [], activeInstallingId: null });
       }
       await refresh().catch(() => undefined);
     },

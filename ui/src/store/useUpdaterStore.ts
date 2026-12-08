@@ -1,12 +1,88 @@
 import { create } from "zustand";
-import { CMD, EVT, cmd, cmdSilent, on, type UpdaterChannel, type UpdaterSnapshot } from "@/lib/tauri";
+import { useShallow } from "zustand/react/shallow";
+import {
+  computeAvailableModelUpdates,
+  useLocalModels,
+  type AvailableModelUpdate,
+} from "@/features/models/localModels";
+import type { OfficialModelPack } from "@/features/plugins/pluginInstaller";
+import {
+  CMD,
+  EVT,
+  cmd,
+  cmdSilent,
+  on,
+  type AvailableUpdate,
+  type UpdaterChannel,
+  type UpdaterSnapshot,
+} from "@/lib/tauri";
+
+export interface UnifiedUpdateSummary {
+  /** 可提醒的软件更新（已排除被忽略版本，包含可下载与已就绪）。 */
+  appUpdate: AvailableUpdate | null;
+  /** 可提醒的本地模型更新（仅已安装且有更高目录版本、且未忽略该版本，以及正在更新下载中的项）。 */
+  modelUpdates: AvailableModelUpdate[];
+  /** 用于去重浮卡展示的稳定签名；无可用更新时为空字符串。 */
+  signature: string;
+  /** 是否存在任意未忽略的软件或本地模型更新。 */
+  hasAny: boolean;
+}
+
+export function buildUnifiedUpdateSummary(
+  updaterSnapshot: UpdaterSnapshot | null,
+  modelUpdates: AvailableModelUpdate[],
+): UnifiedUpdateSummary {
+  const available = updaterSnapshot?.available ?? null;
+  const appUpdate =
+    available
+    && (updaterSnapshot?.phase === "available" || updaterSnapshot?.phase === "ready")
+    && updaterSnapshot.ignoredVersion !== available.version
+      ? available
+      : null;
+
+  const parts: string[] = [];
+  if (appUpdate) parts.push(`app:${appUpdate.version}`);
+  if (modelUpdates.length > 0) {
+    const modelSig = [...modelUpdates]
+      .map((item) => `${item.plugin.id}@${item.pack.version}`)
+      .sort()
+      .join(",");
+    parts.push(`models:${modelSig}`);
+  }
+  return {
+    appUpdate,
+    modelUpdates,
+    signature: parts.join("|"),
+    hasAny: parts.length > 0,
+  };
+}
+
+export function useAvailableUpdates(): UnifiedUpdateSummary {
+  const updaterSnapshot = useUpdaterStore((s) => s.snapshot);
+  const { localSnapshot, packs, updatingIds } = useLocalModels(
+    useShallow((s) => ({
+      localSnapshot: s.snapshot,
+      packs: s.packs,
+      updatingIds: s.updatingIds,
+    })),
+  );
+  const modelUpdates = computeAvailableModelUpdates(
+    localSnapshot,
+    packs,
+    updaterSnapshot?.ignoredModelVersions,
+    updatingIds,
+  );
+  return buildUnifiedUpdateSummary(updaterSnapshot, modelUpdates);
+}
 
 interface UpdaterStoreState {
   snapshot: UpdaterSnapshot | null;
   modalOpen: boolean;
+  dismissedSignature: string | null;
   busyAction: string | null;
   actionError: string | null;
-  applySnapshot: (snapshot: UpdaterSnapshot, options?: { autoPrompt?: boolean }) => void;
+  catalogCheckError: string | null;
+  applySnapshot: (snapshot: UpdaterSnapshot) => void;
   refresh: () => Promise<UpdaterSnapshot | null>;
   checkForUpdates: (manual?: boolean) => Promise<UpdaterSnapshot | null>;
   downloadUpdate: () => Promise<void>;
@@ -16,6 +92,8 @@ interface UpdaterStoreState {
   setAutoCheck: (autoCheck: boolean) => Promise<void>;
   setChannel: (channel: UpdaterChannel) => Promise<void>;
   ignoreVersion: (version: string) => Promise<void>;
+  ignoreModelVersion: (packId: string, version: string) => Promise<void>;
+  dismissFloatingCard: (signature: string) => void;
   openModal: () => void;
   closeModal: () => void;
 }
@@ -23,43 +101,22 @@ interface UpdaterStoreState {
 export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
   snapshot: null,
   modalOpen: false,
+  dismissedSignature: null,
   busyAction: null,
   actionError: null,
+  catalogCheckError: null,
 
-  applySnapshot: (snapshot, options) => {
-    let newlyPromptedVersion: string | null = null;
-    set((prev) => {
-      let modalOpen = prev.modalOpen;
-      const available = snapshot.available;
-      if (
-        options?.autoPrompt
-        && available
-        && (snapshot.phase === "available" || snapshot.phase === "ready")
-        && snapshot.ignoredVersion !== available.version
-        && snapshot.promptedVersion !== available.version
-        && !prev.modalOpen
-      ) {
-        modalOpen = true;
-        newlyPromptedVersion = available.version;
-      }
-      if (!available && modalOpen && (snapshot.phase === "upToDate" || snapshot.phase === "idle")) {
-        modalOpen = false;
-      }
-      return {
-        snapshot,
-        modalOpen,
-        actionError: snapshot.phase === "error" ? prev.actionError : null,
-      };
-    });
-    if (newlyPromptedVersion) {
-      void cmdSilent(CMD.dismissAppUpdatePrompt, { version: newlyPromptedVersion });
-    }
+  applySnapshot: (snapshot) => {
+    set((prev) => ({
+      snapshot,
+      actionError: snapshot.phase === "error" ? prev.actionError : null,
+    }));
   },
 
   refresh: async () => {
     try {
       const snapshot = await cmd<UpdaterSnapshot>(CMD.getUpdaterStatus);
-      get().applySnapshot(snapshot, { autoPrompt: true });
+      get().applySnapshot(snapshot);
       return snapshot;
     } catch {
       return null;
@@ -67,13 +124,36 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
   },
 
   checkForUpdates: async (manual = true) => {
-    set({ actionError: null });
+    set({ actionError: null, catalogCheckError: null });
     try {
-      const snapshot = await cmd<UpdaterSnapshot>(CMD.checkForUpdates, { manual });
-      get().applySnapshot(snapshot, { autoPrompt: !manual });
-      if (manual && snapshot.available && (snapshot.phase === "available" || snapshot.phase === "ready")) {
-        set({ modalOpen: true });
-        void cmdSilent(CMD.dismissAppUpdatePrompt, { version: snapshot.available.version });
+      let catalogError: string | null = null;
+      const [snapshot] = await Promise.all([
+        cmd<UpdaterSnapshot>(CMD.checkForUpdates, { manual }),
+        manual
+          ? useLocalModels.getState().reloadCatalog().catch((error) => {
+              catalogError = `检查本地模型更新失败：${String(error)}`;
+              return null;
+            })
+          : Promise.resolve(null),
+      ]);
+      get().applySnapshot(snapshot);
+      set({ catalogCheckError: catalogError });
+      if (manual) {
+        const local = useLocalModels.getState();
+        const modelUpdates = computeAvailableModelUpdates(
+          local.snapshot,
+          local.packs,
+          snapshot.ignoredModelVersions,
+          local.updatingIds,
+        );
+        const summary = buildUnifiedUpdateSummary(snapshot, modelUpdates);
+        if (summary.hasAny) {
+          set({
+            modalOpen: true,
+            dismissedSignature: summary.signature,
+          });
+          void cmdSilent(CMD.dismissAppUpdatePrompt, { version: summary.signature });
+        }
       }
       return snapshot;
     } catch (error) {
@@ -155,44 +235,113 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
   },
 
   ignoreVersion: async (version) => {
-    set({ actionError: null, modalOpen: false });
-    void cmdSilent(CMD.dismissAppUpdatePrompt, { version });
+    set({ actionError: null });
     try {
       await cmd(CMD.updateAppSettings, {
         domain: "updater",
         value: { ignoredVersion: version },
       });
-      await get().refresh();
+      const next = await get().refresh();
+      const local = useLocalModels.getState();
+      const remainingModels = computeAvailableModelUpdates(
+        local.snapshot,
+        local.packs,
+        next?.ignoredModelVersions,
+        local.updatingIds,
+      );
+      if (remainingModels.length === 0) {
+        set({ modalOpen: false });
+      }
     } catch (error) {
       set({ actionError: String(error) });
     }
   },
 
+  ignoreModelVersion: async (packId, version) => {
+    let nextIgnored: Record<string, string> = {};
+    // 同步乐观合并，避免连续快速忽略多个模型时后者读取旧快照覆盖前者。
+    set((prev) => {
+      nextIgnored = { ...(prev.snapshot?.ignoredModelVersions ?? {}), [packId]: version };
+      return {
+        actionError: null,
+        snapshot: prev.snapshot
+          ? { ...prev.snapshot, ignoredModelVersions: nextIgnored }
+          : prev.snapshot,
+      };
+    });
+    try {
+      await cmd(CMD.updateAppSettings, {
+        domain: "updater",
+        value: { ignoredModelVersions: nextIgnored },
+      });
+      const next = await get().refresh();
+      const local = useLocalModels.getState();
+      const remainingModels = computeAvailableModelUpdates(
+        local.snapshot,
+        local.packs,
+        next?.ignoredModelVersions ?? nextIgnored,
+        local.updatingIds,
+      );
+      const summary = buildUnifiedUpdateSummary(next ?? get().snapshot, remainingModels);
+      if (!summary.hasAny) {
+        set({ modalOpen: false });
+      }
+    } catch (error) {
+      set({ actionError: String(error) });
+      await get().refresh();
+    }
+  },
+
+  dismissFloatingCard: (signature) => {
+    set({ dismissedSignature: signature });
+    if (signature) {
+      void cmdSilent(CMD.dismissAppUpdatePrompt, { version: signature });
+    }
+  },
+
   openModal: () => {
-    const version = get().snapshot?.available?.version;
-    set({ modalOpen: true, actionError: null });
-    if (version) {
-      void cmdSilent(CMD.dismissAppUpdatePrompt, { version });
+    const snapshot = get().snapshot;
+    const local = useLocalModels.getState();
+    const modelUpdates = computeAvailableModelUpdates(
+      local.snapshot,
+      local.packs,
+      snapshot?.ignoredModelVersions,
+      local.updatingIds,
+    );
+    const summary = buildUnifiedUpdateSummary(snapshot, modelUpdates);
+    set({
+      modalOpen: true,
+      actionError: null,
+      dismissedSignature: summary.signature || get().dismissedSignature,
+    });
+    if (summary.signature) {
+      void cmdSilent(CMD.dismissAppUpdatePrompt, { version: summary.signature });
     }
   },
 
   closeModal: () => {
-    const version = get().snapshot?.available?.version;
     set({ modalOpen: false });
-    if (version) {
-      void cmdSilent(CMD.dismissAppUpdatePrompt, { version });
-    }
   },
 }));
 
 export function subscribeUpdaterEvents(): Promise<() => void> {
-  return on<UpdaterSnapshot>(EVT.updaterStateChanged, (snapshot) => {
-    useUpdaterStore.getState().applySnapshot(snapshot, { autoPrompt: true });
+  return Promise.all([
+    on<UpdaterSnapshot>(EVT.updaterStateChanged, (snapshot) => {
+      useUpdaterStore.getState().applySnapshot(snapshot);
+    }),
+    on<OfficialModelPack[]>(EVT.officialModelCatalogUpdated, (packs) => {
+      if (Array.isArray(packs)) {
+        useLocalModels.getState().applyCatalog(packs);
+      }
+    }),
+  ]).then((unlisteners) => () => {
+    unlisteners.forEach((stop) => stop());
   });
 }
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }

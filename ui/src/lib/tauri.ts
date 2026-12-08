@@ -353,6 +353,7 @@ export const EVT = {
   themeChanged: "app-theme-changed",
   floatingOrbConfig: "floating-orb-config",
   updaterStateChanged: "updater-state-changed",
+  officialModelCatalogUpdated: "official-model-catalog-updated",
 } as const;
 
 export interface HistoryEntry {
@@ -569,6 +570,7 @@ export interface UpdaterSnapshot {
   channelPreference?: UpdaterChannel | null;
   autoCheck: boolean;
   ignoredVersion?: string | null;
+  ignoredModelVersions?: Record<string, string>;
   promptedVersion?: string | null;
   phase: UpdaterPhase;
   lastCheckedAtMs?: number | null;

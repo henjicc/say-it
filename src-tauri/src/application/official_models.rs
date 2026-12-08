@@ -1,12 +1,16 @@
 //! 官方模型包目录：从 ModelScope 仓库读取 `catalog.json`，一键安装签名清单包并下载权重。
 //! 新增官方模型包只需更新仓库里的目录，不用发版。
+use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tauri::Emitter;
 
 use crate::application::plugin_management::{download_model_pack_files, install_provider_plugin};
 use crate::providers::model_download;
 use crate::providers::plugin::{plugin_staging_dir, safe_model_file_path, PluginRegistrySnapshot};
 use crate::state::RuntimeState;
+
+pub(crate) const OFFICIAL_MODEL_CATALOG_UPDATED_EVENT: &str = "official-model-catalog-updated";
 
 const REPO_BASE: &str = "https://modelscope.cn/models/henjicc/sayit-models/resolve/master";
 const CATALOG_FORMAT_VERSION: u32 = 1;
@@ -26,11 +30,13 @@ struct Catalog {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OfficialModelPack {
-    id: String,
-    name: String,
-    description: String,
-    version: String,
-    size_bytes: u64,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) version: String,
+    pub(crate) size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) notes: Option<String>,
     manifest: CatalogFile,
 }
 
@@ -80,11 +86,71 @@ async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<OfficialModelPack
     Ok(catalog.packs)
 }
 
-#[tauri::command]
-pub(crate) async fn list_official_model_packs() -> Result<Vec<OfficialModelPack>, String> {
+/// 按点分数字段比较模型包版本号，只有目录版本更高才算有更新。
+pub(crate) fn is_newer_model_version(candidate: &str, installed: &str) -> bool {
+    let parse = |raw: &str| {
+        raw.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    let left = parse(candidate);
+    let right = parse(installed);
+    for index in 0..left.len().max(right.len()) {
+        let diff = left.get(index).copied().unwrap_or(0) as i128
+            - right.get(index).copied().unwrap_or(0) as i128;
+        if diff != 0 {
+            return diff > 0;
+        }
+    }
+    false
+}
+
+pub(crate) fn cached_official_catalog() -> Option<Vec<OfficialModelPack>> {
+    LAST_CATALOG.lock().ok().and_then(|guard| guard.clone())
+}
+
+pub(crate) async fn refresh_official_catalog(
+    app: &tauri::AppHandle,
+) -> Result<Vec<OfficialModelPack>, String> {
     let packs = fetch_catalog(&model_download::https_client()?).await?;
     *LAST_CATALOG.lock().map_err(|_| "官方模型目录缓存锁失败")? = Some(packs.clone());
+    let _ = app.emit(OFFICIAL_MODEL_CATALOG_UPDATED_EVENT, &packs);
+    crate::desktop::tray_menu::refresh_now(app);
     Ok(packs)
+}
+
+/// 统计已安装且存在更高目录版本、且未被用户忽略该版本的本地模型数量（不发网络请求）。
+pub(crate) fn count_available_model_updates(
+    state: &RuntimeState,
+    ignored_model_versions: &HashMap<String, String>,
+) -> usize {
+    let Some(catalog) = cached_official_catalog() else {
+        return 0;
+    };
+    let installed = match state.plugin_registry.lock() {
+        Ok(registry) => registry.installed_model_pack_versions(),
+        Err(_) => return 0,
+    };
+    installed
+        .into_iter()
+        .filter(|(id, version)| {
+            catalog.iter().find(|pack| pack.id == *id).is_some_and(|pack| {
+                is_newer_model_version(&pack.version, version)
+                    && ignored_model_versions
+                        .get(id)
+                        .is_none_or(|ignored| ignored != &pack.version)
+            })
+        })
+        .count()
+}
+
+#[tauri::command]
+pub(crate) async fn list_official_model_packs(
+    app: tauri::AppHandle,
+) -> Result<Vec<OfficialModelPack>, String> {
+    refresh_official_catalog(&app).await
 }
 
 /// 本次运行里读到过的官方目录；还没读过时为空。不联网。
@@ -145,5 +211,21 @@ pub(crate) async fn install_official_model_pack(
     {
         return Err("安装的模型包与官方目录的 ID 或版本不一致".into());
     }
-    download_model_pack_files(app, pack.id, lease, state).await
+    let result = download_model_pack_files(app.clone(), pack.id, lease, state).await;
+    crate::desktop::tray_menu::refresh_now(&app);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_newer_model_version;
+
+    #[test]
+    fn compares_numeric_model_versions() {
+        assert!(is_newer_model_version("2.3.0", "2.2.0"));
+        assert!(is_newer_model_version("1.0.10", "1.0.9"));
+        assert!(is_newer_model_version("v2.3.0", "2.2.9"));
+        assert!(!is_newer_model_version("2.3.0", "2.3.0"));
+        assert!(!is_newer_model_version("2.2.0", "2.3.0"));
+    }
 }

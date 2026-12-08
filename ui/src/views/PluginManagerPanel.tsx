@@ -27,7 +27,7 @@ import {
   type HardwareSummary,
 } from "@/features/models/localModelNeeds";
 import { CMD, EVT, cmd, on } from "@/lib/tauri";
-import { useLocalModels } from "@/features/models/localModels";
+import { isNewerModelVersion, useLocalModels } from "@/features/models/localModels";
 import { usePluginImportStore } from "@/store/usePluginImportStore";
 import { notify } from "@/store/useToastStore";
 
@@ -52,17 +52,6 @@ const MODEL_STATE_LABEL: Record<string, string> = {
   corrupt: "模型校验失败",
   downloading: "正在下载",
 };
-
-/** 按点分数字段比较版本号，只有目录版本更高才算有更新。官方模型包只用纯数字版本。 */
-function isNewerVersion(candidate: string, installed: string) {
-  const left = candidate.split(".").map(Number);
-  const right = installed.split(".").map(Number);
-  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-    const difference = (left[index] ?? 0) - (right[index] ?? 0);
-    if (difference !== 0) return difference > 0;
-  }
-  return false;
-}
 
 function formatVersion(version?: string) {
   const trimmed = version?.trim();
@@ -482,7 +471,7 @@ export function LocalModelsPanel() {
   const renderEntry = ({ id, pack, installed }: (typeof entries)[number]) => {
     const description = localModelDescription(id) ?? pack?.description;
     return installed
-      ? <InstalledRow key={id} plugin={installed} manager={manager} hardware={hardware} description={description} update={pack && isNewerVersion(pack.version, installed.version) ? pack : undefined} />
+      ? <InstalledRow key={id} plugin={installed} manager={manager} hardware={hardware} description={description} update={pack && isNewerModelVersion(pack.version, installed.version) ? pack : undefined} />
       : <AvailableRow key={id} pack={pack!} manager={manager} hardware={hardware} description={description} />;
   };
 

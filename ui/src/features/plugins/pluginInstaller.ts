@@ -39,6 +39,7 @@ export interface OfficialModelPack {
   description: string;
   version: string;
   sizeBytes: number;
+  notes?: string;
 }
 
 export function requiresExplicitTrust(error: unknown) {
