@@ -10,22 +10,29 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
 jobs:
   # 构建与发布全程只读 package.json 的版本号，从不看 tag 本身。版本号漏改一处就会静默
   # 发出「tag 是新版、资产是旧版」的 Release，CHANGELOG 取的也是旧版那一节。先卡一道。
   verify-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: lts/*
+          node-version: 22
 
       - name: verify version and changelog
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            node scripts/verify-release-version.mjs "${{ github.ref_name }}"
+          if [ "$EVENT_NAME" = "push" ]; then
+            node scripts/verify-release-version.mjs "$RELEASE_TAG"
           else
             node scripts/verify-release-version.mjs
           fi
@@ -34,20 +41,21 @@ jobs:
     needs: verify-version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: lts/*
+          node-version: 22
+          cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: './src-tauri -> target'
 
       - name: install frontend dependencies
-        run: npm install
+        run: npm ci
 
       - name: install Vulkan SDK
         shell: pwsh
@@ -68,7 +76,7 @@ jobs:
           }
           Rename-Item -LiteralPath $installers[0].FullName -NewName "SayIt_${version}_x64-setup.exe"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sayit-windows-x64
           path: src-tauri/target/release/bundle/nsis/SayIt_*_x64-setup.exe
@@ -87,32 +95,39 @@ jobs:
             asset_arch: x64
             expected_arch: x86_64
     runs-on: ${{ matrix.runner }}
-    env:
-      SAYIT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      SAYIT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      SAYIT_KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-      SAYIT_APPLE_ID: ${{ secrets.APPLE_ID }}
-      SAYIT_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      SAYIT_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: lts/*
+          node-version: 22
+          cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: './src-tauri -> target'
           key: ${{ matrix.expected_arch }}
 
+      - name: install native and frontend dependencies
+        run: |
+          brew install opus
+          npm ci
+
       - name: validate Apple signing secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SAYIT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          SAYIT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SAYIT_KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          SAYIT_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SAYIT_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SAYIT_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           values=(
             "$SAYIT_APPLE_CERTIFICATE"
@@ -126,14 +141,24 @@ jobs:
           for value in "${values[@]}"; do
             if [[ -n "$value" ]]; then present=$((present + 1)); fi
           done
+          if [[ "$EVENT_NAME" == "push" && "$present" -ne "${#values[@]}" ]]; then
+            echo "正式 tag 发布必须完整配置全部 Apple 签名与公证 secrets。" >&2
+            exit 1
+          fi
           if [[ "$present" -ne 0 && "$present" -ne "${#values[@]}" ]]; then
             echo "Apple 签名与公证 secrets 必须全部配置，或全部留空以生成 ad-hoc 签名包。" >&2
             exit 1
           fi
 
       - name: import Apple Developer certificate
-        if: env.SAYIT_APPLE_CERTIFICATE != ''
+        env:
+          SAYIT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          SAYIT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SAYIT_KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
+          if [[ -z "$SAYIT_APPLE_CERTIFICATE" ]]; then
+            exit 0
+          fi
           certificate="$RUNNER_TEMP/sayit-certificate.p12"
           keychain="$RUNNER_TEMP/sayit-build.keychain-db"
           printf '%s' "$SAYIT_APPLE_CERTIFICATE" | base64 --decode > "$certificate"
@@ -145,22 +170,17 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$SAYIT_KEYCHAIN_PASSWORD" "$keychain"
           signing_identity="$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
           test -n "$signing_identity"
-          {
-            echo "APPLE_SIGNING_IDENTITY=$signing_identity"
-            echo "APPLE_ID=$SAYIT_APPLE_ID"
-            echo "APPLE_PASSWORD=$SAYIT_APPLE_PASSWORD"
-            echo "APPLE_TEAM_ID=$SAYIT_APPLE_TEAM_ID"
-          } >> "$GITHUB_ENV"
-
-      - name: install native and frontend dependencies
-        run: |
-          brew install opus
-          npm install
+          rm -f "$certificate"
+          echo "APPLE_SIGNING_IDENTITY=$signing_identity" >> "$GITHUB_ENV"
 
       - name: validate Apple system speech toolchain
         run: node scripts/build-macos-speech.mjs --require-sdk-26
 
       - name: build macOS disk image
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: npm run tauri:build -- --bundles app dmg
 
       - name: validate macOS bundle
@@ -197,7 +217,15 @@ jobs:
           test "${#images[@]}" -eq 1
           mv "${images[0]}" "$bundle_dir/SayIt_${version}_${ASSET_ARCH}.dmg"
 
-      - uses: actions/upload-artifact@v4
+      - name: cleanup temporary Apple signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/sayit-certificate.p12"
+          if [[ -f "$RUNNER_TEMP/sayit-build.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/sayit-build.keychain-db" || true
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sayit-macos-${{ matrix.asset_arch }}
           path: src-tauri/target/release/bundle/dmg/SayIt_*_${{ matrix.asset_arch }}.dmg
@@ -210,13 +238,13 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: lts/*
+          node-version: 22
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: sayit-*
           path: release-assets
@@ -228,22 +256,28 @@ jobs:
       - name: publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           assets=(release-assets/*)
           test "${#assets[@]}" -eq 3
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release delete "${{ github.ref_name }}" --yes
-          fi
           version="$(node -p "require('./package.json').version")"
           release_flags=(--latest)
           if [[ "$version" == *-* ]]; then
             release_flags=(--prerelease --latest=false)
           fi
-          gh release create "${{ github.ref_name }}" "${assets[@]}" \
-            --title "说吧！ v$version" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" \
-            "${release_flags[@]}"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "说吧！ v$version" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              "${release_flags[@]}"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --title "说吧！ v$version" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              "${release_flags[@]}"
+          fi
 
       - name: publish CNB mirror and signed update manifest
         env:

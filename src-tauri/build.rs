@@ -27,13 +27,7 @@ fn build_sdk_runtime_bridge() {
     if !status.success() {
         panic!("SDK Runtime bridge 构建失败");
     }
-    println!("cargo:rerun-if-changed=../sdk-runtime/web-compat.ts");
-    println!("cargo:rerun-if-changed=../sdk-runtime/host-adapter.ts");
-    println!("cargo:rerun-if-changed=../sdk-runtime/capability-entry.ts");
-    println!("cargo:rerun-if-changed=../sdk-runtime/llm-entry.ts");
-    println!("cargo:rerun-if-changed=../sdk-runtime/text-only-preprocess.ts");
-    println!("cargo:rerun-if-changed=../sdk-runtime/llm-modules-entry.ts");
-    println!("cargo:rerun-if-changed=../sdk-runtime/sdk-bootstrap.ts");
+    println!("cargo:rerun-if-changed=../sdk-runtime");
     println!("cargo:rerun-if-changed=../scripts/build-ai-sdk-runtime.mjs");
     println!("cargo:rerun-if-changed=../package.json");
     println!("cargo:rerun-if-changed=../package-lock.json");

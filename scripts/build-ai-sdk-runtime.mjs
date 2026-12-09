@@ -219,7 +219,7 @@ async function bundleSdkEntry({ entry, globalName, output, forbiddenInputs, plug
  * （与 capability-entry 同一份来源列表），大模型价格取自 SDK 的供应商预设。
  */
 async function collectPricing() {
-  const probePath = path.join(outputRoot, 'sayit-pricing-probe.mjs')
+  const probePath = path.join(outputRoot, `sayit-pricing-probe-${process.pid}.mjs`)
   await build({
     absWorkingDir: projectRoot,
     entryPoints: [path.join('sdk-runtime', 'capability-entry.ts')],
@@ -234,7 +234,7 @@ async function collectPricing() {
   try {
     entry = await import(pathToFileURL(probePath).href)
   } finally {
-    fs.rmSync(probePath)
+    fs.rmSync(probePath, { force: true })
   }
   const runtime = entry.createSayItCapabilityRuntime({}, { sources: entry.SAYIT_CAPABILITY_MODULE_SOURCES })
   const capabilities = Object.fromEntries(

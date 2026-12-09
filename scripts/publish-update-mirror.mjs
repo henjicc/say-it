@@ -75,8 +75,20 @@ async function loadExistingManifestPayload() {
   throw new Error(`无法读取现有更新清单，已中止发布以避免覆盖另一通道（${failures.join("；")}）`);
 }
 
-async function cnbRequest(token, endpoint, { method = "GET", body = undefined, accept = "application/vnd.cnb.api+json" } = {}) {
-  const url = endpoint.startsWith("http") ? endpoint : `${CNB_API}${endpoint}`;
+function assertTrustedCnbUrl(rawUrl, { requireCnbHost = true } = {}) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "https:") {
+    throw new Error(`拒绝访问非 HTTPS 地址：${rawUrl}`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (requireCnbHost && host !== "api.cnb.cool" && !host.endsWith(".cnb.cool")) {
+    throw new Error(`拒绝向非受信任 CNB 域名发送令牌：${host}`);
+  }
+  return parsed.toString();
+}
+
+async function cnbRequest(token, endpoint, { method = "GET", body = undefined, accept = "application/vnd.cnb.api+json", timeoutMs = 60_000 } = {}) {
+  const url = assertTrustedCnbUrl(endpoint.startsWith("http") ? endpoint : `${CNB_API}${endpoint}`);
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: accept,
@@ -86,7 +98,7 @@ async function cnbRequest(token, endpoint, { method = "GET", body = undefined, a
     headers["Content-Type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  const res = await fetch(url, { method, headers, body: payload });
+  const res = await fetch(url, { method, headers, body: payload, signal: AbortSignal.timeout(timeoutMs) });
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`CNB API ${method} ${url} 失败 (${res.status}): ${text}`);
@@ -101,6 +113,7 @@ async function cnbFindReleaseByTag(token, tag) {
       Authorization: `Bearer ${token}`,
       Accept: "application/vnd.cnb.api+json",
     },
+    signal: AbortSignal.timeout(30_000),
   });
   if (res.status === 404) return null;
   const text = await res.text();
@@ -128,13 +141,15 @@ async function cnbUploadAsset(token, releaseId, filePath, assetName) {
   if (!uploadInfo?.upload_url || !uploadInfo?.verify_url) {
     throw new Error(`CNB 未返回有效的上传地址：${JSON.stringify(uploadInfo)}`);
   }
-  const putRes = await fetch(uploadInfo.upload_url, {
+  const uploadUrl = assertTrustedCnbUrl(uploadInfo.upload_url, { requireCnbHost: false });
+  const putRes = await fetch(uploadUrl, {
     method: "PUT",
     headers: {
       "Content-Type": "application/octet-stream",
       "Content-Length": String(buffer.length),
     },
     body: buffer,
+    signal: AbortSignal.timeout(300_000),
   });
   if (!putRes.ok) {
     const errText = await putRes.text().catch(() => "");
@@ -148,11 +163,12 @@ async function syncToCnb({ token, tag, version, prerelease, releaseNotesFull, as
   if (existing?.id) {
     await cnbRequest(token, `/${CNB_REPO}/-/releases/${encodeURIComponent(existing.id)}`, { method: "DELETE" });
   }
+  const targetCommitish = process.env.GITHUB_SHA || "main";
   const created = await cnbRequest(token, `/${CNB_REPO}/-/releases`, {
     method: "POST",
     body: {
       tag_name: tag,
-      target_commitish: "main",
+      target_commitish: targetCommitish,
       name: `说吧！ v${version}`,
       body: releaseNotesFull,
       draft: false,

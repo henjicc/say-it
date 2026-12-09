@@ -4,7 +4,7 @@
 // --staged：pre-commit 钩子用，只查暂存区新增的文件和行；--all：CI 用，查全部已跟踪文件的
 // 媒体白名单与通用主目录路径。
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -83,6 +83,9 @@ export function findTextIssues(line, needles) {
   }
   for (const term of needles.terms) {
     if (lower.includes(term)) issues.push("本机配置里登记的私人词");
+  }
+  if (/^\s*-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\s*$/.test(line)) {
+    issues.push("疑似私钥 PEM 内容（严禁私钥入库）");
   }
   return [...new Set(issues)];
 }
@@ -169,12 +172,23 @@ function stagedAddedLines() {
   );
 }
 
+function isBinaryFile(fullPath) {
+  const fd = openSync(fullPath, "r");
+  try {
+    const head = Buffer.allocUnsafe(8000);
+    const n = readSync(fd, head, 0, head.length, 0);
+    return head.subarray(0, n).includes(0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function trackedLines(files, repoRoot) {
   const lines = [];
   for (const file of files) {
-    const bytes = readFileSync(path.join(repoRoot, file));
-    if (bytes.subarray(0, 8000).includes(0)) continue;
-    bytes.toString("utf8").split("\n").forEach((text, index) => lines.push({ file, lineNo: index + 1, text }));
+    const fullPath = path.join(repoRoot, file);
+    if (isBinaryFile(fullPath)) continue;
+    readFileSync(fullPath, "utf8").split("\n").forEach((text, index) => lines.push({ file, lineNo: index + 1, text }));
   }
   return lines;
 }

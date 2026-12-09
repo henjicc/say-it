@@ -11,15 +11,19 @@ $buildDir = Join-Path $repoRoot 'src-tauri\target\context-probe-build'
 $binaryDir = Join-Path $repoRoot 'src-tauri\binaries'
 $outputPath = Join-Path $binaryDir 'context-probe-x86_64-pc-windows-msvc.exe'
 
-if (Test-Path -LiteralPath $buildDir) {
+$clean = $args -contains '--clean'
+if ($clean -and (Test-Path -LiteralPath $buildDir)) {
     Remove-Item -LiteralPath $buildDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
 New-Item -ItemType Directory -Path $binaryDir -Force | Out-Null
 
-$configureArgs = @('-S', $sourceDir, '-B', $buildDir, '-A', 'x64')
-& cmake @configureArgs
-if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+$cacheFile = Join-Path $buildDir 'CMakeCache.txt'
+if (-not (Test-Path -LiteralPath $cacheFile)) {
+    $configureArgs = @('-S', $sourceDir, '-B', $buildDir, '-A', 'x64')
+    & cmake @configureArgs
+    if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+}
 
 $buildArgs = @('--build', $buildDir, '--config', 'Release', '--target', 'context-probe')
 & cmake @buildArgs

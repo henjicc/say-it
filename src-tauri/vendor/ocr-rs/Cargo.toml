@@ -74,7 +74,6 @@ vulkan = []
 name = "ocr_rs"
 crate-type = [
     "lib",
-    "cdylib",
 ]
 path = "src/lib.rs"
 
@@ -123,9 +122,12 @@ optional = true
 
 [dependencies.image]
 version = "0.25"
+default-features = false
+features = ["png", "jpeg"]
 
 [dependencies.imageproc]
 version = "0.25"
+default-features = false
 
 [dependencies.log]
 version = "0.4"

@@ -287,6 +287,9 @@ export async function fetchImeAssets({
 
     try {
       const response = await fetchImpl(entry.url, { signal: controller.signal });
+      if (typeof response.url === "string" && response.url.length > 0 && !response.url.startsWith("https://")) {
+        throw new Error(`下载 ${entry.filename} 被重定向到非 HTTPS 地址：${response.url}`);
+      }
       if (!response.ok || !response.body) {
         throw new Error(`下载 ${entry.filename} 失败：HTTP ${response.status}`);
       }

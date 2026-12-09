@@ -480,12 +480,14 @@ fn download_file(url: &str, dest: &Path) {
 
     // Fallback: try powershell on Windows
     if cfg!(target_os = "windows") {
+        let escaped_url = url.replace('\'', "''");
+        let escaped_dest = dest.to_str().unwrap().replace('\'', "''");
         let ps_cmd = format!(
             "Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
-            url,
-            dest.to_str().unwrap()
+            escaped_url, escaped_dest
         );
         let status = Command::new("powershell")
+            .env_remove("PSModulePath")
             .args(&["-NoProfile", "-Command", &ps_cmd])
             .status();
         match status {
@@ -519,14 +521,27 @@ fn extract_tar_gz(archive: &Path, dest_dir: &Path) {
 
 /// Extract a .zip archive.
 fn extract_zip(archive: &Path, dest_dir: &Path) {
-    // On Windows, use powershell's Expand-Archive
+    // On Windows, prefer built-in bsdtar (avoids PSModulePath conflicts between pwsh 7 and powershell 5.1).
     if cfg!(target_os = "windows") {
+        let _ = fs::create_dir_all(dest_dir);
+        let tar_ok = Command::new("tar")
+            .args(&["-xf"])
+            .arg(archive)
+            .args(&["-C"])
+            .arg(dest_dir)
+            .status()
+            .is_ok_and(|s| s.success());
+        if tar_ok {
+            return;
+        }
+        let escaped_archive = archive.to_str().unwrap().replace('\'', "''");
+        let escaped_dest = dest_dir.to_str().unwrap().replace('\'', "''");
         let ps_cmd = format!(
-            "Expand-Archive -Force -Path '{}' -DestinationPath '{}'",
-            archive.to_str().unwrap(),
-            dest_dir.to_str().unwrap()
+            "Expand-Archive -Force -LiteralPath '{}' -DestinationPath '{}'",
+            escaped_archive, escaped_dest
         );
         let status = Command::new("powershell")
+            .env_remove("PSModulePath")
             .args(&["-NoProfile", "-Command", &ps_cmd])
             .status()
             .expect("Failed to run powershell");
