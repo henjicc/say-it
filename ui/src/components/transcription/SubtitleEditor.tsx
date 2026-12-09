@@ -68,6 +68,7 @@ export function SubtitleEditor({
   emptyMediaNotice,
   undoScopeKey,
   onPausesDetected,
+  active = true,
 }: {
   mediaPath: string | null;
   cues: EditableCue[];
@@ -82,6 +83,8 @@ export function SubtitleEditor({
   /** 同一会话内的外部批量更新（如 AI 优化、智能排版）保留并压入 Ctrl+Z 撤销栈；切换文件或重跑识别时改变此键即清空栈。 */
   undoScopeKey?: string;
   onPausesDetected?: (pauses: AudioPauseRange[]) => void;
+  /** 视图处于后台隐藏态时为 false，释放全局快捷键拦截并暂停播放。 */
+  active?: boolean;
 }) {
   const compact = variant === "compact";
   const editorRootRef = useRef<HTMLDivElement>(null);
@@ -120,9 +123,35 @@ export function SubtitleEditor({
   const pxPerSec = BASE_PX_PER_SEC * timelineZoom;
   const timelineWidth = Math.max(320, Math.ceil((totalMs / 1000) * pxPerSec) + 80);
   const playheadLeft = (currentMs / 1000) * pxPerSec;
+  const lastActiveCueIdxRef = useRef(0);
   const activeCueId = useMemo(() => {
-    const active = cues.find((cue) => currentMs >= cue.beginMs && currentMs < cue.endMs);
-    return active?.id ?? null;
+    const prevIdx = lastActiveCueIdxRef.current;
+    // 顺序播放时优先命中上一次或其后一条（O(1)）；存在重叠字幕时仍保持与 cues.find 相同的首项匹配语义。
+    if (prevIdx >= 0 && prevIdx < cues.length) {
+      const prevCue = cues[prevIdx];
+      if (currentMs >= prevCue.beginMs && currentMs < prevCue.endMs) {
+        if (prevIdx === 0 || cues[prevIdx - 1].endMs <= currentMs) {
+          return prevCue.id;
+        }
+      }
+      if (prevIdx + 1 < cues.length) {
+        const nextCue = cues[prevIdx + 1];
+        if (
+          currentMs >= nextCue.beginMs
+          && currentMs < nextCue.endMs
+          && prevCue.endMs <= currentMs
+        ) {
+          lastActiveCueIdxRef.current = prevIdx + 1;
+          return nextCue.id;
+        }
+      }
+    }
+    const foundIdx = cues.findIndex((cue) => currentMs >= cue.beginMs && currentMs < cue.endMs);
+    if (foundIdx >= 0) {
+      lastActiveCueIdxRef.current = foundIdx;
+      return cues[foundIdx].id;
+    }
+    return null;
   }, [cues, currentMs]);
   const highlightedCueId = activeCueId ?? selectedCueId;
   const timelineZoomIndex = TIMELINE_ZOOM_LEVELS.indexOf(timelineZoom);
@@ -588,13 +617,21 @@ export function SubtitleEditor({
    * 默认滚动判定，表现为 Alt+滚轮缩放一次之后，页面/列表滚轮整体失灵，要点一下别处才恢复。
    * 阻止 Alt 键 keydown 的默认动作即可避免触发该系统行为，不影响 wheel 事件里正常读取 altKey。 */
   useEffect(() => {
-    if (!isWindows) return;
+    if (!isWindows || !active) return;
     const onAltKeydown = (event: KeyboardEvent) => {
       if (event.key === "Alt") event.preventDefault();
     };
     window.addEventListener("keydown", onAltKeydown, true);
     return () => window.removeEventListener("keydown", onAltKeydown, true);
-  }, []);
+  }, [active]);
+
+  useEffect(() => {
+    if (active) return;
+    const audio = audioRef.current;
+    if (audio && !audio.paused) audio.pause();
+    stopPlayheadSync();
+    setPlaying(false);
+  }, [active]);
 
   useEffect(() => {
     stopPlayheadSync();
@@ -739,6 +776,7 @@ export function SubtitleEditor({
   }, [pxPerSec]);
 
   useEffect(() => {
+    if (!active) return;
     const onWindowKeydown = (event: KeyboardEvent) => {
       if (event.code !== "Space" || event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
       if (isTypingTarget(event.target)) return;
@@ -748,9 +786,10 @@ export function SubtitleEditor({
     };
     window.addEventListener("keydown", onWindowKeydown, true);
     return () => window.removeEventListener("keydown", onWindowKeydown, true);
-  }, [mediaSrc, playbackError, playing, rate]);
+  }, [active, mediaSrc, playbackError, playing, rate]);
 
   useEffect(() => {
+    if (!active) return;
     const onUndoRedoKeydown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey)) return;
       // 与上面的空格键处理一致：输入框里的撤销/重做交还给浏览器原生行为。
@@ -769,7 +808,7 @@ export function SubtitleEditor({
     };
     window.addEventListener("keydown", onUndoRedoKeydown, true);
     return () => window.removeEventListener("keydown", onUndoRedoKeydown, true);
-  }, []);
+  }, [active]);
 
   useEffect(() => {
     if (!playing || !activeCueId) return;

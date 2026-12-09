@@ -14,20 +14,35 @@ import { applyThemeToDocument, subscribeSystemTone, type AccentTheme } from "@/s
  */
 export function useEntryTheme() {
   const latestThemeRef = useRef<Partial<AccentTheme>>({});
+  const receivedLiveRef = useRef(false);
 
   const apply = useCallback((theme: Partial<AccentTheme>) => {
     latestThemeRef.current = theme;
     applyThemeToDocument(theme);
   }, []);
 
-  useEffect(() => {
-    void cmd<AppSnapshot>(CMD.getAppSnapshot)
-      .then((snapshot) => apply(snapshot.settings.theme as Partial<AccentTheme>))
-      .catch(() => undefined);
-    return subscribeSystemTone((systemTone) => {
-      applyThemeToDocument(latestThemeRef.current, document, systemTone);
-    });
+  const applyLive = useCallback((theme: Partial<AccentTheme>) => {
+    receivedLiveRef.current = true;
+    apply(theme);
   }, [apply]);
 
-  useTauriEvent<Partial<AccentTheme>>(EVT.themeChanged, apply);
+  useEffect(() => {
+    let cancelled = false;
+    void cmd<AppSnapshot>(CMD.getAppSnapshot)
+      .then((snapshot) => {
+        if (!cancelled && !receivedLiveRef.current) {
+          apply(snapshot.settings.theme as Partial<AccentTheme>);
+        }
+      })
+      .catch(() => undefined);
+    const unsubscribe = subscribeSystemTone((systemTone) => {
+      applyThemeToDocument(latestThemeRef.current, document, systemTone);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [apply]);
+
+  useTauriEvent<Partial<AccentTheme>>(EVT.themeChanged, applyLive);
 }

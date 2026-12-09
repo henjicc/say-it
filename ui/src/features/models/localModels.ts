@@ -129,6 +129,8 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
     subscribed = true;
     void on<{ pluginId: string; packDownloadedBytes: number }>(EVT.modelPackProgress, (event) => {
       set((state) => ({ downloaded: { ...state.downloaded, [event.pluginId]: event.packDownloadedBytes } }));
+    }).catch(() => {
+      subscribed = false;
     });
   };
   const refresh = async () => {

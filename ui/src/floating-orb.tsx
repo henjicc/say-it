@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { AlertTriangle, Check, Clipboard, CornerDownLeft, Mic, X } from "lucide-react";
+import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { CMD, EVT, cmd, type FloatingOrbSettings } from "@/lib/tauri";
 import { useCuePlayback } from "@/hooks/useCuePlayback";
@@ -255,6 +256,8 @@ function FloatingOrbApp() {
 
 createRoot(document.getElementById("floating-orb-root")!).render(
   <StrictMode>
-    <FloatingOrbApp />
+    <PageErrorBoundary>
+      <FloatingOrbApp />
+    </PageErrorBoundary>
   </StrictMode>,
 );

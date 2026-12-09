@@ -147,6 +147,7 @@ export function NodeList<K extends string>({
 }) {
   const itemRefs = useRef(new Map<string, HTMLButtonElement>());
   const dragRef = useRef<DragSession<K> | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const suppressClickRef = useRef(false);
   const itemsRef = useRef(items);
   itemsRef.current = items;
@@ -161,6 +162,7 @@ export function NodeList<K extends string>({
   } | null>(null);
 
   useEffect(() => () => {
+    dragCleanupRef.current?.();
     document.body.style.cursor = "";
   }, []);
 
@@ -222,6 +224,7 @@ export function NodeList<K extends string>({
     };
 
     const finish = (commit: boolean) => {
+      dragCleanupRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
@@ -252,6 +255,13 @@ export function NodeList<K extends string>({
     const onUp = () => finish(true);
     const onCancel = () => finish(false);
 
+    dragCleanupRef.current?.();
+    dragCleanupRef.current = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      dragRef.current = null;
+    };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);

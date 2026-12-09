@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 /** 一份可缓存的读取：同一个 key 在整个窗口里共用一份结果。 */
 export interface Query<T> {
   key: string;
+  /** 共享同一缓存槽但查询参数不同时的参数签名；变化时强制重新发起读取。 */
+  paramsKey?: string;
   load: () => Promise<T>;
 }
 
@@ -72,9 +74,12 @@ export function useCachedQuery<T>(query: Query<T>) {
       setError(String(reason));
     }
   }, []);
+  const prevParamsKey = useRef<string | undefined>(query.paramsKey);
   useEffect(() => {
-    void read(false);
-  }, [query.key, read]);
+    const paramsChanged = prevParamsKey.current !== query.paramsKey;
+    prevParamsKey.current = query.paramsKey;
+    void read(paramsChanged);
+  }, [query.key, query.paramsKey, read]);
   const refresh = useCallback(() => read(true), [read]);
   return { data, error, refresh };
 }

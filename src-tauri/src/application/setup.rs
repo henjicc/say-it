@@ -304,24 +304,30 @@ fn persist_result(
     state: &State<'_, RuntimeState>,
     result: &SetupCheckResult,
 ) -> Result<(), String> {
-    let mut next = state
-        .app_settings
-        .lock()
-        .map_err(|_| "应用配置锁失败")?
-        .clone();
-    if !next.setup_results.is_object() {
-        next.setup_results = serde_json::json!({});
-    }
-    next.setup_results[&result.id] = serde_json::json!({
+    let checked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let entry = serde_json::json!({
         "version": ONBOARDING_VERSION,
-        "checkedAt": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+        "checkedAt": checked_at,
         "result": result,
     });
-    save_persisted_state_with_app_settings(app, state, Some(&next))?;
-    *state.app_settings.lock().map_err(|_| "应用配置锁失败")? = next;
+    let (previous, next) = {
+        let mut settings = state.app_settings.lock().map_err(|_| "应用配置锁失败")?;
+        let previous = settings.setup_results.clone();
+        if !settings.setup_results.is_object() {
+            settings.setup_results = serde_json::json!({});
+        }
+        settings.setup_results[&result.id] = entry;
+        (previous, settings.clone())
+    };
+    if let Err(err) = save_persisted_state_with_app_settings(app, state, Some(&next)) {
+        if let Ok(mut settings) = state.app_settings.lock() {
+            settings.setup_results = previous;
+        }
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -347,7 +353,8 @@ pub(crate) fn get_setup_status(
     })
 }
 
-#[tauri::command]
+#[cfg_attr(windows, tauri::command(async))]
+#[cfg_attr(not(windows), tauri::command)]
 pub(crate) fn run_setup_check(
     app: AppHandle,
     id: String,
@@ -450,27 +457,40 @@ pub(crate) fn detect_hardware() -> HardwareSummary {
     hardware_summary()
 }
 
-#[tauri::command]
+#[cfg_attr(windows, tauri::command(async))]
+#[cfg_attr(not(windows), tauri::command)]
 pub(crate) fn complete_onboarding(
     app: AppHandle,
     state: State<'_, RuntimeState>,
 ) -> Result<SetupStatus, String> {
-    let mut next = state
-        .app_settings
-        .lock()
-        .map_err(|_| "应用配置锁失败")?
-        .clone();
-    next.onboarding_version = ONBOARDING_VERSION;
-    if !next.setup_results.is_object() {
-        next.setup_results = serde_json::json!({});
+    let checks = collect(&app, &state);
+    let (previous_version, previous_results, next) = {
+        let mut settings = state.app_settings.lock().map_err(|_| "应用配置锁失败")?;
+        let previous_version = settings.onboarding_version;
+        let previous_results = settings.setup_results.clone();
+        settings.onboarding_version = ONBOARDING_VERSION;
+        if !settings.setup_results.is_object() {
+            settings.setup_results = serde_json::json!({});
+        }
+        for result in &checks {
+            settings.setup_results[&result.id] = serde_json::json!({
+                "version": ONBOARDING_VERSION,
+                "result": result,
+            });
+        }
+        (previous_version, previous_results, settings.clone())
+    };
+    if let Err(err) = save_persisted_state_with_app_settings(&app, &state, Some(&next)) {
+        if let Ok(mut settings) = state.app_settings.lock() {
+            settings.onboarding_version = previous_version;
+            settings.setup_results = previous_results;
+        }
+        return Err(err);
     }
-    for result in collect(&app, &state) {
-        next.setup_results[&result.id] = serde_json::json!({
-            "version": ONBOARDING_VERSION,
-            "result": result,
-        });
-    }
-    save_persisted_state_with_app_settings(&app, &state, Some(&next))?;
-    *state.app_settings.lock().map_err(|_| "应用配置锁失败")? = next;
-    get_setup_status(app, state)
+    Ok(SetupStatus {
+        onboarding_version: next.onboarding_version,
+        required_version: ONBOARDING_VERSION,
+        complete: next.onboarding_version >= ONBOARDING_VERSION,
+        checks,
+    })
 }

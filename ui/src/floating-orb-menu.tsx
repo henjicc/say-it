@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useRef, useState, type CSSProperties } from "react";
 import { createRoot } from "react-dom/client";
 import { PanelTopOpen, Power, RotateCcw } from "lucide-react";
+import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
 import { CMD, EVT, cmd, type FloatingOrbSettings } from "@/lib/tauri";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { RangeInput } from "@/components/ui/RangeInput";
@@ -176,6 +177,8 @@ function FloatingOrbMenuApp() {
 
 createRoot(document.getElementById("floating-orb-menu-root")!).render(
   <StrictMode>
-    <FloatingOrbMenuApp />
+    <PageErrorBoundary>
+      <FloatingOrbMenuApp />
+    </PageErrorBoundary>
   </StrictMode>,
 );

@@ -64,12 +64,15 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
 
   // 试运行：在 worker 里跑当前规则，展示处理结果。打开页面时立即跑，之后的修改防抖。
   const previewed = useRef(false);
+  const previewSeq = useRef(0);
   useEffect(() => {
     if (debounce.current) clearTimeout(debounce.current);
     const delay = previewed.current ? 250 : 0;
+    const seq = ++previewSeq.current;
     debounce.current = setTimeout(async () => {
       previewed.current = true;
       const res = await runLocalRules(previewIn, rules);
+      if (seq !== previewSeq.current) return;
       setPreviewOut(res.text);
       setPreviewNote(
         res.timedOut

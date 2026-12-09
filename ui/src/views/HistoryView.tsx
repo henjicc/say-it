@@ -59,8 +59,10 @@ const FIRST_PAGE: HistoryQueryParams = { search: "", status: "", taskKind: "", o
 /** 只缓存首页（启动时预取）和最近一次筛选或翻页的结果，不按每个搜索词各存一份。 */
 function historyPageQuery(params: HistoryQueryParams): Query<HistoryResult> {
   const key = JSON.stringify(params);
+  const isFirst = key === JSON.stringify(FIRST_PAGE);
   return {
-    key: key === JSON.stringify(FIRST_PAGE) ? "historyPage:first" : "historyPage:filtered",
+    key: isFirst ? "historyPage:first" : "historyPage:filtered",
+    paramsKey: isFirst ? undefined : key,
     load: async () => ({ params: key, page: await cmd<HistoryPage>(CMD.queryHistory, { query: { ...params, limit: PAGE_SIZE } }) }),
   };
 }
@@ -93,6 +95,7 @@ const EMPTY_OVERVIEW: LearningOverview = {
 export function HistoryView() {
   const { confirm, dialog } = useConfirm();
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [status, setStatus] = useState("");
   const [taskKind, setTaskKind] = useState("");
   const [offset, setOffset] = useState(0);
@@ -103,7 +106,21 @@ export function HistoryView() {
   const hotwords = useCustomizationStore((state) => state.prefs.hotwords);
   const patchCustomization = useCustomizationStore((state) => state.patch);
 
-  const params = { search, status, taskKind, offset };
+  useEffect(() => {
+    if (search === debouncedSearch) return;
+    if (!search) {
+      setDebouncedSearch("");
+      setOffset(0);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+      setOffset(0);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [search, debouncedSearch]);
+
+  const params = { search: debouncedSearch, status, taskKind, offset };
   const pageQuery = useCachedQuery(historyPageQuery(params));
   // 「筛选结果」那一份可能是上一个搜索词的；对得上当前条件才算读到了。
   const current = pageQuery.data?.params === JSON.stringify(params) ? pageQuery.data.page : undefined;
@@ -131,7 +148,7 @@ export function HistoryView() {
   }, [pageQuery.refresh, learningQuery.refresh, filtered]);
 
   useTauriEvent(EVT.historyChanged, () => void load());
-  useEffect(() => setOffset(0), [search, status, taskKind]);
+  useEffect(() => setOffset(0), [debouncedSearch, status, taskKind]);
 
   const range = useMemo(() => {
     if (!loaded && !shownPage.current) return "";
@@ -362,10 +379,10 @@ export function HistoryView() {
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-fg-faint)]" aria-hidden />
           <Input size="sm" className="pl-9" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索历史" aria-label="搜索历史" />
         </label>
-        <Select size="sm" className="min-w-0 flex-1 basis-32 sm:flex-none sm:basis-40" value={status} onChange={(event) => setStatus(event.target.value)} aria-label="结果状态">
+        <Select size="sm" className="min-w-0 flex-1 basis-32 sm:flex-none sm:basis-40" value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }} aria-label="结果状态">
           <option value="">全部状态</option><option value="recognized">原文已保存</option><option value="processed">结果已保存，待输入</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option>
         </Select>
-        <Select size="sm" className="min-w-0 flex-1 basis-32 sm:flex-none sm:basis-40" value={taskKind} onChange={(event) => setTaskKind(event.target.value)} aria-label="任务类型">
+        <Select size="sm" className="min-w-0 flex-1 basis-32 sm:flex-none sm:basis-40" value={taskKind} onChange={(event) => { setTaskKind(event.target.value); setOffset(0); }} aria-label="任务类型">
           <option value="">全部类型</option><option value="dictation">语音输入</option><option value="translateSpeech">翻译输入</option><option value="editSelection">选区编辑</option><option value="ask">智能助手</option>
         </Select>
       </div>

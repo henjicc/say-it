@@ -89,9 +89,13 @@ export function useTauriBridge() {
         // 运行时投影没有单独携带 revision，因此在稳定 revision 区间内加载；
         // 若加载期间发生领域变化就重试，避免较旧的命令响应覆盖刚收到的事件。
         for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (cancelled) return;
           const before = await cmd<AppSnapshot>(CMD.getAppSnapshot);
+          if (cancelled) return;
           await Promise.all([loadDictationRuntime(), loadSubtitleRuntime(), loadTranscriptionRuntime(), loadCompareRuntime(), loadAudioLabRuntime()]);
+          if (cancelled) return;
           const corrected = await cmd<AppSnapshot>(CMD.getAppSnapshot);
+          if (cancelled) return;
           if (corrected.revision === before.revision) {
             appliedRevision = Math.max(appliedRevision, corrected.revision);
             break;

@@ -7,6 +7,7 @@ import { IconButton } from "@/components/ui/IconButton";
 import { Input, Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
+import { notify } from "@/store/useToastStore";
 import { cn } from "@/lib/cn";
 import { useDictPrefs, type CueKind } from "@/store/useDictPrefs";
 import { CUE_DESIGNS, cueLabel, previewCue, type CueSlot } from "@/lib/cues";
@@ -159,15 +160,27 @@ export function SettingsMicCuePanel() {
     const file = e.target.files?.[0];
     const target = cueTargetRef.current;
     if (!file || !target) return;
+    if (file.size > 2 * 1024 * 1024) {
+      notify("自定义提示音文件不能超过 2 MB", "err");
+      cueTargetRef.current = null;
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async () => {
       const dataUrl = String(reader.result || "");
       const key = target === "start" ? "dictCueStartData" : "dictCueEndData";
       try {
         await cmd(CMD.updateCustomCue, { which: target, dataUrl });
-        localStorage.setItem(key, dataUrl);
+        try {
+          localStorage.setItem(key, dataUrl);
+        } catch {
+          // 后端已落盘，localStorage 镜像写满时不影响配置生效。
+        }
         await patch(target === "start" ? { cueStart: "custom" } : { cueEnd: "custom" });
         previewCue("custom", target);
+      } catch (error) {
+        console.error("自定义提示音保存失败", error);
+        notify(`自定义提示音保存失败：${String(error)}`, "err");
       } finally {
         cueTargetRef.current = null;
       }

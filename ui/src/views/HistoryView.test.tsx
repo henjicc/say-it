@@ -115,4 +115,37 @@ describe("HistoryView", () => {
     fireEvent.click(screen.getByRole("button", { name: "停用" }));
     await waitFor(() => expect(cmd).toHaveBeenCalledWith("set_learning_rule_enabled", { id: "rule-one", enabled: false }));
   });
+
+  it("refetches when paginating past page 2 and switching search/filters within the filtered cache slot", async () => {
+    cmd.mockImplementation((name: string, payload?: { query?: { offset?: number; status?: string; search?: string } }) => {
+      if (name === "get_learning_overview") return Promise.resolve({ observationEnabled: false, learningEnabled: false, cloudContextEnabled: false, pendingCount: 0, activeRuleCount: 0, eligibleSampleCount: 0, eligibleEntryCount: 0, summaryAvailable: false });
+      if (name === "query_learning_rules") return Promise.resolve([]);
+      if (name === "query_history") {
+        const offset = payload?.query?.offset ?? 0;
+        const status = payload?.query?.status ?? "";
+        const search = payload?.query?.search ?? "";
+        return Promise.resolve({
+          items: [{ id: `row-${offset}-${status}-${search}`, createdAt: 1, taskKind: "dictation", sourceText: "", outputText: `第${offset}条-${status || "all"}-${search || "none"}`, status: "succeeded", durationMs: 10 }],
+          total: 90,
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    render(<HistoryView />);
+    expect(await screen.findByText("第0条-all-none")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("第30条-all-none")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("第60条-all-none")).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText("搜索历史");
+    fireEvent.change(searchInput, { target: { value: "a" } });
+    expect(await screen.findByText("第0条-all-a")).toBeInTheDocument();
+
+    fireEvent.change(searchInput, { target: { value: "ab" } });
+    expect(await screen.findByText("第0条-all-ab")).toBeInTheDocument();
+  });
 });

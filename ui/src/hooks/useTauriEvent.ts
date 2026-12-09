@@ -32,7 +32,7 @@ export function useTauriEvent<T = unknown>(
         unlisten = fn;
         if (reportReady) setReady(true);
       }
-    });
+    }).catch(() => undefined);
 
     return () => {
       cancelled = true;

@@ -205,7 +205,11 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
   // ---------- 2. 实时字幕状态 ----------
   const liveActive = active && subTab === "live";
   useSubtitlePreviewLifecycle(liveActive);
-  const { prefs: subPrefs, running: subRunning, previewActive, shortcutLabel, patch: patchSubPrefs } = useSubtitleStore();
+  const subPrefs = useSubtitleStore((s) => s.prefs);
+  const subRunning = useSubtitleStore((s) => s.running);
+  const previewActive = useSubtitleStore((s) => s.previewActive);
+  const shortcutLabel = useSubtitleStore((s) => s.shortcutLabel);
+  const patchSubPrefs = useSubtitleStore((s) => s.patch);
   const { targetOptions } = useTranslationLanguageOptions(subPrefs.translationSourceLang, subPrefs.translationTargetLang);
   const switchToQuick = () => {
     if (previewActive) void hideSubtitlePreview();
@@ -824,6 +828,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                   </div>
                 ) : hasGenSubtitles ? (
                   <SubtitleEditor
+                    active={active && subTab === "generate"}
                     variant="compact"
                     frameless
                     mediaPath={selectedFile?.path ?? null}
@@ -879,6 +884,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
               <div className="flex h-full min-h-0 w-full flex-col">
                 {importedCues.length > 0 ? (
                   <SubtitleEditor
+                    active={active && subTab === "edit"}
                     variant="compact"
                     frameless
                     mediaPath={editMedia?.path ?? null}
