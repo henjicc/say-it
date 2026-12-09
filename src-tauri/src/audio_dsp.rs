@@ -567,25 +567,32 @@ struct Decimator3 {
 }
 
 impl Decimator3 {
+    fn coefficients() -> &'static [f32; DECIMATOR_TAPS] {
+        static TAPS: std::sync::OnceLock<[f32; DECIMATOR_TAPS]> = std::sync::OnceLock::new();
+        TAPS.get_or_init(|| {
+            let mut taps = [0f32; DECIMATOR_TAPS];
+            let m = (DECIMATOR_TAPS - 1) as f32 / 2.0;
+            let cutoff = 7_000.0 / RATE_48K as f32;
+            let pi = std::f32::consts::PI;
+            for (n, tap) in taps.iter_mut().enumerate() {
+                let x = n as f32 - m;
+                let sinc = if x == 0.0 {
+                    2.0 * cutoff
+                } else {
+                    (2.0 * pi * cutoff * x).sin() / (pi * x)
+                };
+                let phase = 2.0 * pi * n as f32 / (DECIMATOR_TAPS - 1) as f32;
+                *tap = sinc * (0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos());
+            }
+            let sum: f32 = taps.iter().sum();
+            taps.iter_mut().for_each(|tap| *tap /= sum);
+            taps
+        })
+    }
+
     fn new() -> Self {
-        let mut taps = [0f32; DECIMATOR_TAPS];
-        let m = (DECIMATOR_TAPS - 1) as f32 / 2.0;
-        let cutoff = 7_000.0 / RATE_48K as f32;
-        let pi = std::f32::consts::PI;
-        for (n, tap) in taps.iter_mut().enumerate() {
-            let x = n as f32 - m;
-            let sinc = if x == 0.0 {
-                2.0 * cutoff
-            } else {
-                (2.0 * pi * cutoff * x).sin() / (pi * x)
-            };
-            let phase = 2.0 * pi * n as f32 / (DECIMATOR_TAPS - 1) as f32;
-            *tap = sinc * (0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos());
-        }
-        let sum: f32 = taps.iter().sum();
-        taps.iter_mut().for_each(|tap| *tap /= sum);
         Self {
-            taps,
+            taps: *Self::coefficients(),
             history: [0.0; DECIMATOR_TAPS],
             next: 0,
             phase: 0,

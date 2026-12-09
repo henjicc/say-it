@@ -4718,7 +4718,22 @@ pub(crate) fn resolve_active_app_context_ocr_provider(
         profile: profile.clone(),
     }
 }
-fn compile_rule(rule: &LocalRule) -> Result<fancy_regex::Regex, String> {
+fn compile_rule(rule: &LocalRule) -> Result<Arc<fancy_regex::Regex>, String> {
+    static REGEX_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(String, String, String), Arc<fancy_regex::Regex>>>,
+    > = std::sync::OnceLock::new();
+    let raw = if rule.mode == "find" {
+        &rule.find
+    } else {
+        &rule.pattern
+    };
+    let key = (rule.mode.clone(), raw.clone(), rule.flags.clone());
+    let cache = REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return Ok(cached.clone());
+        }
+    }
     let pattern = if rule.mode == "find" {
         regex_escape_find(&rule.find)
     } else {
@@ -4734,10 +4749,19 @@ fn compile_rule(rule: &LocalRule) -> Result<fancy_regex::Regex, String> {
             other => return Err(format!("规则 {} 使用不支持的 JS 标志：{other}", rule.id)),
         }
     }
-    RegexBuilder::new(&(prefix + &pattern))
-        .backtrack_limit(1_000_000)
-        .build()
-        .map_err(|e| format!("规则 {} 不兼容：{e}", rule.id))
+    let compiled = Arc::new(
+        RegexBuilder::new(&(prefix + &pattern))
+            .backtrack_limit(1_000_000)
+            .build()
+            .map_err(|e| format!("规则 {} 不兼容：{e}", rule.id))?,
+    );
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, compiled.clone());
+    }
+    Ok(compiled)
 }
 fn regex_escape_find(input: &str) -> String {
     let escaped = fancy_regex::escape(input);
@@ -4805,25 +4829,27 @@ fn apply_rules(text: &str, prefs: &DictationPrefs, enabled: bool) -> Result<Stri
         }
         let regex = compile_rule(rule)?;
         let global = rule.flags.contains('g') || rule.mode == "find";
-        let source = out.clone();
-        let mut next = String::new();
+        let mut next: Option<String> = None;
         let mut last = 0;
-        for found in regex.captures_iter(&source) {
+        for found in regex.captures_iter(&out) {
             let caps = found.map_err(|e| format!("规则 {} 执行失败：{e}", rule.id))?;
             let m = caps.get(0).unwrap();
-            next.push_str(&source[last..m.start()]);
+            let buf = next.get_or_insert_with(|| String::with_capacity(out.len()));
+            buf.push_str(&out[last..m.start()]);
             if is_builtin_punctuation_merge_rule(rule) {
-                next.push_str(&normalize_punctuation(m.as_str()));
+                buf.push_str(&normalize_punctuation(m.as_str()));
             } else {
-                next.push_str(&expand_replacement(&rule.replacement, &caps, &source));
+                buf.push_str(&expand_replacement(&rule.replacement, &caps, &out));
             }
             last = m.end();
             if !global {
                 break;
             }
         }
-        next.push_str(&source[last..]);
-        out = next;
+        if let Some(mut buf) = next {
+            buf.push_str(&out[last..]);
+            out = buf;
+        }
     }
     Ok(out.trim().to_string())
 }

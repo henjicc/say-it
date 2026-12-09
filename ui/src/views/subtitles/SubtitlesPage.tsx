@@ -64,7 +64,9 @@ export function SubtitlesPage() {
   useSubtitlePreviewLifecycle();
   const node = useUiStore((s) => s.subtitleNode);
   const setNode = useUiStore((s) => s.setSubtitleNode);
-  const { prefs, running, previewActive } = useSubtitleStore();
+  const prefs = useSubtitleStore((s) => s.prefs);
+  const running = useSubtitleStore((s) => s.running);
+  const previewActive = useSubtitleStore((s) => s.previewActive);
 
   const fileNode = FILE_NODES.includes(node);
   const items: NodeItem<SubtitleNodeKey>[] = [

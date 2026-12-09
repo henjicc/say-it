@@ -1,5 +1,16 @@
+use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::providers::shared_http::SharedHttpClient;
+
+static CUSTOMIZATION_HTTP: SharedHttpClient<reqwest::Client> = SharedHttpClient::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("阿里云热词 HTTP 客户端初始化失败")
+});
 
 /// 定制热词列表所用的固定接口地址（华北2/北京）。
 const CUSTOMIZATION_URL: &str =
@@ -26,7 +37,7 @@ pub struct HotwordEntry {
 }
 
 async fn post_customization(api_key: &str, body: Value) -> Result<Value, String> {
-    let client = reqwest::Client::new();
+    let client = CUSTOMIZATION_HTTP.get();
     let resp = client
         .post(CUSTOMIZATION_URL)
         .header("Authorization", format!("Bearer {}", api_key.trim()))

@@ -195,31 +195,32 @@ impl TranscribeRecognizer {
         let mut output = run_session_once(&mut session, &self.cancel, samples, &options, cancel)?;
         // 小参数自回归 ASR（如 Qwen3-ASR-0.6B）在短句/低信噪比下偶发直接复读热词词表或滚动上文；
         // 检出后立刻清掉热词与上下文重跑同一段音频，既救回真实口述又防止噪声污染下游整理。
-        if (!options.vocabulary.is_empty() || options.prompt.is_some())
-            && detect_prompt_echo(&output.text, &options.vocabulary, rolling_context).is_some()
-        {
-            let reason = detect_prompt_echo(&output.text, &options.vocabulary, rolling_context)
-                .unwrap_or("prompt_echo");
-            crate::application::diagnostics::event(
-                "warn",
-                "localAsr.vocabEchoRetry",
-                serde_json::json!({
-                    "reason": reason,
-                    "vocabCount": options.vocabulary.len(),
-                    "rollingContextChars": rolling_context.chars().count(),
-                    "echoChars": output.text.chars().count(),
-                }),
-            );
-            check_cancel(cancel)?;
-            let clean_options = RunOptions {
-                language: self.language.clone(),
-                timestamps,
-                transcript_style,
-                vocabulary: Vec::new(),
-                prompt: None,
-                ..Default::default()
-            };
-            output = run_session_once(&mut session, &self.cancel, samples, &clean_options, cancel)?;
+        if !options.vocabulary.is_empty() || options.prompt.is_some() {
+            if let Some(reason) =
+                detect_prompt_echo(&output.text, &options.vocabulary, rolling_context)
+            {
+                crate::application::diagnostics::event(
+                    "warn",
+                    "localAsr.vocabEchoRetry",
+                    serde_json::json!({
+                        "reason": reason,
+                        "vocabCount": options.vocabulary.len(),
+                        "rollingContextChars": rolling_context.chars().count(),
+                        "echoChars": output.text.chars().count(),
+                    }),
+                );
+                check_cancel(cancel)?;
+                let clean_options = RunOptions {
+                    language: self.language.clone(),
+                    timestamps,
+                    transcript_style,
+                    vocabulary: Vec::new(),
+                    prompt: None,
+                    ..Default::default()
+                };
+                output =
+                    run_session_once(&mut session, &self.cancel, samples, &clean_options, cancel)?;
+            }
         }
         // Cohere Transcribe 2 在 auto 语种下按空格切词，中文/日文整句会被合为单个超长词块；
         // 文件模式检测到此类粘连时按文字语种显式补跑一次，既保留多语种自动识别又产出逐字时间。

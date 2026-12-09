@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useState } from "react";
 import { Titlebar } from "@/components/shell/Titlebar";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
@@ -19,18 +19,8 @@ import { fetchQuery } from "@/hooks/useCachedQuery";
 import { setupStatusQuery } from "@/views/SettingsSetupPanel";
 
 import { DictationPage } from "@/views/dictation/DictationPage";
-import { AssistantPage } from "@/views/assistant/AssistantPage";
-import { SubtitlesPage } from "@/views/subtitles/SubtitlesPage";
-import { TranscriptionPage } from "@/views/transcription/TranscriptionPage";
-import { ModelsPage } from "@/views/models/ModelsPage";
-import { LexiconPage } from "@/views/lexicon/LexiconPage";
-import { HistoryPage } from "@/views/history/HistoryPage";
-import { SettingsPage } from "@/views/settings/SettingsPage";
-import { DeveloperPage } from "@/views/developer/DeveloperPage";
 import { SimpleDictation, SimpleMore, SimpleSettings, SimpleSubtitles, SimpleTranscription } from "@/views/simple/SimplePages";
 import { useLayoutMode } from "@/hooks/useLayoutMode";
-import { AboutDialog } from "@/views/AboutView";
-import { AppUpdateDialog } from "@/components/AppUpdateDialog";
 import { UpdateFloatingCard } from "@/components/UpdateFloatingCard";
 import { PluginDropInstaller } from "@/components/PluginDropInstaller";
 import { ShortcutConflictDialog } from "@/features/hotkeys/ShortcutConflictDialog";
@@ -40,17 +30,30 @@ import { retainImeEventSubscription, useImeStore } from "@/store/useImeStore";
 import { subscribeUpdaterEvents, useUpdaterStore } from "@/store/useUpdaterStore";
 import { useLocalModels } from "@/features/models/localModels";
 
-const PRO_VIEWS: Record<ViewKey, React.ReactNode> = {
-  dictation: <DictationPage />,
-  assistant: <AssistantPage />,
-  subtitles: <SubtitlesPage />,
-  transcription: <TranscriptionPage />,
-  models: <ModelsPage />,
-  lexicon: <LexiconPage />,
-  history: <HistoryPage />,
-  settings: <SettingsPage />,
-  developer: <DeveloperPage />,
-};
+const AssistantPage = lazy(() => import("@/views/assistant/AssistantPage").then((m) => ({ default: m.AssistantPage })));
+const SubtitlesPage = lazy(() => import("@/views/subtitles/SubtitlesPage").then((m) => ({ default: m.SubtitlesPage })));
+const TranscriptionPage = lazy(() => import("@/views/transcription/TranscriptionPage").then((m) => ({ default: m.TranscriptionPage })));
+const ModelsPage = lazy(() => import("@/views/models/ModelsPage").then((m) => ({ default: m.ModelsPage })));
+const LexiconPage = lazy(() => import("@/views/lexicon/LexiconPage").then((m) => ({ default: m.LexiconPage })));
+const HistoryPage = lazy(() => import("@/views/history/HistoryPage").then((m) => ({ default: m.HistoryPage })));
+const SettingsPage = lazy(() => import("@/views/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const DeveloperPage = lazy(() => import("@/views/developer/DeveloperPage").then((m) => ({ default: m.DeveloperPage })));
+const AboutDialog = lazy(() => import("@/views/AboutView").then((m) => ({ default: m.AboutDialog })));
+const AppUpdateDialog = lazy(() => import("@/components/AppUpdateDialog").then((m) => ({ default: m.AppUpdateDialog })));
+
+function renderProView(view: ViewKey): React.ReactNode {
+  switch (view) {
+    case "dictation": return <DictationPage />;
+    case "assistant": return <AssistantPage />;
+    case "subtitles": return <SubtitlesPage />;
+    case "transcription": return <TranscriptionPage />;
+    case "models": return <ModelsPage />;
+    case "lexicon": return <LexiconPage />;
+    case "history": return <HistoryPage />;
+    case "settings": return <SettingsPage />;
+    case "developer": return <DeveloperPage />;
+  }
+}
 
 const PRO_VIEW_ORDER: readonly ViewKey[] = [
   "dictation",
@@ -85,6 +88,7 @@ export default function App() {
   const view = useUiStore((s) => s.view);
   const aboutOpen = useUiStore((s) => s.aboutOpen);
   const closeAbout = useUiStore((s) => s.closeAbout);
+  const updateModalOpen = useUpdaterStore((s) => s.modalOpen);
   const setSession = useUiStore((s) => s.setSession);
   const setView = useUiStore((s) => s.setView);
   const showProModeTip = useUiStore((s) => s.showProModeTip);
@@ -262,7 +266,9 @@ export default function App() {
               surfaceClassName="bg-[var(--color-bg)]"
             >
               <PageErrorBoundary key={`pro:${view}`}>
-                {PRO_VIEWS[view]}
+                <Suspense fallback={null}>
+                  {renderProView(view)}
+                </Suspense>
               </PageErrorBoundary>
             </CrossSlide>
           ) : (
@@ -304,9 +310,11 @@ export default function App() {
             })
           )}
         </div>
-        <AboutDialog open={aboutOpen} onClose={closeAbout} />
+        <Suspense fallback={null}>
+          {aboutOpen && <AboutDialog open={aboutOpen} onClose={closeAbout} />}
+          {updateModalOpen && setup === "closed" && <AppUpdateDialog suppressed={false} />}
+        </Suspense>
         <UpdateFloatingCard suppressed={setup !== "closed"} />
-        <AppUpdateDialog suppressed={setup !== "closed"} />
         <PluginDropInstaller />
         <ShortcutConflictDialog />
         <ToastHost />

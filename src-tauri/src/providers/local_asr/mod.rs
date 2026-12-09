@@ -390,6 +390,9 @@ impl Preview {
     /// 留着它的话，一次被显卡争用拖慢的预览会把之后每句的预览间隔都拉长到几秒，说话时一直不出字。
     fn sentence_finished(&mut self, recognized: bool) {
         self.speech.clear();
+        if self.speech.capacity() > Self::LEAD_SAMPLES * 8 {
+            self.speech.shrink_to(Self::LEAD_SAMPLES * 4);
+        }
         self.previewed_samples = 0;
         self.last_cost = std::time::Duration::ZERO;
         self.text = (self.shown && !recognized).then(String::new);

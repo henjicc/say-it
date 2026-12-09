@@ -13,7 +13,8 @@ import { useTranslationLanguageOptions } from "@/features/translation/languages"
 
 
 export function SubtitleTranslationPanel() {
-  const { prefs, patch } = useSubtitleStore();
+  const prefs = useSubtitleStore((s) => s.prefs);
+  const patch = useSubtitleStore((s) => s.patch);
   const enabled = prefs.translationEnabled;
   const { sourceOptions, targetOptions } = useTranslationLanguageOptions(prefs.translationSourceLang, prefs.translationTargetLang);
 

@@ -34,6 +34,8 @@ pub(crate) struct TranscriptionRuntime {
     inner: std::sync::Mutex<RuntimeProjection>,
     /// 最近一次纪要，跟着生成它的识别任务；主窗口重建后由此恢复。
     summary: std::sync::Mutex<Option<TranscriptSummary>>,
+    /// 正在进行的纪要生成任务取消令牌：用户重跑或切换任务时及时中止旧请求，避免浪费云端费用。
+    summary_cancel: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
 
 pub(crate) const SUMMARY_EVENT: &str = "transcript-summary-changed";
@@ -279,21 +281,41 @@ pub(crate) fn summarize_transcript(
         *slot = Some(summary.clone());
         emit_summary(&app, &summary)?;
     }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    if let Ok(mut guard) = state.transcription_runtime.summary_cancel.lock() {
+        if let Some(previous) = guard.replace(cancel.clone()) {
+            previous.cancel();
+        }
+    }
     tauri::async_runtime::spawn(async move {
         let state = app.state::<crate::state::RuntimeState>();
         let online_ready =
             crate::application::smart_text::validate_available_for(&state, None, None).is_ok();
-        let result = if !online_ready {
-            if let Some(spec) = crate::application::smart_text::fallback_local_task_spec(&state) {
-                let prefs = crate::application::customization::prefs(&state);
-                let hotwords: Vec<String> = prefs
-                    .hotwords
-                    .iter()
-                    .map(|item| item.text.trim().to_string())
-                    .filter(|word| !word.is_empty())
-                    .collect();
-                crate::providers::local_llm::summarize(&spec, &text, &hotwords, "meeting_notes")
+        let llm_future = async {
+            if !online_ready {
+                if let Some(spec) = crate::application::smart_text::fallback_local_task_spec(&state)
+                {
+                    let prefs = crate::application::customization::prefs(&state);
+                    let hotwords: Vec<String> = prefs
+                        .hotwords
+                        .iter()
+                        .map(|item| item.text.trim().to_string())
+                        .filter(|word| !word.is_empty())
+                        .collect();
+                    crate::providers::local_llm::summarize(&spec, &text, &hotwords, "meeting_notes")
+                        .await
+                } else {
+                    crate::application::smart_text::process_prompt(
+                        &state,
+                        SUMMARY_SYSTEM_PROMPT,
+                        &format!("<transcript>\n{text}\n</transcript>"),
+                        None,
+                        None,
+                        "transcriptSummary",
+                        false,
+                    )
                     .await
+                }
             } else {
                 crate::application::smart_text::process_prompt(
                     &state,
@@ -306,17 +328,10 @@ pub(crate) fn summarize_transcript(
                 )
                 .await
             }
-        } else {
-            crate::application::smart_text::process_prompt(
-                &state,
-                SUMMARY_SYSTEM_PROMPT,
-                &format!("<transcript>\n{text}\n</transcript>"),
-                None,
-                None,
-                "transcriptSummary",
-                false,
-            )
-            .await
+        };
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return,
+            res = llm_future => res,
         };
         let Ok(mut slot) = state.transcription_runtime.summary.lock() else {
             eprintln!("[transcription] 纪要状态锁失败，生成结果已丢弃");

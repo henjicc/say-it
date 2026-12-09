@@ -1,4 +1,4 @@
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,7 +11,7 @@ pub enum RealtimeAsrFamily {
 static REGISTRY_JSON: &str = include_str!("../../../shared/asr-models.json");
 
 /// 解析后的模型注册表，启动时解析一次，后续查询全部走静态引用。
-static REGISTRY: Lazy<Vec<ModelInfo>> = Lazy::new(|| {
+static REGISTRY: LazyLock<Vec<ModelInfo>> = LazyLock::new(|| {
     serde_json::from_str(REGISTRY_JSON).expect("模型注册表 shared/asr-models.json 解析失败")
 });
 

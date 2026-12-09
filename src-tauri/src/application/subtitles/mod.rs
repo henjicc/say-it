@@ -1203,23 +1203,29 @@ fn render(app: &AppHandle) {
             obs_active,
         )
     };
-    let style = overlay_style(&prefs);
-    publish_overlay_snapshot(
-        &state,
-        ObsOverlaySnapshot {
-            original_text: if prefs.obs_output_enabled {
-                original.clone()
-            } else {
-                String::new()
+    let obs_has_text = {
+        let current = state.obs_overlay_runtime.snapshot_tx.borrow();
+        !current.original_text.is_empty() || !current.translation_text.is_empty()
+    };
+    if prefs.obs_output_enabled || active_before || obs_has_text {
+        let style = overlay_style(&prefs);
+        publish_overlay_snapshot(
+            &state,
+            ObsOverlaySnapshot {
+                original_text: if prefs.obs_output_enabled {
+                    original.clone()
+                } else {
+                    String::new()
+                },
+                translation_text: if prefs.obs_output_enabled {
+                    translation.clone()
+                } else {
+                    String::new()
+                },
+                style,
             },
-            translation_text: if prefs.obs_output_enabled {
-                translation.clone()
-            } else {
-                String::new()
-            },
-            style,
-        },
-    );
+        );
+    }
     let (main, secondary) = if !prefs.translation_enabled() {
         (original.clone(), String::new())
     } else if prefs.translation_layout == "translationOnly" {

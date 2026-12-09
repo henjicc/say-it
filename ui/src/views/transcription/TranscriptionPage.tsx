@@ -14,7 +14,8 @@ const ITEMS: NodeItem<TranscriptionTab>[] = [
 ];
 
 export function TranscriptionPage() {
-  const { tab, setTab } = useTranscriptionStore();
+  const tab = useTranscriptionStore((s) => s.tab);
+  const setTab = useTranscriptionStore((s) => s.setTab);
   return (
     <MasterDetail
       wide={tab !== "settings"}

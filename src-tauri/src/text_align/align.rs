@@ -126,7 +126,7 @@ fn find_anchors(s: &[u32], a: &[u32], n: usize) -> Vec<(usize, usize)> {
         a_count: u32,
         a_pos: usize,
     }
-    let mut map: HashMap<&[u32], Entry> = HashMap::new();
+    let mut map: HashMap<&[u32], Entry> = HashMap::with_capacity(s.len().saturating_add(a.len()));
     for i in 0..=s.len() - n {
         let e = map.entry(&s[i..i + n]).or_default();
         e.s_count += 1;
@@ -352,12 +352,19 @@ fn nw_banded(
             tb[j - prev_lo] = 2 << 4;
         }
     }
+    let mut m_cur: Vec<i32> = Vec::with_capacity(bw);
+    let mut ix_cur: Vec<i32> = Vec::with_capacity(bw);
+    let mut iy_cur: Vec<i32> = Vec::with_capacity(bw);
     for i in 1..=n {
         let lo = band_lo(i);
         let hi = band_hi(i);
-        let mut m_cur: Vec<i32> = vec![NEG; hi - lo + 1];
-        let mut ix_cur: Vec<i32> = vec![NEG; hi - lo + 1];
-        let mut iy_cur: Vec<i32> = vec![NEG; hi - lo + 1];
+        let row_len = hi - lo + 1;
+        m_cur.clear();
+        m_cur.resize(row_len, NEG);
+        ix_cur.clear();
+        ix_cur.resize(row_len, NEG);
+        iy_cur.clear();
+        iy_cur.resize(row_len, NEG);
         for j in lo..=hi {
             if j == 0 {
                 ix_cur[0] = GAP_OPEN + GAP_EXTEND * (i as i32 - 1);
@@ -389,9 +396,9 @@ fn nw_banded(
             iy_cur[j - lo] = iy_best;
             tb[i * bw + (j - lo)] = diag_state | (ix_state << 2) | (iy_state << 4);
         }
-        m_prev = m_cur;
-        ix_prev = ix_cur;
-        iy_prev = iy_cur;
+        std::mem::swap(&mut m_prev, &mut m_cur);
+        std::mem::swap(&mut ix_prev, &mut ix_cur);
+        std::mem::swap(&mut iy_prev, &mut iy_cur);
         prev_lo = lo;
     }
 

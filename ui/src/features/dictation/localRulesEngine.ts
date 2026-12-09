@@ -424,12 +424,18 @@ export function mergeLocalRules(stored: LocalRule[] | undefined): LocalRule[] {
   return merged;
 }
 
-/**
- * 纯管道：按顺序对启用规则做 find→replace。
- * 单条规则非法 / 出错时跳过该条（不中断整条管道），最后统一去首尾空白。
- */
-export function applyRulesPure(text: string, rules: LocalRule[]): string {
-  let out = String(text ?? "");
+interface CompiledLocalRule {
+  re: RegExp;
+  replacement: string;
+  punctuationMerge: boolean;
+}
+
+const compiledRulesCache = new WeakMap<LocalRule[], CompiledLocalRule[]>();
+
+function compileRules(rules: LocalRule[]): CompiledLocalRule[] {
+  const cached = compiledRulesCache.get(rules);
+  if (cached) return cached;
+  const compiled: CompiledLocalRule[] = [];
   for (const r of rules) {
     if (!r || !r.enabled) continue;
     let re: RegExp;
@@ -451,10 +457,25 @@ export function applyRulesPure(text: string, rules: LocalRule[]): string {
       }
       replacement = r.replacement ?? "";
     }
+    compiled.push({ re, replacement, punctuationMerge: isBuiltinPunctuationMergeRule(r) });
+  }
+  compiledRulesCache.set(rules, compiled);
+  return compiled;
+}
+
+/**
+ * 纯管道：按顺序对启用规则做 find→replace（按规则数组引用自动缓存预编译正则）。
+ * 单条规则非法 / 出错时跳过该条（不中断整条管道），最后统一去首尾空白。
+ */
+export function applyRulesPure(text: string, rules: LocalRule[]): string {
+  let out = String(text ?? "");
+  const compiled = compileRules(rules);
+  for (const r of compiled) {
     try {
-      out = isBuiltinPunctuationMergeRule(r)
-        ? out.replace(re, normalizePunctuationCluster)
-        : out.replace(re, replacement);
+      r.re.lastIndex = 0;
+      out = r.punctuationMerge
+        ? out.replace(r.re, normalizePunctuationCluster)
+        : out.replace(r.re, r.replacement);
     } catch {
       continue; // 替换异常（如非法 $ 引用）：跳过
     }

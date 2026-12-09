@@ -3,11 +3,8 @@ use crate::state::RuntimeState;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(windows))]
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 #[cfg(not(windows))]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -1025,7 +1022,7 @@ struct AssistantSession {
     steers: Vec<String>,
     has_screen: bool,
     has_web: bool,
-    screenshot_data_url: Option<String>,
+    screenshot_data_url: Option<Arc<str>>,
     turns: VecDeque<crate::application::smart_text::PromptConversationTurn>,
     original_question: String,
     last_prior_turns: Vec<crate::application::smart_text::PromptConversationTurn>,
@@ -2123,9 +2120,24 @@ async fn process_llm_action(
     }
     let selected_template = active_template(feature, action.task_kind())?;
     let corrections = String::new();
+    let redact_enabled = state
+        .app_settings
+        .lock()
+        .map(|s| {
+            s.dictation_prefs
+                .get("activeAppContextRedact")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
+    let safe_selected_text = if redact_enabled {
+        crate::active_app_context::redact_sensitive_text(selected_text)
+    } else {
+        selected_text.to_string()
+    };
     let payload = serde_json::json!({
         "action": action.task_kind(),
-        "selectedText": selected_text,
+        "selectedText": safe_selected_text,
         "spokenInstruction": spoken_text,
         "sourceApplication": app_name,
         "sourceLanguage": prefs.source_language,
@@ -2627,7 +2639,7 @@ fn launch_new_ask_session(
         steers: Vec::new(),
         has_screen,
         has_web,
-        screenshot_data_url: pre_captured_screenshot,
+        screenshot_data_url: pre_captured_screenshot.map(Arc::<str>::from),
         turns: VecDeque::new(),
         original_question: spoken_text.clone(),
         last_prior_turns: Vec::new(),
@@ -2933,8 +2945,9 @@ async fn run_ask_session_task(
                     return;
                 }
                 if let Some(url) = captured {
-                    s.screenshot_data_url = Some(url.clone());
-                    screenshot_data_url = Some(url);
+                    let shared: Arc<str> = Arc::from(url);
+                    s.screenshot_data_url = Some(shared.clone());
+                    screenshot_data_url = Some(shared);
                 }
             }
         }
@@ -2950,12 +2963,32 @@ async fn run_ask_session_task(
         .as_ref()
         .map(|s| s.app_name.as_str())
         .unwrap_or("");
+    let redact_enabled = state
+        .app_settings
+        .lock()
+        .map(|s| {
+            s.dictation_prefs
+                .get("activeAppContextRedact")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
+    let safe_selected_text = if redact_enabled {
+        crate::active_app_context::redact_sensitive_text(selected_text)
+    } else {
+        selected_text.to_string()
+    };
+    let safe_screen_text = if redact_enabled {
+        crate::active_app_context::redact_sensitive_text(&request.screen)
+    } else {
+        request.screen.clone()
+    };
     let user_payload = match build_ask_user_payload(
-        selected_text,
+        &safe_selected_text,
         &spoken_text,
         app_name,
         &prefs,
-        &request.screen,
+        &safe_screen_text,
     ) {
         Ok(p) => p,
         Err(error) => {
@@ -2964,7 +2997,10 @@ async fn run_ask_session_task(
         }
     };
     let images: Vec<String> = if has_screen && caps.vision && !selection_secure {
-        screenshot_data_url.into_iter().collect()
+        screenshot_data_url
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect()
     } else {
         Vec::new()
     };
@@ -2989,6 +3025,8 @@ async fn run_ask_session_task(
     );
 
     let mut entered_writing = false;
+    let mut last_stream_sync: Option<Instant> = None;
+    let mut last_citation_scan_len: usize = 0;
     let stream_res = crate::application::smart_text::stream_prompt_with_images(
         &state,
         &assistant_system_prompt(
@@ -3021,6 +3059,12 @@ async fn run_ask_session_task(
             let mut step_changed = false;
             let mut morph_now = false;
             let mut thinking_capsule = false;
+            let now = Instant::now();
+            let scan_from = last_citation_scan_len.min(partial.len());
+            let should_scan_citations = partial.is_char_boundary(scan_from) && {
+                let tail = &partial[scan_from..];
+                tail.contains("](") || (tail.contains(')') && partial.contains("]("))
+            };
             if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
                 if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
                     if s.generation_seq != generation_seq || cancellation.is_cancelled() {
@@ -3047,20 +3091,36 @@ async fn run_ask_session_task(
                             thinking_capsule = true;
                         }
                     }
-                    s.text = partial.to_string();
-                    s.reasoning = reasoning.to_string();
-                    s.citations = extract_citations(partial);
+                    s.text.clear();
+                    s.text.push_str(partial);
+                    s.reasoning.clear();
+                    s.reasoning.push_str(reasoning);
+                    if should_scan_citations {
+                        s.citations = extract_citations(partial);
+                        last_citation_scan_len = partial.len();
+                    }
                     should_sync = true;
                 }
             }
             if morph_now {
+                last_stream_sync = Some(now);
                 sync_expanded_session_view(&app, true, true, true);
             } else if thinking_capsule {
-                crate::desktop::native_answer::native_answer_update_capsule(
-                    sayit_overlay_core::answer::CapsulePhase::Thinking,
-                    "深度思考中…",
-                );
-            } else if should_sync {
+                if last_stream_sync
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(80))
+                {
+                    last_stream_sync = Some(now);
+                    crate::desktop::native_answer::native_answer_update_capsule(
+                        sayit_overlay_core::answer::CapsulePhase::Thinking,
+                        "深度思考中…",
+                    );
+                }
+            } else if should_sync
+                && (step_changed
+                    || last_stream_sync
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(40)))
+            {
+                last_stream_sync = Some(now);
                 sync_expanded_session_view(&app, false, false, step_changed);
             }
         },
@@ -3489,7 +3549,7 @@ pub(crate) fn open_blank_session(app: &AppHandle) {
         steers: Vec::new(),
         has_screen: prefs.screen_vision_enabled && target.is_some(),
         has_web: prefs.web_search_enabled,
-        screenshot_data_url: pre_captured_screenshot,
+        screenshot_data_url: pre_captured_screenshot.map(Arc::<str>::from),
         turns: VecDeque::new(),
         original_question: String::new(),
         last_prior_turns: Vec::new(),

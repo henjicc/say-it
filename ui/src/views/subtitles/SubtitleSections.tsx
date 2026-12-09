@@ -35,7 +35,9 @@ export function SubtitleShortcutRow() {
 
 /** 声音来源。麦克风设备与语音输入共用全局偏好，这里只决定用麦克风还是系统音频。 */
 export function SubtitleSourceRow() {
-  const { prefs, running, patch } = useSubtitleStore();
+  const prefs = useSubtitleStore((s) => s.prefs);
+  const running = useSubtitleStore((s) => s.running);
+  const patch = useSubtitleStore((s) => s.patch);
   const { inputs, outputs } = useAudioDevices();
   const micDeviceId = useDictPrefs((s) => s.prefs.micDeviceId);
   const dictPatch = useDictPrefs((s) => s.patch);
@@ -83,7 +85,9 @@ export function SubtitleSourceRow() {
 /** label 是「用途」页里按功能名显示的行名，功能页里用默认名。 */
 export function SubtitleAsrRow({ label = "识别模型", hint }: { label?: string; hint?: string } = {}) {
   useModelCatalogRevision();
-  const { prefs, running, patch } = useSubtitleStore();
+  const prefs = useSubtitleStore((s) => s.prefs);
+  const running = useSubtitleStore((s) => s.running);
+  const patch = useSubtitleStore((s) => s.patch);
   const options = useOfferedAsrOptions(SUBTITLE_ASR_MODEL_OPTIONS, prefs.asrModel);
   const issue = useAsrUsageIssue(prefs.asrModel, SUBTITLE_SCENES);
   return (
@@ -103,7 +107,8 @@ export function SubtitleAsrRow({ label = "识别模型", hint }: { label?: strin
 }
 
 export function SubtitleModeRow() {
-  const { prefs, patch } = useSubtitleStore();
+  const prefs = useSubtitleStore((s) => s.prefs);
+  const patch = useSubtitleStore((s) => s.patch);
   return (
     <Row label="更新方式" hint="单句替换：一句话显示完再换下一句；滚动累积：新内容接在后面滚动。">
       <Tabs
@@ -118,7 +123,8 @@ export function SubtitleModeRow() {
 }
 
 export function SubtitleOutputRow() {
-  const { prefs, patch } = useSubtitleStore();
+  const prefs = useSubtitleStore((s) => s.prefs);
+  const patch = useSubtitleStore((s) => s.patch);
   return (
     <Row label="显示在" hint="输出到 OBS 前需要先连接 OBS 并安装字幕源；OBS 未就绪时会自动回到桌面。">
       <Tabs

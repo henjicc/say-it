@@ -91,7 +91,9 @@ pub(crate) fn record_sha256(path: &Path, sha256: String) {
         .collect::<Vec<_>>();
     let written = serde_json::to_vec(&saved)
         .map_err(|error| error.to_string())
-        .and_then(|bytes| std::fs::write(file, bytes).map_err(|error| error.to_string()));
+        .and_then(|bytes| {
+            crate::providers::credential_vault::write_private_file_atomically(file, &bytes)
+        });
     if let Err(error) = written {
         crate::application::diagnostics::event(
             "warn",
@@ -228,6 +230,8 @@ pub fn verify_pack(model_dir: &Path, pack: &ModelPackManifest) -> Result<(), Str
 pub fn https_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("SayIt")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
                 attempt.error("模型下载重定向次数过多")
@@ -256,7 +260,17 @@ pub async fn download_pack(
     for file in &pack.files {
         let relative = safe_model_file_path(&file.path)?;
         let target = model_dir.join(relative);
-        if target.is_file() && verify_model_file(&target, file).is_ok() {
+        let already_valid = if target.is_file() {
+            let check_target = target.clone();
+            let check_file = file.clone();
+            tokio::task::spawn_blocking(move || verify_model_file(&check_target, &check_file))
+                .await
+                .map_err(|error| format!("校验模型文件任务失败：{error}"))?
+                .is_ok()
+        } else {
+            false
+        };
+        if already_valid {
             continue;
         }
         if target.exists() {
@@ -286,7 +300,11 @@ pub async fn download_pack(
         )
         .await?;
     }
-    verify_pack(model_dir, pack)?;
+    let verify_dir = model_dir.to_path_buf();
+    let verify_pack_manifest = pack.clone();
+    tokio::task::spawn_blocking(move || verify_pack(&verify_dir, &verify_pack_manifest))
+        .await
+        .map_err(|error| format!("校验模型包任务失败：{error}"))??;
     emit_progress(app, plugin_id, "", pack_total, pack_total, "ready");
     Ok(())
 }
@@ -313,15 +331,23 @@ async fn download_file(
             .map_err(|error| error.to_string())?;
         offset = 0;
     }
-    if offset == file.size_bytes && verify_model_file(&partial, file).is_ok() {
-        if target.exists() {
-            tokio::fs::remove_file(target)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        return tokio::fs::rename(&partial, target)
+    if offset == file.size_bytes {
+        let check_partial = partial.clone();
+        let check_file = file.clone();
+        let valid = tokio::task::spawn_blocking(move || verify_model_file(&check_partial, &check_file))
             .await
-            .map_err(|error| error.to_string());
+            .map_err(|error| format!("校验断点文件任务失败：{error}"))?
+            .is_ok();
+        if valid {
+            if target.exists() {
+                tokio::fs::remove_file(target)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            return tokio::fs::rename(&partial, target)
+                .await
+                .map_err(|error| error.to_string());
+        }
     }
     let mut request = client.get(url);
     if offset > 0 {
@@ -350,9 +376,16 @@ async fn download_file(
         .await
         .map_err(|error| error.to_string())?;
     let mut downloaded = offset;
+    let mut stream_hasher = (!resume).then(Sha256::new);
+    let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| format!("下载模型中断：{error}"))?;
+        if let Some(hasher) = stream_hasher.as_mut() {
+            hasher.update(&chunk);
+        }
         output
             .write_all(&chunk)
             .await
@@ -362,23 +395,46 @@ async fn download_file(
             return Err(format!("下载内容超过清单大小：{}", file.path));
         }
         if let Some(app) = app {
-            let _ = app.emit(
-                PROGRESS_EVENT,
-                DownloadProgress {
-                    plugin_id,
-                    file: &file.path,
-                    downloaded_bytes: downloaded,
-                    total_bytes: file.size_bytes,
-                    pack_downloaded_bytes: pack_ready.saturating_add(downloaded),
-                    pack_total_bytes: pack_total,
-                    state: "downloading",
-                },
-            );
+            if downloaded == file.size_bytes
+                || last_emit.elapsed() >= std::time::Duration::from_millis(100)
+            {
+                last_emit = std::time::Instant::now();
+                let _ = app.emit(
+                    PROGRESS_EVENT,
+                    DownloadProgress {
+                        plugin_id,
+                        file: &file.path,
+                        downloaded_bytes: downloaded,
+                        total_bytes: file.size_bytes,
+                        pack_downloaded_bytes: pack_ready.saturating_add(downloaded),
+                        pack_total_bytes: pack_total,
+                        state: "downloading",
+                    },
+                );
+            }
         }
     }
     output.flush().await.map_err(|error| error.to_string())?;
     drop(output);
-    verify_model_file(&partial, file)?;
+    if let Some(hasher) = stream_hasher {
+        if downloaded != file.size_bytes {
+            return Err(format!(
+                "模型文件大小不匹配：{}（期望 {}，实际 {}）",
+                file.path, file.size_bytes, downloaded
+            ));
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(file.sha256.trim()) {
+            return Err(format!("模型文件校验失败：{}", file.path));
+        }
+        record_sha256(&partial, actual);
+    } else {
+        let check_partial = partial.clone();
+        let check_file = file.clone();
+        tokio::task::spawn_blocking(move || verify_model_file(&check_partial, &check_file))
+            .await
+            .map_err(|error| format!("校验模型文件任务失败：{error}"))??;
+    }
     if target.exists() {
         tokio::fs::remove_file(target)
             .await

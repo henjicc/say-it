@@ -22,13 +22,17 @@ impl<C: Clone> SharedHttpClient<C> {
 
     pub(crate) fn get(&self) -> C {
         let proxy = format!("{:?}", Matcher::from_system());
-        let mut current = self.current.lock().unwrap();
-        if let Some((key, client)) = current.as_ref() {
-            if *key == proxy {
-                return client.clone();
+        {
+            let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((key, client)) = current.as_ref() {
+                if *key == proxy {
+                    return client.clone();
+                }
             }
         }
+        // 在锁外构建新客户端，避免 TLS/代理初始化阻塞其他并发调用方。
         let client = (self.build)();
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         *current = Some((proxy, client.clone()));
         client
     }

@@ -39,7 +39,8 @@ const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];
 
 /** 主快捷键 + 触发方式，两种模式共用。 */
 export function ShortcutRows() {
-  const { shortcut, pressHoldMode } = useDictationStore();
+  const shortcut = useDictationStore((s) => s.shortcut);
+  const pressHoldMode = useDictationStore((s) => s.pressHoldMode);
   const capsHoldUnsupported = isMacOS && shortcut.keyCode === "CapsLock";
   return (
     <>

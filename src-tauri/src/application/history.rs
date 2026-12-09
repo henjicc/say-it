@@ -114,7 +114,26 @@ fn history_path(app: &AppHandle) -> Result<PathBuf, String> {
     crate::application::data_root::data_file(app, HISTORY_FILE)
 }
 
+static INITIALIZED_DB_PATHS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn initialized_db_paths() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    INITIALIZED_DB_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn forget_initialized_db_path(path: &Path) {
+    if let Ok(mut guard) = initialized_db_paths().lock() {
+        guard.remove(path);
+    }
+}
+
 pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
+    let already_initialized = path.is_file()
+        && initialized_db_paths()
+            .lock()
+            .map(|guard| guard.contains(path))
+            .unwrap_or(false);
     let connection =
         Connection::open(path).map_err(|error| format!("打开历史数据库失败：{error}"))?;
     // 每次读写都开一条新连接；默认最后一条连接关闭时会把 WAL 合回主库并删掉它，下次写入再重建，
@@ -124,6 +143,16 @@ pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(|error| format!("配置历史数据库失败：{error}"))?;
+    if already_initialized {
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA busy_timeout=3000;",
+            )
+            .map_err(|error| format!("配置历史数据库连接失败：{error}"))?;
+        return Ok(connection);
+    }
     connection
         .execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -159,6 +188,7 @@ pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
              );
              CREATE INDEX IF NOT EXISTS history_created_at_idx ON history_entries(created_at DESC);
              CREATE INDEX IF NOT EXISTS history_status_idx ON history_entries(status);
+             CREATE INDEX IF NOT EXISTS history_task_kind_created_at_idx ON history_entries(task_kind, created_at DESC);
              CREATE TABLE IF NOT EXISTS correction_samples (
                id TEXT PRIMARY KEY,
                entry_id TEXT NOT NULL,
@@ -179,6 +209,7 @@ pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
                created_at INTEGER NOT NULL,
                FOREIGN KEY(entry_id) REFERENCES history_entries(id) ON DELETE CASCADE
              );
+             CREATE INDEX IF NOT EXISTS correction_samples_entry_id_idx ON correction_samples(entry_id);
              CREATE TABLE IF NOT EXISTS correction_rules (
                id TEXT PRIMARY KEY,
                pair_key TEXT NOT NULL,
@@ -220,6 +251,7 @@ pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
                FOREIGN KEY(history_id) REFERENCES history_entries(id) ON DELETE CASCADE,
                FOREIGN KEY(rule_id) REFERENCES correction_rules(id) ON DELETE CASCADE
              );
+             CREATE INDEX IF NOT EXISTS history_rule_applications_rule_id_idx ON history_rule_applications(rule_id);
              CREATE TABLE IF NOT EXISTS usage_totals (
                id INTEGER PRIMARY KEY CHECK (id = 1),
                successful_actions INTEGER NOT NULL DEFAULT 0,
@@ -230,6 +262,9 @@ pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
         )
         .map_err(|error| format!("初始化历史数据库失败：{error}"))?;
     migrate_history_schema(&connection)?;
+    if let Ok(mut guard) = initialized_db_paths().lock() {
+        guard.insert(path.to_path_buf());
+    }
     Ok(connection)
 }
 
@@ -411,6 +446,7 @@ fn recover_corrupt_path(
     notice_path: &Path,
     original_error: &str,
 ) -> Result<Connection, String> {
+    forget_initialized_db_path(path);
     let suffix = format!("corrupt-{}", now_seconds());
     for candidate in [
         path.to_path_buf(),

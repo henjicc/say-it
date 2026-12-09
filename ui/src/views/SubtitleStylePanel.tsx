@@ -85,7 +85,8 @@ function EasingRow({
 }
 
 export function SubtitleStylePanel() {
-  const { prefs, patch } = useSubtitleStore();
+  const prefs = useSubtitleStore((s) => s.prefs);
+  const patch = useSubtitleStore((s) => s.patch);
   const systemFonts = useSystemFonts();
   const fontOptions = systemFonts.includes(prefs.fontFamily)
     ? systemFonts
