@@ -9,6 +9,7 @@ const KEY_PREFIXES: &[(&str, usize)] = &[
     ("sk-ant-", 16),
     ("sk-", 16),
     ("gsk_", 20),
+    ("github_pat_", 20),
     ("ghp_", 20),
     ("gho_", 20),
     ("ghu_", 20),
@@ -21,6 +22,8 @@ const KEY_PREFIXES: &[(&str, usize)] = &[
     ("xoxr-", 16),
     ("xoxs-", 16),
     ("AKIA", 16),
+    ("ASIA", 16),
+    ("LTAI", 16),
 ];
 
 fn is_token_char(b: u8) -> bool {
@@ -44,7 +47,7 @@ fn is_digit_boundary_after(bytes: &[u8], end: usize) -> bool {
 }
 
 fn luhn_valid(digits: &[u8]) -> bool {
-    if !(16..=19).contains(&digits.len()) {
+    if !(15..=19).contains(&digits.len()) {
         return false;
     }
     if digits.iter().all(|&d| d == digits[0]) {
@@ -66,23 +69,127 @@ fn luhn_valid(digits: &[u8]) -> bool {
     sum % 10 == 0
 }
 
-fn match_bearer(bytes: &[u8], i: usize) -> Option<usize> {
-    if !is_word_boundary_before(bytes, i) || !bytes[i..].starts_with(b"Bearer") {
+fn skip_auth_whitespace(bytes: &[u8], mut j: usize) -> usize {
+    while j < bytes.len() {
+        if matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        } else if j + 1 < bytes.len() && bytes[j] == 0xC2 && bytes[j + 1] == 0xA0 {
+            // UTF-8 不换行空格 U+00A0
+            j += 2;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
+fn match_auth_scheme(bytes: &[u8], i: usize, scheme: &[u8], min_len: usize) -> Option<usize> {
+    if !is_word_boundary_before(bytes, i) || i + scheme.len() > bytes.len() {
         return None;
     }
-    let mut j = i + b"Bearer".len();
-    let ws_start = j;
-    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if j == ws_start {
+    if !bytes[i..i + scheme.len()].eq_ignore_ascii_case(scheme) {
         return None;
     }
-    let tok_start = j;
+    let ws_start = i + scheme.len();
+    let tok_start = skip_auth_whitespace(bytes, ws_start);
+    if tok_start == ws_start {
+        return None;
+    }
+    let mut j = tok_start;
     while j < bytes.len() && is_bearer_char(bytes[j]) {
         j += 1;
     }
-    (j - tok_start >= 20).then_some(j)
+    (j - tok_start >= min_len).then_some(j)
+}
+
+fn match_bearer(bytes: &[u8], i: usize) -> Option<usize> {
+    match_auth_scheme(bytes, i, b"Bearer", 20)
+}
+
+fn match_basic_auth(bytes: &[u8], i: usize) -> Option<usize> {
+    match_auth_scheme(bytes, i, b"Basic", 16)
+}
+
+fn match_pem_private_key(bytes: &[u8], i: usize) -> Option<usize> {
+    if !bytes[i..].starts_with(b"-----BEGIN ") {
+        return None;
+    }
+    let after_prefix = i + 11;
+    let first_dash = bytes[after_prefix..].windows(5).position(|w| w == b"-----")?;
+    let header = &bytes[after_prefix..after_prefix + first_dash];
+    if !header.windows(11).any(|w| w == b"PRIVATE KEY") {
+        return None;
+    }
+    let end_marker = b"-----END ";
+    let search_start = after_prefix + first_dash + 5;
+    if let Some(rel) = bytes[search_start..]
+        .windows(end_marker.len())
+        .position(|w| w == end_marker)
+    {
+        let tail_start = search_start + rel + end_marker.len();
+        if let Some(close) = bytes[tail_start..].windows(5).position(|w| w == b"-----") {
+            return Some(tail_start + close + 5);
+        }
+    }
+    // 若 PEM 块被截断缺少 END 行，则将起始标记至文本末尾整段脱敏，防止私钥正文泄露。
+    Some(bytes.len())
+}
+
+fn match_bare_jwt(bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_word_boundary_before(bytes, i) || !bytes[i..].starts_with(b"eyJ") {
+        return None;
+    }
+    let mut j = i;
+    let mut dots = 0usize;
+    let mut seg_len = 0usize;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'.' {
+            if seg_len < 10 {
+                return None;
+            }
+            dots += 1;
+            seg_len = 0;
+            j += 1;
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            seg_len += 1;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    (dots == 2 && seg_len >= 10 && j - i >= 40).then_some(j)
+}
+
+fn match_sensitive_query_param(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    const PARAMS: &[&[u8]] = &[
+        b"api_key=",
+        b"apikey=",
+        b"access_token=",
+        b"token=",
+        b"secret=",
+        b"password=",
+    ];
+    if i > 0 && !matches!(bytes[i - 1], b'?' | b'&' | b'\n' | b'\r' | b' ' | b'\t') {
+        return None;
+    }
+    for &prefix in PARAMS {
+        if i + prefix.len() <= bytes.len()
+            && bytes[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let val_start = i + prefix.len();
+            let mut j = val_start;
+            while j < bytes.len()
+                && !matches!(bytes[j], b'&' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'')
+            {
+                j += 1;
+            }
+            if j - val_start >= 12 {
+                return Some((val_start, j));
+            }
+        }
+    }
+    None
 }
 
 fn match_api_key(bytes: &[u8], i: usize) -> Option<usize> {
@@ -209,21 +316,30 @@ pub(crate) fn redact_sensitive_text(text: &str) -> String {
             i += ch.len_utf8();
             continue;
         }
-        let replacement: Option<(usize, &str)> = if let Some(end) = match_bearer(bytes, i) {
-            Some((end, "Bearer [已脱敏密钥]"))
-        } else if let Some(end) = match_api_key(bytes, i) {
-            Some((end, "[已脱敏密钥]"))
-        } else if let Some(end) = match_id_card(bytes, i) {
-            Some((end, "[已脱敏证件号]"))
-        } else if let Some(end) = match_bank_card(bytes, i) {
-            Some((end, "[已脱敏卡号]"))
-        } else if let Some(end) = match_mobile(bytes, i) {
-            Some((end, "[已脱敏手机号]"))
-        } else {
-            None
-        };
-        if let Some((end, token)) = replacement {
-            out.push_str(&text[plain_start..i]);
+        let replacement: Option<(usize, usize, &str)> =
+            if let Some(end) = match_pem_private_key(bytes, i) {
+                Some((i, end, "[已脱敏私钥]"))
+            } else if let Some(end) = match_bearer(bytes, i) {
+                Some((i, end, "Bearer [已脱敏密钥]"))
+            } else if let Some(end) = match_basic_auth(bytes, i) {
+                Some((i, end, "Basic [已脱敏凭据]"))
+            } else if let Some(end) = match_bare_jwt(bytes, i) {
+                Some((i, end, "[已脱敏令牌]"))
+            } else if let Some(end) = match_api_key(bytes, i) {
+                Some((i, end, "[已脱敏密钥]"))
+            } else if let Some((val_start, end)) = match_sensitive_query_param(bytes, i) {
+                Some((val_start, end, "[已脱敏密钥]"))
+            } else if let Some(end) = match_id_card(bytes, i) {
+                Some((i, end, "[已脱敏证件号]"))
+            } else if let Some(end) = match_bank_card(bytes, i) {
+                Some((i, end, "[已脱敏卡号]"))
+            } else if let Some(end) = match_mobile(bytes, i) {
+                Some((i, end, "[已脱敏手机号]"))
+            } else {
+                None
+            };
+        if let Some((replace_start, end, token)) = replacement {
+            out.push_str(&text[plain_start..replace_start]);
             out.push_str(token);
             i = end;
             plain_start = end;

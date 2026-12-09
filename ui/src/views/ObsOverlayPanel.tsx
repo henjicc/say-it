@@ -87,16 +87,6 @@ export function ObsOverlayPanel() {
     setHasSavedPassword(saved.data.hasPassword);
   }, [saved.data, saved.error]);
 
-  // 明文只在用户点「显示」时按需取一次，不在组件里缓存。
-  const revealSavedPassword = async () => {
-    try {
-      return await cmd<string>(CMD.getObsPassword);
-    } catch (reason) {
-      setError(`读取 OBS 密码失败：${String(reason)}`);
-      return "";
-    }
-  };
-
   const connect = async () => {
     setBusy(true);
     setError("");
@@ -217,7 +207,6 @@ export function ObsOverlayPanel() {
                 setPassword(value);
                 setPasswordDirty(true);
               }}
-              onRevealStored={revealSavedPassword}
               placeholder={hasSavedPassword ? "输入新密码可覆盖当前配置" : "未启用认证可留空"}
               disabled={busy}
             />

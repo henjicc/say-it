@@ -22,10 +22,43 @@ fn main() {
     let (sender, receiver) = mpsc::channel::<(u64, Value)>();
     let (reader_final, reader_cancel) = (latest_final.clone(), cancel_state.clone());
     std::thread::spawn(move || {
+        use std::io::Read;
+        const MAX_STDIN_LINE_BYTES: usize = 8 * 1024 * 1024;
         let mut order = 0;
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            let Ok(command) = serde_json::from_str::<Value>(&line) else {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let mut limited = reader.by_ref().take((MAX_STDIN_LINE_BYTES + 1) as u64);
+            let Ok(read) = limited.read_until(b'\n', &mut buf) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            if buf.len() > MAX_STDIN_LINE_BYTES {
+                // 按固定块丢弃本行剩余内容，避免无换行超长流耗尽内存或误吞下一条指令。
+                if !buf.ends_with(b"\n") {
+                    let mut discard = Vec::with_capacity(4096);
+                    loop {
+                        discard.clear();
+                        let n = reader
+                            .by_ref()
+                            .take(4096)
+                            .read_until(b'\n', &mut discard)
+                            .unwrap_or(0);
+                        if n == 0 || discard.ends_with(b"\n") {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                continue;
+            };
+            let Ok(command) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
             order += 1;

@@ -4,13 +4,12 @@ use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use once_cell::sync::Lazy;
 use rand::RngCore;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
@@ -161,8 +160,8 @@ struct CredentialReadRequest {
     response: tokio::sync::oneshot::Sender<Result<Option<String>, String>>,
 }
 
-static CREDENTIAL_READ_WORKERS: Lazy<std::sync::mpsc::SyncSender<CredentialReadRequest>> =
-    Lazy::new(|| {
+static CREDENTIAL_READ_WORKERS: LazyLock<std::sync::mpsc::SyncSender<CredentialReadRequest>> =
+    LazyLock::new(|| {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<CredentialReadRequest>(16);
         let receiver = Arc::new(Mutex::new(receiver));
         for index in 0..CREDENTIAL_WORKER_COUNT {
@@ -190,8 +189,8 @@ struct RuntimeOwner {
     wake: Weak<tokio::sync::Notify>,
 }
 type RuntimeOwnerMap = HashMap<String, HashMap<String, RuntimeOwner>>;
-static PLUGIN_RUNTIME_OWNERS: Lazy<(Mutex<RuntimeOwnerMap>, Condvar)> =
-    Lazy::new(|| (Mutex::new(HashMap::new()), Condvar::new()));
+static PLUGIN_RUNTIME_OWNERS: LazyLock<(Mutex<RuntimeOwnerMap>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(HashMap::new()), Condvar::new()));
 
 struct RuntimeOwnerRegistration {
     namespace: String,
@@ -412,23 +411,32 @@ impl HttpStreamTrace {
 
 #[derive(Clone)]
 struct HostEventSender {
-    sender: std::sync::mpsc::Sender<Value>,
+    sender: std::sync::mpsc::SyncSender<Value>,
     wake: Arc<tokio::sync::Notify>,
 }
 impl HostEventSender {
-    fn send(&self, event: Value) -> Result<(), std::sync::mpsc::SendError<Value>> {
-        self.sender.send(event)?;
+    fn send(&self, event: Value) -> Result<(), std::sync::mpsc::TrySendError<Value>> {
+        self.sender.try_send(event)?;
         // 先入队再通知；Notify 保留一个许可，覆盖检查队列与进入等待之间的到达。
         self.wake.notify_one();
         Ok(())
     }
 }
 
+const MAX_STORAGE_BYTES: usize = 1024 * 1024;
+const MAX_ACTIVE_TIMERS: usize = 128;
+const MAX_ACTIVE_HTTP_STREAMS: usize = 16;
+const MAX_ACTIVE_WS_CONNECTIONS: usize = 8;
+const MAX_ACTIVE_SPANS: usize = 128;
+const MAX_WS_SEND_QUEUE: usize = 256;
+const MAX_HOST_EVENT_QUEUE: usize = 4096;
+const RESERVED_LOCAL_PORTS: &[u16] = &[5155, 5156];
+
 struct HostState {
     spec: PluginRuntimeSpec,
     inputs: HashMap<String, PathBuf>,
     events: Arc<Mutex<Vec<Value>>>,
-    ws_connections: HashMap<String, mpsc::UnboundedSender<WsCommand>>,
+    ws_connections: HashMap<String, mpsc::Sender<WsCommand>>,
     http_streams: HashMap<String, HttpStreamState>,
     timers: HashMap<String, Arc<AtomicBool>>,
     ws_events_tx: HostEventSender,
@@ -477,7 +485,7 @@ impl HostState {
         sdk: Option<SdkHostBindings>,
         host_wake: Arc<tokio::sync::Notify>,
     ) -> Self {
-        let (ws_events_tx, ws_events_rx) = std::sync::mpsc::channel();
+        let (ws_events_tx, ws_events_rx) = std::sync::mpsc::sync_channel(MAX_HOST_EVENT_QUEUE);
         Self {
             spec,
             inputs,
@@ -671,7 +679,7 @@ impl HostState {
 
     fn close_active_resources(&mut self) {
         for (_, tx) in self.ws_connections.drain() {
-            let _ = tx.send(WsCommand::Close {
+            let _ = tx.try_send(WsCommand::Close {
                 code: None,
                 reason: String::new(),
             });
@@ -714,6 +722,9 @@ impl HostState {
     }
 
     fn load_storage(&self) -> Result<serde_json::Map<String, Value>, String> {
+        if self.spec.data_dir.as_os_str().is_empty() {
+            return Ok(serde_json::Map::new());
+        }
         let path = self.spec.data_dir.join("storage.json");
         if !path.exists() {
             return Ok(serde_json::Map::new());
@@ -760,13 +771,17 @@ impl HostState {
     }
 
     fn save_storage(&self, value: &serde_json::Map<String, Value>) -> Result<(), String> {
+        if self.spec.data_dir.as_os_str().is_empty() {
+            return Err("当前运行时未分配存储目录".into());
+        }
+        let encoded = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+        if encoded.len() > MAX_STORAGE_BYTES {
+            return Err("插件本地存储超过 1 MiB 限制".into());
+        }
         std::fs::create_dir_all(&self.spec.data_dir).map_err(|error| error.to_string())?;
         let target = self.spec.data_dir.join("storage.json");
         let temporary = storage_temp_path(&self.spec.data_dir);
-        if let Err(error) = std::fs::write(
-            &temporary,
-            serde_json::to_vec(value).map_err(|error| error.to_string())?,
-        ) {
+        if let Err(error) = std::fs::write(&temporary, encoded) {
             let _ = std::fs::remove_file(&temporary);
             return Err(error.to_string());
         }
@@ -815,6 +830,9 @@ impl HostState {
     }
 
     fn http_stream_open(&mut self, payload: Value) -> Result<Value, String> {
+        if self.http_streams.len() >= MAX_ACTIVE_HTTP_STREAMS {
+            return Err("插件同时打开的 HTTP 流超过上限".into());
+        }
         let (started, origin) = (std::time::Instant::now(), trace_origin(&payload));
         let response = self.open_http_response(payload)?;
         let headers_ms = started.elapsed().as_millis() as u64;
@@ -1145,6 +1163,9 @@ impl HostState {
     }
 
     fn runtime_trace_start(&mut self, payload: Value) -> Result<Value, String> {
+        if self.spans.len() >= MAX_ACTIVE_SPANS {
+            return Err("插件活跃追踪 span 超过上限".into());
+        }
         let sdk = self
             .sdk
             .as_ref()
@@ -1189,6 +1210,10 @@ impl HostState {
     }
 
     fn timer_open(&mut self, payload: Value) -> Result<Value, String> {
+        self.timers.retain(|_, stopped| !stopped.load(Ordering::Relaxed));
+        if self.timers.len() >= MAX_ACTIVE_TIMERS {
+            return Err("插件活跃定时器超过上限".into());
+        }
         let millis = payload
             .get("millis")
             .and_then(Value::as_f64)
@@ -1202,7 +1227,7 @@ impl HostState {
         let events = self.ws_events_tx.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(millis)).await;
-            if !task_stopped.load(Ordering::Relaxed) {
+            if !task_stopped.swap(true, Ordering::AcqRel) {
                 let _ = events.send(json!({"type":"timerFired","timerId":event_id}));
             }
         });
@@ -1223,6 +1248,10 @@ impl HostState {
 
     fn websocket_open(&mut self, payload: Value) -> Result<Value, String> {
         require_network_permission(&self.spec)?;
+        self.ws_connections.retain(|_, tx| !tx.is_closed());
+        if self.ws_connections.len() >= MAX_ACTIVE_WS_CONNECTIONS {
+            return Err("插件同时打开的 WebSocket 连接超过上限".into());
+        }
         let url = parse_allowed_url(
             &self.spec,
             payload
@@ -1252,7 +1281,7 @@ impl HostState {
             Some(_) => return Err("WebSocket protocols 必须是字符串或字符串数组".into()),
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(MAX_WS_SEND_QUEUE);
         let events = self.ws_events_tx.clone();
         let event_id = id.clone();
         let cancelled = self.cancelled.clone();
@@ -1348,8 +1377,11 @@ impl HostState {
         } else {
             Message::Binary(value_bytes(payload.get("bytes").ok_or("缺少 text 或 bytes")?)?.into())
         };
-        tx.send(WsCommand::Send(message))
-            .map_err(|_| "WebSocket 已关闭")?;
+        tx.try_send(WsCommand::Send(message))
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => "WebSocket 发送队列已满",
+                mpsc::error::TrySendError::Closed(_) => "WebSocket 已关闭",
+            })?;
         Ok(Value::Null)
     }
 
@@ -1370,7 +1402,7 @@ impl HostState {
                 .chars()
                 .take(123)
                 .collect();
-            let _ = tx.send(WsCommand::Close { code, reason });
+            let _ = tx.try_send(WsCommand::Close { code, reason });
         }
         Ok(Value::Null)
     }
@@ -1541,7 +1573,9 @@ impl JsProviderRuntime {
                 spec.plugin_id
             ));
         }
-        std::fs::create_dir_all(&spec.data_dir).map_err(|error| error.to_string())?;
+        if !spec.data_dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(&spec.data_dir).map_err(|error| error.to_string())?;
+        }
         let runtime = Runtime::new().map_err(js_error)?;
         runtime.set_memory_limit(MAX_MEMORY_BYTES);
         runtime.set_max_stack_size(MAX_STACK_BYTES);
@@ -1676,13 +1710,26 @@ impl JsProviderRuntime {
                 ctx.eval::<(), _>(AI_SDK_BOOTSTRAP).map_err(js_error)?;
             }
             ctx.eval::<(), _>(HOST_BOOTSTRAP).map_err(js_error)?;
-            let source = std::fs::read(&spec.entrypoint).map_err(|error| error.to_string())?;
-            let entry_name = spec
-                .entrypoint
-                .strip_prefix(&spec.root)
-                .map_err(|_| "插件入口不在插件目录内")?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let (entry_name, source) = if spec.trust == "builtin"
+                && spec.entrypoint
+                    == Path::new(super::sdk_runtime::online::BUILTIN_ENTRYPOINT)
+            {
+                (
+                    "connector/index.js".to_string(),
+                    super::sdk_runtime::online::BUILTIN_SOURCE
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else {
+                let source = std::fs::read(&spec.entrypoint).map_err(|error| error.to_string())?;
+                let entry_name = spec
+                    .entrypoint
+                    .strip_prefix(&spec.root)
+                    .map_err(|_| "插件入口不在插件目录内")?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (entry_name, source)
+            };
             let module = Module::declare(ctx.clone(), entry_name, source).map_err(js_error)?;
             let (module, promise) = module.eval().map_err(js_error)?;
             // top-level await 同样可能等在 setTimeout / 长连接上，必须走会投递宿主事件的泵。
@@ -2238,6 +2285,11 @@ fn parse_allowed_url(spec: &PluginRuntimeSpec, raw: &str, schemes: &[&str]) -> R
         return Err(format!("不允许的网络协议：{scheme}"));
     }
     if local_permitted {
+        if let Some(port) = url.port_or_known_default() {
+            if RESERVED_LOCAL_PORTS.contains(&port) {
+                return Err(format!("不允许插件访问应用保留端口：{port}"));
+            }
+        }
         // 本机端口由用户自己掌控，回环主机不要求出现在 allowedHosts。
         return Ok(url);
     }
@@ -2312,18 +2364,28 @@ fn request_body(
         return Ok(Some(RequestBody::Input(path.clone())));
     }
     if let Some(value) = payload.get("bodyBase64").and_then(Value::as_str) {
-        return base64::engine::general_purpose::STANDARD
+        let decoded = base64::engine::general_purpose::STANDARD
             .decode(value)
-            .map(|value| Some(RequestBody::Bytes(value)))
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+        if decoded.len() > MAX_REQUEST_BODY_BYTES {
+            return Err("请求体超过 16 MiB 限制".into());
+        }
+        return Ok(Some(RequestBody::Bytes(decoded)));
     }
     if let Some(value) = payload.get("bodyBytes") {
-        return value_bytes(value).map(|value| Some(RequestBody::Bytes(value)));
+        let bytes = value_bytes(value)?;
+        if bytes.len() > MAX_REQUEST_BODY_BYTES {
+            return Err("请求体超过 16 MiB 限制".into());
+        }
+        return Ok(Some(RequestBody::Bytes(bytes)));
     }
-    Ok(payload
-        .get("bodyText")
-        .and_then(Value::as_str)
-        .map(|value| RequestBody::Bytes(value.as_bytes().to_vec())))
+    if let Some(value) = payload.get("bodyText").and_then(Value::as_str) {
+        if value.len() > MAX_REQUEST_BODY_BYTES {
+            return Err("请求体超过 16 MiB 限制".into());
+        }
+        return Ok(Some(RequestBody::Bytes(value.as_bytes().to_vec())));
+    }
+    Ok(None)
 }
 
 const FETCH_REDIRECT_STATUSES: &[reqwest::StatusCode] = &[
@@ -2349,6 +2411,8 @@ const CROSS_ORIGIN_CREDENTIAL_HEADERS: &[&str] = &[
     "cookie",
     "cookie2",
     "x-api-key",
+    "x-goog-api-key",
+    "api-key",
     "x-auth-token",
 ];
 
@@ -2373,6 +2437,16 @@ fn prepare_fetch_redirect(
         .map_err(|error| error.to_string())?;
     // 每一跳都重新经过协议、回环权限与 allowedHosts 校验，不能信任 Location。
     let next_url = parse_allowed_url(spec, joined.as_str(), &["https"])?;
+    // 禁止外部 HTTPS 重定向降级到明文 HTTP 或回环地址（防止 SSRF / 协议降级）。
+    let current_is_loopback = current_url
+        .host_str()
+        .is_some_and(|h| LOOPBACK_HOSTS.contains(&h.to_ascii_lowercase().as_str()));
+    let next_is_loopback = next_url
+        .host_str()
+        .is_some_and(|h| LOOPBACK_HOSTS.contains(&h.to_ascii_lowercase().as_str()));
+    if !current_is_loopback && (next_url.scheme() != "https" || next_is_loopback) {
+        return Err("不允许从外部地址重定向到明文或回环地址".into());
+    }
 
     let switches_to_get = ((status == reqwest::StatusCode::MOVED_PERMANENTLY
         || status == reqwest::StatusCode::FOUND)
@@ -2670,8 +2744,12 @@ fn pump_promise<'js, T: rquickjs::FromJs<'js>>(
 
 const HOST_BOOTSTRAP: &str = r#"
 (() => {
+  const rawHostCall = globalThis.__sayitHostCall;
+  delete globalThis.__sayitHostCall;
+  delete globalThis.__sayitHostStoreRequestBody;
+  delete globalThis.__sayitHostReadMediaChunk;
   const call = (operation, payload = {}) => {
-    const response = JSON.parse(globalThis.__sayitHostCall(operation, JSON.stringify(payload)));
+    const response = JSON.parse(rawHostCall(operation, JSON.stringify(payload)));
     if (!response.ok) throw new Error(response.error || `宿主调用失败：${operation}`);
     return response.value;
   };

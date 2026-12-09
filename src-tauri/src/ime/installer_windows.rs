@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs;
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +21,11 @@ use windows::Win32::Security::{
     GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR,
 };
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_DELAY_UNTIL_REBOOT,
+};
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWow64DirectoryW};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::{
@@ -561,15 +566,41 @@ fn cleanup_historical_old_files(target_dir: &Path, freshly_deferred: &HashSet<Pa
     }
 }
 
-fn regsvr32_exe(is_x86: bool) -> PathBuf {
-    let windir = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    if is_x86 {
-        windir.join("SysWOW64").join("regsvr32.exe")
-    } else {
-        windir.join("System32").join("regsvr32.exe")
+fn reject_reparse_point(path: &Path) -> Result<(), String> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(format!(
+            "拒绝操作包含重解析点/符号链接的路径：{}",
+            path.display()
+        ));
     }
+    Ok(())
+}
+
+fn regsvr32_exe(is_x86: bool) -> PathBuf {
+    let mut buf = vec![0u16; 260];
+    let len = unsafe {
+        if is_x86 {
+            GetSystemWow64DirectoryW(Some(&mut buf))
+        } else {
+            GetSystemDirectoryW(Some(&mut buf))
+        }
+    } as usize;
+    if len > 0 && len < buf.len() {
+        let dir = String::from_utf16_lossy(&buf[..len]);
+        return PathBuf::from(dir).join("regsvr32.exe");
+    }
+    let fallback = if is_x86 {
+        r"C:\Windows\SysWOW64\regsvr32.exe"
+    } else {
+        r"C:\Windows\System32\regsvr32.exe"
+    };
+    PathBuf::from(fallback)
 }
 
 fn run_regsvr32(dll_path: &Path, is_x86: bool, unregister: bool) -> Result<(), String> {
@@ -651,13 +682,17 @@ fn execute_elevated_register(source_dir: &Path) -> Result<(), String> {
     }
 
     let target_dir = install_dir()?;
+    reject_reparse_point(&target_dir)?;
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("创建部署目录 {} 失败：{e}", target_dir.display()))?;
+    reject_reparse_point(&target_dir)?;
     // 先锁定目标目录权限，再将文件复制进受保护目录并在目标位置复验 SHA256，杜绝 TOCTOU。
     apply_appcontainer_readable_acl(&target_dir)?;
 
     let dst_x64 = target_dir.join(DLL_X64_FILENAME);
     let dst_x86 = target_dir.join(DLL_X86_FILENAME);
+    reject_reparse_point(&dst_x64)?;
+    reject_reparse_point(&dst_x86)?;
 
     let _ = remove_or_schedule_reboot_delete(&dst_x64)?;
     let _ = remove_or_schedule_reboot_delete(&dst_x86)?;
@@ -680,15 +715,46 @@ fn execute_elevated_register(source_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_single_dll_hash(
+    manifest: &WindowsImeManifest,
+    filename: &str,
+    path: &Path,
+) -> bool {
+    let Ok(expected) = expected_tsf_sha256(manifest, filename) else {
+        return false;
+    };
+    let Ok(actual) = compute_sha256_direct(path) else {
+        return false;
+    };
+    actual.eq_ignore_ascii_case(&expected)
+}
+
 fn execute_elevated_unregister() -> Result<(), String> {
     let target_dir = install_dir()?;
+    reject_reparse_point(&target_dir)?;
     let dst_x64 = target_dir.join(DLL_X64_FILENAME);
     let dst_x86 = target_dir.join(DLL_X86_FILENAME);
+    reject_reparse_point(&dst_x64)?;
+    reject_reparse_point(&dst_x86)?;
 
-    if dst_x64.is_file() {
+    // 仅在目录锁权且 DLL 通过内置清单 SHA256 校验后才以管理员身份调用 regsvr32 /u，
+    // 防止普通用户预建 ProgramData\SayItIME 植入恶意 DLL 借提权卸载触发本地提权（LPE）。
+    let manifest = load_windows_ime_manifest().ok();
+    if target_dir.is_dir() {
+        let _ = apply_appcontainer_readable_acl(&target_dir);
+    }
+    if dst_x64.is_file()
+        && manifest
+            .as_ref()
+            .is_some_and(|m| verify_single_dll_hash(m, DLL_X64_FILENAME, &dst_x64))
+    {
         let _ = run_regsvr32(&dst_x64, false, true);
     }
-    if dst_x86.is_file() {
+    if dst_x86.is_file()
+        && manifest
+            .as_ref()
+            .is_some_and(|m| verify_single_dll_hash(m, DLL_X86_FILENAME, &dst_x86))
+    {
         let _ = run_regsvr32(&dst_x86, true, true);
     }
 

@@ -387,6 +387,23 @@ pub(crate) fn export_diagnostic_bundle(
     if !destination.is_absolute() {
         return Err("诊断包保存路径必须是绝对路径".into());
     }
+    if !destination
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return Err("诊断包仅支持保存为 .zip 文件".into());
+    }
+    if let Ok(root) = crate::application::data_root::data_root(&app) {
+        let canonical_root = root.canonicalize().unwrap_or(root);
+        let parent_canonical = destination
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .unwrap_or_else(|| destination.clone());
+        if parent_canonical.starts_with(&canonical_root) {
+            return Err("诊断包不能导出到应用内部数据目录".into());
+        }
+    }
     let file = File::create(&destination).map_err(|error| format!("创建诊断包失败：{error}"))?;
     let mut archive = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);

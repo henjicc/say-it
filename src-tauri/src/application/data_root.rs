@@ -660,10 +660,19 @@ fn collect_files_recursive(
         .map_err(|error| format!("读取目录 {} 失败：{error}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|error| format!("遍历目录 {} 失败：{error}", dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("读取目录项类型失败：{error}"))?;
+        if file_type.is_symlink() {
+            return Err(format!(
+                "数据目录包含不允许迁移的符号链接：{}",
+                entry.path().display()
+            ));
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             collect_files_recursive(root, &path, files, total_bytes)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             *total_bytes += file_size(&path)?;
             let relative = path
                 .strip_prefix(root)
@@ -815,16 +824,12 @@ fn write_pointer(default_root: &Path, target: &Path) -> Result<(), String> {
     std::fs::create_dir_all(default_root)
         .map_err(|error| format!("创建默认数据目录失败：{error}"))?;
     let pointer = default_root.join(POINTER_FILE);
-    let temp = pointer.with_extension(format!("json.tmp-{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(&PointerFile {
         root: target.display().to_string(),
     })
     .map_err(|error| error.to_string())?;
-    std::fs::write(&temp, bytes).map_err(|error| format!("写入指针文件失败：{error}"))?;
-    if pointer.exists() {
-        std::fs::remove_file(&pointer).map_err(|error| format!("替换指针文件失败：{error}"))?;
-    }
-    std::fs::rename(&temp, &pointer).map_err(|error| format!("提交指针文件失败：{error}"))
+    crate::providers::credential_vault::write_private_file_atomically(&pointer, &bytes)
+        .map_err(|error| format!("提交指针文件失败：{error}"))
 }
 
 fn remove_pointer(default_root: &Path) -> Result<(), String> {

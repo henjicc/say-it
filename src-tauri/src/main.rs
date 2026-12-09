@@ -348,15 +348,19 @@ fn main() {
 
             #[cfg(windows)]
             {
-                let development_probe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("binaries")
-                    .join("context-probe-x86_64-pc-windows-msvc.exe");
                 let installed_probe = std::env::current_exe()
                     .ok()
                     .and_then(|path| path.parent().map(|parent| parent.join("context-probe.exe")));
-                let probe_path = installed_probe
-                    .filter(|path| path.is_file())
-                    .unwrap_or(development_probe);
+                #[cfg(debug_assertions)]
+                let probe_path = installed_probe.filter(|path| path.is_file()).unwrap_or_else(|| {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("binaries")
+                        .join("context-probe-x86_64-pc-windows-msvc.exe")
+                });
+                #[cfg(not(debug_assertions))]
+                let probe_path = installed_probe.unwrap_or_else(|| {
+                    std::path::PathBuf::from("context-probe.exe")
+                });
                 active_app_context::configure_native_probe_path(probe_path);
             }
             #[cfg(any(windows, target_os = "macos"))]
@@ -809,7 +813,6 @@ fn main() {
             list_audio_devices,
             get_obs_overlay_status,
             get_obs_connection_settings,
-            get_obs_password,
             connect_obs,
             install_obs_overlay,
             uninstall_obs_overlay,

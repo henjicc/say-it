@@ -49,6 +49,29 @@ struct CatalogFile {
     size_bytes: u64,
 }
 
+async fn read_bounded_response(
+    response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    use futures_util::StreamExt;
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("{label}过大"));
+        }
+    }
+    let mut out = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("读取{label}失败：{error}"))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label}过大"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<OfficialModelPack>, String> {
     let response = client
         .get(format!("{REPO_BASE}/catalog.json"))
@@ -56,13 +79,7 @@ async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<OfficialModelPack
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|error| format!("读取官方模型目录失败：{error}"))?;
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("读取官方模型目录失败：{error}"))?;
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return Err("官方模型目录过大".into());
-    }
+    let bytes = read_bounded_response(response, MAX_CATALOG_BYTES, "官方模型目录").await?;
     let catalog: Catalog =
         serde_json::from_slice(&bytes).map_err(|error| format!("官方模型目录格式错误：{error}"))?;
     if catalog.format_version != CATALOG_FORMAT_VERSION {
@@ -175,15 +192,14 @@ pub(crate) async fn install_official_model_pack(
         .into_iter()
         .find(|pack| pack.id == pack_id)
         .ok_or_else(|| format!("官方模型目录里没有 {pack_id}"))?;
-    let bytes = client
+    let response = client
         .get(format!("{REPO_BASE}/{}", pack.manifest.path))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("下载模型包清单失败：{error}"))?
-        .bytes()
-        .await
         .map_err(|error| format!("下载模型包清单失败：{error}"))?;
+    let max_pack_bytes = (pack.manifest.size_bytes as usize).min(MAX_MANIFEST_PACK_BYTES as usize);
+    let bytes = read_bounded_response(response, max_pack_bytes, "模型包清单").await?;
     if bytes.len() as u64 != pack.manifest.size_bytes
         || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&pack.manifest.sha256)
     {
@@ -191,6 +207,25 @@ pub(crate) async fn install_official_model_pack(
     }
     let path = plugin_staging_dir(&app)?.join(format!(".official-{}.sayit", uuid::Uuid::new_v4()));
     std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+    // 安装前先在暂存区用官方公钥集合前置校验类型、ID 与版本，防止第三方已信任密钥或非模型包覆盖安装。
+    let precheck_path = path.clone();
+    let expected_id = pack.id.clone();
+    let expected_version = pack.version.clone();
+    let precheck_app = app.clone();
+    let precheck = tauri::async_runtime::spawn_blocking(move || {
+        crate::providers::plugin_package::verify_official_model_pack_archive(
+            &precheck_app,
+            &precheck_path,
+            &expected_id,
+            &expected_version,
+        )
+    })
+    .await
+    .map_err(|error| format!("校验官方模型包任务失败：{error}"))?;
+    if let Err(error) = precheck {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
     // 清单字节在写入前已核对过官方目录的哈希，没有「预览后再确认」这一步，不传预览时的文件标记。
     let installed = install_provider_plugin(
         app.clone(),

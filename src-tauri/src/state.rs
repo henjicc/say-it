@@ -323,17 +323,24 @@ impl Default for ImeSettings {
 
 impl ImeSettings {
     pub(crate) fn normalized(mut self) -> Self {
+        let is_safe_schema = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
         let trimmed_schema = self.schema_id.trim();
-        self.schema_id = if trimmed_schema.is_empty() {
-            default_ime_schema_id()
-        } else {
+        self.schema_id = if is_safe_schema(trimmed_schema) {
             trimmed_schema.to_string()
+        } else {
+            default_ime_schema_id()
         };
         self.shuangpin_scheme = self
             .shuangpin_scheme
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| is_safe_schema(value))
             .map(ToString::to_string);
         self.page_size = self.page_size.clamp(MIN_IME_PAGE_SIZE, MAX_IME_PAGE_SIZE);
         self

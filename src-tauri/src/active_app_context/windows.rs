@@ -781,7 +781,7 @@ impl ActiveAppContextProvider for WindowsActiveAppContextProvider {
                 context.screenshot_elapsed_ms,
                 context.ocr_elapsed_ms,
                 context.elapsed_ms,
-                context.format_for_prompt(),
+                crate::active_app_context::redact::redact_sensitive_text(&context.format_for_prompt()),
             ),
         );
         context

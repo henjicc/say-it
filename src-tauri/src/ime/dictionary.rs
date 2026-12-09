@@ -377,7 +377,10 @@ pub(crate) fn is_dictionary_extracted(shared_dir: &Path, expected_version: &str)
         .unwrap_or(false)
 }
 
-/// 安全解压雾凇拼音 `.zip` 到 `shared_dir`（阻断路径穿越），并在完成后写入版本标记。
+const MAX_DICT_ZIP_ENTRIES: usize = 4_096;
+const MAX_DICT_ZIP_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 安全解压雾凇拼音 `.zip` 到 `shared_dir`（阻断路径穿越、符号链接与 Zip Bomb），并在完成后写入版本标记。
 pub(crate) fn extract_dictionary_zip(
     zip_path: &Path,
     shared_dir: &Path,
@@ -389,11 +392,18 @@ pub(crate) fn extract_dictionary_zip(
         .map_err(|e| format!("打开词库压缩包 {} 失败：{e}", zip_path.display()))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("解析词库 zip 失败：{e}"))?;
+    if archive.len() > MAX_DICT_ZIP_ENTRIES {
+        return Err(format!("词库包条目数超过上限（{MAX_DICT_ZIP_ENTRIES}）"));
+    }
 
+    let mut extracted_bytes = 0u64;
     for idx in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| format!("读取 zip 条目 #{idx} 失败：{e}"))?;
+        if entry.is_symlink() {
+            return Err(format!("词库包不能包含符号链接：{}", entry.name()));
+        }
         let Some(rel_path) = entry.enclosed_name().map(PathBuf::from) else {
             return Err(format!("词库包包含非法路径条目：{}", entry.name()));
         };
@@ -408,8 +418,15 @@ pub(crate) fn extract_dictionary_zip(
             }
             let mut out = fs::File::create(&dest)
                 .map_err(|e| format!("写出词库文件 {} 失败：{e}", dest.display()))?;
-            io::copy(&mut entry, &mut out)
+            let remaining = MAX_DICT_ZIP_BYTES.saturating_sub(extracted_bytes);
+            let mut limited = entry.take(remaining.saturating_add(1));
+            let written = io::copy(&mut limited, &mut out)
                 .map_err(|e| format!("解压词库文件 {} 失败：{e}", dest.display()))?;
+            extracted_bytes = extracted_bytes.saturating_add(written);
+            if extracted_bytes > MAX_DICT_ZIP_BYTES {
+                let _ = fs::remove_file(&dest);
+                return Err("词库包解压体积超过 512 MiB 上限".into());
+            }
         }
     }
 
@@ -677,8 +694,18 @@ where
         + (if need_dict { dict_file.size } else { 0 });
     let mut completed = 0u64;
 
+    let https_only = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("输入法资源下载重定向次数过多")
+        } else if attempt.url().scheme() != "https" {
+            attempt.error("输入法资源下载拒绝降级到非 HTTPS 地址")
+        } else {
+            attempt.follow()
+        }
+    });
     let client = reqwest::Client::builder()
         .user_agent("SayIt-IME-Downloader")
+        .redirect(https_only)
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .read_timeout(DOWNLOAD_READ_TIMEOUT)
         .timeout(DOWNLOAD_TOTAL_TIMEOUT)
@@ -762,8 +789,18 @@ where
         .map_err(|e| format!("创建共享词库目录失败：{e}"))?;
     let dest = dirs.shared_dir.join(&gram_file.filename);
 
+    let https_only = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("离线语法模型下载重定向次数过多")
+        } else if attempt.url().scheme() != "https" {
+            attempt.error("离线语法模型下载拒绝降级到非 HTTPS 地址")
+        } else {
+            attempt.follow()
+        }
+    });
     let client = reqwest::Client::builder()
         .user_agent("SayIt-IME-Downloader")
+        .redirect(https_only)
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .read_timeout(Duration::from_secs(90))
         .timeout(Duration::from_secs(900))

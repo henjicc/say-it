@@ -778,7 +778,47 @@ fn ensure_login_window(
         }
         return Ok(window);
     }
+    fn registrable_domain(host: &str) -> Option<String> {
+        const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "co.uk", "org.uk",
+            "ac.uk", "co.jp", "ne.jp", "or.jp", "com.au", "com.hk", "com.tw", "com.sg",
+            "co.kr", "com.br",
+        ];
+        let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let last_two = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if MULTI_PART_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+            if parts.len() >= 3 {
+                Some(format!("{}.{}", parts[parts.len() - 3], last_two))
+            } else {
+                None
+            }
+        } else {
+            Some(last_two)
+        }
+    }
+
     let url = url::Url::parse(&browser.login_url).map_err(|error| error.to_string())?;
+    let mut allowed_hosts: Vec<String> = Vec::new();
+    if let Some(host) = url.host_str() {
+        allowed_hosts.push(host.to_ascii_lowercase());
+    }
+    for allowed_url in &browser.allowed_urls {
+        if let Ok(parsed) = url::Url::parse(allowed_url) {
+            if let Some(host) = parsed.host_str() {
+                allowed_hosts.push(host.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(capture) = browser.captured_url_cookie.as_ref() {
+        let host = capture.url.host.trim().to_ascii_lowercase();
+        if !host.is_empty() {
+            allowed_hosts.push(host);
+        }
+    }
+    crate::providers::plugin::validate_id("插件", plugin_id)?;
     let data_dir = crate::application::data_root::data_root(app)?
         .join("plugin-webviews")
         .join(plugin_id);
@@ -789,7 +829,30 @@ fn ensure_login_window(
         .focused(visible)
         .visible(visible)
         .decorations(true)
-        .data_directory(data_dir);
+        .data_directory(data_dir)
+        .on_navigation(move |target| {
+            let scheme = target.scheme();
+            if scheme == "about" {
+                return target.as_str() == "about:blank";
+            }
+            if scheme != "https" {
+                return false;
+            }
+            let Some(host) = target.host_str() else {
+                return false;
+            };
+            let host = host.to_ascii_lowercase();
+            allowed_hosts.iter().any(|allowed| {
+                if host == *allowed {
+                    return true;
+                }
+                // 允许同主域下的根域与 OAuth/SSO 子域（如 login.example.com <-> example.com / auth.example.com）。
+                let Some(root) = registrable_domain(allowed) else {
+                    return false;
+                };
+                host == root || host.ends_with(&format!(".{root}"))
+            })
+        });
     #[cfg(windows)]
     {
         builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
@@ -808,6 +871,7 @@ fn reset_login_webview_profile(
     provider_id: &str,
     plugin_id: &str,
 ) -> Result<(), String> {
+    crate::providers::plugin::validate_id("插件", plugin_id)?;
     if let Some(window) = app.get_webview_window(&login_window_label(provider_id)) {
         window.close().map_err(|error| error.to_string())?;
     }

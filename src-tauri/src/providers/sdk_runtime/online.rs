@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use crate::cancellation::CancellationFlag;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +16,8 @@ use crate::providers::plugin::PluginRuntimeSpec;
 use crate::providers::plugin_runtime::JsProviderRuntime;
 use crate::providers::ProviderProfile;
 
-const BUILTIN_SOURCE: &str = include_str!("../../../../sdk-runtime/builtin-online-entry.js");
+pub(crate) const BUILTIN_SOURCE: &str = include_str!("../../../../sdk-runtime/builtin-online-entry.js");
+pub(crate) const BUILTIN_ENTRYPOINT: &str = "builtin://connector/index.js";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
 const FILE_ASR_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const HOST_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
@@ -930,15 +931,14 @@ fn sdk_asr_to_legacy(
 }
 
 fn runtime_spec(scope: &BuiltinSdkScope) -> Result<PluginRuntimeSpec, String> {
-    let root = builtin_root()?;
     Ok(PluginRuntimeSpec {
         plugin_id: format!("builtin-sdk-{}", scope.provider_id()),
         source_namespace: "@henjicc/ai-sdk".into(),
         capabilities: vec![],
         secret_fields: vec![scope.credential_field.clone()],
         credentials: None,
-        root: root.clone(),
-        entrypoint: root.join("connector/index.js"),
+        root: PathBuf::from("builtin://sdk-runtime"),
+        entrypoint: PathBuf::from(BUILTIN_ENTRYPOINT),
         permissions: if scope.local_network {
             vec!["network".into(), "localNetwork".into()]
         } else {
@@ -946,26 +946,9 @@ fn runtime_spec(scope: &BuiltinSdkScope) -> Result<PluginRuntimeSpec, String> {
         },
         allowed_hosts: scope.allowed_hosts(),
         browser_session: None,
-        data_dir: root.join("data").join(scope.provider_id()),
+        data_dir: PathBuf::new(),
         trust: "builtin".into(),
     })
-}
-
-fn builtin_root() -> Result<PathBuf, String> {
-    static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    if let Some(root) = ROOT.get() {
-        return Ok(root.clone());
-    }
-    let root = std::env::temp_dir().join("say-it-sdk-runtime-0.22.0");
-    let connector = root.join("connector/index.js");
-    std::fs::create_dir_all(connector.parent().unwrap_or(Path::new(".")))
-        .map_err(|error| error.to_string())?;
-    let current = std::fs::read_to_string(&connector).unwrap_or_default();
-    if current != BUILTIN_SOURCE {
-        std::fs::write(&connector, BUILTIN_SOURCE).map_err(|error| error.to_string())?;
-    }
-    let _ = ROOT.set(root.clone());
-    Ok(root)
 }
 
 #[cfg(test)]

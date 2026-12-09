@@ -94,6 +94,7 @@ interface TraceStats {
 interface TraceStatus {
   tracesDir: string;
   apiUrl: string;
+  apiToken?: string;
 }
 
 const VARIANT_LABELS: Record<string, string> = {
@@ -317,6 +318,9 @@ function CollectPanel() {
         <Group title="数据位置">
           <Row label="记录目录"><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.tracesDir}</span></Row>
           <Row label="本地接口"><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.apiUrl}</span></Row>
+          {status.apiToken && (
+            <Row label="接口令牌（Bearer）"><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.apiToken}</span></Row>
+          )}
         </Group>
       )}
     </InspectorBody>

@@ -31,8 +31,48 @@ pub(crate) struct LocalFileInfo {
     pub(crate) size: u64,
 }
 
+const ALLOWED_TEXT_FILE_EXTENSIONS: &[&str] = &[
+    "txt", "md", "srt", "vtt", "lrc", "ass", "ssa", "json", "csv", "tsv",
+];
+
+const ALLOWED_MEDIA_ASSET_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "amr", "mp4", "mkv", "mov", "avi",
+    "webm", "mpeg", "ts", "m4v", "wmv", "flv", "3gp",
+];
+
+fn has_allowed_extension(path: &Path, allowed: &[&str]) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| allowed.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)))
+}
+
+fn is_restricted_app_data_path(app: &tauri::AppHandle, path: &Path) -> bool {
+    let Ok(root) = crate::application::data_root::data_root(app) else {
+        return false;
+    };
+    let canonical_root = root.canonicalize().unwrap_or(root);
+    let candidate = path.canonicalize().unwrap_or_else(|_| {
+        path.parent()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.join(path.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| path.to_path_buf())
+    });
+    if !candidate.starts_with(&canonical_root) {
+        return false;
+    }
+    // 放行用户会议录音与字幕工作目录（meetings/）以及音频实验目录（audio-lab/），其余内部配置与凭据一律阻断。
+    let allowed_subdirs = [
+        canonical_root.join("meetings"),
+        canonical_root.join("audio-lab"),
+    ];
+    !allowed_subdirs.iter().any(|dir| candidate.starts_with(dir))
+}
+
 #[tauri::command]
-pub(crate) async fn get_local_file_info(file_path: String) -> Result<LocalFileInfo, String> {
+pub(crate) async fn get_local_file_info(
+    app: tauri::AppHandle,
+    file_path: String,
+) -> Result<LocalFileInfo, String> {
     if file_path.trim().is_empty() {
         return Err("文件路径不能为空".to_string());
     }
@@ -42,6 +82,14 @@ pub(crate) async fn get_local_file_info(file_path: String) -> Result<LocalFileIn
         .map_err(|err| format!("读取文件信息失败：{err}"))?;
     if !metadata.is_file() {
         return Err("请选择一个本地文件".to_string());
+    }
+    // 仅对用户主动选定的本地音视频文件动态放行 asset:// 读取权限，替代全局通配符。
+    if has_allowed_extension(path, ALLOWED_MEDIA_ASSET_EXTENSIONS)
+        && !is_restricted_app_data_path(&app, path)
+    {
+        if let Ok(canonical) = path.canonicalize() {
+            let _ = app.asset_protocol_scope().allow_file(&canonical);
+        }
     }
     let name = path
         .file_name()
@@ -57,11 +105,20 @@ pub(crate) async fn get_local_file_info(file_path: String) -> Result<LocalFileIn
 }
 
 #[tauri::command]
-pub(crate) async fn read_text_file(path: String) -> Result<String, String> {
+pub(crate) async fn read_text_file(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<String, String> {
     if path.trim().is_empty() {
         return Err("文件路径不能为空".to_string());
     }
     let path = Path::new(&path);
+    if !has_allowed_extension(path, ALLOWED_TEXT_FILE_EXTENSIONS) {
+        return Err("仅支持读取常见文本或字幕格式文件（txt/md/srt/vtt/lrc/ass/json/csv）".to_string());
+    }
+    if is_restricted_app_data_path(&app, path) {
+        return Err("不允许读取应用内部数据目录中的敏感文件".to_string());
+    }
     let metadata = tokio::fs::metadata(path)
         .await
         .map_err(|err| format!("读取文稿文件失败：{err}"))?;
@@ -80,7 +137,11 @@ pub(crate) async fn read_text_file(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn save_text_file(path: String, content: String) -> Result<(), String> {
+pub(crate) async fn save_text_file(
+    app: tauri::AppHandle,
+    path: String,
+    content: String,
+) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("保存路径不能为空".to_string());
     }
@@ -88,14 +149,24 @@ pub(crate) async fn save_text_file(path: String, content: String) -> Result<(), 
     if path.is_dir() {
         return Err("保存路径不能是文件夹".to_string());
     }
+    if !has_allowed_extension(path, ALLOWED_TEXT_FILE_EXTENSIONS) {
+        return Err("仅支持保存为常见文本或字幕格式（txt/md/srt/vtt/lrc/ass/json/csv）".to_string());
+    }
+    if is_restricted_app_data_path(&app, path) {
+        return Err("不允许覆写应用内部数据目录中的文件".to_string());
+    }
     tokio::fs::write(path, content)
         .await
         .map_err(|err| format!("写入文件失败：{err}"))
 }
 
 #[tauri::command]
-pub(crate) async fn save_subtitle_srt(path: String, cues: Vec<SubtitleCue>) -> Result<(), String> {
-    save_text_file(path, to_srt(cues)).await
+pub(crate) async fn save_subtitle_srt(
+    app: tauri::AppHandle,
+    path: String,
+    cues: Vec<SubtitleCue>,
+) -> Result<(), String> {
+    save_text_file(app, path, to_srt(cues)).await
 }
 
 const MAX_WAVEFORM_CACHE_ENTRIES: usize = 16;
@@ -152,14 +223,16 @@ pub(crate) async fn extract_audio_waveform(
 }
 
 #[tauri::command]
-pub(crate) fn align_transcript(
+pub(crate) async fn align_transcript(
     words: Vec<AlignWord>,
     script_lines: Vec<String>,
 ) -> Result<AlignOutput, String> {
     if script_lines.iter().all(|line| line.trim().is_empty()) {
         return Err("请先输入文稿内容".to_string());
     }
-    align_script(&words, &script_lines)
+    tauri::async_runtime::spawn_blocking(move || align_script(&words, &script_lines))
+        .await
+        .map_err(|error| format!("文稿对齐任务失败：{error}"))?
 }
 
 #[tauri::command]
@@ -325,17 +398,28 @@ async fn run_transcription_job(
 ) -> Result<(), String> {
     let model = params.model_id();
     let cache = if reuse_cached {
-        let key = crate::application::transcription_cache::key(
-            &file_path,
-            &params,
-            provider.customization(),
-            &provider.implementation_revision(),
-        )?;
         let dir = crate::application::data_root::data_subdir(
             &app,
             crate::application::transcription_cache::DIR,
         )?;
-        if let Some(result) = crate::application::transcription_cache::load(&dir, &key) {
+        let cache_file_path = file_path.clone();
+        let cache_params = params.clone();
+        let cache_custom = provider.customization().clone();
+        let cache_rev = provider.implementation_revision();
+        let cache_dir = dir.clone();
+        let (key, cached_result) = tauri::async_runtime::spawn_blocking(move || {
+            let key = crate::application::transcription_cache::key(
+                &cache_file_path,
+                &cache_params,
+                &cache_custom,
+                &cache_rev,
+            )?;
+            let loaded = crate::application::transcription_cache::load(&cache_dir, &key);
+            Ok::<_, String>((key, loaded))
+        })
+        .await
+        .map_err(|error| format!("读取转写缓存任务失败：{error}"))??;
+        if let Some(result) = cached_result {
             emit_transcription_event(
                 &app,
                 &job_id,

@@ -578,6 +578,32 @@ fn write_sanitized_state_pair(file: &Path, bytes: &[u8]) -> Result<(), StateMigr
     })
 }
 
+pub(crate) fn obs_password_credential_key() -> CredentialKey {
+    CredentialKey::provider("obs-websocket", "password").expect("valid obs credential key")
+}
+
+fn migrate_obs_plaintext_password(
+    file: &Path,
+    data: &mut PersistedData,
+    store: &dyn CredentialStore,
+) -> Result<(), String> {
+    if data.obs_overlay.obs_password.is_empty() {
+        return Ok(());
+    }
+    let key = obs_password_credential_key();
+    if store.get(&key)?.is_none() {
+        store.set(&key, &data.obs_overlay.obs_password)?;
+    }
+    data.obs_overlay.obs_password.clear();
+    let bytes = serde_json::to_vec_pretty(data).map_err(|error| error.to_string())?;
+    let backup = file.with_extension("json.bak");
+    write_private_file_atomically(&backup, &bytes)
+        .map_err(|error| format!("重写脱敏 OBS 备份配置失败：{error}"))?;
+    write_private_file_atomically(file, &bytes)
+        .map_err(|error| format!("重写脱敏 OBS 主配置失败：{error}"))?;
+    Ok(())
+}
+
 fn migrate_credentials_and_ids(
     file: &Path,
     data: &mut PersistedData,
@@ -586,6 +612,7 @@ fn migrate_credentials_and_ids(
     let _migration_lock = lock_credential_migration(file)?;
     if data.schema_version >= CREDENTIAL_MIGRATION_SCHEMA_VERSION {
         ensure_no_plaintext_credentials(&data.providers)?;
+        migrate_obs_plaintext_password(file, data, store)?;
         let backup = file.with_extension("json.bak");
         let backup_requires_repair = fs::read_to_string(&backup)
             .ok()
@@ -593,6 +620,7 @@ fn migrate_credentials_and_ids(
             .is_none_or(|backup_data| {
                 backup_data.schema_version < CREDENTIAL_MIGRATION_SCHEMA_VERSION
                     || ensure_no_plaintext_credentials(&backup_data.providers).is_err()
+                    || !backup_data.obs_overlay.obs_password.is_empty()
             });
         if backup_requires_repair {
             let bytes = serde_json::to_vec_pretty(data).map_err(|error| error.to_string())?;
@@ -602,7 +630,13 @@ fn migrate_credentials_and_ids(
         return Ok(());
     }
     let original_data = data.clone();
-    let credentials = collect_plaintext_credentials(&data.providers)?;
+    let mut credentials = collect_plaintext_credentials(&data.providers)?;
+    if !data.obs_overlay.obs_password.is_empty() {
+        credentials.push((
+            obs_password_credential_key(),
+            data.obs_overlay.obs_password.clone(),
+        ));
+    }
     let secrets = credentials
         .iter()
         .map(|(_, value)| value.clone())
@@ -625,6 +659,7 @@ fn migrate_credentials_and_ids(
         migrate_provider_ids(&mut data.providers);
         migrate_app_provider_ids(&mut data.app_settings);
         strip_plaintext_credentials(&mut data.providers);
+        data.obs_overlay.obs_password.clear();
         data.schema_version = CREDENTIAL_MIGRATION_SCHEMA_VERSION;
         ensure_no_plaintext_credentials(&data.providers)?;
         serde_json::to_vec_pretty(data).map_err(|error| error.to_string())

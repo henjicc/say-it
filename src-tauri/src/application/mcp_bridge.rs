@@ -54,13 +54,26 @@ fn resolve_mcp_binary() -> (PathBuf, bool) {
             }
         }
     }
-    let dev_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("debug")
-        .join(&bin_name);
-    let ready = dev_bin.is_file();
-    (dev_bin, ready)
+    #[cfg(debug_assertions)]
+    {
+        let dev_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug")
+            .join(&bin_name);
+        let ready = dev_bin.is_file();
+        return (dev_bin, ready);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        (PathBuf::from(bin_name), false)
+    }
 }
+
+const MAX_PROPOSAL_FILE_BYTES: u64 = 64 * 1024;
+const MAX_PROPOSAL_HOTWORDS: usize = 50;
+const MAX_PROPOSAL_RULES: usize = 50;
+const MAX_PROPOSAL_CONTEXT_CHARS: usize = 2000;
+const MAX_PROPOSAL_SUMMARY_CHARS: usize = 500;
 
 fn read_config(data_dir: &Path) -> McpConfig {
     std::fs::read_to_string(data_dir.join(MCP_CONFIG_FILE))
@@ -70,8 +83,37 @@ fn read_config(data_dir: &Path) -> McpConfig {
 }
 
 fn read_proposal(data_dir: &Path) -> Option<PersonaProposal> {
-    let text = std::fs::read_to_string(data_dir.join(PROPOSAL_FILE)).ok()?;
-    serde_json::from_str::<PersonaProposal>(&text).ok()
+    let path = data_dir.join(PROPOSAL_FILE);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PROPOSAL_FILE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut proposal = serde_json::from_str::<PersonaProposal>(&text).ok()?;
+    proposal.summary = proposal
+        .summary
+        .trim()
+        .chars()
+        .take(MAX_PROPOSAL_SUMMARY_CHARS)
+        .collect();
+    proposal.add_hotwords.truncate(MAX_PROPOSAL_HOTWORDS);
+    proposal
+        .add_hotwords
+        .retain(|word| !word.trim().is_empty() && word.chars().count() <= 64);
+    proposal.add_replace_rules.truncate(MAX_PROPOSAL_RULES);
+    proposal.add_replace_rules.retain(|rule| {
+        !rule.find.trim().is_empty()
+            && rule.find.chars().count() <= 128
+            && rule.replacement.chars().count() <= 128
+    });
+    if let Some(template) = proposal.context_template.as_mut() {
+        *template = template
+            .trim()
+            .chars()
+            .take(MAX_PROPOSAL_CONTEXT_CHARS)
+            .collect();
+    }
+    Some(proposal)
 }
 
 fn build_status(data_dir: &Path) -> McpStatus {
@@ -109,9 +151,12 @@ pub(crate) fn get_mcp_status(app: tauri::AppHandle) -> Result<McpStatus, String>
 pub(crate) fn set_mcp_enabled(app: tauri::AppHandle, enabled: bool) -> Result<McpStatus, String> {
     let data_dir = crate::application::data_root::data_root(&app)?;
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
-    let payload = serde_json::to_string_pretty(&McpConfig { enabled }).map_err(|e| e.to_string())?;
-    std::fs::write(data_dir.join(MCP_CONFIG_FILE), payload)
-        .map_err(|e| format!("保存 MCP 配置失败：{e}"))?;
+    let payload = serde_json::to_vec_pretty(&McpConfig { enabled }).map_err(|e| e.to_string())?;
+    crate::providers::credential_vault::write_private_file_atomically(
+        &data_dir.join(MCP_CONFIG_FILE),
+        &payload,
+    )
+    .map_err(|e| format!("保存 MCP 配置失败：{e}"))?;
     Ok(build_status(&data_dir))
 }
 

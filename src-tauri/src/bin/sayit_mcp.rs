@@ -220,7 +220,8 @@ fn run_get_recent_dictations(data_dir: &Path, args: &Value) -> Result<Value, Str
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let cutoff_ms = (now_secs().saturating_sub((days as u64) * 86_400)) * 1000;
+    // history_entries.created_at 存 Unix 秒，截止时间按秒比较。
+    let cutoff_secs = now_secs().saturating_sub((days as u64) * 86_400);
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -241,7 +242,7 @@ fn run_get_recent_dictations(data_dir: &Path, args: &Value) -> Result<Value, Str
         .map_err(|e| format!("查询听写历史失败：{e}"))?;
 
     let rows = stmt
-        .query_map([cutoff_ms as i64], |row| {
+        .query_map([cutoff_secs as i64], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -275,9 +276,9 @@ fn run_get_recent_dictations(data_dir: &Path, args: &Value) -> Result<Value, Str
             entries.push(json!({
                 "createdAt": created_at,
                 "appName": app_name,
-                "sourceText": source_text,
-                "outputText": output_text,
-                "finalText": final_text,
+                "sourceText": redact_mcp_text(&source_text),
+                "outputText": redact_mcp_text(&output_text),
+                "finalText": final_text.as_deref().map(redact_mcp_text),
                 "corrected": corrected,
                 "smartProcessingApplied": smart_applied != 0,
             }));
@@ -430,10 +431,17 @@ fn run_propose_persona_update(data_dir: &Path, args: &Value) -> Result<Value, St
 
     std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
     let target = data_dir.join(PROPOSAL_FILE);
-    let tmp = data_dir.join(format!("{PROPOSAL_FILE}.tmp"));
+    let tmp = data_dir.join(format!(
+        "{PROPOSAL_FILE}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let payload = serde_json::to_string_pretty(&proposal).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, payload).map_err(|e| format!("写入提案失败：{e}"))?;
-    std::fs::rename(&tmp, &target).map_err(|e| format!("保存提案失败：{e}"))?;
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("保存提案失败：{err}"));
+    }
 
     Ok(json!({
         "ok": true,
@@ -522,13 +530,137 @@ fn parse_data_dir_arg() -> Option<PathBuf> {
     None
 }
 
+/// 外发给外部 AI 客户端前的基础敏感信息脱敏（API Key / Bearer / PEM 私钥）。
+fn redact_mcp_text(text: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-proj-", 16),
+        ("sk-ant-", 16),
+        ("sk-", 16),
+        ("github_pat_", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("ghu_", 20),
+        ("ghs_", 20),
+        ("ghr_", 20),
+        ("AIza", 20),
+        ("AKIA", 16),
+        ("ASIA", 16),
+        ("LTAI", 16),
+    ];
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut plain = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            let ch = text[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        let mut matched: Option<(usize, &str)> = None;
+        if bytes[i..].starts_with(b"-----BEGIN ") && text[i..].contains("PRIVATE KEY-----") {
+            let end = text[i..]
+                .find("-----END ")
+                .and_then(|pos| {
+                    text[i + pos + 9..]
+                        .find("-----")
+                        .map(|tail| i + pos + 9 + tail + 5)
+                })
+                .unwrap_or(bytes.len());
+            matched = Some((end, "[已脱敏私钥]"));
+        } else if (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && i + 7 <= bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"Bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+        {
+            let mut j = i + 6;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || matches!(bytes[j], b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
+            {
+                j += 1;
+            }
+            if j - start >= 20 {
+                matched = Some((j, "Bearer [已脱敏密钥]"));
+            }
+        } else if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
+            for &(prefix, min_tail) in PREFIXES {
+                if bytes[i..].starts_with(prefix.as_bytes()) {
+                    let mut j = i + prefix.len();
+                    while j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+                    {
+                        j += 1;
+                    }
+                    if j - (i + prefix.len()) >= min_tail {
+                        matched = Some((j, "[已脱敏密钥]"));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((end, replacement)) = matched {
+            out.push_str(&text[plain..i]);
+            out.push_str(replacement);
+            i = end;
+            plain = end;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[plain..]);
+    out
+}
+
 fn main() {
+    use std::io::Read;
+    const MAX_MCP_LINE_BYTES: usize = 256 * 1024;
     let data_dir = resolve_data_dir(parse_data_dir_arg());
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout().lock();
+    let mut buf = Vec::new();
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    loop {
+        buf.clear();
+        let mut limited = reader.by_ref().take((MAX_MCP_LINE_BYTES + 1) as u64);
+        let Ok(read) = limited.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        if buf.len() > MAX_MCP_LINE_BYTES {
+            if !buf.ends_with(b"\n") {
+                let mut discard = Vec::with_capacity(4096);
+                loop {
+                    discard.clear();
+                    let n = reader
+                        .by_ref()
+                        .take(4096)
+                        .read_until(b'\n', &mut discard)
+                        .unwrap_or(0);
+                    if n == 0 || discard.ends_with(b"\n") {
+                        break;
+                    }
+                }
+            }
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Request exceeds 256 KiB limit" }
+            });
+            let _ = writeln!(stdout, "{err_resp}");
+            let _ = stdout.flush();
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -626,6 +758,49 @@ mod tests {
         assert_eq!(saved.context_template.as_deref(), Some("桌面语音软件开发者"));
         assert_eq!(saved.add_replace_rules.len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_reads_unix_seconds_history_and_redacts_secrets() {
+        let dir = temp_dir("history-secs");
+        std::fs::write(dir.join(MCP_CONFIG_FILE), r#"{"enabled":true}"#).unwrap();
+        let conn = Connection::open(dir.join(HISTORY_DB_FILE)).unwrap();
+        conn.execute(
+            "CREATE TABLE history_entries (
+                created_at INTEGER NOT NULL,
+                app_name TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                output_text TEXT NOT NULL,
+                final_text TEXT,
+                smart_processing_applied INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                task_kind TEXT NOT NULL
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO history_entries VALUES (?1, 'Notes', 'key sk-1234567890abcdefghij', 'out Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9', NULL, 0, 'succeeded', 'dictation')",
+            [now_secs() as i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let resp = handle_request(
+            &dir,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "get_recent_dictations", "arguments": { "days": 7 } }
+            }),
+        )
+        .unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("[已脱敏密钥]"), "{text}");
+        assert!(!text.contains("sk-1234567890"), "{text}");
+        assert!(!text.contains("eyJhbGciOiJI"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

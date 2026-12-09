@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window",
+  "description": "File dialog capability scoped to the main window",
+  "windows": ["main"],
+  "permissions": [
+    "dialog:default"
+  ]
+}

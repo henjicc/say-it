@@ -308,6 +308,10 @@ fn ensure_private_directory(path: &Path) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("收紧本地凭据目录权限失败：{error}"))?;
     }
+    #[cfg(windows)]
+    {
+        apply_windows_private_acl(path, true)?;
+    }
     Ok(())
 }
 
@@ -338,9 +342,127 @@ fn set_private_file_permissions(path: &Path) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|error| format!("收紧文件权限失败：{error}"))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        apply_windows_private_acl(path, false)?;
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
     Ok(())
+}
+
+/// 在 Windows 上为凭据目录及敏感文件配置受保护 NTFS DACL：关闭继承，仅允许当前用户与 SYSTEM 访问。
+#[cfg(windows)]
+fn apply_windows_private_acl(path: &Path, is_dir: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL,
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn current_user_sid() -> Result<&'static str, String> {
+        static CACHED_SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        if let Some(sid) = CACHED_SID.get() {
+            return Ok(sid.as_str());
+        }
+        let sid = unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+                .map_err(|e| format!("读取进程令牌失败：{e}"))?;
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return Err("获取当前用户令牌大小失败".into());
+            }
+            // 使用 u64 缓冲区保证满足 TOKEN_USER（含 PSID 指针）的 8 字节对齐要求。
+            let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                needed,
+                &mut needed,
+            );
+            let _ = CloseHandle(token);
+            ok.map_err(|e| format!("获取当前用户 SID 失败：{e}"))?;
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_pwstr = PWSTR::null();
+            ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr)
+                .map_err(|e| format!("转换当前用户 SID 失败：{e}"))?;
+            let sid = sid_pwstr
+                .to_string()
+                .map_err(|e| format!("解码当前用户 SID 失败：{e}"));
+            let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut c_void));
+            sid?
+        };
+        let _ = CACHED_SID.set(sid);
+        Ok(CACHED_SID
+            .get()
+            .expect("cached current user sid")
+            .as_str())
+    }
+
+    let user_sid = current_user_sid()?;
+    let sddl = if is_dir {
+        format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user_sid})")
+    } else {
+        format!("D:P(A;;FA;;;SY)(A;;FA;;;{user_sid})")
+    };
+    let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide_sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("解析凭据目录安全描述符失败：{e}"))?;
+        let mut dacl_present = false.into();
+        let mut dacl_defaulted = false.into();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let dacl_ok = GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted);
+        let apply_result = if let Err(e) = dacl_ok {
+            Err(format!("提取凭据目录 DACL 失败：{e}"))
+        } else {
+            let err = SetNamedSecurityInfoW(
+                PWSTR(wide_path.as_mut_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl as *const ACL),
+                None,
+            );
+            // FAT32 / exFAT 等非 NTFS 卷不支持 DACL（ERROR_INVALID_FUNCTION=1 / ERROR_NOT_SUPPORTED=50），
+            // 放行并记录警告，避免用户将数据目录迁至外置盘后无法保存配置。
+            if err.0 == 0 || err.0 == 1 || err.0 == 50 {
+                Ok(())
+            } else {
+                Err(format!("设置凭据路径 NTFS 权限失败：Win32 错误码 {}", err.0))
+            }
+        };
+        if !sd.0.is_null() {
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+        apply_result
+    }
 }
 
 fn backup_path(path: &Path) -> PathBuf {

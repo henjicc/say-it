@@ -309,6 +309,18 @@ impl Engine {
     }
 
     pub(crate) fn load(request: &LoadRequest) -> Result<Self, String> {
+        if !(128..=131_072).contains(&request.context_tokens) {
+            return Err(format!(
+                "context_tokens 超出允许范围（128..=131072）：{}",
+                request.context_tokens
+            ));
+        }
+        if request.draft_tokens >= request.context_tokens {
+            return Err(format!(
+                "draft_tokens ({}) 必须小于 context_tokens ({})",
+                request.draft_tokens, request.context_tokens
+            ));
+        }
         let path = CString::new(request.model.as_str()).map_err(|_| "模型路径含空字符")?;
         unsafe {
             sys::llama_log_set(Some(log_warnings), std::ptr::null_mut());
@@ -349,13 +361,20 @@ impl Engine {
                 return Err("创建推理上下文失败".into());
             }
             let vocab = sys::llama_model_get_vocab(model);
+            let raw_vocab_size = sys::llama_vocab_n_tokens(vocab);
+            if raw_vocab_size <= 0 {
+                sys::llama_free(context);
+                sys::llama_sampler_free(sampler);
+                sys::llama_model_free(model);
+                return Err("模型词表大小无效".into());
+            }
             let mut engine = Self {
                 model,
                 context,
                 vocab,
                 sampler,
                 sampler_attached: true,
-                vocab_size: sys::llama_vocab_n_tokens(vocab) as usize,
+                vocab_size: raw_vocab_size as usize,
                 batch: sys::llama_batch_init(request.context_tokens as i32, 0, 1),
                 context_tokens: request.context_tokens as usize,
                 draft_tokens: request.draft_tokens as usize,
@@ -377,11 +396,14 @@ impl Engine {
 
     fn warm_up(&mut self) -> Result<(), String> {
         let filler = self.tokenize("。");
+        let Some(&filler_token) = filler.first() else {
+            return Err("模型预热分词结果为空".into());
+        };
         // 后端第一次遇到某个输出位置数要花几百毫秒做准备，生成阶段只用这几种，加载时各跑一遍。
         let mut sizes = vec![1, 1 + self.short_draft(), 1 + self.draft_tokens];
         sizes.dedup();
         for size in sizes {
-            self.decode(&vec![filler[0]; size], 0, true)?;
+            self.decode(&vec![filler_token; size], 0, true)?;
             unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
         }
         Ok(())
@@ -432,6 +454,19 @@ impl Engine {
 
     /// 把 `tokens` 接在工作序列的 `position` 之后算一遍；`all_logits` 为假时只取最后一个位置的输出。
     fn decode(&mut self, tokens: &[i32], position: usize, all_logits: bool) -> Result<(), String> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() > self.context_tokens
+            || position.saturating_add(tokens.len()) > self.context_tokens
+        {
+            return Err(format!(
+                "decode 批量长度越界（len={}, pos={}, ctx={}）",
+                tokens.len(),
+                position,
+                self.context_tokens
+            ));
+        }
         unsafe {
             for (index, token) in tokens.iter().enumerate() {
                 *self.batch.token.add(index) = *token;
@@ -449,25 +484,27 @@ impl Engine {
     }
 
     /// 上一次前向里第 `index` 个位置给出的下一个 token；-1 表示最后一个位置。
-    fn argmax(&self, index: i32) -> i32 {
+    fn argmax(&self, index: i32) -> Result<i32, String> {
         let sampled = unsafe { sys::llama_get_sampled_token_ith(self.context, index) };
         if sampled >= 0 {
-            return sampled;
+            return Ok(sampled);
+        }
+        if self.vocab_size == 0 {
+            return Err("模型词表为空".into());
         }
         // 后端不支持在显卡上采样时退回读取整张词表的分数。
-        let logits = unsafe {
-            std::slice::from_raw_parts(
-                sys::llama_get_logits_ith(self.context, index),
-                self.vocab_size,
-            )
-        };
+        let ptr = unsafe { sys::llama_get_logits_ith(self.context, index) };
+        if ptr.is_null() {
+            return Err(format!("推理输出 logits 指针为空（index={index}）"));
+        }
+        let logits = unsafe { std::slice::from_raw_parts(ptr, self.vocab_size) };
         let mut best = 0;
         for (token, value) in logits.iter().enumerate() {
             if *value > logits[best] {
                 best = token;
             }
         }
-        best as i32
+        Ok(best as i32)
     }
 
     /// 懒解绑 GPU backend sampler：仅在当前处于绑定态时解绑并释放旧 sampler（`is_init == true` 不可复用）。
@@ -872,7 +909,12 @@ impl Engine {
         self.ensure_backend_sampler();
         let head_and_body = format!("{}{}", request.head, request.body);
         let prompt = self.tokenize(&format!("{head_and_body}{}", request.tail));
-        if prompt.len() + request.max_tokens + self.draft_tokens + 1 > self.context_tokens {
+        let required = prompt
+            .len()
+            .saturating_add(request.max_tokens)
+            .saturating_add(self.draft_tokens)
+            .saturating_add(1);
+        if required > self.context_tokens {
             return Err("文本太长，超出本地模型的处理上限".into());
         }
         let head_end =
@@ -920,7 +962,7 @@ impl Engine {
         let mut output: Vec<i32> = Vec::new();
         let mut output_bytes: Vec<u8> = Vec::new();
         // 检查点都留了余量，提示词的最后几个 token 每次都会重新计算，这里一定有输出可读。
-        let mut next = self.argmax(-1);
+        let mut next = self.argmax(-1)?;
         let mut step: Vec<i32> = Vec::with_capacity(self.draft_tokens + 1);
         // 上一次前向用的是上一版结果的草稿，并且全中。
         let mut previous_streak = false;
@@ -969,14 +1011,14 @@ impl Engine {
             outcome.forward_passes += 1;
 
             let mut accepted = 0;
-            next = self.argmax(0);
+            next = self.argmax(0)?;
             while accepted < draft.len() && draft[accepted] == next {
                 output.push(next);
                 if has_stop {
                     self.append_piece(next, &mut output_bytes);
                 }
                 accepted += 1;
-                next = self.argmax(accepted as i32);
+                next = self.argmax(accepted as i32)?;
             }
             if has_stop
                 && trim_at_stop_sequence(&String::from_utf8_lossy(&output_bytes), &request.stop)

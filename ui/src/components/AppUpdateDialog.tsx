@@ -233,6 +233,8 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
             <div className="select-text text-[13px] leading-relaxed text-[var(--color-fg-muted)]">
               <Markdown
                 remarkPlugins={[remarkGfm]}
+                disallowedElements={["img", "iframe", "script", "object", "embed", "form", "input"]}
+                urlTransform={(url) => (/^https?:\/\//i.test(String(url ?? "").trim()) ? String(url).trim() : "")}
                 components={{
                   h2: ({ children }) => <h4 className="mb-2 mt-4 first:mt-0 text-[13.5px] font-semibold text-[var(--color-fg)]">{children}</h4>,
                   h3: ({ children }) => <h5 className="mb-1.5 mt-3.5 first:mt-0 text-[13px] font-semibold text-[var(--color-fg)]">{children}</h5>,
@@ -240,20 +242,30 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                   ul: ({ children }) => <ul className="mb-2 list-disc space-y-1 pl-4 last:mb-0">{children}</ul>,
                   ol: ({ children }) => <ol className="mb-2 list-decimal space-y-1 pl-4 last:mb-0">{children}</ol>,
                   li: ({ children }) => <li className="leading-relaxed">{children}</li>,
-                  a: ({ href, children }) => (
-                    <a
-                      href={href}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        if (href && /^https?:\/\//i.test(href)) {
-                          void cmd(CMD.openExternalLink, { url: href }).catch(() => {});
-                        }
-                      }}
-                      className="text-[var(--color-accent-text)] underline-offset-2 hover:underline"
-                    >
-                      {children}
-                    </a>
-                  ),
+                  a: ({ href, children }) => {
+                    const safeHref = href && /^https?:\/\//i.test(href) ? href : undefined;
+                    return (
+                      <a
+                        href={safeHref}
+                        rel="noopener noreferrer"
+                        onClick={(event) => {
+                          event.preventDefault();
+                          if (safeHref) {
+                            void cmd(CMD.openExternalLink, { url: safeHref }).catch(() => {});
+                          }
+                        }}
+                        onAuxClick={(event) => {
+                          event.preventDefault();
+                          if (safeHref) {
+                            void cmd(CMD.openExternalLink, { url: safeHref }).catch(() => {});
+                          }
+                        }}
+                        className="text-[var(--color-accent-text)] underline-offset-2 hover:underline"
+                      >
+                        {children}
+                      </a>
+                    );
+                  },
                   code: ({ children }) => (
                     <code className="rounded-[var(--radius-xs)] bg-[var(--color-surface-strong)] px-1 py-0.5 font-mono text-[12px] text-[var(--color-fg)]">
                       {children}

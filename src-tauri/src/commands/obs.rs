@@ -76,10 +76,40 @@ pub(crate) struct ObsOverlayLayoutRequest {
     pub(crate) translation_layout: String,
 }
 
+fn read_stored_obs_password(state: &tauri::State<'_, RuntimeState>) -> Result<String, String> {
+    let key = crate::persistence::obs_password_credential_key();
+    if let Some(password) = state.credentials.get(&key)? {
+        if !password.is_empty() {
+            return Ok(password);
+        }
+    }
+    let fallback = state
+        .obs_overlay_settings
+        .lock()
+        .map_err(|_| "OBS overlay settings lock failed".to_string())?
+        .obs_password
+        .clone();
+    Ok(fallback)
+}
+
+fn save_stored_obs_password(
+    state: &tauri::State<'_, RuntimeState>,
+    password: &str,
+) -> Result<(), String> {
+    let key = crate::persistence::obs_password_credential_key();
+    if password.is_empty() {
+        let _ = state.credentials.store().delete(&key);
+    } else {
+        state.credentials.write_verified(&key, password)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn get_obs_connection_settings(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<ObsSavedConnection, String> {
+    let has_password = !read_stored_obs_password(&state)?.is_empty();
     let settings = state
         .obs_overlay_settings
         .lock()
@@ -87,17 +117,8 @@ pub(crate) fn get_obs_connection_settings(
     Ok(ObsSavedConnection {
         host: settings.obs_host.clone(),
         port: settings.obs_port,
-        has_password: !settings.obs_password.is_empty(),
+        has_password,
     })
-}
-
-#[tauri::command]
-pub(crate) fn get_obs_password(state: tauri::State<'_, RuntimeState>) -> Result<String, String> {
-    state
-        .obs_overlay_settings
-        .lock()
-        .map_err(|_| "OBS overlay settings lock failed".to_string())
-        .map(|settings| settings.obs_password.clone())
 }
 
 #[tauri::command]
@@ -127,7 +148,7 @@ pub(crate) async fn sync_obs_overlay_layout(
     let connection = ObsConnectionRequest {
         host: settings.obs_host.clone(),
         port: settings.obs_port,
-        password: Some(settings.obs_password.clone()),
+        password: Some(read_stored_obs_password(&state)?),
     };
     let client = connect(&connection).await?;
     let video = client.config().video_settings().await.map_err(obs_error)?;
@@ -301,7 +322,8 @@ pub(crate) async fn install_obs_overlay(
         .map_err(obs_error)?;
     settings.obs_host = connection.host;
     settings.obs_port = connection.port;
-    settings.obs_password = connection.password.unwrap_or_default();
+    settings.obs_password.clear();
+    save_stored_obs_password(&state, connection.password.as_deref().unwrap_or_default())?;
     save_obs_overlay_settings(&app, &state, settings)?;
     read_overlay_status(&state)
 }
@@ -345,7 +367,8 @@ pub(crate) async fn uninstall_obs_overlay(
     settings.source_name = None;
     settings.obs_host = request.host;
     settings.obs_port = request.port;
-    settings.obs_password = request.password.unwrap_or_default();
+    settings.obs_password.clear();
+    save_stored_obs_password(&state, request.password.as_deref().unwrap_or_default())?;
     save_obs_overlay_settings(&app, &state, settings)?;
     read_overlay_status(&state)
 }
@@ -374,18 +397,21 @@ fn resolve_connection_request(
     state: &tauri::State<'_, RuntimeState>,
     mut request: ObsConnectionRequest,
 ) -> Result<ObsConnectionRequest, String> {
-    let settings = state
-        .obs_overlay_settings
-        .lock()
-        .map_err(|_| "OBS overlay settings lock failed".to_string())?;
+    let (saved_host, saved_port) = {
+        let settings = state
+            .obs_overlay_settings
+            .lock()
+            .map_err(|_| "OBS overlay settings lock failed".to_string())?;
+        (settings.obs_host.clone(), settings.obs_port)
+    };
     if request.host.trim().is_empty() {
-        request.host = settings.obs_host.clone();
+        request.host = saved_host;
     }
     if request.port == 0 {
-        request.port = settings.obs_port;
+        request.port = saved_port;
     }
     if request.password.is_none() {
-        request.password = Some(settings.obs_password.clone());
+        request.password = Some(read_stored_obs_password(state)?);
     }
     Ok(request)
 }
@@ -395,6 +421,7 @@ fn save_connection_settings(
     state: &tauri::State<'_, RuntimeState>,
     request: &ObsConnectionRequest,
 ) -> Result<(), String> {
+    save_stored_obs_password(state, request.password.as_deref().unwrap_or_default())?;
     let mut settings = state
         .obs_overlay_settings
         .lock()
@@ -402,7 +429,7 @@ fn save_connection_settings(
         .clone();
     settings.obs_host = request.host.clone();
     settings.obs_port = request.port;
-    settings.obs_password = request.password.clone().unwrap_or_default();
+    settings.obs_password.clear();
     save_obs_overlay_settings(app, state, settings)
 }
 

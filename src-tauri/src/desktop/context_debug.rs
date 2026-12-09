@@ -87,6 +87,7 @@ fn open_active_app_context_debug_inner(app: tauri::AppHandle) -> Result<(), Stri
 
 #[tauri::command]
 pub(crate) async fn open_active_app_context_debug(app: tauri::AppHandle) -> Result<(), String> {
+    crate::application::diagnostics::require_developer_mode()?;
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = app;
@@ -128,6 +129,7 @@ pub(crate) fn set_active_app_context_debug_overrides(
     ocr_model: Option<String>,
     max_capture_side: Option<u32>,
 ) -> Result<(), String> {
+    crate::application::diagnostics::require_developer_mode()?;
     let ocr_model = ocr_model
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());

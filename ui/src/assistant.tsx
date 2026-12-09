@@ -4,6 +4,7 @@ import { Copy, CornerDownLeft, Mic, Pin, RefreshCw, SendHorizontal, X } from "lu
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Button } from "@/components/ui/Button";
+import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
 import { CMD, cmd, on } from "@/lib/tauri";
 import { useEntryTheme } from "@/hooks/useEntryTheme";
 import "./index.css";
@@ -68,9 +69,44 @@ const EMPTY_ANSWER: Answer = {
 
 const REMARK_PLUGINS = [remarkGfm];
 
+const MARKDOWN_DISALLOWED_ELEMENTS = ["img", "iframe", "script", "object", "embed", "form", "input"];
+
+function safeMarkdownUrl(url: string): string {
+  const trimmed = String(url ?? "").trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+}
+
 const SafeMarkdown = memo(function SafeMarkdown({ text }: { text: string }) {
   return <div className="assistant-markdown text-sm leading-6 text-[var(--color-fg)]">
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{text}</ReactMarkdown>
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      disallowedElements={MARKDOWN_DISALLOWED_ELEMENTS}
+      urlTransform={safeMarkdownUrl}
+      components={{
+        a: ({ href, children }) => {
+          const safeHref = href ? safeMarkdownUrl(href) : "";
+          return (
+            <a
+              href={safeHref || undefined}
+              rel="noopener noreferrer"
+              onClick={(event) => {
+                event.preventDefault();
+                if (safeHref) void cmd(CMD.openExternalLink, { url: safeHref }).catch(() => {});
+              }}
+              onAuxClick={(event) => {
+                event.preventDefault();
+                if (safeHref) void cmd(CMD.openExternalLink, { url: safeHref }).catch(() => {});
+              }}
+              className="text-[var(--color-accent-text)] underline-offset-2 hover:underline"
+            >
+              {children}
+            </a>
+          );
+        },
+      }}
+    >
+      {text}
+    </ReactMarkdown>
   </div>;
 });
 
@@ -310,4 +346,4 @@ export function AssistantAnswerApp() {
 }
 
 const root = document.getElementById("assistant-root");
-if (root) createRoot(root).render(<StrictMode><AssistantAnswerApp /></StrictMode>);
+if (root) createRoot(root).render(<StrictMode><PageErrorBoundary><AssistantAnswerApp /></PageErrorBoundary></StrictMode>);

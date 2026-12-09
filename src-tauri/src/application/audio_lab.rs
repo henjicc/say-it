@@ -473,13 +473,19 @@ pub(crate) async fn audio_lab_audio_path(
     app: tauri::AppHandle,
     processed: bool,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.state::<crate::state::RuntimeState>()
+    let app_for_write = app.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        app_for_write
+            .state::<crate::state::RuntimeState>()
             .audio_lab_runtime
             .write_wav(processed)
     })
     .await
-    .map_err(|error| format!("试听文件任务失败：{error}"))?
+    .map_err(|error| format!("试听文件任务失败：{error}"))??;
+    let _ = app
+        .asset_protocol_scope()
+        .allow_file(std::path::Path::new(&path));
+    Ok(path)
 }
 
 fn snapshot(state: &AudioLabState) -> Result<AudioLabSnapshot, String> {

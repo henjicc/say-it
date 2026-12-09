@@ -1624,7 +1624,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
     HANDLE pipe = CreateNamedPipeW(
         pipeName.c_str(),
-        PIPE_ACCESS_DUPLEX,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
         kPipeBufferBytes,

@@ -50,6 +50,7 @@ pub struct PackagePreview {
     pub model_labels: Vec<String>,
     pub trust: String,
     pub signing_key_id: Option<String>,
+    pub signing_key_fingerprint: Option<String>,
     /// 预览时包文件的大小和修改时间；安装时对不上说明文件在确认后被换过。
     pub archive_stamp: String,
 }
@@ -105,6 +106,38 @@ fn save_trusted_keys(app: &tauri::AppHandle, keys: &HashMap<String, String>) -> 
         .map_err(|error| format!("保存插件信任库失败：{error}"))
 }
 
+pub fn official_signing_keys() -> HashMap<String, String> {
+    OFFICIAL_SIGNING_KEYS
+        .iter()
+        .map(|(key_id, public_key)| ((*key_id).into(), (*public_key).into()))
+        .collect()
+}
+
+fn public_key_fingerprint(public_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(public_key.trim().as_bytes());
+    let digest = hasher.finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn sha256_file_direct(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 pub fn verify_installation(
     root: &Path,
     manifest: &PluginManifest,
@@ -142,12 +175,17 @@ pub fn verify_installation(
             "完整性清单与插件文件不一致；未声明={missing:?}，不存在={extra:?}"
         ));
     }
+    let use_direct_hash = manifest.runtime.kind != "model-pack";
     for (relative, expected) in &integrity.files {
         let path = safe_package_path(root, relative)?;
         if !path.is_file() {
             return Err(format!("完整性文件不存在：{relative}"));
         }
-        let actual = sha256_file(&path)?;
+        let actual = if use_direct_hash {
+            sha256_file_direct(&path)?
+        } else {
+            sha256_file(&path)?
+        };
         if !actual.eq_ignore_ascii_case(expected.trim()) {
             return Err(format!("插件文件哈希不匹配：{relative}"));
         }
@@ -156,11 +194,14 @@ pub fn verify_installation(
         return Ok("integrity-only".into());
     };
     verify_signature(manifest, signature)?;
-    Ok(match trusted.get(&signature.key_id) {
-        Some(public_key) if public_key == &signature.public_key => "trusted",
-        _ => "signed-untrusted",
+    match trusted.get(&signature.key_id) {
+        Some(public_key) if public_key == &signature.public_key => Ok("trusted".into()),
+        Some(_) => Err(format!(
+            "签名密钥 ID「{}」与已信任公钥冲突，已拒绝加载或覆盖",
+            signature.key_id
+        )),
+        None => Ok("signed-untrusted".into()),
     }
-    .into())
 }
 
 fn verify_signature(
@@ -260,6 +301,18 @@ fn install_from_directory_inner(
         }
         "signed-untrusted" => {
             let signature = manifest.signature.as_ref().expect("signature checked");
+            if OFFICIAL_SIGNING_KEYS
+                .iter()
+                .any(|(official_id, _)| *official_id == signature.key_id)
+                || trusted
+                    .get(&signature.key_id)
+                    .is_some_and(|existing| existing != &signature.public_key)
+            {
+                return Err(format!(
+                    "签名密钥 ID「{}」已被占用且公钥不匹配，拒绝覆盖受信任密钥",
+                    signature.key_id
+                ));
+            }
             trusted.insert(signature.key_id.clone(), signature.public_key.clone());
             save_trusted_keys(app, &trusted)?;
         }
@@ -332,6 +385,46 @@ fn install_from_directory_inner(
         },
         replaced_version,
     })
+}
+
+pub fn verify_official_model_pack_archive(
+    app: &tauri::AppHandle,
+    source: &Path,
+    expected_id: &str,
+    expected_version: &str,
+) -> Result<(), String> {
+    let source = source
+        .canonicalize()
+        .map_err(|error| format!("官方模型包不存在：{error}"))?;
+    let extracted = plugin_staging_dir(app)?.join(format!(".official-check-{}", Uuid::new_v4()));
+    let result = (|| {
+        extract_archive(&source, &extracted, Some(app), false)?;
+        let declaration = read_package_declaration(&extracted)?;
+        if declaration.kind != "model-pack" {
+            return Err(format!(
+                "官方模型包声明类型非法（期望 model-pack，实际 {}）",
+                declaration.kind
+            ));
+        }
+        let manifest = validate_plugin_dir(&extracted)?;
+        validate_declared_package_kind(&declaration, &manifest)?;
+        if manifest.id != expected_id || manifest.version != expected_version {
+            return Err(format!(
+                "官方模型包清单与目录不匹配：期望 {expected_id}@{expected_version}，实际 {}@{}",
+                manifest.id, manifest.version
+            ));
+        }
+        let official_keys = official_signing_keys();
+        let trust = verify_installation(&extracted, &manifest, &official_keys)?;
+        if trust != "trusted" {
+            return Err(format!(
+                "官方模型包必须由官方内置公钥签名验证通过（当前状态：{trust}）"
+            ));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&extracted);
+    result
 }
 
 pub fn install_from_path(
@@ -422,7 +515,11 @@ pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<Packag
                 .map(|model| model.label().to_string())
                 .collect(),
             trust,
-            signing_key_id: manifest.signature.map(|signature| signature.key_id),
+            signing_key_id: manifest.signature.as_ref().map(|signature| signature.key_id.clone()),
+            signing_key_fingerprint: manifest
+                .signature
+                .as_ref()
+                .map(|signature| public_key_fingerprint(&signature.public_key)),
             archive_stamp,
         })
     })();
@@ -540,8 +637,8 @@ fn extract_archive_capped(
             return Err("插件包包含空路径".into());
         }
         let key = relative.to_string_lossy().replace('\\', "/");
-        if !paths.insert(key.clone()) {
-            return Err("插件包包含重复路径".into());
+        if !paths.insert(key.to_ascii_lowercase()) {
+            return Err("插件包包含重复路径（含大小写冲突）".into());
         }
         let target = destination.join(&relative);
         if entry.is_dir() {
@@ -618,6 +715,7 @@ fn extract_archive_capped(
 }
 
 pub fn uninstall(app: &tauri::AppHandle, plugin_id: &str) -> Result<(), String> {
+    super::plugin::validate_id("插件", plugin_id)?;
     let plugins = plugins_dir(app)?;
     let target = plugins.join(plugin_id);
     if !target.is_dir() {

@@ -419,8 +419,19 @@ fn load_registry_from_with_trust(
         if !manifest_path.exists() {
             continue;
         }
+        let dir_name = entry.file_name().to_string_lossy().to_string();
         match load_manifest(&plugin_root, &manifest_path, trusted) {
             Ok(plugin) => {
+                if plugin.manifest.id != dir_name {
+                    registry.errors.push(PluginLoadError {
+                        path: plugin_root.display().to_string(),
+                        message: format!(
+                            "插件目录名 {dir_name} 与 manifest.id ({}) 不一致，已拒绝加载",
+                            plugin.manifest.id
+                        ),
+                    });
+                    continue;
+                }
                 let manifest = &plugin.manifest;
                 // 旧包只进入管理清单，不占用内置供应商与模型的 ID。
                 if is_superseded_ppocr(manifest) && ids.insert(manifest.id.clone()) {
@@ -1111,6 +1122,30 @@ fn validate_captured_url_cookie(capture: &PluginCapturedUrlCookieManifest) -> Re
     Ok(())
 }
 
+fn is_forbidden_public_ip(host: &str) -> bool {
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn validate_allowed_host(value: &str) -> Result<(), String> {
     let host = value.strip_prefix("*.").unwrap_or(value);
     if host.is_empty()
@@ -1124,6 +1159,14 @@ fn validate_allowed_host(value: &str) -> Result<(), String> {
     {
         return Err(format!("非法网络白名单主机：{value}"));
     }
+    if host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || is_forbidden_public_ip(host)
+    {
+        return Err(format!(
+            "allowedHosts 不能声明回环、内网或链路本地主机：{value}（本地服务请通过 localNetwork 权限访问）"
+        ));
+    }
     Ok(())
 }
 
@@ -1135,17 +1178,49 @@ fn validate_https_url(label: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_id(label: &str, id: &str) -> Result<(), String> {
+pub(crate) fn validate_id(label: &str, id: &str) -> Result<(), String> {
+    let bytes = id.as_bytes();
+    let starts_and_ends_alnum = bytes.first().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.last().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let stem = id.split('.').next().unwrap_or(id);
+    let windows_reserved = matches!(
+        stem,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    );
     let valid = !id.is_empty()
         && id.len() <= 64
-        && id.bytes().all(|byte| {
+        && starts_and_ends_alnum
+        && !id.contains("..")
+        && !windows_reserved
+        && bytes.iter().all(|&byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'.'
         });
     if valid {
         Ok(())
     } else {
         Err(format!(
-            "{label} ID 只能包含小写字母、数字、点和连字符：{id}"
+            "{label} ID 非法（须以小写字母或数字起止，不含连续点号或系统保留名）：{id}"
         ))
     }
 }

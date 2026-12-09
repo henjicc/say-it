@@ -388,7 +388,8 @@ fn read_selection(shared: &Shared, target: ActivationTarget) {
 
 fn read_pointer(shared: &Shared, at_ms: u64, point: (i32, i32)) {
     if let Some((text, source)) = pointed_text(point, &shared.blocked_apps, &shared.closed) {
-        crate::development_debug_log("dynamic-context", format_args!("鼠标指向（{source:?}）：{text}"));
+        let redacted = super::redact::redact_sensitive_text(&text);
+        crate::development_debug_log("dynamic-context", format_args!("鼠标指向（{source:?}）：{redacted}"));
         shared.record_new(at_ms, DynamicKind::Pointer { text, exact: source != PointSource::Ocr });
     }
 }

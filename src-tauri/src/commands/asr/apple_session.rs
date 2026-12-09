@@ -351,9 +351,18 @@ async fn open_transport(sample_rate: u32) -> Result<SessionTransport, String> {
 }
 
 async fn open_development_transport(sample_rate: u32) -> Result<SessionTransport, String> {
-    let socket_path = PathBuf::from(format!("/tmp/sayit-asr-{}.sock", Uuid::new_v4().simple()));
+    use std::os::unix::fs::PermissionsExt;
+    // macOS sockaddr_un.sun_path 上限为 104 字节（含 NUL 仅 103 字符），
+    // 不能拼接长 $TMPDIR 路径；在 /tmp 下建 0700 短目录并使用短随机名。
+    let socket_dir = std::path::PathBuf::from(format!("/tmp/sayit-asr-{}", std::process::id()));
+    std::fs::create_dir_all(&socket_dir)
+        .map_err(|error| format!("创建 Apple 开发语音目录失败：{error}"))?;
+    let _ = std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700));
+    let short_id = &Uuid::new_v4().simple().to_string()[..12];
+    let socket_path = socket_dir.join(format!("{short_id}.sock"));
     let listener = UnixListener::bind(&socket_path)
         .map_err(|error| format!("创建 Apple 开发语音通道失败：{error}"))?;
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
     let bundle = crate::providers::apple_speech::development_bundle_path();
     let output = tokio::process::Command::new("/usr/bin/open")
         .args(["-n", "-g"])
@@ -376,6 +385,15 @@ async fn open_development_transport(sample_rate: u32) -> Result<SessionTransport
     let (stream, _) = accepted
         .map_err(|_| "等待 Apple 开发语音辅助进程连接超时".to_string())?
         .map_err(|error| format!("Apple 开发语音辅助进程连接失败：{error}"))?;
+    if let Ok(cred) = stream.peer_cred() {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        let expected_uid = unsafe { geteuid() };
+        if cred.uid() != expected_uid {
+            return Err("拒绝非当前用户的 Apple 开发语音连接".into());
+        }
+    }
     let (reader, writer) = stream.into_split();
     Ok(SessionTransport {
         writer: Some(Box::new(writer)),

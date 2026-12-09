@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "floating-orb-dialog",
+  "description": "Error detail dialog capability scoped to the floating orb window",
+  "windows": ["floating-orb"],
+  "permissions": [
+    "dialog:allow-message"
+  ]
+}

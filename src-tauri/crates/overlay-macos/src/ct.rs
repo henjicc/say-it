@@ -215,7 +215,7 @@ impl TextEngine for CtText {
             let rich = CFMutableAttributedString::new_copy(None, 0, Some(&base))?;
             for run in runs {
                 let start = (run.utf16_start as isize).min(total);
-                let end = ((run.utf16_start + run.utf16_len) as isize).min(total);
+                let end = (run.utf16_start.saturating_add(run.utf16_len) as isize).min(total);
                 if end <= start {
                     continue;
                 }
@@ -308,7 +308,7 @@ impl TextEngine for CtText {
         start: u32,
         len: u32,
     ) -> Vec<sayit_overlay_core::geom::Rect> {
-        let (start, end) = (start as isize, (start + len) as isize);
+        let (start, end) = (start as isize, start.saturating_add(len) as isize);
         layout
             .lines
             .iter()

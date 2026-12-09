@@ -57,15 +57,26 @@ pub(crate) fn bundled_engine_path() -> PathBuf {
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     const TRIPLE: &str = "x86_64-apple-darwin";
     let suffix = std::env::consts::EXE_SUFFIX;
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|parent| parent.join(format!("sayit-llm{suffix}"))))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("binaries")
-                .join(format!("sayit-llm-{TRIPLE}{suffix}"))
-        })
+    #[cfg(debug_assertions)]
+    {
+        return std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|parent| parent.join(format!("sayit-llm{suffix}"))))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("binaries")
+                    .join(format!("sayit-llm-{TRIPLE}{suffix}"))
+            });
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = TRIPLE;
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|parent| parent.join(format!("sayit-llm{suffix}"))))
+            .unwrap_or_else(|| PathBuf::from(format!("sayit-llm{suffix}")))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

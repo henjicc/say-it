@@ -130,7 +130,6 @@ export const CMD = {
   listAudioDevices: "list_audio_devices",
   getObsOverlayStatus: "get_obs_overlay_status",
   getObsConnectionSettings: "get_obs_connection_settings",
-  getObsPassword: "get_obs_password",
   connectObs: "connect_obs",
   installObsOverlay: "install_obs_overlay",
   uninstallObsOverlay: "uninstall_obs_overlay",

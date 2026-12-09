@@ -677,6 +677,9 @@ pub(crate) fn capture_window(window_id: u32, max_side: u32) -> Result<MacWindowC
     let success =
         unsafe { sayit_macos_capture_window_png(window_id, max_side, &mut output, &mut error) };
     if !success || output.data.is_null() || output.length == 0 {
+        if !output.data.is_null() {
+            unsafe { sayit_macos_free_bytes(output.data) };
+        }
         return Err(unsafe {
             take_string(error).unwrap_or_else(|| "macOS 窗口截图失败".into())
         });

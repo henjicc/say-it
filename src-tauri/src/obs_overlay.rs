@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
 };
 use tokio::sync::watch;
@@ -42,7 +42,8 @@ pub(crate) struct ObsOverlaySettings {
     pub(crate) obs_host: String,
     #[serde(default = "default_obs_port")]
     pub(crate) obs_port: u16,
-    #[serde(default)]
+    /// 旧版明文落盘的 OBS 密码，仅在加载迁移到加密凭据库时读取，绝不再序列化写入 JSON。
+    #[serde(default, skip_serializing)]
     pub(crate) obs_password: String,
     #[serde(default = "default_obs_canvas_width")]
     pub(crate) obs_canvas_width: u32,
@@ -101,10 +102,13 @@ pub(crate) struct ObsOverlaySnapshot {
     pub(crate) style: ObsOverlayStyle,
 }
 
+const MAX_OBS_WS_CONNECTIONS: usize = 16;
+const MAX_OBS_WS_MESSAGE_BYTES: usize = 1024;
+
 pub(crate) struct ObsOverlayRuntime {
     pub(crate) snapshot_tx: watch::Sender<ObsOverlaySnapshot>,
-    pub(crate) started: AtomicBool,
-    pub(crate) error: Mutex<Option<String>>,
+    pub(crate) started: Arc<AtomicBool>,
+    pub(crate) error: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for ObsOverlayRuntime {
@@ -112,8 +116,8 @@ impl Default for ObsOverlayRuntime {
         let (snapshot_tx, _) = watch::channel(ObsOverlaySnapshot::default());
         Self {
             snapshot_tx,
-            started: AtomicBool::new(false),
-            error: Mutex::new(None),
+            started: Arc::new(AtomicBool::new(false)),
+            error: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -122,6 +126,7 @@ impl Default for ObsOverlayRuntime {
 struct OverlayServerState {
     token: String,
     snapshot_tx: watch::Sender<ObsOverlaySnapshot>,
+    active_connections: Arc<AtomicUsize>,
 }
 
 #[derive(Deserialize)]
@@ -192,11 +197,10 @@ pub(crate) fn start_obs_overlay_server(
     let server_state = OverlayServerState {
         token: settings.token,
         snapshot_tx: state.obs_overlay_runtime.snapshot_tx.clone(),
+        active_connections: Arc::new(AtomicUsize::new(0)),
     };
-    state
-        .obs_overlay_runtime
-        .started
-        .store(true, Ordering::Relaxed);
+    let started_flag = state.obs_overlay_runtime.started.clone();
+    let error_slot = state.obs_overlay_runtime.error.clone();
     let app = Router::new()
         .route(OBS_OVERLAY_PATH, get(overlay_page))
         .route(OBS_STREAM_PATH, get(overlay_stream))
@@ -204,10 +208,25 @@ pub(crate) fn start_obs_overlay_server(
     tauri::async_runtime::spawn(async move {
         // Tokio listener registration requires an active runtime context. Tauri's setup hook is
         // synchronous, so perform the conversion inside the task managed by Tauri's async runtime.
-        let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
-            return;
+        let listener = match tokio::net::TcpListener::from_std(std_listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                if let Ok(mut guard) = error_slot.lock() {
+                    *guard = Some(format!("注册 OBS 字幕监听失败：{error}"));
+                }
+                return;
+            }
         };
-        let _ = axum::serve(listener, app).await;
+        if let Ok(mut guard) = error_slot.lock() {
+            *guard = None;
+        }
+        started_flag.store(true, Ordering::Release);
+        if let Err(error) = axum::serve(listener, app).await {
+            if let Ok(mut guard) = error_slot.lock() {
+                *guard = Some(format!("OBS 字幕服务异常退出：{error}"));
+            }
+        }
+        started_flag.store(false, Ordering::Release);
     });
     Ok(())
 }
@@ -288,7 +307,19 @@ pub(crate) struct ObsOverlayStatus {
 }
 
 fn authorized(expected: &str, supplied: Option<&str>) -> bool {
-    supplied.is_some_and(|token| token == expected)
+    let Some(supplied) = supplied else {
+        return false;
+    };
+    let a = expected.as_bytes();
+    let b = supplied.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn overlay_page(
@@ -299,14 +330,37 @@ async fn overlay_page(
         return StatusCode::NOT_FOUND.into_response();
     }
     let mut response = OVERLAY_PAGE.into_response();
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ws://127.0.0.1:* ws://localhost:*; img-src 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+}
+
+struct WsConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 async fn overlay_stream(
@@ -317,7 +371,23 @@ async fn overlay_stream(
     if !authorized(&state.token, query.token.as_deref()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    ws.on_upgrade(move |socket| stream_overlay(socket, state.snapshot_tx.subscribe()))
+    let prev = state
+        .active_connections
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < MAX_OBS_WS_CONNECTIONS).then_some(current + 1)
+        });
+    if prev.is_err() {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let guard = WsConnectionGuard {
+        counter: state.active_connections.clone(),
+    };
+    ws.max_message_size(MAX_OBS_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_OBS_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _guard = guard;
+            stream_overlay(socket, state.snapshot_tx.subscribe()).await;
+        })
 }
 
 async fn stream_overlay(mut socket: WebSocket, mut snapshots: watch::Receiver<ObsOverlaySnapshot>) {
@@ -359,7 +429,8 @@ const q=new URLSearchParams(location.search),token=q.get('token')||'',canvasWidt
 function visibleText(value,style){const mode=style.displayMode==='scroll'?'scroll':'replace',lines=Math.max(1,Number(style.lineCount)||1),parts=String(value||'').split('\n');return mode==='scroll'?parts.slice(-lines).join('\n'):(parts.at(-1)||'')}
 function updateContent(content,text,fade){const previous=channelState.get(content)||'',limit=Math.min(previous.length,text.length);let prefix=0;while(prefix<limit&&previous[prefix]===text[prefix])prefix++;content.textContent='';if(prefix)content.appendChild(document.createTextNode(text.slice(0,prefix)));const suffix=text.slice(prefix);if(suffix){const node=document.createElement('span');if(fade&&suffix.length<=10)node.className='fresh';node.textContent=suffix;content.appendChild(node)}channelState.set(content,text)}
 function fontStack(value){const selected=String(value||'').trim().replace(/\\/g,'\\\\').replace(/"/g,'\\"');return (selected?'"'+selected+'",':'')+'"PingFang SC","Microsoft YaHei",sans-serif'}
-function paint(el,raw,style){const text=visibleText(raw,style),mode=style.displayMode==='scroll'?'scroll':'replace',flow=el.querySelector('.flow'),content=el.querySelector('.content'),percent=Number(style.fontSizePercent)||0,base=percent>0?canvasHeight*percent/100:(Number(style.fontSize)||28),fontSize=Math.max(18,Math.round(base*1.8)),lines=mode==='scroll'?Math.max(1,Number(style.lineCount)||1):1,changed=(channelState.get(content)||'')!==text;el.className='caption '+mode+(text?'':' empty')+(style.motionEnabled===false?' no-motion':'');const widthPct=Number(style.widthPercent)||0;el.style.width=widthPct>0?Math.round(canvasWidth*widthPct/100)+'px':'100%';el.style.fontFamily=fontStack(style.fontFamily);el.style.fontSize=fontSize+'px';el.style.color=style.textColor||'#fff';el.style.background=style.backgroundColor||'rgba(5,7,10,.72)';el.style.borderRadius=Math.max(0,Number(style.rounded)||18)+'px';el.style.setProperty('--motion-duration',(Number(style.motionDurationMs)||120)+'ms');el.style.setProperty('--motion-easing',style.motionEasing||'ease-out');el.style.setProperty('--fade-duration',(Number(style.fadeDurationMs)||180)+'ms');el.style.setProperty('--fade-easing',style.fadeEasing||'ease-out');flow.style.height=Math.round(fontSize*1.38*lines)+'px';if(changed)updateContent(content,text,style.fadeEnabled!==false);requestAnimationFrame(()=>{const overflow=mode==='replace'?content.scrollWidth-flow.clientWidth:content.scrollHeight-flow.clientHeight;content.style.transform=mode==='replace'?`translate3d(${overflow>0?-overflow:(flow.clientWidth-content.scrollWidth)/2}px,0,0)`:`translate3d(0,${-(overflow>0?overflow:0)}px,0)`})}
+function safeColor(v,fallback){const s=String(v||'').trim();return /^(#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(\s*,\s*(0|1|0?\.\d+))?\s*\)|transparent)$/.test(s)?s:fallback}
+function paint(el,raw,style){const text=visibleText(raw,style),mode=style.displayMode==='scroll'?'scroll':'replace',flow=el.querySelector('.flow'),content=el.querySelector('.content'),percent=Number(style.fontSizePercent)||0,base=percent>0?canvasHeight*percent/100:(Number(style.fontSize)||28),fontSize=Math.max(18,Math.round(base*1.8)),lines=mode==='scroll'?Math.max(1,Number(style.lineCount)||1):1,changed=(channelState.get(content)||'')!==text;el.className='caption '+mode+(text?'':' empty')+(style.motionEnabled===false?' no-motion':'');const widthPct=Number(style.widthPercent)||0;el.style.width=widthPct>0?Math.round(canvasWidth*widthPct/100)+'px':'100%';el.style.fontFamily=fontStack(style.fontFamily);el.style.fontSize=fontSize+'px';el.style.color=safeColor(style.textColor,'#fff');el.style.backgroundColor=safeColor(style.backgroundColor,'rgba(5,7,10,.72)');el.style.borderRadius=Math.max(0,Number(style.rounded)||18)+'px';el.style.setProperty('--motion-duration',(Number(style.motionDurationMs)||120)+'ms');el.style.setProperty('--motion-easing',style.motionEasing||'ease-out');el.style.setProperty('--fade-duration',(Number(style.fadeDurationMs)||180)+'ms');el.style.setProperty('--fade-easing',style.fadeEasing||'ease-out');flow.style.height=Math.round(fontSize*1.38*lines)+'px';if(changed)updateContent(content,text,style.fadeEnabled!==false);requestAnimationFrame(()=>{const overflow=mode==='replace'?content.scrollWidth-flow.clientWidth:content.scrollHeight-flow.clientHeight;content.style.transform=mode==='replace'?`translate3d(${overflow>0?-overflow:(flow.clientWidth-content.scrollWidth)/2}px,0,0)`:`translate3d(0,${-(overflow>0?overflow:0)}px,0)`})}
 function render(data){const s=data.style||{},bilingual=s.translationEnabled&&s.translationLayout==='bilingual',translationOnly=s.translationEnabled&&s.translationLayout==='translationOnly',first=s.translationOrder==='translationFirst';paint(original,translationOnly?'':data.originalText,s);paint(translation,translationOnly?data.translationText:(bilingual?data.translationText:''),s);if(first&&translation.parentElement===stack)stack.insertBefore(translation,original);if(!first&&original.parentElement===stack)stack.insertBefore(original,translation)}
 function connect(){const scheme=location.protocol==='https:'?'wss':'ws',ws=new WebSocket(scheme+'://'+location.host+'/obs/caption-stream?token='+encodeURIComponent(token));ws.onopen=()=>{retry=500};ws.onmessage=e=>{try{render(JSON.parse(e.data))}catch{}};ws.onclose=()=>{setTimeout(connect,retry);retry=Math.min(10000,retry*2)};ws.onerror=()=>ws.close()}connect();
 </script></body></html>"#;

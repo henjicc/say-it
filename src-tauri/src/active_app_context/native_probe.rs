@@ -150,6 +150,7 @@ impl ProbeClient {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|error| format!("启动当前软件文本探针失败：{error}"))?;
+        let expected_pid = child.id();
         self.child = Some(child);
 
         loop {
@@ -159,6 +160,20 @@ impl ProbeClient {
             }
             match OpenOptions::new().read(true).write(true).open(&pipe_name) {
                 Ok(file) => {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows::Win32::Foundation::HANDLE;
+                    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+                    let mut server_pid = 0u32;
+                    let verified = unsafe {
+                        GetNamedPipeServerProcessId(HANDLE(file.as_raw_handle()), &mut server_pid)
+                    }
+                    .is_ok()
+                        && server_pid == expected_pid;
+                    if !verified {
+                        drop(file);
+                        self.reset();
+                        return Err("当前软件文本探针命名管道服务端身份校验失败".into());
+                    }
                     self.pipe = Some(file);
                     return Ok(());
                 }

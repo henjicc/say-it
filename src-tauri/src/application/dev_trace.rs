@@ -1199,12 +1199,29 @@ async fn run_stream_variant(state: &RuntimeState, input: &ReplayPrompt) -> Resul
     Ok(())
 }
 
+fn api_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 #[tauri::command]
 pub(crate) fn dev_trace_status() -> Result<Value, String> {
     diagnostics::require_developer_mode()?;
     Ok(json!({
         "tracesDir":traces_dir().display().to_string(),
         "apiUrl":format!("http://127.0.0.1:{API_PORT}"),
+        "apiToken":api_token(),
     }))
 }
 
@@ -1345,35 +1362,47 @@ struct SmartEvalRequest {
     cases: Vec<SmartEvalCase>,
 }
 
-/// 调模板用的回归评测：每条样本按给定模板、软件名和上下文渲染后真实请求一次（并发，有费用），
+const MAX_SMART_EVAL_CASES: usize = 50;
+const SMART_EVAL_CONCURRENCY: usize = 4;
+
+/// 调模板用的回归评测：每条样本按给定模板、软件名和上下文渲染后真实请求一次（限并发，有费用），
 /// 返回每条的输出和耗时。不写入运行记录，也不和听写互斥。
 async fn smart_eval(app: &AppHandle, request: SmartEvalRequest) -> Result<Value, String> {
+    if request.cases.len() > MAX_SMART_EVAL_CASES {
+        return Err(format!("单次模板评测样本不能超过 {MAX_SMART_EVAL_CASES} 条"));
+    }
     let state = app.state::<RuntimeState>();
     let state: &RuntimeState = state.inner();
     let (current, provider_id, model) = crate::application::dictation::smart_test_defaults(state)?;
-    let template = request.template.unwrap_or(current);
-    let runs = request.cases.iter().map(|case| {
-        let template = template.as_str();
-        let provider_id = provider_id.as_str();
-        let model = model.as_str();
+    use futures_util::StreamExt;
+    let template = std::sync::Arc::new(request.template.unwrap_or(current));
+    let provider_id = std::sync::Arc::new(provider_id);
+    let model = std::sync::Arc::new(model);
+    let outputs: Vec<Value> = futures_util::stream::iter(request.cases.into_iter().map(|case| {
+        let app = app.clone();
+        let template = template.clone();
+        let provider_id = provider_id.clone();
+        let model = model.clone();
         async move {
+            let state = app.state::<RuntimeState>();
+            let state: &RuntimeState = state.inner();
             let started = Instant::now();
             let output = async {
                 let prompt = smart_text::build_smart_prompt(
                     state,
                     &case.text,
-                    template,
+                    &template,
                     &case.context,
                     &case.app_name,
-                    provider_id,
+                    &provider_id,
                 )?
                 .text;
                 smart_text::process_prompt(
                     state,
                     smart_text::SYSTEM_PROMPT,
                     &prompt,
-                    Some(provider_id),
-                    Some(model),
+                    Some(provider_id.as_str()),
+                    Some(model.as_str()),
                     "dev-eval",
                     false,
                 )
@@ -1388,8 +1417,11 @@ async fn smart_eval(app: &AppHandle, request: SmartEvalRequest) -> Result<Value,
                 "ms":started.elapsed().as_millis() as u64,
             })
         }
-    });
-    Ok(Value::from(futures_util::future::join_all(runs).await))
+    }))
+    .buffered(SMART_EVAL_CONCURRENCY)
+    .collect()
+    .await;
+    Ok(Value::from(outputs))
 }
 
 async fn api_smart_eval(
@@ -1437,12 +1469,21 @@ async fn guard_request(request: Request, next: Next) -> Response {
     let loopback = host == format!("127.0.0.1:{API_PORT}") || host == format!("localhost:{API_PORT}");
     // 关掉开发者模式后接口仍在监听（关闭要等下次启动），但不再给任何数据。
     if !diagnostics::developer_mode() {
-        StatusCode::NOT_FOUND.into_response()
-    } else if loopback {
-        next.run(request).await
-    } else {
-        StatusCode::FORBIDDEN.into_response()
+        return StatusCode::NOT_FOUND.into_response();
     }
+    if !loopback {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|supplied| constant_time_eq(supplied.as_bytes(), api_token().as_bytes()));
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
 }
 
 fn start_api(app: AppHandle) {

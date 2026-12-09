@@ -1919,7 +1919,7 @@ char *sayit_macos_vision_ocr_png(const uint8_t *bytes, size_t length, char **err
 @property(nonatomic) BOOL didStop;
 @property(nonatomic, copy) NSString *startupError;
 @property(nonatomic, copy) NSDictionary *initialSnapshot;
-@property(nonatomic, copy) NSString *latestValue;
+@property(atomic, copy) NSString *latestValue;
 @end
 
 static NSDictionary *SayItFinalDraftSnapshot(AXUIElementRef element, uint32_t maxChars) {
@@ -1952,6 +1952,17 @@ static NSDictionary *SayItFinalDraftSnapshot(AXUIElementRef element, uint32_t ma
     };
 }
 
+static void SayItFinalDraftInvokeCallback(
+    SayItFinalDraftObserver *owner,
+    uint32_t kind,
+    const char *text
+) {
+    @synchronized (owner) {
+        if (owner.didStop || owner.callback == NULL) return;
+        owner.callback(owner.context, kind, text);
+    }
+}
+
 static void SayItFinalDraftAXCallback(
     AXObserverRef observer,
     AXUIElementRef element,
@@ -1960,20 +1971,20 @@ static void SayItFinalDraftAXCallback(
 ) {
     (void)observer;
     SayItFinalDraftObserver *owner = (__bridge SayItFinalDraftObserver *)context;
-    if (owner.callback == NULL) return;
+    if (owner == nil) return;
     if (CFEqual(notification, kAXFocusedUIElementChangedNotification)) {
-        owner.callback(owner.context, 2, NULL);
+        SayItFinalDraftInvokeCallback(owner, 2, NULL);
         return;
     }
     if (element != owner.focusedElement) return;
     NSDictionary *snapshot = SayItFinalDraftSnapshot(owner.focusedElement, owner.maxChars);
     if ([snapshot[@"truncated"] boolValue]) {
-        owner.callback(owner.context, 1, NULL);
+        SayItFinalDraftInvokeCallback(owner, 1, NULL);
         return;
     }
     NSString *value = snapshot[@"value"];
     owner.latestValue = value;
-    owner.callback(owner.context, 1, value.UTF8String);
+    SayItFinalDraftInvokeCallback(owner, 1, value.UTF8String);
 }
 
 static CGEventRef SayItFinalDraftEventCallback(
@@ -1984,23 +1995,23 @@ static CGEventRef SayItFinalDraftEventCallback(
 ) {
     (void)proxy;
     SayItFinalDraftObserver *owner = (__bridge SayItFinalDraftObserver *)context;
+    if (owner == nil) return event;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         if (owner.eventTap != NULL) CGEventTapEnable(owner.eventTap, true);
         return event;
     }
-    if (owner.callback == NULL
-        || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != owner.processId) {
+    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != owner.processId) {
         return event;
     }
     if (type == kCGEventKeyDown) {
         int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (keyCode == 36 || keyCode == 76) {
             NSString *value = owner.latestValue;
-            owner.callback(owner.context, 3, value.UTF8String);
+            SayItFinalDraftInvokeCallback(owner, 3, value.UTF8String);
         }
     } else if (type == kCGEventLeftMouseDown) {
         NSString *value = owner.latestValue;
-        owner.callback(owner.context, 4, value.UTF8String);
+        SayItFinalDraftInvokeCallback(owner, 4, value.UTF8String);
     }
     return event;
 }
@@ -2123,6 +2134,7 @@ static CGEventRef SayItFinalDraftEventCallback(
         if (self.didStop) return;
         self.didStop = YES;
         self.callback = NULL;
+        self.context = NULL;
     }
     if (self.eventTap != NULL) {
         CGEventTapEnable(self.eventTap, false);
