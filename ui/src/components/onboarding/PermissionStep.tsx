@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { Folder } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import { MicDeviceSelect, useMicPermissionDenied } from "@/features/audio/MicControls";
 import { useMicLevel } from "@/features/audio/useMicLevel";
 import { useSetupPermissions } from "@/features/onboarding/permissions";
 import { floatingOrbWaveScale } from "@/floating-orb/interaction";
@@ -10,39 +12,8 @@ import { useDictPrefs } from "@/store/useDictPrefs";
 const WAVE_WEIGHTS = [0.42, 0.72, 0.56, 1, 0.78, 0.52, 0.64];
 
 /**
- * 麦克风被系统拒绝（macOS 授权、Windows 隐私设置）后只能去系统设置里打开。
- * Windows 上被拒时采集照常启动、只是录到静音，所以切回窗口时要重查。
- */
-function useMicPermissionDenied(startError: string) {
-  const [denied, setDenied] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    setError("");
-    let active = true;
-    const query = () => {
-      void cmd<boolean>(CMD.microphonePermissionDenied)
-        .then((value) => active && setDenied(value))
-        .catch((reason) => console.error("读取麦克风权限状态失败", reason));
-    };
-    query();
-    window.addEventListener("focus", query);
-    return () => {
-      active = false;
-      window.removeEventListener("focus", query);
-    };
-  }, [startError]);
-
-  const openSettings = () => {
-    setError("");
-    void cmd(CMD.openPrivacySettings, { kind: "microphone" }).catch((reason) => setError(String(reason)));
-  };
-  return { denied, error, openSettings };
-}
-
-/**
  * 第 2 步 · 权限与目录准备（严格区分 Windows 与 macOS）：
- * - Windows：仅展示「麦克风实时测音」与「数据存放位置」；
+ * - Windows：仅展示「麦克风选择与实时测音」与「数据存放位置」两张严格等高三段式卡片；
  * - macOS：额外展示 3 张等高独立的真实系统权限卡（辅助功能、输入监控、屏幕录制）。
  */
 export function PermissionStep({
@@ -56,16 +27,17 @@ export function PermissionStep({
   const { level, startError } = useMicLevel(micDeviceId, { processed: true });
   const permissions = useSetupPermissions();
   const mic = useMicPermissionDenied(startError);
-  const [micHeard, setMicHeard] = useState(false);
+  // 记录已确认收到声音的设备名：切换麦克风后自动回到「等待收音」，重新验证新设备。
+  const [heardDevice, setHeardDevice] = useState<string | null>(null);
 
   const fraction = floatingOrbWaveScale(level);
   useEffect(() => {
     if (!mic.denied && !startError && fraction > 0.08) {
-      setMicHeard(true);
+      setHeardDevice(micDeviceId);
     }
-  }, [fraction, mic.denied, startError]);
+  }, [fraction, mic.denied, micDeviceId, startError]);
 
-  const micReady = !mic.denied && !startError && micHeard;
+  const micReady = !mic.denied && !startError && heardDevice === micDeviceId;
   const activeDir = dataRoot?.configuredRoot ?? "读取中…";
   const inputMonitoringCheck = permissions.check("inputMonitoring");
   const screenRecordingCheck = permissions.check("screenRecording");
@@ -130,14 +102,11 @@ export function PermissionStep({
           </p>
         </div>
 
-        {/* 麦克风与数据目录：去掉卡片内部多余分割线，两段式舒展排版 */}
+        {/* 麦克风与数据目录：左右两卡采用「顶行标题/徽章 → 30px 控件槽 → 20px 状态说明」三段镜像结构，确保高度与基线始终一致 */}
         <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
-          <div className="ob-card flex flex-col justify-between gap-4 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-baseline gap-2">
-                <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">麦克风</span>
-                <span className="truncate text-xs text-[var(--color-fg-subtle)]">说句话确认正常收音</span>
-              </div>
+          <div className="ob-card flex flex-col justify-between gap-3 p-4">
+            <div className="flex h-5 items-center justify-between gap-2">
+              <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">麦克风</span>
               {mic.denied ? (
                 <span className="shrink-0 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-err)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-err)]">
                   未授权
@@ -153,76 +122,114 @@ export function PermissionStep({
               )}
             </div>
 
+            <div className="flex h-[var(--control-h)] items-center">
+              <MicDeviceSelect ariaLabel="麦克风" onChangeDevice={() => setHeardDevice(null)} />
+            </div>
+
             {mic.denied ? (
-              <div className="flex min-h-[28px] items-center justify-between gap-3">
-                <span role="alert" className="text-xs text-[var(--color-err)]">
+              <div className="flex h-5 items-center justify-between gap-3">
+                <span
+                  role="alert"
+                  className="min-w-0 truncate text-xs text-[var(--color-err)]"
+                  title={`麦克风权限已被拒绝${mic.error ? `：${mic.error}` : ""}`}
+                >
                   麦克风权限已被拒绝{mic.error && `：${mic.error}`}
                 </span>
-                <Button size="sm" variant="primary" onClick={mic.openSettings}>
+                <button
+                  type="button"
+                  onClick={mic.openSettings}
+                  className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-accent-text)] hover:underline"
+                >
                   打开系统设置
-                </Button>
+                </button>
+              </div>
+            ) : startError ? (
+              <div className="flex h-5 items-center">
+                <span
+                  role="alert"
+                  className="min-w-0 truncate text-xs text-[var(--color-err)]"
+                  title={`无法使用麦克风：${startError}`}
+                >
+                  无法使用麦克风：{startError}
+                </span>
               </div>
             ) : (
-              <div className="flex min-h-[28px] flex-col justify-center gap-1.5">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex h-4 items-end gap-1.5" aria-label="麦克风实时音量">
-                    {WAVE_WEIGHTS.map((weight, index) => {
-                      const pct = Math.max(18, Math.min(100, Math.round(18 + fraction * 82 * weight)));
-                      return (
-                        <span
-                          key={index}
-                          className="ob-mic-bar w-[3px] rounded-full bg-[var(--color-accent)]"
-                          style={{ height: `${pct}%` }}
-                        />
-                      );
-                    })}
-                  </div>
-                  <span className="text-xs text-[var(--color-fg-muted)]">
-                    {micReady ? "收音正常" : "对着麦克风说句话"}
-                  </span>
+              <div className="flex h-5 items-center justify-between gap-3">
+                <div className="flex h-4 items-end gap-1.5" aria-label="麦克风实时音量">
+                  {WAVE_WEIGHTS.map((weight, index) => {
+                    const pct = Math.max(18, Math.min(100, Math.round(18 + fraction * 82 * weight)));
+                    return (
+                      <span
+                        key={index}
+                        className="ob-mic-bar w-[3px] rounded-full bg-[var(--color-accent)]"
+                        style={{ height: `${pct}%` }}
+                      />
+                    );
+                  })}
                 </div>
-                {startError && (
-                  <p role="alert" className="text-xs text-[var(--color-err)]">
-                    无法使用麦克风：{startError}
-                  </p>
-                )}
+                <span
+                  className={cn(
+                    "shrink-0 text-xs",
+                    micReady ? "font-medium text-[var(--color-ok)]" : "text-[var(--color-fg-muted)]",
+                  )}
+                >
+                  {micReady ? "收音正常" : "对着麦克风说句话"}
+                </span>
               </div>
             )}
           </div>
 
-          <div className="ob-card flex flex-col justify-between gap-4 p-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-baseline gap-2">
-                <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">数据存放位置</span>
-                <span className="truncate text-xs text-[var(--color-fg-subtle)]">模型权重与听写记录</span>
-              </div>
+          <div className="ob-card flex flex-col justify-between gap-3 p-4">
+            <div className="flex h-5 items-center justify-between gap-2">
+              <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">数据存放位置</span>
               {dataRoot?.restartRequired ? (
-                <span className="inline-flex shrink-0 items-center gap-2 text-xs text-[var(--color-warn)]">
-                  <span>重启后生效</span>
-                  <button
-                    type="button"
-                    onClick={() => void cmd(CMD.restartApp)}
-                    className="cursor-pointer font-medium underline"
-                  >
-                    立即重启
-                  </button>
+                <span className="shrink-0 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-warn)_16%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-warn)]">
+                  待重启
                 </span>
               ) : (
-                <button
-                  type="button"
-                  disabled={!dataRoot}
-                  onClick={onOpenDirPicker}
-                  className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-accent-text)] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  更改
-                </button>
+                <span className="shrink-0 rounded-[var(--radius-xs)] bg-[var(--color-line)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-fg-subtle)]">
+                  {dataRoot?.isCustom ? "自定义目录" : "默认目录"}
+                </span>
               )}
             </div>
 
-            <div className="flex min-h-[28px] items-center">
-              <div className="min-w-0 truncate font-mono text-xs text-[var(--color-fg-muted)]" title={activeDir}>
-                {activeDir}
+            <div className="flex h-[var(--control-h)] items-center gap-2">
+              <div
+                className="flex h-[var(--control-h)] min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-bg-stage)] px-2.5"
+                title={activeDir}
+              >
+                <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--color-fg-subtle)]" strokeWidth={1.75} aria-hidden />
+                <span className="min-w-0 truncate font-mono text-xs text-[var(--color-fg-muted)]">
+                  {activeDir}
+                </span>
               </div>
+              {dataRoot?.restartRequired ? (
+                <Button
+                  onClick={() => void cmd(CMD.restartApp)}
+                  className="shrink-0 px-2.5 text-xs text-[var(--color-warn)]"
+                >
+                  立即重启
+                </Button>
+              ) : (
+                <Button
+                  disabled={!dataRoot}
+                  onClick={onOpenDirPicker}
+                  className="shrink-0 px-2.5 text-xs"
+                >
+                  更改
+                </Button>
+              )}
+            </div>
+
+            <div className="flex h-5 items-center">
+              <span
+                className={cn(
+                  "min-w-0 truncate text-xs",
+                  dataRoot?.restartRequired ? "text-[var(--color-warn)]" : "text-[var(--color-fg-subtle)]",
+                )}
+              >
+                {dataRoot?.restartRequired ? "新目录将在重启说吧！后生效" : "存放模型权重与听写记录"}
+              </span>
             </div>
           </div>
         </div>

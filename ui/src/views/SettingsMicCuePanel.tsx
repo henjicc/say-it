@@ -10,8 +10,10 @@ import { Switch } from "@/components/ui/Switch";
 import { notify } from "@/store/useToastStore";
 import { cn } from "@/lib/cn";
 import { useDictPrefs, type CueKind } from "@/store/useDictPrefs";
+import { MicInputLevelRow } from "@/features/audio/MicControls";
 import { CUE_DESIGNS, cueLabel, previewCue, type CueSlot } from "@/lib/cues";
 import { CMD, cmd } from "@/lib/tauri";
+import { MicRow } from "@/views/dictation/DictationSections";
 
 const SLOT_LABEL: Record<CueSlot, string> = { start: "开始", end: "结束" };
 const HOLD_OPTIONS = [
@@ -142,7 +144,7 @@ function CuePicker({
   );
 }
 
-export function SettingsMicCuePanel() {
+export function SettingsMicCuePanel({ showMicControls = true }: { showMicControls?: boolean } = {}) {
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
   const cueTargetRef = useRef<"start" | "end" | null>(null);
@@ -196,6 +198,12 @@ export function SettingsMicCuePanel() {
   return (
     <InspectorBody>
       <Group title="麦克风">
+        {showMicControls && (
+          <>
+            <MicRow label="输入设备" />
+            <MicInputLevelRow />
+          </>
+        )}
         <Row label="麦克风保活" hint="单位为秒；0 表示用完即关。" controlId="mic-keep-alive">
           <Input
             id="mic-keep-alive"

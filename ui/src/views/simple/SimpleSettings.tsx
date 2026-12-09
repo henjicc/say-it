@@ -15,6 +15,7 @@ import { useCachedQuery } from "@/hooks/useCachedQuery";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useThemeStore, type TonePreference } from "@/store/useThemeStore";
 import { useUiStore, type SimpleSettingsSectionKey } from "@/store/useUiStore";
+import { MicInputLevelRow } from "@/features/audio/MicControls";
 import { MicRow } from "@/views/dictation/DictationSections";
 import { ModelsPage } from "@/views/models/ModelsPage";
 import { SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
@@ -213,6 +214,7 @@ export function SimpleSettings() {
 
                 <Group title="输入设备">
                   <MicRow />
+                  <MicInputLevelRow />
                 </Group>
 
                 <Group title="提示音">
@@ -300,7 +302,7 @@ export function SimpleSettings() {
         title="音频与提示音设置"
         className="max-w-2xl"
       >
-        <SettingsMicCuePanel />
+        <SettingsMicCuePanel showMicControls={false} />
       </Modal>
 
       <Modal

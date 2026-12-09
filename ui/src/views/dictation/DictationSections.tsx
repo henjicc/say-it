@@ -12,7 +12,7 @@ import { DICTATION_FILE_ASR_MODEL_OPTIONS, REALTIME_ASR_MODEL_OPTIONS } from "@/
 import { modelInfo, useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import { ModelPicker } from "@/features/models/ModelPicker";
 import { useAsrUsageIssue, useOfferedAsrOptions } from "@/features/models/usage";
-import { useAudioDevices } from "@/features/audio/devices";
+import { MicDeviceSelect } from "@/features/audio/MicControls";
 import { setInjectMethod, setMainShortcut, setPressHoldMode } from "@/features/dictation/controller";
 import { EMPTY_SHORTCUT } from "@/features/dictation/hotkeys";
 import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
@@ -34,7 +34,6 @@ import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel"
 import { AutoIntentRow } from "@/views/smart-text/ModelRows";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
 
-const DEFAULT_INPUT_VALUE = "";
 const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];
 
 /** 主快捷键 + 触发方式，两种模式共用。 */
@@ -85,24 +84,9 @@ export function ShortcutRows() {
 }
 
 export function MicRow({ label = "麦克风" }: { label?: string }) {
-  const micDeviceId = useDictPrefs((s) => s.prefs.micDeviceId);
-  const patch = useDictPrefs((s) => s.patch);
-  const { inputs } = useAudioDevices();
   return (
     <Row label={label} hint="语音输入和实时字幕的麦克风共用这一设置。">
-      <Select
-        className={ROW_CONTROL_W}
-        aria-label={label}
-        searchable={inputs.length > 5}
-        searchPlaceholder="搜索麦克风…"
-        value={micDeviceId || DEFAULT_INPUT_VALUE}
-        onChange={(e) => patch({ micDeviceId: e.target.value })}
-      >
-        <option value={DEFAULT_INPUT_VALUE}>系统默认</option>
-        {inputs.map((device) => (
-          <option key={device.name} value={device.name}>{device.name}</option>
-        ))}
-      </Select>
+      <MicDeviceSelect ariaLabel={label} className={ROW_CONTROL_W} />
     </Row>
   );
 }

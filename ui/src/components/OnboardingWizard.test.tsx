@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { audioDevicesQuery } from "@/features/audio/devices";
 import { hardwareQuery } from "@/features/models/localModelNeeds";
 import { resolveDataDirPreview } from "@/features/onboarding/setup";
 import { setQueryData } from "@/hooks/useCachedQuery";
@@ -66,6 +67,7 @@ vi.mock("@/lib/tauri", () => ({
     getSetupStatus: "get_setup_status",
     microphonePermissionDenied: "microphone_permission_denied",
     getDataRootStatus: "get_data_root_status",
+    listAudioDevices: "list_audio_devices",
     migrateDataRoot: "migrate_data_root",
     restartApp: "restart_app",
     getImeStatus: "get_ime_status",
@@ -144,6 +146,7 @@ describe("OnboardingWizard", () => {
     platform.isMacOS = false;
     setQueryData(hardwareQuery, undefined as never);
     setQueryData(dataRootQuery, undefined as never);
+    setQueryData(audioDevicesQuery, undefined as never);
     bailian = makeProfile("bailian", "sdk:bailian", "阿里云百炼");
     volcengine = makeProfile("volcengine", "sdk:volcengine", "火山引擎", [
       { key: "apiKey", label: "API Key", secret: true, capabilities: ["asr"] },
@@ -167,6 +170,15 @@ describe("OnboardingWizard", () => {
           defaultRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
           isCustom: false,
           restartRequired: false,
+        };
+      }
+      if (name === "list_audio_devices") {
+        return {
+          inputs: [
+            { name: "USB 麦克风", isDefault: false },
+            { name: "内置麦克风", isDefault: true },
+          ],
+          outputs: [],
         };
       }
       if (name === "detect_hardware") {
@@ -299,6 +311,16 @@ describe("OnboardingWizard", () => {
     expect(screen.getByText("D:\\SayItData")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "确定使用此目录" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("migrate_data_root", { target: "D:\\" }));
+  });
+
+  it("lets the user pick a microphone in Step 2 and updates micDeviceId", async () => {
+    render(<OnboardingWizard open required onClose={vi.fn()} />);
+    next();
+    const trigger = await screen.findByRole("combobox", { name: "麦克风" });
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole("option", { name: "USB 麦克风" }));
+    expect(patchDictPrefs).toHaveBeenCalledWith({ micDeviceId: "USB 麦克风" });
+    expect(screen.getByText("默认目录")).toBeTruthy();
   });
 
   it("can only be finished when required, and can be closed when optional", () => {
