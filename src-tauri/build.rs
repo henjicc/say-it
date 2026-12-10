@@ -83,9 +83,35 @@ fn distribute_runtime_libs() {
         .ancestors()
         .find(|path| path.file_name() == Some(std::ffi::OsStr::new(&profile)))
         .expect("无法从 OUT_DIR 定位 Cargo profile 输出目录");
+    let manifest_dir = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("Cargo 缺少 CARGO_MANIFEST_DIR"),
+    );
+    // 启用 build.build-dir 或共享依赖缓存（如 huacnlee/cargo 的 shared-deps）时，
+    // sherpa-onnx-sys 复制出的运行库可能位于同级 shared-deps/<profile> 或清单 target/<profile>。
+    let shared_deps_profile_dir = profile_dir
+        .parent()
+        .and_then(|dir| dir.parent())
+        .map(|root| root.join("shared-deps").join(&profile));
+    let manifest_profile_dir = manifest_dir.join("target").join(&profile);
     let mut sources: Vec<std::path::PathBuf> = sherpa_names
         .iter()
-        .map(|name| profile_dir.join(name))
+        .map(|name| {
+            let primary = profile_dir.join(name);
+            if primary.is_file() {
+                return primary;
+            }
+            if let Some(shared_dir) = &shared_deps_profile_dir {
+                let shared = shared_dir.join(name);
+                if shared.is_file() {
+                    return shared;
+                }
+            }
+            let fallback = manifest_profile_dir.join(name);
+            if fallback.is_file() {
+                return fallback;
+            }
+            primary
+        })
         .collect();
     println!("cargo:rerun-if-env-changed=DEP_TRANSCRIBE_CPP_RUNTIME_DIR");
     let runtime_dir = std::env::var_os("DEP_TRANSCRIBE_CPP_RUNTIME_DIR");
@@ -106,16 +132,12 @@ fn distribute_runtime_libs() {
     // Windows 开发态（tauri dev / cargo run）的 say-it.exe 运行在 target/<profile> 下；
     // 当全局配置了 build.build-dir 时，OUT_DIR 对应的 profile_dir 与 manifest_dir/target/<profile>
     // 是两个目录，两处都需要同步最新 transcribe.dll 与 ggml*.dll，避免可执行文件加载到旧版本 DLL。
-    let manifest_dir = std::path::PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR").expect("Cargo 缺少 CARGO_MANIFEST_DIR"),
-    );
     if target_os == "windows" && !transcribe_sources.is_empty() {
         let transcribe_names: Vec<&std::ffi::OsStr> = transcribe_sources
             .iter()
             .map(|path| path.file_name().expect("运行库路径缺少文件名"))
             .collect();
         sync_transcribe_libs(&profile_dir, &transcribe_sources, &transcribe_names);
-        let manifest_profile_dir = manifest_dir.join("target").join(&profile);
         if manifest_profile_dir != profile_dir {
             std::fs::create_dir_all(&manifest_profile_dir)
                 .expect("无法创建 target/<profile> 运行库目录");
