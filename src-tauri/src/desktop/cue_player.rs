@@ -6,21 +6,21 @@
 //! （系统 PlaySound 和临时 CPAL 流都是这样）会在部分音箱上于开始和结束处发出「呲啦」声。
 //! 常驻会让系统认为一直有音频在播放（阻止空闲自动睡眠、蓝牙设备不待机），所以保持多久由用户设置；
 //! 不保持时只在提示音前后打开，播完稍后自动关闭。
-//! 非 Windows 平台和解析不了的自定义文件返回 false，由调用方交给 WebView 播放
-//! `ui/public/cues/` 下的同一批文件；交给输出流后不再回退，设备打不开时表现为静音。
+//! 仅 Windows 与 macOS 启用原生同步播放；其他平台和解析不了的自定义文件返回 false，
+//! 由调用方交给 WebView 播放 `ui/public/cues/` 下的同一批文件；交给输出流后不再回退，设备打不开时表现为静音。
 
 use crate::prelude::*;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 macro_rules! builtin {
     ($($kind:literal),* $(,)?) => {
         &[$(($kind, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../ui/public/cues/", $kind, ".wav")) as &[u8])),*]
     };
 }
 
-/// 内置音色（只有 Windows 原生播放用到）；文件由 `scripts/synth-cues.py` 生成，
+/// 内置音色（Windows / macOS 原生播放用到）；文件由 `scripts/synth-cues.py` 生成，
 /// 前端音色目录 `ui/src/lib/cues.ts` 使用同一批 ID。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const BUILTIN_CUES: &[(&str, &[u8])] = builtin![
     "beep-up", "beep-down", "beep-double",
     "drop-up", "drop-down",
@@ -33,7 +33,7 @@ const BUILTIN_CUES: &[(&str, &[u8])] = builtin![
 ];
 
 /// 已交给常驻输出流播放返回 true；返回 false 时调用方应改由 WebView 播放。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -> bool {
     let sound = if let Some((_, wav)) = BUILTIN_CUES.iter().find(|(id, _)| *id == kind) {
         pcm16_wav_to_mono(wav)
@@ -50,7 +50,7 @@ pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn play_native_cue(_app: &tauri::AppHandle, _kind: &str, _which: &str) -> bool {
     false
 }
@@ -67,24 +67,24 @@ pub(crate) enum CueHold {
 }
 
 /// 按设置打开或关闭提示音输出流；`enabled` 为 false 时立即关闭。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn configure_cue_output(enabled: bool, hold: CueHold) {
     output::configure(enabled, hold);
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn configure_cue_output(_enabled: bool, _hold: CueHold) {}
 
 /// 听写开始时提前打开（保持模式下），让开始音不必等设备。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn warm_cue_output() {
     output::warm();
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn warm_cue_output() {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn custom_cue_path(app: &tauri::AppHandle, which: &str) -> Option<PathBuf> {
     let state = app.state::<crate::state::RuntimeState>();
     let settings = state.app_settings.lock().ok()?;
@@ -98,7 +98,7 @@ fn custom_cue_path(app: &tauri::AppHandle, which: &str) -> Option<PathBuf> {
 }
 
 /// 解析 16 位 PCM WAV，多声道取平均；其他编码（mp3、24 位 WAV 等）返回 None。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn pcm16_wav_to_mono(bytes: &[u8]) -> Option<(Vec<f32>, u32)> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
@@ -136,7 +136,7 @@ fn pcm16_wav_to_mono(bytes: &[u8]) -> Option<(Vec<f32>, u32)> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod output {
     use super::CueHold;
     use crate::dlog;
@@ -375,7 +375,7 @@ mod output {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     /// 前端音色目录与后端原生播放用同一批文件；这里保证两边的 ID 不会漏改，且都能解析。
     #[test]

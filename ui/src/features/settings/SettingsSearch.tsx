@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import { Input } from "@/components/ui/Input";
 import { cn } from "@/lib/cn";
+import { isMacOS } from "@/lib/platform";
 import { useUiStore, type DictationNodeKey, type ModelsSectionKey, type SettingsSectionKey } from "@/store/useUiStore";
 
 /** 搜索结果落到的页面分区：模型与密钥页、设置页或听写页的某一类。 */
@@ -27,7 +28,9 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "plugins", label: "插件", target: { view: "models", section: "plugins" }, tabLabel: "模型与密钥", section: "安装、启用与卸载", targetText: "插件", keywords: "sayit 安装 扫描 启用 卸载 连接器" },
   { id: "input-device", label: "麦克风", target: { view: "dictation", section: "basics" }, tabLabel: "语音输入", section: "基础", targetText: "麦克风", keywords: "输入设备 录音设备 音频输入" },
   { id: "dictation-profiles", label: "听写方案", target: { view: "dictation", section: "profiles" }, tabLabel: "语音输入", section: "听写方案", targetText: "听写方案", keywords: "按软件区分 按快捷键区分 方案 预设 私密聊天 原文直出 场景 覆写" },
-  { id: "sayit-ime", label: "说吧输入法（Beta）", target: { view: "dictation", section: "ime" }, tabLabel: "语音输入", section: "输入法 · Beta", targetText: "启用说吧输入法", keywords: "输入法 beta 测试版 拼音 全拼 双拼 小鹤 自然码 微软 模糊音 候选重排 语法模型 万象 错拼纠错 屏幕热词 流式上屏" },
+  ...(!isMacOS
+    ? [{ id: "sayit-ime", label: "说吧输入法（Beta）", target: { view: "dictation" as const, section: "ime" as const }, tabLabel: "语音输入", section: "输入法 · Beta", targetText: "启用说吧输入法", keywords: "输入法 beta 测试版 拼音 全拼 双拼 小鹤 自然码 微软 模糊音 候选重排 语法模型 万象 错拼纠错 屏幕热词 流式上屏" }]
+    : []),
   { id: "microphone-keepalive", label: "麦克风保活", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "麦克风", targetText: "麦克风保活", keywords: "麦克风 设备 关闭 延迟 秒" },
   { id: "audio-cues", label: "提示音", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "开始与结束提示", targetText: "提示音", keywords: "声音 开始提示音 结束提示音 自定义音效" },
   { id: "autostart", label: "开机自启", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "启动设置", targetText: "开机自启", keywords: "登录系统 自动启动 开机启动" },

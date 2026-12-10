@@ -4,6 +4,7 @@ import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
 import { InspectorBody, InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
+import { isMacOS } from "@/lib/platform";
 import { useDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
 import { useDictationStore } from "@/store/useDictationStore";
 import { useImeStore } from "@/store/useImeStore";
@@ -29,10 +30,13 @@ const NODE_TITLES: Record<DictationNodeKey, string> = {
   ime: "输入法",
 };
 
-const NODE_ORDER: readonly DictationNodeKey[] = ["basics", "orb", "gesture", "smart", "rules", "profiles", "ime"];
+const NODE_ORDER: readonly DictationNodeKey[] = isMacOS
+  ? ["basics", "orb", "gesture", "smart", "rules", "profiles"]
+  : ["basics", "orb", "gesture", "smart", "rules", "profiles", "ime"];
 
 export function DictationPage() {
-  const node = useUiStore((s) => s.dictationNode);
+  const rawNode = useUiStore((s) => s.dictationNode);
+  const node: DictationNodeKey = isMacOS && rawNode === "ime" ? "basics" : rawNode;
   const setNode = useUiStore((s) => s.setDictationNode);
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
@@ -62,14 +66,16 @@ export function DictationPage() {
       badge: enabledProfilesCount > 0 ? String(enabledProfilesCount) : undefined,
       dividerBefore: true,
     },
-    {
-      key: "ime",
-      label: NODE_TITLES.ime,
-      icon: <Keyboard {...iconProps} />,
-      tag: "Beta",
-      off: !imeEnabled,
-      dividerBefore: true,
-    },
+    ...(!isMacOS
+      ? [{
+        key: "ime" as const,
+        label: NODE_TITLES.ime,
+        icon: <Keyboard {...iconProps} />,
+        tag: "Beta",
+        off: !imeEnabled,
+        dividerBefore: true,
+      }]
+      : []),
   ];
 
   return (
@@ -104,7 +110,7 @@ export function DictationPage() {
         {node === "profiles" && <DictationProfilesPanel />}
         {node === "orb" && <><InspectorHeader title={NODE_TITLES.orb} /><InspectorBody><OrbSection page /></InspectorBody></>}
         {node === "gesture" && <><InspectorHeader title={NODE_TITLES.gesture} /><InspectorBody><GestureSection page /></InspectorBody></>}
-        {node === "ime" && (
+        {!isMacOS && node === "ime" && (
           <>
             <InspectorHeader
               title={(

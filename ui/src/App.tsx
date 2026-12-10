@@ -223,8 +223,10 @@ export default function App() {
     register(on<Partial<DictPrefs>>(EVT.dictationPrefsChangedExternally, applyExternalDictPrefs));
     register(subscribeUpdaterEvents());
     void useUpdaterStore.getState().refresh();
-    const releaseIme = retainImeEventSubscription();
-    void useImeStore.getState().refresh({ silent: true });
+    const releaseIme = isMacOS ? () => {} : retainImeEventSubscription();
+    if (!isMacOS) {
+      void useImeStore.getState().refresh({ silent: true });
+    }
     return () => {
       active = false;
       releaseIme();

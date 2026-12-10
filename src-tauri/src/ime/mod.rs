@@ -1,3 +1,7 @@
+// 内置输入法目前仅在 Windows 经 TSF/IPC 接线，非 Windows 保留跨平台模块与单测以防回归；
+// 接入 macOS InputMethodKit 后移除此标记。
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 pub(crate) mod ai_completion;
 pub(crate) mod ai_correction;
 pub(crate) mod ai_rerank;

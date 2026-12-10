@@ -287,8 +287,10 @@ export function useLocalModelProgress(ids: readonly string[]) {
     },
     0,
   );
+  const hasPartial = ids.some((id) => packState(snapshot, id) === "partial");
   return {
     ready,
+    hasPartial,
     downloading: mine(installing) || ids.some((id) => packState(snapshot, id) === "downloading"),
     /** 引导里别的选项正在下载，这一个要等它下完才能开始。 */
     busyElsewhere: installing.length > 0 && !mine(installing),

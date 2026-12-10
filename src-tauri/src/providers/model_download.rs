@@ -518,7 +518,7 @@ async fn download_file(
             .map_err(|error| error.to_string())?;
         offset = 0;
     }
-    if offset == file.size_bytes {
+    if offset > 0 && offset == file.size_bytes {
         let check_partial = partial.clone();
         let check_file = file.clone();
         let valid = tokio::task::spawn_blocking(move || verify_model_file(&check_partial, &check_file))
@@ -536,6 +536,11 @@ async fn download_file(
                 .map_err(|error| error.to_string())?;
             return Ok(DownloadOutcome::Completed);
         }
+        // 已下满目标长度却校验失败时必须删掉并清零偏移，否则 Range: bytes=<size>- 会触发 HTTP 416。
+        tokio::fs::remove_file(&partial)
+            .await
+            .map_err(|error| error.to_string())?;
+        offset = 0;
     }
     let mut request = client.get(url);
     if offset > 0 {
@@ -959,5 +964,57 @@ mod tests {
             }
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn corrupt_full_length_partial_is_reset_and_redownloaded_without_range() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let count = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..count]).to_ascii_lowercase();
+            assert!(!request.contains("range:"), "满长度损坏断点应从头重下而不是发 Range");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .unwrap();
+        });
+        let root = std::env::temp_dir().join(format!("sayit-model-corrupt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("model.bin");
+        std::fs::write(partial_path(&target), b"bad!!").unwrap();
+        let file = ModelPackFileManifest {
+            path: "model.bin".into(),
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into(),
+            size_bytes: 5,
+            download: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
+        let outcome = runtime
+            .block_on(download_file(
+                &https_client().unwrap(),
+                None,
+                "test",
+                &format!("http://{address}/model.bin"),
+                &target,
+                &file,
+                0,
+                5,
+                cancel_rx,
+            ))
+            .unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+        assert!(!partial_path(&target).exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

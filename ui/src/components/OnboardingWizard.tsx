@@ -173,7 +173,13 @@ export function OnboardingWizard({
   if (step === 3) {
     if (mode === "local") {
       canNext = !saving && packProgress.ready;
-      footerHint = packProgress.downloading ? "下载完成后即可继续" : "先点击「开始下载」准备模型";
+      footerHint = packProgress.downloading
+        ? "下载完成后即可继续"
+        : packProgress.installError
+          ? "点击「重新下载」重试"
+          : packProgress.hasPartial
+            ? "点击「继续下载」准备模型"
+            : "先点击「开始下载」准备模型";
     } else if (mode === "hybrid") {
       const activeName = hybridOnlineAsr ? currentHybridAsr.name : currentHybridLlm.name;
       canNext = !saving && hybridKeyReady && packProgress.ready;
@@ -181,9 +187,13 @@ export function OnboardingWizard({
         ? `请填入 ${activeName} API Key`
         : packProgress.downloading
           ? "等待本地模型下载完成"
-          : hybridOnlineAsr
-            ? "请先下载本地智能润色模型"
-            : "请先下载本地免费识别模型";
+          : packProgress.installError
+            ? "点击「重新下载」重试"
+            : packProgress.hasPartial
+              ? "点击「继续下载」继续准备本地模型"
+              : hybridOnlineAsr
+                ? "请先下载本地智能润色模型"
+                : "请先下载本地免费识别模型";
     } else {
       canNext = !saving && onlineKeysReady;
       footerHint = "填好密钥即可继续";

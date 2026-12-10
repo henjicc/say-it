@@ -26,12 +26,11 @@ export function PackDownloadPanel({
 }) {
   const ids = items.map((item) => item.id);
   const { snapshot, packs, downloaded, activeInstallingId, cancellingId, load, install, pause, cancel, loadError, packsError } = useLocalModels();
-  const { ready, downloading, busyElsewhere, unavailable, installError } = useLocalModelProgress(ids);
+  const { ready, hasPartial, downloading, busyElsewhere, unavailable, installError } = useLocalModelProgress(ids);
   const activeId = (activeInstallingId && ids.includes(activeInstallingId) ? activeInstallingId : null)
     ?? ids.find((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state === "downloading")
     ?? ids.find((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state !== "ready")
     ?? ids[0];
-  const hasPartial = ids.some((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state === "partial");
 
   useEffect(() => {
     void load();

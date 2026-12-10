@@ -1,5 +1,7 @@
 //! 原生输入法候选条控制器：复用共享高优先级 UI 线程与 Direct2D 渲染（绝不抢焦点），
 //! 按听写会话 `epoch` 与原生语音指示器互斥协调，并通过后台队列异步回传鼠标点选/翻页动作。
+// 输入法原生候选条目前仅由 Windows IME 会话驱动；接入 macOS 候选条后移除此标记。
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};

@@ -31,6 +31,8 @@ const V12_TRANSCRIPT_TAIL: &str = "\n</transcript><|im_end|>\n<|im_start|>assist
 /// 提示词加输出的 token 上限，够整理两三千字的一段话。
 const CONTEXT_TOKENS: u64 = 8192;
 /// 专属轻量输入法模型（0.6B）的上下文上限：覆写屏幕摘要 + 候选重排/纠错，显存更省。
+// 输入法推理入口目前仅由 Windows IME 驱动；接入 macOS 输入法后移除下方非 Windows 的 dead_code 标记。
+#[cfg_attr(not(windows), allow(dead_code))]
 const IME_CONTEXT_TOKENS: u64 = 2048;
 /// 一次前向最多验证的草稿 token 数（照抄上一版结果连续全中时才用满，平常 7 个）。每多一个，
 /// 要多留一份循环状态快照（4B 约 50 MB）。Apple 芯片上批量 16 每个 token 比批量 8 便宜约四分之一；
@@ -757,6 +759,7 @@ struct Speculation {
 }
 
 /// `sayit-llm` 任务调度优先级：语音正式整理最高，输入法后台预热最低。
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TaskPriority {
     ImeWarmPrefix = 1,
@@ -806,6 +809,7 @@ impl PriorityArbiter {
         DictationPriorityGuard { arbiter: self }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn try_enter_ime(
         &self,
         req_id: u64,
@@ -839,6 +843,7 @@ impl PriorityArbiter {
         })
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn has_active_dictation(&self) -> bool {
         self.active_dictation.load(Ordering::Acquire) > 0
     }
@@ -854,6 +859,7 @@ impl Drop for DictationPriorityGuard<'_> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 struct ImeTaskGuard<'a> {
     arbiter: &'a PriorityArbiter,
     req_id: u64,
@@ -879,6 +885,7 @@ struct Runtime {
     last_used: Mutex<Instant>,
     resident: Mutex<Resident>,
     arbiter: PriorityArbiter,
+    #[cfg_attr(not(windows), allow(dead_code))]
     ime_arbiter: PriorityArbiter,
 }
 
@@ -968,6 +975,7 @@ async fn send_with_id(link: &Link, id: u64, mut command: Value) -> Result<Value,
 
 /// 非阻塞检查已驻留的 `sayit-llm` 进程（绝不触发冷加载）。
 /// 当 `require_gpu` 为真时仅在 GPU/Apple Silicon 就绪时返回句柄，避免纯 CPU 环境下拖慢输入。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn get_ready_link(require_gpu: bool) -> Option<Link> {
     let mut slot = runtime().process.try_lock().ok()?;
     let process = slot.as_mut()?;
@@ -982,6 +990,7 @@ fn get_ready_link(require_gpu: bool) -> Option<Link> {
 
 /// 非阻塞获取输入法可用的推理句柄：优先使用已加载的专属轻量输入法进程（不受语音听写抢占），
 /// 未加载时回退到已驻留的听写整理模型进程。返回 `(link, is_dedicated)`。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn get_ime_ready_link(require_gpu: bool) -> Option<(Link, bool)> {
     if let Ok(mut slot) = runtime().ime_process.try_lock() {
         if let Some(process) = slot.as_mut() {
@@ -996,6 +1005,7 @@ fn get_ime_ready_link(require_gpu: bool) -> Option<(Link, bool)> {
     get_ready_link(require_gpu).map(|link| (link, false))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn ime_arbiter_for(is_dedicated: bool) -> &'static PriorityArbiter {
     if is_dedicated {
         &runtime().ime_arbiter
@@ -1005,6 +1015,7 @@ fn ime_arbiter_for(is_dedicated: bool) -> &'static PriorityArbiter {
 }
 
 /// 查询当前已加载的专属轻量输入法模型名称与是否运行在 GPU 上（非阻塞）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn active_ime_model_name() -> Option<(String, bool)> {
     let mut slot = runtime().ime_process.try_lock().ok()?;
     let process = slot.as_mut()?;
@@ -1015,6 +1026,7 @@ pub(crate) fn active_ime_model_name() -> Option<(String, bool)> {
 }
 
 /// 加载并常驻专属轻量输入法模型（独立 `sayit-llm` 子进程，2048 上下文、低显存占用）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) async fn ensure_ime_model_loaded(model: PathBuf) -> Result<(String, bool), String> {
     let mut slot = runtime().ime_process.lock().await;
     let reusable = slot
@@ -1055,16 +1067,19 @@ pub(crate) fn release_ime_model() {
 }
 
 /// 供输入法自动增强（重排/续写/前缀预热）判断是否已有 GPU 本地模型就绪驻留。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_ime_gpu_ready() -> bool {
     get_ime_ready_link(true).is_some()
 }
 
 /// 供输入法主动快捷键纠错判断是否已有本地模型进程就绪驻留（不冷加载）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_ime_model_ready() -> bool {
     get_ime_ready_link(false).is_some()
 }
 
 /// 低优先级预热屏幕上下文前缀状态快照（仅 GPU 就绪驻留时执行，不刷新闲置回收时间戳以外的资源占用）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) async fn warm_ime_prefix(prefix_key: String, prefix: String) -> Result<bool, String> {
     let Some((link, is_dedicated)) = get_ime_ready_link(true) else {
         return Ok(false);
@@ -1098,6 +1113,7 @@ pub(crate) async fn warm_ime_prefix(prefix_key: String, prefix: String) -> Resul
 
 /// 复用屏幕前缀状态快照对 Top-K 候选执行单次前向平均 logprob 打分。
 /// 仅在模型已在 GPU/Apple Silicon 就绪驻留且无语音抢占时运行；超时或被抢占直接返回 `Ok(None)`。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) async fn score_ime_candidates(
     prefix_key: Option<String>,
     screen_prefix: Option<String>,
@@ -1155,6 +1171,7 @@ pub(crate) async fn score_ime_candidates(
 }
 
 /// 复用屏幕前缀快照执行极短句末灰字续写（12~24 token + 停用标点截断，仅 GPU 驻留时触发）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) async fn complete_ime_text(
     prefix_key: Option<String>,
     head: String,
@@ -1206,6 +1223,7 @@ pub(crate) async fn complete_ime_text(
 }
 
 /// 用户主动按快捷键触发的错拼音/同音专词整句纠错（高于自动重排与续写，低于语音听写，不冷加载）。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) async fn correct_ime_sentence(
     prefix_key: Option<String>,
     head: String,
