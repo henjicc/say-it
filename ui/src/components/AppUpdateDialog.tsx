@@ -1,11 +1,13 @@
 import { useEffect } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Download } from "lucide-react";
+import { Download, Pause, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import { IconButton } from "@/components/ui/IconButton";
 import { Meter } from "@/components/ui/Meter";
 import { Modal } from "@/components/ui/Modal";
 import { Pill } from "@/components/ui/Pill";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { useLocalModels } from "@/features/models/localModels";
 import { CMD, cmd } from "@/lib/tauri";
 import { isMacOS } from "@/lib/platform";
@@ -47,10 +49,14 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
   const { appUpdate, modelUpdates, signature } = useAvailableUpdates();
   const localSnapshot = useLocalModels((s) => s.snapshot);
   const installingModels = useLocalModels((s) => s.installing);
+  const updatingModelIds = useLocalModels((s) => s.updatingIds);
   const activeInstallingId = useLocalModels((s) => s.activeInstallingId);
+  const cancellingModelId = useLocalModels((s) => s.cancellingId);
   const downloadedModels = useLocalModels((s) => s.downloaded);
   const installModelError = useLocalModels((s) => s.installError);
   const installPacks = useLocalModels((s) => s.install);
+  const pauseModelPack = useLocalModels((s) => s.pause);
+  const cancelModelPack = useLocalModels((s) => s.cancel);
 
   const open = !suppressed && modalOpen;
 
@@ -95,12 +101,14 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
   const isBackgroundBusy = downloading || verifying || anyModelDownloading;
 
   const modelDownloadState = (id: string, sizeBytes: number) => {
-    const pluginState = modelUpdates.find((item) => item.plugin.id === id)?.plugin.modelPack?.state;
+    const modelPack = modelUpdates.find((item) => item.plugin.id === id)?.plugin.modelPack;
     const isQueued = installingModels.includes(id) && activeInstallingId !== id;
     if (isQueued) return { kind: "queued" as const };
-    const isActive = activeInstallingId === id || pluginState === "downloading";
+    const isActive = activeInstallingId === id || modelPack?.state === "downloading";
     if (!isActive) return { kind: "idle" as const };
-    const progress = sizeBytes > 0 ? Math.min(1, (downloadedModels[id] ?? 0) / sizeBytes) : 0;
+    const skipSnapshotFallback = updatingModelIds.includes(id) || modelPack?.state === "ready";
+    const done = downloadedModels[id] ?? (skipSnapshotFallback ? 0 : (modelPack?.downloadedBytes ?? modelPack?.readyBytes ?? 0));
+    const progress = sizeBytes > 0 ? Math.min(1, done / sizeBytes) : 0;
     return { kind: "downloading" as const, progress };
   };
 
@@ -374,6 +382,8 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
             <div className="divide-y divide-[var(--color-line-soft)]">
               {modelUpdates.map(({ plugin, pack }) => {
                 const state = modelDownloadState(plugin.id, pack.sizeBytes);
+                const isPausedCurrent = plugin.modelPack?.state === "partial" && plugin.version === pack.version;
+                const pausedBytes = plugin.modelPack ? (plugin.modelPack.downloadedBytes ?? plugin.modelPack.readyBytes) : 0;
                 const rowError = installModelError?.ids.includes(plugin.id) ? installModelError.message : "";
                 return (
                   <div key={plugin.id} className="space-y-2 py-2.5 first:pt-0 last:pb-0">
@@ -382,10 +392,14 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           <span className="text-[13px] font-medium text-[var(--color-fg)]">{plugin.name}</span>
                           <span className="text-xs tabular-nums text-[var(--color-accent-text)]">
-                            {formatVersion(plugin.version)} → {formatVersion(pack.version)}
+                            {isPausedCurrent
+                              ? formatVersion(plugin.version)
+                              : `${formatVersion(plugin.version)} → ${formatVersion(pack.version)}`}
                           </span>
                           <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
-                            {formatBytes(pack.sizeBytes)}
+                            {isPausedCurrent && state.kind === "idle"
+                              ? `已暂停 · ${formatBytes(pausedBytes)} / ${formatBytes(pack.sizeBytes)}`
+                              : formatBytes(pack.sizeBytes)}
                           </span>
                         </div>
                         {pack.notes?.trim() && (
@@ -396,28 +410,56 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                         {state.kind === "queued" ? (
                           <span className="text-xs text-[var(--color-fg-subtle)]">排队中…</span>
                         ) : state.kind === "downloading" ? (
-                          <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
-                            {pack.sizeBytes > 0 ? `${Math.round(state.progress * 100)}%` : "准备中…"}
-                          </span>
+                          <div className="flex items-center gap-1">
+                            <span className="mr-1 text-xs tabular-nums text-[var(--color-fg-subtle)]">
+                              {pack.sizeBytes > 0 ? `${Math.round(state.progress * 100)}%` : "准备中…"}
+                            </span>
+                            <Tooltip content="暂停下载">
+                              <IconButton
+                                size="sm"
+                                variant="text"
+                                title=""
+                                disabled={cancellingModelId === plugin.id}
+                                label={`暂停更新${plugin.name}`}
+                                onClick={() => void pauseModelPack(plugin.id)}
+                              >
+                                <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                              </IconButton>
+                            </Tooltip>
+                            <Tooltip content="取消下载">
+                              <IconButton
+                                size="sm"
+                                variant="dangerText"
+                                title=""
+                                disabled={cancellingModelId === plugin.id}
+                                label={`取消更新${plugin.name}`}
+                                onClick={() => void cancelModelPack(plugin.id)}
+                              >
+                                <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                              </IconButton>
+                            </Tooltip>
+                          </div>
                         ) : (
                           <>
-                            <Button
-                              size="sm"
-                              variant="text"
-                              aria-label={`忽略${plugin.name}此版本`}
-                              onClick={() => void ignoreModelVersion(plugin.id, pack.version)}
-                            >
-                              忽略
-                            </Button>
+                            {!isPausedCurrent && (
+                              <Button
+                                size="sm"
+                                variant="text"
+                                aria-label={`忽略${plugin.name}此版本`}
+                                onClick={() => void ignoreModelVersion(plugin.id, pack.version)}
+                              >
+                                忽略
+                              </Button>
+                            )}
                             <Button
                               size="sm"
                               variant="primary"
-                              aria-label={`更新${plugin.name}`}
+                              aria-label={isPausedCurrent ? `继续下载${plugin.name}` : `更新${plugin.name}`}
                               disabled={anyModelDownloading}
-                              onClick={() => void installPacks([plugin.id], true)}
+                              onClick={() => void installPacks([plugin.id], !isPausedCurrent)}
                             >
                               <Download className="h-3.5 w-3.5" aria-hidden />
-                              更新
+                              {isPausedCurrent ? "继续下载" : "更新"}
                             </Button>
                           </>
                         )}

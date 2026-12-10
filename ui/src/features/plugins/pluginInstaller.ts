@@ -20,6 +20,7 @@ export interface PluginSummary {
     state: ModelPackState;
     totalBytes: number;
     readyBytes: number;
+    downloadedBytes?: number;
     downloadable: boolean;
     keepLoaded: boolean;
     residency?: ModelResidencyStatus;

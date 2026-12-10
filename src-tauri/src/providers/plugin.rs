@@ -290,6 +290,7 @@ pub struct ModelPackSummary {
     pub state: String,
     pub total_bytes: u64,
     pub ready_bytes: u64,
+    pub downloaded_bytes: u64,
     pub downloadable: bool,
     pub keep_loaded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1439,6 +1440,7 @@ impl PluginRegistry {
                                 state: "superseded".into(),
                                 total_bytes: pack.files.iter().map(|file| file.size_bytes).sum(),
                                 ready_bytes: 0,
+                                downloaded_bytes: 0,
                                 downloadable: false,
                                 keep_loaded: false,
                                 residency: None,
@@ -1456,6 +1458,7 @@ impl PluginRegistry {
                             },
                             total_bytes: status.total_bytes,
                             ready_bytes: status.ready_bytes,
+                            downloaded_bytes: status.downloaded_bytes,
                             downloadable: pack.files.iter().any(|file| file.download.is_some()),
                             keep_loaded: settings
                                 .and_then(|settings| {

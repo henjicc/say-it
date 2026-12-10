@@ -38,7 +38,7 @@ function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
 
 // 下载状态放在组件之外，各用例之间要清掉。
 function resetDownloads() {
-  useLocalModels.setState({ snapshot: undefined, packs: undefined, packsFresh: false, downloaded: {}, installing: [], installError: undefined, loadError: "", packsError: "" });
+  useLocalModels.setState({ snapshot: undefined, packs: undefined, packsFresh: false, downloaded: {}, installing: [], updatingIds: [], activeInstallingId: null, cancellingId: null, installError: undefined, loadError: "", packsError: "" });
 }
 
 function snapshot(item = plugin()): PluginSnapshot {
@@ -322,6 +322,48 @@ describe("官方模型", () => {
     fireEvent.click(await screen.findByRole("button", { name: "继续下载本地测试" }));
     await waitFor(() => expect(cmd).toHaveBeenCalledWith("download_provider_model_pack", { pluginId: "official.test" }));
     expect(cmd).not.toHaveBeenCalledWith("install_official_model_pack", expect.anything());
+  });
+
+  it("下载中隐藏运行模式三态与卸载按钮，并提供暂停与取消操作", async () => {
+    officialPacks.push({ id: "official.test", name: "本地测试", description: "测试", version: "2.0.0", sizeBytes: 1000 });
+    const downloading = plugin({ version: "2.0.0" });
+    downloading.modelPack!.state = "downloading";
+    downloading.modelPack!.totalBytes = 1000;
+    downloading.modelPack!.readyBytes = 0;
+    downloading.modelPack!.downloadedBytes = 400;
+    cmd.mockResolvedValue(snapshot(downloading));
+    render(<LocalModelsPanel />);
+
+    expect(await screen.findByRole("progressbar", { name: "本地测试下载进度" })).toHaveAttribute("aria-valuenow", "40");
+    expect(screen.queryByRole("radiogroup", { name: "本地测试运行模式" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "卸载本地测试" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "暂停下载本地测试" }));
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("cancel_provider_model_download", {
+      pluginId: "official.test",
+      deletePartial: false,
+    }));
+
+    fireEvent.click(screen.getByRole("button", { name: "取消下载本地测试" }));
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("cancel_provider_model_download", {
+      pluginId: "official.test",
+      deletePartial: true,
+    }));
+  });
+
+  it("暂停态显示断点已下载大小，并隐藏运行模式三态", async () => {
+    const partial = plugin();
+    partial.modelPack!.state = "partial";
+    partial.modelPack!.totalBytes = 100 * 1024 * 1024;
+    partial.modelPack!.readyBytes = 0;
+    partial.modelPack!.downloadedBytes = 40 * 1024 * 1024;
+    cmd.mockResolvedValue(snapshot(partial));
+    render(<LocalModelsPanel />);
+
+    expect(await screen.findByText("已暂停 · 40.0 MB / 100.0 MB")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "继续下载本地测试" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "卸载本地测试" })).toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: "本地测试运行模式" })).toBeNull();
   });
 });
 

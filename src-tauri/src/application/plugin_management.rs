@@ -294,14 +294,28 @@ pub(crate) async fn download_provider_model_pack(
 ) -> Result<PluginRegistrySnapshot, String> {
     crate::application::data_root::ensure_writable(&app)?;
     let lease = model_download::begin_download(&plugin_id)?;
-    download_model_pack_files(app, plugin_id, lease, state).await
+    download_model_pack_files(app, plugin_id, lease, false, state).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_provider_model_download(
+    plugin_id: String,
+    delete_partial: Option<bool>,
+) -> Result<bool, String> {
+    Ok(model_download::cancel_and_wait(
+        &plugin_id,
+        delete_partial.unwrap_or(false),
+    )
+    .await)
 }
 
 /// 租约在生成返回快照前释放，快照里这个包才不会仍显示「正在下载」。
+/// `uninstall_on_cancel` 仅在首次全新安装官方模型包时为 true：中途取消直接整包卸载，不留空壳或已下完的分片。
 pub(crate) async fn download_model_pack_files(
     app: tauri::AppHandle,
     plugin_id: String,
     lease: model_download::DownloadLease,
+    uninstall_on_cancel: bool,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<PluginRegistrySnapshot, String> {
     let spec = state
@@ -317,12 +331,25 @@ pub(crate) async fn download_model_pack_files(
     };
     crate::providers::local_llm::release(Some(&plugin_id));
     let suspension = local_asr_cache::suspend(&plugin_id)?;
-    let result = model_download::download_pack(&app, &plugin_id, &spec.model_dir, &pack).await;
+    let result = model_download::download_pack(&app, &plugin_id, &spec.model_dir, &pack, &lease).await;
     drop(suspension);
-    drop(lease);
-    sync_resident_models(&app, &state)?;
-    result?;
-    list_provider_plugins(state)
+    match result {
+        Ok(model_download::DownloadOutcome::Cancelled) if uninstall_on_cancel => {
+            let outcome = uninstall_provider_plugin_inner(app, plugin_id, state);
+            drop(lease);
+            outcome
+        }
+        Ok(_) => {
+            drop(lease);
+            sync_resident_models(&app, &state)?;
+            list_provider_plugins(state)
+        }
+        Err(error) => {
+            drop(lease);
+            sync_resident_models(&app, &state)?;
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -431,6 +458,14 @@ pub(crate) fn uninstall_provider_plugin(
     if model_download::is_downloading(&plugin_id) {
         return Err("这个模型包正在下载，请等它完成后再卸载".into());
     }
+    uninstall_provider_plugin_inner(app, plugin_id, state)
+}
+
+fn uninstall_provider_plugin_inner(
+    app: tauri::AppHandle,
+    plugin_id: String,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<PluginRegistrySnapshot, String> {
     let (provider_id, spec) = state
         .plugin_registry
         .lock()

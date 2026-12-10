@@ -13,6 +13,7 @@ export const CMD = {
   installProviderPlugin: "install_provider_plugin",
   takePendingProviderPluginImports: "take_pending_provider_plugin_imports",
   downloadProviderModelPack: "download_provider_model_pack",
+  cancelProviderModelDownload: "cancel_provider_model_download",
   listOfficialModelPacks: "list_official_model_packs",
   cachedOfficialModelPacks: "cached_official_model_packs",
   installOfficialModelPack: "install_official_model_pack",

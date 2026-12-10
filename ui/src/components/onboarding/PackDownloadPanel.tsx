@@ -1,6 +1,8 @@
 import { useEffect } from "react";
-import { Check, Download } from "lucide-react";
+import { Check, Download, Pause, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import { IconButton } from "@/components/ui/IconButton";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { useLocalModelProgress, useLocalModels } from "@/features/models/localModels";
 import type { LocalPackItem } from "@/features/onboarding/setup";
 
@@ -23,8 +25,13 @@ export function PackDownloadPanel({
   titleDone?: string;
 }) {
   const ids = items.map((item) => item.id);
-  const { snapshot, packs, downloaded, load, install, loadError, packsError } = useLocalModels();
+  const { snapshot, packs, downloaded, activeInstallingId, cancellingId, load, install, pause, cancel, loadError, packsError } = useLocalModels();
   const { ready, downloading, busyElsewhere, unavailable, installError } = useLocalModelProgress(ids);
+  const activeId = (activeInstallingId && ids.includes(activeInstallingId) ? activeInstallingId : null)
+    ?? ids.find((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state === "downloading")
+    ?? ids.find((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state !== "ready")
+    ?? ids[0];
+  const hasPartial = ids.some((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state === "partial");
 
   useEffect(() => {
     void load();
@@ -44,7 +51,37 @@ export function PackDownloadPanel({
             全部就绪
           </span>
         ) : downloading ? (
-          <span className="text-xs font-medium text-[var(--color-accent-text)]">下载中…</span>
+          <div className="flex items-center gap-1">
+            <span className="mr-1 text-xs font-medium text-[var(--color-accent-text)]">下载中…</span>
+            {activeId && (
+              <>
+                <Tooltip content="暂停下载">
+                  <IconButton
+                    size="sm"
+                    variant="text"
+                    title=""
+                    disabled={cancellingId === activeId}
+                    label="暂停下载模型"
+                    onClick={() => void pause(activeId)}
+                  >
+                    <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                  </IconButton>
+                </Tooltip>
+                <Tooltip content="取消下载">
+                  <IconButton
+                    size="sm"
+                    variant="dangerText"
+                    title=""
+                    disabled={cancellingId === activeId}
+                    label="取消下载模型"
+                    onClick={() => void cancel(activeId)}
+                  >
+                    <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                  </IconButton>
+                </Tooltip>
+              </>
+            )}
+          </div>
         ) : (
           <Button
             size="sm"
@@ -54,7 +91,7 @@ export function PackDownloadPanel({
             className="h-7 px-3.5 text-xs"
           >
             <Download className="h-3.5 w-3.5" aria-hidden />
-            {installError ? "重新下载" : "开始下载"}
+            {installError ? "重新下载" : hasPartial ? "继续下载" : "开始下载"}
           </Button>
         )}
       </div>
@@ -65,7 +102,9 @@ export function PackDownloadPanel({
           const pack = packs?.find((entry) => entry.id === item.id);
           const isReady = plugin?.modelPack?.state === "ready";
           const totalBytes = pack?.sizeBytes ?? 0;
-          const doneBytes = isReady ? totalBytes : (downloaded[item.id] ?? 0);
+          const doneBytes = isReady
+            ? totalBytes
+            : (downloaded[item.id] ?? plugin?.modelPack?.downloadedBytes ?? plugin?.modelPack?.readyBytes ?? 0);
           const pct = isReady
             ? 100
             : totalBytes > 0
@@ -84,7 +123,7 @@ export function PackDownloadPanel({
                       : "shrink-0 font-mono text-[var(--color-fg-muted)]"
                   }
                 >
-                  {isReady ? "完成" : downloading && pct > 0 ? `${pct}%` : sizeLabel}
+                  {isReady ? "完成" : pct > 0 ? (downloading ? `${pct}%` : installError ? `${pct}%` : `已暂停 ${pct}%`) : sizeLabel}
                 </span>
               </div>
               <div className="h-1 overflow-hidden rounded-full bg-[var(--color-line)]">

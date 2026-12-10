@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Download, Trash2 } from "lucide-react";
+import { Download, Pause, Trash2, X } from "lucide-react";
 import { Meter } from "@/components/ui/Meter";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
@@ -48,7 +48,7 @@ const PERMISSION_LABEL: Record<string, string> = {
 const MODEL_STATE_LABEL: Record<string, string> = {
   superseded: "已内置，可卸载",
   pending: "等待下载",
-  partial: "下载未完成",
+  partial: "已暂停",
   corrupt: "模型校验失败",
   downloading: "正在下载",
 };
@@ -88,8 +88,13 @@ function usePluginManager(withOfficialCatalog: boolean) {
   const officialPacks = useLocalModels((state) => state.packs);
   const downloaded = useLocalModels((state) => state.downloaded);
   const installing = useLocalModels((state) => state.installing);
+  const updatingIds = useLocalModels((state) => state.updatingIds);
+  const activeInstallingId = useLocalModels((state) => state.activeInstallingId);
+  const cancellingId = useLocalModels((state) => state.cancellingId);
   const installError = useLocalModels((state) => state.installError);
   const installPacks = useLocalModels((state) => state.install);
+  const pausePack = useLocalModels((state) => state.pause);
+  const cancelPack = useLocalModels((state) => state.cancel);
   const [busyPluginId, setBusyPluginId] = useState("");
   const [scanning, setScanning] = useState(false);
   const [pendingUninstall, setPendingUninstall] = useState<PluginSummary>();
@@ -142,9 +147,14 @@ function usePluginManager(withOfficialCatalog: boolean) {
   const downloadProgress = (id: string, totalBytes: number): number | undefined => {
     const pack = snapshot?.plugins.find((plugin) => plugin.id === id)?.modelPack;
     if (!installing.includes(id) && pack?.state !== "downloading") return undefined;
-    // 窗口重建后还没收到进度事件时，先用快照里已就绪的字节数。
-    const done = downloaded[id] ?? pack?.readyBytes ?? 0;
+    // 更新已就绪模型在拉清单准备阶段不回退读旧版字节数，避免进度条瞬间跳满再回落。
+    const skipSnapshotFallback = updatingIds.includes(id) || pack?.state === "ready";
+    const done = downloaded[id] ?? (skipSnapshotFallback ? 0 : (pack?.downloadedBytes ?? pack?.readyBytes ?? 0));
     return totalBytes ? Math.min(1, done / totalBytes) : 0;
+  };
+  const isQueuedDownload = (id: string): boolean => {
+    const pack = snapshot?.plugins.find((plugin) => plugin.id === id)?.modelPack;
+    return installing.includes(id) && activeInstallingId !== null && activeInstallingId !== id && pack?.state !== "downloading";
   };
 
   const install = async () => {
@@ -257,12 +267,23 @@ function usePluginManager(withOfficialCatalog: boolean) {
   };
 
   return {
-    snapshot, loadError, packsError, busyPluginId, scanning, rowErrors, officialPacks, pendingUninstall, setPendingUninstall, pendingRelease, setPendingRelease,
-    reload, install, setEnabled, setMode, confirmRelease, uninstall, downloadProgress,
+    snapshot, loadError, packsError, busyPluginId, cancellingId, scanning, rowErrors, officialPacks, pendingUninstall, setPendingUninstall, pendingRelease, setPendingRelease,
+    reload, install, setEnabled, setMode, confirmRelease, uninstall, downloadProgress, isQueuedDownload,
     /** 同一时刻只下载一批；下载期间其他下载按钮不可用。 */
     downloadBusy: installing.length > 0 || scanning,
     downloadError: (id: string) => (installError?.ids.includes(id) ? installError.message : undefined),
-    download: (id: string, update = false) => void installPacks([id], update),
+    download: (id: string, update = false) => {
+      clearRowError(id);
+      void installPacks([id], update);
+    },
+    pause: (id: string) => {
+      clearRowError(id);
+      void pausePack(id);
+    },
+    cancel: (id: string) => {
+      clearRowError(id);
+      void cancelPack(id);
+    },
     retryLoad: load,
   };
 }
@@ -276,14 +297,49 @@ function ModelFit({ pluginId, hardware }: { pluginId: string; hardware: Hardware
   return fit && !fit.ok ? <span className="text-xs text-[var(--color-warn)]">{fit.text}</span> : null;
 }
 
-/** 下载中的进度条，切到别的页面再回来也接得上。 */
-function DownloadMeter({ name, progress, totalBytes }: { name: string; progress: number; totalBytes: number }) {
+/** 下载中的进度条与暂停/取消控制，切到别的页面再回来也接得上。 */
+function DownloadMeter({ name, progress, totalBytes, busy, onPause, onCancel }: {
+  name: string;
+  progress: number;
+  totalBytes: number;
+  busy?: boolean;
+  onPause: () => void;
+  onCancel: () => void;
+}) {
   return (
-    <div className="flex w-56 items-center gap-2.5">
-      <Meter value={progress} label={`${name}下载进度`} className="flex-1" />
-      <span className="flex-none text-xs tabular-nums text-[var(--color-fg-subtle)]">
-        {totalBytes ? `${formatBytes(progress * totalBytes)} / ${formatBytes(totalBytes)}` : "准备中…"}
-      </span>
+    <div className="flex items-center gap-2">
+      <div className="flex w-52 items-center gap-2.5">
+        <Meter value={progress} label={`${name}下载进度`} className="flex-1" />
+        <span className="flex-none text-xs tabular-nums text-[var(--color-fg-subtle)]">
+          {totalBytes ? `${formatBytes(progress * totalBytes)} / ${formatBytes(totalBytes)}` : "准备中…"}
+        </span>
+      </div>
+      <div className="flex items-center gap-0.5">
+        <Tooltip content="暂停下载">
+          <IconButton
+            size="sm"
+            variant="text"
+            title=""
+            disabled={busy}
+            label={`暂停下载${name}`}
+            onClick={onPause}
+          >
+            <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+          </IconButton>
+        </Tooltip>
+        <Tooltip content="取消下载">
+          <IconButton
+            size="sm"
+            variant="dangerText"
+            title=""
+            disabled={busy}
+            label={`取消下载${name}`}
+            onClick={onCancel}
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+          </IconButton>
+        </Tooltip>
+      </div>
     </div>
   );
 }
@@ -410,10 +466,14 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
   const pack = plugin.modelPack;
   const totalBytes = update?.sizeBytes ?? pack?.totalBytes ?? 0;
   const progress = pack && manager.downloadProgress(plugin.id, totalBytes);
+  const isQueued = Boolean(pack && manager.isQueuedDownload(plugin.id));
+  const isDownloading = progress !== undefined;
   const downloadLabel = pack?.state === "partial" ? "继续下载" : "下载模型";
   const versionText = formatVersion(plugin.version);
   const updateVersionText = update ? formatVersion(update.version) : "";
-  const dimmed = !plugin.enabled && pack?.state !== "superseded";
+  const dimmed = !plugin.enabled && pack?.state !== "superseded" && !isDownloading;
+  const showModeControl = pack?.state !== "superseded" && !isDownloading && !(pack?.state === "partial" && !pack.keepLoaded);
+  const downloadedBytes = pack ? (pack.downloadedBytes ?? pack.readyBytes) : 0;
   return (
     <div className="group/model-row -mx-3 rounded-[var(--radius-sm)] px-3 py-3 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -435,52 +495,80 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
               权限：{plugin.permissions.map((permission) => PERMISSION_LABEL[permission] || permission).join("、")}
             </p>
           )}
-          {pack && pack.state !== "ready" && progress === undefined && (
+          {pack && pack.state !== "ready" && !isDownloading && (
             <p className="mt-1 text-xs text-[var(--color-fg-subtle)]">
-              {MODEL_STATE_LABEL[pack.state] || pack.state}{pack.state !== "superseded" && ` · ${formatBytes(pack.readyBytes)} / ${formatBytes(pack.totalBytes)}`}
+              {MODEL_STATE_LABEL[pack.state] || pack.state}{pack.state !== "superseded" && ` · ${formatBytes(downloadedBytes)} / ${formatBytes(pack.totalBytes)}`}
             </p>
           )}
         </div>
         <div className="flex items-center gap-1.5">
-          {progress !== undefined && <DownloadMeter name={plugin.name} progress={progress} totalBytes={totalBytes} />}
-          {progress === undefined && update && (
-            <Button size="sm" variant="link" aria-label={`更新${plugin.name}`} disabled={manager.downloadBusy || busy} onClick={() => manager.download(plugin.id, true)}>
-              <Download className="h-3.5 w-3.5" aria-hidden />
-              更新
-            </Button>
-          )}
-          {progress === undefined && !update && pack?.downloadable && pack.state !== "ready" && (
-            <Button size="sm" variant="link" aria-label={`${downloadLabel}${plugin.name}`} disabled={manager.downloadBusy || busy} onClick={() => manager.download(plugin.id)}>
-              <Download className="h-3.5 w-3.5" aria-hidden />
-              {downloadLabel}
-            </Button>
-          )}
-          {pack?.state !== "superseded" && (
-            pack?.residency ? (
-              <ModelModeControl
-                plugin={plugin}
-                busy={busy}
-                onSelect={(nextMode) => void manager.setMode(plugin, nextMode)}
-              />
-            ) : (
-              <Switch
-                checked={plugin.enabled}
+          {isQueued ? (
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-[var(--color-fg-subtle)]">排队中…</span>
+              <Tooltip content="取消下载">
+                <IconButton
+                  size="sm"
+                  variant="dangerText"
+                  title=""
+                  disabled={Boolean(manager.cancellingId)}
+                  label={`取消下载${plugin.name}`}
+                  onClick={() => manager.cancel(plugin.id)}
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                </IconButton>
+              </Tooltip>
+            </div>
+          ) : isDownloading ? (
+            <DownloadMeter
+              name={plugin.name}
+              progress={progress}
+              totalBytes={totalBytes}
+              busy={manager.cancellingId === plugin.id}
+              onPause={() => manager.pause(plugin.id)}
+              onCancel={() => manager.cancel(plugin.id)}
+            />
+          ) : (
+            <>
+              {update && (
+                <Button size="sm" variant="link" aria-label={`更新${plugin.name}`} disabled={manager.downloadBusy || busy} onClick={() => manager.download(plugin.id, true)}>
+                  <Download className="h-3.5 w-3.5" aria-hidden />
+                  更新
+                </Button>
+              )}
+              {!update && pack?.downloadable && pack.state !== "ready" && (
+                <Button size="sm" variant="link" aria-label={`${downloadLabel}${plugin.name}`} disabled={manager.downloadBusy || busy} onClick={() => manager.download(plugin.id)}>
+                  <Download className="h-3.5 w-3.5" aria-hidden />
+                  {downloadLabel}
+                </Button>
+              )}
+              {showModeControl && (
+                pack?.residency ? (
+                  <ModelModeControl
+                    plugin={plugin}
+                    busy={busy}
+                    onSelect={(nextMode) => void manager.setMode(plugin, nextMode)}
+                  />
+                ) : (
+                  <Switch
+                    checked={plugin.enabled}
+                    disabled={busy}
+                    label={`启用${plugin.name}`}
+                    onChange={(enabled) => void manager.setEnabled(plugin, enabled)}
+                  />
+                )
+              )}
+              <IconButton
+                size="sm"
+                variant="dangerText"
                 disabled={busy}
-                label={`启用${plugin.name}`}
-                onChange={(enabled) => void manager.setEnabled(plugin, enabled)}
-              />
-            )
+                label={`卸载${plugin.name}`}
+                className="opacity-45 transition-opacity duration-[var(--dur-fast)] group-hover/model-row:opacity-100 focus-visible:opacity-100"
+                onClick={() => manager.setPendingUninstall(plugin)}
+              >
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+              </IconButton>
+            </>
           )}
-          <IconButton
-            size="sm"
-            variant="dangerText"
-            disabled={busy}
-            label={`卸载${plugin.name}`}
-            className="opacity-45 transition-opacity duration-[var(--dur-fast)] group-hover/model-row:opacity-100 focus-visible:opacity-100"
-            onClick={() => manager.setPendingUninstall(plugin)}
-          >
-            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-          </IconButton>
         </div>
       </div>
       {pack?.keepLoaded && pack.residency?.state === "loading" && (
@@ -505,6 +593,7 @@ function AvailableRow({ pack, manager, hardware, description }: {
   description?: string;
 }) {
   const progress = manager.downloadProgress(pack.id, pack.sizeBytes);
+  const isQueued = manager.isQueuedDownload(pack.id);
   const versionText = formatVersion(pack.version);
   return (
     <div className="-mx-3 rounded-[var(--radius-sm)] px-3 py-3 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]">
@@ -518,8 +607,33 @@ function AvailableRow({ pack, manager, hardware, description }: {
           </div>
           <RowDescription text={description} />
         </div>
-        {progress !== undefined
-          ? <DownloadMeter name={pack.name} progress={progress} totalBytes={pack.sizeBytes} />
+        {isQueued ? (
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs text-[var(--color-fg-subtle)]">排队中…</span>
+            <Tooltip content="取消下载">
+              <IconButton
+                size="sm"
+                variant="dangerText"
+                title=""
+                disabled={Boolean(manager.cancellingId)}
+                label={`取消下载${pack.name}`}
+                onClick={() => manager.cancel(pack.id)}
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+              </IconButton>
+            </Tooltip>
+          </div>
+        ) : progress !== undefined
+          ? (
+            <DownloadMeter
+              name={pack.name}
+              progress={progress}
+              totalBytes={pack.sizeBytes}
+              busy={manager.cancellingId === pack.id}
+              onPause={() => manager.pause(pack.id)}
+              onCancel={() => manager.cancel(pack.id)}
+            />
+          )
           : (
             <Button size="sm" variant="link" aria-label={`下载${pack.name}`} disabled={manager.downloadBusy} onClick={() => manager.download(pack.id)}>
               <Download className="h-3.5 w-3.5" aria-hidden />

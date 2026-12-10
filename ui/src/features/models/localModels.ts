@@ -42,7 +42,8 @@ export function computeAvailableModelUpdates(
     const pack = packs.find((entry) => entry.id === plugin.id);
     if (!pack) continue;
     const isUpdating = Boolean(updatingIds?.includes(plugin.id));
-    if (!isUpdating) {
+    const isPausedCurrentVersion = plugin.modelPack?.state === "partial" && pack.version === plugin.version;
+    if (!isUpdating && !isPausedCurrentVersion) {
       if (!isNewerModelVersion(pack.version, plugin.version)) continue;
       if (ignoredModelVersions?.[plugin.id] === pack.version) continue;
     }
@@ -63,16 +64,20 @@ export async function installLocalPacks(
   ids: readonly string[],
   update = false,
   onActiveChange?: (id: string | null) => void,
+  shouldStop?: () => boolean,
 ): Promise<PluginSnapshot> {
   let snapshot = await cmd<PluginSnapshot>(CMD.listProviderPlugins);
   try {
     for (const id of ids) {
+      if (shouldStop?.()) break;
       const installed = snapshot.plugins.find((plugin) => plugin.id === id);
       if (installed?.modelPack?.state === "ready" && !update) continue;
       onActiveChange?.(id);
       snapshot = installed?.modelPack && !update
         ? await cmd<PluginSnapshot>(CMD.downloadProviderModelPack, { pluginId: id })
         : await cmd<PluginSnapshot>(CMD.installOfficialModelPack, { packId: id });
+      const after = snapshot.plugins.find((plugin) => plugin.id === id)?.modelPack?.state;
+      if (shouldStop?.() || after !== "ready") break;
     }
   } finally {
     onActiveChange?.(null);
@@ -94,6 +99,8 @@ interface LocalModelsState {
   updatingIds: readonly string[];
   /** 串行安装批次中当前真正正在下载的那个包 ID。 */
   activeInstallingId: string | null;
+  /** 正在执行暂停或取消的包 ID。 */
+  cancellingId: string | null;
   /** 读插件快照失败；下一次读到快照时清掉。 */
   loadError: string;
   /** 读官方模型目录失败；只有重新读目录才会清掉。 */
@@ -111,10 +118,15 @@ interface LocalModelsState {
   /** 只刷新插件快照。 */
   refresh: () => Promise<void>;
   install: (ids: readonly string[], update?: boolean) => Promise<void>;
+  /** 暂停下载并保留已下载断点，后续可继续下载。 */
+  pause: (id: string) => Promise<void>;
+  /** 取消下载并清理未完成的临时文件。 */
+  cancel: (id: string) => Promise<void>;
 }
 
 let subscribed = false;
 let pollTimer = 0;
+let batchCancelled = false;
 const POLL_MS = 2000;
 
 /**
@@ -127,8 +139,14 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
   const ensureProgressSubscribed = () => {
     if (subscribed) return;
     subscribed = true;
-    void on<{ pluginId: string; packDownloadedBytes: number }>(EVT.modelPackProgress, (event) => {
-      set((state) => ({ downloaded: { ...state.downloaded, [event.pluginId]: event.packDownloadedBytes } }));
+    void on<{ pluginId: string; packDownloadedBytes: number; state?: string }>(EVT.modelPackProgress, (event) => {
+      set((state) => {
+        if (event.state === "cancelled") {
+          const { [event.pluginId]: _, ...rest } = state.downloaded;
+          return { downloaded: rest };
+        }
+        return { downloaded: { ...state.downloaded, [event.pluginId]: event.packDownloadedBytes } };
+      });
     }).catch(() => {
       subscribed = false;
     });
@@ -157,12 +175,42 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
       }
     }
   };
+  const stopDownload = async (id: string, deletePartial: boolean) => {
+    batchCancelled = true;
+    const { activeInstallingId, installing } = get();
+    const targetId = activeInstallingId && installing.includes(id) && activeInstallingId !== id
+      ? activeInstallingId
+      : id;
+    set((state) => ({
+      cancellingId: targetId,
+      installError: state.installError?.ids.includes(targetId) || state.installError?.ids.includes(id)
+        ? undefined
+        : state.installError,
+    }));
+    try {
+      await cmd<boolean>(CMD.cancelProviderModelDownload, { pluginId: targetId, deletePartial });
+      if (deletePartial) {
+        set((state) => {
+          const { [targetId]: _, ...rest } = state.downloaded;
+          return { downloaded: rest };
+        });
+      }
+      if (get().installing.length === 0) {
+        await refresh().catch(() => undefined);
+      }
+    } catch (reason) {
+      set({ installError: { ids: [targetId], message: `${deletePartial ? "取消" : "暂停"}下载失败：${String(reason)}` } });
+    } finally {
+      set((state) => (state.cancellingId === targetId ? { cancellingId: null } : {}));
+    }
+  };
   return {
     downloaded: {},
     packsFresh: false,
     installing: [],
     updatingIds: [],
     activeInstallingId: null,
+    cancellingId: null,
     loadError: "",
     packsError: "",
     refresh,
@@ -194,6 +242,7 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
     install: async (ids, update) => {
       if (get().installing.length) return;
       ensureProgressSubscribed();
+      batchCancelled = false;
       // 上一轮留下的字节数不能当作这一轮的进度，否则重下或更新时进度条一开始就是满的。
       set((state) => ({
         installing: ids,
@@ -203,9 +252,12 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
         downloaded: Object.fromEntries(Object.entries(state.downloaded).filter(([id]) => !ids.includes(id))),
       }));
       try {
-        const snapshot = await installLocalPacks(ids, update, (activeId) => {
-          set({ activeInstallingId: activeId });
-        });
+        const snapshot = await installLocalPacks(
+          ids,
+          update,
+          (activeId) => set({ activeInstallingId: activeId }),
+          () => batchCancelled,
+        );
         set({ snapshot });
       } catch (reason) {
         set({ installError: { ids, message: `下载失败：${String(reason)}` } });
@@ -214,6 +266,8 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
       }
       await refresh().catch(() => undefined);
     },
+    pause: (id) => stopDownload(id, false),
+    cancel: (id) => stopDownload(id, true),
   };
 });
 
@@ -225,7 +279,12 @@ export function useLocalModelProgress(ids: readonly string[]) {
   const ready = ids.length > 0 && ids.every((id) => packState(snapshot, id) === "ready");
   const total = wanted.reduce((sum, pack) => sum + (pack?.sizeBytes ?? 0), 0);
   const done = wanted.reduce(
-    (sum, pack) => sum + (pack ? (packState(snapshot, pack.id) === "ready" ? pack.sizeBytes : downloaded[pack.id] ?? 0) : 0),
+    (sum, pack) => {
+      if (!pack) return sum;
+      const summary = snapshot?.plugins.find((plugin) => plugin.id === pack.id)?.modelPack;
+      if (summary?.state === "ready") return sum + pack.sizeBytes;
+      return sum + (downloaded[pack.id] ?? summary?.downloadedBytes ?? summary?.readyBytes ?? 0);
+    },
     0,
   );
   return {

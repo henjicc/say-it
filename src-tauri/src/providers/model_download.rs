@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -6,14 +7,33 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::Emitter;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
 
 use super::plugin::{safe_model_file_path, ModelPackFileManifest, ModelPackManifest};
 
 const PROGRESS_EVENT: &str = "model-pack-progress";
 
-/// 正在安装或下载的模型包。同一个包同时只能有一个任务，否则两个任务会写同一个模型目录。
-static ACTIVE_DOWNLOADS: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelAction {
+    Pause,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+}
+
+struct ActiveDownload {
+    cancel_tx: watch::Sender<Option<CancelAction>>,
+    done_rx: watch::Receiver<bool>,
+}
+
+/// 正在安装或下载的模型包及其取消/完成通道。同一个包同时只能有一个任务，否则两个任务会写同一个模型目录。
+static ACTIVE_DOWNLOADS: std::sync::Mutex<BTreeMap<String, ActiveDownload>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 pub(crate) fn has_active_downloads() -> bool {
     ACTIVE_DOWNLOADS
@@ -127,14 +147,29 @@ pub(crate) fn sha256_of(path: &Path) -> Result<String, String> {
     Ok(hash)
 }
 
-/// 持有期间该模型包处于「正在下载」，释放时自动解除。
-pub struct DownloadLease(String);
+/// 持有期间该模型包处于「正在下载」，释放时自动解除并通知等待取消的调用方。
+pub struct DownloadLease {
+    plugin_id: String,
+    cancel_rx: watch::Receiver<Option<CancelAction>>,
+    done_tx: watch::Sender<bool>,
+}
+
+impl DownloadLease {
+    pub(crate) fn cancel_action(&self) -> Option<CancelAction> {
+        *self.cancel_rx.borrow()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<CancelAction>> {
+        self.cancel_rx.clone()
+    }
+}
 
 impl Drop for DownloadLease {
     fn drop(&mut self) {
         if let Ok(mut active) = ACTIVE_DOWNLOADS.lock() {
-            active.remove(&self.0);
+            active.remove(&self.plugin_id);
         }
+        let _ = self.done_tx.send(true);
     }
 }
 
@@ -143,16 +178,69 @@ pub fn begin_download(plugin_id: &str) -> Result<DownloadLease, String> {
     if crate::application::data_root::is_migrating() {
         return Err("正在迁移数据目录，完成后再试".into());
     }
-    if !active.insert(plugin_id.to_string()) {
+    if active.contains_key(plugin_id) {
         return Err("这个模型包正在下载，请等它完成".into());
     }
-    Ok(DownloadLease(plugin_id.to_string()))
+    let (cancel_tx, cancel_rx) = watch::channel(None);
+    let (done_tx, done_rx) = watch::channel(false);
+    active.insert(plugin_id.to_string(), ActiveDownload { cancel_tx, done_rx });
+    Ok(DownloadLease {
+        plugin_id: plugin_id.to_string(),
+        cancel_rx,
+        done_tx,
+    })
+}
+
+/// 请求暂停或取消指定模型包的下载，返回等待该下载释放租约的通道；当前无活跃下载时返回 `None`。
+pub(crate) fn request_cancel(plugin_id: &str, delete_partial: bool) -> Option<watch::Receiver<bool>> {
+    let active = ACTIVE_DOWNLOADS.lock().ok()?;
+    let entry = active.get(plugin_id)?;
+    let desired = if delete_partial {
+        CancelAction::Cancel
+    } else {
+        CancelAction::Pause
+    };
+    entry.cancel_tx.send_if_modified(|current| match (*current, desired) {
+        (Some(CancelAction::Cancel), _) => false,
+        (current_val, next) if current_val == Some(next) => false,
+        _ => {
+            *current = Some(desired);
+            true
+        }
+    });
+    Some(entry.done_rx.clone())
+}
+
+pub(crate) async fn cancel_and_wait(plugin_id: &str, delete_partial: bool) -> bool {
+    let Some(mut done_rx) = request_cancel(plugin_id, delete_partial) else {
+        return false;
+    };
+    while !*done_rx.borrow() {
+        if done_rx.changed().await.is_err() {
+            break;
+        }
+    }
+    true
+}
+
+pub(crate) async fn wait_cancel(rx: &mut watch::Receiver<Option<CancelAction>>) -> CancelAction {
+    if let Some(action) = { *rx.borrow() } {
+        return action;
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            return CancelAction::Cancel;
+        }
+        if let Some(action) = { *rx.borrow() } {
+            return action;
+        }
+    }
 }
 
 pub fn is_downloading(plugin_id: &str) -> bool {
     ACTIVE_DOWNLOADS
         .lock()
-        .is_ok_and(|active| active.contains(plugin_id))
+        .is_ok_and(|active| active.contains_key(plugin_id))
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +248,8 @@ pub struct PackInspection {
     pub state: String,
     pub total_bytes: u64,
     pub ready_bytes: u64,
+    /// 已就绪文件与未完成断点文件（`.part`）的合计字节数，供界面展示暂停/恢复进度。
+    pub downloaded_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -181,7 +271,9 @@ pub fn models_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 pub fn inspect_pack(model_dir: &Path, pack: &ModelPackManifest) -> PackInspection {
     let total_bytes = pack.files.iter().map(|file| file.size_bytes).sum();
     let mut ready_bytes = 0_u64;
+    let mut partial_bytes = 0_u64;
     let mut has_corrupt = false;
+    let mut has_partial = false;
     for file in &pack.files {
         let Some(relative) = safe_model_file_path(&file.path).ok() else {
             has_corrupt = true;
@@ -191,21 +283,22 @@ pub fn inspect_pack(model_dir: &Path, pack: &ModelPackManifest) -> PackInspectio
         if path.exists() {
             if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == file.size_bytes) {
                 ready_bytes = ready_bytes.saturating_add(file.size_bytes);
+                continue;
             } else {
                 has_corrupt = true;
             }
         }
+        let partial = partial_path(&path);
+        if let Ok(metadata) = std::fs::metadata(&partial) {
+            has_partial = true;
+            partial_bytes = partial_bytes.saturating_add(metadata.len().min(file.size_bytes));
+        }
     }
-    let has_partial = pack.files.iter().any(|file| {
-        safe_model_file_path(&file.path)
-            .ok()
-            .is_some_and(|path| partial_path(&model_dir.join(path)).exists())
-    });
     let state = if ready_bytes == total_bytes {
         "ready"
     } else if has_corrupt {
         "corrupt"
-    } else if has_partial {
+    } else if has_partial || ready_bytes > 0 {
         "partial"
     } else {
         "pending"
@@ -214,6 +307,7 @@ pub fn inspect_pack(model_dir: &Path, pack: &ModelPackManifest) -> PackInspectio
         state: state.into(),
         total_bytes,
         ready_bytes,
+        downloaded_bytes: ready_bytes.saturating_add(partial_bytes).min(total_bytes),
     }
 }
 
@@ -245,19 +339,87 @@ pub fn https_client() -> Result<reqwest::Client, String> {
         .map_err(|error| error.to_string())
 }
 
+async fn cleanup_partial_files(model_dir: &Path, pack: &ModelPackManifest) {
+    for file in &pack.files {
+        let Ok(relative) = safe_model_file_path(&file.path) else {
+            continue;
+        };
+        let partial = partial_path(&model_dir.join(relative));
+        if partial.exists() {
+            let _ = tokio::fs::remove_file(&partial).await;
+        }
+    }
+}
+
+async fn finish_cancelled_pack(
+    app: &tauri::AppHandle,
+    plugin_id: &str,
+    model_dir: &Path,
+    pack: &ModelPackManifest,
+    pack_total: u64,
+    action: CancelAction,
+) -> DownloadOutcome {
+    if action == CancelAction::Cancel {
+        cleanup_partial_files(model_dir, pack).await;
+    }
+    let inspection = inspect_pack(model_dir, pack);
+    let (bytes, state) = match action {
+        CancelAction::Cancel => (inspection.ready_bytes, "cancelled"),
+        CancelAction::Pause => (inspection.downloaded_bytes, "paused"),
+    };
+    emit_progress(app, plugin_id, "", bytes, pack_total, state);
+    match action {
+        CancelAction::Pause => DownloadOutcome::Paused,
+        CancelAction::Cancel => DownloadOutcome::Cancelled,
+    }
+}
+
+async fn finish_cancelled_file(
+    app: Option<&tauri::AppHandle>,
+    plugin_id: &str,
+    file_path: &str,
+    partial: &Path,
+    pack_ready: u64,
+    downloaded: u64,
+    pack_total: u64,
+    action: CancelAction,
+) -> DownloadOutcome {
+    if action == CancelAction::Cancel && partial.exists() {
+        let _ = tokio::fs::remove_file(partial).await;
+    }
+    if let Some(app) = app {
+        let (bytes, state) = match action {
+            CancelAction::Cancel => (pack_ready, "cancelled"),
+            CancelAction::Pause => (pack_ready.saturating_add(downloaded), "paused"),
+        };
+        emit_progress(app, plugin_id, file_path, bytes, pack_total, state);
+    }
+    match action {
+        CancelAction::Pause => DownloadOutcome::Paused,
+        CancelAction::Cancel => DownloadOutcome::Cancelled,
+    }
+}
+
 pub async fn download_pack(
     app: &tauri::AppHandle,
     plugin_id: &str,
     model_dir: &Path,
     pack: &ModelPackManifest,
-) -> Result<(), String> {
+    lease: &DownloadLease,
+) -> Result<DownloadOutcome, String> {
+    let pack_total = pack.files.iter().map(|file| file.size_bytes).sum();
+    if let Some(action) = lease.cancel_action() {
+        return Ok(finish_cancelled_pack(app, plugin_id, model_dir, pack, pack_total, action).await);
+    }
     tokio::fs::create_dir_all(model_dir)
         .await
         .map_err(|error| error.to_string())?;
     let client = https_client()?;
-    let pack_total = pack.files.iter().map(|file| file.size_bytes).sum();
 
     for file in &pack.files {
+        if let Some(action) = lease.cancel_action() {
+            return Ok(finish_cancelled_pack(app, plugin_id, model_dir, pack, pack_total, action).await);
+        }
         let relative = safe_model_file_path(&file.path)?;
         let target = model_dir.join(relative);
         let already_valid = if target.is_file() {
@@ -288,7 +450,7 @@ pub async fn download_pack(
                 .map_err(|error| error.to_string())?;
         }
         let pack_ready = inspect_pack(model_dir, pack).ready_bytes;
-        download_file(
+        let outcome = download_file(
             &client,
             Some(app),
             plugin_id,
@@ -297,8 +459,18 @@ pub async fn download_pack(
             file,
             pack_ready,
             pack_total,
+            lease.subscribe(),
         )
         .await?;
+        if outcome != DownloadOutcome::Completed {
+            if outcome == DownloadOutcome::Cancelled {
+                cleanup_partial_files(model_dir, pack).await;
+            }
+            return Ok(outcome);
+        }
+    }
+    if let Some(action) = lease.cancel_action() {
+        return Ok(finish_cancelled_pack(app, plugin_id, model_dir, pack, pack_total, action).await);
     }
     let verify_dir = model_dir.to_path_buf();
     let verify_pack_manifest = pack.clone();
@@ -306,7 +478,7 @@ pub async fn download_pack(
         .await
         .map_err(|error| format!("校验模型包任务失败：{error}"))??;
     emit_progress(app, plugin_id, "", pack_total, pack_total, "ready");
-    Ok(())
+    Ok(DownloadOutcome::Completed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -319,12 +491,27 @@ async fn download_file(
     file: &ModelPackFileManifest,
     pack_ready: u64,
     pack_total: u64,
-) -> Result<(), String> {
+    mut cancel_rx: watch::Receiver<Option<CancelAction>>,
+) -> Result<DownloadOutcome, String> {
     let partial = partial_path(target);
     let mut offset = tokio::fs::metadata(&partial)
         .await
         .map(|metadata| metadata.len())
         .unwrap_or(0);
+    let initial_cancel = *cancel_rx.borrow();
+    if let Some(action) = initial_cancel {
+        return Ok(finish_cancelled_file(
+            app,
+            plugin_id,
+            &file.path,
+            &partial,
+            pack_ready,
+            offset.min(file.size_bytes),
+            pack_total,
+            action,
+        )
+        .await);
+    }
     if offset > file.size_bytes {
         tokio::fs::remove_file(&partial)
             .await
@@ -344,19 +531,33 @@ async fn download_file(
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            return tokio::fs::rename(&partial, target)
+            tokio::fs::rename(&partial, target)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| error.to_string())?;
+            return Ok(DownloadOutcome::Completed);
         }
     }
     let mut request = client.get(url);
     if offset > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("下载模型失败：{error}"))?;
+    let response = tokio::select! {
+        biased;
+        action = wait_cancel(&mut cancel_rx) => {
+            return Ok(finish_cancelled_file(
+                app,
+                plugin_id,
+                &file.path,
+                &partial,
+                pack_ready,
+                offset,
+                pack_total,
+                action,
+            )
+            .await);
+        }
+        result = request.send() => result.map_err(|error| format!("下载模型失败：{error}"))?,
+    };
     if !response.status().is_success() {
         return Err(format!("下载模型失败：HTTP {}", response.status()));
     }
@@ -381,7 +582,29 @@ async fn download_file(
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            action = wait_cancel(&mut cancel_rx) => {
+                let _ = output.flush().await;
+                drop(output);
+                return Ok(finish_cancelled_file(
+                    app,
+                    plugin_id,
+                    &file.path,
+                    &partial,
+                    pack_ready,
+                    downloaded,
+                    pack_total,
+                    action,
+                )
+                .await);
+            }
+            item = stream.next() => item,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|error| format!("下载模型中断：{error}"))?;
         if let Some(hasher) = stream_hasher.as_mut() {
             hasher.update(&chunk);
@@ -416,6 +639,20 @@ async fn download_file(
     }
     output.flush().await.map_err(|error| error.to_string())?;
     drop(output);
+    let post_stream_cancel = *cancel_rx.borrow();
+    if let Some(action) = post_stream_cancel {
+        return Ok(finish_cancelled_file(
+            app,
+            plugin_id,
+            &file.path,
+            &partial,
+            pack_ready,
+            downloaded,
+            pack_total,
+            action,
+        )
+        .await);
+    }
     if let Some(hasher) = stream_hasher {
         if downloaded != file.size_bytes {
             return Err(format!(
@@ -442,7 +679,8 @@ async fn download_file(
     }
     tokio::fs::rename(&partial, target)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    Ok(DownloadOutcome::Completed)
 }
 
 fn emit_progress(
@@ -609,7 +847,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
+        let outcome = runtime
             .block_on(download_file(
                 &https_client().unwrap(),
                 None,
@@ -619,11 +858,106 @@ mod tests {
                 &file,
                 0,
                 5,
+                cancel_rx,
             ))
             .unwrap();
+        assert_eq!(outcome, DownloadOutcome::Completed);
         server.join().unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"hello");
         assert!(!partial_path(&target).exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pause_keeps_partial_and_cancel_removes_it() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Barrier};
+
+        for (delete_partial, expected) in [
+            (false, DownloadOutcome::Paused),
+            (true, DownloadOutcome::Cancelled),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let sent = Arc::new(Barrier::new(2));
+            let done = Arc::new(Barrier::new(2));
+            let sent_server = sent.clone();
+            let done_server = done.clone();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0_u8; 1024];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhe");
+                let _ = stream.flush();
+                sent_server.wait();
+                done_server.wait();
+            });
+            let root = std::env::temp_dir().join(format!("sayit-model-cancel-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let target = root.join("model.bin");
+            let file = ModelPackFileManifest {
+                path: "model.bin".into(),
+                sha256: "0".repeat(64),
+                size_bytes: 10,
+                download: None,
+            };
+            let pack = ModelPackManifest {
+                engine: "sherpa-onnx-online".into(),
+                files: vec![file.clone()],
+                params: serde_json::json!({}),
+            };
+            let plugin_id = format!("test-cancel-{}", Uuid::new_v4());
+            let lease = begin_download(&plugin_id).unwrap();
+            let cancel_rx = lease.subscribe();
+            let cancel_id = plugin_id.clone();
+            let partial_file = partial_path(&target);
+            let canceller = std::thread::spawn(move || {
+                sent.wait();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if std::fs::metadata(&partial_file).is_ok_and(|meta| meta.len() >= 2) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(request_cancel(&cancel_id, delete_partial).is_some());
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let outcome = runtime
+                .block_on(download_file(
+                    &https_client().unwrap(),
+                    None,
+                    &plugin_id,
+                    &format!("http://{address}/model.bin"),
+                    &target,
+                    &file,
+                    0,
+                    10,
+                    cancel_rx,
+                ))
+                .unwrap();
+            done.wait();
+            canceller.join().unwrap();
+            server.join().unwrap();
+            drop(lease);
+
+            assert_eq!(outcome, expected);
+            let inspection = inspect_pack(&root, &pack);
+            if delete_partial {
+                assert!(!partial_path(&target).exists());
+                assert_eq!(inspection.state, "pending");
+                assert_eq!(inspection.downloaded_bytes, 0);
+            } else {
+                assert!(partial_path(&target).exists());
+                assert_eq!(inspection.state, "partial");
+                assert_eq!(inspection.ready_bytes, 0);
+                assert_eq!(inspection.downloaded_bytes, 2);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }

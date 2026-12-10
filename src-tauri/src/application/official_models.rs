@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::Emitter;
 
-use crate::application::plugin_management::{download_model_pack_files, install_provider_plugin};
+use crate::application::plugin_management::{
+    download_model_pack_files, install_provider_plugin, list_provider_plugins,
+};
 use crate::providers::model_download;
 use crate::providers::plugin::{plugin_staging_dir, safe_model_file_path, PluginRegistrySnapshot};
 use crate::state::RuntimeState;
@@ -184,22 +186,53 @@ pub(crate) async fn install_official_model_pack(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<PluginRegistrySnapshot, String> {
     crate::application::data_root::ensure_writable(&app)?;
+    let was_installed_before = state
+        .plugin_registry
+        .lock()
+        .ok()
+        .and_then(|registry| registry.model_pack_for_plugin(&pack_id))
+        .is_some();
     // 安装会替换模型目录，必须和该包的下载互斥。
     let lease = model_download::begin_download(&pack_id)?;
+    let mut cancel_rx = lease.subscribe();
     let client = model_download::https_client()?;
-    let pack = fetch_catalog(&client)
-        .await?
+    let catalog = tokio::select! {
+        biased;
+        _ = model_download::wait_cancel(&mut cancel_rx) => {
+            drop(lease);
+            return list_provider_plugins(state);
+        }
+        result = fetch_catalog(&client) => result?,
+    };
+    let pack = catalog
         .into_iter()
         .find(|pack| pack.id == pack_id)
         .ok_or_else(|| format!("官方模型目录里没有 {pack_id}"))?;
-    let response = client
-        .get(format!("{REPO_BASE}/{}", pack.manifest.path))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("下载模型包清单失败：{error}"))?;
+    let response = tokio::select! {
+        biased;
+        _ = model_download::wait_cancel(&mut cancel_rx) => {
+            drop(lease);
+            return list_provider_plugins(state);
+        }
+        result = client.get(format!("{REPO_BASE}/{}", pack.manifest.path)).send() => {
+            result
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|error| format!("下载模型包清单失败：{error}"))?
+        }
+    };
     let max_pack_bytes = (pack.manifest.size_bytes as usize).min(MAX_MANIFEST_PACK_BYTES as usize);
-    let bytes = read_bounded_response(response, max_pack_bytes, "模型包清单").await?;
+    let bytes = tokio::select! {
+        biased;
+        _ = model_download::wait_cancel(&mut cancel_rx) => {
+            drop(lease);
+            return list_provider_plugins(state);
+        }
+        result = read_bounded_response(response, max_pack_bytes, "模型包清单") => result?,
+    };
+    if lease.cancel_action().is_some() {
+        drop(lease);
+        return list_provider_plugins(state);
+    }
     if bytes.len() as u64 != pack.manifest.size_bytes
         || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&pack.manifest.sha256)
     {
@@ -226,6 +259,11 @@ pub(crate) async fn install_official_model_pack(
         let _ = std::fs::remove_file(&path);
         return Err(error);
     }
+    if lease.cancel_action().is_some() {
+        let _ = std::fs::remove_file(&path);
+        drop(lease);
+        return list_provider_plugins(state);
+    }
     // 清单字节在写入前已核对过官方目录的哈希，没有「预览后再确认」这一步，不传预览时的文件标记。
     let installed = install_provider_plugin(
         app.clone(),
@@ -246,7 +284,8 @@ pub(crate) async fn install_official_model_pack(
     {
         return Err("安装的模型包与官方目录的 ID 或版本不一致".into());
     }
-    let result = download_model_pack_files(app.clone(), pack.id, lease, state).await;
+    let result =
+        download_model_pack_files(app.clone(), pack.id, lease, !was_installed_before, state).await;
     crate::desktop::tray_menu::refresh_now(&app);
     result
 }
