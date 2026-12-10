@@ -1010,7 +1010,7 @@ export function DictationProfilesPanel() {
 
                           <Row
                             label="自动识别意图"
-                            hint="设为关闭时强制仅做听写，不会触发选区改写、查词或提问；需配合本地 SayIt-Polish 使用。"
+                            hint="设为关闭时强制仅做听写，不会触发选区改写、查词或提问。"
                           >
                             <Tabs<TriOverride>
                               variant="view"

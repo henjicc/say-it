@@ -484,11 +484,30 @@ fn smart_text_char_count(text: &str) -> usize {
 }
 
 fn should_run_smart_processing(effective: &EffectivePostProcessing, text: &str) -> bool {
+    should_run_smart_processing_with_intent(effective, text, None, false)
+}
+
+/// 开启自动意图识别且有选区或焦点不可输入（且允许智能助手）时，短指令（如“翻译一下”）
+/// 应豁免最少文本长度限制，避免被当成普通短听写直接覆盖选区。
+fn intent_bypasses_min_chars(
+    intent: Option<&crate::application::assistant::IntentContext>,
+    allow_ask: bool,
+) -> bool {
+    intent.is_some_and(|ctx| ctx.selection.is_some() || (!ctx.editable && allow_ask))
+}
+
+fn should_run_smart_processing_with_intent(
+    effective: &EffectivePostProcessing,
+    text: &str,
+    intent: Option<&crate::application::assistant::IntentContext>,
+    allow_ask: bool,
+) -> bool {
     let char_count = smart_text_char_count(text);
     effective.smart_processing_enabled
         && char_count > 0
         && (effective.smart_processing_min_chars == 0
-            || char_count >= effective.smart_processing_min_chars as usize)
+            || char_count >= effective.smart_processing_min_chars as usize
+            || intent_bypasses_min_chars(intent, allow_ask))
 }
 
 /// 本地 OCR 不花钱，按下时就和录音并行识别，松开后不用再等；插件 OCR 可能按次计费，
@@ -1361,9 +1380,10 @@ async fn start_session(
             && effective.smart_processing_enabled
             && assistant_request.is_none()
             && !trigger.is_floating_orb()
-            && crate::application::smart_text::local_intent_enabled(
+            && crate::application::smart_text::auto_intent_supported(
                 &state,
                 &prefs.smart_llm_provider_id,
+                &prefs.smart_llm_model,
                 &effective.smart_template_id,
             )
     });
@@ -2839,7 +2859,15 @@ async fn finalize(app: AppHandle, epoch: u64) {
         epoch,
         ctrl: ime_bridge_ctrl,
     };
-    let should_process_smart_text = should_run_smart_processing(&effective, &text);
+    let ready_intent_context = intent_receiver
+        .as_ref()
+        .and_then(|receiver| receiver.borrow().clone());
+    let should_process_smart_text = should_run_smart_processing_with_intent(
+        &effective,
+        &text,
+        ready_intent_context.as_ref(),
+        auto_intent_allows(&state, crate::providers::local_llm::Intent::Ask),
+    );
     if !history_allowed {
         crate::application::dev_trace::mark_sensitive();
     }
@@ -3316,9 +3344,12 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     if as_dictation {
                         let Some(result) = processing::until_cancelled(
                             &processing_cancellation,
-                            crate::application::smart_text::local_polish_as_dictation(
+                            crate::application::smart_text::polish_as_dictation(
                                 &state,
                                 &prefs.smart_llm_provider_id,
+                                &prefs.smart_llm_model,
+                                &template.id,
+                                &template.prompt,
                                 &text,
                                 &active_app_context,
                                 app_identity
@@ -5797,6 +5828,55 @@ mod tests {
         let effective = prefs.resolve_effective(None);
         assert!(!should_run_smart_processing(&effective, " 你好世 "));
         assert!(should_run_smart_processing(&effective, " 你好世界 "));
+
+        // 开启自动意图且有选区，或不可编辑且允许 ask 时，短指令豁免最少长度限制。
+        let with_selection = crate::application::assistant::IntentContext {
+            selection: Some(crate::application::assistant::SelectionSnapshot {
+                text: "serendipity".into(),
+                app_name: "Safari".into(),
+                process_name: "Safari".into(),
+                process_id: 1,
+                truncated: false,
+                editable: false,
+                secure: false,
+                method: "ax".into(),
+                bounds: None,
+                elapsed_ms: 0,
+            }),
+            editable: false,
+        };
+        let non_editable = crate::application::assistant::IntentContext {
+            selection: None,
+            editable: false,
+        };
+        let editable_empty = crate::application::assistant::IntentContext {
+            selection: None,
+            editable: true,
+        };
+        assert!(should_run_smart_processing_with_intent(
+            &effective,
+            "翻译",
+            Some(&with_selection),
+            false
+        ));
+        assert!(should_run_smart_processing_with_intent(
+            &effective,
+            "这是啥",
+            Some(&non_editable),
+            true
+        ));
+        assert!(!should_run_smart_processing_with_intent(
+            &effective,
+            "这是啥",
+            Some(&non_editable),
+            false
+        ));
+        assert!(!should_run_smart_processing_with_intent(
+            &effective,
+            "好的",
+            Some(&editable_empty),
+            true
+        ));
     }
 
     #[test]

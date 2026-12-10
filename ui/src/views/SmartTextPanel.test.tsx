@@ -96,6 +96,61 @@ describe("SmartTextPanel", () => {
     expect(onOpenPolish).toHaveBeenCalledTimes(1);
   });
 
+  it("AutoIntentRow 选用已配置的在线大模型与任意模板时可切换，未配置密钥时置灰提示", () => {
+    useProviderStore.setState({
+      defaults: { asr: "", llm: "deepseek", translation: "", ocr: "" },
+      profiles: [
+        {
+          id: "deepseek",
+          kind: "llm:deepseek",
+          displayName: "DeepSeek",
+          authKind: "api-key",
+          enabled: true,
+          capabilities: ["llm"],
+          status: { configured: true },
+          config: { model: "deepseek-chat" },
+        } as never,
+      ],
+    });
+    useDictPrefs.setState({
+      prefs: {
+        ...useDictPrefs.getState().prefs,
+        smartProcessingEnabled: true,
+        smartLlmProviderId: "default",
+        smartLlmModel: "",
+        smartTemplateId: "formal",
+        smartAutoIntent: false,
+      },
+    });
+    const onOpenPolish = vi.fn();
+    const { rerender } = render(<AutoIntentRow onOpenPolish={onOpenPolish} />);
+    const sw = screen.getByRole("switch", { name: "自动识别意图" }) as HTMLButtonElement;
+    expect(sw.disabled).toBe(false);
+    fireEvent.click(sw);
+    expect(useDictPrefs.getState().prefs.smartAutoIntent).toBe(true);
+
+    // 密钥缺失时不可开启。
+    useProviderStore.setState({
+      defaults: { asr: "", llm: "deepseek", translation: "", ocr: "" },
+      profiles: [
+        {
+          id: "deepseek",
+          kind: "llm:deepseek",
+          displayName: "DeepSeek",
+          authKind: "api-key",
+          enabled: true,
+          capabilities: ["llm"],
+          status: { configured: false },
+          config: { model: "deepseek-chat" },
+        } as never,
+      ],
+    });
+    rerender(<AutoIntentRow onOpenPolish={onOpenPolish} />);
+    expect((screen.getByRole("switch", { name: "自动识别意图" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "去配置" }));
+    expect(onOpenPolish).toHaveBeenCalledTimes(1);
+  });
+
   it("AutoIntentRow 专业模式可配置触发范围与忽略软件名单，简易模式仅显示触发范围", () => {
     useDictPrefs.setState({
       prefs: {

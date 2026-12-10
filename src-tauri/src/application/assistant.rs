@@ -1358,9 +1358,9 @@ fn resolve_intent_action(
     }
 }
 
-/// 本地模型判成指令后执行它：本地给出了结果的直接用，只给标签的（以及所有提问）交给对应的
-/// 助手功能走云端，口述和选区沿用这次听写的。返回 `None` 表示这条指令执行不了（要改选中却没有选中），
-/// 调用方按听写处理。
+/// 智能处理把话判成指令后执行它：已产出结果的（本地模型支持子任务）直接用；只给标签的（在线路由
+/// 或本地模型交云端）及所有提问交由对应助手功能执行，口述和选区沿用这次听写的。返回 `None` 表示
+/// 这条指令执行不了（要改选中却没有选中、或该意图被禁用），调用方按听写处理。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_intent(
     app: &AppHandle,
@@ -1376,9 +1376,12 @@ pub(crate) async fn dispatch_intent(
     let has_selection = context.selection.is_some();
     let intent_allowed = crate::application::dictation::auto_intent_allows(state, intent);
     let action = resolve_intent_action(intent, has_selection, intent_allowed)?;
-    // 本地模型只看到选区的前一段；改写、译文拿去替换整段选区会丢掉后面的内容。
+    // 消费本地模型已生成的结果时，它只看到选区前 2000 字，替换超长选区会丢后半段；
+    // 只输出标签转助手链路时，只要系统抓选区本身没截断，由助手链路处理完整选区。
     let selection_cut = context.selection.as_ref().is_some_and(|selection| {
-        selection.truncated || selection.text.chars().count() > crate::providers::local_llm::SELECTION_CHARS
+        selection.truncated
+            || (!local_output.is_empty()
+                && selection.text.chars().count() > crate::providers::local_llm::SELECTION_CHARS)
     });
     let mut request = AssistantRequest {
         action,

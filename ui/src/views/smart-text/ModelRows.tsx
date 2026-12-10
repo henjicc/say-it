@@ -9,6 +9,7 @@ import { ocrOptionsForScene, useModelCatalogRevision, type OcrModelOption } from
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
 import { LOCAL_POLISH_TEMPLATES } from "@/features/onboarding/setup";
 import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
+import { isManagedProvider, providerReady } from "@/features/models/providerModels";
 import { useUsageIssue } from "@/features/models/usage";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
@@ -57,7 +58,7 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
 
 /**
  * 按键听写的自动识别意图开关（供语音输入页使用）。
- * 依赖「开启智能润色 + 选用本地 SayIt-Polish + 内置润色模板」；未满足时置灰展示原因并提供跳转入口。
+ * 支持本地 SayIt-Polish（内置润色模板）与已配置的在线大模型（全部模板）；未满足时置灰展示原因并提供跳转入口。
  */
 export function AutoIntentRow({
   onOpenPolish,
@@ -69,20 +70,36 @@ export function AutoIntentRow({
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const [configOpen, setConfigOpen] = useState(false);
-  const local = useProviderStore((state) => state.profiles).some(
-    (profile) => profile.enabled && profile.id === prefs.smartLlmProviderId && profile.capabilities.includes("polish"),
+  const profiles = useProviderStore((state) => state.profiles);
+  const defaultLlmId = useProviderStore((state) => state.defaults.llm);
+  const effectiveProviderId = prefs.smartLlmProviderId === "default"
+    ? defaultLlmId
+    : prefs.smartLlmProviderId;
+  const selectedProfile = profiles.find((profile) => profile.id === effectiveProviderId);
+  const isLocalPolish = Boolean(
+    selectedProfile?.enabled && selectedProfile.capabilities.includes("polish"),
   );
-  const templateOk = LOCAL_POLISH_TEMPLATES.includes(prefs.smartTemplateId);
-  const available = prefs.smartProcessingEnabled && local && templateOk;
+  const hasOnlineModel = Boolean(
+    prefs.smartLlmModel.trim() || String(selectedProfile?.config?.model ?? "").trim(),
+  );
+  const isOnlineLlm = Boolean(
+    selectedProfile?.enabled
+    && selectedProfile.capabilities.includes("llm")
+    && hasOnlineModel
+    && (!isManagedProvider(selectedProfile) || providerReady(selectedProfile, "llm")),
+  );
+  const templateOk = !isLocalPolish || LOCAL_POLISH_TEMPLATES.includes(prefs.smartTemplateId);
+  const modelOk = isLocalPolish || isOnlineLlm;
+  const available = prefs.smartProcessingEnabled && modelOk && templateOk;
   const openPolish = onOpenPolish ?? (() => useUiStore.getState().setDictationNode("smart"));
 
   let unavailableHint: { text: string; action: string } | null = null;
   if (!prefs.smartProcessingEnabled) {
-    unavailableHint = { text: "开启智能润色并选用本地 SayIt-Polish 后可用。", action: "去开启" };
-  } else if (!local) {
-    unavailableHint = { text: "需选用本地 SayIt-Polish 润色模型后可用。", action: "去切换" };
+    unavailableHint = { text: "开启智能润色后可用。", action: "去开启" };
+  } else if (!modelOk) {
+    unavailableHint = { text: "需先配置可用的智能模型后可用。", action: "去配置" };
   } else if (!templateOk) {
-    unavailableHint = { text: "需使用内置润色模板后可用。", action: "去调整" };
+    unavailableHint = { text: "本地模型需使用内置润色模板后可用。", action: "去调整" };
   }
 
   return (
