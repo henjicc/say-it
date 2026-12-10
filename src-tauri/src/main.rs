@@ -135,9 +135,12 @@ fn is_macos_app_executable(path: &std::path::Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn migrate_legacy_macos_autostart(app: &tauri::AppHandle) -> Result<(), String> {
+    // 开发态经 SayItDev.app 启动时也是 .app 包，不能把正式安装版的自启项迁移到开发包。
+    if cfg!(debug_assertions) {
+        return Ok(());
+    }
     let executable =
         std::env::current_exe().map_err(|error| format!("定位 macOS 应用程序失败：{error}"))?;
-    // 开发态二进制不能把已安装应用的自启项迁移到 target/debug/say-it。
     if !is_macos_app_executable(&executable) {
         return Ok(());
     }

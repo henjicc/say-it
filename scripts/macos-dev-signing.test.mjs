@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  APP_BUNDLE_IDENTIFIER,
+  DEV_BUNDLE_IDENTIFIER,
+  ensureDevSigningIdentity,
+  prepareDevAppBundle,
+  signLocalAppBundle,
+} from "./macos-dev-signing.mjs";
+
+const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const isMac = process.platform === "darwin";
+
+function buildTinyMachO(outputPath, marker = "v1") {
+  const sourcePath = `${outputPath}.c`;
+  writeFileSync(sourcePath, `int main(void) { return ${marker.length}; }\n`);
+  const result = spawnSync("/usr/bin/cc", ["-O2", "-o", outputPath, sourcePath], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  rmSync(sourcePath, { force: true });
+}
+
+test("自动生成本地开发证书并从旧 .local-data 钥匙串平滑迁移保持指纹不变", { skip: !isMac }, () => {
+  const workspace = mkdtempSync(join(tmpdir(), "sayit-signing-test-"));
+  try {
+    const emptyRepo = join(workspace, "empty-repo");
+    mkdirSync(emptyRepo, { recursive: true });
+    const firstDir = join(workspace, "first");
+    const created = ensureDevSigningIdentity({ repoRoot: emptyRepo, signingDir: firstDir });
+    assert.equal(created.created, true);
+    assert.match(created.fingerprint, /^[0-9a-f]{40}$/);
+
+    const fakeRepo = join(workspace, "fake-repo");
+    const legacyDir = join(fakeRepo, ".local-data/dev-signing");
+    mkdirSync(legacyDir, { recursive: true });
+    copyFileSync(created.keychain, join(legacyDir, "dev-signing.keychain-db"));
+
+    const migratedDir = join(workspace, "migrated");
+    const migrated = ensureDevSigningIdentity({ repoRoot: fakeRepo, signingDir: migratedDir });
+    assert.equal(migrated.migrated, true);
+    assert.equal(migrated.created, false);
+    assert.equal(migrated.fingerprint, created.fingerprint);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("prepareDevAppBundle 打包开发应用壳、签名校验通过且未变时跳过重签", { skip: !isMac }, () => {
+  const workspace = mkdtempSync(join(tmpdir(), "sayit-dev-app-test-"));
+  try {
+    const signingDir = join(workspace, "signing");
+    const binaryPath = join(workspace, "say-it");
+    buildTinyMachO(binaryPath, "v1");
+
+    const first = prepareDevAppBundle(binaryPath, { repoRoot, signingDir });
+    assert.equal(first.resigned, true);
+
+    const plistCheck = spawnSync("/usr/bin/plutil", ["-lint", join(first.appPath, "Contents/Info.plist")], {
+      encoding: "utf8",
+    });
+    assert.equal(plistCheck.status, 0, plistCheck.stderr || plistCheck.stdout);
+
+    const verify = spawnSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", first.appPath], {
+      encoding: "utf8",
+    });
+    assert.equal(verify.status, 0, verify.stderr);
+
+    const req = spawnSync("/usr/bin/codesign", ["-d", "-r-", first.appPath], { encoding: "utf8" });
+    const reqOutput = `${req.stdout || ""}\n${req.stderr || ""}`;
+    assert.match(reqOutput, new RegExp(`identifier "${DEV_BUNDLE_IDENTIFIER}" and certificate leaf = H"${first.fingerprint}"`));
+
+    const second = prepareDevAppBundle(binaryPath, { repoRoot, signingDir });
+    assert.equal(second.resigned, false);
+    assert.equal(second.fingerprint, first.fingerprint);
+
+    buildTinyMachO(binaryPath, "v2-updated-binary");
+    const third = prepareDevAppBundle(binaryPath, { repoRoot, signingDir });
+    assert.equal(third.resigned, true);
+    assert.equal(third.fingerprint, first.fingerprint);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("signLocalAppBundle 由内到外签名并保留 Apple 语音助手主应用标识", { skip: !isMac }, () => {
+  const workspace = mkdtempSync(join(tmpdir(), "sayit-local-app-test-"));
+  try {
+    const signingDir = join(workspace, "signing");
+    const appPath = join(workspace, "SayItLocal.app");
+    const macosDir = join(appPath, "Contents/MacOS");
+    mkdirSync(macosDir, { recursive: true });
+    writeFileSync(
+      join(appPath, "Contents/Info.plist"),
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+        '<plist version="1.0"><dict>',
+        "<key>CFBundleExecutable</key><string>SayIt</string>",
+        `<key>CFBundleIdentifier</key><string>${APP_BUNDLE_IDENTIFIER}</string>`,
+        "<key>CFBundlePackageType</key><string>APPL</string>",
+        "</dict></plist>",
+      ].join(""),
+    );
+    const mainBin = join(macosDir, "SayIt");
+    const speechBin = join(macosDir, "sayit-apple-speech");
+    buildTinyMachO(mainBin, "main");
+    buildTinyMachO(speechBin, "speech");
+    chmodSync(mainBin, 0o755);
+    chmodSync(speechBin, 0o755);
+
+    const signing = signLocalAppBundle(appPath, { repoRoot, signingDir });
+
+    const speechInfo = spawnSync("/usr/bin/codesign", ["-d", "--verbose=4", speechBin], { encoding: "utf8" });
+    const speechOut = `${speechInfo.stdout || ""}\n${speechInfo.stderr || ""}`;
+    assert.match(speechOut, new RegExp(`^Identifier=${APP_BUNDLE_IDENTIFIER}$`, "m"));
+
+    const req = spawnSync("/usr/bin/codesign", ["-d", "-r-", appPath], { encoding: "utf8" });
+    const reqOut = `${req.stdout || ""}\n${req.stderr || ""}`;
+    assert.match(reqOut, new RegExp(`identifier "${APP_BUNDLE_IDENTIFIER}" and certificate leaf = H"${signing.fingerprint}"`));
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});

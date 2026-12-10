@@ -199,7 +199,7 @@
 - 项目目标：桌面端语音/听写应用「说吧！」，包含主窗口与悬浮指示窗口。
 - 本机不入库目录严格按三层边界存放（全部 gitignore，禁止在根目录另建临时 `.xxx` 或中文目录；完整细则、Worktree 生命周期、`clean:local` 安全清理与 `cargo-gc` 缓存治理见 `docs/rules/本机目录与Worktree规范.md`）：
   - `/.worktrees/`：所有手动或 Agent 创建的 Git worktree（全小写 ASCII + `-`，合并后同任务内断开联接点并 `git worktree remove` + `prune` 清理）。
-  - `/.local-data/`：不可当缓存删的本机持久数据（`release-keys/` 私钥、`plugin-work/<插件 ID>/`、`release-packs/`、`native-overlay-snapshots/`、`smart-text-ft/`、`llama.cpp/`、`dev-signing/`、`intent-data/` 等；`sign_plugin.py --work-root` 指向 `.local-data/`）。
+  - `/.local-data/`：不可当缓存删的本机持久数据（`release-keys/` 私钥、`plugin-work/<插件 ID>/`、`release-packs/`、`native-overlay-snapshots/`、`smart-text-ft/`、`llama.cpp/`、`intent-data/` 等；`sign_plugin.py --work-root` 指向 `.local-data/`）。macOS 开发签名钥匙串与开发壳放在仓库外用户目录 `~/.config/sayit-dev-signing/`，避免切换 worktree 或整理仓库目录时换指纹。
   - `/.local/`：可随时通过 `npm run clean:local` 清空的一次性临时产物与缓存（`tmp/`、`bench/`、`scratch/`、`sdk-runtime-build/` 等）。
   - 模型权重仍按 `model-packs/*.json` 的 `sources` 落在 `model-packs/files/`（已 gitignore），缺失时构建器会按 `download.url` 自动补下载。
 - 技术栈与运行环境：Tauri 2 + Rust 2021 后端，React 19 + TypeScript + Vite 6 + Tailwind CSS 4 前端，Windows 为主要打包目标（NSIS）。

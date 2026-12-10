@@ -9,7 +9,7 @@
 | 目录 | 定位 | 典型内容 | 清理规则 |
 |---|---|---|---|
 | `/.worktrees/` | 活工作区 | 所有手动或 Agent 创建的 Git worktree | 任务合并后按第三节流程移除，严禁直接 `rm -rf` |
-| `/.local-data/` | 本机持久数据 | `release-keys/`（发布者私钥）、`plugin-work/<插件 ID>/`、`release-packs/`、`native-overlay-snapshots/`、`smart-text-ft/`、`audio-e2e/`、`llama.cpp/`、`intent-data/`、`dev-traces/`、`dev-signing/`（macOS 开发签名钥匙串）、评测集与设计稿 | 不可当缓存清空；禁止由脚本或命令批量删除 |
+| `/.local-data/` | 本机持久数据 | `release-keys/`（发布者私钥）、`plugin-work/<插件 ID>/`、`release-packs/`、`native-overlay-snapshots/`、`smart-text-ft/`、`audio-e2e/`、`llama.cpp/`、`intent-data/`、`dev-traces/`、评测集与设计稿（macOS 开发签名钥匙串与 `SayItDev.app` 存在仓库外 `~/.config/sayit-dev-signing/`） | 不可当缓存清空；禁止由脚本或命令批量删除 |
 | `/.local/` | 一次性临时产物与缓存 | `tmp/`、`bench/`、`scratch/`、`sdk-runtime-build/` 及截图、日志、草稿、巡检输出 | 随时可通过 `npm run clean:local` 清空 |
 
 补充约束：

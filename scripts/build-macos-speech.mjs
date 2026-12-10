@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { ensureDevSigningIdentity, signWithDevIdentity } from "./macos-dev-signing.mjs";
+
 if (process.platform !== "darwin") {
   console.log("apple-speech: non-macOS platform, skipped.");
   process.exit(0);
@@ -42,11 +44,13 @@ if (requireSdk26 && sdkMajor < 26) {
 }
 
 if (!existsSync(infoPlist)) throw new Error(`缺少 Apple 语音辅助进程 Info.plist：${infoPlist}`);
+const devSigning = process.env.CI ? null : ensureDevSigningIdentity({ repoRoot: root });
+const signingMode = devSigning ? `dev:${devSigning.fingerprint}` : "adhoc";
 const buildKey = createHash("sha256")
   .update(readFileSync(scriptPath))
   .update(readFileSync(source))
   .update(readFileSync(infoPlist))
-  .update(`${sdkVersion}:${process.arch}`)
+  .update(`${sdkVersion}:${process.arch}:${signingMode}`)
   .digest("hex");
 let buildStamp = {};
 if (existsSync(buildStampPath)) {
@@ -88,14 +92,18 @@ if (shouldRebuild) {
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
 
-  const signResult = spawnSync("/usr/bin/codesign", [
-    "--force",
-    "--sign", "-",
-    "--identifier", "com.henjicc.sayit",
-    output,
-  ], { stdio: "inherit" });
-  if (signResult.error) throw signResult.error;
-  if (signResult.status !== 0) process.exit(signResult.status ?? 1);
+  if (devSigning) {
+    signWithDevIdentity(output, { signing: devSigning, identifier: "com.henjicc.sayit" });
+  } else {
+    const signResult = spawnSync("/usr/bin/codesign", [
+      "--force",
+      "--sign", "-",
+      "--identifier", "com.henjicc.sayit",
+      output,
+    ], { stdio: "inherit" });
+    if (signResult.error) throw signResult.error;
+    if (signResult.status !== 0) process.exit(signResult.status ?? 1);
+  }
 
   mkdirSync(dirname(developmentExecutable), { recursive: true });
   const developmentPlistContents = readFileSync(infoPlist, "utf8").replace(
@@ -127,17 +135,25 @@ if (shouldRebuild) {
   if (developmentBuildResult.error) throw developmentBuildResult.error;
   if (developmentBuildResult.status !== 0) process.exit(developmentBuildResult.status ?? 1);
   chmodSync(developmentExecutable, 0o755);
-  const developmentSignResult = spawnSync("/usr/bin/codesign", [
-    "--force",
-    "--sign", "-",
-    "--identifier", "com.henjicc.sayit.dev.apple-speech",
-    developmentBundle,
-  ], { stdio: "inherit" });
-  if (developmentSignResult.error) throw developmentSignResult.error;
-  if (developmentSignResult.status !== 0) process.exit(developmentSignResult.status ?? 1);
+  if (devSigning) {
+    signWithDevIdentity(developmentBundle, {
+      signing: devSigning,
+      identifier: "com.henjicc.sayit.dev.apple-speech",
+    });
+  } else {
+    const developmentSignResult = spawnSync("/usr/bin/codesign", [
+      "--force",
+      "--sign", "-",
+      "--identifier", "com.henjicc.sayit.dev.apple-speech",
+      developmentBundle,
+    ], { stdio: "inherit" });
+    if (developmentSignResult.error) throw developmentSignResult.error;
+    if (developmentSignResult.status !== 0) process.exit(developmentSignResult.status ?? 1);
+  }
   buildStamp = {
     buildKey,
     registeredDevelopmentKey: buildStamp.registeredDevelopmentKey || "",
+    registeredSigningMode: buildStamp.registeredSigningMode || "",
   };
   writeFileSync(buildStampPath, `${JSON.stringify(buildStamp, null, 2)}\n`);
 }
@@ -190,16 +206,21 @@ if (
   );
   if (registerResult.error) throw registerResult.error;
   if (registerResult.status !== 0) process.exit(registerResult.status ?? 1);
-  // open 在 Launch Services 完成登记前就会返回；稍候再重置，避免命中上一次签名的记录。
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_500);
-  const resetResult = spawnSync(
-    "/usr/bin/tccutil",
-    ["reset", "SpeechRecognition", "com.henjicc.sayit.dev.apple-speech"],
-    { stdio: "inherit" },
-  );
-  if (resetResult.error) throw resetResult.error;
-  if (resetResult.status !== 0) process.exit(resetResult.status ?? 1);
+  // 固定开发证书跨编译保留同一证书指纹，仅在 ad-hoc 或签名身份变化时才需要清理旧 TCC 记录。
+  const needsSpeechReset = !devSigning || buildStamp.registeredSigningMode !== signingMode;
+  if (needsSpeechReset) {
+    // open 在 Launch Services 完成登记前就会返回；稍候再重置，避免命中上一次签名的记录。
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_500);
+    const resetResult = spawnSync(
+      "/usr/bin/tccutil",
+      ["reset", "SpeechRecognition", "com.henjicc.sayit.dev.apple-speech"],
+      { stdio: "inherit" },
+    );
+    if (resetResult.error) throw resetResult.error;
+    if (resetResult.status !== 0) process.exit(resetResult.status ?? 1);
+  }
   buildStamp.registeredDevelopmentKey = buildKey;
+  buildStamp.registeredSigningMode = signingMode;
   writeFileSync(buildStampPath, `${JSON.stringify(buildStamp, null, 2)}\n`);
 }
 console.log(`apple-speech: ${shouldRebuild ? "built" : "reused"} ${output} with macOS SDK ${sdkVersion}${sdkMajor < 26 ? " (legacy backend only)" : ""}.`);

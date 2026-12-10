@@ -58,19 +58,18 @@ pub(crate) fn development_bundle_path() -> std::path::PathBuf {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn uses_development_bundle() -> bool {
-    !running_from_app_bundle()
+    cfg!(debug_assertions) || !running_from_app_bundle()
 }
 
 #[cfg(target_os = "macos")]
 fn helper_path() -> std::path::PathBuf {
-    let installed = std::env::current_exe().ok().and_then(|path| {
-        running_from_app_bundle()
-            .then(|| {
-                path.parent()
-                    .map(|parent| parent.join("sayit-apple-speech"))
-            })
-            .flatten()
-    });
+    let installed = (!uses_development_bundle())
+        .then(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(|parent| parent.join("sayit-apple-speech")))
+        })
+        .flatten();
     if let Some(path) = installed.filter(|path| path.is_file()) {
         return path;
     }
