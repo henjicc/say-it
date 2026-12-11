@@ -8,16 +8,15 @@ import {
 } from "./lib/releases";
 import { DownloadIcon } from "./components/Icons";
 import { TopBar } from "./components/TopBar";
+import { AppFeatureDemo } from "./components/AppFeatureDemo";
 import { HeroScene } from "./scenes/HeroScene";
 import { ModelsScene } from "./scenes/ModelsScene";
 import { OnlineModelsScene } from "./scenes/OnlineModelsScene";
-import { TriggersScene } from "./scenes/TriggersScene";
 import { SubtitleScene } from "./scenes/SubtitleScene";
-import { MoreScene } from "./scenes/MoreScene";
 import { DownloadScene } from "./scenes/DownloadScene";
 
-const TOTAL_SCENES = 7;
-const TRANSITION_LOCK_MS = 560;
+const TOTAL_SCENES = 8;
+const TRANSITION_LOCK_MS = 540;
 const WHEEL_THRESHOLD = 30;
 
 type Tone = "light" | "dark";
@@ -194,11 +193,13 @@ export default function App() {
       case 2:
         return <OnlineModelsScene messages={messages} tone={tone} active={current === 2} />;
       case 3:
-        return <TriggersScene messages={messages} localeKey={locale} />;
+        return <AppFeatureDemo kind="shake" messages={messages} localeKey={locale} />;
       case 4:
-        return <SubtitleScene messages={messages} active={current === 4} />;
+        return <AppFeatureDemo kind="edit" messages={messages} localeKey={locale} />;
+      case 5:
+        return <AppFeatureDemo kind="ask" messages={messages} localeKey={locale} />;
       default:
-        return <MoreScene messages={messages} active={current === 5} />;
+        return <SubtitleScene messages={messages} active={current === 6} />;
     }
   };
 
@@ -216,7 +217,7 @@ export default function App() {
         onGoDownload={() => goTo(TOTAL_SCENES - 1)}
       />
 
-      {/* 主舞台：居中上下结构，大号标题主导视觉，下方精巧紧凑动画收尾 */}
+      {/* 主舞台：居中上下结构，单行大标题 + 每一幕只讲一件事、只放一个主界面同源精巧动画 */}
       <main className="relative min-h-0 flex-1 overflow-hidden">
         {messages.slides.map((slide, index) => {
           const isDownload = index === TOTAL_SCENES - 1;
@@ -233,17 +234,17 @@ export default function App() {
                   <DownloadScene messages={messages} release={release} platform={platform} />
                 ) : (
                   <div className="flex w-full flex-col items-center">
-                    {/* 上半：醒目大标题 + 清晰大副标题（无多余编号小字） */}
-                    <div className="scene-copy flex max-w-[780px] flex-col items-center text-center">
+                    {/* 上半：单行大标题（绝不出现孤字换行）+ 大副标题 */}
+                    <div className="scene-copy flex w-full max-w-[920px] flex-col items-center text-center">
                       <HeadingTag
-                        className="text-4xl font-semibold tracking-tight sm:text-5xl lg:text-[60px]"
+                        className="text-[clamp(2.1rem,4.4vw,3.5rem)] font-semibold tracking-tight sm:whitespace-nowrap"
                         style={{ color: "var(--si-fg)", lineHeight: 1.1 }}
                       >
                         {slide.title}
                       </HeadingTag>
 
                       <p
-                        className="mt-4 max-w-[660px] text-base leading-relaxed sm:text-xl"
+                        className="mt-4 max-w-[680px] text-base leading-relaxed sm:text-xl"
                         style={{ color: "var(--si-fg-muted)" }}
                       >
                         {slide.subtitle}
@@ -273,8 +274,8 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* 下半：克制精巧的演示动画 */}
-                    <div className="scene-visual mt-9 flex w-full justify-center sm:mt-11">
+                    {/* 下半：单一聚焦、主界面同源尺寸的精巧动效 */}
+                    <div className="scene-visual mt-10 flex w-full justify-center sm:mt-12">
                       {renderVisual(index)}
                     </div>
                   </div>
@@ -285,14 +286,14 @@ export default function App() {
         })}
       </main>
 
-      {/* 底栏：7 幕精简章节切换（无冗余数字前缀） */}
+      {/* 底栏：8 幕精简章节切换 + 蓝色滑动指示条 */}
       <footer className="z-40 flex-none">
         <nav
-          className="relative mx-auto grid h-15 w-full max-w-[1040px] grid-cols-7 border-t px-6 sm:px-10"
+          className="relative mx-auto grid h-15 w-full max-w-[1040px] grid-cols-8 border-t px-4 sm:px-10"
           style={{ borderColor: "var(--si-line)" }}
           aria-label="Chapters"
         >
-          <div className="pointer-events-none absolute inset-x-6 -top-[1px] h-[2px] sm:inset-x-10">
+          <div className="pointer-events-none absolute inset-x-4 -top-[1px] h-[2px] sm:inset-x-10">
             <div
               className="chapter-indicator h-full"
               style={{

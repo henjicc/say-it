@@ -11,7 +11,7 @@ export function DownloadScene({
   release: ReleaseInfo;
   platform: "mac" | "win";
 }) {
-  const slide = messages.slides[6];
+  const slide = messages.slides[7];
   const demo = messages.downloadDemo;
 
   const items = [
@@ -31,22 +31,14 @@ export function DownloadScene({
       asset: release.macArm,
       primary: platform === "mac",
     },
-    {
-      key: "mac-intel",
-      icon: <AppleIcon className="h-6 w-6" />,
-      name: demo.macIntelName,
-      meta: demo.macIntelMeta,
-      asset: release.macIntel,
-      primary: false,
-    },
   ];
 
   return (
-    <div className="mx-auto flex w-full max-w-[780px] flex-col items-center text-center">
+    <div className="mx-auto flex w-full max-w-[680px] flex-col items-center text-center">
       <div className="scene-copy flex flex-col items-center">
         <AppMark size="lg" />
         <h2
-          className="mt-6 text-5xl font-semibold tracking-tight sm:text-6xl"
+          className="mt-6 text-[clamp(2.25rem,4.5vw,3.5rem)] font-semibold tracking-tight"
           style={{ color: "var(--si-fg)", lineHeight: 1.08 }}
         >
           {slide.title}
@@ -56,7 +48,7 @@ export function DownloadScene({
         </p>
       </div>
 
-      <div className="scene-visual mt-10 grid w-full grid-cols-1 gap-4 sm:grid-cols-3">
+      <div className="scene-visual mt-10 grid w-full max-w-[540px] grid-cols-1 gap-5 sm:grid-cols-2">
         {items.map((item) => (
           <div
             key={item.key}

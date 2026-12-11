@@ -8,7 +8,6 @@ export interface ReleaseInfo {
   tag: string;
   windows: PlatformAsset;
   macArm: PlatformAsset;
-  macIntel: PlatformAsset;
 }
 
 const DEFAULT_VERSION = "2.0.0";
@@ -43,7 +42,6 @@ export function fallbackReleaseInfo(version = DEFAULT_VERSION): ReleaseInfo {
     tag,
     windows: buildFallbackAsset(tag, `SayIt_${version}_x64-setup.exe`),
     macArm: buildFallbackAsset(tag, `SayIt_${version}_arm64.dmg`),
-    macIntel: buildFallbackAsset(tag, `SayIt_${version}_x64.dmg`),
   };
 }
 
@@ -101,7 +99,6 @@ export async function fetchLatestRelease(signal?: AbortSignal): Promise<ReleaseI
         tag: stable.tag || fallback.tag,
         windows: pickAsset(stable.platforms, "windows-x86_64", fallback.windows),
         macArm: pickAsset(stable.platforms, "macos-aarch64", fallback.macArm),
-        macIntel: pickAsset(stable.platforms, "macos-x86_64", fallback.macIntel),
       };
     } catch {
       // 网络受限或首次发版前尚无清单时，静默尝试下一源并回落到内置版本直链
