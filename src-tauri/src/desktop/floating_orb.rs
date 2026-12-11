@@ -2599,16 +2599,36 @@ pub(crate) async fn floating_orb_dismiss_error(app: tauri::AppHandle) -> Result<
     Ok(())
 }
 
-/// 听写完成、悬浮球正显示"可点击发送回车"时，右键立即放弃该操作并回到
-/// idle，好让用户马上左键点击开始下一次识别，而不用等超时窗口结束。
+/// 临时悬浮球在快捷回车窗口内右键时，先放弃回车并原地退回麦克风待命态以便续录；
+/// 待命态再次右键（或常驻球/其他收尾态）则直接收起/归位。
+fn should_rearm_transient_on_dismiss_submit(transient: bool, had_active_submit: bool) -> bool {
+    transient && had_active_submit
+}
+
+/// 听写完成、悬浮球正显示"可点击发送回车"时，右键放弃回车：
+/// - 临时悬浮球原地切回待命态（麦克风图标，左键可直接续录，再次右键关闭）；
+/// - 常驻悬浮球直接回到 idle（麦克风图标）；
+/// - 临时悬浮球在待命态或其它收尾态右键时立即关闭/归位。
 #[tauri::command]
 pub(crate) fn floating_orb_dismiss_submit_enter(app: tauri::AppHandle) -> Result<(), String> {
     let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
+    let pending_submit = runtime
+        .post_injection_action
+        .lock()
+        .ok()
+        .and_then(|mut action| action.take())
+        .filter(|action| submit_enter_is_available(action.expires_at, Instant::now()));
+    let transient = runtime.transient.load(Ordering::Acquire);
+    if should_rearm_transient_on_dismiss_submit(transient, pending_submit.is_some()) {
+        if let Some(ui) = OrbUi::current(&app) {
+            // 取消挂起的 5s 自动归位任务，避免待命期间被旧定时器收起。
+            runtime.transition_generation.fetch_add(1, Ordering::AcqRel);
+            arm_transient_orb_in_place(&app, &ui, pending_submit.map(|action| action.target));
+            return Ok(());
+        }
+    }
     runtime.armed.store(false, Ordering::Release);
     runtime.armed_generation.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut action) = runtime.post_injection_action.lock() {
-        *action = None;
-    }
     complete_floating_orb(app, "idle", String::new(), 0);
     Ok(())
 }
@@ -3125,6 +3145,14 @@ mod tests {
             Some(recent),
             now + ORB_RECENT_INJECTED_TARGET_WINDOW + Duration::from_secs(1),
         ));
+    }
+
+    #[test]
+    fn transient_orb_right_click_rearms_from_submit_then_dismisses() {
+        assert!(should_rearm_transient_on_dismiss_submit(true, true));
+        assert!(!should_rearm_transient_on_dismiss_submit(true, false));
+        assert!(!should_rearm_transient_on_dismiss_submit(false, true));
+        assert!(!should_rearm_transient_on_dismiss_submit(false, false));
     }
 
     #[test]
