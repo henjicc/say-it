@@ -10,12 +10,13 @@ import { DownloadIcon } from "./components/Icons";
 import { TopBar } from "./components/TopBar";
 import { HeroScene } from "./scenes/HeroScene";
 import { ModelsScene } from "./scenes/ModelsScene";
+import { OnlineModelsScene } from "./scenes/OnlineModelsScene";
 import { TriggersScene } from "./scenes/TriggersScene";
 import { SubtitleScene } from "./scenes/SubtitleScene";
 import { MoreScene } from "./scenes/MoreScene";
 import { DownloadScene } from "./scenes/DownloadScene";
 
-const TOTAL_SCENES = 6;
+const TOTAL_SCENES = 7;
 const TRANSITION_LOCK_MS = 560;
 const WHEEL_THRESHOLD = 30;
 
@@ -189,19 +190,21 @@ export default function App() {
       case 0:
         return <HeroScene messages={messages} localeKey={locale} />;
       case 1:
-        return <ModelsScene messages={messages} />;
+        return <ModelsScene messages={messages} active={current === 1} />;
       case 2:
-        return <TriggersScene messages={messages} localeKey={locale} />;
+        return <OnlineModelsScene messages={messages} tone={tone} active={current === 2} />;
       case 3:
-        return <SubtitleScene messages={messages} active={current === 3} />;
+        return <TriggersScene messages={messages} localeKey={locale} />;
+      case 4:
+        return <SubtitleScene messages={messages} active={current === 4} />;
       default:
-        return <MoreScene messages={messages} active={current === 4} />;
+        return <MoreScene messages={messages} active={current === 5} />;
     }
   };
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden select-none">
-      {/* 顶栏：居中 1040px，1px 细线收口 */}
+      {/* 顶栏 */}
       <TopBar
         messages={messages}
         version={release.version}
@@ -213,7 +216,7 @@ export default function App() {
         onGoDownload={() => goTo(TOTAL_SCENES - 1)}
       />
 
-      {/* 主舞台：居中上下结构（上：精简标题主张；下：无外框动效演示），零横向视线跳跃 */}
+      {/* 主舞台：居中上下结构，大号标题主导视觉，下方精巧紧凑动画收尾 */}
       <main className="relative min-h-0 flex-1 overflow-hidden">
         {messages.slides.map((slide, index) => {
           const isDownload = index === TOTAL_SCENES - 1;
@@ -230,38 +233,29 @@ export default function App() {
                   <DownloadScene messages={messages} release={release} platform={platform} />
                 ) : (
                   <div className="flex w-full flex-col items-center">
-                    {/* 上半：居中精简标题与核心主张 */}
-                    <div className="scene-copy flex max-w-[680px] flex-col items-center text-center">
-                      <div
-                        className="flex items-center gap-2 text-xs font-medium tracking-wide"
-                        style={{ color: "var(--si-accent-text)" }}
-                      >
-                        <span className="si-mono">0{index + 1}</span>
-                        <span style={{ color: "var(--si-fg-faint)" }}>—</span>
-                        <span>{slide.eyebrow}</span>
-                      </div>
-
+                    {/* 上半：醒目大标题 + 清晰大副标题（无多余编号小字） */}
+                    <div className="scene-copy flex max-w-[780px] flex-col items-center text-center">
                       <HeadingTag
-                        className="mt-2.5 text-4xl font-semibold tracking-tight sm:text-5xl lg:text-[54px]"
-                        style={{ color: "var(--si-fg)", lineHeight: 1.08 }}
+                        className="text-4xl font-semibold tracking-tight sm:text-5xl lg:text-[60px]"
+                        style={{ color: "var(--si-fg)", lineHeight: 1.1 }}
                       >
                         {slide.title}
                       </HeadingTag>
 
                       <p
-                        className="mt-3 text-sm leading-relaxed sm:text-base"
+                        className="mt-4 max-w-[660px] text-base leading-relaxed sm:text-xl"
                         style={{ color: "var(--si-fg-muted)" }}
                       >
                         {slide.subtitle}
                       </p>
 
-                      {index === 0 ? (
-                        <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                      {index === 0 && (
+                        <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                           <a
                             href={primaryDownloadUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className="si-btn inline-flex h-10 items-center gap-2 px-5 text-sm font-medium no-underline"
+                            className="si-btn inline-flex h-11 items-center gap-2 px-6 text-sm font-medium no-underline"
                           >
                             <DownloadIcon />
                             <span>
@@ -271,32 +265,16 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => goTo(TOTAL_SCENES - 1)}
-                            className="si-ghost inline-flex h-10 items-center px-4 text-sm"
+                            className="si-ghost inline-flex h-11 items-center px-5 text-sm"
                           >
                             {messages.heroCtaSecondary}
                           </button>
                         </div>
-                      ) : (
-                        <div
-                          className="mt-4 flex flex-wrap items-center justify-center gap-x-6 gap-y-1.5 text-xs sm:text-sm"
-                          style={{ color: "var(--si-fg-subtle)" }}
-                        >
-                          {slide.specs.map((spec) => (
-                            <span key={spec} className="inline-flex items-center gap-2">
-                              <span
-                                className="h-1.5 w-1.5 flex-none rounded-full"
-                                style={{ background: "var(--si-accent)" }}
-                                aria-hidden="true"
-                              />
-                              <span>{spec}</span>
-                            </span>
-                          ))}
-                        </div>
                       )}
                     </div>
 
-                    {/* 下半：开放式居中动效舞台 */}
-                    <div className="scene-visual mt-8 flex w-full justify-center sm:mt-10">
+                    {/* 下半：克制精巧的演示动画 */}
+                    <div className="scene-visual mt-9 flex w-full justify-center sm:mt-11">
                       {renderVisual(index)}
                     </div>
                   </div>
@@ -307,10 +285,10 @@ export default function App() {
         })}
       </main>
 
-      {/* 底栏：固定 6 幕章节切换栏 + 丝滑跟随蓝条 */}
+      {/* 底栏：7 幕精简章节切换（无冗余数字前缀） */}
       <footer className="z-40 flex-none">
         <nav
-          className="relative mx-auto grid h-16 w-full max-w-[1040px] grid-cols-6 border-t px-6 sm:px-10"
+          className="relative mx-auto grid h-15 w-full max-w-[1040px] grid-cols-7 border-t px-6 sm:px-10"
           style={{ borderColor: "var(--si-line)" }}
           aria-label="Chapters"
         >
@@ -333,20 +311,13 @@ export default function App() {
                 type="button"
                 onClick={() => goTo(index)}
                 aria-current={isCurrent ? "page" : undefined}
-                className="chapter-tab flex cursor-pointer items-center justify-center gap-2 border-0 bg-transparent px-1 text-xs transition-colors sm:justify-start"
+                className="chapter-tab flex cursor-pointer items-center justify-center border-0 bg-transparent px-1 text-xs transition-colors sm:text-sm"
                 style={{
                   color: isCurrent ? "var(--si-fg)" : "var(--si-fg-subtle)",
+                  fontWeight: isCurrent ? 600 : 400,
                 }}
               >
-                <span
-                  className="si-mono text-xs"
-                  style={{ color: isCurrent ? "var(--si-accent-text)" : "var(--si-fg-faint)" }}
-                >
-                  0{index + 1}
-                </span>
-                <span className={`hidden sm:inline ${isCurrent ? "font-semibold" : "font-normal"}`}>
-                  {label}
-                </span>
+                <span className="truncate">{label}</span>
               </button>
             );
           })}

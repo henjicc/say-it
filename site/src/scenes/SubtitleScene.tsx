@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
 
-const WAVE_HEIGHTS = Array.from({ length: 64 }, (_, i) => {
-  const value = Math.abs(Math.sin(i * 0.36) * 20 + Math.cos(i * 1.05) * 9);
-  return 7 + Math.round(value);
+const WAVE_HEIGHTS = Array.from({ length: 56 }, (_, i) => {
+  const value = Math.abs(Math.sin(i * 0.36) * 16 + Math.cos(i * 1.05) * 7);
+  return 5 + Math.round(value);
 });
 
-const LOOP_MS = 9000;
+const LOOP_MS = 7800;
 
 export function SubtitleScene({
   messages,
@@ -15,7 +15,7 @@ export function SubtitleScene({
   messages: SiteMessages;
   active: boolean;
 }) {
-  const demo = messages.mediaDemo;
+  const demo = messages.subtitleDemo;
   const [progress, setProgress] = useState(0);
 
   useEffect(() => {
@@ -30,92 +30,107 @@ export function SubtitleScene({
     return () => window.cancelAnimationFrame(frameId);
   }, [active]);
 
-  const activeIndex = progress < 1 / 3 ? 0 : progress < 2 / 3 ? 1 : 2;
-  const currentLine = demo.lines[activeIndex % demo.lines.length];
+  const activeCue = progress < 0.42 ? 0 : progress < 0.72 ? 1 : 2;
+  const isProofreadFixed = progress >= 0.18;
+  const isExportReady = progress >= 0.78;
   const passedBars = Math.floor(progress * WAVE_HEIGHTS.length);
 
   return (
-    <div className="flex w-full max-w-[740px] flex-col gap-5">
-      {/* 深色影院实时双语字幕画面 */}
+    <div className="flex w-full max-w-[580px] flex-col gap-3.5">
+      {/* 顶：波形时间轴 + SRT 导出状态 */}
       <div
-        className="relative flex h-52 flex-col justify-between overflow-hidden rounded-[12px] border p-5 sm:h-60 sm:p-6"
+        className="rounded-[10px] border px-4 py-3"
         style={{
-          background: "#0D0E12",
+          background: "var(--si-surface)",
           borderColor: "var(--si-line-strong)",
           boxShadow: "var(--si-shadow)",
         }}
       >
-        <div className="flex items-center justify-between text-xs text-[#8A8A96]">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#EF4444]" aria-hidden="true" />
-            {demo.liveTag}
+        <div className="mb-2.5 flex items-center justify-between text-xs">
+          <span className="si-mono font-medium" style={{ color: "var(--si-fg-muted)" }}>
+            {demo.fileLabel}
           </span>
-          <span className="text-[#A1A1AA]">{demo.targetTag}</span>
+          <span
+            className="rounded-[5px] px-2.5 py-0.5 text-xs font-medium transition-colors duration-200"
+            style={{
+              background: isExportReady ? "var(--si-accent)" : "var(--si-surface-2)",
+              color: isExportReady ? "#ffffff" : "var(--si-fg-subtle)",
+            }}
+          >
+            {demo.exportLabel}
+          </span>
         </div>
 
-        <div
-          className="pointer-events-none mx-auto flex w-4/5 items-center justify-center gap-6 opacity-25"
-          aria-hidden="true"
-        >
-          <div className="h-14 w-24 rounded-[6px] bg-[#3F3F46]" />
-          <div className="space-y-2">
-            <div className="h-2.5 w-32 rounded bg-[#52525B]" />
-            <div className="h-2.5 w-20 rounded bg-[#3F3F46]" />
+        <div className="relative flex h-9 items-center" aria-hidden="true">
+          <div className="flex h-full w-full items-center gap-[3px]">
+            {WAVE_HEIGHTS.map((height, index) => (
+              <span
+                key={index}
+                className="flex-1 rounded-full transition-colors duration-100"
+                style={{
+                  height: `${height}px`,
+                  background: index <= passedBars ? "var(--si-accent)" : "var(--si-line-strong)",
+                }}
+              />
+            ))}
           </div>
-        </div>
-
-        <div
-          key={activeIndex}
-          className="sub-rise mx-auto w-full rounded-[8px] border border-white/12 bg-[#18181B]/95 px-5 py-3 text-center"
-        >
-          <p className="text-sm font-medium text-[#F4F4F5] sm:text-base">{currentLine.top}</p>
-          <p className="mt-1 text-sm font-medium text-[#93C5FD] sm:text-base">
-            {currentLine.bottom}
-          </p>
+          <div
+            className="pointer-events-none absolute inset-y-0 w-[2px]"
+            style={{ left: `${(progress * 100).toFixed(2)}%`, background: "var(--si-accent)" }}
+          />
         </div>
       </div>
 
-      {/* 60fps 波形扫描轨 */}
-      <div className="relative flex h-10 items-center" aria-hidden="true">
-        <div className="flex h-full w-full items-center gap-[3.5px]">
-          {WAVE_HEIGHTS.map((height, index) => (
-            <span
-              key={index}
-              className="flex-1 rounded-full transition-colors duration-100"
-              style={{
-                height: `${height}px`,
-                background: index <= passedBars ? "var(--si-accent)" : "var(--si-line-strong)",
-              }}
-            />
-          ))}
-        </div>
-        <div
-          className="pointer-events-none absolute inset-y-0 w-[2px]"
-          style={{ left: `${(progress * 100).toFixed(2)}%`, background: "var(--si-accent)" }}
-        />
-      </div>
-
-      {/* 三段极简时间轴 */}
-      <div className="grid grid-cols-3 gap-4">
+      {/* 下：3 条时间轴字幕实时校对行 */}
+      <div className="flex flex-col gap-2">
         {demo.cues.map((cue, index) => {
-          const isCurrent = index === activeIndex;
+          const isCurrent = index === activeCue;
           return (
             <div
               key={cue.time}
-              className="border-t-2 pt-2 text-xs transition-colors duration-200 sm:text-sm"
-              style={{ borderColor: isCurrent ? "var(--si-accent)" : "var(--si-line)" }}
+              className="flex items-center gap-3.5 rounded-[9px] border px-4 py-2.5 text-xs transition-all duration-200 sm:text-sm"
+              style={{
+                background: isCurrent ? "var(--si-surface)" : "transparent",
+                borderColor: isCurrent ? "var(--si-accent-border)" : "var(--si-line)",
+                boxShadow: isCurrent ? "var(--si-shadow-pop)" : "none",
+              }}
             >
-              <div
-                className="si-mono text-xs"
+              <span
+                className="si-mono flex-none text-xs"
                 style={{ color: isCurrent ? "var(--si-accent-text)" : "var(--si-fg-faint)" }}
               >
                 {cue.time}
-              </div>
-              <div
-                className="mt-0.5 font-medium"
-                style={{ color: isCurrent ? "var(--si-fg)" : "var(--si-fg-subtle)" }}
-              >
-                {cue.text}
+              </span>
+
+              <div className="min-w-0 flex-1 truncate" style={{ color: "var(--si-fg)" }}>
+                <span>{cue.before}</span>
+                {cue.wrong && cue.fixed && (
+                  <>
+                    <span
+                      className="inline-block transition-all duration-300"
+                      style={{
+                        textDecoration: isProofreadFixed ? "line-through" : "none",
+                        textDecorationColor: "var(--si-rec)",
+                        color: isProofreadFixed ? "var(--si-fg-faint)" : "var(--si-fg)",
+                        marginRight: isProofreadFixed ? 4 : 0,
+                      }}
+                    >
+                      {cue.wrong}
+                    </span>
+                    {isProofreadFixed && (
+                      <span
+                        className="rounded-[4px] px-1 font-semibold"
+                        style={{
+                          background: "var(--si-accent-soft)",
+                          color: "var(--si-accent-text)",
+                        }}
+                      >
+                        {cue.fixed}
+                      </span>
+                    )}
+                  </>
+                )}
+                {cue.after && <span>{cue.after}</span>}
               </div>
             </div>
           );

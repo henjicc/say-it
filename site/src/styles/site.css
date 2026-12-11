@@ -229,10 +229,10 @@ body,
 
 .hero-flow .hf-cap { animation: hfCap 10s var(--ease-out) infinite; }
 @keyframes hfCap {
-  0%, 8% { opacity: 0; transform: translateY(10px) scale(0.92); width: 128px; }
-  12%, 40% { opacity: 1; transform: translateY(0) scale(1); width: 128px; }
-  44%, 72% { opacity: 1; transform: translateY(0) scale(1); width: 98px; }
-  76%, 100% { opacity: 0; transform: translateY(8px) scale(0.92); width: 98px; }
+  0%, 8% { opacity: 0; transform: translateY(8px) scale(0.92); width: 112px; }
+  12%, 40% { opacity: 1; transform: translateY(0) scale(1); width: 112px; }
+  44%, 72% { opacity: 1; transform: translateY(0) scale(1); width: 86px; }
+  76%, 100% { opacity: 0; transform: translateY(6px) scale(0.92); width: 86px; }
 }
 .hero-flow .hf-cap-wave { animation: hfWaveShow 10s ease-in-out infinite; }
 @keyframes hfWaveShow { 0%, 39% { opacity: 1; } 42%, 100% { opacity: 0; } }
@@ -275,13 +275,6 @@ body,
 .hero-flow .hf-ch { animation: hfCh 10s ease-out infinite backwards; }
 @keyframes hfCh { 0% { opacity: 0; } 1.8%, 40% { opacity: 1; } 40.1%, 100% { opacity: 0; } }
 
-.hero-flow .hf-ctx { animation: hfCtx 10s var(--ease-out) infinite; }
-@keyframes hfCtx {
-  0%, 40% { opacity: 0; transform: translateY(-6px); }
-  45%, 71% { opacity: 1; transform: translateY(0); }
-  75%, 100% { opacity: 0; transform: translateY(-4px); }
-}
-
 .hf-del, .hf-ins { display: inline-block; overflow: hidden; white-space: pre; vertical-align: bottom; }
 .hf-del { text-decoration: line-through; text-decoration-thickness: 2px; text-decoration-color: transparent; }
 
@@ -310,21 +303,8 @@ body,
 .hero-flow .hf-input-box { animation: hfBox 10s ease-out infinite; }
 @keyframes hfBox { 0%, 74% { border-color: var(--si-line-strong); } 76%, 94% { border-color: var(--si-accent); } 100% { border-color: var(--si-line-strong); } }
 
-.hero-flow .hfs-1 { animation: hft1 10s infinite; } .hero-flow .hfs-1 b { animation: hfb1 10s infinite; }
-.hero-flow .hfs-2 { animation: hft2 10s infinite; } .hero-flow .hfs-2 b { animation: hfb2 10s infinite; }
-.hero-flow .hfs-3 { animation: hft3 10s infinite; } .hero-flow .hfs-3 b { animation: hfb3 10s infinite; }
-.hero-flow .hfs-4 { animation: hft4 10s infinite; } .hero-flow .hfs-4 b { animation: hfb4 10s infinite; }
-@keyframes hft1 { 0%, 11% { color: var(--si-fg); } 12%, 100% { color: var(--si-fg-faint); } }
-@keyframes hft2 { 0%, 11% { color: var(--si-fg-faint); } 12%, 39% { color: var(--si-fg); } 40%, 100% { color: var(--si-fg-faint); } }
-@keyframes hft3 { 0%, 39% { color: var(--si-fg-faint); } 40%, 74% { color: var(--si-fg); } 75%, 100% { color: var(--si-fg-faint); } }
-@keyframes hft4 { 0%, 74% { color: var(--si-fg-faint); } 75%, 100% { color: var(--si-fg); } }
-@keyframes hfb1 { 0%, 11% { background: var(--si-accent); color: #fff; } 12%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
-@keyframes hfb2 { 0%, 11% { background: var(--si-line); color: var(--si-fg-faint); } 12%, 39% { background: var(--si-accent); color: #fff; } 40%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
-@keyframes hfb3 { 0%, 39% { background: var(--si-line); color: var(--si-fg-faint); } 40%, 74% { background: var(--si-accent); color: #fff; } 75%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
-@keyframes hfb4 { 0%, 74% { background: var(--si-line); color: var(--si-fg-faint); } 75%, 100% { background: var(--si-accent); color: #fff; } }
-
 /* ============================================================================
- * 第 2 幕：独家模型算力舱与速度条
+ * 第 2 幕：本地模型算力舱与速度条
  * ============================================================================ */
 .chassis-top { transform: translateY(-10px); transition: transform 640ms var(--ease-out) 140ms; }
 .chassis-bot { transform: translateY(10px); transition: transform 640ms var(--ease-out) 140ms; }
@@ -335,12 +315,12 @@ body,
 .led-ok { animation: ledPulse 2.2s ease-in-out infinite; }
 .led-ok-2 { animation: ledPulse 2.2s ease-in-out 0.85s infinite; }
 
-@keyframes flowPulse {
+@keyframes flowPulseSm {
   0% { transform: translateX(0); opacity: 0; }
   20%, 80% { opacity: 1; }
-  100% { transform: translateX(64px); opacity: 0; }
+  100% { transform: translateX(40px); opacity: 0; }
 }
-.flow-dot { animation: flowPulse 1.8s var(--ease-out) infinite; }
+.flow-dot-sm { animation: flowPulseSm 1.7s var(--ease-out) infinite; }
 
 .speed-fill {
   transform-origin: left center;
@@ -431,11 +411,7 @@ body,
 .m-ask .ask-q { animation: askQ 6.5s var(--ease-out) infinite; }
 @keyframes askQ { 0%, 6% { opacity: 0; transform: translateY(6px); } 12%, 44% { opacity: 1; transform: translateY(0); } 50%, 100% { opacity: 0.45; transform: translateY(0); } }
 
-/* ============ 第 4 幕：字幕上升动效 ============ */
-@keyframes subRise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-.sub-rise { animation: subRise 360ms var(--ease-out) both; }
-
-/* ============ 第 5 幕：输入法 Tab 键帽闪动 ============ */
+/* ============ 第 6 幕：输入法 Tab 键帽闪动 ============ */
 @keyframes tabFlash {
   0%, 52%, 100% { background: var(--si-surface); color: var(--si-fg-subtle); border-color: var(--si-line-strong); transform: translateY(0); }
   56%, 64% { background: var(--si-accent); color: #ffffff; border-color: var(--si-accent); transform: translateY(1.5px); }

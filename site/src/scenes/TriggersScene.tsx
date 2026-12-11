@@ -13,15 +13,15 @@ export function TriggersScene({
   const demo = messages.triggersDemo;
 
   return (
-    <div key={localeKey} className="flex w-full max-w-[760px] flex-col gap-6 sm:gap-8">
-      {/* 上：晃鼠唤球 */}
-      <div className="mini-stage m-shake h-[156px]">
+    <div key={localeKey} className="flex w-full max-w-[580px] flex-col gap-4">
+      {/* 上：精致缩放版晃鼠唤球 */}
+      <div className="mini-stage m-shake h-[118px]">
         <div
           className="fd-scene"
-          style={{ top: 10, transform: "scale(1.16)" }}
+          style={{ top: 4, transform: "scale(0.94)" }}
           aria-hidden="true"
         >
-          <div className="fd-input" style={{ top: 24, boxShadow: "var(--si-shadow)" }}>
+          <div className="fd-input" style={{ top: 18, boxShadow: "var(--si-shadow)" }}>
             <div className="fd-txt">
               <span className="fd-out">{demo.orbResult}</span>
               <span className="fd-caret" />
@@ -31,7 +31,7 @@ export function TriggersScene({
             </div>
           </div>
 
-          <div className="fd-orb" style={{ left: 222, top: 26 }}>
+          <div className="fd-orb" style={{ left: 222, top: 20 }}>
             <div className="fd-orb-mic">
               <MicIcon />
             </div>
@@ -42,10 +42,10 @@ export function TriggersScene({
             </div>
           </div>
 
-          <div className="fd-rp fd-rp-1" style={{ left: 244, top: 48 }} />
-          <div className="fd-rp fd-rp-2" style={{ left: 244, top: 48 }} />
+          <div className="fd-rp fd-rp-1" style={{ left: 244, top: 42 }} />
+          <div className="fd-rp fd-rp-2" style={{ left: 244, top: 42 }} />
 
-          <svg className="fd-cur" style={{ left: 244, top: 48 }} viewBox="0 0 18 22">
+          <svg className="fd-cur" style={{ left: 244, top: 42 }} viewBox="0 0 18 22">
             <path
               d="M1 1l14 10-6 1-3 6z"
               fill="var(--si-fg)"
@@ -57,11 +57,11 @@ export function TriggersScene({
         </div>
       </div>
 
-      {/* 下：左选区改写 + 右看屏问答 */}
-      <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
-        <div className="m-edit flex flex-col justify-center gap-2.5">
+      {/* 下：左选区改写 + 右看屏问答（紧凑） */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="m-edit flex flex-col justify-center gap-2">
           <div
-            className="rounded-[10px] border px-4 py-3.5 text-sm"
+            className="rounded-[10px] border px-3.5 py-3 text-xs sm:text-sm"
             style={{
               background: "var(--si-surface)",
               borderColor: "var(--si-line-strong)",
@@ -77,7 +77,7 @@ export function TriggersScene({
             </span>
           </div>
           <div
-            className="edit-say flex items-center gap-2 pl-1 text-xs sm:text-sm"
+            className="edit-say flex items-center gap-1.5 pl-1 text-xs"
             style={{ color: "var(--si-accent-text)" }}
           >
             <span
@@ -88,38 +88,34 @@ export function TriggersScene({
           </div>
         </div>
 
-        <div className="m-ask flex flex-col justify-center gap-2.5">
-          <div className="flex items-center gap-3">
+        <div className="m-ask flex flex-col justify-center gap-2">
+          <div className="flex items-center gap-2.5">
             <div
-              className="flex h-18 w-24 flex-none flex-col justify-center gap-2 rounded-[8px] border p-3"
+              className="flex h-14 w-18 flex-none flex-col justify-center gap-1.5 rounded-[8px] border p-2.5"
               style={{ background: "var(--si-surface)", borderColor: "var(--si-line)" }}
               aria-hidden="true"
             >
               <div
-                className="h-1.5 w-14 rounded-full"
+                className="h-1.5 w-10 rounded-full"
                 style={{ background: "var(--si-line-strong)" }}
               />
               <div
-                className="ml-2 h-1.5 w-16 rounded-full"
+                className="ml-1.5 h-1.5 w-11 rounded-full"
                 style={{ background: "var(--si-line-strong)" }}
               />
-              <div className="ml-2 h-1.5 w-10 rounded-full" style={{ background: "var(--si-line)" }} />
+              <div className="ml-1.5 h-1.5 w-7 rounded-full" style={{ background: "var(--si-line)" }} />
             </div>
 
             <div
-              className="ask-pop flex-1 rounded-[10px] border p-3 text-xs sm:text-sm"
+              className="ask-pop flex-1 rounded-[10px] border px-3 py-2.5 text-xs"
               style={{
                 background: "var(--si-overlay)",
                 borderColor: "var(--si-accent-border)",
                 boxShadow: "var(--si-shadow-pop)",
+                color: "var(--si-fg)",
               }}
             >
-              <div className="text-xs font-medium" style={{ color: "var(--si-accent-text)" }}>
-                {demo.askAnswerLabel}
-              </div>
-              <div className="mt-1 leading-snug" style={{ color: "var(--si-fg)" }}>
-                {demo.askAnswer}
-              </div>
+              {demo.askAnswer}
             </div>
           </div>
           <div className="ask-q pl-1 text-xs" style={{ color: "var(--si-fg-subtle)" }}>
