@@ -39,12 +39,35 @@ test("自动生成本地开发证书并从旧 .local-data 钥匙串平滑迁移�
     const legacyDir = join(fakeRepo, ".local-data/dev-signing");
     mkdirSync(legacyDir, { recursive: true });
     copyFileSync(created.keychain, join(legacyDir, "dev-signing.keychain-db"));
+    copyFileSync(join(firstDir, "keychain-password"), join(legacyDir, "keychain-password"));
 
     const migratedDir = join(workspace, "migrated");
     const migrated = ensureDevSigningIdentity({ repoRoot: fakeRepo, signingDir: migratedDir });
     assert.equal(migrated.migrated, true);
     assert.equal(migrated.created, false);
     assert.equal(migrated.fingerprint, created.fingerprint);
+
+    // 兼容不含 keychain-password 文件的旧版固定密码钥匙串。
+    const legacyPasswordRepo = join(workspace, "legacy-password-repo");
+    const legacyPasswordDir = join(legacyPasswordRepo, ".local-data/dev-signing");
+    mkdirSync(legacyPasswordDir, { recursive: true });
+    const legacyKeychain = join(legacyPasswordDir, "dev-signing.keychain-db");
+    copyFileSync(created.keychain, legacyKeychain);
+    const rekey = spawnSync(
+      "/usr/bin/security",
+      ["set-keychain-password", "-o", created.password, "-p", "sayit-dev", legacyKeychain],
+      { encoding: "utf8" },
+    );
+    assert.equal(rekey.status, 0, rekey.stderr || rekey.stdout);
+
+    const migratedLegacyDir = join(workspace, "migrated-legacy");
+    const migratedLegacy = ensureDevSigningIdentity({
+      repoRoot: legacyPasswordRepo,
+      signingDir: migratedLegacyDir,
+    });
+    assert.equal(migratedLegacy.migrated, true);
+    assert.equal(migratedLegacy.created, false);
+    assert.equal(migratedLegacy.fingerprint, created.fingerprint);
   } finally {
     rmSync(workspace, { recursive: true, force: true });
   }

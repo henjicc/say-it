@@ -102,88 +102,98 @@ export function ensureDevSigningIdentity(options = {}) {
     // 忽略非 POSIX 文件系统权限错误
   }
   const legacy = legacyKeychainPath(repoRoot);
-  const hasExistingKeychain = existsSync(keychain) || existsSync(legacy);
-  const password = loadOrCreateKeychainPassword(dir, hasExistingKeychain);
-  if (!existsSync(keychain)) {
-    if (existsSync(legacy)) {
-      copyFileSync(legacy, keychain);
-      migrated = true;
-      console.error(`dev-signing: 已将本地开发签名钥匙串迁移到 ${keychain}（保留原证书指纹）。`);
-    } else {
-      const work = mkdtempSync(join(tmpdir(), "sayit-dev-signing-"));
+  if (!existsSync(keychain) && existsSync(legacy)) {
+    const legacyPassword = join(dirname(legacy), KEYCHAIN_PASSWORD_FILENAME);
+    const passwordFile = join(dir, KEYCHAIN_PASSWORD_FILENAME);
+    if (existsSync(legacyPassword)) {
+      copyFileSync(legacyPassword, passwordFile);
       try {
-        const configPath = join(work, "cert.cnf");
-        const keyPath = join(work, "key.pem");
-        const certPath = join(work, "cert.pem");
-        const p12Path = join(work, "identity.p12");
-        const passFilePath = join(work, "p12.pass");
-        writeFileSync(passFilePath, `${password}\n`, { mode: 0o600 });
-        writeFileSync(
-          configPath,
-          [
-            "[req]",
-            "distinguished_name = dn",
-            "x509_extensions = ext",
-            "prompt = no",
-            "[dn]",
-            `CN = ${identity}`,
-            "[ext]",
-            "basicConstraints = critical,CA:false",
-            "keyUsage = critical,digitalSignature",
-            "extendedKeyUsage = critical,codeSigning",
-            "",
-          ].join("\n"),
-        );
-        runTool(
-          "/usr/bin/openssl",
-          [
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "3650",
-            "-config",
-            configPath,
-            "-keyout",
-            keyPath,
-            "-out",
-            certPath,
-          ],
-          "生成本地自签名代码签名证书",
-        );
-        runTool(
-          "/usr/bin/openssl",
-          [
-            "pkcs12",
-            "-export",
-            "-inkey",
-            keyPath,
-            "-in",
-            certPath,
-            "-out",
-            p12Path,
-            "-passout",
-            `file:${passFilePath}`,
-          ],
-          "导出本地开发签名 PKCS#12",
-        );
-        runTool(
-          "/usr/bin/security",
-          ["create-keychain", "-p", password, keychain],
-          "创建本地开发签名钥匙串",
-        );
-        runTool(
-          "/usr/bin/security",
-          ["import", p12Path, "-k", keychain, "-P", password, "-T", "/usr/bin/codesign"],
-          "导入本地开发签名证书",
-        );
-        created = true;
-        console.error(`dev-signing: 已在 ${keychain} 生成开发签名证书，首次运行需授权一次系统权限。`);
-      } finally {
-        rmSync(work, { recursive: true, force: true });
+        chmodSync(passwordFile, 0o600);
+      } catch {
+        // 忽略非 POSIX 文件系统权限错误
       }
+    } else {
+      rmSync(passwordFile, { force: true });
+    }
+    copyFileSync(legacy, keychain);
+    migrated = true;
+    console.error(`dev-signing: 已将本地开发签名钥匙串迁移到 ${keychain}（保留原证书指纹）。`);
+  }
+  const password = loadOrCreateKeychainPassword(dir, existsSync(keychain));
+  if (!existsSync(keychain)) {
+    const work = mkdtempSync(join(tmpdir(), "sayit-dev-signing-"));
+    try {
+      const configPath = join(work, "cert.cnf");
+      const keyPath = join(work, "key.pem");
+      const certPath = join(work, "cert.pem");
+      const p12Path = join(work, "identity.p12");
+      const passFilePath = join(work, "p12.pass");
+      writeFileSync(passFilePath, `${password}\n`, { mode: 0o600 });
+      writeFileSync(
+        configPath,
+        [
+          "[req]",
+          "distinguished_name = dn",
+          "x509_extensions = ext",
+          "prompt = no",
+          "[dn]",
+          `CN = ${identity}`,
+          "[ext]",
+          "basicConstraints = critical,CA:false",
+          "keyUsage = critical,digitalSignature",
+          "extendedKeyUsage = critical,codeSigning",
+          "",
+        ].join("\n"),
+      );
+      runTool(
+        "/usr/bin/openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "rsa:2048",
+          "-nodes",
+          "-days",
+          "3650",
+          "-config",
+          configPath,
+          "-keyout",
+          keyPath,
+          "-out",
+          certPath,
+        ],
+        "生成本地自签名代码签名证书",
+      );
+      runTool(
+        "/usr/bin/openssl",
+        [
+          "pkcs12",
+          "-export",
+          "-inkey",
+          keyPath,
+          "-in",
+          certPath,
+          "-out",
+          p12Path,
+          "-passout",
+          `file:${passFilePath}`,
+        ],
+        "导出本地开发签名 PKCS#12",
+      );
+      runTool(
+        "/usr/bin/security",
+        ["create-keychain", "-p", password, keychain],
+        "创建本地开发签名钥匙串",
+      );
+      runTool(
+        "/usr/bin/security",
+        ["import", p12Path, "-k", keychain, "-P", password, "-T", "/usr/bin/codesign"],
+        "导入本地开发签名证书",
+      );
+      created = true;
+      console.error(`dev-signing: 已在 ${keychain} 生成开发签名证书，首次运行需授权一次系统权限。`);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
     }
   }
 

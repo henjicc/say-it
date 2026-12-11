@@ -512,6 +512,9 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
             self.cursor_poll_at = None;
             if let Some(screen) = crate::screens::cursor_px() {
                 let ops = self.model.on_cursor_poll(screen, &model_cx);
+                if ops.iter().any(|op| matches!(op, WindowOp::Redraw)) {
+                    self.surface_dirty = true;
+                }
                 self.execute(ops, cx);
             } else if self.model.wants_cursor_poll() {
                 self.cursor_poll_at =

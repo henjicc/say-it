@@ -1353,9 +1353,27 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
         }
         WM_TIMER if wparam.0 == CURSOR_POLL_TIMER => {
             let cursor = cursor_position();
-            update_inner::<W>(hwnd, now, false, false, |model, cx| {
-                model.on_cursor_poll(cursor, cx)
+            let result = with_state::<W, _>(hwnd, |state| {
+                let (dpi, area) = state.layout_context(false);
+                state.cached_hit = None;
+                let ops = state.model.on_cursor_poll(
+                    cursor,
+                    &Cx {
+                        now,
+                        dpi,
+                        area,
+                        text: &state.graphics.text,
+                    },
+                );
+                if ops.iter().any(|op| matches!(op, WindowOp::Redraw)) {
+                    state.surface_dirty = true;
+                }
+                (ops, dpi, area)
             });
+            if let Some((ops, dpi, area)) = result {
+                execute::<W>(hwnd, ops, now, Some((dpi, area)));
+                finish::<W>(hwnd, now);
+            }
         }
         WM_MOUSEACTIVATE if !W::FOCUSABLE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => pointer_event::<W>(
