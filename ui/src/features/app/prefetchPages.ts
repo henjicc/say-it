@@ -51,10 +51,11 @@ async function loadDeveloperQueries(): Promise<Query<unknown>[]> {
  */
 export async function prefetchPageData() {
   void prefetchSubtitlePreviewAssets();
-  const queries = useDeveloperStore.getState().enabled
-    ? [...PAGE_QUERIES, ...(await loadDeveloperQueries().catch(() => []))]
-    : PAGE_QUERIES;
-  for (const query of queries) await fetchQuery(query).catch(() => undefined);
+  for (const query of PAGE_QUERIES) await fetchQuery(query).catch(() => undefined);
+  if (useDeveloperStore.getState().enabled) {
+    const developerQueries = await loadDeveloperQueries().catch(() => []);
+    for (const query of developerQueries) await fetchQuery(query).catch(() => undefined);
+  }
   const updater = useUpdaterStore.getState().snapshot ?? await useUpdaterStore.getState().refresh();
   if (updater?.autoCheck === false) {
     await useLocalModels.getState().hydrateCached().catch(() => undefined);

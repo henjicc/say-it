@@ -28,20 +28,21 @@ import { retainImeEventSubscription, useImeStore } from "@/store/useImeStore";
 import { subscribeUpdaterEvents, useUpdaterStore } from "@/store/useUpdaterStore";
 import { useLocalModels } from "@/features/models/localModels";
 
-const DictationPage = lazy(() => import("@/views/dictation/DictationPage").then((m) => ({ default: m.DictationPage })));
-const SimpleDictation = lazy(() => import("@/views/simple/SimplePages").then((m) => ({ default: m.SimpleDictation })));
-const SimpleMore = lazy(() => import("@/views/simple/SimplePages").then((m) => ({ default: m.SimpleMore })));
-const SimpleSettings = lazy(() => import("@/views/simple/SimpleSettings").then((m) => ({ default: m.SimpleSettings })));
-const SimpleSubtitles = lazy(() => import("@/views/simple/SimpleSubtitlesHub").then((m) => ({ default: m.SimpleSubtitlesHub })));
-const SimpleTranscription = lazy(() => import("@/views/simple/SimpleTranscriptWorkspace").then((m) => ({ default: m.SimpleTranscriptWorkspace })));
+import { DictationPage } from "@/views/dictation/DictationPage";
+import { AssistantPage } from "@/views/assistant/AssistantPage";
+import { SubtitlesPage } from "@/views/subtitles/SubtitlesPage";
+import { TranscriptionPage } from "@/views/transcription/TranscriptionPage";
+import { ModelsPage } from "@/views/models/ModelsPage";
+import { LexiconPage } from "@/views/lexicon/LexiconPage";
+import { HistoryPage } from "@/views/history/HistoryPage";
+import { SettingsPage } from "@/views/settings/SettingsPage";
+import { SimpleDictation, SimpleMore } from "@/views/simple/SimplePages";
+import { SimpleSettings } from "@/views/simple/SimpleSettings";
+import { SimpleSubtitlesHub as SimpleSubtitles } from "@/views/simple/SimpleSubtitlesHub";
+import { SimpleTranscriptWorkspace as SimpleTranscription } from "@/views/simple/SimpleTranscriptWorkspace";
+
+// 仅将低频弹窗与开发者调试页保持按需懒加载；常用主导航页同步打包，保证桌面端首次切页 0ms 无白屏。
 const OnboardingWizard = lazy(() => import("@/components/OnboardingWizard").then((m) => ({ default: m.OnboardingWizard })));
-const AssistantPage = lazy(() => import("@/views/assistant/AssistantPage").then((m) => ({ default: m.AssistantPage })));
-const SubtitlesPage = lazy(() => import("@/views/subtitles/SubtitlesPage").then((m) => ({ default: m.SubtitlesPage })));
-const TranscriptionPage = lazy(() => import("@/views/transcription/TranscriptionPage").then((m) => ({ default: m.TranscriptionPage })));
-const ModelsPage = lazy(() => import("@/views/models/ModelsPage").then((m) => ({ default: m.ModelsPage })));
-const LexiconPage = lazy(() => import("@/views/lexicon/LexiconPage").then((m) => ({ default: m.LexiconPage })));
-const HistoryPage = lazy(() => import("@/views/history/HistoryPage").then((m) => ({ default: m.HistoryPage })));
-const SettingsPage = lazy(() => import("@/views/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })));
 const DeveloperPage = lazy(() => import("@/views/developer/DeveloperPage").then((m) => ({ default: m.DeveloperPage })));
 const AboutDialog = lazy(() => import("@/views/AboutView").then((m) => ({ default: m.AboutDialog })));
 const AppUpdateDialog = lazy(() => import("@/components/AppUpdateDialog").then((m) => ({ default: m.AppUpdateDialog })));
@@ -56,7 +57,7 @@ function renderProView(view: ViewKey): React.ReactNode {
     case "lexicon": return <LexiconPage />;
     case "history": return <HistoryPage />;
     case "settings": return <SettingsPage />;
-    case "developer": return <DeveloperPage />;
+    case "developer": return <Suspense fallback={null}><DeveloperPage /></Suspense>;
   }
 }
 
@@ -276,9 +277,7 @@ export default function App() {
               surfaceClassName="bg-[var(--color-bg)]"
             >
               <PageErrorBoundary key={`pro:${view}`}>
-                <Suspense fallback={null}>
-                  {renderProView(view)}
-                </Suspense>
+                {renderProView(view)}
               </PageErrorBoundary>
             </CrossSlide>
           ) : (
@@ -309,13 +308,11 @@ export default function App() {
                   )}
                 >
                   <PageErrorBoundary key={`simple:${simpleKey}`}>
-                    <Suspense fallback={null}>
-                      {simpleKey === "dictation" && <SimpleDictation />}
-                      {simpleKey === "subtitles" && <SimpleSubtitles active={isActive} />}
-                      {simpleKey === "transcription" && <SimpleTranscription active={isActive} />}
-                      {simpleKey === "assistant" && <SimpleMore />}
-                      {simpleKey === "settings" && <SimpleSettings />}
-                    </Suspense>
+                    {simpleKey === "dictation" && <SimpleDictation />}
+                    {simpleKey === "subtitles" && <SimpleSubtitles active={isActive} />}
+                    {simpleKey === "transcription" && <SimpleTranscription active={isActive} />}
+                    {simpleKey === "assistant" && <SimpleMore />}
+                    {simpleKey === "settings" && <SimpleSettings />}
                   </PageErrorBoundary>
                 </div>
               );

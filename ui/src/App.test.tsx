@@ -142,7 +142,7 @@ describe("简单模式顶部 tab 切页过渡", () => {
     state.view = "subtitles";
     rerender(<App />);
 
-    const subtitlesEl = (await screen.findByText("简单实时字幕")).parentElement!;
+    const subtitlesEl = screen.getByText("简单实时字幕").parentElement!;
     expect(dictationEl).toHaveClass("simple-view-exit-left");
     expect(dictationEl).not.toHaveClass("hidden");
     expect(dictationEl).toHaveAttribute("aria-hidden", "true");
