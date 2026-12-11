@@ -17,6 +17,6 @@
 | CT-Transformer 中英标点 INT8 | 给本地语音识别的结果自动加标点 | 72 MB | [下载](https://modelscope.cn/models/henjicc/sayit-models/resolve/master/official.sherpa-ct-punct-zh-en/official.sherpa-ct-punct-zh-en-1.0.1-manifest.sayit) |
 | PP-OCRv6 Tiny | 本地 OCR（屏幕取词、上下文识别） | 3 MB | 已随应用内置，无需安装模型包 |
 
-**安装方式**：在「模型 → 本地模型」里直接点「下载」；也可以下载上表的 `.sayit` 清单包后双击，或在「插件管理 → 安装 .sayit 包」中选择，安装后软件会自动按断点续传拉取并校验完整权重。装好后即可在模型下拉中选用；标点模型包不进下拉，装好后本地识别结果自动加标点。
+**安装方式**：在「模型 → 本地模型」里直接点「下载」；也可以下载上表的 `.sayit` 清单包后双击，或在「模型 → 本地模型 → 安装 .sayit 包」中选择，安装后软件会自动按断点续传拉取并校验完整权重。装好后即可在模型下拉中选用；标点模型包不进下拉，装好后本地识别结果自动加标点。
 
 权重下载完成后**完全离线运行**，不需要联网也不消耗 API 额度。

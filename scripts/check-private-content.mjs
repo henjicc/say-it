@@ -20,6 +20,7 @@ const MEDIA_ALLOWED = [
   "docs/images/icon.png",
   "docs/images/01语音输入.jpg",
   "docs/images/02实时字幕.jpg",
+  "docs/images/03本地模型.jpg",
   "docs/images/04设置.jpg",
 ];
 // 原样引入的第三方代码与文档，以及本检查自身（测试里有故意构造的违规样例）。
