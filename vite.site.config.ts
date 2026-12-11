@@ -7,7 +7,7 @@ import { fileURLToPath } from "url";
 const dirname = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig({
-  root: "site",
+  root: resolve(dirname, "site"),
   base: "./",
   plugins: [react(), tailwindcss()],
   resolve: {
