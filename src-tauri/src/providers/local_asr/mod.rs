@@ -347,6 +347,8 @@ pub struct OfflineVadSession {
     /// 本次会话近期已定稿文本的尾部窗口，作为下一句的上下文提示传给支持 prompt 的引擎。
     recent_context: String,
     preview: Option<Preview>,
+    /// 置位后不再预览，正在跑的预览立即中止，见 `AsrStreamHandle::finish`。
+    preview_stop: Arc<CancellationFlag>,
 }
 
 /// 当前这句话的预览：VAD 还没切出句段时，隔一段时间把已说的部分整体识别一遍。
@@ -432,6 +434,10 @@ impl OfflineVadSession {
         self.engine.dynamic_vocab = Some(vocab);
     }
 
+    pub fn set_preview_stop(&mut self, stop: Arc<CancellationFlag>) {
+        self.preview_stop = stop;
+    }
+
     /// `max_silence`：断句停顿不超过它（实时场景用）；模型包配得更短时照模型包。
     fn with_engine(
         spec: &LocalModelSpec,
@@ -462,6 +468,7 @@ impl OfflineVadSession {
             base_samples: 0,
             recent_context: String::new(),
             preview: None,
+            preview_stop: Arc::default(),
         })
     }
 
@@ -503,19 +510,22 @@ impl OfflineVadSession {
         };
         let in_speech = self.vad.detected();
         preview.push(window, in_speech);
-        if !preview.due(in_speech) {
+        if !preview.due(in_speech) || self.preview_stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        check_cancel(cancel)?;
         let started = std::time::Instant::now();
-        let text = self
-            .engine
-            .recognize_timed(
-                &preview.speech,
-                transcribe::RunMode::Realtime,
-                &self.recent_context,
-                cancel,
-            )?
-            .text;
+        // 实时会话停止或取消时都会置位 `preview_stop`，所以预览中途只听它；被中止的预览没有结果，不是错误。
+        let recognized = self.engine.recognize_timed(
+            &preview.speech,
+            transcribe::RunMode::Realtime,
+            &self.recent_context,
+            Some(&self.preview_stop),
+        );
+        if self.preview_stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let text = recognized?.text;
         preview.last_cost = started.elapsed();
         trace_recognition("localAsr.preview", preview.speech.len(), preview.last_cost);
         preview.previewed_samples = preview.speech.len();

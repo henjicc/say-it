@@ -571,6 +571,8 @@ struct Session {
     last_activity_at: Option<Instant>,
     /// 智能处理的开头预热已经发起过；无人声时断开会让识别会话重连多次，预热只在第一次时做。
     smart_prewarmed: bool,
+    /// 本地整理模型已按读到的屏幕上下文预算过提示词开头，见 `warm_smart_processing_head`。
+    smart_head_warmed: bool,
     silence_streaming: bool,
     raw_done: Option<tokio::sync::oneshot::Receiver<RawRecordingResult>>,
     temp_audio_path: Option<PathBuf>,
@@ -1902,6 +1904,7 @@ fn spawn_raw_consumer(
             {
                 last_vocab_sync = Some(received_at);
                 sync_local_asr_screen_vocab(&app.state::<RuntimeState>(), epoch);
+                warm_smart_processing_head(&app);
             }
             if idle_expired && !stop_requested {
                 stop_requested = true;
@@ -2537,6 +2540,15 @@ fn sync_local_asr_screen_vocab(state: &RuntimeState, epoch: u64) {
 
 /// 录音还在继续时，把已经识别出的文字先交给本地整理模型（选的是云端模型时不做任何事）。
 fn speculate_smart_processing(app: &AppHandle) {
+    dispatch_local_speculation(app, false);
+}
+
+/// 屏幕上下文一读到就让本地整理模型先算好提示词开头，不必等第一段识别文字。每次听写只做一次。
+fn warm_smart_processing_head(app: &AppHandle) {
+    dispatch_local_speculation(app, true);
+}
+
+fn dispatch_local_speculation(app: &AppHandle, warm_head: bool) {
     let state = app.state::<RuntimeState>();
     let Ok(mut session) = state.dictation_runtime.session.lock() else {
         return;
@@ -2545,10 +2557,12 @@ fn speculate_smart_processing(app: &AppHandle) {
         return;
     };
     let text = format!("{}{}", session.committed, session.segment);
-    if session.phase != DictationPhase::Recording
-        || session.assistant_request.is_some()
-        || !should_run_smart_processing(effective, &text)
-    {
+    let wanted = if warm_head {
+        !session.smart_head_warmed && text.is_empty() && effective.smart_processing_enabled
+    } else {
+        should_run_smart_processing(effective, &text)
+    };
+    if session.phase != DictationPhase::Recording || session.assistant_request.is_some() || !wanted {
         return;
     }
     let template_id = effective.smart_template_id.clone();
@@ -2580,6 +2594,13 @@ fn speculate_smart_processing(app: &AppHandle) {
         },
         None => None,
     };
+    if warm_head {
+        // 没有屏幕文字时开头只有几十个 token，不值得单独预热。
+        if active_app_context.trim().is_empty() {
+            return;
+        }
+        session.smart_head_warmed = true;
+    }
     drop(session);
     crate::application::smart_text::speculate_local_polish(
         &state,

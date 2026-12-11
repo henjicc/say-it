@@ -887,6 +887,49 @@ struct Runtime {
     arbiter: PriorityArbiter,
     #[cfg_attr(not(windows), allow(dead_code))]
     ime_arbiter: PriorityArbiter,
+    asr_gpu: Mutex<AsrGpu>,
+}
+
+/// 本地识别在显卡上运行的次数，以及把这件事告诉听写整理进程的通道。
+/// 计数和通知放在同一把锁里，开始与结束的消息不会乱序。
+#[derive(Default)]
+struct AsrGpu {
+    running: usize,
+    notify: Option<mpsc::UnboundedSender<String>>,
+}
+
+impl AsrGpu {
+    fn send(&self) {
+        if let Some(notify) = &self.notify {
+            // 推理进程已退出时发不出去，下次启动时会按当前计数重发。
+            let _ = notify.send(json!({"op":"asrGpu","busy":self.running > 0}).to_string());
+        }
+    }
+}
+
+/// 持有期间本地识别正在显卡上运行，听写整理进程的预先整理在块间暂停让路；
+/// 正式整理不受影响。共用显卡时两边同时跑会把识别拖慢好几倍，而识别在松手后的关键路径上。
+pub(crate) struct AsrGpuTurn(());
+
+pub(crate) fn asr_gpu_turn() -> AsrGpuTurn {
+    if let Ok(mut gpu) = runtime().asr_gpu.lock() {
+        gpu.running += 1;
+        if gpu.running == 1 {
+            gpu.send();
+        }
+    }
+    AsrGpuTurn(())
+}
+
+impl Drop for AsrGpuTurn {
+    fn drop(&mut self) {
+        if let Ok(mut gpu) = runtime().asr_gpu.lock() {
+            gpu.running -= 1;
+            if gpu.running == 0 {
+                gpu.send();
+            }
+        }
+    }
 }
 
 /// 用户要求常驻的模型包：加载着就不因闲置回收。
@@ -908,6 +951,7 @@ fn runtime() -> &'static Runtime {
         resident: Mutex::default(),
         arbiter: PriorityArbiter::default(),
         ime_arbiter: PriorityArbiter::default(),
+        asr_gpu: Mutex::default(),
     })
 }
 
@@ -1395,7 +1439,14 @@ async fn ensure_loaded(spec: &LocalModelSpec) -> Result<(Link, bool), String> {
     }
     if !reusable {
         *slot = None;
-        *slot = Some(spawn(spec).await?);
+        let process = spawn(spec).await?;
+        if let Ok(mut gpu) = runtime().asr_gpu.lock() {
+            gpu.notify = Some(process.link.commands.clone());
+            if gpu.running > 0 {
+                gpu.send();
+            }
+        }
+        *slot = Some(process);
         ensure_idle_reaper_running();
     }
     let process = slot.as_ref().expect("上面刚确保进程存在");
@@ -1759,7 +1810,7 @@ pub(crate) async fn prewarm(spec: &LocalModelSpec) -> Result<(), String> {
 
 /// 边说边整理已经识别出的文字，松手时上一版结果可以直接当草稿，只需补算最后一段。
 /// 同一时间只跑一次；跑的过程中文字又变了，就在跑完后接着整理最新的。
-/// 模型在处理器上时不做：会和语音识别抢算力。
+/// 模型在处理器上时不做：会和语音识别抢算力。还没有识别文字（`input.text` 为空）时只预热提示词开头。
 pub(crate) fn speculate(spec: LocalModelSpec, input: PolishInput) {
     // 超长口述在松手后会走分块滚动润色，边说边整段预跑没有草稿复用价值。
     if should_chunk_dictation(&spec, &input) {
@@ -1798,9 +1849,49 @@ pub(crate) fn speculate(spec: LocalModelSpec, input: PolishInput) {
                 break;
             }
             // 预先整理失败不影响松手后的正式请求，那一次会报出真正的错误。
-            let _ = run(&spec, &input, true).await;
+            if input.text.is_empty() {
+                let _ = warm_head(&spec, &input).await;
+            } else {
+                let _ = run(&spec, &input, true).await;
+            }
         }
     });
+}
+
+/// 还没有识别文字时只算提示词开头（场景、热词、屏幕文字）并留下检查点，不生成。
+/// 屏幕文字有几百个 token，在 Apple 芯片的显卡上要算一两秒，提前算好，短句松手时就不用再等它。
+async fn warm_head(spec: &LocalModelSpec, input: &PolishInput) -> Result<(), String> {
+    let (head, _) = input.prompt();
+    let (link, _) = ensure_loaded(spec).await?;
+    let reply = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        send(
+            &link,
+            json!({
+                "op": "run",
+                "head": head,
+                "body": "",
+                "tail": "",
+                "source": "",
+                "previous": "",
+                "maxTokens": 0,
+                "speculative": true,
+            }),
+        ),
+    )
+    .await
+    .map_err(|_| "本地整理模型超时没有返回")??;
+    crate::application::diagnostics::event(
+        "debug",
+        "localLlm.warmHead",
+        json!({
+            "promptTokens":reply["promptTokens"],
+            "promptEvaluated":reply["promptEvaluated"],
+            "promptMs":reply["promptMs"],
+            "cancelled":reply["cancelled"],
+        }),
+    );
+    Ok(())
 }
 
 fn terminate_process_sync(process: Option<Process>) {

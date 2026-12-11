@@ -19,6 +19,7 @@ pub(super) async fn start_local_asr_stream(
     let session_id = Uuid::new_v4().to_string();
     let (handle, rx) = AsrStreamHandle::channel();
     let dynamic_vocab = handle.dynamic_vocabulary();
+    let preview_stop = handle.preview_stop();
     state
         .asr_streams
         .lock()
@@ -44,6 +45,7 @@ pub(super) async fn start_local_asr_stream(
                     spec,
                     customization,
                     dynamic_vocab,
+                    preview_stop,
                     opening,
                 );
             });
@@ -67,6 +69,7 @@ fn run_local_session(
     spec: LocalModelSpec,
     customization: crate::providers::RequestCustomization,
     dynamic_vocab: Arc<Mutex<Vec<String>>>,
+    preview_stop: Arc<crate::cancellation::CancellationFlag>,
     opening: crate::providers::local_asr::opening::Opening,
 ) {
     if rx.is_cancelled() {
@@ -88,6 +91,7 @@ fn run_local_session(
         "sherpa-onnx-offline" | "transcribe-cpp" => {
             OfflineVadSession::create_realtime(&spec, customization).map(|mut session| {
                 session.set_dynamic_vocabulary(dynamic_vocab);
+                session.set_preview_stop(preview_stop);
                 Session::Offline(session)
             })
         }

@@ -12,15 +12,19 @@ fn main() {
     use serde_json::{json, Value};
     use std::io::{BufRead, Write};
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
 
     // 命令按到达顺序编号。让一次整理提前结束有两种情况：主程序点名取消它；
     // 或者它是边说边做的预先整理，而后面来了正式请求。正式请求之间互不打断，按顺序执行。
     let latest_final = Arc::new(AtomicU64::new(0));
     let cancel_state = Arc::new(Mutex::new((HashSet::<u64>::new(), HashSet::<u64>::new())));
+    // 主程序的语音识别正在显卡上跑。预先整理每算一块就看一眼，占着就等，让识别先用：
+    // 两边同时跑会把识别拖慢好几倍，而识别在松手后的关键路径上。
+    let asr_on_gpu = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = mpsc::channel::<(u64, Value)>();
-    let (reader_final, reader_cancel) = (latest_final.clone(), cancel_state.clone());
+    let (reader_final, reader_cancel, reader_asr) =
+        (latest_final.clone(), cancel_state.clone(), asr_on_gpu.clone());
     std::thread::spawn(move || {
         use std::io::Read;
         const MAX_STDIN_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -63,6 +67,10 @@ fn main() {
             };
             order += 1;
             match command["op"].as_str() {
+                Some("asrGpu") => {
+                    reader_asr.store(command["busy"].as_bool() == Some(true), Ordering::SeqCst);
+                    continue;
+                }
                 Some("cancel") => {
                     if let (Some(target), Ok(mut guard)) =
                         (command["target"].as_u64(), reader_cancel.lock())
@@ -116,10 +124,16 @@ fn main() {
                 .map_err(|error| error.to_string())
                 .and_then(|request| {
                     let engine = engine.as_mut().ok_or("模型尚未加载")?;
-                    let outcome = engine.run(&request, &|| {
+                    let cancelled = || {
                         (request.speculative && latest_final.load(Ordering::SeqCst) > order)
                             || is_withdrawn()
-                    })?;
+                    };
+                    let wait_turn = || {
+                        while request.speculative && asr_on_gpu.load(Ordering::SeqCst) && !cancelled() {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    };
+                    let outcome = engine.run(&request, &cancelled, &wait_turn)?;
                     serde_json::to_value(outcome).map_err(|error| error.to_string())
                 }),
             Some("warm_prefix") => serde_json::from_value::<engine::WarmPrefixRequest>(command)

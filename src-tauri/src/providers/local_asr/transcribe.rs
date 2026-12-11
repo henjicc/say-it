@@ -157,6 +157,7 @@ impl TranscribeRecognizer {
     ) -> Result<TranscribeOutput, String> {
         let mut session = self.session.lock().map_err(|_| "本地识别器锁失败")?;
         check_cancel(cancel)?;
+        let _gpu_turn = self.on_gpu.then(crate::providers::local_llm::asr_gpu_turn);
         let want_words = mode == RunMode::File && self.supports_word_timestamps;
         let timestamps = if want_words {
             TimestampKind::Word

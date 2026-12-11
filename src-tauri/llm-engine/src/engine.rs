@@ -18,6 +18,9 @@ const SHORT_DRAFT: usize = 7;
 /// 检查点离字符串末尾留出的 token 数：拼上后续文字时，交界处的分词可能变化。
 const HEAD_MARGIN: usize = 2;
 const BODY_MARGIN: usize = 3;
+/// 预先整理的提示词分块计算，块与块之间给语音识别让出显卡。块越小让得越及时，
+/// 但每块都有固定开销；实测见 `docs/experience/本地识别与整理模型共用显卡的调度.md`。
+const SPECULATIVE_PREFILL_CHUNK: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -916,10 +919,12 @@ impl Engine {
         })
     }
 
+    /// `wait_turn` 在每块提示词和每次生成前向之前调用：预先整理时语音识别正占着显卡，就在这里等它用完。
     pub(crate) fn run(
         &mut self,
         request: &RunRequest,
         cancelled: &dyn Fn() -> bool,
+        wait_turn: &dyn Fn(),
     ) -> Result<RunOutcome, String> {
         let started = Instant::now();
         // 从 score 切回 run 时按需绑定全新的 GPU greedy sampler；连续 run 零切换开销。
@@ -943,20 +948,29 @@ impl Engine {
         let restored = self.restore(&prompt, request.prefix_key.as_deref());
         let mut position = restored;
         let save_dictation_slots = !request.ime;
+        let chunk = if request.speculative { SPECULATIVE_PREFILL_CHUNK } else { usize::MAX };
         for (slot, end) in [
             (save_dictation_slots.then_some(HEAD), head_end),
             (save_dictation_slots.then_some(BODY), body_end),
             (None, prompt.len()),
         ] {
-            if end > position {
+            while end > position {
+                wait_turn();
                 if cancelled() {
+                    // 预先整理算到一半让给正式请求时，已算的部分存成检查点，正式请求从这里接着算。
+                    if let Some(slot) = slot {
+                        if position > restored {
+                            self.save_checkpoint(slot, &prompt[..position]);
+                        }
+                    }
                     return Ok(RunOutcome {
                         cancelled: true,
                         ..Default::default()
                     });
                 }
-                self.decode(&prompt[position..end], position, false)?;
-                position = end;
+                let stop = end.min(position.saturating_add(chunk));
+                self.decode(&prompt[position..stop], position, false)?;
+                position = stop;
             }
             // 恢复点可能比这个检查点更靠后（原文末尾的分词变了），此时模型状态不在 `end`，不能存。
             if let Some(slot) = slot {
@@ -989,6 +1003,7 @@ impl Engine {
             if finished || output.len() >= request.max_tokens {
                 break;
             }
+            wait_turn();
             if cancelled() {
                 outcome.cancelled = true;
                 break;

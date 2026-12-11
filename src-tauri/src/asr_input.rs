@@ -16,6 +16,9 @@ pub(crate) struct AsrStreamHandle {
     pub(crate) tx: AsrInputSender,
     cancellation: Arc<AsrCancellation>,
     dynamic_vocab: Arc<Mutex<Vec<String>>>,
+    /// 松手或停止后置位：本地识别不再做说话中的预览，正在跑的那次立即中止，
+    /// 不让它压在最终识别前面。排在队列里的音频还没处理完时就要生效，所以不走队列。
+    preview_stop: Arc<CancellationFlag>,
 }
 // 文件可暂停投喂；设备输入不能等待消费者，超出短队列后交给独立写盘线程。
 const PACED_QUEUE_BYTES: usize = 64 * 1024;
@@ -330,6 +333,16 @@ impl AsrStreamHandle {
             *slot = terms;
         }
     }
+    pub(crate) fn preview_stop(&self) -> Arc<CancellationFlag> {
+        self.preview_stop.clone()
+    }
+    /// 请求识别收尾：队列里已有的音频照常识别，之后给出最终结果。
+    pub(crate) fn finish(&self) -> Result<(), String> {
+        self.preview_stop.store(true, Ordering::Release);
+        self.tx
+            .send(AsrStreamInput::Finish)
+            .map_err(|_| "ASR stream channel closed".to_string())
+    }
     fn with_limits(limits: Limits) -> (Self, AsrStreamReceiver) {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancellation = Arc::new(AsrCancellation::default());
@@ -348,6 +361,7 @@ impl AsrStreamHandle {
                 },
                 cancellation: cancellation.clone(),
                 dynamic_vocab: Arc::new(Mutex::new(Vec::new())),
+                preview_stop: Arc::default(),
             },
             AsrStreamReceiver {
                 inner: Some(rx),
@@ -360,6 +374,7 @@ impl AsrStreamHandle {
     }
     pub(crate) fn stop(&self) {
         self.cancellation.flag.store(true, Ordering::Release);
+        self.preview_stop.store(true, Ordering::Release);
         self.tx.budget.space.notify_waiters();
         let _ = self.tx.send(AsrStreamInput::Stop);
     }

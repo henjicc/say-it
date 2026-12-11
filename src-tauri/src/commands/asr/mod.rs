@@ -162,16 +162,14 @@ pub(crate) fn asr_stream_finish_inner(
     session_id: &str,
     state: &RuntimeState,
 ) -> Result<(), String> {
-    let tx = state
+    let handle = state
         .asr_streams
         .lock()
         .map_err(|_| "ASR stream lock failed".to_string())?
         .get(session_id)
         .ok_or_else(|| "ASR stream not found".to_string())?
-        .tx
         .clone();
-    tx.send(AsrStreamInput::Finish)
-        .map_err(|_| "ASR stream channel closed".to_string())
+    handle.finish()
 }
 
 #[cfg(test)]
