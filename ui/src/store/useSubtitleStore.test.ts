@@ -70,4 +70,16 @@ describe("字幕外观参数的夹取", () => {
     });
     expect(JSON.parse(localStorage.getItem("sayItSubtitlePrefs") ?? "{}").backgroundOpacity).toBe(0);
   });
+
+  it("鼠标穿透默认关闭，开启后会持久化并同步给后端", () => {
+    hydrateSubtitlePrefs({});
+    expect(useSubtitleStore.getState().prefs.clickThrough).toBe(false);
+
+    useSubtitleStore.getState().patch({ clickThrough: true });
+    expect(useSubtitleStore.getState().prefs.clickThrough).toBe(true);
+    expect(cmd).toHaveBeenCalledWith("update_app_settings", {
+      domain: "subtitles",
+      value: expect.objectContaining({ clickThrough: true }),
+    });
+  });
 });

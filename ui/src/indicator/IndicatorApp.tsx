@@ -33,6 +33,7 @@ interface SubtitleConfig {
   translationEnabled?: boolean;
   translationLayout?: "bilingual" | "translationOnly";
   translationOrder?: "sourceFirst" | "translationFirst";
+  clickThrough?: boolean;
 }
 
 const LABELS: Record<Exclude<Phase, "hidden">, string> = {
@@ -419,7 +420,7 @@ export function IndicatorApp() {
     >
       {translationFirst && translationBlock}
       <div id="text" ref={original.textElRef} className="empty" onPointerDown={handleSubtitlePointerDown}>
-        {mode === "subtitle" && original.hasText && (
+        {mode === "subtitle" && original.hasText && !subtitleConfig.clickThrough && (
           <div className="subtitle-controls" aria-label="实时字幕控制">
             <button
               type="button"

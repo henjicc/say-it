@@ -29,6 +29,7 @@ pub struct SubtitleConfig {
     pub translation_enabled: bool,
     pub translation_layout: String,
     pub translation_order: String,
+    pub click_through: bool,
 }
 
 impl Default for SubtitleConfig {
@@ -55,6 +56,7 @@ impl Default for SubtitleConfig {
             translation_enabled: false,
             translation_layout: "bilingual".into(),
             translation_order: "translationFirst".into(),
+            click_through: false,
         }
     }
 }

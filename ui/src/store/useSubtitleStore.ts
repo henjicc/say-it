@@ -74,6 +74,8 @@ export interface SubtitlePrefs {
   translationOrder: SubtitleTranslationOrder;
   /** 输出到 OBS：关闭后即使 OBS 字幕源在线，字幕也回到桌面悬浮窗显示（不断开 OBS 连接）。 */
   obsOutputEnabled: boolean;
+  /** 鼠标穿透：开启后鼠标点击直接穿过桌面字幕窗口，不遮挡下方窗口操作。 */
+  clickThrough: boolean;
 }
 
 type Tone = "" | "ok" | "err";
@@ -128,6 +130,7 @@ const defaults = (): SubtitlePrefs => ({
   translationLayout: "bilingual",
   translationOrder: "translationFirst",
   obsOutputEnabled: false,
+  clickThrough: false,
 });
 
 const SUBTITLE_ANIMATION_EASINGS: SubtitleAnimationEasing[] = ["ease-out", "ease-in-out", "linear", "ease-in"];
@@ -185,6 +188,7 @@ function clampPrefs(prefs: SubtitlePrefs): SubtitlePrefs {
     translationLayout: prefs.translationLayout === "translationOnly" ? "translationOnly" : "bilingual",
     translationOrder: prefs.translationOrder === "translationFirst" ? "translationFirst" : "sourceFirst",
     obsOutputEnabled: prefs.obsOutputEnabled === true,
+    clickThrough: prefs.clickThrough === true,
   };
 }
 

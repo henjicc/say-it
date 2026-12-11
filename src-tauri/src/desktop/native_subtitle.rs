@@ -3,7 +3,7 @@
 //! 复刻 indicator.css 的 subtitle-mode 与 IndicatorApp.tsx 的 useTextTrack：
 //! 原文/译文两条独立文本轨道（stable 前缀 + ≤10 字符新增淡入 + 滚动/替换定位）、
 //! 悬停控制条（锁定/重置/关闭）、未锁定时按住拖拽（位置不持久化，重置回到
-//! 配置位）。窗口可交互（不加 WS_EX_TRANSPARENT，与原生听写胶囊相反）。
+//! 配置位）。默认可交互，开启「鼠标穿透」后由 `SetInteractive(false)` 动态切为穿透。
 //!
 //! 共用字幕模型见 overlay-core，Windows 宿主与 D2D 后端见 native_win，macOS 宿主见 overlay-macos；
 //! 与原生胶囊之间的「当前谁拥有指示窗通道」路由见 indicator.rs。

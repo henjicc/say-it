@@ -698,15 +698,27 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 let mode_changed = self.view.config.display_mode != config.display_mode;
                 let flow_changed = self.view.config.width != config.width
                     || self.view.config.line_count != config.line_count;
+                let click_through_changed = self.view.config.click_through != config.click_through;
                 self.view.bg_color =
                     parse_css_color(&config.background_color).unwrap_or((5, 7, 10, 0.72));
                 self.view.text_color =
                     parse_css_color(&config.text_color).unwrap_or((255, 255, 255, 1.0));
                 self.view.config = *config;
+                if self.view.config.click_through {
+                    self.view.hovering_block = false;
+                    self.view.hover_button = None;
+                    self.view.controls_alpha = 0.0;
+                    self.view.controls_anim = None;
+                }
                 if font_changed || mode_changed || flow_changed {
                     self.view.reflow_tracks(cx.text, cx.now);
                 }
-                vec![WindowOp::Redraw]
+                let mut ops = Vec::with_capacity(2);
+                if click_through_changed {
+                    ops.push(WindowOp::SetInteractive(!self.view.config.click_through));
+                }
+                ops.push(WindowOp::Redraw);
+                ops
             }
             Command::SetLayout {
                 width,
@@ -735,7 +747,11 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
             Command::Show => {
                 self.visible = true;
                 self.transition.show();
-                vec![WindowOp::Redraw, WindowOp::RaiseTopmost]
+                vec![
+                    WindowOp::SetInteractive(!self.view.config.click_through),
+                    WindowOp::Redraw,
+                    WindowOp::RaiseTopmost,
+                ]
             }
             Command::Hide => {
                 if self.transition.hide() {
@@ -1110,7 +1126,11 @@ mod tests {
         assert_eq!(model.apply(Command::Hide, &cx), [WindowOp::Hide]);
         assert_eq!(
             model.apply(Command::Show, &cx),
-            [WindowOp::Redraw, WindowOp::RaiseTopmost]
+            [
+                WindowOp::SetInteractive(true),
+                WindowOp::Redraw,
+                WindowOp::RaiseTopmost,
+            ]
         );
         set_text(&mut model, "字幕", false, &cx);
         model.input(
@@ -1188,5 +1208,56 @@ mod tests {
         assert!(!<Model as OverlayModel<FakeText>>::wants_frames(
             &model, hidden.now
         ));
+    }
+
+    #[test]
+    fn click_through_toggles_interactivity_and_clears_hover_controls() {
+        let text = FakeText;
+        let now = Instant::now();
+        let cx = cx(now, &text);
+        let mut model = Model::new(96, &Look::WINDOWS_LEGACY);
+        set_text(&mut model, "字幕", false, &cx);
+        model.input(
+            SubtitleInput::Hover {
+                over_block: true,
+                button: Some(SubtitleButton::Lock),
+            },
+            &cx,
+        );
+        let hovered = Cx {
+            now: now + Duration::from_millis(120),
+            ..cx
+        };
+        model.on_frame(0.016, &hovered);
+        assert!(model.view.hovering_block);
+        assert_eq!(model.view.hover_button, Some(0));
+        assert!(model.view.controls_alpha > 0.9);
+
+        let mut cfg = SubtitleConfig {
+            click_through: true,
+            ..SubtitleConfig::default()
+        };
+        assert_eq!(
+            model.apply(Command::SetConfig(Box::new(cfg.clone())), &hovered),
+            [WindowOp::SetInteractive(false), WindowOp::Redraw]
+        );
+        assert!(!model.view.hovering_block);
+        assert_eq!(model.view.hover_button, None);
+        assert_eq!(model.view.controls_alpha, 0.0);
+
+        assert_eq!(
+            model.apply(Command::Show, &hovered),
+            [
+                WindowOp::SetInteractive(false),
+                WindowOp::Redraw,
+                WindowOp::RaiseTopmost,
+            ]
+        );
+
+        cfg.click_through = false;
+        assert_eq!(
+            model.apply(Command::SetConfig(Box::new(cfg)), &hovered),
+            [WindowOp::SetInteractive(true), WindowOp::Redraw]
+        );
     }
 }

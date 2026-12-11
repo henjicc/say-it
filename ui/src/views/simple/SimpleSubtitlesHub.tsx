@@ -691,6 +691,13 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                         label="淡入动画"
                       />
                     </Row>
+                    <Row label="鼠标穿透" hint="开启后鼠标直接穿透桌面字幕，不遮挡下方窗口操作。">
+                      <Switch
+                        checked={subPrefs.clickThrough}
+                        onChange={(clickThrough) => patchSubPrefs({ clickThrough })}
+                        label="鼠标穿透"
+                      />
+                    </Row>
                   </Group>
                 </div>
               )}

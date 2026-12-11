@@ -231,6 +231,12 @@ enum IndicatorOwner {
 }
 
 static INDICATOR_OWNER: Mutex<Option<IndicatorOwner>> = Mutex::new(None);
+static SUBTITLE_CLICK_THROUGH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_subtitle_click_through(enabled: bool) {
+    SUBTITLE_CLICK_THROUGH.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn indicator_owner() -> Option<IndicatorOwner> {
     INDICATOR_OWNER.lock().ok().and_then(|owner| *owner)
@@ -365,7 +371,12 @@ fn set_indicator_state_webview(app: &tauri::AppHandle, state: &str) -> Result<()
         return Ok(());
     }
     let window = ensure_indicator_window(app)?;
-    let _ = window.set_ignore_cursor_events(state != "subtitle" && state != "error");
+    let ignore_cursor = match state {
+        "error" => false,
+        "subtitle" => SUBTITLE_CLICK_THROUGH.load(std::sync::atomic::Ordering::Relaxed),
+        _ => true,
+    };
+    let _ = window.set_ignore_cursor_events(ignore_cursor);
     raise_indicator_window(&window);
     let _ = window.emit("dictation-indicator-state", json!({ "state": state }));
     Ok(())

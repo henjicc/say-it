@@ -85,6 +85,7 @@ pub(crate) struct SubtitlePrefs {
     translation_layout: String,
     translation_order: String,
     obs_output_enabled: bool,
+    click_through: bool,
 }
 
 impl Default for SubtitlePrefs {
@@ -115,6 +116,7 @@ impl Default for SubtitlePrefs {
             translation_layout: "bilingual".into(),
             translation_order: "translationFirst".into(),
             obs_output_enabled: false,
+            click_through: false,
         }
     }
 }
@@ -1336,8 +1338,10 @@ fn sync_presentation_with_prefs(
         "motionEasing": prefs.motion_easing, "fadeEnabled": prefs.fade_enabled,
         "fadeDurationMs": prefs.fade_duration_ms, "fadeEasing": prefs.fade_easing,
         "translationEnabled": prefs.translation_enabled(), "translationLayout": prefs.translation_layout,
-        "translationOrder": prefs.translation_order
+        "translationOrder": prefs.translation_order,
+        "clickThrough": prefs.click_through
     });
+    crate::desktop::indicator::set_subtitle_click_through(prefs.click_through);
     if native_subtitle {
         crate::desktop::native_subtitle::native_subtitle_set_config(subtitle_config);
     } else {
