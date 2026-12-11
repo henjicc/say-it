@@ -259,12 +259,6 @@ fn phase_style(phase: OrbPhase, hovering: bool, look: &Look) -> OrbStyle {
             icon: if light { accent } else { lit.icon },
             ..lit
         },
-        OrbPhase::Submitted if hovering => OrbStyle {
-            icon: if light { accent } else { lit.icon },
-            border: if light { accent } else { outline },
-            border_alpha: outline_strong,
-            ..lit
-        },
         OrbPhase::Submitted => OrbStyle {
             icon: if light { accent } else { lit.icon },
             ..lit
@@ -295,11 +289,11 @@ pub enum OrbClickAction {
 }
 
 /// 移植自 interaction.ts 的 floatingOrbClickAction。
-/// 回车发送完成（submitted）、无快捷回车的完成态、兜底复制或取消态均允许直接再点一次开启新一轮识别，
-/// 尤其适合鼠标手势唤出悬浮球后短时间内连续多次语音输入。
+/// 无快捷回车的完成态、兜底复制或取消态均允许直接再点一次开启新一轮识别；
+/// 回车发送后的短暂反馈期（submitted）不响应点击，防止连点误开录，结束后回到待命/空闲态即可续录。
 pub fn orb_click_action(phase: &str, can_submit: bool) -> Option<OrbClickAction> {
     match phase {
-        "idle" | "armed" | "submitted" | "fallback" | "cancelled" => Some(OrbClickAction::Activate),
+        "idle" | "armed" | "fallback" | "cancelled" => Some(OrbClickAction::Activate),
         "recording" => Some(OrbClickAction::Stop),
         "success" if can_submit => Some(OrbClickAction::Submit),
         "success" => Some(OrbClickAction::Activate),
@@ -408,7 +402,7 @@ mod tests {
             orb_click_action("success", false),
             Some(OrbClickAction::Activate)
         );
-        for phase in ["submitted", "fallback", "cancelled"] {
+        for phase in ["fallback", "cancelled"] {
             assert_eq!(
                 orb_click_action(phase, false),
                 Some(OrbClickAction::Activate),
@@ -423,6 +417,7 @@ mod tests {
             "processing",
             "smartProcessing",
             "submitting",
+            "submitted",
             "moving",
             "positioning",
             "busy",
@@ -544,10 +539,6 @@ impl PointerModel for OrbPointer {
                 self.press = None;
                 self.dragged = false;
                 if let Some(action) = action {
-                    // 恢复焦点时转发的点击必须在本帧穿过球，先切穿透再派发异步动作。
-                    if action == OrbClickAction::Activate {
-                        steps.push(PointerStep::Op(WindowOp::SetInteractive(false)));
-                    }
                     steps.push(PointerStep::Op(WindowOp::Action(OrbAction::Click(action))));
                 }
             }
@@ -982,7 +973,6 @@ impl Orb {
                     }
                 }
             }
-            OrbPhase::Submitted if self.hovering => self.draw_mic(canvas, logical, style),
             OrbPhase::Submitted => self.draw_enter_arrow(canvas, area, style),
             OrbPhase::Fallback => self.draw_clipboard(canvas, area, style),
             OrbPhase::Cancelled => {
@@ -1373,7 +1363,7 @@ mod model_tests {
         assert!(move_to(&mut pointer, &hit, (600, 600)).is_empty());
     }
     #[test]
-    fn pointer_clicks_follow_current_phase_and_activate_cuts_through_before_action() {
+    fn pointer_clicks_follow_current_phase_without_toggling_click_through() {
         for phase in PHASES {
             for can_submit in [false, true] {
                 let hit = OrbHit {
@@ -1389,13 +1379,10 @@ mod model_tests {
                     },
                     &hit,
                 );
-                let mut expected = Vec::new();
-                if let Some(action) = orb_click_action(phase.as_str(), can_submit) {
-                    if action == OrbClickAction::Activate {
-                        expected.push(PointerStep::Op(WindowOp::SetInteractive(false)));
-                    }
-                    expected.push(PointerStep::Op(WindowOp::Action(OrbAction::Click(action))));
-                }
+                let expected = orb_click_action(phase.as_str(), can_submit)
+                    .map(|action| PointerStep::Op(WindowOp::Action(OrbAction::Click(action))))
+                    .into_iter()
+                    .collect::<Vec<_>>();
                 assert_eq!(steps, expected, "{phase:?}/{can_submit}");
                 assert!(pointer
                     .event(PointerEvent::LeftUp { client: (0, 0) }, &hit)

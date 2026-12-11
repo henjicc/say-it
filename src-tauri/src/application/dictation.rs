@@ -3967,6 +3967,11 @@ async fn finalize(app: AppHandle, epoch: u64) {
     let _ = crate::application::history::record_usage(&app, &processed, recorded_duration_ms);
     hotkey::set_dictation_active(false);
     if trigger.is_floating_orb() {
+        if !used_clipboard_fallback && !processed.is_empty() {
+            if let Some(target) = activation_target {
+                crate::desktop::record_floating_orb_injected_target(&app, target);
+            }
+        }
         let auto_enter_target = (!used_clipboard_fallback && !processed.is_empty())
             .then_some(activation_target)
             .flatten()

@@ -148,6 +148,8 @@ impl IndicatorState {
 /// 胶囊发给应用的动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndicatorAction {
+    /// 录音中左键点击胶囊：直接结束识别并进入处理。
+    Stop,
     /// 智能处理中点击胶囊：跳过大模型，直接输出识别原文。
     SkipSmartProcessing,
     /// 录音、识别、智能处理中右键胶囊：和 Esc 一样立刻取消这次语音输入。
@@ -343,11 +345,22 @@ impl<L> Indicator<L> {
         self.hovering = false;
         self.hover.snap(0.0);
     }
-    /// 录音、识别、智能处理中胶囊接收指针（右键取消）；只有智能处理中能点击跳过，也只在这时
-    /// 显示悬停。通知等其余状态保持点击穿透。
+    /// 录音与智能处理支持左键点击（分别结束识别、跳过整理），悬停时显示手形光标；
+    /// 只有智能处理中才在悬停时展开胶囊显示「直接输入」。
+    fn allows_left_click(&self) -> bool {
+        matches!(
+            self.state,
+            Some(IndicatorState::Recording | IndicatorState::SmartProcessing)
+        )
+    }
+    fn shows_skip_hint(&self) -> bool {
+        self.hovering && self.state == Some(IndicatorState::SmartProcessing)
+    }
+    /// 录音、识别、智能处理中胶囊接收指针（右键取消；录音左键结束、智能处理左键跳过）；
+    /// 通知等其余状态保持点击穿透。
     fn sync_interactive(&mut self, ops: &mut Ops<IndicatorAction>) {
         let want = self.clickable && self.state.is_some_and(IndicatorState::is_pill);
-        if self.state != Some(IndicatorState::SmartProcessing) {
+        if !self.allows_left_click() {
             self.hovering = false;
         }
         if want != self.interactive {
@@ -393,7 +406,7 @@ impl<L> Indicator<L> {
         match self.state {
             Some(IndicatorState::Fallback | IndicatorState::Notice) => self.notice_size.0,
             Some(IndicatorState::Recording) | None => PILL_W_RECORDING,
-            _ if self.hovering => PILL_W_HOVER,
+            _ if self.shows_skip_hint() => PILL_W_HOVER,
             _ => PILL_W_PROCESSING,
         }
     }
@@ -534,7 +547,7 @@ impl<L> Indicator<L> {
         self.pill_h.step(self.pill_h_target(), dt, 260.0, 28.0);
         self.morph.step(self.morph_target(), dt, 150.0, 22.0);
         self.notice.step(self.notice_target(), dt, 220.0, 28.0);
-        let hover = if self.hovering { 1.0 } else { 0.0 };
+        let hover = if self.shows_skip_hint() { 1.0 } else { 0.0 };
         self.hover.step(hover, dt, 320.0, 30.0);
         let alpha = if self.text_visible() { 1.0 } else { 0.0 };
         self.text_alpha.step(alpha, dt, 220.0, 28.0);
@@ -549,7 +562,7 @@ impl<L> Indicator<L> {
     }
     fn springs_settled(&self) -> bool {
         let text_alpha = if self.text_visible() { 1.0 } else { 0.0 };
-        let hover = if self.hovering { 1.0 } else { 0.0 };
+        let hover = if self.shows_skip_hint() { 1.0 } else { 0.0 };
         self.pill_w.settled(self.pill_target(), 0.05)
             && self.pill_h.settled(self.pill_h_target(), 0.05)
             && self.morph.settled(self.morph_target(), 0.002)
@@ -712,22 +725,22 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
         let mut ops = vec![WindowOp::Redraw];
         match input {
             UiInput::Hover(button) => {
-                self.hovering = button.is_some()
-                    && self.interactive
-                    && self.state == Some(IndicatorState::SmartProcessing)
+                self.hovering = button.is_some() && self.interactive && self.allows_left_click();
             }
             UiInput::Press(_)
             | UiInput::PointPress { .. }
             | UiInput::PointDrag { .. }
             | UiInput::PointRelease { .. } => return Vec::new(),
-            // 点击后立刻回到处理中给出反馈，不等应用回传。
+            // 点击后立刻切到处理中给出反馈，不等应用回传。
             UiInput::Click(_) => {
-                if self.state != Some(IndicatorState::SmartProcessing) {
-                    return Vec::new();
-                }
+                let action = match self.state {
+                    Some(IndicatorState::Recording) => IndicatorAction::Stop,
+                    Some(IndicatorState::SmartProcessing) => IndicatorAction::SkipSmartProcessing,
+                    _ => return Vec::new(),
+                };
                 self.state = Some(IndicatorState::Processing);
                 self.sync_interactive(&mut ops);
-                ops.push(WindowOp::Action(IndicatorAction::SkipSmartProcessing));
+                ops.push(WindowOp::Action(action));
             }
             UiInput::RightClick(_) => return vec![WindowOp::Action(IndicatorAction::Cancel)],
         }
@@ -788,7 +801,7 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
     }
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec> {
         self.state?;
-        if self.hover.x > 0.01 || self.hovering {
+        if self.hover.x > 0.01 || self.shows_skip_hint() {
             self.ensure_skip_hint_layout(cx.text);
         }
         let dpi = cx.dpi;
@@ -1596,7 +1609,7 @@ mod tests {
             (((pill.top + pill.bottom) / 2.0) * scale) as i32,
         );
         let mut pointer = UiPointer::<IndicatorAction>::default();
-        // 录音中：右键取消；左键和悬停都没有反应。
+        // 录音中：右键取消；悬停显示手形光标但不展开胶囊；左键直接结束识别并切入处理中。
         let hit = <Model as OverlayModel<FakeText>>::hit(&model);
         assert_eq!(
             pointer.event(PointerEvent::RightUp { client: inside }, &hit),
@@ -1607,6 +1620,18 @@ mod tests {
             vec![WindowOp::Action(IndicatorAction::Cancel)]
         );
         model.input(UiInput::Hover(Some(PILL_ID)), &cx(now, &text));
+        assert_eq!(model.pill_target(), PILL_W_RECORDING);
+        let hit = <Model as OverlayModel<FakeText>>::hit(&model);
+        assert_eq!(pointer.cursor(&hit), CursorShape::Hand);
+        assert_eq!(
+            model.input(UiInput::Click(PILL_ID), &cx(now, &text)),
+            vec![
+                WindowOp::Redraw,
+                WindowOp::Action(IndicatorAction::Stop),
+            ]
+        );
+        assert_eq!(model.state, Some(IndicatorState::Processing));
+        // 处理中左键与悬停均无反应，右键仍可取消。
         let hit = <Model as OverlayModel<FakeText>>::hit(&model);
         assert_eq!(pointer.cursor(&hit), CursorShape::Arrow);
         assert!(model.input(UiInput::Click(PILL_ID), &cx(now, &text)).is_empty());

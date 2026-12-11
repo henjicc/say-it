@@ -52,6 +52,7 @@ pub(crate) fn native_indicator_attach(app: &tauri::AppHandle) {
 fn run_indicator_action(action: IndicatorAction) {
     let Some(app) = APP.get() else { return };
     match action {
+        IndicatorAction::Stop => crate::application::dictation::request_stop(app.clone()),
         IndicatorAction::SkipSmartProcessing => {
             crate::application::dictation::skip_smart_processing(app)
         }

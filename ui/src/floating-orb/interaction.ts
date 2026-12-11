@@ -115,7 +115,6 @@ export function floatingOrbClickAction(
   if (
     phase === "idle" ||
     phase === "armed" ||
-    phase === "submitted" ||
     phase === "fallback" ||
     phase === "cancelled"
   ) {

@@ -25,13 +25,13 @@ describe("floating orb interaction", () => {
     expect(floatingOrbLabel("cancelled", "")).toBe("已取消");
   });
 
-  it("routes a successful result to Enter and allows instant re-trigger after submit", () => {
+  it("routes a successful result to Enter and ignores clicks during post-submit feedback", () => {
     expect(floatingOrbClickAction("idle", false)).toBe("activate");
     expect(floatingOrbClickAction("armed", false)).toBe("activate");
     expect(floatingOrbClickAction("recording", false)).toBe("stop");
     expect(floatingOrbClickAction("success", true)).toBe("submit");
     expect(floatingOrbClickAction("success", false)).toBe("activate");
-    expect(floatingOrbClickAction("submitted", false)).toBe("activate");
+    expect(floatingOrbClickAction("submitted", false)).toBeNull();
     expect(floatingOrbClickAction("fallback", false)).toBe("activate");
     expect(floatingOrbClickAction("cancelled", false)).toBe("activate");
     expect(floatingOrbClickAction("processing", true)).toBeNull();

@@ -157,6 +157,9 @@ pub(crate) struct FloatingOrbRuntime {
     pub(crate) armed_generation: AtomicU64,
     pub(crate) armed_target: Mutex<Option<crate::active_app_context::ActivationTarget>>,
     pub(crate) post_injection_action: Mutex<Option<FloatingOrbPostInjectionAction>>,
+    /// 最近一次经悬浮球成功注入或发送回车的前台窗口：短期内在同一窗口续录时，
+    /// 即使 UIA 可编辑探测超时或受自绘控件影响返回未知，也不再转发模拟点击，避免把光标点到长文本中间。
+    pub(crate) recent_injected_target: Mutex<Option<RecentFloatingOrbTarget>>,
 }
 
 impl Default for FloatingOrbRuntime {
@@ -173,8 +176,15 @@ impl Default for FloatingOrbRuntime {
             armed_generation: AtomicU64::new(0),
             armed_target: Mutex::new(None),
             post_injection_action: Mutex::new(None),
+            recent_injected_target: Mutex::new(None),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecentFloatingOrbTarget {
+    pub(crate) target: crate::active_app_context::ActivationTarget,
+    pub(crate) at: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]

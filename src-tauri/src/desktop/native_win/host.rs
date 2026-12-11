@@ -57,7 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, KillTimer, PostMessageW, RegisterClassW, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
+    SystemParametersInfoW, TranslateMessage, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE,
+    HTCAPTION, HTCLIENT,
     HWND_MESSAGE, HWND_TOPMOST, MA_NOACTIVATE, MSG, SPI_GETWHEELSCROLLLINES, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -784,6 +785,7 @@ fn dispatch_batch<W: OverlaySpec>(hwnd: HWND, messages: Vec<HostMessage<Command<
     if let Some((ops, dpi, area)) = result {
         execute::<W>(hwnd, ops, now, Some((dpi, area)));
         finish::<W>(hwnd, now);
+        sync_cursor_if_hovered::<W>(hwnd);
     }
 }
 
@@ -814,6 +816,9 @@ fn update_inner<W: OverlaySpec>(
     if let Some((ops, dpi, area)) = result {
         execute::<W>(hwnd, ops, now, Some((dpi, area)));
         finish::<W>(hwnd, now);
+        if mark_dirty {
+            sync_cursor_if_hovered::<W>(hwnd);
+        }
     }
 }
 fn update<W: OverlaySpec>(
@@ -1243,15 +1248,9 @@ fn pointer_event<W: OverlaySpec>(hwnd: HWND, event: PointerEvent, now: Instant) 
         state.pointer.event(event, hit)
     })
     .unwrap_or_default();
-    unsafe {
-        match event {
-            PointerEvent::LeftDown { .. } => {
-                SetCapture(hwnd);
-            }
-            PointerEvent::LeftUp { .. } => {
-                let _ = ReleaseCapture();
-            }
-            _ => {}
+    if matches!(event, PointerEvent::LeftDown { .. }) {
+        unsafe {
+            SetCapture(hwnd);
         }
     }
     for step in steps {
@@ -1260,7 +1259,38 @@ fn pointer_event<W: OverlaySpec>(hwnd: HWND, event: PointerEvent, now: Instant) 
             PointerStep::Model(input) => update::<W>(hwnd, now, |model, cx| model.input(input, cx)),
         }
     }
+    // 等点击引发的模型状态切换完成后再释放捕获，避免 ReleaseCapture 提前触发 WM_SETCURSOR 闪烁旧光标。
+    if matches!(event, PointerEvent::LeftUp { .. }) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
     finish::<W>(hwnd, now);
+    sync_cursor_if_hovered::<W>(hwnd);
+}
+/// 状态或点击改变命中区后，若指针正落在本窗口上，立刻同步光标形状，不必等下一次 WM_MOUSEMOVE。
+fn sync_cursor_if_hovered<W: OverlaySpec>(hwnd: HWND) {
+    #[cfg(test)]
+    if super::test_seams::offscreen() {
+        return;
+    }
+    let mut point = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut point).is_err() || WindowFromPoint(point) != hwnd {
+            return;
+        }
+    }
+    let cursor = with_state::<W, _>(hwnd, |state| {
+        let hit = state.cached_hit.get_or_insert_with(|| state.model.hit());
+        let shape = state.pointer.cursor(hit);
+        state.graphics.cursor(shape)
+    })
+    .flatten();
+    if let Some(cursor) = cursor {
+        unsafe {
+            SetCursor(cursor);
+        }
+    }
 }
 pub(crate) fn client_point(lparam: LPARAM) -> (i32, i32) {
     ((lparam.0 as i16) as i32, ((lparam.0 >> 16) as i16) as i32)

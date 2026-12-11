@@ -40,8 +40,10 @@ const ORB_SUBMIT_ENTER_SPINNER_DELAY_MS: u64 = 150;
 /// 离开超过这个时长才收起。
 const ORB_ARMED_LEAVE_DISMISS_MS: u64 = 2000;
 const ORB_ARMED_POLL_MS: u64 = 100;
-/// 临时悬浮球发送回车后短暂展示“已发送回车”反馈，随后原地进入待命态以便短时间内一键续录。
-const ORB_SUBMITTED_FEEDBACK_MS: u64 = 650;
+/// 悬浮球发送回车后短暂展示“已发送回车”反馈，500ms 后切回语音图标（临时球原地待命，常驻球回空闲）以便点击续录。
+const ORB_SUBMITTED_FEEDBACK_MS: u64 = 500;
+/// 悬浮球刚在某窗口成功注入/回车后的同窗续录免点击窗口：期间再次点常驻球不再转发模拟点击，防止把长文本光标点到中间。
+const ORB_RECENT_INJECTED_TARGET_WINDOW: Duration = Duration::from_secs(60);
 const ORB_MOVE_DURATION_MS: u64 = 200;
 const ORB_MOVE_FRAME_MS: u64 = 16;
 const ORB_REPOSITION_SETTLE_MS: u64 = 16;
@@ -1883,8 +1885,38 @@ async fn focused_editable_target() -> Option<crate::active_app_context::Activati
 
 fn should_forward_orb_click(
     focused_editable_target: Option<crate::active_app_context::ActivationTarget>,
+    current_target: Option<crate::active_app_context::ActivationTarget>,
+    recent_injected: Option<crate::state::RecentFloatingOrbTarget>,
+    now: Instant,
 ) -> bool {
-    focused_editable_target.is_none()
+    if focused_editable_target.is_some() {
+        return false;
+    }
+    if let (Some(current), Some(recent)) = (current_target, recent_injected) {
+        if now.saturating_duration_since(recent.at) <= ORB_RECENT_INJECTED_TARGET_WINDOW
+            && crate::active_app_context::same_activation_target(current, recent.target)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn record_floating_orb_injected_target(
+    app: &tauri::AppHandle,
+    target: crate::active_app_context::ActivationTarget,
+) {
+    if let Ok(mut slot) = app
+        .state::<RuntimeState>()
+        .floating_orb_runtime
+        .recent_injected_target
+        .lock()
+    {
+        *slot = Some(crate::state::RecentFloatingOrbTarget {
+            target,
+            at: Instant::now(),
+        });
+    }
 }
 
 async fn animate_orb_window_to(
@@ -2478,12 +2510,24 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
         .floating_orb_runtime
         .transition_generation
         .fetch_add(1, Ordering::AcqRel);
-    let _ = ui.set_interactive(false);
-    emit_state(&app, "moving", None);
+    let current_target = crate::active_app_context::activation_target();
+    let recent_injected = runtime
+        .recent_injected_target
+        .lock()
+        .ok()
+        .and_then(|slot| *slot);
     let editable_check_started = Instant::now();
     let already_focused = focused_editable_target().await;
     let editable_check_ms = editable_check_started.elapsed().as_millis() as u64;
-    let (target, target_confirmed) = if should_forward_orb_click(already_focused) {
+    let need_forward_click = should_forward_orb_click(
+        already_focused,
+        current_target,
+        recent_injected,
+        Instant::now(),
+    );
+    let (target, target_confirmed) = if need_forward_click {
+        let _ = ui.set_interactive(false);
+        emit_state(&app, "moving", None);
         let click_position = cursor_location().await;
         sleep(Duration::from_millis(16)).await;
         let forwarded = match click_position {
@@ -2491,12 +2535,13 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
             None => false,
         };
         sleep(Duration::from_millis(80)).await;
+        let _ = ui.set_interactive(true);
         let target = forwarded
             .then(crate::active_app_context::activation_target)
             .flatten();
         (target, forwarded && target.is_some())
     } else {
-        (already_focused, true)
+        (already_focused.or(current_target), true)
     };
     // 目标捕获是首次注入失败的主要嫌疑点（UIA 冷启动可能超 180ms 配额）；
     // 记录下来以便从诊断日志区分「捕获丢失」与「注入失败」。
@@ -2506,12 +2551,12 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
         json!({
             "editableCheckMs": editable_check_ms,
             "alreadyFocusedEditable": already_focused.is_some(),
+            "skippedViaRecentTarget": already_focused.is_none() && !need_forward_click,
             "targetCaptured": target.is_some(),
             "targetConfirmed": target_confirmed,
         }),
     );
     emit_state(&app, "recording", Some("聆听中…"));
-    let _ = ui.set_interactive(true);
     if let Err(error) = crate::application::dictation::start_from_floating_orb(
         app.clone(),
         target,
@@ -2655,28 +2700,31 @@ async fn submit_enter_with_delayed_feedback(
 }
 
 /// 发送回车成功后的统一收尾：
-/// - 立即恢复可交互并记住刚才的输入目标，用户在“已发送回车”反馈期间再点一下即可直接开下一轮识别；
-/// - 若是鼠标手势唤出的临时悬浮球，短暂反馈后原地进入待命态（鼠标停留保留、移开 2s 自动收起），
-///   方便连续多次语音输入而无需反复晃动鼠标。
+/// - 记住刚才的输入目标与同窗续录记录；
+/// - 展示 500ms「已发送回车」反馈（期间忽略连点，不切穿透以免光标闪烁或丢悬停），
+///   随后切回语音图标（临时球原地待命，常驻球回空闲）方便直接点击续录。
 fn complete_submitted_floating_orb(
     app: tauri::AppHandle,
     target: crate::active_app_context::ActivationTarget,
 ) {
+    record_floating_orb_injected_target(&app, target);
     let runtime = &app.state::<RuntimeState>().floating_orb_runtime;
     if let Ok(mut current) = runtime.armed_target.lock() {
         *current = Some(target);
     }
     if !runtime.transient.load(Ordering::Acquire) {
-        complete_floating_orb(app, "submitted", "已发送回车".into(), 800);
+        complete_floating_orb(
+            app,
+            "submitted",
+            "已发送回车".into(),
+            ORB_SUBMITTED_FEEDBACK_MS,
+        );
         return;
     }
     let generation = runtime
         .transition_generation
         .fetch_add(1, Ordering::AcqRel)
         + 1;
-    if let Some(ui) = OrbUi::current(&app) {
-        let _ = ui.set_interactive(true);
-    }
     emit_state(&app, "submitted", Some("已发送回车"));
     tauri::async_runtime::spawn(async move {
         sleep(Duration::from_millis(ORB_SUBMITTED_FEEDBACK_MS)).await;
@@ -2709,9 +2757,6 @@ pub(crate) async fn floating_orb_submit_enter(app: tauri::AppHandle) -> Result<(
     if !submit_enter_is_available(action.expires_at, Instant::now()) {
         return Err("快捷回车窗口已结束".into());
     }
-    if let Some(ui) = OrbUi::current(&app) {
-        let _ = ui.set_interactive(false);
-    }
     let result = submit_enter_with_delayed_feedback(&app, action.target).await;
     match result {
         Ok(()) => {
@@ -2733,9 +2778,6 @@ pub(crate) fn auto_submit_floating_orb_enter(
 ) {
     tauri::async_runtime::spawn(async move {
         crate::application::final_draft::mark_auto_enter(&app);
-        if let Some(ui) = OrbUi::current(&app) {
-            let _ = ui.set_interactive(false);
-        }
         match submit_enter_with_delayed_feedback(&app, target).await {
             Ok(()) => complete_submitted_floating_orb(app, target),
             Err(error) => {
@@ -3047,14 +3089,42 @@ mod tests {
     }
 
     #[test]
-    fn focused_editable_target_skips_forwarded_pointer_click() {
+    fn focused_editable_or_recent_same_target_skips_forwarded_pointer_click() {
         let target = crate::active_app_context::ActivationTarget {
             window_handle: 42,
             process_id: 7,
             cursor_position: None,
         };
-        assert!(!should_forward_orb_click(Some(target)));
-        assert!(should_forward_orb_click(None));
+        let other = crate::active_app_context::ActivationTarget {
+            window_handle: 99,
+            process_id: 8,
+            cursor_position: None,
+        };
+        let now = Instant::now();
+        let recent = crate::state::RecentFloatingOrbTarget { target, at: now };
+
+        assert!(!should_forward_orb_click(Some(target), Some(target), None, now));
+        assert!(should_forward_orb_click(None, Some(target), None, now));
+        // 同窗口刚完成注入：即使 UIA 未能确认可编辑，也跳过转发点击以免把光标挪进已有文本中间。
+        assert!(!should_forward_orb_click(
+            None,
+            Some(target),
+            Some(recent),
+            now + Duration::from_secs(10),
+        ));
+        // 换了前台窗口或超过免点击时间窗口后恢复转发点击。
+        assert!(should_forward_orb_click(
+            None,
+            Some(other),
+            Some(recent),
+            now + Duration::from_secs(10),
+        ));
+        assert!(should_forward_orb_click(
+            None,
+            Some(target),
+            Some(recent),
+            now + ORB_RECENT_INJECTED_TARGET_WINDOW + Duration::from_secs(1),
+        ));
     }
 
     #[test]
