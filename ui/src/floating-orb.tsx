@@ -232,10 +232,11 @@ function FloatingOrbApp() {
           {loading || phase === "busy" ? (
             <span key={phase} className="orb-spinner" />
           ) : phase === "success" ? (
-            <>
-              <Check className={`orb-state-icon${canSubmit ? " orb-success-check" : ""}`} />
-              {canSubmit && <CornerDownLeft className="orb-state-icon orb-submit-icon" />}
-            </>
+            canSubmit ? (
+              <CornerDownLeft className="orb-state-icon" />
+            ) : (
+              <Check className="orb-state-icon" />
+            )
           ) : phase === "submitted" ? (
             <CornerDownLeft className="orb-state-icon" />
           ) : phase === "fallback" ? (

@@ -190,23 +190,6 @@ button {
   stroke-width: 1.8;
 }
 
-.orb-submit-icon {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  transition: opacity 120ms ease-out;
-}
-
-.floating-orb.success:not(:disabled, [aria-disabled="true"]):hover .orb-success-check,
-.floating-orb.success.hover-tracked:not(:disabled, [aria-disabled="true"]) .orb-success-check {
-  opacity: 0;
-}
-
-.floating-orb.success:not(:disabled, [aria-disabled="true"]):hover .orb-submit-icon,
-.floating-orb.success.hover-tracked:not(:disabled, [aria-disabled="true"]) .orb-submit-icon {
-  opacity: 1;
-}
-
 .orb-spinner {
   display: block;
   box-sizing: border-box;

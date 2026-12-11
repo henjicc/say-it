@@ -255,7 +255,13 @@ fn phase_style(phase: OrbPhase, hovering: bool, look: &Look) -> OrbStyle {
             border_alpha: if hovering || light { outline_strong } else { outline_base },
             ..lit
         },
-        OrbPhase::Processing | OrbPhase::SmartProcessing | OrbPhase::Submitting | OrbPhase::Success => OrbStyle {
+        OrbPhase::Success => OrbStyle {
+            icon: if light { accent } else { lit.icon },
+            border: if hovering && light { accent } else { outline },
+            border_alpha: if hovering { outline_strong } else { outline_base },
+            ..lit
+        },
+        OrbPhase::Processing | OrbPhase::SmartProcessing | OrbPhase::Submitting => OrbStyle {
             icon: if light { accent } else { lit.icon },
             ..lit
         },
@@ -561,6 +567,18 @@ impl PointerModel for OrbPointer {
             }
         }
         steps
+    }
+    fn cursor(&self, hit: &OrbHit) -> CursorShape {
+        if self.dragged {
+            CursorShape::Move
+        } else if matches!(
+            hit.phase,
+            OrbPhase::Moving | OrbPhase::Positioning | OrbPhase::Busy
+        ) {
+            CursorShape::Arrow
+        } else {
+            CursorShape::Hand
+        }
     }
 }
 
@@ -964,13 +982,10 @@ impl Orb {
             OrbPhase::Recording => self.draw_waveform(canvas, logical, style),
             phase if phase.is_spinner() => self.draw_spinner(canvas, logical, style),
             OrbPhase::Success => {
-                if self.can_submit && self.hovering {
+                if self.can_submit {
                     self.draw_enter_arrow(canvas, area, style);
                 } else {
                     self.stroke_polyline(canvas, area, &[(20.0, 6.0), (9.0, 17.0), (4.0, 12.0)], style);
-                    if self.can_submit {
-                        self.draw_submit_badge(canvas, logical);
-                    }
                 }
             }
             OrbPhase::Submitted => self.draw_enter_arrow(canvas, area, style),
@@ -1125,36 +1140,6 @@ impl Orb {
         let color = self.color8(style.icon, style.icon_alpha);
         canvas.stroke_rounded_rect(outer, radius, color, Stroke::plain(width));
         canvas.stroke_rounded_rect(tab, radius / 2.0, color, Stroke::plain(width));
-    }
-    fn draw_submit_badge<C: Canvas>(&self, canvas: &mut C, logical: f32) {
-        let radius = logical * 0.17;
-        let center = Point::new(
-            logical - radius - logical * 0.01,
-            logical - radius - logical * 0.01,
-        );
-        let badge_bg = if self.look.theme.tone == Tone::Light {
-            orb_accent(&self.look)
-        } else {
-            orb_fg(&self.look)
-        };
-        let badge_fg = if self.look.theme.tone == Tone::Light {
-            (255, 255, 255)
-        } else {
-            orb_bg(&self.look).0
-        };
-        canvas.fill_circle(center, radius, self.color8(badge_bg, 1.0));
-        let side = radius * 1.2;
-        let area = (center.x - side / 2.0, center.y - side / 2.0, side);
-        self.draw_enter_arrow(
-            canvas,
-            area,
-            OrbStyle {
-                icon: badge_fg,
-                icon_alpha: 1.0,
-                border: badge_bg,
-                border_alpha: 1.0,
-            },
-        );
     }
 }
 fn lucide(area: (f32, f32, f32), x: f32, y: f32) -> Point {
@@ -1400,6 +1385,10 @@ mod model_tests {
                 OrbClickAction::Stop
             )))]
         );
+        assert_eq!(pointer.cursor(&hit(OrbPhase::Idle, 96)), CursorShape::Hand);
+        assert_eq!(pointer.cursor(&hit(OrbPhase::Armed, 96)), CursorShape::Hand);
+        assert_eq!(pointer.cursor(&hit(OrbPhase::Submitted, 96)), CursorShape::Hand);
+        assert_eq!(pointer.cursor(&hit(OrbPhase::Moving, 96)), CursorShape::Arrow);
     }
     #[test]
     fn pointer_right_click_maps_every_phase_without_requiring_left_press() {

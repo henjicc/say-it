@@ -2200,15 +2200,36 @@ fn transient_orb_position(
     )
 }
 
+/// 临时悬浮球仍在屏幕可见时（无论常驻球是否开启），新位置手势唤醒应平滑飞过去而非先隐再跳。
+fn should_animate_transient_orb_move(was_visible: bool) -> bool {
+    was_visible
+}
+
+/// 待命态下只有指针仍停在悬浮球上时忽略重复手势；移到新位置再次触发手势时允许球平滑移过去。
+fn should_ignore_mouse_gesture_while_armed(armed: bool, cursor_over_orb: bool) -> bool {
+    armed && cursor_over_orb
+}
+
 async fn prepare_transient_orb(
     app: &tauri::AppHandle,
     position: (i32, i32),
+    initial_phase: &str,
+    initial_message: Option<&str>,
+    initial_interactive: bool,
 ) -> Result<OrbUi, String> {
     let state = app.state::<RuntimeState>();
     state
         .floating_orb_runtime
         .transient
         .store(true, Ordering::Release);
+    state
+        .floating_orb_runtime
+        .armed
+        .store(false, Ordering::Release);
+    state
+        .floating_orb_runtime
+        .armed_generation
+        .fetch_add(1, Ordering::AcqRel);
     let generation = state
         .floating_orb_runtime
         .transition_generation
@@ -2219,19 +2240,23 @@ async fn prepare_transient_orb(
     }
     let ui = OrbUi::ensure(app)?;
     let target = transient_orb_position(app, &ui, position);
-    let persistent_enabled = state
-        .floating_orb
-        .lock()
-        .map(|settings| settings.enabled)
-        .unwrap_or(false);
     let was_visible = ui.is_visible();
-    let _ = ui.set_interactive(false);
-    if persistent_enabled && was_visible {
+    if should_animate_transient_orb_move(was_visible) {
+        let _ = ui.set_interactive(false);
         emit_state(app, "moving", None);
         if !animate_orb_window_to(app, &ui, target, generation).await? {
             return Err("悬浮球移动已被新的操作替代".into());
         }
+    } else if matches!(ui, OrbUi::Native) {
+        // 原生窗口隐藏时一次性摆好位置、目标状态与交互属性再 Show，避免显现后再改穿透态导致光标二段跳变。
+        ui.set_position(target)
+            .map_err(|error| format!("定位手势悬浮球失败：{error}"))?;
+        emit_state(app, initial_phase, initial_message);
+        let _ = ui.set_interactive(initial_interactive);
+        ui.show()
+            .map_err(|error| format!("显示手势悬浮球失败：{error}"))?;
     } else {
+        let _ = ui.set_interactive(false);
         let _ = ui.hide();
         emit_state(app, "positioning", None);
         if !place_hidden_orb_at(app, &ui, target, generation).await? {
@@ -2310,14 +2335,14 @@ async fn show_mouse_gesture_armed(
     if app.state::<RuntimeState>().audio_session.is_busy()
         || crate::application::dictation::is_active(&app)
     {
-        prepare_transient_orb(&app, position).await?;
+        prepare_transient_orb(&app, position, "busy", Some("当前有其他音频任务"), false).await?;
         complete_floating_orb(app, "busy", "当前有其他音频任务".into(), 1500);
         return Ok(());
     }
     // 连击本身已经把焦点交给了用户点击的位置。这里只冻结外部窗口，不再依赖
     // 浏览器/Electron 对 contenteditable 并不稳定的 AX 可编辑性声明。
     let target = crate::active_app_context::activation_target();
-    let ui = prepare_transient_orb(&app, position).await?;
+    let ui = prepare_transient_orb(&app, position, "armed", Some("点击开始语音输入"), true).await?;
     arm_transient_orb_in_place(&app, &ui, target);
     Ok(())
 }
@@ -2338,12 +2363,12 @@ async fn handle_mouse_gesture(
     trigger: MouseGestureTrigger,
 ) -> Result<(), String> {
     crate::desktop::native_test::end();
-    if app
+    let is_armed = app
         .state::<RuntimeState>()
         .floating_orb_runtime
         .armed
-        .load(Ordering::Acquire)
-    {
+        .load(Ordering::Acquire);
+    if should_ignore_mouse_gesture_while_armed(is_armed, is_cursor_over_floating_orb(&app)) {
         return Ok(());
     }
     if mode == MouseGestureMode::Direct
@@ -2381,7 +2406,7 @@ async fn handle_mouse_gesture(
         }
     }
     if app.state::<RuntimeState>().audio_session.is_busy() {
-        prepare_transient_orb(&app, position).await?;
+        prepare_transient_orb(&app, position, "busy", Some("当前有其他音频任务"), false).await?;
         complete_floating_orb(app, "busy", "当前有其他音频任务".into(), 1500);
         return Ok(());
     }
@@ -2389,7 +2414,7 @@ async fn handle_mouse_gesture(
         return show_mouse_gesture_armed(app, position).await;
     }
     let target = crate::active_app_context::activation_target();
-    prepare_transient_orb(&app, position).await?;
+    prepare_transient_orb(&app, position, "recording", Some("聆听中…"), true).await?;
     start_mouse_gesture_dictation(app, target).await
 }
 
@@ -3153,6 +3178,15 @@ mod tests {
         assert!(!should_rearm_transient_on_dismiss_submit(true, false));
         assert!(!should_rearm_transient_on_dismiss_submit(false, true));
         assert!(!should_rearm_transient_on_dismiss_submit(false, false));
+    }
+
+    #[test]
+    fn transient_orb_animates_whenever_visible_and_retriggers_away_from_armed_orb() {
+        assert!(should_animate_transient_orb_move(true));
+        assert!(!should_animate_transient_orb_move(false));
+        assert!(should_ignore_mouse_gesture_while_armed(true, true));
+        assert!(!should_ignore_mouse_gesture_while_armed(true, false));
+        assert!(!should_ignore_mouse_gesture_while_armed(false, true));
     }
 
     #[test]
