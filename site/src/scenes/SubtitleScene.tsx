@@ -36,10 +36,10 @@ export function SubtitleScene({
   const passedBars = Math.floor(progress * WAVE_HEIGHTS.length);
 
   return (
-    <div className="flex w-full max-w-[580px] flex-col gap-3.5">
+    <div className="flex w-full max-w-[660px] flex-col gap-4">
       {/* 顶：波形时间轴 + SRT 导出状态 */}
       <div
-        className="rounded-[10px] border px-4 py-3"
+        className="rounded-[10px] border px-5 py-3.5"
         style={{
           background: "var(--si-surface)",
           borderColor: "var(--si-line-strong)",
@@ -82,13 +82,13 @@ export function SubtitleScene({
       </div>
 
       {/* 下：3 条时间轴字幕实时校对行 */}
-      <div className="flex flex-col gap-2">
+      <div className="flex flex-col gap-2.5">
         {demo.cues.map((cue, index) => {
           const isCurrent = index === activeCue;
           return (
             <div
               key={cue.time}
-              className="flex items-center gap-3.5 rounded-[9px] border px-4 py-2.5 text-xs transition-all duration-200 sm:text-sm"
+              className="flex items-center gap-4 rounded-[9px] border px-4 py-3 text-sm transition-all duration-200"
               style={{
                 background: isCurrent ? "var(--si-surface)" : "transparent",
                 borderColor: isCurrent ? "var(--si-accent-border)" : "var(--si-line)",

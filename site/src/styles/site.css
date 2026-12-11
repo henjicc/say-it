@@ -3,7 +3,7 @@
 /* ============================================================================
  * 「说吧！」官网 — 居中上下结构 + 主界面同源 FeatureDemo 动效系统
  * 默认冷白亮色调（#F8F9FB），可选纯中性深灰暗色调（#0C0C0D），
- * 零渐变、零发光、同心圆角、单行大字主导 + 精巧自适应气泡动效。
+ * 零渐变、零发光、同心圆角、单行大字主导 + 1.24x 清晰自适应气泡动效。
  * ============================================================================ */
 
 :root,
@@ -131,19 +131,19 @@ body,
 }
 
 /* ============================================================================
- * 单屏丝滑层叠转场（顶栏与底栏固定，内部标题与动画错峰 55ms 切换）
+ * 单屏丝滑层叠转场（支持快速连续滚轮切页：离场利落、进场优雅）
  * ============================================================================ */
 .scene-layer {
   position: absolute;
   inset: 0;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 300ms var(--ease-out);
+  transition: opacity 200ms var(--ease-out);
 }
 .scene-layer.is-active {
   opacity: 1;
   pointer-events: auto;
-  transition: opacity 400ms var(--ease-out);
+  transition: opacity 320ms var(--ease-out);
 }
 
 .scene-layer .scene-copy,
@@ -153,34 +153,34 @@ body,
 
 .scene-layer.is-above .scene-copy {
   opacity: 0;
-  transform: translate3d(0, -22px, 0) scale(0.985);
-  transition: opacity 240ms var(--ease-out), transform 340ms var(--ease-out);
+  transform: translate3d(0, -18px, 0) scale(0.985);
+  transition: opacity 180ms var(--ease-out), transform 240ms var(--ease-out);
 }
 .scene-layer.is-below .scene-copy {
   opacity: 0;
-  transform: translate3d(0, 24px, 0) scale(1.01);
-  transition: opacity 240ms var(--ease-out), transform 340ms var(--ease-out);
+  transform: translate3d(0, 20px, 0) scale(1.01);
+  transition: opacity 180ms var(--ease-out), transform 240ms var(--ease-out);
 }
 .scene-layer.is-active .scene-copy {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
-  transition: opacity 460ms var(--ease-out) 25ms, transform 560ms var(--ease-out) 25ms;
+  transition: opacity 360ms var(--ease-out) 15ms, transform 460ms var(--ease-out) 15ms;
 }
 
 .scene-layer.is-above .scene-visual {
   opacity: 0;
-  transform: translate3d(0, -16px, 0) scale(0.975);
-  transition: opacity 240ms var(--ease-out), transform 340ms var(--ease-out);
+  transform: translate3d(0, -14px, 0) scale(0.98);
+  transition: opacity 180ms var(--ease-out), transform 240ms var(--ease-out);
 }
 .scene-layer.is-below .scene-visual {
   opacity: 0;
-  transform: translate3d(0, 28px, 0) scale(0.985);
-  transition: opacity 240ms var(--ease-out), transform 340ms var(--ease-out);
+  transform: translate3d(0, 24px, 0) scale(0.985);
+  transition: opacity 180ms var(--ease-out), transform 240ms var(--ease-out);
 }
 .scene-layer.is-active .scene-visual {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
-  transition: opacity 500ms var(--ease-out) 75ms, transform 620ms var(--ease-out) 75ms;
+  transition: opacity 400ms var(--ease-out) 45ms, transform 500ms var(--ease-out) 45ms;
 }
 
 .scene-layer:not(.is-active) * {
@@ -188,7 +188,7 @@ body,
 }
 
 .chapter-indicator {
-  transition: transform 460ms var(--ease-out);
+  transition: transform 320ms var(--ease-out);
   will-change: transform;
 }
 .chapter-tab:hover {
@@ -196,15 +196,18 @@ body,
 }
 
 /* ============================================================================
- * 主界面同源 FeatureDemo 舞台（440×164 黄金比例，与桌面端主窗口一致）
+ * 主界面同源 FeatureDemo 舞台（默认 1.24x 放大呈现，与主窗口简易首页比例一致）
  * ============================================================================ */
 .fd {
   position: relative;
-  height: 168px;
+  height: 170px;
   overflow: visible;
   background: transparent;
   color: var(--si-fg);
   container-type: inline-size;
+}
+.fd.fd-lg {
+  height: 214px;
 }
 .fd-scene {
   position: absolute;
@@ -215,8 +218,13 @@ body,
   margin-left: -220px;
   transform-origin: 50% 0;
 }
-@container (max-width: 440px) { .fd-scene { transform: scale(0.86); } }
-@container (max-width: 370px) { .fd-scene { transform: scale(0.74); } }
+.fd.fd-lg .fd-scene {
+  top: 8px;
+  transform: scale(1.24);
+}
+@container (max-width: 560px) { .fd.fd-lg .fd-scene { transform: scale(1.1); } .fd.fd-lg { height: 192px; } }
+@container (max-width: 480px) { .fd.fd-lg .fd-scene { transform: scale(0.96); } .fd.fd-lg { height: 172px; } }
+@container (max-width: 410px) { .fd.fd-lg .fd-scene { transform: scale(0.82); } .fd.fd-lg { height: 152px; } }
 
 .fd-key {
   position: absolute;
@@ -313,7 +321,7 @@ body,
 .fd-wave, .fd-dots { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .fd-wave { gap: 4px; }
 .fd-wave i { display: block; width: 2px; border-radius: 1px; background: var(--si-fg); }
-.fd-dots { gap: 5px; opacity: 0; }
+.fd-dots { gap: 5px; }
 .fd-dots i { display: block; width: 3px; height: 3px; border-radius: 50%; background: var(--si-accent); opacity: 0.3; }
 
 .fd-cur { position: absolute; width: 18px; height: 22px; pointer-events: none; }
@@ -355,9 +363,9 @@ body,
   border-radius: 3px;
   background: color-mix(in srgb, var(--si-accent) 28%, transparent);
 }
-.fd-sel-new { opacity: 0; font-weight: 500; }
+.fd-sel-new { font-weight: 500; }
 
-/* 看屏问答原生回答浮窗 */
+/* 智能助手原生回答浮窗 */
 .fd-ans {
   position: absolute;
   left: 244px;
@@ -373,82 +381,39 @@ body,
 }
 .fd-ans-label { font-size: 11.5px; color: var(--si-accent-text); font-weight: 500; }
 
-/* ============ 通用声波、点阵与逐字自适应宽动效 ============ */
-.fd .fd-wave i { animation: fd-wave 0.9s ease-in-out infinite alternate; }
-.fd .fd-wave i:nth-child(2n) { animation-duration: 0.7s; animation-delay: -0.3s; }
-.fd .fd-wave i:nth-child(3n) { animation-duration: 1.1s; animation-delay: -0.6s; }
-.fd .fd-orb-wave i { animation: fd-wave 0.8s ease-in-out infinite alternate; }
-.fd .fd-orb-wave i:nth-child(2n) { animation-delay: -0.4s; }
-@keyframes fd-wave { from { transform: scaleY(0.3); } to { transform: scaleY(1); } }
-
-.fd .fd-dots i { animation: fd-dot 1.2s ease-in-out infinite; }
-.fd .fd-dots i:nth-child(2) { animation-delay: 0.12s; }
-.fd .fd-dots i:nth-child(3) { animation-delay: 0.24s; }
-.fd .fd-dots i:nth-child(4) { animation-delay: 0.36s; }
-.fd .fd-dots i:nth-child(5) { animation-delay: 0.48s; }
-.fd .fd-dots i:nth-child(6) { animation-delay: 0.60s; }
-.fd .fd-dots i:nth-child(7) { animation-delay: 0.72s; }
-@keyframes fd-dot { 0%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
-
-/* 8s FeatureDemo（edit / ask）逐字展开：气泡宽度随每个字真实增长 */
-.fd .fd-ch-grow {
+/* ============ 首屏润色删改平滑过渡 ============ */
+.hf-edit-del,
+.hf-edit-ins {
   display: inline-block;
   overflow: hidden;
   white-space: pre;
   vertical-align: bottom;
-  animation: fd-ch-grow 8s ease-out infinite backwards;
+  transition:
+    max-width 320ms var(--ease-out),
+    opacity 240ms var(--ease-out),
+    color 220ms var(--ease-out);
 }
-@keyframes fd-ch-grow {
-  0% { max-width: 0; opacity: 0; }
-  2.2%, 48% { max-width: var(--cw); opacity: 1; }
-  49%, 100% { max-width: 0; opacity: 0; }
-}
-
-.fd .fd-ch { animation: fd-ch 8s ease-out infinite backwards; }
-@keyframes fd-ch { 0% { opacity: 0; } 2.5%, 70% { opacity: 1; } 70.1%, 100% { opacity: 0; } }
-
-/* ============ 主界面同源 edit / ask 8s 时间轴 ============ */
-.fd-edit .fd-key,
-.fd-ask .fd-key { animation: fd-key 8s infinite; }
-@keyframes fd-key {
-  0%, 8%, 13%, 52%, 57%, 100% { transform: translateY(0); background: var(--si-surface); border-color: var(--si-line-strong); color: var(--si-fg); }
-  10%, 12%, 54%, 56% { transform: translateY(2px); background: var(--si-accent); border-color: var(--si-accent); color: #ffffff; }
+.hf-edit-del {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.8px;
 }
 
-.fd-edit .fd-cap,
-.fd-ask .fd-cap { animation: fd-cap 8s var(--ease-out) infinite; }
-@keyframes fd-cap {
-  0%, 15% { opacity: 0; transform: translateY(10px); width: 96px; }
-  19%, 55% { opacity: 1; transform: translateY(0); width: 96px; }
-  59%, 63% { opacity: 1; transform: translateY(0); width: 84px; }
-  67%, 100% { opacity: 0; transform: translateY(10px); width: 84px; }
-}
-.fd-edit .fd-wave,
-.fd-ask .fd-wave { animation: fd-wave-on 8s ease-in-out infinite; }
-@keyframes fd-wave-on { 0%, 54% { opacity: 1; } 57%, 100% { opacity: 0; } }
-.fd-edit .fd-dots,
-.fd-ask .fd-dots { animation: fd-dots-on 8s ease-in-out infinite; }
-@keyframes fd-dots-on { 0%, 55% { opacity: 0; } 58%, 63% { opacity: 1; } 66%, 100% { opacity: 0; } }
+/* ============ 通用声波与点阵微动效 ============ */
+.fd .fd-wave i { animation: fd-wave 0.85s ease-in-out infinite alternate; }
+.fd .fd-wave i:nth-child(2n) { animation-duration: 0.65s; animation-delay: -0.3s; }
+.fd .fd-wave i:nth-child(3n) { animation-duration: 1.05s; animation-delay: -0.55s; }
+.fd .fd-orb-wave i { animation: fd-wave 0.78s ease-in-out infinite alternate; }
+.fd .fd-orb-wave i:nth-child(2n) { animation-delay: -0.38s; }
+@keyframes fd-wave { from { transform: scaleY(0.3); } to { transform: scaleY(1); } }
 
-.fd-edit .fd-bub > div,
-.fd-ask .fd-bub > div { animation: fd-bub 8s var(--ease-out) infinite; }
-@keyframes fd-bub {
-  0%, 20% { opacity: 0; transform: translateY(8px); }
-  23%, 55% { opacity: 1; transform: translateY(0); }
-  59%, 100% { opacity: 0; transform: translateY(0); }
-}
-
-.fd-edit .fd-sel-bg { animation: fd-sel-bg 8s var(--ease-out) infinite; }
-@keyframes fd-sel-bg { 0%, 2% { clip-path: inset(0 100% 0 0); opacity: 1; } 10%, 65.9% { clip-path: inset(0 0 0 0); opacity: 1; } 66%, 100% { clip-path: inset(0 0 0 0); opacity: 0; } }
-.fd-edit .fd-sel-old { animation: fd-sel-old 8s linear infinite; }
-@keyframes fd-sel-old { 0%, 65.9% { opacity: 1; } 66%, 100% { opacity: 0; } }
-.fd-edit .fd-sel-new { animation: fd-sel-new 8s linear infinite; }
-@keyframes fd-sel-new { 0%, 65.9% { opacity: 0; } 66%, 100% { opacity: 1; } }
-.fd-edit .fd-send { animation: fd-send 8s linear infinite; }
-@keyframes fd-send { 0%, 65.9% { background: var(--si-surface-2); color: var(--si-fg-faint); } 66%, 100% { background: var(--si-accent); color: #ffffff; } }
-
-.fd-ask .fd-ans { animation: fd-ans 8s var(--ease-out) infinite; }
-@keyframes fd-ans { 0%, 63% { opacity: 0; transform: translateY(10px); } 67%, 100% { opacity: 1; transform: translateY(0); } }
+.fd .fd-dots i { animation: fd-dot 1.1s ease-in-out infinite; }
+.fd .fd-dots i:nth-child(2) { animation-delay: 0.11s; }
+.fd .fd-dots i:nth-child(3) { animation-delay: 0.22s; }
+.fd .fd-dots i:nth-child(4) { animation-delay: 0.33s; }
+.fd .fd-dots i:nth-child(5) { animation-delay: 0.44s; }
+.fd .fd-dots i:nth-child(6) { animation-delay: 0.55s; }
+.fd .fd-dots i:nth-child(7) { animation-delay: 0.66s; }
+@keyframes fd-dot { 0%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
 
 /* ============ 主界面同源 shake 5s 紧凑时间轴 ============ */
 .fd-shake .fd-shake-cur { animation: fd-cur-shake-q 5s ease-in-out infinite; }
@@ -480,78 +445,10 @@ body,
 @keyframes fd-send-q { 0%, 53.9% { background: var(--si-surface-2); color: var(--si-fg-faint); } 54%, 100% { background: var(--si-accent); color: #ffffff; } }
 
 /* ============================================================================
- * 第 1 幕：10s 一体化「按键 → 自适应宽度气泡识别 → 原地润色收紧 → 落字」
- * ============================================================================ */
-.hero-flow .hf-key { animation: hfKey 10s var(--ease-out) infinite; }
-@keyframes hfKey {
-  0%, 4%, 41%, 100% { transform: translateY(0); border-bottom-width: 2.5px; background: var(--si-surface); border-color: var(--si-line-strong); color: var(--si-fg); }
-  7%, 39% { transform: translateY(2px); border-bottom-width: 1px; background: var(--si-accent); border-color: var(--si-accent); color: #ffffff; }
-}
-
-.hero-flow .hf-cap { animation: hfCap 10s var(--ease-out) infinite; }
-@keyframes hfCap {
-  0%, 8% { opacity: 0; transform: translateY(8px); width: 96px; }
-  12%, 40% { opacity: 1; transform: translateY(0); width: 96px; }
-  44%, 72% { opacity: 1; transform: translateY(0); width: 84px; }
-  76%, 100% { opacity: 0; transform: translateY(8px); width: 84px; }
-}
-.hero-flow .hf-cap-wave { animation: hfWaveShow 10s ease-in-out infinite; }
-@keyframes hfWaveShow { 0%, 39% { opacity: 1; } 42%, 100% { opacity: 0; } }
-.hero-flow .hf-cap-dots { animation: hfDotsShow 10s ease-in-out infinite; }
-@keyframes hfDotsShow { 0%, 40% { opacity: 0; } 43%, 72% { opacity: 1; } 75%, 100% { opacity: 0; } }
-
-/* 自适应宽度的识别 + 润色单层气泡：逐字展开变宽 → 删改自动收紧 → 75% 淡出落字 */
-.hero-flow .hf-bub-inner { animation: hfBub 10s var(--ease-out) infinite; }
-@keyframes hfBub {
-  0%, 11% { opacity: 0; transform: translateY(8px); }
-  14%, 72% { opacity: 1; transform: translateY(0); }
-  76%, 100% { opacity: 0; transform: translateY(-6px); }
-}
-
-.hero-flow .hf-ch-grow {
-  display: inline-block;
-  overflow: hidden;
-  white-space: pre;
-  vertical-align: bottom;
-  animation: hfChGrow 10s ease-out infinite backwards;
-}
-@keyframes hfChGrow {
-  0% { max-width: 0; opacity: 0; }
-  1.8%, 62% { max-width: var(--cw); opacity: 1; }
-  63%, 100% { max-width: 0; opacity: 0; }
-}
-
-.hf-del, .hf-ins { display: inline-block; overflow: hidden; white-space: pre; vertical-align: bottom; }
-.hf-del { text-decoration: line-through; text-decoration-thickness: 1.8px; text-decoration-color: transparent; }
-
-.hero-flow .hf-del.s1 { animation: hfd1 10s var(--ease-out) infinite; }
-@keyframes hfd1 { 0%, 41% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 45% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 49%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
-
-.hero-flow .hf-del.s2 { animation: hfd2 10s var(--ease-out) infinite; }
-@keyframes hfd2 { 0%, 47% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 51% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 55%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
-
-.hero-flow .hf-del.s3 { animation: hfd3 10s var(--ease-out) infinite; }
-.hero-flow .hf-ins.s3 { animation: hfi3 10s var(--ease-out) infinite; }
-@keyframes hfd3 { 0%, 53% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 56% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 60%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
-@keyframes hfi3 { 0%, 58% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 63% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 71%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
-
-.hero-flow .hf-del.s4 { animation: hfd4 10s var(--ease-out) infinite; }
-.hero-flow .hf-ins.s4 { animation: hfi4 10s var(--ease-out) infinite; }
-@keyframes hfd4 { 0%, 60% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 63% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 67%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
-@keyframes hfi4 { 0%, 65% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 69% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 76%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
-
-.hero-flow .hf-out { display: inline-block; overflow: hidden; white-space: nowrap; vertical-align: bottom; animation: hfOut 10s linear infinite; }
-@keyframes hfOut { 0%, 74.9% { max-width: 0; } 75%, 100% { max-width: 360px; } }
-.hero-flow .hf-send { animation: hfSend 10s linear infinite; }
-@keyframes hfSend { 0%, 74.9% { background: var(--si-surface-2); color: var(--si-fg-faint); } 75%, 100% { background: var(--si-accent); color: #ffffff; } }
-.hero-flow .hf-input-box { animation: hfBox 10s ease-out infinite; }
-@keyframes hfBox { 0%, 74% { border-color: var(--si-line-strong); } 76%, 94% { border-color: var(--si-accent); } 100% { border-color: var(--si-line-strong); } }
-
-/* ============================================================================
  * 第 2 幕：本地模型算力舱与速度条
  * ============================================================================ */
-.chassis-top { transform: translateY(-8px); transition: transform 600ms var(--ease-out) 120ms; }
-.chassis-bot { transform: translateY(8px); transition: transform 600ms var(--ease-out) 120ms; }
+.chassis-top { transform: translateY(-8px); transition: transform 520ms var(--ease-out) 100ms; }
+.chassis-bot { transform: translateY(8px); transition: transform 520ms var(--ease-out) 100ms; }
 .scene-layer.is-active .chassis-top,
 .scene-layer.is-active .chassis-bot { transform: translateY(0); }
 
@@ -569,7 +466,7 @@ body,
 .speed-fill {
   transform-origin: left center;
   transform: scaleX(0);
-  transition: transform 740ms var(--ease-out) 200ms;
+  transition: transform 680ms var(--ease-out) 160ms;
 }
 .scene-layer.is-active .speed-fill { transform: scaleX(1); }
 

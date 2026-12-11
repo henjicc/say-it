@@ -35,6 +35,7 @@ export interface SiteMessages {
   ];
   heroDemo: {
     keyLabel: string;
+    speakChunks: readonly string[];
     polishParts: readonly PolishPart[];
     finalText: string;
   };
@@ -95,7 +96,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     heroCtaWin: "下载 Windows 版",
     heroCtaMac: "下载 macOS 版",
     heroCtaSecondary: "全部平台",
-    navTabs: ["听写润色", "本地模型", "在线模型", "悬浮球", "选区改写", "看屏问答", "字幕校对", "免费下载"],
+    navTabs: ["听写润色", "本地模型", "在线模型", "悬浮球", "选区改写", "智能助手", "字幕校对", "免费下载"],
     slides: [
       {
         title: "说了，就写好了",
@@ -118,8 +119,8 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         subtitle: "框选任意段落直接说出修改要求，润色、精简或翻译原地替换",
       },
       {
-        title: "看屏问答，浮窗即答",
-        subtitle: "结合当前屏幕内容开口提问，答案以原生浮窗贴近显示，不打断思路",
+        title: "随行智能助手，开口即答",
+        subtitle: "自动读懂当前窗口与屏幕内容，随时开口提问，答案以原生浮窗贴近呈现",
       },
       {
         title: "字幕生成与波形校对",
@@ -132,6 +133,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     ],
     heroDemo: {
       keyLabel: "CapsLock",
+      speakChunks: ["嗯那个，", "明天下午", "呃三点", "左右开个会", "，对一下", "说八清单"],
       polishParts: [
         { from: "嗯那个，", slot: 1 },
         "明天下午",
@@ -223,7 +225,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     heroCtaWin: "Download for Windows",
     heroCtaMac: "Download for macOS",
     heroCtaSecondary: "All platforms",
-    navTabs: ["Dictation", "Local AI", "Cloud AI", "Orb", "Rewrite", "Screen Q&A", "Subtitles", "Download"],
+    navTabs: ["Dictation", "Local AI", "Cloud AI", "Orb", "Rewrite", "AI Assistant", "Subtitles", "Download"],
     slides: [
       {
         title: "Speak, and it's written",
@@ -246,8 +248,8 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         subtitle: "Highlight any passage and say how to polish, shorten, or translate it in place",
       },
       {
-        title: "Ask About Your Screen",
-        subtitle: "Ask a question about the active window and get a clean floating answer beside it",
+        title: "Your Screen-Aware AI Assistant",
+        subtitle: "Reads your active window so you can ask aloud and get answers in a native floating card",
       },
       {
         title: "Subtitle Generation & Proofing",
@@ -260,6 +262,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     ],
     heroDemo: {
       keyLabel: "CapsLock",
+      speakChunks: ["Um so, ", "let's ", "uh meet at ", "three-ish ", "for the ", "say it checklist"],
       polishParts: [
         { from: "Um so, ", slot: 1 },
         "let's ",

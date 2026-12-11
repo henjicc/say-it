@@ -16,8 +16,10 @@ import { SubtitleScene } from "./scenes/SubtitleScene";
 import { DownloadScene } from "./scenes/DownloadScene";
 
 const TOTAL_SCENES = 8;
-const TRANSITION_LOCK_MS = 540;
-const WHEEL_THRESHOLD = 30;
+const WHEEL_NOTCH_COOLDOWN_MS = 105;
+const TRACKPAD_ACTIVE_COOLDOWN_MS = 140;
+const TRACKPAD_INERTIA_COOLDOWN_MS = 260;
+const TRACKPAD_THRESHOLD = 48;
 
 type Tone = "light" | "dark";
 
@@ -55,9 +57,9 @@ export default function App() {
   const platform = useMemo(() => detectPlatform(), []);
   const messages = MESSAGES[locale];
 
-  const lockedRef = useRef(false);
-  const lockTimerRef = useRef<number | null>(null);
+  const lastStepTimeRef = useRef(0);
   const wheelAccumRef = useRef(0);
+  const wheelPrevAbsRef = useRef(0);
   const wheelResetRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const currentRef = useRef(0);
@@ -99,18 +101,15 @@ export default function App() {
   }, []);
 
   const stepScene = useCallback(
-    (delta: 1 | -1) => {
-      if (lockedRef.current) return;
+    (delta: 1 | -1, minIntervalMs: number) => {
+      const now = performance.now();
+      if (now - lastStepTimeRef.current < minIntervalMs) return false;
       const target = currentRef.current + delta;
-      if (target < 0 || target >= TOTAL_SCENES) return;
-      lockedRef.current = true;
+      if (target < 0 || target >= TOTAL_SCENES) return false;
+      lastStepTimeRef.current = now;
       wheelAccumRef.current = 0;
       goTo(target);
-      if (lockTimerRef.current !== null) window.clearTimeout(lockTimerRef.current);
-      lockTimerRef.current = window.setTimeout(() => {
-        lockedRef.current = false;
-        wheelAccumRef.current = 0;
-      }, TRANSITION_LOCK_MS);
+      return true;
     },
     [goTo],
   );
@@ -118,14 +117,44 @@ export default function App() {
   useEffect(() => {
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      if (lockedRef.current) return;
-      wheelAccumRef.current += event.deltaY;
+      const rawY = event.deltaY;
+      if (rawY === 0) return;
+
+      const absY = Math.abs(rawY);
+      const direction: 1 | -1 = rawY > 0 ? 1 : -1;
+
+      // 反向滚动立即清空累计值，保证掉头切换零延迟
+      if (
+        (wheelAccumRef.current > 0 && rawY < 0) ||
+        (wheelAccumRef.current < 0 && rawY > 0)
+      ) {
+        wheelAccumRef.current = 0;
+      }
+
       if (wheelResetRef.current !== null) window.clearTimeout(wheelResetRef.current);
       wheelResetRef.current = window.setTimeout(() => {
         wheelAccumRef.current = 0;
-      }, 140);
-      if (Math.abs(wheelAccumRef.current) >= WHEEL_THRESHOLD) {
-        stepScene(wheelAccumRef.current > 0 ? 1 : -1);
+        wheelPrevAbsRef.current = 0;
+      }, 150);
+
+      // 鼠标滚轮离散格（deltaMode 非像素或单次步进 >= 80）：支持连续快速滚轮切页
+      const isDiscreteWheel = event.deltaMode !== 0 || absY >= 80;
+      if (isDiscreteWheel) {
+        stepScene(direction, WHEEL_NOTCH_COOLDOWN_MS);
+        wheelPrevAbsRef.current = absY;
+        return;
+      }
+
+      // 触控板高精度滚动：主动加速时可连续快切，惯性衰减尾部自动防误跳
+      wheelAccumRef.current += rawY;
+      const isAccelerating = absY >= wheelPrevAbsRef.current * 0.85;
+      wheelPrevAbsRef.current = absY;
+
+      if (Math.abs(wheelAccumRef.current) >= TRACKPAD_THRESHOLD) {
+        const cooldown = isAccelerating
+          ? TRACKPAD_ACTIVE_COOLDOWN_MS
+          : TRACKPAD_INERTIA_COOLDOWN_MS;
+        stepScene(wheelAccumRef.current > 0 ? 1 : -1, cooldown);
       }
     };
 
@@ -135,13 +164,13 @@ export default function App() {
         targetTag === "BUTTON" || targetTag === "A" || targetTag === "SUMMARY";
       if (event.key === "ArrowDown" || event.key === "PageDown") {
         event.preventDefault();
-        stepScene(1);
+        stepScene(1, WHEEL_NOTCH_COOLDOWN_MS);
       } else if (event.key === " " && !isInteractive) {
         event.preventDefault();
-        stepScene(1);
+        stepScene(1, WHEEL_NOTCH_COOLDOWN_MS);
       } else if (event.key === "ArrowUp" || event.key === "PageUp") {
         event.preventDefault();
-        stepScene(-1);
+        stepScene(-1, WHEEL_NOTCH_COOLDOWN_MS);
       } else if (event.key === "Home") {
         event.preventDefault();
         goTo(0);
@@ -162,7 +191,7 @@ export default function App() {
       const endY = event.changedTouches[0]?.clientY ?? startY;
       const dy = startY - endY;
       if (Math.abs(dy) > 34) {
-        stepScene(dy > 0 ? 1 : -1);
+        stepScene(dy > 0 ? 1 : -1, TRACKPAD_ACTIVE_COOLDOWN_MS);
       }
     };
 
@@ -176,7 +205,6 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("touchstart", onTouchStart);
       window.removeEventListener("touchend", onTouchEnd);
-      if (lockTimerRef.current !== null) window.clearTimeout(lockTimerRef.current);
       if (wheelResetRef.current !== null) window.clearTimeout(wheelResetRef.current);
     };
   }, [goTo, stepScene]);
@@ -187,17 +215,23 @@ export default function App() {
   const renderVisual = (index: number) => {
     switch (index) {
       case 0:
-        return <HeroScene messages={messages} localeKey={locale} />;
+        return <HeroScene messages={messages} localeKey={locale} active={current === 0} />;
       case 1:
         return <ModelsScene messages={messages} active={current === 1} />;
       case 2:
         return <OnlineModelsScene messages={messages} tone={tone} active={current === 2} />;
       case 3:
-        return <AppFeatureDemo kind="shake" messages={messages} localeKey={locale} />;
+        return (
+          <AppFeatureDemo kind="shake" messages={messages} localeKey={locale} active={current === 3} />
+        );
       case 4:
-        return <AppFeatureDemo kind="edit" messages={messages} localeKey={locale} />;
+        return (
+          <AppFeatureDemo kind="edit" messages={messages} localeKey={locale} active={current === 4} />
+        );
       case 5:
-        return <AppFeatureDemo kind="ask" messages={messages} localeKey={locale} />;
+        return (
+          <AppFeatureDemo kind="ask" messages={messages} localeKey={locale} active={current === 5} />
+        );
       default:
         return <SubtitleScene messages={messages} active={current === 6} />;
     }
@@ -217,7 +251,7 @@ export default function App() {
         onGoDownload={() => goTo(TOTAL_SCENES - 1)}
       />
 
-      {/* 主舞台：居中上下结构，单行大标题 + 每一幕只讲一件事、只放一个主界面同源精巧动画 */}
+      {/* 主舞台：居中上下结构，单行大标题 + 放大清晰的主界面同源精巧动效 */}
       <main className="relative min-h-0 flex-1 overflow-hidden">
         {messages.slides.map((slide, index) => {
           const isDownload = index === TOTAL_SCENES - 1;
@@ -234,17 +268,17 @@ export default function App() {
                   <DownloadScene messages={messages} release={release} platform={platform} />
                 ) : (
                   <div className="flex w-full flex-col items-center">
-                    {/* 上半：单行大标题（绝不出现孤字换行）+ 大副标题 */}
+                    {/* 上半：单行大标题 + 大副标题 */}
                     <div className="scene-copy flex w-full max-w-[920px] flex-col items-center text-center">
                       <HeadingTag
-                        className="text-[clamp(2.1rem,4.4vw,3.5rem)] font-semibold tracking-tight sm:whitespace-nowrap"
+                        className="text-[clamp(2.2rem,4.5vw,3.6rem)] font-semibold tracking-tight sm:whitespace-nowrap"
                         style={{ color: "var(--si-fg)", lineHeight: 1.1 }}
                       >
                         {slide.title}
                       </HeadingTag>
 
                       <p
-                        className="mt-4 max-w-[680px] text-base leading-relaxed sm:text-xl"
+                        className="mt-4 max-w-[700px] text-base leading-relaxed sm:text-xl"
                         style={{ color: "var(--si-fg-muted)" }}
                       >
                         {slide.subtitle}
@@ -274,8 +308,8 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* 下半：单一聚焦、主界面同源尺寸的精巧动效 */}
-                    <div className="scene-visual mt-10 flex w-full justify-center sm:mt-12">
+                    {/* 下半：放大且比例克制的单一动效舞台 */}
+                    <div className="scene-visual mt-9 flex w-full justify-center sm:mt-11">
                       {renderVisual(index)}
                     </div>
                   </div>

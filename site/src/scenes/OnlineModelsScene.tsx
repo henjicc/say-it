@@ -46,15 +46,15 @@ export function OnlineModelsScene({
   );
 
   return (
-    <div className="flex w-full max-w-[600px] flex-col items-center gap-4">
-      <div className="grid w-full grid-cols-2 gap-2.5 sm:grid-cols-5">
+    <div className="flex w-full max-w-[680px] flex-col items-center gap-4">
+      <div className="grid w-full grid-cols-2 gap-3 sm:grid-cols-5">
         {demo.providers.map((provider, index) => {
           const isLit = index === highlightIndex;
           const svg = svgs[index];
           return (
             <div
               key={provider.id}
-              className="flex flex-col items-center justify-center gap-2 rounded-[10px] border px-2.5 py-3.5 transition-all duration-300"
+              className="flex flex-col items-center justify-center gap-2.5 rounded-[10px] border px-3 py-4 transition-all duration-300"
               style={{
                 background: "var(--si-surface)",
                 borderColor: isLit ? "var(--si-accent-border)" : "var(--si-line)",
@@ -65,12 +65,12 @@ export function OnlineModelsScene({
               {svg && (
                 <span
                   aria-hidden="true"
-                  className="inline-flex h-6 w-6 items-center justify-center [&>svg]:h-full [&>svg]:w-full"
+                  className="inline-flex h-7 w-7 items-center justify-center [&>svg]:h-full [&>svg]:w-full"
                   dangerouslySetInnerHTML={{ __html: svg }}
                 />
               )}
               <span
-                className="truncate text-xs font-medium"
+                className="truncate text-xs font-medium sm:text-sm"
                 style={{ color: isLit ? "var(--si-fg)" : "var(--si-fg-muted)" }}
               >
                 {provider.name}

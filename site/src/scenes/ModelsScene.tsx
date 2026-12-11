@@ -20,7 +20,7 @@ export function ModelsScene({
   }, [active, demo.asrModels.length]);
 
   return (
-    <div className="grid w-full max-w-[600px] grid-cols-1 items-center gap-5 sm:grid-cols-[1fr_auto_1fr]">
+    <div className="grid w-full max-w-[680px] grid-cols-1 items-center gap-6 sm:grid-cols-[1fr_auto_1fr]">
       {/* 左：本地语音识别模型 */}
       <div className="flex flex-col gap-2.5">
         <div className="flex items-center gap-2.5 pb-1">
@@ -47,18 +47,18 @@ export function ModelsScene({
             return (
               <div
                 key={model.name}
-                className="rounded-[8px] border px-3 py-2.5 transition-all duration-200"
+                className="rounded-[9px] border px-3.5 py-3 transition-all duration-200"
                 style={{
                   background: "var(--si-surface)",
                   borderColor: isLit ? "var(--si-accent-border)" : "var(--si-line)",
                   boxShadow: isLit ? "var(--si-shadow-pop)" : "none",
                 }}
               >
-                <div className="text-xs font-semibold" style={{ color: "var(--si-fg)" }}>
+                <div className="text-sm font-semibold" style={{ color: "var(--si-fg)" }}>
                   {model.name}
                 </div>
                 <div
-                  className="mt-0.5 text-[11px]"
+                  className="mt-0.5 text-xs"
                   style={{ color: isLit ? "var(--si-accent-text)" : "var(--si-fg-subtle)" }}
                 >
                   {model.tag}
