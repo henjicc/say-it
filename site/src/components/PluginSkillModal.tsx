@@ -1,0 +1,127 @@
+import { useEffect } from "react";
+import type { SiteMessages } from "@site/i18n/messages";
+import { PLUGIN_SKILL_META } from "@site/generated/pluginSkillMeta";
+import { REPO_LINKS } from "@site/lib/releases";
+import { DownloadIcon } from "./Icons";
+
+export function PluginSkillModal({
+  open,
+  messages,
+  onClose,
+}: {
+  open: boolean;
+  messages: SiteMessages;
+  onClose: () => void;
+}) {
+  const modal = messages.onlineDemo.skillModal;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center px-4"
+      style={{ background: "rgba(15, 23, 42, 0.36)", backdropFilter: "blur(3px)" }}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="skill-modal-title"
+      onClick={onClose}
+    >
+      <div
+        className="relative w-full max-w-[440px] rounded-[14px] border p-6 text-left select-text"
+        style={{
+          background: "var(--si-overlay)",
+          borderColor: "var(--si-line-strong)",
+          boxShadow: "var(--si-shadow)",
+        }}
+        onClick={(event) => event.stopPropagation()}
+      >
+        {/* 顶行：标题 + 自动同步的版本号 + 关闭按钮 */}
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3
+              id="skill-modal-title"
+              className="text-lg font-semibold tracking-tight"
+              style={{ color: "var(--si-fg)" }}
+            >
+              {modal.title}
+            </h3>
+            <span
+              className="si-mono rounded-[5px] border px-1.5 py-0.5 text-xs font-medium"
+              style={{
+                background: "var(--si-accent-soft)",
+                borderColor: "var(--si-accent-border)",
+                color: "var(--si-accent-text)",
+              }}
+            >
+              v{PLUGIN_SKILL_META.version}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={modal.closeLabel}
+            className="si-ghost flex h-7 w-7 flex-none items-center justify-center text-sm leading-none"
+          >
+            ×
+          </button>
+        </div>
+
+        {/* 简介 */}
+        <p className="mt-3 text-sm leading-relaxed" style={{ color: "var(--si-fg-muted)" }}>
+          {modal.summary}
+        </p>
+
+        {/* 下载与规范按钮 */}
+        <div className="mt-5 flex flex-wrap items-center gap-2.5">
+          <a
+            href={PLUGIN_SKILL_META.zipPath}
+            download={PLUGIN_SKILL_META.downloadFilename}
+            className="si-btn inline-flex h-10 flex-1 items-center justify-center gap-2 px-4 text-sm font-medium no-underline"
+          >
+            <DownloadIcon className="h-4 w-4" />
+            <span>
+              {modal.downloadBtn} ({PLUGIN_SKILL_META.sizeKb} KB)
+            </span>
+          </a>
+
+          <a
+            href={REPO_LINKS.plugins}
+            target="_blank"
+            rel="noreferrer"
+            className="si-ghost inline-flex h-10 items-center justify-center px-3.5 text-sm no-underline"
+          >
+            {modal.specLink} ↗
+          </a>
+        </div>
+
+        {/* 底部 Agent 安装提示 */}
+        <div
+          className="mt-4 rounded-[9px] border px-3.5 py-3 text-xs leading-relaxed"
+          style={{
+            background: "var(--si-stage)",
+            borderColor: "var(--si-line)",
+            color: "var(--si-fg-muted)",
+          }}
+        >
+          <span className="font-semibold" style={{ color: "var(--si-fg)" }}>
+            {modal.agentTipTitle}
+          </span>
+          <span className="ml-1.5">{modal.agentTipBody}</span>
+        </div>
+      </div>
+    </div>
+  );
+}

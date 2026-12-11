@@ -4,12 +4,18 @@
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import re
 import sys
 from pathlib import Path
 
-ID = re.compile(r"^[a-z0-9.-]{1,64}$")
+ID = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?$")
+WINDOWS_RESERVED_STEMS = {
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
 ACTION_ID = re.compile(r"^[A-Za-z0-9.-]{1,64}$")
 COOKIE_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
 HOST = re.compile(r"^(?:\*\.)?[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
@@ -24,6 +30,43 @@ PACKAGE_DECLARATION = "sayit-package.json"
 
 def fail(message: str) -> None:
     raise ValueError(message)
+
+
+def is_valid_id(value: object) -> bool:
+    if not isinstance(value, str) or not ID.fullmatch(value) or ".." in value:
+        return False
+    stem = value.split(".", 1)[0]
+    return stem not in WINDOWS_RESERVED_STEMS
+
+
+def is_forbidden_public_host(value: str) -> bool:
+    host = value[2:] if value.startswith("*.") else value
+    lower = host.lower()
+    if lower == "localhost" or lower.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.version == 4:
+        octets = ip.packed
+        is_cgnat = octets[0] == 100 and (octets[1] & 0b1100_0000) == 64
+        return (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_unspecified
+            or ip.is_multicast
+            or host == "255.255.255.255"
+            or is_cgnat
+        )
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+    )
 
 
 def validate_sayit_package_declaration(root: Path) -> None:
@@ -120,8 +163,8 @@ def validate(root: Path) -> dict:
         fail("apiVersion 必须为 5；宿主不保留 v3/v4 执行兼容")
     provider = data.get("provider") or {}
     for label, value in (("插件", data.get("id")), ("供应商", provider.get("id"))):
-        if not isinstance(value, str) or not ID.fullmatch(value):
-            fail(f"{label} ID 不合法：{value!r}")
+        if not is_valid_id(value):
+            fail(f"{label} ID 不合法（须以小写字母或数字起止，不含连续点号或系统保留名）：{value!r}")
     if not str(data.get("name", "")).strip() or not str(data.get("version", "")).strip():
         fail("name 和 version 不能为空")
     capabilities = set(provider.get("capabilities", []))
@@ -152,6 +195,9 @@ def validate(root: Path) -> dict:
         fail("声明 network 权限时 allowedHosts 不能为空")
     if not isinstance(allowed_hosts, list) or any(not isinstance(host, str) or not HOST.fullmatch(host) or "/" in host or ":" in host for host in allowed_hosts):
         fail("allowedHosts 只能包含精确主机或 *.example.com 子域规则")
+    for host in allowed_hosts:
+        if is_forbidden_public_host(host):
+            fail(f"allowedHosts 不能声明回环、内网或链路本地主机：{host}（本地服务请改用 localNetwork 权限）")
     entrypoint = runtime.get("entrypoint")
     if not isinstance(entrypoint, str) or not entrypoint:
         fail("runtime.entrypoint 不能为空")
@@ -182,6 +228,11 @@ def validate(root: Path) -> dict:
             or any(not isinstance(name, str) or not COOKIE_NAME.fullmatch(name) for name in required_cookie_names)
         ):
             fail("requiredCookieNames 只能包含不重复的合法 Cookie 名")
+        captured = browser.get("capturedUrlCookie")
+        if captured is not None:
+            cookie_name = captured.get("cookieName") if isinstance(captured, dict) else None
+            if not isinstance(cookie_name, str) or cookie_name not in required_cookie_names:
+                fail("capturedUrlCookie.cookieName 必须同时出现在 requiredCookieNames 中")
         required = {"openLogin", "syncSession", "clearSession"}
         if not required.issubset(actions):
             fail(f"browserSession 必须声明操作：{sorted(required)}")
@@ -196,7 +247,7 @@ def validate(root: Path) -> dict:
     descriptor_models: dict[str, tuple[str, str]] = {}
     for descriptor in descriptors:
         module_id = descriptor.get("moduleId")
-        if not isinstance(module_id, str) or not ID.fullmatch(module_id) or module_id in descriptor_ids:
+        if not is_valid_id(module_id) or module_id in descriptor_ids:
             fail(f"capability moduleId 不合法或重复：{module_id!r}")
         descriptor_ids.add(module_id)
         kind = descriptor.get("kind")
@@ -206,7 +257,7 @@ def validate(root: Path) -> dict:
         if provider_ids != [provider.get("id")]:
             fail(f"capability {module_id} 的 providerIds 必须只包含本插件供应商")
         model_id = descriptor.get("modelId")
-        if not isinstance(model_id, str) or not ID.fullmatch(model_id):
+        if not is_valid_id(model_id):
             fail(f"capability {module_id} 的 modelId 不合法")
         execution_modes = descriptor.get("executionModes")
         if not isinstance(execution_modes, list) or not execution_modes:
@@ -242,7 +293,7 @@ def validate(root: Path) -> dict:
     seen: set[str] = set()
     for model in models:
         model_id = model.get("id")
-        if not isinstance(model_id, str) or not ID.fullmatch(model_id) or model_id in seen:
+        if not is_valid_id(model_id) or model_id in seen:
             fail(f"模型 ID 不合法或重复：{model_id!r}")
         seen.add(model_id)
         if model.get("providerId") != provider.get("id"):

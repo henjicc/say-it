@@ -8,6 +8,7 @@ import {
 } from "./lib/releases";
 import { AppleIcon, WindowsIcon } from "./components/Icons";
 import { TopBar } from "./components/TopBar";
+import { PluginSkillModal } from "./components/PluginSkillModal";
 import { AppFeatureDemo } from "./components/AppFeatureDemo";
 import { HeroScene } from "./scenes/HeroScene";
 import { ModelsScene } from "./scenes/ModelsScene";
@@ -53,6 +54,7 @@ export default function App() {
   const [locale, setLocale] = useState<Locale>(readInitialLocale);
   const [tone, setTone] = useState<Tone>(readInitialTone);
   const [current, setCurrent] = useState(0);
+  const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [release, setRelease] = useState<ReleaseInfo>(() => fallbackReleaseInfo());
 
   const platform = useMemo(() => detectPlatform(), []);
@@ -116,6 +118,7 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (skillModalOpen) return;
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
       const rawY = event.deltaY;
@@ -208,7 +211,7 @@ export default function App() {
       window.removeEventListener("touchend", onTouchEnd);
       if (wheelResetRef.current !== null) window.clearTimeout(wheelResetRef.current);
     };
-  }, [goTo, stepScene]);
+  }, [goTo, skillModalOpen, stepScene]);
 
   const renderVisual = (index: number) => {
     switch (index) {
@@ -219,7 +222,14 @@ export default function App() {
       case 2:
         return <SpeedScene messages={messages} active={current === 2} />;
       case 3:
-        return <OnlineModelsScene messages={messages} tone={tone} active={current === 3} />;
+        return (
+          <OnlineModelsScene
+            messages={messages}
+            tone={tone}
+            active={current === 3}
+            onOpenSkillModal={() => setSkillModalOpen(true)}
+          />
+        );
       case 4:
         return (
           <AppFeatureDemo kind="shake" messages={messages} localeKey={locale} active={current === 4} />
@@ -358,6 +368,12 @@ export default function App() {
           })}
         </nav>
       </footer>
+      {/* 极简插件开发 Skill 下载悬浮窗 */}
+      <PluginSkillModal
+        open={skillModalOpen}
+        messages={messages}
+        onClose={() => setSkillModalOpen(false)}
+      />
     </div>
   );
 }

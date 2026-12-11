@@ -54,9 +54,11 @@ provider.sayit
 }
 ```
 
-权限只有 `network`、`localNetwork`、`browserSession`、`cookies`。声明 `network` 时白名单不能为空；仅允许精确主机或 `*.` 开头的子域规则，不写协议、端口和路径。
+权限只有 `network`、`localNetwork`、`browserSession`、`cookies`。声明 `network` 时白名单不能为空；仅允许精确主机或 `*.` 开头的子域规则，不写协议、端口和路径，且禁止声明 `localhost`、`*.localhost` 以及私网、回环、链路本地、CGNAT 或组播 IP。
 
-`localNetwork` 仅用于连接本机服务：允许 `http://` / `ws://` 访问字面主机 `127.0.0.1`、`localhost`、`[::1]`，不要求写入 `allowedHosts`。它不允许局域网 IP、主机别名或公网明文地址。插件若还访问公网，必须同时声明 `network` 并列出最小公网主机白名单。
+`localNetwork` 仅用于连接本机服务：允许 `http://` / `ws://` 访问字面主机 `127.0.0.1`、`localhost`、`[::1]`，不要求写入 `allowedHosts`，并自动拦截应用保留端口 `5155`、`5156`。它不允许局域网 IP、主机别名或公网明文地址。插件若还访问公网，必须同时声明 `network` 并列出最小公网主机白名单。
+
+所有标识符（插件 `id`、`provider.id`、`capability.moduleId`、模型 `id`）最长 64 字符，必须以小写字母或数字起止，仅允许 `[a-z0-9.-]`，不得包含 `..` 或 Windows 保留设备名（`con`、`prn`、`aux`、`nul`、`com1`–`com9`、`lpt1`–`lpt9`）。
 
 网页会话插件可在 `browserSession` 中声明 `requiredCookieNames`。它是会话完整性校验用的非敏感 Cookie 名列表；宿主在保存前必须能从 `allowedUrls` 读取所有名称，否则拒绝覆盖原有受保护会话。`allowedUrls` 要覆盖实际登录页及需要读取路径级 Cookie 的页面，例如登录页为 `/chat` 时不要只写站点根路径。
 
@@ -182,7 +184,7 @@ host.log(level, message)
 
 HTTP 返回 `{ status, headers, bodyText, bodyBase64 }`。请求、重定向与 WebSocket 都受白名单限制。WebSocket 事件串行交给 `onHostEvent`，类型为 `websocketOpen`、`websocketMessage`、`websocketError`、`websocketClose`，并包含 `connectionId`。
 
-`host.storage` 仅保存非敏感、小型 JSON 状态。`host.resource` 只能读取包内不超过 1 MiB 的相对资源。密钥、Cookie 和令牌应来自配置或会话，不得写入存储或资源。取消或超时会中断 JavaScript，并关闭宿主管理的网络资源。
+`host.storage` 仅保存非敏感、小型 JSON 状态（总额度上限 1 MiB）。`host.resource` 只能读取包内不超过 1 MiB 的相对资源。运行时沙箱限额：QuickJS 堆内存上限 64 MiB、单次 HTTP 请求/响应体上限 16 MiB、流式响应上限 64 MiB、并发 HTTP 流最多 16 条、并发 WebSocket 最多 8 条、活跃定时器最多 128 个。密钥、Cookie 和令牌应来自配置或会话，不得写入存储或资源。取消或超时会中断 JavaScript，并关闭宿主管理的网络资源。
 
 QuickJS 不提供 Node 或浏览器 DOM。需要把 UTF-8 字节转为文本时，使用 `host.text.decodeUtf8(bytes)`；为兼容旧插件，运行时仅提供 UTF-8 版 `TextDecoder`，不要依赖其它浏览器 API 或 `TextDecoder` 的流式/编码选项。
 

@@ -20,10 +20,12 @@ export function OnlineModelsScene({
   messages,
   tone,
   active,
+  onOpenSkillModal,
 }: {
   messages: SiteMessages;
   tone: "light" | "dark";
   active: boolean;
+  onOpenSkillModal: () => void;
 }) {
   const demo = messages.onlineDemo;
   const baseId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -80,9 +82,22 @@ export function OnlineModelsScene({
         })}
       </div>
 
-      <span className="text-xs sm:text-sm" style={{ color: "var(--si-fg-subtle)" }}>
-        {demo.customNote}
-      </span>
+      <div className="flex flex-wrap items-center justify-center gap-2.5 text-xs sm:text-sm">
+        <span style={{ color: "var(--si-fg-subtle)" }}>{demo.customNote}</span>
+        <button
+          type="button"
+          onClick={onOpenSkillModal}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-[6px] border px-2.5 py-1 text-xs font-medium transition-colors hover:opacity-90"
+          style={{
+            background: "var(--si-accent-soft)",
+            borderColor: "var(--si-accent-border)",
+            color: "var(--si-accent-text)",
+          }}
+        >
+          <span>{demo.skillCta}</span>
+          <span aria-hidden="true">↗</span>
+        </button>
+      </div>
     </div>
   );
 }

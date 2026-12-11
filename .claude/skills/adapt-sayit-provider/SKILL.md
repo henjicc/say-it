@@ -1,9 +1,13 @@
 ---
 name: adapt-sayit-provider
 description: 在当前工作目录中创建跨 Windows 与 macOS 的「说吧！」JavaScript 供应商插件。用于调研官方 ASR、OCR、翻译、LLM API 或用户明确提供的逆向项目、实现 API v5 capability 连接器、校验签名并产出单个 .sayit 文件。
+metadata:
+  version: "1.1.0"
+  pluginApiVersion: "5"
+  hostApiVersion: "1"
 ---
 
-# 适配「说吧！」供应商
+# 适配「说吧！」供应商（Skill v1.1.0）
 
 创建由「说吧！」内嵌 JavaScript 运行时执行的 ASR、OCR、翻译或 LLM 供应商插件。不得修改或依赖「说吧！」源代码，不得生成 EXE、动态库、WASM 或其他平台相关产物。校验和签名脚本需要 Python 3 与 `cryptography`，烟雾测试需要 Node.js。
 
@@ -38,8 +42,9 @@ description: 在当前工作目录中创建跨 Windows 与 macOS 的「说吧！
 - OCR 统一通过 `invoke({ operation: "recognizeImage", payload })`；输入是 PNG Base64 与用途，输出必须是带 0~1 归一化区域的文本块。
 - 翻译统一通过 `invoke({ operation: "translate", payload })`；增量用 `host.emit({ type: "delta", ... })`，最终结果由 `invoke` 返回。
 - LLM 统一通过 `invoke({ operation: "chat", payload })`；正文与推理增量分别使用 `host.emit({type:"text"|"reasoning", text})`，usage/finish/error 由宿主 SDK 归一。模型发现只能返回清单中已静态声明 module 的模型。
-- 公网网络仅能访问 `runtime.network.allowedHosts` 中声明的 HTTPS/WSS 主机；跳转目标也必须在白名单内。
-- 只有确需连接本机服务时才声明 `localNetwork`。它只额外允许 `127.0.0.1`、`localhost`、`[::1]` 的 HTTP/WS，不得借此访问局域网地址；若还访问公网，必须另加 `network` 与最小 `allowedHosts`。
+- 插件 ID、供应商 ID、capability `moduleId` 与模型 `id` 必须以小写字母或数字起止，仅含 `[a-z0-9.-]`，禁止连续点号（`..`）与 Windows 保留设备名（`con`/`prn`/`aux`/`nul`/`com1..9`/`lpt1..9`）。
+- 公网网络仅能访问 `runtime.network.allowedHosts` 中声明的 HTTPS/WSS 主机；跳转目标也必须在白名单内，禁止在 `allowedHosts` 中填入 `localhost`、`*.localhost` 或私网/回环/链路本地 IP。
+- 只有确需连接本机服务时才声明 `localNetwork`。它只额外允许 `127.0.0.1`、`localhost`、`[::1]` 的 HTTP/WS（且禁止访问应用保留端口 `5155`、`5156`），不得借此访问局域网地址；若还访问公网，必须另加 `network` 与最小 `allowedHosts`。
 - Cookie 与登录会话由宿主独立 WebView 和系统凭据库管理，插件只能接收本次调用允许的会话数据。
 - `browserSession.capturedUrlCookie` 适用于页面把 `{ issuedAt, url }` 以 Base64URL JSON 写入 Cookie 的短时凭据场景；完整字段、校验规则和示例见 [插件接口规范](references/plugin-api.md)。
 - 只声明实际需要的权限、模型、操作和登录 URL；日志必须脱敏，不记录凭据、音频或用户文本。

@@ -63,6 +63,16 @@ export interface SiteMessages {
   onlineDemo: {
     providers: readonly { id: string; name: string }[];
     customNote: string;
+    skillCta: string;
+    skillModal: {
+      title: string;
+      summary: string;
+      downloadBtn: string;
+      specLink: string;
+      agentTipTitle: string;
+      agentTipBody: string;
+      closeLabel: string;
+    };
   };
   featureDemos: {
     keyLabel: string;
@@ -121,7 +131,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "同样支持主流在线模型",
-        subtitle: "按需接入云端语音与大模型服务，自带密钥直连，支持插件自由扩展",
+        subtitle: "按需接入主流云端语音与大模型，兼容自定义接口，还可通过插件自由扩展",
       },
       {
         title: "晃动鼠标，呼出悬浮球",
@@ -195,7 +205,17 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { id: "groq", name: "Groq" },
         { id: "minimax", name: "MiniMax" },
       ],
-      customNote: "支持 OpenAI 兼容接口与 .sayit 插件扩展",
+      customNote: "兼容 OpenAI 接口，支持通过 .sayit 插件自由扩展",
+      skillCta: "获取插件开发 Skill",
+      skillModal: {
+        title: "插件开发 Skill",
+        summary: "包含 API v5 接口规范、连接器模板与一键校验签名脚本，轻松适配任意在线服务",
+        downloadBtn: "下载 Skill 包",
+        specLink: "接口规范",
+        agentTipTitle: "怎么用",
+        agentTipBody: "下载后直接发给你的 AI Agent（Antigravity / Codex / Claude Code 等），让它帮你安装并适配想用的服务",
+        closeLabel: "关闭弹窗",
+      },
     },
     featureDemos: {
       keyLabel: "CapsLock",
@@ -262,7 +282,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "Works with Cloud Models Too",
-        subtitle: "Bring your own API key for cloud speech and LLMs, or extend via plugins",
+        subtitle: "Connect leading cloud speech and LLM services, custom endpoints, or plugins",
       },
       {
         title: "Shake Mouse for Floating Orb",
@@ -336,7 +356,17 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { id: "groq", name: "Groq" },
         { id: "minimax", name: "MiniMax" },
       ],
-      customNote: "Supports OpenAI-compatible endpoints & .sayit plugins",
+      customNote: "Supports OpenAI-compatible endpoints and .sayit plugins",
+      skillCta: "Get Plugin Skill",
+      skillModal: {
+        title: "Plugin Builder Skill",
+        summary: "Includes API v5 specs, starter templates, and automated validation & signing scripts",
+        downloadBtn: "Download Skill ZIP",
+        specLink: "API Spec",
+        agentTipTitle: "How to use",
+        agentTipBody: "Send the downloaded ZIP directly to your AI Agent (Antigravity / Codex / Claude Code) and ask it to install and adapt any service for you",
+        closeLabel: "Close dialog",
+      },
     },
     featureDemos: {
       keyLabel: "CapsLock",
