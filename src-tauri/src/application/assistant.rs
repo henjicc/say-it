@@ -1232,7 +1232,12 @@ async fn capture_selection_for_target(
         .unwrap_or_else(|| "unavailable".into());
     #[cfg(target_os = "macos")]
     if text.is_empty() && !secure && clipboard_fallback {
-        if let Ok(value) = crate::macos_native::copy_selection_text(target.process_id) {
+        let pid = target.process_id;
+        // 模拟 Cmd+C 复制选区会排队等剪贴板还原并同步等待目标写入，放进阻塞池避免占住异步工作线程。
+        if let Ok(Ok(value)) =
+            tauri::async_runtime::spawn_blocking(move || crate::macos_native::copy_selection_text(pid))
+                .await
+        {
             let (value, was_truncated) = crate::active_app_context::truncate_selection_text(&value);
             truncated |= was_truncated;
             text = if value.trim().is_empty() {
