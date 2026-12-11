@@ -239,6 +239,7 @@ pub(crate) struct Host<M: OverlayModel<CtText>> {
     pub hit: Arc<Mutex<<M::Pointer as PointerModel>::Hit>>,
     pub slot: Arc<CommitSlot>,
     clock: FrameClock,
+    cursor_poll_at: Option<Instant>,
     dpi: u32,
     mask: MaskCache,
     canvas: Option<ReusableCgCanvas>,
@@ -261,6 +262,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             model,
             slot: Arc::new(CommitSlot::new(id, placement)),
             clock: FrameClock::new(),
+            cursor_poll_at: None,
             dpi: dpi.clamp(24, 768),
             mask: MaskCache::default(),
             canvas: None,
@@ -354,6 +356,13 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             .then(|| self.model.next_wakeup(cx.now))
             .flatten();
         self.clock.sync_wakeup(wakeup);
+        if self.model.wants_cursor_poll() {
+            if self.cursor_poll_at.is_none() {
+                self.cursor_poll_at = Some(cx.now + sayit_overlay_core::window::CURSOR_POLL_INTERVAL);
+            }
+        } else {
+            self.cursor_poll_at = None;
+        }
     }
     fn redraw(&mut self, cx: &RenderCx) {
         let fallback = self.slot.snapshot().screen;
@@ -480,16 +489,30 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
         self
     }
     fn deadline(&self) -> Option<Instant> {
-        self.clock.next_deadline()
+        match (self.clock.next_deadline(), self.cursor_poll_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn frame(&mut self, cx: &RenderCx) {
-        self.clock.clear_wakeup();
-        let dt = self.clock.delta(cx.now);
-        let ops = self.model.on_frame(
-            dt,
-            &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
-        );
-        self.execute(ops, cx);
+        let model_cx = cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen);
+        if self.cursor_poll_at.is_some_and(|at| at <= cx.now) {
+            self.cursor_poll_at = None;
+            if let Some(screen) = crate::screens::cursor_px() {
+                let ops = self.model.on_cursor_poll(screen, &model_cx);
+                self.execute(ops, cx);
+            } else if self.model.wants_cursor_poll() {
+                self.cursor_poll_at =
+                    Some(cx.now + sayit_overlay_core::window::CURSOR_POLL_INTERVAL);
+            }
+        }
+        let clock_due = self.clock.next_deadline().is_some_and(|d| d <= cx.now);
+        if clock_due {
+            self.clock.clear_wakeup();
+            let dt = self.clock.delta(cx.now);
+            let ops = self.model.on_frame(dt, &model_cx);
+            self.execute(ops, cx);
+        }
     }
     fn redraw(&mut self, cx: &RenderCx) {
         self.surface_dirty = true;

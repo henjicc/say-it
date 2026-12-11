@@ -160,7 +160,7 @@ export function SubtitleStylePanel() {
           label="鼠标穿透"
           hint={outputToObs
             ? "当前输出到 OBS，桌面字幕窗口未显示。"
-            : "开启后鼠标点击直接穿过桌面字幕，不遮挡下方窗口操作；需拖动或关闭时可在此取消或按快捷键。"}
+            : "开启后点击字幕正文直接穿透到下方窗口；鼠标移入字幕时右上角按钮仍可悬停点击。"}
         >
           <Switch
             checked={prefs.clickThrough}

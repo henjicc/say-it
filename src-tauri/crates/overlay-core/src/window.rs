@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// 帧定时器启动后第一帧的 dt（现状 FRAME_MS/1000）。
 pub const FIRST_FRAME_DT: f32 = 0.016;
+/// 穿透态下低频轮询全局指针的周期（25Hz），用于悬停浮现并临时接管右上角控制按钮点击。
+pub const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 /// 本帧上屏参数：bounds（DesktopPx）已含入场/退场位移；alpha 为整窗不透明度，未量化。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -281,6 +283,14 @@ pub trait OverlayModel<T: TextEngine> {
     /// 返回唤醒截止时间；宿主在该时刻前不启动高频帧时钟。
     fn next_wakeup(&self, _now: Instant) -> Option<Instant> {
         None
+    }
+    /// 是否需要在点击穿透态周期读取全局指针位置（如字幕条穿透正文的同时保留右上角控制按钮）。
+    fn wants_cursor_poll(&self) -> bool {
+        false
+    }
+    /// 宿主在 `wants_cursor_poll()` 为真时周期投递全局指针坐标（DesktopPx）。
+    fn on_cursor_poll(&mut self, _screen: (i32, i32), _cx: &Cx<'_, T>) -> Ops<Self::Action> {
+        Vec::new()
     }
     /// 可见时返回本帧上屏参数；允许更新只在上屏时生效的状态（悬浮球样式过渡目标、字幕布局）。
     fn prepare_frame(&mut self, cx: &Cx<'_, T>) -> Option<FrameSpec>;

@@ -212,6 +212,18 @@ impl<L: Clone> SubtitleView<L> {
         Some(rects)
     }
 
+    /// 穿透态下临时取消鼠标穿透的右上角 3 按钮外接区域（含 4 DIP 缓冲，避免按钮间隙闪烁）。
+    fn controls_hit_rect(&self) -> Option<Rect> {
+        let rects = self.control_rects()?;
+        let pad = 4.0;
+        Some(Rect::new(
+            rects[0].left - pad,
+            rects[0].top - pad,
+            rects[CONTROL_COUNT - 1].right + pad,
+            rects[0].bottom + pad,
+        ))
+    }
+
     fn animate_controls(&mut self, target: f32, now: Instant) {
         if (self.controls_alpha - target).abs() < 0.001 && self.controls_anim.is_none() {
             return;
@@ -609,7 +621,11 @@ pub struct Subtitle<L> {
     view: SubtitleView<L>,
     bounds: PxRect,
     placed: bool,
+    /// 用户主动拖动过位置；只要配置中的位置/偏移未变且未点击「重置」，后续样式或穿透切换都保持当前位置。
+    user_moved: bool,
     visible: bool,
+    /// 窗口当前是否处于可交互态（false = 点击穿透）。
+    interactive: bool,
     transition: Transition,
     drag_epoch: u64,
 }
@@ -637,7 +653,9 @@ impl<L: Clone> Subtitle<L> {
             },
             bounds: PxRect::default(),
             placed: false,
+            user_moved: false,
             visible: false,
+            interactive: true,
             transition: Transition::new(false),
             drag_epoch: 0,
         }
@@ -680,6 +698,7 @@ impl<L: Clone> Subtitle<L> {
             block: self.view.original_block_rect(),
             buttons: self.view.control_rects(),
             locked: self.view.locked,
+            click_through: self.view.config.click_through,
             hovering_block: self.view.hovering_block,
             hover_button: self.view.hover_button.map(SubtitleButton::from_index),
             drag_epoch: self.drag_epoch,
@@ -715,7 +734,9 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 }
                 let mut ops = Vec::with_capacity(2);
                 if click_through_changed {
-                    ops.push(WindowOp::SetInteractive(!self.view.config.click_through));
+                    let want = !self.view.config.click_through;
+                    self.interactive = want;
+                    ops.push(WindowOp::SetInteractive(want));
                 }
                 ops.push(WindowOp::Redraw);
                 ops
@@ -727,6 +748,9 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 offset_y,
             } => {
                 let width_changed = self.view.layout_w != width;
+                let size_changed = width_changed || self.view.layout_h != height;
+                let placement_changed =
+                    self.view.anchor != anchor || (self.view.offset_y - offset_y).abs() > 0.5;
                 self.view.layout_w = width;
                 self.view.layout_h = height;
                 self.view.anchor = anchor;
@@ -734,7 +758,30 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 if width_changed {
                     self.view.reflow_tracks(cx.text, cx.now);
                 }
-                self.apply_configured_placement(cx.area)
+                if self.user_moved && self.placed && !placement_changed {
+                    if size_changed {
+                        let scale = if self.view.dpi == 0 {
+                            1.0
+                        } else {
+                            self.view.dpi as f32 / 96.0
+                        };
+                        let next_w = (self.view.layout_w * scale).round() as i32;
+                        let next_h = (self.view.layout_h * scale).round() as i32;
+                        let next_x = self.bounds.x + (self.bounds.width - next_w) / 2;
+                        let next_y = if self.view.anchor == "top" {
+                            self.bounds.y
+                        } else {
+                            self.bounds.y + (self.bounds.height - next_h)
+                        };
+                        self.bounds = PxRect::new(next_x, next_y, next_w, next_h);
+                        vec![WindowOp::SetBounds(self.bounds), WindowOp::Redraw]
+                    } else {
+                        vec![WindowOp::Redraw]
+                    }
+                } else {
+                    self.user_moved = false;
+                    self.apply_configured_placement(cx.area)
+                }
             }
             Command::SetText { text, fade } => {
                 self.view.set_track_text(0, &text, fade, cx.text, cx.now);
@@ -747,8 +794,10 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
             Command::Show => {
                 self.visible = true;
                 self.transition.show();
+                let want = !self.view.config.click_through;
+                self.interactive = want;
                 vec![
-                    WindowOp::SetInteractive(!self.view.config.click_through),
+                    WindowOp::SetInteractive(want),
                     WindowOp::Redraw,
                     WindowOp::RaiseTopmost,
                 ]
@@ -766,7 +815,7 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
     fn input(&mut self, input: SubtitleInput, cx: &Cx<'_, T>) -> Ops<SubtitleAction> {
         match input {
             SubtitleInput::Hover { over_block, button } => {
-                if over_block != self.view.hovering_block {
+                if !self.view.config.click_through && over_block != self.view.hovering_block {
                     self.view.hovering_block = over_block;
                     let target = if over_block && self.view.tracks[0].has_text() {
                         1.0
@@ -778,9 +827,11 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 self.view.hover_button = button.map(SubtitleButton::index);
             }
             SubtitleInput::Leave => {
-                self.view.hovering_block = false;
                 self.view.hover_button = None;
-                self.view.animate_controls(0.0, cx.now);
+                if !self.view.config.click_through {
+                    self.view.hovering_block = false;
+                    self.view.animate_controls(0.0, cx.now);
+                }
             }
             SubtitleInput::Button(SubtitleButton::Lock) => self.view.locked = !self.view.locked,
             SubtitleInput::Button(SubtitleButton::Reset) => {
@@ -789,6 +840,7 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 self.view.layout_h = config.window_height as f32;
                 self.view.anchor = config.anchor.clone();
                 self.view.offset_y = config.offset_y as f32;
+                self.user_moved = false;
                 // 重置仅恢复窗口几何，保留轨道缓存与位移目标。
                 return self.apply_configured_placement(cx.area);
             }
@@ -807,6 +859,7 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
             WindowEvent::SystemDragEnded { bounds } => {
                 self.bounds.x = bounds.x;
                 self.bounds.y = bounds.y;
+                self.user_moved = true;
                 self.drag_epoch = self.drag_epoch.wrapping_add(1);
             }
             WindowEvent::DpiChanged { dpi, suggested } if dpi != 0 && dpi != self.view.dpi => {
@@ -843,6 +896,50 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 || self.view.tracks[0].animating()
                 || self.view.tracks[1].animating()
                 || self.view.controls_anim.is_some())
+    }
+    fn wants_cursor_poll(&self) -> bool {
+        self.visible && self.view.config.click_through
+    }
+    fn on_cursor_poll(&mut self, screen: (i32, i32), cx: &Cx<'_, T>) -> Ops<SubtitleAction> {
+        if !self.visible || !self.view.config.click_through {
+            return Vec::new();
+        }
+        let local = (screen.0 - self.bounds.x, screen.1 - self.bounds.y);
+        let point = crate::ui::gesture::client_to_dip(local, self.view.dpi);
+        let has_text = self.view.tracks[0].has_text();
+        let over_block = has_text && self.view.original_block_rect().contains(point);
+        let over_controls = self
+            .view
+            .controls_hit_rect()
+            .is_some_and(|rect| rect.contains(point));
+        let hover_button = if over_controls {
+            self.view
+                .control_rects()
+                .and_then(|rects| rects.iter().position(|rect| rect.contains(point)))
+        } else {
+            None
+        };
+
+        let mut ops = Vec::with_capacity(2);
+        let mut visual_changed = false;
+        if over_block != self.view.hovering_block {
+            self.view.hovering_block = over_block;
+            self.view
+                .animate_controls(if over_block { 1.0 } else { 0.0 }, cx.now);
+            visual_changed = true;
+        }
+        if hover_button != self.view.hover_button {
+            self.view.hover_button = hover_button;
+            visual_changed = true;
+        }
+        if over_controls != self.interactive {
+            self.interactive = over_controls;
+            ops.push(WindowOp::SetInteractive(over_controls));
+        }
+        if visual_changed {
+            ops.push(WindowOp::Redraw);
+        }
+        ops
     }
     fn is_static_transition(&self) -> bool {
         self.transition.is_animating()
@@ -1259,5 +1356,112 @@ mod tests {
             model.apply(Command::SetConfig(Box::new(cfg)), &hovered),
             [WindowOp::SetInteractive(true), WindowOp::Redraw]
         );
+    }
+
+    #[test]
+    fn dragged_position_survives_layout_updates_until_reset_or_anchor_change() {
+        let text = FakeText;
+        let now = Instant::now();
+        let cx = cx(now, &text);
+        let mut model = Model::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::SetLayout {
+                width: 880.0,
+                height: 134.0,
+                anchor: "bottom".into(),
+                offset_y: 36.0,
+            },
+            &cx,
+        );
+        let dragged = PxRect::new(-1100, 420, 880, 134);
+        model.window_event(WindowEvent::SystemDragEnded { bounds: dragged }, &cx);
+        assert_eq!(model.bounds, dragged);
+
+        // 切换穿透或样式后，SetLayout 带着相同的 anchor/offset_y 到来，必须保持用户拖到的位置。
+        let ops = model.apply(
+            Command::SetLayout {
+                width: 880.0,
+                height: 134.0,
+                anchor: "bottom".into(),
+                offset_y: 36.0,
+            },
+            &cx,
+        );
+        assert_eq!(ops, [WindowOp::Redraw]);
+        assert_eq!(model.bounds, dragged);
+
+        // 点击「重置」或显式修改位置偏移后，恢复配置位。
+        let reset_ops = model.input(SubtitleInput::Button(SubtitleButton::Reset), &cx);
+        assert_eq!(
+            reset_ops,
+            [
+                WindowOp::SetBounds(PxRect::new(-1400, 910, 880, 134)),
+                WindowOp::Redraw,
+            ]
+        );
+    }
+
+    #[test]
+    fn click_through_keeps_body_passthrough_and_enables_top_right_controls_on_hover() {
+        let text = FakeText;
+        let now = Instant::now();
+        let cx = cx(now, &text);
+        let mut model = Model::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::SetLayout {
+                width: 880.0,
+                height: 134.0,
+                anchor: "bottom".into(),
+                offset_y: 36.0,
+            },
+            &cx,
+        );
+        set_text(&mut model, "穿透测试字幕", false, &cx);
+        let cfg = SubtitleConfig {
+            click_through: true,
+            ..SubtitleConfig::default()
+        };
+        model.apply(Command::SetConfig(Box::new(cfg)), &cx);
+        model.apply(Command::Show, &cx);
+        assert!(<Model as OverlayModel<FakeText>>::wants_cursor_poll(&model));
+
+        // 鼠标落在字幕正文区域：右上角按钮开始淡入，但窗口仍保持穿透（不发 SetInteractive(true)）。
+        let block = model.view.original_block_rect();
+        let body_screen = (
+            model.bounds.x + (block.left + 80.0) as i32,
+            model.bounds.y + (block.top + 40.0) as i32,
+        );
+        let body_ops = model.on_cursor_poll(body_screen, &cx);
+        assert_eq!(body_ops, [WindowOp::Redraw]);
+        assert!(model.view.hovering_block);
+        assert!(!model.interactive);
+
+        // 鼠标移到右上角关闭按钮：临时切为可交互并高亮按钮，可正常点击触发关闭。
+        let close_rect = model.view.control_rects().unwrap()[2];
+        let close_screen = (
+            model.bounds.x + ((close_rect.left + close_rect.right) / 2.0) as i32,
+            model.bounds.y + ((close_rect.top + close_rect.bottom) / 2.0) as i32,
+        );
+        let ctrl_ops = model.on_cursor_poll(close_screen, &cx);
+        assert_eq!(ctrl_ops, [WindowOp::SetInteractive(true), WindowOp::Redraw]);
+        assert_eq!(model.view.hover_button, Some(2));
+        assert_eq!(
+            model.input(SubtitleInput::Button(SubtitleButton::Close), &cx),
+            [WindowOp::Action(SubtitleAction::Close)]
+        );
+
+        // 鼠标移回正文区：立即恢复点击穿透，但右上角按钮不闪烁隐藏。
+        let back_ops = model.on_cursor_poll(body_screen, &cx);
+        assert_eq!(
+            back_ops,
+            [WindowOp::SetInteractive(false), WindowOp::Redraw]
+        );
+        assert!(model.view.hovering_block);
+        assert!(!model.interactive);
+
+        // 鼠标离开字幕块：按钮淡出。
+        let outside_ops = model.on_cursor_poll((model.bounds.x - 50, model.bounds.y - 50), &cx);
+        assert_eq!(outside_ops, [WindowOp::Redraw]);
+        assert!(!model.view.hovering_block);
     }
 }

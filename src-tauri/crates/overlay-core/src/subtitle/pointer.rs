@@ -40,6 +40,7 @@ pub struct SubtitleHit {
     pub block: Rect,
     pub buttons: Option<[Rect; 3]>,
     pub locked: bool,
+    pub click_through: bool,
     pub hovering_block: bool,
     pub hover_button: Option<SubtitleButton>,
     /// 宿主结束系统拖拽后递增，指针层据此清除拖拽会话；捕获丢失不改变它。
@@ -123,7 +124,10 @@ impl PointerModel for SubtitlePointer {
                 self.press = Some(Press {
                     screen,
                     on_button,
-                    draggable: hit.block.contains(point) && on_button.is_none() && !hit.locked,
+                    draggable: hit.block.contains(point)
+                        && on_button.is_none()
+                        && !hit.locked
+                        && !hit.click_through,
                 });
                 self.dragging = false;
             }
@@ -148,7 +152,13 @@ impl PointerModel for SubtitlePointer {
         steps
     }
     fn cursor(&self, hit: &SubtitleHit) -> CursorShape {
-        if (self.dragging && self.drag_epoch == hit.drag_epoch)
+        if hit.click_through {
+            if hit.hover_button.is_some() {
+                CursorShape::Hand
+            } else {
+                CursorShape::Arrow
+            }
+        } else if (self.dragging && self.drag_epoch == hit.drag_epoch)
             || (hit.hovering_block && hit.hover_button.is_none() && !hit.locked)
         {
             CursorShape::Move
@@ -170,6 +180,7 @@ mod tests {
                 Rect::new(50.0, 10.0, 60.0, 20.0),
             ]),
             locked: false,
+            click_through: false,
             hovering_block: true,
             hover_button: None,
             drag_epoch: 0,

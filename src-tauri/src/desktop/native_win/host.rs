@@ -72,7 +72,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub(crate) const FRAME_TIMER: usize = 1;
 const IDLE_TRIM_TIMER: usize = 2;
 const WAKEUP_TIMER: usize = 3;
+const CURSOR_POLL_TIMER: usize = 4;
 const IDLE_TRIM_MS: u32 = 5_000;
+const CURSOR_POLL_MS: u32 = CURSOR_POLL_INTERVAL.as_millis() as u32;
 /// 高精度节拍周期上下限：60Hz 保底（16.67ms），高刷屏上限 120Hz（8.33ms），兼顾顺滑度与低 CPU 占用。
 const MAX_FRAME_PERIOD: Duration = Duration::from_nanos(16_666_667);
 const MIN_FRAME_PERIOD: Duration = Duration::from_nanos(8_333_333);
@@ -103,6 +105,7 @@ struct Host<W: OverlaySpec> {
     last_present_us: u64,
     clock: FrameClock,
     pacer: Option<PacerHandle>,
+    cursor_polling: bool,
 }
 
 impl<W: OverlaySpec> Host<W> {
@@ -836,7 +839,7 @@ fn window_event<W: OverlaySpec>(hwnd: HWND, event: WindowEvent, now: Instant) {
     update::<W>(hwnd, now, |model, cx| model.window_event(event, cx));
 }
 fn sync_timer<W: OverlaySpec>(hwnd: HWND, now: Instant) {
-    let (transition, wakeup_change) = with_state::<W, _>(hwnd, |state| {
+    let (transition, wakeup_change, cursor_poll_change) = with_state::<W, _>(hwnd, |state| {
         let want_frames = state.model.wants_frames(now);
         let transition = state.clock.sync(want_frames);
         if let Some(active) = transition {
@@ -851,14 +854,19 @@ fn sync_timer<W: OverlaySpec>(hwnd: HWND, now: Instant) {
             .then(|| state.model.next_wakeup(now))
             .flatten();
         let wakeup_change = state.clock.sync_wakeup(wakeup);
-        (transition, wakeup_change)
+        let want_cursor_poll = state.model.wants_cursor_poll();
+        let cursor_poll_change = (want_cursor_poll != state.cursor_polling).then(|| {
+            state.cursor_polling = want_cursor_poll;
+            want_cursor_poll
+        });
+        (transition, wakeup_change, cursor_poll_change)
     })
-    .unwrap_or((None, None));
+    .unwrap_or((None, None, None));
+    #[cfg(test)]
+    let offscreen = super::test_seams::offscreen();
+    #[cfg(not(test))]
+    let offscreen = false;
     if let Some(next_wakeup) = wakeup_change {
-        #[cfg(test)]
-        let offscreen = super::test_seams::offscreen();
-        #[cfg(not(test))]
-        let offscreen = false;
         if !offscreen {
             unsafe {
                 match next_wakeup {
@@ -872,6 +880,17 @@ fn sync_timer<W: OverlaySpec>(hwnd: HWND, now: Instant) {
                     None => {
                         let _ = KillTimer(hwnd, WAKEUP_TIMER);
                     }
+                }
+            }
+        }
+    }
+    if let Some(enable) = cursor_poll_change {
+        if !offscreen {
+            unsafe {
+                if enable {
+                    let _ = SetTimer(hwnd, CURSOR_POLL_TIMER, CURSOR_POLL_MS, None);
+                } else {
+                    let _ = KillTimer(hwnd, CURSOR_POLL_TIMER);
                 }
             }
         }
@@ -1332,6 +1351,12 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
                 model.on_frame(FIRST_FRAME_DT, cx)
             });
         }
+        WM_TIMER if wparam.0 == CURSOR_POLL_TIMER => {
+            let cursor = cursor_position();
+            update_inner::<W>(hwnd, now, false, false, |model, cx| {
+                model.on_cursor_poll(cursor, cx)
+            });
+        }
         WM_MOUSEACTIVATE if !W::FOCUSABLE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => pointer_event::<W>(
             hwnd,
@@ -1589,6 +1614,7 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
                 last_present_us: 0,
                 clock: FrameClock::new(),
                 pacer: None,
+                cursor_polling: false,
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             Some(hwnd).ok_or_else(|| "创建窗口失败".to_string())
