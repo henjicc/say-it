@@ -275,8 +275,8 @@ export default function App() {
                       </HeadingTag>
 
                       <p
-                        className="mt-4 max-w-[700px] text-base leading-relaxed sm:text-xl"
-                        style={{ color: "var(--si-fg-muted)" }}
+                        className="mt-4 max-w-[900px] text-base leading-relaxed sm:text-xl"
+                        style={{ color: "var(--si-fg-muted)", textWrap: "balance" }}
                       >
                         {slide.subtitle}
                       </p>

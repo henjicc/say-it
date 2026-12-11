@@ -27,23 +27,26 @@ export function DownloadScene({
       key: "mac-arm",
       icon: <AppleIcon className="h-6 w-6" />,
       name: demo.macArmName,
-      meta: demo.macArmMeta,
+      meta: `${demo.macArmMeta} · v${release.version}`,
       asset: release.macArm,
       primary: platform === "mac",
     },
   ];
 
   return (
-    <div className="mx-auto flex w-full max-w-[680px] flex-col items-center text-center">
-      <div className="scene-copy flex flex-col items-center">
+    <div className="mx-auto flex w-full max-w-[920px] flex-col items-center text-center">
+      <div className="scene-copy flex w-full flex-col items-center">
         <AppMark size="lg" />
         <h2
-          className="mt-6 text-[clamp(2.25rem,4.5vw,3.5rem)] font-semibold tracking-tight"
+          className="mt-6 text-[clamp(2.25rem,4.5vw,3.5rem)] font-semibold tracking-tight sm:whitespace-nowrap"
           style={{ color: "var(--si-fg)", lineHeight: 1.08 }}
         >
           {slide.title}
         </h2>
-        <p className="mt-4 max-w-lg text-base sm:text-xl" style={{ color: "var(--si-fg-muted)" }}>
+        <p
+          className="mt-4 max-w-[900px] text-base sm:text-xl"
+          style={{ color: "var(--si-fg-muted)", textWrap: "balance" }}
+        >
           {slide.subtitle}
         </p>
       </div>

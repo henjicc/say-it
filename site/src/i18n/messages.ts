@@ -128,7 +128,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "打开，就能说",
-        subtitle: "免费开源，支持 Windows 与 Apple Silicon Mac，内置自动更新",
+        subtitle: "免费开源，支持 Windows 与 Apple 芯片 Mac，内置自动更新",
       },
     ],
     heroDemo: {
@@ -211,9 +211,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     },
     downloadDemo: {
       winName: "Windows",
-      winMeta: "x64 安装包",
+      winMeta: "Windows 10 / 11",
       macArmName: "macOS",
-      macArmMeta: "Apple Silicon · arm64",
+      macArmMeta: "Apple 芯片",
       mirrorBtn: "高速下载",
       githubLink: "GitHub 备用",
     },
@@ -258,7 +258,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "Open and speak",
-        subtitle: "Free and open source for Windows and Apple Silicon Mac with auto-updates",
+        subtitle: "Free and open source for Windows and Apple Silicon Mac",
       },
     ],
     heroDemo: {
@@ -341,9 +341,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     },
     downloadDemo: {
       winName: "Windows",
-      winMeta: "x64 Installer",
+      winMeta: "Windows 10 / 11",
       macArmName: "macOS",
-      macArmMeta: "Apple Silicon · arm64",
+      macArmMeta: "Apple Silicon",
       mirrorBtn: "Download",
       githubLink: "GitHub Mirror",
     },
