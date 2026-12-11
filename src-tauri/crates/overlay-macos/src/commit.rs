@@ -256,7 +256,7 @@ impl MainHost {
         let mtm = MainThreadMarker::new().expect("main queue");
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        match op {
+        let cursor_op = match op {
             MainOp::Present(frame) => {
                 if !frame.alpha.is_finite() || !(24..=768).contains(&frame.dpi) {
                     CATransaction::commit();
@@ -332,6 +332,7 @@ impl MainHost {
                     .lock()
                     .expect("overlay mirror poisoned")
                     .visible = true;
+                CursorUpdate::SyncIfHovered
             }
             MainOp::Hide => {
                 self.panel.orderOut(None);
@@ -347,18 +348,28 @@ impl MainHost {
                     .lock()
                     .expect("overlay mirror poisoned")
                     .visible = false;
+                CursorUpdate::Restore
             }
             MainOp::RaiseTopmost => {
                 if self.panel.isVisible() {
                     self.panel.orderFrontRegardless();
                 }
+                CursorUpdate::SyncIfHovered
             }
-            MainOp::SetInteractive(value) => self.panel.setIgnoresMouseEvents(!value),
+            MainOp::SetInteractive(value) => {
+                self.panel.setIgnoresMouseEvents(!value);
+                if value {
+                    CursorUpdate::SyncIfHovered
+                } else {
+                    CursorUpdate::Restore
+                }
+            }
             MainOp::Focus => {
                 if self.slot.focusable && self.panel.isVisible() {
                     self.panel.makeKeyAndOrderFront(None);
                     self.panel.makeFirstResponder(Some(&self.view));
                 }
+                CursorUpdate::None
             }
             MainOp::SetBounds(bounds) => {
                 let mirror = self.slot.snapshot();
@@ -375,6 +386,7 @@ impl MainHost {
                         .expect("overlay mirror poisoned")
                         .bounds = bounds;
                 }
+                CursorUpdate::SyncIfHovered
             }
             MainOp::MoveTo { x, y } => {
                 let mirror = self.slot.snapshot();
@@ -390,10 +402,22 @@ impl MainHost {
                     mirror.bounds.x = x;
                     mirror.bounds.y = y;
                 }
+                CursorUpdate::SyncIfHovered
             }
-        }
+        };
         CATransaction::commit();
+        match cursor_op {
+            CursorUpdate::SyncIfHovered => self.view.sync_cursor_if_hovered(),
+            CursorUpdate::Restore => self.view.restore_cursor(),
+            CursorUpdate::None => {}
+        }
     }
+}
+
+enum CursorUpdate {
+    SyncIfHovered,
+    Restore,
+    None,
 }
 
 #[cfg(test)]

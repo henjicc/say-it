@@ -63,6 +63,8 @@ pub(crate) struct ViewIvars {
     dragging: Cell<bool>,
     /// 输入法组字中（setMarkedText 之后、上屏或取消之前）。
     marked: Cell<bool>,
+    /// 本视图最近一次应用到系统的光标形状；用于 60fps 刷新去重以及离开/隐藏时决定是否还原箭头。
+    applied_cursor: Cell<Option<CursorShape>>,
     slot: Arc<CommitSlot>,
 }
 
@@ -289,6 +291,7 @@ impl OverlayView {
             control_down: Cell::new(false),
             dragging: Cell::new(false),
             marked: Cell::new(false),
+            applied_cursor: Cell::new(None),
             slot,
         });
         let frame = screens::ns_rect(QRect {
@@ -328,32 +331,70 @@ impl OverlayView {
         Some(window.convertRectToScreen(in_window))
     }
     pub fn dispatch(&self, event: PointerEvent) {
+        let is_leave = matches!(event, PointerEvent::Leave);
         let cx = MainCx::new(self);
         if let Some(input) = self.ivars().input.borrow_mut().as_mut() {
             input.event(event, &cx);
         }
         cx.run();
-        self.update_cursor();
-    }
-    fn update_cursor(&self) {
-        let Some(window) = self.window() else { return };
-        if !window.isVisible() || window.ignoresMouseEvents() {
-            return;
+        if is_leave {
+            self.restore_cursor();
+        } else {
+            self.sync_cursor(true);
         }
-        let shape = self
-            .ivars()
-            .input
-            .borrow()
-            .as_ref()
-            .map(|input| input.cursor())
-            .unwrap_or(CursorShape::Arrow);
-        let cursor = match shape {
-            CursorShape::Arrow => NSCursor::arrowCursor(),
-            CursorShape::Hand => NSCursor::pointingHandCursor(),
-            CursorShape::Text => NSCursor::IBeamCursor(),
-            CursorShape::Move => NSCursor::openHandCursor(),
+    }
+    /// 状态、交互态或几何变化后调用：若指针正落在本窗口上则立即同步光标，否则按需还原。
+    pub fn sync_cursor_if_hovered(&self) {
+        self.sync_cursor(false);
+    }
+    /// 指针离开、窗口隐藏或切为穿透态时调用：仅当本视图先前改过非箭头光标才还原为箭头。
+    pub fn restore_cursor(&self) {
+        let (next, action) = next_cursor_action(
+            self.ivars().applied_cursor.get(),
+            false,
+            CursorShape::Arrow,
+            false,
+        );
+        self.ivars().applied_cursor.set(next);
+        if let CursorAction::Set(shape) = action {
+            apply_cursor(shape);
+        }
+    }
+    fn sync_cursor(&self, force: bool) {
+        let hovered = self.is_pointer_over_window();
+        let shape = if hovered {
+            self.ivars()
+                .input
+                .borrow()
+                .as_ref()
+                .map(|input| input.cursor())
+                .unwrap_or(CursorShape::Arrow)
+        } else {
+            CursorShape::Arrow
         };
-        cursor.set();
+        let (next, action) =
+            next_cursor_action(self.ivars().applied_cursor.get(), hovered, shape, force);
+        self.ivars().applied_cursor.set(next);
+        if let CursorAction::Set(shape) = action {
+            apply_cursor(shape);
+        }
+    }
+    fn is_pointer_over_window(&self) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        if !window.isVisible() || window.ignoresMouseEvents() {
+            return false;
+        }
+        let window_number = window.windowNumber();
+        if window_number <= 0 {
+            return false;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let location = NSEvent::mouseLocation();
+        NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(location, 0, mtm) == window_number
     }
     fn coordinates(&self, event: &NSEvent) -> Option<((i32, i32), (i32, i32))> {
         let window = self.window()?;
@@ -556,6 +597,42 @@ pub(crate) fn create(
     (panel, root, view)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorAction {
+    Set(CursorShape),
+    None,
+}
+
+fn next_cursor_action(
+    applied: Option<CursorShape>,
+    hovered: bool,
+    shape: CursorShape,
+    force: bool,
+) -> (Option<CursorShape>, CursorAction) {
+    if hovered {
+        let action = if force || applied != Some(shape) {
+            CursorAction::Set(shape)
+        } else {
+            CursorAction::None
+        };
+        (Some(shape), action)
+    } else if applied.is_some_and(|prev| prev != CursorShape::Arrow) {
+        (None, CursorAction::Set(CursorShape::Arrow))
+    } else {
+        (None, CursorAction::None)
+    }
+}
+
+fn apply_cursor(shape: CursorShape) {
+    let cursor = match shape {
+        CursorShape::Arrow => NSCursor::arrowCursor(),
+        CursorShape::Hand => NSCursor::pointingHandCursor(),
+        CursorShape::Text => NSCursor::IBeamCursor(),
+        CursorShape::Move => NSCursor::openHandCursor(),
+    };
+    cursor.set();
+}
+
 /// 输入法传来的是 NSString 或 NSAttributedString。
 fn plain_text(string: &AnyObject) -> String {
     if let Some(attributed) = string.downcast_ref::<NSAttributedString>() {
@@ -595,5 +672,42 @@ mod tests {
     fn overlay_classes_register_with_valid_appkit_signatures() {
         let _ = OverlayPanel::class();
         let _ = OverlayView::class();
+    }
+
+    #[test]
+    fn cursor_sync_applies_on_change_dedupes_frames_and_restores_on_leave() {
+        // 一步显现或移入悬浮球时立刻切手形；60fps 同态刷新不重复设置。
+        assert_eq!(
+            next_cursor_action(None, true, CursorShape::Hand, false),
+            (Some(CursorShape::Hand), CursorAction::Set(CursorShape::Hand))
+        );
+        assert_eq!(
+            next_cursor_action(Some(CursorShape::Hand), true, CursorShape::Hand, false),
+            (Some(CursorShape::Hand), CursorAction::None)
+        );
+        // 指针事件显式刷新时仍重设，防止外部改动后卡死。
+        assert_eq!(
+            next_cursor_action(Some(CursorShape::Hand), true, CursorShape::Hand, true),
+            (Some(CursorShape::Hand), CursorAction::Set(CursorShape::Hand))
+        );
+        // 状态切回箭头（如胶囊点击切入处理中）即使鼠标不动也立刻还原。
+        assert_eq!(
+            next_cursor_action(Some(CursorShape::Hand), true, CursorShape::Arrow, false),
+            (Some(CursorShape::Arrow), CursorAction::Set(CursorShape::Arrow))
+        );
+        // 离开悬浮球/隐藏/切穿透时，不再使用模型的 Hand，而是还原箭头。
+        assert_eq!(
+            next_cursor_action(Some(CursorShape::Hand), false, CursorShape::Hand, false),
+            (None, CursorAction::Set(CursorShape::Arrow))
+        );
+        // 未应用自定义光标时离开或未悬停不干扰下方应用光标。
+        assert_eq!(
+            next_cursor_action(Some(CursorShape::Arrow), false, CursorShape::Arrow, false),
+            (None, CursorAction::None)
+        );
+        assert_eq!(
+            next_cursor_action(None, false, CursorShape::Hand, false),
+            (None, CursorAction::None)
+        );
     }
 }

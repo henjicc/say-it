@@ -338,7 +338,11 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
         );
         self.execute(ops, cx);
     }
+    fn sync_hit(&self) {
+        *self.hit.lock().expect("overlay hit poisoned") = self.model.hit();
+    }
     fn execute(&mut self, ops: Ops<M::Action>, cx: &RenderCx) {
+        self.sync_hit();
         for op in ops {
             match op {
                 WindowOp::Redraw => self.redraw(cx),
@@ -361,7 +365,6 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
                 }
             }
         }
-        *self.hit.lock().expect("overlay hit poisoned") = self.model.hit();
         let want_frames = self.model.wants_frames(cx.now);
         self.clock.sync(want_frames);
         let wakeup = (!want_frames)
@@ -398,6 +401,9 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             eprintln!("overlay: invalid frame geometry");
             return;
         };
+        // prepare_frame 可能刷新布局命中区；须在主线程收到 Present 前写入，
+        // 避免主线程提交帧后同步光标时读到上一帧的旧命中快照。
+        self.sync_hit();
         let alpha = if spec.alpha.is_finite() {
             spec.alpha.clamp(0.0, 1.0)
         } else {
@@ -604,6 +610,7 @@ mod tests {
             self.hit > 0
         }
         fn prepare_frame(&mut self, _: &Cx<'_, CtText>) -> Option<FrameSpec> {
+            self.hit += 10;
             self.trace.borrow_mut().push("prepare");
             Some(FrameSpec {
                 bounds: PxRect::new(100, 200, 100, 100),
@@ -657,7 +664,8 @@ mod tests {
             &*trace.borrow(),
             &["apply", "prepare", "draw", "prepare", "draw"]
         );
-        assert_eq!(*host.hit.lock().unwrap(), 1);
+        // apply(+1) 与两次 prepare_frame(+10 each) 的最新命中值须在 Present 入队前同步完成。
+        assert_eq!(*host.hit.lock().unwrap(), 21);
         assert!(host.deadline().is_some());
         // 假 Presenter 只消费提交，测试线程从不创建 AppKit 窗口。
         let ops = host.slot.take_for_test();
