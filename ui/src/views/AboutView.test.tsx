@@ -40,14 +40,25 @@ describe("关于", () => {
     });
   });
 
-  it("展示 GPL-3.0 开源协议并可打开源码仓库", async () => {
+  it("标题感叹号展示为半角并可打开 GitHub 仓库与 GPL-3.0 协议", async () => {
     cmd.mockResolvedValue(undefined);
     render(<AboutDialog open onClose={() => {}} />);
-    const licenseBtn = screen.getByRole("button", { name: "GPL-3.0" });
-    fireEvent.click(licenseBtn);
+
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("说吧!"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "henjicc/say-it" }));
     await waitFor(() =>
       expect(cmd).toHaveBeenCalledWith("openExternalLink", {
         url: "https://github.com/henjicc/say-it",
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "GPL-3.0" }));
+    await waitFor(() =>
+      expect(cmd).toHaveBeenCalledWith("openExternalLink", {
+        url: "https://github.com/henjicc/say-it/blob/main/LICENSE",
       }),
     );
   });

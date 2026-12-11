@@ -14,7 +14,11 @@ import appIcon from "../../../src-tauri/icons/source/icon.svg";
 
 const AUTHOR_NAME = "痕继痕迹";
 const AUTHOR_HOME = "https://space.bilibili.com/39337803";
+const REPO_NAME = "henjicc/say-it";
 const REPO_HOME = "https://github.com/henjicc/say-it";
+const LICENSE_URL = `${REPO_HOME}/blob/main/LICENSE`;
+const LINK_BUTTON_CLASS =
+  "-mr-2 rounded-[var(--radius-sm)] px-2 py-1 text-[13px] text-[var(--color-accent-text)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]";
 /** 连点图标这么多次打开开发者模式；从第 3 次起提示还差几次。 */
 const DEVELOPER_TAPS = 7;
 const DEVELOPER_HINT_FROM = 3;
@@ -28,7 +32,7 @@ export function AboutDialog({
   open: boolean;
   onClose: () => void;
 }) {
-  const [appName, setAppName] = useState("说吧！");
+  const [appName, setAppName] = useState("说吧!");
   const [appVersion, setAppVersion] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -91,6 +95,7 @@ export function AboutDialog({
     });
   };
 
+  const displayName = appName.replace(/！/g, "!");
   const prerelease = appVersion.includes("-");
 
   return (
@@ -112,13 +117,13 @@ export function AboutDialog({
           ref={iconRef}
           type="button"
           onClick={tapIcon}
-          aria-label={`${appName} 图标`}
+          aria-label={`${displayName} 图标`}
           className="block h-20 w-20 rounded-[18px] p-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] focus-visible:ring-offset-4 focus-visible:ring-offset-[var(--color-overlay)]"
         >
           <img src={appIcon} alt="" draggable={false} className="pointer-events-none block h-20 w-20 max-w-none scale-[1.243] select-none" />
         </button>
 
-        <h2 className="mt-4 text-xl font-semibold text-[var(--color-fg)]">{appName}</h2>
+        <h2 className="mt-4 text-xl font-semibold text-[var(--color-fg)]">{displayName}</h2>
         <p className="mt-1 flex items-center gap-2 text-[13px] text-[var(--color-fg-muted)]">
           <span className="tabular-nums">{appVersion ? `版本 ${appVersion}` : " "}</span>
           {prerelease && (
@@ -138,16 +143,25 @@ export function AboutDialog({
             <button
               type="button"
               onClick={() => openExternal(AUTHOR_HOME, "主页")}
-              className="-mr-2 rounded-[var(--radius-sm)] px-2 py-1 text-[13px] text-[var(--color-accent-text)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+              className={LINK_BUTTON_CLASS}
             >
               {AUTHOR_NAME}
+            </button>
+          </Row>
+          <Row label="GitHub">
+            <button
+              type="button"
+              onClick={() => openExternal(REPO_HOME, "GitHub 页面")}
+              className={LINK_BUTTON_CLASS}
+            >
+              {REPO_NAME}
             </button>
           </Row>
           <Row label="开源协议">
             <button
               type="button"
-              onClick={() => openExternal(REPO_HOME, "源码仓库")}
-              className="-mr-2 rounded-[var(--radius-sm)] px-2 py-1 text-[13px] text-[var(--color-accent-text)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+              onClick={() => openExternal(LICENSE_URL, "开源协议")}
+              className={LINK_BUTTON_CLASS}
             >
               GPL-3.0
             </button>
