@@ -55,6 +55,8 @@ pub struct LocalWord {
 /// 整句识别的文字与时间粒度（引擎给不出时为空）。
 struct Recognized {
     text: String,
+    /// 引擎的原始输出，只有支持草稿验证的引擎给出，其余为空。
+    raw_text: String,
     timing: RecognizedTiming,
 }
 
@@ -243,20 +245,23 @@ impl OfflineEngine {
         samples: &[f32],
         cancel: Option<&CancellationFlag>,
     ) -> Result<String, String> {
-        self.recognize_timed(samples, self.run_mode, "", cancel)
+        self.recognize_timed(samples, self.run_mode, "", None, cancel)
             .map(|result| result.text)
     }
 
+    /// `draft` 见 `TranscribeRecognizer::recognize`；整句模型在处理器上没有草稿验证，忽略它。
     fn recognize_timed(
         &self,
         samples: &[f32],
         mode: transcribe::RunMode,
         rolling_context: &str,
+        draft: Option<&str>,
         cancel: Option<&CancellationFlag>,
     ) -> Result<Recognized, String> {
         if samples.is_empty() {
             return Ok(Recognized {
                 text: String::new(),
+                raw_text: String::new(),
                 timing: RecognizedTiming::None,
             });
         }
@@ -277,6 +282,7 @@ impl OfflineEngine {
                 };
                 Ok(Recognized {
                     text: result.text.trim().to_string(),
+                    raw_text: String::new(),
                     timing: RecognizedTiming::SherpaTokens(tokens),
                 })
             }
@@ -292,6 +298,7 @@ impl OfflineEngine {
                     &self.customization,
                     &dynamic_terms,
                     rolling_context,
+                    draft,
                     cancel,
                 )?;
                 let timing = if output.words.is_empty() {
@@ -301,6 +308,7 @@ impl OfflineEngine {
                 };
                 Ok(Recognized {
                     text: output.text,
+                    raw_text: output.raw_text,
                     timing,
                 })
             }
@@ -362,6 +370,9 @@ struct Preview {
     text: Option<String>,
     /// 这句话已经有预览被取走，结束时必须给出替换它的结果。
     shown: bool,
+    /// 这句话上一次预览的原始输出。下一次预览和最终识别都拿它当草稿：同一句话多听了一点，
+    /// 结果几乎都以它开头，模型一次前向就能验证好几个 token。
+    draft: Option<String>,
 }
 
 impl Preview {
@@ -375,6 +386,7 @@ impl Preview {
             let excess = self.speech.len() - Self::LEAD_SAMPLES;
             self.speech.drain(..excess);
             self.previewed_samples = 0;
+            self.draft = None;
         }
     }
 
@@ -399,6 +411,7 @@ impl Preview {
         self.last_cost = std::time::Duration::ZERO;
         self.text = (self.shown && !recognized).then(String::new);
         self.shown = false;
+        self.draft = None;
     }
 }
 
@@ -520,15 +533,23 @@ impl OfflineVadSession {
             &preview.speech,
             transcribe::RunMode::Realtime,
             &self.recent_context,
+            preview.draft.as_deref(),
             Some(&self.preview_stop),
         );
         if self.preview_stop.load(Ordering::Acquire) {
+            // 预览刚跑完时松手：顺手记下这份最新草稿，紧接着的最终识别还能直接复用它。
+            if let Ok(Recognized { raw_text, .. }) = recognized {
+                if !raw_text.is_empty() {
+                    preview.draft = Some(raw_text);
+                }
+            }
             return Ok(());
         }
-        let text = recognized?.text;
+        let Recognized { text, raw_text, .. } = recognized?;
         preview.last_cost = started.elapsed();
         trace_recognition("localAsr.preview", preview.speech.len(), preview.last_cost);
         preview.previewed_samples = preview.speech.len();
+        preview.draft = (!raw_text.is_empty()).then_some(raw_text);
         // 模型把每次输入都当成完整的话来收尾，而这句话其实还在说。
         let text = text.trim_end_matches(['。', '.']);
         if !text.is_empty() {
@@ -562,10 +583,13 @@ impl OfflineVadSession {
         let mut results = Vec::new();
         while let Some(segment) = self.vad.front() {
             let started = std::time::Instant::now();
-            let Recognized { text, timing } = self.engine.recognize_timed(
+            // 切出的句段就是正在预览的那句话，上一次预览的输出是现成的草稿。
+            let draft = self.preview.as_mut().and_then(|preview| preview.draft.take());
+            let Recognized { text, timing, .. } = self.engine.recognize_timed(
                 segment.samples(),
                 self.engine.run_mode,
                 &self.recent_context,
+                draft.as_deref(),
                 cancel,
             )?;
             trace_recognition("localAsr.segment", segment.samples().len(), started.elapsed());

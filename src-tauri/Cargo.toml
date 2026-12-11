@@ -37,6 +37,11 @@ tauri-build = { version = "2.0.1", features = [] }
 
 [patch.crates-io]
 ocr-rs = { path = "vendor/ocr-rs" }
+# Qwen3-ASR 草稿验证解码（把同一句话上一次识别的输出当草稿，一次前向验证多个 token）：
+# 在上游 0.6.0 发布提交上加的改动，见 henjicc/transcribe.cpp 的 sayit-draft-decode 分支。
+transcribe-cpp = { git = "https://github.com/henjicc/transcribe.cpp.git", rev = "d26e83911a12888872a93607a3aa84363a13619c" }
+transcribe-cpp-sys = { git = "https://github.com/henjicc/transcribe.cpp.git", rev = "d26e83911a12888872a93607a3aa84363a13619c" }
+transcribe-cpp-types = { git = "https://github.com/henjicc/transcribe.cpp.git", rev = "d26e83911a12888872a93607a3aa84363a13619c" }
 
 [dependencies]
 aes-gcm = "0.10"

@@ -26,6 +26,8 @@ pub(super) enum RunMode {
 
 pub(super) struct TranscribeOutput {
     pub text: String,
+    /// 模型未经整理的输出（Qwen3-ASR 带 `language …<asr_text>` 前缀），给同一句话的下一次识别当草稿。
+    pub raw_text: String,
     pub words: Vec<(String, i64, i64)>,
 }
 
@@ -146,6 +148,8 @@ impl TranscribeRecognizer {
         self.on_gpu || self.cpu_preview
     }
 
+    /// `draft` 是同一句话上一次识别的原始输出：支持草稿验证的模型一次前向验证多个 token，结果不变，只是更快。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn recognize(
         &self,
         samples: &[f32],
@@ -153,6 +157,7 @@ impl TranscribeRecognizer {
         customization: &RequestCustomization,
         dynamic_vocab: &[String],
         rolling_context: &str,
+        draft: Option<&str>,
         cancel: Option<&CancellationFlag>,
     ) -> Result<TranscribeOutput, String> {
         let mut session = self.session.lock().map_err(|_| "本地识别器锁失败")?;
@@ -191,6 +196,7 @@ impl TranscribeRecognizer {
             transcript_style,
             vocabulary,
             prompt,
+            draft: draft.map(str::to_string),
             ..Default::default()
         };
         let mut output = run_session_once(&mut session, &self.cancel, samples, &options, cancel)?;
@@ -281,6 +287,7 @@ fn transcript_to_output(transcript: Transcript) -> TranscribeOutput {
         .collect();
     TranscribeOutput {
         text: transcript.text.trim().to_string(),
+        raw_text: transcript.raw_text,
         words,
     }
 }
@@ -330,6 +337,7 @@ fn run_session_once(
                 .map(transcript_to_output)
                 .unwrap_or(TranscribeOutput {
                     text: String::new(),
+                    raw_text: String::new(),
                     words: Vec::new(),
                 }))
         }

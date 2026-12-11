@@ -57,3 +57,8 @@ npm run check
 - [ ] 全新配置或点击外观「恢复默认」后，整体色调默认选中「跟随系统」，主窗口、上下文调试窗及原生悬浮窗在 Windows 浅色/深色应用主题（`AppsUseLightTheme`）下初始色调正确，暗色回落底色为 `#121212`。
 - [ ] 在 Windows 个性化设置中切换浅色/深色模式，打开主窗口与独立 WebView 窗口时界面实时跟随切换，WebView2 原生样式与系统毛玻璃（Acrylic）无串色。
 - [ ] 主窗口关闭退到托盘后切换 Windows 系统深浅色，检查常驻原生悬浮球/字幕条及随后弹出的原生窗口色调表现（若常驻窗口需在无主窗口时即时响应 `WM_SETTINGCHANGE`，另行补齐）。
+
+## 本地识别与整理共用显卡的调度、识别草稿验证解码（2026-12-12）
+
+- [ ] 预先整理按 64 token 分块并在本地识别占用显卡时让路（`llm-engine` 的 `asrGpu` 命令、`local_llm::asr_gpu_turn`），屏幕上下文就绪后先预热提示词开头。只在 Apple 芯片上测过。Windows 上 `npm run llm-engine:build` 能编过；识别选 Qwen3-ASR-1.7B、智能处理选本地整理模型，听写几句后看开发者追踪：`localLlm.warmHead` 出现在第一条 `localAsr.preview` 前后，松手后最后一条 `localLlm.run` 的 `promptEvaluated` 只有几十个 token；`localAsr.preview` 的 `recognizeMs` 不再在整理模型运行时成倍变长。
+- [ ] transcribe.cpp 换成 `henjicc/transcribe.cpp` 的 `sayit-draft-decode` 分支（Qwen3-ASR 草稿验证解码，`src-tauri/Cargo.toml` 的 `[patch.crates-io]`）。Windows 的 `vulkan` + `dynamic-backends` 构建没编过。Windows 上 `npm run tauri:dev` 能编过并正常识别；同一句话的识别结果与改前一致，开发者追踪里松手后 `localAsr.segment` 的 `recognizeMs` 比改前短。
