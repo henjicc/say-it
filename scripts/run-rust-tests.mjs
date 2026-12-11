@@ -115,13 +115,14 @@ if (process.platform === "win32") {
   // build.rs 把 sherpa 与 transcribe.cpp 的运行库集中放在清单目录下的 target/runtime-libs。
   const runtimeDir = path.resolve("src-tauri/target/runtime-libs");
   const runtimeLibs = readdirSync(runtimeDir);
-  const appManifest = path.resolve("src-tauri/Cargo.toml");
+  // Windows 路径大小写不敏感；进程工作目录盘符可能与 Cargo 返回的大写盘符不一致。
+  const appManifest = path.resolve("src-tauri/Cargo.toml").toLowerCase();
   for (const line of build.stdout.split("\n")) {
     if (!line.startsWith("{")) continue;
     const message = JSON.parse(line);
     if (message.reason !== "compiler-artifact" || !message.executable) continue;
     // 应用包的每个测试程序都链接了 sherpa；子 crate 的不需要。
-    if (path.resolve(message.manifest_path) !== appManifest) continue;
+    if (path.resolve(message.manifest_path).toLowerCase() !== appManifest) continue;
     const testDir = path.dirname(message.executable);
     for (const name of runtimeLibs) {
       copyIfChanged(path.join(runtimeDir, name), path.join(testDir, name));

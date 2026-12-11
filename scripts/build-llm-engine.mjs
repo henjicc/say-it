@@ -1,10 +1,27 @@
 // 构建本地大模型推理进程 sayit-llm（src-tauri/llm-engine），放到 Tauri 的 sidecar 目录。
 // 它单独成进程：推理库与语音识别运行时各带一份 ggml，不能进同一个可执行文件。
+import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { spawnCargo } from "./cargo-exec.mjs";
 import { withMacBuildEnv } from "./macos-build-env.mjs";
+
+// huacnlee/cargo 强制把外部依赖构建到 <CARGO_HOME>/targets/shared-deps/<profile>/build/<crate>/<hash>/build/script/out/build，
+// 叠加 llama.cpp 内嵌 ExternalProject `vulkan-shaders-gen` 的 130+ 字符子路径后，在较长 CARGO_HOME 下会超过
+// Windows MSVC 260 字符路径限制（报错 C1083: 无法打开 CMakeCXXCompilerId.cpp）。此时改走 rustup 原版 cargo，
+// 让构建目录落回较短的本地 target 目录。
+function resolveStockCargoForLongSharedDeps() {
+  if (process.platform !== "win32") return null;
+  const cargoHome = process.env.CARGO_HOME || path.join(os.homedir(), ".cargo");
+  if (path.join(cargoHome, "targets", "shared-deps").length <= 45) return null;
+  const version = spawnSync("cargo", ["--version"], { encoding: "utf8" });
+  if (version.status !== 0 || !version.stdout?.includes("huacnlee/cargo")) return null;
+  const stock = spawnSync("rustup", ["which", "cargo"], { encoding: "utf8" });
+  const resolved = stock.stdout?.trim();
+  return stock.status === 0 && resolved ? resolved : null;
+}
 
 const targets = {
   win32: { built: "sayit-llm.exe", sidecar: "sayit-llm-x86_64-pc-windows-msvc.exe" },
@@ -20,11 +37,12 @@ if (!target) {
 }
 
 const targetRoot = path.resolve(process.env.CARGO_TARGET_DIR ?? "src-tauri/target");
-const build = () =>
-  spawnCargo(
-    ["build", "--release", "--manifest-path", "src-tauri/Cargo.toml", "-p", "sayit-llm-engine"],
-    { stdio: "inherit", env: withMacBuildEnv(process.env) },
-  );
+const buildArgs = ["build", "--release", "--manifest-path", "src-tauri/Cargo.toml", "-p", "sayit-llm-engine"];
+const stockCargo = resolveStockCargoForLongSharedDeps();
+const build = () => {
+  const options = { stdio: "inherit", env: withMacBuildEnv(process.env) };
+  return stockCargo ? spawnSync(stockCargo, buildArgs, options) : spawnCargo(buildArgs, options);
+};
 
 // llama.cpp 的 Vulkan 着色器生成器是嵌套的 CMake 工程，MSBuild 并行时它的构建步骤会抢在配置步骤
 // 之前执行（报 MSB1009 项目文件不存在），安装步骤也会抢在编译完成前执行（报 file INSTALL cannot find
