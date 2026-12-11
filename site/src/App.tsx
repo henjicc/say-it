@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MESSAGES, type Locale } from "./i18n/messages";
-import { detectPlatform, fallbackReleaseInfo, fetchLatestRelease, type ReleaseInfo } from "./lib/releases";
+import {
+  detectPlatform,
+  fallbackReleaseInfo,
+  fetchLatestRelease,
+  type ReleaseInfo,
+} from "./lib/releases";
 import { TopBar } from "./components/TopBar";
 import { SceneRail } from "./components/SceneRail";
 import { HeroScene } from "./scenes/HeroScene";
-import { DictateScene } from "./scenes/DictateScene";
-import { PolishScene } from "./scenes/PolishScene";
-import { OrbScene } from "./scenes/OrbScene";
-import { AssistantScene } from "./scenes/AssistantScene";
+import { ModelsScene } from "./scenes/ModelsScene";
+import { TriggersScene } from "./scenes/TriggersScene";
 import { SubtitleScene } from "./scenes/SubtitleScene";
+import { MoreScene } from "./scenes/MoreScene";
 import { DownloadScene } from "./scenes/DownloadScene";
 
-const TOTAL_SCENES = 7;
+const TOTAL_SCENES = 6;
 const TRANSITION_LOCK_MS = 740;
 const WHEEL_THRESHOLD = 36;
 
@@ -191,32 +195,29 @@ export default function App() {
           <HeroScene
             messages={messages}
             platform={platform}
+            localeKey={locale}
             onGoNext={() => goTo(1)}
             onGoDownload={() => goTo(TOTAL_SCENES - 1)}
           />
         </section>
 
         <section className={sceneClass(1)} aria-hidden={current !== 1}>
-          <DictateScene messages={messages} localeKey={locale} />
+          <ModelsScene messages={messages} />
         </section>
 
         <section className={sceneClass(2)} aria-hidden={current !== 2}>
-          <PolishScene messages={messages} active={current === 2} localeKey={locale} />
+          <TriggersScene messages={messages} localeKey={locale} />
         </section>
 
         <section className={sceneClass(3)} aria-hidden={current !== 3}>
-          <OrbScene messages={messages} localeKey={locale} />
+          <SubtitleScene messages={messages} active={current === 3} />
         </section>
 
         <section className={sceneClass(4)} aria-hidden={current !== 4}>
-          <AssistantScene messages={messages} localeKey={locale} />
+          <MoreScene messages={messages} active={current === 4} />
         </section>
 
         <section className={sceneClass(5)} aria-hidden={current !== 5}>
-          <SubtitleScene messages={messages} active={current === 5} />
-        </section>
-
-        <section className={sceneClass(6)} aria-hidden={current !== 6}>
           <DownloadScene messages={messages} release={release} />
         </section>
       </main>

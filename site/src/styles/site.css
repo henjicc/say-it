@@ -2,8 +2,8 @@
 
 /* ============================================================================
  * 「说吧！」官网视觉与动效系统
- * 严格遵循 DESIGN.md：默认冷白亮色调（#F8F9FB），可选纯中性深灰暗色调（#0C0C0D），
- * 零渐变、零发光、同心圆角（4 / 6 / 8 / 10 / 12px）、纯合成器属性丝滑动画。
+ * 默认冷白亮色调（#F8F9FB），可选纯中性深灰暗色调（#0C0C0D），
+ * 零渐变、零发光、同心圆角（4 / 6 / 8 / 10 / 12px）、单屏电影转场。
  * ============================================================================ */
 
 :root,
@@ -12,8 +12,8 @@ html[data-tone="light"] {
   --si-accent-hover: #1d4ed8;
   --si-accent-text: #1d4ed8;
   --si-accent-fg: #ffffff;
-  --si-accent-soft: rgba(37, 99, 235, 0.11);
-  --si-accent-border: rgba(29, 78, 216, 0.28);
+  --si-accent-soft: rgba(37, 99, 235, 0.10);
+  --si-accent-border: rgba(29, 78, 216, 0.26);
 
   --si-bg: #f8f9fb;
   --si-stage: #f1f3f7;
@@ -21,7 +21,7 @@ html[data-tone="light"] {
   --si-surface-2: #eaedf4;
   --si-overlay: #ffffff;
   --si-line: rgba(15, 23, 42, 0.085);
-  --si-line-strong: rgba(15, 23, 42, 0.16);
+  --si-line-strong: rgba(15, 23, 42, 0.15);
 
   --si-fg: #0f172a;
   --si-fg-muted: #475569;
@@ -34,8 +34,8 @@ html[data-tone="light"] {
   --si-chassis-bot: #1e293b;
   --si-chassis-slot: #64748b;
 
-  --si-shadow: 0 22px 54px -18px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.07);
-  --si-shadow-pop: 0 14px 34px -10px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.05);
+  --si-shadow: 0 22px 54px -18px rgba(15, 23, 42, 0.13), 0 0 0 1px rgba(15, 23, 42, 0.07);
+  --si-shadow-pop: 0 14px 32px -10px rgba(15, 23, 42, 0.15), 0 2px 6px rgba(15, 23, 42, 0.05);
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.34, 1.48, 0.64, 1);
@@ -103,7 +103,7 @@ body,
   font-family: var(--font-mono);
 }
 
-/* ============ 基础按钮与控件 ============ */
+/* ============ 基础按钮 ============ */
 .si-btn {
   background: var(--si-accent);
   color: var(--si-accent-fg);
@@ -111,18 +111,8 @@ body,
   transition: background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
   cursor: pointer;
 }
-.si-btn:hover {
-  background: var(--si-accent-hover);
-}
-.si-btn:active {
-  transform: translateY(1px);
-}
-.si-btn:focus-visible,
-.si-ghost:focus-visible,
-.rail-btn:focus-visible {
-  outline: 2px solid var(--si-accent-text);
-  outline-offset: 2px;
-}
+.si-btn:hover { background: var(--si-accent-hover); }
+.si-btn:active { transform: translateY(1px); }
 
 .si-ghost {
   background: var(--si-surface);
@@ -132,11 +122,16 @@ body,
   transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
   cursor: pointer;
 }
-.si-ghost:hover {
-  background: var(--si-surface-2);
+.si-ghost:hover { background: var(--si-surface-2); }
+
+.si-btn:focus-visible,
+.si-ghost:focus-visible,
+.rail-btn:focus-visible {
+  outline: 2px solid var(--si-accent-text);
+  outline-offset: 2px;
 }
 
-/* ============ 单屏 7 幕电影景深转场 ============ */
+/* ============ 单屏 6 幕电影景深转场 ============ */
 .scene {
   position: absolute;
   inset: 0;
@@ -144,22 +139,22 @@ body,
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 72px 24px 52px;
+  padding: 68px 24px 42px;
   opacity: 0;
   pointer-events: none;
-  transform: translate3d(0, 38px, 0) scale(1.032);
+  transform: translate3d(0, 36px, 0) scale(1.03);
   transition:
-    opacity 620ms var(--ease-out),
-    transform 760ms var(--ease-out);
+    opacity 600ms var(--ease-out),
+    transform 740ms var(--ease-out);
   will-change: transform, opacity;
 }
 .scene.is-above {
   opacity: 0;
-  transform: translate3d(0, -34px, 0) scale(0.945);
+  transform: translate3d(0, -32px, 0) scale(0.95);
 }
 .scene.is-below {
   opacity: 0;
-  transform: translate3d(0, 38px, 0) scale(1.032);
+  transform: translate3d(0, 36px, 0) scale(1.03);
 }
 .scene.is-active {
   opacity: 1;
@@ -167,21 +162,20 @@ body,
   transform: translate3d(0, 0, 0) scale(1);
 }
 
-/* 幕内三层错峰进场 */
 .scene .stagger-1 {
   opacity: 0;
   transform: translate3d(0, 16px, 0);
-  transition: opacity 540ms var(--ease-out) 70ms, transform 640ms var(--ease-out) 70ms;
+  transition: opacity 520ms var(--ease-out) 60ms, transform 620ms var(--ease-out) 60ms;
 }
 .scene .stagger-2 {
   opacity: 0;
-  transform: translate3d(0, 26px, 0) scale(0.985);
-  transition: opacity 620ms var(--ease-out) 150ms, transform 720ms var(--ease-out) 150ms;
+  transform: translate3d(0, 22px, 0) scale(0.988);
+  transition: opacity 600ms var(--ease-out) 140ms, transform 700ms var(--ease-out) 140ms;
 }
 .scene .stagger-3 {
   opacity: 0;
-  transform: translate3d(0, 18px, 0);
-  transition: opacity 540ms var(--ease-out) 240ms, transform 640ms var(--ease-out) 240ms;
+  transform: translate3d(0, 14px, 0);
+  transition: opacity 520ms var(--ease-out) 220ms, transform 600ms var(--ease-out) 220ms;
 }
 .scene.is-active .stagger-1,
 .scene.is-active .stagger-2,
@@ -190,7 +184,6 @@ body,
   transform: translate3d(0, 0, 0) scale(1);
 }
 
-/* 非激活幕暂停内部循环动画，压低 CPU/GPU 占用 */
 .scene:not(.is-active) * {
   animation-play-state: paused !important;
 }
@@ -220,9 +213,7 @@ body,
   opacity: 1;
   transform: translateX(0);
 }
-.rail-btn[aria-current="true"] .rail-label {
-  color: var(--si-accent-text);
-}
+.rail-btn[aria-current="true"] .rail-label { color: var(--si-accent-text); }
 .rail-dot {
   width: 6px;
   height: 6px;
@@ -230,452 +221,321 @@ body,
   background: var(--si-fg-faint);
   transition: height 280ms var(--ease-out), background-color 220ms var(--ease-out);
 }
-.rail-btn:hover .rail-dot {
-  background: var(--si-fg-subtle);
+.rail-btn:hover .rail-dot { background: var(--si-fg-subtle); }
+.rail-btn[aria-current="true"] .rail-dot { height: 24px; background: var(--si-accent); }
+
+/* 通用左右分栏容器 */
+.split-shell {
+  width: 100%;
+  max-width: 1140px;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 28px;
+  align-items: center;
 }
-.rail-btn[aria-current="true"] .rail-dot {
-  height: 24px;
-  background: var(--si-accent);
+@media (min-width: 960px) {
+  .split-shell {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    gap: 48px;
+  }
 }
 
-/* ============ 第 1 幕：Hero 物理声波胶囊与细环脉冲 ============ */
-@keyframes heroWavePulse {
-  0%, 100% { transform: scaleY(0.26); }
-  50% { transform: scaleY(1); }
-}
-.hero-bar {
-  width: 3px;
-  border-radius: 9999px;
-  background: var(--si-fg);
-  transform-origin: center;
-  animation: heroWavePulse var(--d, 0.88s) ease-in-out var(--delay, 0s) infinite;
-}
-
-@keyframes capsuleHalo {
-  0% { transform: scale(0.98); opacity: 0.45; }
-  100% { transform: scale(1.14, 1.38); opacity: 0; }
-}
-.capsule-halo {
-  position: absolute;
-  inset: -1px;
-  border-radius: 9999px;
-  border: 1px solid var(--si-accent-border);
-  pointer-events: none;
-  animation: capsuleHalo 2.6s var(--ease-out) infinite;
+/* 舞台面板 */
+.stage-panel {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--si-line-strong);
+  background: var(--si-stage);
+  box-shadow: var(--si-shadow);
 }
 
 @keyframes hintBob {
   0%, 100% { transform: translateY(0); opacity: 0.5; }
   50% { transform: translateY(5px); opacity: 1; }
 }
-.hint-bob {
-  animation: hintBob 2.2s ease-in-out infinite;
-}
+.hint-bob { animation: hintBob 2.2s ease-in-out infinite; }
 
-/* ============ 通用微电影舞台容器（精细等比缩放） ============ */
-.cinema-card {
-  position: relative;
-  width: 100%;
-  max-width: 780px;
-  height: 332px;
-  overflow: hidden;
-  border-radius: 12px;
-  border: 1px solid var(--si-line-strong);
-  background: var(--si-stage);
-  box-shadow: var(--si-shadow);
-  container-type: inline-size;
-}
-.fd-scene {
-  position: absolute;
-  left: 50%;
-  top: 34px;
-  width: 440px;
-  height: 176px;
-  margin-left: -220px;
-  transform-origin: 50% 0;
-  transform: scale(1.34);
-}
-@container (max-width: 680px) { .fd-scene { transform: scale(1.12); top: 40px; } }
-@container (max-width: 540px) { .fd-scene { transform: scale(0.92); top: 48px; } }
-@container (max-width: 430px) { .fd-scene { transform: scale(0.75); top: 56px; } }
-
-.fd-input {
-  position: absolute;
-  left: 20px;
-  top: 14px;
-  width: 400px;
-  height: 44px;
-  padding: 4px 4px 4px 14px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  border: 1px solid var(--si-line-strong);
-  border-radius: 8px;
-  background: var(--si-surface);
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
-}
-.fd-input .fd-txt {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  font-size: 13px;
-  line-height: 20px;
-  white-space: nowrap;
-}
-.fd-send {
-  flex: none;
-  width: 34px;
-  height: 34px;
-  border-radius: 5px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--si-surface-2);
-  color: var(--si-fg-faint);
-}
-.fd-out {
-  display: inline-block;
-  overflow: hidden;
-  white-space: nowrap;
-  vertical-align: bottom;
-  max-width: 420px;
-  color: var(--si-fg);
-}
+@keyframes caretBlink { 50% { opacity: 0; } }
 .fd-caret {
   display: inline-block;
   width: 2px;
   height: 15px;
   margin-left: 1px;
   background: var(--si-accent);
-  animation: fd-blink 1s steps(1) infinite;
-}
-@keyframes fd-blink { 50% { opacity: 0; } }
-
-.fd-key {
-  position: absolute;
-  left: 20px;
-  top: 126px;
-  height: 28px;
-  padding: 0 11px;
-  display: flex;
-  align-items: center;
-  border: 1px solid var(--si-line-strong);
-  border-bottom-width: 3px;
-  border-radius: 4px;
-  background: var(--si-surface);
-  color: var(--si-fg);
-  font-size: 12px;
-  font-weight: 500;
-  font-family: var(--font-mono);
-  white-space: nowrap;
+  animation: caretBlink 1s steps(1) infinite;
 }
 
-.fd-bub,
-.fd-capbox {
-  position: absolute;
-  left: 0;
-  right: 0;
-  display: flex;
-  justify-content: center;
+@keyframes fdWave {
+  from { transform: scaleY(0.26); }
+  to { transform: scaleY(1); }
 }
-.fd-bub { top: 72px; }
-.fd-capbox { top: 120px; }
-.fd-bub > div {
-  padding: 5px 13px;
-  border: 1px solid var(--si-line-strong);
-  border-radius: 6px;
-  background: var(--si-overlay);
-  color: var(--si-fg);
-  font-size: 13px;
-  line-height: 20px;
-  white-space: nowrap;
-  box-shadow: var(--si-shadow-pop);
+@keyframes fdDot {
+  0%, 100% { opacity: 0.22; }
+  32% { opacity: 1; }
 }
-.fd-cap {
+
+/* ============================================================================
+ * 第 1 幕：10 秒一体化「按快捷键 → 实时识别 → 自动润色 → 原位落字」全链路微电影
+ * 时间轴（10s）：
+ *   0–10%  按住 CapsLock 键帽下压变蓝
+ *  10–40%  原生胶囊滑起跳声波 + 实时口语原话逐字浮出
+ *  40–74%  松手 → 胶囊收窄流光点阵 + 屏幕词条浮出 + 口水词逐处划红折叠 & 新词蓝字展开
+ *  74–100% 胶囊隐去 → 干净正文瞬间落进上方输入框、发送按钮点亮
+ * ============================================================================ */
+.hero-flow .hf-key {
+  animation: hfKey 10s var(--ease-out) infinite;
+}
+@keyframes hfKey {
+  0%, 4%, 41%, 100% {
+    transform: translateY(0);
+    border-bottom-width: 3px;
+    background: var(--si-surface);
+    border-color: var(--si-line-strong);
+    color: var(--si-fg);
+  }
+  7%, 39% {
+    transform: translateY(2.5px);
+    border-bottom-width: 1px;
+    background: var(--si-accent);
+    border-color: var(--si-accent);
+    color: #ffffff;
+  }
+}
+
+.hero-flow .hf-cap {
+  animation: hfCap 10s var(--ease-out) infinite;
+}
+@keyframes hfCap {
+  0%, 8% { opacity: 0; transform: translateY(10px) scale(0.92); width: 108px; }
+  12%, 40% { opacity: 1; transform: translateY(0) scale(1); width: 108px; }
+  44%, 72% { opacity: 1; transform: translateY(0) scale(1); width: 90px; }
+  76%, 100% { opacity: 0; transform: translateY(8px) scale(0.92); width: 90px; }
+}
+.hero-flow .hf-cap-wave { animation: hfWaveShow 10s ease-in-out infinite; }
+@keyframes hfWaveShow { 0%, 39% { opacity: 1; } 42%, 100% { opacity: 0; } }
+.hero-flow .hf-cap-dots { animation: hfDotsShow 10s ease-in-out infinite; }
+@keyframes hfDotsShow { 0%, 40% { opacity: 0; } 43%, 72% { opacity: 1; } 75%, 100% { opacity: 0; } }
+
+.hero-flow .hf-cap-wave i {
+  display: block;
+  width: 2.5px;
+  border-radius: 99px;
+  background: var(--si-fg);
+  animation: fdWave 0.8s ease-in-out infinite alternate;
+}
+.hero-flow .hf-cap-wave i:nth-child(2n) { animation-duration: 0.62s; animation-delay: -0.26s; }
+.hero-flow .hf-cap-wave i:nth-child(3n) { animation-duration: 1.02s; animation-delay: -0.5s; }
+
+.hero-flow .hf-cap-dots i {
+  display: block;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--si-accent);
+  animation: fdDot 1.1s ease-in-out infinite;
+}
+.hero-flow .hf-cap-dots i:nth-child(2) { animation-delay: 0.12s; }
+.hero-flow .hf-cap-dots i:nth-child(3) { animation-delay: 0.24s; }
+.hero-flow .hf-cap-dots i:nth-child(4) { animation-delay: 0.36s; }
+.hero-flow .hf-cap-dots i:nth-child(5) { animation-delay: 0.48s; }
+
+/* 中央口语实时识别 + 润色卡片：12% 浮现，75% 收起交付给上方输入框 */
+.hero-flow .hf-mid {
+  animation: hfMid 10s var(--ease-out) infinite;
+}
+@keyframes hfMid {
+  0%, 10% { opacity: 0; transform: translateY(12px) scale(0.98); }
+  14%, 72% { opacity: 1; transform: translateY(0) scale(1); }
+  76%, 100% { opacity: 0; transform: translateY(-10px) scale(0.97); }
+}
+
+/* 实时打字流（14%–38%）vs 润色编辑层（39%–74%）无缝交接 */
+.hero-flow .hf-raw-layer { animation: hfRaw 10s linear infinite; }
+@keyframes hfRaw { 0%, 38.9% { opacity: 1; } 39%, 100% { opacity: 0; } }
+.hero-flow .hf-edit-layer { animation: hfEdit 10s linear infinite; }
+@keyframes hfEdit { 0%, 38.9% { opacity: 0; } 39%, 100% { opacity: 1; } }
+
+.hero-flow .hf-ch { animation: hfCh 10s ease-out infinite backwards; }
+@keyframes hfCh { 0% { opacity: 0; } 1.8%, 40% { opacity: 1; } 40.1%, 100% { opacity: 0; } }
+
+/* 屏幕上下文徽标（42%–72%） */
+.hero-flow .hf-ctx { animation: hfCtx 10s var(--ease-out) infinite; }
+@keyframes hfCtx {
+  0%, 40% { opacity: 0; transform: translateY(-6px); }
+  45%, 71% { opacity: 1; transform: translateY(0); }
+  75%, 100% { opacity: 0; transform: translateY(-4px); }
+}
+
+/* 4 处润色词片（42%–70% 依次划红折叠 + 新词展开） */
+.hf-del, .hf-ins { display: inline-block; overflow: hidden; white-space: pre; vertical-align: bottom; }
+.hf-del { text-decoration: line-through; text-decoration-thickness: 2px; text-decoration-color: transparent; }
+
+.hero-flow .hf-del.s1 { animation: hfd1 10s var(--ease-out) infinite; }
+@keyframes hfd1 { 0%, 41% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 45% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 49%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
+
+.hero-flow .hf-del.s2 { animation: hfd2 10s var(--ease-out) infinite; }
+@keyframes hfd2 { 0%, 47% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 51% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 55%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
+
+.hero-flow .hf-del.s3 { animation: hfd3 10s var(--ease-out) infinite; }
+.hero-flow .hf-ins.s3 { animation: hfi3 10s var(--ease-out) infinite; }
+@keyframes hfd3 { 0%, 53% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 56% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 60%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
+@keyframes hfi3 { 0%, 58% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 63% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 71%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
+
+.hero-flow .hf-del.s4 { animation: hfd4 10s var(--ease-out) infinite; }
+.hero-flow .hf-ins.s4 { animation: hfi4 10s var(--ease-out) infinite; }
+@keyframes hfd4 { 0%, 60% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 63% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 67%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
+@keyframes hfi4 { 0%, 65% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 69% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 76%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
+
+/* 上方目标输入框：75% 瞬间落字 + 发送按钮点亮 */
+.hero-flow .hf-out { display: inline-block; overflow: hidden; white-space: nowrap; vertical-align: bottom; animation: hfOut 10s linear infinite; }
+@keyframes hfOut { 0%, 74.9% { max-width: 0; } 75%, 100% { max-width: 520px; } }
+.hero-flow .hf-placeholder { animation: hfPh 10s linear infinite; }
+@keyframes hfPh { 0%, 74.9% { opacity: 1; } 75%, 100% { opacity: 0; } }
+.hero-flow .hf-send { animation: hfSend 10s linear infinite; }
+@keyframes hfSend { 0%, 74.9% { background: var(--si-surface-2); color: var(--si-fg-faint); } 75%, 100% { background: var(--si-accent); color: #ffffff; } }
+.hero-flow .hf-input-box { animation: hfBox 10s ease-out infinite; }
+@keyframes hfBox { 0%, 74% { border-color: var(--si-line-strong); } 76%, 94% { border-color: var(--si-accent); } 100% { border-color: var(--si-line-strong); } }
+
+/* 底部 4 步进度灯同步（10s） */
+.hero-flow .hfs-1 { animation: hft1 10s infinite; } .hero-flow .hfs-1 b { animation: hfb1 10s infinite; }
+.hero-flow .hfs-2 { animation: hft2 10s infinite; } .hero-flow .hfs-2 b { animation: hfb2 10s infinite; }
+.hero-flow .hfs-3 { animation: hft3 10s infinite; } .hero-flow .hfs-3 b { animation: hfb3 10s infinite; }
+.hero-flow .hfs-4 { animation: hft4 10s infinite; } .hero-flow .hfs-4 b { animation: hfb4 10s infinite; }
+@keyframes hft1 { 0%, 11% { color: var(--si-fg); } 12%, 100% { color: var(--si-fg-faint); } }
+@keyframes hft2 { 0%, 11% { color: var(--si-fg-faint); } 12%, 39% { color: var(--si-fg); } 40%, 100% { color: var(--si-fg-faint); } }
+@keyframes hft3 { 0%, 39% { color: var(--si-fg-faint); } 40%, 74% { color: var(--si-fg); } 75%, 100% { color: var(--si-fg-faint); } }
+@keyframes hft4 { 0%, 74% { color: var(--si-fg-faint); } 75%, 100% { color: var(--si-fg); } }
+@keyframes hfb1 { 0%, 11% { background: var(--si-accent); color: #fff; } 12%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
+@keyframes hfb2 { 0%, 11% { background: var(--si-line); color: var(--si-fg-faint); } 12%, 39% { background: var(--si-accent); color: #fff; } 40%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
+@keyframes hfb3 { 0%, 39% { background: var(--si-line); color: var(--si-fg-faint); } 40%, 74% { background: var(--si-accent); color: #fff; } 75%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
+@keyframes hfb4 { 0%, 74% { background: var(--si-line); color: var(--si-fg-faint); } 75%, 100% { background: var(--si-accent); color: #fff; } }
+
+/* ============================================================================
+ * 第 2 幕：独家模型算力舱数据流与速度条
+ * ============================================================================ */
+.chassis-top { transform: translateY(-10px); transition: transform 680ms var(--ease-out) 160ms; }
+.chassis-bot { transform: translateY(10px); transition: transform 680ms var(--ease-out) 160ms; }
+.scene.is-active .chassis-top,
+.scene.is-active .chassis-bot { transform: translateY(0); }
+
+@keyframes ledPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.led-ok { animation: ledPulse 2.2s ease-in-out infinite; }
+.led-ok-2 { animation: ledPulse 2.2s ease-in-out 0.85s infinite; }
+
+@keyframes flowPulse {
+  0% { transform: translateX(0); opacity: 0; }
+  20%, 80% { opacity: 1; }
+  100% { transform: translateX(46px); opacity: 0; }
+}
+.flow-dot { animation: flowPulse 1.8s var(--ease-out) infinite; }
+
+.speed-fill {
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 820ms var(--ease-out) 260ms;
+}
+.scene.is-active .speed-fill { transform: scaleX(1); }
+
+/* ============================================================================
+ * 第 3 幕：晃鼠唤球（5.5s）+ 选区改写 & 看屏问答（8s）
+ * ============================================================================ */
+.mini-stage {
   position: relative;
-  width: 96px;
-  height: 32px;
-  border-radius: 9999px;
   overflow: hidden;
-  border: 1px solid var(--si-line-strong);
-  background: var(--si-overlay);
-  box-shadow: var(--si-shadow-pop);
+  border-radius: 10px;
+  border: 1px solid var(--si-line);
+  background: var(--si-stage);
+  container-type: inline-size;
 }
-.fd-wave,
-.fd-dots {
+.fd-scene {
   position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  left: 50%;
+  width: 440px;
+  height: 150px;
+  margin-left: -220px;
+  transform-origin: 50% 0;
 }
-.fd-wave { gap: 4px; }
-.fd-wave i {
-  display: block;
-  width: 2px;
-  border-radius: 1px;
-  background: var(--si-fg);
-  animation: fd-wave 0.84s ease-in-out infinite alternate;
+.fd-input {
+  position: absolute; left: 20px; top: 14px; width: 400px; height: 42px;
+  padding: 4px 4px 4px 13px; display: flex; align-items: center; gap: 10px;
+  border: 1px solid var(--si-line-strong); border-radius: 8px; background: var(--si-surface);
 }
-.fd-wave i:nth-child(2n) { animation-duration: 0.64s; animation-delay: -0.28s; }
-.fd-wave i:nth-child(3n) { animation-duration: 1.04s; animation-delay: -0.52s; }
-@keyframes fd-wave { from { transform: scaleY(0.28); } to { transform: scaleY(1); } }
-
-.fd-dots { gap: 5px; opacity: 0; }
-.fd-dots i {
-  display: block;
-  width: 3.5px;
-  height: 3.5px;
-  border-radius: 9999px;
-  background: var(--si-fg);
-  opacity: 0.25;
-  animation: fd-dot 1.15s ease-in-out infinite;
+.fd-input .fd-txt { flex: 1; min-width: 0; overflow: hidden; display: flex; align-items: center; font-size: 13px; white-space: nowrap; }
+.fd-send {
+  flex: none; width: 32px; height: 32px; border-radius: 5px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--si-surface-2); color: var(--si-fg-faint);
 }
-.fd-dots i:nth-child(2) { animation-delay: 0.11s; }
-.fd-dots i:nth-child(3) { animation-delay: 0.22s; }
-.fd-dots i:nth-child(4) { animation-delay: 0.33s; }
-.fd-dots i:nth-child(5) { animation-delay: 0.44s; }
-.fd-dots i:nth-child(6) { animation-delay: 0.55s; }
-.fd-dots i:nth-child(7) { animation-delay: 0.66s; }
-@keyframes fd-dot { 0%, 100% { opacity: 0.22; } 32% { opacity: 1; } }
+.fd-out { display: inline-block; overflow: hidden; white-space: nowrap; vertical-align: bottom; max-width: 420px; color: var(--si-fg); }
 
-.fd-ch { animation: fd-ch 8s ease-out infinite backwards; }
-@keyframes fd-ch { 0% { opacity: 0; } 2.5%, 70% { opacity: 1; } 70.1%, 100% { opacity: 0; } }
-
-/* 底部 3 步微型进度条 */
-.fd-steps {
-  position: absolute;
-  inset: auto 0 16px;
-  display: flex;
-  justify-content: center;
-  gap: 24px;
-  font-size: 12px;
-  color: var(--si-fg-faint);
-  white-space: nowrap;
-}
-.fd-steps span { display: flex; align-items: center; gap: 6px; }
-.fd-steps b {
-  display: inline-flex;
-  width: 18px;
-  height: 18px;
-  border-radius: 9999px;
-  align-items: center;
-  justify-content: center;
-  font-weight: 600;
-  font-size: 11px;
-  background: var(--si-line);
-  color: var(--si-fg-faint);
-}
-
-/* ============ 第 2 幕：8s 按键即说精确时间轴 ============ */
-.m-dictate .fd-key { animation: fd-key-hold 8s var(--ease-out) infinite; }
-@keyframes fd-key-hold {
-  0%, 8%, 56%, 100% { transform: translateY(0); border-bottom-width: 3px; background: var(--si-surface); border-color: var(--si-line-strong); color: var(--si-fg); }
-  10%, 54% { transform: translateY(2.5px); border-bottom-width: 1px; background: var(--si-accent); border-color: var(--si-accent); color: #ffffff; }
-}
-.m-dictate .fd-cap { animation: fd-cap 8s var(--ease-out) infinite; }
-@keyframes fd-cap {
-  0%, 14% { opacity: 0; transform: translateY(12px) scale(0.94); width: 96px; }
-  19%, 55% { opacity: 1; transform: translateY(0) scale(1); width: 96px; }
-  59%, 64% { opacity: 1; transform: translateY(0) scale(1); width: 84px; }
-  68%, 100% { opacity: 0; transform: translateY(10px) scale(0.94); width: 84px; }
-}
-.m-dictate .fd-wave { animation: fd-won 8s ease-in-out infinite; }
-@keyframes fd-won { 0%, 54% { opacity: 1; } 57%, 100% { opacity: 0; } }
-.m-dictate .fd-dots { animation: fd-don 8s ease-in-out infinite; }
-@keyframes fd-don { 0%, 55% { opacity: 0; } 58%, 64% { opacity: 1; } 67%, 100% { opacity: 0; } }
-.m-dictate .fd-bub > div { animation: fd-bub 8s var(--ease-out) infinite; }
-@keyframes fd-bub { 0%, 19% { opacity: 0; transform: translateY(10px); } 22%, 55% { opacity: 1; transform: translateY(0); } 59%, 100% { opacity: 0; transform: translateY(-2px); } }
-.m-dictate .fd-out { animation: fd-out 8s linear infinite; }
-@keyframes fd-out { 0%, 65.9% { max-width: 0; } 66%, 100% { max-width: 420px; } }
-.m-dictate .fd-send { animation: fd-send 8s linear infinite; }
-@keyframes fd-send { 0%, 65.9% { background: var(--si-surface-2); color: var(--si-fg-faint); } 66%, 100% { background: var(--si-accent); color: #ffffff; } }
-.m-dictate .fd-s1 { animation: fd-t1 8s infinite; } .m-dictate .fd-s1 b { animation: fd-b1 8s infinite; }
-.m-dictate .fd-s2 { animation: fd-t2 8s infinite; } .m-dictate .fd-s2 b { animation: fd-b2 8s infinite; }
-.m-dictate .fd-s3 { animation: fd-t3 8s infinite; } .m-dictate .fd-s3 b { animation: fd-b3 8s infinite; }
-@keyframes fd-t1 { 0%, 16% { color: var(--si-fg); } 17%, 100% { color: var(--si-fg-faint); } }
-@keyframes fd-t2 { 0%, 16% { color: var(--si-fg-faint); } 17%, 65% { color: var(--si-fg); } 66%, 100% { color: var(--si-fg-faint); } }
-@keyframes fd-t3 { 0%, 65% { color: var(--si-fg-faint); } 66%, 100% { color: var(--si-fg); } }
-@keyframes fd-b1 { 0%, 16% { background: var(--si-accent); color: #fff; } 17%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
-@keyframes fd-b2 { 0%, 16% { background: var(--si-line); color: var(--si-fg-faint); } 17%, 65% { background: var(--si-accent); color: #fff; } 66%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
-@keyframes fd-b3 { 0%, 65% { background: var(--si-line); color: var(--si-fg-faint); } 66%, 100% { background: var(--si-accent); color: #fff; } }
-
-/* ============ 第 3 幕：6.5s 超大字号口语动态剪辑 ============ */
-.p-old,
-.p-new {
-  display: inline-block;
-  overflow: hidden;
-  white-space: pre;
-  vertical-align: bottom;
-}
-.p-old {
-  max-width: 0;
-  opacity: 0;
-  text-decoration: line-through;
-  text-decoration-thickness: 2px;
-  text-decoration-color: transparent;
-}
-.p-new { max-width: var(--w); }
-.p-wrap { animation: p-fade 6.5s ease-in-out infinite; }
-@keyframes p-fade { 0% { opacity: 0; transform: translateY(4px); } 5%, 90% { opacity: 1; transform: translateY(0); } 96%, 100% { opacity: 0; transform: translateY(-2px); } }
-.p-ctx { animation: p-ctx-in 6.5s var(--ease-out) infinite; }
-@keyframes p-ctx-in { 0%, 34% { opacity: 0; transform: translateY(-10px); } 42%, 88% { opacity: 1; transform: translateY(0); } 95%, 100% { opacity: 0; transform: translateY(-4px); } }
-
-.p-old.s1 { animation: po1 6.5s var(--ease-out) infinite; }
-.p-new.s1 { animation: pn1 6.5s var(--ease-out) infinite; }
-@keyframes po1 { 0%, 12% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 17% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 23%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
-@keyframes pn1 { 0%, 21% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 27% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 42%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
-
-.p-old.s2 { animation: po2 6.5s var(--ease-out) infinite; }
-.p-new.s2 { animation: pn2 6.5s var(--ease-out) infinite; }
-@keyframes po2 { 0%, 22% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 27% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 33%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
-@keyframes pn2 { 0%, 31% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 37% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 52%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
-
-.p-old.s3 { animation: po3 6.5s var(--ease-out) infinite; }
-.p-new.s3 { animation: pn3 6.5s var(--ease-out) infinite; }
-@keyframes po3 { 0%, 33% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 38% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 44%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
-@keyframes pn3 { 0%, 42% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 48% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 65%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
-
-.p-old.s4 { animation: po4 6.5s var(--ease-out) infinite; }
-.p-new.s4 { animation: pn4 6.5s var(--ease-out) infinite; }
-@keyframes po4 { 0%, 46% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 51% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 57%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
-@keyframes pn4 { 0%, 55% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 61% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 78%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
-
-/* ============ 第 4 幕：5.5s 晃鼠唤球（弹性弹出 + 双涟漪） ============ */
 .fd-orb {
-  position: absolute;
-  width: 46px;
-  height: 46px;
-  border-radius: 9999px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--si-line-strong);
-  background: var(--si-overlay);
-  color: var(--si-fg);
+  position: absolute; width: 44px; height: 44px; border-radius: 9999px;
+  display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--si-line-strong); background: var(--si-overlay); color: var(--si-fg);
   box-shadow: var(--si-shadow-pop);
 }
-.fd-orb-mic,
-.fd-orb-wave {
-  position: absolute;
-  display: flex;
-  align-items: center;
-  gap: 2.5px;
-}
+.fd-orb-mic, .fd-orb-wave { position: absolute; display: flex; align-items: center; gap: 2.5px; }
 .fd-orb-wave { opacity: 0; }
-.fd-orb-wave i {
-  display: block;
-  width: 2px;
-  border-radius: 1px;
-  background: #ffffff;
-  animation: fd-wave 0.7s ease-in-out infinite alternate;
-}
+.fd-orb-wave i { display: block; width: 2px; border-radius: 1px; background: #fff; animation: fdWave 0.7s ease-in-out infinite alternate; }
 .fd-orb-wave i:nth-child(2n) { animation-delay: -0.35s; }
-.fd-cur {
-  position: absolute;
-  width: 19px;
-  height: 23px;
-  pointer-events: none;
-  transform-origin: 2px 2px;
-}
-.fd-rp {
-  position: absolute;
-  width: 44px;
-  height: 44px;
-  margin: -22px 0 0 -22px;
-  border-radius: 9999px;
-  border: 2px solid var(--si-accent);
-  opacity: 0;
-}
+.fd-cur { position: absolute; width: 18px; height: 22px; pointer-events: none; transform-origin: 2px 2px; }
+.fd-rp { position: absolute; width: 42px; height: 42px; margin: -21px 0 0 -21px; border-radius: 9999px; border: 2px solid var(--si-accent); opacity: 0; }
 
-.m-shake .fd-cur { animation: cur-shake 5.5s ease-in-out infinite; }
-@keyframes cur-shake {
-  0%, 17%, 100% { transform: translate(0, 0) rotate(0deg); }
-  3.5%, 10.5% { transform: translate(-50px, -6px) rotate(-10deg); }
-  7%, 14% { transform: translate(50px, 6px) rotate(10deg); }
-}
-.m-shake .fd-orb { animation: orb-pop 5.5s var(--ease-spring) infinite, orb-rec 5.5s ease-in-out infinite; }
-@keyframes orb-pop { 0%, 15% { transform: scale(0); opacity: 0; } 21%, 100% { transform: scale(1); opacity: 1; } }
-@keyframes orb-rec { 0%, 22% { background: var(--si-overlay); border-color: var(--si-line-strong); } 24%, 51% { background: var(--si-accent); border-color: var(--si-accent); } 53%, 100% { background: var(--si-overlay); border-color: var(--si-line-strong); } }
-.m-shake .fd-orb-wave { animation: ow 5.5s ease-in-out infinite; }
-@keyframes ow { 0%, 22% { opacity: 0; } 24%, 51% { opacity: 1; } 53%, 100% { opacity: 0; } }
-.m-shake .fd-orb-mic { animation: om 5.5s ease-in-out infinite; }
-@keyframes om { 0%, 22% { opacity: 1; } 24%, 51% { opacity: 0; } 53%, 100% { opacity: 1; } }
-.m-shake .fd-rp { animation: rip 5.5s ease-out infinite; }
+.m-shake .fd-cur { animation: curShake 5.5s ease-in-out infinite; }
+@keyframes curShake { 0%, 17%, 100% { transform: translate(0, 0) rotate(0); } 3.5%, 10.5% { transform: translate(-48px, -6px) rotate(-10deg); } 7%, 14% { transform: translate(48px, 6px) rotate(10deg); } }
+.m-shake .fd-orb { animation: orbPop 5.5s var(--ease-spring) infinite, orbRec 5.5s ease-in-out infinite; }
+@keyframes orbPop { 0%, 15% { transform: scale(0); opacity: 0; } 21%, 100% { transform: scale(1); opacity: 1; } }
+@keyframes orbRec { 0%, 22% { background: var(--si-overlay); border-color: var(--si-line-strong); } 24%, 51% { background: var(--si-accent); border-color: var(--si-accent); } 53%, 100% { background: var(--si-overlay); border-color: var(--si-line-strong); } }
+.m-shake .fd-orb-wave { animation: orbOw 5.5s ease-in-out infinite; }
+@keyframes orbOw { 0%, 22% { opacity: 0; } 24%, 51% { opacity: 1; } 53%, 100% { opacity: 0; } }
+.m-shake .fd-orb-mic { animation: orbOm 5.5s ease-in-out infinite; }
+@keyframes orbOm { 0%, 22% { opacity: 1; } 24%, 51% { opacity: 0; } 53%, 100% { opacity: 1; } }
+.m-shake .fd-rp { animation: orbRip 5.5s ease-out infinite; }
 .m-shake .fd-rp-1 { animation-delay: 1.2s; }
 .m-shake .fd-rp-2 { animation-delay: 2.75s; }
-@keyframes rip { 0% { opacity: 0; transform: scale(0.45); } 1.2% { opacity: 0.9; transform: scale(0.45); } 9%, 100% { opacity: 0; transform: scale(1.95); } }
-.m-shake .fd-out { animation: out-q 5.5s linear infinite; }
-@keyframes out-q { 0%, 56.9% { max-width: 0; } 57%, 100% { max-width: 420px; } }
-.m-shake .fd-send { animation: send-q 5.5s linear infinite; }
-@keyframes send-q { 0%, 56.9% { background: var(--si-surface-2); color: var(--si-fg-faint); } 57%, 100% { background: var(--si-accent); color: #ffffff; } }
-.m-shake .fd-s1 { animation: fq-t1 5.5s infinite; } .m-shake .fd-s1 b { animation: fq-b1 5.5s infinite; }
-.m-shake .fd-s2 { animation: fq-t2 5.5s infinite; } .m-shake .fd-s2 b { animation: fq-b2 5.5s infinite; }
-.m-shake .fd-s3 { animation: fq-t3 5.5s infinite; } .m-shake .fd-s3 b { animation: fq-b3 5.5s infinite; }
-@keyframes fq-t1 { 0%, 21% { color: var(--si-fg); } 22%, 100% { color: var(--si-fg-faint); } }
-@keyframes fq-t2 { 0%, 21% { color: var(--si-fg-faint); } 22%, 56% { color: var(--si-fg); } 57%, 100% { color: var(--si-fg-faint); } }
-@keyframes fq-t3 { 0%, 56% { color: var(--si-fg-faint); } 57%, 100% { color: var(--si-fg); } }
-@keyframes fq-b1 { 0%, 21% { background: var(--si-accent); color: #fff; } 22%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
-@keyframes fq-b2 { 0%, 21% { background: var(--si-line); color: var(--si-fg-faint); } 22%, 56% { background: var(--si-accent); color: #fff; } 57%, 100% { background: var(--si-line); color: var(--si-fg-faint); } }
-@keyframes fq-b3 { 0%, 56% { background: var(--si-line); color: var(--si-fg-faint); } 57%, 100% { background: var(--si-accent); color: #fff; } }
+@keyframes orbRip { 0% { opacity: 0; transform: scale(0.45); } 1.2% { opacity: 0.9; transform: scale(0.45); } 9%, 100% { opacity: 0; transform: scale(1.9); } }
+.m-shake .fd-out { animation: orbOut 5.5s linear infinite; }
+@keyframes orbOut { 0%, 56.9% { max-width: 0; } 57%, 100% { max-width: 420px; } }
+.m-shake .fd-send { animation: orbSend 5.5s linear infinite; }
+@keyframes orbSend { 0%, 56.9% { background: var(--si-surface-2); color: var(--si-fg-faint); } 57%, 100% { background: var(--si-accent); color: #fff; } }
 
-/* ============ 第 5 幕：选区改写 & 看屏问答双子微电影 ============ */
+/* 选区替换 + 看屏回答（6.5s 自动循环） */
 .fd-sel { display: inline-grid; }
 .fd-sel > span { grid-area: 1 / 1; justify-self: start; white-space: nowrap; }
 .fd-sel-old { position: relative; }
 .fd-sel-old > span { position: relative; }
-.fd-sel-bg {
-  position: absolute;
-  inset: -1px -2px;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--si-accent) 26%, transparent);
-}
+.fd-sel-bg { position: absolute; inset: -1px -2px; border-radius: 3px; background: color-mix(in srgb, var(--si-accent) 26%, transparent); }
 .fd-sel-new { opacity: 0; color: var(--si-fg); }
 
-.m-edit .fd-sel-bg { animation: sel-bg 8s var(--ease-out) infinite; }
-@keyframes sel-bg { 0%, 3% { clip-path: inset(0 100% 0 0); opacity: 1; } 12%, 65.9% { clip-path: inset(0 0 0 0); opacity: 1; } 66%, 100% { clip-path: inset(0 0 0 0); opacity: 0; } }
-.m-edit .fd-sel-old { animation: sel-old 8s linear infinite; }
-@keyframes sel-old { 0%, 65.9% { opacity: 1; } 66%, 100% { opacity: 0; } }
-.m-edit .fd-sel-new { animation: sel-new 8s linear infinite; }
-@keyframes sel-new { 0%, 65.9% { opacity: 0; } 66%, 100% { opacity: 1; } }
+.m-edit .fd-sel-bg { animation: selBg 6.5s var(--ease-out) infinite; }
+@keyframes selBg { 0%, 4% { clip-path: inset(0 100% 0 0); opacity: 1; } 18%, 62% { clip-path: inset(0 0 0 0); opacity: 1; } 63%, 100% { clip-path: inset(0 0 0 0); opacity: 0; } }
+.m-edit .fd-sel-old { animation: selOld 6.5s linear infinite; }
+@keyframes selOld { 0%, 62% { opacity: 1; } 63%, 100% { opacity: 0; } }
+.m-edit .fd-sel-new { animation: selNew 6.5s linear infinite; }
+@keyframes selNew { 0%, 62% { opacity: 0; } 63%, 100% { opacity: 1; } }
+.m-edit .edit-say { animation: editSay 6.5s var(--ease-out) infinite; }
+@keyframes editSay { 0%, 18% { opacity: 0; transform: translateY(6px); } 24%, 58% { opacity: 1; transform: translateY(0); } 63%, 100% { opacity: 0; transform: translateY(-4px); } }
 
-.m-ask .fd-ans { animation: ans-pop 8s var(--ease-out) infinite; }
-@keyframes ans-pop { 0%, 60% { opacity: 0; transform: translateY(12px) scale(0.97); } 66%, 94% { opacity: 1; transform: translateY(0) scale(1); } 98%, 100% { opacity: 0; transform: translateY(-4px) scale(0.99); } }
+.m-ask .ask-pop { animation: askPop 6.5s var(--ease-out) infinite; }
+@keyframes askPop { 0%, 34% { opacity: 0; transform: translateY(10px) scale(0.97); } 42%, 90% { opacity: 1; transform: translateY(0) scale(1); } 96%, 100% { opacity: 0; transform: translateY(-4px); } }
+.m-ask .ask-q { animation: askQ 6.5s var(--ease-out) infinite; }
+@keyframes askQ { 0%, 6% { opacity: 0; transform: translateY(6px); } 12%, 44% { opacity: 1; transform: translateY(0); } 50%, 100% { opacity: 0.45; transform: translateY(0); } }
 
-/* ============ 第 6 幕：双语字幕与波形扫描 ============ */
-@keyframes subRise {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
-}
+/* ============ 第 4 幕：字幕上升动效 ============ */
+@keyframes subRise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 .sub-rise { animation: subRise 360ms var(--ease-out) both; }
 
-/* ============ 第 7 幕：双层算力舱进场自动合拢亮灯 ============ */
-.chassis-top {
-  transform: translateY(-14px);
-  transition: transform 720ms var(--ease-out) 160ms;
+/* ============ 第 5 幕：输入法 Tab 续写自动循环 ============ */
+@keyframes tabFlash {
+  0%, 52%, 100% { background: var(--si-surface); color: var(--si-fg-subtle); border-color: var(--si-line-strong); transform: translateY(0); }
+  56%, 64% { background: var(--si-accent); color: #ffffff; border-color: var(--si-accent); transform: translateY(1.5px); }
 }
-.chassis-bot {
-  transform: translateY(14px);
-  transition: transform 720ms var(--ease-out) 160ms;
-}
-.scene.is-active .chassis-top,
-.scene.is-active .chassis-bot {
-  transform: translateY(0);
-}
-@keyframes ledPulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
-.led-ok { animation: ledPulse 2.2s ease-in-out infinite; }
-.led-ok-2 { animation: ledPulse 2.2s ease-in-out 0.85s infinite; }
+.ime-tab-key { animation: tabFlash 4.8s ease-out infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .scene,
-  .scene .stagger-1,
-  .scene .stagger-2,
-  .scene .stagger-3 {
+  .scene, .scene .stagger-1, .scene .stagger-2, .scene .stagger-3, .speed-fill {
     transition-duration: 120ms !important;
     transform: none !important;
   }
