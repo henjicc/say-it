@@ -1,16 +1,22 @@
 import { useEffect, useState } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
 
-const LOOP_MS = 6800;
+const LOOP_MS = 3800;
 
-function clamp01(value: number): number {
-  return Math.max(0, Math.min(1, value));
+function easeOutExpo(t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  return x === 1 ? 1 : 1 - Math.pow(2, -10 * x);
+}
+
+function easeOutQuart(t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - x, 4);
 }
 
 /**
- * 6.8s 双轨并行耗时演示：
- * 上轨（日常短句）：说话 0.25–1.85s，边说边识别与预整理同步推进，松手后仅 0.30s 即定稿落字；
- * 下轨（长段口述）：说话 0.25–3.55s，边说边算，松手后约 1.35s 整段成文。
+ * 3.8s 疾速冲刺双轨对比：
+ * 去掉一切冗余小字，用爆发式缓动（easeOutExpo）直给「速度感」——
+ * 短句说完瞬间啪地一下 0.28s 完成，长段紧随其后高速收尾 1.3s 成文。
  */
 export function SpeedScene({
   messages,
@@ -34,95 +40,82 @@ export function SpeedScene({
     return () => window.cancelAnimationFrame(raf);
   }, [active]);
 
-  // 上轨：短句（松手时刻 1850ms，定稿时刻 2150ms -> 松手后 0.30s）
-  const shortSpeakPct = clamp01((ms - 250) / 1600) * 46;
-  const shortPrepPct = clamp01((ms - 450) / 1400) * 46;
-  const shortTailPct = clamp01((ms - 1850) / 300) * 9;
-  const shortDone = ms >= 2150 && ms < 6500;
-  const shortWaitSec =
-    ms < 1850 ? 0 : Math.min(0.28, ((ms - 1850) / 300) * 0.28);
+  // 短句：0.12–0.72s 说话并预整理 → 0.72–0.90s 闪电瞬时定稿（0.18s 视觉爆发完成！）
+  const shortSpeak = easeOutQuart((ms - 120) / 600) * 86;
+  const shortFinish = easeOutExpo((ms - 720) / 180) * 14;
+  const shortDone = ms >= 880 && ms < 3550;
+  const shortTimer =
+    ms < 720 ? "0.00" : (Math.min(1, easeOutExpo((ms - 720) / 180)) * 0.28).toFixed(2);
 
-  // 下轨：长段（松手时刻 3550ms，定稿时刻 4900ms -> 松手后 1.35s）
-  const longSpeakPct = clamp01((ms - 250) / 3300) * 68;
-  const longPrepPct = clamp01((ms - 450) / 3100) * 68;
-  const longTailPct = clamp01((ms - 3550) / 1350) * 28;
-  const longDone = ms >= 4900 && ms < 6500;
-  const longWaitSec =
-    ms < 3550 ? 0 : Math.min(1.35, ((ms - 3550) / 1350) * 1.35);
+  // 长段：0.12–1.30s 说话并预整理 → 1.30–1.92s 高速冲刺收尾
+  const longSpeak = easeOutQuart((ms - 120) / 1180) * 74;
+  const longFinish = easeOutExpo((ms - 1300) / 620) * 26;
+  const longDone = ms >= 1880 && ms < 3550;
+  const longTimer =
+    ms < 1300 ? "0.00" : (Math.min(1, easeOutExpo((ms - 1300) / 620)) * 1.3).toFixed(1);
 
   const tracks = [
     {
       key: "short",
       title: demo.shortTitle,
-      lengthTag: demo.shortLen,
       badge: demo.shortBadge,
-      releaseAtPct: 46,
-      speakPct: shortSpeakPct,
-      prepPct: shortPrepPct,
-      tailPct: shortTailPct,
+      speakPct: shortSpeak,
+      splitAt: 86,
+      finishPct: shortFinish,
       done: shortDone,
-      released: ms >= 1850,
-      waitText: `${shortWaitSec.toFixed(2)}s`,
+      released: ms >= 720,
+      timeText: `${shortTimer}s`,
     },
     {
       key: "long",
       title: demo.longTitle,
-      lengthTag: demo.longLen,
       badge: demo.longBadge,
-      releaseAtPct: 68,
-      speakPct: longSpeakPct,
-      prepPct: longPrepPct,
-      tailPct: longTailPct,
+      speakPct: longSpeak,
+      splitAt: 74,
+      finishPct: longFinish,
       done: longDone,
-      released: ms >= 3550,
-      waitText: `${longWaitSec.toFixed(2)}s`,
+      released: ms >= 1300,
+      timeText: `${longTimer}s`,
     },
   ];
 
   return (
-    <div className="flex w-full max-w-[680px] flex-col gap-3.5">
+    <div className="flex w-full max-w-[660px] flex-col gap-4">
       {tracks.map((track) => (
         <div
           key={track.key}
-          className="rounded-[12px] border px-5 py-4 transition-all duration-200"
+          className="rounded-[12px] border px-6 py-5 transition-all duration-150"
           style={{
             background: "var(--si-surface)",
             borderColor: track.done ? "var(--si-accent-border)" : "var(--si-line)",
             boxShadow: track.done ? "var(--si-shadow)" : "none",
           }}
         >
-          {/* 顶部：场景标题 + 耗时体验结果 */}
-          <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <span className="text-sm font-semibold sm:text-base" style={{ color: "var(--si-fg)" }}>
-                {track.title}
-              </span>
-              <span
-                className="rounded-[4px] px-2 py-0.5 text-xs"
-                style={{ background: "var(--si-surface-2)", color: "var(--si-fg-subtle)" }}
-              >
-                {track.lengthTag}
-              </span>
-            </div>
+          {/* 顶行：左大标题 + 右醒目大号计时与完成徽标 */}
+          <div className="mb-4 flex items-center justify-between gap-4">
+            <span className="text-base font-semibold sm:text-lg" style={{ color: "var(--si-fg)" }}>
+              {track.title}
+            </span>
 
-            <div className="flex items-center gap-2.5 text-xs sm:text-sm">
+            <div className="flex items-center gap-3">
               <span
-                className="si-mono text-xs"
+                className="si-mono text-xl font-semibold tabular-nums transition-colors duration-150 sm:text-2xl"
                 style={{
                   color: track.done
-                    ? "var(--si-ok)"
+                    ? "var(--si-accent-text)"
                     : track.released
-                      ? "var(--si-accent-text)"
+                      ? "var(--si-fg)"
                       : "var(--si-fg-faint)",
                 }}
               >
-                {track.released ? `+${track.waitText}` : demo.speakingLabel}
+                {track.timeText}
               </span>
               <span
-                className="rounded-[5px] px-2.5 py-0.5 text-xs font-medium transition-colors duration-200"
+                className="rounded-[6px] px-2.5 py-1 text-xs font-medium transition-all duration-150 sm:text-sm"
                 style={{
-                  background: track.done ? "var(--si-accent-soft)" : "var(--si-surface-2)",
-                  color: track.done ? "var(--si-accent-text)" : "var(--si-fg-subtle)",
+                  background: track.done ? "var(--si-accent)" : "var(--si-surface-2)",
+                  color: track.done ? "#ffffff" : "var(--si-fg-subtle)",
+                  transform: track.done ? "scale(1)" : "scale(0.96)",
                 }}
               >
                 {track.badge}
@@ -130,87 +123,42 @@ export function SpeedScene({
             </div>
           </div>
 
-          {/* 中部：并行时间轴（左侧标签列 + 右侧同坐标系进度轨与松手虚线） */}
-          <div className="grid grid-cols-[76px_1fr] items-center gap-x-3">
-            <div className="flex flex-col gap-2.5 text-left text-xs">
-              <span style={{ color: "var(--si-fg-subtle)" }}>{demo.rowSpeak}</span>
-              <span className="font-medium" style={{ color: "var(--si-accent-text)" }}>
-                {demo.rowProcess}
-              </span>
-            </div>
+          {/* 疾速单轨冲刺条：前段浅蓝边说边算 → 节点松手 → 后段高对比蓝闪电冲刺锁满 */}
+          <div
+            className="relative h-3.5 w-full overflow-hidden rounded-full"
+            style={{ background: "var(--si-surface-2)" }}
+          >
+            {/* 边说边识别预整理段 */}
+            <div
+              className="absolute inset-y-0 left-0 rounded-l-full"
+              style={{
+                width: `${track.speakPct.toFixed(2)}%`,
+                background: "var(--si-accent-border)",
+              }}
+            />
 
-            <div className="relative flex flex-col gap-3 py-1">
-              {/* 松手时刻垂直虚线锚点：与进度条共享同一 100% 坐标系 */}
-              <div
-                className="pointer-events-none absolute inset-y-0 z-10 border-l border-dashed transition-opacity duration-200"
-                style={{
-                  left: `${track.releaseAtPct}%`,
-                  borderColor: track.released ? "var(--si-accent)" : "var(--si-line-strong)",
-                  opacity: track.released ? 0.85 : 0.45,
-                }}
-                aria-hidden="true"
-              />
+            {/* 松手收尾闪电冲刺段 */}
+            <div
+              className="absolute inset-y-0 rounded-r-full transition-colors duration-150"
+              style={{
+                left: `${track.splitAt}%`,
+                width: `${track.finishPct.toFixed(2)}%`,
+                background: track.done ? "var(--si-accent)" : "var(--si-accent-hover)",
+              }}
+            />
 
-              {/* 轨 1：说话录音 */}
-              <div
-                className="relative h-2.5 w-full overflow-hidden rounded-full"
-                style={{ background: "var(--si-surface-2)" }}
-              >
-                <div
-                  className="h-full rounded-full"
-                  style={{
-                    width: `${track.speakPct.toFixed(2)}%`,
-                    background: "var(--si-fg-faint)",
-                  }}
-                />
-              </div>
-
-              {/* 轨 2：识别 + 润色（浅蓝 = 边说边算，深蓝/绿 = 松手收尾） */}
-              <div
-                className="relative h-2.5 w-full overflow-hidden rounded-full"
-                style={{ background: "var(--si-surface-2)" }}
-              >
-                <div
-                  className="absolute inset-y-0 left-0 rounded-l-full"
-                  style={{
-                    width: `${track.prepPct.toFixed(2)}%`,
-                    background: "var(--si-accent-border)",
-                  }}
-                />
-                <div
-                  className="absolute inset-y-0 rounded-r-full"
-                  style={{
-                    left: `${track.releaseAtPct}%`,
-                    width: `${track.tailPct.toFixed(2)}%`,
-                    background: track.done ? "var(--si-ok)" : "var(--si-accent)",
-                  }}
-                />
-              </div>
-            </div>
+            {/* 松手分界细刻线 */}
+            <div
+              className="pointer-events-none absolute inset-y-0 w-[2px]"
+              style={{
+                left: `${track.splitAt}%`,
+                background: "var(--si-surface)",
+              }}
+              aria-hidden="true"
+            />
           </div>
         </div>
       ))}
-
-      {/* 底部极简图例与实测硬件口径 */}
-      <div
-        className="flex flex-wrap items-center justify-between gap-2 px-1 pt-0.5 text-xs"
-        style={{ color: "var(--si-fg-faint)" }}
-      >
-        <div className="flex items-center gap-4">
-          <span className="inline-flex items-center gap-1.5">
-            <span
-              className="h-2 w-2 rounded-full"
-              style={{ background: "var(--si-accent-border)" }}
-            />
-            {demo.legendParallel}
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full" style={{ background: "var(--si-accent)" }} />
-            {demo.legendFinish}
-          </span>
-        </div>
-        <span>{demo.hardwareNote}</span>
-      </div>
     </div>
   );
 }

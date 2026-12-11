@@ -56,17 +56,9 @@ export interface SiteMessages {
   };
   speedDemo: {
     shortTitle: string;
-    shortLen: string;
     shortBadge: string;
     longTitle: string;
-    longLen: string;
     longBadge: string;
-    rowSpeak: string;
-    rowProcess: string;
-    speakingLabel: string;
-    legendParallel: string;
-    legendFinish: string;
-    hardwareNote: string;
   };
   onlineDemo: {
     providers: readonly { id: string; name: string }[];
@@ -186,17 +178,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     },
     speedDemo: {
       shortTitle: "日常短句",
-      shortLen: "约 20 字",
-      shortBadge: "< 0.5 秒 · 说完即出",
+      shortBadge: "说完即出",
       longTitle: "长段口述",
-      longLen: "约 200 字",
-      longBadge: "约 1–2 秒 · 整段成文",
-      rowSpeak: "说话录音",
-      rowProcess: "识别与润色",
-      speakingLabel: "边说边算",
-      legendParallel: "说话中同步预整理",
-      legendFinish: "松手后定稿耗时",
-      hardwareNote: "基于主流独显与 Apple 芯片实测，具体耗时随设备配置略有差异",
+      longBadge: "片刻成文",
     },
     onlineDemo: {
       providers: [
@@ -335,17 +319,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     },
     speedDemo: {
       shortTitle: "Short Sentence",
-      shortLen: "~20 chars",
-      shortBadge: "< 0.5s · Instant",
+      shortBadge: "Instant",
       longTitle: "Long Paragraph",
-      longLen: "~200 chars",
-      longBadge: "~1–2s · Full Draft",
-      rowSpeak: "Speaking",
-      rowProcess: "ASR + Polish",
-      speakingLabel: "Processing",
-      legendParallel: "Parallel pre-polish while speaking",
-      legendFinish: "Finalization after release",
-      hardwareNote: "Measured on mainstream GPUs & Apple Silicon—varies by device",
+      longBadge: "Moments Later",
     },
     onlineDemo: {
       providers: [
