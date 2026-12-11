@@ -31,6 +31,7 @@ fn build_sdk_runtime_bridge() {
     println!("cargo:rerun-if-changed=../scripts/build-ai-sdk-runtime.mjs");
     println!("cargo:rerun-if-changed=../package.json");
     println!("cargo:rerun-if-changed=../package-lock.json");
+    println!("cargo:rerun-if-changed=../node_modules/@henjicc/ai-sdk/package.json");
 }
 
 #[cfg(target_os = "macos")]

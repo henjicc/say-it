@@ -21,14 +21,27 @@ const CNB_API = "https://api.cnb.cool";
 
 function sha256File(filePath) {
   const hash = crypto.createHash("sha256");
-  hash.update(fs.readFileSync(filePath));
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    while (true) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      hash.update(buffer.subarray(0, read));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   return hash.digest("hex");
 }
 
-function resolvePlatformKey(filename) {
-  if (/^SayIt_.*_x64-setup\.exe$/i.test(filename)) return "windows-x86_64";
-  if (/^SayIt_.*_arm64\.dmg$/i.test(filename)) return "macos-aarch64";
-  if (/^SayIt_.*_x64\.dmg$/i.test(filename)) return "macos-x86_64";
+function resolvePlatformKey(filename, version) {
+  const prefix = `SayIt_${version}_`;
+  if (!filename.startsWith(prefix)) return null;
+  const suffix = filename.slice(prefix.length).toLowerCase();
+  if (suffix === "x64-setup.exe") return "windows-x86_64";
+  if (suffix === "arm64.dmg") return "macos-aarch64";
+  if (suffix === "x64.dmg") return "macos-x86_64";
   return null;
 }
 
@@ -39,6 +52,7 @@ async function loadExistingManifestPayload() {
   ];
   let notFoundCount = 0;
   const failures = [];
+  const validPayloads = [];
 
   for (const url of candidates) {
     let res;
@@ -46,6 +60,7 @@ async function loadExistingManifestPayload() {
       res = await fetch(url, {
         headers: { "User-Agent": "SayIt-Release-Publisher" },
         redirect: "follow",
+        signal: AbortSignal.timeout(30_000),
       });
     } catch (error) {
       failures.push(`${url}: ${error.message}`);
@@ -61,10 +76,17 @@ async function loadExistingManifestPayload() {
     }
     try {
       const envelope = await res.json();
-      return verifySignedManifest(envelope);
+      validPayloads.push(verifySignedManifest(envelope));
     } catch (error) {
       failures.push(`${url}: ${error.message}`);
     }
+  }
+
+  if (validPayloads.length > 0) {
+    validPayloads.sort(
+      (a, b) => (Date.parse(b.generatedAt || "") || 0) - (Date.parse(a.generatedAt || "") || 0),
+    );
+    return validPayloads[0];
   }
 
   // 仅当两端都明确返回 404（首次发布尚未创建清单）时才从空清单起步；
@@ -159,26 +181,25 @@ async function cnbUploadAsset(token, releaseId, filePath, assetName) {
 }
 
 async function syncToCnb({ token, tag, version, prerelease, releaseNotesFull, assets, manifestFile, manifestPayload }) {
-  const existing = await cnbFindReleaseByTag(token, tag);
-  if (existing?.id) {
-    await cnbRequest(token, `/${CNB_REPO}/-/releases/${encodeURIComponent(existing.id)}`, { method: "DELETE" });
+  let targetRelease = await cnbFindReleaseByTag(token, tag);
+  if (!targetRelease?.id) {
+    const targetCommitish = process.env.GITHUB_SHA || "main";
+    targetRelease = await cnbRequest(token, `/${CNB_REPO}/-/releases`, {
+      method: "POST",
+      body: {
+        tag_name: tag,
+        target_commitish: targetCommitish,
+        name: `说吧！ v${version}`,
+        body: releaseNotesFull,
+        draft: false,
+        prerelease,
+        make_latest: prerelease ? "false" : "true",
+      },
+    });
   }
-  const targetCommitish = process.env.GITHUB_SHA || "main";
-  const created = await cnbRequest(token, `/${CNB_REPO}/-/releases`, {
-    method: "POST",
-    body: {
-      tag_name: tag,
-      target_commitish: targetCommitish,
-      name: `说吧！ v${version}`,
-      body: releaseNotesFull,
-      draft: false,
-      prerelease,
-      make_latest: prerelease ? "false" : "true",
-    },
-  });
   for (const asset of assets) {
     console.log(`[CNB] 上传安装包：${asset.filename} (${asset.sizeBytes} bytes)`);
-    await cnbUploadAsset(token, created.id, asset.filePath, asset.filename);
+    await cnbUploadAsset(token, targetRelease.id, asset.filePath, asset.filename);
   }
 
   let manifestRelease = await cnbFindReleaseByTag(token, MANIFEST_TAG);
@@ -267,8 +288,11 @@ async function main() {
   const assets = [];
   const manifestAssets = {};
   for (const filename of entries) {
-    const platform = resolvePlatformKey(filename);
+    const platform = resolvePlatformKey(filename, version);
     if (!platform) continue;
+    if (manifestAssets[platform]) {
+      throw new Error(`release-assets 存在重复的 ${platform} 安装包：${filename}`);
+    }
     const filePath = path.join(assetsDir, filename);
     const stat = fs.statSync(filePath);
     const sha256 = sha256File(filePath);

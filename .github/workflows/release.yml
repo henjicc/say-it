@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-pipeline
+  group: release-${{ github.event_name }}-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -151,15 +151,15 @@ jobs:
           test -f "$app_path/Contents/Frameworks/libonnxruntime.dylib"
           test -x "$app_path/Contents/MacOS/sayit-apple-speech"
           test "$(plutil -extract LSMinimumSystemVersion raw -o - "$app_path/Contents/Info.plist")" = "15.5"
-          node scripts/validate-macos-bundle.mjs "$app_path"
           plutil -extract NSMicrophoneUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
           plutil -extract NSSpeechRecognitionUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
           plutil -extract NSScreenCaptureUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
           plutil -extract CFBundleDocumentTypes json -o - "$app_path/Contents/Info.plist" | grep -q 'sayit'
 
-      - name: normalize macOS asset name
+      - name: normalize and validate macOS disk image
         env:
           ASSET_ARCH: ${{ matrix.asset_arch }}
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
@@ -167,7 +167,9 @@ jobs:
           shopt -s nullglob
           images=("$bundle_dir"/*.dmg)
           test "${#images[@]}" -eq 1
-          mv "${images[0]}" "$bundle_dir/SayIt_${version}_${ASSET_ARCH}.dmg"
+          final_dmg="$bundle_dir/SayIt_${version}_${ASSET_ARCH}.dmg"
+          mv "${images[0]}" "$final_dmg"
+          node scripts/validate-macos-bundle.mjs "$final_dmg"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -203,21 +205,24 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           assets=(release-assets/*)
           test "${#assets[@]}" -eq 3
+          (cd release-assets && sha256sum SayIt_* > SHA256SUMS.txt)
+          upload_assets=("${assets[@]}" release-assets/SHA256SUMS.txt)
           version="$(node -p "require('./package.json').version")"
           release_flags=(--latest)
           if [[ "$version" == *-* ]]; then
             release_flags=(--prerelease --latest=false)
           fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release upload "$RELEASE_TAG" "${upload_assets[@]}" --clobber
             gh release edit "$RELEASE_TAG" \
               --title "说吧！ v$version" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               "${release_flags[@]}"
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" \
+            gh release create "$RELEASE_TAG" "${upload_assets[@]}" \
               --title "说吧！ v$version" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               "${release_flags[@]}"
