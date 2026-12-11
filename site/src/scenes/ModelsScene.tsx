@@ -13,33 +13,24 @@ export function ModelsScene({ messages }: { messages: SiteMessages }) {
         points={models.points}
       />
 
-      {/* 右栏：独家模型双算力舱数据流 + SayIt-Polish 三档规格动态卡 + 本地识别生态 */}
-      <div className="stagger-2 stage-panel flex flex-col gap-4 p-5 sm:p-6">
-        {/* 上半：识别舱 → 脉冲流 → 独家整理舱 */}
-        <div
-          className="grid grid-cols-1 items-center gap-3 rounded-[10px] border p-4 sm:grid-cols-[1fr_auto_1fr]"
-          style={{ background: "var(--si-surface)", borderColor: "var(--si-line)" }}
-        >
-          <div className="flex items-center gap-3">
-            <svg className="h-10 w-10 flex-none overflow-visible" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+      {/* 右栏：无外框背景，直接舒展排布双算力舱与三档速度条 */}
+      <div className="stagger-2 open-stage flex flex-col gap-9">
+        {/* 双算力舱图形 + 脉冲数据流 */}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-4">
+            <svg className="h-14 w-14 flex-none overflow-visible" viewBox="0 0 64 64" fill="none" aria-hidden="true">
               <g className="chassis-top">
-                <rect x="6" y="16" width="52" height="32" rx="7" fill="var(--si-chassis-top)" />
-                <rect x="14" y="28" width="18" height="7" rx="3.5" fill="var(--si-chassis-slot)" />
-                <circle className="led-ok" cx="47" cy="31.5" r="4" fill="var(--si-ok)" />
+                <rect x="4" y="14" width="56" height="36" rx="8" fill="var(--si-chassis-top)" />
+                <rect x="13" y="28" width="20" height="8" rx="4" fill="var(--si-chassis-slot)" />
+                <circle className="led-ok" cx="48" cy="32" r="4.5" fill="var(--si-ok)" />
               </g>
             </svg>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold" style={{ color: "var(--si-fg)" }}>
-                {models.asrEngineLabel}
-              </div>
-              <div className="mt-0.5 truncate text-xs" style={{ color: "var(--si-fg-subtle)" }}>
-                {models.asrEngineSub}
-              </div>
-            </div>
+            <span className="text-sm font-semibold sm:text-base" style={{ color: "var(--si-fg)" }}>
+              {models.asrLabel}
+            </span>
           </div>
 
-          {/* 水平脉冲数据流连线 */}
-          <div className="relative hidden h-4 w-14 items-center sm:flex" aria-hidden="true">
+          <div className="relative hidden h-4 w-20 items-center sm:flex" aria-hidden="true">
             <div className="h-[1px] w-full" style={{ background: "var(--si-line-strong)" }} />
             <span
               className="flow-dot absolute left-0 h-2 w-2 rounded-full"
@@ -51,86 +42,66 @@ export function ModelsScene({ messages }: { messages: SiteMessages }) {
             />
           </div>
 
-          <div className="flex items-center gap-3">
-            <svg className="h-10 w-10 flex-none overflow-visible" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <div className="flex items-center gap-4">
+            <svg className="h-14 w-14 flex-none overflow-visible" viewBox="0 0 64 64" fill="none" aria-hidden="true">
               <g className="chassis-bot">
-                <rect x="6" y="16" width="52" height="32" rx="7" fill="var(--si-chassis-bot)" />
-                <rect x="14" y="28" width="18" height="7" rx="3.5" fill="var(--si-chassis-slot)" />
-                <circle className="led-ok-2" cx="47" cy="31.5" r="4" fill="var(--si-ok)" />
+                <rect x="4" y="14" width="56" height="36" rx="8" fill="var(--si-chassis-bot)" />
+                <rect x="13" y="28" width="20" height="8" rx="4" fill="var(--si-chassis-slot)" />
+                <circle className="led-ok-2" cx="48" cy="32" r="4.5" fill="var(--si-ok)" />
               </g>
             </svg>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold" style={{ color: "var(--si-accent-text)" }}>
-                {models.polishEngineLabel}
-              </div>
-              <div className="mt-0.5 truncate text-xs" style={{ color: "var(--si-fg-subtle)" }}>
-                {models.polishEngineSub}
-              </div>
-            </div>
+            <span className="text-sm font-semibold sm:text-base" style={{ color: "var(--si-accent-text)" }}>
+              {models.polishLabel}
+            </span>
           </div>
         </div>
 
-        {/* 中部：独家 SayIt-Polish 三档规格卡 */}
-        <div className="space-y-2.5">
+        {/* 三档独家模型规格条（无线框平铺，呼吸感拉满） */}
+        <div className="space-y-6">
           {models.tiers.map((tier) => (
-            <div
-              key={tier.name}
-              className="rounded-[8px] border px-4 py-3"
-              style={{
-                background: "var(--si-surface)",
-                borderColor: tier.recommended ? "var(--si-accent-border)" : "var(--si-line)",
-              }}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold sm:text-sm" style={{ color: "var(--si-fg)" }}>
+            <div key={tier.name} className="space-y-2.5">
+              <div className="flex items-baseline justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-base font-semibold" style={{ color: "var(--si-fg)" }}>
                     {tier.name}
                   </span>
                   <span
-                    className="rounded-[4px] px-1.5 py-0.5 text-xs font-medium"
+                    className="rounded-[4px] px-2 py-0.5 text-xs font-medium"
                     style={{
-                      background: tier.recommended ? "var(--si-accent-soft)" : "var(--si-stage)",
+                      background: tier.recommended ? "var(--si-accent-soft)" : "var(--si-surface-2)",
                       color: tier.recommended ? "var(--si-accent-text)" : "var(--si-fg-subtle)",
                     }}
                   >
-                    {tier.badge}
+                    {tier.tag}
                   </span>
                 </div>
-                <span className="si-mono text-xs" style={{ color: "var(--si-fg-subtle)" }}>
+                <span className="si-mono text-xs sm:text-sm" style={{ color: "var(--si-fg-subtle)" }}>
                   {tier.vram}
                 </span>
               </div>
 
-              <div className="mt-2 flex items-center gap-3">
+              <div
+                className="h-2 w-full overflow-hidden rounded-full"
+                style={{ background: "var(--si-surface-2)" }}
+              >
                 <div
-                  className="h-1.5 flex-1 overflow-hidden rounded-full"
-                  style={{ background: "var(--si-surface-2)" }}
-                >
-                  <div
-                    className="speed-fill h-full rounded-full"
-                    style={{
-                      width: `${tier.speedPct}%`,
-                      background: tier.recommended ? "var(--si-accent)" : "var(--si-fg-faint)",
-                    }}
-                  />
-                </div>
-                <span className="text-xs" style={{ color: "var(--si-fg-muted)" }}>
-                  {tier.desc}
-                </span>
+                  className="speed-fill h-full rounded-full"
+                  style={{
+                    width: `${tier.speedPct}%`,
+                    background: tier.recommended ? "var(--si-accent)" : "var(--si-fg-faint)",
+                  }}
+                />
               </div>
             </div>
           ))}
         </div>
 
-        {/* 底部：本地与插件兼容生态条 */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
-          <span className="mr-1 font-medium" style={{ color: "var(--si-fg-subtle)" }}>
-            {models.ecosystemLabel}
-          </span>
-          {models.ecosystemChips.map((chip) => (
+        {/* 生态模型清爽一行 */}
+        <div className="flex flex-wrap items-center gap-2 pt-2 text-xs sm:text-sm">
+          {models.ecosystem.map((chip) => (
             <span
               key={chip}
-              className="rounded-[5px] border px-2 py-0.5"
+              className="rounded-[6px] border px-3 py-1"
               style={{
                 background: "var(--si-surface)",
                 borderColor: "var(--si-line)",

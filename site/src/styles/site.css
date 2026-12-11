@@ -139,7 +139,7 @@ body,
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 68px 24px 42px;
+  padding: 72px clamp(28px, 5vw, 88px) 48px;
   opacity: 0;
   pointer-events: none;
   transform: translate3d(0, 36px, 0) scale(1.03);
@@ -224,31 +224,26 @@ body,
 .rail-btn:hover .rail-dot { background: var(--si-fg-subtle); }
 .rail-btn[aria-current="true"] .rail-dot { height: 24px; background: var(--si-accent); }
 
-/* 通用左右分栏容器 */
+/* 通用宽屏左右分栏容器：充分利用视口空间，留足呼吸间距 */
 .split-shell {
   width: 100%;
-  max-width: 1140px;
+  max-width: 1380px;
   display: grid;
   grid-template-columns: 1fr;
-  gap: 28px;
+  gap: 36px;
   align-items: center;
 }
 @media (min-width: 960px) {
   .split-shell {
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-    gap: 48px;
+    grid-template-columns: minmax(0, 4.6fr) minmax(0, 7.4fr);
+    gap: clamp(52px, 6.5vw, 108px);
   }
 }
 
-/* 舞台面板 */
-.stage-panel {
+/* 无外框通透右舞台：彻底去除方框背景与外边框 */
+.open-stage {
   position: relative;
   width: 100%;
-  overflow: hidden;
-  border-radius: 12px;
-  border: 1px solid var(--si-line-strong);
-  background: var(--si-stage);
-  box-shadow: var(--si-shadow);
 }
 
 @keyframes hintBob {
@@ -308,10 +303,10 @@ body,
   animation: hfCap 10s var(--ease-out) infinite;
 }
 @keyframes hfCap {
-  0%, 8% { opacity: 0; transform: translateY(10px) scale(0.92); width: 108px; }
-  12%, 40% { opacity: 1; transform: translateY(0) scale(1); width: 108px; }
-  44%, 72% { opacity: 1; transform: translateY(0) scale(1); width: 90px; }
-  76%, 100% { opacity: 0; transform: translateY(8px) scale(0.92); width: 90px; }
+  0%, 8% { opacity: 0; transform: translateY(10px) scale(0.92); width: 132px; }
+  12%, 40% { opacity: 1; transform: translateY(0) scale(1); width: 132px; }
+  44%, 72% { opacity: 1; transform: translateY(0) scale(1); width: 102px; }
+  76%, 100% { opacity: 0; transform: translateY(8px) scale(0.92); width: 102px; }
 }
 .hero-flow .hf-cap-wave { animation: hfWaveShow 10s ease-in-out infinite; }
 @keyframes hfWaveShow { 0%, 39% { opacity: 1; } 42%, 100% { opacity: 0; } }
@@ -390,7 +385,7 @@ body,
 
 /* 上方目标输入框：75% 瞬间落字 + 发送按钮点亮 */
 .hero-flow .hf-out { display: inline-block; overflow: hidden; white-space: nowrap; vertical-align: bottom; animation: hfOut 10s linear infinite; }
-@keyframes hfOut { 0%, 74.9% { max-width: 0; } 75%, 100% { max-width: 520px; } }
+@keyframes hfOut { 0%, 74.9% { max-width: 0; } 75%, 100% { max-width: 680px; } }
 .hero-flow .hf-placeholder { animation: hfPh 10s linear infinite; }
 @keyframes hfPh { 0%, 74.9% { opacity: 1; } 75%, 100% { opacity: 0; } }
 .hero-flow .hf-send { animation: hfSend 10s linear infinite; }
@@ -443,10 +438,8 @@ body,
  * ============================================================================ */
 .mini-stage {
   position: relative;
-  overflow: hidden;
-  border-radius: 10px;
-  border: 1px solid var(--si-line);
-  background: var(--si-stage);
+  overflow: visible;
+  background: transparent;
   container-type: inline-size;
 }
 .fd-scene {

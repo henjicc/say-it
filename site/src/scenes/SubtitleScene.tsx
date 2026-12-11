@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
 import { SceneInfoColumn } from "@site/components/SceneInfoColumn";
 
-const WAVE_HEIGHTS = Array.from({ length: 56 }, (_, i) => {
-  const value = Math.abs(Math.sin(i * 0.38) * 18 + Math.cos(i * 1.1) * 9);
-  return 7 + Math.round(value);
+const WAVE_HEIGHTS = Array.from({ length: 60 }, (_, i) => {
+  const value = Math.abs(Math.sin(i * 0.36) * 22 + Math.cos(i * 1.08) * 10);
+  return 8 + Math.round(value);
 });
 
 const LOOP_MS = 9000;
@@ -44,10 +44,10 @@ export function SubtitleScene({
         points={media.points}
       />
 
-      {/* 右栏：深色影院双语字幕 + 波形染蓝扫描 + 三段同步高亮时间轴 */}
-      <div className="stagger-2 flex flex-col gap-3">
+      {/* 右栏：直接舒展的深色影院画面 + 无外框波形扫描轨 + 极简时间点 */}
+      <div className="stagger-2 open-stage flex flex-col gap-6">
         <div
-          className="relative flex h-56 flex-col justify-between overflow-hidden rounded-[12px] border p-5"
+          className="relative flex h-64 flex-col justify-between overflow-hidden rounded-[12px] border p-6 sm:h-72"
           style={{
             background: "#0D0E12",
             borderColor: "var(--si-line-strong)",
@@ -59,40 +59,34 @@ export function SubtitleScene({
               <span className="h-1.5 w-1.5 rounded-full bg-[#EF4444]" aria-hidden="true" />
               {media.liveTag}
             </span>
-            <span className="rounded-[4px] border border-white/10 px-2 py-0.5 text-[#B4B4BE]">
-              {media.targetTag}
-            </span>
+            <span className="text-[#A1A1AA]">{media.targetTag}</span>
           </div>
 
           <div
-            className="pointer-events-none mx-auto flex w-4/5 items-center justify-center gap-5 opacity-25"
+            className="pointer-events-none mx-auto flex w-4/5 items-center justify-center gap-6 opacity-25"
             aria-hidden="true"
           >
-            <div className="h-14 w-24 rounded-[6px] bg-[#3F3F46]" />
-            <div className="space-y-2">
-              <div className="h-2.5 w-32 rounded bg-[#52525B]" />
-              <div className="h-2.5 w-20 rounded bg-[#3F3F46]" />
+            <div className="h-16 w-28 rounded-[6px] bg-[#3F3F46]" />
+            <div className="space-y-2.5">
+              <div className="h-3 w-36 rounded bg-[#52525B]" />
+              <div className="h-3 w-24 rounded bg-[#3F3F46]" />
             </div>
           </div>
 
           <div
             key={activeIndex}
-            className="sub-rise mx-auto w-full rounded-[8px] border border-white/12 bg-[#18181B]/95 px-4 py-3 text-center"
+            className="sub-rise mx-auto w-full rounded-[8px] border border-white/12 bg-[#18181B]/95 px-5 py-3.5 text-center"
           >
-            <p className="text-xs font-medium text-[#F4F4F5] sm:text-sm">{currentLine.top}</p>
-            <p className="mt-1 text-xs font-medium text-[#93C5FD] sm:text-sm">
+            <p className="text-sm font-medium text-[#F4F4F5] sm:text-base">{currentLine.top}</p>
+            <p className="mt-1 text-sm font-medium text-[#93C5FD] sm:text-base">
               {currentLine.bottom}
             </p>
           </div>
         </div>
 
-        {/* 56 柱波形随播放头染蓝 */}
-        <div
-          className="relative flex h-12 items-center overflow-hidden rounded-[8px] border px-3"
-          style={{ background: "var(--si-stage)", borderColor: "var(--si-line)" }}
-          aria-hidden="true"
-        >
-          <div className="flex h-full w-full items-center gap-[3px]">
+        {/* 裸铺波形轨（无多余外框背景） */}
+        <div className="relative flex h-12 items-center" aria-hidden="true">
+          <div className="flex h-full w-full items-center gap-[3.5px]">
             {WAVE_HEIGHTS.map((height, index) => (
               <span
                 key={index}
@@ -110,27 +104,25 @@ export function SubtitleScene({
           />
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        {/* 三段极简时间轴高亮（无卡片盒） */}
+        <div className="grid grid-cols-3 gap-4 pt-1">
           {media.cues.map((cue, index) => {
             const isCurrent = index === activeIndex;
             return (
               <div
                 key={cue.time}
-                className="rounded-[8px] border px-3 py-2 text-xs transition-colors duration-200"
-                style={{
-                  background: "var(--si-surface)",
-                  borderColor: isCurrent ? "var(--si-accent)" : "var(--si-line)",
-                }}
+                className="border-t-2 pt-2.5 text-xs transition-colors duration-200 sm:text-sm"
+                style={{ borderColor: isCurrent ? "var(--si-accent)" : "var(--si-line)" }}
               >
                 <div
-                  className="si-mono"
+                  className="si-mono text-xs"
                   style={{ color: isCurrent ? "var(--si-accent-text)" : "var(--si-fg-faint)" }}
                 >
                   {cue.time}
                 </div>
                 <div
-                  className="mt-0.5 font-medium"
-                  style={{ color: isCurrent ? "var(--si-fg)" : "var(--si-fg-muted)" }}
+                  className="mt-1 font-medium"
+                  style={{ color: isCurrent ? "var(--si-fg)" : "var(--si-fg-subtle)" }}
                 >
                   {cue.text}
                 </div>

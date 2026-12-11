@@ -71,12 +71,12 @@ export function DownloadScene({
         </p>
       </div>
 
-      <div className="stagger-2 mt-8 w-full max-w-3xl">
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+      <div className="stagger-2 mt-10 w-full max-w-4xl">
+        <div className="grid grid-cols-1 gap-5 sm:grid-cols-3">
           {cards.map((card) => (
             <div
               key={card.key}
-              className="flex flex-col items-center justify-between rounded-[10px] border p-5 text-center"
+              className="flex flex-col items-center justify-between rounded-[12px] border p-7 text-center"
               style={{
                 background: "var(--si-surface)",
                 borderColor: card.highlight ? "var(--si-accent-border)" : "var(--si-line)",

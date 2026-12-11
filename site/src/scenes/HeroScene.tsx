@@ -2,7 +2,7 @@ import type { CSSProperties } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
 import { ChevronDownIcon, DownloadIcon, SendArrowIcon } from "@site/components/Icons";
 
-const CAP_WAVE = [7, 12, 17, 10, 21, 14, 24, 18, 12, 22, 14, 9, 6];
+const CAP_WAVE = [8, 14, 20, 12, 24, 16, 28, 20, 14, 26, 16, 10, 7];
 const CAP_FADE = [0.36, 0.5, 0.64, 0.78, 0.9];
 
 function widthEm(text: string): CSSProperties {
@@ -34,64 +34,51 @@ export function HeroScene({
   return (
     <>
       <div className="split-shell">
-        {/* 左栏：品牌主张 + 吸引力一句话 + 3 条核心卖点 + 行动按钮 */}
+        {/* 左栏：极简大标题 + 一句话优势 + 3 条一行亮点 */}
         <div className="stagger-1 flex flex-col items-start text-left">
           <span
-            className="mb-4 inline-flex items-center gap-2 rounded-[6px] border px-2.5 py-1 text-xs font-medium"
-            style={{
-              background: "var(--si-surface)",
-              borderColor: "var(--si-line)",
-              color: "var(--si-fg-muted)",
-            }}
+            className="text-xs font-medium tracking-wide"
+            style={{ color: "var(--si-accent-text)" }}
           >
-            <span
-              className="h-1.5 w-1.5 rounded-full"
-              style={{ background: "var(--si-ok)" }}
-              aria-hidden="true"
-            />
-            {hero.badge}
+            {hero.eyebrow}
           </span>
 
           <h1
-            className="text-4xl font-semibold tracking-tight sm:text-5xl lg:text-[54px]"
+            className="mt-3 text-4xl font-semibold tracking-tight sm:text-6xl lg:text-[64px]"
             style={{ color: "var(--si-fg)", lineHeight: 1.08 }}
           >
             {hero.title}
           </h1>
 
           <p
-            className="mt-4 text-sm leading-relaxed sm:text-base"
+            className="mt-5 text-base leading-relaxed sm:text-lg"
             style={{ color: "var(--si-fg-muted)" }}
           >
             {hero.subtitle}
           </p>
 
-          <ul className="mt-6 w-full space-y-2.5">
-            {hero.highlights.map((item) => (
-              <li key={item.title} className="flex items-start gap-2.5">
+          <ul className="mt-7 space-y-3">
+            {hero.points.map((point) => (
+              <li
+                key={point}
+                className="flex items-center gap-3 text-sm sm:text-[15px]"
+                style={{ color: "var(--si-fg-subtle)" }}
+              >
                 <span
-                  className="mt-1.5 h-1.5 w-1.5 flex-none rounded-full"
+                  className="h-1.5 w-1.5 flex-none rounded-full"
                   style={{ background: "var(--si-accent)" }}
                   aria-hidden="true"
                 />
-                <div className="text-xs leading-relaxed">
-                  <span className="font-semibold" style={{ color: "var(--si-fg)" }}>
-                    {item.title}
-                  </span>
-                  <span className="mx-1.5" style={{ color: "var(--si-fg-faint)" }}>
-                    ·
-                  </span>
-                  <span style={{ color: "var(--si-fg-subtle)" }}>{item.desc}</span>
-                </div>
+                <span>{point}</span>
               </li>
             ))}
           </ul>
 
-          <div className="mt-7 flex flex-wrap items-center gap-3">
+          <div className="mt-9 flex flex-wrap items-center gap-3.5">
             <button
               type="button"
               onClick={onGoDownload}
-              className="si-btn inline-flex h-10 items-center gap-2 px-5 text-sm font-medium"
+              className="si-btn inline-flex h-11 items-center gap-2 px-6 text-sm font-medium"
             >
               <DownloadIcon />
               <span>{platform === "mac" ? hero.downloadMac : hero.downloadWin}</span>
@@ -99,53 +86,52 @@ export function HeroScene({
             <button
               type="button"
               onClick={onGoNext}
-              className="si-ghost inline-flex h-10 items-center px-4 text-sm"
+              className="si-ghost inline-flex h-11 items-center px-5 text-sm"
             >
               {messages.navExplore}
             </button>
           </div>
         </div>
 
-        {/* 右栏：10 秒一体化全链路微电影（按快捷键 → 实时识别 → 屏幕纠错润色 → 落框点亮） */}
+        {/* 右栏：彻底无外层方框！真实组件直接通透悬浮在纯净画布上 */}
         <div
           key={localeKey}
-          className="stagger-2 stage-panel hero-flow flex h-[370px] flex-col justify-between p-5 sm:h-[400px] sm:p-7"
+          className="stagger-2 open-stage hero-flow flex flex-col gap-10 py-4"
         >
-          {/* 顶部：真实目标软件输入框（75% 瞬间落入润色后的干净正文并点亮发送） */}
+          {/* 1. 目标输入框（放大比例、通透浮立） */}
           <div
-            className="hf-input-box flex h-12 items-center gap-3 rounded-[8px] border pl-4 pr-1.5"
+            className="hf-input-box flex h-16 items-center gap-3 rounded-[10px] border pl-5 pr-2"
             style={{
               background: "var(--si-surface)",
               borderColor: "var(--si-line-strong)",
-              boxShadow: "0 2px 10px rgba(15, 23, 42, 0.05)",
+              boxShadow: "var(--si-shadow)",
             }}
           >
-            <div className="relative flex flex-1 items-center overflow-hidden text-sm">
+            <div className="relative flex flex-1 items-center overflow-hidden text-base sm:text-lg">
               <span
-                className="hf-placeholder pointer-events-none absolute left-0 text-xs"
+                className="hf-placeholder pointer-events-none absolute left-0 text-sm sm:text-base"
                 style={{ color: "var(--si-fg-faint)" }}
               >
-                {localeKey === "zh" ? "任意软件输入框…" : "Any app text field…"}
+                {demo.placeholder}
               </span>
               <span className="hf-out font-medium" style={{ color: "var(--si-fg)" }}>
                 {demo.finalText}
               </span>
               <span className="fd-caret" />
             </div>
-            <div className="hf-send flex h-9 w-9 flex-none items-center justify-center rounded-[6px]">
-              <SendArrowIcon />
+            <div className="hf-send flex h-11 w-11 flex-none items-center justify-center rounded-[7px]">
+              <SendArrowIcon className="h-4 w-4" />
             </div>
           </div>
 
-          {/* 中央：原生听写识别 + 自动润色一体卡片 */}
-          <div className="relative my-auto flex flex-col items-center justify-center py-2">
-            {/* 屏幕上下文徽标（润色阶段浮出） */}
+          {/* 2. 中央悬浮识别 + 润色动态气泡 */}
+          <div className="flex flex-col items-center">
             <div
-              className="hf-ctx mb-2.5 inline-flex items-center gap-1.5 rounded-[6px] border px-2.5 py-1 text-xs"
+              className="hf-ctx mb-3 inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-xs font-medium"
               style={{
                 background: "var(--si-overlay)",
                 borderColor: "var(--si-accent-border)",
-                color: "var(--si-fg-muted)",
+                color: "var(--si-accent-text)",
               }}
             >
               <span
@@ -153,26 +139,18 @@ export function HeroScene({
                 style={{ background: "var(--si-accent)" }}
                 aria-hidden="true"
               />
-              <span>{demo.contextPrefix}：</span>
-              <span
-                className="rounded-[4px] px-1.5 py-0.5 font-medium"
-                style={{ background: "var(--si-accent-soft)", color: "var(--si-accent-text)" }}
-              >
-                {demo.contextTag}
-              </span>
+              {demo.contextTag}
             </div>
 
-            {/* 口语逐字浮现 → 无缝切进划红折叠润色 */}
             <div
-              className="hf-mid relative flex min-h-[64px] w-full items-center justify-center rounded-[10px] border px-4 py-3.5 text-center text-sm font-medium sm:text-base"
+              className="hf-mid relative flex min-h-[76px] w-full items-center justify-center rounded-[12px] border px-6 py-4 text-center text-base font-medium sm:text-xl"
               style={{
                 background: "var(--si-overlay)",
                 borderColor: "var(--si-line-strong)",
                 boxShadow: "var(--si-shadow-pop)",
               }}
             >
-              {/* 层 1：说话期间实时识别逐字冒出 */}
-              <div className="hf-raw-layer absolute inset-0 flex items-center justify-center overflow-hidden px-4 whitespace-nowrap">
+              <div className="hf-raw-layer absolute inset-0 flex items-center justify-center overflow-hidden px-6 whitespace-nowrap">
                 {rawChars.map((ch, i) => (
                   <span
                     key={i}
@@ -184,7 +162,6 @@ export function HeroScene({
                 ))}
               </div>
 
-              {/* 层 2：松手后口水词划红折叠 + 屏幕同音字纠错 */}
               <div className="hf-edit-layer overflow-hidden whitespace-nowrap">
                 {demo.polishParts.map((part, idx) => {
                   if (typeof part === "string") return <span key={idx}>{part}</span>;
@@ -203,48 +180,48 @@ export function HeroScene({
                 })}
               </div>
             </div>
-
-            {/* 键帽 + 原生悬浮胶囊 */}
-            <div className="mt-5 flex w-full items-center justify-between px-1">
-              <div
-                className="hf-key si-mono inline-flex h-8 items-center rounded-[5px] border px-3 text-xs font-medium"
-                style={{ borderBottomWidth: 3 }}
-              >
-                {demo.keyLabel}
-              </div>
-
-              <div
-                className="hf-cap relative flex h-9 items-center justify-center overflow-hidden rounded-full border"
-                style={{
-                  background: "var(--si-overlay)",
-                  borderColor: "var(--si-line-strong)",
-                  boxShadow: "var(--si-shadow-pop)",
-                }}
-              >
-                <div className="hf-cap-wave absolute inset-0 flex items-center justify-center gap-[3.5px]">
-                  {CAP_WAVE.map((h, i) => (
-                    <i key={i} style={{ height: h, opacity: CAP_FADE[i] ?? 1 }} />
-                  ))}
-                </div>
-                <div className="hf-cap-dots absolute inset-0 flex items-center justify-center gap-[5px]">
-                  {Array.from({ length: 5 }, (_, i) => (
-                    <i key={i} />
-                  ))}
-                </div>
-              </div>
-
-              <div className="w-[74px]" aria-hidden="true" />
-            </div>
           </div>
 
-          {/* 底部：4 步同步进度灯 */}
+          {/* 3. 底部物理键帽 + 居中原生悬浮胶囊 */}
+          <div className="flex items-center justify-between px-2">
+            <div
+              className="hf-key si-mono inline-flex h-10 items-center rounded-[6px] border px-4 text-xs font-medium sm:text-sm"
+              style={{ borderBottomWidth: 3, boxShadow: "var(--si-shadow-pop)" }}
+            >
+              {demo.keyLabel}
+            </div>
+
+            <div
+              className="hf-cap relative flex h-11 items-center justify-center overflow-hidden rounded-full border"
+              style={{
+                background: "var(--si-overlay)",
+                borderColor: "var(--si-line-strong)",
+                boxShadow: "var(--si-shadow-pop)",
+              }}
+            >
+              <div className="hf-cap-wave absolute inset-0 flex items-center justify-center gap-[4px]">
+                {CAP_WAVE.map((h, i) => (
+                  <i key={i} style={{ height: h, opacity: CAP_FADE[i] ?? 1 }} />
+                ))}
+              </div>
+              <div className="hf-cap-dots absolute inset-0 flex items-center justify-center gap-[6px]">
+                {Array.from({ length: 5 }, (_, i) => (
+                  <i key={i} />
+                ))}
+              </div>
+            </div>
+
+            <div className="w-[92px]" aria-hidden="true" />
+          </div>
+
+          {/* 4. 极简 4 步无边框进度指示 */}
           <div
-            className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 border-t pt-3.5 text-xs"
-            style={{ borderColor: "var(--si-line)", color: "var(--si-fg-faint)" }}
+            className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs sm:text-sm"
+            style={{ color: "var(--si-fg-faint)" }}
           >
             {demo.steps.map((step, index) => (
-              <span key={step} className={`hfs-${index + 1} inline-flex items-center gap-1.5`}>
-                <b className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-full text-[11px] font-semibold">
+              <span key={step} className={`hfs-${index + 1} inline-flex items-center gap-2`}>
+                <b className="inline-flex h-5 w-5 items-center justify-center rounded-full text-xs font-semibold">
                   {index + 1}
                 </b>
                 {step}
@@ -257,7 +234,7 @@ export function HeroScene({
       <button
         type="button"
         onClick={onGoNext}
-        className="hint-bob absolute bottom-5 flex cursor-pointer items-center gap-1 border-0 bg-transparent text-xs"
+        className="hint-bob absolute bottom-6 flex cursor-pointer items-center gap-1 border-0 bg-transparent text-xs"
         style={{ color: "var(--si-fg-subtle)" }}
       >
         <span>{messages.scrollHint}</span>

@@ -22,23 +22,19 @@ export function TriggersScene({
         points={triggers.points}
       />
 
-      {/* 右栏：上 5.5s 晃鼠唤球微电影 + 下双格「选区秒改 / 看屏问答」 */}
-      <div key={localeKey} className="stagger-2 flex flex-col gap-3.5">
-        {/* 上：晃鼠唤球 */}
-        <div className="mini-stage m-shake h-[196px]" style={{ boxShadow: "var(--si-shadow)" }}>
-          <span
-            className="absolute left-3.5 top-3 z-10 rounded-[4px] border px-2 py-0.5 text-xs font-medium"
-            style={{
-              background: "var(--si-surface)",
-              borderColor: "var(--si-line)",
-              color: "var(--si-fg-subtle)",
-            }}
+      {/* 右栏：彻底无外层方框，三组真实浮层通透舒展悬浮 */}
+      <div key={localeKey} className="stagger-2 open-stage flex flex-col gap-10">
+        {/* 上：放大版晃鼠唤球（直接浮在页面背景上） */}
+        <div className="mini-stage m-shake h-[180px]">
+          <div
+            className="fd-scene"
+            style={{ top: 18, transform: "scale(1.24)" }}
+            aria-hidden="true"
           >
-            {triggers.orbTag}
-          </span>
-
-          <div className="fd-scene" style={{ top: 44, transform: "scale(1.06)" }} aria-hidden="true">
-            <div className="fd-input" style={{ top: 28 }}>
+            <div
+              className="fd-input"
+              style={{ top: 24, boxShadow: "var(--si-shadow)" }}
+            >
               <div className="fd-txt">
                 <span className="fd-out">{triggers.orbResult}</span>
                 <span className="fd-caret" />
@@ -48,7 +44,7 @@ export function TriggersScene({
               </div>
             </div>
 
-            <div className="fd-orb" style={{ left: 222, top: 30 }}>
+            <div className="fd-orb" style={{ left: 222, top: 26 }}>
               <div className="fd-orb-mic">
                 <MicIcon />
               </div>
@@ -59,10 +55,10 @@ export function TriggersScene({
               </div>
             </div>
 
-            <div className="fd-rp fd-rp-1" style={{ left: 244, top: 52 }} />
-            <div className="fd-rp fd-rp-2" style={{ left: 244, top: 52 }} />
+            <div className="fd-rp fd-rp-1" style={{ left: 244, top: 48 }} />
+            <div className="fd-rp fd-rp-2" style={{ left: 244, top: 48 }} />
 
-            <svg className="fd-cur" style={{ left: 244, top: 52 }} viewBox="0 0 18 22">
+            <svg className="fd-cur" style={{ left: 244, top: 48 }} viewBox="0 0 18 22">
               <path
                 d="M1 1l14 10-6 1-3 6z"
                 fill="var(--si-fg)"
@@ -74,23 +70,16 @@ export function TriggersScene({
           </div>
         </div>
 
-        {/* 下：左「选区秒改」+ 右「看屏问答」 */}
-        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-          <div className="mini-stage m-edit flex h-[176px] flex-col justify-between p-4">
-            <span
-              className="w-fit rounded-[4px] border px-2 py-0.5 text-xs font-medium"
+        {/* 下：左「选区秒改浮层」+ 右「看屏问答浮层」，无嵌套大盒 */}
+        <div className="grid grid-cols-1 gap-8 sm:grid-cols-2">
+          <div className="m-edit flex flex-col justify-center gap-3.5">
+            <div
+              className="rounded-[10px] border px-4 py-4 text-sm"
               style={{
                 background: "var(--si-surface)",
-                borderColor: "var(--si-line)",
-                color: "var(--si-fg-subtle)",
+                borderColor: "var(--si-line-strong)",
+                boxShadow: "var(--si-shadow)",
               }}
-            >
-              {triggers.editTag}
-            </span>
-
-            <div
-              className="rounded-[8px] border px-3 py-2.5 text-xs"
-              style={{ background: "var(--si-surface)", borderColor: "var(--si-line-strong)" }}
             >
               <span className="fd-sel">
                 <span className="fd-sel-old">
@@ -100,34 +89,19 @@ export function TriggersScene({
                 <span className="fd-sel-new font-medium">{triggers.editNew}</span>
               </span>
             </div>
-
-            <div className="edit-say flex items-center gap-2 text-xs" style={{ color: "var(--si-accent-text)" }}>
+            <div
+              className="edit-say flex items-center gap-2 pl-1 text-xs sm:text-sm"
+              style={{ color: "var(--si-accent-text)" }}
+            >
               <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--si-accent)" }} />
               <span>“{triggers.editSay}”</span>
             </div>
           </div>
 
-          <div className="mini-stage m-ask flex h-[176px] flex-col justify-between p-4">
-            <div className="flex items-center justify-between">
-              <span
-                className="rounded-[4px] border px-2 py-0.5 text-xs font-medium"
-                style={{
-                  background: "var(--si-surface)",
-                  borderColor: "var(--si-line)",
-                  color: "var(--si-fg-subtle)",
-                }}
-              >
-                {triggers.askTag}
-              </span>
-              <span className="ask-q text-xs" style={{ color: "var(--si-fg-subtle)" }}>
-                “{triggers.askSay}”
-              </span>
-            </div>
-
-            <div className="flex items-end gap-2.5">
-              {/* 抽象代码文档骨架 */}
+          <div className="m-ask flex flex-col justify-center gap-3">
+            <div className="flex items-center gap-3">
               <div
-                className="flex h-20 w-24 flex-none flex-col justify-center gap-2 rounded-[6px] border p-2.5"
+                className="flex h-20 w-24 flex-none flex-col justify-center gap-2.5 rounded-[8px] border p-3"
                 style={{ background: "var(--si-surface)", borderColor: "var(--si-line)" }}
                 aria-hidden="true"
               >
@@ -136,22 +110,24 @@ export function TriggersScene({
                 <div className="ml-2 h-1.5 w-10 rounded-full" style={{ background: "var(--si-line)" }} />
               </div>
 
-              {/* 原生回答浮窗 */}
               <div
-                className="ask-pop flex-1 rounded-[8px] border p-2.5 text-xs"
+                className="ask-pop flex-1 rounded-[10px] border p-3.5 text-xs sm:text-sm"
                 style={{
                   background: "var(--si-overlay)",
                   borderColor: "var(--si-accent-border)",
                   boxShadow: "var(--si-shadow-pop)",
                 }}
               >
-                <div className="font-medium" style={{ color: "var(--si-accent-text)" }}>
+                <div className="text-xs font-medium" style={{ color: "var(--si-accent-text)" }}>
                   {triggers.askAnswerLabel}
                 </div>
                 <div className="mt-1 leading-snug" style={{ color: "var(--si-fg)" }}>
                   {triggers.askAnswer}
                 </div>
               </div>
+            </div>
+            <div className="ask-q pl-1 text-xs" style={{ color: "var(--si-fg-subtle)" }}>
+              “{triggers.askSay}”
             </div>
           </div>
         </div>

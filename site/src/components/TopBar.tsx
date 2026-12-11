@@ -23,7 +23,7 @@ export function TopBar({
 }) {
   return (
     <header className="fixed inset-x-0 top-0 z-40">
-      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-5 sm:px-8">
+      <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between px-6 sm:px-10">
         <button
           type="button"
           onClick={onGoHome}
