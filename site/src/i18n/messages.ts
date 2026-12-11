@@ -36,7 +36,6 @@ export interface SiteMessages {
   ];
   heroDemo: {
     keyLabel: string;
-    speakChunks: readonly string[];
     polishParts: readonly PolishPart[];
     finalText: string;
   };
@@ -156,7 +155,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     ],
     heroDemo: {
       keyLabel: "CapsLock",
-      speakChunks: ["嗯那个，", "明天下午", "呃三点", "左右开个会", "，对一下", "说八清单"],
       polishParts: [
         { from: "嗯那个，", slot: 1 },
         "明天下午",
@@ -307,7 +305,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     ],
     heroDemo: {
       keyLabel: "CapsLock",
-      speakChunks: ["Um so, ", "let's ", "uh meet at ", "three-ish ", "for the ", "say it checklist"],
       polishParts: [
         { from: "Um so, ", slot: 1 },
         "let's ",

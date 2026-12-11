@@ -1,6 +1,7 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
 import { SendArrowIcon } from "@site/components/Icons";
+import { SmoothBubble, StreamingChars } from "@site/components/SmoothBubble";
 
 const CAP_WAVE = [6, 10, 14, 8, 18, 12, 22, 16, 10, 20, 12, 8, 4];
 const CAP_FADE = [0.35, 0.48, 0.61, 0.74, 0.87];
@@ -16,9 +17,9 @@ function widthEm(text: string): CSSProperties {
 }
 
 /**
- * 首屏 8.2s 自然语速一体化演示：
- * 0.35s 按下 CapsLock → 0.55–2.25s 实时流式分块吐字（气泡真实随字数变宽）
- * → 2.45–5.25s 逐处删口误与纠错（气泡自适应收紧）→ 5.45–7.8s 干净文稿落入输入框。
+ * 首屏 8.2s 自然丝滑一体化演示：
+ * 0.35s 按下 CapsLock → 0.55–2.25s 连续流式柔和淡入（气泡宽平滑跟随）
+ * → 2.45–5.25s 逐处删口误与纠错（气泡平滑收紧）→ 5.45–7.8s 干净文稿落入输入框。
  */
 export function HeroScene({
   messages,
@@ -31,6 +32,12 @@ export function HeroScene({
 }) {
   const demo = messages.heroDemo;
   const [ms, setMs] = useState(0);
+
+  const rawText = useMemo(
+    () => demo.polishParts.map((part) => (typeof part === "string" ? part : part.from)).join(""),
+    [demo.polishParts],
+  );
+  const rawChars = useMemo(() => Array.from(rawText), [rawText]);
 
   useEffect(() => {
     if (!active) return;
@@ -50,18 +57,13 @@ export function HeroScene({
   const showCapsule = isRecording || isPolishing;
   const isDone = ms >= 5450 && ms < 7900;
 
-  // 按正常语速依次放出词块（~270ms 一段），气泡宽度完全由真实渲染文本撑开，不切字、不闪空框
-  const chunkCount = demo.speakChunks.length;
-  const visibleChunks =
-    ms < 580
-      ? 0
-      : ms >= 2450
-        ? chunkCount
-        : Math.min(chunkCount, Math.floor((ms - 580) / 260) + 1);
-  const spokenSoFar = demo.speakChunks.slice(0, visibleChunks).join("");
-  const showBubble = (visibleChunks > 0 && ms < 5350);
+  // 均匀连续的说话流（总时长 1.65s），每个字 180ms 柔和淡入，外层气泡平滑伸缩，零顿挫
+  const streamRatio = ms < 580 ? 0 : Math.min(1, (ms - 580) / 1650);
+  const visibleCharCount =
+    streamRatio <= 0 ? 0 : Math.min(rawChars.length, Math.max(1, Math.ceil(streamRatio * rawChars.length)));
+  const spokenSoFar = rawChars.slice(0, visibleCharCount).join("");
+  const showBubble = visibleCharCount > 0 && ms < 5350;
 
-  // 润色 4 个删改位点依次触发（每个位点先划红线 260ms 再收起并展开新词）
   const slotState = (slot: 1 | 2 | 3 | 4): "idle" | "strike" | "done" => {
     const starts = { 1: 2650, 2: 3180, 3: 3700, 4: 4320 };
     const t0 = starts[slot];
@@ -89,7 +91,7 @@ export function HeroScene({
               style={{
                 color: "var(--si-fg)",
                 opacity: isDone ? 1 : 0,
-                transition: "opacity 160ms var(--ease-out)",
+                transition: "opacity 180ms var(--ease-out)",
               }}
             >
               {isDone ? demo.finalText : ""}
@@ -108,61 +110,49 @@ export function HeroScene({
           </span>
         </div>
 
-        {/* 2. 真实自适应内容宽度的识别 + 润色悬浮气泡 */}
-        <div className="fd-bub" style={{ top: 68 }}>
-          <div
-            className="inline-flex items-center"
-            style={{
-              background: "var(--si-overlay)",
-              borderColor: "var(--si-line-strong)",
-              boxShadow: "var(--si-shadow-pop)",
-              opacity: showBubble ? 1 : 0,
-              transform: showBubble ? "translateY(0)" : "translateY(8px)",
-              transition: "opacity 220ms var(--ease-out), transform 260ms var(--ease-out)",
-            }}
-          >
-            {!isPolishing ? (
-              <span>{spokenSoFar}</span>
-            ) : (
-              demo.polishParts.map((part, idx) => {
-                if (typeof part === "string") return <span key={idx}>{part}</span>;
-                const st = slotState(part.slot);
-                const collapsed = st === "done";
-                const struck = st === "strike" || st === "done";
-                const insStyle = part.to ? widthEm(part.to) : undefined;
-                return (
-                  <span key={idx} className="inline-flex items-center">
+        {/* 2. 原生 indicator 同源丝滑宽度跟随气泡 */}
+        <SmoothBubble visible={showBubble} top={68}>
+          {!isPolishing ? (
+            <StreamingChars text={spokenSoFar} />
+          ) : (
+            demo.polishParts.map((part, idx) => {
+              if (typeof part === "string") return <span key={idx}>{part}</span>;
+              const st = slotState(part.slot);
+              const collapsed = st === "done";
+              const struck = st === "strike" || st === "done";
+              const insStyle = part.to ? widthEm(part.to) : undefined;
+              return (
+                <span key={idx} className="inline-flex items-center">
+                  <span
+                    className="hf-edit-del"
+                    style={{
+                      ...widthEm(part.from),
+                      maxWidth: collapsed ? 0 : "var(--w)",
+                      opacity: collapsed ? 0 : struck ? 0.52 : 1,
+                      color: struck ? "var(--si-fg-faint)" : "var(--si-fg)",
+                      textDecorationColor: struck ? "var(--si-rec)" : "transparent",
+                    }}
+                  >
+                    {part.from}
+                  </span>
+                  {part.to && (
                     <span
-                      className="hf-edit-del"
+                      className="hf-edit-ins"
                       style={{
-                        ...widthEm(part.from),
-                        maxWidth: collapsed ? 0 : "var(--w)",
-                        opacity: collapsed ? 0 : struck ? 0.52 : 1,
-                        color: struck ? "var(--si-fg-faint)" : "var(--si-fg)",
-                        textDecorationColor: struck ? "var(--si-rec)" : "transparent",
+                        ...insStyle,
+                        maxWidth: collapsed ? "var(--w)" : 0,
+                        opacity: collapsed ? 1 : 0,
+                        color: ms < 5100 ? "var(--si-accent-text)" : "var(--si-fg)",
                       }}
                     >
-                      {part.from}
+                      {part.to}
                     </span>
-                    {part.to && (
-                      <span
-                        className="hf-edit-ins"
-                        style={{
-                          ...insStyle,
-                          maxWidth: collapsed ? "var(--w)" : 0,
-                          opacity: collapsed ? 1 : 0,
-                          color: ms < 5100 ? "var(--si-accent-text)" : "var(--si-fg)",
-                        }}
-                      >
-                        {part.to}
-                      </span>
-                    )}
-                  </span>
-                );
-              })
-            )}
-          </div>
-        </div>
+                  )}
+                </span>
+              );
+            })
+          )}
+        </SmoothBubble>
 
         {/* 3. 左下快捷键键帽 */}
         <div

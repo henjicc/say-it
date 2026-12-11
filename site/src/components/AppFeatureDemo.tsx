@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
 import { MicIcon, SendArrowIcon } from "@site/components/Icons";
+import { SmoothBubble, StreamingChars } from "@site/components/SmoothBubble";
 
 const WAVE = [6, 10, 14, 8, 18, 12, 22, 16, 10, 20, 12, 8, 4];
 const WAVE_FADE = [0.35, 0.48, 0.61, 0.74, 0.87];
@@ -17,7 +18,7 @@ function streamText(text: string, ms: number, startMs: number, durationMs: numbe
 
 /**
  * 复刻主界面 `FeatureDemo`（shake / edit / ask），
- * 桌面端按 1.24x 放大呈现，识别气泡与回答以自然快节奏流式出现、气泡真实自适应文本宽度。
+ * 桌面端按 1.24x 放大呈现，气泡采用与原生 indicator.rs 同源的丝滑宽度跟随 + 180ms 柔和淡入。
  */
 export function AppFeatureDemo({
   kind,
@@ -85,8 +86,6 @@ export function AppFeatureDemo({
     );
   }
 
-  // edit 与 ask 统一采用紧凑 brisk 5.8s 节奏：
-  // 0.1–0.6s 选区/准备 → 0.55–0.8s 按键 → 0.85–1.65s 快速自然语速说完 → 1.75–2.55s 处理点阵 → 2.65–5.5s 出结果
   const isKeyDown = (ms >= 520 && ms < 740) || (ms >= 1900 && ms < 2120);
   const isRecording = ms >= 720 && ms < 2050;
   const isProcessing = ms >= 2050 && ms < 2750;
@@ -94,7 +93,7 @@ export function AppFeatureDemo({
   const isResult = ms >= 2800 && ms < 5550;
 
   const sayText = kind === "edit" ? demo.editSay : demo.askSay;
-  const sayDuration = Math.min(720, Math.max(420, Array.from(sayText).length * 70));
+  const sayDuration = Math.min(720, Math.max(420, Array.from(sayText).length * 65));
   const spoken = ms >= 880 && ms < 2700 ? streamText(sayText, ms, 880, sayDuration) : "";
   const showBubble = spoken.length > 0;
 
@@ -164,7 +163,9 @@ export function AppFeatureDemo({
               }}
             >
               <div className="fd-ans-label">{demo.askLabel}</div>
-              <div className="fd-txt">{answerText}</div>
+              <div className="fd-txt">
+                <StreamingChars text={answerText} />
+              </div>
             </div>
           </>
         )}
@@ -186,21 +187,10 @@ export function AppFeatureDemo({
           {demo.keyLabel}
         </div>
 
-        {/* 自适应气泡 */}
-        <div className="fd-bub">
-          <div
-            style={{
-              background: "var(--si-overlay)",
-              borderColor: "var(--si-line-strong)",
-              boxShadow: "var(--si-shadow-pop)",
-              opacity: showBubble ? 1 : 0,
-              transform: showBubble ? "translateY(0)" : "translateY(8px)",
-              transition: "opacity 180ms var(--ease-out), transform 220ms var(--ease-out)",
-            }}
-          >
-            {spoken}
-          </div>
-        </div>
+        {/* 丝滑自适应气泡 */}
+        <SmoothBubble visible={showBubble}>
+          <StreamingChars text={spoken} />
+        </SmoothBubble>
 
         {/* 悬浮胶囊 */}
         <div className="fd-capbox">

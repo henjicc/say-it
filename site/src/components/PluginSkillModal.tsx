@@ -1,8 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
 import { PLUGIN_SKILL_META } from "@site/generated/pluginSkillMeta";
 import { REPO_LINKS } from "@site/lib/releases";
 import { DownloadIcon } from "./Icons";
+
+const EXIT_DURATION_MS = 200;
 
 export function PluginSkillModal({
   open,
@@ -14,6 +16,26 @@ export function PluginSkillModal({
   onClose: () => void;
 }) {
   const modal = messages.onlineDemo.skillModal;
+  const [mounted, setMounted] = useState(open);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      let frame2 = 0;
+      const frame1 = window.requestAnimationFrame(() => {
+        frame2 = window.requestAnimationFrame(() => setVisible(true));
+      });
+      return () => {
+        window.cancelAnimationFrame(frame1);
+        window.cancelAnimationFrame(frame2);
+      };
+    }
+
+    setVisible(false);
+    const timer = window.setTimeout(() => setMounted(false), EXIT_DURATION_MS);
+    return () => window.clearTimeout(timer);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -27,19 +49,18 @@ export function PluginSkillModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center px-4"
-      style={{ background: "rgba(15, 23, 42, 0.36)", backdropFilter: "blur(3px)" }}
+      className={`modal-backdrop fixed inset-0 z-50 flex items-center justify-center px-4 ${visible ? "is-open" : ""}`}
       role="dialog"
       aria-modal="true"
       aria-labelledby="skill-modal-title"
       onClick={onClose}
     >
       <div
-        className="relative w-full max-w-[440px] rounded-[14px] border p-6 text-left select-text"
+        className={`modal-card relative w-full max-w-[440px] rounded-[14px] border p-6 text-left select-text ${visible ? "is-open" : ""}`}
         style={{
           background: "var(--si-overlay)",
           borderColor: "var(--si-line-strong)",
