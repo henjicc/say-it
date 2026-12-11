@@ -1,0 +1,86 @@
+import type { Locale, SiteMessages } from "@site/i18n/messages";
+import { REPO_LINKS } from "@site/lib/releases";
+import { AppMark, GitHubIcon, MoonIcon, SunIcon } from "./Icons";
+
+export function TopBar({
+  messages,
+  version,
+  locale,
+  tone,
+  onToggleLocale,
+  onToggleTone,
+  onGoHome,
+  onGoDownload,
+}: {
+  messages: SiteMessages;
+  version: string;
+  locale: Locale;
+  tone: "light" | "dark";
+  onToggleLocale: () => void;
+  onToggleTone: () => void;
+  onGoHome: () => void;
+  onGoDownload: () => void;
+}) {
+  return (
+    <header className="fixed inset-x-0 top-0 z-40">
+      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-5 sm:px-8">
+        <button
+          type="button"
+          onClick={onGoHome}
+          className="flex cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-sm font-semibold tracking-tight"
+          style={{ color: "var(--si-fg)" }}
+        >
+          <AppMark size="sm" />
+          <span>{messages.brand}</span>
+          <span
+            className="si-mono rounded-[4px] border px-1.5 py-0.5 text-xs font-normal"
+            style={{ borderColor: "var(--si-line)", color: "var(--si-fg-subtle)" }}
+          >
+            v{version}
+          </span>
+        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleLocale}
+            className="si-ghost flex h-8 items-center justify-center px-2.5 text-xs font-medium"
+            aria-label={messages.toggleLangLabel}
+            title={messages.toggleLangLabel}
+          >
+            {locale === "zh" ? "EN" : "中文"}
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleTone}
+            className="si-ghost flex h-8 w-8 items-center justify-center"
+            aria-label={messages.toggleToneLabel}
+            title={messages.toggleToneLabel}
+          >
+            {tone === "light" ? <MoonIcon /> : <SunIcon />}
+          </button>
+
+          <a
+            href={REPO_LINKS.github}
+            target="_blank"
+            rel="noreferrer"
+            className="si-ghost hidden h-8 w-8 items-center justify-center sm:flex"
+            aria-label="GitHub"
+            title="GitHub"
+          >
+            <GitHubIcon />
+          </a>
+
+          <button
+            type="button"
+            onClick={onGoDownload}
+            className="si-btn inline-flex h-8 items-center px-3.5 text-xs font-medium"
+          >
+            {messages.navDownload}
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}

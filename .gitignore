@@ -1,5 +1,6 @@
 node_modules/
 ui/dist/
+site/dist/
 src-tauri/target/
 src-tauri/bundle-assets/
 src-tauri/binaries/*.exe
