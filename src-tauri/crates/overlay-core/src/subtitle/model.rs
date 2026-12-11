@@ -16,20 +16,22 @@ const BLOCK_GAP: f32 = 10.0;
 const PAD_X: f32 = 22.0;
 const PAD_TOP_MAIN: f32 = 14.0;
 const PAD_TOP_TRANSLATION: f32 = 10.0;
-/// 控制条：top 5 right 8，3 个 22px 按钮，gap 8，16px 图标。
+/// 控制条：top 5 right 8，4 个 22px 按钮（穿透/锁定/重置/关闭），gap 8，16px 图标。
 const CONTROL_BUTTON: f32 = 22.0;
 const CONTROL_GAP: f32 = 8.0;
 const CONTROL_TOP: f32 = 5.0;
 const CONTROL_RIGHT: f32 = 8.0;
 const ICON_SIZE: f32 = 16.0;
 const ICON_STROKE: f32 = 1.45;
-const CONTROL_COUNT: usize = 3;
+const CONTROL_COUNT: usize = 4;
 const BORDER: f32 = 1.0;
 
 /// 出场/退场位移幅度，与 indicator.css 的 wrapIn（translateY(10px)）一致。
 const TRANSITION_SLIDE_PX: f32 = 10.0;
 
 // lucide 图标路径（24x24 视图盒，stroke 风格）。
+const ICON_POINTER: &str = "M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z";
+const ICON_POINTER_OFF: &str = "M15.55 8.45l5.138 2.087a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063L8.45 15.551M22 2L2 22M6.816 11.528l-2.779-6.84a.495.495 0 0 1 .651-.651l6.84 2.779";
 const ICON_LOCK_SHACKLE: &str = "M7 11V7a5 5 0 0 1 10 0v4";
 const ICON_UNLOCK_SHACKLE: &str = "M7 11V7a5 5 0 0 1 9.9-1";
 const ICON_ROTATE: &str = "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5";
@@ -542,7 +544,8 @@ impl<L: Clone> SubtitleView<L> {
         };
         for (index, rect) in rects.iter().enumerate() {
             let hovered = self.hover_button == Some(index);
-            let active = index == 0 && self.locked;
+            let active =
+                (index == 0 && self.config.click_through) || (index == 1 && self.locked);
             let alpha = if hovered || active { 1.0 } else { 0.78 * 0.82 } * self.controls_alpha;
             let center_x = (rect.left + rect.right) / 2.0;
             let center_y = (rect.top + rect.bottom) / 2.0;
@@ -556,6 +559,13 @@ impl<L: Clone> SubtitleView<L> {
             });
             let (key, d) = match index {
                 0 => {
+                    if self.config.click_through {
+                        ("subtitle-click-through-on", ICON_POINTER_OFF)
+                    } else {
+                        ("subtitle-click-through-off", ICON_POINTER)
+                    }
+                }
+                1 => {
                     canvas.stroke_rounded_rect(
                         Rect::new(3.0, 11.0, 21.0, 22.0),
                         2.0,
@@ -568,7 +578,7 @@ impl<L: Clone> SubtitleView<L> {
                         ("subtitle-unlock", ICON_UNLOCK_SHACKLE)
                     }
                 }
-                1 => ("subtitle-reset", ICON_ROTATE),
+                2 => ("subtitle-reset", ICON_ROTATE),
                 _ => ("subtitle-close", ICON_CLOSE),
             };
             canvas.stroke_icon(&SvgIcon { key, d }, color, stroke);
@@ -723,7 +733,7 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 self.view.text_color =
                     parse_css_color(&config.text_color).unwrap_or((255, 255, 255, 1.0));
                 self.view.config = *config;
-                if self.view.config.click_through {
+                if click_through_changed && self.view.config.click_through {
                     self.view.hovering_block = false;
                     self.view.hover_button = None;
                     self.view.controls_alpha = 0.0;
@@ -792,15 +802,18 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                 vec![WindowOp::Redraw]
             }
             Command::Show => {
+                let was_visible = self.visible;
                 self.visible = true;
                 self.transition.show();
-                let want = !self.view.config.click_through;
-                self.interactive = want;
-                vec![
-                    WindowOp::SetInteractive(want),
-                    WindowOp::Redraw,
-                    WindowOp::RaiseTopmost,
-                ]
+                let mut ops = Vec::with_capacity(3);
+                if !was_visible {
+                    let want = !self.view.config.click_through;
+                    self.interactive = want;
+                    ops.push(WindowOp::SetInteractive(want));
+                }
+                ops.push(WindowOp::Redraw);
+                ops.push(WindowOp::RaiseTopmost);
+                ops
             }
             Command::Hide => {
                 if self.transition.hide() {
@@ -832,6 +845,15 @@ impl<T: TextEngine> OverlayModel<T> for Subtitle<T::Layout> {
                     self.view.hovering_block = false;
                     self.view.animate_controls(0.0, cx.now);
                 }
+            }
+            SubtitleInput::Button(SubtitleButton::ClickThrough) => {
+                let next = !self.view.config.click_through;
+                self.view.config.click_through = next;
+                // 指针此刻仍在控制条上，保持可交互；移离按钮区后由 on_cursor_poll 自动切回穿透。
+                return vec![
+                    WindowOp::Action(SubtitleAction::SetClickThrough(next)),
+                    WindowOp::Redraw,
+                ];
             }
             SubtitleInput::Button(SubtitleButton::Lock) => self.view.locked = !self.view.locked,
             SubtitleInput::Button(SubtitleButton::Reset) => {
@@ -1327,7 +1349,7 @@ mod tests {
         };
         model.on_frame(0.016, &hovered);
         assert!(model.view.hovering_block);
-        assert_eq!(model.view.hover_button, Some(0));
+        assert_eq!(model.view.hover_button, Some(1));
         assert!(model.view.controls_alpha > 0.9);
 
         let mut cfg = SubtitleConfig {
@@ -1437,20 +1459,36 @@ mod tests {
         assert!(!model.interactive);
 
         // 鼠标移到右上角关闭按钮：临时切为可交互并高亮按钮，可正常点击触发关闭。
-        let close_rect = model.view.control_rects().unwrap()[2];
+        let close_rect = model.view.control_rects().unwrap()[3];
         let close_screen = (
             model.bounds.x + ((close_rect.left + close_rect.right) / 2.0) as i32,
             model.bounds.y + ((close_rect.top + close_rect.bottom) / 2.0) as i32,
         );
         let ctrl_ops = model.on_cursor_poll(close_screen, &cx);
         assert_eq!(ctrl_ops, [WindowOp::SetInteractive(true), WindowOp::Redraw]);
-        assert_eq!(model.view.hover_button, Some(2));
+        assert_eq!(model.view.hover_button, Some(3));
         assert_eq!(
             model.input(SubtitleInput::Button(SubtitleButton::Close), &cx),
             [WindowOp::Action(SubtitleAction::Close)]
         );
-
-        // 鼠标移回正文区：立即恢复点击穿透，但右上角按钮不闪烁隐藏。
+        // 点击右上角鼠标穿透按钮可直接关闭穿透并通知宿主持久化，且不离开按钮区时不丢失交互态。
+        assert_eq!(
+            model.input(SubtitleInput::Button(SubtitleButton::ClickThrough), &cx),
+            [
+                WindowOp::Action(SubtitleAction::SetClickThrough(false)),
+                WindowOp::Redraw,
+            ]
+        );
+        assert!(!model.view.config.click_through);
+        assert!(model.interactive);
+        // 再次点击开启穿透，移回正文区后由 on_cursor_poll 切回点击穿透且按钮不闪烁隐藏。
+        assert_eq!(
+            model.input(SubtitleInput::Button(SubtitleButton::ClickThrough), &cx),
+            [
+                WindowOp::Action(SubtitleAction::SetClickThrough(true)),
+                WindowOp::Redraw,
+            ]
+        );
         let back_ops = model.on_cursor_poll(body_screen, &cx);
         assert_eq!(
             back_ops,

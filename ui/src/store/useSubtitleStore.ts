@@ -235,3 +235,10 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
 export function hydrateSubtitlePrefs(value: Record<string, unknown>) {
   const next = clampPrefs({ ...readStored(), ...value } as SubtitlePrefs); persist(next); useSubtitleStore.setState({ prefs: next });
 }
+
+/** 字幕条右上角按钮在主窗口外改写配置时同步到前端，不再回写后端。 */
+export function applyExternalSubtitlePrefs(partial: Partial<SubtitlePrefs>) {
+  const next = clampPrefs({ ...useSubtitleStore.getState().prefs, ...partial });
+  persist(next);
+  useSubtitleStore.setState({ prefs: next });
+}

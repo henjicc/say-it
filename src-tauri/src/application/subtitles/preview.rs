@@ -118,6 +118,14 @@ pub(super) fn stop_locked(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn set_click_through(state: &RuntimeState, enabled: bool) {
+    if let Ok(mut preview) = state.subtitle_runtime.preview.lock() {
+        if let Some(preview) = preview.as_mut() {
+            preview.prefs.click_through = enabled;
+        }
+    }
+}
+
 pub(super) fn refresh(app: &AppHandle, prefs: Option<SubtitlePrefs>) -> Result<(), String> {
     {
         let state = app.state::<RuntimeState>();

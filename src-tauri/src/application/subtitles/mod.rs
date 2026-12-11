@@ -32,6 +32,7 @@ mod delivery_tests;
 pub(crate) use preview::{hide_subtitle_preview, show_subtitle_preview};
 
 const DOMAIN_EVENT: &str = "domain-event";
+pub(crate) const SUBTITLE_PREFS_CHANGED_EVENT: &str = "subtitle-prefs-changed-externally";
 const REPLACE_CONTINUE_GAP: Duration = Duration::from_millis(2_500);
 const MAX_TEXT_CHARS: usize = 1_800;
 const MAX_RECONNECT_ATTEMPTS: u32 = 6;
@@ -605,6 +606,39 @@ pub(crate) async fn sync_subtitle_presentation(
 #[tauri::command]
 pub(crate) fn apply_subtitle_obs_routing(app: AppHandle) -> Result<(), String> {
     reload_prefs_and_render(&app)
+}
+
+/// 字幕悬浮窗右上角按钮切换「鼠标穿透」后，写回配置并通知主窗口同步开关状态。
+pub(crate) fn set_subtitle_click_through_from_overlay(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let state = app.state::<RuntimeState>();
+    if let Ok(mut session) = state.subtitle_runtime.session.lock() {
+        session.prefs.click_through = enabled;
+    }
+    preview::set_click_through(&state, enabled);
+    crate::desktop::indicator::set_subtitle_click_through(enabled);
+    let mut prefs = state
+        .app_settings
+        .lock()
+        .map_err(|_| "应用配置锁失败".to_string())?
+        .subtitle_prefs
+        .clone();
+    if !prefs.is_object() {
+        prefs = json!({});
+    }
+    if let Some(object) = prefs.as_object_mut() {
+        object.insert("clickThrough".to_string(), json!(enabled));
+    }
+    crate::application::settings::update_app_settings(
+        app.clone(),
+        state,
+        "subtitles".into(),
+        prefs,
+    )?;
+    app.emit(SUBTITLE_PREFS_CHANGED_EVENT, json!({ "clickThrough": enabled }))
+        .map_err(|error| error.to_string())
 }
 
 /// 实时字幕是否正在占用共享的指示窗口。

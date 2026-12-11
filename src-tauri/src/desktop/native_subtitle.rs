@@ -32,8 +32,9 @@ impl OverlaySpec for SubtitleWindow {
     fn dispatch(action: SubtitleAction) {
         if super::native_test::testing(super::native_test::TestWindow::Subtitle) {
             // 测试中关闭按钮只收起字幕条，不去停字幕会话。
-            let SubtitleAction::Close = action;
-            super::native_test::closed_by_button(super::native_test::TestWindow::Subtitle);
+            if let SubtitleAction::Close = action {
+                super::native_test::closed_by_button(super::native_test::TestWindow::Subtitle);
+            }
             return;
         }
         run_action(move || run_subtitle_action(action));
@@ -98,14 +99,23 @@ pub(crate) fn native_subtitle_reference_size() -> Option<(f64, f64)> {
 }
 
 fn run_subtitle_action(action: SubtitleAction) {
+    let Some(app) = APP.get().cloned() else {
+        return;
+    };
     match action {
         SubtitleAction::Close => {
-            if let Some(app) = APP.get() {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = crate::application::subtitles::subtitle_stop(app).await;
-                });
-            }
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::application::subtitles::subtitle_stop(app).await;
+            });
+        }
+        SubtitleAction::SetClickThrough(enabled) => {
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = crate::application::subtitles::set_subtitle_click_through_from_overlay(
+                    app, enabled,
+                ) {
+                    eprintln!("[subtitle] 切换鼠标穿透失败: {error}");
+                }
+            });
         }
     }
 }

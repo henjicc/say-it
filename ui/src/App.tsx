@@ -4,6 +4,7 @@ import { Sidebar } from "@/components/shell/Sidebar";
 import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
 import { useUiStore, type ViewKey } from "@/store/useUiStore";
 import { applyExternalDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
+import { applyExternalSubtitlePrefs, type SubtitlePrefs } from "@/store/useSubtitleStore";
 import { Button } from "@/components/ui/Button";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { ToastHost } from "@/components/ui/Toast";
@@ -221,6 +222,7 @@ export default function App() {
     openRequested();
     register(on(EVT.openMainView, openRequested));
     register(on<Partial<DictPrefs>>(EVT.dictationPrefsChangedExternally, applyExternalDictPrefs));
+    register(on<Partial<SubtitlePrefs>>(EVT.subtitlePrefsChangedExternally, applyExternalSubtitlePrefs));
     register(subscribeUpdaterEvents());
     void useUpdaterStore.getState().refresh();
     const releaseIme = isMacOS ? () => {} : retainImeEventSubscription();

@@ -229,6 +229,7 @@ pub fn window_position(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubtitleAction {
     Close,
+    SetClickThrough(bool),
 }
 
 #[cfg(test)]

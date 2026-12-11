@@ -28,8 +28,13 @@ const LATIN_TEXT: &str =
 
 /// 880×134 单语布局下原文块（top 28，高 106）内、控制条按钮之外的一点。
 const BLOCK_POINT: (f32, f32) = (440.0, 90.0);
-/// 控制条三个按钮的中心：right 8、gap 8、22px 按钮、top 5。
-const BUTTON_CENTERS: [(f32, f32); 3] = [(801.0, 44.0), (831.0, 44.0), (861.0, 44.0)];
+/// 控制条四个按钮的中心（穿透/锁定/重置/关闭）：right 8、gap 8、22px 按钮、top 5。
+const BUTTON_CENTERS: [(f32, f32); 4] = [
+    (771.0, 44.0),
+    (801.0, 44.0),
+    (831.0, 44.0),
+    (861.0, 44.0),
+];
 /// 指针停在 `BLOCK_POINT` 时应有的状态。
 const OVER_BLOCK: Pointer = Pointer {
     hovering_block: true,
@@ -158,7 +163,7 @@ fn controls(snaps: &mut Snapshots, dpi: u32) {
         let mut s = opened(snaps, dpi, SubtitleConfig::default(), SHORT_TEXT);
         s.mouse_move(BLOCK_POINT);
         s.advance(SETTLE_MS);
-        s.click(BUTTON_CENTERS[0]);
+        s.click(BUTTON_CENTERS[1]);
         assert!(
             driver::pointer(s.hwnd()).locked,
             "点击锁定按钮后应进入锁定态"

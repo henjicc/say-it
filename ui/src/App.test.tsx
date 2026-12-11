@@ -19,7 +19,11 @@ vi.mock("@/lib/tauri", () => ({
     takePendingMainView: "take_pending_main_view",
     getImeStatus: "get_ime_status",
   },
-  EVT: { openMainView: "open-main-view", dictationPrefsChangedExternally: "dictation-prefs-changed-externally" },
+  EVT: {
+    openMainView: "open-main-view",
+    dictationPrefsChangedExternally: "dictation-prefs-changed-externally",
+    subtitlePrefsChangedExternally: "subtitle-prefs-changed-externally",
+  },
   IME_STATUS_CHANGED_EVENT: "ime-status-changed",
   cmd: invoke,
   on: vi.fn().mockResolvedValue(() => {}),

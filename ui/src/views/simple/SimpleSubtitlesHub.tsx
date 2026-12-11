@@ -691,7 +691,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                         label="淡入动画"
                       />
                     </Row>
-                    <Row label="鼠标穿透" hint="开启后点击字幕正文直接穿透到下方窗口；移入字幕时右上角按钮仍可点击。">
+                    <Row label="鼠标穿透" hint="开启后点击字幕正文穿透到下方窗口；也可在字幕右上角一键切换。">
                       <Switch
                         checked={subPrefs.clickThrough}
                         onChange={(clickThrough) => patchSubPrefs({ clickThrough })}

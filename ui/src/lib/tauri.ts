@@ -350,6 +350,7 @@ export const EVT = {
   historyChanged: "history-changed",
   openMainView: "open-main-view",
   dictationPrefsChangedExternally: "dictation-prefs-changed-externally",
+  subtitlePrefsChangedExternally: "subtitle-prefs-changed-externally",
   themeChanged: "app-theme-changed",
   floatingOrbConfig: "floating-orb-config",
   updaterStateChanged: "updater-state-changed",

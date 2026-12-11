@@ -5,6 +5,7 @@ use crate::window::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubtitleButton {
+    ClickThrough,
     Lock,
     Reset,
     Close,
@@ -12,15 +13,17 @@ pub enum SubtitleButton {
 impl SubtitleButton {
     pub fn index(self) -> usize {
         match self {
-            Self::Lock => 0,
-            Self::Reset => 1,
-            Self::Close => 2,
+            Self::ClickThrough => 0,
+            Self::Lock => 1,
+            Self::Reset => 2,
+            Self::Close => 3,
         }
     }
     pub(super) fn from_index(index: usize) -> Self {
         match index {
-            0 => Self::Lock,
-            1 => Self::Reset,
+            0 => Self::ClickThrough,
+            1 => Self::Lock,
+            2 => Self::Reset,
             _ => Self::Close,
         }
     }
@@ -38,7 +41,7 @@ pub enum SubtitleInput {
 pub struct SubtitleHit {
     pub dpi: u32,
     pub block: Rect,
-    pub buttons: Option<[Rect; 3]>,
+    pub buttons: Option<[Rect; 4]>,
     pub locked: bool,
     pub click_through: bool,
     pub hovering_block: bool,
@@ -175,9 +178,10 @@ mod tests {
             dpi,
             block: Rect::new(0.0, 0.0, 100.0, 100.0),
             buttons: Some([
-                Rect::new(10.0, 10.0, 20.0, 20.0),
-                Rect::new(30.0, 10.0, 40.0, 20.0),
-                Rect::new(50.0, 10.0, 60.0, 20.0),
+                Rect::new(2.0, 10.0, 12.0, 20.0),
+                Rect::new(20.0, 10.0, 30.0, 20.0),
+                Rect::new(38.0, 10.0, 48.0, 20.0),
+                Rect::new(56.0, 10.0, 66.0, 20.0),
             ]),
             locked: false,
             click_through: false,
@@ -200,9 +204,10 @@ mod tests {
         let hit = hit(96);
         let mut pointer = SubtitlePointer::default();
         for (x, button) in [
-            (15, SubtitleButton::Lock),
-            (35, SubtitleButton::Reset),
-            (55, SubtitleButton::Close),
+            (7, SubtitleButton::ClickThrough),
+            (25, SubtitleButton::Lock),
+            (43, SubtitleButton::Reset),
+            (61, SubtitleButton::Close),
         ] {
             down(&mut pointer, (x, 15), &hit);
             assert_eq!(
