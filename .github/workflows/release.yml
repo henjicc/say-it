@@ -50,6 +50,14 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
+      - name: Configure Windows long paths and short Cargo home
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          New-Item -ItemType Directory -Force -Path "D:\c" | Out-Null
+          "CARGO_HOME=D:\c" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_NET_GIT_FETCH_WITH_CLI=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: './src-tauri -> target'
@@ -119,68 +127,12 @@ jobs:
           brew install opus
           npm ci
 
-      - name: validate Apple signing secrets
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          SAYIT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          SAYIT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          SAYIT_KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-          SAYIT_APPLE_ID: ${{ secrets.APPLE_ID }}
-          SAYIT_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          SAYIT_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          values=(
-            "$SAYIT_APPLE_CERTIFICATE"
-            "$SAYIT_APPLE_CERTIFICATE_PASSWORD"
-            "$SAYIT_KEYCHAIN_PASSWORD"
-            "$SAYIT_APPLE_ID"
-            "$SAYIT_APPLE_PASSWORD"
-            "$SAYIT_APPLE_TEAM_ID"
-          )
-          present=0
-          for value in "${values[@]}"; do
-            if [[ -n "$value" ]]; then present=$((present + 1)); fi
-          done
-          if [[ "$EVENT_NAME" == "push" && "$present" -ne "${#values[@]}" ]]; then
-            echo "正式 tag 发布必须完整配置全部 Apple 签名与公证 secrets。" >&2
-            exit 1
-          fi
-          if [[ "$present" -ne 0 && "$present" -ne "${#values[@]}" ]]; then
-            echo "Apple 签名与公证 secrets 必须全部配置，或全部留空以生成 ad-hoc 签名包。" >&2
-            exit 1
-          fi
-
-      - name: import Apple Developer certificate
-        env:
-          SAYIT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          SAYIT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          SAYIT_KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: |
-          if [[ -z "$SAYIT_APPLE_CERTIFICATE" ]]; then
-            exit 0
-          fi
-          certificate="$RUNNER_TEMP/sayit-certificate.p12"
-          keychain="$RUNNER_TEMP/sayit-build.keychain-db"
-          printf '%s' "$SAYIT_APPLE_CERTIFICATE" | base64 --decode > "$certificate"
-          security create-keychain -p "$SAYIT_KEYCHAIN_PASSWORD" "$keychain"
-          security default-keychain -s "$keychain"
-          security unlock-keychain -p "$SAYIT_KEYCHAIN_PASSWORD" "$keychain"
-          security set-keychain-settings -t 3600 -u "$keychain"
-          security import "$certificate" -k "$keychain" -P "$SAYIT_APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$SAYIT_KEYCHAIN_PASSWORD" "$keychain"
-          signing_identity="$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
-          test -n "$signing_identity"
-          rm -f "$certificate"
-          echo "APPLE_SIGNING_IDENTITY=$signing_identity" >> "$GITHUB_ENV"
-
       - name: validate Apple system speech toolchain
         run: node scripts/build-macos-speech.mjs --require-sdk-26
 
+      # macOS 发布包统一使用免费 ad-hoc 签名（由 scripts/run-tauri.mjs 设置 APPLE_SIGNING_IDENTITY="-"），
+      # 不接入 Apple Developer 证书与公证流程。
       - name: build macOS disk image
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: npm run tauri:build -- --bundles app dmg
 
       - name: validate macOS bundle
@@ -216,14 +168,6 @@ jobs:
           images=("$bundle_dir"/*.dmg)
           test "${#images[@]}" -eq 1
           mv "${images[0]}" "$bundle_dir/SayIt_${version}_${ASSET_ARCH}.dmg"
-
-      - name: cleanup temporary Apple signing keychain
-        if: always()
-        run: |
-          rm -f "$RUNNER_TEMP/sayit-certificate.p12"
-          if [[ -f "$RUNNER_TEMP/sayit-build.keychain-db" ]]; then
-            security delete-keychain "$RUNNER_TEMP/sayit-build.keychain-db" || true
-          fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

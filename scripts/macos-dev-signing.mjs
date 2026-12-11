@@ -149,11 +149,6 @@ export function ensureDevSigningIdentity(options = {}) {
           ["import", p12Path, "-k", keychain, "-P", password, "-T", "/usr/bin/codesign"],
           "导入本地开发签名证书",
         );
-        runTool(
-          "/usr/bin/security",
-          ["set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", password, keychain],
-          "配置开发签名钥匙串访问权限",
-        );
         created = true;
         console.error(`dev-signing: 已在 ${keychain} 生成开发签名证书，首次运行需授权一次系统权限。`);
       } finally {
@@ -163,18 +158,67 @@ export function ensureDevSigningIdentity(options = {}) {
   }
 
   runTool("/usr/bin/security", ["unlock-keychain", "-p", password, keychain], "解锁开发签名钥匙串");
+  runTool(
+    "/usr/bin/security",
+    ["set-keychain-settings", "-u", keychain],
+    "关闭开发签名钥匙串自动锁定",
+  );
+  runTool(
+    "/usr/bin/security",
+    ["set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", password, keychain],
+    "配置开发签名钥匙串访问权限",
+  );
   const fingerprint = readCertificateFingerprint(keychain, identity);
   return { dir, keychain, identity, password, fingerprint, migrated, created };
 }
 
+function listUserKeychains() {
+  const output = runTool(
+    "/usr/bin/security",
+    ["list-keychains", "-d", "user"],
+    "读取用户钥匙串搜索列表",
+  );
+  return output
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+}
+
+function withKeychainInSearchList(keychain, fn) {
+  const resolved = resolve(keychain);
+  const previous = listUserKeychains();
+  const alreadyPresent = previous.some((entry) => resolve(entry) === resolved);
+  if (alreadyPresent) return fn();
+  runTool(
+    "/usr/bin/security",
+    ["list-keychains", "-d", "user", "-s", resolved, ...previous],
+    "临时注册开发签名钥匙串",
+  );
+  try {
+    return fn();
+  } finally {
+    spawnSync("/usr/bin/security", ["list-keychains", "-d", "user", "-s", ...previous], {
+      stdio: "ignore",
+    });
+  }
+}
+
 export function signWithDevIdentity(targetPath, options = {}) {
   const signing = options.signing || ensureDevSigningIdentity(options);
-  const args = ["--force", "--sign", signing.identity, "--keychain", signing.keychain];
+  const args = [
+    "--force",
+    "--sign",
+    signing.fingerprint.toUpperCase(),
+    "--keychain",
+    signing.keychain,
+  ];
   if (options.identifier) {
     args.push("--identifier", options.identifier);
   }
   args.push(targetPath);
-  runTool("/usr/bin/codesign", args, `使用本地开发证书签名 ${basename(targetPath)}`);
+  withKeychainInSearchList(signing.keychain, () => {
+    runTool("/usr/bin/codesign", args, `使用本地开发证书签名 ${basename(targetPath)}`);
+  });
   return signing;
 }
 
