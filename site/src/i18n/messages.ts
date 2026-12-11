@@ -22,8 +22,9 @@ export interface SiteMessages {
   toggleLangLabel: string;
   heroCtaWin: string;
   heroCtaMac: string;
-  navTabs: readonly [string, string, string, string, string, string, string, string];
+  navTabs: readonly [string, string, string, string, string, string, string, string, string];
   slides: readonly [
+    SlideInfo,
     SlideInfo,
     SlideInfo,
     SlideInfo,
@@ -52,6 +53,20 @@ export interface SiteMessages {
       speedPct: number;
       recommended?: boolean;
     }[];
+  };
+  speedDemo: {
+    shortTitle: string;
+    shortLen: string;
+    shortBadge: string;
+    longTitle: string;
+    longLen: string;
+    longBadge: string;
+    rowSpeak: string;
+    rowProcess: string;
+    speakingLabel: string;
+    legendParallel: string;
+    legendFinish: string;
+    hardwareNote: string;
   };
   onlineDemo: {
     providers: readonly { id: string; name: string }[];
@@ -98,15 +113,19 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     toggleLangLabel: "Switch to English",
     heroCtaWin: "下载 Windows 版",
     heroCtaMac: "下载 macOS 版",
-    navTabs: ["听写润色", "本地模型", "在线模型", "悬浮球", "选区改写", "智能助手", "字幕校对", "免费下载"],
+    navTabs: ["听写润色", "本地模型", "极速响应", "在线模型", "悬浮球", "选区改写", "智能助手", "字幕校对", "免费下载"],
     slides: [
       {
         title: "说了，就写好了",
-        subtitle: "开口即成文，听写润色、随行助手与字幕校对一站搞定，断网也能秒出字",
+        subtitle: "开口即成文，听写润色、智能助手与字幕校对一站搞定，断网也能秒出字",
       },
       {
         title: "本地识别，独家微调润色",
         subtitle: "内置多款离线语音模型与专属微调的 SayIt-Polish 润色模型，完全断网可用",
+      },
+      {
+        title: "边说边整理，松手即落字",
+        subtitle: "识别与润色在说话过程中同步推进，日常短句说完瞬间出字，长段口述片刻成文",
       },
       {
         title: "同样支持主流在线模型",
@@ -164,6 +183,20 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { name: "SayIt-Polish 4B", tag: "推荐", vram: "6 GB+", speedPct: 82, recommended: true },
         { name: "SayIt-Polish 9B", tag: "旗舰", vram: "8 GB+", speedPct: 68 },
       ],
+    },
+    speedDemo: {
+      shortTitle: "日常短句",
+      shortLen: "约 20 字",
+      shortBadge: "< 0.5 秒 · 说完即出",
+      longTitle: "长段口述",
+      longLen: "约 200 字",
+      longBadge: "约 1–2 秒 · 整段成文",
+      rowSpeak: "说话录音",
+      rowProcess: "识别与润色",
+      speakingLabel: "边说边算",
+      legendParallel: "说话中同步预整理",
+      legendFinish: "松手后定稿耗时",
+      hardwareNote: "基于主流独显与 Apple 芯片实测，具体耗时随设备配置略有差异",
     },
     onlineDemo: {
       providers: [
@@ -229,7 +262,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     toggleLangLabel: "切换到中文",
     heroCtaWin: "Download for Windows",
     heroCtaMac: "Download for macOS",
-    navTabs: ["Dictation", "Local AI", "Cloud AI", "Orb", "Rewrite", "AI Assistant", "Subtitles", "Download"],
+    navTabs: ["Dictation", "Local AI", "Speed", "Cloud AI", "Orb", "Rewrite", "Assistant", "Subtitles", "Download"],
     slides: [
       {
         title: "Speak, and it's written",
@@ -238,6 +271,10 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       {
         title: "Local ASR & Custom Polish",
         subtitle: "Offline speech models paired with SayIt-Polish fine-tuned on Qwen",
+      },
+      {
+        title: "Polished as You Speak",
+        subtitle: "Recognition and polishing run in parallel—short lines land instantly, long drafts take a beat",
       },
       {
         title: "Works with Cloud Models Too",
@@ -295,6 +332,20 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { name: "SayIt-Polish 4B", tag: "Best", vram: "6 GB+", speedPct: 82, recommended: true },
         { name: "SayIt-Polish 9B", tag: "Pro", vram: "8 GB+", speedPct: 68 },
       ],
+    },
+    speedDemo: {
+      shortTitle: "Short Sentence",
+      shortLen: "~20 chars",
+      shortBadge: "< 0.5s · Instant",
+      longTitle: "Long Paragraph",
+      longLen: "~200 chars",
+      longBadge: "~1–2s · Full Draft",
+      rowSpeak: "Speaking",
+      rowProcess: "ASR + Polish",
+      speakingLabel: "Processing",
+      legendParallel: "Parallel pre-polish while speaking",
+      legendFinish: "Finalization after release",
+      hardwareNote: "Measured on mainstream GPUs & Apple Silicon—varies by device",
     },
     onlineDemo: {
       providers: [

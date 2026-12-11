@@ -11,7 +11,7 @@ export function DownloadScene({
   release: ReleaseInfo;
   platform: "mac" | "win";
 }) {
-  const slide = messages.slides[7];
+  const slide = messages.slides[8];
   const demo = messages.downloadDemo;
 
   const items = [

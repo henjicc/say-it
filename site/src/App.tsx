@@ -11,11 +11,12 @@ import { TopBar } from "./components/TopBar";
 import { AppFeatureDemo } from "./components/AppFeatureDemo";
 import { HeroScene } from "./scenes/HeroScene";
 import { ModelsScene } from "./scenes/ModelsScene";
+import { SpeedScene } from "./scenes/SpeedScene";
 import { OnlineModelsScene } from "./scenes/OnlineModelsScene";
 import { SubtitleScene } from "./scenes/SubtitleScene";
 import { DownloadScene } from "./scenes/DownloadScene";
 
-const TOTAL_SCENES = 8;
+const TOTAL_SCENES = 9;
 const WHEEL_NOTCH_COOLDOWN_MS = 105;
 const TRACKPAD_ACTIVE_COOLDOWN_MS = 140;
 const TRACKPAD_INERTIA_COOLDOWN_MS = 260;
@@ -216,21 +217,23 @@ export default function App() {
       case 1:
         return <ModelsScene messages={messages} active={current === 1} />;
       case 2:
-        return <OnlineModelsScene messages={messages} tone={tone} active={current === 2} />;
+        return <SpeedScene messages={messages} active={current === 2} />;
       case 3:
-        return (
-          <AppFeatureDemo kind="shake" messages={messages} localeKey={locale} active={current === 3} />
-        );
+        return <OnlineModelsScene messages={messages} tone={tone} active={current === 3} />;
       case 4:
         return (
-          <AppFeatureDemo kind="edit" messages={messages} localeKey={locale} active={current === 4} />
+          <AppFeatureDemo kind="shake" messages={messages} localeKey={locale} active={current === 4} />
         );
       case 5:
         return (
-          <AppFeatureDemo kind="ask" messages={messages} localeKey={locale} active={current === 5} />
+          <AppFeatureDemo kind="edit" messages={messages} localeKey={locale} active={current === 5} />
+        );
+      case 6:
+        return (
+          <AppFeatureDemo kind="ask" messages={messages} localeKey={locale} active={current === 6} />
         );
       default:
-        return <SubtitleScene messages={messages} active={current === 6} />;
+        return <SubtitleScene messages={messages} active={current === 7} />;
     }
   };
 
@@ -317,10 +320,10 @@ export default function App() {
         })}
       </main>
 
-      {/* 底栏：8 幕精简章节切换 + 蓝色滑动指示条 */}
+      {/* 底栏：9 幕精简章节切换 + 蓝色滑动指示条 */}
       <footer className="z-40 flex-none">
         <nav
-          className="relative mx-auto grid h-15 w-full max-w-[1040px] grid-cols-8 border-t px-4 sm:px-10"
+          className="relative mx-auto grid h-15 w-full max-w-[1040px] grid-cols-9 border-t px-4 sm:px-10"
           style={{ borderColor: "var(--si-line)" }}
           aria-label="Chapters"
         >
