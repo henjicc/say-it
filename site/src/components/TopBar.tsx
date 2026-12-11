@@ -27,21 +27,35 @@ export function TopBar({
         className="mx-auto flex h-16 w-full max-w-[1040px] items-center justify-between border-b px-6 sm:px-10"
         style={{ borderColor: "var(--si-line)" }}
       >
-        <button
-          type="button"
-          onClick={onGoHome}
-          className="flex cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-sm font-semibold tracking-tight"
-          style={{ color: "var(--si-fg)" }}
-        >
-          <AppMark size="sm" />
-          <span>{messages.brand}</span>
-          <span
-            className="si-mono rounded-[4px] border px-1.5 py-0.5 text-xs font-normal"
-            style={{ borderColor: "var(--si-line)", color: "var(--si-fg-subtle)" }}
+        <div className="flex min-w-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={onGoHome}
+            className="flex flex-none cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-sm font-semibold tracking-tight"
+            style={{ color: "var(--si-fg)" }}
           >
-            v{version}
+            <AppMark size="sm" />
+            <span>{messages.brand}</span>
+            <span
+              className="si-mono rounded-[4px] border px-1.5 py-0.5 text-xs font-normal"
+              style={{ borderColor: "var(--si-line)", color: "var(--si-fg-subtle)" }}
+            >
+              v{version}
+            </span>
+          </button>
+
+          <span
+            className="hidden h-3.5 w-[1px] flex-none md:inline-block"
+            style={{ background: "var(--si-line-strong)" }}
+            aria-hidden="true"
+          />
+          <span
+            className="hidden truncate text-xs md:inline sm:text-[13px]"
+            style={{ color: "var(--si-fg-subtle)" }}
+          >
+            {messages.tagline}
           </span>
-        </button>
+        </div>
 
         <div className="flex items-center gap-2">
           <button

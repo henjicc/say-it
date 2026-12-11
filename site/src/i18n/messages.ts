@@ -15,6 +15,7 @@ export interface SlideInfo {
 
 export interface SiteMessages {
   brand: string;
+  tagline: string;
   docTitle: string;
   navDownload: string;
   toggleToneLabel: string;
@@ -90,7 +91,8 @@ export interface SiteMessages {
 export const MESSAGES: Record<Locale, SiteMessages> = {
   zh: {
     brand: "说吧！",
-    docTitle: "说吧！ — 说了，就写好了",
+    tagline: "开源免费的全能 AI 语音工具",
+    docTitle: "说吧！ — 开源免费的全能 AI 语音工具",
     navDownload: "免费下载",
     toggleToneLabel: "切换明暗色调",
     toggleLangLabel: "Switch to English",
@@ -100,7 +102,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     slides: [
       {
         title: "说了，就写好了",
-        subtitle: "按下快捷键开口说话，自动去口误、顺句式，断网也能秒级出字",
+        subtitle: "开口即成文，听写润色、随行助手与字幕校对一站搞定，断网也能秒出字",
       },
       {
         title: "本地识别，独家微调润色",
@@ -220,7 +222,8 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
   },
   en: {
     brand: "SayIt",
-    docTitle: "SayIt — Speak, and it's written",
+    tagline: "Free Open-Source All-in-One AI Voice Tool",
+    docTitle: "SayIt — Free Open-Source All-in-One AI Voice Tool",
     navDownload: "Download",
     toggleToneLabel: "Toggle light or dark mode",
     toggleLangLabel: "切换到中文",
@@ -230,7 +233,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     slides: [
       {
         title: "Speak, and it's written",
-        subtitle: "Press once to dictate and polish cleanly—even completely offline",
+        subtitle: "Dictate, polish, rewrite, ask aloud, and proofread subtitles in one app—even offline",
       },
       {
         title: "Local ASR & Custom Polish",
