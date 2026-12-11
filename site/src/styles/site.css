@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 /* ============================================================================
- * 「说吧！」官网视觉与动效系统
+ * 「说吧！」官网 — 方案 B：瑞士精工满屏 1px 结构网格 + 固定骨架层叠丝滑转场
  * 默认冷白亮色调（#F8F9FB），可选纯中性深灰暗色调（#0C0C0D），
- * 零渐变、零发光、同心圆角（4 / 6 / 8 / 10 / 12px）、单屏电影转场。
+ * 零渐变、零发光、同心圆角、100% 满高空间利用。
  * ============================================================================ */
 
 :root,
@@ -20,8 +20,8 @@ html[data-tone="light"] {
   --si-surface: #ffffff;
   --si-surface-2: #eaedf4;
   --si-overlay: #ffffff;
-  --si-line: rgba(15, 23, 42, 0.085);
-  --si-line-strong: rgba(15, 23, 42, 0.15);
+  --si-line: rgba(15, 23, 42, 0.09);
+  --si-line-strong: rgba(15, 23, 42, 0.16);
 
   --si-fg: #0f172a;
   --si-fg-muted: #475569;
@@ -60,7 +60,7 @@ html[data-tone="dark"] {
   --si-surface: #1a1a1d;
   --si-surface-2: #242428;
   --si-overlay: #1f1f23;
-  --si-line: rgba(255, 255, 255, 0.085);
+  --si-line: rgba(255, 255, 255, 0.09);
   --si-line-strong: rgba(255, 255, 255, 0.16);
 
   --si-fg: #f4f4f5;
@@ -126,132 +126,125 @@ body,
 
 .si-btn:focus-visible,
 .si-ghost:focus-visible,
-.rail-btn:focus-visible {
+.step-dot-btn:focus-visible {
   outline: 2px solid var(--si-accent-text);
   outline-offset: 2px;
 }
 
-/* ============ 单屏 6 幕电影景深转场 ============ */
-.scene {
+/* ============================================================================
+ * 固定瑞士网格内部「零重建丝滑层叠转场」
+ * 外框 1px 网格纹丝不动，内部文字层与右侧视觉层错峰 65ms 丝滑纵深交替
+ * ============================================================================ */
+.slot-layer {
   position: absolute;
   inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 72px clamp(28px, 5vw, 88px) 48px;
   opacity: 0;
   pointer-events: none;
-  transform: translate3d(0, 36px, 0) scale(1.03);
+  transform: translate3d(0, 22px, 0) scale(0.988);
   transition:
-    opacity 600ms var(--ease-out),
-    transform 740ms var(--ease-out);
+    opacity 460ms var(--ease-out),
+    transform 580ms var(--ease-out);
   will-change: transform, opacity;
 }
-.scene.is-above {
+.slot-layer.is-above {
   opacity: 0;
-  transform: translate3d(0, -32px, 0) scale(0.95);
+  transform: translate3d(0, -20px, 0) scale(0.982);
+  transition:
+    opacity 280ms var(--ease-out),
+    transform 360ms var(--ease-out);
 }
-.scene.is-below {
+.slot-layer.is-below {
   opacity: 0;
-  transform: translate3d(0, 36px, 0) scale(1.03);
+  transform: translate3d(0, 22px, 0) scale(1.012);
+  transition:
+    opacity 280ms var(--ease-out),
+    transform 360ms var(--ease-out);
 }
-.scene.is-active {
+.slot-layer.is-active {
   opacity: 1;
   pointer-events: auto;
   transform: translate3d(0, 0, 0) scale(1);
 }
 
-.scene .stagger-1 {
-  opacity: 0;
-  transform: translate3d(0, 16px, 0);
-  transition: opacity 520ms var(--ease-out) 60ms, transform 620ms var(--ease-out) 60ms;
+/* 右侧视觉层比左侧标题晚 55ms 切入，形成电影镜头般的丝滑错峰节奏 */
+.slot-layer.slot-visual.is-active {
+  transition:
+    opacity 500ms var(--ease-out) 55ms,
+    transform 620ms var(--ease-out) 55ms;
 }
-.scene .stagger-2 {
-  opacity: 0;
-  transform: translate3d(0, 22px, 0) scale(0.988);
-  transition: opacity 600ms var(--ease-out) 140ms, transform 700ms var(--ease-out) 140ms;
-}
-.scene .stagger-3 {
-  opacity: 0;
-  transform: translate3d(0, 14px, 0);
-  transition: opacity 520ms var(--ease-out) 220ms, transform 600ms var(--ease-out) 220ms;
-}
-.scene.is-active .stagger-1,
-.scene.is-active .stagger-2,
-.scene.is-active .stagger-3 {
-  opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
+.slot-layer.slot-visual.is-above,
+.slot-layer.slot-visual.is-below {
+  transition:
+    opacity 280ms var(--ease-out) 0ms,
+    transform 380ms var(--ease-out) 0ms;
 }
 
-.scene:not(.is-active) * {
+/* 左底 3 行规格条轻快跟进（延迟 80ms） */
+.slot-layer.slot-specs.is-active {
+  transition:
+    opacity 420ms var(--ease-out) 80ms,
+    transform 520ms var(--ease-out) 80ms;
+}
+.slot-layer.slot-specs.is-above,
+.slot-layer.slot-specs.is-below {
+  transition:
+    opacity 240ms var(--ease-out) 0ms,
+    transform 320ms var(--ease-out) 0ms;
+}
+
+/* 右顶状态条轻柔纵移淡入淡出 */
+.stage-status-layer {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 320ms var(--ease-out),
+    transform 380ms var(--ease-out);
+}
+.stage-status-layer.is-above { transform: translate3d(0, -10px, 0); }
+.stage-status-layer.is-below { transform: translate3d(0, 10px, 0); }
+.stage-status-layer.is-active {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+
+.spec-link:hover {
+  background: var(--si-stage);
+  color: var(--si-fg) !important;
+}
+
+/* 非激活幕暂停循环动画，保持 120fps 丝滑无负担 */
+.slot-layer:not(.is-active) * {
   animation-play-state: paused !important;
 }
 
-/* 右侧刻度导航 */
-.rail-btn {
-  display: flex;
+/* 顶部 2px 进度线 */
+.top-progress-fill {
+  transition: width 540ms var(--ease-out);
+}
+
+/* 顶栏 6 格圆点导航 */
+.step-dot-btn {
+  display: inline-flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 4px 2px;
+  justify-content: center;
+  padding: 6px 3px;
   background: transparent;
   border: 0;
   cursor: pointer;
 }
-.rail-label {
-  font-size: 12px;
-  color: var(--si-fg-subtle);
-  opacity: 0;
-  transform: translateX(6px);
-  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out), color 160ms var(--ease-out);
-  white-space: nowrap;
-  pointer-events: none;
-}
-.rail-btn:hover .rail-label,
-.rail-btn:focus-visible .rail-label {
-  opacity: 1;
-  transform: translateX(0);
-}
-.rail-btn[aria-current="true"] .rail-label { color: var(--si-accent-text); }
-.rail-dot {
-  width: 6px;
-  height: 6px;
+.step-dot {
+  height: 5px;
+  width: 5px;
   border-radius: 9999px;
   background: var(--si-fg-faint);
-  transition: height 280ms var(--ease-out), background-color 220ms var(--ease-out);
+  transition: width 280ms var(--ease-out), background-color 220ms var(--ease-out);
 }
-.rail-btn:hover .rail-dot { background: var(--si-fg-subtle); }
-.rail-btn[aria-current="true"] .rail-dot { height: 24px; background: var(--si-accent); }
+.step-dot-btn:hover .step-dot { background: var(--si-fg-subtle); }
+.step-dot-btn[aria-current="true"] .step-dot { width: 22px; background: var(--si-accent); }
 
-/* 通用宽屏左右分栏容器：充分利用视口空间，留足呼吸间距 */
-.split-shell {
-  width: 100%;
-  max-width: 1380px;
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 36px;
-  align-items: center;
-}
-@media (min-width: 960px) {
-  .split-shell {
-    grid-template-columns: minmax(0, 4.6fr) minmax(0, 7.4fr);
-    gap: clamp(52px, 6.5vw, 108px);
-  }
-}
-
-/* 无外框通透右舞台：彻底去除方框背景与外边框 */
-.open-stage {
-  position: relative;
-  width: 100%;
-}
-
-@keyframes hintBob {
-  0%, 100% { transform: translateY(0); opacity: 0.5; }
-  50% { transform: translateY(5px); opacity: 1; }
-}
-.hint-bob { animation: hintBob 2.2s ease-in-out infinite; }
-
+/* ============ 通用微动效原语 ============ */
 @keyframes caretBlink { 50% { opacity: 0; } }
 .fd-caret {
   display: inline-block;
@@ -272,41 +265,20 @@ body,
 }
 
 /* ============================================================================
- * 第 1 幕：10 秒一体化「按快捷键 → 实时识别 → 自动润色 → 原位落字」全链路微电影
- * 时间轴（10s）：
- *   0–10%  按住 CapsLock 键帽下压变蓝
- *  10–40%  原生胶囊滑起跳声波 + 实时口语原话逐字浮出
- *  40–74%  松手 → 胶囊收窄流光点阵 + 屏幕词条浮出 + 口水词逐处划红折叠 & 新词蓝字展开
- *  74–100% 胶囊隐去 → 干净正文瞬间落进上方输入框、发送按钮点亮
+ * 第 1 幕：10s 一体化「按快捷键 → 语音识别 → 自动润色 → 原位落字」
  * ============================================================================ */
-.hero-flow .hf-key {
-  animation: hfKey 10s var(--ease-out) infinite;
-}
+.hero-flow .hf-key { animation: hfKey 10s var(--ease-out) infinite; }
 @keyframes hfKey {
-  0%, 4%, 41%, 100% {
-    transform: translateY(0);
-    border-bottom-width: 3px;
-    background: var(--si-surface);
-    border-color: var(--si-line-strong);
-    color: var(--si-fg);
-  }
-  7%, 39% {
-    transform: translateY(2.5px);
-    border-bottom-width: 1px;
-    background: var(--si-accent);
-    border-color: var(--si-accent);
-    color: #ffffff;
-  }
+  0%, 4%, 41%, 100% { transform: translateY(0); border-bottom-width: 3px; background: var(--si-surface); border-color: var(--si-line-strong); color: var(--si-fg); }
+  7%, 39% { transform: translateY(2.5px); border-bottom-width: 1px; background: var(--si-accent); border-color: var(--si-accent); color: #ffffff; }
 }
 
-.hero-flow .hf-cap {
-  animation: hfCap 10s var(--ease-out) infinite;
-}
+.hero-flow .hf-cap { animation: hfCap 10s var(--ease-out) infinite; }
 @keyframes hfCap {
-  0%, 8% { opacity: 0; transform: translateY(10px) scale(0.92); width: 132px; }
-  12%, 40% { opacity: 1; transform: translateY(0) scale(1); width: 132px; }
-  44%, 72% { opacity: 1; transform: translateY(0) scale(1); width: 102px; }
-  76%, 100% { opacity: 0; transform: translateY(8px) scale(0.92); width: 102px; }
+  0%, 8% { opacity: 0; transform: translateY(10px) scale(0.92); width: 128px; }
+  12%, 40% { opacity: 1; transform: translateY(0) scale(1); width: 128px; }
+  44%, 72% { opacity: 1; transform: translateY(0) scale(1); width: 98px; }
+  76%, 100% { opacity: 0; transform: translateY(8px) scale(0.92); width: 98px; }
 }
 .hero-flow .hf-cap-wave { animation: hfWaveShow 10s ease-in-out infinite; }
 @keyframes hfWaveShow { 0%, 39% { opacity: 1; } 42%, 100% { opacity: 0; } }
@@ -336,26 +308,19 @@ body,
 .hero-flow .hf-cap-dots i:nth-child(4) { animation-delay: 0.36s; }
 .hero-flow .hf-cap-dots i:nth-child(5) { animation-delay: 0.48s; }
 
-/* 中央口语实时识别 + 润色卡片：12% 浮现，75% 收起交付给上方输入框 */
-.hero-flow .hf-mid {
-  animation: hfMid 10s var(--ease-out) infinite;
-}
+.hero-flow .hf-mid { animation: hfMid 10s var(--ease-out) infinite; }
 @keyframes hfMid {
   0%, 10% { opacity: 0; transform: translateY(12px) scale(0.98); }
   14%, 72% { opacity: 1; transform: translateY(0) scale(1); }
   76%, 100% { opacity: 0; transform: translateY(-10px) scale(0.97); }
 }
-
-/* 实时打字流（14%–38%）vs 润色编辑层（39%–74%）无缝交接 */
 .hero-flow .hf-raw-layer { animation: hfRaw 10s linear infinite; }
 @keyframes hfRaw { 0%, 38.9% { opacity: 1; } 39%, 100% { opacity: 0; } }
 .hero-flow .hf-edit-layer { animation: hfEdit 10s linear infinite; }
 @keyframes hfEdit { 0%, 38.9% { opacity: 0; } 39%, 100% { opacity: 1; } }
-
 .hero-flow .hf-ch { animation: hfCh 10s ease-out infinite backwards; }
 @keyframes hfCh { 0% { opacity: 0; } 1.8%, 40% { opacity: 1; } 40.1%, 100% { opacity: 0; } }
 
-/* 屏幕上下文徽标（42%–72%） */
 .hero-flow .hf-ctx { animation: hfCtx 10s var(--ease-out) infinite; }
 @keyframes hfCtx {
   0%, 40% { opacity: 0; transform: translateY(-6px); }
@@ -363,7 +328,6 @@ body,
   75%, 100% { opacity: 0; transform: translateY(-4px); }
 }
 
-/* 4 处润色词片（42%–70% 依次划红折叠 + 新词展开） */
 .hf-del, .hf-ins { display: inline-block; overflow: hidden; white-space: pre; vertical-align: bottom; }
 .hf-del { text-decoration: line-through; text-decoration-thickness: 2px; text-decoration-color: transparent; }
 
@@ -383,7 +347,6 @@ body,
 @keyframes hfd4 { 0%, 60% { max-width: var(--w); opacity: 1; color: var(--si-fg); text-decoration-color: transparent; } 63% { max-width: var(--w); opacity: 0.55; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } 67%, 100% { max-width: 0; opacity: 0; color: var(--si-fg-faint); text-decoration-color: var(--si-rec); } }
 @keyframes hfi4 { 0%, 65% { max-width: 0; opacity: 0; color: var(--si-accent-text); } 69% { max-width: var(--w); opacity: 1; color: var(--si-accent-text); } 76%, 100% { max-width: var(--w); opacity: 1; color: var(--si-fg); } }
 
-/* 上方目标输入框：75% 瞬间落字 + 发送按钮点亮 */
 .hero-flow .hf-out { display: inline-block; overflow: hidden; white-space: nowrap; vertical-align: bottom; animation: hfOut 10s linear infinite; }
 @keyframes hfOut { 0%, 74.9% { max-width: 0; } 75%, 100% { max-width: 680px; } }
 .hero-flow .hf-placeholder { animation: hfPh 10s linear infinite; }
@@ -393,7 +356,6 @@ body,
 .hero-flow .hf-input-box { animation: hfBox 10s ease-out infinite; }
 @keyframes hfBox { 0%, 74% { border-color: var(--si-line-strong); } 76%, 94% { border-color: var(--si-accent); } 100% { border-color: var(--si-line-strong); } }
 
-/* 底部 4 步进度灯同步（10s） */
 .hero-flow .hfs-1 { animation: hft1 10s infinite; } .hero-flow .hfs-1 b { animation: hfb1 10s infinite; }
 .hero-flow .hfs-2 { animation: hft2 10s infinite; } .hero-flow .hfs-2 b { animation: hfb2 10s infinite; }
 .hero-flow .hfs-3 { animation: hft3 10s infinite; } .hero-flow .hfs-3 b { animation: hfb3 10s infinite; }
@@ -408,12 +370,12 @@ body,
 @keyframes hfb4 { 0%, 74% { background: var(--si-line); color: var(--si-fg-faint); } 75%, 100% { background: var(--si-accent); color: #fff; } }
 
 /* ============================================================================
- * 第 2 幕：独家模型算力舱数据流与速度条
+ * 第 2 幕：独家模型算力舱与速度条
  * ============================================================================ */
-.chassis-top { transform: translateY(-10px); transition: transform 680ms var(--ease-out) 160ms; }
-.chassis-bot { transform: translateY(10px); transition: transform 680ms var(--ease-out) 160ms; }
-.scene.is-active .chassis-top,
-.scene.is-active .chassis-bot { transform: translateY(0); }
+.chassis-top { transform: translateY(-10px); transition: transform 640ms var(--ease-out) 140ms; }
+.chassis-bot { transform: translateY(10px); transition: transform 640ms var(--ease-out) 140ms; }
+.slot-layer.is-active .chassis-top,
+.slot-layer.is-active .chassis-bot { transform: translateY(0); }
 
 @keyframes ledPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .led-ok { animation: ledPulse 2.2s ease-in-out infinite; }
@@ -422,19 +384,19 @@ body,
 @keyframes flowPulse {
   0% { transform: translateX(0); opacity: 0; }
   20%, 80% { opacity: 1; }
-  100% { transform: translateX(46px); opacity: 0; }
+  100% { transform: translateX(64px); opacity: 0; }
 }
 .flow-dot { animation: flowPulse 1.8s var(--ease-out) infinite; }
 
 .speed-fill {
   transform-origin: left center;
   transform: scaleX(0);
-  transition: transform 820ms var(--ease-out) 260ms;
+  transition: transform 760ms var(--ease-out) 220ms;
 }
-.scene.is-active .speed-fill { transform: scaleX(1); }
+.slot-layer.is-active .speed-fill { transform: scaleX(1); }
 
 /* ============================================================================
- * 第 3 幕：晃鼠唤球（5.5s）+ 选区改写 & 看屏问答（8s）
+ * 第 3 幕：晃鼠唤球（5.5s）+ 选区改写 & 看屏问答（6.5s）
  * ============================================================================ */
 .mini-stage {
   position: relative;
@@ -494,7 +456,6 @@ body,
 .m-shake .fd-send { animation: orbSend 5.5s linear infinite; }
 @keyframes orbSend { 0%, 56.9% { background: var(--si-surface-2); color: var(--si-fg-faint); } 57%, 100% { background: var(--si-accent); color: #fff; } }
 
-/* 选区替换 + 看屏回答（6.5s 自动循环） */
 .fd-sel { display: inline-grid; }
 .fd-sel > span { grid-area: 1 / 1; justify-self: start; white-space: nowrap; }
 .fd-sel-old { position: relative; }
@@ -520,7 +481,7 @@ body,
 @keyframes subRise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 .sub-rise { animation: subRise 360ms var(--ease-out) both; }
 
-/* ============ 第 5 幕：输入法 Tab 续写自动循环 ============ */
+/* ============ 第 5 幕：输入法 Tab 键帽闪动 ============ */
 @keyframes tabFlash {
   0%, 52%, 100% { background: var(--si-surface); color: var(--si-fg-subtle); border-color: var(--si-line-strong); transform: translateY(0); }
   56%, 64% { background: var(--si-accent); color: #ffffff; border-color: var(--si-accent); transform: translateY(1.5px); }
@@ -528,7 +489,7 @@ body,
 .ime-tab-key { animation: tabFlash 4.8s ease-out infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .scene, .scene .stagger-1, .scene .stagger-2, .scene .stagger-3, .speed-fill {
+  .slot-layer, .slot-layer.slot-visual, .slot-layer.slot-specs, .stage-status-layer, .speed-fill, .top-progress-fill {
     transition-duration: 120ms !important;
     transform: none !important;
   }

@@ -1,18 +1,20 @@
 import { useState } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
-import { REPO_LINKS, type ReleaseInfo } from "@site/lib/releases";
-import { AppMark, AppleIcon, WindowsIcon } from "@site/components/Icons";
+import type { ReleaseInfo } from "@site/lib/releases";
+import { AppleIcon, DownloadIcon, WindowsIcon } from "@site/components/Icons";
 
 const XATTR_CMD = "xattr -cr /Applications/说吧！.app";
 
 export function DownloadScene({
   messages,
   release,
+  platform,
 }: {
   messages: SiteMessages;
   release: ReleaseInfo;
+  platform: "mac" | "win";
 }) {
-  const { download } = messages;
+  const demo = messages.downloadDemo;
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -22,152 +24,113 @@ export function DownloadScene({
     });
   };
 
-  const cards = [
+  const items = [
     {
       key: "win",
-      icon: <WindowsIcon className="h-7 w-7" />,
-      name: download.winName,
-      meta: `${download.winMeta} · v${release.version}`,
+      icon: <WindowsIcon className="h-6 w-6" />,
+      name: demo.winName,
+      meta: `${demo.winMeta} · v${release.version}`,
       asset: release.windows,
-      highlight: true,
+      primary: platform === "win",
     },
     {
       key: "mac-arm",
-      icon: <AppleIcon className="h-7 w-7" />,
-      name: download.macArmName,
-      meta: download.macArmMeta,
+      icon: <AppleIcon className="h-6 w-6" />,
+      name: demo.macArmName,
+      meta: demo.macArmMeta,
       asset: release.macArm,
-      highlight: false,
+      primary: platform === "mac",
     },
     {
       key: "mac-intel",
-      icon: <AppleIcon className="h-7 w-7" />,
-      name: download.macIntelName,
-      meta: download.macIntelMeta,
+      icon: <AppleIcon className="h-6 w-6" />,
+      name: demo.macIntelName,
+      meta: demo.macIntelMeta,
       asset: release.macIntel,
-      highlight: false,
+      primary: false,
     },
   ];
 
   return (
-    <>
-      <div className="stagger-1 flex flex-col items-center text-center">
-        <div className="mb-5">
-          <AppMark size="lg" />
-        </div>
-        <span
-          className="mb-3 rounded-[6px] border px-2.5 py-1 text-xs font-medium"
-          style={{
-            background: "var(--si-surface)",
-            borderColor: "var(--si-line)",
-            color: "var(--si-accent-text)",
-          }}
-        >
-          {download.eyebrow}
-        </span>
-        <h2 className="text-3xl font-semibold tracking-tight sm:text-5xl">{download.title}</h2>
-        <p className="mt-3 max-w-lg text-xs sm:text-sm" style={{ color: "var(--si-fg-subtle)" }}>
-          {download.subtitle}
-        </p>
-      </div>
-
-      <div className="stagger-2 mt-10 w-full max-w-4xl">
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-3">
-          {cards.map((card) => (
-            <div
-              key={card.key}
-              className="flex flex-col items-center justify-between rounded-[12px] border p-7 text-center"
-              style={{
-                background: "var(--si-surface)",
-                borderColor: card.highlight ? "var(--si-accent-border)" : "var(--si-line)",
-                boxShadow: "var(--si-shadow-pop)",
-              }}
-            >
-              <div className="flex flex-col items-center">
-                <div style={{ color: "var(--si-fg)" }}>{card.icon}</div>
-                <div className="mt-3 text-sm font-semibold" style={{ color: "var(--si-fg)" }}>
-                  {card.name}
-                </div>
-                <div className="mt-0.5 text-xs" style={{ color: "var(--si-fg-subtle)" }}>
-                  {card.meta}
-                </div>
+    <div className="flex w-full max-w-[640px] flex-col gap-5">
+      {/* 三平台瑞士精工水平行卡 */}
+      <div
+        className="divide-y overflow-hidden rounded-[12px] border"
+        style={{
+          background: "var(--si-surface)",
+          borderColor: "var(--si-line-strong)",
+          boxShadow: "var(--si-shadow)",
+        }}
+      >
+        {items.map((item) => (
+          <div
+            key={item.key}
+            className="flex flex-wrap items-center justify-between gap-4 px-6 py-5"
+            style={{ borderColor: "var(--si-line)" }}
+          >
+            <div className="flex items-center gap-4">
+              <div
+                className="flex h-11 w-11 flex-none items-center justify-center rounded-[8px] border"
+                style={{
+                  background: item.primary ? "var(--si-accent-soft)" : "var(--si-bg)",
+                  borderColor: item.primary ? "var(--si-accent-border)" : "var(--si-line)",
+                  color: item.primary ? "var(--si-accent-text)" : "var(--si-fg)",
+                }}
+              >
+                {item.icon}
               </div>
-
-              <div className="mt-5 flex w-full flex-col gap-2">
-                <a
-                  href={card.asset.primaryUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="si-btn inline-flex h-9 w-full items-center justify-center text-xs font-medium no-underline"
-                >
-                  {download.mirrorBtn}
-                </a>
-                <a
-                  href={card.asset.githubUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-xs no-underline transition-opacity hover:opacity-80"
-                  style={{ color: "var(--si-fg-subtle)" }}
-                >
-                  {download.githubLink}
-                </a>
+              <div>
+                <div className="text-sm font-semibold sm:text-base" style={{ color: "var(--si-fg)" }}>
+                  {item.name}
+                </div>
+                <div className="si-mono mt-0.5 text-xs" style={{ color: "var(--si-fg-subtle)" }}>
+                  {item.meta}
+                </div>
               </div>
             </div>
-          ))}
-        </div>
 
-        <details className="mt-5 text-center text-xs" style={{ color: "var(--si-fg-subtle)" }}>
-          <summary className="cursor-pointer select-none hover:opacity-80">
-            {download.macosNoteSummary}
-          </summary>
-          <div
-            className="mt-2.5 inline-flex flex-wrap items-center justify-center gap-2 rounded-[8px] border px-3 py-2"
-            style={{ background: "var(--si-stage)", borderColor: "var(--si-line)" }}
-          >
-            <span>{download.macosNoteText}</span>
-            <code className="si-mono select-text" style={{ color: "var(--si-fg)" }}>
-              {XATTR_CMD}
-            </code>
-            <button type="button" onClick={handleCopy} className="si-ghost h-6 px-2 text-xs">
-              {copied ? download.copied : download.copy}
-            </button>
+            <div className="flex items-center gap-3">
+              <a
+                href={item.asset.githubUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs no-underline transition-opacity hover:opacity-80"
+                style={{ color: "var(--si-fg-subtle)" }}
+              >
+                {demo.githubLink}
+              </a>
+              <a
+                href={item.asset.primaryUrl}
+                target="_blank"
+                rel="noreferrer"
+                className={`${item.primary ? "si-btn" : "si-ghost"} inline-flex h-9 items-center gap-1.5 px-4 text-xs font-medium no-underline`}
+              >
+                <DownloadIcon className="h-3.5 w-3.5" />
+                <span>{demo.mirrorBtn}</span>
+              </a>
+            </div>
           </div>
-        </details>
+        ))}
       </div>
 
-      <footer
-        className="stagger-3 absolute bottom-5 flex flex-wrap items-center justify-center gap-5 text-xs"
-        style={{ color: "var(--si-fg-subtle)" }}
-      >
-        <span>{download.footerLicense}</span>
-        <a
-          href={REPO_LINKS.github}
-          target="_blank"
-          rel="noreferrer"
-          className="no-underline hover:opacity-80"
-          style={{ color: "inherit" }}
+      {/* macOS 首次打开提示（折叠不占位） */}
+      <details className="text-xs" style={{ color: "var(--si-fg-subtle)" }}>
+        <summary className="cursor-pointer select-none hover:opacity-80">
+          {demo.macosNoteSummary}
+        </summary>
+        <div
+          className="mt-2.5 flex flex-wrap items-center gap-2 rounded-[8px] border px-3.5 py-2.5"
+          style={{ background: "var(--si-surface)", borderColor: "var(--si-line)" }}
         >
-          GitHub
-        </a>
-        <a
-          href={REPO_LINKS.changelog}
-          target="_blank"
-          rel="noreferrer"
-          className="no-underline hover:opacity-80"
-          style={{ color: "inherit" }}
-        >
-          {download.footerChangelog}
-        </a>
-        <a
-          href={REPO_LINKS.plugins}
-          target="_blank"
-          rel="noreferrer"
-          className="no-underline hover:opacity-80"
-          style={{ color: "inherit" }}
-        >
-          {download.footerPlugins}
-        </a>
-      </footer>
-    </>
+          <span>{demo.macosNoteText}</span>
+          <code className="si-mono select-text" style={{ color: "var(--si-fg)" }}>
+            {XATTR_CMD}
+          </code>
+          <button type="button" onClick={handleCopy} className="si-ghost ml-auto h-6 px-2.5 text-xs">
+            {copied ? demo.copied : demo.copy}
+          </button>
+        </div>
+      </details>
+    </div>
   );
 }

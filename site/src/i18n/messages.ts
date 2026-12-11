@@ -8,37 +8,41 @@ export type PolishPart =
       slot: 1 | 2 | 3 | 4;
     };
 
+export interface SlideInfo {
+  eyebrow: string;
+  title: string;
+  subtitle: string;
+  specs: readonly [string, string, string];
+  stageStatus: string;
+  stageTag: string;
+}
+
 export interface SiteMessages {
   brand: string;
   docTitle: string;
   navDownload: string;
-  navExplore: string;
   toggleToneLabel: string;
   toggleLangLabel: string;
   scrollHint: string;
-  sceneLabels: readonly [string, string, string, string, string, string];
-  hero: {
-    eyebrow: string;
-    title: string;
-    subtitle: string;
-    points: readonly string[];
-    downloadWin: string;
-    downloadMac: string;
-    demo: {
-      placeholder: string;
-      keyLabel: string;
-      contextTag: string;
-      rawSay: string;
-      polishParts: readonly PolishPart[];
-      finalText: string;
-      steps: readonly [string, string, string, string];
-    };
+  heroCtaWin: string;
+  heroCtaMac: string;
+  heroCtaSecondary: string;
+  bottomMetrics: readonly [
+    { value: string; label: string },
+    { value: string; label: string },
+    { value: string; label: string },
+  ];
+  slides: readonly [SlideInfo, SlideInfo, SlideInfo, SlideInfo, SlideInfo, SlideInfo];
+  heroDemo: {
+    placeholder: string;
+    keyLabel: string;
+    contextTag: string;
+    rawSay: string;
+    polishParts: readonly PolishPart[];
+    finalText: string;
+    steps: readonly [string, string, string, string];
   };
-  models: {
-    eyebrow: string;
-    title: string;
-    subtitle: string;
-    points: readonly string[];
+  modelsDemo: {
     asrLabel: string;
     polishLabel: string;
     tiers: readonly {
@@ -50,11 +54,7 @@ export interface SiteMessages {
     }[];
     ecosystem: readonly string[];
   };
-  triggers: {
-    eyebrow: string;
-    title: string;
-    subtitle: string;
-    points: readonly string[];
+  triggersDemo: {
     orbResult: string;
     editOld: string;
     editNew: string;
@@ -63,21 +63,13 @@ export interface SiteMessages {
     askAnswerLabel: string;
     askAnswer: string;
   };
-  media: {
-    eyebrow: string;
-    title: string;
-    subtitle: string;
-    points: readonly string[];
+  mediaDemo: {
     liveTag: string;
     targetTag: string;
     lines: readonly { top: string; bottom: string }[];
     cues: readonly { time: string; text: string }[];
   };
-  more: {
-    eyebrow: string;
-    title: string;
-    subtitle: string;
-    points: readonly string[];
+  moreDemo: {
     imeBadge: string;
     imePrefix: string;
     imePinyin: string;
@@ -85,15 +77,9 @@ export interface SiteMessages {
     imeGhost: string;
     imeHotwordTag: string;
     imeCandidates: readonly [string, string, string];
-    profiles: readonly {
-      app: string;
-      mode: string;
-    }[];
+    profiles: readonly { app: string; mode: string }[];
   };
-  download: {
-    eyebrow: string;
-    title: string;
-    subtitle: string;
+  downloadDemo: {
     winName: string;
     winMeta: string;
     macArmName: string;
@@ -106,9 +92,6 @@ export interface SiteMessages {
     macosNoteText: string;
     copy: string;
     copied: string;
-    footerLicense: string;
-    footerChangelog: string;
-    footerPlugins: string;
   };
 }
 
@@ -117,57 +100,86 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     brand: "说吧！",
     docTitle: "说吧！ — 说了，就写好了",
     navDownload: "免费下载",
-    navExplore: "了解更多",
     toggleToneLabel: "切换明暗色调",
     toggleLangLabel: "Switch to English",
-    scrollHint: "轻滑滚轮",
-    sceneLabels: [
-      "听写润色",
-      "独家模型",
-      "唤起助手",
-      "字幕转写",
-      "更多能力",
-      "立即下载",
+    scrollHint: "滚轮切换",
+    heroCtaWin: "下载 Windows 版",
+    heroCtaMac: "下载 macOS 版",
+    heroCtaSecondary: "全部平台",
+    bottomMetrics: [
+      { value: "100%", label: "离线可用" },
+      { value: "60 fps", label: "原生悬浮窗" },
+      { value: "GPL-3.0", label: "免费开源" },
     ],
-    hero: {
-      eyebrow: "Windows & macOS · 免费开源",
-      title: "说了，就写好了",
-      subtitle: "出口成章的桌面语音工作台，断网也能秒级听写润色。",
-      points: [
-        "自动去口误、顺句式、看屏纠错",
-        "独家本地离线模型，也可接云端",
-        "原生悬浮窗，关窗退居托盘",
-      ],
-      downloadWin: "下载 Windows 版",
-      downloadMac: "下载 macOS 版",
-      demo: {
-        placeholder: "任意软件输入框…",
-        keyLabel: "CapsLock",
-        contextTag: "屏幕词条 · 说吧！2.0",
-        rawSay: "嗯那个，明天下午呃三点左右开个会，对一下说八清单",
-        polishParts: [
-          { from: "嗯那个，", slot: 1 },
-          "明天下午",
-          { from: "呃", slot: 2 },
-          "三点",
-          { from: "左右开个会", to: "开会", slot: 3 },
-          "，对一下",
-          { from: "说八", to: "「说吧！」", slot: 4 },
-          "清单。",
-        ],
-        finalText: "明天下午三点开会，对一下「说吧！」清单。",
-        steps: ["按快捷键", "语音识别", "智能润色", "原位落字"],
+    slides: [
+      {
+        eyebrow: "Windows & macOS",
+        title: "说了，就写好了",
+        subtitle: "按一下说话，出口直接成章。断网也能秒级听写润色。",
+        specs: ["去口误 · 顺句式 · 屏幕纠错", "本地离线与云端自由切换", "无痕上屏，退居托盘"],
+        stageStatus: "按键 → 识别 → 润色 → 上屏",
+        stageTag: "LIVE DEMO",
       },
-    },
-    models: {
-      eyebrow: "独家模型",
-      title: "专为听写微调，断网也飞快",
-      subtitle: "自研 SayIt-Polish 系列，只顺文字，绝不瞎编。",
-      points: [
-        "1.7B / 4B / 9B 按显卡自动推荐",
-        "中英混说与专业术语忠实保留",
-        "Cohere 2 与 Qwen3-ASR 一键离线",
+      {
+        eyebrow: "独家模型",
+        title: "专为听写微调",
+        subtitle: "自研 SayIt-Polish 系列，只顺文字，绝不瞎编。",
+        specs: ["1.7B / 4B / 9B 三档显存", "中英混说与术语忠实保留", "Cohere 2 · Qwen3-ASR 一键离线"],
+        stageStatus: "SayIt-Polish 本地推理",
+        stageTag: "OFFLINE",
+      },
+      {
+        eyebrow: "唤起与助手",
+        title: "抬手即说，选中即改",
+        subtitle: "晃鼠唤球、选区改写、看屏问答，不碰键盘也能用。",
+        specs: ["晃动鼠标或连击唤出悬浮球", "选中文字一句话原地改写", "读取当前窗口浮窗作答"],
+        stageStatus: "悬浮球 · 选区编辑 · 看屏问答",
+        stageTag: "ASSISTANT",
+      },
+      {
+        eyebrow: "字幕与会议",
+        title: "听得见的，都留得下",
+        subtitle: "系统内录双语字幕、双轨会议纪要与波形对齐。",
+        specs: ["内录系统声直出桌面与 OBS", "双轨会议录制自动出纪要", "10ms 时间轴与文稿对齐"],
+        stageStatus: "实时双语字幕 · 波形时间轴",
+        stageTag: "SUBTITLES",
+      },
+      {
+        eyebrow: "更多能力",
+        title: "顺应每个输入场景",
+        subtitle: "内置说吧输入法与按软件听写方案，隐私默认守护。",
+        specs: ["说吧输入法（Win Beta）Tab 续写", "按前台软件自动切换风格", "密码框静默 · 密钥本机加密"],
+        stageStatus: "说吧输入法 · 自动方案切换",
+        stageTag: "WORKFLOW",
+      },
+      {
+        eyebrow: "免费开源 · 零订阅",
+        title: "打开，就能说",
+        subtitle: "国内镜像加速与自动检查更新，装上就能直接用。",
+        specs: ["GitHub 开源仓库", "版本更新日志", ".sayit 插件开发规范"],
+        stageStatus: "CNB 国内加速 · GitHub 双源",
+        stageTag: "DOWNLOAD",
+      },
+    ],
+    heroDemo: {
+      placeholder: "任意软件输入框…",
+      keyLabel: "CapsLock",
+      contextTag: "屏幕词 · 说吧！2.0",
+      rawSay: "嗯那个，明天下午呃三点左右开个会，对一下说八清单",
+      polishParts: [
+        { from: "嗯那个，", slot: 1 },
+        "明天下午",
+        { from: "呃", slot: 2 },
+        "三点",
+        { from: "左右开个会", to: "开会", slot: 3 },
+        "，对一下",
+        { from: "说八", to: "「说吧！」", slot: 4 },
+        "清单。",
       ],
+      finalText: "明天下午三点开会，对一下「说吧！」清单。",
+      steps: ["按快捷键", "语音识别", "智能润色", "原位落字"],
+    },
+    modelsDemo: {
       asrLabel: "本地语音识别",
       polishLabel: "SayIt-Polish 独家整理",
       tiers: [
@@ -175,17 +187,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { name: "SayIt-Polish 4B", tag: "推荐", vram: "6 GB+ · 2.52 GB", speedPct: 82, recommended: true },
         { name: "SayIt-Polish 9B", tag: "旗舰", vram: "8 GB+ · 5.29 GB", speedPct: 68 },
       ],
-      ecosystem: ["Cohere 2", "Qwen3-ASR", "Fun-ASR", "SenseVoice", "百炼 / 火山", ".sayit 插件"],
+      ecosystem: ["Cohere 2", "Qwen3-ASR", "Fun-ASR", "SenseVoice", ".sayit 插件"],
     },
-    triggers: {
-      eyebrow: "顺手就用",
-      title: "不碰键盘也能说，选中就能改",
-      subtitle: "晃鼠唤球、选区改写、看屏问答，抬手即得。",
-      points: [
-        "晃动鼠标或连击输入框唤出悬浮球",
-        "选中任意文字，一句话原地改写",
-        "读懂当前窗口，原生浮窗即刻回答",
-      ],
+    triggersDemo: {
       orbResult: "明天上午把设计稿发你确认",
       editOld: "这个方案我觉得还行吧，你看看",
       editNew: "该方案整体可行，请您审阅。",
@@ -194,15 +198,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       askAnswerLabel: "原生回答",
       askAnswer: "按行读取配置，跳过空行。",
     },
-    media: {
-      eyebrow: "字幕与会议",
-      title: "听得见的，都变成字幕与纪要",
-      subtitle: "系统内录双语字幕、双轨会议与波形对齐一站配齐。",
-      points: [
-        "内录电脑播放声，直出桌面与 OBS",
-        "麦克风与系统声双轨录制自动成纪要",
-        "10ms 词级时间轴，文稿一键对齐导出",
-      ],
+    mediaDemo: {
       liveTag: "LIVE · 系统内录",
       targetTag: "桌面 / OBS",
       lines: [
@@ -225,16 +221,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { time: "00:08", text: "会议纪要成稿" },
       ],
     },
-    more: {
-      eyebrow: "更多细节",
-      title: "顺应你的每一个输入习惯",
-      subtitle: "默认安静克制，需要时每一项都足够趁手。",
-      points: [
-        "内置说吧输入法（Win Beta）：屏幕热词与 Tab 续写",
-        "按软件自动切换听写方案与风格",
-        "全局热词与本地规则确定性兜底",
-        "密码框自动静默，密钥本机加密",
-      ],
+    moreDemo: {
       imeBadge: "说吧输入法 · Win Beta",
       imePrefix: "正在整理 ",
       imePinyin: "shuoba",
@@ -248,82 +235,105 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { app: "文档 / 邮件", mode: "深度书面 · 自动分段" },
       ],
     },
-    download: {
-      eyebrow: "免费开源 · 永久零订阅",
-      title: "打开，就能说",
-      subtitle: "国内高速镜像与 GitHub 双源，应用内自动检查更新。",
+    downloadDemo: {
       winName: "Windows",
       winMeta: "x64 安装包",
       macArmName: "macOS · M 芯片",
-      macArmMeta: "Apple Silicon · 15.5+",
+      macArmMeta: "arm64 · 15.5+",
       macIntelName: "macOS · Intel",
       macIntelMeta: "x64 · 15.5+",
       mirrorBtn: "高速下载",
       githubLink: "GitHub 备用",
       macosNoteSummary: "macOS 首次打开提示",
-      macosNoteText: "开源免费无付费证书，若提示拦截可在终端执行：",
+      macosNoteText: "开源免费无付费证书，若系统拦截请执行：",
       copy: "复制",
       copied: "已复制",
-      footerLicense: "GPL-3.0 开源",
-      footerChangelog: "更新日志",
-      footerPlugins: "插件规范",
     },
   },
   en: {
     brand: "SayIt",
     docTitle: "SayIt — Speak, and it's written",
     navDownload: "Download",
-    navExplore: "Explore",
     toggleToneLabel: "Toggle light or dark mode",
     toggleLangLabel: "切换到中文",
     scrollHint: "Scroll",
-    sceneLabels: [
-      "Dictate",
-      "Models",
-      "Assistant",
-      "Subtitles",
-      "Workflows",
-      "Download",
+    heroCtaWin: "Download for Windows",
+    heroCtaMac: "Download for macOS",
+    heroCtaSecondary: "All platforms",
+    bottomMetrics: [
+      { value: "100%", label: "Offline Ready" },
+      { value: "60 fps", label: "Native Overlay" },
+      { value: "GPL-3.0", label: "Open Source" },
     ],
-    hero: {
-      eyebrow: "Windows & macOS · Free & Open Source",
-      title: "Speak, and it's written",
-      subtitle: "Your desktop voice workbench—instant offline dictation & polish.",
-      points: [
-        "Strips fillers & fixes screen terms automatically",
-        "Exclusive local models or any cloud provider",
-        "Native overlays, light in your tray",
-      ],
-      downloadWin: "Download for Windows",
-      downloadMac: "Download for macOS",
-      demo: {
-        placeholder: "Any app text field…",
-        keyLabel: "CapsLock",
-        contextTag: "On screen · SayIt 2.0",
-        rawSay: "Um so, let's uh meet at three-ish for the say it checklist",
-        polishParts: [
-          { from: "Um so, ", slot: 1 },
-          "let's ",
-          { from: "uh ", slot: 2 },
-          "meet at ",
-          { from: "three-ish ", to: "3 PM ", slot: 3 },
-          "for the ",
-          { from: "say it ", to: "SayIt 2.0 ", slot: 4 },
-          "checklist.",
-        ],
-        finalText: "Let's meet at 3 PM for the SayIt 2.0 checklist.",
-        steps: ["Hold Key", "Transcribe", "Polish", "Insert"],
+    slides: [
+      {
+        eyebrow: "Windows & macOS",
+        title: "Speak, and it's written",
+        subtitle: "Press once and land clean prose—even completely offline.",
+        specs: ["Strips fillers & fixes screen terms", "Local offline or any cloud model", "Clean cursor paste, light in tray"],
+        stageStatus: "Hold → Transcribe → Polish → Insert",
+        stageTag: "LIVE DEMO",
       },
-    },
-    models: {
-      eyebrow: "Exclusive Models",
-      title: "Tuned for dictation. Fast offline.",
-      subtitle: "Our SayIt-Polish family cleans prose faithfully—never hallucinating.",
-      points: [
-        "1.7B / 4B / 9B matched to your hardware",
-        "Faithful code terms & bilingual phrasing",
-        "One-click Cohere 2 & Qwen3-ASR offline",
+      {
+        eyebrow: "Exclusive Models",
+        title: "Tuned for dictation",
+        subtitle: "Our SayIt-Polish family cleans speech faithfully—zero hallucination.",
+        specs: ["1.7B / 4B / 9B for every GPU", "Preserves code terms & bilingual speech", "One-click Cohere 2 & Qwen3-ASR"],
+        stageStatus: "SayIt-Polish Local Engine",
+        stageTag: "OFFLINE",
+      },
+      {
+        eyebrow: "Triggers & Assistant",
+        title: "Shake to speak. Select to rewrite.",
+        subtitle: "Floating orb, in-place rewrite, and screen-aware Q&A.",
+        specs: ["Shake mouse or rapid-click to summon", "Highlight text and speak to rewrite", "Reads active window for native answers"],
+        stageStatus: "Orb · Selection Edit · Screen Q&A",
+        stageTag: "ASSISTANT",
+      },
+      {
+        eyebrow: "Subtitles & Meetings",
+        title: "See every word. Keep every note.",
+        subtitle: "System-audio captions, meeting summaries, and aligned SRTs.",
+        specs: ["Loopback captions to desktop or OBS", "Dual-track meeting capture & notes", "10ms timestamps & script alignment"],
+        stageStatus: "Live Bilingual Captions · Waveform",
+        stageTag: "SUBTITLES",
+      },
+      {
+        eyebrow: "Workflows",
+        title: "Adapts to every app",
+        subtitle: "Built-in AI IME, per-app profiles, and privacy by default.",
+        specs: ["SayIt IME (Win Beta) Tab completion", "Auto-switch profiles by active app", "Password-safe · local encrypted vault"],
+        stageStatus: "SayIt IME · Auto Profiles",
+        stageTag: "WORKFLOW",
+      },
+      {
+        eyebrow: "Free & Open Source",
+        title: "Open and speak",
+        subtitle: "Fast mirror downloads with built-in auto-updates.",
+        specs: ["GitHub Repository", "Release Changelog", ".sayit Plugin Spec"],
+        stageStatus: "Fast Mirror · GitHub Releases",
+        stageTag: "DOWNLOAD",
+      },
+    ],
+    heroDemo: {
+      placeholder: "Any app text field…",
+      keyLabel: "CapsLock",
+      contextTag: "Screen · SayIt 2.0",
+      rawSay: "Um so, let's uh meet at three-ish for the say it checklist",
+      polishParts: [
+        { from: "Um so, ", slot: 1 },
+        "let's ",
+        { from: "uh ", slot: 2 },
+        "meet at ",
+        { from: "three-ish ", to: "3 PM ", slot: 3 },
+        "for the ",
+        { from: "say it ", to: "SayIt 2.0 ", slot: 4 },
+        "checklist.",
       ],
+      finalText: "Let's meet at 3 PM for the SayIt 2.0 checklist.",
+      steps: ["Hold Key", "Transcribe", "Polish", "Insert"],
+    },
+    modelsDemo: {
       asrLabel: "Local ASR",
       polishLabel: "SayIt-Polish Exclusive",
       tiers: [
@@ -331,17 +341,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { name: "SayIt-Polish 4B", tag: "Best", vram: "6 GB+ · 2.52 GB", speedPct: 82, recommended: true },
         { name: "SayIt-Polish 9B", tag: "Pro", vram: "8 GB+ · 5.29 GB", speedPct: 68 },
       ],
-      ecosystem: ["Cohere 2", "Qwen3-ASR", "Fun-ASR", "SenseVoice", "Cloud APIs", ".sayit Plugins"],
+      ecosystem: ["Cohere 2", "Qwen3-ASR", "Fun-ASR", "SenseVoice", ".sayit Plugins"],
     },
-    triggers: {
-      eyebrow: "Effortless Flow",
-      title: "Hands off the keyboard. Rewrite in place.",
-      subtitle: "Shake to summon, rewrite selections, or ask your screen.",
-      points: [
-        "Shake mouse or rapid-click any input field",
-        "Highlight text and speak to rewrite in place",
-        "Reads active window for instant native answers",
-      ],
+    triggersDemo: {
       orbResult: "Sending the updated design draft tomorrow morning.",
       editOld: "this plan looks kinda ok to me, take a look",
       editNew: "The proposal looks solid. Ready for your review.",
@@ -350,15 +352,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       askAnswerLabel: "Native Answer",
       askAnswer: "Parses config lines and skips blanks.",
     },
-    media: {
-      eyebrow: "Subtitles & Meetings",
-      title: "See every word. Keep every meeting.",
-      subtitle: "Loopback bilingual captions, meeting notes, and aligned SRTs.",
-      points: [
-        "System audio straight to desktop bar or OBS",
-        "Dual-track meeting capture & summaries",
-        "10ms timestamps & one-click script alignment",
-      ],
+    mediaDemo: {
       liveTag: "LIVE · System Audio",
       targetTag: "Desktop / OBS",
       lines: [
@@ -381,16 +375,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { time: "00:08", text: "Meeting notes" },
       ],
     },
-    more: {
-      eyebrow: "Thoughtful Details",
-      title: "Adapts to every app you write in",
-      subtitle: "Quiet by default, deeply capable when you need it.",
-      points: [
-        "Built-in SayIt IME (Win Beta) with Tab completion",
-        "Per-app dictation profiles switch automatically",
-        "Global hotwords & deterministic local rules",
-        "Password fields auto-blocked, keys encrypted locally",
-      ],
+    moreDemo: {
       imeBadge: "SayIt IME · Win Beta",
       imePrefix: "Drafting ",
       imePinyin: "shuoba",
@@ -404,10 +389,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         { app: "Docs / Mail", mode: "Prose · Formal" },
       ],
     },
-    download: {
-      eyebrow: "Free & Open Source · Zero Subscription",
-      title: "Open and speak",
-      subtitle: "Dual-mirror downloads with built-in auto-updates.",
+    downloadDemo: {
       winName: "Windows",
       winMeta: "x64 Installer",
       macArmName: "macOS · Apple Silicon",
@@ -420,9 +402,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       macosNoteText: "Open-source ad-hoc build. If blocked, run in Terminal:",
       copy: "Copy",
       copied: "Copied",
-      footerLicense: "GPL-3.0 License",
-      footerChangelog: "Changelog",
-      footerPlugins: "Plugin Spec",
     },
   },
 };
