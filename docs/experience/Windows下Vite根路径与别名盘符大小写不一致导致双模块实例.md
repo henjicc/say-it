@@ -30,4 +30,6 @@ export default defineConfig({
 
 ## 规避规则
 
-所有 Vite / Vitest 配置文件（`vite.config.ts`、`vite.site.config.ts`、`vitest.config.ts`）中，`root` 必须与 `resolve.alias` 共用同一份 `dirname = fileURLToPath(new URL(".", import.meta.url))`，使用 `resolve(dirname, "...")` 显式构造绝对路径，禁止混用相对字符串 `root` 与 `fileURLToPath` 绝对路径 `alias`。
+1. 所有 Vite / Vitest 配置文件（`vite.config.ts`、`vite.site.config.ts`、`vitest.config.ts`）中，`root` 必须与 `resolve.alias` 共用同一份 `dirname = fileURLToPath(new URL(".", import.meta.url))`，使用 `resolve(dirname, "...")` 显式构造绝对路径，禁止混用相对字符串 `root` 与 `fileURLToPath` 绝对路径 `alias`。
+2. Vite 6 对非组件 `.ts` 模块（如 `lib/tauri.ts`、`store/*`、`modelRegistry.ts`）做 HMR `softInvalidate` 时，也会出现部分导入方带 `?t=<timestamp>`、另一部分（如 `modelOptions.ts`、`useDictPrefs.ts`）仍保留无参 URL 的分裂现象，同样会导致 `modelRegistry` 与 Zustand store 出现双模块实例。`vite.config.ts` 中的 `fullReloadOnNonComponentTs` 插件在纯 `.ts` 改动时清零 `lastHMRTimestamp`、全量失效模块图并触发整页刷新（`.tsx` 与 `.css` 仍保留热更新）。
+
