@@ -29,9 +29,11 @@ const BORDER: f32 = 1.0;
 /// 出场/退场位移幅度，与 indicator.css 的 wrapIn（translateY(10px)）一致。
 const TRANSITION_SLIDE_PX: f32 = 10.0;
 
-// lucide 图标路径（24x24 视图盒，stroke 风格）。
-const ICON_POINTER: &str = "M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z";
-const ICON_POINTER_OFF: &str = "M15.55 8.45l5.138 2.087a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063L8.45 15.551M22 2L2 22M6.816 11.528l-2.779-6.84a.495.495 0 0 1 .651-.651l6.84 2.779";
+// lucide 图标路径（24x24 视图盒，stroke 风格；描边模式 SvgSeg::Close 不连回起点，闭合图形须显式 L 闭合）。
+const ICON_POINTER: &str =
+    "M4.5 4.5L10.2 19.5L12.6 13.4L19.5 10.2L4.5 4.5M13 13L19.5 19.5";
+const ICON_POINTER_OFF: &str =
+    "M4.5 4.5L14 8.1M4.5 4.5L8.1 14M19.5 10.2L12.6 13.4L10.2 19.5M13.4 13.4L19.5 19.5M20 4L4 20";
 const ICON_LOCK_SHACKLE: &str = "M7 11V7a5 5 0 0 1 10 0v4";
 const ICON_UNLOCK_SHACKLE: &str = "M7 11V7a5 5 0 0 1 9.9-1";
 const ICON_ROTATE: &str = "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5";

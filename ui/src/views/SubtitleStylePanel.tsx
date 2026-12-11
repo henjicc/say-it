@@ -156,19 +156,6 @@ export function SubtitleStylePanel() {
           <SliderRow disabled={outputToObs} label="位置偏移" min={-17} max={20} step={0.5} defaultValue={6} value={prefs.offsetYPercent} onChange={(offsetYPercent) => patch({ offsetYPercent })} format={(v) => `${v.toFixed(1)}%`} />
           {obsPositionGuard}
         </div>
-        <Row
-          label="鼠标穿透"
-          hint={outputToObs
-            ? "当前输出到 OBS，桌面字幕窗口未显示。"
-            : "开启后点击字幕正文直接穿透到下方窗口；也可在桌面字幕右上角按钮一键切换。"}
-        >
-          <Switch
-            checked={prefs.clickThrough}
-            disabled={outputToObs}
-            onChange={(clickThrough) => patch({ clickThrough })}
-            label="鼠标穿透"
-          />
-        </Row>
       </Group>
 
       <Group title="动画" description="位移动画控制字幕切换和滚动时的移动效果；淡入动画让新出现的文字逐渐显示。">
