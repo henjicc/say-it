@@ -20,12 +20,12 @@ export function ModelsScene({
   }, [active, demo.asrModels.length]);
 
   return (
-    <div className="grid w-full max-w-[700px] grid-cols-1 items-stretch gap-5 sm:grid-cols-[1fr_auto_1fr]">
+    <div className="grid w-full max-w-[700px] grid-cols-1 items-stretch gap-3.5 sm:grid-cols-[1fr_auto_1fr] sm:gap-5">
       {/* 左：本地语音识别模型 */}
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-col gap-2 sm:gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3">
           <svg
-            className="h-9 w-9 flex-none overflow-visible"
+            className="h-7 w-7 flex-none overflow-visible sm:h-9 sm:w-9"
             viewBox="0 0 64 64"
             fill="none"
             aria-hidden="true"
@@ -46,13 +46,13 @@ export function ModelsScene({
           </div>
         </div>
 
-        <div className="grid flex-1 grid-cols-2 gap-2.5">
+        <div className="grid flex-1 grid-cols-2 gap-2 sm:gap-2.5">
           {demo.asrModels.map((model, idx) => {
             const isLit = idx === activeAsr;
             return (
               <div
                 key={model.name}
-                className="flex flex-col justify-center rounded-[10px] border px-3.5 py-3 text-left transition-all duration-200"
+                className="flex flex-col justify-center rounded-[10px] border px-3 py-2 text-left transition-all duration-200 sm:px-3.5 sm:py-3"
                 style={{
                   background: "var(--si-surface)",
                   borderColor: isLit ? "var(--si-accent-border)" : "var(--si-line)",
@@ -84,10 +84,10 @@ export function ModelsScene({
       </div>
 
       {/* 右：独家微调润色模型（清晰标注基于通义千问 Qwen 微调） */}
-      <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-col gap-2 sm:gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3">
           <svg
-            className="h-9 w-9 flex-none overflow-visible"
+            className="h-7 w-7 flex-none overflow-visible sm:h-9 sm:w-9"
             viewBox="0 0 64 64"
             fill="none"
             aria-hidden="true"
@@ -112,7 +112,7 @@ export function ModelsScene({
         </div>
 
         <div
-          className="flex flex-1 flex-col justify-between gap-3 rounded-[10px] border px-4 py-3.5"
+          className="flex flex-1 flex-col justify-between gap-2.5 rounded-[10px] border px-3.5 py-3 sm:gap-3 sm:px-4 sm:py-3.5"
           style={{
             background: "var(--si-surface)",
             borderColor: "var(--si-line)",

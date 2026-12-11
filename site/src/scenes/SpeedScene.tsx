@@ -86,11 +86,11 @@ export function SpeedScene({
   ];
 
   return (
-    <div className="flex w-full max-w-[660px] flex-col gap-4">
+    <div className="flex w-full max-w-[660px] flex-col gap-3 sm:gap-4">
       {tracks.map((track) => (
         <div
           key={track.key}
-          className="rounded-[12px] border px-6 py-5 transition-colors duration-150"
+          className="rounded-[12px] border px-4 py-3.5 transition-colors duration-150 sm:px-6 sm:py-5"
           style={{
             background: "var(--si-surface)",
             borderColor: track.done ? "var(--si-accent-border)" : "var(--si-line)",
@@ -98,14 +98,14 @@ export function SpeedScene({
           }}
         >
           {/* 顶行：左大标题 + 右醒目大号计时与完成徽标 */}
-          <div className="mb-4 flex items-center justify-between gap-4">
-            <span className="text-base font-semibold sm:text-lg" style={{ color: "var(--si-fg)" }}>
+          <div className="mb-3 flex items-center justify-between gap-3 sm:mb-4 sm:gap-4">
+            <span className="text-sm font-semibold sm:text-lg" style={{ color: "var(--si-fg)" }}>
               {track.title}
             </span>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 sm:gap-3">
               <span
-                className="si-mono text-xl font-semibold tabular-nums transition-colors duration-150 sm:text-2xl"
+                className="si-mono text-lg font-semibold tabular-nums transition-colors duration-150 sm:text-2xl"
                 style={{
                   color: track.done
                     ? "var(--si-accent-text)"
@@ -117,7 +117,7 @@ export function SpeedScene({
                 {track.timeText}
               </span>
               <span
-                className="rounded-[6px] px-2.5 py-1 text-xs font-medium transition-all duration-150 sm:text-sm"
+                className="rounded-[6px] px-2 py-0.5 text-xs font-medium transition-all duration-150 sm:px-2.5 sm:py-1 sm:text-sm"
                 style={{
                   background: track.done ? "var(--si-accent)" : "var(--si-surface-2)",
                   color: track.done ? "#ffffff" : "var(--si-fg-subtle)",
@@ -131,7 +131,7 @@ export function SpeedScene({
 
           {/* 疾速单轨冲刺条 */}
           <div
-            className="relative h-3.5 w-full overflow-hidden rounded-full"
+            className="relative h-2.5 w-full overflow-hidden rounded-full sm:h-3.5"
             style={{ background: "var(--si-surface-2)" }}
           >
             <div

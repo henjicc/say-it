@@ -60,7 +60,7 @@ export function PluginSkillModal({
       onClick={onClose}
     >
       <div
-        className={`modal-card relative w-full max-w-[440px] rounded-[14px] border p-6 text-left select-text ${visible ? "is-open" : ""}`}
+        className={`modal-card relative w-full max-w-[440px] rounded-[14px] border p-5 text-left select-text sm:p-6 ${visible ? "is-open" : ""}`}
         style={{
           background: "var(--si-overlay)",
           borderColor: "var(--si-line-strong)",
@@ -106,11 +106,11 @@ export function PluginSkillModal({
         </p>
 
         {/* 下载与规范按钮 */}
-        <div className="mt-5 flex flex-wrap items-center gap-2.5">
+        <div className="mt-5 flex flex-col gap-2.5 sm:flex-row sm:items-center">
           <a
             href={PLUGIN_SKILL_META.zipPath}
             download={PLUGIN_SKILL_META.downloadFilename}
-            className="si-btn inline-flex h-10 flex-1 items-center justify-center gap-2 px-4 text-sm font-medium no-underline"
+            className="si-btn inline-flex h-10 items-center justify-center gap-2 px-4 text-sm font-medium no-underline sm:flex-1"
           >
             <DownloadIcon className="h-4 w-4" />
             <span>

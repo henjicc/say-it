@@ -7,6 +7,8 @@ export function TopBar({
   version,
   locale,
   tone,
+  current,
+  total,
   onToggleLocale,
   onToggleTone,
   onGoHome,
@@ -16,28 +18,32 @@ export function TopBar({
   version: string;
   locale: Locale;
   tone: "light" | "dark";
+  current: number;
+  total: number;
   onToggleLocale: () => void;
   onToggleTone: () => void;
   onGoHome: () => void;
   onGoDownload: () => void;
 }) {
+  const progressPct = ((current + 1) / total) * 100;
+
   return (
-    <header className="z-40 flex-none">
+    <header className="relative z-40 flex-none">
       <div
-        className="mx-auto flex h-16 w-full max-w-[1040px] items-center justify-between border-b px-6 sm:px-10"
+        className="mx-auto flex h-13 w-full max-w-[1040px] items-center justify-between border-b px-4 sm:h-16 sm:px-10"
         style={{ borderColor: "var(--si-line)" }}
       >
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
           <button
             type="button"
             onClick={onGoHome}
-            className="flex flex-none cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-sm font-semibold tracking-tight"
+            className="flex flex-none cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-sm font-semibold tracking-tight sm:gap-2.5"
             style={{ color: "var(--si-fg)" }}
           >
             <AppMark size="sm" />
             <span>{messages.brand}</span>
             <span
-              className="si-mono rounded-[4px] border px-1.5 py-0.5 text-xs font-normal"
+              className="si-mono hidden rounded-[4px] border px-1.5 py-0.5 text-xs font-normal sm:inline-block"
               style={{ borderColor: "var(--si-line)", color: "var(--si-fg-subtle)" }}
             >
               v{version}
@@ -57,11 +63,11 @@ export function TopBar({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={onToggleLocale}
-            className="si-ghost flex h-8 items-center justify-center px-2.5 text-xs font-medium"
+            className="si-ghost flex h-8 items-center justify-center px-2 text-xs font-medium sm:px-2.5"
             aria-label={messages.toggleLangLabel}
             title={messages.toggleLangLabel}
           >
@@ -92,11 +98,22 @@ export function TopBar({
           <button
             type="button"
             onClick={onGoDownload}
-            className="si-btn inline-flex h-8 items-center px-3.5 text-xs font-medium"
+            className="si-btn inline-flex h-8 items-center px-3 text-xs font-medium sm:px-3.5"
           >
             {messages.navDownload}
           </button>
         </div>
+      </div>
+
+      {/* 手机端隐藏底栏，改在顶栏底边显示极细 2px 进度线，零额外占高 */}
+      <div
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden md:hidden"
+        aria-hidden="true"
+      >
+        <div
+          className="h-full transition-[width] duration-300 ease-out"
+          style={{ width: `${progressPct.toFixed(2)}%`, background: "var(--si-accent)" }}
+        />
       </div>
     </header>
   );

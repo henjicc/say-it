@@ -38,33 +38,33 @@ export function DownloadScene({
       <div className="scene-copy flex w-full flex-col items-center">
         <AppMark size="lg" />
         <h2
-          className="mt-6 text-[clamp(2.25rem,4.5vw,3.5rem)] font-semibold tracking-tight sm:whitespace-nowrap"
+          className="mt-4 text-[clamp(1.75rem,6.2vw,3.5rem)] font-semibold tracking-tight sm:mt-6 sm:whitespace-nowrap"
           style={{ color: "var(--si-fg)", lineHeight: 1.08 }}
         >
           {slide.title}
         </h2>
         <p
-          className="mt-4 max-w-[900px] text-base sm:text-xl"
+          className="mt-2.5 max-w-[900px] text-sm sm:mt-4 sm:text-xl"
           style={{ color: "var(--si-fg-muted)", textWrap: "balance" }}
         >
           {slide.subtitle}
         </p>
       </div>
 
-      <div className="scene-visual mt-10 grid w-full max-w-[540px] grid-cols-1 gap-5 sm:grid-cols-2">
+      <div className="scene-visual mt-6 grid w-full max-w-[540px] grid-cols-1 gap-3 sm:mt-10 sm:grid-cols-2 sm:gap-5">
         {items.map((item) => (
           <div
             key={item.key}
-            className="flex flex-col items-center justify-between rounded-[12px] border p-6 text-center"
+            className="flex flex-row items-center justify-between gap-3 rounded-[12px] border px-4 py-4 text-left sm:flex-col sm:p-6 sm:text-center"
             style={{
               background: "var(--si-surface)",
               borderColor: item.primary ? "var(--si-accent-border)" : "var(--si-line-strong)",
               boxShadow: "var(--si-shadow)",
             }}
           >
-            <div className="flex flex-col items-center">
+            <div className="flex min-w-0 items-center gap-3 sm:flex-col sm:gap-0">
               <div
-                className="flex h-11 w-11 items-center justify-center rounded-[8px] border"
+                className="flex h-10 w-10 flex-none items-center justify-center rounded-[8px] border sm:h-11 sm:w-11"
                 style={{
                   background: item.primary ? "var(--si-accent-soft)" : "var(--si-bg)",
                   borderColor: item.primary ? "var(--si-accent-border)" : "var(--si-line)",
@@ -73,20 +73,22 @@ export function DownloadScene({
               >
                 {item.icon}
               </div>
-              <div className="mt-3.5 text-base font-semibold" style={{ color: "var(--si-fg)" }}>
-                {item.name}
-              </div>
-              <div className="si-mono mt-1 text-xs" style={{ color: "var(--si-fg-subtle)" }}>
-                {item.meta}
+              <div className="min-w-0">
+                <div className="text-sm font-semibold sm:mt-3.5 sm:text-base" style={{ color: "var(--si-fg)" }}>
+                  {item.name}
+                </div>
+                <div className="si-mono mt-0.5 truncate text-xs sm:mt-1" style={{ color: "var(--si-fg-subtle)" }}>
+                  {item.meta}
+                </div>
               </div>
             </div>
 
-            <div className="mt-5 flex w-full flex-col gap-2">
+            <div className="flex flex-none flex-col items-end gap-1.5 sm:mt-5 sm:w-full sm:items-center sm:gap-2">
               <a
                 href={item.asset.primaryUrl}
                 target="_blank"
                 rel="noreferrer"
-                className={`${item.primary ? "si-btn" : "si-ghost"} inline-flex h-9 w-full items-center justify-center gap-1.5 text-sm font-medium no-underline`}
+                className={`${item.primary ? "si-btn" : "si-ghost"} inline-flex h-9 items-center justify-center gap-1.5 px-3.5 text-xs font-medium no-underline sm:w-full sm:text-sm`}
               >
                 <DownloadIcon className="h-3.5 w-3.5" />
                 <span>{demo.mirrorBtn}</span>

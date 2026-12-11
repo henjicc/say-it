@@ -248,13 +248,15 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden select-none">
+    <div className="flex h-dvh w-screen flex-col overflow-hidden select-none">
       {/* 顶栏 */}
       <TopBar
         messages={messages}
         version={release.version}
         locale={locale}
         tone={tone}
+        current={current}
+        total={TOTAL_SCENES}
         onToggleLocale={() => setLocale((prev) => (prev === "zh" ? "en" : "zh"))}
         onToggleTone={() => setTone((prev) => (prev === "light" ? "dark" : "light"))}
         onGoHome={() => goTo(0)}
@@ -262,7 +264,7 @@ export default function App() {
       />
 
       {/* 主舞台：居中上下结构，单行大标题 + 放大清晰的主界面同源精巧动效 */}
-      <main className="relative min-h-0 flex-1 overflow-hidden">
+      <main className="relative min-h-0 flex-1 touch-none overflow-hidden">
         {messages.slides.map((slide, index) => {
           const isDownload = index === TOTAL_SCENES - 1;
           const HeadingTag = index === 0 ? "h1" : "h2";
@@ -273,34 +275,34 @@ export default function App() {
               className={`scene-layer ${sceneStateClass(index, current)}`}
               aria-hidden={current !== index}
             >
-              <div className="mx-auto flex h-full w-full max-w-[1040px] flex-col items-center justify-center px-6 py-4 sm:px-10">
+              <div className="mx-auto flex h-full w-full max-w-[1040px] flex-col items-center justify-center px-4 py-3 sm:px-10 sm:py-4">
                 {isDownload ? (
                   <DownloadScene messages={messages} release={release} platform={platform} />
                 ) : (
                   <div className="flex w-full flex-col items-center">
-                    {/* 上半：单行大标题 + 大副标题 */}
+                    {/* 上半：大标题 + 副标题（手机端收紧字号与间距，桌面端保持单行大气） */}
                     <div className="scene-copy flex w-full max-w-[920px] flex-col items-center text-center">
                       <HeadingTag
-                        className="text-[clamp(2.2rem,4.5vw,3.6rem)] font-semibold tracking-tight sm:whitespace-nowrap"
-                        style={{ color: "var(--si-fg)", lineHeight: 1.1 }}
+                        className="text-[clamp(1.7rem,6.2vw,3.6rem)] font-semibold tracking-tight sm:whitespace-nowrap"
+                        style={{ color: "var(--si-fg)", lineHeight: 1.12, textWrap: "balance" }}
                       >
                         {slide.title}
                       </HeadingTag>
 
                       <p
-                        className="mt-4 max-w-[900px] text-base leading-relaxed sm:text-xl"
+                        className="mt-2.5 max-w-[900px] text-sm leading-relaxed sm:mt-4 sm:text-xl"
                         style={{ color: "var(--si-fg-muted)", textWrap: "balance" }}
                       >
                         {slide.subtitle}
                       </p>
 
                       {index === 0 && (
-                        <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5 sm:mt-6 sm:gap-3">
                           <a
                             href={release.windows.primaryUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className={`${platform === "win" ? "si-btn" : "si-ghost"} inline-flex h-11 items-center gap-2 px-5 text-sm font-medium no-underline`}
+                            className={`${platform === "win" ? "si-btn" : "si-ghost"} inline-flex h-10 items-center gap-2 px-4 text-xs font-medium no-underline sm:h-11 sm:px-5 sm:text-sm`}
                           >
                             <WindowsIcon className="h-4 w-4" />
                             <span>{messages.heroCtaWin}</span>
@@ -309,7 +311,7 @@ export default function App() {
                             href={release.macArm.primaryUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className={`${platform === "mac" ? "si-btn" : "si-ghost"} inline-flex h-11 items-center gap-2 px-5 text-sm font-medium no-underline`}
+                            className={`${platform === "mac" ? "si-btn" : "si-ghost"} inline-flex h-10 items-center gap-2 px-4 text-xs font-medium no-underline sm:h-11 sm:px-5 sm:text-sm`}
                           >
                             <AppleIcon className="h-4 w-4" />
                             <span>{messages.heroCtaMac}</span>
@@ -318,8 +320,8 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* 下半：放大且比例克制的单一动效舞台 */}
-                    <div className="scene-visual mt-9 flex w-full justify-center sm:mt-11">
+                    {/* 下半：单一动效舞台 */}
+                    <div className="scene-visual mt-6 flex w-full justify-center sm:mt-11">
                       {renderVisual(index)}
                     </div>
                   </div>
@@ -330,8 +332,8 @@ export default function App() {
         })}
       </main>
 
-      {/* 底栏：9 幕精简章节切换 + 蓝色滑动指示条 */}
-      <footer className="z-40 flex-none">
+      {/* 底栏：仅桌面端展示 9 幕章节切换，手机端隐藏释放宝贵纵向空间 */}
+      <footer className="z-40 hidden flex-none md:block">
         <nav
           className="relative mx-auto grid h-15 w-full max-w-[1040px] grid-cols-9 border-t px-4 sm:px-10"
           style={{ borderColor: "var(--si-line)" }}

@@ -223,8 +223,10 @@ body,
   transform: scale(1.24);
 }
 @container (max-width: 560px) { .fd.fd-lg .fd-scene { transform: scale(1.1); } .fd.fd-lg { height: 192px; } }
-@container (max-width: 480px) { .fd.fd-lg .fd-scene { transform: scale(0.96); } .fd.fd-lg { height: 172px; } }
-@container (max-width: 410px) { .fd.fd-lg .fd-scene { transform: scale(0.82); } .fd.fd-lg { height: 152px; } }
+@container (max-width: 480px) { .fd.fd-lg .fd-scene { transform: scale(0.94); } .fd.fd-lg { height: 166px; } }
+@container (max-width: 420px) { .fd.fd-lg .fd-scene { transform: scale(0.82); } .fd.fd-lg { height: 146px; } }
+@container (max-width: 370px) { .fd.fd-lg .fd-scene { transform: scale(0.74); } .fd.fd-lg { height: 132px; } }
+@container (max-width: 330px) { .fd.fd-lg .fd-scene { transform: scale(0.68); } .fd.fd-lg { height: 122px; } }
 
 .fd-key {
   position: absolute;
