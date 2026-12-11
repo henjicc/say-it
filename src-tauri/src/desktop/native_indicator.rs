@@ -28,13 +28,7 @@ impl OverlaySpec for IndicatorWindow {
     type Action = IndicatorAction;
     type Model<T: TextEngine + 'static> = Indicator<T::Layout>;
     fn model<T: TextEngine + 'static>(_: u32, look: &Look) -> Indicator<T::Layout> {
-        let model = Indicator::new(look);
-        // Mac 胶囊始终点击穿透，不提供智能处理中的点击跳过。
-        if cfg!(windows) {
-            model.clickable()
-        } else {
-            model
-        }
+        Indicator::new(look).clickable()
     }
     fn dispatch(action: IndicatorAction) {
         // 测试中点击只有胶囊自己的反馈，不跳过真实的智能处理。

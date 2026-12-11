@@ -324,7 +324,8 @@ impl MainHost {
                 );
                 self.panel
                     .setAlphaValue((frame.alpha as f64).clamp(0.0, 1.0));
-                if !self.panel.isVisible() {
+                let was_visible = self.panel.isVisible();
+                if !was_visible {
                     self.panel.orderFrontRegardless();
                 }
                 self.slot
@@ -332,7 +333,9 @@ impl MainHost {
                     .lock()
                     .expect("overlay mirror poisoned")
                     .visible = true;
-                CursorUpdate::SyncIfHovered
+                CursorUpdate::SyncIfHovered {
+                    just_shown: !was_visible,
+                }
             }
             MainOp::Hide => {
                 self.panel.orderOut(None);
@@ -354,12 +357,12 @@ impl MainHost {
                 if self.panel.isVisible() {
                     self.panel.orderFrontRegardless();
                 }
-                CursorUpdate::SyncIfHovered
+                CursorUpdate::SyncIfHovered { just_shown: false }
             }
             MainOp::SetInteractive(value) => {
                 self.panel.setIgnoresMouseEvents(!value);
                 if value {
-                    CursorUpdate::SyncIfHovered
+                    CursorUpdate::SyncIfHovered { just_shown: false }
                 } else {
                     CursorUpdate::Restore
                 }
@@ -386,7 +389,7 @@ impl MainHost {
                         .expect("overlay mirror poisoned")
                         .bounds = bounds;
                 }
-                CursorUpdate::SyncIfHovered
+                CursorUpdate::SyncIfHovered { just_shown: false }
             }
             MainOp::MoveTo { x, y } => {
                 let mirror = self.slot.snapshot();
@@ -402,12 +405,14 @@ impl MainHost {
                     mirror.bounds.x = x;
                     mirror.bounds.y = y;
                 }
-                CursorUpdate::SyncIfHovered
+                CursorUpdate::SyncIfHovered { just_shown: false }
             }
         };
         CATransaction::commit();
         match cursor_op {
-            CursorUpdate::SyncIfHovered => self.view.sync_cursor_if_hovered(),
+            CursorUpdate::SyncIfHovered { just_shown } => {
+                self.view.sync_cursor_if_hovered(just_shown);
+            }
             CursorUpdate::Restore => self.view.restore_cursor(),
             CursorUpdate::None => {}
         }
@@ -415,7 +420,7 @@ impl MainHost {
 }
 
 enum CursorUpdate {
-    SyncIfHovered,
+    SyncIfHovered { just_shown: bool },
     Restore,
     None,
 }

@@ -1872,34 +1872,69 @@ async fn forward_click(position: (i32, i32)) -> Result<(), String> {
     .map_err(|error| format!("模拟点击任务失败：{error}"))?
 }
 
-async fn focused_editable_target() -> Option<crate::active_app_context::ActivationTarget> {
-    let target = crate::active_app_context::activation_target()?;
+#[derive(Clone, Copy, Debug)]
+enum FocusedTargetEditability {
+    Editable(crate::active_app_context::ActivationTarget),
+    NotEditable,
+    Unknown,
+}
+
+impl FocusedTargetEditability {
+    fn editable_target(self) -> Option<crate::active_app_context::ActivationTarget> {
+        match self {
+            Self::Editable(target) => Some(target),
+            Self::NotEditable | Self::Unknown => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Editable(_) => "editable",
+            Self::NotEditable => "notEditable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+async fn probe_focused_target_editability(
+    target: Option<crate::active_app_context::ActivationTarget>,
+) -> FocusedTargetEditability {
+    let Some(target) = target else {
+        return FocusedTargetEditability::Unknown;
+    };
     let task = tauri::async_runtime::spawn_blocking(move || {
         crate::active_app_context::focused_target_editability(target)
     });
     match tokio::time::timeout(Duration::from_millis(180), task).await {
-        Ok(Ok(Ok(Some(true)))) => Some(target),
-        _ => None,
+        Ok(Ok(Ok(Some(true)))) => FocusedTargetEditability::Editable(target),
+        Ok(Ok(Ok(Some(false)))) => FocusedTargetEditability::NotEditable,
+        _ => FocusedTargetEditability::Unknown,
     }
 }
 
 fn should_forward_orb_click(
-    focused_editable_target: Option<crate::active_app_context::ActivationTarget>,
+    focus_editability: FocusedTargetEditability,
     current_target: Option<crate::active_app_context::ActivationTarget>,
     recent_injected: Option<crate::state::RecentFloatingOrbTarget>,
     now: Instant,
 ) -> bool {
-    if focused_editable_target.is_some() {
-        return false;
-    }
-    if let (Some(current), Some(recent)) = (current_target, recent_injected) {
-        if now.saturating_duration_since(recent.at) <= ORB_RECENT_INJECTED_TARGET_WINDOW
-            && crate::active_app_context::same_activation_target(current, recent.target)
-        {
-            return false;
+    match focus_editability {
+        FocusedTargetEditability::Editable(_) => false,
+        // 明确焦点不在输入框内时（如刚点过窗口空白处或切到空输入框未聚焦），
+        // 即便短期内在同窗口注入过，也转发点击激活输入框，避免无法上屏。
+        FocusedTargetEditability::NotEditable => true,
+        // 自绘控件或探针超时无法判断时，仅短期同窗续录跳过转发点击，防把光标点进已有文本中间。
+        FocusedTargetEditability::Unknown => {
+            if let (Some(current), Some(recent)) = (current_target, recent_injected) {
+                if now.saturating_duration_since(recent.at) <= ORB_RECENT_INJECTED_TARGET_WINDOW
+                    && crate::active_app_context::same_activation_target(current, recent.target)
+                {
+                    return false;
+                }
+            }
+            true
         }
     }
-    true
 }
 
 pub(crate) fn record_floating_orb_injected_target(
@@ -2542,10 +2577,10 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
         .ok()
         .and_then(|slot| *slot);
     let editable_check_started = Instant::now();
-    let already_focused = focused_editable_target().await;
+    let focus_editability = probe_focused_target_editability(current_target).await;
     let editable_check_ms = editable_check_started.elapsed().as_millis() as u64;
     let need_forward_click = should_forward_orb_click(
-        already_focused,
+        focus_editability,
         current_target,
         recent_injected,
         Instant::now(),
@@ -2566,7 +2601,7 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
             .flatten();
         (target, forwarded && target.is_some())
     } else {
-        (already_focused.or(current_target), true)
+        (focus_editability.editable_target().or(current_target), true)
     };
     // 目标捕获是首次注入失败的主要嫌疑点（UIA 冷启动可能超 180ms 配额）；
     // 记录下来以便从诊断日志区分「捕获丢失」与「注入失败」。
@@ -2575,8 +2610,9 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
         "orb.activateTarget",
         json!({
             "editableCheckMs": editable_check_ms,
-            "alreadyFocusedEditable": already_focused.is_some(),
-            "skippedViaRecentTarget": already_focused.is_none() && !need_forward_click,
+            "focusEditability": focus_editability.as_str(),
+            "alreadyFocusedEditable": focus_editability.editable_target().is_some(),
+            "skippedViaRecentTarget": matches!(focus_editability, FocusedTargetEditability::Unknown) && !need_forward_click,
             "targetCaptured": target.is_some(),
             "targetConfirmed": target_confirmed,
         }),
@@ -3148,24 +3184,41 @@ mod tests {
         let now = Instant::now();
         let recent = crate::state::RecentFloatingOrbTarget { target, at: now };
 
-        assert!(!should_forward_orb_click(Some(target), Some(target), None, now));
-        assert!(should_forward_orb_click(None, Some(target), None, now));
-        // 同窗口刚完成注入：即使 UIA 未能确认可编辑，也跳过转发点击以免把光标挪进已有文本中间。
         assert!(!should_forward_orb_click(
+            FocusedTargetEditability::Editable(target),
+            Some(target),
             None,
+            now
+        ));
+        assert!(should_forward_orb_click(
+            FocusedTargetEditability::Unknown,
+            Some(target),
+            None,
+            now
+        ));
+        // 明确焦点不在输入框内时，即使短期内在同窗口注入过，也要转发点击激活输入框。
+        assert!(should_forward_orb_click(
+            FocusedTargetEditability::NotEditable,
+            Some(target),
+            Some(recent),
+            now + Duration::from_secs(10),
+        ));
+        // 同窗口刚完成注入且无障碍无法判断可编辑时，跳过转发点击以免把光标挪进已有文本中间。
+        assert!(!should_forward_orb_click(
+            FocusedTargetEditability::Unknown,
             Some(target),
             Some(recent),
             now + Duration::from_secs(10),
         ));
         // 换了前台窗口或超过免点击时间窗口后恢复转发点击。
         assert!(should_forward_orb_click(
-            None,
+            FocusedTargetEditability::Unknown,
             Some(other),
             Some(recent),
             now + Duration::from_secs(10),
         ));
         assert!(should_forward_orb_click(
-            None,
+            FocusedTargetEditability::Unknown,
             Some(target),
             Some(recent),
             now + ORB_RECENT_INJECTED_TARGET_WINDOW + Duration::from_secs(1),

@@ -27,7 +27,8 @@ use sayit_overlay_core::{
     window::{CursorShape, Key, KeyInput, Modifiers, PointerEvent, WindowEvent},
 };
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::ffi::{c_char, c_void};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 const COLLECTION: NSWindowCollectionBehavior = NSWindowCollectionBehavior(
@@ -63,6 +64,8 @@ pub(crate) struct ViewIvars {
     dragging: Cell<bool>,
     /// 输入法组字中（setMarkedText 之后、上屏或取消之前）。
     marked: Cell<bool>,
+    /// AppKit 指针追踪区域是否报告指针当前位于本视图内。
+    pointer_inside: Cell<bool>,
     /// 本视图最近一次应用到系统的光标形状；用于 60fps 刷新去重以及离开/隐藏时决定是否还原箭头。
     applied_cursor: Cell<Option<CursorShape>>,
     slot: Arc<CommitSlot>,
@@ -241,11 +244,25 @@ define_class!(
             if !self.ivars().control_down.get() { self.moved(event); }
         }
         #[unsafe(method(mouseMoved:))]
-        fn mouse_moved(&self, event: &NSEvent) { self.moved(event); }
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.ivars().pointer_inside.set(true);
+            self.moved(event);
+        }
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, event: &NSEvent) { self.moved(event); }
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.ivars().pointer_inside.set(true);
+            self.moved(event);
+        }
         #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _event: &NSEvent) { self.dispatch(PointerEvent::Leave); }
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().pointer_inside.set(false);
+            self.dispatch(PointerEvent::Leave);
+        }
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, _event: &NSEvent) {
+            self.ivars().pointer_inside.set(true);
+            self.sync_cursor(true, false);
+        }
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, _event: &NSEvent) {}
         #[unsafe(method(rightMouseUp:))]
@@ -291,6 +308,7 @@ impl OverlayView {
             control_down: Cell::new(false),
             dragging: Cell::new(false),
             marked: Cell::new(false),
+            pointer_inside: Cell::new(false),
             applied_cursor: Cell::new(None),
             slot,
         });
@@ -340,15 +358,16 @@ impl OverlayView {
         if is_leave {
             self.restore_cursor();
         } else {
-            self.sync_cursor(true);
+            self.sync_cursor(true, false);
         }
     }
     /// 状态、交互态或几何变化后调用：若指针正落在本窗口上则立即同步光标，否则按需还原。
-    pub fn sync_cursor_if_hovered(&self) {
-        self.sync_cursor(false);
+    pub fn sync_cursor_if_hovered(&self, just_shown: bool) {
+        self.sync_cursor(false, just_shown);
     }
     /// 指针离开、窗口隐藏或切为穿透态时调用：仅当本视图先前改过非箭头光标才还原为箭头。
     pub fn restore_cursor(&self) {
+        self.ivars().pointer_inside.set(false);
         let (next, action) = next_cursor_action(
             self.ivars().applied_cursor.get(),
             false,
@@ -360,8 +379,11 @@ impl OverlayView {
             apply_cursor(shape);
         }
     }
-    fn sync_cursor(&self, force: bool) {
-        let hovered = self.is_pointer_over_window();
+    fn sync_cursor(&self, force: bool, just_shown: bool) {
+        let hovered = self.is_pointer_over_window(just_shown);
+        if !hovered {
+            self.ivars().pointer_inside.set(false);
+        }
         let shape = if hovered {
             self.ivars()
                 .input
@@ -379,12 +401,24 @@ impl OverlayView {
             apply_cursor(shape);
         }
     }
-    fn is_pointer_over_window(&self) -> bool {
+    fn is_pointer_over_window(&self, just_shown: bool) -> bool {
         let Some(window) = self.window() else {
             return false;
         };
         if !window.isVisible() || window.ignoresMouseEvents() {
             return false;
+        }
+        let location = NSEvent::mouseLocation();
+        let frame = window.frame();
+        let in_frame = location.x >= frame.origin.x
+            && location.x < frame.origin.x + frame.size.width
+            && location.y >= frame.origin.y
+            && location.y < frame.origin.y + frame.size.height;
+        if !in_frame {
+            return false;
+        }
+        if just_shown || self.ivars().pointer_inside.get() {
+            return true;
         }
         let window_number = window.windowNumber();
         if window_number <= 0 {
@@ -393,7 +427,6 @@ impl OverlayView {
         let Some(mtm) = MainThreadMarker::new() else {
             return false;
         };
-        let location = NSEvent::mouseLocation();
         NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(location, 0, mtm) == window_number
     }
     fn coordinates(&self, event: &NSEvent) -> Option<((i32, i32), (i32, i32))> {
@@ -449,8 +482,10 @@ impl OverlayView {
         }
         let options = NSTrackingAreaOptions::MouseEnteredAndExited
             | NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::CursorUpdate
             | NSTrackingAreaOptions::ActiveAlways
-            | NSTrackingAreaOptions::EnabledDuringMouseDrag;
+            | NSTrackingAreaOptions::EnabledDuringMouseDrag
+            | NSTrackingAreaOptions::InVisibleRect;
         let area = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(
                 NSTrackingArea::alloc(),
@@ -552,6 +587,7 @@ pub(crate) fn create(
     Retained<NSView>,
     Retained<OverlayView>,
 ) {
+    ensure_background_cursor_enabled();
     let frame = screens::ns_rect(QRect {
         width: 1.0,
         height: 1.0,
@@ -633,6 +669,45 @@ fn apply_cursor(shape: CursorShape) {
     cursor.set();
 }
 
+/// macOS WindowServer 默认静默忽略非激活进程调用的 NSCursor::set()。
+/// 原生悬浮球与胶囊均以 NonactivatingPanel 运行在后台，须向当前 CoreGraphics 连接
+/// 声明 SetsCursorInBackground，悬停手形/文本光标才能在其它应用处于前台时生效。
+fn ensure_background_cursor_enabled() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = enable_background_cursor();
+    });
+}
+
+fn enable_background_cursor() -> bool {
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    type CgsMainConnectionId = unsafe extern "C" fn() -> u32;
+    type CgsSetConnectionProperty =
+        unsafe extern "C" fn(u32, u32, *const c_void, *const c_void) -> i32;
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        static kCFBooleanTrue: *const c_void;
+    }
+    unsafe {
+        let main_cid_sym = dlsym(RTLD_DEFAULT, c"CGSMainConnectionID".as_ptr());
+        let set_prop_sym = dlsym(RTLD_DEFAULT, c"CGSSetConnectionProperty".as_ptr());
+        if main_cid_sym.is_null() || set_prop_sym.is_null() {
+            return false;
+        }
+        let main_cid: CgsMainConnectionId = std::mem::transmute(main_cid_sym);
+        let set_prop: CgsSetConnectionProperty = std::mem::transmute(set_prop_sym);
+        let cid = main_cid();
+        if cid == 0 {
+            return false;
+        }
+        let key = objc2_core_foundation::CFString::from_static_str("SetsCursorInBackground");
+        let key_ptr = objc2_core_foundation::CFRetained::as_ptr(&key)
+            .as_ptr()
+            .cast::<c_void>();
+        set_prop(cid, cid, key_ptr, kCFBooleanTrue) == 0
+    }
+}
+
 /// 输入法传来的是 NSString 或 NSAttributedString。
 fn plain_text(string: &AnyObject) -> String {
     if let Some(attributed) = string.downcast_ref::<NSAttributedString>() {
@@ -672,6 +747,11 @@ mod tests {
     fn overlay_classes_register_with_valid_appkit_signatures() {
         let _ = OverlayPanel::class();
         let _ = OverlayView::class();
+    }
+
+    #[test]
+    fn background_cursor_property_registers_on_macos() {
+        assert!(enable_background_cursor());
     }
 
     #[test]
