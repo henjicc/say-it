@@ -4,12 +4,12 @@ export function ModelsScene({ messages }: { messages: SiteMessages }) {
   const demo = messages.modelsDemo;
 
   return (
-    <div className="flex w-full max-w-[620px] flex-col gap-10">
+    <div className="flex w-full max-w-[720px] flex-col gap-7">
       {/* 双算力舱图形 + 脉冲数据流 */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3.5">
           <svg
-            className="h-14 w-14 flex-none overflow-visible"
+            className="h-12 w-12 flex-none overflow-visible sm:h-14 sm:w-14"
             viewBox="0 0 64 64"
             fill="none"
             aria-hidden="true"
@@ -25,7 +25,7 @@ export function ModelsScene({ messages }: { messages: SiteMessages }) {
           </span>
         </div>
 
-        <div className="relative hidden h-4 w-20 items-center sm:flex" aria-hidden="true">
+        <div className="relative hidden h-4 w-24 items-center sm:flex" aria-hidden="true">
           <div className="h-[1px] w-full" style={{ background: "var(--si-line-strong)" }} />
           <span
             className="flow-dot absolute left-0 h-2 w-2 rounded-full"
@@ -37,9 +37,9 @@ export function ModelsScene({ messages }: { messages: SiteMessages }) {
           />
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3.5">
           <svg
-            className="h-14 w-14 flex-none overflow-visible"
+            className="h-12 w-12 flex-none overflow-visible sm:h-14 sm:w-14"
             viewBox="0 0 64 64"
             fill="none"
             aria-hidden="true"
@@ -60,12 +60,12 @@ export function ModelsScene({ messages }: { messages: SiteMessages }) {
       </div>
 
       {/* 三档独家模型速度条 */}
-      <div className="space-y-6">
+      <div className="space-y-4">
         {demo.tiers.map((tier) => (
-          <div key={tier.name} className="space-y-2.5">
+          <div key={tier.name} className="space-y-2">
             <div className="flex items-baseline justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <span className="text-base font-semibold" style={{ color: "var(--si-fg)" }}>
+                <span className="text-sm font-semibold sm:text-base" style={{ color: "var(--si-fg)" }}>
                   {tier.name}
                 </span>
                 <span
@@ -99,8 +99,8 @@ export function ModelsScene({ messages }: { messages: SiteMessages }) {
         ))}
       </div>
 
-      {/* 本地识别生态一行 */}
-      <div className="flex flex-wrap items-center gap-2 pt-1 text-xs sm:text-sm">
+      {/* 本地识别生态居中一行 */}
+      <div className="flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm">
         {demo.ecosystem.map((chip) => (
           <span
             key={chip}

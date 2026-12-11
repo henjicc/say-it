@@ -24,11 +24,6 @@ export interface SiteMessages {
   heroCtaWin: string;
   heroCtaMac: string;
   heroCtaSecondary: string;
-  bottomMetrics: readonly [
-    { value: string; label: string },
-    { value: string; label: string },
-    { value: string; label: string },
-  ];
   navTabs: readonly [string, string, string, string, string, string];
   slides: readonly [SlideInfo, SlideInfo, SlideInfo, SlideInfo, SlideInfo, SlideInfo];
   heroDemo: {
@@ -103,11 +98,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     heroCtaWin: "下载 Windows 版",
     heroCtaMac: "下载 macOS 版",
     heroCtaSecondary: "全部平台",
-    bottomMetrics: [
-      { value: "100%", label: "离线可用" },
-      { value: "60 fps", label: "原生悬浮窗" },
-      { value: "GPL-3.0", label: "免费开源" },
-    ],
     navTabs: ["听写润色", "独家模型", "唤起助手", "字幕会议", "更多能力", "免费下载"],
     slides: [
       {
@@ -245,11 +235,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     heroCtaWin: "Download for Windows",
     heroCtaMac: "Download for macOS",
     heroCtaSecondary: "All platforms",
-    bottomMetrics: [
-      { value: "100%", label: "Offline Ready" },
-      { value: "60 fps", label: "Native Overlay" },
-      { value: "GPL-3.0", label: "Open Source" },
-    ],
     navTabs: ["Dictation", "Models", "Assistant", "Subtitles", "Workflows", "Download"],
     slides: [
       {

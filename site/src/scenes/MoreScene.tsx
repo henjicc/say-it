@@ -27,9 +27,9 @@ export function MoreScene({
   }, [active, demo.profiles.length]);
 
   return (
-    <div className="flex w-full max-w-[620px] flex-col gap-10">
+    <div className="flex w-full max-w-[740px] flex-col gap-7">
       {/* 上：说吧输入法 + 原生候选条 */}
-      <div className="flex flex-col gap-3.5">
+      <div className="flex flex-col gap-3">
         <span className="text-xs font-medium" style={{ color: "var(--si-accent-text)" }}>
           {demo.imeBadge}
         </span>
@@ -89,36 +89,40 @@ export function MoreScene({
         </div>
       </div>
 
-      {/* 下：按前台软件自动切换听写方案 */}
-      <div className="space-y-3 border-t pt-7" style={{ borderColor: "var(--si-line)" }}>
+      {/* 下：按前台软件自动切换听写方案（横向 3 列，贴合上下构图比例） */}
+      <div
+        className="grid grid-cols-1 gap-3 border-t pt-6 sm:grid-cols-3"
+        style={{ borderColor: "var(--si-line)" }}
+      >
         {demo.profiles.map((profile, index) => {
           const isCurrent = index === activeProfile;
           return (
             <div
               key={profile.app}
-              className="flex items-center justify-between gap-4 rounded-[8px] px-4 py-3 text-sm transition-all duration-200"
+              className="rounded-[10px] border px-4 py-3.5 text-left transition-all duration-200"
               style={{
                 background: isCurrent ? "var(--si-surface)" : "transparent",
+                borderColor: isCurrent ? "var(--si-accent-border)" : "var(--si-line)",
                 boxShadow: isCurrent ? "var(--si-shadow-pop)" : "none",
-                opacity: isCurrent ? 1 : 0.48,
+                opacity: isCurrent ? 1 : 0.52,
               }}
             >
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
                 <span
-                  className="h-2 w-2 rounded-full"
+                  className="h-2 w-2 flex-none rounded-full"
                   style={{ background: isCurrent ? "var(--si-accent)" : "var(--si-fg-faint)" }}
                   aria-hidden="true"
                 />
-                <span className="font-semibold" style={{ color: "var(--si-fg)" }}>
+                <span className="text-sm font-semibold" style={{ color: "var(--si-fg)" }}>
                   {profile.app}
                 </span>
               </div>
-              <span
-                className="text-xs sm:text-sm"
+              <div
+                className="mt-1.5 text-xs"
                 style={{ color: isCurrent ? "var(--si-accent-text)" : "var(--si-fg-subtle)" }}
               >
                 {profile.mode}
-              </span>
+              </div>
             </div>
           );
         })}

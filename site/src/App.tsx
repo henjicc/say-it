@@ -201,7 +201,7 @@ export default function App() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden select-none">
-      {/* 顶栏：居中 1140px 光学视觉框，1px 细线收口 */}
+      {/* 顶栏：居中 1040px，1px 细线收口 */}
       <TopBar
         messages={messages}
         version={release.version}
@@ -213,7 +213,7 @@ export default function App() {
         onGoDownload={() => goTo(TOTAL_SCENES - 1)}
       />
 
-      {/* 主舞台：紧致近距 1080px 焦点区，一眼兼顾标题与右侧动效，错峰景深切幕 */}
+      {/* 主舞台：居中上下结构（上：精简标题主张；下：无外框动效演示），零横向视线跳跃 */}
       <main className="relative min-h-0 flex-1 overflow-hidden">
         {messages.slides.map((slide, index) => {
           const isDownload = index === TOTAL_SCENES - 1;
@@ -225,13 +225,13 @@ export default function App() {
               className={`scene-layer ${sceneStateClass(index, current)}`}
               aria-hidden={current !== index}
             >
-              <div className="mx-auto flex h-full w-full max-w-[1140px] items-center px-6 py-6 sm:px-10">
+              <div className="mx-auto flex h-full w-full max-w-[1040px] flex-col items-center justify-center px-6 py-4 sm:px-10">
                 {isDownload ? (
                   <DownloadScene messages={messages} release={release} platform={platform} />
                 ) : (
-                  <div className="grid w-full grid-cols-1 items-center gap-10 lg:grid-cols-[380px_minmax(0,1fr)] lg:gap-14">
-                    {/* 左：聚光核心文案（紧凑 380px，视线零跳跃） */}
-                    <div className="scene-copy flex flex-col items-start text-left">
+                  <div className="flex w-full flex-col items-center">
+                    {/* 上半：居中精简标题与核心主张 */}
+                    <div className="scene-copy flex max-w-[680px] flex-col items-center text-center">
                       <div
                         className="flex items-center gap-2 text-xs font-medium tracking-wide"
                         style={{ color: "var(--si-accent-text)" }}
@@ -242,93 +242,61 @@ export default function App() {
                       </div>
 
                       <HeadingTag
-                        className="mt-3 text-4xl font-semibold tracking-tight sm:text-5xl"
+                        className="mt-2.5 text-4xl font-semibold tracking-tight sm:text-5xl lg:text-[54px]"
                         style={{ color: "var(--si-fg)", lineHeight: 1.08 }}
                       >
                         {slide.title}
                       </HeadingTag>
 
                       <p
-                        className="mt-4 text-sm leading-relaxed sm:text-base"
+                        className="mt-3 text-sm leading-relaxed sm:text-base"
                         style={{ color: "var(--si-fg-muted)" }}
                       >
                         {slide.subtitle}
                       </p>
 
                       {index === 0 ? (
-                        <>
-                          <div className="mt-7 flex flex-wrap items-center gap-3">
-                            <a
-                              href={primaryDownloadUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="si-btn inline-flex h-11 items-center gap-2 px-5 text-sm font-medium no-underline"
-                            >
-                              <DownloadIcon />
-                              <span>
-                                {platform === "mac" ? messages.heroCtaMac : messages.heroCtaWin}
-                              </span>
-                            </a>
-                            <button
-                              type="button"
-                              onClick={() => goTo(TOTAL_SCENES - 1)}
-                              className="si-ghost inline-flex h-11 items-center px-4 text-sm"
-                            >
-                              {messages.heroCtaSecondary}
-                            </button>
-                          </div>
-
-                          <div
-                            className="mt-8 grid w-full grid-cols-3 gap-4 border-t pt-5"
-                            style={{ borderColor: "var(--si-line)" }}
+                        <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                          <a
+                            href={primaryDownloadUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="si-btn inline-flex h-10 items-center gap-2 px-5 text-sm font-medium no-underline"
                           >
-                            {messages.bottomMetrics.map((metric) => (
-                              <div key={metric.label}>
-                                <div
-                                  className="si-mono text-sm font-semibold"
-                                  style={{ color: "var(--si-fg)" }}
-                                >
-                                  {metric.value}
-                                </div>
-                                <div
-                                  className="mt-0.5 text-xs"
-                                  style={{ color: "var(--si-fg-subtle)" }}
-                                >
-                                  {metric.label}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </>
+                            <DownloadIcon />
+                            <span>
+                              {platform === "mac" ? messages.heroCtaMac : messages.heroCtaWin}
+                            </span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => goTo(TOTAL_SCENES - 1)}
+                            className="si-ghost inline-flex h-10 items-center px-4 text-sm"
+                          >
+                            {messages.heroCtaSecondary}
+                          </button>
+                        </div>
                       ) : (
-                        <ul
-                          className="mt-7 w-full divide-y border-t"
-                          style={{ borderColor: "var(--si-line)" }}
+                        <div
+                          className="mt-4 flex flex-wrap items-center justify-center gap-x-6 gap-y-1.5 text-xs sm:text-sm"
+                          style={{ color: "var(--si-fg-subtle)" }}
                         >
-                          {slide.specs.map((spec, specIdx) => (
-                            <li
-                              key={spec}
-                              className="flex items-center gap-3 py-3 text-xs sm:text-sm"
-                              style={{
-                                borderColor: "var(--si-line)",
-                                color: "var(--si-fg-muted)",
-                              }}
-                            >
+                          {slide.specs.map((spec) => (
+                            <span key={spec} className="inline-flex items-center gap-2">
                               <span
-                                className="si-mono text-xs"
-                                style={{ color: "var(--si-fg-faint)" }}
-                              >
-                                0{specIdx + 1}
-                              </span>
+                                className="h-1.5 w-1.5 flex-none rounded-full"
+                                style={{ background: "var(--si-accent)" }}
+                                aria-hidden="true"
+                              />
                               <span>{spec}</span>
-                            </li>
+                            </span>
                           ))}
-                        </ul>
+                        </div>
                       )}
                     </div>
 
-                    {/* 右：无外框开放式动效演示（紧贴左栏 56px，单视线完整收尽） */}
-                    <div className="scene-visual flex w-full items-center justify-center lg:justify-end">
+                    {/* 下半：开放式居中动效舞台 */}
+                    <div className="scene-visual mt-8 flex w-full justify-center sm:mt-10">
                       {renderVisual(index)}
                     </div>
                   </div>
@@ -339,14 +307,13 @@ export default function App() {
         })}
       </main>
 
-      {/* 底栏：固定 6 幕章节切换 Dock + 丝滑跟随蓝条，稳稳收住底部视觉重心 */}
+      {/* 底栏：固定 6 幕章节切换栏 + 丝滑跟随蓝条 */}
       <footer className="z-40 flex-none">
         <nav
-          className="relative mx-auto grid h-16 w-full max-w-[1140px] grid-cols-6 border-t px-6 sm:px-10"
+          className="relative mx-auto grid h-16 w-full max-w-[1040px] grid-cols-6 border-t px-6 sm:px-10"
           style={{ borderColor: "var(--si-line)" }}
           aria-label="Chapters"
         >
-          {/* 丝滑跟滑的 2px 蓝色章节指示条 */}
           <div className="pointer-events-none absolute inset-x-6 -top-[1px] h-[2px] sm:inset-x-10">
             <div
               className="chapter-indicator h-full"

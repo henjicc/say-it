@@ -13,12 +13,12 @@ export function TriggersScene({
   const demo = messages.triggersDemo;
 
   return (
-    <div key={localeKey} className="flex w-full max-w-[640px] flex-col gap-10">
+    <div key={localeKey} className="flex w-full max-w-[760px] flex-col gap-6 sm:gap-8">
       {/* 上：晃鼠唤球 */}
-      <div className="mini-stage m-shake h-[176px]">
+      <div className="mini-stage m-shake h-[156px]">
         <div
           className="fd-scene"
-          style={{ top: 16, transform: "scale(1.22)" }}
+          style={{ top: 10, transform: "scale(1.16)" }}
           aria-hidden="true"
         >
           <div className="fd-input" style={{ top: 24, boxShadow: "var(--si-shadow)" }}>
@@ -58,10 +58,10 @@ export function TriggersScene({
       </div>
 
       {/* 下：左选区改写 + 右看屏问答 */}
-      <div className="grid grid-cols-1 gap-7 sm:grid-cols-2">
-        <div className="m-edit flex flex-col justify-center gap-3">
+      <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
+        <div className="m-edit flex flex-col justify-center gap-2.5">
           <div
-            className="rounded-[10px] border px-4 py-4 text-sm"
+            className="rounded-[10px] border px-4 py-3.5 text-sm"
             style={{
               background: "var(--si-surface)",
               borderColor: "var(--si-line-strong)",
@@ -88,10 +88,10 @@ export function TriggersScene({
           </div>
         </div>
 
-        <div className="m-ask flex flex-col justify-center gap-3">
+        <div className="m-ask flex flex-col justify-center gap-2.5">
           <div className="flex items-center gap-3">
             <div
-              className="flex h-20 w-24 flex-none flex-col justify-center gap-2.5 rounded-[8px] border p-3"
+              className="flex h-18 w-24 flex-none flex-col justify-center gap-2 rounded-[8px] border p-3"
               style={{ background: "var(--si-surface)", borderColor: "var(--si-line)" }}
               aria-hidden="true"
             >
@@ -107,7 +107,7 @@ export function TriggersScene({
             </div>
 
             <div
-              className="ask-pop flex-1 rounded-[10px] border p-3.5 text-xs sm:text-sm"
+              className="ask-pop flex-1 rounded-[10px] border p-3 text-xs sm:text-sm"
               style={{
                 background: "var(--si-overlay)",
                 borderColor: "var(--si-accent-border)",

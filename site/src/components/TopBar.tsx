@@ -24,7 +24,7 @@ export function TopBar({
   return (
     <header className="z-40 flex-none">
       <div
-        className="mx-auto flex h-16 w-full max-w-[1140px] items-center justify-between border-b px-6 sm:px-10"
+        className="mx-auto flex h-16 w-full max-w-[1040px] items-center justify-between border-b px-6 sm:px-10"
         style={{ borderColor: "var(--si-line)" }}
       >
         <button

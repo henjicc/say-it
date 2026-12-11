@@ -25,19 +25,19 @@ export function HeroScene({
   const charStep = rawChars.length > 1 ? (36 - 14) / (rawChars.length - 1) : 0;
 
   return (
-    <div key={localeKey} className="hero-flow flex w-full max-w-[640px] flex-col gap-9">
+    <div key={localeKey} className="hero-flow flex w-full max-w-[680px] flex-col gap-5 sm:gap-6">
       {/* 1. 目标输入框：最终干净文稿落入这里 */}
       <div
-        className="hf-input-box flex h-16 items-center gap-3 rounded-[10px] border pl-5 pr-2"
+        className="hf-input-box flex h-14 items-center gap-3 rounded-[10px] border pl-5 pr-1.5 sm:h-15"
         style={{
           background: "var(--si-surface)",
           borderColor: "var(--si-line-strong)",
           boxShadow: "var(--si-shadow)",
         }}
       >
-        <div className="relative flex flex-1 items-center overflow-hidden text-base sm:text-lg">
+        <div className="relative flex flex-1 items-center overflow-hidden text-sm sm:text-base">
           <span
-            className="hf-placeholder pointer-events-none absolute left-0 text-sm sm:text-base"
+            className="hf-placeholder pointer-events-none absolute left-0 text-sm"
             style={{ color: "var(--si-fg-faint)" }}
           >
             {demo.placeholder}
@@ -47,7 +47,7 @@ export function HeroScene({
           </span>
           <span className="fd-caret" />
         </div>
-        <div className="hf-send flex h-11 w-11 flex-none items-center justify-center rounded-[7px]">
+        <div className="hf-send flex h-10 w-10 flex-none items-center justify-center rounded-[7px]">
           <SendArrowIcon className="h-4 w-4" />
         </div>
       </div>
@@ -55,7 +55,7 @@ export function HeroScene({
       {/* 2. 中央悬浮识别 + 润色实时演进气泡 */}
       <div className="flex flex-col items-center">
         <div
-          className="hf-ctx mb-3 inline-flex items-center gap-2 rounded-full border px-3.5 py-1 text-xs font-medium"
+          className="hf-ctx mb-2.5 inline-flex items-center gap-2 rounded-full border px-3 py-0.5 text-xs font-medium"
           style={{
             background: "var(--si-overlay)",
             borderColor: "var(--si-accent-border)",
@@ -71,7 +71,7 @@ export function HeroScene({
         </div>
 
         <div
-          className="hf-mid relative flex min-h-[76px] w-full items-center justify-center rounded-[12px] border px-6 py-4 text-center text-base font-medium sm:text-xl"
+          className="hf-mid relative flex min-h-[68px] w-full items-center justify-center rounded-[12px] border px-6 py-3.5 text-center text-base font-medium sm:min-h-[74px] sm:text-xl"
           style={{
             background: "var(--si-overlay)",
             borderColor: "var(--si-line-strong)",
@@ -113,14 +113,14 @@ export function HeroScene({
       {/* 3. 物理键帽 + 居中原生悬浮胶囊 */}
       <div className="flex items-center justify-between px-2">
         <div
-          className="hf-key si-mono inline-flex h-10 items-center rounded-[6px] border px-4 text-xs font-medium sm:text-sm"
+          className="hf-key si-mono inline-flex h-9 items-center rounded-[6px] border px-3.5 text-xs font-medium sm:h-10 sm:px-4 sm:text-sm"
           style={{ borderBottomWidth: 3, boxShadow: "var(--si-shadow-pop)" }}
         >
           {demo.keyLabel}
         </div>
 
         <div
-          className="hf-cap relative flex h-11 items-center justify-center overflow-hidden rounded-full border"
+          className="hf-cap relative flex h-10 items-center justify-center overflow-hidden rounded-full border sm:h-11"
           style={{
             background: "var(--si-overlay)",
             borderColor: "var(--si-line-strong)",
