@@ -6,7 +6,7 @@ import {
   fetchLatestRelease,
   type ReleaseInfo,
 } from "./lib/releases";
-import { DownloadIcon } from "./components/Icons";
+import { AppleIcon, WindowsIcon } from "./components/Icons";
 import { TopBar } from "./components/TopBar";
 import { AppFeatureDemo } from "./components/AppFeatureDemo";
 import { HeroScene } from "./scenes/HeroScene";
@@ -209,9 +209,6 @@ export default function App() {
     };
   }, [goTo, stepScene]);
 
-  const primaryDownloadUrl =
-    platform === "mac" ? release.macArm.primaryUrl : release.windows.primaryUrl;
-
   const renderVisual = (index: number) => {
     switch (index) {
       case 0:
@@ -287,23 +284,23 @@ export default function App() {
                       {index === 0 && (
                         <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                           <a
-                            href={primaryDownloadUrl}
+                            href={release.windows.primaryUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className="si-btn inline-flex h-11 items-center gap-2 px-6 text-sm font-medium no-underline"
+                            className={`${platform === "win" ? "si-btn" : "si-ghost"} inline-flex h-11 items-center gap-2 px-5 text-sm font-medium no-underline`}
                           >
-                            <DownloadIcon />
-                            <span>
-                              {platform === "mac" ? messages.heroCtaMac : messages.heroCtaWin}
-                            </span>
+                            <WindowsIcon className="h-4 w-4" />
+                            <span>{messages.heroCtaWin}</span>
                           </a>
-                          <button
-                            type="button"
-                            onClick={() => goTo(TOTAL_SCENES - 1)}
-                            className="si-ghost inline-flex h-11 items-center px-5 text-sm"
+                          <a
+                            href={release.macArm.primaryUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className={`${platform === "mac" ? "si-btn" : "si-ghost"} inline-flex h-11 items-center gap-2 px-5 text-sm font-medium no-underline`}
                           >
-                            {messages.heroCtaSecondary}
-                          </button>
+                            <AppleIcon className="h-4 w-4" />
+                            <span>{messages.heroCtaMac}</span>
+                          </a>
                         </div>
                       )}
                     </div>

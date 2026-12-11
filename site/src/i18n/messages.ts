@@ -21,7 +21,6 @@ export interface SiteMessages {
   toggleLangLabel: string;
   heroCtaWin: string;
   heroCtaMac: string;
-  heroCtaSecondary: string;
   navTabs: readonly [string, string, string, string, string, string, string, string];
   slides: readonly [
     SlideInfo,
@@ -95,7 +94,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     toggleLangLabel: "Switch to English",
     heroCtaWin: "下载 Windows 版",
     heroCtaMac: "下载 macOS 版",
-    heroCtaSecondary: "全部平台",
     navTabs: ["听写润色", "本地模型", "在线模型", "悬浮球", "选区改写", "智能助手", "字幕校对", "免费下载"],
     slides: [
       {
@@ -224,7 +222,6 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     toggleLangLabel: "切换到中文",
     heroCtaWin: "Download for Windows",
     heroCtaMac: "Download for macOS",
-    heroCtaSecondary: "All platforms",
     navTabs: ["Dictation", "Local AI", "Cloud AI", "Orb", "Rewrite", "AI Assistant", "Subtitles", "Download"],
     slides: [
       {
