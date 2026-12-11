@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { SiteMessages } from "@site/i18n/messages";
 
-const LOOP_MS = 3800;
+const PLAY_DURATION_MS = 2100;
 
 function easeOutExpo(t: number): number {
   const x = Math.max(0, Math.min(1, t));
@@ -14,9 +14,7 @@ function easeOutQuart(t: number): number {
 }
 
 /**
- * 3.8s 疾速冲刺双轨对比：
- * 去掉一切冗余小字，用爆发式缓动（easeOutExpo）直给「速度感」——
- * 短句说完瞬间啪地一下 0.28s 完成，长段紧随其后高速收尾 1.3s 成文。
+ * 切入本幕时单次疾速播放，播完即停留在完成态；切走再切回时重新播放一次。
  */
 export function SpeedScene({
   messages,
@@ -29,28 +27,36 @@ export function SpeedScene({
   const [ms, setMs] = useState(0);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setMs(0);
+      return;
+    }
     let raf = 0;
     const start = performance.now();
     const tick = (now: number) => {
-      setMs((now - start) % LOOP_MS);
+      const elapsed = now - start;
+      if (elapsed >= PLAY_DURATION_MS) {
+        setMs(PLAY_DURATION_MS);
+        return;
+      }
+      setMs(elapsed);
       raf = window.requestAnimationFrame(tick);
     };
     raf = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(raf);
   }, [active]);
 
-  // 短句：0.12–0.72s 说话并预整理 → 0.72–0.90s 闪电瞬时定稿（0.18s 视觉爆发完成！）
+  // 短句：0.12–0.72s 说话并预整理 → 0.72–0.90s 闪电瞬时定稿
   const shortSpeak = easeOutQuart((ms - 120) / 600) * 86;
   const shortFinish = easeOutExpo((ms - 720) / 180) * 14;
-  const shortDone = ms >= 880 && ms < 3550;
+  const shortDone = ms >= 880;
   const shortTimer =
     ms < 720 ? "0.00" : (Math.min(1, easeOutExpo((ms - 720) / 180)) * 0.28).toFixed(2);
 
   // 长段：0.12–1.30s 说话并预整理 → 1.30–1.92s 高速冲刺收尾
   const longSpeak = easeOutQuart((ms - 120) / 1180) * 74;
   const longFinish = easeOutExpo((ms - 1300) / 620) * 26;
-  const longDone = ms >= 1880 && ms < 3550;
+  const longDone = ms >= 1880;
   const longTimer =
     ms < 1300 ? "0.00" : (Math.min(1, easeOutExpo((ms - 1300) / 620)) * 1.3).toFixed(1);
 
@@ -84,11 +90,11 @@ export function SpeedScene({
       {tracks.map((track) => (
         <div
           key={track.key}
-          className="rounded-[12px] border px-6 py-5 transition-all duration-150"
+          className="rounded-[12px] border px-6 py-5 transition-colors duration-150"
           style={{
             background: "var(--si-surface)",
             borderColor: track.done ? "var(--si-accent-border)" : "var(--si-line)",
-            boxShadow: track.done ? "var(--si-shadow)" : "none",
+            boxShadow: "var(--si-shadow)",
           }}
         >
           {/* 顶行：左大标题 + 右醒目大号计时与完成徽标 */}
@@ -123,12 +129,11 @@ export function SpeedScene({
             </div>
           </div>
 
-          {/* 疾速单轨冲刺条：前段浅蓝边说边算 → 节点松手 → 后段高对比蓝闪电冲刺锁满 */}
+          {/* 疾速单轨冲刺条 */}
           <div
             className="relative h-3.5 w-full overflow-hidden rounded-full"
             style={{ background: "var(--si-surface-2)" }}
           >
-            {/* 边说边识别预整理段 */}
             <div
               className="absolute inset-y-0 left-0 rounded-l-full"
               style={{
@@ -137,7 +142,6 @@ export function SpeedScene({
               }}
             />
 
-            {/* 松手收尾闪电冲刺段 */}
             <div
               className="absolute inset-y-0 rounded-r-full transition-colors duration-150"
               style={{
@@ -147,7 +151,6 @@ export function SpeedScene({
               }}
             />
 
-            {/* 松手分界细刻线 */}
             <div
               className="pointer-events-none absolute inset-y-0 w-[2px]"
               style={{
