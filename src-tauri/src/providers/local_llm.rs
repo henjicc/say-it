@@ -54,10 +54,8 @@ pub(crate) fn configure_engine_path(path: PathBuf) {
 pub(crate) fn bundled_engine_path() -> PathBuf {
     #[cfg(windows)]
     const TRIPLE: &str = "x86_64-pc-windows-msvc";
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(target_os = "macos")]
     const TRIPLE: &str = "aarch64-apple-darwin";
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    const TRIPLE: &str = "x86_64-apple-darwin";
     let suffix = std::env::consts::EXE_SUFFIX;
     #[cfg(debug_assertions)]
     {

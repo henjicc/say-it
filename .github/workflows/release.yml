@@ -92,17 +92,7 @@ jobs:
 
   build-macos:
     needs: verify-version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            asset_arch: arm64
-            expected_arch: arm64
-          - runner: macos-15-intel
-            asset_arch: x64
-            expected_arch: x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -120,7 +110,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: './src-tauri -> target'
-          key: ${{ matrix.expected_arch }}
+          key: arm64
 
       - name: install native and frontend dependencies
         run: |
@@ -130,14 +120,14 @@ jobs:
       - name: validate Apple system speech toolchain
         run: node scripts/build-macos-speech.mjs --require-sdk-26
 
-      # macOS 发布包统一使用免费 ad-hoc 签名（由 scripts/run-tauri.mjs 设置 APPLE_SIGNING_IDENTITY="-"），
+      # macOS 仅支持 Apple Silicon（arm64），发布包统一使用免费 ad-hoc 签名（由 scripts/run-tauri.mjs 设置 APPLE_SIGNING_IDENTITY="-"），
       # 不接入 Apple Developer 证书与公证流程。
       - name: build macOS disk image
         run: npm run tauri:build -- --bundles app dmg
 
       - name: validate macOS bundle
         env:
-          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+          EXPECTED_ARCH: arm64
         run: |
           set -euo pipefail
           app_path="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)"
@@ -158,8 +148,7 @@ jobs:
 
       - name: normalize and validate macOS disk image
         env:
-          ASSET_ARCH: ${{ matrix.asset_arch }}
-          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+          EXPECTED_ARCH: arm64
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
@@ -167,14 +156,14 @@ jobs:
           shopt -s nullglob
           images=("$bundle_dir"/*.dmg)
           test "${#images[@]}" -eq 1
-          final_dmg="$bundle_dir/SayIt_${version}_${ASSET_ARCH}.dmg"
+          final_dmg="$bundle_dir/SayIt_${version}_arm64.dmg"
           mv "${images[0]}" "$final_dmg"
           node scripts/validate-macos-bundle.mjs "$final_dmg"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: sayit-macos-${{ matrix.asset_arch }}
-          path: src-tauri/target/release/bundle/dmg/SayIt_*_${{ matrix.asset_arch }}.dmg
+          name: sayit-macos-arm64
+          path: src-tauri/target/release/bundle/dmg/SayIt_*_arm64.dmg
           if-no-files-found: error
 
   publish:
@@ -207,7 +196,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           assets=(release-assets/*)
-          test "${#assets[@]}" -eq 3
+          test "${#assets[@]}" -eq 2
           (cd release-assets && sha256sum SayIt_* > SHA256SUMS.txt)
           upload_assets=("${assets[@]}" release-assets/SHA256SUMS.txt)
           version="$(node -p "require('./package.json').version")"

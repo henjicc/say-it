@@ -478,10 +478,6 @@ fn current_platform_spec() -> Option<(&'static str, &'static str)> {
     {
         return Some(("macos-aarch64", ".dmg"));
     }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        return Some(("macos-x86_64", ".dmg"));
-    }
     #[allow(unreachable_code)]
     None
 }

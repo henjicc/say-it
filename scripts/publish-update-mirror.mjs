@@ -41,7 +41,6 @@ function resolvePlatformKey(filename, version) {
   const suffix = filename.slice(prefix.length).toLowerCase();
   if (suffix === "x64-setup.exe") return "windows-x86_64";
   if (suffix === "arm64.dmg") return "macos-aarch64";
-  if (suffix === "x64.dmg") return "macos-x86_64";
   return null;
 }
 
@@ -305,7 +304,7 @@ async function main() {
     };
   }
 
-  for (const requiredPlatform of ["windows-x86_64", "macos-aarch64", "macos-x86_64"]) {
+  for (const requiredPlatform of ["windows-x86_64", "macos-aarch64"]) {
     if (!manifestAssets[requiredPlatform]) {
       throw new Error(`release-assets 缺少 ${requiredPlatform} 对应的安装包。`);
     }

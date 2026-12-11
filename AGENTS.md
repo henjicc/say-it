@@ -202,7 +202,7 @@
   - `/.local-data/`：不可当缓存删的本机持久数据（`release-keys/` 私钥、`plugin-work/<插件 ID>/`、`release-packs/`、`native-overlay-snapshots/`、`smart-text-ft/`、`llama.cpp/`、`intent-data/` 等；`sign_plugin.py --work-root` 指向 `.local-data/`）。macOS 开发签名钥匙串与开发壳放在仓库外用户目录 `~/.config/sayit-dev-signing/`，避免切换 worktree 或整理仓库目录时换指纹。
   - `/.local/`：可随时通过 `npm run clean:local` 清空的一次性临时产物与缓存（`tmp/`、`bench/`、`scratch/`、`sdk-runtime-build/` 等）。
   - 模型权重仍按 `model-packs/*.json` 的 `sources` 落在 `model-packs/files/`（已 gitignore），缺失时构建器会按 `download.url` 自动补下载。
-- 技术栈与运行环境：Tauri 2 + Rust 2021 后端，React 19 + TypeScript + Vite 6 + Tailwind CSS 4 前端，Windows 为主要打包目标（NSIS）。
+- 技术栈与运行环境：Tauri 2 + Rust 2021 后端，React 19 + TypeScript + Vite 6 + Tailwind CSS 4 前端；支持平台仅限 Windows x64（NSIS）与 macOS Apple Silicon（`arm64`，最低 macOS 15.5），已彻底放弃 macOS Intel（`x64` / `x86_64`）支持。
 - 包管理器：npm，锁文件为 `package-lock.json`。
 - 安装命令：`npm install`。
 - 开发命令：前端独立开发用 `npm run ui:dev`；完整桌面应用开发用 `npm run tauri:dev`。
@@ -230,7 +230,7 @@
 - 自动生成文件及其生成命令：`ui/dist/` 由 `npm run ui:build` 生成；`src-tauri/target/` 由 Cargo/Tauri 生成；`src-tauri/gen/schemas/` 为 Tauri 生成 schema，通常不要手工改。
 - 必需环境变量或平台限制：开发端口固定为 `5155` 且 `strictPort: true`；Tauri 配置的 `devUrl` 依赖该端口。
 - 已知陷阱和非显而易见行为：`vite.config.ts` 以 `ui/` 为 root，并配置 `main` 与 `indicator` 两个打包入口；`tauri.conf.json` 中主窗口初始 `visible: false`、`decorations: false`，窗口显示逻辑在后端控制；`ui/dist/`、`src-tauri/target/` 不应手工维护；主题为运行时切换——`App.tsx` 根据 `useThemeStore` 在 `<html>` 上写 `data-ui-tone` 并覆写 `--color-*` 令牌，`index.css` 靠 `[data-ui-tone="light"]` 选择器补齐亮色，暗色为主要方向、亮色仅保证可用不破版。
-- 发布流程：先同步更新 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（连带 `Cargo.lock`）的 `version` 并补上 `CHANGELOG.md` 对应小节（发布流水线会校验），提交后推送 `v*.*.*` 格式的 tag，会触发 `.github/workflows/release.yml` 自动构建并直接发布 GitHub Release。macOS 发布包永久采用免费 ad-hoc 签名，不使用 Apple Developer 证书与公证，禁止在流水线、文档或对话中要求配置 Apple 签名/公证 Secrets 或向用户询问此事。
+- 发布流程：先同步更新 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（连带 `Cargo.lock`）的 `version` 并补上 `CHANGELOG.md` 对应小节（发布流水线会校验），提交后推送 `v*.*.*` 格式的 tag，会触发 `.github/workflows/release.yml` 自动构建并直接发布 GitHub Release。目标平台仅包含 Windows x64 与 macOS Apple Silicon（`arm64`），禁止在流水线、构建脚本、更新器或文档中重新引入 macOS Intel（`x64` / `x86_64`）构建与适配。macOS 发布包永久采用免费 ad-hoc 签名，不使用 Apple Developer 证书与公证，禁止在流水线、文档或对话中要求配置 Apple 签名/公证 Secrets 或向用户询问此事。
 - 排查听写或智能处理的耗时，先用开发者追踪，不要另写脚本：开发者模式下（`tauri:dev` 始终开启；安装版在「关于」里连点图标 7 次开启，存在 `diagnosticsPrefs.developerMode`）每次听写写一条记录到数据目录的 `dev-traces/runs-*.jsonl`，听写成功时另追加一条训练样本到 `dev-traces/training-samples.jsonl`（识别原文、插入的文字、软件上下文、热词与场景设置，不自动清理，供以后生成标准答案微调本地整理模型），听写录音在 `dev-traces/audio/`（含原文和完整提示词，应用没运行也能读；默认数据目录 Windows 为 `%LOCALAPPDATA%\com.henjicc.sayit\`、macOS 为 `~/Library/Application Support/com.henjicc.sayit/`，迁移过数据目录时其中的 `data-root.json` 记录实际位置）；运行中可调 `http://127.0.0.1:5156/`，`GET /` 列出接口，`GET /runs/latest`、`GET /stats` 看记录和统计，`POST /smart-test` 做基线、真实提示词、流式与连接探测的对比（调用 3 次大模型，有费用），`GET /models`、`POST /model-bench` 并发测多个模型的首字耗时和每秒 token（每模型每轮一次请求，有费用）。界面入口是侧栏「开发者」。实现在 `src-tauri/src/application/dev_trace.rs` 和 `dev_bench.rs`，未开开发者模式时命令和接口都拒绝；只有依赖仓库 `.local-data/` 的本地模型对比（`dev_local_model.rs`）不进发布构建。
 - 新增/扩展识别模型、协议族或供应商时，先读取 `docs/rules/新增供应商与模型操作手册.md` 按场景执行，不要重新摸索。
 - 使用 `@henjicc/ai-sdk` 的功能升级或排障时，先对照当前精确版本的公共类型并冻结实际送入 SDK 的 DTO，再做同版本 SDK 最小直调：合法输入在 SDK 内失败或供应商请求偏离官方契约才回 Henji-AI 主仓修 SDK；Rust→QuickJS 序列化、凭据、HTTP/WS、媒体引用、取消、超时和资源释放问题在 say-it 修。`field?: T` 表示字段省略或值为 `T`，Rust 的 `None` 必须用 `skip_serializing_if` 等方式省略，不能写成 `null`；不得为掩盖宿主错误而放宽 SDK 校验，也不得在本仓复制 SDK provider/parser。

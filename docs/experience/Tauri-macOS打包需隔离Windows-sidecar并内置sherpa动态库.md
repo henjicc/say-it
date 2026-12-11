@@ -10,8 +10,8 @@
 1. Windows 专用 sidecar 只放在 `tauri.windows.conf.json`，不要放在公共配置。
 2. 在 `tauri.macos.conf.json` 的 `bundle.macOS.frameworks` 中声明 sherpa-onnx 与 ONNX Runtime 动态库。Tauri 会复制到 `Contents/Frameworks`，并为主程序补充 `@executable_path/../Frameworks` 的 `LC_RPATH`。
 3. 打包后不能只看 `.app`/DMG 是否生成；还要用 `otool -L`、`otool -l` 确认依赖与 RPATH，并检查 `Contents/Frameworks` 的实际内容。
-4. `ogg-opus` 在 macOS 构建时需要可链接的静态 Opus。项目的 npm Tauri 启动脚本会自动识别 Homebrew 在 Apple Silicon 与 Intel 上的常见安装路径；其他布局需显式设置 `OPUS_LIB_DIR`。
-5. 发布流水线应分别使用 Apple Silicon 与 Intel runner 生成 DMG，并在各自 runner 上检查主程序架构、动态库架构、代码签名和最低系统版本，不能把单架构产物改名冒充 universal。
+4. `ogg-opus` 在 macOS 构建时需要可链接的静态 Opus。项目的 npm Tauri 启动脚本会自动识别 Apple Silicon Homebrew 的 `/opt/homebrew/lib/libopus.a`；其他布局需显式设置 `OPUS_LIB_DIR`。
+5. macOS 仅支持 Apple Silicon（`arm64`），已彻底放弃 Intel（`x64` / `x86_64`）。发布流水线仅使用 `macos-15`（`arm64`）runner 生成 DMG，并检查主程序架构（默认强制 `arm64`）、动态库架构、代码签名和最低系统版本。
 6. macOS 发布包永久采用免费 ad-hoc 签名（不接入付费 Apple Developer 证书与公证）：由 `scripts/run-tauri.mjs` 在 `build` 时固定注入 `APPLE_SIGNING_IDENTITY="-"`，保证包内主程序与动态库签名一致；本地非 CI 构建完成后再由 `signLocalAppBundle` 使用本机自签名证书重签以保留开发机权限，用户安装说明中提供 macOS 15.5+ 首次打开指引（`xattr -cr /Applications/说吧！.app`）。
 
 ## 验证

@@ -25,11 +25,11 @@ function resolveStockCargoForLongSharedDeps() {
 
 const targets = {
   win32: { built: "sayit-llm.exe", sidecar: "sayit-llm-x86_64-pc-windows-msvc.exe" },
-  darwin: {
-    built: "sayit-llm",
-    sidecar: `sayit-llm-${process.arch === "arm64" ? "aarch64" : "x86_64"}-apple-darwin`,
-  },
+  darwin: { built: "sayit-llm", sidecar: "sayit-llm-aarch64-apple-darwin" },
 };
+if (process.platform === "darwin" && process.arch !== "arm64") {
+  throw new Error(`llm-engine: macOS 仅支持 Apple Silicon (arm64)，当前架构为 ${process.arch}。`);
+}
 const target = targets[process.platform];
 if (!target) {
   console.log("llm-engine: 目前只支持 Windows 与 macOS，已跳过。");

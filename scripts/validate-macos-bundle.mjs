@@ -186,11 +186,8 @@ function validateApp(appPath) {
   }
 
   const mainArchitectures = architectures(executablePath);
-  const expectedArchitecture = process.env.EXPECTED_ARCH?.trim();
-  if (
-    expectedArchitecture &&
-    (mainArchitectures.length !== 1 || mainArchitectures[0] !== expectedArchitecture)
-  ) {
+  const expectedArchitecture = process.env.EXPECTED_ARCH?.trim() || "arm64";
+  if (mainArchitectures.length !== 1 || mainArchitectures[0] !== expectedArchitecture) {
     throw new Error(
       `主程序架构应为 ${expectedArchitecture}，实际为 ${mainArchitectures.join(" ")}：${executablePath}`,
     );

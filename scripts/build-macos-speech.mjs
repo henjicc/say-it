@@ -15,12 +15,11 @@ const scriptPath = fileURLToPath(import.meta.url);
 const root = resolve(dirname(scriptPath), "..");
 const source = resolve(root, "src-tauri/macos/SayItAppleSpeech.swift");
 const infoPlist = resolve(root, "src-tauri/macos/SayItAppleSpeech-Info.plist");
-const targetTriple = process.arch === "arm64"
-  ? "aarch64-apple-darwin"
-  : "x86_64-apple-darwin";
-const swiftTarget = process.arch === "arm64"
-  ? "arm64-apple-macosx15.5"
-  : "x86_64-apple-macosx15.5";
+if (process.arch !== "arm64") {
+  throw new Error(`apple-speech: macOS 仅支持 Apple Silicon (arm64)，当前架构为 ${process.arch}。`);
+}
+const targetTriple = "aarch64-apple-darwin";
+const swiftTarget = "arm64-apple-macosx15.5";
 const output = resolve(root, `src-tauri/binaries/sayit-apple-speech-${targetTriple}`);
 const developmentBundle = resolve(root, "src-tauri/binaries/SayItAppleSpeech.app");
 const developmentExecutable = resolve(developmentBundle, "Contents/MacOS/sayit-apple-speech");
