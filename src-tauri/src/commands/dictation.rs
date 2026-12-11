@@ -195,6 +195,8 @@ pub(crate) async fn write_clipboard_text_inner(text: String) -> Result<(), Strin
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         crate::windows_native::wait_clipboard_restored();
+        #[cfg(target_os = "macos")]
+        crate::macos_native::wait_clipboard_restored();
         let mut clipboard =
             arboard::Clipboard::new().map_err(|error| format!("打开剪贴板失败：{error}"))?;
         clipboard
@@ -234,6 +236,8 @@ pub(crate) async fn inject_text_with_policy(
         if clipboard_disposition == ClipboardDisposition::KeepResult {
             #[cfg(windows)]
             crate::windows_native::wait_clipboard_restored();
+            #[cfg(target_os = "macos")]
+            crate::macos_native::wait_clipboard_restored();
             let mut clipboard =
                 arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
             clipboard

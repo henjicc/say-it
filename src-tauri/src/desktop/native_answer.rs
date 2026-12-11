@@ -664,6 +664,10 @@ fn run(action: AnswerAction) {
         }
         AnswerAction::Paste => {
             tauri::async_runtime::spawn_blocking(|| {
+                #[cfg(windows)]
+                crate::windows_native::wait_clipboard_restored();
+                #[cfg(target_os = "macos")]
+                crate::macos_native::wait_clipboard_restored();
                 match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
                     Ok(text) => post_if_started::<AnswerWindow>(Command::Paste(text)),
                     // 剪贴板里不是文字时没有可粘贴的内容。

@@ -297,7 +297,42 @@ bool sayit_macos_press_return(uint32_t processId, char **error) {
     return true;
 }
 
-static bool SayItPasteTextLocked(NSString *value, char **error);
+// 剪贴板备份、延迟粘贴、还原与选区复制全部在一条后台串行队列上执行：
+// 粘贴发出按键后立即唤醒调用方，还原留在队列里继续完成，后续任何剪贴板操作都会等它做完，
+// 避免把临时听写文字当成原剪贴板备份下来或覆盖用户新复制的内容。
+// 所有操作都可能等主线程回调或同步切回主线程，不得在主线程调用。
+static dispatch_queue_t SayItClipboardQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create(
+            "com.henjicc.sayit.clipboard",
+            DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL
+        );
+    });
+    return queue;
+}
+
+void sayit_macos_wait_clipboard_restored(void) {
+    if ([NSThread isMainThread]) return;
+    dispatch_sync(SayItClipboardQueue(), ^{});
+}
+
+static bool SayItPastePrepareAndPost(
+    NSString *value,
+    SayItPasteProvider * __strong *outProvider,
+    NSPasteboard * __strong *outPasteboard,
+    NSArray<NSDictionary<NSPasteboardType, NSData *> *> * __strong *outSnapshot,
+    NSInteger *outChangeCount,
+    char **error
+);
+
+static void SayItFinishPasteRestore(
+    SayItPasteProvider *provider,
+    NSPasteboard *pasteboard,
+    NSArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot,
+    NSInteger injectedChangeCount
+);
 
 bool sayit_macos_paste_text(const char *text, char **error) {
     if (!AXIsProcessTrusted()) {
@@ -314,19 +349,47 @@ bool sayit_macos_paste_text(const char *text, char **error) {
         SayItSetError(error, @"待粘贴文本不是有效的 UTF-8");
         return false;
     }
+    if ([NSThread isMainThread]) {
+        SayItSetError(error, @"macOS 粘贴必须在后台线程执行");
+        return false;
+    }
 
-    // 一次粘贴从写入到恢复最长约 1.6 秒，期间另一次粘贴会把临时内容当成原剪贴板备份下来，
-    // 恢复后用户原来的剪贴板就丢了，所以逐次进行。
-    static NSLock *pasteLock;
-    static dispatch_once_t pasteLockOnce;
-    dispatch_once(&pasteLockOnce, ^{ pasteLock = [[NSLock alloc] init]; });
-    [pasteLock lock];
-    bool pasted = SayItPasteTextLocked(value, error);
-    [pasteLock unlock];
+    dispatch_semaphore_t posted = dispatch_semaphore_create(0);
+    __block bool pasted = false;
+    __block char *pasteError = NULL;
+    // 准备、发键与后台还原放在同一个串行块里：发键后立刻放行调用方，还原期间继续占着队列，
+    // 防止并发请求插队到发键与还原之间。
+    dispatch_async(SayItClipboardQueue(), ^{
+        SayItPasteProvider *provider = nil;
+        NSPasteboard *pasteboard = nil;
+        NSArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot = nil;
+        NSInteger injectedChangeCount = 0;
+        bool ok = SayItPastePrepareAndPost(
+            value, &provider, &pasteboard, &snapshot, &injectedChangeCount, &pasteError
+        );
+        pasted = ok;
+        dispatch_semaphore_signal(posted);
+        if (ok) {
+            SayItFinishPasteRestore(provider, pasteboard, snapshot, injectedChangeCount);
+        }
+    });
+    dispatch_semaphore_wait(posted, DISPATCH_TIME_FOREVER);
+    if (!pasted && error != NULL) {
+        *error = pasteError;
+    } else if (pasteError != NULL) {
+        free(pasteError);
+    }
     return pasted;
 }
 
-static bool SayItPasteTextLocked(NSString *value, char **error) {
+static bool SayItPastePrepareAndPost(
+    NSString *value,
+    SayItPasteProvider * __strong *outProvider,
+    NSPasteboard * __strong *outPasteboard,
+    NSArray<NSDictionary<NSPasteboardType, NSData *> *> * __strong *outSnapshot,
+    NSInteger *outChangeCount,
+    char **error
+) {
     SayItPasteProvider *provider = [[SayItPasteProvider alloc] init];
     provider.text = value;
     provider.read = dispatch_semaphore_create(0);
@@ -376,7 +439,20 @@ static bool SayItPasteTextLocked(NSString *value, char **error) {
         return false;
     }
 
-    // 读取回调在主线程上执行，这里必须在后台线程等。读完后再留一点余量，让目标读完同一次粘贴里的
+    *outProvider = provider;
+    *outPasteboard = pasteboard;
+    *outSnapshot = snapshot;
+    *outChangeCount = injectedChangeCount;
+    return true;
+}
+
+static void SayItFinishPasteRestore(
+    SayItPasteProvider *provider,
+    NSPasteboard *pasteboard,
+    NSArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot,
+    NSInteger injectedChangeCount
+) {
+    // 读取回调在主线程上执行，这里在后台串行队列等。读完后再留一点余量，让目标读完同一次粘贴里的
     // 其余类型；一直没人读（焦点不在输入框等）时最多等 1.5 秒。
     // 期间用户或其他应用主动修改了剪贴板时 changeCount 会变化，不能用旧快照覆盖对方的新内容。
     if (dispatch_semaphore_wait(
@@ -390,10 +466,8 @@ static bool SayItPasteTextLocked(NSString *value, char **error) {
         }
     });
     if (!restored) {
-        SayItSetError(error, @"恢复 macOS 剪贴板失败");
-        return false;
+        fprintf(stderr, "[macos-clipboard] 恢复 macOS 剪贴板失败\n");
     }
-    return true;
 }
 
 static bool SayItPostUnicodeChunk(CGEventSourceRef source, NSString *value, NSRange range) {
@@ -531,11 +605,7 @@ bool sayit_macos_accessibility_permission(bool request) {
     return SayItAccessibilityAccess(request);
 }
 
-char *sayit_macos_copy_selection_text(uint32_t processId, char **error) {
-    if (!AXIsProcessTrusted()) {
-        SayItSetError(error, @"复制当前选区需要辅助功能权限");
-        return NULL;
-    }
+static char *SayItCopySelectionTextLocked(uint32_t processId, char **error) {
     NSRunningApplication *frontmost = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (processId == 0 || frontmost.processIdentifier != (pid_t)processId) {
         SayItSetError(error, @"当前前台应用与选区来源不一致");
@@ -628,6 +698,22 @@ char *sayit_macos_copy_selection_text(uint32_t processId, char **error) {
         return NULL;
     }
     return SayItCopyString(selected);
+}
+
+char *sayit_macos_copy_selection_text(uint32_t processId, char **error) {
+    if (!AXIsProcessTrusted()) {
+        SayItSetError(error, @"复制当前选区需要辅助功能权限");
+        return NULL;
+    }
+    if ([NSThread isMainThread]) {
+        SayItSetError(error, @"复制当前选区必须在后台线程执行");
+        return NULL;
+    }
+    __block char *copied = NULL;
+    dispatch_sync(SayItClipboardQueue(), ^{
+        copied = SayItCopySelectionTextLocked(processId, error);
+    });
+    return copied;
 }
 
 char *sayit_macos_system_fonts_json(char **error) {
