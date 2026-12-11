@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { Textarea } from "@/components/ui/Input";
@@ -18,11 +19,23 @@ const toneClass: Record<string, string> = {
 
 /** 开发者模式：当前软件上下文预览、手动听写与日志。 */
 export function DictationDebugSection() {
-  const { statusText, statusTone, latestText, log, recording } = useDictationStore();
-  const [opening, setOpening] = useState(false);
-  const [notice, setNotice] = useState("");
   const developer = useDeveloperStore((s) => s.enabled);
   if (!developer) return null;
+  return <DictationDebugSectionBody />;
+}
+
+function DictationDebugSectionBody() {
+  const { statusText, statusTone, latestText, log, recording } = useDictationStore(
+    useShallow((s) => ({
+      statusText: s.statusText,
+      statusTone: s.statusTone,
+      latestText: s.latestText,
+      log: s.log,
+      recording: s.recording,
+    })),
+  );
+  const [opening, setOpening] = useState(false);
+  const [notice, setNotice] = useState("");
 
   const openContextDebug = async () => {
     setOpening(true);

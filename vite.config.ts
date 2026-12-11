@@ -55,6 +55,23 @@ export default defineConfig({
         contextDebug: resolve(dirname, "ui/context-debug.html"),
         assistant: resolve(dirname, "ui/assistant.html"),
       },
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/react/") || id.includes("node_modules/react-dom/") || id.includes("node_modules/scheduler/")) {
+            return "vendor-react";
+          }
+          if (id.includes("node_modules/react-markdown/") || id.includes("node_modules/remark-") || id.includes("node_modules/micromark") || id.includes("node_modules/mdast") || id.includes("node_modules/hast") || id.includes("node_modules/unified")) {
+            return "vendor-markdown";
+          }
+          if (id.includes("node_modules/@dnd-kit/")) {
+            return "vendor-dnd";
+          }
+          if (id.includes("node_modules/@henjicc/ai-sdk/")) {
+            return "vendor-ai-icons";
+          }
+          return undefined;
+        },
+      },
     },
   },
 });

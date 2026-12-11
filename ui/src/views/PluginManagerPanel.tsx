@@ -114,11 +114,14 @@ function usePluginManager(withOfficialCatalog: boolean) {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void on(EVT.pluginRegistryChanged, () => {
+      if (disposed) return;
       void refresh().catch((error) => notify(`刷新插件列表失败：${String(error)}`, "err"));
-    }).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    });
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch((error) => console.error("订阅插件注册表变化失败", error));
     return () => {
       disposed = true;
       unlisten?.();

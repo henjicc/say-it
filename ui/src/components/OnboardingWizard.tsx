@@ -229,6 +229,10 @@ export function OnboardingWizard({
         } else {
           await applyOnlineBundle(currentBundle, onlineKeys[currentBundle.id] ?? {});
         }
+        // 提交成功后立即清空内存中的明文 API Key，避免在向导后续步骤滞留。
+        setOnlineKeys({});
+        setHybridAsrKeys({});
+        setHybridLlmKeys({});
         // 本地润色默认开启看屏识词，在线润色默认关闭并交由用户在第 5 步显式确认。
         setScreenContextEnabled(polishIsLocal);
         setRedactionEnabled(true);

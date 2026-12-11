@@ -17,20 +17,24 @@ import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { initializeSettings } from "@/features/settings/settingsBridge";
 import { prefetchPageData } from "@/features/app/prefetchPages";
 import { fetchQuery } from "@/hooks/useCachedQuery";
-import { setupStatusQuery } from "@/views/SettingsSetupPanel";
+import { setupStatusQuery } from "@/features/app/pageQueries";
 
-import { DictationPage } from "@/views/dictation/DictationPage";
-import { SimpleDictation, SimpleMore, SimpleSettings, SimpleSubtitles, SimpleTranscription } from "@/views/simple/SimplePages";
 import { useLayoutMode } from "@/hooks/useLayoutMode";
 import { UpdateFloatingCard } from "@/components/UpdateFloatingCard";
 import { PluginDropInstaller } from "@/components/PluginDropInstaller";
 import { ShortcutConflictDialog } from "@/features/hotkeys/ShortcutConflictDialog";
-import { OnboardingWizard } from "@/components/OnboardingWizard";
 import { isMacOS } from "@/lib/platform";
 import { retainImeEventSubscription, useImeStore } from "@/store/useImeStore";
 import { subscribeUpdaterEvents, useUpdaterStore } from "@/store/useUpdaterStore";
 import { useLocalModels } from "@/features/models/localModels";
 
+const DictationPage = lazy(() => import("@/views/dictation/DictationPage").then((m) => ({ default: m.DictationPage })));
+const SimpleDictation = lazy(() => import("@/views/simple/SimplePages").then((m) => ({ default: m.SimpleDictation })));
+const SimpleMore = lazy(() => import("@/views/simple/SimplePages").then((m) => ({ default: m.SimpleMore })));
+const SimpleSettings = lazy(() => import("@/views/simple/SimpleSettings").then((m) => ({ default: m.SimpleSettings })));
+const SimpleSubtitles = lazy(() => import("@/views/simple/SimpleSubtitlesHub").then((m) => ({ default: m.SimpleSubtitlesHub })));
+const SimpleTranscription = lazy(() => import("@/views/simple/SimpleTranscriptWorkspace").then((m) => ({ default: m.SimpleTranscriptWorkspace })));
+const OnboardingWizard = lazy(() => import("@/components/OnboardingWizard").then((m) => ({ default: m.OnboardingWizard })));
 const AssistantPage = lazy(() => import("@/views/assistant/AssistantPage").then((m) => ({ default: m.AssistantPage })));
 const SubtitlesPage = lazy(() => import("@/views/subtitles/SubtitlesPage").then((m) => ({ default: m.SubtitlesPage })));
 const TranscriptionPage = lazy(() => import("@/views/transcription/TranscriptionPage").then((m) => ({ default: m.TranscriptionPage })));
@@ -202,10 +206,12 @@ export default function App() {
     let active = true;
     const unlisteners: Array<() => void> = [];
     const register = (promise: Promise<() => void>) => {
-      void promise.then((unlisten) => {
-        if (active) unlisteners.push(unlisten);
-        else unlisten();
-      });
+      void promise
+        .then((unlisten) => {
+          if (active) unlisteners.push(unlisten);
+          else unlisten();
+        })
+        .catch((error) => console.error("订阅主窗口事件失败", error));
     };
     const openRequested = () => {
       void cmd<string | null>(CMD.takePendingMainView).then((requested) => {
@@ -303,11 +309,13 @@ export default function App() {
                   )}
                 >
                   <PageErrorBoundary key={`simple:${simpleKey}`}>
-                    {simpleKey === "dictation" && <SimpleDictation />}
-                    {simpleKey === "subtitles" && <SimpleSubtitles active={isActive} />}
-                    {simpleKey === "transcription" && <SimpleTranscription active={isActive} />}
-                    {simpleKey === "assistant" && <SimpleMore />}
-                    {simpleKey === "settings" && <SimpleSettings />}
+                    <Suspense fallback={null}>
+                      {simpleKey === "dictation" && <SimpleDictation />}
+                      {simpleKey === "subtitles" && <SimpleSubtitles active={isActive} />}
+                      {simpleKey === "transcription" && <SimpleTranscription active={isActive} />}
+                      {simpleKey === "assistant" && <SimpleMore />}
+                      {simpleKey === "settings" && <SimpleSettings />}
+                    </Suspense>
                   </PageErrorBoundary>
                 </div>
               );
@@ -317,19 +325,21 @@ export default function App() {
         <Suspense fallback={null}>
           {aboutOpen && <AboutDialog open={aboutOpen} onClose={closeAbout} />}
           {updateModalOpen && setup === "closed" && <AppUpdateDialog suppressed={false} />}
+          {setup !== "closed" && (
+            <OnboardingWizard
+              open
+              required={setup === "required"}
+              onComplete={() => {
+                if (layoutMode === "simple") showProModeTip?.();
+              }}
+              onClose={() => setSetup("closed")}
+            />
+          )}
         </Suspense>
         <UpdateFloatingCard suppressed={setup !== "closed"} />
         <PluginDropInstaller />
         <ShortcutConflictDialog />
         <ToastHost />
-        <OnboardingWizard
-          open={setup !== "closed"}
-          required={setup === "required"}
-          onComplete={() => {
-            if (layoutMode === "simple") showProModeTip?.();
-          }}
-          onClose={() => setSetup("closed")}
-        />
       </div>
       </>}
     </div>

@@ -1,5 +1,6 @@
 import { providerReady } from "@/features/models/providerModels";
 import { useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Download } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Tabs } from "@/components/ui/Tabs";
@@ -48,7 +49,23 @@ export function TranscriptAlignPanel() {
     setAlignFile,
     setScriptText,
     setRuntime,
-  } = useTranscriptionStore();
+  } = useTranscriptionStore(
+    useShallow((s) => ({
+      params: s.params,
+      alignFile: s.alignFile,
+      scriptText: s.scriptText,
+      alignStage: s.alignStage,
+      alignStatusText: s.alignStatusText,
+      alignErrorMessage: s.alignErrorMessage,
+      alignedLines: s.alignedLines,
+      alignEditorCues: s.alignEditorCues,
+      alignResultView: s.alignResultView,
+      alignSaveMessage: s.alignSaveMessage,
+      setAlignFile: s.setAlignFile,
+      setScriptText: s.setScriptText,
+      setRuntime: s.setRuntime,
+    })),
+  );
   const providers = useProviderStore((s) => s.profiles);
   const effectiveAsrId = useProviderStore((s) => s.effective("asr"));
   const asrProvider = transcriptionProvider(providers, effectiveAsrId, params.model);

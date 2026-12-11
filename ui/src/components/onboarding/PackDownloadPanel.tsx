@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Check, Download, Pause, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { IconButton } from "@/components/ui/IconButton";
@@ -25,7 +26,21 @@ export function PackDownloadPanel({
   titleDone?: string;
 }) {
   const ids = items.map((item) => item.id);
-  const { snapshot, packs, downloaded, activeInstallingId, cancellingId, load, install, pause, cancel, loadError, packsError } = useLocalModels();
+  const { snapshot, packs, downloaded, activeInstallingId, cancellingId, load, install, pause, cancel, loadError, packsError } = useLocalModels(
+    useShallow((s) => ({
+      snapshot: s.snapshot,
+      packs: s.packs,
+      downloaded: s.downloaded,
+      activeInstallingId: s.activeInstallingId,
+      cancellingId: s.cancellingId,
+      load: s.load,
+      install: s.install,
+      pause: s.pause,
+      cancel: s.cancel,
+      loadError: s.loadError,
+      packsError: s.packsError,
+    })),
+  );
   const { ready, hasPartial, downloading, busyElsewhere, unavailable, installError } = useLocalModelProgress(ids);
   const activeId = (activeInstallingId && ids.includes(activeInstallingId) ? activeInstallingId : null)
     ?? ids.find((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state === "downloading")

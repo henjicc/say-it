@@ -1,10 +1,19 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { currentMonitor, getCurrentWindow, primaryMonitor } from "@tauri-apps/api/window";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Monitor } from "lucide-react";
 import { CrossSlide } from "@/components/ui/CrossSlide";
 import { cn } from "@/lib/cn";
 import { subtitleFontStack } from "@/lib/platform";
 import type { SubtitlePrefs } from "@/store/useSubtitleStore";
+import {
+  SUBTITLE_BACKDROP_SRC,
+  fallbackMonitorLogicalSize,
+  getCachedMonitorSize,
+  queryMonitorLogicalSize,
+  type MonitorLogicalSize,
+} from "@/features/subtitles/previewAssets";
+
+export { prefetchSubtitlePreviewAssets } from "@/features/subtitles/previewAssets";
 
 /** 与原生字幕预览（src-tauri/src/application/subtitles/preview.rs）完全一致的示例句库。 */
 const NATIVE_PREVIEW_SCRIPT: ReadonlyArray<readonly [string, string]> = [
@@ -18,55 +27,9 @@ const FRESH_FADE_MAX = 10;
 const OVERLAP_SEARCH_MAX = 200;
 const SCROLL_SHRINK_HOLD_MS = 600;
 
-const SUBTITLE_BACKDROP_SRC = "/subtitle-preview-backdrop.webp";
-
-interface MonitorLogicalSize {
-  width: number;
-  height: number;
-}
-
-let cachedMonitorSize: MonitorLogicalSize | null = null;
-let preloadedBackdrop: HTMLImageElement | null = null;
-
-function fallbackMonitorLogicalSize(): MonitorLogicalSize {
-  if (typeof window !== "undefined" && window.screen?.width > 0 && window.screen?.height > 0) {
-    return { width: window.screen.width, height: window.screen.height };
-  }
-  return { width: 1920, height: 1080 };
-}
-
-async function queryMonitorLogicalSize(): Promise<MonitorLogicalSize | null> {
-  try {
-    const monitor = (await currentMonitor()) ?? (await primaryMonitor());
-    if (!monitor) return null;
-    const scale = monitor.scaleFactor > 0 ? monitor.scaleFactor : 1;
-    const width = Math.round(monitor.size.width / scale);
-    const height = Math.round(monitor.size.height / scale);
-    if (width > 0 && height > 0) {
-      cachedMonitorSize = { width, height };
-      return cachedMonitorSize;
-    }
-  } catch {
-    /* 浏览器/单测环境没有 Tauri 窗口时沿用 fallback */
-  }
-  return null;
-}
-
-/** 启动空闲期预解码预览底图并缓存显示器逻辑尺寸，避免首次或久置后切到实时字幕时主线程解码卡顿与比例跳变。 */
-export async function prefetchSubtitlePreviewAssets(): Promise<void> {
-  if (typeof Image !== "undefined" && !preloadedBackdrop) {
-    const img = new Image();
-    img.decoding = "async";
-    img.src = SUBTITLE_BACKDROP_SRC;
-    preloadedBackdrop = img;
-    void img.decode?.().catch(() => undefined);
-  }
-  await queryMonitorLogicalSize();
-}
-
 /** 读取主窗口所在显示器的真实逻辑尺寸（已按系统缩放与屏幕比例换算），与 Rust 端 subtitles/mod.rs 同源。 */
 function useActualMonitorSize(): MonitorLogicalSize {
-  const [size, setSize] = useState<MonitorLogicalSize>(() => cachedMonitorSize ?? fallbackMonitorLogicalSize());
+  const [size, setSize] = useState<MonitorLogicalSize>(() => getCachedMonitorSize() ?? fallbackMonitorLogicalSize());
 
   useEffect(() => {
     let active = true;

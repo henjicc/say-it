@@ -49,9 +49,15 @@ vi.mock("@/views/history/HistoryPage", () => ({ HistoryPage: () => null }));
 vi.mock("@/views/settings/SettingsPage", () => ({ SettingsPage: () => null }));
 vi.mock("@/views/simple/SimplePages", () => ({
   SimpleDictation: () => <div>简单语音输入</div>,
-  SimpleSubtitles: () => <div>简单实时字幕</div>,
-  SimpleTranscription: () => <div>简单录音转写</div>,
   SimpleMore: () => <div>简单更多功能</div>,
+}));
+vi.mock("@/views/simple/SimpleSubtitlesHub", () => ({
+  SimpleSubtitlesHub: () => <div>简单实时字幕</div>,
+}));
+vi.mock("@/views/simple/SimpleTranscriptWorkspace", () => ({
+  SimpleTranscriptWorkspace: () => <div>简单录音转写</div>,
+}));
+vi.mock("@/views/simple/SimpleSettings", () => ({
   SimpleSettings: () => <div>简单设置</div>,
 }));
 vi.mock("@/views/AboutView", () => ({ AboutDialog: () => null }));
@@ -94,7 +100,11 @@ describe("startup onboarding", () => {
     const first = render(<App />);
     await screen.findByText("应用主页");
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_setup_status"));
-    expect(Boolean(screen.queryByRole("dialog"))).toBe(opens);
+    if (opens) {
+      expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    } else {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    }
 
     if (!opens) {
       // 模拟完整重挂载，确认判断来自后端快照，而不是当前页面内存。
@@ -105,7 +115,7 @@ describe("startup onboarding", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     }
     fireEvent(window, new Event("sayit-open-setup"));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "关闭引导" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
@@ -132,7 +142,7 @@ describe("简单模式顶部 tab 切页过渡", () => {
     state.view = "subtitles";
     rerender(<App />);
 
-    const subtitlesEl = screen.getByText("简单实时字幕").parentElement!;
+    const subtitlesEl = (await screen.findByText("简单实时字幕")).parentElement!;
     expect(dictationEl).toHaveClass("simple-view-exit-left");
     expect(dictationEl).not.toHaveClass("hidden");
     expect(dictationEl).toHaveAttribute("aria-hidden", "true");

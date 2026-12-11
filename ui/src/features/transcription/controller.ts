@@ -372,7 +372,11 @@ export function splitScriptLines(text: string) {
 // 启动命令返回任务 ID 之前，后端可能已经发出事件（复用缓存时直接完成、启动即失败），先存起来。
 let earlyEvents: TranscriptionEventPayload[] = [];
 
+let activeListenToken = 0;
+let startingJob = false;
+
 function stopListening() {
+  activeListenToken += 1;
   activeUnlisten?.();
   activeUnlisten = null;
   activeJobId = "";
@@ -386,15 +390,21 @@ function dispatchJobEvent(payload: TranscriptionEventPayload) {
 
 async function listenForJob(target: JobTarget) {
   stopListening();
+  const token = activeListenToken;
   activeTarget = target;
-  activeUnlisten = await on<TranscriptionEventPayload>(EVT.transcriptionEvent, (payload) => {
-    if (!payload.jobId) return;
+  const unlisten = await on<TranscriptionEventPayload>(EVT.transcriptionEvent, (payload) => {
+    if (token !== activeListenToken || !payload.jobId) return;
     if (!activeJobId) {
       earlyEvents.push(payload);
       return;
     }
     if (payload.jobId === activeJobId) dispatchJobEvent(payload);
   });
+  if (token !== activeListenToken) {
+    unlisten();
+    return;
+  }
+  activeUnlisten = unlisten;
 }
 
 /** 启动命令返回后认领任务，补上在这之前到达的事件。 */
@@ -665,7 +675,7 @@ export function transcriptionRunning() {
 export async function startTranscription() {
   const store = useTranscriptionStore.getState();
   // 再开一个会覆盖正在跟踪的任务，原任务仍在运行和计费，结果却被丢掉。
-  if (transcriptionRunning()) return;
+  if (startingJob || transcriptionRunning()) return;
   if (!store.selectedFile) {
     store.setRuntime({ stage: "error", statusText: "未选择文件。", errorMessage: "请先选择一个音视频文件。" });
     return;
@@ -679,32 +689,33 @@ export async function startTranscription() {
     return;
   }
 
-  if (!(await ensureProviderReady(store.params.model || DEFAULT_FILE_ASR_MODEL))) {
-    store.setRuntime({
-      stage: "error",
-      statusText: "缺少 API Key。",
-      errorMessage: "请先填写所选识别模型的 API Key。",
-    });
-    return;
-  }
-
-  cancelSubtitleOptimize();
-  await listenForJob("transcribe");
-  useTranscriptionStore.getState().setRuntime({
-    stage: "uploading",
-    jobId: "",
-    taskId: "",
-    result: null,
-    editorCues: null,
-    summary: null,
-    errorMessage: "",
-    saveMessage: "",
-    aiOptimizing: false,
-    aiOptimizeError: "",
-    statusText: "正在准备识别任务…",
-  });
-
+  startingJob = true;
   try {
+    if (!(await ensureProviderReady(store.params.model || DEFAULT_FILE_ASR_MODEL))) {
+      store.setRuntime({
+        stage: "error",
+        statusText: "缺少 API Key。",
+        errorMessage: "请先填写所选识别模型的 API Key。",
+      });
+      return;
+    }
+
+    cancelSubtitleOptimize();
+    await listenForJob("transcribe");
+    useTranscriptionStore.getState().setRuntime({
+      stage: "uploading",
+      jobId: "",
+      taskId: "",
+      result: null,
+      editorCues: null,
+      summary: null,
+      errorMessage: "",
+      saveMessage: "",
+      aiOptimizing: false,
+      aiOptimizeError: "",
+      statusText: "正在准备识别任务…",
+    });
+
     const response = await cmd<{ jobId: string }>(CMD.transcriptionStart, {
       filePath: store.selectedFile.path,
       params: normalizeParams(store.params),
@@ -722,6 +733,8 @@ export async function startTranscription() {
       statusText: "识别启动失败。",
       errorMessage: String(error || "识别启动失败"),
     });
+  } finally {
+    startingJob = false;
   }
 }
 
@@ -743,6 +756,7 @@ export async function cancelTranscription() {
 
 export async function startAlignment(fileOverride?: SelectedTranscriptionFile | null) {
   const store = useTranscriptionStore.getState();
+  if (startingJob || store.alignStage === "uploading" || store.alignStage === "recognizing" || store.alignStage === "aligning") return;
   const file = fileOverride ?? store.alignFile ?? store.selectedFile;
   const scriptLines = splitScriptLines(store.scriptText);
   if (!file) {
@@ -765,64 +779,65 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
     return;
   }
 
-  if (!(await ensureProviderReady(store.params.model || DEFAULT_FILE_ASR_MODEL))) {
-    store.setRuntime({
-      alignStage: "error",
-      alignStatusText: "缺少 API Key。",
-      alignErrorMessage: "请先填写所选识别模型的 API Key。",
-    });
-    return;
-  }
+  startingJob = true;
+  try {
+    if (!(await ensureProviderReady(store.params.model || DEFAULT_FILE_ASR_MODEL))) {
+      store.setRuntime({
+        alignStage: "error",
+        alignStatusText: "缺少 API Key。",
+        alignErrorMessage: "请先填写所选识别模型的 API Key。",
+      });
+      return;
+    }
 
-  if (!supportsAlignmentTimestamps(store.params.model)) {
-    // 可用模型从目录派生：插件与模型包会增删带时间戳的模型，写死供应商名会误导用户。
-    const candidates = timestampCapableLabels("transcription");
-    store.setRuntime({
-      alignStage: "error",
-      alignStatusText: "当前模型不适合文稿对齐。",
-      alignErrorMessage: candidates.length
-        ? `文稿对齐需要带时间戳的识别结果，请切换到 ${candidates.join("、")}。`
-        : "文稿对齐需要带时间戳的识别结果，当前没有已启用的支持模型，请先在设置中启用对应供应商。",
-    });
-    return;
-  }
+    if (!supportsAlignmentTimestamps(store.params.model)) {
+      // 可用模型从目录派生：插件与模型包会增删带时间戳的模型，写死供应商名会误导用户。
+      const candidates = timestampCapableLabels("transcription");
+      store.setRuntime({
+        alignStage: "error",
+        alignStatusText: "当前模型不适合文稿对齐。",
+        alignErrorMessage: candidates.length
+          ? `文稿对齐需要带时间戳的识别结果，请切换到 ${candidates.join("、")}。`
+          : "文稿对齐需要带时间戳的识别结果，当前没有已启用的支持模型，请先在设置中启用对应供应商。",
+      });
+      return;
+    }
 
-  const paramsKey = JSON.stringify(normalizeParams(store.params));
-  pendingScriptLines = scriptLines;
-  pendingAlignFilePath = file.path;
-  pendingAlignParamsKey = paramsKey;
+    const paramsKey = JSON.stringify(normalizeParams(store.params));
+    pendingScriptLines = scriptLines;
+    pendingAlignFilePath = file.path;
+    pendingAlignParamsKey = paramsKey;
 
-  const cache = store.alignRecognition;
-  const reusableResult =
-    cache && cache.filePath === file.path && cache.paramsKey === paramsKey
-      ? cache.result
-      : store.result && store.selectedFile?.path === file.path
-        ? store.result
-        : null;
-  if (reusableResult) {
-    store.setRuntime({
+    const cache = store.alignRecognition;
+    const reusableResult =
+      cache && cache.filePath === file.path && cache.paramsKey === paramsKey
+        ? cache.result
+        : store.result && store.selectedFile?.path === file.path
+          ? store.result
+          : null;
+    if (reusableResult) {
+      store.setRuntime({
+        alignedLines: null,
+        alignEditorCues: null,
+        alignErrorMessage: "",
+        alignSaveMessage: "",
+        alignStatusText: "复用上次识别结果…",
+      });
+      await runAlign(reusableResult, scriptLines);
+      return;
+    }
+
+    await listenForJob("align");
+    useTranscriptionStore.getState().setRuntime({
+      alignStage: "uploading",
+      alignJobId: "",
       alignedLines: null,
       alignEditorCues: null,
       alignErrorMessage: "",
       alignSaveMessage: "",
-      alignStatusText: "复用上次识别结果…",
+      alignStatusText: "正在准备识别任务…",
     });
-    await runAlign(reusableResult, scriptLines);
-    return;
-  }
 
-  await listenForJob("align");
-  useTranscriptionStore.getState().setRuntime({
-    alignStage: "uploading",
-    alignJobId: "",
-    alignedLines: null,
-    alignEditorCues: null,
-    alignErrorMessage: "",
-    alignSaveMessage: "",
-    alignStatusText: "正在准备识别任务…",
-  });
-
-  try {
     const response = await cmd<{ jobId: string }>(CMD.transcriptionStart, {
       filePath: file.path,
       params: normalizeParams(store.params),
@@ -840,6 +855,8 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
       alignStatusText: "识别启动失败。",
       alignErrorMessage: String(error || "识别启动失败"),
     });
+  } finally {
+    startingJob = false;
   }
 }
 

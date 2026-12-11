@@ -158,6 +158,10 @@ function RoundDetails({ rows }: { rows: BenchRow[] }) {
 /** 测速结果：进行中实时刷新，结束后按首字排序。首字越短越好，速度越高越好。 */
 export function BenchResult({ state, analysis }: { state: BenchState; analysis?: BenchFinished["analysis"] }) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
   const rows = state.models;
   const metrics = rows.map(displayed);
   const firstTokens = metrics.flatMap((metric) => metric.firstTokenMs ?? []);
@@ -173,7 +177,11 @@ export function BenchResult({ state, analysis }: { state: BenchState; analysis?:
   const copy = async () => {
     await navigator.clipboard.writeText(benchToTsv(rows));
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1500);
   };
 
   return (

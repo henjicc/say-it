@@ -211,6 +211,29 @@ function persist(prefs: SubtitlePrefs) {
   }
 }
 
+let subtitleSaveInFlight = false;
+let subtitleSaveQueued = false;
+
+async function flushSubtitleSettings(get: () => SubtitleState) {
+  if (subtitleSaveInFlight) {
+    subtitleSaveQueued = true;
+    return;
+  }
+  subtitleSaveInFlight = true;
+  try {
+    do {
+      subtitleSaveQueued = false;
+      const latest = get().prefs;
+      await cmd(CMD.updateAppSettings, { domain: "subtitles", value: latest }).catch(() => undefined);
+      if (get().running) {
+        await cmd(CMD.syncSubtitlePresentation).catch(() => undefined);
+      }
+    } while (subtitleSaveQueued);
+  } finally {
+    subtitleSaveInFlight = false;
+  }
+}
+
 export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   prefs: readStored(),
   running: false,
@@ -225,9 +248,7 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
     const next = clampPrefs({ ...get().prefs, ...partial });
     persist(next);
     set({ prefs: next });
-    void cmd(CMD.updateAppSettings, { domain: "subtitles", value: next }).then(async () => {
-      if (get().running) await cmd(CMD.syncSubtitlePresentation).catch(() => undefined);
-    });
+    void flushSubtitleSettings(get);
   },
   setRuntime: (partial) => set(partial),
 }));

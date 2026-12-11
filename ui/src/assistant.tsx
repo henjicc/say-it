@@ -110,13 +110,27 @@ const SafeMarkdown = memo(function SafeMarkdown({ text }: { text: string }) {
   </div>;
 });
 
-function VoiceWave({ frame }: { frame: VoiceWaveform }) {
+function VoiceWave() {
   const barsRef = useRef<Array<HTMLSpanElement | null>>([]);
   const targetsRef = useRef<number[]>(Array(VOICE_WAVE_BAR_COUNT).fill(0));
 
   useEffect(() => {
-    targetsRef.current = buildVoiceWaveTargets(frame);
-  }, [frame]);
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void on<VoiceWaveform>("assistant-answer-waveform", (value) => {
+      if (disposed || !value.active) return;
+      targetsRef.current = buildVoiceWaveTargets(value);
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     const current = Array(VOICE_WAVE_BAR_COUNT).fill(0) as number[];
@@ -158,16 +172,23 @@ export function AssistantAnswerApp() {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
-  const [waveform, setWaveform] = useState<VoiceWaveform>({ active: false, level: 0, peaks: [] });
 
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     const register = async <T,>(event: string, handler: (payload: T) => void) => {
-      const unlisten = await on<T>(event, handler);
-      if (disposed) unlisten(); else unlisteners.push(unlisten);
+      try {
+        const unlisten = await on<T>(event, (payload) => {
+          if (!disposed) handler(payload);
+        });
+        if (disposed) unlisten(); else unlisteners.push(unlisten);
+      } catch (error) {
+        console.error(`订阅助手窗口事件失败：${event}`, error);
+      }
     };
-    void cmd<Answer>(CMD.getAssistantAnswer).then((value) => { if (!disposed) setAnswer(value); });
+    void cmd<Answer>(CMD.getAssistantAnswer)
+      .then((value) => { if (!disposed) setAnswer(value); })
+      .catch(() => undefined);
     void register<Answer>("assistant-answer-changed", setAnswer);
     void register<VoiceInputState>("assistant-answer-voice-input", (value) => {
       setVoiceActive(value.active);
@@ -175,12 +196,7 @@ export function AssistantAnswerApp() {
         if (value.text) setDraft(value.text);
       } else {
         setDraft("");
-        setWaveform({ active: false, level: 0, peaks: [] });
       }
-    });
-    void register<VoiceWaveform>("assistant-answer-waveform", (value) => {
-      if (!value.active) return;
-      setWaveform(value);
     });
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape") void cmd(CMD.closeAssistantAnswer);
@@ -223,7 +239,6 @@ export function AssistantAnswerApp() {
     if (voiceActive || answer.streaming || busy) return;
     setMessage("");
     setDraft("");
-    setWaveform({ active: true, level: 0, peaks: [] });
     try {
       await cmd(CMD.startAssistantFollowUpVoice);
       setVoiceActive(true);
@@ -237,7 +252,6 @@ export function AssistantAnswerApp() {
     setMessage("");
     if (voiceActive) {
       setVoiceActive(false);
-      setWaveform({ active: false, level: 0, peaks: [] });
       try {
         await cmd(CMD.stopAssistantFollowUpVoice);
       } catch (error) {
@@ -313,7 +327,7 @@ export function AssistantAnswerApp() {
         </button>
         <div className="assistant-composer-input">
           {voiceActive
-            ? <VoiceWave frame={waveform} />
+            ? <VoiceWave />
             : <textarea
               value={draft}
               rows={1}

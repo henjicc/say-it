@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { Switch } from "@/components/ui/Switch";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
-import { setQueryData, useCachedQuery, type Query } from "@/hooks/useCachedQuery";
+import { setQueryData, useCachedQuery } from "@/hooks/useCachedQuery";
+import { dataRootQuery, startupSettingsQuery, type StartupStatus } from "@/features/app/pageQueries";
 
 import {
   CMD,
@@ -15,20 +16,7 @@ import {
   type DataRootStatus,
 } from "@/lib/tauri";
 
-interface StartupStatus {
-  autostart?: boolean;
-  silentStart?: boolean;
-}
-
-export const dataRootQuery: Query<DataRootStatus> = {
-  key: "dataRootStatus",
-  load: () => cmd<DataRootStatus>(CMD.getDataRootStatus),
-};
-
-export const startupSettingsQuery: Query<StartupStatus> = {
-  key: "startupSettings",
-  load: () => cmd<StartupStatus>(CMD.getStartupSettings),
-};
+export { dataRootQuery, startupSettingsQuery };
 
 export function DataRootSection() {
   const { data: status, error: statusError, refresh } = useCachedQuery(dataRootQuery);

@@ -31,10 +31,6 @@ import { AutoIntentRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SimpleAssistantControls } from "@/views/VoiceAssistantPanel";
 import { SimpleSplit } from "./SimpleSplit";
 
-export { SimpleSettings } from "./SimpleSettings";
-export { SimpleSubtitlesHub as SimpleSubtitles } from "./SimpleSubtitlesHub";
-export { SimpleTranscriptWorkspace as SimpleTranscription } from "./SimpleTranscriptWorkspace";
-
 type SimpleDictFeature = "dictate" | "polish" | "orb";
 
 const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];

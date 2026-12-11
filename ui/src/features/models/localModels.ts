@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import {
   refreshPluginConsumers,
   type OfficialModelPack,
@@ -273,7 +274,15 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
 
 /** 这几个包合计的下载进度：已就绪的按全量计，其余按最近一次进度事件计。 */
 export function useLocalModelProgress(ids: readonly string[]) {
-  const { snapshot, packs, downloaded, installing, installError } = useLocalModels();
+  const { snapshot, packs, downloaded, installing, installError } = useLocalModels(
+    useShallow((s) => ({
+      snapshot: s.snapshot,
+      packs: s.packs,
+      downloaded: s.downloaded,
+      installing: s.installing,
+      installError: s.installError,
+    })),
+  );
   const mine = (others: readonly string[]) => others.some((id) => ids.includes(id));
   const wanted = ids.map((id) => packs?.find((pack) => pack.id === id));
   const ready = ids.length > 0 && ids.every((id) => packState(snapshot, id) === "ready");

@@ -1,7 +1,8 @@
 import { HelpLabel } from "@/components/ui/Tooltip";
-import { useCachedQuery, type Query } from "@/hooks/useCachedQuery";
+import { useCachedQuery } from "@/hooks/useCachedQuery";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
-import { CMD, EVT, cmd, type UsageSummary } from "@/lib/tauri";
+import { EVT } from "@/lib/tauri";
+import { usageSummaryQuery } from "@/features/app/pageQueries";
 
 function formatDuration(ms: number) {
   const minutes = Math.round(ms / 60_000);
@@ -9,10 +10,7 @@ function formatDuration(ms: number) {
   return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
 }
 
-export const usageSummaryQuery: Query<UsageSummary> = {
-  key: "usageSummary",
-  load: () => cmd<UsageSummary>(CMD.getUsageSummary),
-};
+export { usageSummaryQuery };
 
 /** 本地累计使用：只统计次数、字数和时长，不保存正文或音频。 */
 export function UsageSummaryLine() {

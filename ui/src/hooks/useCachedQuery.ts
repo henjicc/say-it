@@ -66,12 +66,22 @@ export function useCachedQuery<T>(query: Query<T>) {
   const [error, setError] = useState("");
   const current = useRef(query);
   current.current = query;
+  const activeRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+      requestSeqRef.current += 1;
+    };
+  }, []);
   const read = useCallback(async (fresh: boolean) => {
+    const seq = ++requestSeqRef.current;
     try {
       await fetchQuery(current.current, fresh);
-      setError("");
+      if (activeRef.current && seq === requestSeqRef.current) setError("");
     } catch (reason) {
-      setError(String(reason));
+      if (activeRef.current && seq === requestSeqRef.current) setError(String(reason));
     }
   }, []);
   const prevParamsKey = useRef<string | undefined>(query.paramsKey);

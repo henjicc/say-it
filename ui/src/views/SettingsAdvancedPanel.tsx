@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { notify, notifyError } from "@/store/useToastStore";
 import { InspectorBody } from "@/components/layout/MasterDetail";
@@ -12,7 +13,8 @@ import { useConfirm } from "@/components/ui/useConfirm";
 import { Switch } from "@/components/ui/Switch";
 import { cn } from "@/lib/cn";
 import { CMD, cmd, cmdSilent, type DiagnosticStatus } from "@/lib/tauri";
-import { setQueryData, useCachedQuery, type Query } from "@/hooks/useCachedQuery";
+import { setQueryData, useCachedQuery } from "@/hooks/useCachedQuery";
+import { diagnosticStatusQuery } from "@/features/app/pageQueries";
 import { useAppSettings } from "@/store/useAppSettingsStore";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { updateDiagnosticsPrefs } from "@/store/useDeveloperStore";
@@ -41,10 +43,7 @@ const fmt = {
 const fmtMs = (value: number) => `${(value / 1000).toFixed(1)} 秒`;
 const fmtThreshold = (value: number) => value.toFixed(4);
 
-export const diagnosticStatusQuery: Query<DiagnosticStatus> = {
-  key: "diagnosticStatus",
-  load: () => cmd<DiagnosticStatus>(CMD.getDiagnosticStatus),
-};
+export { diagnosticStatusQuery };
 
 export function DiagnosticSection() {
   const { confirm, dialog } = useConfirm();
@@ -401,7 +400,17 @@ function PlayButton({ track, label, disabled }: { track: PlaybackTrack; label: s
 function AudioLabSections() {
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
-  const { recording, recInfo, recTone, canPlay, meters, labStatus, labStatusTone } = useAudioStore();
+  const { recording, recInfo, recTone, canPlay, meters, labStatus, labStatusTone } = useAudioStore(
+    useShallow((s) => ({
+      recording: s.recording,
+      recInfo: s.recInfo,
+      recTone: s.recTone,
+      canPlay: s.canPlay,
+      meters: s.meters,
+      labStatus: s.labStatus,
+      labStatusTone: s.labStatusTone,
+    })),
+  );
   const origRef = useRef<HTMLCanvasElement>(null);
   const procRef = useRef<HTMLCanvasElement>(null);
 

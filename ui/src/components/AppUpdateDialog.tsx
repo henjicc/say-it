@@ -91,7 +91,7 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
   const pubDate = available ? formatDate(available.pubDate) : "";
 
   const openReleasePage = () => {
-    if (!available) return;
+    if (!available || !/^https?:\/\//i.test(available.releaseUrl)) return;
     void cmd(CMD.openExternalLink, { url: available.releaseUrl }).catch(() => {});
   };
 

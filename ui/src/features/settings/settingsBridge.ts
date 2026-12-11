@@ -38,17 +38,22 @@ export async function initializeSettings(): Promise<void> {
   if (!useTranscriptionStore.getState().params.model) {
     useTranscriptionStore.getState().setParams({ model: DEFAULT_FILE_ASR_MODEL });
   }
-  await cmd(CMD.importLegacySettings, { legacy: {
-    dictationPrefs: json("sayItDictPrefs") ?? useDictPrefs.getState().prefs,
-    subtitlePrefs: json("sayItSubtitlePrefs") ?? useSubtitleStore.getState().prefs,
-    comparePrefs: json("sayItComparePrefs") ?? useCompareStore.getState().prefs,
-    theme: json("sayItAccentTheme") ?? useThemeStore.getState().theme,
-    customCueStart: localStorage.getItem("dictCueStartData"), customCueEnd: localStorage.getItem("dictCueEndData"),
-  }});
   const snapshot = await cmd<AppSnapshot>(CMD.getAppSnapshot);
+  const settings = snapshot.settings.legacyImported
+    ? snapshot.settings
+    : await cmd<AppSettings>(CMD.importLegacySettings, {
+        legacy: {
+          dictationPrefs: json("sayItDictPrefs") ?? useDictPrefs.getState().prefs,
+          subtitlePrefs: json("sayItSubtitlePrefs") ?? useSubtitleStore.getState().prefs,
+          comparePrefs: json("sayItComparePrefs") ?? useCompareStore.getState().prefs,
+          theme: json("sayItAccentTheme") ?? useThemeStore.getState().theme,
+          customCueStart: localStorage.getItem("dictCueStartData"),
+          customCueEnd: localStorage.getItem("dictCueEndData"),
+        },
+      });
   useFloatingOrbStore.getState().hydrate(snapshot.floatingOrb);
   useMouseGestureStore.getState().hydrate(snapshot.mouseGesture);
-  if (apply(snapshot.settings)) {
+  if (apply(settings)) {
     await useDictPrefs.getState().patch({});
   }
 }

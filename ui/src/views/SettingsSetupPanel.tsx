@@ -4,12 +4,10 @@ import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
 import { CMD, cmd, type SetupStatus } from "@/lib/tauri";
-import { fetchQuery, useQueryData, type Query } from "@/hooks/useCachedQuery";
+import { fetchQuery, useQueryData } from "@/hooks/useCachedQuery";
+import { setupStatusQuery } from "@/features/app/pageQueries";
 
-export const setupStatusQuery: Query<SetupStatus> = {
-  key: "setupStatus",
-  load: () => cmd<SetupStatus>(CMD.getSetupStatus),
-};
+export { setupStatusQuery };
 
 /** 各项关键能力（麦克风、权限、识别服务、快捷键）的检查结果与处理入口。 */
 export function EnvironmentStatus() {

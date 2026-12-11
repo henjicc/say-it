@@ -38,13 +38,19 @@ export function SecretInput({
   ...props
 }: SecretInputProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const revealSeqRef = useRef(0);
   const [editing, setEditing] = useState(false);
   const [visible, setVisible] = useState(false);
   // 已保存的明文只在用户主动点「显示」之后短暂存在于此。
   const [revealedStored, setRevealedStored] = useState("");
 
+  useEffect(() => () => {
+    revealSeqRef.current += 1;
+  }, []);
+
   useEffect(() => {
     if (draftValue || !hasStoredValue) return;
+    revealSeqRef.current += 1;
     setVisible(false);
   }, [draftValue, hasStoredValue]);
 
@@ -53,6 +59,7 @@ export function SecretInput({
   const shownValue = !draftValue && visible ? revealedStored : draftValue;
 
   const hideSecret = () => {
+    revealSeqRef.current += 1;
     setVisible(false);
     setRevealedStored("");
     setEditing(inputRef.current === document.activeElement);
@@ -68,12 +75,15 @@ export function SecretInput({
       return;
     }
     if (!onRevealStored || !hasStoredValue) return;
-    void onRevealStored().then((secret) => {
-      if (!secret) return;
-      setRevealedStored(secret);
-      setEditing(false);
-      setVisible(true);
-    });
+    const seq = ++revealSeqRef.current;
+    void onRevealStored()
+      .then((secret) => {
+        if (seq !== revealSeqRef.current || !secret) return;
+        setRevealedStored(secret);
+        setEditing(false);
+        setVisible(true);
+      })
+      .catch(() => {});
   };
 
   return (
@@ -90,12 +100,14 @@ export function SecretInput({
           onFocus?.(event);
         }}
         onBlur={(event) => {
+          revealSeqRef.current += 1;
           setEditing(false);
           setVisible(false);
           setRevealedStored("");
           onBlur?.(event);
         }}
         onChange={(event) => {
+          revealSeqRef.current += 1;
           setEditing(true);
           setRevealedStored("");
           onDraftChange(event.target.value);

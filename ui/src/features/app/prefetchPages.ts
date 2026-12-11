@@ -4,15 +4,17 @@ import { shortcutBindingsQuery } from "@/features/hotkeys/catalog";
 import { useLocalModels } from "@/features/models/localModels";
 import { useUpdaterStore } from "@/store/useUpdaterStore";
 import { hardwareQuery } from "@/features/models/localModelNeeds";
-import { historyFirstPageQuery, historyLearningQuery } from "@/views/HistoryView";
-import { usageSummaryQuery } from "@/views/history/UsageSummaryLine";
-import { diagnosticStatusQuery } from "@/views/SettingsAdvancedPanel";
-import { setupStatusQuery } from "@/views/SettingsSetupPanel";
-import { dataRootQuery, startupSettingsQuery } from "@/views/SettingsStartupPanel";
 import { useDeveloperStore } from "@/store/useDeveloperStore";
-import { audioRecordingQuery, traceRunsQuery, traceStatsQuery, traceStatusQuery, trainingSamplesQuery } from "@/views/developer/DeveloperPage";
-import { benchModelsQuery } from "@/views/developer/ModelBenchPanel";
-import { prefetchSubtitlePreviewAssets } from "@/views/simple/SubtitleLivePreview";
+import { prefetchSubtitlePreviewAssets } from "@/features/subtitles/previewAssets";
+import {
+  dataRootQuery,
+  diagnosticStatusQuery,
+  historyFirstPageQuery,
+  historyLearningQuery,
+  setupStatusQuery,
+  startupSettingsQuery,
+  usageSummaryQuery,
+} from "./pageQueries";
 
 const PAGE_QUERIES: Query<unknown>[] = [
   setupStatusQuery,
@@ -27,14 +29,20 @@ const PAGE_QUERIES: Query<unknown>[] = [
   audioDevicesQuery,
 ];
 
-const DEVELOPER_QUERIES: Query<unknown>[] = [
-  traceStatsQuery,
-  traceStatusQuery,
-  traceRunsQuery,
-  audioRecordingQuery,
-  trainingSamplesQuery,
-  benchModelsQuery,
-];
+async function loadDeveloperQueries(): Promise<Query<unknown>[]> {
+  const [devPage, benchPanel] = await Promise.all([
+    import("@/views/developer/DeveloperPage"),
+    import("@/views/developer/ModelBenchPanel"),
+  ]);
+  return [
+    devPage.traceStatsQuery,
+    devPage.traceStatusQuery,
+    devPage.traceRunsQuery,
+    devPage.audioRecordingQuery,
+    devPage.trainingSamplesQuery,
+    benchPanel.benchModelsQuery,
+  ];
+}
 
 /**
  * 窗口启动后把各页打开时要读的数据先读一遍，第一次切过去就是完整的；之后每次打开仍会在后台
@@ -43,7 +51,9 @@ const DEVELOPER_QUERIES: Query<unknown>[] = [
  */
 export async function prefetchPageData() {
   void prefetchSubtitlePreviewAssets();
-  const queries = useDeveloperStore.getState().enabled ? [...PAGE_QUERIES, ...DEVELOPER_QUERIES] : PAGE_QUERIES;
+  const queries = useDeveloperStore.getState().enabled
+    ? [...PAGE_QUERIES, ...(await loadDeveloperQueries().catch(() => []))]
+    : PAGE_QUERIES;
   for (const query of queries) await fetchQuery(query).catch(() => undefined);
   const updater = useUpdaterStore.getState().snapshot ?? await useUpdaterStore.getState().refresh();
   if (updater?.autoCheck === false) {

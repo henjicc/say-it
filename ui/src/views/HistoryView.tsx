@@ -13,7 +13,14 @@ import { useUiStore } from "@/store/useUiStore";
 import { notify, notifyError } from "@/store/useToastStore";
 import { DEFAULT_HOTWORD_WEIGHT, MAX_HOTWORDS, useCustomizationStore } from "@/store/useCustomizationStore";
 
-const PAGE_SIZE = 30;
+import {
+  HISTORY_PAGE_SIZE as PAGE_SIZE,
+  historyFirstPageQuery,
+  historyLearningQuery,
+  historyPageQuery,
+} from "@/features/app/pageQueries";
+
+export { historyFirstPageQuery, historyLearningQuery };
 
 function taskLabel(kind: HistoryEntry["taskKind"]) {
   return ({ dictation: "语音输入", translateSpeech: "翻译输入", editSelection: "选区编辑", ask: "智能助手" } as const)[kind] || kind;
@@ -41,44 +48,6 @@ function finalTextSourceLabel(source: HistoryEntry["finalTextSource"]) {
 function primaryText(entry: HistoryEntry) {
   return entry.finalText || entry.outputText || entry.sourceText;
 }
-
-interface HistoryQueryParams {
-  search: string;
-  status: string;
-  taskKind: string;
-  offset: number;
-}
-
-interface HistoryResult {
-  params: string;
-  page: HistoryPage;
-}
-
-const FIRST_PAGE: HistoryQueryParams = { search: "", status: "", taskKind: "", offset: 0 };
-
-/** 只缓存首页（启动时预取）和最近一次筛选或翻页的结果，不按每个搜索词各存一份。 */
-function historyPageQuery(params: HistoryQueryParams): Query<HistoryResult> {
-  const key = JSON.stringify(params);
-  const isFirst = key === JSON.stringify(FIRST_PAGE);
-  return {
-    key: isFirst ? "historyPage:first" : "historyPage:filtered",
-    paramsKey: isFirst ? undefined : key,
-    load: async () => ({ params: key, page: await cmd<HistoryPage>(CMD.queryHistory, { query: { ...params, limit: PAGE_SIZE } }) }),
-  };
-}
-
-export const historyFirstPageQuery = historyPageQuery(FIRST_PAGE);
-
-export const historyLearningQuery: Query<{ overview: LearningOverview; rules: LearningRule[] }> = {
-  key: "historyLearning",
-  load: async () => {
-    const [overview, rules] = await Promise.all([
-      cmd<LearningOverview>(CMD.getLearningOverview),
-      cmd<LearningRule[]>(CMD.queryLearningRules, { query: { search: "", status: "" } }),
-    ]);
-    return { overview, rules };
-  },
-};
 
 const EMPTY_OVERVIEW: LearningOverview = {
   observationEnabled: false,

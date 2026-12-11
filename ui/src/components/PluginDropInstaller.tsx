@@ -60,15 +60,19 @@ export function PluginDropInstaller() {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     const drainPending = () => cmd<string[]>(CMD.takePendingProviderPluginImports)
-      .then((paths) => enqueue(paths))
+      .then((paths) => {
+        if (!disposed) enqueue(paths);
+      })
       .catch((error) => console.error("读取待导入说吧包失败", error));
     void drainPending();
     void on(EVT.providerPluginImportRequested, () => {
-      void drainPending();
-    }).then((stop) => {
-      if (disposed) stop();
-      else unlisteners.push(stop);
-    });
+      if (!disposed) void drainPending();
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisteners.push(stop);
+      })
+      .catch((error) => console.error("订阅插件导入事件失败", error));
     return () => {
       disposed = true;
       unlisteners.forEach((stop) => stop());
@@ -80,13 +84,16 @@ export function PluginDropInstaller() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void on<{ extractedBytes: number; totalBytes: number }>(EVT.pluginInstallProgress, (event) => {
+      if (disposed) return;
       setInstallState((current) => current.status === "installing" && event.totalBytes
         ? { status: "installing", progress: event.extractedBytes / event.totalBytes }
         : current);
-    }).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    });
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch((error) => console.error("订阅插件安装进度失败", error));
     return () => {
       disposed = true;
       unlisten?.();

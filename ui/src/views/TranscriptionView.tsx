@@ -1,5 +1,6 @@
 import { providerReady } from "@/features/models/providerModels";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/ui/Button";
 import { CheckField } from "@/components/ui/Field";
 import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
@@ -179,7 +180,24 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
     setSelectedFile,
     setAudioPauses,
     setRuntime,
-  } = useTranscriptionStore();
+  } = useTranscriptionStore(
+    useShallow((s) => ({
+      params: s.params,
+      subtitleFormat: s.subtitleFormat,
+      selectedFile: s.selectedFile,
+      stage: s.stage,
+      statusText: s.statusText,
+      errorMessage: s.errorMessage,
+      result: s.result,
+      editorCues: s.editorCues,
+      saveMessage: s.saveMessage,
+      summary: s.summary,
+      jobId: s.jobId,
+      setSelectedFile: s.setSelectedFile,
+      setAudioPauses: s.setAudioPauses,
+      setRuntime: s.setRuntime,
+    })),
+  );
   const { hasApiKey } = useTranscriptionSettings();
   const localRules = useDictPrefs((state) => state.prefs.localRules);
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
@@ -361,7 +379,14 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
 
 /** 转写页内容区；当前显示哪一部分由转写 store 的 tab 决定。 */
 export function TranscriptionView() {
-  const { tab, params, saveMessage, setParams } = useTranscriptionStore();
+  const { tab, params, saveMessage, setParams } = useTranscriptionStore(
+    useShallow((s) => ({
+      tab: s.tab,
+      params: s.params,
+      saveMessage: s.saveMessage,
+      setParams: s.setParams,
+    })),
+  );
   useTranscriptionSettings();
   const { languageHints } = params;
 

@@ -120,39 +120,44 @@ export function SubtitleEditor({
   const mediaSrc = useMemo(() => (mediaPath ? convertFileSrc(mediaPath) : ""), [mediaPath]);
   const lastEndMs = useMemo(() => cues.reduce((max, cue) => Math.max(max, cue.endMs), 0), [cues]);
   const totalMs = Math.max(durationMs, lastEndMs);
+  const playheadRef = useRef<HTMLSpanElement>(null);
+  const lastReactSyncAtRef = useRef(0);
+  const lastSyncedCueIdRef = useRef<string | null>(null);
   const pxPerSec = BASE_PX_PER_SEC * timelineZoom;
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const cuesRef = useRef(cues);
+  cuesRef.current = cues;
   const timelineWidth = Math.max(320, Math.ceil((totalMs / 1000) * pxPerSec) + 80);
-  const playheadLeft = (currentMs / 1000) * pxPerSec;
+  const playheadLeft = ((playheadClockRef.current?.displayMs ?? currentMs) / 1000) * pxPerSec;
   const lastActiveCueIdxRef = useRef(0);
-  const activeCueId = useMemo(() => {
+  const findCueIdAt = (ms: number): string | null => {
+    const list = cuesRef.current;
     const prevIdx = lastActiveCueIdxRef.current;
-    // 顺序播放时优先命中上一次或其后一条（O(1)）；存在重叠字幕时仍保持与 cues.find 相同的首项匹配语义。
-    if (prevIdx >= 0 && prevIdx < cues.length) {
-      const prevCue = cues[prevIdx];
-      if (currentMs >= prevCue.beginMs && currentMs < prevCue.endMs) {
-        if (prevIdx === 0 || cues[prevIdx - 1].endMs <= currentMs) {
+    if (prevIdx >= 0 && prevIdx < list.length) {
+      const prevCue = list[prevIdx];
+      if (ms >= prevCue.beginMs && ms < prevCue.endMs) {
+        if (prevIdx === 0 || list[prevIdx - 1].endMs <= ms) {
           return prevCue.id;
         }
       }
-      if (prevIdx + 1 < cues.length) {
-        const nextCue = cues[prevIdx + 1];
-        if (
-          currentMs >= nextCue.beginMs
-          && currentMs < nextCue.endMs
-          && prevCue.endMs <= currentMs
-        ) {
+      if (prevIdx + 1 < list.length) {
+        const nextCue = list[prevIdx + 1];
+        if (ms >= nextCue.beginMs && ms < nextCue.endMs && prevCue.endMs <= ms) {
           lastActiveCueIdxRef.current = prevIdx + 1;
           return nextCue.id;
         }
       }
     }
-    const foundIdx = cues.findIndex((cue) => currentMs >= cue.beginMs && currentMs < cue.endMs);
+    const foundIdx = list.findIndex((cue) => ms >= cue.beginMs && ms < cue.endMs);
     if (foundIdx >= 0) {
       lastActiveCueIdxRef.current = foundIdx;
-      return cues[foundIdx].id;
+      return list[foundIdx].id;
     }
     return null;
-  }, [cues, currentMs]);
+  };
+  const activeCueId = useMemo(() => findCueIdAt(currentMs), [cues, currentMs]);
+  lastSyncedCueIdRef.current = activeCueId;
   const highlightedCueId = activeCueId ?? selectedCueId;
   const timelineZoomIndex = TIMELINE_ZOOM_LEVELS.indexOf(timelineZoom);
   const waveformZoomIndex = WAVEFORM_ZOOM_LEVELS.indexOf(waveformZoom);
@@ -190,8 +195,25 @@ export function SubtitleEditor({
       displayMs += clamp(driftMs, -maxCorrection, maxCorrection);
     }
     playheadClockRef.current = { displayMs, frameAt };
-    setCurrentMs(displayMs);
-    if (!audio.paused && !audio.ended) {
+    const nextPlayheadLeft = (displayMs / 1000) * pxPerSecRef.current;
+    if (playheadRef.current) {
+      playheadRef.current.style.left = `${nextPlayheadLeft}px`;
+    }
+    const container = timelineRef.current;
+    if (
+      container
+      && (nextPlayheadLeft < container.scrollLeft + 48 || nextPlayheadLeft > container.scrollLeft + container.clientWidth - 88)
+    ) {
+      container.scrollLeft = Math.max(0, nextPlayheadLeft - container.clientWidth / 3);
+    }
+    const nextCueId = findCueIdAt(displayMs);
+    const endedOrPaused = audio.paused || audio.ended;
+    if (endedOrPaused || nextCueId !== lastSyncedCueIdRef.current || frameAt - lastReactSyncAtRef.current >= 250) {
+      lastReactSyncAtRef.current = frameAt;
+      lastSyncedCueIdRef.current = nextCueId;
+      setCurrentMs(displayMs);
+    }
+    if (!endedOrPaused) {
       renderFrameRef.current = requestAnimationFrame(syncPlayhead);
     } else {
       renderFrameRef.current = 0;
@@ -1053,6 +1075,7 @@ export function SubtitleEditor({
           })}
 
           <span
+            ref={playheadRef}
             className="pointer-events-none absolute inset-y-0 w-px bg-[var(--color-accent)]"
             style={{
               left: `${playheadLeft}px`,

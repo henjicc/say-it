@@ -324,8 +324,8 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
   },
 }));
 
-export function subscribeUpdaterEvents(): Promise<() => void> {
-  return Promise.all([
+export async function subscribeUpdaterEvents(): Promise<() => void> {
+  const results = await Promise.allSettled([
     on<UpdaterSnapshot>(EVT.updaterStateChanged, (snapshot) => {
       useUpdaterStore.getState().applySnapshot(snapshot);
     }),
@@ -334,9 +334,20 @@ export function subscribeUpdaterEvents(): Promise<() => void> {
         useLocalModels.getState().applyCatalog(packs);
       }
     }),
-  ]).then((unlisteners) => () => {
+  ]);
+  const unlisteners: Array<() => void> = [];
+  let firstError: unknown = null;
+  for (const result of results) {
+    if (result.status === "fulfilled") unlisteners.push(result.value);
+    else if (firstError === null) firstError = result.reason;
+  }
+  if (firstError !== null) {
     unlisteners.forEach((stop) => stop());
-  });
+    throw firstError;
+  }
+  return () => {
+    unlisteners.forEach((stop) => stop());
+  };
 }
 
 export function formatBytes(bytes: number): string {
