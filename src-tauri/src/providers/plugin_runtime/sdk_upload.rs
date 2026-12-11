@@ -96,7 +96,7 @@ impl HostState {
             .ok_or_else(|| "媒体句柄已关闭".into())
     }
 
-    fn upload_request(&self, payload: &Value) -> Result<reqwest::RequestBuilder, String> {
+    fn upload_request(&self, payload: &Value) -> Result<(reqwest::RequestBuilder, Url, bool), String> {
         if self.sdk.is_none() {
             return Err("当前运行上下文未注入 SDK 传输作用域".into());
         }
@@ -116,7 +116,8 @@ impl HostState {
             .parse::<reqwest::Method>()
             .map_err(|_| "非法 HTTP 方法")?;
         // 请求体是一次性流，禁止重定向重放或把凭据带往其他端点。
-        let mut request = super::HTTP_CLIENT.get().request(method, url);
+        let (client, proxied) = super::plugin_http_client(&self.spec, &url);
+        let mut request = client.request(method, url.clone());
         if let Some(headers) = payload.get("headers").and_then(Value::as_object) {
             for (name, value) in headers {
                 if name.eq_ignore_ascii_case("content-length")
@@ -127,7 +128,7 @@ impl HostState {
                 request = request.header(name, value.as_str().ok_or("HTTP header 必须为字符串")?);
             }
         }
-        Ok(request)
+        Ok((request, url, proxied))
     }
 
     pub(super) fn upload_open(&mut self, payload: Value) -> Result<Value, String> {
@@ -139,7 +140,7 @@ impl HostState {
             .and_then(Value::as_u64)
             .filter(|length| *length <= MAX_UPLOAD_BODY_BYTES)
             .ok_or("非法流式请求体长度")?;
-        let request = self.upload_request(&payload)?;
+        let (request, url, proxied) = self.upload_request(&payload)?;
         // 只容纳一个分块；生产者必须等待网络消费者，内存不随文件增长。
         let (sender, receiver) = mpsc::channel::<Vec<u8>>(1);
         let stream = futures_util::stream::unfold(receiver, |mut receiver| async {
@@ -151,12 +152,14 @@ impl HostState {
         let request = request
             .header(reqwest::header::CONTENT_LENGTH, expected)
             .body(reqwest::Body::wrap_stream(stream));
-        self.start_upload(request, Some(sender), expected)
+        self.start_upload(request, url, proxied, Some(sender), expected)
     }
 
     fn start_upload(
         &mut self,
         request: reqwest::RequestBuilder,
+        url: Url,
+        proxied: bool,
         sender: Option<mpsc::Sender<Vec<u8>>>,
         expected: u64,
     ) -> Result<Value, String> {
@@ -169,8 +172,14 @@ impl HostState {
         let cancelled = self.cancelled.clone();
         let deadline = self.deadline.clone();
         tauri::async_runtime::spawn(async move {
+            let send_fut = async move {
+                if proxied {
+                    super::reject_forbidden_proxied_dns(&url).await?;
+                }
+                request.send().await.map_err(|error| error.to_string())
+            };
             let result = tokio::select! {
-                result = request.send() => result.map_err(|error| error.to_string()),
+                result = send_fut => result,
                 _ = worker_stop.cancelled() => Err("上传已关闭".into()),
                 _ = wait_for_stop(cancelled.clone(), deadline.clone()) => Err(stop_reason(&cancelled, &deadline)),
             };
@@ -251,7 +260,7 @@ impl HostState {
     }
 
     pub(super) fn upload_file(&mut self, payload: Value) -> Result<Value, String> {
-        let request = self.upload_request(&payload)?;
+        let (request, url, proxied) = self.upload_request(&payload)?;
         let reference = payload
             .get("ref")
             .and_then(Value::as_str)
@@ -317,7 +326,7 @@ impl HostState {
                 .mime_str(&input.mime_type)
                 .map_err(|error| error.to_string())?;
         form = form.part(file_field, part);
-        self.start_upload(request.multipart(form), None, 0)
+        self.start_upload(request.multipart(form), url, proxied, None, 0)
     }
 }
 

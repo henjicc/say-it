@@ -319,24 +319,35 @@ pub fn verify_pack(model_dir: &Path, pack: &ModelPackManifest) -> Result<(), Str
     Ok(())
 }
 
-/// 模型相关下载共用的客户端：只跟随 HTTPS 重定向，最多 5 跳。
+/// 模型相关下载共用的客户端：只跟随公网 HTTPS 重定向，最多 5 跳，且接入进程共享连接池。
 /// ModelScope 对不带 User-Agent 的大文件请求返回 403（小文本文件不受限），所以必须带上。
+static SHARED_MODEL_DOWNLOAD_CLIENT: super::shared_http::SharedHttpClient<reqwest::Client> =
+    super::shared_http::SharedHttpClient::new(|| {
+        reqwest::Client::builder()
+            .user_agent("SayIt")
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("模型下载重定向次数过多")
+                } else if attempt.url().scheme() != "https" {
+                    attempt.error("模型下载禁止重定向到非 HTTPS 地址")
+                } else if attempt
+                    .url()
+                    .host_str()
+                    .is_none_or(super::plugin::is_forbidden_public_host)
+                {
+                    attempt.error("模型下载禁止重定向到回环或内网地址")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .expect("模型下载 HTTP 客户端初始化失败")
+    });
+
 pub fn https_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent("SayIt")
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error("模型下载重定向次数过多")
-            } else if attempt.url().scheme() != "https" {
-                attempt.error("模型下载禁止重定向到非 HTTPS 地址")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .map_err(|error| error.to_string())
+    Ok(SHARED_MODEL_DOWNLOAD_CLIENT.get())
 }
 
 async fn cleanup_partial_files(model_dir: &Path, pack: &ModelPackManifest) {

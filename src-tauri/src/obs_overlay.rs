@@ -3,7 +3,7 @@ use axum::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
         Query, State,
     },
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -24,6 +24,11 @@ use crate::{persistence::save_persisted_state, state::RuntimeState};
 pub(crate) const OBS_OVERLAY_PORT: u16 = 57_321;
 const OBS_OVERLAY_PATH: &str = "/obs/overlay";
 const OBS_STREAM_PATH: &str = "/obs/caption-stream";
+static ACTIVE_OBS_OVERLAY_PORT: AtomicU16 = AtomicU16::new(OBS_OVERLAY_PORT);
+
+pub(crate) fn is_obs_overlay_port(port: u16) -> bool {
+    port == OBS_OVERLAY_PORT || port == ACTIVE_OBS_OVERLAY_PORT.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +129,7 @@ impl Default for ObsOverlayRuntime {
 
 #[derive(Clone)]
 struct OverlayServerState {
+    port: u16,
     token: String,
     snapshot_tx: watch::Sender<ObsOverlaySnapshot>,
     active_connections: Arc<AtomicUsize>,
@@ -194,7 +200,9 @@ pub(crate) fn start_obs_overlay_server(
     std_listener
         .set_nonblocking(true)
         .map_err(|error| format!("设置 OBS 字幕服务为非阻塞模式失败：{error}"))?;
+    ACTIVE_OBS_OVERLAY_PORT.store(settings.port, Ordering::Relaxed);
     let server_state = OverlayServerState {
+        port: settings.port,
         token: settings.token,
         snapshot_tx: state.obs_overlay_runtime.snapshot_tx.clone(),
         active_connections: Arc::new(AtomicUsize::new(0)),
@@ -322,11 +330,33 @@ fn authorized(expected: &str, supplied: Option<&str>) -> bool {
     diff == 0
 }
 
+fn is_valid_local_host(headers: &HeaderMap, port: u16) -> bool {
+    let Some(raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let host = raw.trim();
+    host.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
+        || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+}
+
+fn is_valid_local_origin(headers: &HeaderMap, port: u16) -> bool {
+    let Some(raw) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = raw.to_str() else {
+        return false;
+    };
+    let origin = origin.trim();
+    origin.eq_ignore_ascii_case(&format!("http://127.0.0.1:{port}"))
+        || origin.eq_ignore_ascii_case(&format!("http://localhost:{port}"))
+}
+
 async fn overlay_page(
     State(state): State<OverlayServerState>,
+    headers: HeaderMap,
     Query(query): Query<TokenQuery>,
 ) -> Response {
-    if !authorized(&state.token, query.token.as_deref()) {
+    if !is_valid_local_host(&headers, state.port) || !authorized(&state.token, query.token.as_deref()) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let mut response = OVERLAY_PAGE.into_response();
@@ -365,10 +395,14 @@ impl Drop for WsConnectionGuard {
 
 async fn overlay_stream(
     State(state): State<OverlayServerState>,
+    headers: HeaderMap,
     Query(query): Query<TokenQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !authorized(&state.token, query.token.as_deref()) {
+    if !is_valid_local_host(&headers, state.port)
+        || !is_valid_local_origin(&headers, state.port)
+        || !authorized(&state.token, query.token.as_deref())
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     let prev = state

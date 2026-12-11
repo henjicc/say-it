@@ -10,6 +10,8 @@ src-tauri/binaries/apple-speech-build.json
 src-tauri/binaries/sayit-llm-*
 npm-debug.log*
 .env
+.env.*
+!.env.example
 docs/others
 # 本机三层目录边界（活工作区 / 持久数据 / 一次性产物，均不入库）
 /.worktrees/
@@ -20,8 +22,12 @@ docs/others
 model-packs/files/
 # Tauri 在 macOS 构建时生成的宿主别名 schema 与已提交的 desktop/windows schema 相同。
 src-tauri/gen/schemas/macOS-schema.json
-# 发布者私钥不得入库
+# 发布者私钥与证书不得入库
 *.pem
+*.key
+*.p12
+*.pfx
+id_ed25519
 __pycache__/
 *.pyc
 # 私人内容检查的本机配置：素材目录、私人路径和词，只在本机存在

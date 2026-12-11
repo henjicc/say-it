@@ -23,12 +23,15 @@ const MEDIA_ALLOWED = [
   "docs/images/03本地模型.jpg",
   "docs/images/04设置.jpg",
 ];
-// 原样引入的第三方代码与文档，以及本检查自身（测试里有故意构造的违规样例）。
+const SELF_EXEMPT = [
+  "scripts/check-private-content.mjs",
+  "scripts/check-private-content.test.mjs",
+];
+// 原样引入的第三方代码与文档（豁免路径与私人词检查，但仍拦截私钥 PEM）。
 const CONTENT_EXEMPT = [
   "src-tauri/vendor/",
   "docs/API/",
-  "scripts/check-private-content.mjs",
-  "scripts/check-private-content.test.mjs",
+  ...SELF_EXEMPT,
 ];
 const LOCAL_CONFIG = "private-guard.local.json";
 const APP_ID = "com.henjicc.sayit";
@@ -36,8 +39,10 @@ const APP_ID = "com.henjicc.sayit";
 const PLACEHOLDER_USERS = new Set(["user", "username", "example", "test", "shared", "public", "default"]);
 const HOME_PATTERNS = [
   /(?:^|[^\w])[a-z]:\/+users\/+([^/\s<>%$'"`{}]+)/gi,
-  /(?<![\w.-])\/(?:Users|home)\/([^/\s<>%$'"`{}]+)\//g,
+  /(?<![\w.-])\/(?:Users|home)\/([^/\s<>%$'"`{}]+)(?=[/\s<>%$'"`{}]|$)/g,
 ];
+const PRIVATE_KEY_PATTERN =
+  /(?:^\s*-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\s*$|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\r|\\n|\s)+[A-Za-z0-9+/=]{16,})/;
 const NAME_CHAR = /[\p{L}\p{N}_.-]/u;
 
 export function isMediaAllowed(file) {
@@ -85,7 +90,7 @@ export function findTextIssues(line, needles) {
   for (const term of needles.terms) {
     if (lower.includes(term)) issues.push("本机配置里登记的私人词");
   }
-  if (/^\s*-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\s*$/.test(line)) {
+  if (PRIVATE_KEY_PATTERN.test(line)) {
     issues.push("疑似私钥 PEM 内容（严禁私钥入库）");
   }
   return [...new Set(issues)];
@@ -137,6 +142,10 @@ function localNeedles(repoRoot) {
     terms: (config.privateTerms ?? []).map((term) => term.toLowerCase()),
     user: user.length >= 3 && !PLACEHOLDER_USERS.has(user.toLowerCase()) ? user : undefined,
   };
+}
+
+function isSelfExempt(file) {
+  return SELF_EXEMPT.some((prefix) => file === prefix);
 }
 
 function isContentExempt(file) {
@@ -211,7 +220,13 @@ function main(mode) {
       ? stagedAddedLines()
       : trackedLines(files.filter((file) => existsSync(path.join(repoRoot, file))), repoRoot);
   for (const { file, lineNo, text } of lines) {
-    if (isContentExempt(file)) continue;
+    if (isSelfExempt(file)) continue;
+    if (isContentExempt(file)) {
+      if (PRIVATE_KEY_PATTERN.test(text)) {
+        findings.push(`${file}:${lineNo}\n    疑似私钥 PEM 内容（严禁私钥入库）`);
+      }
+      continue;
+    }
     for (const issue of findTextIssues(text, needles)) findings.push(`${file}:${lineNo}\n    ${issue}`);
   }
 

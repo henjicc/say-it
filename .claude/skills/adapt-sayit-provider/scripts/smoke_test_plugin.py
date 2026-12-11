@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -56,9 +57,15 @@ def main() -> int:
         shutil.copytree(root / "connector", test_root / "connector")
         (test_root / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
         entry = test_root / "connector" / Path(manifest["runtime"]["entrypoint"]).relative_to("connector")
+        minimal_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() in {"PATH", "SYSTEMROOT", "COMSPEC", "TMP", "TEMP", "TMPDIR", "NO_COLOR"}
+        }
         process = subprocess.run(
             ["node", "--input-type=module", "-e", RUNNER, str(entry)],
             cwd=test_root,
+            env=minimal_env,
             text=True,
             encoding="utf-8",
             capture_output=True,

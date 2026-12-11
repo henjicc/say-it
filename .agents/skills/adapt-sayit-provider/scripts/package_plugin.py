@@ -27,14 +27,16 @@ def main() -> int:
     source, output = args.source.resolve(), args.output.resolve()
     ensure_within(source, workspace, "source")
     ensure_within(output, workspace, "output")
-    if source == output or source in output.parents:
-        raise SystemExit("output 不能是 source 或 source 的子目录")
+    if output == workspace:
+        raise SystemExit("output 不能直接等于 work-root 目录")
+    if source == output or source in output.parents or output in source.parents:
+        raise SystemExit("output 不能是 source、source 的父目录或子目录")
     validate_sayit_package_declaration(source)
     manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
     entrypoint = Path((manifest.get("runtime") or {}).get("entrypoint", ""))
     if entrypoint.is_absolute() or ".." in entrypoint.parts or entrypoint.suffix.lower() not in {".js", ".mjs"} or not (source / entrypoint).is_file():
         raise SystemExit("runtime.entrypoint 不存在、越界或不是 JavaScript")
-    package_files(source)
+    source_files = package_files(source)
     if output.exists():
         if not args.force:
             raise SystemExit(f"输出目录已存在：{output}")
@@ -44,8 +46,10 @@ def main() -> int:
     unsigned.pop("integrity", None)
     unsigned.pop("signature", None)
     (output / "manifest.json").write_text(json.dumps(unsigned, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    shutil.copy2(source / "sayit-package.json", output / "sayit-package.json")
-    shutil.copytree(source / "connector", output / "connector")
+    for relative in source_files:
+        target = output / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / relative, target)
     package_files(output)
     print(f"PACKAGED: {output}")
     return 0

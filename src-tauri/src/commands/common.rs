@@ -2,13 +2,23 @@ use crate::prelude::*;
 use crate::state::*;
 use tauri_plugin_opener::OpenerExt;
 
-#[tauri::command]
-pub(crate) fn open_external_link(app: tauri::AppHandle, url: String) -> Result<(), String> {
-    let url = url.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+pub(crate) fn validate_http_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("仅支持打开合法的 http 或 https 链接".to_string());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "仅支持打开合法的 http 或 https 链接".to_string())?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
         return Err("仅支持打开 http 或 https 链接".to_string());
     }
-    open_external_url(&app, url)
+    Ok(parsed.into())
+}
+
+#[tauri::command]
+pub(crate) fn open_external_link(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let validated = validate_http_external_url(&url)?;
+    open_external_url(&app, &validated)
 }
 
 /// 麦克风权限是否已被用户拒绝。被拒后系统不再弹授权，界面据此给出打开系统设置的入口。

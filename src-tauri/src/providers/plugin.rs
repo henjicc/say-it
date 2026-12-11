@@ -982,11 +982,7 @@ fn validate_model_pack(root: &Path, manifest: &PluginManifest) -> Result<(), Str
             }
         }
         if let Some(download) = &file.download {
-            let url = url::Url::parse(&download.url)
-                .map_err(|error| format!("模型下载 URL 非法：{error}"))?;
-            if url.scheme() != "https" || url.host_str().is_none() {
-                return Err(format!("模型下载地址必须为 HTTPS：{}", file.path));
-            }
+            validate_https_url(&format!("模型下载地址（{}）", file.path), &download.url)?;
         }
     }
     let required_params: &[&str] = match pack.engine.as_str() {
@@ -1123,10 +1119,7 @@ fn validate_captured_url_cookie(capture: &PluginCapturedUrlCookieManifest) -> Re
     Ok(())
 }
 
-fn is_forbidden_public_ip(host: &str) -> bool {
-    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
-        return false;
-    };
+pub(crate) fn is_forbidden_public_ip_addr(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             v4.is_private()
@@ -1138,6 +1131,9 @@ fn is_forbidden_public_ip(host: &str) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_public_ip_addr(std::net::IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -1145,6 +1141,27 @@ fn is_forbidden_public_ip(host: &str) -> bool {
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
+}
+
+pub(crate) fn is_forbidden_public_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "localhost" || trimmed.ends_with(".localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(is_forbidden_public_ip_addr)
+}
+
+fn is_forbidden_public_ip(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(is_forbidden_public_ip_addr)
 }
 
 fn validate_allowed_host(value: &str) -> Result<(), String> {
@@ -1173,8 +1190,14 @@ fn validate_allowed_host(value: &str) -> Result<(), String> {
 
 fn validate_https_url(label: &str, value: &str) -> Result<(), String> {
     let url = url::Url::parse(value).map_err(|error| format!("{label} 不是合法 URL：{error}"))?;
-    if url.scheme() != "https" || url.host_str().is_none() {
+    let Some(host) = url.host_str() else {
         return Err(format!("{label} 必须是带主机名的 HTTPS URL"));
+    };
+    if url.scheme() != "https" {
+        return Err(format!("{label} 必须是带主机名的 HTTPS URL"));
+    }
+    if is_forbidden_public_host(host) {
+        return Err(format!("{label} 不能指向回环或内网地址：{host}"));
     }
     Ok(())
 }

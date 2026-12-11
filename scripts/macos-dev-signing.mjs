@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -20,7 +21,8 @@ import { fileURLToPath } from "node:url";
 export const DEV_SIGNING_IDENTITY = "SayIt Development";
 export const DEV_BUNDLE_IDENTIFIER = "com.henjicc.sayit.dev";
 export const APP_BUNDLE_IDENTIFIER = "com.henjicc.sayit";
-const KEYCHAIN_PASSWORD = "sayit-dev";
+const LEGACY_KEYCHAIN_PASSWORD = "sayit-dev";
+const KEYCHAIN_PASSWORD_FILENAME = "keychain-password";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const defaultRepoRoot = resolve(scriptDir, "..");
@@ -62,6 +64,26 @@ function readCertificateFingerprint(keychain, identity) {
   return match[1].toLowerCase();
 }
 
+function loadOrCreateKeychainPassword(dir, keychainExists) {
+  const passwordFile = join(dir, KEYCHAIN_PASSWORD_FILENAME);
+  if (existsSync(passwordFile)) {
+    const stored = readFileSync(passwordFile, "utf8").trim();
+    if (stored) return stored;
+  }
+  if (keychainExists) {
+    // 兼容已存在的旧版开发钥匙串，避免迁移期破坏既有签名指纹与 TCC 授权。
+    return LEGACY_KEYCHAIN_PASSWORD;
+  }
+  const generated = randomBytes(24).toString("base64url");
+  writeFileSync(passwordFile, `${generated}\n`, { mode: 0o600 });
+  try {
+    chmodSync(passwordFile, 0o600);
+  } catch {
+    // 忽略非 POSIX 文件系统权限错误
+  }
+  return generated;
+}
+
 export function ensureDevSigningIdentity(options = {}) {
   if (process.platform !== "darwin") {
     throw new Error("本地开发签名仅支持 macOS");
@@ -70,13 +92,19 @@ export function ensureDevSigningIdentity(options = {}) {
   const dir = resolveSigningDir(options);
   const keychain = join(dir, "dev-signing.keychain-db");
   const identity = DEV_SIGNING_IDENTITY;
-  const password = KEYCHAIN_PASSWORD;
   let migrated = false;
   let created = false;
 
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // 忽略非 POSIX 文件系统权限错误
+  }
+  const legacy = legacyKeychainPath(repoRoot);
+  const hasExistingKeychain = existsSync(keychain) || existsSync(legacy);
+  const password = loadOrCreateKeychainPassword(dir, hasExistingKeychain);
   if (!existsSync(keychain)) {
-    const legacy = legacyKeychainPath(repoRoot);
     if (existsSync(legacy)) {
       copyFileSync(legacy, keychain);
       migrated = true;
@@ -88,6 +116,8 @@ export function ensureDevSigningIdentity(options = {}) {
         const keyPath = join(work, "key.pem");
         const certPath = join(work, "cert.pem");
         const p12Path = join(work, "identity.p12");
+        const passFilePath = join(work, "p12.pass");
+        writeFileSync(passFilePath, `${password}\n`, { mode: 0o600 });
         writeFileSync(
           configPath,
           [
@@ -135,7 +165,7 @@ export function ensureDevSigningIdentity(options = {}) {
             "-out",
             p12Path,
             "-passout",
-            `pass:${password}`,
+            `file:${passFilePath}`,
           ],
           "导出本地开发签名 PKCS#12",
         );

@@ -30,6 +30,18 @@ if (
 if (packageManifest.devDependencies?.esbuild !== '0.25.12') {
   throw new Error('SDK Runtime bundler 必须精确锁定 esbuild@0.25.12')
 }
+const esbuildLock = packageLock.packages?.['node_modules/esbuild']
+if (esbuildLock?.version !== '0.25.12') {
+  throw new Error('package-lock.json 中的 esbuild 版本与预期不一致')
+}
+const installedSdkPackage = readJson(
+  path.join(projectRoot, 'node_modules', '@henjicc', 'ai-sdk', 'package.json')
+)
+if (installedSdkPackage.version !== expectedSdkVersion) {
+  throw new Error(
+    `node_modules/@henjicc/ai-sdk 版本（${installedSdkPackage.version}）与锁定版本 ${expectedSdkVersion} 不一致`
+  )
+}
 
 const outputRoot = path.resolve(projectRoot, outputDirectory)
 fs.mkdirSync(outputRoot, { recursive: true })
@@ -39,8 +51,8 @@ const sdkBootstrap = transpileScripts(['sdk-bootstrap.ts'])[0]
   .replaceAll('__SAYIT_AI_SDK_VERSION__', sdkVersion)
 const bridgePath = path.join(outputRoot, 'sayit-sdk-runtime-bootstrap.js')
 const sdkBootstrapPath = path.join(outputRoot, 'sayit-ai-sdk-bootstrap.js')
-fs.writeFileSync(bridgePath, bridge)
-fs.writeFileSync(sdkBootstrapPath, sdkBootstrap)
+writeFileIfChanged(bridgePath, bridge)
+writeFileIfChanged(sdkBootstrapPath, sdkBootstrap)
 
 const capabilities = await bundleSdkEntry({
   entry: 'capability-entry.ts',
@@ -149,11 +161,18 @@ const manifest = {
   },
   llmHosts,
 }
-fs.writeFileSync(
+writeFileIfChanged(
   path.join(outputRoot, 'sayit-ai-sdk-manifest.json'),
   `${JSON.stringify(manifest, null, 2)}\n`
 )
 console.log(JSON.stringify(manifest))
+
+function writeFileIfChanged(filePath, content) {
+  if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8') === content) {
+    return
+  }
+  fs.writeFileSync(filePath, content)
+}
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -208,7 +227,7 @@ async function bundleSdkEntry({ entry, globalName, output, forbiddenInputs, plug
     throw new Error(`${entry} 引入越界模块：${forbidden.join(', ')}`)
   }
   const source = fs.readFileSync(outputPath, 'utf8')
-  if (/\b(?:require\s*\(|process\.|globalThis\.fetch|window\.|document\.)/.test(source)) {
+  if (/(?:\b(?:require\s*\(|process\.|globalThis\.fetch|window\.|document\.)|(?<![.\w$])fetch\s*\()/.test(source)) {
     throw new Error(`${entry} 产物包含 Node/WebView 或全局 fetch 依赖`)
   }
   return describeFile(outputPath, inputs.length)

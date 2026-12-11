@@ -706,9 +706,9 @@ fn run(action: AnswerAction) {
         }
         AnswerAction::OpenLink(url) => {
             use tauri_plugin_opener::OpenerExt;
-            // 只打开网页链接：回答来自大模型，其它协议可能启动本机程序。
-            if url.starts_with("https://") || url.starts_with("http://") {
-                if let Err(error) = app.opener().open_url(url, None::<&str>) {
+            // 只打开经严格校验的网页链接：回答来自大模型，其它协议或畸形 URL 可能触发本机程序。
+            if let Ok(validated) = crate::commands::common::validate_http_external_url(&url) {
+                if let Err(error) = app.opener().open_url(validated, None::<&str>) {
                     eprintln!("[native-answer] 打开链接失败：{error}");
                 }
             }

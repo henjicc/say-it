@@ -9,19 +9,27 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from validate_plugin import signing_payload, validate
+from validate_plugin import package_files, signing_payload, validate
 
 
 def load_or_create_key(path: Path) -> Ed25519PrivateKey:
     if path.exists():
-        return serialization.load_pem_private_key(path.read_bytes(), password=None)
+        loaded = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        if not isinstance(loaded, Ed25519PrivateKey):
+            raise SystemExit(f"私钥必须是 Ed25519 PEM 格式：{path}")
+        return loaded
     key = Ed25519PrivateKey.generate()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(key.private_bytes(
+    pem_bytes = key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
-    ))
+    )
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, pem_bytes)
+    finally:
+        os.close(fd)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -59,8 +67,11 @@ def main() -> int:
     data.pop("integrity", None)
     data.pop("signature", None)
     files = {}
-    for path in sorted(path for path in root.rglob("*") if path.is_file() and path.name != "manifest.json"):
-        files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for relative in sorted(package_files(root)):
+        path = root / relative
+        if path.is_symlink():
+            raise SystemExit(f"插件包不能包含符号链接：{relative}")
+        files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
     data["integrity"] = {"algorithm": "sha256", "files": files}
     key = load_or_create_key(private_key_path)
     public = key.public_key().public_bytes(

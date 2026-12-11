@@ -194,7 +194,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 /// 在目录可能尚未创建时，把 `candidate` 规整到规范化祖先路径，便于和 `base_canonical` 比较。
-fn resolve_canonical_prefix(candidate: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_canonical_prefix(candidate: &Path) -> Option<PathBuf> {
     let lexical = normalize_lexical(candidate);
     let mut suffix = Vec::new();
     let mut cursor = lexical.as_path();

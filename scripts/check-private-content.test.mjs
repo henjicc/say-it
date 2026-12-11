@@ -18,8 +18,18 @@ test("媒体只允许放在软件资源与测试素材目录", () => {
 test("任意用户主目录路径都被拦，占位与约定假名放行", () => {
   assert.notEqual(findTextIssues(String.raw`日志在 C:\Users\alice\AppData`, none).length, 0);
   assert.notEqual(findTextIssues("见 /Users/bob/Documents/a.md", none).length, 0);
+  assert.notEqual(findTextIssues("主目录为 /Users/bob", none).length, 0);
   assert.deepEqual(findTextIssues(String.raw`%USERPROFILE%\AppData 或 C:\Users\<用户名>\AppData`, none), []);
   assert.deepEqual(findTextIssues("/Users/example/a.txt", none), []);
+});
+
+test("拦截独立行及单行内联私钥 PEM，不误伤前缀判断代码", () => {
+  assert.notEqual(findTextIssues("-----BEGIN PRIVATE KEY-----", none).length, 0);
+  assert.notEqual(
+    findTextIssues('KEY="-----BEGIN PRIVATE KEY-----\\nMC4CAQAwBQYDK2VwBCIEIBtestkeypayload=="', none).length,
+    0,
+  );
+  assert.deepEqual(findTextIssues('if raw.starts_with(b"-----BEGIN PRIVATE KEY-----") {', none), []);
 });
 
 test("本机路径的各种写法都能认出，且不误伤同名前缀的目录", () => {

@@ -394,14 +394,21 @@ pub(crate) fn export_diagnostic_bundle(
     {
         return Err("诊断包仅支持保存为 .zip 文件".into());
     }
-    if let Ok(root) = crate::application::data_root::data_root(&app) {
-        let canonical_root = root.canonicalize().unwrap_or(root);
-        let parent_canonical = destination
-            .parent()
-            .and_then(|p| p.canonicalize().ok())
-            .unwrap_or_else(|| destination.clone());
-        if parent_canonical.starts_with(&canonical_root) {
-            return Err("诊断包不能导出到应用内部数据目录".into());
+    let dest_canonical = crate::application::data_root::resolve_canonical_prefix(&destination)
+        .unwrap_or_else(|| destination.clone());
+    for restricted in [
+        crate::application::data_root::data_root(&app).ok(),
+        app.path().app_local_data_dir().ok(),
+        app.path().app_log_dir().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let canonical_restricted =
+            crate::application::data_root::resolve_canonical_prefix(&restricted)
+                .unwrap_or(restricted);
+        if dest_canonical.starts_with(&canonical_restricted) {
+            return Err("诊断包不能导出到应用内部数据或日志目录".into());
         }
     }
     let file = File::create(&destination).map_err(|error| format!("创建诊断包失败：{error}"))?;

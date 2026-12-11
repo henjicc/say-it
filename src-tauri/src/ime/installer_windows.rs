@@ -280,6 +280,15 @@ where
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .read_timeout(DOWNLOAD_READ_TIMEOUT)
         .timeout(DOWNLOAD_TOTAL_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("输入法外壳下载重定向次数过多")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("输入法外壳下载禁止重定向到非 HTTPS 地址")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|e| format!("创建下载客户端失败：{e}"))?;
 
@@ -737,25 +746,31 @@ fn execute_elevated_unregister() -> Result<(), String> {
     reject_reparse_point(&dst_x64)?;
     reject_reparse_point(&dst_x86)?;
 
-    // 仅在目录锁权且 DLL 通过内置清单 SHA256 校验后才以管理员身份调用 regsvr32 /u，
-    // 防止普通用户预建 ProgramData\SayItIME 植入恶意 DLL 借提权卸载触发本地提权（LPE）。
+    // 仅在目录与目标 DLL 本身均完成受保护 DACL 锁权、确认非重解析点且通过内置清单 SHA256 校验后，
+    // 才以管理员身份调用 regsvr32 /u，防止普通用户预建 ProgramData\SayItIME 并保留子文件写 ACE 触发 TOCTOU LPE。
     let manifest = load_windows_ime_manifest().ok();
     if target_dir.is_dir() {
-        let _ = apply_appcontainer_readable_acl(&target_dir);
+        apply_appcontainer_readable_acl(&target_dir)?;
     }
-    if dst_x64.is_file()
-        && manifest
+    if dst_x64.is_file() {
+        apply_appcontainer_readable_acl(&dst_x64)?;
+        reject_reparse_point(&dst_x64)?;
+        if manifest
             .as_ref()
             .is_some_and(|m| verify_single_dll_hash(m, DLL_X64_FILENAME, &dst_x64))
-    {
-        let _ = run_regsvr32(&dst_x64, false, true);
+        {
+            let _ = run_regsvr32(&dst_x64, false, true);
+        }
     }
-    if dst_x86.is_file()
-        && manifest
+    if dst_x86.is_file() {
+        apply_appcontainer_readable_acl(&dst_x86)?;
+        reject_reparse_point(&dst_x86)?;
+        if manifest
             .as_ref()
             .is_some_and(|m| verify_single_dll_hash(m, DLL_X86_FILENAME, &dst_x86))
-    {
-        let _ = run_regsvr32(&dst_x86, true, true);
+        {
+            let _ = run_regsvr32(&dst_x86, true, true);
+        }
     }
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);

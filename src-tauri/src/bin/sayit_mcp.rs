@@ -530,90 +530,12 @@ fn parse_data_dir_arg() -> Option<PathBuf> {
     None
 }
 
-/// 外发给外部 AI 客户端前的基础敏感信息脱敏（API Key / Bearer / PEM 私钥）。
+#[path = "../active_app_context/redact.rs"]
+mod shared_redact;
+
+/// 外发给外部 AI 客户端前的统一敏感信息脱敏（与主程序 `active_app_context/redact.rs` 共用实现）。
 fn redact_mcp_text(text: &str) -> String {
-    const PREFIXES: &[(&str, usize)] = &[
-        ("sk-proj-", 16),
-        ("sk-ant-", 16),
-        ("sk-", 16),
-        ("github_pat_", 20),
-        ("ghp_", 20),
-        ("gho_", 20),
-        ("ghu_", 20),
-        ("ghs_", 20),
-        ("ghr_", 20),
-        ("AIza", 20),
-        ("AKIA", 16),
-        ("ASIA", 16),
-        ("LTAI", 16),
-    ];
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    let mut plain = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii() {
-            let ch = text[i..].chars().next().unwrap();
-            i += ch.len_utf8();
-            continue;
-        }
-        let mut matched: Option<(usize, &str)> = None;
-        if bytes[i..].starts_with(b"-----BEGIN ") && text[i..].contains("PRIVATE KEY-----") {
-            let end = text[i..]
-                .find("-----END ")
-                .and_then(|pos| {
-                    text[i + pos + 9..]
-                        .find("-----")
-                        .map(|tail| i + pos + 9 + tail + 5)
-                })
-                .unwrap_or(bytes.len());
-            matched = Some((end, "[已脱敏私钥]"));
-        } else if (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && i + 7 <= bytes.len()
-            && bytes[i..i + 6].eq_ignore_ascii_case(b"Bearer")
-            && matches!(bytes[i + 6], b' ' | b'\t')
-        {
-            let mut j = i + 6;
-            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                j += 1;
-            }
-            let start = j;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric()
-                    || matches!(bytes[j], b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
-            {
-                j += 1;
-            }
-            if j - start >= 20 {
-                matched = Some((j, "Bearer [已脱敏密钥]"));
-            }
-        } else if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
-            for &(prefix, min_tail) in PREFIXES {
-                if bytes[i..].starts_with(prefix.as_bytes()) {
-                    let mut j = i + prefix.len();
-                    while j < bytes.len()
-                        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
-                    {
-                        j += 1;
-                    }
-                    if j - (i + prefix.len()) >= min_tail {
-                        matched = Some((j, "[已脱敏密钥]"));
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some((end, replacement)) = matched {
-            out.push_str(&text[plain..i]);
-            out.push_str(replacement);
-            i = end;
-            plain = end;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&text[plain..]);
-    out
+    shared_redact::redact_sensitive_text(text)
 }
 
 fn main() {

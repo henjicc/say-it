@@ -48,8 +48,12 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_LEGACY_MEDIA_READ_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_MEDIA_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WS_BINARY_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_EVENTS: usize = 1024;
 
 /// 把事件压进「没有消费者」的回退队列：满了丢最旧的，绝不因此让请求失败。
@@ -119,8 +123,40 @@ fn trace_origin(payload: &Value) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-/// 插件的 HTTP 请求共用一个连接池。客户端不跟随重定向：每一跳都由 `prepare_fetch_redirect`
-/// 按插件权限校验。
+/// 仅允许解析到公网 IP 的 DNS 解析器：在 TCP 建连前直接拦截回环、私网、链路本地与 CGNAT 地址，
+/// 并将已校验的 SocketAddr 交给 reqwest 建连，防止域名解析绕过 allowedHosts 与 DNS Rebinding。
+struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("无法解析主机：{host}"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if addrs
+                .iter()
+                .any(|addr| super::plugin::is_forbidden_public_ip_addr(addr.ip()))
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("禁止访问解析到回环或内网地址的主机：{host}"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// 插件的 HTTP 请求共用连接池（走系统代理时使用）。客户端不跟随重定向：每一跳都由
+/// `prepare_fetch_redirect` 按插件权限校验。
 static HTTP_CLIENT: SharedHttpClient<reqwest::Client> = SharedHttpClient::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -128,11 +164,82 @@ static HTTP_CLIENT: SharedHttpClient<reqwest::Client> = SharedHttpClient::new(||
         .expect("插件 HTTP 客户端初始化失败")
 });
 
+/// 直连公网请求专用连接池：禁用代理并启用 `PublicOnlyDnsResolver`，防止 DNS 解析至内网/回环与 DNS Rebinding。
+static PUBLIC_DIRECT_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("插件公网直连 HTTP 客户端初始化失败")
+});
+
+/// `localNetwork` 回环请求专用连接池：强制直连本机，不绕经系统代理。
+static LOCAL_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("插件本机回环 HTTP 客户端初始化失败")
+});
+
+pub(super) fn is_local_permitted_url(spec: &PluginRuntimeSpec, url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    LOOPBACK_HOSTS.contains(&host.as_str())
+        && spec.permissions.iter().any(|value| value == "localNetwork")
+}
+
+fn system_proxy_intercepts(url: &Url) -> bool {
+    let Ok(uri) = url.as_str().parse::<axum::http::Uri>() else {
+        return false;
+    };
+    hyper_util::client::proxy::matcher::Matcher::from_system()
+        .intercept(&uri)
+        .is_some()
+}
+
+pub(super) fn plugin_http_client(spec: &PluginRuntimeSpec, url: &Url) -> (reqwest::Client, bool) {
+    if is_local_permitted_url(spec, url) {
+        return (LOCAL_HTTP_CLIENT.clone(), false);
+    }
+    if system_proxy_intercepts(url) {
+        (HTTP_CLIENT.get(), true)
+    } else {
+        (PUBLIC_DIRECT_HTTP_CLIENT.clone(), false)
+    }
+}
+
+/// 走系统代理时的补充 SSRF 校验：若本地 DNS 能将该域名解析到回环或内网地址，立即拒绝。
+pub(super) async fn reject_forbidden_proxied_dns(url: &Url) -> Result<(), String> {
+    let Some(host) = url.host_str() else {
+        return Err("网络地址缺少主机名".into());
+    };
+    if super::plugin::is_forbidden_public_host(host) {
+        return Err(format!("禁止访问回环或内网主机：{host}"));
+    }
+    let lookup_host_str = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(443);
+    if let Ok(addrs) = tokio::net::lookup_host((lookup_host_str, port)).await {
+        for addr in addrs {
+            if super::plugin::is_forbidden_public_ip_addr(addr.ip()) {
+                return Err(format!("禁止访问解析到回环或内网地址的主机：{host}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 提前和 `url` 所在的服务器建好连接放进共享连接池，之后同域名的插件请求直接复用。
 /// 不做插件网络权限校验，只能传宿主自己写定的地址，不能传插件给的地址。
 pub(crate) async fn prewarm_connection(url: &str) -> Result<(), String> {
-    HTTP_CLIENT
-        .get()
+    let client = match Url::parse(url) {
+        Ok(parsed) if !system_proxy_intercepts(&parsed) => PUBLIC_DIRECT_HTTP_CLIENT.clone(),
+        _ => HTTP_CLIENT.get(),
+    };
+    client
         .head(url)
         .send()
         .await
@@ -951,8 +1058,11 @@ impl HostState {
         let cancelled = self.cancelled.clone();
         let deadline = self.deadline.clone();
         wait_for_host_io(async move {
-            let client = HTTP_CLIENT.get();
             for _ in 0..=5 {
+                let (client, proxied) = plugin_http_client(&spec, &url);
+                if proxied {
+                    reject_forbidden_proxied_dns(&url).await?;
+                }
                 let mut request = client.request(method.clone(), url.clone());
                 for (name, value) in &headers {
                     if let Some(value) = value.as_str() {
@@ -995,7 +1105,7 @@ impl HostState {
 
     fn media_read(&self, payload: Value) -> Result<Value, String> {
         let (path, size, mime_type, filename) =
-            self.media_description(&payload, MAX_MEDIA_BYTES)?;
+            self.media_description(&payload, MAX_LEGACY_MEDIA_READ_BYTES)?;
         let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
         debug_assert_eq!(bytes.len() as u64, size);
         Ok(json!({"bytes": bytes, "mimeType": mime_type, "filename": filename}))
@@ -1280,6 +1390,7 @@ impl HostState {
                 .collect::<Result<Vec<_>, _>>()?,
             Some(_) => return Err("WebSocket protocols 必须是字符串或字符串数组".into()),
         };
+        let local_permitted = is_local_permitted_url(&self.spec, &url);
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, mut rx) = mpsc::channel(MAX_WS_SEND_QUEUE);
         let events = self.ws_events_tx.clone();
@@ -1287,6 +1398,9 @@ impl HostState {
         let cancelled = self.cancelled.clone();
         let deadline = self.deadline.clone();
         tauri::async_runtime::spawn(async move {
+            let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+                .max_frame_size(Some(MAX_WS_FRAME_BYTES));
             let connection = (|| {
                 let mut request = url
                     .as_str()
@@ -1316,48 +1430,107 @@ impl HostState {
                 }
                 Ok::<_, String>(request)
             })();
-            match connection {
-                Ok(request) => match tokio::select! {
-                    result = tokio_tungstenite::connect_async(request) => result.map_err(|error| error.to_string()),
-                    _ = wait_for_stop(cancelled.clone(), deadline.clone()) => Err(stop_reason(&cancelled, &deadline)),
-                } {
-                    Ok((stream, _)) => {
-                        let (mut writer, mut reader) = stream.split();
-                        let _ =
-                            events.send(json!({"type":"websocketOpen","connectionId":event_id}));
-                        loop {
-                            tokio::select! {
-                                command = rx.recv() => match command {
-                                    Some(WsCommand::Send(message)) => { if writer.send(message).await.is_err() { break; } }
-                                    Some(WsCommand::Close { code, reason }) => {
-                                        let frame = code.map(|code| tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                                            code: code.into(),
-                                            reason: reason.into(),
-                                        });
-                                        let _ = writer.send(Message::Close(frame)).await;
-                                        break;
-                                    }
-                                    None => { let _ = writer.close().await; break; }
-                                },
-                                incoming = reader.next() => match incoming {
-                                    Some(Ok(Message::Text(text))) => { let _ = events.send(json!({"type":"websocketMessage","connectionId":event_id,"text":text.as_str()})); }
-                                    Some(Ok(Message::Binary(bytes))) => { let _ = events.send(json!({"type":"websocketMessage","connectionId":event_id,"bytes":bytes.to_vec()})); }
-                                    Some(Ok(Message::Close(_))) | None => break,
-                                    Some(Ok(_)) => {}
-                                    Some(Err(error)) => { let _ = events.send(json!({"type":"websocketError","connectionId":event_id,"message":error.to_string()})); break; }
-                                },
-                            _ = wait_for_stop(cancelled.clone(), deadline.clone()) => break,
+            let connect_ws = async move {
+                let request = connection?;
+                if local_permitted {
+                    tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false)
+                        .await
+                        .map_err(|error| error.to_string())
+                } else {
+                    let host = url.host_str().ok_or("WebSocket 地址缺少主机名")?;
+                    let lookup_host_str = host.trim_start_matches('[').trim_end_matches(']');
+                    let port = url.port_or_known_default().unwrap_or(443);
+                    let addrs: Vec<std::net::SocketAddr> =
+                        tokio::net::lookup_host((lookup_host_str, port))
+                            .await
+                            .map_err(|error| format!("解析 WebSocket 主机失败：{error}"))?
+                            .collect();
+                    if addrs.is_empty() {
+                        return Err(format!("无法解析 WebSocket 主机：{host}"));
+                    }
+                    if addrs
+                        .iter()
+                        .any(|addr| super::plugin::is_forbidden_public_ip_addr(addr.ip()))
+                    {
+                        return Err(format!("禁止插件连接解析到回环或内网地址的 WebSocket 主机：{host}"));
+                    }
+                    let mut tcp_stream = None;
+                    let mut last_error = None;
+                    for addr in addrs {
+                        match tokio::net::TcpStream::connect(addr).await {
+                            Ok(stream) => {
+                                tcp_stream = Some(stream);
+                                break;
                             }
+                            Err(err) => last_error = Some(err),
                         }
                     }
-                    Err(error) => {
-                        let _ = events.send(json!({"type":"websocketError","connectionId":event_id,"message":error.to_string()}));
+                    let tcp_stream = tcp_stream.ok_or_else(|| {
+                        format!(
+                            "连接 WebSocket 主机失败：{}",
+                            last_error
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "无可用地址".into())
+                        )
+                    })?;
+                    tokio_tungstenite::client_async_tls_with_config(
+                        request,
+                        tcp_stream,
+                        Some(ws_config),
+                        None,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                }
+            };
+            match tokio::select! {
+                result = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_ws) => {
+                    match result {
+                        Ok(inner) => inner,
+                        Err(_) => Err("WebSocket 连接握手超时".into()),
                     }
-                },
+                }
+                _ = wait_for_stop(cancelled.clone(), deadline.clone()) => Err(stop_reason(&cancelled, &deadline)),
+            } {
+                Ok((stream, _)) => {
+                    let (mut writer, mut reader) = stream.split();
+                    let _ =
+                        events.send(json!({"type":"websocketOpen","connectionId":event_id}));
+                    loop {
+                        tokio::select! {
+                            command = rx.recv() => match command {
+                                Some(WsCommand::Send(message)) => { if writer.send(message).await.is_err() { break; } }
+                                Some(WsCommand::Close { code, reason }) => {
+                                    let frame = code.map(|code| tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                        code: code.into(),
+                                        reason: reason.into(),
+                                    });
+                                    let _ = writer.send(Message::Close(frame)).await;
+                                    break;
+                                }
+                                None => { let _ = writer.close().await; break; }
+                            },
+                            incoming = reader.next() => match incoming {
+                                Some(Ok(Message::Text(text))) => {
+                                    let _ = events.send(json!({"type":"websocketMessage","connectionId":event_id,"text":text.as_str()}));
+                                }
+                                Some(Ok(Message::Binary(bytes))) => {
+                                    if bytes.len() > MAX_WS_BINARY_MESSAGE_BYTES {
+                                        let _ = events.send(json!({"type":"websocketError","connectionId":event_id,"message":"WebSocket 二进制消息超过大小上限"}));
+                                        break;
+                                    }
+                                    let _ = events.send(json!({"type":"websocketMessage","connectionId":event_id,"bytes":bytes.to_vec()}));
+                                }
+                                Some(Ok(Message::Close(_))) | None => break,
+                                Some(Ok(_)) => {}
+                                Some(Err(error)) => { let _ = events.send(json!({"type":"websocketError","connectionId":event_id,"message":error.to_string()})); break; }
+                            },
+                            _ = wait_for_stop(cancelled.clone(), deadline.clone()) => break,
+                        }
+                    }
+                }
                 Err(error) => {
-                    let _ = events.send(
-                        json!({"type":"websocketError","connectionId":event_id,"message":error}),
-                    );
+                    let _ = events.send(json!({"type":"websocketError","connectionId":event_id,"message":error}));
                 }
             }
             let _ = events.send(json!({"type":"websocketClose","connectionId":event_id}));
@@ -1373,9 +1546,16 @@ impl HostState {
             .ok_or("缺少 connectionId")?;
         let tx = self.ws_connections.get(id).ok_or("WebSocket 连接不存在")?;
         let message = if let Some(text) = payload.get("text").and_then(Value::as_str) {
+            if text.len() > MAX_WS_MESSAGE_BYTES {
+                return Err("WebSocket 文本消息超过大小上限".into());
+            }
             Message::Text(text.to_string().into())
         } else {
-            Message::Binary(value_bytes(payload.get("bytes").ok_or("缺少 text 或 bytes")?)?.into())
+            let bytes = value_bytes(payload.get("bytes").ok_or("缺少 text 或 bytes")?)?;
+            if bytes.len() > MAX_WS_BINARY_MESSAGE_BYTES {
+                return Err("WebSocket 二进制消息超过大小上限".into());
+            }
+            Message::Binary(bytes.into())
         };
         tx.try_send(WsCommand::Send(message))
             .map_err(|err| match err {
@@ -2286,7 +2466,8 @@ fn parse_allowed_url(spec: &PluginRuntimeSpec, raw: &str, schemes: &[&str]) -> R
     }
     if local_permitted {
         if let Some(port) = url.port_or_known_default() {
-            if RESERVED_LOCAL_PORTS.contains(&port) {
+            if RESERVED_LOCAL_PORTS.contains(&port) || crate::obs_overlay::is_obs_overlay_port(port)
+            {
                 return Err(format!("不允许插件访问应用保留端口：{port}"));
             }
         }

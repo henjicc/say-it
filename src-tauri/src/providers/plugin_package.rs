@@ -484,7 +484,8 @@ pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<Packag
     let extracted = plugin_staging_dir(app)?.join(format!(".preview-{}", Uuid::new_v4()));
     let archive_stamp = archive_stamp(&source)?;
     let result = (|| {
-        let skipped_large_files = extract_archive(&source, &extracted, None, true)?;
+        let skipped_large_files =
+            extract_archive_capped(&source, &extracted, None, MAX_PREVIEW_UNCOMPRESSED_BYTES, true)?;
         let declaration = read_package_declaration(&extracted)?;
         let trusted = load_trusted_keys(app)?;
         // 预览只为了告诉用户「这是什么、谁签的」。带权重的模型包不为此解出几个 GB 再逐个算哈希：
@@ -580,6 +581,8 @@ fn validate_declared_package_kind(
 
 /// 预览时超过这个大小的条目不解出来（模型权重）；清单、声明和插件脚本都远小于它。
 const PREVIEW_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+/// 预览阶段（用户尚未确认安装）限制解包写入总大小，防止恶意包在预览时写入数百 MB~2 GB 临时文件。
+const MAX_PREVIEW_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 返回是否有条目因 `skip_large_files` 被跳过。
 fn extract_archive(
@@ -618,7 +621,10 @@ fn extract_archive_capped(
             .checked_add(entry.size())
             .ok_or_else(|| "插件包解压大小溢出".to_string())
     })?;
-    if declared_size > max_uncompressed_bytes {
+    if !skip_large_files && declared_size > max_uncompressed_bytes {
+        return Err("说吧包解压后超过 4 GB 上限".into());
+    }
+    if skip_large_files && declared_size > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
         return Err("说吧包解压后超过 4 GB 上限".into());
     }
     std::fs::create_dir_all(destination).map_err(|error| error.to_string())?;
@@ -680,7 +686,14 @@ fn extract_archive_capped(
                 return Err(format!("插件包条目 {key} 的实际大小与清单声明不符"));
             }
             if extracted_bytes > max_uncompressed_bytes {
-                return Err("说吧包解压后超过 4 GB 上限".into());
+                return Err(if max_uncompressed_bytes == MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+                    "说吧包解压后超过 4 GB 上限".into()
+                } else {
+                    format!(
+                        "说吧包解压后超过 {} MB 预览上限",
+                        max_uncompressed_bytes / (1024 * 1024)
+                    )
+                });
             }
             output
                 .write_all(&buffer[..count])
@@ -765,11 +778,11 @@ pub fn installed_trust(
         return Ok("integrity-only".into());
     };
     verify_signature(manifest, signature)?;
-    Ok(match trusted.get(&signature.key_id) {
-        Some(public_key) if public_key == &signature.public_key => "trusted",
-        _ => "signed-untrusted",
+    match trusted.get(&signature.key_id) {
+        Some(public_key) if public_key == &signature.public_key => Ok("trusted".into()),
+        Some(_) => Err(format!("签名密钥 {} 与本机已信任公钥不一致", signature.key_id)),
+        None => Ok("signed-untrusted".into()),
     }
-    .into())
 }
 
 pub fn verify_installed_model_pack(

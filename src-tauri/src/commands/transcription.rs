@@ -46,17 +46,37 @@ fn has_allowed_extension(path: &Path, allowed: &[&str]) -> bool {
         .is_some_and(|ext| allowed.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)))
 }
 
+fn canonicalize_path_for_prefix_check(path: &Path) -> PathBuf {
+    crate::application::data_root::resolve_canonical_prefix(path).unwrap_or_else(|| {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    })
+}
+
 fn is_restricted_app_data_path(app: &tauri::AppHandle, path: &Path) -> bool {
+    let candidate = canonicalize_path_for_prefix_check(path);
+
+    // 默认应用私有目录（包含不随自定义目录迁移的 credentials/vault.json、master.key、data-root.json）与日志目录一律禁止读写。
+    for private_dir in [app.path().app_local_data_dir().ok(), app.path().app_log_dir().ok()]
+        .into_iter()
+        .flatten()
+    {
+        let canonical_private = canonicalize_path_for_prefix_check(&private_dir);
+        if candidate.starts_with(&canonical_private) {
+            // 若当前生效数据根仍在默认目录内，则仅放行 meetings/ 与 audio-lab/。
+            let is_active_root = crate::application::data_root::data_root(app)
+                .ok()
+                .map(|r| canonicalize_path_for_prefix_check(&r))
+                .is_some_and(|active| active == canonical_private);
+            if !is_active_root {
+                return true;
+            }
+        }
+    }
+
     let Ok(root) = crate::application::data_root::data_root(app) else {
         return false;
     };
-    let canonical_root = root.canonicalize().unwrap_or(root);
-    let candidate = path.canonicalize().unwrap_or_else(|_| {
-        path.parent()
-            .and_then(|p| p.canonicalize().ok())
-            .map(|p| p.join(path.file_name().unwrap_or_default()))
-            .unwrap_or_else(|| path.to_path_buf())
-    });
+    let canonical_root = canonicalize_path_for_prefix_check(&root);
     if !candidate.starts_with(&canonical_root) {
         return false;
     }
