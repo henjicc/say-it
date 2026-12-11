@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 /* ============================================================================
- * 「说吧！」官网 — 方案 B：瑞士精工满屏 1px 结构网格 + 固定骨架层叠丝滑转场
+ * 「说吧！」官网 — 聚光焦点单屏布局 + 固定 6 幕章节底栏 + 错峰丝滑转场
  * 默认冷白亮色调（#F8F9FB），可选纯中性深灰暗色调（#0C0C0D），
- * 零渐变、零发光、同心圆角、100% 满高空间利用。
+ * 零渐变、零发光、同心圆角、紧致近距视线体验。
  * ============================================================================ */
 
 :root,
@@ -126,123 +126,77 @@ body,
 
 .si-btn:focus-visible,
 .si-ghost:focus-visible,
-.step-dot-btn:focus-visible {
+.chapter-tab:focus-visible {
   outline: 2px solid var(--si-accent-text);
   outline-offset: 2px;
 }
 
 /* ============================================================================
- * 固定瑞士网格内部「零重建丝滑层叠转场」
- * 外框 1px 网格纹丝不动，内部文字层与右侧视觉层错峰 65ms 丝滑纵深交替
+ * 聚光焦点单屏电影转场（顶栏 + 6 幕章节底栏纹丝不动，内部图文错峰 55ms 丝滑交替）
  * ============================================================================ */
-.slot-layer {
+.scene-layer {
   position: absolute;
   inset: 0;
   opacity: 0;
   pointer-events: none;
-  transform: translate3d(0, 22px, 0) scale(0.988);
-  transition:
-    opacity 460ms var(--ease-out),
-    transform 580ms var(--ease-out);
-  will-change: transform, opacity;
+  transition: opacity 320ms var(--ease-out);
 }
-.slot-layer.is-above {
-  opacity: 0;
-  transform: translate3d(0, -20px, 0) scale(0.982);
-  transition:
-    opacity 280ms var(--ease-out),
-    transform 360ms var(--ease-out);
-}
-.slot-layer.is-below {
-  opacity: 0;
-  transform: translate3d(0, 22px, 0) scale(1.012);
-  transition:
-    opacity 280ms var(--ease-out),
-    transform 360ms var(--ease-out);
-}
-.slot-layer.is-active {
+.scene-layer.is-active {
   opacity: 1;
   pointer-events: auto;
-  transform: translate3d(0, 0, 0) scale(1);
+  transition: opacity 420ms var(--ease-out);
 }
 
-/* 右侧视觉层比左侧标题晚 55ms 切入，形成电影镜头般的丝滑错峰节奏 */
-.slot-layer.slot-visual.is-active {
-  transition:
-    opacity 500ms var(--ease-out) 55ms,
-    transform 620ms var(--ease-out) 55ms;
-}
-.slot-layer.slot-visual.is-above,
-.slot-layer.slot-visual.is-below {
-  transition:
-    opacity 280ms var(--ease-out) 0ms,
-    transform 380ms var(--ease-out) 0ms;
+.scene-layer .scene-copy,
+.scene-layer .scene-visual {
+  will-change: transform, opacity;
 }
 
-/* 左底 3 行规格条轻快跟进（延迟 80ms） */
-.slot-layer.slot-specs.is-active {
-  transition:
-    opacity 420ms var(--ease-out) 80ms,
-    transform 520ms var(--ease-out) 80ms;
-}
-.slot-layer.slot-specs.is-above,
-.slot-layer.slot-specs.is-below {
-  transition:
-    opacity 240ms var(--ease-out) 0ms,
-    transform 320ms var(--ease-out) 0ms;
-}
-
-/* 右顶状态条轻柔纵移淡入淡出 */
-.stage-status-layer {
-  position: absolute;
-  inset: 0;
+.scene-layer.is-above .scene-copy {
   opacity: 0;
-  pointer-events: none;
-  transition:
-    opacity 320ms var(--ease-out),
-    transform 380ms var(--ease-out);
+  transform: translate3d(0, -24px, 0) scale(0.985);
+  transition: opacity 260ms var(--ease-out), transform 360ms var(--ease-out);
 }
-.stage-status-layer.is-above { transform: translate3d(0, -10px, 0); }
-.stage-status-layer.is-below { transform: translate3d(0, 10px, 0); }
-.stage-status-layer.is-active {
+.scene-layer.is-below .scene-copy {
+  opacity: 0;
+  transform: translate3d(0, 26px, 0) scale(1.01);
+  transition: opacity 260ms var(--ease-out), transform 360ms var(--ease-out);
+}
+.scene-layer.is-active .scene-copy {
   opacity: 1;
-  transform: translate3d(0, 0, 0);
+  transform: translate3d(0, 0, 0) scale(1);
+  transition: opacity 480ms var(--ease-out) 30ms, transform 600ms var(--ease-out) 30ms;
 }
 
-.spec-link:hover {
-  background: var(--si-stage);
-  color: var(--si-fg) !important;
+.scene-layer.is-above .scene-visual {
+  opacity: 0;
+  transform: translate3d(0, -18px, 0) scale(0.975);
+  transition: opacity 260ms var(--ease-out), transform 360ms var(--ease-out);
+}
+.scene-layer.is-below .scene-visual {
+  opacity: 0;
+  transform: translate3d(0, 32px, 0) scale(0.985);
+  transition: opacity 260ms var(--ease-out), transform 360ms var(--ease-out);
+}
+.scene-layer.is-active .scene-visual {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition: opacity 520ms var(--ease-out) 85ms, transform 660ms var(--ease-out) 85ms;
 }
 
 /* 非激活幕暂停循环动画，保持 120fps 丝滑无负担 */
-.slot-layer:not(.is-active) * {
+.scene-layer:not(.is-active) * {
   animation-play-state: paused !important;
 }
 
-/* 顶部 2px 进度线 */
-.top-progress-fill {
-  transition: width 540ms var(--ease-out);
+/* 底部 6 幕章节指示条丝滑跟滑 */
+.chapter-indicator {
+  transition: transform 480ms var(--ease-out);
+  will-change: transform;
 }
-
-/* 顶栏 6 格圆点导航 */
-.step-dot-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 6px 3px;
-  background: transparent;
-  border: 0;
-  cursor: pointer;
+.chapter-tab:hover {
+  color: var(--si-fg) !important;
 }
-.step-dot {
-  height: 5px;
-  width: 5px;
-  border-radius: 9999px;
-  background: var(--si-fg-faint);
-  transition: width 280ms var(--ease-out), background-color 220ms var(--ease-out);
-}
-.step-dot-btn:hover .step-dot { background: var(--si-fg-subtle); }
-.step-dot-btn[aria-current="true"] .step-dot { width: 22px; background: var(--si-accent); }
 
 /* ============ 通用微动效原语 ============ */
 @keyframes caretBlink { 50% { opacity: 0; } }
@@ -374,8 +328,8 @@ body,
  * ============================================================================ */
 .chassis-top { transform: translateY(-10px); transition: transform 640ms var(--ease-out) 140ms; }
 .chassis-bot { transform: translateY(10px); transition: transform 640ms var(--ease-out) 140ms; }
-.slot-layer.is-active .chassis-top,
-.slot-layer.is-active .chassis-bot { transform: translateY(0); }
+.scene-layer.is-active .chassis-top,
+.scene-layer.is-active .chassis-bot { transform: translateY(0); }
 
 @keyframes ledPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .led-ok { animation: ledPulse 2.2s ease-in-out infinite; }
@@ -393,7 +347,7 @@ body,
   transform: scaleX(0);
   transition: transform 760ms var(--ease-out) 220ms;
 }
-.slot-layer.is-active .speed-fill { transform: scaleX(1); }
+.scene-layer.is-active .speed-fill { transform: scaleX(1); }
 
 /* ============================================================================
  * 第 3 幕：晃鼠唤球（5.5s）+ 选区改写 & 看屏问答（6.5s）
@@ -489,7 +443,7 @@ body,
 .ime-tab-key { animation: tabFlash 4.8s ease-out infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .slot-layer, .slot-layer.slot-visual, .slot-layer.slot-specs, .stage-status-layer, .speed-fill, .top-progress-fill {
+  .scene-layer, .scene-layer .scene-copy, .scene-layer .scene-visual, .speed-fill, .chapter-indicator {
     transition-duration: 120ms !important;
     transform: none !important;
   }
