@@ -40,7 +40,9 @@ export interface SiteMessages {
   };
   modelsDemo: {
     asrTitle: string;
+    asrSub: string;
     polishTitle: string;
+    polishSub: string;
     asrModels: readonly { name: string; tag: string }[];
     polishTiers: readonly {
       name: string;
@@ -102,7 +104,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "本地识别，独家微调润色",
-        subtitle: "内置多款离线语音模型与自研 SayIt-Polish 润色模型，完全断网可用",
+        subtitle: "内置多款离线语音模型与专属微调的 SayIt-Polish 润色模型，完全断网可用",
       },
       {
         title: "同样支持主流在线模型",
@@ -146,7 +148,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     },
     modelsDemo: {
       asrTitle: "本地语音识别",
+      asrSub: "多款离线模型按需选用",
       polishTitle: "独家微调润色",
+      polishSub: "基于通义千问 Qwen 微调",
       asrModels: [
         { name: "Cohere 2", tag: "词级时间轴" },
         { name: "Qwen3-ASR", tag: "中英高精度" },
@@ -230,7 +234,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "Local ASR & Custom Polish",
-        subtitle: "Offline speech models paired with our fine-tuned SayIt-Polish family",
+        subtitle: "Offline speech models paired with SayIt-Polish fine-tuned on Qwen",
       },
       {
         title: "Works with Cloud Models Too",
@@ -274,7 +278,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     },
     modelsDemo: {
       asrTitle: "Local Speech Models",
+      asrSub: "Multiple offline engines",
       polishTitle: "Fine-Tuned Polish",
+      polishSub: "Fine-tuned on Qwen",
       asrModels: [
         { name: "Cohere 2", tag: "Word Timestamps" },
         { name: "Qwen3-ASR", tag: "High Accuracy" },

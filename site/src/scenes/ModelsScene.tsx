@@ -20,12 +20,12 @@ export function ModelsScene({
   }, [active, demo.asrModels.length]);
 
   return (
-    <div className="grid w-full max-w-[680px] grid-cols-1 items-center gap-6 sm:grid-cols-[1fr_auto_1fr]">
+    <div className="grid w-full max-w-[700px] grid-cols-1 items-stretch gap-5 sm:grid-cols-[1fr_auto_1fr]">
       {/* 左：本地语音识别模型 */}
-      <div className="flex flex-col gap-2.5">
-        <div className="flex items-center gap-2.5 pb-1">
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center gap-3">
           <svg
-            className="h-8 w-8 flex-none overflow-visible"
+            className="h-9 w-9 flex-none overflow-visible"
             viewBox="0 0 64 64"
             fill="none"
             aria-hidden="true"
@@ -36,18 +36,23 @@ export function ModelsScene({
               <circle className="led-ok" cx="48" cy="32" r="4.5" fill="var(--si-ok)" />
             </g>
           </svg>
-          <span className="text-sm font-semibold" style={{ color: "var(--si-fg)" }}>
-            {demo.asrTitle}
-          </span>
+          <div className="min-w-0 text-left">
+            <div className="text-sm font-semibold leading-tight" style={{ color: "var(--si-fg)" }}>
+              {demo.asrTitle}
+            </div>
+            <div className="mt-0.5 text-xs" style={{ color: "var(--si-fg-faint)" }}>
+              {demo.asrSub}
+            </div>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid flex-1 grid-cols-2 gap-2.5">
           {demo.asrModels.map((model, idx) => {
             const isLit = idx === activeAsr;
             return (
               <div
                 key={model.name}
-                className="rounded-[9px] border px-3.5 py-3 transition-all duration-200"
+                className="flex flex-col justify-center rounded-[10px] border px-3.5 py-3 text-left transition-all duration-200"
                 style={{
                   background: "var(--si-surface)",
                   borderColor: isLit ? "var(--si-accent-border)" : "var(--si-line)",
@@ -69,8 +74,8 @@ export function ModelsScene({
         </div>
       </div>
 
-      {/* 中：脉冲连接流 */}
-      <div className="relative hidden h-4 w-12 items-center sm:flex" aria-hidden="true">
+      {/* 中：脉冲连接流（对齐双侧卡片垂直中轴） */}
+      <div className="relative mt-11 hidden h-4 w-12 items-center self-center sm:flex" aria-hidden="true">
         <div className="h-[1px] w-full" style={{ background: "var(--si-line-strong)" }} />
         <span
           className="flow-dot-sm absolute left-0 h-2 w-2 rounded-full"
@@ -78,11 +83,11 @@ export function ModelsScene({
         />
       </div>
 
-      {/* 右：独家微调润色模型 */}
+      {/* 右：独家微调润色模型（清晰标注基于通义千问 Qwen 微调） */}
       <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-2.5 pb-0.5">
+        <div className="flex items-center gap-3">
           <svg
-            className="h-8 w-8 flex-none overflow-visible"
+            className="h-9 w-9 flex-none overflow-visible"
             viewBox="0 0 64 64"
             fill="none"
             aria-hidden="true"
@@ -93,12 +98,27 @@ export function ModelsScene({
               <circle className="led-ok-2" cx="48" cy="32" r="4.5" fill="var(--si-ok)" />
             </g>
           </svg>
-          <span className="text-sm font-semibold" style={{ color: "var(--si-accent-text)" }}>
-            {demo.polishTitle}
-          </span>
+          <div className="min-w-0 text-left">
+            <div
+              className="text-sm font-semibold leading-tight"
+              style={{ color: "var(--si-accent-text)" }}
+            >
+              {demo.polishTitle}
+            </div>
+            <div className="mt-0.5 text-xs" style={{ color: "var(--si-fg-faint)" }}>
+              {demo.polishSub}
+            </div>
+          </div>
         </div>
 
-        <div className="space-y-3">
+        <div
+          className="flex flex-1 flex-col justify-between gap-3 rounded-[10px] border px-4 py-3.5"
+          style={{
+            background: "var(--si-surface)",
+            borderColor: "var(--si-line)",
+            boxShadow: "var(--si-shadow)",
+          }}
+        >
           {demo.polishTiers.map((tier) => (
             <div key={tier.name} className="space-y-1.5">
               <div className="flex items-baseline justify-between gap-2 text-xs">
