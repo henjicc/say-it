@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Gdi::{
     COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsIconic, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, ShowWindow, GWL_EXSTYLE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WS_EX_LAYERED,
 };
 
 use super::model::DEFAULT_MAX_CAPTURE_SIDE;
@@ -80,13 +81,18 @@ pub(crate) fn capture_window(
     let max_capture_side = max_capture_side_override.unwrap_or(DEFAULT_MAX_CAPTURE_SIDE);
     let (capture_width, capture_height) =
         scaled_dimensions(width as u32, height as u32, max_capture_side);
+    // 只有目标窗口本身是 WS_EX_LAYERED 分层窗口时才带 CAPTUREBLT：
+    // 普通窗口（DWM 合成的浏览器/编辑器/聊天/Office 等）纯 SRCCOPY 即可完整截取，
+    // 去掉多余的 CAPTUREBLT 既能避免开始听写瞬间硬件鼠标指针闪烁，也能避免把分层悬浮球截入画面。
+    let include_layered =
+        (unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0) != 0;
     let mut pixels = capture_screen_rect(
         bounds,
         width,
         height,
         capture_width as i32,
         capture_height as i32,
-        Quality::Ocr,
+        Quality::Ocr { include_layered },
     )?;
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
@@ -107,11 +113,23 @@ const THUMBNAIL_SIDE: u32 = 48;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Quality {
-    /// 截给 OCR：平滑缩放，带上分层窗口。
-    Ocr,
+    /// 截给 OCR：平滑缩放；仅目标窗口自身为分层窗口时才带 CAPTUREBLT，避免触发鼠标指针闪烁。
+    Ocr { include_layered: bool },
     /// 缩略图和局部截取：最近邻缩放；不带 CAPTUREBLT，它在部分系统上会让鼠标指针闪一下，
     /// 每隔几百毫秒截一次时很明显。
     Quick,
+}
+
+fn capture_rop(quality: Quality) -> windows::Win32::Graphics::Gdi::ROP_CODE {
+    match quality {
+        Quality::Ocr {
+            include_layered: true,
+        } => SRCCOPY | CAPTUREBLT,
+        Quality::Ocr {
+            include_layered: false,
+        }
+        | Quality::Quick => SRCCOPY,
+    }
 }
 
 pub(crate) fn window_thumbnail(window_handle: isize) -> Result<Vec<u8>, String> {
@@ -231,10 +249,7 @@ fn capture_screen_rect(
     target_height: i32,
     quality: Quality,
 ) -> Result<Vec<u8>, String> {
-    let rop = match quality {
-        Quality::Ocr => SRCCOPY | CAPTUREBLT,
-        Quality::Quick => SRCCOPY,
-    };
+    let rop = capture_rop(quality);
     let screen_dc = unsafe { GetDC(HWND::default()) };
     if screen_dc.is_invalid() {
         return Err("获取屏幕设备上下文失败".into());
@@ -295,7 +310,14 @@ fn capture_screen_rect(
                 rop,
             )
         } else {
-            SetStretchBltMode(memory_dc, if quality == Quality::Ocr { HALFTONE } else { COLORONCOLOR });
+            SetStretchBltMode(
+                memory_dc,
+                if matches!(quality, Quality::Ocr { .. }) {
+                    HALFTONE
+                } else {
+                    COLORONCOLOR
+                },
+            );
             StretchBlt(
                 memory_dc,
                 0,
@@ -322,7 +344,27 @@ fn capture_screen_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{scaled_dimensions, DEFAULT_MAX_CAPTURE_SIDE as MAX_CAPTURE_SIDE};
+    use super::{
+        capture_rop, scaled_dimensions, Quality, CAPTUREBLT,
+        DEFAULT_MAX_CAPTURE_SIDE as MAX_CAPTURE_SIDE, SRCCOPY,
+    };
+
+    #[test]
+    fn ocr_capture_only_uses_captureblt_for_layered_target_windows() {
+        assert_eq!(
+            capture_rop(Quality::Ocr {
+                include_layered: false
+            }),
+            SRCCOPY
+        );
+        assert_eq!(
+            capture_rop(Quality::Ocr {
+                include_layered: true
+            }),
+            SRCCOPY | CAPTUREBLT
+        );
+        assert_eq!(capture_rop(Quality::Quick), SRCCOPY);
+    }
 
     #[test]
     fn top_down_bgra_pixels_convert_to_opaque_rgba() {

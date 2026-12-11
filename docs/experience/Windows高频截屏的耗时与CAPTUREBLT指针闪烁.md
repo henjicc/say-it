@@ -16,7 +16,7 @@
 
 ## CAPTUREBLT
 
-截给 OCR 的整窗截图带 `CAPTUREBLT`，这样能截到分层窗口。但这个标志在部分系统上会让鼠标指针闪一下，高频截取时很明显，所以缩略图和小块区域截图都不带它（`screen_capture.rs` 的 `Quality::Quick`）。这时也截不到本应用的听写胶囊，正好不会干扰「内容变了没有」的判断。
+`BitBlt`/`StretchBlt` 带 `CAPTUREBLT` 会让 Windows 硬件鼠标指针瞬间消失一帧再重绘（肉眼表现为开始识别时鼠标闪一下），且会把本应用的分层悬浮球截入画面。因此缩略图/小块区域截图不带它（`Quality::Quick`）；整窗 OCR 截图（`Quality::Ocr`）也改为通过 `GetWindowLongPtrW(window, GWL_EXSTYLE)` 仅在目标窗口自身带有 `WS_EX_LAYERED` 时才启用 `CAPTUREBLT`，普通 DWM 合成窗口一律用纯 `SRCCOPY`。
 
 ## 判断内容变化
 
