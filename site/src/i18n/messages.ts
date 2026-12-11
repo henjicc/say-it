@@ -117,7 +117,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "边说边整理，松手即落字",
-        subtitle: "识别与润色在说话过程中同步推进，日常短句说完瞬间出字，长段口述片刻成文",
+        subtitle: "识别与润色同步推进，省去云端往返延迟，比在线模型更快，短句说完即出",
       },
       {
         title: "同样支持主流在线模型",
@@ -258,7 +258,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "Polished as You Speak",
-        subtitle: "Recognition and polishing run in parallel—short lines land instantly, long drafts take a beat",
+        subtitle: "Recognition and polishing run in parallel with zero cloud round-trip—faster than online models",
       },
       {
         title: "Works with Cloud Models Too",
