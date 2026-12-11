@@ -117,7 +117,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "边说边整理，松手即落字",
-        subtitle: "本地模型识别与润色同步推进，省去云端往返，比在线模型更快，短句说完即出",
+        subtitle: "使用本地润色模型，识别与润色同步推进，比在线润色更快，短句说完即出",
       },
       {
         title: "同样支持主流在线模型",
@@ -258,7 +258,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       },
       {
         title: "Polished as You Speak",
-        subtitle: "Local models run recognition and polishing in parallel with zero cloud latency—faster than online APIs",
+        subtitle: "With our local polish model, polishing runs alongside recognition—faster than cloud LLMs",
       },
       {
         title: "Works with Cloud Models Too",
