@@ -93,19 +93,38 @@ pub(crate) fn store(dir: &Path, key: &str, result: &TranscriptionResult) -> Resu
     let bytes = serde_json::to_vec(result).map_err(|error| error.to_string())?;
     let path = dir.join(format!("{key}.json"));
     let temporary = dir.join(format!("{key}.{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary, bytes)
-        .and_then(|()| std::fs::rename(&temporary, &path))
-        .map_err(|error| format!("保存识别结果缓存失败：{error}"))?;
+    let write_result = std::fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("保存识别结果缓存失败：{error}"));
+    }
     prune(dir)
 }
 
 fn prune(dir: &Path) -> Result<(), String> {
-    let mut entries = std::fs::read_dir(dir)
+    let stale_tmp_cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(600));
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)
         .map_err(|error| format!("读取识别结果缓存失败：{error}"))?
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
-        .collect::<Vec<_>>();
+    {
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str());
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if ext == Some("tmp") {
+            if stale_tmp_cutoff.is_some_and(|cutoff| modified < cutoff) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if ext == Some("json") {
+            entries.push((modified, path));
+        }
+    }
     if entries.len() <= MAX_ENTRIES {
         return Ok(());
     }

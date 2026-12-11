@@ -8,7 +8,8 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, SAFEARRAY, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
@@ -188,30 +189,49 @@ fn covers(range: &IUIAutomationTextRange, x: i32, y: i32) -> Result<bool, String
     }))
 }
 
+struct SafeArrayGuard(*mut SAFEARRAY);
+impl Drop for SafeArrayGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+        }
+    }
+}
+
+struct SafeArrayAccessGuard(*mut SAFEARRAY);
+impl Drop for SafeArrayAccessGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = SafeArrayUnaccessData(self.0);
+            }
+        }
+    }
+}
+
 /// 读出一维 double 数组并释放它。
 unsafe fn safe_array_f64(array: *mut SAFEARRAY) -> Result<Vec<f64>, String> {
     if array.is_null() {
         return Ok(Vec::new());
     }
-    let upper = SafeArrayGetUBound(array, 1).unwrap_or(-1);
-    let mut data: *mut c_void = std::ptr::null_mut();
-    let values = match SafeArrayAccessData(array, &mut data) {
-        Ok(()) if upper >= 0 && !data.is_null() => {
-            let values = std::slice::from_raw_parts(data.cast::<f64>(), (upper + 1) as usize).to_vec();
-            let _ = SafeArrayUnaccessData(array);
-            values
-        }
-        Ok(()) => {
-            let _ = SafeArrayUnaccessData(array);
-            Vec::new()
-        }
-        Err(error) => {
-            let _ = SafeArrayDestroy(array);
-            return Err(format!("读文字范围边框失败：{error}"));
-        }
+    let _destroy_guard = SafeArrayGuard(array);
+    let lower = SafeArrayGetLBound(array, 1).unwrap_or(0);
+    let upper = SafeArrayGetUBound(array, 1).unwrap_or(lower - 1);
+    let count = if upper >= lower {
+        (upper - lower + 1) as usize
+    } else {
+        0
     };
-    let _ = SafeArrayDestroy(array);
-    Ok(values)
+    let mut data: *mut c_void = std::ptr::null_mut();
+    SafeArrayAccessData(array, &mut data)
+        .map_err(|error| format!("读文字范围边框失败：{error}"))?;
+    let _access_guard = SafeArrayAccessGuard(array);
+    if count == 0 || data.is_null() {
+        return Ok(Vec::new());
+    }
+    Ok(std::slice::from_raw_parts(data.cast::<f64>(), count).to_vec())
 }
 
 /// 前两级：按坐标取整行再截光标所在的一小段；不行就用光标下小控件的名称。都不行时返回 `None`，

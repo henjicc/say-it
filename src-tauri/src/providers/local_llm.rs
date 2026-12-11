@@ -1396,14 +1396,39 @@ async fn ensure_loaded(spec: &LocalModelSpec) -> Result<(Link, bool), String> {
     if !reusable {
         *slot = None;
         *slot = Some(spawn(spec).await?);
-        tauri::async_runtime::spawn(release_when_idle());
+        ensure_idle_reaper_running();
     }
     let process = slot.as_ref().expect("上面刚确保进程存在");
     Ok((process.link.clone(), process.on_gpu))
 }
 
-/// 每个进程配一个：闲置满 `LINGER` 就结束它。
+static IDLE_REAPER_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct IdleReaperGuard;
+impl Drop for IdleReaperGuard {
+    fn drop(&mut self) {
+        IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn ensure_idle_reaper_running() {
+    if IDLE_REAPER_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        tauri::async_runtime::spawn(release_when_idle());
+    }
+}
+
+/// 进程级单实例闲置回收器：闲置满 `LINGER` 且未配置常驻时结束本地推理子进程。
 async fn release_when_idle() {
+    let _guard = IdleReaperGuard;
     loop {
         let idle = runtime()
             .last_used
@@ -1414,6 +1439,11 @@ async fn release_when_idle() {
             continue;
         }
         let mut process = runtime().process.lock().await;
+        if process.is_none() {
+            // 在持有 process 锁期间清零标记，防止退出释放锁与 ensure_loaded 获取锁之间丢失回收器。
+            IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+            return;
+        }
         // 等锁的这会儿可能刚好又有人用上了。
         let still_idle = runtime()
             .last_used
@@ -1428,8 +1458,9 @@ async fn release_when_idle() {
             tokio::time::sleep(LINGER).await;
             continue;
         }
-        // 丢掉句柄即结束进程，显存随之释放。
+        // 丢掉句柄即结束进程，显存随之释放；同样在锁内清零标志保证与 ensure_loaded 原子交接。
         *process = None;
+        IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
         return;
     }
 }

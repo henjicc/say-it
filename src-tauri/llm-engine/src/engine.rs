@@ -274,6 +274,9 @@ unsafe extern "C" fn log_warnings(
     text: *const std::os::raw::c_char,
     _: *mut std::os::raw::c_void,
 ) {
+    if text.is_null() {
+        return;
+    }
     if level == sys::GGML_LOG_LEVEL_WARN || level == sys::GGML_LOG_LEVEL_ERROR {
         eprint!("{}", std::ffi::CStr::from_ptr(text).to_string_lossy());
     }
@@ -415,7 +418,7 @@ impl Engine {
 
     fn tokenize(&self, text: &str) -> Vec<i32> {
         let mut tokens = vec![0i32; text.len() + 8];
-        let count = unsafe {
+        let mut count = unsafe {
             sys::llama_tokenize(
                 self.vocab,
                 text.as_ptr().cast(),
@@ -426,7 +429,21 @@ impl Engine {
                 true,
             )
         };
-        // 每个 token 至少对应一个字节，缓冲区一定够。
+        if count < 0 {
+            let needed = count.unsigned_abs() as usize;
+            tokens.resize(needed, 0);
+            count = unsafe {
+                sys::llama_tokenize(
+                    self.vocab,
+                    text.as_ptr().cast(),
+                    text.len() as i32,
+                    tokens.as_mut_ptr(),
+                    tokens.len() as i32,
+                    false,
+                    true,
+                )
+            };
+        }
         tokens.truncate(count.max(0) as usize);
         tokens
     }
@@ -977,11 +994,16 @@ impl Engine {
                 break;
             }
             output.push(next);
+            let prev_len = output_bytes.len();
             if has_stop {
                 self.append_piece(next, &mut output_bytes);
-                if trim_at_stop_sequence(&String::from_utf8_lossy(&output_bytes), &request.stop)
-                    .is_some()
-                {
+                let max_stop = request.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+                let added = output_bytes.len().saturating_sub(prev_len);
+                let scan_from = output_bytes
+                    .len()
+                    .saturating_sub(max_stop + added + 4);
+                let tail = String::from_utf8_lossy(&output_bytes[scan_from..]);
+                if trim_at_stop_sequence(&tail, &request.stop).is_some() {
                     break;
                 }
             }
@@ -1012,6 +1034,7 @@ impl Engine {
 
             let mut accepted = 0;
             next = self.argmax(0)?;
+            let draft_prev_len = output_bytes.len();
             while accepted < draft.len() && draft[accepted] == next {
                 output.push(next);
                 if has_stop {
@@ -1020,11 +1043,16 @@ impl Engine {
                 accepted += 1;
                 next = self.argmax(accepted as i32)?;
             }
-            if has_stop
-                && trim_at_stop_sequence(&String::from_utf8_lossy(&output_bytes), &request.stop)
-                    .is_some()
-            {
-                break;
+            if has_stop {
+                let max_stop = request.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+                let added = output_bytes.len().saturating_sub(draft_prev_len);
+                let scan_from = output_bytes
+                    .len()
+                    .saturating_sub(max_stop + added + 4);
+                let tail = String::from_utf8_lossy(&output_bytes[scan_from..]);
+                if trim_at_stop_sequence(&tail, &request.stop).is_some() {
+                    break;
+                }
             }
             previous_streak = proposal.as_ref().is_some_and(|proposal| proposal.from_previous)
                 && !draft.is_empty()

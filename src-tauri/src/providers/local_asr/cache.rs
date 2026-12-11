@@ -94,13 +94,29 @@ impl<T> Default for ResidentCache<T> {
 }
 
 impl<T> ResidentCache<T> {
+    #[cfg(test)]
     fn reconcile(&mut self, specs: Vec<LocalModelSpec>) -> Vec<(LocalModelSpec, Arc<Entry<T>>)> {
+        self.reconcile_with_evicted(specs).0
+    }
+
+    fn reconcile_with_evicted(
+        &mut self,
+        specs: Vec<LocalModelSpec>,
+    ) -> (Vec<(LocalModelSpec, Arc<Entry<T>>)>, Vec<Arc<Entry<T>>>, Vec<Arc<T>>) {
         let desired: HashMap<_, _> = specs
             .into_iter()
             .filter(|spec| !self.blocked(&spec.plugin_id))
             .map(|spec| (ModelKey::from(&spec), spec))
             .collect();
-        self.entries.retain(|key, _| desired.contains_key(key));
+        let mut evicted_entries = Vec::new();
+        self.entries.retain(|key, entry| {
+            if desired.contains_key(key) {
+                true
+            } else {
+                evicted_entries.push(entry.clone());
+                false
+            }
+        });
         let mut jobs = Vec::new();
         for (key, spec) in desired {
             // 刚用过还留在内存里的同一个模型直接转为常驻，不再加载第二份。
@@ -120,9 +136,9 @@ impl<T> ResidentCache<T> {
                 entry
             });
         }
-        // 启用状态刚变过，停用的包不能继续占着内存。
-        self.lingering.clear();
-        jobs
+        // 启用状态刚变过，停用的包不能继续占着内存；把模型句柄带出锁外再析构。
+        let evicted_lingering = self.lingering.drain().map(|(_, item)| item.value).collect();
+        (jobs, evicted_entries, evicted_lingering)
     }
 
     fn blocked(&self, plugin_id: &str) -> bool {
@@ -166,13 +182,15 @@ impl<T> ResidentCache<T> {
         Some(turn)
     }
 
-    fn expire_lingering(&mut self, key: &ModelKey, turn: u64) {
+    fn expire_lingering(&mut self, key: &ModelKey, turn: u64) -> Option<Arc<T>> {
         if self
             .lingering
             .get(key)
             .is_some_and(|item| item.turn == turn)
         {
-            self.lingering.remove(key);
+            self.lingering.remove(key).map(|item| item.value)
+        } else {
+            None
         }
     }
 
@@ -277,9 +295,15 @@ pub(super) fn acquire(spec: &LocalModelSpec) -> Result<Arc<Recognizer>, String> 
     if let Some(turn) = turn {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(LINGER).await;
-            match cache().lock() {
+            let evicted = match cache().lock() {
                 Ok(mut cache) => cache.expire_lingering(&key, turn),
-                Err(error) => eprintln!("[local-asr] 释放闲置模型失败：{error}"),
+                Err(error) => {
+                    eprintln!("[local-asr] 释放闲置模型失败：{error}");
+                    None
+                }
+            };
+            if let Some(model) = evicted {
+                let _ = tauri::async_runtime::spawn_blocking(move || drop(model)).await;
             }
         });
     }
@@ -312,10 +336,16 @@ pub fn status(spec: &LocalModelSpec) -> Result<ResidencyStatus, String> {
 }
 
 pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(), String> {
-    let jobs = cache()
+    let (jobs, evicted_entries, evicted_lingering) = cache()
         .lock()
         .map_err(|_| "本地模型缓存锁失败")?
-        .reconcile(specs);
+        .reconcile_with_evicted(specs);
+    if !evicted_entries.is_empty() || !evicted_lingering.is_empty() {
+        tauri::async_runtime::spawn_blocking(move || {
+            drop(evicted_entries);
+            drop(evicted_lingering);
+        });
+    }
     for (spec, entry) in jobs {
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -358,10 +388,31 @@ pub fn reconcile(specs: Vec<LocalModelSpec>, app: &tauri::AppHandle) -> Result<(
 pub struct Suspension(Option<String>);
 
 pub fn suspend(plugin_id: &str) -> Result<Suspension, String> {
-    let mut cache = cache().lock().map_err(|_| "本地模型缓存锁失败")?;
-    *cache.suspended.entry(plugin_id.into()).or_default() += 1;
-    cache.entries.retain(|key, _| key.plugin_id != plugin_id);
-    cache.lingering.retain(|key, _| key.plugin_id != plugin_id);
+    let (evicted_entries, evicted_lingering) = {
+        let mut cache = cache().lock().map_err(|_| "本地模型缓存锁失败")?;
+        *cache.suspended.entry(plugin_id.into()).or_default() += 1;
+        let mut evicted_entries = Vec::new();
+        cache.entries.retain(|key, entry| {
+            if key.plugin_id != plugin_id {
+                true
+            } else {
+                evicted_entries.push(entry.clone());
+                false
+            }
+        });
+        let mut evicted_lingering = Vec::new();
+        cache.lingering.retain(|key, item| {
+            if key.plugin_id != plugin_id {
+                true
+            } else {
+                evicted_lingering.push(item.value.clone());
+                false
+            }
+        });
+        (evicted_entries, evicted_lingering)
+    };
+    drop(evicted_entries);
+    drop(evicted_lingering);
     Ok(Suspension(Some(plugin_id.into())))
 }
 
@@ -387,18 +438,30 @@ impl Drop for Suspension {
 
 /// 数据根已迁移，进程等待重启期间不能重新持有旧目录的模型。
 pub fn disable_until_restart() -> Result<(), String> {
-    let mut cache = cache().lock().map_err(|_| "本地模型缓存锁失败")?;
-    cache.disabled = true;
-    cache.entries.clear();
-    cache.lingering.clear();
+    let (evicted_entries, evicted_lingering) = {
+        let mut cache = cache().lock().map_err(|_| "本地模型缓存锁失败")?;
+        cache.disabled = true;
+        (
+            cache.entries.drain().map(|(_, v)| v).collect::<Vec<_>>(),
+            cache.lingering.drain().map(|(_, v)| v.value).collect::<Vec<_>>(),
+        )
+    };
+    drop(evicted_entries);
+    drop(evicted_lingering);
     Ok(())
 }
 
 pub fn suspend_all() -> Result<Suspension, String> {
-    let mut cache = cache().lock().map_err(|_| "本地模型缓存锁失败")?;
-    cache.all_suspended += 1;
-    cache.entries.clear();
-    cache.lingering.clear();
+    let (evicted_entries, evicted_lingering) = {
+        let mut cache = cache().lock().map_err(|_| "本地模型缓存锁失败")?;
+        cache.all_suspended += 1;
+        (
+            cache.entries.drain().map(|(_, v)| v).collect::<Vec<_>>(),
+            cache.lingering.drain().map(|(_, v)| v.value).collect::<Vec<_>>(),
+        )
+    };
+    drop(evicted_entries);
+    drop(evicted_lingering);
     Ok(Suspension(None))
 }
 

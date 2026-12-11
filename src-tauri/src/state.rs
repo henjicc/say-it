@@ -367,6 +367,7 @@ pub(crate) struct BackendMicProcessedPreview {
 
 #[derive(Default)]
 pub(crate) struct BackendMicState {
+    pub(crate) worker_id: u64,
     pub(crate) worker: Option<std::sync::mpsc::Sender<BackendMicCommand>>,
     pub(crate) sample_rate: u32,
     pub(crate) channels: usize,

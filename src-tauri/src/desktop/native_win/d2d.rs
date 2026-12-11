@@ -60,6 +60,11 @@ impl DWriteText {
         if wide.capacity() > 1024 {
             *wide = Vec::new();
         }
+        let mut formats = self.formats.borrow_mut();
+        if formats.len() > 32 {
+            let excess = formats.len() - 32;
+            formats.drain(..excess);
+        }
     }
     fn format(&self, style: &TextStyle<'_>) -> Option<IDWriteTextFormat> {
         let family = match style.family {
@@ -99,7 +104,11 @@ impl DWriteText {
             FontFamily::Monospace => Cow::Borrowed(MONOSPACE),
             FontFamily::Named(name) => Cow::Owned(name.to_owned()),
         };
-        self.formats.borrow_mut().push((
+        let mut formats = self.formats.borrow_mut();
+        if formats.len() >= 64 {
+            formats.remove(0);
+        }
+        formats.push((
             FormatKey {
                 family: owned_family,
                 size,

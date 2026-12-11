@@ -116,11 +116,17 @@ pub(crate) fn save_persisted_state(
     save_persisted_state_with_app_settings(app, state, None)
 }
 
+/// 串行化所有配置快照与磁盘原子替换，消除多线程并发保存时的 Lost Update 与 Windows `.bak` 共享冲突。
+static PERSISTENCE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn save_persisted_state_with_app_settings(
     app: &tauri::AppHandle,
     state: &tauri::State<'_, RuntimeState>,
     app_settings_override: Option<&crate::application::settings::AppSettings>,
 ) -> Result<(), String> {
+    let _write_guard = PERSISTENCE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let providers = state
         .providers
         .lock()

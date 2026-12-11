@@ -273,40 +273,45 @@ fn find_input_device_by_name(host: &cpal::Host, name: &str) -> Option<cpal::Devi
         .find(|device| device.name().map(|n| n == name).unwrap_or(false))
 }
 
-// 电平预览高频轮询这几条命令，必须离开主线程，否则拖动窗口、滚动都会被拖慢。
-#[tauri::command(async)]
-pub(crate) fn start_backend_mic(
+// 电平预览高频轮询这几条命令，必须离开主线程，且切入 blocking 线程池避免阻塞 Tokio worker。
+#[tauri::command]
+pub(crate) async fn start_backend_mic(
+    app: tauri::AppHandle,
     device_name: Option<String>,
-    state: tauri::State<'_, RuntimeState>,
 ) -> Result<BackendMicStartResponse, String> {
-    let lease = {
-        let mut current = state
-            .legacy_audio_lease
-            .lock()
-            .map_err(|_| "音频会话锁失败")?;
-        // 被其他域接管过的旧租约已失效，接管方结束后要重新申请。
-        if !current
-            .as_ref()
-            .is_some_and(|lease| state.audio_session.holds(lease))
-        {
-            *current = Some(state.audio_session.acquire(AudioOwner::Legacy)?);
-        }
-        current
-            .clone()
-            .ok_or_else(|| "音频会话租约缺失".to_string())?
-    };
-    match start_backend_mic_inner(device_name, &state, &lease) {
-        Ok(response) => Ok(response),
-        Err(error) => {
-            let _ = state.audio_session.release(&lease);
-            if let Ok(mut current) = state.legacy_audio_lease.lock() {
-                if current.as_ref() == Some(&lease) {
-                    *current = None;
-                }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RuntimeState>();
+        let lease = {
+            let mut current = state
+                .legacy_audio_lease
+                .lock()
+                .map_err(|_| "音频会话锁失败")?;
+            // 被其他域接管过的旧租约已失效，接管方结束后要重新申请。
+            if !current
+                .as_ref()
+                .is_some_and(|lease| state.audio_session.holds(lease))
+            {
+                *current = Some(state.audio_session.acquire(AudioOwner::Legacy)?);
             }
-            Err(error)
+            current
+                .clone()
+                .ok_or_else(|| "音频会话租约缺失".to_string())?
+        };
+        match start_backend_mic_inner(device_name, &state, &lease) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                let _ = state.audio_session.release(&lease);
+                if let Ok(mut current) = state.legacy_audio_lease.lock() {
+                    if current.as_ref() == Some(&lease) {
+                        *current = None;
+                    }
+                }
+                Err(error)
+            }
         }
-    }
+    })
+    .await
+    .map_err(|e| format!("麦克风启动任务异常：{e}"))?
 }
 
 fn prepare_backend_mic_input(
@@ -413,10 +418,11 @@ pub(crate) fn start_backend_mic_inner(
     let worker_for_stream = worker_tx.clone();
     let (startup_tx, startup_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let mic = state.backend_mic.clone();
-    {
+    let my_worker_id = {
         let mut guard = mic
             .lock()
             .map_err(|_| "Backend mic lock failed".to_string())?;
+        guard.worker_id = guard.worker_id.wrapping_add(1);
         guard.worker = Some(worker_tx.clone());
         guard.sample_rate = sample_rate;
         guard.channels = channels;
@@ -431,7 +437,8 @@ pub(crate) fn start_backend_mic_inner(
         guard.processed_preview = None;
         guard.last_error = None;
         guard.current_device = resolved_device_name.clone();
-    }
+        guard.worker_id
+    };
     std::thread::spawn(move || {
         let built = match input {
             Some((device, config, _)) => {
@@ -449,10 +456,12 @@ pub(crate) fn start_backend_mic_inner(
             Err(err) => {
                 dlog!("[backend-mic] {err}");
                 if let Ok(mut guard) = mic.lock() {
-                    guard.last_error = Some(err.clone());
-                    guard.worker = None;
-                    guard.sample_rate = 0;
-                    guard.channels = 0;
+                    if guard.worker_id == my_worker_id {
+                        guard.last_error = Some(err.clone());
+                        guard.worker = None;
+                        guard.sample_rate = 0;
+                        guard.channels = 0;
+                    }
                 }
                 let _ = startup_tx.send(Err(err));
                 return;
@@ -532,19 +541,21 @@ pub(crate) fn start_backend_mic_inner(
         }
         drop(stream);
         if let Ok(mut guard) = mic.lock() {
-            guard.worker = None;
-            guard.sample_rate = 0;
-            guard.channels = 0;
-            guard.session_id = None;
-            guard.tx = None;
-            guard.raw_txs.clear();
-            guard.pending.clear();
-            guard.buffer.clear();
-            guard.chunk_count = 0;
-            guard.last_rms = 0.0;
-            guard.processed_rms = 0.0;
-            guard.processed_preview = None;
-            guard.current_device = None;
+            if guard.worker_id == my_worker_id {
+                guard.worker = None;
+                guard.sample_rate = 0;
+                guard.channels = 0;
+                guard.session_id = None;
+                guard.tx = None;
+                guard.raw_txs.clear();
+                guard.pending.clear();
+                guard.buffer.clear();
+                guard.chunk_count = 0;
+                guard.last_rms = 0.0;
+                guard.processed_rms = 0.0;
+                guard.processed_preview = None;
+                guard.current_device = None;
+            }
         }
         dlog!("[backend-mic] worker 已停止");
         if let Some(reply) = stop_reply {
@@ -570,11 +581,13 @@ pub(crate) fn start_backend_mic_inner(
             let _ = worker_tx.send(BackendMicCommand::Stop { reply: None });
             let error = "启动麦克风输入流超时".to_string();
             if let Ok(mut guard) = state.backend_mic.lock() {
-                guard.worker = None;
-                guard.sample_rate = 0;
-                guard.channels = 0;
-                guard.current_device = None;
-                guard.last_error = Some(error.clone());
+                if guard.worker_id == my_worker_id {
+                    guard.worker = None;
+                    guard.sample_rate = 0;
+                    guard.channels = 0;
+                    guard.current_device = None;
+                    guard.last_error = Some(error.clone());
+                }
             }
             return Err(error);
         }

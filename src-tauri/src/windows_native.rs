@@ -463,7 +463,10 @@ fn create_paste_window() -> Result<HWND, String> {
             ..Default::default()
         };
         if RegisterClassW(&window_class) == 0 {
-            return Err(format!("创建粘贴窗口失败：{}", windows::core::Error::from_win32()));
+            let err = windows::core::Error::from_win32();
+            if err.code() != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                return Err(format!("创建粘贴窗口失败：{err}"));
+            }
         }
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -526,8 +529,11 @@ pub(crate) fn paste_text(text: &str) -> Result<(), String> {
 }
 
 fn run_paste_worker(jobs: std::sync::mpsc::Receiver<PasteJob>) {
-    let window = create_paste_window();
+    let mut window = create_paste_window();
     for job in jobs {
+        if window.is_err() {
+            window = create_paste_window();
+        }
         let _restoring = CLIPBOARD_RESTORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // 每次粘贴各自初始化、还原后释放 OLE，不常驻单线程套间。
         let ole = unsafe { OleInitialize(None) }

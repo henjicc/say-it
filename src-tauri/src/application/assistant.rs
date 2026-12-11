@@ -3610,7 +3610,7 @@ fn query_assistant_history_items(app: &AppHandle) -> Vec<sayit_overlay_core::ans
         limit: 50,
         ..Default::default()
     };
-    let Ok(page) = crate::application::history::query_history(app.clone(), query) else {
+    let Ok(page) = crate::application::history::query_history_sync(app, query) else {
         return Vec::new();
     };
     let now_secs = std::time::SystemTime::now()

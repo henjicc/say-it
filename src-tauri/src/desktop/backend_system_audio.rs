@@ -86,38 +86,43 @@ fn build_backend_system_audio_stream(
     }
 }
 
-#[tauri::command(async)]
-pub(crate) fn start_backend_system_audio(
+#[tauri::command]
+pub(crate) async fn start_backend_system_audio(
+    app: tauri::AppHandle,
     device_name: Option<String>,
-    state: tauri::State<'_, RuntimeState>,
 ) -> Result<BackendMicStartResponse, String> {
-    let lease = {
-        let mut current = state
-            .legacy_audio_lease
-            .lock()
-            .map_err(|_| "音频会话锁失败")?;
-        if !current
-            .as_ref()
-            .is_some_and(|lease| state.audio_session.holds(lease))
-        {
-            *current = Some(state.audio_session.acquire(AudioOwner::Legacy)?);
-        }
-        current
-            .clone()
-            .ok_or_else(|| "音频会话租约缺失".to_string())?
-    };
-    match start_backend_system_audio_inner(device_name, &state, &lease) {
-        Ok(response) => Ok(response),
-        Err(error) => {
-            let _ = state.audio_session.release(&lease);
-            if let Ok(mut current) = state.legacy_audio_lease.lock() {
-                if current.as_ref() == Some(&lease) {
-                    *current = None;
-                }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RuntimeState>();
+        let lease = {
+            let mut current = state
+                .legacy_audio_lease
+                .lock()
+                .map_err(|_| "音频会话锁失败")?;
+            if !current
+                .as_ref()
+                .is_some_and(|lease| state.audio_session.holds(lease))
+            {
+                *current = Some(state.audio_session.acquire(AudioOwner::Legacy)?);
             }
-            Err(error)
+            current
+                .clone()
+                .ok_or_else(|| "音频会话租约缺失".to_string())?
+        };
+        match start_backend_system_audio_inner(device_name, &state, &lease) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                let _ = state.audio_session.release(&lease);
+                if let Ok(mut current) = state.legacy_audio_lease.lock() {
+                    if current.as_ref() == Some(&lease) {
+                        *current = None;
+                    }
+                }
+                Err(error)
+            }
         }
-    }
+    })
+    .await
+    .map_err(|e| format!("系统音频启动任务异常：{e}"))?
 }
 
 pub(crate) fn start_backend_system_audio_inner(
@@ -211,10 +216,11 @@ pub(crate) fn start_backend_system_audio_inner(
     // 而音频一帧都不会来。更糟的是那条失败线程的收尾可能晚于下一次成功启动，
     // 把新会话的 worker 一并抹掉。
     let (startup_tx, startup_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    {
+    let my_worker_id = {
         let mut guard = system_audio
             .lock()
             .map_err(|_| "Backend system audio lock failed".to_string())?;
+        guard.worker_id = guard.worker_id.wrapping_add(1);
         guard.worker = Some(worker_tx.clone());
         guard.sample_rate = sample_rate;
         guard.channels = channels;
@@ -227,7 +233,8 @@ pub(crate) fn start_backend_system_audio_inner(
         guard.last_rms = 0.0;
         guard.last_error = None;
         guard.current_device = resolved_device_name.clone();
-    }
+        guard.worker_id
+    };
     std::thread::spawn(move || {
         let stream = match build_backend_system_audio_stream(
             system_audio.clone(),
@@ -239,10 +246,12 @@ pub(crate) fn start_backend_system_audio_inner(
             Err(err) => {
                 dlog!("[backend-system-audio] {err}");
                 if let Ok(mut guard) = system_audio.lock() {
-                    guard.last_error = Some(err.clone());
-                    guard.worker = None;
-                    guard.sample_rate = 0;
-                    guard.channels = 0;
+                    if guard.worker_id == my_worker_id {
+                        guard.last_error = Some(err.clone());
+                        guard.worker = None;
+                        guard.sample_rate = 0;
+                        guard.channels = 0;
+                    }
                 }
                 let _ = startup_tx.send(Err(err));
                 return;
@@ -252,10 +261,12 @@ pub(crate) fn start_backend_system_audio_inner(
             let message = format!("启动系统音频 loopback 流失败: {err}");
             dlog!("[backend-system-audio] {message}");
             if let Ok(mut guard) = system_audio.lock() {
-                guard.last_error = Some(message.clone());
-                guard.worker = None;
-                guard.sample_rate = 0;
-                guard.channels = 0;
+                if guard.worker_id == my_worker_id {
+                    guard.last_error = Some(message.clone());
+                    guard.worker = None;
+                    guard.sample_rate = 0;
+                    guard.channels = 0;
+                }
             }
             let _ = startup_tx.send(Err(message));
             return;
@@ -333,16 +344,18 @@ pub(crate) fn start_backend_system_audio_inner(
         }
         drop(stream);
         if let Ok(mut guard) = system_audio.lock() {
-            guard.worker = None;
-            guard.sample_rate = 0;
-            guard.channels = 0;
-            guard.session_id = None;
-            guard.tx = None;
-            guard.raw_txs.clear();
-            guard.pending.clear();
-            guard.buffer.clear();
-            guard.chunk_count = 0;
-            guard.current_device = None;
+            if guard.worker_id == my_worker_id {
+                guard.worker = None;
+                guard.sample_rate = 0;
+                guard.channels = 0;
+                guard.session_id = None;
+                guard.tx = None;
+                guard.raw_txs.clear();
+                guard.pending.clear();
+                guard.buffer.clear();
+                guard.chunk_count = 0;
+                guard.current_device = None;
+            }
         }
         dlog!("[backend-system-audio] worker 已停止");
         if let Some(reply) = stop_reply {
@@ -368,11 +381,13 @@ pub(crate) fn start_backend_system_audio_inner(
             let _ = worker_tx.send(BackendMicCommand::Stop { reply: None });
             let error = "启动系统音频 loopback 流超时".to_string();
             if let Ok(mut guard) = state.backend_system_audio.lock() {
-                guard.worker = None;
-                guard.sample_rate = 0;
-                guard.channels = 0;
-                guard.current_device = None;
-                guard.last_error = Some(error.clone());
+                if guard.worker_id == my_worker_id {
+                    guard.worker = None;
+                    guard.sample_rate = 0;
+                    guard.channels = 0;
+                    guard.current_device = None;
+                    guard.last_error = Some(error.clone());
+                }
             }
             return Err(error);
         }

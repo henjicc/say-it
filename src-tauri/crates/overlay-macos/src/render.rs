@@ -75,14 +75,20 @@ struct Mailbox {
     tx: Sender<Message>,
     rx: Mutex<Option<Receiver<Message>>>,
 }
+const MAX_PENDING_JOBS_PER_WINDOW: usize = 256;
+
 impl Mailbox {
     fn update_look(&self, look: Look) {
         // 启动前由 LOOK 保存最新值；默认关闭的 Mac 窗口不能积压外观消息。
-        let running = self.rx.lock().expect("overlay mailbox poisoned").is_none();
+        let running = self
+            .rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none();
         if running {
-            self.tx
-                .send(Message::Look(look))
-                .expect("overlay render thread stopped");
+            if self.tx.send(Message::Look(look)).is_err() {
+                eprintln!("[native-overlay] overlay render thread stopped while updating look");
+            }
         }
     }
 }
@@ -98,10 +104,9 @@ fn mailbox() -> &'static Mailbox {
 }
 
 fn send(message: Message) {
-    mailbox()
-        .tx
-        .send(message)
-        .expect("overlay render thread stopped");
+    if mailbox().tx.send(message).is_err() {
+        eprintln!("[native-overlay] overlay render thread stopped");
+    }
 }
 pub(crate) fn run_on_host(id: WindowId, f: HostJob) {
     send(Message::Host(id, f));
@@ -197,7 +202,14 @@ fn render_loop(rx: Receiver<Message>, look: Look, screens: fn() -> Arc<screens::
             match message {
                 Some(Message::Host(id, f)) => match hosts.get_mut(&id) {
                     Some(host) => f(host.as_mut(), &cx),
-                    None => pending.entry(id).or_default().push(f),
+                    None => {
+                        let queue = pending.entry(id).or_default();
+                        if queue.len() >= MAX_PENDING_JOBS_PER_WINDOW {
+                            let overflow = queue.len() - MAX_PENDING_JOBS_PER_WINDOW + 1;
+                            queue.drain(..overflow);
+                        }
+                        queue.push(f);
+                    }
                 },
                 Some(Message::Install(id, factory)) => waiting.push((id, factory)),
                 Some(Message::Look(look)) => {

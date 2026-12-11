@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTEN
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-    COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HGDIOBJ, SRCCOPY,
+    COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsIconic, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -184,6 +184,45 @@ fn window_bounds(window: HWND) -> Result<RECT, String> {
     Ok(bounds)
 }
 
+struct ScreenDcGuard(HDC);
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseDC(HWND::default(), self.0);
+        }
+    }
+}
+
+struct MemoryDcGuard(HDC);
+impl Drop for MemoryDcGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.0);
+        }
+    }
+}
+
+struct BitmapGuard(HBITMAP);
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.0 .0));
+        }
+    }
+}
+
+struct SelectedObjectGuard {
+    dc: HDC,
+    old: HGDIOBJ,
+}
+impl Drop for SelectedObjectGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+        }
+    }
+}
+
 fn capture_screen_rect(
     bounds: RECT,
     source_width: i32,
@@ -200,14 +239,13 @@ fn capture_screen_rect(
     if screen_dc.is_invalid() {
         return Err("获取屏幕设备上下文失败".into());
     }
+    let _screen_dc_guard = ScreenDcGuard(screen_dc);
 
     let memory_dc = unsafe { CreateCompatibleDC(screen_dc) };
     if memory_dc.is_invalid() {
-        unsafe {
-            ReleaseDC(HWND::default(), screen_dc);
-        }
         return Err("创建截图内存设备上下文失败".into());
     }
+    let _memory_dc_guard = MemoryDcGuard(memory_dc);
 
     let mut bitmap_info = BITMAPINFO::default();
     bitmap_info.bmiHeader = BITMAPINFOHEADER {
@@ -221,7 +259,7 @@ fn capture_screen_rect(
         ..Default::default()
     };
     let mut bits = ptr::null_mut::<c_void>();
-    let bitmap_result = unsafe {
+    let bitmap = unsafe {
         CreateDIBSection(
             screen_dc,
             &bitmap_info,
@@ -230,27 +268,19 @@ fn capture_screen_rect(
             HANDLE::default(),
             0,
         )
-    };
-    let bitmap = match bitmap_result {
-        Ok(bitmap) => bitmap,
-        Err(error) => {
-            unsafe {
-                let _ = DeleteDC(memory_dc);
-                ReleaseDC(HWND::default(), screen_dc);
-            }
-            return Err(format!("创建截图位图失败：{error}"));
-        }
-    };
+    }
+    .map_err(|error| format!("创建截图位图失败：{error}"))?;
+    let _bitmap_guard = BitmapGuard(bitmap);
 
     let old_object = unsafe { SelectObject(memory_dc, HGDIOBJ(bitmap.0)) };
     if old_object.is_invalid() {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(bitmap.0));
-            let _ = DeleteDC(memory_dc);
-            ReleaseDC(HWND::default(), screen_dc);
-        }
         return Err("将截图位图选入内存设备上下文失败".into());
     }
+    let _selected_guard = SelectedObjectGuard {
+        dc: memory_dc,
+        old: old_object,
+    };
+
     let capture_result = unsafe {
         if source_width == target_width && source_height == target_height {
             BitBlt(
@@ -282,22 +312,12 @@ fn capture_screen_rect(
             .ok()
         }
     };
-    let pixels = if capture_result.is_ok() && !bits.is_null() {
-        let byte_len = target_width as usize * target_height as usize * 4;
-        Some(unsafe { slice::from_raw_parts(bits.cast::<u8>(), byte_len) }.to_vec())
-    } else {
-        None
-    };
-
-    unsafe {
-        SelectObject(memory_dc, old_object);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteDC(memory_dc);
-        ReleaseDC(HWND::default(), screen_dc);
-    }
-
     capture_result.map_err(|error| format!("拷贝目标窗口屏幕像素失败：{error}"))?;
-    pixels.ok_or_else(|| "截图位图没有返回像素".to_string())
+    if bits.is_null() {
+        return Err("截图位图没有返回像素".to_string());
+    }
+    let byte_len = target_width as usize * target_height as usize * 4;
+    Ok(unsafe { slice::from_raw_parts(bits.cast::<u8>(), byte_len) }.to_vec())
 }
 
 #[cfg(test)]

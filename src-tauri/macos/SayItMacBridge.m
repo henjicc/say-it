@@ -2128,7 +2128,11 @@ static CGEventRef SayItFinalDraftEventCallback(
         CFRelease(tapSource);
         CGEventTapEnable(self.eventTap, true);
         dispatch_semaphore_signal(self.ready);
-        if (self.didStop) {
+        BOOL stoppedEarly = NO;
+        @synchronized (self) {
+            stoppedEarly = self.didStop;
+        }
+        if (stoppedEarly) {
             dispatch_semaphore_signal(self.stopped);
             return;
         }

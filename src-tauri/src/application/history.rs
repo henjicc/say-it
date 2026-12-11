@@ -1,4 +1,4 @@
-use rusqlite::{config::DbConfig, params, Connection, OptionalExtension};
+use rusqlite::{config::DbConfig, params, Connection, ErrorCode, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,21 +128,45 @@ fn forget_initialized_db_path(path: &Path) {
     }
 }
 
+#[derive(Debug)]
+struct OpenHistoryError {
+    message: String,
+    corrupt: bool,
+}
+
+fn is_corrupt_sqlite_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+fn map_open_err(prefix: &str, error: rusqlite::Error) -> OpenHistoryError {
+    OpenHistoryError {
+        corrupt: is_corrupt_sqlite_error(&error),
+        message: format!("{prefix}：{error}"),
+    }
+}
+
 pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
+    open_path_detailed(path).map_err(|error| error.message)
+}
+
+fn open_path_detailed(path: &Path) -> Result<Connection, OpenHistoryError> {
     let already_initialized = path.is_file()
         && initialized_db_paths()
             .lock()
             .map(|guard| guard.contains(path))
             .unwrap_or(false);
     let connection =
-        Connection::open(path).map_err(|error| format!("打开历史数据库失败：{error}"))?;
+        Connection::open(path).map_err(|error| map_open_err("打开历史数据库失败", error))?;
     // 每次读写都开一条新连接；默认最后一条连接关闭时会把 WAL 合回主库并删掉它，下次写入再重建，
     // 两步都要同步落盘，数据目录在机械硬盘上时一次写入约 140ms，卡在听写松手后的关键路径上。
     // 关闭时不合并，WAL 照常在满 1000 页时由提交自动合并，合并后按 journal_size_limit 截短；
     // 迁移前的 TRUNCATE checkpoint、迁移与重置都已连同 -wal / -shm 一起处理。
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-        .map_err(|error| format!("配置历史数据库失败：{error}"))?;
+        .map_err(|error| map_open_err("配置历史数据库失败", error))?;
     if already_initialized {
         connection
             .execute_batch(
@@ -150,7 +174,7 @@ pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
                  PRAGMA synchronous=NORMAL;
                  PRAGMA busy_timeout=3000;",
             )
-            .map_err(|error| format!("配置历史数据库连接失败：{error}"))?;
+            .map_err(|error| map_open_err("配置历史数据库连接失败", error))?;
         return Ok(connection);
     }
     connection
@@ -260,7 +284,7 @@ pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
                estimated_time_saved_ms INTEGER NOT NULL DEFAULT 0
              );",
         )
-        .map_err(|error| format!("初始化历史数据库失败：{error}"))?;
+        .map_err(|error| map_open_err("初始化历史数据库失败", error))?;
     migrate_history_schema(&connection)?;
     if let Ok(mut guard) = initialized_db_paths().lock() {
         guard.insert(path.to_path_buf());
@@ -271,19 +295,19 @@ pub(crate) fn open_path(path: &Path) -> Result<Connection, String> {
 fn table_columns(
     connection: &Connection,
     table: &str,
-) -> Result<std::collections::HashSet<String>, String> {
+) -> Result<std::collections::HashSet<String>, OpenHistoryError> {
     let mut statement = connection
         .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(|error| format!("读取历史表结构失败：{error}"))?;
+        .map_err(|error| map_open_err("读取历史表结构失败", error))?;
     let columns = statement
         .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|error| format!("查询历史表结构失败：{error}"))?
+        .map_err(|error| map_open_err("查询历史表结构失败", error))?
         .collect::<Result<std::collections::HashSet<_>, _>>()
-        .map_err(|error| format!("解析历史表结构失败：{error}"))?;
+        .map_err(|error| map_open_err("解析历史表结构失败", error))?;
     Ok(columns)
 }
 
-fn migrate_history_schema(connection: &Connection) -> Result<(), String> {
+fn migrate_history_schema(connection: &Connection) -> Result<(), OpenHistoryError> {
     let history = table_columns(connection, "history_entries")?;
     for (column, definition) in [
         ("final_text", "TEXT"),
@@ -304,7 +328,7 @@ fn migrate_history_schema(connection: &Connection) -> Result<(), String> {
                     &format!("ALTER TABLE history_entries ADD COLUMN {column} {definition}"),
                     [],
                 )
-                .map_err(|error| format!("升级历史字段 {column} 失败：{error}"))?;
+                .map_err(|error| map_open_err(&format!("升级历史字段 {column} 失败"), error))?;
         }
     }
     let samples = table_columns(connection, "correction_samples")?;
@@ -327,14 +351,14 @@ fn migrate_history_schema(connection: &Connection) -> Result<(), String> {
                     &format!("ALTER TABLE correction_samples ADD COLUMN {column} {definition}"),
                     [],
                 )
-                .map_err(|error| format!("升级纠错字段 {column} 失败：{error}"))?;
+                .map_err(|error| map_open_err(&format!("升级纠错字段 {column} 失败"), error))?;
         }
     }
     connection
         .execute_batch(
             "CREATE INDEX IF NOT EXISTS correction_samples_pair_idx ON correction_samples(pair_key, app_name);",
         )
-        .map_err(|error| format!("创建学习证据索引失败：{error}"))?;
+        .map_err(|error| map_open_err("创建学习证据索引失败", error))?;
     let applications = table_columns(connection, "history_rule_applications")?;
     if !applications.contains("negative_feedback_at") {
         connection
@@ -342,7 +366,7 @@ fn migrate_history_schema(connection: &Connection) -> Result<(), String> {
                 "ALTER TABLE history_rule_applications ADD COLUMN negative_feedback_at INTEGER",
                 [],
             )
-            .map_err(|error| format!("升级规则反馈字段失败：{error}"))?;
+            .map_err(|error| map_open_err("升级规则反馈字段失败", error))?;
     }
     Ok(())
 }
@@ -385,26 +409,40 @@ pub(crate) fn record_usage(
 }
 
 #[tauri::command]
-pub(crate) fn get_usage_summary(app: AppHandle) -> Result<UsageSummary, String> {
-    open(&app)?.query_row(
-        "SELECT successful_actions, output_chars, spoken_duration_ms, estimated_time_saved_ms FROM usage_totals WHERE id = 1",
-        [],
-        |row| Ok(UsageSummary {
-            successful_actions: row.get::<_, i64>(0)?.max(0) as u64,
-            output_chars: row.get::<_, i64>(1)?.max(0) as u64,
-            spoken_duration_ms: row.get::<_, i64>(2)?.max(0) as u64,
-            estimated_time_saved_ms: row.get::<_, i64>(3)?.max(0) as u64,
-        }),
-    ).optional().map(|value| value.unwrap_or_default()).map_err(|error| format!("读取本地使用统计失败：{error}"))
+pub(crate) async fn get_usage_summary(app: AppHandle) -> Result<UsageSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open(&app)?
+            .query_row(
+                "SELECT successful_actions, output_chars, spoken_duration_ms, estimated_time_saved_ms FROM usage_totals WHERE id = 1",
+                [],
+                |row| {
+                    Ok(UsageSummary {
+                        successful_actions: row.get::<_, i64>(0)?.max(0) as u64,
+                        output_chars: row.get::<_, i64>(1)?.max(0) as u64,
+                        spoken_duration_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                        estimated_time_saved_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .map(|value| value.unwrap_or_default())
+            .map_err(|error| format!("读取本地使用统计失败：{error}"))
+    })
+    .await
+    .map_err(|error| format!("读取本地使用统计任务异常：{error}"))?
 }
 
 #[tauri::command]
-pub(crate) fn clear_usage_summary(app: AppHandle) -> Result<(), String> {
-    open_for_write(&app)?
-        .execute("DELETE FROM usage_totals WHERE id = 1", [])
-        .map_err(|error| format!("清空本地使用统计失败：{error}"))?;
-    let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"usageCleared"}));
-    Ok(())
+pub(crate) async fn clear_usage_summary(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_for_write(&app)?
+            .execute("DELETE FROM usage_totals WHERE id = 1", [])
+            .map_err(|error| format!("清空本地使用统计失败：{error}"))?;
+        let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"usageCleared"}));
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("清空本地使用统计任务异常：{error}"))?
 }
 
 /// 写入用的数据库入口：迁移期间一律拒绝。
@@ -424,11 +462,13 @@ pub(crate) fn open_for_write(app: &AppHandle) -> Result<Connection, String> {
 }
 
 /// 只读入口。迁移期间仍可读，因此**不要**用它写库。
+/// 仅在 SQLite 明确返回损坏/非数据库错误时才备份重建，避免瞬态锁忙或临时 I/O 错误误清用户历史。
 pub(crate) fn open(app: &AppHandle) -> Result<Connection, String> {
     let path = history_path(app)?;
-    match open_path(&path) {
+    match open_path_detailed(&path) {
         Ok(connection) => Ok(connection),
-        Err(original_error) => recover_corrupt_database(app, &path, &original_error),
+        Err(error) if error.corrupt => recover_corrupt_database(app, &path, &error.message),
+        Err(error) => Err(error.message),
     }
 }
 
@@ -551,17 +591,21 @@ pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
                     )
                 })
                 .unwrap_or((DEFAULT_RETENTION_DAYS, 180));
-            if let Err(error) = cleanup_expired(&app, days) {
-                eprintln!("[history] 每日清理失败：{error}");
-            }
-            if let Ok(connection) = open_for_write(&app) {
-                let _ = crate::application::learning::refresh_statistics(&connection);
-                if crate::application::learning::cleanup_stale_rules(&connection, memory_days)
-                    .is_ok()
-                {
-                    let _ = crate::application::learning::refresh_cache(&app, &connection);
+            let app_bg = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if let Err(error) = cleanup_expired(&app_bg, days) {
+                    eprintln!("[history] 每日清理失败：{error}");
                 }
-            }
+                if let Ok(connection) = open_for_write(&app_bg) {
+                    let _ = crate::application::learning::refresh_statistics(&connection);
+                    if crate::application::learning::cleanup_stale_rules(&connection, memory_days)
+                        .is_ok()
+                    {
+                        let _ = crate::application::learning::refresh_cache(&app_bg, &connection);
+                    }
+                }
+            })
+            .await;
         }
     });
     Ok(())
@@ -912,8 +956,14 @@ pub(crate) fn manual_correction_pair_for_learning(
 }
 
 #[tauri::command]
-pub(crate) fn query_history(app: AppHandle, query: HistoryQuery) -> Result<HistoryPage, String> {
-    let connection = open(&app)?;
+pub(crate) async fn query_history(app: AppHandle, query: HistoryQuery) -> Result<HistoryPage, String> {
+    tauri::async_runtime::spawn_blocking(move || query_history_sync(&app, query))
+        .await
+        .map_err(|error| format!("查询历史任务异常：{error}"))?
+}
+
+pub(crate) fn query_history_sync(app: &AppHandle, query: HistoryQuery) -> Result<HistoryPage, String> {
+    let connection = open(app)?;
     let search = format!("%{}%", query.search.trim());
     let status = query.status.trim();
     let task_kind = query.task_kind.trim();
@@ -952,21 +1002,33 @@ pub(crate) fn query_history(app: AppHandle, query: HistoryQuery) -> Result<Histo
     Ok(HistoryPage {
         items,
         total,
-        recovery_notice: recovery_notice(&app),
+        recovery_notice: recovery_notice(app),
     })
 }
 
 #[tauri::command]
-pub(crate) fn update_history_text(
+pub(crate) async fn update_history_text(
     app: AppHandle,
     id: String,
     output_text: String,
 ) -> Result<HistoryEntry, String> {
-    confirm_history_final_text(app, id, output_text)
+    confirm_history_final_text(app, id, output_text).await
 }
 
 #[tauri::command]
-pub(crate) fn confirm_history_final_text(
+pub(crate) async fn confirm_history_final_text(
+    app: AppHandle,
+    id: String,
+    final_text: String,
+) -> Result<HistoryEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        confirm_history_final_text_sync(app, id, final_text)
+    })
+    .await
+    .map_err(|error| format!("确认历史终稿任务异常：{error}"))?
+}
+
+fn confirm_history_final_text_sync(
     app: AppHandle,
     id: String,
     final_text: String,
@@ -1258,37 +1320,45 @@ async fn inject_into_activation_target(
 }
 
 #[tauri::command]
-pub(crate) fn delete_history_entry(app: AppHandle, id: String) -> Result<(), String> {
-    crate::application::final_draft::cancel_history(&app, &id);
-    let connection = open_for_write(&app)?;
-    let pairs = crate::application::learning::pairs_for_history(&connection, &id)?;
-    let changed = connection
-        .execute("DELETE FROM history_entries WHERE id = ?1", [&id])
-        .map_err(|error| format!("删除历史记录失败：{error}"))?;
-    if changed == 0 {
-        return Err("历史记录不存在".into());
-    }
-    crate::application::learning::recompute_pairs(&app, &connection, &pairs)?;
-    let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"deleted","id":id}));
-    Ok(())
+pub(crate) async fn delete_history_entry(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::application::final_draft::cancel_history(&app, &id);
+        let connection = open_for_write(&app)?;
+        let pairs = crate::application::learning::pairs_for_history(&connection, &id)?;
+        let changed = connection
+            .execute("DELETE FROM history_entries WHERE id = ?1", [&id])
+            .map_err(|error| format!("删除历史记录失败：{error}"))?;
+        if changed == 0 {
+            return Err("历史记录不存在".into());
+        }
+        crate::application::learning::recompute_pairs(&app, &connection, &pairs)?;
+        let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"deleted","id":id}));
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("删除历史记录任务异常：{error}"))?
 }
 
 #[tauri::command]
-pub(crate) fn clear_history(app: AppHandle) -> Result<(), String> {
-    crate::application::final_draft::cancel_current(&app, "historyCleared");
-    let connection = open_for_write(&app)?;
-    connection
-        .execute_batch(
-            "DELETE FROM history_rule_applications;
-             DELETE FROM correction_samples;
-             DELETE FROM correction_rules;
-             DELETE FROM preference_profiles;
-             DELETE FROM history_entries;",
-        )
-        .map_err(|error| format!("清空历史失败：{error}"))?;
-    crate::application::learning::refresh_cache(&app, &connection)?;
-    let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"cleared"}));
-    Ok(())
+pub(crate) async fn clear_history(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::application::final_draft::cancel_current(&app, "historyCleared");
+        let connection = open_for_write(&app)?;
+        connection
+            .execute_batch(
+                "DELETE FROM history_rule_applications;
+                 DELETE FROM correction_samples;
+                 DELETE FROM correction_rules;
+                 DELETE FROM preference_profiles;
+                 DELETE FROM history_entries;",
+            )
+            .map_err(|error| format!("清空历史失败：{error}"))?;
+        crate::application::learning::refresh_cache(&app, &connection)?;
+        let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"cleared"}));
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("清空历史任务异常：{error}"))?
 }
 
 #[tauri::command]
