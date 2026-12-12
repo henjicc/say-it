@@ -139,6 +139,26 @@ function validateApp(appPath) {
     throw new Error(`macOS 应用包代码签名校验失败：${appPath}\n${detail}`);
   }
   const infoPlist = resolve(appPath, "Contents/Info.plist");
+  const assetsCar = resolve(appPath, "Contents/Resources/Assets.car");
+  const iconNameResult = spawnSync(
+    "/usr/bin/plutil",
+    ["-extract", "CFBundleIconName", "raw", "-o", "-", infoPlist],
+    { encoding: "utf8" },
+  );
+  const iconName = iconNameResult.status === 0 ? iconNameResult.stdout.trim() : "";
+  const hasAssetsCar = existsSync(assetsCar) && statSync(assetsCar).size > 0;
+  if (process.env.CI) {
+    if (!hasAssetsCar) {
+      throw new Error(`CI 发布包缺少 macOS Liquid Glass 图标资源：${assetsCar}`);
+    }
+    if (iconName !== "AppIcon") {
+      throw new Error(`CI 发布包缺少或错误的 CFBundleIconName：${iconName || "(未设置)"}`);
+    }
+  } else if (hasAssetsCar !== (iconName === "AppIcon")) {
+    throw new Error(
+      `macOS 图标配置不一致：Assets.car=${hasAssetsCar ? "存在" : "缺失"}，CFBundleIconName=${iconName || "(未设置)"}`,
+    );
+  }
   const declaredMinimum = command("/usr/bin/plutil", [
     "-extract",
     "LSMinimumSystemVersion",

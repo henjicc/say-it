@@ -143,6 +143,8 @@ jobs:
           test -f "$app_path/Contents/Frameworks/libsherpa-onnx-c-api.dylib"
           test -f "$app_path/Contents/Frameworks/libonnxruntime.dylib"
           test -x "$app_path/Contents/MacOS/sayit-apple-speech"
+          test -s "$app_path/Contents/Resources/Assets.car"
+          test "$(plutil -extract CFBundleIconName raw -o - "$app_path/Contents/Info.plist")" = "AppIcon"
           test "$(plutil -extract LSMinimumSystemVersion raw -o - "$app_path/Contents/Info.plist")" = "15.5"
           plutil -extract NSMicrophoneUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
           plutil -extract NSSpeechRecognitionUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null

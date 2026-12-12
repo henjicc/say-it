@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { withMacBuildEnv } from "./macos-build-env.mjs";
+import { injectMacosLiquidGlassIcon } from "./build-macos-icon.mjs";
 import { signLocalAppBundle } from "./macos-dev-signing.mjs";
 import { buildWithFreshRelease, repairIncompleteSherpaCache, replacesLocalRelease } from "./rust-cache-guard.mjs";
 
@@ -65,8 +66,15 @@ if (
 ) {
   const { productName } = JSON.parse(readFileSync(resolve("src-tauri/tauri.conf.json"), "utf8"));
   const localAppPath = resolve(`src-tauri/target/release/bundle/macos/${productName}.app`);
-  if (!env.CI && existsSync(localAppPath)) {
-    signLocalAppBundle(localAppPath);
+  if (existsSync(localAppPath)) {
+    injectMacosLiquidGlassIcon(localAppPath, {
+      requireActool: Boolean(env.CI),
+      resign: Boolean(env.CI),
+      ci: Boolean(env.CI),
+    });
+    if (!env.CI) {
+      signLocalAppBundle(localAppPath);
+    }
   }
   const validation = spawnSync(
     process.execPath,

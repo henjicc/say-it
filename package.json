@@ -32,6 +32,7 @@
     "context-probe:test": "ctest --test-dir src-tauri/target/context-probe-build -C Release --output-on-failure",
     "llm-engine:build": "node scripts/build-llm-engine.mjs",
     "macos-speech:build": "node scripts/build-macos-speech.mjs",
+    "macos-icon:build": "node scripts/build-macos-icon.mjs",
     "macos-dmg:build": "node scripts/build-macos-dmg.mjs",
     "tauri:dev": "node scripts/rust-cache-guard.mjs && npm run context-probe:build && npm run llm-engine:build && node scripts/build-macos-speech.mjs --development && node scripts/run-tauri.mjs dev",
     "tauri:build": "npm run context-probe:build && npm run llm-engine:build && npm run macos-speech:build && node scripts/run-tauri.mjs build",
