@@ -20,6 +20,12 @@
   [![License](https://img.shields.io/github/license/henjicc/say-it?style=flat-square&label=许可证)](LICENSE)
   [![Stars](https://img.shields.io/github/stars/henjicc/say-it?style=flat-square&label=Stars)](https://github.com/henjicc/say-it/stargazers)
 
+  <a href="https://cdn.jsdelivr.net/gh/henjicc/say-it@main/docs/images/say-it.mp4">
+    <img src="docs/images/say-it-cover.png" width="100%" alt="播放 30 秒宣传片《Vibe Coding，开口写提示词》，看说吧！如何听写、纠正口误并按语音要求改写提示词">
+  </a>
+
+  [下载宣传片（1080p · 60 帧）](https://raw.githubusercontent.com/henjicc/say-it/main/docs/images/say-it.mp4)
+
 </div>
 
 ---
