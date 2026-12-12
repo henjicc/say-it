@@ -262,13 +262,6 @@ jobs:
             else
               release_flags=(--latest=false)
             fi
-            # 正式版额外附带无版本号固定别名，使 releases/latest/download/SayIt-* 永久指向最新正式版
-            alias_dir="$RUNNER_TEMP/latest-aliases"
-            rm -rf "$alias_dir"
-            mkdir -p "$alias_dir"
-            cp "release-assets/SayIt_${version}_x64-setup.exe" "$alias_dir/SayIt-x64-setup.exe"
-            cp "release-assets/SayIt_${version}_arm64.dmg" "$alias_dir/SayIt-arm64.dmg"
-            upload_assets+=("$alias_dir/SayIt-x64-setup.exe" "$alias_dir/SayIt-arm64.dmg")
           fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${upload_assets[@]}" --clobber

@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MESSAGES, type Locale } from "./i18n/messages";
 import {
   DOWNLOAD_LINKS,
+  type DownloadLinks,
   detectPlatform,
-  fetchLatestVersion,
+  fetchLatestRelease,
 } from "./lib/releases";
 import { AppleIcon, WindowsIcon } from "./components/Icons";
 import { TopBar } from "./components/TopBar";
@@ -55,6 +56,7 @@ export default function App() {
   const [current, setCurrent] = useState(0);
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [version, setVersion] = useState<string | null>(null);
+  const [downloadLinks, setDownloadLinks] = useState<DownloadLinks>(DOWNLOAD_LINKS);
 
   const platform = useMemo(() => detectPlatform(), []);
   const messages = MESSAGES[locale];
@@ -91,9 +93,10 @@ export default function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchLatestVersion(controller.signal).then((nextVersion) => {
-      if (!controller.signal.aborted && nextVersion) {
-        setVersion(nextVersion);
+    void fetchLatestRelease(controller.signal).then((release) => {
+      if (!controller.signal.aborted && release) {
+        setVersion(release.version);
+        setDownloadLinks(release.links);
       }
     });
     return () => controller.abort();
@@ -280,7 +283,12 @@ export default function App() {
             >
               <div className="mx-auto flex h-full w-full max-w-[1040px] flex-col items-center justify-center px-4 py-3 sm:px-10 sm:py-4">
                 {isDownload ? (
-                  <DownloadScene messages={messages} version={version} platform={platform} />
+                  <DownloadScene
+                    messages={messages}
+                    version={version}
+                    links={downloadLinks}
+                    platform={platform}
+                  />
                 ) : (
                   <div className="flex w-full flex-col items-center">
                     {/* 上半：大标题 + 副标题（手机端收紧字号与间距，桌面端保持单行大气） */}
