@@ -52,8 +52,14 @@ test("找不到版本时明确失败，不静默产出空说明", () => {
   assert.throws(() => extractReleaseNotes(CHANGELOG, "9.9.9"), /9\.9\.9/);
 });
 
-test("拼上模型包说明", () => {
+test("顶部放国内 CNB 与 GitHub 下载链接，并拼上模型包说明", () => {
   const output = buildReleaseNotes(CHANGELOG, "0.4.0", "  模型包说明  ");
+  assert.match(output, /^## 立即下载\n/);
+  assert.ok(output.includes("https://cnb.cool/henjicc/say-it/-/releases/download/v0.4.0/SayIt_0.4.0_x64-setup.exe"));
+  assert.ok(output.includes("https://github.com/henjicc/say-it/releases/download/v0.4.0/SayIt_0.4.0_x64-setup.exe"));
+  assert.ok(output.includes("https://cnb.cool/henjicc/say-it/-/releases/download/v0.4.0/SayIt_0.4.0_arm64.dmg"));
+  assert.ok(output.includes("https://github.com/henjicc/say-it/releases/download/v0.4.0/SayIt_0.4.0_arm64.dmg"));
+  assert.ok(output.indexOf("## 立即下载") < output.indexOf("## [0.4.0]"));
   assert.match(output, /- 第二条。\n\n---\n\n模型包说明\n$/);
 });
 

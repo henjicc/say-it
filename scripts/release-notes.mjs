@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { buildAssetUrls } from "./updater-manifest.mjs";
+
 /**
  * 从 CHANGELOG 中取出某个版本那一节的全文。
  *
@@ -52,9 +54,30 @@ function hasSubstantiveReleaseNotes(body) {
   });
 }
 
-/** 发布说明 = 该版本的 CHANGELOG 小节 + 模型包说明。 */
+/** 生成放在 Release 描述顶部的快捷下载区块（CNB 国内加速 + GitHub 直链）。 */
+export function buildReleaseDownloadsSection(version) {
+  const tag = `v${version}`;
+  const rows = [
+    { label: "Windows（x64 安装包）", filename: `SayIt_${version}_x64-setup.exe` },
+    { label: "macOS（Apple Silicon `arm64`）", filename: `SayIt_${version}_arm64.dmg` },
+  ].map(({ label, filename }) => {
+    const [cnbUrl, githubUrl] = buildAssetUrls({ tag, filename, includeCnb: true });
+    return `| ${label} | [${filename}](${cnbUrl}) | [${filename}](${githubUrl}) |`;
+  });
+  return [
+    "## 立即下载",
+    "",
+    "| 平台 | 国内高速下载（CNB） | GitHub 下载 |",
+    "| --- | --- | --- |",
+    ...rows,
+    "",
+    "> 提示：国内镜像保留最近两个正式版，历史旧版若失效请点击右侧 GitHub 下载。",
+  ].join("\n");
+}
+
+/** 发布说明 = 顶部快捷下载区块 + 该版本的 CHANGELOG 小节 + 模型包说明。 */
 export function buildReleaseNotes(changelog, version, modelNotes) {
-  return `${extractReleaseNotes(changelog, version)}\n\n---\n\n${modelNotes.trim()}\n`;
+  return `${buildReleaseDownloadsSection(version)}\n\n---\n\n${extractReleaseNotes(changelog, version)}\n\n---\n\n${modelNotes.trim()}\n`;
 }
 
 function main() {
