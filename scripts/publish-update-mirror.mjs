@@ -195,12 +195,12 @@ async function syncToCnb({
 }) {
   let targetRelease = await cnbFindReleaseByTag(token, tag);
   if (!targetRelease?.id) {
-    const targetCommitish = process.env.GITHUB_SHA || "main";
+    // CNB 仓库仅作安装包下载镜像，不同步 GitHub 提交历史，必须绑定 CNB 自身 main 分支而非 GITHUB_SHA。
     targetRelease = await cnbRequest(token, `/${CNB_REPO}/-/releases`, {
       method: "POST",
       body: {
         tag_name: tag,
-        target_commitish: targetCommitish,
+        target_commitish: "main",
         name: `说吧! v${version}`,
         body: releaseNotesFull,
         draft: false,
