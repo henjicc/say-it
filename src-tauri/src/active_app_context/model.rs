@@ -60,9 +60,10 @@ pub(crate) const BUILTIN_SENSITIVE_BUNDLE_IDS: &[&str] = &[
 
 pub(crate) fn normalized_app_stem(raw: &str) -> String {
     let trimmed = raw.trim();
-    let file_name = std::path::Path::new(trimmed)
-        .file_name()
-        .and_then(|s| s.to_str())
+    // 同时按 `/` 与 `\` 取末段，避免非 Windows 平台处理 Windows 路径时把整条路径当成文件名。
+    let file_name = trimmed
+        .rsplit(['\\', '/'])
+        .find(|segment| !segment.is_empty())
         .unwrap_or(trimmed);
     let lower = file_name.trim().to_ascii_lowercase();
     lower
@@ -844,6 +845,8 @@ mod tests {
         ));
         // 用户自定义短词条必须精确匹配，不误拦含该子串的其他软件。
         assert!(!is_blocked_app_identity("QQMusic.exe", "QQMusic", &["qq".into()]));
+        assert_eq!(normalized_app_stem("C:\\Program Files\\MyBank\\MyBank.exe"), "mybank");
+        assert_eq!(normalized_app_stem("/Applications/MyBank.app/"), "mybank");
     }
 
     #[test]
