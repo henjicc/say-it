@@ -7,12 +7,15 @@ import { extractReleaseNotesBody } from "./release-notes.mjs";
 import {
   CNB_REPO,
   GITHUB_REPO,
+  LATEST_TAG,
   MANIFEST_FILENAME,
   MANIFEST_TAG,
+  STABLE_ALIAS_FILENAMES,
   buildAssetUrls,
   isPrerelease,
   mergeReleaseIntoManifest,
   selectCnbReleasesToPrune,
+  shouldAdvanceStableLatest,
   signManifestPayload,
   verifySignedManifest,
 } from "./updater-manifest.mjs";
@@ -179,7 +182,17 @@ async function cnbUploadAsset(token, releaseId, filePath, assetName) {
   await cnbRequest(token, uploadInfo.verify_url, { method: "POST" });
 }
 
-async function syncToCnb({ token, tag, version, prerelease, releaseNotesFull, assets, manifestFile, manifestPayload }) {
+async function syncToCnb({
+  token,
+  tag,
+  version,
+  prerelease,
+  updateLatestAlias,
+  releaseNotesFull,
+  assets,
+  manifestFile,
+  manifestPayload,
+}) {
   let targetRelease = await cnbFindReleaseByTag(token, tag);
   if (!targetRelease?.id) {
     const targetCommitish = process.env.GITHUB_SHA || "main";
@@ -192,13 +205,37 @@ async function syncToCnb({ token, tag, version, prerelease, releaseNotesFull, as
         body: releaseNotesFull,
         draft: false,
         prerelease,
-        make_latest: prerelease ? "false" : "true",
+        make_latest: updateLatestAlias ? "true" : "false",
       },
     });
   }
   for (const asset of assets) {
     console.log(`[CNB] 上传安装包：${asset.filename} (${asset.sizeBytes} bytes)`);
     await cnbUploadAsset(token, targetRelease.id, asset.filePath, asset.filename);
+  }
+
+  if (updateLatestAlias) {
+    let latestRelease = await cnbFindReleaseByTag(token, LATEST_TAG);
+    if (!latestRelease?.id) {
+      latestRelease = await cnbRequest(token, `/${CNB_REPO}/-/releases`, {
+        method: "POST",
+        body: {
+          tag_name: LATEST_TAG,
+          target_commitish: "main",
+          name: "最新正式版固定下载通道",
+          body: "供官网与固定下载链接使用的最新正式版安装包镜像，每次发布正式版时自动覆盖更新。",
+          draft: false,
+          prerelease: false,
+          make_latest: "false",
+        },
+      });
+    }
+    for (const asset of assets) {
+      const aliasName = STABLE_ALIAS_FILENAMES[asset.platform];
+      if (!aliasName) continue;
+      console.log(`[CNB] 更新固定直链安装包：${LATEST_TAG}/${aliasName} <- ${asset.filename}`);
+      await cnbUploadAsset(token, latestRelease.id, asset.filePath, aliasName);
+    }
   }
 
   let manifestRelease = await cnbFindReleaseByTag(token, MANIFEST_TAG);
@@ -327,12 +364,16 @@ async function main() {
   const manifestFile = path.join(assetsDir, MANIFEST_FILENAME);
   fs.writeFileSync(manifestFile, `${JSON.stringify(signedEnvelope, null, 2)}\n`, "utf8");
 
+  const previousStableVersion = previousPayload?.channels?.stable?.version || null;
+  const updateLatestAlias = shouldAdvanceStableLatest(version, previousStableVersion);
+
   if (cnbToken) {
     await syncToCnb({
       token: cnbToken,
       tag,
       version,
       prerelease,
+      updateLatestAlias,
       releaseNotesFull,
       assets,
       manifestFile,

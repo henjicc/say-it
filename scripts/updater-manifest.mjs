@@ -7,6 +7,11 @@ export const GITHUB_REPO = "henjicc/say-it";
 export const CNB_REPO = "henjicc/say-it";
 export const MANIFEST_TAG = "update-manifest";
 export const MANIFEST_FILENAME = "update.json";
+export const LATEST_TAG = "latest";
+export const STABLE_ALIAS_FILENAMES = Object.freeze({
+  "windows-x86_64": "SayIt-x64-setup.exe",
+  "macos-aarch64": "SayIt-arm64.dmg",
+});
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -28,6 +33,16 @@ export function parseSemver(version) {
 
 export function isPrerelease(version) {
   return parseSemver(version).prerelease.length > 0;
+}
+
+export function shouldAdvanceStableLatest(version, currentStableVersion = null) {
+  if (isPrerelease(version)) return false;
+  if (!currentStableVersion) return true;
+  try {
+    return compareSemver(version, currentStableVersion) >= 0;
+  } catch {
+    return true;
+  }
 }
 
 export function compareSemver(left, right) {
@@ -80,7 +95,9 @@ export function mergeReleaseIntoManifest(previousPayload, releaseEntry, generate
   if (releaseEntry.prerelease) {
     nextChannels.beta = releaseEntry;
   } else {
-    nextChannels.stable = releaseEntry;
+    if (!nextChannels.stable || compareSemver(releaseEntry.version, nextChannels.stable.version) >= 0) {
+      nextChannels.stable = releaseEntry;
+    }
     if (!nextChannels.beta || compareSemver(releaseEntry.version, nextChannels.beta.version) >= 0) {
       nextChannels.beta = releaseEntry;
     }
@@ -147,11 +164,11 @@ export function verifySignedManifest(envelope, publicKeyBase64 = UPDATER_PUBLIC_
 
 /**
  * 规划 CNB 仓库需要清理的历史 Release：
- * 始终保留 `update-manifest`、最新的 `keepStable` 个正式版和最新的 `keepBeta` 个测试版，
+ * 始终保留 `update-manifest`、`latest` 固定直链通道、最新的 `keepStable` 个正式版和最新的 `keepBeta` 个测试版，
  * 以及当前 manifest 正在引用的任意 tag，其余旧 Release 返回待删除。
  */
 export function selectCnbReleasesToPrune(releases, manifestPayload, { keepStable = 2, keepBeta = 2 } = {}) {
-  const protectedTags = new Set([MANIFEST_TAG]);
+  const protectedTags = new Set([MANIFEST_TAG, LATEST_TAG]);
   if (manifestPayload?.channels?.stable?.tag) {
     protectedTags.add(manifestPayload.channels.stable.tag);
   }
@@ -162,7 +179,7 @@ export function selectCnbReleasesToPrune(releases, manifestPayload, { keepStable
   const versioned = [];
   for (const rel of releases) {
     const tag = String(rel.tag_name ?? "");
-    if (!tag || tag === MANIFEST_TAG) continue;
+    if (!tag || tag === MANIFEST_TAG || tag === LATEST_TAG) continue;
     const match = /^v(.+)$/.exec(tag);
     if (!match) continue;
     try {

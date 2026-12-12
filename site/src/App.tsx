@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MESSAGES, type Locale } from "./i18n/messages";
 import {
+  DOWNLOAD_LINKS,
   detectPlatform,
-  fallbackReleaseInfo,
-  fetchLatestRelease,
-  type ReleaseInfo,
+  fetchLatestVersion,
 } from "./lib/releases";
 import { AppleIcon, WindowsIcon } from "./components/Icons";
 import { TopBar } from "./components/TopBar";
@@ -55,7 +54,7 @@ export default function App() {
   const [tone, setTone] = useState<Tone>(readInitialTone);
   const [current, setCurrent] = useState(0);
   const [skillModalOpen, setSkillModalOpen] = useState(false);
-  const [release, setRelease] = useState<ReleaseInfo>(() => fallbackReleaseInfo());
+  const [version, setVersion] = useState<string | null>(null);
 
   const platform = useMemo(() => detectPlatform(), []);
   const messages = MESSAGES[locale];
@@ -92,7 +91,11 @@ export default function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchLatestRelease(controller.signal).then(setRelease);
+    void fetchLatestVersion(controller.signal).then((nextVersion) => {
+      if (!controller.signal.aborted && nextVersion) {
+        setVersion(nextVersion);
+      }
+    });
     return () => controller.abort();
   }, []);
 
@@ -252,7 +255,7 @@ export default function App() {
       {/* 顶栏 */}
       <TopBar
         messages={messages}
-        version={release.version}
+        version={version}
         locale={locale}
         tone={tone}
         current={current}
@@ -277,7 +280,7 @@ export default function App() {
             >
               <div className="mx-auto flex h-full w-full max-w-[1040px] flex-col items-center justify-center px-4 py-3 sm:px-10 sm:py-4">
                 {isDownload ? (
-                  <DownloadScene messages={messages} release={release} platform={platform} />
+                  <DownloadScene messages={messages} version={version} platform={platform} />
                 ) : (
                   <div className="flex w-full flex-col items-center">
                     {/* 上半：大标题 + 副标题（手机端收紧字号与间距，桌面端保持单行大气） */}
@@ -299,7 +302,7 @@ export default function App() {
                       {index === 0 && (
                         <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5 sm:mt-6 sm:gap-3">
                           <a
-                            href={release.windows.primaryUrl}
+                            href={DOWNLOAD_LINKS.windows.primaryUrl}
                             target="_blank"
                             rel="noreferrer"
                             className={`${platform === "win" ? "si-btn" : "si-ghost"} inline-flex h-10 items-center gap-2 px-4 text-xs font-medium no-underline sm:h-11 sm:px-5 sm:text-sm`}
@@ -308,7 +311,7 @@ export default function App() {
                             <span>{messages.heroCtaWin}</span>
                           </a>
                           <a
-                            href={release.macArm.primaryUrl}
+                            href={DOWNLOAD_LINKS.macArm.primaryUrl}
                             target="_blank"
                             rel="noreferrer"
                             className={`${platform === "mac" ? "si-btn" : "si-ghost"} inline-flex h-10 items-center gap-2 px-4 text-xs font-medium no-underline sm:h-11 sm:px-5 sm:text-sm`}

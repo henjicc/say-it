@@ -1,14 +1,14 @@
 import type { SiteMessages } from "@site/i18n/messages";
-import type { ReleaseInfo } from "@site/lib/releases";
+import { DOWNLOAD_LINKS } from "@site/lib/releases";
 import { AppMark, AppleIcon, DownloadIcon, WindowsIcon } from "@site/components/Icons";
 
 export function DownloadScene({
   messages,
-  release,
+  version,
   platform,
 }: {
   messages: SiteMessages;
-  release: ReleaseInfo;
+  version: string | null;
   platform: "mac" | "win";
 }) {
   const slide = messages.slides[8];
@@ -19,16 +19,16 @@ export function DownloadScene({
       key: "win",
       icon: <WindowsIcon className="h-6 w-6" />,
       name: demo.winName,
-      meta: `${demo.winMeta} · v${release.version}`,
-      asset: release.windows,
+      meta: version ? `${demo.winMeta} · v${version}` : demo.winMeta,
+      asset: DOWNLOAD_LINKS.windows,
       primary: platform === "win",
     },
     {
       key: "mac-arm",
       icon: <AppleIcon className="h-6 w-6" />,
       name: demo.macArmName,
-      meta: `${demo.macArmMeta} · v${release.version}`,
-      asset: release.macArm,
+      meta: version ? `${demo.macArmMeta} · v${version}` : demo.macArmMeta,
+      asset: DOWNLOAD_LINKS.macArm,
       primary: platform === "mac",
     },
   ];

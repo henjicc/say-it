@@ -15,7 +15,7 @@ export function TopBar({
   onGoDownload,
 }: {
   messages: SiteMessages;
-  version: string;
+  version: string | null;
   locale: Locale;
   tone: "light" | "dark";
   current: number;
@@ -42,12 +42,14 @@ export function TopBar({
           >
             <AppMark size="sm" />
             <span>{messages.brand}</span>
-            <span
-              className="si-mono hidden rounded-[4px] border px-1.5 py-0.5 text-xs font-normal sm:inline-block"
-              style={{ borderColor: "var(--si-line)", color: "var(--si-fg-subtle)" }}
-            >
-              v{version}
-            </span>
+            {version && (
+              <span
+                className="si-mono hidden rounded-[4px] border px-1.5 py-0.5 text-xs font-normal sm:inline-block"
+                style={{ borderColor: "var(--si-line)", color: "var(--si-fg-subtle)" }}
+              >
+                v{version}
+              </span>
+            )}
           </button>
 
           <span

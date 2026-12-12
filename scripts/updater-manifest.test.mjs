@@ -3,11 +3,13 @@ import crypto from "node:crypto";
 import test from "node:test";
 
 import {
+  LATEST_TAG,
   buildAssetUrls,
   compareSemver,
   isPrerelease,
   mergeReleaseIntoManifest,
   selectCnbReleasesToPrune,
+  shouldAdvanceStableLatest,
   signManifestPayload,
   verifySignedManifest,
 } from "./updater-manifest.mjs";
@@ -48,6 +50,18 @@ test("发布 beta 不覆盖已有正式版；发布更高正式版同时推进 b
   const step4 = mergeReleaseIntoManifest(step2, makeRelease("2.0.0"));
   assert.equal(step4.channels.stable.version, "2.0.0");
   assert.equal(step4.channels.beta.version, "2.0.1-beta.1");
+
+  const step5 = mergeReleaseIntoManifest(step3, makeRelease("2.0.0"));
+  assert.equal(step5.channels.stable.version, "2.0.1");
+  assert.equal(step5.channels.beta.version, "2.0.1");
+});
+
+test("只有不低于当前稳定版的正式版才推进 latest 固定直链通道", () => {
+  assert.equal(shouldAdvanceStableLatest("2.0.0", null), true);
+  assert.equal(shouldAdvanceStableLatest("2.0.0", "2.0.0"), true);
+  assert.equal(shouldAdvanceStableLatest("2.1.0", "2.0.0"), true);
+  assert.equal(shouldAdvanceStableLatest("2.0.1", "2.1.0"), false);
+  assert.equal(shouldAdvanceStableLatest("2.2.0-beta.1", "2.1.0"), false);
 });
 
 test("下载地址优先 CNB 国内直链，其次 GitHub 兜底", () => {
@@ -73,9 +87,10 @@ test("更新清单 Ed25519 签名可被公钥验过，篡改正文即失败", ()
   assert.throws(() => verifySignedManifest(tampered, pubBase64), /签名验证失败/);
 });
 
-test("CNB 清理策略保留清单、最近两个正式版和最近两个测试版", () => {
+test("CNB 清理策略保留清单、固定最新通道、最近两个正式版和最近两个测试版", () => {
   const releases = [
     { id: "m", tag_name: "update-manifest", prerelease: true },
+    { id: "l", tag_name: LATEST_TAG, prerelease: false },
     { id: "s3", tag_name: "v2.2.0", prerelease: false },
     { id: "s2", tag_name: "v2.1.0", prerelease: false },
     { id: "s1", tag_name: "v2.0.0", prerelease: false },

@@ -201,22 +201,44 @@ jobs:
           (cd release-assets && sha256sum SayIt_* > SHA256SUMS.txt)
           upload_assets=("${assets[@]}" release-assets/SHA256SUMS.txt)
           version="$(node -p "require('./package.json').version")"
-          release_flags=(--latest)
-          if [[ "$version" == *-* ]]; then
+          current_latest_tag="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
+          eval "$(VERSION="$version" CURRENT_LATEST_TAG="$current_latest_tag" node --input-type=module -e '
+            import { isPrerelease, shouldAdvanceStableLatest } from "./scripts/updater-manifest.mjs";
+            const version = process.env.VERSION;
+            const currentStable = (process.env.CURRENT_LATEST_TAG || "").replace(/^v/i, "") || null;
+            console.log(`is_prerelease=${isPrerelease(version) ? "true" : "false"}`);
+            console.log(`should_mark_latest=${shouldAdvanceStableLatest(version, currentStable) ? "true" : "false"}`);
+          ')"
+          if [[ "$is_prerelease" == "true" ]]; then
             release_flags=(--prerelease --latest=false)
+          else
+            if [[ "$should_mark_latest" == "true" ]]; then
+              release_flags=(--latest)
+            else
+              release_flags=(--latest=false)
+            fi
+            # 正式版额外附带无版本号固定别名，使 releases/latest/download/SayIt-* 永久指向最新正式版
+            alias_dir="$RUNNER_TEMP/latest-aliases"
+            rm -rf "$alias_dir"
+            mkdir -p "$alias_dir"
+            cp "release-assets/SayIt_${version}_x64-setup.exe" "$alias_dir/SayIt-x64-setup.exe"
+            cp "release-assets/SayIt_${version}_arm64.dmg" "$alias_dir/SayIt-arm64.dmg"
+            upload_assets+=("$alias_dir/SayIt-x64-setup.exe" "$alias_dir/SayIt-arm64.dmg")
           fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${upload_assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" \
-              --title "说吧! v$version" \
-              --notes-file "$RUNNER_TEMP/release-notes.md" \
-              "${release_flags[@]}"
           else
+            # 先以草稿创建并上传全部资产，避免公开 latest 后附件尚未传完出现 404 窗口或半途失败残留残缺 latest
             gh release create "$RELEASE_TAG" "${upload_assets[@]}" \
               --title "说吧! v$version" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
-              "${release_flags[@]}"
+              --draft
           fi
+          gh release edit "$RELEASE_TAG" \
+            --draft=false \
+            --title "说吧! v$version" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${release_flags[@]}"
 
       - name: publish CNB mirror and signed update manifest
         env:
