@@ -81,12 +81,11 @@ pub(crate) fn baseline_context(
         window_title: identity.window_title,
         ..Default::default()
     };
-    let process_name = context.process_name.trim().to_lowercase();
-    let app_name = context.app_name.trim().to_lowercase();
-    if blocked_apps.iter().any(|value| {
-        let value = value.trim().to_lowercase();
-        !value.is_empty() && (value == process_name || value == app_name)
-    }) {
+    if super::model::is_blocked_app_identity(
+        &context.process_name,
+        &context.app_name,
+        blocked_apps,
+    ) {
         context.status = CaptureStatus::Blocked;
     }
     context

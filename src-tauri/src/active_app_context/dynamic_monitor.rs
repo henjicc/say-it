@@ -283,9 +283,11 @@ fn watch_input(shared: Arc<Shared>, initial: ActivationTarget) {
         if selection_due.is_some_and(|due| now >= due) {
             selection_due = None;
             if let Some(target) = super::windows::activation_target() {
-                shared.spawn_limited(&shared.selection_slot, &shared.selections, MAX_SELECTIONS, move |shared| {
-                    read_selection(shared, target)
-                });
+                if !target_is_blocked_or_hung(target, &shared.blocked_apps) {
+                    shared.spawn_limited(&shared.selection_slot, &shared.selections, MAX_SELECTIONS, move |shared| {
+                        read_selection(shared, target)
+                    });
+                }
             }
         }
 
@@ -298,18 +300,26 @@ fn watch_input(shared: Arc<Shared>, initial: ActivationTarget) {
                 }
             }
         }
-        // 上一次还在读时等它读完：切换后的窗口总要读到。
-        if switch_due.is_some_and(|due| now >= due) && shared.snapshot(current, true) {
-            switch_due = None;
+        // 上一次还在读时等它读完：切换后的窗口总要读到；黑名单或无响应窗口直接跳过不耗配额。
+        if switch_due.is_some_and(|due| now >= due) {
+            if target_is_blocked_or_hung(current, &shared.blocked_apps) {
+                switch_due = None;
+            } else if shared.snapshot(current, true) {
+                switch_due = None;
+            }
         }
     }
 }
 
 /// 前台窗口的内容变化：缩略图和上次读取时比明显变了、而且不再变（滚动停下了），才读一次。
-/// 切到新窗口后由切换那次读取负责，这里只把新窗口的样子记作比较基准。
+/// 切到新窗口后由切换那次读取负责，这里只把新窗口的样子记作比较基准；
+/// 黑名单/内置敏感应用按窗口持久拦截，无响应状态在每次采样前即时判定，避免瞬态卡顿锁死后续采样。
 fn watch_content(shared: Arc<Shared>, initial: ActivationTarget) {
     let mut window = initial.window_handle;
-    let mut baseline = screen_capture::window_thumbnail(window).ok();
+    let mut window_blocked = target_is_blocked(initial, &shared.blocked_apps);
+    let mut baseline = (!window_blocked && !super::windows::target_is_hung(initial))
+        .then(|| screen_capture::window_thumbnail(window).ok())
+        .flatten();
     let mut last = baseline.clone();
     loop {
         std::thread::sleep(THUMBNAIL_INTERVAL);
@@ -317,13 +327,25 @@ fn watch_content(shared: Arc<Shared>, initial: ActivationTarget) {
             break;
         }
         let current = shared.window.load(Ordering::Acquire);
-        let thumbnail = screen_capture::window_thumbnail(current).ok();
+        let current_target = ActivationTarget {
+            window_handle: current,
+            process_id: process_of(HWND(current as *mut _)),
+            cursor_position: None,
+        };
         if current != window {
             window = current;
-            baseline = thumbnail.clone();
-            last = thumbnail;
+            window_blocked = current_target.process_id == 0
+                || target_is_blocked(current_target, &shared.blocked_apps);
+            baseline = (!window_blocked && !super::windows::target_is_hung(current_target))
+                .then(|| screen_capture::window_thumbnail(current).ok())
+                .flatten();
+            last = baseline.clone();
             continue;
         }
+        if window_blocked || super::windows::target_is_hung(current_target) {
+            continue;
+        }
+        let thumbnail = screen_capture::window_thumbnail(current).ok();
         let settled = thumbnail.is_some() && thumbnail == last;
         let changed = match (&thumbnail, &baseline) {
             (Some(thumbnail), Some(baseline)) => thumbnail_changed(thumbnail, baseline),
@@ -332,15 +354,34 @@ fn watch_content(shared: Arc<Shared>, initial: ActivationTarget) {
         if settled && changed {
             let target = ActivationTarget {
                 window_handle: window,
-                process_id: process_of(HWND(window as *mut _)),
+                process_id: current_target.process_id,
                 cursor_position: cursor(),
             };
-            if target.process_id != 0 && shared.snapshot(target, false) {
+            if target.process_id != 0
+                && !super::windows::target_is_hung(target)
+                && shared.snapshot(target, false)
+            {
                 baseline = thumbnail.clone();
             }
         }
         last = thumbnail;
     }
+}
+
+fn target_is_blocked(target: ActivationTarget, blocked_apps: &[String]) -> bool {
+    if target.window_handle == 0 || target.process_id == 0 {
+        return true;
+    }
+    let baseline = super::windows::baseline_context(
+        target,
+        blocked_apps,
+        ActiveAppContextExtractionMethod::default(),
+    );
+    baseline.status == CaptureStatus::Blocked
+}
+
+fn target_is_blocked_or_hung(target: ActivationTarget, blocked_apps: &[String]) -> bool {
+    super::windows::target_is_hung(target) || target_is_blocked(target, blocked_apps)
 }
 
 fn read_window(shared: &Shared, target: ActivationTarget, switched: bool) {
@@ -402,8 +443,7 @@ pub(crate) fn pointed_text(
     closed: &Arc<AtomicBool>,
 ) -> Option<(String, PointSource)> {
     let target = window_at(x, y)?;
-    let baseline = super::windows::baseline_context(target, blocked_apps, ActiveAppContextExtractionMethod::default());
-    if baseline.status == CaptureStatus::Blocked
+    if target_is_blocked_or_hung(target, blocked_apps)
         || super::windows::focused_target_is_password(target).unwrap_or(true)
         || closed.load(Ordering::Acquire)
     {
@@ -424,6 +464,9 @@ pub(crate) fn ocr_pointed_text(
     within: Option<[i32; 4]>,
     closed: &Arc<AtomicBool>,
 ) -> Option<String> {
+    if closed.load(Ordering::Acquire) {
+        return None;
+    }
     let (width, height) = POINTER_REGION;
     let mut region = RECT { left: x - width / 2, top: y - height / 2, right: x + width / 2, bottom: y + height / 2 };
     // 元素太小（只罩住一两个字）时还是截整条，免得认不出字。

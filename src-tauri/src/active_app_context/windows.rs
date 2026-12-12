@@ -189,7 +189,7 @@ pub(super) fn create_uia_automation(context: &str) -> Result<IUIAutomation, Stri
     }
 }
 
-fn target_is_hung(target: ActivationTarget) -> bool {
+pub(super) fn target_is_hung(target: ActivationTarget) -> bool {
     let window = HWND(target.window_handle as *mut std::ffi::c_void);
     !window.0.is_null() && unsafe { IsHungAppWindow(window).as_bool() }
 }
@@ -1030,12 +1030,7 @@ fn capture_and_recognize(
 }
 
 fn is_blocked(context: &CapturedActiveAppContext, blocked_apps: &[String]) -> bool {
-    let process_name = context.process_name.to_lowercase();
-    let app_name = context.app_name.to_lowercase();
-    blocked_apps.iter().any(|blocked| {
-        let blocked = blocked.trim().to_lowercase();
-        !blocked.is_empty() && (blocked == process_name || blocked == app_name)
-    })
+    super::model::is_blocked_app_identity(&context.process_name, &context.app_name, blocked_apps)
 }
 
 fn expired(deadline: Instant) -> bool {

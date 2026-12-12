@@ -41,8 +41,9 @@ pub(crate) use debug::{
     request_debug_capture, reset_debug_capture, set_debug_capture_overrides, DEBUG_STATE_EVENT,
 };
 pub(crate) use model::{
-    ActivationTarget, ActiveAppContextExtractionMethod, ActiveAppContextSummary, AppIdentity,
-    CaptureOptions, CaptureStatus, CapturedActiveAppContext, ContextBounds, TargetInjectionCheck,
+    is_blocked_app_name, normalized_app_stem, ActivationTarget, ActiveAppContextExtractionMethod,
+    ActiveAppContextSummary, AppIdentity, CaptureOptions, CaptureStatus, CapturedActiveAppContext,
+    ContextBounds, TargetInjectionCheck, BUILTIN_SENSITIVE_APPS,
 };
 pub(crate) use redact::redact_sensitive_text;
 

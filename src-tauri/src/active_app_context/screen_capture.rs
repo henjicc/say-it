@@ -5,19 +5,31 @@ use std::slice;
 use std::time::Instant;
 
 use image::{DynamicImage, RgbaImage};
-use windows::Win32::Foundation::{HANDLE, HWND, RECT};
-use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Foundation::{BOOL, HANDLE, HWND, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
     COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, ShowWindow, GWL_EXSTYLE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WS_EX_LAYERED,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindowVisible, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, SW_HIDE, SW_SHOWNOACTIVATE,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use super::model::DEFAULT_MAX_CAPTURE_SIDE;
+
+const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+const MAX_ZORDER_WALK: usize = 64;
+const OCCLUSION_MIN_OVERLAP_PX: i32 = 24;
+
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+}
 
 pub(crate) struct CapturedWindowImage {
     pub(crate) image: DynamicImage,
@@ -67,6 +79,9 @@ pub(crate) fn capture_window(
     {
         return Err("目标窗口不可见、已最小化或已经关闭".into());
     }
+    if unsafe { IsHungAppWindow(window).as_bool() } {
+        return Err("目标窗口无响应，已跳过截图".into());
+    }
 
     // 调试窗口置顶时会遮住目标应用。只在同步拷贝屏幕像素期间隐藏它，
     // DwmFlush 确保合成器已经提交显隐状态，避免调试界面进入截图。
@@ -86,14 +101,47 @@ pub(crate) fn capture_window(
     // 去掉多余的 CAPTUREBLT 既能避免开始听写瞬间硬件鼠标指针闪烁，也能避免把分层悬浮球截入画面。
     let include_layered =
         (unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_LAYERED.0) != 0;
-    let mut pixels = capture_screen_rect(
-        bounds,
-        width,
-        height,
-        capture_width as i32,
-        capture_height as i32,
-        Quality::Ocr { include_layered },
-    )?;
+    let quality = Quality::Ocr { include_layered };
+    let occluded = is_occluded_by_other_window(window, bounds, occluding_window_handle);
+    let mut pixels = if occluded {
+        // 目标窗口被其他可见顶层窗口遮挡时，绝不回退桌面 BitBlt，避免将上方其他窗口内容截入画面。
+        let pw_pixels = capture_via_print_window(
+            window,
+            bounds,
+            capture_width as i32,
+            capture_height as i32,
+            quality,
+        )?;
+        if pixels_look_uniform(&pw_pixels, capture_width, capture_height) {
+            return Err("目标窗口被其他窗口遮挡且离屏渲染无有效画面".into());
+        }
+        pw_pixels
+    } else {
+        let bitblt_pixels = capture_screen_rect(
+            bounds,
+            width,
+            height,
+            capture_width as i32,
+            capture_height as i32,
+            quality,
+        )?;
+        if pixels_look_uniform(&bitblt_pixels, capture_width, capture_height) {
+            match capture_via_print_window(
+                window,
+                bounds,
+                capture_width as i32,
+                capture_height as i32,
+                quality,
+            ) {
+                Ok(pw_pixels) if !pixels_look_uniform(&pw_pixels, capture_width, capture_height) => {
+                    pw_pixels
+                }
+                _ => bitblt_pixels,
+            }
+        } else {
+            bitblt_pixels
+        }
+    };
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
         pixel[3] = 255;
@@ -342,6 +390,271 @@ fn capture_screen_rect(
     Ok(unsafe { slice::from_raw_parts(bits.cast::<u8>(), byte_len) }.to_vec())
 }
 
+fn rects_significantly_overlap(a: RECT, b: RECT) -> bool {
+    let overlap_w = a.right.min(b.right) - a.left.max(b.left);
+    let overlap_h = a.bottom.min(b.bottom) - a.top.max(b.top);
+    overlap_w >= OCCLUSION_MIN_OVERLAP_PX && overlap_h >= OCCLUSION_MIN_OVERLAP_PX
+}
+
+/// 沿 Z-order 向上检查目标窗口是否被其他可见顶层窗口显著遮挡（忽略本进程悬浮窗与点击穿透透明层）。
+fn is_occluded_by_other_window(
+    window: HWND,
+    target_bounds: RECT,
+    ignored_handle: Option<isize>,
+) -> bool {
+    let own_pid = std::process::id();
+    let mut current = window;
+    for _ in 0..MAX_ZORDER_WALK {
+        let Ok(prev) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+            break;
+        };
+        if prev.0.is_null() {
+            break;
+        }
+        current = prev;
+        if ignored_handle.is_some_and(|handle| prev.0 as isize == handle) {
+            continue;
+        }
+        if !unsafe { IsWindowVisible(prev).as_bool() } || unsafe { IsIconic(prev).as_bool() } {
+            continue;
+        }
+        // 忽略 DWM 隐藏窗口（挂起的 UWP 应用、其他虚拟桌面窗口等），避免误判遮挡。
+        let mut cloaked = 0u32;
+        if unsafe {
+            DwmGetWindowAttribute(
+                prev,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+        {
+            continue;
+        }
+        let ex_style = unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+            continue;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(prev, Some(&mut pid)) };
+        if pid == own_pid && (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+            continue;
+        }
+        if let Ok(other_bounds) = window_bounds(prev) {
+            if rects_significantly_overlap(target_bounds, other_bounds) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 计算 `DWMWA_EXTENDED_FRAME_BOUNDS` 相对于 `GetWindowRect` 原点的可见裁剪区，
+/// 避免 `PrintWindow` 包含左右/底部不可见 DWM 边框导致画面偏移与右侧/底部裁切。
+fn print_window_crop_rect(window_rect: RECT, extended_bounds: RECT) -> (i32, i32, i32, i32) {
+    let full_w = (window_rect.right - window_rect.left).max(1);
+    let full_h = (window_rect.bottom - window_rect.top).max(1);
+    let x = (extended_bounds.left - window_rect.left).clamp(0, full_w - 1);
+    let y = (extended_bounds.top - window_rect.top).clamp(0, full_h - 1);
+    let right = (extended_bounds.right - window_rect.left).clamp(x + 1, full_w);
+    let bottom = (extended_bounds.bottom - window_rect.top).clamp(y + 1, full_h);
+    (x, y, right - x, bottom - y)
+}
+
+/// 通过 `PrintWindow(PW_RENDERFULLCONTENT)` 离屏渲染目标窗口，避开上方置顶窗遮挡。
+fn capture_via_print_window(
+    window: HWND,
+    extended_bounds: RECT,
+    target_width: i32,
+    target_height: i32,
+    quality: Quality,
+) -> Result<Vec<u8>, String> {
+    if unsafe { IsHungAppWindow(window).as_bool() } {
+        return Err("目标窗口无响应，已跳过离屏截图".into());
+    }
+    let mut window_rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut window_rect) }
+        .map_err(|error| format!("读取离屏截图窗口区域失败：{error}"))?;
+    let full_width = window_rect.right - window_rect.left;
+    let full_height = window_rect.bottom - window_rect.top;
+    if full_width <= 0 || full_height <= 0 {
+        return Err("离屏截图窗口尺寸无效".into());
+    }
+    let (crop_x, crop_y, crop_w, crop_h) = print_window_crop_rect(window_rect, extended_bounds);
+
+    let screen_dc = unsafe { GetDC(HWND::default()) };
+    if screen_dc.is_invalid() {
+        return Err("获取屏幕设备上下文失败".into());
+    }
+    let _screen_dc_guard = ScreenDcGuard(screen_dc);
+
+    let full_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if full_dc.is_invalid() {
+        return Err("创建离屏窗口设备上下文失败".into());
+    }
+    let _full_dc_guard = MemoryDcGuard(full_dc);
+
+    let mut full_info = BITMAPINFO::default();
+    full_info.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: full_width,
+        biHeight: -full_height,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let mut full_bits = ptr::null_mut::<c_void>();
+    let full_bitmap = unsafe {
+        CreateDIBSection(
+            screen_dc,
+            &full_info,
+            DIB_RGB_COLORS,
+            &mut full_bits,
+            HANDLE::default(),
+            0,
+        )
+    }
+    .map_err(|error| format!("创建离屏截图位图失败：{error}"))?;
+    let _full_bitmap_guard = BitmapGuard(full_bitmap);
+
+    let old_full = unsafe { SelectObject(full_dc, HGDIOBJ(full_bitmap.0)) };
+    if old_full.is_invalid() {
+        return Err("将离屏位图选入设备上下文失败".into());
+    }
+    let _full_selected_guard = SelectedObjectGuard {
+        dc: full_dc,
+        old: old_full,
+    };
+
+    if !unsafe { PrintWindow(window, full_dc, PW_RENDERFULLCONTENT) }.as_bool() {
+        return Err("PrintWindow 捕获目标窗口失败".into());
+    }
+    if full_bits.is_null() {
+        return Err("离屏截图位图没有返回像素".into());
+    }
+
+    if crop_x == 0
+        && crop_y == 0
+        && crop_w == full_width
+        && crop_h == full_height
+        && full_width == target_width
+        && full_height == target_height
+    {
+        let byte_len = target_width as usize * target_height as usize * 4;
+        return Ok(unsafe { slice::from_raw_parts(full_bits.cast::<u8>(), byte_len) }.to_vec());
+    }
+
+    let scaled_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if scaled_dc.is_invalid() {
+        return Err("创建缩放内存设备上下文失败".into());
+    }
+    let _scaled_dc_guard = MemoryDcGuard(scaled_dc);
+
+    let mut scaled_info = BITMAPINFO::default();
+    scaled_info.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: target_width,
+        biHeight: -target_height,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let mut scaled_bits = ptr::null_mut::<c_void>();
+    let scaled_bitmap = unsafe {
+        CreateDIBSection(
+            screen_dc,
+            &scaled_info,
+            DIB_RGB_COLORS,
+            &mut scaled_bits,
+            HANDLE::default(),
+            0,
+        )
+    }
+    .map_err(|error| format!("创建缩放截图位图失败：{error}"))?;
+    let _scaled_bitmap_guard = BitmapGuard(scaled_bitmap);
+
+    let old_scaled = unsafe { SelectObject(scaled_dc, HGDIOBJ(scaled_bitmap.0)) };
+    if old_scaled.is_invalid() {
+        return Err("将缩放位图选入设备上下文失败".into());
+    }
+    let _scaled_selected_guard = SelectedObjectGuard {
+        dc: scaled_dc,
+        old: old_scaled,
+    };
+
+    unsafe {
+        if crop_w == target_width && crop_h == target_height {
+            BitBlt(
+                scaled_dc,
+                0,
+                0,
+                target_width,
+                target_height,
+                full_dc,
+                crop_x,
+                crop_y,
+                SRCCOPY,
+            )
+            .map_err(|error| format!("裁剪离屏截图失败：{error}"))?;
+        } else {
+            SetStretchBltMode(
+                scaled_dc,
+                if matches!(quality, Quality::Ocr { .. }) {
+                    HALFTONE
+                } else {
+                    COLORONCOLOR
+                },
+            );
+            StretchBlt(
+                scaled_dc,
+                0,
+                0,
+                target_width,
+                target_height,
+                full_dc,
+                crop_x,
+                crop_y,
+                crop_w,
+                crop_h,
+                SRCCOPY,
+            )
+            .ok()
+            .map_err(|error| format!("缩放离屏截图失败：{error}"))?;
+        }
+    }
+    if scaled_bits.is_null() {
+        return Err("缩放截图位图没有返回像素".into());
+    }
+    let byte_len = target_width as usize * target_height as usize * 4;
+    Ok(unsafe { slice::from_raw_parts(scaled_bits.cast::<u8>(), byte_len) }.to_vec())
+}
+
+/// 采样 8×8 网格判断 BGRA 像素缓冲是否为纯单色空白/全黑异常帧。
+fn pixels_look_uniform(bgra: &[u8], width: u32, height: u32) -> bool {
+    let total = width as usize * height as usize * 4;
+    if width == 0 || height == 0 || bgra.len() < total {
+        return true;
+    }
+    let first = &bgra[0..3];
+    let cols = 8.min(width as usize);
+    let rows = 8.min(height as usize);
+    for r in 0..rows {
+        let y = (r * height as usize) / rows;
+        for c in 0..cols {
+            let x = (c * width as usize) / cols;
+            let idx = (y * width as usize + x) * 4;
+            if &bgra[idx..idx + 3] != first {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -400,5 +713,38 @@ mod tests {
     fn scaled_dimensions_honors_a_custom_cap() {
         assert_eq!(scaled_dimensions(3_840, 2_160, 3_200), (3_200, 1_800));
         assert_eq!(scaled_dimensions(1_280, 720, 3_200), (1_280, 720));
+    }
+
+    #[test]
+    fn occlusion_overlap_ignores_thin_border_touch_and_catches_real_overlap() {
+        use super::{rects_significantly_overlap, RECT};
+        let target = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        let thin_shadow = RECT { left: 890, top: 100, right: 950, bottom: 700 };
+        let floating_note = RECT { left: 400, top: 200, right: 700, bottom: 500 };
+        let disjoint = RECT { left: 1000, top: 100, right: 1400, bottom: 500 };
+        assert!(!rects_significantly_overlap(target, thin_shadow));
+        assert!(!rects_significantly_overlap(target, disjoint));
+        assert!(rects_significantly_overlap(target, floating_note));
+    }
+
+    #[test]
+    fn uniform_pixel_detector_flags_blank_frames_and_accepts_textured_frames() {
+        use super::pixels_look_uniform;
+        let blank_black = vec![0u8; 32 * 32 * 4];
+        assert!(pixels_look_uniform(&blank_black, 32, 32));
+        let mut with_content = blank_black.clone();
+        let center_idx = (16 * 32 + 16) * 4;
+        with_content[center_idx] = 240;
+        with_content[center_idx + 1] = 240;
+        with_content[center_idx + 2] = 240;
+        assert!(!pixels_look_uniform(&with_content, 32, 32));
+    }
+
+    #[test]
+    fn print_window_crop_trims_invisible_dwm_frame_borders() {
+        use super::{print_window_crop_rect, RECT};
+        let window_rect = RECT { left: 93, top: 100, right: 907, bottom: 707 };
+        let extended = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        assert_eq!(print_window_crop_rect(window_rect, extended), (7, 0, 800, 600));
     }
 }

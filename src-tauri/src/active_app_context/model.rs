@@ -12,6 +12,62 @@ pub(crate) const SUMMARY_PREVIEW_CHARS: usize = 500;
 /// 窗口截图长边像素上限的默认值；调试窗口可临时覆盖，见 `CaptureOptions::max_capture_side_override`。
 pub(crate) const DEFAULT_MAX_CAPTURE_SIDE: u32 = 1_600;
 
+/// 内置敏感安全软件兜底名单（即使用户未在黑名单里手动配置也不得采集屏幕上下文或截图）。
+pub(crate) const BUILTIN_SENSITIVE_APPS: &[&str] = &[
+    "1password",
+    "keepass",
+    "keepassxc",
+    "bitwarden",
+    "enpass",
+    "lastpass",
+    "dashlane",
+    "roboform",
+    "credentialuibroker",
+    "keychain access",
+    "passwords",
+];
+
+pub(crate) fn normalized_app_stem(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let file_name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed);
+    let lower = file_name.trim().to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".app"))
+        .unwrap_or(&lower)
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn is_blocked_app_name(name: &str, blocked_apps: &[String]) -> bool {
+    let stem = normalized_app_stem(name);
+    if stem.is_empty() {
+        return false;
+    }
+    if BUILTIN_SENSITIVE_APPS
+        .iter()
+        .any(|builtin| stem == *builtin || stem.contains(builtin))
+    {
+        return true;
+    }
+    // 用户自定义名单按规范化应用名精确匹配，避免短词条（如 "qq"、"code"）误拦其他软件。
+    blocked_apps.iter().any(|entry| {
+        let blocked = normalized_app_stem(entry);
+        !blocked.is_empty() && stem == blocked
+    })
+}
+
+pub(crate) fn is_blocked_app_identity(
+    process_name: &str,
+    app_name: &str,
+    blocked_apps: &[String],
+) -> bool {
+    is_blocked_app_name(process_name, blocked_apps) || is_blocked_app_name(app_name, blocked_apps)
+}
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ActiveAppContextExtractionMethod {
@@ -253,8 +309,8 @@ impl CapturedActiveAppContext {
         chars < NATIVE_ENOUGH_CHARS
     }
 
-    /// 把截图识别到的窗口文字补进来，已经读到的选区、输入框照留。识别失败或没识别到字时原样返回；
-    /// 原来一个字都没读到时，来源记为截图识别。
+    /// 把截图识别到的窗口文字补进来，已经读到的选区、输入框照留，并去除与原生文字重复的 OCR 行。
+    /// 识别失败或没识别到字时原样返回；原来一个字都没读到时，来源记为截图识别。
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn with_ocr(mut self, ocr: &CapturedActiveAppContext) -> Self {
         if ocr.status != CaptureStatus::Captured || ocr.ocr_text.is_empty() {
@@ -263,7 +319,11 @@ impl CapturedActiveAppContext {
         let had_text = self.status == CaptureStatus::Captured && !self.text_lines().is_empty()
             || self.selected_text.is_some()
             || self.focused_text.is_some();
-        self.ocr_text = ocr.ocr_text.clone();
+        let deduped = self.dedupe_ocr_lines(&ocr.ocr_text);
+        if deduped.is_empty() {
+            return self;
+        }
+        self.ocr_text = deduped;
         self.ocr_blocks = ocr.ocr_blocks.clone();
         self.screenshot_width = ocr.screenshot_width;
         self.screenshot_height = ocr.screenshot_height;
@@ -277,6 +337,50 @@ impl CapturedActiveAppContext {
             self.source = Some(ContextSource::Ocr);
         }
         self
+    }
+
+    /// 去除 OCR 结果中与已读取原生文本（标题/选区/输入框/可见/文档）重复或被包含的行，
+    /// 以及 OCR 自身重复的行，避免挤占提示词 3,000 字预算。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn dedupe_ocr_lines(&self, ocr_lines: &[String]) -> Vec<String> {
+        let normalize_key = |value: &str| -> String {
+            value
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let native_pool: Vec<String> = [
+            &self.window_title,
+            &self.selected_text,
+            &self.focused_text,
+            &self.caret_context,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.visible_text.iter())
+        .chain(self.document_text.iter())
+        .flat_map(|text| text.lines())
+        .map(normalize_key)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+        let mut seen_ocr = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(ocr_lines.len());
+        for line in ocr_lines {
+            let key = normalize_key(line);
+            if key.is_empty() || !seen_ocr.insert(key.clone()) {
+                continue;
+            }
+            let key_chars = key.chars().count();
+            let covered_by_native = native_pool.iter().any(|native| {
+                native == &key || (key_chars >= 6 && native.contains(key.as_str()))
+            });
+            if !covered_by_native {
+                out.push(line.clone());
+            }
+        }
+        out
     }
 
     /// 窗口里读到的大段文字：原生读取的可见文字、文档文字和 OCR 文字。
@@ -636,5 +740,42 @@ mod tests {
         let value = serde_json::to_value(ActiveAppContextSummary::from(&context)).unwrap();
         assert!(value.get("screenshotDataUrl").is_none());
         assert!(value.get("ocrBlocks").is_none());
+    }
+
+    #[test]
+    fn builtin_sensitive_apps_are_always_blocked_even_with_empty_user_list() {
+        assert!(is_blocked_app_identity("1Password.exe", "1Password", &[]));
+        assert!(is_blocked_app_identity("KeePassXC.Exe", "KeePassXC", &[]));
+        assert!(is_blocked_app_identity("CredentialUIBroker.exe", "CredentialUIBroker", &[]));
+        assert!(!is_blocked_app_identity("Code.exe", "Code", &[]));
+        assert!(is_blocked_app_identity("SecretApp.exe", "SecretApp", &["secretapp".into()]));
+        // 用户自定义短词条必须精确匹配，不误拦含该子串的其他软件。
+        assert!(!is_blocked_app_identity("QQMusic.exe", "QQMusic", &["qq".into()]));
+    }
+
+    #[test]
+    fn with_ocr_deduplicates_lines_already_covered_by_native_text() {
+        let native = CapturedActiveAppContext {
+            status: CaptureStatus::Captured,
+            source: Some(ContextSource::UiaTextPattern),
+            app_name: "Code".into(),
+            window_title: Some("design-spec.md - Visual Studio Code".into()),
+            focused_text: Some("请检查本地模型缓存目录是否自动清理".into()),
+            visible_text: vec!["SayIt-Polish 4B 配置面板".into()],
+            ..Default::default()
+        };
+        let ocr = CapturedActiveAppContext {
+            status: CaptureStatus::Captured,
+            ocr_text: vec![
+                "design-spec.md - Visual Studio Code".into(),
+                "本地模型缓存目录是否自动清理".into(),
+                "SayIt-Polish 4B 配置面板".into(),
+                "右侧属性检查器：新增图表渲染节点".into(),
+                "右侧属性检查器：新增图表渲染节点".into(),
+            ],
+            ..Default::default()
+        };
+        let merged = native.with_ocr(&ocr);
+        assert_eq!(merged.ocr_text, vec!["右侧属性检查器：新增图表渲染节点".to_string()]);
     }
 }

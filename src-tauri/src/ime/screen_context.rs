@@ -15,8 +15,9 @@ use sha2::{Digest, Sha256};
 use tauri::Manager;
 
 use crate::active_app_context::{
-    capture_for_ime_context, redact_sensitive_text, ActivationTarget,
-    ActiveAppContextExtractionMethod, CaptureStatus, CapturedActiveAppContext,
+    capture_for_ime_context, is_blocked_app_name, normalized_app_stem, redact_sensitive_text,
+    ActivationTarget, ActiveAppContextExtractionMethod, CaptureStatus, CapturedActiveAppContext,
+    BUILTIN_SENSITIVE_APPS,
 };
 use crate::ime::hotword_extractor::{
     extract_hotwords_from_text, merge_with_personal_lexicon, PinyinTable, MAX_SCREEN_HOTWORDS,
@@ -35,19 +36,6 @@ const WINDOW_DECAY_TTL: Duration = Duration::from_secs(180);
 const OCR_DEBOUNCE: Duration = Duration::from_millis(800);
 /// 同一或不同窗口两次本地 OCR 补全之间的最小节流间隔。
 const OCR_MIN_INTERVAL: Duration = Duration::from_secs(5);
-
-/// 内置敏感安全软件兜底名单（即使用户未在黑名单里手动配置也不得采集屏幕上下文）。
-const BUILTIN_SENSITIVE_APPS: &[&str] = &[
-    "1password",
-    "keepass",
-    "keepassxc",
-    "bitwarden",
-    "enpass",
-    "lastpass",
-    "dashlane",
-    "roboform",
-    "credentialuibroker",
-];
 
 /// 代码编辑器 / 终端进程名（用于自然语言句末续写克制门控）。
 const CODE_EDITOR_APPS: &[&str] = &[
@@ -170,31 +158,8 @@ impl WindowDecayQueue {
     }
 }
 
-fn normalized_app_stem(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let file_name = Path::new(trimmed)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(trimmed);
-    file_name
-        .strip_suffix(".exe")
-        .or_else(|| file_name.strip_suffix(".EXE"))
-        .unwrap_or(file_name)
-        .to_ascii_lowercase()
-}
-
 pub(crate) fn is_app_blocked(app_name: &str, blocked_apps: &[String]) -> bool {
-    let stem = normalized_app_stem(app_name);
-    if stem.is_empty() {
-        return false;
-    }
-    if BUILTIN_SENSITIVE_APPS.iter().any(|b| stem == *b || stem.contains(b)) {
-        return true;
-    }
-    blocked_apps.iter().any(|entry| {
-        let b = normalized_app_stem(entry);
-        !b.is_empty() && (stem == b || stem.contains(&b))
-    })
+    is_blocked_app_name(app_name, blocked_apps)
 }
 
 pub(crate) fn is_code_editor_app(app_name: &str) -> bool {
