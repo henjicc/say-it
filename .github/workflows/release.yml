@@ -92,7 +92,9 @@ jobs:
 
   build-macos:
     needs: verify-version
-    runs-on: macos-15
+    # Xcode 26 编译 Liquid Glass .icon 的 AssetCatalogAgent-AssetRuntime 依赖 macOS 26 宿主框架，
+    # 在 macos-15 宿主上会触发 CoreMedia/AVFCore 符号缺失崩溃；最低运行系统版本仍由 15.5 约束。
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
