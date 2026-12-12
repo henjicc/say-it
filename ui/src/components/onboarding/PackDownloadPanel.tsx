@@ -26,13 +26,13 @@ export function PackDownloadPanel({
   titleDone?: string;
 }) {
   const ids = items.map((item) => item.id);
-  const { snapshot, packs, downloaded, activeInstallingId, cancellingId, load, install, pause, cancel, loadError, packsError } = useLocalModels(
+  const { snapshot, packs, downloaded, installing, cancellingIds, load, install, pause, cancel, loadError, packsError } = useLocalModels(
     useShallow((s) => ({
       snapshot: s.snapshot,
       packs: s.packs,
       downloaded: s.downloaded,
-      activeInstallingId: s.activeInstallingId,
-      cancellingId: s.cancellingId,
+      installing: s.installing,
+      cancellingIds: s.cancellingIds,
       load: s.load,
       install: s.install,
       pause: s.pause,
@@ -41,11 +41,10 @@ export function PackDownloadPanel({
       packsError: s.packsError,
     })),
   );
-  const { ready, hasPartial, downloading, busyElsewhere, unavailable, installError } = useLocalModelProgress(ids);
-  const activeId = (activeInstallingId && ids.includes(activeInstallingId) ? activeInstallingId : null)
-    ?? ids.find((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state === "downloading")
-    ?? ids.find((id) => snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state !== "ready")
-    ?? ids[0];
+  const { ready, hasPartial, downloading, unavailable, installError } = useLocalModelProgress(ids);
+  // 暂停、取消作用于这组里所有正在下载或排队的包。
+  const runningIds = ids.filter((id) => installing.includes(id) || snapshot?.plugins.find((entry) => entry.id === id)?.modelPack?.state === "downloading");
+  const stopping = runningIds.some((id) => cancellingIds.includes(id));
 
   useEffect(() => {
     void load();
@@ -67,16 +66,16 @@ export function PackDownloadPanel({
         ) : downloading ? (
           <div className="flex items-center gap-1">
             <span className="mr-1 text-xs font-medium text-[var(--color-accent-text)]">下载中…</span>
-            {activeId && (
+            {runningIds.length > 0 && (
               <>
                 <Tooltip content="暂停下载">
                   <IconButton
                     size="sm"
                     variant="text"
                     title=""
-                    disabled={cancellingId === activeId}
+                    disabled={stopping}
                     label="暂停下载模型"
-                    onClick={() => void pause(activeId)}
+                    onClick={() => runningIds.forEach((id) => void pause(id))}
                   >
                     <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
                   </IconButton>
@@ -86,9 +85,9 @@ export function PackDownloadPanel({
                     size="sm"
                     variant="dangerText"
                     title=""
-                    disabled={cancellingId === activeId}
+                    disabled={stopping}
                     label="取消下载模型"
-                    onClick={() => void cancel(activeId)}
+                    onClick={() => runningIds.forEach((id) => void cancel(id))}
                   >
                     <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
                   </IconButton>
@@ -100,7 +99,7 @@ export function PackDownloadPanel({
           <Button
             size="sm"
             variant="primary"
-            disabled={busyElsewhere || unavailable}
+            disabled={unavailable}
             onClick={() => void install(ids)}
             className="h-7 px-3.5 text-xs"
           >
@@ -154,11 +153,6 @@ export function PackDownloadPanel({
         })}
       </div>
 
-      {busyElsewhere && (
-        <p role="status" className="text-xs text-[var(--color-fg-muted)]">
-          另一个模型正在下载，下完后才能开始
-        </p>
-      )}
       {unavailable && (
         <p role="alert" className="text-xs text-[var(--color-err)]">
           官方模型列表里暂时没有所选模型包，请切换其他方案或改用在线服务。

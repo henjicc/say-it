@@ -116,7 +116,7 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
       <div id={PANEL_ID}>
         {active === "usage" && <><InspectorHeader title="用途" /><UsagePanel simple={simple} /></>}
         {provider && <ProviderPanel key={provider.id} profile={provider} />}
-        {active === "local" && <LocalModelsPanel />}
+        {active === "local" && <LocalModelsPanel simple={simple} />}
         {!simple && active === "plugins" && <PluginsPanel />}
         {!simple && active === "compare" && <><InspectorHeader title="模型对比" /><SettingsComparePanel /></>}
       </div>

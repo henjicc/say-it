@@ -58,8 +58,9 @@ describe("SettingsUpdateSection & AppUpdateDialog", () => {
       downloaded: {},
       installing: [],
       updatingIds: [],
-      activeInstallingId: null,
-      installError: undefined,
+      activeInstallingIds: [],
+      cancellingIds: [],
+      installErrors: {},
       loadError: "",
       packsError: "",
     });

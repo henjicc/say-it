@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Download, Pause, Trash2, X } from "lucide-react";
+import { ChevronDown, Download, Pause, Trash2, X } from "lucide-react";
 import { Meter } from "@/components/ui/Meter";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
@@ -10,6 +10,7 @@ import { Modal } from "@/components/ui/Modal";
 import { Pill } from "@/components/ui/Pill";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { Switch } from "@/components/ui/Switch";
+import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
 import {
   refreshPluginConsumers,
@@ -21,10 +22,14 @@ import {
   hardwareFit,
   LOCAL_MODEL_NEEDS,
   localModelDescription,
+  localModelKind,
   localModelRank,
-  recommendedAsrPack,
+  LOCAL_MODEL_KINDS,
+  recommendedPlan,
   useHardware,
   type HardwareSummary,
+  type LocalModelFeature,
+  type LocalModelKind,
 } from "@/features/models/localModelNeeds";
 import { CMD, EVT, cmd, on } from "@/lib/tauri";
 import { isNewerModelVersion, useLocalModels } from "@/features/models/localModels";
@@ -59,6 +64,10 @@ function formatVersion(version?: string) {
   return /^v/i.test(trimmed) ? trimmed : `v${trimmed}`;
 }
 
+function formatMb(mb: number) {
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`;
+}
+
 function formatBytes(value: number) {
   if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
   if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
@@ -89,9 +98,9 @@ function usePluginManager(withOfficialCatalog: boolean) {
   const downloaded = useLocalModels((state) => state.downloaded);
   const installing = useLocalModels((state) => state.installing);
   const updatingIds = useLocalModels((state) => state.updatingIds);
-  const activeInstallingId = useLocalModels((state) => state.activeInstallingId);
-  const cancellingId = useLocalModels((state) => state.cancellingId);
-  const installError = useLocalModels((state) => state.installError);
+  const activeInstallingIds = useLocalModels((state) => state.activeInstallingIds);
+  const cancellingIds = useLocalModels((state) => state.cancellingIds);
+  const installErrors = useLocalModels((state) => state.installErrors);
   const installPacks = useLocalModels((state) => state.install);
   const pausePack = useLocalModels((state) => state.pause);
   const cancelPack = useLocalModels((state) => state.cancel);
@@ -99,7 +108,7 @@ function usePluginManager(withOfficialCatalog: boolean) {
   const [scanning, setScanning] = useState(false);
   const [pendingUninstall, setPendingUninstall] = useState<PluginSummary>();
   const [pendingRelease, setPendingRelease] = useState<PendingRelease>();
-  /** 启用、常驻、卸载失败的原因，显示在对应那一行下面；下载失败在 installError 里。 */
+  /** 启用、常驻、卸载失败的原因，显示在对应那一行下面；下载失败在 installErrors 里。 */
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const enqueueImport = usePluginImportStore((state) => state.enqueue);
   const setSnapshot = (next: PluginSnapshot) => useLocalModels.setState({ snapshot: next });
@@ -133,7 +142,7 @@ function usePluginManager(withOfficialCatalog: boolean) {
     if (scanning) return;
     setScanning(true);
     setRowErrors({});
-    useLocalModels.setState({ installError: undefined });
+    useLocalModels.setState({ installErrors: {} });
     try {
       setSnapshot(await cmd<PluginSnapshot>(CMD.reloadProviderPlugins));
       await refreshPluginConsumers();
@@ -157,7 +166,7 @@ function usePluginManager(withOfficialCatalog: boolean) {
   };
   const isQueuedDownload = (id: string): boolean => {
     const pack = snapshot?.plugins.find((plugin) => plugin.id === id)?.modelPack;
-    return installing.includes(id) && activeInstallingId !== null && activeInstallingId !== id && pack?.state !== "downloading";
+    return installing.includes(id) && !activeInstallingIds.includes(id) && pack?.state !== "downloading";
   };
 
   const install = async () => {
@@ -270,11 +279,11 @@ function usePluginManager(withOfficialCatalog: boolean) {
   };
 
   return {
-    snapshot, loadError, packsError, busyPluginId, cancellingId, scanning, rowErrors, officialPacks, pendingUninstall, setPendingUninstall, pendingRelease, setPendingRelease,
+    snapshot, loadError, packsError, busyPluginId, cancellingIds, scanning, rowErrors, officialPacks, pendingUninstall, setPendingUninstall, pendingRelease, setPendingRelease,
     reload, install, setEnabled, setMode, confirmRelease, uninstall, downloadProgress, isQueuedDownload,
-    /** 同一时刻只下载一批；下载期间其他下载按钮不可用。 */
-    downloadBusy: installing.length > 0 || scanning,
-    downloadError: (id: string) => (installError?.ids.includes(id) ? installError.message : undefined),
+    /** 重新扫描会重建模型清单，期间不能发起下载。 */
+    downloadBusy: scanning,
+    downloadError: (id: string) => installErrors[id],
     download: (id: string, update = false) => {
       clearRowError(id);
       void installPacks([id], update);
@@ -295,7 +304,8 @@ type Manager = ReturnType<typeof usePluginManager>;
 
 /** 模型在这台电脑上合不合适：首选的标「推荐」，跑不动的写明原因，其余不出字。 */
 function ModelFit({ pluginId, hardware }: { pluginId: string; hardware: HardwareSummary | undefined }) {
-  if (recommendedAsrPack(hardware) === pluginId) return <Pill className="px-2 py-px text-[11px]">推荐</Pill>;
+  const plan = recommendedPlan(hardware);
+  if (plan && (plan.asr === pluginId || plan.polish === pluginId)) return <Pill className="px-2 py-px text-[11px]">推荐</Pill>;
   const fit = hardwareFit(LOCAL_MODEL_NEEDS[pluginId], hardware);
   return fit && !fit.ok ? <span className="text-xs text-[var(--color-warn)]">{fit.text}</span> : null;
 }
@@ -513,7 +523,7 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
                   size="sm"
                   variant="dangerText"
                   title=""
-                  disabled={Boolean(manager.cancellingId)}
+                  disabled={manager.cancellingIds.includes(plugin.id)}
                   label={`取消下载${plugin.name}`}
                   onClick={() => manager.cancel(plugin.id)}
                 >
@@ -526,7 +536,7 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
               name={plugin.name}
               progress={progress}
               totalBytes={totalBytes}
-              busy={manager.cancellingId === plugin.id}
+              busy={manager.cancellingIds.includes(plugin.id)}
               onPause={() => manager.pause(plugin.id)}
               onCancel={() => manager.cancel(plugin.id)}
             />
@@ -618,7 +628,7 @@ function AvailableRow({ pack, manager, hardware, description }: {
                 size="sm"
                 variant="dangerText"
                 title=""
-                disabled={Boolean(manager.cancellingId)}
+                disabled={manager.cancellingIds.includes(pack.id)}
                 label={`取消下载${pack.name}`}
                 onClick={() => manager.cancel(pack.id)}
               >
@@ -632,7 +642,7 @@ function AvailableRow({ pack, manager, hardware, description }: {
               name={pack.name}
               progress={progress}
               totalBytes={pack.sizeBytes}
-              busy={manager.cancellingId === pack.id}
+              busy={manager.cancellingIds.includes(pack.id)}
               onPause={() => manager.pause(pack.id)}
               onCancel={() => manager.cancel(pack.id)}
             />
@@ -726,37 +736,86 @@ function ListStatus({ manager, empty }: { manager: Manager; empty: string }) {
   );
 }
 
+type ModelEntry = { id: string; pack?: OfficialModelPack; installed?: PluginSummary };
+
+const FEATURE_FILTERS: ReadonlyArray<{ key: LocalModelFeature | "all"; label: string }> = [
+  { key: "all", label: "全部" },
+  { key: "subtitle", label: "能生成字幕" },
+  { key: "hotword", label: "支持热词" },
+  { key: "cpu", label: "纯处理器可用" },
+];
+
+/** 简易模式「全部模型」里的一类：点标题展开收起；没有推荐可看时默认展开。 */
+function KindSection({ label, hint, defaultOpen, children }: {
+  label: string;
+  hint: string;
+  defaultOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const [userOpen, setUserOpen] = useState<boolean>();
+  const open = userOpen ?? defaultOpen;
+  return (
+    <div className="border-t border-[var(--color-line)]">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setUserOpen(!open)}
+        className="flex w-full cursor-pointer items-center justify-between gap-3 py-3 text-left"
+      >
+        <span className="flex min-w-0 items-baseline gap-2">
+          <span className="text-[13.5px] font-medium text-[var(--color-fg)]">{label}</span>
+          {hint && <span className="truncate text-xs text-[var(--color-fg-subtle)]">{hint}</span>}
+        </span>
+        <ChevronDown className={cn("h-4 w-4 shrink-0 text-[var(--color-fg-subtle)] transition-transform duration-200", open && "rotate-180")} strokeWidth={1.8} aria-hidden />
+      </button>
+      {open && <div className="pb-2">{children}</div>}
+    </div>
+  );
+}
+
 /**
- * 本地模型：官方目录与已安装的模型包，分「已下载」和「可下载」两组，组内按推荐程度的固定顺序
- * （LOCAL_MODEL_NEEDS），不认识的按目录顺序排在后面；切换启用不改变位置。已安装的不等官方目录，
- * 先列出来；下载中的条目留在「可下载」原位，下完才移上去。
+ * 本地模型：官方目录与已安装的模型包，按用途分类（语音识别、听写整理、标点补全），组内按推荐程度的固定顺序
+ * （LOCAL_MODEL_NEEDS），不认识的归「其他」；切换启用不改变位置。已安装的不等官方目录，先列出来；
+ * 下载中的条目留在原位，下完才移到「已下载」。专业模式按类分页签并在每类里分「已下载」「可下载」；
+ * 简易模式先给出适合这台电脑的首选，其余折叠在「全部模型」里。
  */
-export function LocalModelsPanel() {
+export function LocalModelsPanel({ simple = false }: { simple?: boolean } = {}) {
   const manager = usePluginManager(true);
-  const hardware = useHardware();
+  const hardware = useHardware(true);
+  const [kindKey, setKindKey] = useState<LocalModelKind>("asr");
+  const [feature, setFeature] = useState<LocalModelFeature | "all">("all");
   const { snapshot, officialPacks } = manager;
   const officialError = manager.packsError;
   const installedPacks = snapshot?.plugins.filter((plugin) => plugin.runtimeKind === "model-pack") ?? [];
   const catalog = officialPacks ?? [];
 
-  const entries = [
+  const entries: ModelEntry[] = [
     ...catalog.map((pack) => ({ id: pack.id, pack, installed: installedPacks.find((plugin) => plugin.id === pack.id) })),
     ...installedPacks
       .filter((plugin) => !catalog.some((pack) => pack.id === plugin.id))
       .map((plugin) => ({ id: plugin.id, pack: undefined, installed: plugin })),
   ].sort((a, b) => localModelRank(a.id) - localModelRank(b.id));
   // 还没装、或装了但权重能继续下载的，算「可下载」；其余（已就绪、被内置取代、下不了的）都在「已下载」。
-  const isAvailable = ({ installed }: (typeof entries)[number]) =>
+  const isAvailable = ({ installed }: ModelEntry) =>
     !installed || (installed.modelPack?.downloadable === true && !["ready", "superseded"].includes(installed.modelPack.state));
-  const downloaded = entries.filter((entry) => !isAvailable(entry));
-  const available = entries.filter(isAvailable);
 
-  const renderEntry = ({ id, pack, installed }: (typeof entries)[number]) => {
-    const description = localModelDescription(id) ?? pack?.description;
+  const renderEntry = ({ id, pack, installed }: ModelEntry, brief = false) => {
+    const description = brief ? undefined : localModelDescription(id) ?? pack?.description;
     return installed
       ? <InstalledRow key={id} plugin={installed} manager={manager} hardware={hardware} description={description} update={pack && isNewerModelVersion(pack.version, installed.version) ? pack : undefined} />
       : <AvailableRow key={id} pack={pack!} manager={manager} hardware={hardware} description={description} />;
   };
+
+  const kinds = LOCAL_MODEL_KINDS.filter(({ kind }) => entries.some((entry) => localModelKind(entry.id) === kind));
+  const activeKind = kinds.find(({ kind }) => kind === kindKey)?.kind ?? kinds[0]?.kind;
+  const tabEntries = entries
+    .filter((entry) => localModelKind(entry.id) === activeKind)
+    .filter((entry) => feature === "all" || activeKind !== "asr" || LOCAL_MODEL_NEEDS[entry.id]?.features.includes(feature));
+  const plan = simple ? recommendedPlan(hardware) : undefined;
+  const picks = [plan?.asr, plan?.polish].flatMap((id) => {
+    const entry = entries.find((candidate) => candidate.id === id);
+    return entry ? [entry] : [];
+  });
 
   return (
     <>
@@ -765,8 +824,52 @@ export function LocalModelsPanel() {
         right={<PackageActions manager={manager} />}
       />
       <InspectorBody>
-        {downloaded.length > 0 && <Group title="已下载">{downloaded.map(renderEntry)}</Group>}
-        {available.length > 0 && <Group title="可下载">{available.map(renderEntry)}</Group>}
+        {simple ? (
+          <>
+            {plan && picks.length > 0 && (
+              <Group title="为这台电脑推荐">
+                {picks.map((entry) => (
+                  <div key={entry.id}>
+                    <p className="pt-1 text-xs text-[var(--color-fg-subtle)]">{LOCAL_MODEL_KINDS.find(({ kind }) => kind === localModelKind(entry.id))!.label}</p>
+                    {renderEntry(entry, true)}
+                  </div>
+                ))}
+                <p className="pt-1 text-xs text-[var(--color-fg-subtle)]">
+                  合计约占 {formatMb(plan.footprintMb)} {hardware?.unifiedMemory || !hardware?.gpuMemoryMb ? "内存" : "显存"}
+                  {plan.eased && " · 当前空闲偏少，已选更轻的组合"}
+                </p>
+              </Group>
+            )}
+            {kinds.length > 0 && (
+              <Group title="全部模型">
+                {kinds.map(({ kind, label, hint }) => (
+                  <KindSection key={kind} label={label} hint={hint} defaultOpen={picks.length === 0}>
+                    {entries.filter((entry) => localModelKind(entry.id) === kind).map((entry) => renderEntry(entry))}
+                  </KindSection>
+                ))}
+              </Group>
+            )}
+          </>
+        ) : (
+          <>
+            {activeKind && (
+              <div className="flex flex-col gap-3">
+                <Tabs<LocalModelKind>
+                  ariaLabel="模型分类"
+                  tabs={kinds.map(({ kind, label }) => ({ key: kind, label }))}
+                  active={activeKind}
+                  onChange={setKindKey}
+                />
+                <p className="text-xs text-[var(--color-fg-subtle)]">{kinds.find(({ kind }) => kind === activeKind)?.hint}</p>
+                {activeKind === "asr" && (
+                  <Tabs<LocalModelFeature | "all"> variant="view" ariaLabel="识别模型筛选" tabs={FEATURE_FILTERS.map(({ key, label }) => ({ key, label }))} active={feature} onChange={setFeature} />
+                )}
+              </div>
+            )}
+            {tabEntries.some((entry) => !isAvailable(entry)) && <Group title="已下载">{tabEntries.filter((entry) => !isAvailable(entry)).map((entry) => renderEntry(entry))}</Group>}
+            {tabEntries.some(isAvailable) && <Group title="可下载">{tabEntries.filter(isAvailable).map((entry) => renderEntry(entry))}</Group>}
+          </>
+        )}
         {snapshot && (!officialPacks || officialError) && (
           <Group>
             <div className="flex items-center justify-between gap-4 py-3">

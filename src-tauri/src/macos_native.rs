@@ -162,6 +162,7 @@ unsafe extern "C" {
     fn sayit_macos_observe_theme_changes(callback: ThemeChangedCallback, context: *mut c_void);
     fn sayit_macos_hardware(
         memory: *mut u64,
+        available_memory: *mut u64,
         gpu_name: *mut *mut c_char,
         working_set: *mut u64,
         unified_memory: *mut bool,
@@ -612,16 +613,21 @@ pub(crate) fn microphone_authorization() -> MicrophoneAuthorization {
 
 pub(crate) struct MacHardware {
     pub(crate) memory_bytes: u64,
+    pub(crate) available_memory_bytes: u64,
     pub(crate) gpu_name: Option<String>,
     pub(crate) gpu_working_set_bytes: u64,
     pub(crate) unified_memory: bool,
 }
 
 pub(crate) fn hardware() -> MacHardware {
-    let (mut memory, mut name, mut working_set, mut unified) = (0, ptr::null_mut(), 0, false);
-    unsafe { sayit_macos_hardware(&mut memory, &mut name, &mut working_set, &mut unified) };
+    let (mut memory, mut available, mut name, mut working_set, mut unified) =
+        (0, 0, ptr::null_mut(), 0, false);
+    unsafe {
+        sayit_macos_hardware(&mut memory, &mut available, &mut name, &mut working_set, &mut unified)
+    };
     MacHardware {
         memory_bytes: memory,
+        available_memory_bytes: available,
         gpu_name: unsafe { take_string(name) },
         gpu_working_set_bytes: working_set,
         unified_memory: unified,

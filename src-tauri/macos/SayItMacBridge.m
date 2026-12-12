@@ -15,6 +15,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Vision/Vision.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
 #import <math.h>
 #import <objc/runtime.h>
 
@@ -798,14 +799,25 @@ bool sayit_macos_microphone_access(void) {
     return allowed;
 }
 
+/// 现在不用换出就能给新程序的内存：空闲、可丢弃的文件缓存与可清除页。读不到时为 0。
+static uint64_t SayItAvailableMemory(void) {
+    vm_statistics64_data_t stats;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&stats, &count) != KERN_SUCCESS) return 0;
+    uint64_t pages = (uint64_t)stats.free_count + stats.inactive_count + stats.purgeable_count + stats.speculative_count;
+    return pages * vm_page_size;
+}
+
 /// 没有 Metal 设备时 gpuName 为 NULL、workingSet 为 0。
 void sayit_macos_hardware(
     uint64_t *memory,
+    uint64_t *availableMemory,
     char **gpuName,
     uint64_t *workingSet,
     bool *unifiedMemory
 ) {
     *memory = NSProcessInfo.processInfo.physicalMemory;
+    *availableMemory = SayItAvailableMemory();
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     *gpuName = device == nil ? NULL : SayItCopyString(device.name);
     // 显卡一次能常驻的内存上限；统一内存的 Mac 上它就是本地模型实际可用的「显存」。

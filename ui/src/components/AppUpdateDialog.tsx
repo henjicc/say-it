@@ -50,10 +50,10 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
   const localSnapshot = useLocalModels((s) => s.snapshot);
   const installingModels = useLocalModels((s) => s.installing);
   const updatingModelIds = useLocalModels((s) => s.updatingIds);
-  const activeInstallingId = useLocalModels((s) => s.activeInstallingId);
-  const cancellingModelId = useLocalModels((s) => s.cancellingId);
+  const activeInstallingIds = useLocalModels((s) => s.activeInstallingIds);
+  const cancellingModelIds = useLocalModels((s) => s.cancellingIds);
   const downloadedModels = useLocalModels((s) => s.downloaded);
-  const installModelError = useLocalModels((s) => s.installError);
+  const installModelErrors = useLocalModels((s) => s.installErrors);
   const installPacks = useLocalModels((s) => s.install);
   const pauseModelPack = useLocalModels((s) => s.pause);
   const cancelModelPack = useLocalModels((s) => s.cancel);
@@ -102,9 +102,9 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
 
   const modelDownloadState = (id: string, sizeBytes: number) => {
     const modelPack = modelUpdates.find((item) => item.plugin.id === id)?.plugin.modelPack;
-    const isQueued = installingModels.includes(id) && activeInstallingId !== id;
+    const isQueued = installingModels.includes(id) && !activeInstallingIds.includes(id);
     if (isQueued) return { kind: "queued" as const };
-    const isActive = activeInstallingId === id || modelPack?.state === "downloading";
+    const isActive = activeInstallingIds.includes(id) || modelPack?.state === "downloading";
     if (!isActive) return { kind: "idle" as const };
     const skipSnapshotFallback = updatingModelIds.includes(id) || modelPack?.state === "ready";
     const done = downloadedModels[id] ?? (skipSnapshotFallback ? 0 : (modelPack?.downloadedBytes ?? modelPack?.readyBytes ?? 0));
@@ -371,7 +371,6 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                 <Button
                   size="sm"
                   variant="link"
-                  disabled={anyModelDownloading}
                   onClick={() => void installPacks(modelUpdates.map((item) => item.plugin.id), true)}
                 >
                   全部更新
@@ -384,7 +383,7 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                 const state = modelDownloadState(plugin.id, pack.sizeBytes);
                 const isPausedCurrent = plugin.modelPack?.state === "partial" && plugin.version === pack.version;
                 const pausedBytes = plugin.modelPack ? (plugin.modelPack.downloadedBytes ?? plugin.modelPack.readyBytes) : 0;
-                const rowError = installModelError?.ids.includes(plugin.id) ? installModelError.message : "";
+                const rowError = installModelErrors[plugin.id] ?? "";
                 return (
                   <div key={plugin.id} className="space-y-2 py-2.5 first:pt-0 last:pb-0">
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -419,7 +418,7 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                                 size="sm"
                                 variant="text"
                                 title=""
-                                disabled={cancellingModelId === plugin.id}
+                                disabled={cancellingModelIds.includes(plugin.id)}
                                 label={`暂停更新${plugin.name}`}
                                 onClick={() => void pauseModelPack(plugin.id)}
                               >
@@ -431,7 +430,7 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                                 size="sm"
                                 variant="dangerText"
                                 title=""
-                                disabled={cancellingModelId === plugin.id}
+                                disabled={cancellingModelIds.includes(plugin.id)}
                                 label={`取消更新${plugin.name}`}
                                 onClick={() => void cancelModelPack(plugin.id)}
                               >
@@ -455,7 +454,6 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                               size="sm"
                               variant="primary"
                               aria-label={isPausedCurrent ? `继续下载${plugin.name}` : `更新${plugin.name}`}
-                              disabled={anyModelDownloading}
                               onClick={() => void installPacks([plugin.id], !isPausedCurrent)}
                             >
                               <Download className="h-3.5 w-3.5" aria-hidden />

@@ -38,7 +38,7 @@ function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
 
 // 下载状态放在组件之外，各用例之间要清掉。
 function resetDownloads() {
-  useLocalModels.setState({ snapshot: undefined, packs: undefined, packsFresh: false, downloaded: {}, installing: [], updatingIds: [], activeInstallingId: null, cancellingId: null, installError: undefined, loadError: "", packsError: "" });
+  useLocalModels.setState({ snapshot: undefined, packs: undefined, packsFresh: false, downloaded: {}, installing: [], updatingIds: [], activeInstallingIds: [], cancellingIds: [], installErrors: {}, loadError: "", packsError: "" });
 }
 
 function snapshot(item = plugin()): PluginSnapshot {
@@ -275,7 +275,7 @@ describe("官方模型", () => {
     expect(names[1].compareDocumentPosition(names[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("按推荐顺序排列，每个模型显示一句说明", async () => {
+  it("按推荐顺序排列，每个模型显示一句说明；不认识的归「其他」页签", async () => {
     officialPacks.push(
       { id: "official.sherpa-sensevoice-small", name: "SenseVoice", description: "目录说明", version: "1", sizeBytes: 100 },
       { id: "official.unknown", name: "第三方", description: "第三方模型的说明", version: "1", sizeBytes: 100 },
@@ -284,11 +284,37 @@ describe("官方模型", () => {
     cmd.mockResolvedValue({ apiVersion: 5, errors: [], plugins: [] });
     render(<LocalModelsPanel />);
     await screen.findByText("可下载");
-    const names = ["Qwen3-ASR-1.7B", "SenseVoice", "第三方"].map((name) => screen.getByText(name));
+    const names = ["Qwen3-ASR-1.7B", "SenseVoice"].map((name) => screen.getByText(name));
     expect(names[0].compareDocumentPosition(names[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(names[1].compareDocumentPosition(names[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByText("最准的本地识别，自带标点，支持热词和上下文；没有逐字时间，不能生成字幕。")).toBeInTheDocument();
+    expect(screen.queryByText("第三方")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "其他" }));
     expect(screen.getByText("第三方模型的说明")).toBeInTheDocument();
+    expect(screen.queryByText("SenseVoice")).toBeNull();
+  });
+
+  it("识别页签可按特性筛选", async () => {
+    officialPacks.push(
+      { id: "official.sherpa-sensevoice-small", name: "SenseVoice", description: "目录说明", version: "1", sizeBytes: 100 },
+      { id: "official.transcribe-qwen3-asr-1.7b", name: "Qwen3-ASR-1.7B", description: "目录说明", version: "1", sizeBytes: 100 },
+    );
+    cmd.mockResolvedValue({ apiVersion: 5, errors: [], plugins: [] });
+    render(<LocalModelsPanel />);
+    fireEvent.click(await screen.findByRole("radio", { name: "能生成字幕" }));
+    expect(screen.getByText("SenseVoice")).toBeInTheDocument();
+    expect(screen.queryByText("Qwen3-ASR-1.7B")).toBeNull();
+  });
+
+  it("简易模式没读到硬件信息时不推荐，全部模型按类展开", async () => {
+    officialPacks.push(
+      { id: "official.transcribe-qwen3-asr-1.7b", name: "Qwen3-ASR-1.7B", description: "目录说明", version: "1", sizeBytes: 100 },
+      { id: "official.llama-polish-4b", name: "Polish 4B", description: "目录说明", version: "1", sizeBytes: 100 },
+    );
+    cmd.mockResolvedValue({ apiVersion: 5, errors: [], plugins: [] });
+    render(<LocalModelsPanel simple />);
+    expect(await screen.findByText("Polish 4B")).toBeInTheDocument();
+    expect(screen.queryByText("为这台电脑推荐")).toBeNull();
+    expect(screen.getByText("Qwen3-ASR-1.7B")).toBeInTheDocument();
   });
 
   it("先显示本次运行读到过的目录，联网刷新失败时提示并可重试", async () => {
@@ -307,10 +333,23 @@ describe("官方模型", () => {
   it("切到别的页面再回来，进行中的下载仍显示进度", async () => {
     officialPacks.push({ id: "official.punct", name: "标点", description: "加标点", version: "1", sizeBytes: 200 });
     cmd.mockResolvedValue(snapshot());
-    useLocalModels.setState({ installing: ["official.punct"], downloaded: { "official.punct": 50 } });
+    useLocalModels.setState({ installing: ["official.punct"], activeInstallingIds: ["official.punct"], downloaded: { "official.punct": 50 } });
     render(<LocalModelsPanel />);
     expect(await screen.findByRole("progressbar", { name: "标点下载进度" })).toHaveAttribute("aria-valuenow", "25");
     expect(screen.queryByRole("button", { name: "下载标点" })).toBeNull();
+  });
+
+  it("下载中还能点另一个模型的下载，超过并行上限的显示排队中", async () => {
+    officialPacks.push(
+      { id: "official.punct", name: "标点", description: "加标点", version: "1", sizeBytes: 200 },
+      { id: "official.sherpa-funasr-nano-ctc", name: "Fun-ASR", description: "识别", version: "1", sizeBytes: 200 },
+    );
+    cmd.mockResolvedValue({ apiVersion: 5, errors: [], plugins: [] });
+    useLocalModels.setState({ installing: ["official.punct"], activeInstallingIds: ["official.punct"] });
+    render(<LocalModelsPanel />);
+    expect(await screen.findByRole("button", { name: "下载Fun-ASR" })).toBeEnabled();
+    useLocalModels.setState({ installing: ["official.punct", "official.sherpa-funasr-nano-ctc"] });
+    expect(await screen.findByText("排队中…")).toBeInTheDocument();
   });
 
   it("清单已装但权重没下完时继续下载，不重装清单", async () => {

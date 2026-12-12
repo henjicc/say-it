@@ -399,9 +399,27 @@ pub(crate) struct HardwareSummary {
     gpu_name: Option<String>,
     /// 显卡可用的内存。统一内存的 Mac 上是系统建议给显卡常驻的上限，不是独立显存。
     gpu_memory_mb: u64,
+    /// 显卡现在还能用的内存（此刻的读数，随其他程序的占用变化）；读不到为 0。
+    gpu_available_mb: u64,
     memory_mb: u64,
+    /// 系统现在还能给新程序的内存（此刻的读数）；读不到为 0。
+    memory_available_mb: u64,
     /// 显卡与处理器共用内存（Apple 芯片）。
     unified_memory: bool,
+}
+
+/// 显卡的本地显存现在还剩多少：系统给本进程的预算减去所有程序已占用的部分。
+#[cfg(windows)]
+fn free_video_memory_mb(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> Option<u64> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+
+    let adapter = adapter.cast::<IDXGIAdapter3>().ok()?;
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+    Some(info.Budget.saturating_sub(info.CurrentUsage) / (1024 * 1024))
 }
 
 #[cfg(windows)]
@@ -418,12 +436,15 @@ fn hardware_summary() -> HardwareSummary {
     };
     if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
         summary.memory_mb = memory.ullTotalPhys / (1024 * 1024);
+        summary.memory_available_mb = memory.ullAvailPhys / (1024 * 1024);
     }
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return summary;
     };
     let adapters = (0..).map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok());
-    for description in adapters.filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok()) {
+    for (adapter, description) in adapters
+        .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok().map(|description| (adapter, description)))
+    {
         let dedicated_mb = description.DedicatedVideoMemory as u64 / (1024 * 1024);
         let software = description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
         if software || dedicated_mb <= summary.gpu_memory_mb {
@@ -432,6 +453,7 @@ fn hardware_summary() -> HardwareSummary {
         let name = String::from_utf16_lossy(&description.Description);
         summary.gpu_name = Some(name.trim_end_matches(char::from(0)).trim().to_string());
         summary.gpu_memory_mb = dedicated_mb;
+        summary.gpu_available_mb = free_video_memory_mb(&adapter).unwrap_or(0);
     }
     summary
 }
@@ -442,7 +464,13 @@ fn hardware_summary() -> HardwareSummary {
     HardwareSummary {
         gpu_name: hardware.gpu_name,
         gpu_memory_mb: hardware.gpu_working_set_bytes / (1024 * 1024),
+        // 统一内存里显卡与处理器抢同一份内存，显卡现在能用的受空闲内存限制。
+        gpu_available_mb: hardware
+            .gpu_working_set_bytes
+            .min(hardware.available_memory_bytes)
+            / (1024 * 1024),
         memory_mb: hardware.memory_bytes / (1024 * 1024),
+        memory_available_mb: hardware.available_memory_bytes / (1024 * 1024),
         unified_memory: hardware.unified_memory,
     }
 }

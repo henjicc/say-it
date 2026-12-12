@@ -58,34 +58,22 @@ function packState(snapshot: PluginSnapshot | undefined, id: string) {
 }
 
 /**
- * 依次装好这几个模型包；已装好的跳过，清单已装但权重没下完的续传（后端按 Range 接着下）。
+ * 装好一个模型包；已装好的跳过，清单已装但权重没下完的续传（后端按 Range 接着下）。
  * update 时一律重装官方清单包，用于目录里有更新版本的情况。
  */
-export async function installLocalPacks(
-  ids: readonly string[],
-  update = false,
-  onActiveChange?: (id: string | null) => void,
-  shouldStop?: () => boolean,
-): Promise<PluginSnapshot> {
-  let snapshot = await cmd<PluginSnapshot>(CMD.listProviderPlugins);
-  try {
-    for (const id of ids) {
-      if (shouldStop?.()) break;
-      const installed = snapshot.plugins.find((plugin) => plugin.id === id);
-      if (installed?.modelPack?.state === "ready" && !update) continue;
-      onActiveChange?.(id);
-      snapshot = installed?.modelPack && !update
-        ? await cmd<PluginSnapshot>(CMD.downloadProviderModelPack, { pluginId: id })
-        : await cmd<PluginSnapshot>(CMD.installOfficialModelPack, { packId: id });
-      const after = snapshot.plugins.find((plugin) => plugin.id === id)?.modelPack?.state;
-      if (shouldStop?.() || after !== "ready") break;
-    }
-  } finally {
-    onActiveChange?.(null);
-  }
+export async function installLocalPack(id: string, update = false): Promise<void> {
+  const snapshot = await cmd<PluginSnapshot>(CMD.listProviderPlugins);
+  const installed = snapshot.plugins.find((plugin) => plugin.id === id);
+  if (installed?.modelPack?.state === "ready" && !update) return;
+  if (installed?.modelPack && !update) await cmd<PluginSnapshot>(CMD.downloadProviderModelPack, { pluginId: id });
+  else await cmd<PluginSnapshot>(CMD.installOfficialModelPack, { packId: id });
   await refreshPluginConsumers();
-  return snapshot;
 }
+
+/** 同时下载的模型包上限，超出的排队，有空位时按点击顺序开始。 */
+export const MAX_PARALLEL_DOWNLOADS = 3;
+
+const without = <T,>(list: readonly T[], ...ids: readonly T[]) => list.filter((item) => !ids.includes(item));
 
 interface LocalModelsState {
   snapshot?: PluginSnapshot;
@@ -94,20 +82,20 @@ interface LocalModelsState {
   /** 这个窗口已经联网刷新过官方目录；之前的 packs 可能是本次运行早先读到的。 */
   packsFresh: boolean;
   downloaded: Record<string, number>;
-  /** 正在安装的那几个包；没有在装时为空。同一时刻只装一批。 */
+  /** 正在下载或排队等待的包；没有时为空。同时下载的不超过 MAX_PARALLEL_DOWNLOADS 个。 */
   installing: readonly string[];
   /** 正在执行「更新」的包 ID（用于下载中途保留在更新弹窗内）。 */
   updatingIds: readonly string[];
-  /** 串行安装批次中当前真正正在下载的那个包 ID。 */
-  activeInstallingId: string | null;
+  /** installing 里已经开始下载的包；其余在排队。 */
+  activeInstallingIds: readonly string[];
   /** 正在执行暂停或取消的包 ID。 */
-  cancellingId: string | null;
+  cancellingIds: readonly string[];
   /** 读插件快照失败；下一次读到快照时清掉。 */
   loadError: string;
   /** 读官方模型目录失败；只有重新读目录才会清掉。 */
   packsError: string;
-  /** 最近一次安装失败，以及是哪几个包。 */
-  installError?: { ids: readonly string[]; message: string };
+  /** 各包最近一次下载失败的原因，重新下载时清掉。 */
+  installErrors: Record<string, string>;
   /** 读插件快照、模型目录并订阅进度；目录先用本次运行读到过的，再联网刷新一次。重复调用只刷新快照。 */
   load: () => Promise<void>;
   /** 仅读取本地插件快照与后端已缓存目录，不发网络请求。 */
@@ -119,15 +107,16 @@ interface LocalModelsState {
   /** 只刷新插件快照。 */
   refresh: () => Promise<void>;
   install: (ids: readonly string[], update?: boolean) => Promise<void>;
-  /** 暂停下载并保留已下载断点，后续可继续下载。 */
+  /** 暂停下载并保留已下载断点，后续可继续下载；还在排队的直接移出队列。 */
   pause: (id: string) => Promise<void>;
-  /** 取消下载并清理未完成的临时文件。 */
+  /** 取消下载并清理未完成的临时文件；还在排队的直接移出队列。 */
   cancel: (id: string) => Promise<void>;
 }
 
 let subscribed = false;
 let pollTimer = 0;
-let batchCancelled = false;
+/** 排队等待开始的下载，按点击顺序。 */
+let queue: Array<{ id: string; update: boolean; done: () => void }> = [];
 const POLL_MS = 2000;
 
 /**
@@ -177,22 +166,23 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
     }
   };
   const stopDownload = async (id: string, deletePartial: boolean) => {
-    batchCancelled = true;
-    const { activeInstallingId, installing } = get();
-    const targetId = activeInstallingId && installing.includes(id) && activeInstallingId !== id
-      ? activeInstallingId
-      : id;
-    set((state) => ({
-      cancellingId: targetId,
-      installError: state.installError?.ids.includes(targetId) || state.installError?.ids.includes(id)
-        ? undefined
-        : state.installError,
-    }));
+    const { installing, activeInstallingIds } = get();
+    if (installing.includes(id) && !activeInstallingIds.includes(id)) {
+      // 还在排队，没向后端发起过下载：移出队列即可。
+      queue.find((job) => job.id === id)?.done();
+      queue = queue.filter((job) => job.id !== id);
+      set((state) => ({ installing: without(state.installing, id), updatingIds: without(state.updatingIds, id) }));
+      return;
+    }
+    set((state) => {
+      const { [id]: _, ...errors } = state.installErrors;
+      return { cancellingIds: [...state.cancellingIds, id], installErrors: errors };
+    });
     try {
-      await cmd<boolean>(CMD.cancelProviderModelDownload, { pluginId: targetId, deletePartial });
+      await cmd<boolean>(CMD.cancelProviderModelDownload, { pluginId: id, deletePartial });
       if (deletePartial) {
         set((state) => {
-          const { [targetId]: _, ...rest } = state.downloaded;
+          const { [id]: _, ...rest } = state.downloaded;
           return { downloaded: rest };
         });
       }
@@ -200,9 +190,35 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
         await refresh().catch(() => undefined);
       }
     } catch (reason) {
-      set({ installError: { ids: [targetId], message: `${deletePartial ? "取消" : "暂停"}下载失败：${String(reason)}` } });
+      set((state) => ({ installErrors: { ...state.installErrors, [id]: `${deletePartial ? "取消" : "暂停"}下载失败：${String(reason)}` } }));
     } finally {
-      set((state) => (state.cancellingId === targetId ? { cancellingId: null } : {}));
+      set((state) => ({ cancellingIds: without(state.cancellingIds, id) }));
+    }
+  };
+  /** 一个包下完（成功、失败、暂停、取消都算）：腾出位置，让排队的接着开始。 */
+  const finish = (id: string) => {
+    set((state) => ({
+      installing: without(state.installing, id),
+      updatingIds: without(state.updatingIds, id),
+      activeInstallingIds: without(state.activeInstallingIds, id),
+    }));
+    pump();
+  };
+  const run = async ({ id, update, done }: (typeof queue)[number]) => {
+    try {
+      await installLocalPack(id, update);
+    } catch (reason) {
+      set((state) => ({ installErrors: { ...state.installErrors, [id]: `下载失败：${String(reason)}` } }));
+    }
+    await refresh().catch(() => undefined);
+    finish(id);
+    done();
+  };
+  const pump = () => {
+    while (get().activeInstallingIds.length < MAX_PARALLEL_DOWNLOADS && queue.length > 0) {
+      const job = queue.shift()!;
+      set((state) => ({ activeInstallingIds: [...state.activeInstallingIds, job.id] }));
+      void run(job);
     }
   };
   return {
@@ -210,8 +226,9 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
     packsFresh: false,
     installing: [],
     updatingIds: [],
-    activeInstallingId: null,
-    cancellingId: null,
+    activeInstallingIds: [],
+    cancellingIds: [],
+    installErrors: {},
     loadError: "",
     packsError: "",
     refresh,
@@ -240,32 +257,20 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
       set({ packs, packsFresh: true, packsError: "" });
       void refresh().catch(() => undefined);
     },
-    install: async (ids, update) => {
-      if (get().installing.length) return;
+    install: async (ids, update = false) => {
+      const fresh = ids.filter((id) => !get().installing.includes(id));
+      if (fresh.length === 0) return;
       ensureProgressSubscribed();
-      batchCancelled = false;
       // 上一轮留下的字节数不能当作这一轮的进度，否则重下或更新时进度条一开始就是满的。
       set((state) => ({
-        installing: ids,
-        updatingIds: update ? ids : [],
-        activeInstallingId: ids[0] ?? null,
-        installError: undefined,
-        downloaded: Object.fromEntries(Object.entries(state.downloaded).filter(([id]) => !ids.includes(id))),
+        installing: [...state.installing, ...fresh],
+        updatingIds: update ? [...state.updatingIds, ...fresh] : state.updatingIds,
+        installErrors: Object.fromEntries(Object.entries(state.installErrors).filter(([id]) => !fresh.includes(id))),
+        downloaded: Object.fromEntries(Object.entries(state.downloaded).filter(([id]) => !fresh.includes(id))),
       }));
-      try {
-        const snapshot = await installLocalPacks(
-          ids,
-          update,
-          (activeId) => set({ activeInstallingId: activeId }),
-          () => batchCancelled,
-        );
-        set({ snapshot });
-      } catch (reason) {
-        set({ installError: { ids, message: `下载失败：${String(reason)}` } });
-      } finally {
-        set({ installing: [], updatingIds: [], activeInstallingId: null });
-      }
-      await refresh().catch(() => undefined);
+      const finished = fresh.map((id) => new Promise<void>((done) => queue.push({ id, update, done })));
+      pump();
+      await Promise.all(finished);
     },
     pause: (id) => stopDownload(id, false),
     cancel: (id) => stopDownload(id, true),
@@ -274,13 +279,13 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
 
 /** 这几个包合计的下载进度：已就绪的按全量计，其余按最近一次进度事件计。 */
 export function useLocalModelProgress(ids: readonly string[]) {
-  const { snapshot, packs, downloaded, installing, installError } = useLocalModels(
+  const { snapshot, packs, downloaded, installing, installErrors } = useLocalModels(
     useShallow((s) => ({
       snapshot: s.snapshot,
       packs: s.packs,
       downloaded: s.downloaded,
       installing: s.installing,
-      installError: s.installError,
+      installErrors: s.installErrors,
     })),
   );
   const mine = (others: readonly string[]) => others.some((id) => ids.includes(id));
@@ -301,11 +306,9 @@ export function useLocalModelProgress(ids: readonly string[]) {
     ready,
     hasPartial,
     downloading: mine(installing) || ids.some((id) => packState(snapshot, id) === "downloading"),
-    /** 引导里别的选项正在下载，这一个要等它下完才能开始。 */
-    busyElsewhere: installing.length > 0 && !mine(installing),
     /** 目录已读到，但里面没有其中某个还没装过的包；装过清单的不需要目录也能续传。 */
     unavailable: Boolean(packs) && ids.some((id, index) => !wanted[index] && !packState(snapshot, id)),
-    installError: installError && mine(installError.ids) ? installError.message : "",
+    installError: ids.map((id) => installErrors[id]).find(Boolean) ?? "",
     total,
     done,
   };

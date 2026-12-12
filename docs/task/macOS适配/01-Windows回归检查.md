@@ -58,6 +58,10 @@ npm run check
 - [ ] 在 Windows 个性化设置中切换浅色/深色模式，打开主窗口与独立 WebView 窗口时界面实时跟随切换，WebView2 原生样式与系统毛玻璃（Acrylic）无串色。
 - [ ] 主窗口关闭退到托盘后切换 Windows 系统深浅色，检查常驻原生悬浮球/字幕条及随后弹出的原生窗口色调表现（若常驻窗口需在无主窗口时即时响应 `WM_SETTINGCHANGE`，另行补齐）。
 
+## 本地模型推荐按此刻空闲内存折中（2026-12-11）
+
+- [ ] `application/setup.rs` 的 `free_video_memory_mb`（`IDXGIAdapter3::QueryVideoMemoryInfo` 读本地显存预算减已用）与 `GlobalMemoryStatusEx` 的 `ullAvailPhys` 只在 macOS 上做过类型检查，Windows 分支没编译过。在 Windows 上 `cargo check` 通过；「设置 → 模型与服务 → 本地模型」简易模式的「为这台电脑推荐」里，显卡够用时识别选 Qwen3-ASR-1.7B、整理选 4B 或 1.7B；用游戏或视频软件占满显存后停留约 10 秒，推荐的整理模型降一档并显示「当前空闲偏少，已选更轻的组合」，关掉后恢复；没有独立显卡时只推荐 Fun-ASR-Nano。
+
 ## 本地识别与整理共用显卡的调度、识别草稿验证解码（2026-12-12）
 
 - [ ] 预先整理按 64 token 分块并在本地识别占用显卡时让路（`llm-engine` 的 `asrGpu` 命令、`local_llm::asr_gpu_turn`），屏幕上下文就绪后先预热提示词开头。只在 Apple 芯片上测过。Windows 上 `npm run llm-engine:build` 能编过；识别选 Qwen3-ASR-1.7B、智能处理选本地整理模型，听写几句后看开发者追踪：`localLlm.warmHead` 出现在第一条 `localAsr.preview` 前后，松手后最后一条 `localLlm.run` 的 `promptEvaluated` 只有几十个 token；`localAsr.preview` 的 `recognizeMs` 不再在整理模型运行时成倍变长。
