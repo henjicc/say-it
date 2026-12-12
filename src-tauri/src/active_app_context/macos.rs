@@ -13,6 +13,40 @@ use crate::providers::capabilities::OcrProvider;
 
 pub(crate) struct MacActiveAppContextProvider;
 
+pub(crate) struct PreparedOcrCapture {
+    context: CapturedActiveAppContext,
+    png: Option<Vec<u8>>,
+    ocr_provider: OcrProvider,
+    max_chars: usize,
+}
+
+impl PreparedOcrCapture {
+    pub(crate) fn without_image(
+        context: CapturedActiveAppContext,
+        ocr_provider: OcrProvider,
+        max_chars: usize,
+    ) -> Self {
+        Self {
+            context,
+            png: None,
+            ocr_provider,
+            max_chars,
+        }
+    }
+
+    pub(crate) fn has_image(&self) -> bool {
+        self.png.is_some()
+    }
+
+    pub(crate) fn context_for_fallback(&self) -> CapturedActiveAppContext {
+        self.context.clone()
+    }
+
+    pub(crate) fn into_context(self) -> CapturedActiveAppContext {
+        self.context
+    }
+}
+
 pub(crate) fn activation_target() -> Option<ActivationTarget> {
     let info = crate::macos_native::frontmost_window().ok()?;
     Some(ActivationTarget {
@@ -68,27 +102,38 @@ pub(crate) fn baseline_context(
     blocked_apps: &[String],
     method: ActiveAppContextExtractionMethod,
 ) -> CapturedActiveAppContext {
-    let identity = app_identity(target).unwrap_or(AppIdentity {
-        process_name: String::new(),
-        app_name: String::new(),
-        window_title: None,
-    });
+    let info = crate::macos_native::window_info(target.window_handle as u32, target.process_id).ok();
+    let (process_name, app_name, bundle_id, window_title) = match info {
+        Some(info) => (
+            info.process_name,
+            info.app_name,
+            info.bundle_id,
+            info.window_title,
+        ),
+        None => (String::new(), String::new(), None, None),
+    };
     let mut context = CapturedActiveAppContext {
         capture_method: method,
-        app_name: identity.app_name,
-        process_name: identity.process_name,
+        app_name,
+        process_name,
         process_id: target.process_id,
-        window_title: identity.window_title,
+        window_title,
         ..Default::default()
     };
-    if super::model::is_blocked_app_identity(
+    if super::model::is_blocked_app_identity_with_bundle(
         &context.process_name,
         &context.app_name,
+        bundle_id.as_deref(),
         blocked_apps,
     ) {
         context.status = CaptureStatus::Blocked;
     }
     context
+}
+
+pub(super) fn is_blocked_target(target: ActivationTarget, blocked_apps: &[String]) -> bool {
+    baseline_context(target, blocked_apps, ActiveAppContextExtractionMethod::NativeText).status
+        == CaptureStatus::Blocked
 }
 
 /// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的智能助手看屏使用。
@@ -163,7 +208,12 @@ fn capture_accessibility_text(
         context.diagnostics.push(error);
         return CaptureStatus::Failed;
     }
-    match crate::macos_native::accessibility_context(target.process_id, options.max_chars) {
+    let include_visible_text = !options.selection_only;
+    match crate::macos_native::accessibility_context(
+        target.process_id,
+        options.max_chars,
+        include_visible_text,
+    ) {
         Ok(value) => {
             if value.secure {
                 context
@@ -181,9 +231,23 @@ fn capture_accessibility_text(
             context.selection_editable = value.selection_editable;
             context.focused_text = value.focused_text;
             context.caret_context = value.caret_context;
+            context.visible_text = value.visible_text;
+            if options.selection_only {
+                return if context
+                    .selected_text
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty())
+                {
+                    context.source = Some(ContextSource::Accessibility);
+                    CaptureStatus::Captured
+                } else {
+                    CaptureStatus::Empty
+                };
+            }
             if context.selected_text.is_some()
                 || context.focused_text.is_some()
                 || context.caret_context.is_some()
+                || !context.visible_text.is_empty()
             {
                 context.source = Some(ContextSource::Accessibility);
                 CaptureStatus::Captured
@@ -197,7 +261,9 @@ fn capture_accessibility_text(
         }
         Err(error) => {
             context.diagnostics.push(error);
-            if context.use_metadata_fallback("辅助功能文本读取失败，仅使用应用与窗口信息。")
+            if options.selection_only {
+                CaptureStatus::Failed
+            } else if context.use_metadata_fallback("辅助功能文本读取失败，仅使用应用与窗口信息。")
             {
                 CaptureStatus::Captured
             } else {
@@ -205,6 +271,176 @@ fn capture_accessibility_text(
             }
         }
     }
+}
+
+pub(crate) fn prepare_ocr_capture(
+    target: ActivationTarget,
+    blocked_apps: &[String],
+    options: CaptureOptions,
+    cancelled: &Arc<AtomicBool>,
+) -> PreparedOcrCapture {
+    let started = Instant::now();
+    let mut context = baseline_context(target, blocked_apps, ActiveAppContextExtractionMethod::Ocr);
+    if context.status == CaptureStatus::Blocked {
+        context.elapsed_ms = started.elapsed().as_millis() as u64;
+        return PreparedOcrCapture::without_image(context, options.ocr_provider, options.max_chars);
+    }
+    if cancelled.load(Ordering::Acquire) || Instant::now() >= options.deadline {
+        context.status = CaptureStatus::TimedOut;
+        context.elapsed_ms = started.elapsed().as_millis() as u64;
+        return PreparedOcrCapture::without_image(context, options.ocr_provider, options.max_chars);
+    }
+    if let Err(error) = crate::macos_native::prepare_context_ocr_permissions(false) {
+        context.diagnostics.push(error);
+        context.status = CaptureStatus::Failed;
+        context.elapsed_ms = started.elapsed().as_millis() as u64;
+        return PreparedOcrCapture::without_image(context, options.ocr_provider, options.max_chars);
+    }
+    match crate::macos_native::focused_input_is_secure(target.process_id) {
+        Ok(true) => {
+            context
+                .diagnostics
+                .push("焦点位于受保护输入控件，已停止上下文读取。".into());
+            context.status = CaptureStatus::Sensitive;
+            context.elapsed_ms = started.elapsed().as_millis() as u64;
+            return PreparedOcrCapture::without_image(
+                context,
+                options.ocr_provider,
+                options.max_chars,
+            );
+        }
+        Err(error) => {
+            context.diagnostics.push(error);
+            context.status = CaptureStatus::Failed;
+            context.elapsed_ms = started.elapsed().as_millis() as u64;
+            return PreparedOcrCapture::without_image(
+                context,
+                options.ocr_provider,
+                options.max_chars,
+            );
+        }
+        Ok(false) => {}
+    }
+
+    let capture_started = Instant::now();
+    let max_side = options
+        .max_capture_side_override
+        .unwrap_or(DEFAULT_MAX_CAPTURE_SIDE);
+    let capture = match crate::macos_native::capture_window(target.window_handle as u32, max_side) {
+        Ok(capture) => capture,
+        Err(error) => {
+            context.diagnostics.push(error);
+            context.status = CaptureStatus::Failed;
+            context.elapsed_ms = started.elapsed().as_millis() as u64;
+            return PreparedOcrCapture::without_image(
+                context,
+                options.ocr_provider,
+                options.max_chars,
+            );
+        }
+    };
+    context.screenshot_width = capture.width;
+    context.screenshot_height = capture.height;
+    context.screenshot_elapsed_ms = capture_started.elapsed().as_millis() as u64;
+    context.elapsed_ms = started.elapsed().as_millis() as u64;
+    PreparedOcrCapture {
+        context,
+        png: Some(capture.png),
+        ocr_provider: options.ocr_provider,
+        max_chars: options.max_chars,
+    }
+}
+
+pub(crate) fn recognize_prepared_ocr(
+    mut prepared: PreparedOcrCapture,
+    deadline: Instant,
+    cancelled: &Arc<AtomicBool>,
+) -> CapturedActiveAppContext {
+    let started = Instant::now();
+    let Some(png) = prepared.png.take() else {
+        return prepared.context;
+    };
+    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+        prepared.context.status = CaptureStatus::TimedOut;
+        prepared
+            .context
+            .diagnostics
+            .push("OCR 提交前已取消或到达截止时间。".into());
+        return prepared.context;
+    }
+    prepared.context.status = recognize_png_into_context(
+        &mut prepared.context,
+        &prepared.ocr_provider,
+        &png,
+        deadline,
+        cancelled,
+    );
+    enforce_total_budget(&mut prepared.context, prepared.max_chars);
+    prepared.context.elapsed_ms = prepared
+        .context
+        .elapsed_ms
+        .saturating_add(started.elapsed().as_millis() as u64);
+    prepared.context
+}
+
+fn recognize_png_into_context(
+    context: &mut CapturedActiveAppContext,
+    ocr_provider: &OcrProvider,
+    png: &[u8],
+    deadline: Instant,
+    cancelled: &Arc<AtomicBool>,
+) -> CaptureStatus {
+    let ocr_started = Instant::now();
+    let provider_description = ocr_provider.description();
+    let is_system = matches!(ocr_provider, OcrProvider::System);
+    let blocks = match recognize_with_deadline(ocr_provider, png, deadline) {
+        Ok(blocks) => blocks,
+        Err(error) if !is_system => {
+            context.diagnostics.push(format!(
+                "{provider_description} 失败，已降级到 macOS 系统 OCR：{error}"
+            ));
+            match recognize_with_deadline(&OcrProvider::System, png, deadline) {
+                Ok(blocks) => blocks,
+                Err(fallback_error) => {
+                    context
+                        .diagnostics
+                        .push(format!("macOS 系统 OCR 降级失败：{fallback_error}"));
+                    return CaptureStatus::Failed;
+                }
+            }
+        }
+        Err(error) => {
+            context.diagnostics.push(error);
+            return if Instant::now() >= deadline {
+                CaptureStatus::TimedOut
+            } else {
+                CaptureStatus::Failed
+            };
+        }
+    };
+    context.ocr_elapsed_ms = ocr_started.elapsed().as_millis() as u64;
+    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return CaptureStatus::TimedOut;
+    }
+    let blocks = super::ocr_layout::finalize_blocks(blocks);
+    context.ocr_text = blocks.iter().map(|block| block.text.clone()).collect();
+    context.ocr_blocks = blocks;
+    if context.ocr_text.is_empty() {
+        context
+            .diagnostics
+            .push("整窗截图成功，但 OCR 没有识别到文字。".into());
+        CaptureStatus::Empty
+    } else {
+        context.source = Some(ContextSource::Ocr);
+        CaptureStatus::Captured
+    }
+}
+
+pub(super) fn recognize_region_ocr(
+    png: &[u8],
+    deadline: Instant,
+) -> Result<Vec<OcrTextBlock>, String> {
+    recognize_with_deadline(&OcrProvider::System, png, deadline)
 }
 
 fn capture_ocr(
@@ -254,52 +490,13 @@ fn capture_ocr(
         return CaptureStatus::TimedOut;
     }
 
-    let ocr_started = Instant::now();
-    let provider_description = options.ocr_provider.description();
-    let is_system = matches!(&options.ocr_provider, OcrProvider::System);
-    let blocks =
-        match recognize_with_deadline(&options.ocr_provider, &capture.png, options.deadline) {
-            Ok(blocks) => blocks,
-            Err(error) if !is_system => {
-                context.diagnostics.push(format!(
-                    "{provider_description} 失败，已降级到 macOS 系统 OCR：{error}"
-                ));
-                match recognize_with_deadline(&OcrProvider::System, &capture.png, options.deadline)
-                {
-                    Ok(blocks) => blocks,
-                    Err(fallback_error) => {
-                        context
-                            .diagnostics
-                            .push(format!("macOS 系统 OCR 降级失败：{fallback_error}"));
-                        return CaptureStatus::Failed;
-                    }
-                }
-            }
-            Err(error) => {
-                context.diagnostics.push(error);
-                return if Instant::now() >= options.deadline {
-                    CaptureStatus::TimedOut
-                } else {
-                    CaptureStatus::Failed
-                };
-            }
-        };
-    context.ocr_elapsed_ms = ocr_started.elapsed().as_millis() as u64;
-    if cancelled.load(Ordering::Acquire) || Instant::now() >= options.deadline {
-        return CaptureStatus::TimedOut;
-    }
-    let blocks = super::ocr_layout::finalize_blocks(blocks);
-    context.ocr_text = blocks.iter().map(|block| block.text.clone()).collect();
-    context.ocr_blocks = blocks;
-    if context.ocr_text.is_empty() {
-        context
-            .diagnostics
-            .push("整窗截图成功，但 OCR 没有识别到文字。".into());
-        CaptureStatus::Empty
-    } else {
-        context.source = Some(ContextSource::Ocr);
-        CaptureStatus::Captured
-    }
+    recognize_png_into_context(
+        context,
+        &options.ocr_provider,
+        &capture.png,
+        options.deadline,
+        cancelled,
+    )
 }
 
 fn recognize_with_deadline(

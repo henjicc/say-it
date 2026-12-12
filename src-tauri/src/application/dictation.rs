@@ -515,7 +515,7 @@ fn should_run_smart_processing_with_intent(
 /// 本地 OCR 不花钱，按下时就和录音并行识别，松开后不用再等；插件 OCR 可能按次计费，
 /// 等识别出的文字达到智能处理的最少长度才提交。
 fn should_defer_active_app_context_ocr(effective: &EffectivePostProcessing, ocr_is_plugin: bool) -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "macos"))
         && ocr_is_plugin
         && effective.smart_processing_enabled
         && effective.smart_processing_min_chars > 0
@@ -5234,7 +5234,7 @@ mod tests {
         let effective = prefs.resolve_effective(None);
         assert_eq!(
             should_defer_active_app_context_ocr(&effective, true),
-            cfg!(windows)
+            cfg!(any(windows, target_os = "macos"))
         );
         // 本地 OCR 按下时就识别。
         assert!(!should_defer_active_app_context_ocr(&effective, false));

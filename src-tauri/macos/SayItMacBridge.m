@@ -11,6 +11,7 @@
 #import <IOKit/hidsystem/IOHIDLib.h>
 #import <IOKit/hidsystem/IOHIDParameter.h>
 #import <IOKit/hidsystem/IOHIDShared.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Vision/Vision.h>
@@ -50,6 +51,21 @@ typedef struct {
     uint32_t width;
     uint32_t height;
 } SayItByteBuffer;
+
+typedef struct {
+    double x;
+    double y;
+    bool leftDown;
+    bool shiftDown;
+    double doubleClickMs;
+} SayItInputState;
+
+typedef struct {
+    double x;
+    double y;
+    double width;
+    double height;
+} SayItRect;
 
 static char *SayItCopyString(NSString *value) {
     if (value == nil) return NULL;
@@ -1012,8 +1028,100 @@ static NSDictionary *SayItWindowInfoForApplication(NSRunningApplication *applica
         @"processId": @(application.processIdentifier),
         @"processName": processName,
         @"appName": appName,
+        @"bundleId": application.bundleIdentifier ?: [NSNull null],
         @"windowTitle": title ?: [NSNull null],
     };
+}
+
+bool sayit_macos_input_state(SayItInputState *output) {
+    if (output == NULL) return false;
+    CGEventRef event = CGEventCreate(NULL);
+    if (event == NULL) return false;
+    CGPoint location = CGEventGetLocation(event);
+    CFRelease(event);
+
+    double doubleClickSeconds = 0.5;
+    CFPropertyListRef threshold = CFPreferencesCopyAppValue(
+        CFSTR("com.apple.mouse.doubleClickThreshold"),
+        kCFPreferencesAnyApplication
+    );
+    if (threshold != NULL) {
+        if (CFGetTypeID(threshold) == CFNumberGetTypeID()) {
+            double parsed = 0.0;
+            if (CFNumberGetValue((CFNumberRef)threshold, kCFNumberDoubleType, &parsed)
+                && isfinite(parsed) && parsed >= 0.1 && parsed <= 2.0) {
+                doubleClickSeconds = parsed;
+            }
+        }
+        CFRelease(threshold);
+    }
+
+    output->x = location.x;
+    output->y = location.y;
+    output->leftDown = CGEventSourceButtonState(
+        kCGEventSourceStateCombinedSessionState,
+        kCGMouseButtonLeft
+    );
+    output->shiftDown = (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState)
+        & kCGEventFlagMaskShift) != 0;
+    output->doubleClickMs = doubleClickSeconds * 1000.0;
+    return true;
+}
+
+char *sayit_macos_window_at_point_json(double x, double y, char **error) {
+    @autoreleasepool {
+        CFArrayRef rawWindows = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        NSArray *windows = CFBridgingRelease(rawWindows);
+        pid_t ownPid = NSProcessInfo.processInfo.processIdentifier;
+        CGPoint point = CGPointMake(x, y);
+        for (NSDictionary *window in windows) {
+            NSNumber *ownerPid = window[(id)kCGWindowOwnerPID];
+            NSNumber *layer = window[(id)kCGWindowLayer];
+            NSNumber *alpha = window[(id)kCGWindowAlpha];
+            NSDictionary *boundsDict = window[(id)kCGWindowBounds];
+            if (ownerPid == nil || layer.intValue != 0 || alpha.doubleValue <= 0) continue;
+            CGRect bounds = CGRectZero;
+            if (boundsDict == nil || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                continue;
+            }
+            if (bounds.size.width < 2.0 || bounds.size.height < 2.0) continue;
+            if (!CGRectContainsPoint(bounds, point)) continue;
+
+            pid_t pid = (pid_t)ownerPid.intValue;
+            if (pid <= 0 || pid == ownPid) {
+                SayItSetError(error, @"光标位于本应用窗口上");
+                return NULL;
+            }
+            NSRunningApplication *application =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (application == nil) {
+                SayItSetError(error, @"未找到光标下的目标应用");
+                return NULL;
+            }
+            NSString *processName = application.executableURL.lastPathComponent ?: application.localizedName ?: @"";
+            NSString *appName = application.localizedName ?: processName.stringByDeletingPathExtension;
+            NSString *title = window[(id)kCGWindowName];
+            return SayItCopyJSON(@{
+                @"windowId": window[(id)kCGWindowNumber] ?: @0,
+                @"processId": @(pid),
+                @"processName": processName,
+                @"appName": appName,
+                @"bundleId": application.bundleIdentifier ?: [NSNull null],
+                @"windowTitle": title ?: [NSNull null],
+                @"bounds": @{
+                    @"x": @(bounds.origin.x),
+                    @"y": @(bounds.origin.y),
+                    @"width": @(bounds.size.width),
+                    @"height": @(bounds.size.height),
+                },
+            }, error);
+        }
+        SayItSetError(error, @"光标位置下没有可识别的应用窗口");
+        return NULL;
+    }
 }
 
 char *sayit_macos_frontmost_window_json(char **error) {
@@ -1654,9 +1762,11 @@ static NSString *SayItAXSelectedTextInTree(
     AXUIElementRef element,
     NSUInteger depth,
     NSUInteger *remaining,
+    CFAbsoluteTime deadline,
     AXUIElementRef *matchedElement
 ) {
     if (element == NULL || remaining == NULL || *remaining == 0) return nil;
+    if (CFAbsoluteTimeGetCurrent() >= deadline) return nil;
     *remaining -= 1;
     NSString *selected = SayItAXSelectedTextFromElement(element);
     if (selected.length > 0) {
@@ -1673,13 +1783,15 @@ static NSString *SayItAXSelectedTextInTree(
     }
     CFArrayRef children = (CFArrayRef)childrenValue;
     for (CFIndex index = 0; index < CFArrayGetCount(children) && *remaining > 0; index += 1) {
+        if (CFAbsoluteTimeGetCurrent() >= deadline) break;
         CFTypeRef child = CFArrayGetValueAtIndex(children, index);
         if (child == NULL || CFGetTypeID(child) != AXUIElementGetTypeID()) continue;
-        AXUIElementSetMessagingTimeout((AXUIElementRef)child, 0.08f);
+        AXUIElementSetMessagingTimeout((AXUIElementRef)child, 0.06f);
         selected = SayItAXSelectedTextInTree(
             (AXUIElementRef)child,
             depth - 1,
             remaining,
+            deadline,
             matchedElement
         );
         if (selected.length > 0) break;
@@ -1690,13 +1802,15 @@ static NSString *SayItAXSelectedTextInTree(
 
 static NSString *SayItAXSelectedTextWithAncestors(
     AXUIElementRef element,
+    CFAbsoluteTime deadline,
     AXUIElementRef *matchedElement
 ) {
     AXUIElementRef current = (AXUIElementRef)CFRetain(element);
     NSString *selected = nil;
     for (NSUInteger depth = 0; current != NULL && depth < 10; depth += 1) {
+        if (CFAbsoluteTimeGetCurrent() >= deadline) break;
         NSUInteger remaining = 96;
-        selected = SayItAXSelectedTextInTree(current, 3, &remaining, matchedElement);
+        selected = SayItAXSelectedTextInTree(current, 3, &remaining, deadline, matchedElement);
         if (selected.length > 0) break;
         CFTypeRef parentValue = NULL;
         AXError parentError = AXUIElementCopyAttributeValue(current, kAXParentAttribute, &parentValue);
@@ -1707,7 +1821,7 @@ static NSString *SayItAXSelectedTextWithAncestors(
             break;
         }
         current = (AXUIElementRef)parentValue;
-        AXUIElementSetMessagingTimeout(current, 0.15f);
+        AXUIElementSetMessagingTimeout(current, 0.08f);
     }
     if (current != NULL) CFRelease(current);
     return selected;
@@ -1719,9 +1833,386 @@ static NSString *SayItTruncateAccessibilityText(NSString *text, NSUInteger maxLe
     return [text substringWithRange:range];
 }
 
+static bool SayItAXElementIsSecure(AXUIElementRef element) {
+    if (element == NULL) return false;
+    CFTypeRef subrole = NULL;
+    AXError subroleError = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute, &subrole);
+    bool secure = subroleError == kAXErrorSuccess
+        && subrole != NULL
+        && CFGetTypeID(subrole) == CFStringGetTypeID()
+        && CFEqual(subrole, kAXSecureTextFieldSubrole);
+    if (subrole != NULL) CFRelease(subrole);
+    if (secure) return true;
+    NSString *role = SayItAXStringAttribute(element, kAXRoleAttribute);
+    return [role isEqualToString:(NSString *)kAXSecureTextFieldSubrole];
+}
+
+static bool SayItAXElementOrAncestorIsSecure(AXUIElementRef element, NSUInteger maxAncestors) {
+    if (element == NULL) return false;
+    AXUIElementRef current = (AXUIElementRef)CFRetain(element);
+    bool secure = false;
+    for (NSUInteger depth = 0; current != NULL && depth <= maxAncestors; depth += 1) {
+        if (SayItAXElementIsSecure(current)) {
+            secure = true;
+            break;
+        }
+        if (depth == maxAncestors) break;
+        CFTypeRef parentValue = NULL;
+        AXError parentError = AXUIElementCopyAttributeValue(current, kAXParentAttribute, &parentValue);
+        CFRelease(current);
+        current = NULL;
+        if (parentError != kAXErrorSuccess
+            || parentValue == NULL
+            || CFGetTypeID(parentValue) != AXUIElementGetTypeID()) {
+            if (parentValue != NULL) CFRelease(parentValue);
+            break;
+        }
+        current = (AXUIElementRef)parentValue;
+        AXUIElementSetMessagingTimeout(current, 0.06f);
+    }
+    if (current != NULL) CFRelease(current);
+    return secure;
+}
+
+static bool SayItStringLooksLikeUrl(NSString *text) {
+    if (text.length < 6) return false;
+    NSString *lower = [text lowercaseString];
+    return [lower hasPrefix:@"http://"]
+        || [lower hasPrefix:@"https://"]
+        || [lower hasPrefix:@"file://"]
+        || [lower hasPrefix:@"about:"]
+        || [lower hasPrefix:@"chrome://"]
+        || [lower hasPrefix:@"edge://"]
+        || [lower hasPrefix:@"safari-extension://"];
+}
+
+static NSString *SayItAXStringForRange(AXUIElementRef element, CFRange range) {
+    if (element == NULL || range.location < 0 || range.length <= 0) return nil;
+    AXValueRef rangeValue = AXValueCreate(kAXValueCFRangeType, &range);
+    if (rangeValue == NULL) return nil;
+    CFTypeRef textValue = NULL;
+    AXError err = AXUIElementCopyParameterizedAttributeValue(
+        element,
+        kAXStringForRangeParameterizedAttribute,
+        rangeValue,
+        &textValue
+    );
+    CFRelease(rangeValue);
+    if (err != kAXErrorSuccess || textValue == NULL) {
+        if (textValue != NULL) CFRelease(textValue);
+        return nil;
+    }
+    NSString *text = nil;
+    if (CFGetTypeID(textValue) == CFStringGetTypeID()) {
+        text = [(__bridge NSString *)textValue copy];
+    } else if (CFGetTypeID(textValue) == CFAttributedStringGetTypeID()) {
+        CFStringRef str = CFAttributedStringGetString((CFAttributedStringRef)textValue);
+        if (str != NULL) text = [(__bridge NSString *)str copy];
+    }
+    CFRelease(textValue);
+    return text;
+}
+
+static NSString *SayItAXVisibleRangeText(AXUIElementRef element, NSUInteger maxChars) {
+    if (element == NULL || maxChars == 0) return nil;
+    CFTypeRef rangeValue = NULL;
+    AXError err = AXUIElementCopyAttributeValue(element, kAXVisibleCharacterRangeAttribute, &rangeValue);
+    if (err != kAXErrorSuccess
+        || rangeValue == NULL
+        || CFGetTypeID(rangeValue) != AXValueGetTypeID()
+        || AXValueGetType((AXValueRef)rangeValue) != kAXValueCFRangeType) {
+        if (rangeValue != NULL) CFRelease(rangeValue);
+        return nil;
+    }
+    CFRange visibleRange = CFRangeMake(0, 0);
+    bool valid = AXValueGetValue((AXValueRef)rangeValue, kAXValueCFRangeType, &visibleRange)
+        && visibleRange.location >= 0
+        && visibleRange.length > 0;
+    CFRelease(rangeValue);
+    if (!valid) return nil;
+    if ((NSUInteger)visibleRange.length > maxChars) {
+        visibleRange.length = (CFIndex)maxChars;
+    }
+    return SayItAXStringForRange(element, visibleRange);
+}
+
+static bool SayItAXRoleIsNonTextFocusedValue(NSString *role) {
+    if (role.length == 0) return false;
+    static NSSet<NSString *> *roles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        roles = [NSSet setWithArray:@[
+            @"AXWebArea",
+            @"AXWindow",
+            @"AXScrollArea",
+            @"AXGroup",
+            @"AXSplitGroup",
+            @"AXTabGroup",
+            @"AXLink",
+            @"AXButton",
+            @"AXToolbar",
+            @"AXMenuBar",
+            @"AXMenu",
+        ]];
+    });
+    return [roles containsObject:role];
+}
+
+static bool SayItAXRoleShouldSkipInVisibleWalk(NSString *role) {
+    if (role.length == 0) return false;
+    static NSSet<NSString *> *roles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        roles = [NSSet setWithArray:@[
+            @"AXMenuBar",
+            @"AXMenuBarItem",
+            @"AXMenu",
+            @"AXMenuItem",
+            @"AXToolbar",
+            @"AXScrollBar",
+            @"AXSplitter",
+            @"AXGrowArea",
+            @"AXImage",
+            @"AXProgressIndicator",
+            @"AXBusyIndicator",
+            @"AXRuler",
+            @"AXRulerMarker",
+            @"AXSlider",
+            @"AXCheckBox",
+            @"AXRadioButton",
+            @"AXPopUpButton",
+            @"AXColorWell",
+            @"AXMenuButton",
+            @"AXButton",
+            @"AXDisclosureTriangle",
+            @"AXIncrementor",
+            @"AXValueIndicator",
+        ]];
+    });
+    return [roles containsObject:role];
+}
+
+static bool SayItAXRolePrefersTailChildren(NSString *role) {
+    return [role isEqualToString:@"AXList"]
+        || [role isEqualToString:@"AXTable"]
+        || [role isEqualToString:@"AXOutline"]
+        || [role isEqualToString:@"AXScrollArea"];
+}
+
+static bool SayItAXRoleIsContentContainer(NSString *role) {
+    return [role isEqualToString:@"AXWebArea"]
+        || [role isEqualToString:@"AXScrollArea"]
+        || [role isEqualToString:@"AXList"]
+        || [role isEqualToString:@"AXTable"]
+        || [role isEqualToString:@"AXOutline"]
+        || [role isEqualToString:@"AXSplitGroup"];
+}
+
+static void SayItAppendVisibleSegment(
+    NSString *raw,
+    NSUInteger perSegmentLimit,
+    NSUInteger totalCharLimit,
+    NSUInteger maxSegments,
+    NSMutableArray<NSString *> *segments,
+    NSMutableSet<NSString *> *seen,
+    NSUInteger *totalChars
+) {
+    if (raw.length == 0 || segments.count >= maxSegments || *totalChars >= totalCharLimit) return;
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length < 2) return;
+    NSUInteger remaining = totalCharLimit - *totalChars;
+    NSUInteger cap = MIN(perSegmentLimit, remaining);
+    NSString *limited = SayItTruncateAccessibilityText(trimmed, cap);
+    if (limited.length < 2) return;
+    NSString *key = [limited lowercaseString];
+    if ([seen containsObject:key]) return;
+    [seen addObject:key];
+    [segments addObject:limited];
+    *totalChars += limited.length;
+}
+
+static void SayItAXCollectVisibleTextFromRoot(
+    AXUIElementRef root,
+    AXUIElementRef skipSubtree,
+    NSUInteger maxDepth,
+    NSUInteger maxNodes,
+    NSUInteger maxSegments,
+    NSUInteger maxTotalChars,
+    CFAbsoluteTime deadline,
+    NSMutableArray<NSString *> *segments,
+    NSMutableSet<NSString *> *seen,
+    NSUInteger *totalChars
+) {
+    if (root == NULL || maxNodes == 0) return;
+    if (CFAbsoluteTimeGetCurrent() >= deadline) return;
+    if (segments.count >= maxSegments || *totalChars >= maxTotalChars) return;
+
+    NSMutableArray *queueElements = [NSMutableArray arrayWithCapacity:64];
+    NSMutableArray<NSNumber *> *queueDepths = [NSMutableArray arrayWithCapacity:64];
+    [queueElements addObject:(__bridge id)root];
+    [queueDepths addObject:@0];
+
+    NSUInteger head = 0;
+    NSUInteger visited = 0;
+    while (head < queueElements.count
+           && visited < maxNodes
+           && segments.count < maxSegments
+           && *totalChars < maxTotalChars) {
+        if (CFAbsoluteTimeGetCurrent() >= deadline) break;
+        AXUIElementRef node = (__bridge AXUIElementRef)queueElements[head];
+        NSUInteger depth = queueDepths[head].unsignedIntegerValue;
+        head += 1;
+
+        if (skipSubtree != NULL && CFEqual(node, skipSubtree)) {
+            continue;
+        }
+        visited += 1;
+        AXUIElementSetMessagingTimeout(node, 0.05f);
+
+        if (SayItAXElementIsSecure(node)) {
+            continue;
+        }
+        NSString *role = SayItAXStringAttribute(node, kAXRoleAttribute);
+        if (SayItAXRoleShouldSkipInVisibleWalk(role)) {
+            continue;
+        }
+
+        BOOL isLeafText = NO;
+        if ([role isEqualToString:@"AXStaticText"]) {
+            isLeafText = YES;
+            NSString *text = SayItAXStringAttribute(node, kAXValueAttribute);
+            if (text.length == 0) text = SayItAXStringAttribute(node, kAXTitleAttribute);
+            if (text.length > 0 && !SayItStringLooksLikeUrl(text)) {
+                SayItAppendVisibleSegment(text, 400, maxTotalChars, maxSegments, segments, seen, totalChars);
+            }
+        } else if ([role isEqualToString:@"AXTextArea"]
+                   || [role isEqualToString:@"AXTextField"]
+                   || [role isEqualToString:@"AXComboBox"]) {
+            isLeafText = YES;
+            NSString *text = SayItAXVisibleRangeText(node, 600);
+            if (text.length == 0) text = SayItAXStringAttribute(node, kAXValueAttribute);
+            if (text.length > 0) {
+                SayItAppendVisibleSegment(text, 600, maxTotalChars, maxSegments, segments, seen, totalChars);
+            }
+        } else if ([role isEqualToString:@"AXHeading"]) {
+            NSString *text = SayItAXStringAttribute(node, kAXTitleAttribute);
+            if (text.length == 0) text = SayItAXStringAttribute(node, kAXValueAttribute);
+            if (text.length > 0 && !SayItStringLooksLikeUrl(text)) {
+                SayItAppendVisibleSegment(text, 300, maxTotalChars, maxSegments, segments, seen, totalChars);
+            }
+        } else if ([role isEqualToString:@"AXLink"]) {
+            isLeafText = YES;
+            // 链接只取标题或描述，不取 URL 值。
+            NSString *text = SayItAXStringAttribute(node, kAXTitleAttribute);
+            if (text.length == 0) text = SayItAXStringAttribute(node, kAXDescriptionAttribute);
+            if (text.length > 0 && !SayItStringLooksLikeUrl(text)) {
+                SayItAppendVisibleSegment(text, 200, maxTotalChars, maxSegments, segments, seen, totalChars);
+            }
+        }
+
+        if (isLeafText || depth >= maxDepth) {
+            continue;
+        }
+
+        CFTypeRef childrenValue = NULL;
+        AXError childrenError = AXUIElementCopyAttributeValue(node, kAXVisibleChildrenAttribute, &childrenValue);
+        bool usedVisibleChildren = childrenError == kAXErrorSuccess
+            && childrenValue != NULL
+            && CFGetTypeID(childrenValue) == CFArrayGetTypeID()
+            && CFArrayGetCount((CFArrayRef)childrenValue) > 0;
+        if (!usedVisibleChildren) {
+            if (childrenValue != NULL) {
+                CFRelease(childrenValue);
+                childrenValue = NULL;
+            }
+            childrenError = AXUIElementCopyAttributeValue(node, kAXChildrenAttribute, &childrenValue);
+        }
+        if (childrenError != kAXErrorSuccess
+            || childrenValue == NULL
+            || CFGetTypeID(childrenValue) != CFArrayGetTypeID()) {
+            if (childrenValue != NULL) CFRelease(childrenValue);
+            continue;
+        }
+
+        CFArrayRef children = (CFArrayRef)childrenValue;
+        CFIndex count = CFArrayGetCount(children);
+        const CFIndex maxBranchChildren = 32;
+        CFIndex startIndex = 0;
+        CFIndex endIndex = count;
+        if (!usedVisibleChildren && count > maxBranchChildren) {
+            if (SayItAXRolePrefersTailChildren(role)) {
+                startIndex = count - maxBranchChildren;
+            } else {
+                endIndex = maxBranchChildren;
+            }
+        } else if (count > maxBranchChildren) {
+            endIndex = maxBranchChildren;
+        }
+
+        for (CFIndex i = startIndex; i < endIndex; i += 1) {
+            if (queueElements.count >= maxNodes * 2) break;
+            CFTypeRef child = CFArrayGetValueAtIndex(children, i);
+            if (child == NULL || CFGetTypeID(child) != AXUIElementGetTypeID()) continue;
+            [queueElements addObject:(__bridge id)child];
+            [queueDepths addObject:@(depth + 1)];
+        }
+        CFRelease(childrenValue);
+    }
+}
+
+static AXUIElementRef SayItAXFindNearestContentContainer(AXUIElementRef element, NSUInteger maxAncestors) {
+    if (element == NULL) return NULL;
+    AXUIElementRef current = (AXUIElementRef)CFRetain(element);
+    AXUIElementRef found = NULL;
+    for (NSUInteger depth = 0; current != NULL && depth <= maxAncestors; depth += 1) {
+        AXUIElementSetMessagingTimeout(current, 0.05f);
+        NSString *role = SayItAXStringAttribute(current, kAXRoleAttribute);
+        if ([role isEqualToString:@"AXWindow"]) {
+            break;
+        }
+        if (depth > 0 && SayItAXRoleIsContentContainer(role)) {
+            found = (AXUIElementRef)CFRetain(current);
+            break;
+        }
+        if (depth == maxAncestors) break;
+        CFTypeRef parentValue = NULL;
+        AXError err = AXUIElementCopyAttributeValue(current, kAXParentAttribute, &parentValue);
+        CFRelease(current);
+        current = NULL;
+        if (err != kAXErrorSuccess
+            || parentValue == NULL
+            || CFGetTypeID(parentValue) != AXUIElementGetTypeID()) {
+            if (parentValue != NULL) CFRelease(parentValue);
+            break;
+        }
+        current = (AXUIElementRef)parentValue;
+    }
+    if (current != NULL) CFRelease(current);
+    return found;
+}
+
+static AXUIElementRef SayItAXCopyFocusedWindow(AXUIElementRef application) {
+    if (application == NULL) return NULL;
+    CFTypeRef windowValue = NULL;
+    AXError err = AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute, &windowValue);
+    if (err != kAXErrorSuccess || windowValue == NULL || CFGetTypeID(windowValue) != AXUIElementGetTypeID()) {
+        if (windowValue != NULL) {
+            CFRelease(windowValue);
+            windowValue = NULL;
+        }
+        err = AXUIElementCopyAttributeValue(application, kAXMainWindowAttribute, &windowValue);
+    }
+    if (err != kAXErrorSuccess || windowValue == NULL || CFGetTypeID(windowValue) != AXUIElementGetTypeID()) {
+        if (windowValue != NULL) CFRelease(windowValue);
+        return NULL;
+    }
+    return (AXUIElementRef)windowValue;
+}
+
 static char *SayItAccessibilityContextJSON(
     uint32_t processId,
     uint32_t maxChars,
+    bool includeVisibleText,
     char **error
 ) {
     if (!AXIsProcessTrusted()) {
@@ -1732,9 +2223,16 @@ static char *SayItAccessibilityContextJSON(
         SayItSetError(error, @"当前软件进程无效");
         return NULL;
     }
+    if (IsSecureEventInputEnabled()) {
+        return SayItCopyJSON(@{ @"secure": @YES }, error);
+    }
 
+    // 严格控制单次辅助功能读取总预算（180ms 内），绝不卡死目标进程。
+    const CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.18;
     AXUIElementRef application = AXUIElementCreateApplication((pid_t)processId);
-    AXUIElementSetMessagingTimeout(application, 0.2f);
+    AXUIElementSetMessagingTimeout(application, 0.12f);
+
+    bool enhancedEnabled = false;
     CFTypeRef focusedValue = NULL;
     AXError focusedError = AXUIElementCopyAttributeValue(
         application,
@@ -1746,11 +2244,21 @@ static char *SayItAccessibilityContextJSON(
             CFRelease(focusedValue);
             focusedValue = NULL;
         }
+        SayItAXEnableEnhancedUI(application);
+        enhancedEnabled = true;
         focusedError = AXUIElementCopyAttributeValue(
             application,
-            kAXFocusedWindowAttribute,
+            kAXFocusedUIElementAttribute,
             &focusedValue
         );
+    }
+    if (focusedError != kAXErrorSuccess || focusedValue == NULL) {
+        if (focusedValue != NULL) {
+            CFRelease(focusedValue);
+            focusedValue = NULL;
+        }
+        focusedValue = SayItAXCopyFocusedWindow(application);
+        focusedError = focusedValue != NULL ? kAXErrorSuccess : kAXErrorNoValue;
     }
     if (focusedError != kAXErrorSuccess || focusedValue == NULL) {
         CFRelease(application);
@@ -1759,15 +2267,8 @@ static char *SayItAccessibilityContextJSON(
     }
 
     AXUIElementRef focused = (AXUIElementRef)focusedValue;
-    AXUIElementSetMessagingTimeout(focused, 0.15f);
-    CFTypeRef subrole = NULL;
-    AXError subroleError = AXUIElementCopyAttributeValue(focused, kAXSubroleAttribute, &subrole);
-    bool secure = subroleError == kAXErrorSuccess
-        && subrole != NULL
-        && CFGetTypeID(subrole) == CFStringGetTypeID()
-        && CFEqual(subrole, kAXSecureTextFieldSubrole);
-    if (subrole != NULL) CFRelease(subrole);
-    if (secure) {
+    AXUIElementSetMessagingTimeout(focused, 0.10f);
+    if (SayItAXElementOrAncestorIsSecure(focused, 2)) {
         CFRelease(application);
         CFRelease(focusedValue);
         return SayItCopyJSON(@{ @"secure": @YES }, error);
@@ -1777,22 +2278,43 @@ static char *SayItAccessibilityContextJSON(
     // Chromium、表格和跨子节点选区经常只在祖先元素暴露 AXSelectedText。
     // 最多向上检查 10 层，与 selection-hook 的被动读取策略保持一致。
     AXUIElementRef selectedElement = NULL;
-    NSString *selectedText = SayItAXSelectedTextWithAncestors(focused, &selectedElement);
-    if (selectedText.length == 0) {
+    NSString *selectedText = SayItAXSelectedTextWithAncestors(focused, deadline, &selectedElement);
+    if (selectedText.length == 0 && !enhancedEnabled && CFAbsoluteTimeGetCurrent() < deadline) {
         SayItAXEnableEnhancedUI(application);
-        selectedText = SayItAXSelectedTextWithAncestors(focused, &selectedElement);
+        enhancedEnabled = true;
+        selectedText = SayItAXSelectedTextWithAncestors(focused, deadline, &selectedElement);
     }
-    NSString *focusedText = SayItAXStringAttribute(focused, kAXValueAttribute);
+
+    NSString *focusedRole = SayItAXStringAttribute(focused, kAXRoleAttribute);
+    NSString *focusedText = nil;
+    if (!SayItAXRoleIsNonTextFocusedValue(focusedRole)) {
+        focusedText = SayItAXStringAttribute(focused, kAXValueAttribute);
+        if (focusedText.length > 0 && SayItStringLooksLikeUrl(focusedText)
+            && ![focusedRole isEqualToString:@"AXTextField"]
+            && ![focusedRole isEqualToString:@"AXTextArea"]
+            && ![focusedRole isEqualToString:@"AXComboBox"]) {
+            focusedText = nil;
+        }
+    }
+
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     if (selectedText.length > 0) {
-        result[@"selectedText"] = SayItTruncateAccessibilityText(selectedText, limit);
+        NSString *limited = SayItTruncateAccessibilityText(selectedText, limit);
+        result[@"selectedText"] = limited;
+        NSString *trimmedKey = [[limited stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+        if (trimmedKey.length > 0) [seen addObject:trimmedKey];
         NSDictionary *bounds = SayItAXSelectionBounds(selectedElement ?: focused);
         if (bounds != nil) result[@"selectionBounds"] = bounds;
         NSNumber *editable = SayItAXSelectionEditable(selectedElement ?: focused);
         if (editable != nil) result[@"selectionEditable"] = editable;
     }
+
     if (focusedText.length > 0) {
-        result[@"focusedText"] = SayItTruncateAccessibilityText(focusedText, limit);
+        NSString *limitedFocused = SayItTruncateAccessibilityText(focusedText, limit);
+        result[@"focusedText"] = limitedFocused;
+        NSString *trimmedKey = [[limitedFocused stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+        if (trimmedKey.length > 0) [seen addObject:trimmedKey];
 
         CFTypeRef rangeValue = NULL;
         AXError rangeError = AXUIElementCopyAttributeValue(
@@ -1824,6 +2346,86 @@ static char *SayItAccessibilityContextJSON(
         }
         if (rangeValue != NULL) CFRelease(rangeValue);
     }
+
+    if (includeVisibleText && CFAbsoluteTimeGetCurrent() < deadline) {
+        NSMutableArray<NSString *> *visibleSegments = [NSMutableArray array];
+        NSUInteger visibleChars = 0;
+        NSUInteger visibleLimit = MIN(limit, (NSUInteger)2400);
+        const NSUInteger maxSegments = 48;
+
+        // 大文本控件（终端、编辑器等）优先取当前视口可见范围。
+        if (focusedText.length > limit || focusedText.length == 0) {
+            NSString *viewportText = SayItAXVisibleRangeText(focused, MIN(visibleLimit, (NSUInteger)1200));
+            if (viewportText.length > 0) {
+                SayItAppendVisibleSegment(
+                    viewportText, 1200, visibleLimit, maxSegments, visibleSegments, seen, &visibleChars
+                );
+            }
+        }
+
+        // 阶段 A：优先扫描焦点所在内容容器（WebArea / ScrollArea / 聊天列表），避免先被侧栏或工具栏耗尽配额。
+        AXUIElementRef contentContainer = SayItAXFindNearestContentContainer(focused, 6);
+        if (contentContainer != NULL && CFAbsoluteTimeGetCurrent() < deadline) {
+            SayItAXCollectVisibleTextFromRoot(
+                contentContainer,
+                NULL,
+                8,
+                110,
+                maxSegments,
+                visibleLimit,
+                deadline,
+                visibleSegments,
+                seen,
+                &visibleChars
+            );
+        }
+
+        // 阶段 B：焦点容器文字较少（例如焦点在聊天输入框、对话列表在兄弟容器）时，补充扫描当前窗口。
+        if (visibleChars < 400 && CFAbsoluteTimeGetCurrent() < deadline) {
+            AXUIElementRef focusedWindow = SayItAXCopyFocusedWindow(application);
+            if (focusedWindow != NULL) {
+                SayItAXCollectVisibleTextFromRoot(
+                    focusedWindow,
+                    contentContainer,
+                    8,
+                    160,
+                    maxSegments,
+                    visibleLimit,
+                    deadline,
+                    visibleSegments,
+                    seen,
+                    &visibleChars
+                );
+                // 首次在未开启增强无障碍的 Chromium/Electron 窗口内一无所获时，启用后重试一次。
+                if (visibleSegments.count == 0
+                    && focusedText.length == 0
+                    && selectedText.length == 0
+                    && !enhancedEnabled
+                    && CFAbsoluteTimeGetCurrent() < deadline) {
+                    SayItAXEnableEnhancedUI(application);
+                    enhancedEnabled = true;
+                    SayItAXCollectVisibleTextFromRoot(
+                        focusedWindow,
+                        NULL,
+                        8,
+                        120,
+                        maxSegments,
+                        visibleLimit,
+                        deadline,
+                        visibleSegments,
+                        seen,
+                        &visibleChars
+                    );
+                }
+                CFRelease(focusedWindow);
+            }
+        }
+        if (contentContainer != NULL) CFRelease(contentContainer);
+        if (visibleSegments.count > 0) {
+            result[@"visibleText"] = visibleSegments;
+        }
+    }
+
     if (selectedElement != NULL) CFRelease(selectedElement);
     CFRelease(application);
     CFRelease(focusedValue);
@@ -1833,15 +2435,319 @@ static char *SayItAccessibilityContextJSON(
 char *sayit_macos_accessibility_context_json(
     uint32_t processId,
     uint32_t maxChars,
+    bool includeVisibleText,
     char **error
 ) {
     @autoreleasepool {
-        return SayItAccessibilityContextJSON(processId, maxChars, error);
+        return SayItAccessibilityContextJSON(processId, maxChars, includeVisibleText, error);
     }
 }
 
-static CGImageRef SayItCaptureWindowImage(CGWindowID windowId, uint32_t maxSide, NSString **message) {
+static NSDictionary *SayItRectDict(CGRect rect) {
+    return @{
+        @"x": @(rect.origin.x),
+        @"y": @(rect.origin.y),
+        @"width": @(rect.size.width),
+        @"height": @(rect.size.height),
+    };
+}
+
+static bool SayItAXLineAtPoint(
+    AXUIElementRef startElement,
+    CGPoint point,
+    NSString **outLine,
+    NSUInteger *outOffset
+) {
+    if (startElement == NULL || outLine == NULL || outOffset == NULL) return false;
+    AXUIElementRef current = (AXUIElementRef)CFRetain(startElement);
+    bool found = false;
+    AXValueRef pointValue = AXValueCreate(kAXValueCGPointType, &point);
+    if (pointValue == NULL) {
+        CFRelease(current);
+        return false;
+    }
+
+    for (NSUInteger depth = 0; current != NULL && depth <= 3; depth += 1) {
+        AXUIElementSetMessagingTimeout(current, 0.08f);
+        CFTypeRef rangeValue = NULL;
+        AXError rangeError = AXUIElementCopyParameterizedAttributeValue(
+            current,
+            kAXRangeForPositionParameterizedAttribute,
+            pointValue,
+            &rangeValue
+        );
+        if (rangeError == kAXErrorSuccess
+            && rangeValue != NULL
+            && CFGetTypeID(rangeValue) == AXValueGetTypeID()
+            && AXValueGetType((AXValueRef)rangeValue) == kAXValueCFRangeType) {
+            CFRange charRange = CFRangeMake(0, 0);
+            bool validChar = AXValueGetValue((AXValueRef)rangeValue, kAXValueCFRangeType, &charRange)
+                && charRange.location >= 0;
+            CFRelease(rangeValue);
+            rangeValue = NULL;
+
+            if (validChar) {
+                // 优先取整行范围（kAXLineForIndex + kAXRangeForLine）。
+                CFIndex charIndex = charRange.location;
+                CFNumberRef indexNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberCFIndexType, &charIndex);
+                CFTypeRef lineNumValue = NULL;
+                bool gotLineRange = false;
+                CFRange lineRange = CFRangeMake(0, 0);
+                if (indexNum != NULL) {
+                    if (AXUIElementCopyParameterizedAttributeValue(
+                            current,
+                            kAXLineForIndexParameterizedAttribute,
+                            indexNum,
+                            &lineNumValue) == kAXErrorSuccess
+                        && lineNumValue != NULL
+                        && CFGetTypeID(lineNumValue) == CFNumberGetTypeID()) {
+                        CFTypeRef lineRangeValue = NULL;
+                        if (AXUIElementCopyParameterizedAttributeValue(
+                                current,
+                                kAXRangeForLineParameterizedAttribute,
+                                lineNumValue,
+                                &lineRangeValue) == kAXErrorSuccess
+                            && lineRangeValue != NULL
+                            && CFGetTypeID(lineRangeValue) == AXValueGetTypeID()
+                            && AXValueGetType((AXValueRef)lineRangeValue) == kAXValueCFRangeType) {
+                            gotLineRange = AXValueGetValue(
+                                (AXValueRef)lineRangeValue,
+                                kAXValueCFRangeType,
+                                &lineRange
+                            ) && lineRange.location >= 0 && lineRange.length > 0;
+                        }
+                        if (lineRangeValue != NULL) CFRelease(lineRangeValue);
+                    }
+                    if (lineNumValue != NULL) CFRelease(lineNumValue);
+                    CFRelease(indexNum);
+                }
+
+                if (gotLineRange) {
+                    if (lineRange.length > 2000) lineRange.length = 2000;
+                    // 若控件能返回行边框，校验坐标确实落在行附近，避免某些软件返回陈旧行。
+                    bool boundsValid = true;
+                    AXValueRef lineRangeAx = AXValueCreate(kAXValueCFRangeType, &lineRange);
+                    if (lineRangeAx != NULL) {
+                        CFTypeRef boundsVal = NULL;
+                        if (AXUIElementCopyParameterizedAttributeValue(
+                                current,
+                                kAXBoundsForRangeParameterizedAttribute,
+                                lineRangeAx,
+                                &boundsVal) == kAXErrorSuccess
+                            && boundsVal != NULL
+                            && CFGetTypeID(boundsVal) == AXValueGetTypeID()
+                            && AXValueGetType((AXValueRef)boundsVal) == kAXValueCGRectType) {
+                            CGRect lineRect = CGRectZero;
+                            if (AXValueGetValue((AXValueRef)boundsVal, kAXValueCGRectType, &lineRect)
+                                && lineRect.size.width > 0 && lineRect.size.height > 0) {
+                                boundsValid = CGRectContainsPoint(CGRectInset(lineRect, -12.0, -12.0), point);
+                            }
+                        }
+                        if (boundsVal != NULL) CFRelease(boundsVal);
+                        CFRelease(lineRangeAx);
+                    }
+                    if (boundsValid) {
+                        NSString *rawLine = SayItAXStringForRange(current, lineRange);
+                        if (rawLine.length > 0) {
+                            NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+                            NSUInteger leading = 0;
+                            while (leading < rawLine.length && [ws characterIsMember:[rawLine characterAtIndex:leading]]) {
+                                leading += 1;
+                            }
+                            NSString *trimmed = [rawLine stringByTrimmingCharactersInSet:ws];
+                            if (trimmed.length > 0) {
+                                NSUInteger rawOffset = charIndex >= lineRange.location
+                                    ? (NSUInteger)(charIndex - lineRange.location)
+                                    : 0;
+                                NSUInteger adjOffset = rawOffset > leading ? rawOffset - leading : 0;
+                                *outLine = trimmed;
+                                *outOffset = MIN(adjOffset, trimmed.length - 1);
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    // 回退：部分浏览器/编辑器支持 RangeForPosition + StringForRange 但不支持 LineForIndex。
+                    CFIndex start = charIndex > 80 ? charIndex - 80 : 0;
+                    CFRange snippetRange = CFRangeMake(start, (charIndex - start) + 80);
+                    NSString *snippet = SayItAXStringForRange(current, snippetRange);
+                    if (snippet.length > 0) {
+                        NSUInteger local = MIN((NSUInteger)(charIndex - start), snippet.length - 1);
+                        NSRange lineSub = [snippet lineRangeForRange:NSMakeRange(local, 0)];
+                        NSString *rawLine = [snippet substringWithRange:lineSub];
+                        NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+                        NSUInteger leading = 0;
+                        while (leading < rawLine.length && [ws characterIsMember:[rawLine characterAtIndex:leading]]) {
+                            leading += 1;
+                        }
+                        NSString *trimmed = [rawLine stringByTrimmingCharactersInSet:ws];
+                        if (trimmed.length > 0) {
+                            NSUInteger rawOffset = local >= lineSub.location ? (local - lineSub.location) : 0;
+                            NSUInteger adjOffset = rawOffset > leading ? rawOffset - leading : 0;
+                            *outLine = trimmed;
+                            *outOffset = MIN(adjOffset, trimmed.length - 1);
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (rangeValue != NULL) CFRelease(rangeValue);
+
+        if (depth == 3) break;
+        NSString *role = SayItAXStringAttribute(current, kAXRoleAttribute);
+        if ([role isEqualToString:@"AXWindow"]) break;
+        CFTypeRef parentValue = NULL;
+        AXError parentError = AXUIElementCopyAttributeValue(current, kAXParentAttribute, &parentValue);
+        CFRelease(current);
+        current = NULL;
+        if (parentError != kAXErrorSuccess
+            || parentValue == NULL
+            || CFGetTypeID(parentValue) != AXUIElementGetTypeID()) {
+            if (parentValue != NULL) CFRelease(parentValue);
+            break;
+        }
+        current = (AXUIElementRef)parentValue;
+    }
+
+    if (current != NULL) CFRelease(current);
+    CFRelease(pointValue);
+    return found;
+}
+
+char *sayit_macos_pointer_element_json(double x, double y, uint32_t processId, char **error) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            SayItSetError(error, @"读取鼠标指向元素需要辅助功能权限");
+            return NULL;
+        }
+        if (IsSecureEventInputEnabled()) {
+            return SayItCopyJSON(@{ @"secure": @YES }, error);
+        }
+        if (processId == 0) {
+            SayItSetError(error, @"鼠标指向目标进程无效");
+            return NULL;
+        }
+
+        AXUIElementRef application = AXUIElementCreateApplication((pid_t)processId);
+        AXUIElementSetMessagingTimeout(application, 0.12f);
+        AXUIElementRef element = NULL;
+        AXError err = AXUIElementCopyElementAtPosition(application, (float)x, (float)y, &element);
+        if (err != kAXErrorSuccess || element == NULL) {
+            if (element != NULL) {
+                CFRelease(element);
+                element = NULL;
+            }
+            SayItAXEnableEnhancedUI(application);
+            err = AXUIElementCopyElementAtPosition(application, (float)x, (float)y, &element);
+        }
+        CFRelease(application);
+
+        if (err != kAXErrorSuccess || element == NULL) {
+            if (element != NULL) CFRelease(element);
+            return SayItCopyJSON(@{ @"source": @"none" }, error);
+        }
+        AXUIElementSetMessagingTimeout(element, 0.10f);
+        if (SayItAXElementOrAncestorIsSecure(element, 2)) {
+            CFRelease(element);
+            return SayItCopyJSON(@{ @"secure": @YES }, error);
+        }
+
+        CGRect leafRect = CGRectZero;
+        bool hasLeafRect = SayItAXElementRect(element, &leafRect)
+            && leafRect.size.width > 0.0
+            && leafRect.size.height > 0.0;
+        NSDictionary *rectDict = hasLeafRect ? SayItRectDict(leafRect) : nil;
+
+        // 第一级：按坐标取光标所在的整行原文。
+        NSString *line = nil;
+        NSUInteger offset = 0;
+        if (SayItAXLineAtPoint(element, CGPointMake(x, y), &line, &offset) && line.length > 0) {
+            CFRelease(element);
+            NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"source": @"text",
+                @"line": SayItTruncateAccessibilityText(line, 2000),
+                @"offset": @(offset),
+            }];
+            if (rectDict != nil) payload[@"rect"] = rectDict;
+            return SayItCopyJSON(payload, error);
+        }
+
+        // 第二级：光标下小控件（高度不超过 80pt）的标签文字。
+        if (hasLeafRect
+            && leafRect.size.height <= 80.0
+            && CGRectContainsPoint(CGRectInset(leafRect, -4.0, -4.0), CGPointMake(x, y))) {
+            NSString *role = SayItAXStringAttribute(element, kAXRoleAttribute);
+            NSString *text = nil;
+            if ([role isEqualToString:@"AXStaticText"]
+                || [role isEqualToString:@"AXTextField"]
+                || [role isEqualToString:@"AXTextArea"]
+                || [role isEqualToString:@"AXComboBox"]) {
+                text = SayItAXStringAttribute(element, kAXValueAttribute);
+            }
+            if (text.length == 0) text = SayItAXStringAttribute(element, kAXTitleAttribute);
+            if (text.length == 0) text = SayItAXStringAttribute(element, kAXDescriptionAttribute);
+            NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (trimmed.length > 0 && !SayItStringLooksLikeUrl(trimmed)) {
+                CFRelease(element);
+                return SayItCopyJSON(@{
+                    @"source": @"control",
+                    @"text": SayItTruncateAccessibilityText(trimmed, 400),
+                    @"rect": rectDict,
+                }, error);
+            }
+        }
+
+        CFRelease(element);
+        NSMutableDictionary *nonePayload = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"source": @"none",
+        }];
+        if (rectDict != nil) nonePayload[@"rect"] = rectDict;
+        return SayItCopyJSON(nonePayload, error);
+    }
+}
+
+static bool SayItWindowVisibleBounds(CGWindowID windowId, CGRect *outBounds) {
+    CFArrayRef raw = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, windowId);
+    NSArray *windows = CFBridgingRelease(raw);
+    NSDictionary *window = windows.firstObject;
+    if (window == nil) return false;
+    NSNumber *isOnscreen = window[(id)kCGWindowIsOnscreen];
+    NSNumber *alpha = window[(id)kCGWindowAlpha];
+    NSDictionary *boundsDict = window[(id)kCGWindowBounds];
+    if ((isOnscreen != nil && !isOnscreen.boolValue) || alpha.doubleValue <= 0.0 || boundsDict == nil) {
+        return false;
+    }
+    CGRect bounds = CGRectZero;
+    if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+        return false;
+    }
+    if (!isfinite(bounds.origin.x) || !isfinite(bounds.origin.y)
+        || bounds.size.width < 2.0 || bounds.size.height < 2.0) {
+        return false;
+    }
+    if (outBounds != NULL) *outBounds = bounds;
+    return true;
+}
+
+static CGImageRef SayItCaptureWindowImageInternal(
+    CGWindowID windowId,
+    const CGRect *globalCropRect,
+    uint32_t maxSide,
+    uint32_t timeoutMs,
+    CGRect *outCapturedGlobalRect,
+    NSString **message
+) {
+    CGRect visibleBounds = CGRectZero;
+    if (!SayItWindowVisibleBounds(windowId, &visibleBounds)) {
+        *message = @"目标窗口已关闭、最小化或不可见";
+        return NULL;
+    }
+
     if (@available(macOS 14.0, *)) {
+        const int64_t timeoutNs = (int64_t)MAX((uint32_t)500, timeoutMs) * (int64_t)NSEC_PER_MSEC;
         __block SCShareableContent *content = nil;
         __block NSError *contentError = nil;
         dispatch_semaphore_t contentReady = dispatch_semaphore_create(0);
@@ -1850,8 +2756,8 @@ static CGImageRef SayItCaptureWindowImage(CGWindowID windowId, uint32_t maxSide,
             contentError = valueError;
             dispatch_semaphore_signal(contentReady);
         }];
-        if (dispatch_semaphore_wait(contentReady, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
-            *message = @"等待 macOS 窗口截图权限超时";
+        if (dispatch_semaphore_wait(contentReady, dispatch_time(DISPATCH_TIME_NOW, timeoutNs)) != 0) {
+            *message = @"获取 macOS 可共享窗口列表超时";
             return NULL;
         }
         SCWindow *window = nil;
@@ -1865,17 +2771,38 @@ static CGImageRef SayItCaptureWindowImage(CGWindowID windowId, uint32_t maxSide,
             *message = contentError.localizedDescription ?: @"目标窗口不在 macOS 可共享内容中";
             return NULL;
         }
+
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
-        double scale = 2.0;
-        size_t sourceWidth = MAX((size_t)1, (size_t)llround(window.frame.size.width * scale));
-        size_t sourceHeight = MAX((size_t)1, (size_t)llround(window.frame.size.height * scale));
+        double scale = filter.pointPixelScale > 0.0f ? (double)filter.pointPixelScale : 2.0;
+        CGRect targetGlobalRect = window.frame;
+        SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
+        configuration.showsCursor = NO;
+        configuration.ignoreShadowsSingleWindow = YES;
+
+        if (globalCropRect != NULL) {
+            CGRect clamped = CGRectIntersection(*globalCropRect, window.frame);
+            if (CGRectIsNull(clamped) || clamped.size.width < 2.0 || clamped.size.height < 2.0) {
+                *message = @"局部截图区域超出目标窗口范围";
+                return NULL;
+            }
+            targetGlobalRect = clamped;
+            configuration.sourceRect = CGRectMake(
+                clamped.origin.x - window.frame.origin.x,
+                clamped.origin.y - window.frame.origin.y,
+                clamped.size.width,
+                clamped.size.height
+            );
+        }
+
+        size_t sourceWidth = MAX((size_t)1, (size_t)llround(targetGlobalRect.size.width * scale));
+        size_t sourceHeight = MAX((size_t)1, (size_t)llround(targetGlobalRect.size.height * scale));
         double outputScale = (maxSide > 0 && MAX(sourceWidth, sourceHeight) > maxSide)
             ? (double)maxSide / (double)MAX(sourceWidth, sourceHeight)
             : 1.0;
-        SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
         configuration.width = MAX((size_t)1, (size_t)llround(sourceWidth * outputScale));
         configuration.height = MAX((size_t)1, (size_t)llround(sourceHeight * outputScale));
-        configuration.showsCursor = NO;
+        if (outCapturedGlobalRect != NULL) *outCapturedGlobalRect = targetGlobalRect;
+
         __block CGImageRef captured = NULL;
         __block NSError *captureError = nil;
         dispatch_semaphore_t captureReady = dispatch_semaphore_create(0);
@@ -1884,29 +2811,84 @@ static CGImageRef SayItCaptureWindowImage(CGWindowID windowId, uint32_t maxSide,
             captureError = valueError;
             dispatch_semaphore_signal(captureReady);
         }];
-        if (dispatch_semaphore_wait(captureReady, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
+        if (dispatch_semaphore_wait(captureReady, dispatch_time(DISPATCH_TIME_NOW, timeoutNs)) != 0) {
             *message = @"等待 macOS 窗口截图超时";
             return NULL;
         }
         if (captured == NULL) *message = captureError.localizedDescription ?: @"macOS 未返回窗口截图";
         return captured;
     }
-    typedef CGImageRef (*LegacyWindowCapture)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
-    static LegacyWindowCapture legacyCapture = NULL;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        legacyCapture = (LegacyWindowCapture)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
-    });
-    if (legacyCapture == NULL) {
-        *message = @"当前 macOS 版本没有可用的窗口截图接口";
-        return NULL;
+    *message = @"当前 macOS 版本不支持 ScreenCaptureKit 单窗截图";
+    return NULL;
+}
+
+static bool SayItEncodeCGImagePNG(
+    CGImageRef image,
+    uint32_t maxSide,
+    SayItByteBuffer *output,
+    char **error
+) {
+    size_t sourceWidth = CGImageGetWidth(image);
+    size_t sourceHeight = CGImageGetHeight(image);
+    CGImageRef imageToEncode = image;
+    CGImageRef scaledImage = NULL;
+
+    if (maxSide > 0 && MAX(sourceWidth, sourceHeight) > maxSide) {
+        double scale = (double)maxSide / (double)MAX(sourceWidth, sourceHeight);
+        size_t targetWidth = MAX((size_t)1, (size_t)llround(sourceWidth * scale));
+        size_t targetHeight = MAX((size_t)1, (size_t)llround(sourceHeight * scale));
+        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+        CGContextRef context = CGBitmapContextCreate(
+            NULL, targetWidth, targetHeight, 8, targetWidth * 4, colorSpace,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+        );
+        CGColorSpaceRelease(colorSpace);
+        if (context == NULL) {
+            SayItSetError(error, @"创建 macOS 缩放截图失败");
+            return false;
+        }
+        CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+        CGContextDrawImage(context, CGRectMake(0, 0, targetWidth, targetHeight), image);
+        scaledImage = CGBitmapContextCreateImage(context);
+        CGContextRelease(context);
+        if (scaledImage == NULL) {
+            SayItSetError(error, @"生成 macOS 缩放截图失败");
+            return false;
+        }
+        imageToEncode = scaledImage;
     }
-    return legacyCapture(
-        CGRectNull,
-        kCGWindowListOptionIncludingWindow,
-        windowId,
-        kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution
+
+    NSMutableData *png = [NSMutableData data];
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)png,
+        CFSTR("public.png"),
+        1,
+        NULL
     );
+    bool encoded = false;
+    if (destination != NULL) {
+        CGImageDestinationAddImage(destination, imageToEncode, NULL);
+        encoded = CGImageDestinationFinalize(destination);
+        CFRelease(destination);
+    }
+    uint32_t outWidth = (uint32_t)CGImageGetWidth(imageToEncode);
+    uint32_t outHeight = (uint32_t)CGImageGetHeight(imageToEncode);
+    if (scaledImage != NULL) CGImageRelease(scaledImage);
+
+    if (!encoded || png.length == 0) {
+        SayItSetError(error, @"编码 macOS 窗口截图失败");
+        return false;
+    }
+    output->data = malloc(png.length);
+    if (output->data == NULL) {
+        SayItSetError(error, @"分配窗口截图内存失败");
+        return false;
+    }
+    memcpy(output->data, png.bytes, png.length);
+    output->length = png.length;
+    output->width = outWidth;
+    output->height = outHeight;
+    return true;
 }
 
 bool sayit_macos_capture_window_png(uint32_t windowId, uint32_t maxSide, SayItByteBuffer *output, char **error) {
@@ -1920,51 +2902,67 @@ bool sayit_macos_capture_window_png(uint32_t windowId, uint32_t maxSide, SayItBy
     }
     @autoreleasepool {
         NSString *captureError = nil;
-        CGImageRef image = SayItCaptureWindowImage((CGWindowID)windowId, maxSide, &captureError);
+        CGImageRef image = SayItCaptureWindowImageInternal(
+            (CGWindowID)windowId,
+            NULL,
+            maxSide,
+            2500,
+            NULL,
+            &captureError
+        );
         if (image == NULL) {
             SayItSetError(error, captureError ?: @"macOS 未返回目标窗口截图，请检查屏幕录制权限");
             return false;
         }
-        size_t sourceWidth = CGImageGetWidth(image);
-        size_t sourceHeight = CGImageGetHeight(image);
-        double scale = (maxSide > 0 && MAX(sourceWidth, sourceHeight) > maxSide)
-            ? (double)maxSide / (double)MAX(sourceWidth, sourceHeight)
-            : 1.0;
-        size_t targetWidth = MAX((size_t)1, (size_t)llround(sourceWidth * scale));
-        size_t targetHeight = MAX((size_t)1, (size_t)llround(sourceHeight * scale));
-        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
-        CGContextRef context = CGBitmapContextCreate(
-            NULL, targetWidth, targetHeight, 8, targetWidth * 4, colorSpace,
-            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
-        );
-        CGColorSpaceRelease(colorSpace);
-        if (context == NULL) {
-            CGImageRelease(image);
-            SayItSetError(error, @"创建 macOS 缩放截图失败");
-            return false;
-        }
-        CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-        CGContextDrawImage(context, CGRectMake(0, 0, targetWidth, targetHeight), image);
+        bool ok = SayItEncodeCGImagePNG(image, maxSide, output, error);
         CGImageRelease(image);
-        CGImageRef scaledImage = CGBitmapContextCreateImage(context);
-        CGContextRelease(context);
-        NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:scaledImage];
-        CGImageRelease(scaledImage);
-        NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        if (png == nil || png.length == 0) {
-            SayItSetError(error, @"编码 macOS 窗口截图失败");
+        return ok;
+    }
+}
+
+bool sayit_macos_capture_window_region_png(
+    uint32_t windowId,
+    double left,
+    double top,
+    double width,
+    double height,
+    SayItRect *capturedRect,
+    SayItByteBuffer *output,
+    char **error
+) {
+    if (output == NULL || windowId == 0 || width < 2.0 || height < 2.0) {
+        SayItSetError(error, @"局部窗口截图参数无效");
+        return false;
+    }
+    if (!SayItScreenCaptureAccess(false)) {
+        SayItSetError(error, @"局部 OCR 需要屏幕录制权限");
+        return false;
+    }
+    @autoreleasepool {
+        CGRect requestRect = CGRectMake(left, top, width, height);
+        CGRect actualRect = CGRectZero;
+        NSString *captureError = nil;
+        CGImageRef image = SayItCaptureWindowImageInternal(
+            (CGWindowID)windowId,
+            &requestRect,
+            0,
+            1200,
+            &actualRect,
+            &captureError
+        );
+        if (image == NULL) {
+            SayItSetError(error, captureError ?: @"macOS 未返回局部窗口截图");
             return false;
         }
-        output->data = malloc(png.length);
-        if (output->data == NULL) {
-            SayItSetError(error, @"分配窗口截图内存失败");
-            return false;
+        bool ok = SayItEncodeCGImagePNG(image, 0, output, error);
+        CGImageRelease(image);
+        if (ok && capturedRect != NULL) {
+            capturedRect->x = actualRect.origin.x;
+            capturedRect->y = actualRect.origin.y;
+            capturedRect->width = actualRect.size.width;
+            capturedRect->height = actualRect.size.height;
         }
-        memcpy(output->data, png.bytes, png.length);
-        output->length = png.length;
-        output->width = (uint32_t)bitmap.pixelsWide;
-        output->height = (uint32_t)bitmap.pixelsHigh;
-        return true;
+        return ok;
     }
 }
 

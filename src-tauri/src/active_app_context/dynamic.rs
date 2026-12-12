@@ -1,6 +1,6 @@
 //! 动态上下文：听写过程中跟着用户的操作补充上下文——切换窗口、窗口内容变化（滚动、打开图片）、
 //! 选中文字、鼠标停留或绕圈指着某处。这里是与平台无关的判定和排版，采集在 `dynamic_monitor.rs`。
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 use std::collections::{HashSet, VecDeque};
 
 use serde::Serialize;
@@ -331,9 +331,12 @@ pub(crate) fn phrase_around(line: &str, center: usize) -> Option<String> {
 
 /// 缩略图（灰度）里明显变了的像素占比超过这个值才算窗口内容变了：输入框里多几个字、
 /// 光标闪烁、听写胶囊的波形都不该算。
+#[cfg_attr(not(windows), allow(dead_code))]
 const CHANGED_FRACTION: f64 = 0.06;
+#[cfg_attr(not(windows), allow(dead_code))]
 const PIXEL_DELTA: u8 = 24;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn thumbnail_changed(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() || a.is_empty() {
         return true;

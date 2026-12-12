@@ -25,6 +25,37 @@ pub(crate) const BUILTIN_SENSITIVE_APPS: &[&str] = &[
     "credentialuibroker",
     "keychain access",
     "passwords",
+    "securityagent",
+    "localauthenticationuiagent",
+    "strongbox",
+    "macpass",
+    "nordpass",
+    "protonpass",
+    "proton pass",
+];
+
+/// 本地化系统敏感应用显示名（精确匹配，避免短词条误伤其他应用）。
+const BUILTIN_SENSITIVE_EXACT_NAMES: &[&str] = &["密码", "钥匙串访问"];
+
+/// macOS 敏感应用与系统密码授权进程的 Bundle ID 前缀/精确值（小写比较）。
+pub(crate) const BUILTIN_SENSITIVE_BUNDLE_IDS: &[&str] = &[
+    "com.apple.passwords",
+    "com.apple.keychainaccess",
+    "com.apple.securityagent",
+    "com.apple.localauthenticationuiagent",
+    "com.1password",
+    "com.agilebits.onepassword",
+    "com.bitwarden",
+    "org.keepassxc",
+    "in.sinew.enpass",
+    "com.lastpass",
+    "com.dashlane",
+    "com.roboform",
+    "com.strongboxsafe.strongbox",
+    "com.macpass",
+    "com.nordpass",
+    "ch.protonmail.pass",
+    "me.proton.pass",
 ];
 
 pub(crate) fn normalized_app_stem(raw: &str) -> String {
@@ -47,9 +78,10 @@ pub(crate) fn is_blocked_app_name(name: &str, blocked_apps: &[String]) -> bool {
     if stem.is_empty() {
         return false;
     }
-    if BUILTIN_SENSITIVE_APPS
-        .iter()
-        .any(|builtin| stem == *builtin || stem.contains(builtin))
+    if BUILTIN_SENSITIVE_EXACT_NAMES.contains(&stem.as_str())
+        || BUILTIN_SENSITIVE_APPS
+            .iter()
+            .any(|builtin| stem == *builtin || stem.contains(builtin))
     {
         return true;
     }
@@ -60,12 +92,43 @@ pub(crate) fn is_blocked_app_name(name: &str, blocked_apps: &[String]) -> bool {
     })
 }
 
+pub(crate) fn is_blocked_app_bundle_id(bundle_id: &str, blocked_apps: &[String]) -> bool {
+    let normalized = bundle_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    if BUILTIN_SENSITIVE_BUNDLE_IDS.iter().any(|builtin| {
+        normalized == *builtin
+            || normalized
+                .strip_prefix(builtin)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
+    }) {
+        return true;
+    }
+    blocked_apps.iter().any(|entry| {
+        let blocked = entry.trim().to_ascii_lowercase();
+        !blocked.is_empty() && normalized == blocked
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_blocked_app_identity(
     process_name: &str,
     app_name: &str,
     blocked_apps: &[String],
 ) -> bool {
-    is_blocked_app_name(process_name, blocked_apps) || is_blocked_app_name(app_name, blocked_apps)
+    is_blocked_app_identity_with_bundle(process_name, app_name, None, blocked_apps)
+}
+
+pub(crate) fn is_blocked_app_identity_with_bundle(
+    process_name: &str,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    blocked_apps: &[String],
+) -> bool {
+    is_blocked_app_name(process_name, blocked_apps)
+        || is_blocked_app_name(app_name, blocked_apps)
+        || bundle_id.is_some_and(|id| is_blocked_app_bundle_id(id, blocked_apps))
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -77,11 +140,7 @@ pub(crate) enum ActiveAppContextExtractionMethod {
 
 impl Default for ActiveAppContextExtractionMethod {
     fn default() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::Ocr
-        } else {
-            Self::NativeText
-        }
+        Self::NativeText
     }
 }
 
@@ -174,14 +233,14 @@ impl CaptureOptions {
         }
     }
 
-    /// 听写读软件上下文的固定做法：Windows 先读软件提供的文字（不够时另外截图识别补，见
-    /// `CapturedActiveAppContext::needs_ocr_supplement`）；macOS 截图识别。
+    /// 听写读软件上下文的固定做法：先读软件提供的原生文字，不足阈值时再按需截图识别补全
+    /// （见 `CapturedActiveAppContext::needs_ocr_supplement`）。
     pub(crate) fn for_context(ocr_provider: crate::providers::capabilities::OcrProvider) -> Self {
         Self::for_method(ActiveAppContextExtractionMethod::default(), ocr_provider)
     }
 
     /// 同样的设置改成截图识别，截止时间从现在重新算。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn as_ocr(&self, ocr_provider: crate::providers::capabilities::OcrProvider) -> Self {
         Self {
             deadline: Instant::now() + OCR_CAPTURE_TIMEOUT,
@@ -239,7 +298,8 @@ pub(crate) struct ContextBounds {
 }
 
 // OCR 数据结构上提到 `crate::ocr`（providers 与本模块共用）；这里保留原路径的再导出。
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
+#[allow(unused_imports)]
 pub(crate) use crate::ocr::NormalizedRegion;
 pub(crate) use crate::ocr::OcrTextBlock;
 
@@ -294,7 +354,7 @@ impl CapturedActiveAppContext {
 
     /// 软件提供的文字（选区、输入框、可见文字、文档文字）不足这么多字时要截图识别补上：自绘界面、
     /// 画布、远程桌面往往只给得出窗口标题或一个输入框。密码框、黑名单不补。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn needs_ocr_supplement(&self) -> bool {
         if matches!(self.status, CaptureStatus::Sensitive | CaptureStatus::Blocked) {
             return false;
@@ -311,14 +371,15 @@ impl CapturedActiveAppContext {
 
     /// 把截图识别到的窗口文字补进来，已经读到的选区、输入框照留，并去除与原生文字重复的 OCR 行。
     /// 识别失败或没识别到字时原样返回；原来一个字都没读到时，来源记为截图识别。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     pub(crate) fn with_ocr(mut self, ocr: &CapturedActiveAppContext) -> Self {
         if ocr.status != CaptureStatus::Captured || ocr.ocr_text.is_empty() {
             return self;
         }
         let had_text = self.status == CaptureStatus::Captured && !self.text_lines().is_empty()
             || self.selected_text.is_some()
-            || self.focused_text.is_some();
+            || self.focused_text.is_some()
+            || self.caret_context.is_some();
         let deduped = self.dedupe_ocr_lines(&ocr.ocr_text);
         if deduped.is_empty() {
             return self;
@@ -341,7 +402,7 @@ impl CapturedActiveAppContext {
 
     /// 去除 OCR 结果中与已读取原生文本（标题/选区/输入框/可见/文档）重复或被包含的行，
     /// 以及 OCR 自身重复的行，避免挤占提示词 3,000 字预算。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     fn dedupe_ocr_lines(&self, ocr_lines: &[String]) -> Vec<String> {
         let normalize_key = |value: &str| -> String {
             value
@@ -555,14 +616,7 @@ mod tests {
             }
         }
         let value: Wrapper = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            value.method,
-            if cfg!(target_os = "macos") {
-                ActiveAppContextExtractionMethod::Ocr
-            } else {
-                ActiveAppContextExtractionMethod::NativeText
-            }
-        );
+        assert_eq!(value.method, ActiveAppContextExtractionMethod::NativeText);
     }
 
     #[test]
@@ -747,8 +801,47 @@ mod tests {
         assert!(is_blocked_app_identity("1Password.exe", "1Password", &[]));
         assert!(is_blocked_app_identity("KeePassXC.Exe", "KeePassXC", &[]));
         assert!(is_blocked_app_identity("CredentialUIBroker.exe", "CredentialUIBroker", &[]));
+        assert!(is_blocked_app_identity("Passwords", "密码", &[]));
+        assert!(is_blocked_app_identity("Keychain Access", "钥匙串访问", &[]));
+        assert!(is_blocked_app_identity("SecurityAgent", "SecurityAgent", &[]));
+        assert!(is_blocked_app_identity_with_bundle(
+            "UnknownHelper",
+            "Helper",
+            Some("com.apple.Passwords"),
+            &[]
+        ));
+        assert!(is_blocked_app_identity_with_bundle(
+            "UnknownHelper",
+            "Helper",
+            Some("com.1password.1password"),
+            &[]
+        ));
+        assert!(is_blocked_app_identity_with_bundle(
+            "UnknownHelper",
+            "Helper",
+            Some("com.bitwarden.desktop"),
+            &[]
+        ));
+        assert!(is_blocked_app_identity_with_bundle(
+            "UnknownHelper",
+            "Helper",
+            Some("org.keepassxc.keepassxc"),
+            &[]
+        ));
+        assert!(!is_blocked_app_identity_with_bundle(
+            "Electron",
+            "Visual Studio Code",
+            Some("com.microsoft.VSCode"),
+            &[]
+        ));
         assert!(!is_blocked_app_identity("Code.exe", "Code", &[]));
         assert!(is_blocked_app_identity("SecretApp.exe", "SecretApp", &["secretapp".into()]));
+        assert!(is_blocked_app_identity_with_bundle(
+            "CustomApp",
+            "CustomApp",
+            Some("com.example.secret"),
+            &["com.example.secret".into()]
+        ));
         // 用户自定义短词条必须精确匹配，不误拦含该子串的其他软件。
         assert!(!is_blocked_app_identity("QQMusic.exe", "QQMusic", &["qq".into()]));
     }
@@ -777,5 +870,38 @@ mod tests {
         };
         let merged = native.with_ocr(&ocr);
         assert_eq!(merged.ocr_text, vec!["右侧属性检查器：新增图表渲染节点".to_string()]);
+    }
+
+    #[test]
+    fn native_accessibility_context_survives_when_ocr_fails_without_screen_recording() {
+        let native = CapturedActiveAppContext {
+            status: CaptureStatus::Captured,
+            source: Some(ContextSource::Accessibility),
+            app_name: "Safari".into(),
+            window_title: Some("文档".into()),
+            caret_context: Some("正在编辑的一段话".into()),
+            visible_text: vec!["页面可见段落".into()],
+            ..Default::default()
+        };
+        assert!(native.needs_ocr_supplement());
+        let failed_ocr = CapturedActiveAppContext {
+            status: CaptureStatus::Failed,
+            capture_method: ActiveAppContextExtractionMethod::Ocr,
+            diagnostics: vec!["macOS 窗口 OCR 需要屏幕录制权限。".into()],
+            ..Default::default()
+        };
+        let merged = native.with_ocr(&failed_ocr);
+        assert_eq!(merged.status, CaptureStatus::Captured);
+        assert_eq!(merged.source, Some(ContextSource::Accessibility));
+        assert_eq!(merged.caret_context.as_deref(), Some("正在编辑的一段话"));
+        assert_eq!(merged.visible_text, vec!["页面可见段落".to_string()]);
+        assert!(merged.ocr_text.is_empty());
+
+        // 原生可见文本达到阈值后，不再触发 OCR 补全。
+        let rich_native = CapturedActiveAppContext {
+            visible_text: vec!["字".repeat(NATIVE_ENOUGH_CHARS)],
+            ..merged
+        };
+        assert!(!rich_native.needs_ocr_supplement());
     }
 }

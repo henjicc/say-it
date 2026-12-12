@@ -13,6 +13,8 @@ pub(crate) struct MacWindowInfo {
     pub(crate) process_id: u32,
     pub(crate) process_name: String,
     pub(crate) app_name: String,
+    #[serde(default)]
+    pub(crate) bundle_id: Option<String>,
     pub(crate) window_title: Option<String>,
 }
 
@@ -27,6 +29,37 @@ pub(crate) struct MacWindowCapture {
     pub(crate) png: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
+}
+
+pub(crate) struct MacWindowRegionCapture {
+    pub(crate) png: Vec<u8>,
+    pub(crate) rect: MacAccessibilityBounds,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MacInputState {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) left_down: bool,
+    pub(crate) shift_down: bool,
+    pub(crate) double_click_ms: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MacPointerElement {
+    #[serde(default)]
+    pub(crate) secure: bool,
+    #[serde(default)]
+    pub(crate) source: String,
+    #[serde(default)]
+    pub(crate) line: Option<String>,
+    #[serde(default)]
+    pub(crate) offset: Option<usize>,
+    #[serde(default)]
+    pub(crate) text: Option<String>,
+    #[serde(default)]
+    pub(crate) rect: Option<MacAccessibilityBounds>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -53,6 +86,8 @@ pub(crate) struct MacAccessibilityContext {
     pub(crate) focused_text: Option<String>,
     #[serde(default)]
     pub(crate) caret_context: Option<String>,
+    #[serde(default)]
+    pub(crate) visible_text: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -115,6 +150,23 @@ struct NativeByteBuffer {
     height: u32,
 }
 
+#[repr(C)]
+struct NativeInputState {
+    x: f64,
+    y: f64,
+    left_down: bool,
+    shift_down: bool,
+    double_click_ms: f64,
+}
+
+#[repr(C)]
+struct NativeRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MacContextOcrPermissions {
     pub(crate) accessibility: bool,
@@ -173,6 +225,8 @@ unsafe extern "C" {
         error: *mut *mut c_char,
     ) -> bool;
     fn sayit_macos_frontmost_window_json(error: *mut *mut c_char) -> *mut c_char;
+    fn sayit_macos_input_state(output: *mut NativeInputState) -> bool;
+    fn sayit_macos_window_at_point_json(x: f64, y: f64, error: *mut *mut c_char) -> *mut c_char;
     fn sayit_macos_activate_application(process_id: u32, error: *mut *mut c_char) -> bool;
     fn sayit_macos_window_json(
         window_id: u32,
@@ -197,11 +251,28 @@ unsafe extern "C" {
     fn sayit_macos_accessibility_context_json(
         process_id: u32,
         max_chars: u32,
+        include_visible_text: bool,
+        error: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn sayit_macos_pointer_element_json(
+        x: f64,
+        y: f64,
+        process_id: u32,
         error: *mut *mut c_char,
     ) -> *mut c_char;
     fn sayit_macos_capture_window_png(
         window_id: u32,
         max_side: u32,
+        output: *mut NativeByteBuffer,
+        error: *mut *mut c_char,
+    ) -> bool;
+    fn sayit_macos_capture_window_region_png(
+        window_id: u32,
+        left: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+        captured_rect: *mut NativeRect,
         output: *mut NativeByteBuffer,
         error: *mut *mut c_char,
     ) -> bool;
@@ -396,6 +467,34 @@ pub(crate) fn frontmost_window() -> Result<MacWindowInfo, String> {
     serde_json::from_str(&json).map_err(|error| format!("解析 macOS 前台窗口失败：{error}"))
 }
 
+pub(crate) fn input_state() -> Option<MacInputState> {
+    let mut raw = NativeInputState {
+        x: 0.0,
+        y: 0.0,
+        left_down: false,
+        shift_down: false,
+        double_click_ms: 500.0,
+    };
+    if unsafe { sayit_macos_input_state(&mut raw) } {
+        Some(MacInputState {
+            x: raw.x,
+            y: raw.y,
+            left_down: raw.left_down,
+            shift_down: raw.shift_down,
+            double_click_ms: raw.double_click_ms,
+        })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn window_at_point(x: f64, y: f64) -> Result<MacWindowInfo, String> {
+    let mut error = ptr::null_mut();
+    let value = unsafe { sayit_macos_window_at_point_json(x, y, &mut error) };
+    let json = unsafe { native_result(value, error)? };
+    serde_json::from_str(&json).map_err(|error| format!("解析 macOS 光标下窗口失败：{error}"))
+}
+
 pub(crate) fn activate_application(process_id: u32) -> Result<(), String> {
     let mut error = ptr::null_mut();
     if unsafe { sayit_macos_activate_application(process_id, &mut error) } {
@@ -491,17 +590,30 @@ pub(crate) fn copy_selection_text(process_id: u32) -> Result<String, String> {
 pub(crate) fn accessibility_context(
     process_id: u32,
     max_chars: usize,
+    include_visible_text: bool,
 ) -> Result<MacAccessibilityContext, String> {
     let mut error = ptr::null_mut();
     let value = unsafe {
         sayit_macos_accessibility_context_json(
             process_id,
             max_chars.min(u32::MAX as usize) as u32,
+            include_visible_text,
             &mut error,
         )
     };
     let json = unsafe { native_result(value, error)? };
     parse_accessibility_context(&json)
+}
+
+pub(crate) fn pointer_element(
+    x: f64,
+    y: f64,
+    process_id: u32,
+) -> Result<MacPointerElement, String> {
+    let mut error = ptr::null_mut();
+    let value = unsafe { sayit_macos_pointer_element_json(x, y, process_id, &mut error) };
+    let json = unsafe { native_result(value, error)? };
+    serde_json::from_str(&json).map_err(|error| format!("解析 macOS 鼠标指向元素失败：{error}"))
 }
 
 fn parse_accessibility_context(json: &str) -> Result<MacAccessibilityContext, String> {
@@ -697,6 +809,59 @@ pub(crate) fn capture_window(window_id: u32, max_side: u32) -> Result<MacWindowC
         png,
         width: output.width,
         height: output.height,
+    })
+}
+
+pub(crate) fn capture_window_region(
+    window_id: u32,
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+) -> Result<MacWindowRegionCapture, String> {
+    let mut output = NativeByteBuffer {
+        data: ptr::null_mut(),
+        length: 0,
+        width: 0,
+        height: 0,
+    };
+    let mut captured_rect = NativeRect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
+    let mut error = ptr::null_mut();
+    let success = unsafe {
+        sayit_macos_capture_window_region_png(
+            window_id,
+            left,
+            top,
+            width,
+            height,
+            &mut captured_rect,
+            &mut output,
+            &mut error,
+        )
+    };
+    if !success || output.data.is_null() || output.length == 0 {
+        if !output.data.is_null() {
+            unsafe { sayit_macos_free_bytes(output.data) };
+        }
+        return Err(unsafe {
+            take_string(error).unwrap_or_else(|| "macOS 局部窗口截图失败".into())
+        });
+    }
+    let png = unsafe { std::slice::from_raw_parts(output.data, output.length).to_vec() };
+    unsafe { sayit_macos_free_bytes(output.data) };
+    Ok(MacWindowRegionCapture {
+        png,
+        rect: MacAccessibilityBounds {
+            x: captured_rect.x,
+            y: captured_rect.y,
+            width: captured_rect.width,
+            height: captured_rect.height,
+        },
     })
 }
 
@@ -932,13 +1097,17 @@ mod tests {
     #[test]
     fn accessibility_context_accepts_partial_native_payload() {
         let context = parse_accessibility_context(
-            r#"{"selectedText":"选区","caretContext":"光标附近","selectionBounds":{"x":12.5,"y":20,"width":80,"height":24},"selectionEditable":true}"#,
+            r#"{"selectedText":"选区","caretContext":"光标附近","visibleText":["可见行一","可见行二"],"selectionBounds":{"x":12.5,"y":20,"width":80,"height":24},"selectionEditable":true}"#,
         )
         .unwrap();
         assert_eq!(context.selected_text.as_deref(), Some("选区"));
         assert!(!context.secure);
         assert_eq!(context.focused_text, None);
         assert_eq!(context.caret_context.as_deref(), Some("光标附近"));
+        assert_eq!(
+            context.visible_text,
+            vec!["可见行一".to_string(), "可见行二".to_string()]
+        );
         assert_eq!(context.selection_editable, Some(true));
         assert_eq!(
             context.selection_bounds.as_ref().map(|value| value.x),
@@ -948,6 +1117,7 @@ mod tests {
         let secure = parse_accessibility_context(r#"{"secure":true}"#).unwrap();
         assert!(secure.secure);
         assert_eq!(secure.selected_text, None);
+        assert!(secure.visible_text.is_empty());
     }
 
     #[test]
