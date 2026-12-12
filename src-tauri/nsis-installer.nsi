@@ -6,7 +6,9 @@
 ; - 只有旧版是 WiX（MSI）安装的才在安装段开头卸载它，卸载失败时提示并中止安装；
 ; - 安装时把本版本装下的文件记进 installed-files.txt，下次覆盖升级前先按它删掉旧版本的文件，
 ;   新版本去掉的文件不会留在安装目录里；
-; - 先确认应用已退出，再执行会删除运行库的 PREINSTALL 钩子。
+; - 先确认应用已退出，再执行会删除运行库的 PREINSTALL 钩子；
+; - 默认安装目录名与目录选择器自动追加的子目录名固定为英文 `say-it`，避免路径带中文，
+;   开始菜单/桌面快捷方式/卸载列表仍使用 `${PRODUCTNAME}`，已装旧版本覆盖升级时沿用原目录。
 ; 升级 @tauri-apps/cli 时要拿新版本的模板重做这几处修改，否则会用旧模板打包。
 ; 其余钩子在 nsis-hooks.nsh。
 
@@ -82,6 +84,8 @@ ${StrLoc}
 !define UNINSTALLERSIGNCOMMAND "{{uninstaller_sign_cmd}}"
 !define ESTIMATEDSIZE "{{estimated_size}}"
 !define STARTMENUFOLDER "{{start_menu_folder}}"
+; 默认安装目录名（纯英文），快捷方式与卸载信息仍使用中文 PRODUCTNAME。
+!define INSTALLDIRNAME "say-it"
 ; 本版本装下的文件清单，相对安装目录，一行一个。
 !define INSTALLEDFILES "installed-files.txt"
 
@@ -98,7 +102,7 @@ OutFile "${OUTFILE}"
 ; We don't actually use this value as default install path,
 ; it's just for nsis to append the product name folder in the directory selector
 ; https://nsis.sourceforge.io/Reference/InstallDir
-!define PLACEHOLDER_INSTALL_DIR "placeholder\${PRODUCTNAME}"
+!define PLACEHOLDER_INSTALL_DIR "placeholder\${INSTALLDIRNAME}"
 InstallDir "${PLACEHOLDER_INSTALL_DIR}"
 
 VIProductVersion "${VERSIONWITHBUILD}"
@@ -127,7 +131,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 !if "${INSTALLMODE}" == "both"
   !define MULTIUSER_MUI
-  !define MULTIUSER_INSTALLMODE_INSTDIR "${PRODUCTNAME}"
+  !define MULTIUSER_INSTALLMODE_INSTDIR "${INSTALLDIRNAME}"
   !define MULTIUSER_INSTALLMODE_COMMANDLINE
   !if "${ARCH}" == "x64"
     !define MULTIUSER_USE_PROGRAMFILES64
@@ -433,17 +437,17 @@ Function .onInit
     !if "${INSTALLMODE}" == "perMachine"
       ${If} ${RunningX64}
         !if "${ARCH}" == "x64"
-          StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
+          StrCpy $INSTDIR "$PROGRAMFILES64\${INSTALLDIRNAME}"
         !else if "${ARCH}" == "arm64"
-          StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
+          StrCpy $INSTDIR "$PROGRAMFILES64\${INSTALLDIRNAME}"
         !else
-          StrCpy $INSTDIR "$PROGRAMFILES\${PRODUCTNAME}"
+          StrCpy $INSTDIR "$PROGRAMFILES\${INSTALLDIRNAME}"
         !endif
       ${Else}
-        StrCpy $INSTDIR "$PROGRAMFILES\${PRODUCTNAME}"
+        StrCpy $INSTDIR "$PROGRAMFILES\${INSTALLDIRNAME}"
       ${EndIf}
     !else if "${INSTALLMODE}" == "currentUser"
-      StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"
+      StrCpy $INSTDIR "$LOCALAPPDATA\${INSTALLDIRNAME}"
     !endif
 
     Call RestorePreviousInstallLocation

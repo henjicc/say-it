@@ -6,10 +6,6 @@
 ; 打包目标）只会加载本文件，那一份里的 .sayit 图标注册与 UPDATEFILEASSOC 从未执行过。
 ; 新增钩子请直接加进下面对应的宏，不要另建文件。
 
-; 产品名 PRODUCTNAME（中文）用于开始菜单/桌面快捷方式/卸载信息等展示文本。
-; 若用户在安装向导中直接采用了默认路径（由 PRODUCTNAME 拼出，含中文），
-; 这里把安装目录名替换成固定英文目录 say-it，避免路径出现中文字符；
-; 若用户手动改过安装路径，则尊重用户选择、不做替换。
 !macro NSIS_HOOK_PREINSTALL
   Delete "$INSTDIR\onnxruntime.dll"
   Delete "$INSTDIR\onnxruntime_providers_shared.dll"
@@ -17,13 +13,6 @@
   Delete "$INSTDIR\sherpa-onnx-cxx-api.dll"
   Delete "$INSTDIR\transcribe.dll"
   Delete "$INSTDIR\ggml*.dll"
-  !if "${INSTALLMODE}" == "currentUser"
-    ${If} $INSTDIR == "$LOCALAPPDATA\${PRODUCTNAME}"
-    ${OrIf} $INSTDIR == "$LOCALAPPDATA\${MAINBINARYNAME}"
-      StrCpy $INSTDIR "$LOCALAPPDATA\say-it"
-      SetOutPath $INSTDIR
-    ${EndIf}
-  !endif
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
