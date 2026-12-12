@@ -262,7 +262,7 @@ describe("OnboardingWizard", () => {
     expect(await screen.findByText("macOS 系统权限")).toBeTruthy();
     expect(screen.getByText("辅助功能")).toBeTruthy();
     expect(screen.getByText("输入监控")).toBeTruthy();
-    expect(await screen.findByText("允许后要重启说吧！才生效")).toBeTruthy();
+    expect(await screen.findByText("允许后要重启说吧!才生效")).toBeTruthy();
     const openBtns = screen.getAllByRole("button", { name: "打开系统设置" });
     fireEvent.click(openBtns[1]);
     expect(invoke).toHaveBeenCalledWith("open_privacy_settings", { kind: "screen-recording" });

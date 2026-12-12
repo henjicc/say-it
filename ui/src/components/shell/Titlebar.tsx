@@ -98,7 +98,7 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
       {!isMacOS && (
         <div data-tauri-drag-region className="flex min-w-[104px] items-center gap-2 pr-2">
           <AppMark />
-          <span data-tauri-drag-region className="hidden text-[13px] font-semibold tracking-tight text-[var(--color-fg)] sm:inline">说吧！</span>
+          <span data-tauri-drag-region className="hidden text-[13px] font-semibold tracking-tight text-[var(--color-fg)] sm:inline">说吧!</span>
         </div>
       )}
 

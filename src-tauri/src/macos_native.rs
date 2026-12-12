@@ -642,9 +642,9 @@ pub(crate) fn prepare_context_ocr_permissions(request: bool) -> Result<(), Strin
         missing.push("屏幕录制");
     }
     let action = if request {
-        "系统已尝试打开授权入口；请在系统设置 → 隐私与安全性中允许当前运行的说吧！进程"
+        "系统已尝试打开授权入口；请在系统设置 → 隐私与安全性中允许当前运行的说吧!进程"
     } else {
-        "请在系统设置 → 隐私与安全性中允许当前运行的说吧！进程"
+        "请在系统设置 → 隐私与安全性中允许当前运行的说吧!进程"
     };
     Err(format!(
         "macOS 窗口 OCR 需要{}权限。{}；授权后请完全退出并重新启动应用。开发态通常显示为 say-it 或终端启动的开发进程。",
@@ -657,7 +657,7 @@ pub(crate) fn prepare_accessibility_permission(request: bool) -> Result<(), Stri
     if unsafe { sayit_macos_accessibility_permission(request) } {
         Ok(())
     } else {
-        Err("macOS 文本提取需要辅助功能权限；请在系统设置 → 隐私与安全性 → 辅助功能中允许当前运行的说吧！进程，授权后完全退出并重新启动应用。".into())
+        Err("macOS 文本提取需要辅助功能权限；请在系统设置 → 隐私与安全性 → 辅助功能中允许当前运行的说吧!进程，授权后完全退出并重新启动应用。".into())
     }
 }
 
@@ -678,7 +678,7 @@ pub(crate) fn ensure_microphone_access() -> Result<(), String> {
     if unsafe { sayit_macos_microphone_access() } {
         Ok(())
     } else {
-        Err("没有麦克风权限：请在「系统设置 → 隐私与安全性 → 麦克风」里允许说吧！，然后重试".into())
+        Err("没有麦克风权限：请在「系统设置 → 隐私与安全性 → 麦克风」里允许说吧!，然后重试".into())
     }
 }
 

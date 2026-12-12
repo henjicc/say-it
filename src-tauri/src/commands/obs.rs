@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 const OBS_BROWSER_SOURCE_KIND: &str = "browser_source";
-const OBS_SOURCE_BASE_NAME: &str = "说吧！实时字幕";
+const OBS_SOURCE_BASE_NAME: &str = "说吧!实时字幕";
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -342,7 +342,7 @@ pub(crate) async fn uninstall_obs_overlay(
     let input_uuid = settings
         .input_uuid
         .as_deref()
-        .ok_or_else(|| "没有可卸载的说吧！OBS 字幕源。".to_string())
+        .ok_or_else(|| "没有可卸载的说吧! OBS 字幕源。".to_string())
         .and_then(|value| {
             Uuid::parse_str(value).map_err(|_| "已保存的 OBS 字幕源记录无效。".to_string())
         })?;

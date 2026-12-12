@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
@@ -63,7 +63,8 @@ if (
   replacesLocalRelease(args) &&
   !args.includes("--no-bundle")
 ) {
-  const localAppPath = resolve("src-tauri/target/release/bundle/macos/说吧！.app");
+  const { productName } = JSON.parse(readFileSync(resolve("src-tauri/tauri.conf.json"), "utf8"));
+  const localAppPath = resolve(`src-tauri/target/release/bundle/macos/${productName}.app`);
   if (!env.CI && existsSync(localAppPath)) {
     signLocalAppBundle(localAppPath);
   }

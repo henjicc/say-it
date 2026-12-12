@@ -115,7 +115,7 @@ fn tool_definitions() -> Value {
         "tools": [
             {
                 "name": "get_recent_dictations",
-                "description": "只读查询「说吧！」近期成功的语音听写记录与用户修改对比，用于分析高频专有名词、常用软件场景、口语表达习惯与常见纠错模式。",
+                "description": "只读查询「说吧!」近期成功的语音听写记录与用户修改对比，用于分析高频专有名词、常用软件场景、口语表达习惯与常见纠错模式。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -144,7 +144,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "get_persona_settings",
-                "description": "读取当前「说吧！」里已保存的常用词（热词表）、个人背景（全局上下文）以及自动替换规则。",
+                "description": "读取当前「说吧!」里已保存的常用词（热词表）、个人背景（全局上下文）以及自动替换规则。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -152,7 +152,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "propose_persona_update",
-                "description": "向「说吧！」提交一份个性设定更新建议（新增常用词、改写后的个人背景、建议的自动替换规则）。不会直接覆盖用户配置，而是在主程序「个性设定」弹窗中展示供用户一键确认应用。",
+                "description": "向「说吧!」提交一份个性设定更新建议（新增常用词、改写后的个人背景、建议的自动替换规则）。不会直接覆盖用户配置，而是在主程序「个性设定」弹窗中展示供用户一键确认应用。",
                 "inputSchema": {
                     "type": "object",
                     "required": ["summary"],
@@ -449,7 +449,7 @@ fn run_propose_persona_update(data_dir: &Path, args: &Value) -> Result<Value, St
         "addedHotwords": proposal.add_hotwords.len(),
         "hasContextTemplate": proposal.context_template.is_some(),
         "addedReplaceRules": proposal.add_replace_rules.len(),
-        "message": "已保存个性设定建议，用户在「说吧！」打开「个性设定」即可预览并一键应用。",
+        "message": "已保存个性设定建议，用户在「说吧!」打开「个性设定」即可预览并一键应用。",
     }))
 }
 
@@ -477,7 +477,7 @@ fn handle_request(data_dir: &Path, req: &Value) -> Option<Value> {
                     "isError": true,
                     "content": [{
                         "type": "text",
-                        "text": "外部 AI 连接（MCP）尚未在「说吧！」设置中开启，请先在设置中启用后再试。"
+                        "text": "外部 AI 连接（MCP）尚未在「说吧!」设置中开启，请先在设置中启用后再试。"
                     }]
                 }))
             } else {

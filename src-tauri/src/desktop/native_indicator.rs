@@ -21,7 +21,7 @@ static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 pub(crate) struct IndicatorWindow;
 impl OverlaySpec for IndicatorWindow {
     const NAME: &'static str = "sayit-native-indicator";
-    const TITLE: &'static str = "说吧！语音输入";
+    const TITLE: &'static str = "说吧!语音输入";
     const PLACEMENT: Placement = Placement::FollowFocus;
     const CLICK_THROUGH: bool = true;
     type Command = Command;

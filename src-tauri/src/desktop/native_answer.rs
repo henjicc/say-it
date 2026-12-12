@@ -38,7 +38,7 @@ static HOTKEY_VOICE: AtomicBool = AtomicBool::new(false);
 pub(crate) struct AnswerWindow;
 impl OverlaySpec for AnswerWindow {
     const NAME: &'static str = "sayit-native-answer";
-    const TITLE: &'static str = "说吧！智能助手";
+    const TITLE: &'static str = "说吧!智能助手";
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     const FOCUSABLE: bool = true;
@@ -64,7 +64,7 @@ impl OverlaySpec for AnswerWindow {
 pub(crate) struct AssistantDockWindow;
 impl OverlaySpec for AssistantDockWindow {
     const NAME: &'static str = "sayit-native-assistant-dock";
-    const TITLE: &'static str = "说吧！智能助手气泡";
+    const TITLE: &'static str = "说吧!智能助手气泡";
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     const FOCUSABLE: bool = false;

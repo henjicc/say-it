@@ -79,7 +79,7 @@ export function PermissionStep({
       ready: screenRecordingCheck?.status === "ready",
       required: false,
       pending: screenRecordingCheck && screenRecordingCheck.status !== "ready"
-        ? "允许后要重启说吧！才生效"
+        ? "允许后要重启说吧!才生效"
         : "",
       error: permissions.errors.screenRecording,
       actionLabel: "打开系统设置",
@@ -228,7 +228,7 @@ export function PermissionStep({
                   dataRoot?.restartRequired ? "text-[var(--color-warn)]" : "text-[var(--color-fg-subtle)]",
                 )}
               >
-                {dataRoot?.restartRequired ? "新目录将在重启说吧！后生效" : "存放模型权重与听写记录"}
+                {dataRoot?.restartRequired ? "新目录将在重启说吧!后生效" : "存放模型权重与听写记录"}
               </span>
             </div>
           </div>

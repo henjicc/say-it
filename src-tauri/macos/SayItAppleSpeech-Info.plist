@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleDisplayName</key>
-  <string>说吧！</string>
+  <string>说吧!</string>
   <key>CFBundleExecutable</key>
   <string>sayit-apple-speech</string>
   <key>CFBundleIdentifier</key>
   <string>com.henjicc.sayit</string>
   <key>CFBundleName</key>
-  <string>说吧！</string>
+  <string>说吧!</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

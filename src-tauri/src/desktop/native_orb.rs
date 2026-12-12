@@ -23,7 +23,7 @@ static MIRRORS: OrbMirrors = OrbMirrors::new();
 pub(crate) struct OrbWindow;
 impl OverlaySpec for OrbWindow {
     const NAME: &'static str = "sayit-native-orb";
-    const TITLE: &'static str = "说吧！语音输入悬浮球";
+    const TITLE: &'static str = "说吧!语音输入悬浮球";
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     type Command = Command;

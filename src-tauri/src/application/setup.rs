@@ -158,7 +158,7 @@ fn screen_recording_check(_state: &RuntimeState) -> Option<SetupCheckResult> {
             "screenRecording",
             "blocked",
             "屏幕录制权限",
-            "截图读取软件上下文需要屏幕录制权限，允许后要重启说吧！才生效",
+            "截图读取软件上下文需要屏幕录制权限，允许后要重启说吧!才生效",
             Some("privacy:screen-recording"),
         )
     })

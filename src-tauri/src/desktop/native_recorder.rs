@@ -16,7 +16,7 @@ static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 pub(crate) struct RecorderWindow;
 impl OverlaySpec for RecorderWindow {
     const NAME: &'static str = "sayit-native-recorder";
-    const TITLE: &'static str = "说吧！会议录制";
+    const TITLE: &'static str = "说吧!会议录制";
     const PLACEMENT: Placement = Placement::Screen;
     const CLICK_THROUGH: bool = false;
     type Command = Command;

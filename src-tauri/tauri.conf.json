@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "说吧！",
+  "productName": "说吧!",
   "mainBinaryName": "SayIt",
   "version": "2.0.0",
   "identifier": "com.henjicc.sayit",
@@ -28,8 +28,8 @@
     "fileAssociations": [
       {
         "ext": ["sayit"],
-        "name": "说吧！扩展包",
-        "description": "说吧！供应商插件或本地模型包",
+        "name": "说吧! 扩展包",
+        "description": "说吧! 供应商插件或本地模型包",
         "mimeType": "application/x-sayit-package"
       }
     ],

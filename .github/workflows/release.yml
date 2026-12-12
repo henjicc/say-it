@@ -115,15 +115,18 @@ jobs:
       - name: install native and frontend dependencies
         run: |
           brew install opus
+          python3 -m venv "$RUNNER_TEMP/dmgbuild-venv"
+          "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install dmgbuild==1.6.5 ds-store==1.3.1 mac-alias==2.2.2
+          echo "DMGBUILD_BIN=$RUNNER_TEMP/dmgbuild-venv/bin/dmgbuild" >> "$GITHUB_ENV"
           npm ci
 
       - name: validate Apple system speech toolchain
         run: node scripts/build-macos-speech.mjs --require-sdk-26
 
       # macOS 仅支持 Apple Silicon（arm64），发布包统一使用免费 ad-hoc 签名（由 scripts/run-tauri.mjs 设置 APPLE_SIGNING_IDENTITY="-"），
-      # 不接入 Apple Developer 证书与公证流程。
-      - name: build macOS disk image
-        run: npm run tauri:build -- --bundles app dmg
+      # 不接入 Apple Developer 证书与公证流程；DMG 改由 dmgbuild 纯代码生成 .DS_Store，避免无头 CI 跳过 Finder AppleScript。
+      - name: build macOS app bundle
+        run: npm run tauri:build -- --bundles app
 
       - name: validate macOS bundle
         env:
@@ -146,18 +149,14 @@ jobs:
           plutil -extract NSScreenCaptureUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
           plutil -extract CFBundleDocumentTypes json -o - "$app_path/Contents/Info.plist" | grep -q 'sayit'
 
-      - name: normalize and validate macOS disk image
+      - name: build and validate macOS disk image
         env:
           EXPECTED_ARCH: arm64
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
-          bundle_dir="src-tauri/target/release/bundle/dmg"
-          shopt -s nullglob
-          images=("$bundle_dir"/*.dmg)
-          test "${#images[@]}" -eq 1
-          final_dmg="$bundle_dir/SayIt_${version}_arm64.dmg"
-          mv "${images[0]}" "$final_dmg"
+          final_dmg="src-tauri/target/release/bundle/dmg/SayIt_${version}_arm64.dmg"
+          npm run macos-dmg:build
           node scripts/validate-macos-bundle.mjs "$final_dmg"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -207,12 +206,12 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${upload_assets[@]}" --clobber
             gh release edit "$RELEASE_TAG" \
-              --title "说吧！ v$version" \
+              --title "说吧! v$version" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               "${release_flags[@]}"
           else
             gh release create "$RELEASE_TAG" "${upload_assets[@]}" \
-              --title "说吧！ v$version" \
+              --title "说吧! v$version" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
               "${release_flags[@]}"
           fi

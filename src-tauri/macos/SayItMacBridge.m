@@ -2897,7 +2897,7 @@ bool sayit_macos_capture_window_png(uint32_t windowId, uint32_t maxSide, SayItBy
         return false;
     }
     if (!SayItScreenCaptureAccess(false)) {
-        SayItSetError(error, @"窗口 OCR 需要屏幕录制权限，请在系统设置 → 隐私与安全性 → 屏幕录制中允许当前运行的说吧！进程；授权后请完全退出并重新启动应用");
+        SayItSetError(error, @"窗口 OCR 需要屏幕录制权限，请在系统设置 → 隐私与安全性 → 屏幕录制中允许当前运行的说吧!进程；授权后请完全退出并重新启动应用");
         return false;
     }
     @autoreleasepool {
@@ -3419,7 +3419,7 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
             IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
             if (access != kIOHIDAccessTypeGranted
                 && !IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)) {
-                self.startupError = @"快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权，随后重启说吧！";
+                self.startupError = @"快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权，随后重启说吧!";
                 dispatch_semaphore_signal(self.ready);
                 return;
             }
@@ -3590,7 +3590,7 @@ void *sayit_macos_keyboard_tap_start(
         return NULL;
     }
     if (!AXIsProcessTrusted()) {
-        SayItSetError(error, @"监听 Caps Lock、Fn 或 Esc 需要辅助功能权限；授权后请重启说吧！");
+        SayItSetError(error, @"监听 Caps Lock、Fn 或 Esc 需要辅助功能权限；授权后请重启说吧!");
         return NULL;
     }
     SayItKeyboardTap *owner = [[SayItKeyboardTap alloc] init];
@@ -3702,7 +3702,7 @@ static CGEventRef SayItMouseMonitorEventCallback(
             (__bridge void *)self
         );
         if (self.tap == NULL) {
-            self.startupError = @"监听全局鼠标移动需要“输入监控”或“辅助功能”权限；授权后请重启说吧！";
+            self.startupError = @"监听全局鼠标移动需要“输入监控”或“辅助功能”权限；授权后请重启说吧!";
             dispatch_semaphore_signal(self.ready);
             return;
         }
@@ -3739,7 +3739,7 @@ void *sayit_macos_mouse_monitor_start(
         return NULL;
     }
     if (!AXIsProcessTrusted()) {
-        SayItSetError(error, @"鼠标手势需要辅助功能权限；授权后请重启说吧！");
+        SayItSetError(error, @"鼠标手势需要辅助功能权限；授权后请重启说吧!");
         return NULL;
     }
     SayItMouseMonitor *owner = [[SayItMouseMonitor alloc] init];
@@ -3863,7 +3863,7 @@ API_AVAILABLE(macos(13.0))
 void *sayit_macos_system_audio_start(SayItAudioCallback callback, SayItAudioErrorCallback errorCallback, void *context, char **error) {
     if (@available(macOS 13.0, *)) {
         if (!SayItScreenCaptureAccess(true)) {
-            SayItSetError(error, @"系统音频采集需要屏幕录制权限，请在系统设置 → 隐私与安全性 → 屏幕录制中允许当前运行的说吧！进程；授权后请完全退出并重新启动应用");
+            SayItSetError(error, @"系统音频采集需要屏幕录制权限，请在系统设置 → 隐私与安全性 → 屏幕录制中允许当前运行的说吧!进程；授权后请完全退出并重新启动应用");
             return NULL;
         }
         __block SCShareableContent *content = nil;

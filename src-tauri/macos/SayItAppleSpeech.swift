@@ -75,7 +75,7 @@ private enum SpeechHelperError: LocalizedError {
         case .systemAssetsUnavailable(let locale):
             return "Apple 系统语音资源 \(locale) 尚未就绪"
         case .authorizationDenied:
-            return "语音识别权限已被拒绝，请在系统设置的“隐私与安全性”中允许“说吧！”使用语音识别"
+            return "语音识别权限已被拒绝，请在系统设置的“隐私与安全性”中允许“说吧!”使用语音识别"
         case .authorizationRestricted:
             return "当前系统限制了语音识别权限"
         case .invalidBundleMetadata:

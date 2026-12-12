@@ -106,9 +106,9 @@ export interface SiteMessages {
 
 export const MESSAGES: Record<Locale, SiteMessages> = {
   zh: {
-    brand: "说吧！",
+    brand: "说吧!",
     tagline: "开源免费的全能 AI 语音工具",
-    docTitle: "说吧！ — 开源免费的全能 AI 语音工具",
+    docTitle: "说吧! — 开源免费的全能 AI 语音工具",
     navDownload: "免费下载",
     toggleToneLabel: "切换明暗色调",
     toggleLangLabel: "Switch to English",
@@ -162,10 +162,10 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
         "三点",
         { from: "左右开个会", to: "开会", slot: 3 },
         "，对一下",
-        { from: "说八", to: "「说吧！」", slot: 4 },
+        { from: "说八", to: "「说吧!」", slot: 4 },
         "清单",
       ],
-      finalText: "明天下午三点开会，对一下「说吧！」清单",
+      finalText: "明天下午三点开会，对一下「说吧!」清单",
     },
     modelsDemo: {
       asrTitle: "本地语音识别",
@@ -233,7 +233,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
           time: "00:01.20",
           before: "欢迎体验",
           wrong: "说八",
-          fixed: "「说吧！」",
+          fixed: "「说吧!」",
           after: "桌面语音工作台",
         },
         {

@@ -7,7 +7,7 @@ vi.mock("@/lib/tauri", () => ({
   cmd: (...args: unknown[]) => cmd(...args),
 }));
 vi.mock("@tauri-apps/api/app", () => ({
-  getName: async () => "说吧！",
+  getName: async () => "说吧!",
   getVersion: async () => "0.5.0-beta.1",
 }));
 vi.stubEnv("DEV", false);

@@ -1,9 +1,10 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-const defaultAppPath = resolve("src-tauri/target/release/bundle/macos/说吧！.app");
+const { productName } = JSON.parse(readFileSync(resolve("src-tauri/tauri.conf.json"), "utf8"));
+const defaultAppPath = resolve(`src-tauri/target/release/bundle/macos/${productName}.app`);
 const defaultDmgDirectory = resolve("src-tauri/target/release/bundle/dmg");
 
 function latestDiskImage() {
@@ -129,6 +130,14 @@ function validateDependency(appPath, executablePath, binary, dependency) {
 }
 
 function validateApp(appPath) {
+  const verify = spawnSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appPath], {
+    encoding: "utf8",
+  });
+  if (verify.error) throw verify.error;
+  if (verify.status !== 0) {
+    const detail = `${verify.stdout || ""}\n${verify.stderr || ""}`.trim();
+    throw new Error(`macOS 应用包代码签名校验失败：${appPath}\n${detail}`);
+  }
   const infoPlist = resolve(appPath, "Contents/Info.plist");
   const declaredMinimum = command("/usr/bin/plutil", [
     "-extract",
@@ -232,8 +241,21 @@ if (requestedPath.endsWith(".dmg")) {
     );
     attached = true;
     const apps = readdirSync(mountPath).filter((name) => name.endsWith(".app"));
-    if (apps.length !== 1) {
-      throw new Error(`macOS 磁盘映像应包含一个应用包，实际为 ${apps.length} 个：${requestedPath}`);
+    const expectedAppName = `${productName}.app`;
+    if (apps.length !== 1 || apps[0] !== expectedAppName) {
+      throw new Error(
+        `macOS 磁盘映像应包含唯一应用包 ${expectedAppName}，实际为 [${apps.join(", ")}]：${requestedPath}`,
+      );
+    }
+    const applicationsLink = resolve(mountPath, "Applications");
+    if (!existsSync(applicationsLink) || !lstatSync(applicationsLink).isSymbolicLink() || readlinkSync(applicationsLink) !== "/Applications") {
+      throw new Error(`macOS 磁盘映像缺少指向 /Applications 的替身：${requestedPath}`);
+    }
+    if (!existsSync(resolve(mountPath, ".DS_Store"))) {
+      throw new Error(`macOS 磁盘映像缺少自定义窗口布局 (.DS_Store)：${requestedPath}`);
+    }
+    if (!existsSync(resolve(mountPath, ".background.tiff"))) {
+      throw new Error(`macOS 磁盘映像缺少 Retina 安装背景图 (.background.tiff)：${requestedPath}`);
     }
     validateApp(resolve(mountPath, apps[0]));
   } finally {

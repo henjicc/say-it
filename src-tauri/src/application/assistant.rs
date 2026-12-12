@@ -4523,7 +4523,7 @@ fn ensure_answer_window(app: &AppHandle) -> Result<(), String> {
         ANSWER_WINDOW_LABEL,
         WebviewUrl::App("assistant.html".into()),
     )
-    .title("说吧！智能助手")
+    .title("说吧!智能助手")
     .inner_size(ANSWER_WINDOW_WIDTH, ANSWER_WINDOW_HEIGHT)
     .min_inner_size(
         420.0 + ANSWER_SHADOW_GUTTER * 2.0,

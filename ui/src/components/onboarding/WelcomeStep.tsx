@@ -38,7 +38,7 @@ export function WelcomeStep() {
             <AppMark size="lg" />
           </div>
           <h1 className="text-[26px] leading-tight font-semibold tracking-tight text-[var(--color-fg)]">
-            你好，欢迎使用说吧！
+            你好，欢迎使用说吧!
           </h1>
           <p className="max-w-[460px] text-[14px] leading-[1.6] text-[var(--color-fg-muted)]">
             沉稳、精准的桌面语音工作台，让说话成为最自然的输入方式

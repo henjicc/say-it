@@ -65,7 +65,7 @@ pub(crate) struct CandidateWindow;
 
 impl OverlaySpec for CandidateWindow {
     const NAME: &'static str = "sayit-native-ime-candidate";
-    const TITLE: &'static str = "说吧！输入法候选条";
+    const TITLE: &'static str = "说吧!输入法候选条";
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     /// `FOCUSABLE = false` 确保窗口带 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`

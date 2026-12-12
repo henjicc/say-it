@@ -66,7 +66,7 @@ pub(super) async fn start_apple_speech_stream(
     }
     if matches!(capability.authorization.as_str(), "denied" | "restricted") {
         return Err(if capability.message.trim().is_empty() {
-            "请在 macOS“系统设置 → 隐私与安全性 → 语音识别”中允许“说吧！”".into()
+            "请在 macOS“系统设置 → 隐私与安全性 → 语音识别”中允许“说吧!”".into()
         } else {
             capability.message
         });

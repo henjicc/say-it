@@ -4,7 +4,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "说吧！",
+        "title": "说吧!",
         "width": 1060,
         "height": 720,
         "minWidth": 400,
@@ -21,7 +21,7 @@
     ]
   },
   "bundle": {
-    "targets": ["app", "dmg"],
+    "targets": ["app"],
     "externalBin": ["binaries/sayit-apple-speech", "binaries/sayit-llm"],
     "icon": ["icons/icon.icns"],
     "macOS": {

@@ -25,7 +25,7 @@ static APPLYING: Mutex<()> = Mutex::new(());
 pub(crate) struct OrbMenuWindow;
 impl OverlaySpec for OrbMenuWindow {
     const NAME: &'static str = "sayit-native-orb-menu";
-    const TITLE: &'static str = "说吧！悬浮球设置";
+    const TITLE: &'static str = "说吧!悬浮球设置";
     const PLACEMENT: Placement = Placement::Free;
     const CLICK_THROUGH: bool = false;
     const FOCUSABLE: bool = true;

@@ -144,33 +144,35 @@ fn migrate_legacy_macos_autostart(app: &tauri::AppHandle) -> Result<(), String> 
     if !is_macos_app_executable(&executable) {
         return Ok(());
     }
-    let legacy_label = app.package_info().name.as_str();
-    if legacy_label == MACOS_AUTOSTART_LABEL {
-        return Ok(());
-    }
     let launch_agents = app
         .path()
         .home_dir()
         .map_err(|error| format!("定位 macOS 用户目录失败：{error}"))?
         .join("Library")
         .join("LaunchAgents");
-    let legacy_file = launch_agents.join(format!("{legacy_label}.plist"));
-    if !legacy_file.exists() {
-        return Ok(());
-    }
-
     let current_file = launch_agents.join(format!("{MACOS_AUTOSTART_LABEL}.plist"));
-    if !current_file.exists() {
-        app.autolaunch()
-            .enable()
-            .map_err(|error| format!("迁移 macOS 开机自启项失败：{error}"))?;
+    let legacy_labels = [app.package_info().name.as_str(), "说吧！"];
+    for legacy_label in legacy_labels {
+        if legacy_label == MACOS_AUTOSTART_LABEL {
+            continue;
+        }
+        let legacy_file = launch_agents.join(format!("{legacy_label}.plist"));
+        if !legacy_file.exists() {
+            continue;
+        }
+        if !current_file.exists() {
+            app.autolaunch()
+                .enable()
+                .map_err(|error| format!("迁移 macOS 开机自启项失败：{error}"))?;
+        }
+        fs::remove_file(&legacy_file).map_err(|error| {
+            format!(
+                "清理旧版 macOS 开机自启项 {} 失败：{error}",
+                legacy_file.display()
+            )
+        })?;
     }
-    fs::remove_file(&legacy_file).map_err(|error| {
-        format!(
-            "清理旧版 macOS 开机自启项 {} 失败：{error}",
-            legacy_file.display()
-        )
-    })
+    Ok(())
 }
 
 pub fn debug_log_enabled() -> bool {
@@ -289,7 +291,7 @@ fn main() {
         tauri::Builder::default().plugin(tauri_plugin_global_shortcut::Builder::new().build());
     let autostart = tauri_plugin_autostart::Builder::new().args([AUTOSTART_ARG]);
     // LaunchAgent 的 Label 和 plist 文件名应使用稳定、唯一的反向域名标识，不能跟随
-    // 本地化 productName（当前为“说吧！”）变化。
+    // 本地化 productName（当前为“说吧!”）变化。
     #[cfg(target_os = "macos")]
     let autostart = autostart.app_name(MACOS_AUTOSTART_LABEL);
 
@@ -582,7 +584,7 @@ fn main() {
 
             let tray_menu = crate::desktop::tray_menu::initial_menu(app.handle())?;
             let mut tray = TrayIconBuilder::with_id(crate::desktop::tray_menu::TRAY_ID)
-                .tooltip("说吧！")
+                .tooltip("说吧!")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| crate::desktop::tray_menu::handle(app, event.id().as_ref()))
@@ -987,7 +989,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn autostart_migration_only_touches_packaged_apps() {
         assert!(is_macos_app_executable(std::path::Path::new(
-            "/Applications/说吧！.app/Contents/MacOS/say-it"
+            "/Applications/说吧!.app/Contents/MacOS/say-it"
         )));
         assert!(!is_macos_app_executable(std::path::Path::new(
             "/workspace/src-tauri/target/debug/say-it"

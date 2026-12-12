@@ -229,8 +229,15 @@ Function PageReinstall
   wix_loop_done:
 
   ; Check if there is an existing installation, if not, abort the reinstall page
-  ReadRegStr $R0 SHCTX "${UNINSTKEY}" ""
-  ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+  StrCpy $R5 "${UNINSTKEY}"
+  ReadRegStr $R0 SHCTX "$R5" ""
+  ReadRegStr $R1 SHCTX "$R5" "UninstallString"
+  ${If} "$R0$R1" == ""
+    ; 兼容旧全角产品名「说吧！」覆盖升级，确保原地升级跳过目录选择页。
+    StrCpy $R5 "Software\Microsoft\Windows\CurrentVersion\Uninstall\说吧！"
+    ReadRegStr $R0 SHCTX "$R5" ""
+    ReadRegStr $R1 SHCTX "$R5" "UninstallString"
+  ${EndIf}
   ${IfThen} "$R0$R1" == "" ${|} Abort ${|}
 
   ; Compare this installar version with the existing installation
@@ -240,7 +247,7 @@ Function PageReinstall
   ${If} $WixMode = 1
     ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
   ${Else}
-    ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    ReadRegStr $R0 SHCTX "$R5" "DisplayVersion"
   ${EndIf}
   ${IfThen} $R0 == "" ${|} StrCpy $R4 "$(unknown)" ${|}
 
@@ -841,8 +848,13 @@ SectionEnd
 
 Function RestorePreviousInstallLocation
   ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-  StrCmp $4 "" +2 0
+  ${If} $4 == ""
+    ; 兼容从旧产品名「说吧！」覆盖升级到「说吧!」时恢复既有安装目录。
+    ReadRegStr $4 SHCTX "${MANUKEY}\说吧！" ""
+  ${EndIf}
+  ${If} $4 != ""
     StrCpy $INSTDIR $4
+  ${EndIf}
 FunctionEnd
 
 Function Skip

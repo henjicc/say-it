@@ -66,3 +66,8 @@ npm run check
 
 - [ ] 预先整理按 64 token 分块并在本地识别占用显卡时让路（`llm-engine` 的 `asrGpu` 命令、`local_llm::asr_gpu_turn`），屏幕上下文就绪后先预热提示词开头。只在 Apple 芯片上测过。Windows 上 `npm run llm-engine:build` 能编过；识别选 Qwen3-ASR-1.7B、智能处理选本地整理模型，听写几句后看开发者追踪：`localLlm.warmHead` 出现在第一条 `localAsr.preview` 前后，松手后最后一条 `localLlm.run` 的 `promptEvaluated` 只有几十个 token；`localAsr.preview` 的 `recognizeMs` 不再在整理模型运行时成倍变长。
 - [ ] transcribe.cpp 换成 `henjicc/transcribe.cpp` 的 `sayit-draft-decode` 分支（Qwen3-ASR 草稿验证解码，`src-tauri/Cargo.toml` 的 `[patch.crates-io]`）。Windows 的 `vulkan` + `dynamic-backends` 构建没编过。Windows 上 `npm run tauri:dev` 能编过并正常识别；同一句话的识别结果与改前一致，开发者追踪里松手后 `localAsr.segment` 的 `recognizeMs` 比改前短。
+
+## 产品名改为英文感叹号「说吧!」与 Windows NSIS 升级迁移（2026-12-12）
+
+- [ ] Windows 上 `npm run tauri:build` 正常编出 NSIS 安装包（验证 `src-tauri/nsis-installer.nsi` 与 `src-tauri/nsis-hooks.nsh` 无 NSIS 宏/语法报错）。
+- [ ] 全新安装与从旧版「说吧！」覆盖升级均能正常运行：旧版升级自动进入原地升级并跳过目录选择页，安装目录仍落 `$LOCALAPPDATA\say-it`（自定义目录升级也能继承原路径），桌面与开始菜单旧「说吧！.lnk」被清理并替换为视觉居中的「说吧!.lnk」，「已安装的应用」中仅保留一条「说吧!」卸载项，旧 `.sayit` 关联键 `Software\Classes\说吧！扩展包` 已清理，开启过开机自启时 `HKCU\...\Run` 下的旧项自动迁移为「说吧!」。

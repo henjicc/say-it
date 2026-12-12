@@ -40,6 +40,46 @@
   ${If} $R0 != ""
     WriteRegStr SHCTX "Software\Classes\$R0\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   ${EndIf}
+
+  ; 清理旧全角产品名「说吧！」遗留的卸载项、文件关联、自启项与快捷方式，确保旧版升级无需用户手动处理。
+  DeleteRegKey SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\说吧！"
+  DeleteRegKey SHCTX "${MANUKEY}\说吧！"
+  DeleteRegKey SHCTX "Software\Classes\说吧！扩展包"
+
+  ClearErrors
+  ReadRegStr $R1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "说吧！"
+  ${IfNot} ${Errors}
+    ${If} $R1 != ""
+      ReadRegStr $R2 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+      ${If} $R2 == ""
+        WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" $R1
+      ${EndIf}
+    ${EndIf}
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "说吧！"
+  ${EndIf}
+
+  !insertmacro IsShortcutTarget "$DESKTOP\说吧！.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  Pop $R1
+  ${If} $R1 = 1
+    !insertmacro UnpinShortcut "$DESKTOP\说吧！.lnk"
+    Delete "$DESKTOP\说吧！.lnk"
+    ${IfNot} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+      CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
+    ${EndIf}
+  ${EndIf}
+
+  !insertmacro IsShortcutTarget "$SMPROGRAMS\说吧！.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  Pop $R1
+  ${If} $R1 = 1
+    !insertmacro UnpinShortcut "$SMPROGRAMS\说吧！.lnk"
+    Delete "$SMPROGRAMS\说吧！.lnk"
+    ${IfNot} ${FileExists} "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+      CreateShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    ${EndIf}
+  ${EndIf}
+
   !insertmacro UPDATEFILEASSOC
 !macroend
 

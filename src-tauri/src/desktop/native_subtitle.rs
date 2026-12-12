@@ -20,7 +20,7 @@ static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 pub(crate) struct SubtitleWindow;
 impl OverlaySpec for SubtitleWindow {
     const NAME: &'static str = "sayit-native-subtitle";
-    const TITLE: &'static str = "说吧！实时字幕";
+    const TITLE: &'static str = "说吧!实时字幕";
     const PLACEMENT: Placement = Placement::Screen;
     const CLICK_THROUGH: bool = false;
     type Command = Command;

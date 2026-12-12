@@ -9,7 +9,7 @@ export const PRIVACY_ROWS = [
     kind: "screen-recording",
     label: "读取软件内容",
     hint: "智能整理会截取当前窗口识别文字作为参考，需要屏幕录制权限。",
-    pending: "允许后要重启说吧！才生效",
+    pending: "允许后要重启说吧!才生效",
   },
   {
     id: "inputMonitoring",

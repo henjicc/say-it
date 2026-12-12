@@ -83,7 +83,7 @@ fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
                 .build(app)?,
         );
     }
-    let mut menu = MenuBuilder::new(app).text(SHOW, "打开说吧！");
+    let mut menu = MenuBuilder::new(app).text(SHOW, "打开说吧!");
     if let Some(label) = &state.update_label {
         menu = menu.text(UPDATES, label);
     }
@@ -101,7 +101,7 @@ fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
     for (view, label) in VIEWS {
         menu = menu.text(format!("{VIEW_PREFIX}{view}"), label);
     }
-    menu.separator().text(QUIT, "退出说吧！").build()
+    menu.separator().text(QUIT, "退出说吧!").build()
 }
 
 /// 启动时先不列麦克风（枚举设备较慢），托盘建好后由 `refresh` 在后台补上。

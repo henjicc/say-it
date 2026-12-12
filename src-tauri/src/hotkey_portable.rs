@@ -586,7 +586,7 @@ fn configure_caps_lock(bindings: Vec<CapsLockBinding>) -> Result<(), String> {
             current.clear();
         }
         let _ = refresh_keyboard_tap();
-        return Err("快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权，随后重启说吧！".into());
+        return Err("快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权，随后重启说吧!".into());
     }
     Ok(())
 }

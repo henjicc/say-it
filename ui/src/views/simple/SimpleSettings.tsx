@@ -285,8 +285,8 @@ export function SimpleSettings() {
                 <SettingsUpdateSection />
 
                 <Group title="软件信息">
-                  <Row label={`说吧！${appVersion ? ` v${appVersion}` : ""}`}>
-                    <Button size="sm" onClick={openAbout}>关于说吧！</Button>
+                  <Row label={`说吧!${appVersion ? ` v${appVersion}` : ""}`}>
+                    <Button size="sm" onClick={openAbout}>关于说吧!</Button>
                   </Row>
                 </Group>
               </>
