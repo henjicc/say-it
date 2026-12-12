@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "@/store/useUiStore";
+import { useProviderStore } from "@/store/useProviderStore";
 import { AssistantPage } from "@/views/assistant/AssistantPage";
 import { hydrateAppSettings, useAppSettings } from "@/store/useAppSettingsStore";
 import type { AppSettings } from "@/lib/tauri";
@@ -132,5 +133,65 @@ describe("AssistantPage", () => {
     })));
     fireEvent.click(screen.getByRole("button", { name: "查看" }));
     await waitFor(() => expect(cmd).toHaveBeenCalledWith("open_assistant_history"));
+  });
+
+  it("智能助手切换在线视觉模型或开启看屏截图时弹出精简提醒，支持切换并关闭截图", async () => {
+    useProviderStore.setState({
+      defaults: { asr: "", llm: "llm-deepseek", translation: "", ocr: "" },
+      profiles: [
+        {
+          id: "llm-deepseek",
+          kind: "llm:deepseek",
+          displayName: "DeepSeek",
+          authKind: "api-key",
+          enabled: true,
+          capabilities: ["llm"],
+          status: { configured: true },
+          config: { model: "deepseek-chat", models: [{ name: "deepseek-chat", source: "manual" }] },
+        } as never,
+        {
+          id: "llm-openai",
+          kind: "llm:openai",
+          displayName: "OpenAI",
+          authKind: "api-key",
+          enabled: true,
+          capabilities: ["llm"],
+          status: { configured: true },
+          config: { model: "gpt-4.1", models: [{ name: "gpt-4.1", source: "manual" }] },
+        } as never,
+      ],
+    });
+    useUiStore.setState({ view: "assistant", assistantAction: "ask" });
+    render(<AssistantPage />);
+
+    // 切换为支持视觉的在线模型 -> 弹看屏截图说明，点「切换并关闭截图」
+    fireEvent.click(screen.getByRole("combobox", { name: "智能模型" }));
+    fireEvent.click(await screen.findByRole("option", { name: /gpt-4\.1/i }));
+    expect(await screen.findByText("提问时将附带窗口截图")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "切换并关闭截图" }));
+
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", expect.objectContaining({
+      domain: "assistant",
+      value: expect.objectContaining({
+        screenVisionEnabled: false,
+        ask: expect.objectContaining({ llmProviderId: "llm-openai", llmModel: "gpt-4.1" }),
+      }),
+    })));
+
+    // 再次手动开启「提问时允许看屏截图」-> 弹出确认，勾「不再提醒」后确认开启
+    const visionSwitch = screen.getByRole("switch", { name: "提问时允许看屏截图" });
+    expect(visionSwitch).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(visionSwitch);
+    const openDialog = (await screen.findByText("开启提问时看屏截图")).closest('[role="dialog"]') as HTMLElement;
+    fireEvent.click(within(openDialog).getByRole("checkbox", { name: "不再提醒" }));
+    fireEvent.click(within(openDialog).getByRole("button", { name: "确认开启" }));
+
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", expect.objectContaining({
+      domain: "assistant",
+      value: expect.objectContaining({
+        screenVisionEnabled: true,
+        screenVisionOnlineNoticeDismissed: true,
+      }),
+    })));
   });
 });

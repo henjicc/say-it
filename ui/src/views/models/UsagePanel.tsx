@@ -3,7 +3,9 @@ import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { ModelPicker } from "@/features/models/ModelPicker";
 import { llmModelPickerOptions, llmModelValue, unavailableLlmLabel } from "@/features/models/llmModelOptions";
+import { isVisionCapableLlm, OnlineScreenNoticeModal, resolveOnlineLlm, type OnlineScreenNoticeRequest } from "@/features/models/OnlineScreenNoticeModal";
 import { UsageEditScope, useUsageIssue } from "@/features/models/usage";
+import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore } from "@/store/useProviderStore";
 import { AsrModelRow } from "@/views/dictation/DictationSections";
 import { OcrModelRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
@@ -15,7 +17,13 @@ import { ACTION_LABELS, AssistantModelRow, useUsageAssistantPrefs } from "@/view
 import type { AssistantActionKey } from "@/store/useUiStore";
 
 /** 默认大模型：没单独选模型的功能（含「跟随默认大模型」与自动学习）使用它。 */
-function DefaultLlmRow() {
+function DefaultLlmRow({
+  assistantPrefs,
+  saveAssistantPrefs,
+}: {
+  assistantPrefs: ReturnType<typeof useUsageAssistantPrefs>["prefs"];
+  saveAssistantPrefs: ReturnType<typeof useUsageAssistantPrefs>["save"];
+}) {
   const allProfiles = useProviderStore((state) => state.profiles);
   const profiles = allProfiles.filter(
     (profile) => profile.enabled && profile.capabilities.includes("llm"),
@@ -23,21 +31,87 @@ function DefaultLlmRow() {
   const defaults = useProviderStore((state) => state.defaults);
   const setDefault = useProviderStore((state) => state.setDefault);
   const updateConfig = useProviderStore((state) => state.updateConfig);
+  const dictPrefs = useDictPrefs((state) => state.prefs);
+  const patchDict = useDictPrefs((state) => state.patch);
   const [error, setError] = useState("");
+  const [pending, setPending] = useState<{
+    providerId: string;
+    model: string;
+    notice: OnlineScreenNoticeRequest;
+    target: "polish" | "vision" | "assistant-text" | "both";
+  } | null>(null);
   const current = profiles.find((profile) => profile.id === defaults.llm);
   const selected = current ? llmModelValue(current.id, String(current.config?.model ?? "")) : "";
   const fallbackLabel = current ? unavailableLlmLabel(current.id, String(current.config?.model ?? ""), allProfiles) : undefined;
   const issue = useUsageIssue(current?.id, true, "llm");
 
-  const change = async (value: string) => {
-    const [providerId, model] = JSON.parse(value) as [string, string];
+  const commit = async (providerId: string, model: string): Promise<boolean> => {
     setError("");
     try {
       await updateConfig(providerId, { model });
       if (providerId !== defaults.llm) await setDefault("llm", providerId);
+      return true;
     } catch (reason) {
       setError(`保存失败：${String(reason)}`);
+      return false;
     }
+  };
+
+  const change = (value: string) => {
+    const [providerId, model] = JSON.parse(value) as [string, string];
+    if (value === selected) return;
+    const online = resolveOnlineLlm(providerId, model, allProfiles, providerId);
+    if (online) {
+      const visionCapable = isVisionCapableLlm(online.profile, online.model);
+      const affectsVision = assistantPrefs.ask.llmProviderId === "default"
+        && assistantPrefs.screenVisionEnabled
+        && !assistantPrefs.screenVisionOnlineNoticeDismissed
+        && visionCapable;
+      const affectsPolish = dictPrefs.smartLlmProviderId === "default"
+        && dictPrefs.activeAppContextEnabled
+        && !dictPrefs.activeAppContextOnlineNoticeDismissed;
+      const affectsAssistantText = assistantPrefs.ask.llmProviderId === "default"
+        && !visionCapable
+        && dictPrefs.activeAppContextEnabled
+        && !dictPrefs.activeAppContextOnlineNoticeDismissed;
+      if (affectsVision && affectsPolish) {
+        setPending({
+          providerId,
+          model,
+          target: "both",
+          notice: { kind: "default-both-switch", modelLabel: online.label },
+        });
+        return;
+      }
+      if (affectsVision) {
+        setPending({
+          providerId,
+          model,
+          target: "vision",
+          notice: { kind: "assistant-vision-switch", modelLabel: online.label },
+        });
+        return;
+      }
+      if (affectsPolish) {
+        setPending({
+          providerId,
+          model,
+          target: "polish",
+          notice: { kind: "polish-switch", modelLabel: online.label },
+        });
+        return;
+      }
+      if (affectsAssistantText) {
+        setPending({
+          providerId,
+          model,
+          target: "assistant-text",
+          notice: { kind: "assistant-text-switch", modelLabel: online.label },
+        });
+        return;
+      }
+    }
+    void commit(providerId, model);
   };
 
   return (
@@ -55,10 +129,51 @@ function DefaultLlmRow() {
             options={llmModelPickerOptions(profiles, selected)}
             fallbackLabel={fallbackLabel}
             panelLabel="选择默认大模型"
-            onChange={(value) => void change(value)}
+            onChange={change}
           />
         </div>
       </Row>
+      <OnlineScreenNoticeModal
+        request={pending?.notice ?? null}
+        onClose={() => setPending(null)}
+        onConfirm={(dontRemind) => {
+          if (!pending) return;
+          const { providerId, model, target } = pending;
+          setPending(null);
+          void (async () => {
+            if (!(await commit(providerId, model))) return;
+            if (dontRemind) {
+              if (target === "vision" || target === "both") {
+                await saveAssistantPrefs({ ...assistantPrefs, screenVisionOnlineNoticeDismissed: true });
+              }
+              if (target === "polish" || target === "assistant-text" || target === "both") {
+                await patchDict({ activeAppContextOnlineNoticeDismissed: true });
+              }
+            }
+          })();
+        }}
+        onDisableAndSwitch={(dontRemind) => {
+          if (!pending) return;
+          const { providerId, model, target } = pending;
+          setPending(null);
+          void (async () => {
+            if (!(await commit(providerId, model))) return;
+            if (target === "vision" || target === "both") {
+              await saveAssistantPrefs({
+                ...assistantPrefs,
+                screenVisionEnabled: false,
+                ...(dontRemind ? { screenVisionOnlineNoticeDismissed: true } : {}),
+              });
+            }
+            if (target === "polish" || target === "assistant-text" || target === "both") {
+              await patchDict({
+                activeAppContextEnabled: false,
+                ...(dontRemind ? { activeAppContextOnlineNoticeDismissed: true } : {}),
+              });
+            }
+          })();
+        }}
+      />
     </>
   );
 }
@@ -83,7 +198,7 @@ export function UsagePanel({ simple = false }: { simple?: boolean } = {}) {
           {!simple && <OcrModelRow label="屏幕文字" />}
         </Group>
         <Group title="文本处理">
-          <DefaultLlmRow />
+          <DefaultLlmRow assistantPrefs={assistant.prefs} saveAssistantPrefs={assistant.save} />
           <SmartLlmRow label="语音输入整理" />
           <SubtitleOptimizeModelRow label="字幕 AI 优化" />
           {!simple && assistantRow("editSelection")}

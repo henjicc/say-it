@@ -32,6 +32,11 @@ import {
   localPolishModelOptions,
   unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
+import {
+  OnlineScreenNoticeModal,
+  resolveOnlineLlm,
+  type OnlineScreenNoticeRequest,
+} from "@/features/models/OnlineScreenNoticeModal";
 import { useOfferedAsrOptions } from "@/features/models/usage";
 import { LOCAL_POLISH_TEMPLATES } from "@/features/onboarding/setup";
 import { cn } from "@/lib/cn";
@@ -217,8 +222,10 @@ export function DictationProfilesPanel() {
   useModelCatalogRevision();
   const { confirm, dialog } = useConfirm();
   const prefs = useDictPrefs((state) => state.prefs);
+  const patchDict = useDictPrefs((state) => state.patch);
   const profiles = useDictationStore((state) => state.profiles);
   const allProviderProfiles = useProviderStore((state) => state.profiles);
+  const defaultLlmId = useProviderStore((state) => state.defaults.llm);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [openSections, setOpenSections] = useState<Record<string, Record<SectionKey, boolean>>>({});
@@ -227,6 +234,12 @@ export function DictationProfilesPanel() {
   const [presetMenuOpen, setPresetMenuOpen] = useState(false);
   const [presetMenuRendered, setPresetMenuRendered] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const [pendingNotice, setPendingNotice] = useState<{
+    profileId: string;
+    patch: Partial<DictationProfile>;
+    disablePatch?: Partial<DictationProfile>;
+    notice: OnlineScreenNoticeRequest;
+  } | null>(null);
   const presetMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -829,15 +842,35 @@ export function DictationProfilesPanel() {
                               fallbackLabel={llmFallbackLabel}
                               panelLabel="选择方案智能润色模型"
                               onChange={(value) => {
-                                if (!value) {
-                                  update(profile.id, { smartLlmProviderId: null, smartLlmModel: null });
-                                  return;
+                                const nextPatch: Partial<DictationProfile> = !value
+                                  ? { smartLlmProviderId: null, smartLlmModel: null }
+                                  : (() => {
+                                      const [providerId, model] = JSON.parse(value) as [string, string];
+                                      return { smartLlmProviderId: providerId, smartLlmModel: model || null };
+                                    })();
+                                const effectiveContext = profile.activeAppContextEnabled ?? prefs.activeAppContextEnabled;
+                                const nextEffectiveProviderId = nextPatch.smartLlmProviderId ?? prefs.smartLlmProviderId;
+                                const nextEffectiveModel = nextPatch.smartLlmProviderId
+                                  ? (nextPatch.smartLlmModel ?? "")
+                                  : prefs.smartLlmModel;
+                                if (effectiveContext && !prefs.activeAppContextOnlineNoticeDismissed) {
+                                  const online = resolveOnlineLlm(
+                                    nextEffectiveProviderId,
+                                    nextEffectiveModel,
+                                    allProviderProfiles,
+                                    defaultLlmId,
+                                  );
+                                  if (online) {
+                                    setPendingNotice({
+                                      profileId: profile.id,
+                                      patch: nextPatch,
+                                      disablePatch: { ...nextPatch, activeAppContextEnabled: false },
+                                      notice: { kind: "polish-switch", modelLabel: online.label, contextLabel: "软件屏幕上下文" },
+                                    });
+                                    return;
+                                  }
                                 }
-                                const [providerId, model] = JSON.parse(value) as [string, string];
-                                update(profile.id, {
-                                  smartLlmProviderId: providerId,
-                                  smartLlmModel: model || null,
-                                });
+                                update(profile.id, nextPatch);
                               }}
                             />
                           </div>
@@ -852,7 +885,33 @@ export function DictationProfilesPanel() {
                             ariaLabel="软件屏幕上下文"
                             tabs={TRI_TABS}
                             active={triValue(profile.activeAppContextEnabled)}
-                            onChange={(value) => update(profile.id, { activeAppContextEnabled: parseTri(value) })}
+                            onChange={(value) => {
+                              const nextEnabled = parseTri(value);
+                              const prevEffectiveContext = profile.activeAppContextEnabled ?? prefs.activeAppContextEnabled;
+                              const nextEffectiveContext = nextEnabled ?? prefs.activeAppContextEnabled;
+                              const turningOn = !prevEffectiveContext && nextEffectiveContext;
+                              if (turningOn && !prefs.activeAppContextOnlineNoticeDismissed) {
+                                const effectiveProviderId = profile.smartLlmProviderId ?? prefs.smartLlmProviderId;
+                                const effectiveModel = profile.smartLlmProviderId
+                                  ? (profile.smartLlmModel ?? "")
+                                  : prefs.smartLlmModel;
+                                const online = resolveOnlineLlm(
+                                  effectiveProviderId,
+                                  effectiveModel,
+                                  allProviderProfiles,
+                                  defaultLlmId,
+                                );
+                                if (online) {
+                                  setPendingNotice({
+                                    profileId: profile.id,
+                                    patch: { activeAppContextEnabled: nextEnabled },
+                                    notice: { kind: "polish-toggle", modelLabel: online.label, contextLabel: "软件屏幕上下文" },
+                                  });
+                                  return;
+                                }
+                              }
+                              update(profile.id, { activeAppContextEnabled: nextEnabled });
+                            }}
                           />
                         </Row>
 
@@ -1042,6 +1101,26 @@ export function DictationProfilesPanel() {
           </Group>
         )}
         {dialog}
+        <OnlineScreenNoticeModal
+          request={pendingNotice?.notice ?? null}
+          onClose={() => setPendingNotice(null)}
+          onConfirm={(dontRemind) => {
+            if (!pendingNotice) return;
+            const { profileId, patch } = pendingNotice;
+            setPendingNotice(null);
+            update(profileId, patch);
+            if (dontRemind) void patchDict({ activeAppContextOnlineNoticeDismissed: true });
+          }}
+          onDisableAndSwitch={pendingNotice?.disablePatch
+            ? (dontRemind) => {
+                if (!pendingNotice?.disablePatch) return;
+                const { profileId, disablePatch } = pendingNotice;
+                setPendingNotice(null);
+                update(profileId, disablePatch);
+                if (dontRemind) void patchDict({ activeAppContextOnlineNoticeDismissed: true });
+              }
+            : undefined}
+        />
       </InspectorBody>
     </>
   );

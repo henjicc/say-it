@@ -28,6 +28,7 @@ import { PersonaModal } from "@/views/CustomizationView";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { AutoIntentRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
+import { useActiveAppContextToggle } from "@/features/models/OnlineScreenNoticeModal";
 import { SimpleAssistantControls } from "@/views/VoiceAssistantPanel";
 import { SimpleSplit } from "./SimpleSplit";
 
@@ -124,6 +125,7 @@ export function SimpleDictation() {
 
   const prefs = useDictPrefs((s) => s.prefs);
   const patchDict = useDictPrefs((s) => s.patch);
+  const contextToggle = useActiveAppContextToggle("看屏识词");
 
   const floatingOrb = useFloatingOrbStore((s) => s.settings);
   const floatingOrbError = useFloatingOrbStore((s) => s.error);
@@ -244,7 +246,7 @@ export function SimpleDictation() {
                       >
                         <Switch
                           checked={prefs.activeAppContextEnabled}
-                          onChange={(value) => void patchDict({ activeAppContextEnabled: value })}
+                          onChange={contextToggle.toggle}
                           label="看屏识词"
                         />
                       </Row>
@@ -420,6 +422,7 @@ export function SimpleDictation() {
       />
       <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} title="自动替换" showToggle />
       <PersonaModal open={personaModalOpen} onClose={() => setPersonaModalOpen(false)} />
+      {contextToggle.modal}
     </>
   );
 }

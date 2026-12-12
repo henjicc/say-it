@@ -622,6 +622,9 @@ pub(crate) struct AssistantPreferences {
     /// 智能助手提问时默认捕获前台窗口截图交给多模态视觉模型（无视觉能力时自动回退文字上下文）。
     #[serde(default = "default_true")]
     pub(crate) screen_vision_enabled: bool,
+    /// 用户在在线视觉看屏提醒弹窗中勾选了「不再提醒」。
+    #[serde(default)]
+    pub(crate) screen_vision_online_notice_dismissed: bool,
     /// 智能助手回答完成后自动语音播报（需所选供应商具备 TTS 能力）。
     #[serde(default)]
     pub(crate) auto_speak_answer: bool,
@@ -642,6 +645,7 @@ impl Default for AssistantPreferences {
             auto_fold_bubble: true,
             web_search_enabled: true,
             screen_vision_enabled: true,
+            screen_vision_online_notice_dismissed: false,
             auto_speak_answer: false,
             reasoning_effort: default_reasoning_effort(),
         }
@@ -711,6 +715,7 @@ pub(crate) fn resolve_assistant_capabilities(
         lower_model.contains("flash")
     } else {
         lower_model.contains("gpt-4o")
+            || lower_model.contains("gpt-4.1")
             || lower_model.contains("gpt-5")
             || lower_model.contains("claude")
             || lower_model.contains("gemini")

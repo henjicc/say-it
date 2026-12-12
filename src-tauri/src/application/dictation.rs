@@ -339,6 +339,7 @@ struct DictationPrefs {
     /// 智能处理时读取当前软件的文字作为上下文（含说话过程中的动态上下文、语音问答带上屏幕内容）。
     active_app_context_enabled: bool,
     active_app_context_redaction_enabled: bool,
+    active_app_context_online_notice_dismissed: bool,
     active_app_context_ocr_model: String,
     active_app_context_ocr_approved_providers: Vec<String>,
     active_app_context_blocked_apps: Vec<String>,
@@ -381,6 +382,7 @@ impl Default for DictationPrefs {
             smart_templates: vec![],
             active_app_context_enabled: true,
             active_app_context_redaction_enabled: true,
+            active_app_context_online_notice_dismissed: false,
             active_app_context_ocr_model: String::new(),
             active_app_context_ocr_approved_providers: vec![],
             active_app_context_blocked_apps: vec![],
@@ -5650,6 +5652,7 @@ mod tests {
             smart_template_id: "global".into(),
             active_app_context_enabled: true,
             active_app_context_redaction_enabled: true,
+            active_app_context_online_notice_dismissed: false,
             smart_auto_intent: true,
             ..Default::default()
         }

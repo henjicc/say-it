@@ -588,6 +588,8 @@ export interface DictPrefs extends DspParams {
   activeAppContextEnabled: boolean;
   /** 屏幕上下文文本交给模型前在本机遮蔽常见 API 密钥、手机号、证件号与银行卡号。 */
   activeAppContextRedactionEnabled: boolean;
+  /** 用户在在线模型屏幕文字提醒弹窗中勾选了「不再提醒」。 */
+  activeAppContextOnlineNoticeDismissed: boolean;
   /** 指定麦克风设备名；空字符串表示使用系统默认输入设备。语音输入和实时字幕的"麦克风"来源共用这一设置。 */
   micDeviceId: string;
   dictationSilenceDisconnectEnabled: boolean;
@@ -636,6 +638,7 @@ function defaults(): DictPrefs {
     activeAppContextBlockedApps: [],
     activeAppContextEnabled: true,
     activeAppContextRedactionEnabled: true,
+    activeAppContextOnlineNoticeDismissed: false,
     micDeviceId: "",
     dictationSilenceDisconnectEnabled: true,
     dictationSilenceDisconnectMs: 5000,

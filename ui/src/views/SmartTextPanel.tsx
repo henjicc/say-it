@@ -7,6 +7,7 @@ import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { FeatureDemo } from "@/components/FeatureDemo";
 import { SmartLlmRow } from "@/views/smart-text/ModelRows";
+import { useActiveAppContextToggle } from "@/features/models/OnlineScreenNoticeModal";
 import { SceneAppsModal } from "@/views/smart-text/SceneAppsModal";
 import { SmartTemplateManager } from "@/views/smart-text/SmartTemplateManager";
 import {
@@ -32,6 +33,7 @@ export function SmartTextPanel() {
   const active = templates.find((template) => template.id === prefs.smartTemplateId) ?? templates[0];
   const [managerOpen, setManagerOpen] = useState(false);
   const [sceneAppsOpen, setSceneAppsOpen] = useState(false);
+  const contextToggle = useActiveAppContextToggle("软件上下文");
 
   return (
     <InspectorBody>
@@ -46,7 +48,7 @@ export function SmartTextPanel() {
           <Switch
             id="smart-text-app-context"
             checked={prefs.activeAppContextEnabled}
-            onChange={(checked) => void patch({ activeAppContextEnabled: checked })}
+            onChange={contextToggle.toggle}
           />
         </Row>
         <Reveal open={prefs.activeAppContextEnabled}>
@@ -173,6 +175,7 @@ export function SmartTextPanel() {
         open={managerOpen}
         onClose={() => setManagerOpen(false)}
       />
+      {contextToggle.modal}
     </InspectorBody>
   );
 }

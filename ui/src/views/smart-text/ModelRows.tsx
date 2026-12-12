@@ -9,6 +9,7 @@ import { ocrOptionsForScene, useModelCatalogRevision, type OcrModelOption } from
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
 import { LOCAL_POLISH_TEMPLATES } from "@/features/onboarding/setup";
 import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
+import { OnlineScreenNoticeModal, resolveOnlineLlm, type OnlineScreenNoticeRequest } from "@/features/models/OnlineScreenNoticeModal";
 import { isManagedProvider, providerReady } from "@/features/models/providerModels";
 import { useUsageIssue } from "@/features/models/usage";
 import { useDictPrefs } from "@/store/useDictPrefs";
@@ -21,6 +22,7 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const allProfiles = useProviderStore((state) => state.profiles);
+  const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
   const localOptions = localPolishModelOptions(allProfiles);
   const selected = prefs.smartLlmProviderId === "default" ? "default" : llmModelValue(prefs.smartLlmProviderId, prefs.smartLlmModel);
@@ -31,6 +33,33 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
     ? <span role="status" className="text-[var(--color-err)]">本地整理模型只支持「场景感知润色」和「通用润色」模板，当前模板请换用大模型。</span>
     : usageIssue;
   const fallbackLabel = unavailableLlmLabel(prefs.smartLlmProviderId, prefs.smartLlmModel, allProfiles);
+  const [pendingSwitch, setPendingSwitch] = useState<{
+    providerId: string;
+    model: string;
+    notice: OnlineScreenNoticeRequest;
+  } | null>(null);
+
+  const handleModelChange = (value: string) => {
+    const next = value === "default"
+      ? { providerId: "default", model: "" }
+      : (() => {
+          const [providerId, model] = JSON.parse(value) as [string, string];
+          return { providerId, model };
+        })();
+    if (next.providerId === prefs.smartLlmProviderId && next.model === prefs.smartLlmModel) return;
+    if (prefs.activeAppContextEnabled && !prefs.activeAppContextOnlineNoticeDismissed) {
+      const online = resolveOnlineLlm(next.providerId, next.model, allProfiles, defaultLlmId);
+      if (online) {
+        setPendingSwitch({
+          ...next,
+          notice: { kind: "polish-switch", modelLabel: online.label },
+        });
+        return;
+      }
+    }
+    void patch({ smartLlmProviderId: next.providerId, smartLlmModel: next.model });
+  };
+
   return (
     <>
       <Row label={label} controlId="smart-text-llm-model" message={issue}>
@@ -41,17 +70,35 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
             options={options}
             fallbackLabel={fallbackLabel}
             panelLabel="选择智能模型"
-            onChange={(value) => {
-              if (value === "default") {
-                void patch({ smartLlmProviderId: "default", smartLlmModel: "" });
-                return;
-              }
-              const [providerId, model] = JSON.parse(value) as [string, string];
-              void patch({ smartLlmProviderId: providerId, smartLlmModel: model });
-            }}
+            onChange={handleModelChange}
           />
         </div>
       </Row>
+      <OnlineScreenNoticeModal
+        request={pendingSwitch?.notice ?? null}
+        onClose={() => setPendingSwitch(null)}
+        onConfirm={(dontRemind) => {
+          if (!pendingSwitch) return;
+          const { providerId, model } = pendingSwitch;
+          setPendingSwitch(null);
+          void patch({
+            smartLlmProviderId: providerId,
+            smartLlmModel: model,
+            ...(dontRemind ? { activeAppContextOnlineNoticeDismissed: true } : {}),
+          });
+        }}
+        onDisableAndSwitch={(dontRemind) => {
+          if (!pendingSwitch) return;
+          const { providerId, model } = pendingSwitch;
+          setPendingSwitch(null);
+          void patch({
+            smartLlmProviderId: providerId,
+            smartLlmModel: model,
+            activeAppContextEnabled: false,
+            ...(dontRemind ? { activeAppContextOnlineNoticeDismissed: true } : {}),
+          });
+        }}
+      />
     </>
   );
 }

@@ -22,6 +22,13 @@ import {
   localPolishModelOptions,
   unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
+import {
+  isVisionCapableLlm,
+  OnlineScreenNoticeModal,
+  resolveOnlineLlm,
+  type OnlineScreenNoticeRequest,
+} from "@/features/models/OnlineScreenNoticeModal";
+import { useDictPrefs } from "@/store/useDictPrefs";
 import { useTranslationLanguageOptions } from "@/features/translation/languages";
 import { CMD, cmd } from "@/lib/tauri";
 import { saveAppSettings, useAppSettings } from "@/store/useAppSettingsStore";
@@ -62,6 +69,7 @@ export interface AssistantPrefs {
   autoFoldBubble: boolean;
   webSearchEnabled: boolean;
   screenVisionEnabled: boolean;
+  screenVisionOnlineNoticeDismissed: boolean;
   autoSpeakAnswer: boolean;
   reasoningEffort: AssistantReasoningEffort;
 }
@@ -151,6 +159,7 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     autoFoldBubble: typeof value.autoFoldBubble === "boolean" ? value.autoFoldBubble : true,
     webSearchEnabled: typeof value.webSearchEnabled === "boolean" ? value.webSearchEnabled : true,
     screenVisionEnabled: typeof value.screenVisionEnabled === "boolean" ? value.screenVisionEnabled : true,
+    screenVisionOnlineNoticeDismissed: value.screenVisionOnlineNoticeDismissed === true,
     autoSpeakAnswer: typeof value.autoSpeakAnswer === "boolean" ? value.autoSpeakAnswer : false,
     reasoningEffort,
   };
@@ -171,11 +180,15 @@ function AskExperienceRows({ prefs, save, compact = false }: {
   compact?: boolean;
 }) {
   const [caps, setCaps] = useState<AssistantCapabilities | null>(null);
+  const [visionToggleNotice, setVisionToggleNotice] = useState<OnlineScreenNoticeRequest | null>(null);
+  const allProfiles = useProviderStore((state) => state.profiles);
+  const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const providerId = prefs.ask.llmProviderId;
   const model = prefs.ask.llmModel;
 
   useEffect(() => {
     let alive = true;
+    setCaps(null);
     void cmd<AssistantCapabilities>(CMD.getAssistantCapabilities, {
       providerId: providerId === "default" ? null : providerId,
       model: model || null,
@@ -280,9 +293,32 @@ function AskExperienceRows({ prefs, save, compact = false }: {
         <Switch
           label="提问时允许看屏截图"
           checked={prefs.screenVisionEnabled}
-          onChange={(checked) => void save({ ...prefs, screenVisionEnabled: checked })}
+          onChange={(checked) => {
+            if (!checked || prefs.screenVisionOnlineNoticeDismissed) {
+              void save({ ...prefs, screenVisionEnabled: checked });
+              return;
+            }
+            const online = resolveOnlineLlm(providerId, model, allProfiles, defaultLlmId);
+            if (online && (caps?.vision || isVisionCapableLlm(online.profile, online.model))) {
+              setVisionToggleNotice({ kind: "assistant-vision-toggle", modelLabel: online.label });
+              return;
+            }
+            void save({ ...prefs, screenVisionEnabled: true });
+          }}
         />
       </Row>
+      <OnlineScreenNoticeModal
+        request={visionToggleNotice}
+        onClose={() => setVisionToggleNotice(null)}
+        onConfirm={(dontRemind) => {
+          setVisionToggleNotice(null);
+          void save({
+            ...prefs,
+            screenVisionEnabled: true,
+            ...(dontRemind ? { screenVisionOnlineNoticeDismissed: true } : {}),
+          });
+        }}
+      />
       <Row label="回答完成后自动语音播报" hint={compact ? undefined : "所选模型配套支持语音合成时，回答生成完毕自动朗读。"}>
         <Switch
           label="回答完成后自动语音播报"
@@ -311,6 +347,9 @@ export function AssistantModelRow({ action, label, prefs, save }: {
   save: (next: AssistantPrefs) => Promise<void>;
 }) {
   const allProfiles = useProviderStore((state) => state.profiles);
+  const defaultLlmId = useProviderStore((state) => state.defaults.llm);
+  const dictPrefs = useDictPrefs((state) => state.prefs);
+  const patchDict = useDictPrefs((state) => state.patch);
   const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
   const feature = prefs[action];
   const selectedLlm = feature.llmProviderId === "default" ? "default" : llmModelValue(feature.llmProviderId, feature.llmModel);
@@ -320,13 +359,89 @@ export function AssistantModelRow({ action, label, prefs, save }: {
   const controlId = `assistant-${action}-model`;
   const fallbackLabel = unavailableLlmLabel(feature.llmProviderId, feature.llmModel, allProfiles);
   const hint = action === "ask" ? "推荐 DeepSeek（自动开启联网、视觉看屏与语音播报）" : undefined;
+  const [pendingSwitch, setPendingSwitch] = useState<{
+    parsed: { llmProviderId: string; llmModel: string };
+    target: "vision" | "text";
+    notice: OnlineScreenNoticeRequest;
+  } | null>(null);
+
+  const handleModelChange = (value: string) => {
+    const parsed = parseModel(value);
+    if (parsed.llmProviderId === feature.llmProviderId && parsed.llmModel === feature.llmModel) return;
+    if (action === "ask") {
+      const online = resolveOnlineLlm(parsed.llmProviderId, parsed.llmModel, allProfiles, defaultLlmId);
+      if (online) {
+        const vision = isVisionCapableLlm(online.profile, online.model);
+        if (vision && prefs.screenVisionEnabled && !prefs.screenVisionOnlineNoticeDismissed) {
+          setPendingSwitch({
+            parsed,
+            target: "vision",
+            notice: { kind: "assistant-vision-switch", modelLabel: online.label },
+          });
+          return;
+        }
+        if (!vision && dictPrefs.activeAppContextEnabled && !dictPrefs.activeAppContextOnlineNoticeDismissed) {
+          setPendingSwitch({
+            parsed,
+            target: "text",
+            notice: { kind: "assistant-text-switch", modelLabel: online.label },
+          });
+          return;
+        }
+      }
+    }
+    void save({ ...prefs, [action]: { ...feature, ...parsed } });
+  };
+
   return (
     <>
       <Row label={label} hint={hint} controlId={controlId} message={llmIssue}>
         <div className={ROW_CONTROL_W}>
-          <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} fallbackLabel={fallbackLabel} panelLabel="选择智能模型" onChange={(value) => void save({ ...prefs, [action]: { ...feature, ...parseModel(value) } })} />
+          <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} fallbackLabel={fallbackLabel} panelLabel="选择智能模型" onChange={handleModelChange} />
         </div>
       </Row>
+      <OnlineScreenNoticeModal
+        request={pendingSwitch?.notice ?? null}
+        onClose={() => setPendingSwitch(null)}
+        onConfirm={(dontRemind) => {
+          if (!pendingSwitch) return;
+          const { parsed, target } = pendingSwitch;
+          setPendingSwitch(null);
+          void (async () => {
+            await save({
+              ...prefs,
+              [action]: { ...feature, ...parsed },
+              ...(dontRemind && target === "vision" ? { screenVisionOnlineNoticeDismissed: true } : {}),
+            });
+            if (dontRemind && target === "text") {
+              await patchDict({ activeAppContextOnlineNoticeDismissed: true });
+            }
+          })();
+        }}
+        onDisableAndSwitch={(dontRemind) => {
+          if (!pendingSwitch) return;
+          const { parsed, target } = pendingSwitch;
+          setPendingSwitch(null);
+          void (async () => {
+            await save({
+              ...prefs,
+              [action]: { ...feature, ...parsed },
+              ...(target === "vision"
+                ? {
+                    screenVisionEnabled: false,
+                    ...(dontRemind ? { screenVisionOnlineNoticeDismissed: true } : {}),
+                  }
+                : {}),
+            });
+            if (target === "text") {
+              await patchDict({
+                activeAppContextEnabled: false,
+                ...(dontRemind ? { activeAppContextOnlineNoticeDismissed: true } : {}),
+              });
+            }
+          })();
+        }}
+      />
     </>
   );
 }

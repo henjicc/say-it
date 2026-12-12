@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const cmd = vi.fn();
@@ -228,5 +228,75 @@ describe("SmartTextPanel", () => {
         antigravity: "general",
       });
     });
+  });
+
+  it("看屏识词开启时切在线模型会弹精简提醒，支持切换并关闭、不再提醒与本地零打扰", async () => {
+    useProviderStore.setState({
+      defaults: { asr: "", llm: "deepseek", translation: "", ocr: "" },
+      profiles: [
+        {
+          id: "local-polish-1.7b",
+          kind: "model-pack:official.llama-polish-1.7b",
+          displayName: "本地 1.7B",
+          enabled: true,
+          capabilities: ["polish"],
+          config: {},
+        } as never,
+        {
+          id: "deepseek",
+          kind: "llm:deepseek",
+          displayName: "DeepSeek",
+          authKind: "api-key",
+          enabled: true,
+          capabilities: ["llm"],
+          status: { configured: true },
+          config: { model: "deepseek-chat", models: [{ name: "deepseek-chat", source: "manual" }] },
+        } as never,
+      ],
+    });
+    useDictPrefs.setState({
+      prefs: {
+        ...useDictPrefs.getState().prefs,
+        smartLlmProviderId: "local-polish-1.7b",
+        smartLlmModel: "",
+        activeAppContextEnabled: true,
+        activeAppContextOnlineNoticeDismissed: false,
+      },
+    });
+
+    render(<SmartTextPanel />);
+
+    // 1. 切到在线模型 -> 弹出提醒，点击「取消」不改变模型
+    fireEvent.click(screen.getByRole("combobox", { name: "智能模型" }));
+    fireEvent.click(await screen.findByRole("option", { name: /deepseek-chat/i }));
+    expect(await screen.findByText("使用在线模型时的屏幕文字说明")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(useDictPrefs.getState().prefs.smartLlmProviderId).toBe("local-polish-1.7b");
+
+    // 2. 再次切到在线模型 -> 点「切换并关闭看屏」同时切模型且关上下文
+    fireEvent.click(screen.getByRole("combobox", { name: "智能模型" }));
+    fireEvent.click(await screen.findByRole("option", { name: /deepseek-chat/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "切换并关闭看屏" }));
+    expect(useDictPrefs.getState().prefs.smartLlmProviderId).toBe("deepseek");
+    expect(useDictPrefs.getState().prefs.activeAppContextEnabled).toBe(false);
+
+    // 3. 在线模型下手动开启「软件上下文」 -> 弹出提醒，勾选「不再提醒」后确认
+    fireEvent.click(screen.getByRole("switch", { name: "软件上下文" }));
+    const openDialog = (await screen.findByText("开启软件上下文")).closest('[role="dialog"]') as HTMLElement;
+    fireEvent.click(within(openDialog).getByRole("checkbox", { name: "不再提醒" }));
+    fireEvent.click(within(openDialog).getByRole("button", { name: "确认开启" }));
+    expect(useDictPrefs.getState().prefs.activeAppContextEnabled).toBe(true);
+    expect(useDictPrefs.getState().prefs.activeAppContextOnlineNoticeDismissed).toBe(true);
+
+    // 4. 切回本地模型不弹提醒；再次切回在线模型因为已勾不再提醒也不再弹
+    fireEvent.click(screen.getByRole("combobox", { name: "智能模型" }));
+    fireEvent.click(await screen.findByRole("option", { name: /1\.7B/ }));
+    expect(document.querySelector('[role="dialog"][data-state="open"]')).toBeNull();
+    expect(useDictPrefs.getState().prefs.smartLlmProviderId).toBe("local-polish-1.7b");
+
+    fireEvent.click(screen.getByRole("combobox", { name: "智能模型" }));
+    fireEvent.click(await screen.findByRole("option", { name: /deepseek-chat/i }));
+    expect(document.querySelector('[role="dialog"][data-state="open"]')).toBeNull();
+    expect(useDictPrefs.getState().prefs.smartLlmProviderId).toBe("deepseek");
   });
 });
