@@ -9,8 +9,8 @@
 ; - 先确认应用已退出，再执行会删除运行库的 PREINSTALL 钩子；
 ; - 默认安装目录名与目录选择器自动追加的子目录名固定为英文 `say-it`，避免路径带中文，
 ;   开始菜单/桌面快捷方式/卸载列表仍使用 `${PRODUCTNAME}`，已装旧版本覆盖升级时沿用原目录；
-; - 目录选择页防套娃与防误装：选中专属空目录（SayIt/say_it/说吧）时实时去重，
-;   手动改为盘符根目录或非空公共目录时自动补回 `\say-it` 并提示确认。
+; - 目录选择页防套娃与防误装：通过「浏览」选中专属空目录（SayIt/say_it/说吧）时实时去重，
+;   手改为已有其他文件的非空公共目录时自动补回 `\say-it` 并提示确认（磁盘根目录由 NSIS 原生禁装）。
 ; 升级 @tauri-apps/cli 时要拿新版本的模板重做这几处修改，否则会用旧模板打包。
 ; 其余钩子在 nsis-hooks.nsh。
 
@@ -323,8 +323,8 @@ Function UninstallWixVersion
 FunctionEnd
 
 ; 5. Choose install directory page：覆盖升级时沿用旧目录，不再询问；
-;    首次安装时在目录页实时避免专属空目录套娃，并阻止直接装进盘符根目录或非空公共目录。
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassiveOrUpgrading
+;    首次安装时在目录页实时避免专属空目录套娃，并阻止直接装进非空公共目录。
+!define MUI_PAGE_CUSTOMFUNCTION_PRE PrepareInstallDirectoryPage
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE LeaveInstallDirectory
 !insertmacro MUI_PAGE_DIRECTORY
 
@@ -414,11 +414,9 @@ FunctionEnd
   !include "{{this}}"
 {{/each}}
 !ifdef LANG_SIMPCHINESE
-  LangString installDirRootNotice ${LANG_SIMPCHINESE} "不能直接安装到磁盘根目录，已自动补充子目录 ${INSTALLDIRNAME}，请确认安装位置后继续。"
   LangString installDirNonEmptyNotice ${LANG_SIMPCHINESE} "所选文件夹非空，为避免文件混杂已自动补充子目录 ${INSTALLDIRNAME}，请确认安装位置后继续。"
 !endif
 !ifdef LANG_ENGLISH
-  LangString installDirRootNotice ${LANG_ENGLISH} "Cannot install directly to a drive root. Appended '${INSTALLDIRNAME}' subfolder—please review and continue."
   LangString installDirNonEmptyNotice ${LANG_ENGLISH} "The selected folder is not empty. Appended '${INSTALLDIRNAME}' subfolder to keep files isolated—please review and continue."
 !endif
 
@@ -909,7 +907,9 @@ Function RemovePreviousFiles
   Delete "$INSTDIR\${INSTALLEDFILES}"
 FunctionEnd
 
-Function SkipIfPassiveOrUpgrading
+Function PrepareInstallDirectoryPage
+  ; 进入目录页前先清零旧控件句柄，避免退回重进时 WM_INITDIALOG 早于 SHOW 向已销毁句柄发消息。
+  StrCpy $mui.DirectoryPage.Directory ""
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
   ${IfThen} $UpgradeInPlace = 1  ${|} Abort ${|}
 FunctionEnd
@@ -942,9 +942,13 @@ Function IsRootDir
   Exch $0
   Push $1
   ${GetRoot} "$0" $1
-  ${If} $0 == "$1"
-  ${OrIf} $0 == "$1\"
-    StrCpy $0 1
+  ${If} $1 != ""
+    ${If} $0 == "$1"
+    ${OrIf} $0 == "$1\"
+      StrCpy $0 1
+    ${Else}
+      StrCpy $0 0
+    ${EndIf}
   ${Else}
     StrCpy $0 0
   ${EndIf}
@@ -972,6 +976,7 @@ Function IsDirEmpty
     ${LoopUntil} ${Errors}
     FindClose $1
   ${EndIf}
+  ClearErrors
   StrCpy $0 $2
   Pop $2
   Pop $1
@@ -995,6 +1000,7 @@ FunctionEnd
 
 ; 用户通过「浏览」选中软件专属空目录（如 D:\Apps\SayIt 或 D:\Apps\说吧）时，
 ; NSIS 会自动追加 \say-it；此处实时去掉多余的一层，让输入框直接显示真实目标目录。
+; 焦点在输入框内时不干预，避免打断用户手工键入子目录名。
 Function .onVerifyInstDir
   ${If} $mui.DirectoryPage.Directory == ""
     Return
@@ -1002,30 +1008,33 @@ Function .onVerifyInstDir
   Push $0
   Push $1
   Push $2
-  Push $INSTDIR
-  Call TrimTrailingSlash
-  Pop $0
-  ${GetFileName} "$0" $1
-  ${If} $1 == "${INSTALLDIRNAME}"
-  ${AndIfNot} ${FileExists} "$0\*.*"
-    ${GetParent} "$0" $1
-    ${If} $1 != ""
-    ${AndIf} ${FileExists} "$1\*.*"
-      Push $1
-      Call IsRootDir
-      Pop $2
-      ${If} $2 = 0
-        ${GetFileName} "$1" $2
-        Push $2
-        Call IsDedicatedAppDirName
+  System::Call 'user32::GetFocus() p .r2'
+  ${If} $2 != $mui.DirectoryPage.Directory
+    Push $INSTDIR
+    Call TrimTrailingSlash
+    Pop $0
+    ${GetFileName} "$0" $1
+    ${If} $1 == "${INSTALLDIRNAME}"
+    ${AndIfNot} ${FileExists} "$0\*.*"
+      ${GetParent} "$0" $1
+      ${If} $1 != ""
+      ${AndIf} ${FileExists} "$1\*.*"
+        Push $1
+        Call IsRootDir
         Pop $2
-        ${If} $2 = 1
-          Push $1
-          Call IsDirEmpty
+        ${If} $2 = 0
+          ${GetFileName} "$1" $2
+          Push $2
+          Call IsDedicatedAppDirName
           Pop $2
           ${If} $2 = 1
-            StrCpy $INSTDIR "$1"
-            SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$1"
+            Push $1
+            Call IsDirEmpty
+            Pop $2
+            ${If} $2 = 1
+              StrCpy $INSTDIR "$1"
+              SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$1"
+            ${EndIf}
           ${EndIf}
         ${EndIf}
       ${EndIf}
@@ -1036,28 +1045,14 @@ Function .onVerifyInstDir
   Pop $0
 FunctionEnd
 
-; 离开目录选择页前保护盘符根目录与已有其他文件的非空目录，避免散文件直接铺在公共目录中。
+; 离开目录选择页前保护已有其他文件的非空目录，避免散文件直接铺在公共目录中
+; （磁盘根目录由 NSIS 默认 AllowRootDirInstall=false 直接置灰按钮拦截）。
 Function LeaveInstallDirectory
   Push $0
   Push $1
   Push $INSTDIR
   Call TrimTrailingSlash
   Pop $0
-
-  Push $0
-  Call IsRootDir
-  Pop $1
-  ${If} $1 = 1
-    ${GetRoot} "$0" $1
-    StrCpy $INSTDIR "$1\${INSTALLDIRNAME}"
-    ${If} $mui.DirectoryPage.Directory != ""
-      SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$INSTDIR"
-    ${EndIf}
-    Pop $1
-    Pop $0
-    MessageBox MB_ICONINFORMATION|MB_OK "$(installDirRootNotice)"
-    Abort
-  ${EndIf}
 
   ${If} ${FileExists} "$0\*.*"
   ${AndIfNot} ${FileExists} "$0\${MAINBINARYNAME}.exe"
