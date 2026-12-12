@@ -1,8 +1,8 @@
-"""生成 README 宣传片与封面。运行 python scripts/promo/render.py。
-
-制作环境使用 numpy、skia-python、FFmpeg、HarmonyOS Sans SC 和 Consolas。
-镜头和原声共用节拍，视频逐帧输出，无需启动录屏、语音识别或编程助手。
+"""渲染「说吧！」宣传片。项目根目录运行 python scripts/promo/render.py。
+依赖 numpy、scipy、skia-python、moderngl (OpenGL 4.3)、FFmpeg，首次先运行 narration.py。
+字体用 HarmonyOS Sans SC、Anton、Inter、Consolas。镜头按音乐节拍定位。
 """
+
 from contextlib import contextmanager
 from functools import lru_cache
 from math import cos, pi, sin
@@ -13,16 +13,16 @@ from tempfile import TemporaryDirectory
 import skia as sk
 
 from score import BEAT, write_score
-
+from studio import pulse, sculpture
 
 ROOT = Path(__file__).resolve().parents[2]
 MEDIA = ROOT / "docs/images"
 FPS = 60
-BG, WHITE, INK, GRAY = 0xF8F9FB, 0xFFFFFF, 0x111827, 0x58677C
-BLUE, SOFT, LINE = 0x2563EB, 0xE3EDFF, 0xD7DEE9
-ICON = sk.Image.open(str(MEDIA / "icon.png"))
-FOREST = sk.Image.open(str(ROOT / "ui/public/subtitle-preview-backdrop.webp"))
-INPUT = sk.Image.open(str(MEDIA / "01语音输入.jpg"))
+SCALE_LINE = "scale = 1 + bass * 0.6"
+INK, PAPER, WHITE = 0x0B0D13, 0xF2F3EF, 0xFFFFFF
+LIME, BLUE, GRAY = 0xD1FC35, 0x254EFF, 0xA7AEBD
+CN, BOLD, MONO, LATIN = "HarmonyOS Sans SC", "Anton", "Consolas", "Inter"
+LOGO = sk.Image.open(str(MEDIA / "icon.png"))
 MODELS = sk.Image.open(str(MEDIA / "03本地模型.jpg"))
 RECT = sk.Rect.MakeXYWH
 SAMPLE = sk.SamplingOptions(sk.FilterMode.kLinear)
@@ -34,15 +34,11 @@ def ramp(t, a, b):
 
 def ease(t, a, b):
     x = ramp(t, a, b)
-    return x ** 3 * (10 - 15 * x + 6 * x * x)
+    return x**3 * (10 - 15 * x + 6 * x * x)
 
 
-def arrive(t, a, b):
+def snap(t, a, b):
     return 1 - (1 - ramp(t, a, b)) ** 4
-
-
-def mix(x, y, k):
-    return x + (y - x) * k
 
 
 def ink(color, alpha=1):
@@ -50,18 +46,16 @@ def ink(color, alpha=1):
 
 
 @contextmanager
-def place(c, x=0, y=0, scale=1, alpha=1):
-    if alpha < 1:
-        c.saveLayerAlpha(None, round(255 * alpha))
-    else:
-        c.save()
+def at(c, x=0, y=0, scale=1, rotation=0):
+    c.save()
     c.translate(x, y)
+    c.rotate(rotation)
     c.scale(scale, scale)
     yield
     c.restore()
 
 
-def box(c, x, y, w, h, r, color, alpha=1, edge=0):
+def box(c, x, y, w, h, color, r=0, alpha=1, edge=0):
     p = ink(color, alpha)
     if edge:
         p.setStyle(sk.Paint.kStroke_Style)
@@ -69,393 +63,512 @@ def box(c, x, y, w, h, r, color, alpha=1, edge=0):
     c.drawRoundRect(RECT(x, y, w, h), r, r, p)
 
 
-@lru_cache(maxsize=16)
-def shadow(w, h, r, blur):
-    pad = blur * 3
-    surface = sk.Surface(w + 2 * pad, h + 2 * pad)
-    p = ink(0x112D5B, 0.12)
-    p.setMaskFilter(sk.MaskFilter.MakeBlur(sk.kNormal_BlurStyle, blur))
-    surface.getCanvas().drawRoundRect(RECT(pad, pad, w, h), r, r, p)
-    return surface.makeImageSnapshot()
-
-
-def panel(c, x, y, w, h, r, color=WHITE, blur=12):
-    if blur:
-        c.drawImage(shadow(w, h, r, blur), x - 3 * blur, y - 2.35 * blur, SAMPLE)
-    box(c, x, y, w, h, r, color)
-    box(c, x, y, w, h, r, LINE, edge=1.4)
+def line(c, x, y, dx, dy, color, width=2, alpha=1):
+    p = ink(color, alpha)
+    p.setStrokeWidth(width)
+    p.setStrokeCap(sk.Paint.kRound_Cap)
+    c.drawLine(x, y, x + dx, y + dy, p)
 
 
 @lru_cache
-def font(size, weight, mono):
+def font(size, face, weight):
     style = sk.FontStyle(weight, 5, sk.FontStyle.kUpright_Slant)
-    family = "Consolas" if mono else "HarmonyOS Sans SC"
-    face = sk.Typeface.MakeFromName(family, style)
-    if face.getFamilyName() != family:
-        raise RuntimeError(f"需要安装字体 {family}")
-    f = sk.Font(face, size)
+    family = sk.Typeface.MakeFromName(face, style)
+    if family.getFamilyName() != face:
+        raise RuntimeError(f"需要安装字体 {face}")
+    f = sk.Font(family, size)
     f.setSubpixel(True)
     f.setLinearMetrics(True)
     f.setHinting(sk.FontHinting.kNone)
     return f
 
 
-def label(c, s, x, y, size, color=INK, weight=500, alpha=1, align=0.5, mono=False):
-    f = font(size, weight, mono)
-    width = f.measureText(s)
-    c.drawString(s, x - align * width, y + size * 0.35, f, ink(color, alpha))
-    return width
+def text(c, s, x, y, size, color, face=CN, weight=900, align=0, alpha=1):
+    f = font(size, face, weight)
+    w = f.measureText(s)
+    center = size * 0.35 if face == CN else f.getMetrics().fCapHeight / 2
+    c.drawString(s, x - align * w, y + center, f, ink(color, alpha))
+    return w
 
 
-def picture(c, image, x, y, w, h, r=0):
-    dest = RECT(x, y, w, h)
-    c.save()
-    if r:
-        c.clipRRect(sk.RRect.MakeRectXY(dest, r, r), True)
-    c.drawImageRect(image, dest, SAMPLE)
-    c.restore()
+def small(c, s, x, y, color, align=0, size=27):
+    return text(c, s, x, y, size, color, MONO, 500, align)
 
 
-def brand(c, x, y, size):
-    picture(c, ICON, x - size * 0.12, y - size * 0.62, size * 1.24, size * 1.24)
-    label(c, "说吧!", x + 1.24 * size, y, size * 0.77, INK, 900, align=0)
+def reveal(c, s, x, y, size, color, t, face=CN, align=0):
+    # 逐字从同一条裁切线后升起，长句只拉开很短的间隔。
+    f = font(size, face, 900)
+    x -= align * f.measureText(s)
+    with at(c):
+        c.clipRect(RECT(-1200, y - 0.66 * size, 4300, 1.27 * size))
+        for i, ch in enumerate(s):
+            u = t - i * min(0.075, 0.36 / len(s))
+            x += text(c, ch, x, y + size * 1.26 * (1 - snap(u, 0, 0.69)), size, color, face)
 
 
-def wave(c, b, x, y, n, step, height, color=BLUE, alpha=1):
-    for i in range(n):
-        u = i / (n - 1)
-        h = 0.49 + 0.29 * sin(i * 1.73 - b * 2.8) + 0.19 * cos(i * 0.52 + b * 2.3)
-        h *= height * (0.25 + 0.75 * sin(pi * u) ** 2)
-        w = step * 0.53
-        box(c, x + (i - n / 2 + 0.5) * step - w / 2, y - (h + w) / 2,
-            w, h + w, w / 2, color, alpha)
+def brand(c, x, y, h, color):
+    c.drawImageRect(LOGO, RECT(x - 0.12 * h, y - 0.62 * h, h * 1.24, h * 1.24), SAMPLE)
+    text(c, "说吧!", x + 1.23 * h, y, h * 0.81, color)
 
 
-def capsule(c, b, x, y, scale=1):
-    with place(c, x, y, scale):
-        panel(c, -99, -33, 198, 66, 33, blur=8)
-        wave(c, b, 0, 0, 14, 11.7, 43, INK)
+def arrow(c, x, y, length, color, angle=0):
+    with at(c, x, y, length / 100, angle):
+        line(c, -45, 0, 90, 0, color, 10)
+        for direction in (-1, 1):
+            line(c, 45, 0, -36, direction * 36, color, 10)
 
 
-def send(c, x, y, enabled):
-    box(c, x - 29, y - 29, 58, 58, 11, BLUE if enabled else 0xE7EAF0)
-    p = ink(WHITE if enabled else 0x96A1B2)
-    p.setStrokeCap(sk.Paint.kRound_Cap)
-    p.setStrokeWidth(4)
-    c.drawLine(x, y - 13, x, y + 13, p)
-    for side in (-1, 1):
-        c.drawLine(x, y - 13, x + side * 11, y - 2, p)
+def cross(c, x, y, color, radius=11):
+    line(c, x - radius, y, radius * 2, 0, color)
+    line(c, x, y - radius, 0, radius * 2, color)
 
 
-def cursor(c, x, y, scale):
-    with place(c, x, y, scale):
-        p = sk.Path().moveTo(0, 0).lineTo(1, 32).lineTo(10, 24).lineTo(16, 38)
-        p.lineTo(23, 35).lineTo(16, 21).lineTo(28, 21).close()
-        stroke = ink(WHITE)
-        stroke.setStyle(sk.Paint.kStroke_Style)
-        stroke.setStrokeWidth(4)
-        stroke.setStrokeJoin(sk.Paint.kRound_Join)
-        c.drawPath(p, stroke)
-        c.drawPath(p, ink(INK))
+def wave(c, b, x, y, width, height, color, count=19):
+    step = width / count
+    for i in range(count):
+        u = i / (count - 1)
+        h = 0.51 + 0.28 * sin(i * 1.74 - b * 3.7) + 0.19 * cos(i * 0.34 + b * 1.64)
+        h = step * 0.42 + h * height * (0.18 + 0.82 * sin(pi * u))
+        box(c, x + (i + 0.27) * step, y - h / 2, 0.46 * step, h, color, 0.23 * step)
 
 
-def title(c, b, s, x, y, size, start, color, align=0.5):
-    f = font(size, 900, False)
-    x -= f.measureText(s) * align
-    for i, ch in enumerate(s):
-        k = arrive(b, start + i * 0.052, start + i * 0.052 + 1.05)
-        x += label(c, ch, x, y + 0.66 * size * (1 - k), size, color, 900, k, 0)
+def timecode(c, b, x, y, color):
+    frame = int(b * BEAT * FPS)
+    small(c, f"00:{frame // FPS:02d}:{frame % FPS:02d}", x, y, color, 1)
 
 
-def intro(c, b):
-    k = arrive(b, 0, 1.35)
-    for side in (-1, 1):
-        x = 960 + side * (460 + 630 * k)
-        with place(c, x, 530):
-            c.skew(-0.21, 0)
-            wave(c, b, 0, 0, 33, 29, 510, BLUE, 1 - 0.72 * k)
-    with place(c, 960, 540, 0.95 + 0.05 * k):
-        brand(c, -278, -269, 70)
-        box(c, -25, -291, 2, 44, 1, LINE)
-        label(c, "桌面语音输入", 17, -269, 43, GRAY, align=0)
-        title(c, b, "Vibe Coding", 0, -70, 182, 0.15, INK)
-        title(c, b, "开口写提示词", 0, 133, 148, 1.1, BLUE)
-        if b > 1.6:
-            box(c, 465, 57, 10, 157, 5, BLUE, 0.5 + 0.5 * cos(5 * (b - 2.3)))
+def tag(c, s, x, y, color, bg):
+    w = font(36, CN, 700).measureText(s)
+    box(c, x, y - 34, w + 68, 68, bg, 9)
+    text(c, s, x + 34, y, 36, color, weight=700)
 
 
-PROMPT = "给播放器加个进度条。"
-REVISED = "给播放器加个可拖动的波形进度条。"
+def keyframe(c, b, x, y, zoom, angles, key=None):
+    c.drawImage(sculpture(b, x, y, zoom, angles, key), 0, 0)
 
 
-def speech(c, b, edit):
-    # 让删除的字在原位划去后收拢，保留文字沿同一条基线移入输入框。
-    parts = ["改成波形，要能拖动"] if edit else ["给播放器加个", "音量条，哦不，", "进度条"]
-    start, end = (22, 25) if edit else (8, 14)
-    done = ease(b, end + (0.35 if edit else 2.05), end + (1 if edit else 3))
-    shrink = 0 if edit else ease(b, 15.15, 16.22)
-    count = sum(map(len, parts))
-    pos = ramp(b, start, end - 0.7) * count
-    width = (pos - (len(parts[1]) * shrink if not edit else 0)) * 36
-    with place(c, 0, 124 - 46 * done, 1 - 0.08 * done, arrive(b, start, start + 0.36) * (1 - done)):
-        panel(c, -width / 2 - 36, -40, width + 72, 80, 14, blur=0)
-        i = 0
-        x = -width / 2
-        for j, part in enumerate(parts):
-            strike = ease(b, 13.88, 14.84) if j == 1 else 0
-            for ch in part:
-                opacity = ramp(pos, i, i + 0.75) * (1 - shrink if j == 1 else 1)
-                label(c, ch, x, 0, 36, GRAY if strike else INK, 500, opacity, 0)
-                x += 36 * (1 - shrink if j == 1 else 1)
-                i += 1
-            if strike:
-                length = len(part) * 36 * (1 - shrink)
-                box(c, x - length, 0, length * strike, 3, 1.5, 0xDB4B50, 1 - shrink)
+def heading(c, b, cover=False):
+    # 画面只有数字资产和项目图标，浅色版同时作为 README 封面。
+    c.clear(0xFF000000 | PAPER)
+    k = 1 if cover else snap(b, 4, 4.72)
+    x = 111 if cover else 105
+    brand(c, x, 108, 72, INK)
+    with at(c, x, 0):
+        c.skew(-0.065, 0)
+        reveal(c, "VIBE", 19, 325, 295, BLUE, b - 4, BOLD)
+        reveal(c, "CODING", 28, 622, 292, INK, b - 4.13, BOLD)
+    z = 360 if cover else 346 + 126 * (1 - k) + 14 * sin(b * 1.6)
+    keyframe(c, b, 1431 + (1 - k) * 250, 542, z, (0.55, 0.47 + 0.17 * sin(b), -0.61 + 0.21 * b))
+    with at(c, 689, 320 + 340 * (1 - k), 0.92 + 0.08 * k, -8):
+        box(c, -21, -66, 626, 132, LIME, 5)
+        text(c, "开口写提示词", 7, -2, 77, INK)
+        arrow(c, 541, 0, 73, INK, -45)
+    if cover:
+        box(c, 110, 837, 382, 96, INK, 48)
+        c.drawPath(sk.Path().moveTo(156, 864).lineTo(156, 906).lineTo(189, 885).close(), ink(LIME))
+        text(c, "播放短片", 215, 884, 37, WHITE, weight=700)
+        small(c, "0:30", 458, 883, WHITE, 1, 34)
+        text(c, "桌面 AI 语音输入", 544, 884, 42, INK, weight=700)
+    else:
+        wave(c, b, 110, 922, 176, 72, BLUE)
+        text(c, "桌面 AI 语音输入", 316, 920, 46, INK, weight=700)
+    for dx in (0, 1):
+        cross(c, 1806, 100 + dx * 880, INK)
 
 
-def dictation(c, b):
-    edit = b >= 20
-    for at, line1, line2, until in [(6, "按下快捷键，", "直接说", 13),
-                                    (13, "说错了？", "自动修正", 20),
-                                    (20, "选中提示词，", "开口改", 29)]:
-        if at <= b < until:
-            k = ease(b, until - 0.65, until)
-            x = (len(line1) - len(line2)) * 28
-            with place(c, 0, -202 - k * 26, alpha=1 - k):
-                title(c, b, line1, x, 0, 56, at, INK, 1)
-                title(c, b, line2, x, 0, 56, at + 0.28, BLUE, 0)
-    panel(c, -421, -66, 842, 132, 18, blur=16)
-    box(c, -421, -66, 842, 132, 18, BLUE, 0.64, 1.7)
-    send(c, 371, 17, b >= 16.8)
-    label(c, "＋", -383, 31, 28, GRAY)
-    label(c, "Agent", -343, 31, 21, GRAY, align=0)
-    selection = ease(b, 20.8, 21.84)
-    output = ease(b, 16.5, 17.25)
-    rewrite = ease(b, 25.6, 26.33)
-    width = 36 * len(PROMPT)
-    if b < 16.5:
-        label(c, "描述你想要的功能", -376, -21, 33, GRAY, 400, 0.65 * (1 - ease(b, 16, 16.5)), 0)
-    if selection:
-        box(c, -391, -47, (width + 7) * selection, 52, 5, 0xA6CBFF, 1 - rewrite)
-    if rewrite < 1:
-        label(c, PROMPT, -386, -21 + (1 - output) * 12 - 20 * rewrite,
-              36, INK, 500, output * (1 - rewrite), 0)
-    if rewrite:
-        label(c, REVISED, -386, -21 + 30 * (1 - rewrite), 36, INK, 500, rewrite, 0)
-    if not selection or rewrite == 1:
-        caret = -389 + (len(REVISED) if rewrite else len(PROMPT)) * 36 * output
-        box(c, caret, -42, 3, 43, 1, BLUE, 0.6 + 0.4 * cos(b * 4))
-    if 20 < b < 22.6:
-        cursor(c, -386 + width * selection, -9, ease(b, 20, 20.47) * (1 - ease(b, 22, 22.6)))
-    if 27.5 < b < 30.6:
-        travel = ease(b, 27.5, 29.2)
-        cursor(c, 125 + 240 * travel, 189 - 176 * travel,
-               1.14 * (1 - 0.23 * sin(pi * ramp(b, 29.15, 29.85))) * (1 - ease(b, 29.9, 30.6)))
-    if 6.7 < b < 27:
-        key = sum(sin(pi * ramp(b, t - 0.2, t + 0.38)) for t in (8, 14, 22, 25))
-        with place(c, 0, 5 * key, alpha=ease(b, 6.7, 7.5) * (1 - ease(b, 26, 27))):
-            panel(c, -421, 187, 164, 58, 10, blur=5)
-            box(c, -421, 187, 164, 58, 10, BLUE, key)
-            label(c, "Caps Lock", -339, 216, 28, WHITE if key > 0.5 else INK)
-        start, finish = (22, 26) if edit else (8, 17)
-        on = arrive(b, start - 0.1, start + 0.45) * (1 - ease(b, finish - 0.62, finish))
-        if on:
-            with place(c, 0, 216 + 15 * (1 - on), alpha=on):
-                capsule(c, b, 0, 0)
-            speech(c, b, edit)
+def opening(c, b):
+    if b < 4:
+        k = ease(b, -0.4, 1.42)
+        c.clear(0xFF000000 | INK)
+        keyframe(
+            c,
+            b,
+            1360 + 380 * (1 - k),
+            546,
+            366 + 770 * (1 - k) + 20 * cos(3 * b),
+            (0.42 + 0.25 * sin(b), 0.92 - b * 0.14, 0.4 + 0.19 * b),
+        )
+        brand(c, 116, 117, 75, WHITE)
+        reveal(c, "让声音", 102, 428, 196, WHITE, b - 0.62)
+        reveal(c, "看得见", 102, 664, 211, LIME, b - 1.38)
+        with at(c, 116, 940, snap(b, 0.57, 1.18)):
+            wave(c, b, 0, 0, 225, 78, LIME)
+        text(c, "桌面 AI 语音输入", 387, 938, 42, PAPER, weight=500, alpha=ease(b, 0.75, 1.22))
+    elif b < 7.25:
+        heading(c, b)
+    else:
+        c.clear(0xFF000000 | PAPER)
+        press = ease(b, 7.78, 8.04) - ease(b, 8.14, 8.6)
+        keyframe(
+            c,
+            b,
+            1170,
+            479,
+            399 + 122 * snap(b, 7.25, 8.14) + 370 * ease(b, 9.36, 10),
+            (0.65 - 0.11 * (b - 7), 0.09, -0.3 + 0.07 * (b - 7)),
+            0.19 * press,
+        )
+        with at(c, 451, 876, 0.84 + 0.16 * snap(b, 7.6, 8.25)):
+            box(c, -310, -74, 620, 148, INK, 74)
+            wave(c, b, -256, 0, 170, 98, LIME, 13)
+            text(c, "一键听写", -35, -2, 68, WHITE)
 
 
-def player(c, b):
-    # 编程助手的示例输出与「说吧！」的听写面板分列显示。
-    k = ease(b, 35.6, 37.6)
-    seek = ease(b, 40, 42.25)
-    progress = 0.18 + 0.006 * (b - 30) + 0.49 * seek
-    panel(c, -288, -305, 576, 610, 28, blur=20)
-    with place(c, 0, -60 * k):
-        picture(c, FOREST, -139, -188, 278, 278, 17)
-        label(c, "山间来信", 0, 149, 38, INK, 700)
-        label(c, "Morning Mist", 0, 196, 23, GRAY)
-    for i in range(73):
-        u = i / 72
-        a = arrive(b, 36 + 1.16 * u, 37.3 + 1.16 * u)
-        x = mix(-238, 238, u)
-        h = a * (7 + 46 * abs(sin(1.2 * i) * cos(i * 0.29)) + 10 * cos(i * 0.56) ** 2)
-        box(c, x - 2, 201 - h / 2, 4, h, 2, BLUE if u < progress else LINE)
+def editor(c, b):
+    c.clear(0xFF000000 | INK)
+    snippets = [
+        "import * as THREE from 'three';",
+        "const clock = new THREE.Clock();",
+        "export function draw(fft: Uint8Array) {",
+        "  const bass = fft[0] / 255;",
+        f"  const {SCALE_LINE};",
+        "  group.scale.setScalar(scale);",
+        "  group.rotation.z = clock.getElapsedTime();",
+        "  renderer.render(scene, camera);",
+        "}",
+    ]
+    with at(c, 0, 124 - (b * 19) % 86):
+        for i in range(13):
+            s = snippets[(i + int(b * 19 / 86)) % len(snippets)]
+            text(c, s, 90, i * 86, 55, 0x95A6DE, MONO, 500, alpha=0.085)
+
+
+def listening(c, b, x, y, scale=1):
+    with at(c, x, y, scale):
+        box(c, -148, -48, 296, 96, PAPER, 48)
+        wave(c, b, -115, 0, 230, 68, INK, 15)
+
+
+def dictate(c, b):
+    editor(c, b)
+    done = ease(b, 16.16, 17.16)
+    zoom = 1 + 0.024 * (b - 10) + 0.062 * done
+    with at(c, 960, 540, zoom):
+        c.drawCircle(-702, -307, 10, ink(LIME))
+        text(c, "语音听写" if b < 14.45 else "智能润色", -666, -307, 39, PAPER, weight=700)
+        text(c, "AI 编程助手", 697, -307, 36, GRAY, weight=500, align=1)
+        line(c, -702, -249, 1404, 0, GRAY, alpha=0.36)
+        words = [
+            ("用 ", 10.05),
+            ("Three.js ", 10.49),
+            ("做个", 11.73),
+            ("波形，", 12.4),
+            ("不对，", 13.7),
+            ("做个", 14.56),
+            ("圆环", 15.2),
+            ("。", 16.1),
+        ]
+        start = -694 + done * 162
+        remove = ease(b, 15.95, 16.49)
+        align = ease(b, 16.15, 16.85)
+        join = ease(b, 16.65, 17.2)
+        strike = ease(b, 14.4, 15.52)
+        for i, (word, t) in enumerate(words):
+            cancel = 2 <= i < 5
+            a = snap(b, t, t + 0.39)
+            color = LIME if i in (1, 6) else WHITE
+            if cancel and b > 14.45:
+                color = GRAY
+            if i == 4:
+                start = -694 + font(107, CN, 700).measureText("用 Three.js ") * align + 162 * done
+            y = (-72 if i < 4 else 103) * (1 - join)
+            size = 107
+            w = text(
+                c,
+                word,
+                start,
+                y + 33 * (1 - a),
+                size,
+                color,
+                weight=700,
+                alpha=a * (1 - remove if cancel else 1),
+            )
+            if cancel and strike:
+                box(c, start, y - 4, w * strike, 9, 0xFF5840, 4, 1 - remove)
+            start += w * (1 - remove if cancel else 1)
+        listening(c, b, 0, 290, 1 - 0.25 * done)
+
+
+def dictionary(c, b):
+    c.clear(0xFF000000 | BLUE)
+    with at(c, 0, 0, 1, -6):
+        labels = ["Node.js", "GitHub", "TypeScript", "Three.js", "WebGL", "React", "Tailwind"]
+        line_y = 710
+        travel = 408 * (1 - snap(b, 18, 20.45)) - 9 * ease(b, 21, 22)
+        for i, s in enumerate(labels):
+            y = line_y + (i - 3) * 222 + travel
+            color = LIME if i == 3 else WHITE
+            text(c, s, 1430, y, 155, color, LATIN, 900, 0.5, 1 if i == 3 else 0.21)
+        box(c, 911, line_y - 107, 1018, 222, LIME, 12, edge=5)
+    brand(c, 114, 114, 73, WHITE)
+    reveal(c, "热词词库", 98, 449, 160, WHITE, b - 18)
+    reveal(c, "记住你的术语", 105, 626, 99, LIME, b - 18.4)
+    arrow(c, 198, 919, 145, WHITE)
+
+
+def edit(c, b):
+    editor(c, b)
+    selected = ease(b, 22.1, 23.08)
+    replace = ease(b, 28.33, 28.97)
+    push = ease(b, 30, 31.57)
+    with at(c, 960 - 600 * push, 540 - 58 * push, 1 + 0.02 * (b - 22) + push):
+        reveal(c, "选中" if b < 24 else "开口改写", 0, -277, 118, LIME, b - (22 if b < 24 else 24), align=0.5)
+        box(c, -746, -128, 1492, 268, PAPER, 31)
+        text(c, "＋    Agent", -680, 70, 37, INK, weight=700)
+        tag(c, "Three.js", -407, 72, INK, 0xDCE2ED)
+        box(c, 581, 10, 114, 105, BLUE, 22)
+        arrow(c, 638, 62, 58, WHITE, -90)
+        old = "用 Three.js 做个圆环。"
+        width = font(68, CN, 700).measureText(old)
+        box(c, -694, -87, width * selected, 93, 0xA5C5FF, 6, 1 - replace)
+        text(c, old, -694, -44 - 22 * replace, 68, INK, weight=700, alpha=1 - replace)
+        if replace:
+            text(
+                c,
+                "用 Three.js 做一个随鼓点跳动的银色圆环。",
+                -694,
+                -44 + 56 * (1 - replace),
+                62,
+                INK,
+                weight=700,
+                alpha=replace,
+            )
+        if b < 24:
+            x = -695 + width * selected
+            for y in (-80, -6):
+                line(c, x - 12, y, 24, 0, BLUE, 5)
+            line(c, x, -80, 0, 74, BLUE, 5)
+        elif b < 28.94:
+            k = snap(b, 24, 24.38) * (1 - ease(b, 28.62, 28.94))
+            with at(c, 0, 266, k):
+                wave(c, b, -374, 0, 173, 85, LIME, 15)
+                text(
+                    c,
+                    "银色的，跟着鼓点跳。"[: round(10 * ramp(b, 24.45, 28.5))],
+                    -150,
+                    0,
+                    56,
+                    WHITE,
+                    weight=700,
+                )
+        else:
+            k = ease(b, 28.94, 29.93)
+            with at(c, 275 + 365 * k, 247 - 178 * k, 1 - 0.2 * sin(pi * ramp(b, 29.85, 30.32))):
+                p = sk.Path().moveTo(0, 0).lineTo(4, 83).lineTo(29, 63).lineTo(45, 96)
+                p.lineTo(62, 88).lineTo(45, 54).lineTo(78, 52).close()
+                outline = ink(INK)
+                outline.setStyle(sk.Paint.kStroke_Style)
+                outline.setStrokeWidth(8)
+                c.drawPath(p, outline)
+                c.drawPath(p, ink(LIME))
+
+
+def performance(c, b):
+    c.clear(0xFF000000 | INK)
+    # 镜头沿着节奏由大特写拉到正面，最后把动画放进教程的双语字幕轨道。
+    if b < 38:
+        u = snap(b, 31.95, 33.76)
+        slide = ease(b, 34.48, 35.72)
+        size = 322 + 735 * (1 - u) - 84 * slide + 30 * pulse(b)
+        x = 960 + 330 * (1 - u) + 520 * slide
+        angles = (1.24 - 0.88 * u + sin(b * 1.9) * 0.19, 0.43 * cos(b * 0.91), b * 0.32)
+        for i in range(160):
+            a = i * pi / 80
+            r = 477 - 91 * slide
+            m = 21 if i % 10 == 0 else 6
+            line(c, x + r * cos(a), 540 + r * sin(a), m * cos(a), m * sin(a), GRAY, 2, 0.58)
+        keyframe(c, b, x, 540, size, angles)
+        if slide:
+            with at(c, -1080 * (1 - slide), 0):
+                small(c, "ring.ts", 106, 382, GRAY, size=42)
+                box(c, 100, 480, 940, 130, 0x252933, 18)
+                small(c, SCALE_LINE[: round(22 * ramp(b, 35.02, 36.17))], 151, 543, LIME, size=57)
+                small(
+                    c,
+                    "group.scale.setScalar(scale)"[: round(28 * ramp(b, 36.17, 37.16))],
+                    111,
+                    708,
+                    PAPER,
+                    size=46,
+                )
+        with at(c, 0, -210 * (1 - u)):
+            text(c, "AI 编程助手", 90, 103, 40, WHITE, CN, 700)
+            text(c, "效果预览", 90, 166, 38, LIME, weight=700)
+            timecode(c, b, 1826, 106, GRAY)
+        with at(c, 0, 160 * (1 - u)):
+            wave(c, b, 92, 963, 265, 85, LIME, 27)
+            for i in range(4):
+                box(c, 1630 + 48 * i, 939, 37, 35, LIME if i <= int(b) % 4 else 0x363945)
+    else:
+        k = snap(b, 44, 44.82)
+        size = 280 - 50 * k
+        keyframe(
+            c,
+            b,
+            960 + 520 * (1 - k),
+            385 + 176 * (1 - k),
+            size,
+            (0.24 + 0.3 * cos(b * 0.82), 0.31 * sin(b), 0.7 + b * 0.16),
+        )
+        tag(c, "实时双语字幕", 96, 105, INK, LIME)
+        timecode(c, b, 1820, 108, WHITE)
+        for i, (s, t) in enumerate([("The ring moves to the beat.", 44.33), ("圆环随鼓点跳动。", 45.12)]):
+            y = 788 + 96 * i
+            box(c, 365, y - 40, 1190, 82, 0x242732, 14, snap(b, t, t + 0.4))
+            chars = round(ramp(b, t, t + 1.67) * len(s))
+            text(c, s[:chars], 960, y, 55, WHITE if not i else LIME, CN, 700, 0.5)
+        box(c, 96, 979, 1728, 6, 0x424653, 3)
+        box(c, 96, 979, 1728 * (0.29 + 0.044 * (b - 44)), 6, LIME, 3)
+
+
+def ask(c, b):
+    c.clear(0xFF000000 | PAPER)
+    keyframe(c, b, 1480, 561, 280 + 22 * pulse(b), (0.5, 0.49, -0.17 * b))
+    brand(c, 105, 112, 68, INK)
+    reveal(c, "看屏问答", 91, 326, 147, INK, b - 38)
+    box(c, 100, 480, 940, 130, INK, 18)
+    small(c, SCALE_LINE, 151, 543, LIME, size=57)
+    line(c, 140, 618, 0, 89, INK, 3)
+    line(c, 140, 707, 65, 0, INK, 3)
+    wave(c, b, 225, 709, 112, 63, BLUE, 13)
+    text(c, "这行代码做什么？", 377, 709, 56, INK, weight=700)
+    k = snap(b, 40.82, 41.6)
     if k:
-        x = mix(-238, 238, progress)
-        c.drawCircle(x, 201, 10 * k, ink(BLUE))
-        label(c, f"0:{round(59 * progress):02d}", -238, 258, 20, GRAY, 500, k, 0, True)
-        label(c, "0:59", 238, 258, 20, GRAY, 500, k, 1, True)
-        c.drawCircle(0, 263, 24 * k, ink(BLUE))
-        for dx in (-6, 2):
-            box(c, dx, 254, 4, 18, 2, WHITE, k)
-        hold = ease(b, 39.76, 40.06) * (1 - ease(b, 42.2, 42.6))
-        c.drawCircle(x, 201, 22 * hold, ink(BLUE, 0.14))
-        if 38.7 < b < 43.25:
-            cursor(c, x + 80 * (1 - ease(b, 38.7, 39.93)), 203 + 80 * (1 - ease(b, 38.7, 39.93)),
-                   (1 - 0.15 * hold) * (1 - ease(b, 42.5, 43.25)))
+        with at(c, 100, 863 + 64 * (1 - k), k):
+            box(c, 0, -70, 961, 140, BLUE, 22)
+            text(c, "低音越强，圆环就越大。", 50, -2, 66, WHITE, weight=700)
 
 
-def coding(c, b):
-    k = ease(b, 29.7, 31.45)
-    with place(c, 0, -267 * k, mix(1, 0.90, k)):
-        if k < 1:
-            with place(c, alpha=1 - k):
-                dictation(c, b)
-        if k:
-            box(c, -420, -58, 840, 116, 17, SOFT, k)
-            label(c, REVISED, 0, 0, 37, INK, 500, k)
-    if b < 30.3:
-        return
-    label(c, "正在修改播放器" if b < 36 else "已更新播放器", -373, -124, 34, INK, 700, arrive(b, 30.3, 31.4), 0)
-    label(c, "Player.tsx", -348, -45, 25, GRAY, 500, arrive(b, 31, 31.9), 0, True)
-    for i, line in enumerate(["<Waveform", "  peaks={peaks}", "  progress={time / duration}",
-                              "  onSeek={ratio => {", "    audio.currentTime = ratio * duration",
-                              "  }}", "/>"]):
-        t = 31.5 + i * 0.58
-        if b < t:
-            continue
-        label(c, str(i + 1), -350, 14 + i * 39, 25, GRAY, 500, align=0, mono=True)
-        n = round(len(line) * ramp(b, t, t + 0.56))
-        label(c, line[:n], -300, 14 + i * 39, 30,
-              BLUE if i in (0, 6) else INK, 500, align=0, mono=True)
-    done = ease(b, 35.6, 36.6)
-    if done:
-        label(c, "已添加可拖动的波形进度条。", -373, 325, 30, BLUE, 700, done, 0)
+def timeline(c, b):
+    c.clear(0xFF000000 | PAPER)
+    reveal(c, "波形校对", 98, 211, 158, INK, b - 50)
+    rise = snap(b, 50, 50.85)
+    with at(c, 0, 530 + 500 * (1 - rise)):
+        box(c, 0, -136, 1920, 272, INK)
+        with at(c, -(b - 50) * 74, 0):
+            for i in range(310):
+                h = 10 + 197 * abs(sin(i * 0.157) * cos(i * 2.1) * sin(i * 0.061))
+                box(c, i * 8, -h / 2, 5, h, LIME if i * 8 < 1190 else GRAY, 2)
+            for x, w, s in [
+                (124, 518, "声音变成图形。"),
+                (656, 664, "圆环随鼓点跳动。"),
+                (1334, 580, "试着加快节奏。"),
+            ]:
+                active = x == 656
+                box(c, x, 155, w, 130, BLUE if active else 0xDCE1EA, 15)
+                text(c, s, x + 48, 219, 49, WHITE if active else INK, weight=700)
+        point = 1190 - (b - 50) * 74
+        box(c, point - 2, -174, 4, 488, BLUE)
+        box(c, point - 12, -177, 24, 26, BLUE, 3)
+    if b > 52.1:
+        for i, s in enumerate(["SRT", "VTT"]):
+            t = snap(b, 52.13 + i * 0.59, 52.98 + i * 0.59)
+            with at(c, 1234 + i * 344, 213 + 66 * (1 - t), t, -6 + i * 9):
+                box(c, -155, -88, 310, 176, BLUE if not i else LIME, 16)
+                text(c, s, -119, 0, 112, WHITE if not i else INK, BOLD)
+                arrow(c, 95, 1, 64, WHITE if not i else INK, -90)
+    text(c, "导出字幕", 1790, 958, 44, INK, weight=700, align=1)
 
 
-def workspace(c, b):
-    # 同一张双栏工作台，先推近输入框，再跟着发送动作移向右侧播放器。
-    enter = ease(b, 3.55, 5.55)
-    left = ease(b, 5.85, 8) - ease(b, 29.5, 31.55)
-    right = ease(b, 37.4, 39.7)
-    scale = 0.91 + 1.07 * left + 0.56 * right
-    with place(c, 960, 540 + (1 - enter) * 1100, scale):
-        c.translate(444 * left - 495 * right, -42 * left - 43 * right)
-        if left < 1 and right < 1:
-            with place(c, alpha=1 - max(left, right)):
-                panel(c, -920, -494, 1840, 988, 24, BG, 24)
-                box(c, -920, -396, 1840, 1.5, 0, LINE)
-                box(c, 69, -396, 1.5, 890, 0, LINE)
-                label(c, "AI 编程助手", -857, -446, 32, INK, 700, align=0)
-                label(c, "Player.tsx", -98, -446, 26, GRAY, 500, mono=True)
-                label(c, "效果预览", 122, -446, 32, INK, 700, align=0)
-                for i in range(3):
-                    c.drawCircle(797 + i * 26, -445, 5, ink(GRAY))
-        if right < 1:
-            with place(c, -444, 42, alpha=1 - right):
-                coding(c, b)
-        with place(c, 495, 43):
-            player(c, b)
+def local(c, b):
+    c.clear(0xFF000000 | INK)
+    k = snap(b, 56, 57.24)
+    with at(c, 891 + 1120 * (1 - k), 176 - 13 * (b - 56), 0.81):
+        c.clipRRect(sk.RRect.MakeRectXY(RECT(0, 0, 1937, 1280), 26, 26), True)
+        c.drawImageRect(MODELS, RECT(0, 0, 1937, 1280), SAMPLE)
+    brand(c, 104, 115, 72, WHITE)
+    reveal(c, "断网照用", 94, 368, 164, LIME, b - 56.2)
+    text(c, "下载本地模型后", 104, 519, 52, WHITE, weight=500)
+    for i, (name, role) in enumerate([("Qwen3-ASR", "本地识别"), ("SayIt-Polish", "本地润色")]):
+        start = 56.4 + 1.13 * i
+        u = snap(b, start, start + 0.97)
+        with at(c, 70 - 1070 * (1 - u), 702 + i * 158):
+            box(c, 0, -67, 977, 134, BLUE if not i else LIME, 16)
+            color = WHITE if not i else INK
+            text(c, name, 46, 0, 68, color, LATIN, 700)
+            text(c, role, 908, 0, 49, color, weight=700, align=1)
+            arrow(c, 570, 0, 61, color)
 
 
-def desktop(c, b):
-    # 用仓库里的公开界面图展示模型配置，不读取本机账户或工作区内容。
-    models = ease(b, 48.1, 49.7)
-    slide = arrive(b, 43.5, 45.5)
-    with place(c, 120, 0):
-        brand(c, 0, 165, 72)
-        if b < 48.9:
-            with place(c, -42 * models, 0, alpha=1 - ease(b, 48.1, 48.9)):
-                title(c, b, "编辑器里", 0, 424, 112, 43.6, INK, 0)
-                title(c, b, "直接听写", 0, 567, 112, 44.15, BLUE, 0)
-                label(c, "文字自动填到光标处", 4, 727, 40, GRAY, 500, slide, 0)
-        else:
-            with place(c, 52 * (1 - models), 0, alpha=ease(b, 48.9, 49.6)):
-                title(c, b, "断网也能", 0, 424, 112, 48.86, INK, 0)
-                title(c, b, "写提示词", 0, 567, 112, 49.23, BLUE, 0)
-                label(c, "装好本地模型，离线听写和润色", 4, 727, 34, GRAY, 500, models, 0)
-    with place(c, 720 + 400 * (1 - slide) - 55 * models, 141 - 4 * (b - 44), 0.68 + 0.09 * models):
-        panel(c, 0, 0, 1937, 1280, 23, blur=34)
-        if b < 48.9:
-            picture(c, INPUT, 0, 0, 1937, 1280, 23)
-            box(c, 795, 365, 982, 595, 12, 0xF0F1F5)
-            panel(c, 854, 509, 866, 90, 12, blur=6)
-            send(c, 1675, 554, b > 46.6)
-            if b > 46.6:
-                label(c, REVISED, 885, 554, 33, INK, 500, arrive(b, 46.6, 47.1), 0)
-            else:
-                capsule(c, b, 1287, 736)
-                label(c, REVISED[:round(ramp(b, 43.8, 46.2) * len(REVISED))], 1287, 649, 30)
-        else:
-            with place(c, 0, 60 * (1 - models)):
-                picture(c, MODELS, 0, 0, 1937, 1280, 23)
-    for i, (model, role) in enumerate([("Qwen3-ASR", "本地识别"), ("SayIt-Polish", "本地润色")]):
-        t = 49.8 + i * 1.72
-        if b > t:
-            k = arrive(b, t, t + 1)
-            with place(c, 1224, 476 + i * 176 + 60 * (1 - k), 0.94 + 0.06 * k, k):
-                panel(c, -449, -70, 898, 140, 21, blur=26)
-                box(c, -403, -31, 66, 62, 10, SOFT)
-                wave(c, b, -370, 0, 5, 9, 40)
-                label(c, model, -299, 0, 49, INK, 700, align=0)
-                label(c, role, 402, 0, 34, BLUE, 700, align=1)
+def providers(c, b):
+    c.clear(0xFF000000 | LIME)
+    reveal(c, "在线模型，随你选", 960, 267, 128, INK, b - 62, align=0.5)
+    k = snap(b, 62, 63.55)
+    with at(c, 960, 650 - 46 * k, 1, -6):
+        for j, row in enumerate(
+            [
+                ["OpenAI", "DeepSeek", "Claude", "Gemini", "Kimi"],
+                ["Kimi", "MiniMax", "Qwen", "GLM", "OpenAI", "Groq"],
+            ]
+        ):
+            x = -1460 + (1 - 2 * j) * (355 * (1 - k) + 62 * (b - 63))
+            for s in row:
+                w = font(90, LATIN, 700).measureText(s) + 132
+                box(c, x, j * 218, w, 193, INK if not j else WHITE, 96)
+                text(c, s, x + 66, j * 218 + 94, 90, WHITE if not j else INK, LATIN, 700)
+                x += w + 21
 
 
 def outro(c, b):
-    k = ease(b, 55.6, 57.4)
-    for side in (-1, 1):
-        with place(c, 960 + side * (940 - 80 * k), 410):
-            c.skew(-0.21, 0)
-            wave(c, b, 0, 0, 39, 24, 360, BLUE, 0.28 * k)
-    with place(c, 960, 425, 0.8 + 0.2 * k):
-        brand(c, -327, 0, 220)
-    title(c, b, "说了，就写好了", 960, 655, 79, 57.25, INK)
-    label(c, "免费开源    /    Windows  ·  macOS", 960, 822, 41, GRAY, 500, ease(b, 58.6, 59.9))
+    c.clear(0xFF000000 | PAPER)
+    k = ease(b, 65.88, 67.08)
+    if k < 1:
+        keyframe(c, b, 960, 510, 465 + 1640 * k, (0.13, 0.17, 0.31 * b))
+    with at(c, 960, 449, 0.58 + 0.42 * snap(b, 66.3, 67.1)):
+        brand(c, -407, 0, 255, INK)
+    reveal(c, "说了，就写好了", 960, 729, 89, INK, b - 66.98, align=0.5)
+    text(
+        c,
+        "免费开源    /    Windows  +  macOS",
+        960,
+        903,
+        46,
+        BLUE,
+        weight=700,
+        align=0.5,
+        alpha=ease(b, 67.65, 68.58),
+    )
+    for x in (-50, 1510):
+        with at(c, x, 448):
+            c.skew(-0.2, 0)
+            with at(c, 230, 0, snap(b, 66.5, 67.37)):
+                wave(c, b, -230, 0, 460, 246, BLUE, 19)
 
 
 def frame(b):
-    surface = sk.Surface.MakeRaster(sk.ImageInfo.Make(1920, 1080, sk.kBGRA_8888_ColorType, sk.kPremul_AlphaType))
+    surface = sk.Surface.MakeRaster(
+        sk.ImageInfo.Make(1920, 1080, sk.kBGRA_8888_ColorType, sk.kPremul_AlphaType)
+    )
     c = surface.getCanvas()
-    c.clear(BG | 0xFF000000)
-    if b < 5.5:
-        with place(c, 0, -1100 * ease(b, 3.4, 5.5)):
-            intro(c, b)
-    if 3.4 <= b < 44:
-        workspace(c, b)
-    if 44 <= b < 56:
-        desktop(c, b)
-    if b >= 56:
-        outro(c, b)
-    # 一道与图标同斜度的色块擦过画面，在完全遮挡时换景。
-    for cut in (44, 56):
-        if abs(b - cut) <= 1:
-            with place(c, 960, 540):
-                c.skew(-0.21, 0)
-                x = 2640 * (ease(b, cut - 1, cut + 1) * 2 - 1)
-                box(c, x - 1340, -550, 2540, 1100, 0, SOFT)
-                box(c, x - 1170, -550, 2340, 1100, 0, BLUE)
+    for end, draw in [
+        (10, opening),
+        (18, dictate),
+        (22, dictionary),
+        (31.33, edit),
+        (38, performance),
+        (44, ask),
+        (50, performance),
+        (56, timeline),
+        (62, local),
+        (66, providers),
+        (72, outro),
+    ]:
+        if b < end:
+            draw(c, b)
+            break
+    # 在发送箭头的方向上擦入预览，切点对齐配乐留白。
+    if 30.6 < b < 32:
+        with at(c, 960, 540):
+            c.skew(-0.24, 0)
+            x = 2400 * (2 * ease(b, 30.65, 32) - 1)
+            box(c, x - 1190, -544, 2380, 1088, BLUE)
+            arrow(c, x, 0, 570, LIME, -45)
     return surface.makeImageSnapshot()
 
 
 def poster():
-    surface = sk.Surface(1920, 840)
-    c = surface.getCanvas()
-    c.clear(BG | 0xFF000000)
-    brand(c, 106, 122, 81)
-    label(c, "Vibe Coding", 100, 319, 133, INK, 900, align=0)
-    label(c, "开口写提示词", 100, 483, 122, BLUE, 900, align=0)
-    box(c, 106, 639, 408, 107, 21, BLUE)
-    c.drawPath(sk.Path().moveTo(154, 670).lineTo(154, 715).lineTo(190, 692).close(), ink(WHITE))
-    label(c, "播放短片", 295, 691, 39, WHITE, 700)
-    label(c, "0:30", 442, 692, 34, WHITE)
-    with place(c, 1064, 101):
-        c.rotate(-5)
-        panel(c, 0, 0, 990, 643, 30, WHITE, 37)
-        label(c, "Player.tsx", 60, 62, 38, INK, 700, align=0, mono=True)
-        box(c, 0, 121, 990, 2, 0, LINE)
-        box(c, 44, 118, 258, 6, 2, BLUE)
-        for i, (s, color) in enumerate([("function Player() {", BLUE), ("  const src = song.url", INK),
-                                       ("  return <audio src={src} />", GRAY), ("}", BLUE)]):
-            label(c, s, 67, 172 + i * 57, 40, color, 500, align=0, mono=True)
-        panel(c, -158, 380, 948, 149, 23, WHITE, 24)
-        label(c, "给播放器加个波形进度条", -107, 453, 60, INK, 700, align=0)
-        box(c, 564, 416, 5, 72, 2, BLUE)
-        with place(c, 704, 455, 1.65):
-            send(c, 0, 0, True)
-        cursor(c, 717, 474, 1.9)
-        panel(c, 73, 581, 420, 139, 70, WHITE, 19)
-        wave(c, 5, 283, 650, 17, 20, 97)
+    surface = sk.Surface(1920, 1080)
+    heading(surface.getCanvas(), 5.42, True)
     return surface.makeImageSnapshot()
 
 
@@ -467,21 +580,58 @@ def render():
         write_score(audio)
         movie = Path(work) / "say-it.mp4"
         command = [
-            "ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra",
-            "-s", "1920x1080", "-r", str(FPS), "-i", "pipe:0", "-i", str(audio),
-            "-vf", "scale=out_color_matrix=bt709,format=yuv420p", "-colorspace", "bt709",
-            "-color_primaries", "bt709", "-color_trc", "bt709",
-            "-c:v", "libx264", "-crf", "17", "-preset", "fast", "-g", "120",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(movie),
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+            "1920x1080",
+            "-r",
+            str(FPS),
+            "-i",
+            "pipe:0",
+            "-i",
+            str(audio),
+            "-vf",
+            "scale=out_color_matrix=bt709,format=yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "medium",
+            "-maxrate",
+            "8000k",
+            "-bufsize",
+            "9600k",
+            "-g",
+            "120",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(movie),
         ]
         with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
-            for i in range(30 * FPS):
-                encoder.stdin.write(frame(i / FPS / BEAT).tobytes())
+            for i in range(round(72 * BEAT * FPS)):
+                encoder.stdin.write(frame(i / (FPS * BEAT)).tobytes())
             encoder.stdin.close()
             if encoder.wait():
                 raise subprocess.CalledProcessError(encoder.returncode, command)
         cover = Path(work) / "say-it-cover.png"
-        poster().save(str(cover))
+        poster().resize(1600, 900, sk.SamplingOptions(sk.CubicResampler.Mitchell())).save(str(cover))
         movie.replace(MEDIA / movie.name)
         cover.replace(MEDIA / cover.name)
 
