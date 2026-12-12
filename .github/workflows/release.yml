@@ -4,14 +4,25 @@ on:
   push:
     tags:
       - 'v*.*.*'
-  # 手动触发只构建并上传安装包，不核对 tag、不发布，用来提前确认各平台能打出包。
+  # 手动触发默认只构建并上传安装包以提前验证；传入 publish_from_run_id 与 release_tag 时复用已通过的同提交构建产物直接发布。
   workflow_dispatch:
+    inputs:
+      publish_from_run_id:
+        description: "复用已构建成功的 Release Run ID 直接发布（留空则仅试跑构建）"
+        required: false
+        type: string
+        default: ""
+      release_tag:
+        description: "复用产物发布时对应的已推送标签（如 v2.0.0）"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref_name }}
+  group: release-${{ github.event_name }}-${{ inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -21,6 +32,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.release_tag || '' }}
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -29,15 +42,18 @@ jobs:
       - name: verify version and changelog
         env:
           EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          PUBLISH_FROM_RUN_ID: ${{ inputs.publish_from_run_id }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          if [ "$EVENT_NAME" = "push" ]; then
+          if [ "$EVENT_NAME" = "push" ] || [ -n "$PUBLISH_FROM_RUN_ID" ]; then
+            test -n "$RELEASE_TAG"
             node scripts/verify-release-version.mjs "$RELEASE_TAG"
           else
             node scripts/verify-release-version.mjs
           fi
 
   build-windows:
+    if: ${{ inputs.publish_from_run_id == '' }}
     needs: verify-version
     runs-on: windows-latest
     steps:
@@ -91,6 +107,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    if: ${{ inputs.publish_from_run_id == '' }}
     needs: verify-version
     # Xcode 26 编译 Liquid Glass .icon 的 AssetCatalogAgent-AssetRuntime 依赖 macOS 26 宿主框架，
     # 在 macos-15 宿主上会触发 CoreMedia/AVFCore 符号缺失崩溃；最低运行系统版本仍由 15.5 约束。
@@ -170,23 +187,49 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push'
-    needs: [build-windows, build-macos]
+    if: >-
+      always() && (
+        (github.event_name == 'push' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_from_run_id != '' && needs.verify-version.result == 'success')
+      )
+    needs: [verify-version, build-windows, build-macos]
     permissions:
       contents: write
+      actions: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.release_tag || '' }}
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+
+      - name: verify reused build run
+        if: ${{ inputs.publish_from_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_RUN_ID: ${{ inputs.publish_from_run_id }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_TAG"
+          tag_sha="$(git rev-parse HEAD)"
+          run_info="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN_ID}" --jq '[.path, .status, .conclusion, .head_sha] | @tsv')"
+          IFS=$'\t' read -r run_path run_status run_conclusion run_sha <<< "$run_info"
+          test "$run_path" = ".github/workflows/release.yml"
+          test "$run_status" = "completed"
+          test "$run_conclusion" = "success"
+          test "$run_sha" = "$tag_sha"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: sayit-*
           path: release-assets
           merge-multiple: true
+          run-id: ${{ inputs.publish_from_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: prepare release notes
         run: node scripts/release-notes.mjs "$RUNNER_TEMP/release-notes.md"
@@ -194,7 +237,7 @@ jobs:
       - name: publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -247,4 +290,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           UPDATER_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATER_SIGNING_PRIVATE_KEY }}
-        run: node scripts/publish-update-mirror.mjs release-assets "$RUNNER_TEMP/release-notes.md"
+        run: GITHUB_SHA="$(git rev-parse HEAD)" node scripts/publish-update-mirror.mjs release-assets "$RUNNER_TEMP/release-notes.md"
