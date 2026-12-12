@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { withMacBuildEnv } from "./macos-build-env.mjs";
 import { signLocalAppBundle } from "./macos-dev-signing.mjs";
-import { buildWithFreshRelease, replacesLocalRelease } from "./rust-cache-guard.mjs";
+import { buildWithFreshRelease, repairIncompleteSherpaCache, replacesLocalRelease } from "./rust-cache-guard.mjs";
 
 const [command, ...args] = process.argv.slice(2);
 if (!command) throw new Error("缺少 Tauri 子命令");
@@ -24,14 +24,36 @@ if (process.platform === "darwin" && command === "build") {
   env.APPLE_SIGNING_IDENTITY = "-";
 }
 
+function resolveTargetTriple(cliArgs) {
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if ((arg === "--target" || arg === "-t") && cliArgs[i + 1]) return cliArgs[i + 1];
+    if (arg.startsWith("--target=")) return arg.slice("--target=".length) || null;
+  }
+  return null;
+}
+
+const isHelp = args.includes("--help") || args.includes("-h");
 // Windows 的 npm 命令入口是 .cmd，不能直接作为 spawnSync 的可执行文件。
 const require = createRequire(import.meta.url);
 const tauriCli = require.resolve("@tauri-apps/cli/tauri.js");
-const runTauri = () =>
-  spawnSync(process.execPath, [tauriCli, command, ...args], {
+const runTauri = () => {
+  if (!isHelp && (command === "build" || command === "dev")) {
+    const profile =
+      command === "build"
+        ? args.includes("--debug") || args.includes("-d")
+          ? "debug"
+          : "release"
+        : args.includes("--release") || args.includes("-r")
+          ? "release"
+          : "debug";
+    repairIncompleteSherpaCache({ profile, targetTriple: resolveTargetTriple(args), env });
+  }
+  return spawnSync(process.execPath, [tauriCli, command, ...args], {
     stdio: "inherit",
     env,
   });
+};
 const result = command === "build" ? buildWithFreshRelease(args, runTauri) : runTauri();
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);

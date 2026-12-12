@@ -155,6 +155,82 @@ export function guardDebugCache() {
   writeFileSync(toolchainStampPath, `${currentToolchain}\n`);
 }
 
+const sherpaLinkLibraryPattern = /^(?:lib)?sherpa-onnx-c-api\.(?:a|dylib|lib|so)$/i;
+/** sherpa-onnx-sys 的构建脚本复制到 profile 目录、再由 build.rs 分发的运行库。 */
+const sherpaRuntimeLibrariesByPlatform = {
+  win32: [
+    "onnxruntime.dll",
+    "onnxruntime_providers_shared.dll",
+    "sherpa-onnx-c-api.dll",
+    "sherpa-onnx-cxx-api.dll",
+  ],
+  darwin: ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"],
+};
+
+function containsSherpaLinkLibrary(root) {
+  if (!existsSync(root)) return false;
+  const pending = [root];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        pending.push(path.join(current, entry.name));
+      } else if (sherpaLinkLibraryPattern.test(entry.name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function removeMatchingEntries(root, pattern) {
+  if (!existsSync(root)) return;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (pattern.test(entry.name)) {
+      rmSync(path.join(root, entry.name), { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * 删掉 sherpa-onnx-sys 的构建记录，让 Cargo 重跑它的构建脚本。
+ * 旧布局是 `build/sherpa-onnx-sys-<哈希>`、`.fingerprint/`、`deps/`；
+ * Rust 1.100 起的新布局把指纹和产物都放在 `build/sherpa-onnx-sys/<哈希>/` 下。
+ */
+function forgetSherpaBuild(profileRoot) {
+  removeMatchingEntries(path.join(profileRoot, "build"), /^sherpa-onnx-sys(?:-|$)/);
+  removeMatchingEntries(path.join(profileRoot, ".fingerprint"), /^sherpa-onnx-sys-/);
+  removeMatchingEntries(path.join(profileRoot, "deps"), /sherpa_onnx_sys/);
+}
+
+/**
+ * Rust 缓存会保留「构建脚本已跑过」的指纹，却不保留它在 OUT_DIR 之外产出的文件：下载解压的预编译库，
+ * 以及复制到 profile 目录的运行库。Cargo 认为它已是最新，不会重跑，build.rs 就找不到运行库。
+ */
+export function repairIncompleteSherpaCache({
+  profile = "debug",
+  targetTriple = null,
+  targetRoot: root = path.resolve(process.env.CARGO_TARGET_DIR ?? "src-tauri/target"),
+  platform = process.platform,
+  env = process.env,
+} = {}) {
+  if (env.SHERPA_ONNX_LIB_DIR) return false;
+  const profileRoot = targetTriple ? path.join(root, targetTriple, profile) : path.join(root, profile);
+  const prebuiltRoot = path.join(root, "sherpa-onnx-prebuilt");
+  if (!containsSherpaLinkLibrary(prebuiltRoot)) {
+    rmSync(prebuiltRoot, { recursive: true, force: true });
+    const profileRoots = new Set([path.join(root, "debug"), path.join(root, "release"), profileRoot]);
+    for (const dir of profileRoots) forgetSherpaBuild(dir);
+    return true;
+  }
+  const runtimeLibs = sherpaRuntimeLibrariesByPlatform[platform] ?? [];
+  if (runtimeLibs.some((name) => !existsSync(path.join(profileRoot, name)))) {
+    forgetSherpaBuild(profileRoot);
+    return true;
+  }
+  return false;
+}
+
 /**
  * run-tauri 的 build 入口：本地 release 只保留最新一次构建，打包前清掉旧的 release 产物与安装包，
  * 因此每次本地打包（含失败后的重试）都从零编译 release。

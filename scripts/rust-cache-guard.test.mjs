@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,6 +9,7 @@ import {
   SIZE_CHECK_INTERVAL_MS,
   debugCleanupReason,
   directorySize,
+  repairIncompleteSherpaCache,
   replacesLocalRelease,
   shouldCheckDebug,
   staleSherpaEntries,
@@ -97,6 +98,55 @@ test("目录体积递归累计文件大小，目录不存在时为 0", () => {
     writeFileSync(path.join(root, "deps", "nested", "b.bin"), Buffer.alloc(32));
     assert.equal(directorySize(root), 42);
     assert.equal(directorySize(path.join(root, "missing")), 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CI 恢复缓存缺少 sherpa 预编译库或 profile 运行库时仅清理 sherpa-onnx-sys 记录", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "rust-cache-sherpa-"));
+  const seedSherpaArtifacts = (profileDir) => {
+    mkdirSync(path.join(profileDir, "build", "sherpa-onnx-sys-abc"), { recursive: true });
+    mkdirSync(path.join(profileDir, "build", "other-crate-123"), { recursive: true });
+    mkdirSync(path.join(profileDir, ".fingerprint", "sherpa-onnx-sys-abc"), { recursive: true });
+    mkdirSync(path.join(profileDir, "deps"), { recursive: true });
+    writeFileSync(path.join(profileDir, "deps", "libsherpa_onnx_sys-abc.rlib"), "x");
+    writeFileSync(path.join(profileDir, "deps", "libother_crate-123.rlib"), "x");
+  };
+  try {
+    const releaseDir = path.join(root, "release");
+    seedSherpaArtifacts(releaseDir);
+
+    // 1. 缺少 prebuilt 目录时清理 sherpa-onnx-sys 记录并保留其他 crate 缓存。
+    assert.equal(
+      repairIncompleteSherpaCache({ profile: "release", targetRoot: root, platform: "darwin", env: {} }),
+      true,
+    );
+    assert.equal(existsSync(path.join(releaseDir, "build", "sherpa-onnx-sys-abc")), false);
+    assert.equal(existsSync(path.join(releaseDir, ".fingerprint", "sherpa-onnx-sys-abc")), false);
+    assert.equal(existsSync(path.join(releaseDir, "deps", "libsherpa_onnx_sys-abc.rlib")), false);
+    assert.equal(existsSync(path.join(releaseDir, "build", "other-crate-123")), true);
+    assert.equal(existsSync(path.join(releaseDir, "deps", "libother_crate-123.rlib")), true);
+
+    // 2. prebuilt 完整但 profile 根目录缺少任一运行库时触发清理；补齐后不再清理。
+    const prebuiltLibDir = path.join(root, "sherpa-onnx-prebuilt", "sherpa-onnx-v1.13.5", "lib");
+    mkdirSync(prebuiltLibDir, { recursive: true });
+    writeFileSync(path.join(prebuiltLibDir, "libsherpa-onnx-c-api.dylib"), "x");
+    seedSherpaArtifacts(releaseDir);
+    writeFileSync(path.join(releaseDir, "libsherpa-onnx-c-api.dylib"), "x");
+    assert.equal(
+      repairIncompleteSherpaCache({ profile: "release", targetRoot: root, platform: "darwin", env: {} }),
+      true,
+    );
+    assert.equal(existsSync(path.join(releaseDir, "build", "sherpa-onnx-sys-abc")), false);
+
+    seedSherpaArtifacts(releaseDir);
+    writeFileSync(path.join(releaseDir, "libonnxruntime.dylib"), "x");
+    assert.equal(
+      repairIncompleteSherpaCache({ profile: "release", targetRoot: root, platform: "darwin", env: {} }),
+      false,
+    );
+    assert.equal(existsSync(path.join(releaseDir, "build", "sherpa-onnx-sys-abc")), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
