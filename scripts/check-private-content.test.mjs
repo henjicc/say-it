@@ -7,9 +7,12 @@ import { findTextIssues, isMediaAllowed, parseAddedLines, pathNeedles, readLocal
 
 const none = { paths: [], terms: [], user: undefined };
 
-test("媒体只允许放在软件资源与测试素材目录", () => {
+test("媒体只允许放在软件资源与测试素材目录，README 素材按完整文件名放行", () => {
   assert.equal(isMediaAllowed("src-tauri/icons/tray/macos.png"), true);
   assert.equal(isMediaAllowed("ui/public/cues/tick-up.wav"), true);
+  assert.equal(isMediaAllowed("docs/images/say-it-cover.png"), true);
+  assert.equal(isMediaAllowed("docs/images/say-it.mp4"), true);
+  assert.equal(isMediaAllowed("docs/images/say-it.mp4.backup.mp4"), false);
   assert.equal(isMediaAllowed("docs/images/设置.png"), false);
   assert.equal(isMediaAllowed("docs/task/界面/录屏.mp4"), false);
   assert.equal(isMediaAllowed("src/main.rs"), true);

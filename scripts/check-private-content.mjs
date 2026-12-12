@@ -16,12 +16,14 @@ const MEDIA_ALLOWED = [
   "src-tauri/resources/",
   "src-tauri/tests/fixtures/",
   "ui/public/",
-  // README 用图逐个登记，换图时同步改这里。
+  // README 的图片与宣传片按文件名逐个登记。
   "docs/images/icon.png",
   "docs/images/01语音输入.jpg",
   "docs/images/02实时字幕.jpg",
   "docs/images/03本地模型.jpg",
   "docs/images/04设置.jpg",
+  "docs/images/say-it-cover.png",
+  "docs/images/say-it.mp4",
 ];
 const SELF_EXEMPT = [
   "scripts/check-private-content.mjs",
@@ -46,7 +48,9 @@ const PRIVATE_KEY_PATTERN =
 const NAME_CHAR = /[\p{L}\p{N}_.-]/u;
 
 export function isMediaAllowed(file) {
-  return !MEDIA_EXT.test(file) || MEDIA_ALLOWED.some((prefix) => file === prefix || file.startsWith(prefix));
+  return !MEDIA_EXT.test(file) || MEDIA_ALLOWED.some((entry) =>
+    entry.endsWith("/") ? file.startsWith(entry) : file === entry
+  );
 }
 
 function normalizePath(value) {
