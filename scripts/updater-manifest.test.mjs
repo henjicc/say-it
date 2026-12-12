@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   LATEST_TAG,
   buildAssetUrls,
+  buildSiteLatestScript,
   compareSemver,
   isPrerelease,
   mergeReleaseIntoManifest,
@@ -109,4 +110,42 @@ test("CNB 清理策略保留清单、固定最新通道、最近两个正式版�
     pruned.map((item) => item.id).sort(),
     ["b1", "s1"],
   );
+});
+
+test("官网 latest.js 仅取 stable 通道并优先带版本号的 CNB 与 GitHub 直链", () => {
+  const payload = {
+    channels: {
+      stable: {
+        version: "2.0.1",
+        tag: "v2.0.1",
+        assets: {
+          "windows-x86_64": {
+            urls: buildAssetUrls({ tag: "v2.0.1", filename: "SayIt_2.0.1_x64-setup.exe", includeCnb: true }),
+          },
+          "macos-aarch64": {
+            urls: buildAssetUrls({ tag: "v2.0.1", filename: "SayIt_2.0.1_arm64.dmg", includeCnb: true }),
+          },
+        },
+      },
+      beta: {
+        version: "2.1.0-beta.1",
+        tag: "v2.1.0-beta.1",
+        assets: {},
+      },
+    },
+  };
+  const script = buildSiteLatestScript(payload);
+  assert.ok(script?.startsWith("window.__sayitLatestRelease&&window.__sayitLatestRelease("));
+  const jsonText = script.trim().slice("window.__sayitLatestRelease&&window.__sayitLatestRelease(".length, -2);
+  const parsed = JSON.parse(jsonText);
+  assert.equal(parsed.version, "2.0.1");
+  assert.equal(
+    parsed.links.windows.primaryUrl,
+    "https://cnb.cool/henjicc/say-it/-/releases/download/v2.0.1/SayIt_2.0.1_x64-setup.exe",
+  );
+  assert.equal(
+    parsed.links.macArm.githubUrl,
+    "https://github.com/henjicc/say-it/releases/download/v2.0.1/SayIt_2.0.1_arm64.dmg",
+  );
+  assert.equal(buildSiteLatestScript({ channels: { stable: null, beta: payload.channels.beta } }), null);
 });

@@ -7,6 +7,7 @@ export const GITHUB_REPO = "henjicc/say-it";
 export const CNB_REPO = "henjicc/say-it";
 export const MANIFEST_TAG = "update-manifest";
 export const MANIFEST_FILENAME = "update.json";
+export const SITE_LATEST_FILENAME = "latest.js";
 export const LATEST_TAG = "latest";
 export const STABLE_ALIAS_FILENAMES = Object.freeze({
   "windows-x86_64": "SayIt-x64-setup.exe",
@@ -160,6 +161,39 @@ export function verifySignedManifest(envelope, publicKeyBase64 = UPDATER_PUBLIC_
     throw new Error(`不支持的更新清单正文版本：${parsed?.formatVersion}`);
   }
   return parsed;
+}
+
+/**
+ * 生成供官网通过 `<script>` 直接从 CNB 国内读取的最新正式版元数据脚本（JSONP，无 CORS Origin 拦截）。
+ * 仅使用 `channels.stable`，发布测试版不会覆盖官网稳定版下载指向。
+ */
+export function buildSiteLatestScript(
+  manifestPayload,
+  { githubRepo = GITHUB_REPO, cnbRepo = CNB_REPO } = {},
+) {
+  const stable = manifestPayload?.channels?.stable;
+  if (!stable || typeof stable.version !== "string" || !stable.assets || typeof stable.assets !== "object") {
+    return null;
+  }
+  const version = stable.version.trim();
+  if (!version) return null;
+  const pickLink = (platform) => {
+    const urls = Array.isArray(stable.assets?.[platform]?.urls) ? stable.assets[platform].urls : [];
+    const primaryUrl = urls.find((url) => typeof url === "string" && url.startsWith(`https://cnb.cool/${cnbRepo}/-/releases/download/`))
+      || `https://cnb.cool/${cnbRepo}/-/releases/download/${LATEST_TAG}/${STABLE_ALIAS_FILENAMES[platform]}`;
+    const githubUrl = urls.find((url) => typeof url === "string" && url.startsWith(`https://github.com/${githubRepo}/releases/download/`))
+      || `https://github.com/${githubRepo}/releases/latest`;
+    return { primaryUrl, githubUrl };
+  };
+  const payload = {
+    version,
+    links: {
+      windows: pickLink("windows-x86_64"),
+      macArm: pickLink("macos-aarch64"),
+    },
+  };
+  const json = JSON.stringify(payload).replace(/</g, "\\u003c");
+  return `window.__sayitLatestRelease&&window.__sayitLatestRelease(${json});\n`;
 }
 
 /**

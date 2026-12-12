@@ -14,10 +14,13 @@ export interface LatestReleaseInfo {
 }
 
 const REPO = "henjicc/say-it";
-const GITHUB_LATEST_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+const CNB_LATEST_SCRIPT_URL = `https://cnb.cool/${REPO}/-/releases/download/update-manifest/latest.js`;
+const CNB_DOWNLOAD_PREFIX = `https://cnb.cool/${REPO}/-/releases/download/`;
+const GITHUB_DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
 const GITHUB_LATEST_PAGE = `https://github.com/${REPO}/releases/latest`;
 const CNB_WINDOWS_ASSET = "SayIt-x64-setup.exe";
 const CNB_MAC_ARM_ASSET = "SayIt-arm64.dmg";
+const LATEST_SCRIPT_TIMEOUT_MS = 6_000;
 
 export const REPO_LINKS = {
   github: `https://github.com/${REPO}`,
@@ -28,75 +31,110 @@ export const REPO_LINKS = {
 
 export const DOWNLOAD_LINKS: DownloadLinks = {
   windows: {
-    primaryUrl: `https://cnb.cool/${REPO}/-/releases/download/latest/${CNB_WINDOWS_ASSET}`,
+    primaryUrl: `${CNB_DOWNLOAD_PREFIX}latest/${CNB_WINDOWS_ASSET}`,
     githubUrl: GITHUB_LATEST_PAGE,
   },
   macArm: {
-    primaryUrl: `https://cnb.cool/${REPO}/-/releases/download/latest/${CNB_MAC_ARM_ASSET}`,
+    primaryUrl: `${CNB_DOWNLOAD_PREFIX}latest/${CNB_MAC_ARM_ASSET}`,
     githubUrl: GITHUB_LATEST_PAGE,
   },
 };
 
-function normalizeVersionFromTag(tagName: unknown): string | null {
-  if (typeof tagName !== "string") return null;
-  const trimmed = tagName.trim().replace(/^v/i, "");
+function normalizeVersion(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().replace(/^v/i, "");
   return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(trimmed) ? trimmed : null;
 }
 
-function safeGithubAssetUrl(url: unknown): string | null {
+function safeUrlWithPrefix(url: unknown, prefix: string): string | null {
   if (typeof url !== "string") return null;
   const trimmed = url.trim();
-  return trimmed.startsWith(`https://github.com/${REPO}/releases/download/`) ? trimmed : null;
+  return trimmed.startsWith(prefix) ? trimmed : null;
 }
 
-export async function fetchLatestRelease(signal?: AbortSignal): Promise<LatestReleaseInfo | null> {
-  try {
-    const response = await fetch(GITHUB_LATEST_API, {
-      signal,
-      headers: { Accept: "application/vnd.github+json" },
-    });
-    if (!response.ok) return null;
-    const data = (await response.json()) as {
-      tag_name?: unknown;
-      draft?: unknown;
-      prerelease?: unknown;
-      assets?: Array<{ name?: unknown; browser_download_url?: unknown }>;
+function parseLatestReleasePayload(raw: unknown): LatestReleaseInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as {
+    version?: unknown;
+    links?: {
+      windows?: { primaryUrl?: unknown; githubUrl?: unknown };
+      macArm?: { primaryUrl?: unknown; githubUrl?: unknown };
     };
-    if (data.draft || data.prerelease) return null;
-    const version = normalizeVersionFromTag(data.tag_name);
-    if (!version) return null;
-
-    const expectedWin = `SayIt_${version}_x64-setup.exe`;
-    const expectedMac = `SayIt_${version}_arm64.dmg`;
-    let windowsGithubUrl: string | null = null;
-    let macArmGithubUrl: string | null = null;
-    for (const asset of data.assets ?? []) {
-      const url = safeGithubAssetUrl(asset?.browser_download_url);
-      if (!url) continue;
-      if (asset?.name === expectedWin) windowsGithubUrl = url;
-      if (asset?.name === expectedMac) macArmGithubUrl = url;
-    }
-    if (!windowsGithubUrl && !macArmGithubUrl) {
-      return null;
-    }
-
-    return {
-      version,
-      links: {
-        windows: {
-          primaryUrl: DOWNLOAD_LINKS.windows.primaryUrl,
-          githubUrl: windowsGithubUrl ?? GITHUB_LATEST_PAGE,
-        },
-        macArm: {
-          primaryUrl: DOWNLOAD_LINKS.macArm.primaryUrl,
-          githubUrl: macArmGithubUrl ?? GITHUB_LATEST_PAGE,
-        },
-      },
-    };
-  } catch {
-    // 网络受限、API 限流或请求中止时静默回退：CNB 按钮继续直连下载，GitHub 按钮跳最新 Release 页面
+  };
+  const version = normalizeVersion(record.version);
+  if (!version) return null;
+  const winPrimary = safeUrlWithPrefix(record.links?.windows?.primaryUrl, CNB_DOWNLOAD_PREFIX);
+  const macPrimary = safeUrlWithPrefix(record.links?.macArm?.primaryUrl, CNB_DOWNLOAD_PREFIX);
+  const winGithub = safeUrlWithPrefix(record.links?.windows?.githubUrl, GITHUB_DOWNLOAD_PREFIX);
+  const macGithub = safeUrlWithPrefix(record.links?.macArm?.githubUrl, GITHUB_DOWNLOAD_PREFIX);
+  if (!winPrimary && !macPrimary && !winGithub && !macGithub) {
     return null;
   }
+  return {
+    version,
+    links: {
+      windows: {
+        primaryUrl: winPrimary ?? DOWNLOAD_LINKS.windows.primaryUrl,
+        githubUrl: winGithub ?? DOWNLOAD_LINKS.windows.githubUrl,
+      },
+      macArm: {
+        primaryUrl: macPrimary ?? DOWNLOAD_LINKS.macArm.primaryUrl,
+        githubUrl: macGithub ?? DOWNLOAD_LINKS.macArm.githubUrl,
+      },
+    },
+  };
+}
+
+declare global {
+  interface Window {
+    __sayitLatestRelease?: (payload: unknown) => void;
+  }
+}
+
+/**
+ * 通过 `<script>` 从 CNB 国内镜像读取最新正式版元数据，不访问 GitHub API、不受跨域 Origin 拦截。
+ * 加载失败或超时时静默返回 null，页面继续使用 `DOWNLOAD_LINKS` 固定兜底链接。
+ */
+export function fetchLatestRelease(signal?: AbortSignal): Promise<LatestReleaseInfo | null> {
+  if (typeof document === "undefined" || typeof window === "undefined" || signal?.aborted) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const script = document.createElement("script");
+    const timer = window.setTimeout(() => finish(null), LATEST_SCRIPT_TIMEOUT_MS);
+
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (window.__sayitLatestRelease === onPayload) {
+        delete window.__sayitLatestRelease;
+      }
+      script.onload = null;
+      script.onerror = null;
+      script.remove();
+    };
+
+    const finish = (result: LatestReleaseInfo | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => finish(null);
+    const onPayload = (payload: unknown) => finish(parseLatestReleasePayload(payload));
+
+    window.__sayitLatestRelease = onPayload;
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    script.async = true;
+    script.referrerPolicy = "no-referrer";
+    script.src = `${CNB_LATEST_SCRIPT_URL}?t=${Math.floor(Date.now() / 60_000)}`;
+    script.onerror = () => finish(null);
+    script.onload = () => finish(null);
+    document.head.appendChild(script);
+  });
 }
 
 export function detectPlatform(): "mac" | "win" {

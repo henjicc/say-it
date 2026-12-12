@@ -310,7 +310,7 @@ export default function App() {
                       {index === 0 && (
                         <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5 sm:mt-6 sm:gap-3">
                           <a
-                            href={DOWNLOAD_LINKS.windows.primaryUrl}
+                            href={downloadLinks.windows.primaryUrl}
                             target="_blank"
                             rel="noreferrer"
                             className={`${platform === "win" ? "si-btn" : "si-ghost"} inline-flex h-10 items-center gap-2 px-4 text-xs font-medium no-underline sm:h-11 sm:px-5 sm:text-sm`}
@@ -319,7 +319,7 @@ export default function App() {
                             <span>{messages.heroCtaWin}</span>
                           </a>
                           <a
-                            href={DOWNLOAD_LINKS.macArm.primaryUrl}
+                            href={downloadLinks.macArm.primaryUrl}
                             target="_blank"
                             rel="noreferrer"
                             className={`${platform === "mac" ? "si-btn" : "si-ghost"} inline-flex h-10 items-center gap-2 px-4 text-xs font-medium no-underline sm:h-11 sm:px-5 sm:text-sm`}

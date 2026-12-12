@@ -10,8 +10,10 @@ import {
   LATEST_TAG,
   MANIFEST_FILENAME,
   MANIFEST_TAG,
+  SITE_LATEST_FILENAME,
   STABLE_ALIAS_FILENAMES,
   buildAssetUrls,
+  buildSiteLatestScript,
   isPrerelease,
   mergeReleaseIntoManifest,
   selectCnbReleasesToPrune,
@@ -191,6 +193,7 @@ async function syncToCnb({
   releaseNotesFull,
   assets,
   manifestFile,
+  siteLatestFile,
   manifestPayload,
 }) {
   let targetRelease = await cnbFindReleaseByTag(token, tag);
@@ -255,6 +258,10 @@ async function syncToCnb({
   }
   console.log(`[CNB] 更新签名清单：${MANIFEST_FILENAME}`);
   await cnbUploadAsset(token, manifestRelease.id, manifestFile, MANIFEST_FILENAME);
+  if (siteLatestFile && fs.existsSync(siteLatestFile)) {
+    console.log(`[CNB] 更新官网最新元数据：${SITE_LATEST_FILENAME}`);
+    await cnbUploadAsset(token, manifestRelease.id, siteLatestFile, SITE_LATEST_FILENAME);
+  }
 
   // 清理历史旧版本附件，将 CNB 对象存储占用长期压在低位
   const allReleases = await cnbRequest(token, `/${CNB_REPO}/-/releases?page=1&page_size=100`);
@@ -364,6 +371,12 @@ async function main() {
   const manifestFile = path.join(assetsDir, MANIFEST_FILENAME);
   fs.writeFileSync(manifestFile, `${JSON.stringify(signedEnvelope, null, 2)}\n`, "utf8");
 
+  const siteLatestScript = buildSiteLatestScript(nextPayload);
+  const siteLatestFile = siteLatestScript ? path.join(assetsDir, SITE_LATEST_FILENAME) : null;
+  if (siteLatestFile && siteLatestScript) {
+    fs.writeFileSync(siteLatestFile, siteLatestScript, "utf8");
+  }
+
   const previousStableVersion = previousPayload?.channels?.stable?.version || null;
   const updateLatestAlias = shouldAdvanceStableLatest(version, previousStableVersion);
 
@@ -377,6 +390,7 @@ async function main() {
       releaseNotesFull,
       assets,
       manifestFile,
+      siteLatestFile,
       manifestPayload: nextPayload,
     });
   } else {
