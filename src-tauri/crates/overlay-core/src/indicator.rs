@@ -92,8 +92,9 @@ const TEXT_FRESH_FADE_MAX_CHARS: usize = 10;
 /// 实时识别的中间结果常把末尾改短一行又马上长回来；文字框变大立即跟上，
 /// 变小要持续这么久才收，避免框和文字上下来回跳。
 const TEXT_SHRINK_HOLD_S: f32 = 0.6;
-/// 还在变的预览文字相对正常文字的不透明度。
-const PREVIEW_TEXT_ALPHA: f32 = 0.5;
+/// 还在变的预览文字在主前景色与面板底色之间的混合权重：保持高对比度清晰可读，
+/// 同时与已定稿文字保留轻柔的层次区分。
+const PREVIEW_TEXT_WEIGHT: f32 = 0.85;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -929,12 +930,12 @@ impl<L> Indicator<L> {
             return;
         };
         let fade = self.fresh_alpha(now);
-        // 绘制只支持一段换色：有预览时预览整段浅色、不再淡入，否则预览每次更新都会整段闪一下。
+        // 绘制只支持一段换色：有预览时预览整段按高可读混合色绘制、不再淡入，否则预览每次更新都会整段闪一下。
         let tint = if let Some(utf16_start) = self.preview_utf16_start {
             Some(TextTint {
                 utf16_start,
                 utf16_len: self.text_utf16_len - utf16_start,
-                color: fg(&self.look, PREVIEW_TEXT_ALPHA * alpha),
+                color: paint::fg_on_panel(&self.look, PREVIEW_TEXT_WEIGHT, alpha),
             })
         } else if fade < 1.0 {
             self.fresh_utf16_start.map(|utf16_start| TextTint {
@@ -1494,6 +1495,54 @@ mod tests {
         let tint = tint_after(Some(4)).unwrap().unwrap();
         assert_eq!((tint.utf16_start, tint.utf16_len), (4, 5), "预览从第 5 个字起，「还在说」加占两个 UTF-16 单元的表情");
         assert_eq!(tint_after(None), Some(None), "整段定稿后不再换色");
+    }
+
+    /// 预览文字使用面板混合实色，常显态在 WindowsLegacy 与 Css 下像素一致且保持高对比度，不被双重预乘压暗。
+    #[test]
+    fn preview_sentence_keeps_high_contrast_across_tones_and_profiles() {
+        let now = Instant::now();
+        let text = FakeText;
+        for tone in [Tone::Dark, Tone::Light] {
+            let legacy = Look {
+                theme: crate::look::Theme { tone, ..crate::look::Theme::DEFAULT },
+                ..Look::WINDOWS_LEGACY
+            };
+            let css = Look {
+                theme: crate::look::Theme { tone, ..crate::look::Theme::DEFAULT },
+                ..Look::MACOS_DEFAULT
+            };
+            let preview_color = |look: &Look| {
+                let mut model = Indicator::new(look);
+                model.apply(Command::SetState(IndicatorState::Recording), &cx(now, &text));
+                model.apply(
+                    Command::SetText { text: "正在说话".into(), fade: false, preview_from: Some(0) },
+                    &cx(now, &text),
+                );
+                for step in 0..30 {
+                    model.on_frame(0.05, &cx(now + Duration::from_millis(step * 50), &text));
+                }
+                let mut canvas = RecordingCanvas::new(144);
+                model.draw(&mut canvas, now + Duration::from_secs(5));
+                canvas
+                    .calls
+                    .iter()
+                    .find_map(|call| match call {
+                        Draw::Text(_, _, base, Some(tint)) => Some((*base, tint.color)),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let (base_legacy, tint_legacy) = preview_color(&legacy);
+            let (_, tint_css) = preview_color(&css);
+            assert!((tint_legacy.a - 1.0).abs() < 1e-4, "常显态预览字应为不透明混合色，避免 WindowsLegacy 双重预乘");
+            assert_eq!(tint_legacy, tint_css, "WindowsLegacy 与 Css 渲染预览字颜色应一致");
+            assert_ne!(tint_legacy, base_legacy, "预览字与已定稿文字仍保留层次区分");
+            if tone == Tone::Dark {
+                assert!(tint_legacy.r > 0.78 && tint_legacy.g > 0.80 && tint_legacy.b > 0.82);
+            } else {
+                assert!(tint_legacy.r < 0.25 && tint_legacy.g < 0.28 && tint_legacy.b < 0.34);
+            }
+        }
     }
 
     #[test]

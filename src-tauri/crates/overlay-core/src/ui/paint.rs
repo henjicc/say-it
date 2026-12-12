@@ -3,13 +3,37 @@ use crate::canvas::{Canvas, FontFamily, ParagraphAlign, TextAlign, TextEngine, T
 use crate::geom::{Color, Point, Rect, Stroke};
 use crate::look::{Look, Tone};
 
+const LIGHT_FG_RGB: [f32; 3] = [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0];
+const DARK_FG_RGB: [f32; 3] = [241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0];
+const LIGHT_PANEL_RGB: [f32; 3] = [1.0, 1.0, 1.0];
+const DARK_PANEL_RGB: [f32; 3] = [24.0 / 255.0, 27.0 / 255.0, 34.0 / 255.0];
+
 /// 主前景色（随色调匹配主窗口 --color-fg）。
 pub fn fg(look: &Look, alpha: f32) -> Color {
-    if look.theme.tone == Tone::Light {
-        look.color(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, alpha)
+    let [r, g, b] = if look.theme.tone == Tone::Light {
+        LIGHT_FG_RGB
     } else {
-        look.color(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, alpha)
-    }
+        DARK_FG_RGB
+    };
+    look.color(r, g, b, alpha)
+}
+
+/// 面板上的次级前景色：`weight` 为主前景色在面板底色上的混合占比（0..1），`alpha` 仅用于整体淡入淡出。
+/// 预先与面板底色混合为实色，避免 `Profile::WindowsLegacy` 双重预乘把半透明文字压暗。
+pub fn fg_on_panel(look: &Look, weight: f32, alpha: f32) -> Color {
+    let weight = weight.clamp(0.0, 1.0);
+    let (fg_rgb, bg_rgb) = if look.theme.tone == Tone::Light {
+        (LIGHT_FG_RGB, LIGHT_PANEL_RGB)
+    } else {
+        (DARK_FG_RGB, DARK_PANEL_RGB)
+    };
+    let mix = |bg: f32, fg: f32| bg + (fg - bg) * weight;
+    look.color(
+        mix(bg_rgb[0], fg_rgb[0]),
+        mix(bg_rgb[1], fg_rgb[1]),
+        mix(bg_rgb[2], fg_rgb[2]),
+        alpha,
+    )
 }
 
 /// 品牌强调色（跟随当前主题强调色）。
@@ -35,17 +59,27 @@ pub fn panel<C: Canvas>(
 ) {
     let (fill, border) = if look.theme.tone == Tone::Light {
         (
-            look.color(1.0, 1.0, 1.0, 0.97 * alpha),
             look.color(
-                15.0 / 255.0,
-                23.0 / 255.0,
-                42.0 / 255.0,
+                LIGHT_PANEL_RGB[0],
+                LIGHT_PANEL_RGB[1],
+                LIGHT_PANEL_RGB[2],
+                0.97 * alpha,
+            ),
+            look.color(
+                LIGHT_FG_RGB[0],
+                LIGHT_FG_RGB[1],
+                LIGHT_FG_RGB[2],
                 (0.14 + 0.14 * emphasis) * alpha,
             ),
         )
     } else {
         (
-            look.color(24.0 / 255.0, 27.0 / 255.0, 34.0 / 255.0, 0.96 * alpha),
+            look.color(
+                DARK_PANEL_RGB[0],
+                DARK_PANEL_RGB[1],
+                DARK_PANEL_RGB[2],
+                0.96 * alpha,
+            ),
             look.color(1.0, 1.0, 1.0, (0.22 + 0.16 * emphasis) * alpha),
         )
     };
