@@ -257,7 +257,8 @@ struct SdkBailianRealtimeOptions {
     max_sentence_silence_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     vocabulary_id: Option<String>,
-    semantic_punctuation_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic_punctuation_enabled: Option<bool>,
     multi_threshold_mode_enabled: bool,
     heartbeat: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -319,8 +320,17 @@ fn realtime_input_with_customization(
     if profile.kind != "sdk:bailian" {
         return serde_json::to_value(input).expect("SDK 实时识别输入只包含可序列化基础类型");
     }
+    let is_qwen_audio_31 = matches!(
+        model,
+        "qwen-audio-3.1-asr-flash-streaming" | "qwen-audio-3.1-asr-flash-message"
+    );
     let is_message_model = model == "qwen-audio-3.1-asr-flash-message";
+    let default_silence_ms = if is_message_model { 800 } else { 1300 };
     let config = &profile.config;
+    let semantic_punctuation_requested = config
+        .get("semanticPunctuationEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let vocabulary_id = config
         .get("vocabularyIds")
         .and_then(|value| value.get(model))
@@ -333,21 +343,27 @@ fn realtime_input_with_customization(
         max_sentence_silence_ms: config
             .get("maxSentenceSilence")
             .and_then(Value::as_u64)
-            .unwrap_or(1300),
+            .unwrap_or(default_silence_ms)
+            .clamp(200, 6000),
         vocabulary_id: vocabulary_id.map(str::to_string),
-        semantic_punctuation_enabled: config
-            .get("semanticPunctuationEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        multi_threshold_mode_enabled: config
-            .get("multiThresholdModeEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        // Qwen-Audio 3.1 实时接口不支持 semantic_punctuation_enabled（仅 Fun-ASR 支持）；
+        // 省略该字段避免被服务端以 task-failed 拒绝。
+        semantic_punctuation_enabled: (!is_qwen_audio_31).then_some(semantic_punctuation_requested),
+        // 界面在语义断句开启时禁用「多阈值模式」控件而不清空旧值，避免在 Qwen-Audio 3.1 下暗中激活被禁用的旧开关。
+        multi_threshold_mode_enabled: !semantic_punctuation_requested
+            && config
+                .get("multiThresholdModeEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         heartbeat: config
             .get("heartbeat")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        speech_noise_threshold: config.get("speechNoiseThreshold").and_then(Value::as_f64),
+        speech_noise_threshold: config
+            .get("speechNoiseThreshold")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(-1.0, 1.0)),
         // qwen-audio-3.1-asr-flash-message 默认不发中间预览，显式开启实时预览与原生去语气词。
         intermediate_result_enabled: is_message_model.then_some(true),
         disfluency_removal_enabled: is_message_model.then_some(true),
@@ -444,6 +460,29 @@ mod tests {
         assert_eq!(input["hints"], json!(["zh", "en"]));
         assert!(input.to_string().find("apiKey").is_none());
         assert!(!input.to_string().contains("null"));
+    }
+
+    #[test]
+    fn qwen_audio_realtime_omits_unsupported_semantic_punctuation_and_clamps_ranges() {
+        let mut profile = crate::providers::bailian_profile();
+        profile.config["semanticPunctuationEnabled"] = json!(true);
+        profile.config["multiThresholdModeEnabled"] = json!(true);
+        profile.config["maxSentenceSilence"] = json!(50);
+        profile.config["speechNoiseThreshold"] = json!(2.5);
+
+        let streaming = realtime_input(&profile, "qwen-audio-3.1-asr-flash-streaming");
+        assert!(streaming["options"].get("semanticPunctuationEnabled").is_none());
+        assert_eq!(streaming["options"]["multiThresholdModeEnabled"], json!(false));
+        assert_eq!(streaming["options"]["maxSentenceSilenceMs"], json!(200));
+        assert_eq!(streaming["options"]["speechNoiseThreshold"], json!(1.0));
+
+        let fun = realtime_input(&profile, "fun-asr-realtime-2026-02-28");
+        assert_eq!(fun["options"]["semanticPunctuationEnabled"], json!(true));
+        assert_eq!(fun["options"]["multiThresholdModeEnabled"], json!(false));
+
+        profile.config["semanticPunctuationEnabled"] = json!(false);
+        let streaming_multi = realtime_input(&profile, "qwen-audio-3.1-asr-flash-streaming");
+        assert_eq!(streaming_multi["options"]["multiThresholdModeEnabled"], json!(true));
     }
 
     #[test]

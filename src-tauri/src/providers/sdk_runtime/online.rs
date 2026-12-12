@@ -18,6 +18,7 @@ use crate::providers::ProviderProfile;
 
 pub(crate) const BUILTIN_SOURCE: &str = include_str!("../../../../sdk-runtime/builtin-online-entry.js");
 pub(crate) const BUILTIN_ENTRYPOINT: &str = "builtin://connector/index.js";
+const SDK_ERROR_MARKER: &str = "[sdk_error]";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
 const FILE_ASR_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const HOST_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
@@ -517,7 +518,9 @@ impl BuiltinSdkRuntime {
         if let Some(opts) = capability_options {
             payload["capabilityOptions"] = opts;
         }
-        self.runtime.call("invoke", &payload, timeout)
+        self.runtime
+            .call("invoke", &payload, timeout)
+            .map_err(format_sdk_error)
     }
 
     fn execute_capability_with_timeout(
@@ -594,10 +597,11 @@ impl BuiltinSdkRuntime {
                 self.timeout,
             )
             .map(|_| ())
+            .map_err(format_sdk_error)
     }
 
     pub fn realtime_audio(&self, bytes: Vec<u8>) -> Result<(), String> {
-        self.runtime.call_audio(bytes)
+        self.runtime.call_audio(bytes).map_err(format_sdk_error)
     }
 
     pub fn dispatch_host_events(&self) -> Result<(), String> {
@@ -615,6 +619,7 @@ impl BuiltinSdkRuntime {
     pub fn realtime_finish(&self) -> Result<Value, String> {
         self.runtime
             .call("realtimeFinish", &Value::Null, self.timeout)
+            .map_err(format_sdk_error)
     }
 
     pub fn realtime_stop(&self) -> Result<(), String> {
@@ -626,6 +631,116 @@ impl BuiltinSdkRuntime {
     #[cfg(test)]
     pub(super) fn resource_counts(&self) -> (usize, usize, usize) {
         self.runtime.sdk_resource_counts()
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SdkStructuredError {
+    code: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    provider_code: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+}
+
+fn normalize_error_code_key(code: &str) -> String {
+    code.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn format_provider_task_failed(
+    model_id: Option<&str>,
+    provider_code: Option<&str>,
+    raw_message: &str,
+) -> String {
+    let model = model_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("模型 {value} "))
+        .unwrap_or_default();
+    let trimmed_code = provider_code.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(code) = trimmed_code {
+        let normalized = normalize_error_code_key(code);
+        if normalized.contains("freetieronly") {
+            return format!(
+                "{model}免费额度已用完或开启了「仅使用免费额度」，请在服务商控制台关闭该限制、充值或切换其他模型（错误码：{code}）"
+            );
+        }
+        if normalized.contains("arrearage") || normalized.contains("insufficient") {
+            return format!("账号余额不足或已欠费，请充值后再试或切换其他模型（错误码：{code}）");
+        }
+        if normalized.contains("invalidapikey") || normalized.contains("unauthorized") {
+            return format!("API Key 无效或与当前地域不匹配，请检查密钥设置（错误码：{code}）");
+        }
+        if normalized.contains("accessdenied") || normalized.contains("modelnotfound") {
+            return format!(
+                "API Key 无权访问{model}或尚未开通该模型，请检查控制台模型授权与地域（错误码：{code}）"
+            );
+        }
+        if normalized.contains("invalidparameter") {
+            return format!("请求参数被{model}拒绝，请检查模型参数或高级设置（错误码：{code}）");
+        }
+        if normalized.contains("throttl") || normalized.contains("ratelimit") {
+            return format!("请求过于频繁或触发配额限制，请稍后重试（错误码：{code}）");
+        }
+    }
+
+    let message = raw_message.trim();
+    let is_generic_realtime_placeholder =
+        message.is_empty() || message.ends_with("Server reported a realtime task failure");
+    if !is_generic_realtime_placeholder {
+        return match trimmed_code {
+            Some(code) if !message.contains(code) => format!("{message}（错误码：{code}）"),
+            _ => message.to_string(),
+        };
+    }
+
+    match trimmed_code {
+        Some(code) => format!("{model}服务端返回任务失败（错误码：{code}）"),
+        None => format!("{model}服务端返回任务失败，请检查 API Key、账号额度与模型权限后重试"),
+    }
+}
+
+/// 将内置 SDK 抛出的 `[sdk_error]{...}` 转为面向用户的清晰提示，去掉误导性的
+/// 「JavaScript 插件执行失败」前缀与压缩堆栈，并透出脱敏的 `providerCode`。
+fn format_sdk_error(raw: String) -> String {
+    let Some(start) = raw.find(SDK_ERROR_MARKER) else {
+        return raw;
+    };
+    let json_line = raw[start + SDK_ERROR_MARKER.len()..]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let Ok(parsed) = serde_json::from_str::<SdkStructuredError>(json_line) else {
+        return raw;
+    };
+    if parsed.code == "provider_task_failed" {
+        return format_provider_task_failed(
+            parsed.model_id.as_deref(),
+            parsed.provider_code.as_deref(),
+            &parsed.message,
+        );
+    }
+    let message = parsed.message.trim();
+    let base = if message.is_empty() {
+        format!("[{}]", parsed.code)
+    } else {
+        message.to_string()
+    };
+    match parsed
+        .provider_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(code) => format!("{base}（错误码：{code}）"),
+        None => base,
     }
 }
 
@@ -1195,5 +1310,41 @@ mod tests {
             BUILTIN_SOURCE.contains("timeoutMs: request.timeoutMs"),
             "非实时路径仍应保留单次请求超时，否则本测试已失去意义"
         );
+    }
+
+    #[test]
+    fn format_sdk_error_surfaces_provider_code_and_strips_js_plugin_stack() {
+        let free_tier = format_sdk_error(
+            r#"JavaScript 插件执行失败：Error: [sdk_error]{"code":"provider_task_failed","message":"[provider_task_failed] qwen-audio-3.1-asr-flash-streaming (fun-duplex): Server reported a realtime task failure","providerCode":"AllocationQuota.FreeTierOnly","modelId":"qwen-audio-3.1-asr-flash-streaming"}
+    at a (eval_script:1:912)"#
+                .into(),
+        );
+        assert!(free_tier.contains("AllocationQuota.FreeTierOnly"), "{free_tier}");
+        assert!(free_tier.contains("仅使用免费额度"), "{free_tier}");
+        assert!(!free_tier.contains("JavaScript 插件执行失败"), "{free_tier}");
+        assert!(!free_tier.contains("eval_script"), "{free_tier}");
+
+        let invalid_param = format_sdk_error(
+            r#"JavaScript 插件执行失败：Error: [sdk_error]{"code":"provider_task_failed","providerCode":"invalid_parameter","modelId":"qwen-audio-3.1-asr-flash-streaming"}"#
+                .into(),
+        );
+        assert!(invalid_param.contains("invalid_parameter"), "{invalid_param}");
+        assert!(invalid_param.contains("请求参数"), "{invalid_param}");
+
+        // 非实时能力带具体说明的 provider_task_failed 必须保留原始诊断信息，不得覆盖为泛化提示。
+        let truncated = format_sdk_error(
+            r#"JavaScript 插件执行失败：Error: [sdk_error]{"code":"provider_task_failed","message":"[provider_task_failed] Bailian Qwen-MT translation was truncated by the output limit"}"#
+                .into(),
+        );
+        assert!(truncated.contains("truncated by the output limit"), "{truncated}");
+        assert!(!truncated.contains("JavaScript 插件执行失败"), "{truncated}");
+
+        let missing_key = format_sdk_error(
+            r#"JavaScript 插件执行失败：Error: [sdk_error]{"code":"api_key_missing","message":"[api_key_missing] Volcengine speech-recognition API key is not configured"}
+    at open (eval_script:1:10)"#
+                .into(),
+        );
+        assert!(missing_key.contains("API key is not configured"), "{missing_key}");
+        assert!(!missing_key.contains("JavaScript 插件执行失败"), "{missing_key}");
     }
 }

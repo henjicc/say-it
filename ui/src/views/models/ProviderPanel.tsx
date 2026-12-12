@@ -768,7 +768,7 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
           </CheckField>
         ))}
       </Row>
-      <Row label="语义断句">
+      <Row label="语义断句" hint="仅 Fun-ASR 实时模型支持，Qwen-Audio 3.1 会自动忽略">
         <Switch checked={advanced.semanticPunctuationEnabled} onChange={(value) => update({ semanticPunctuationEnabled: value }, true)} label="语义断句" />
       </Row>
       <Row label="断句静音阈值">

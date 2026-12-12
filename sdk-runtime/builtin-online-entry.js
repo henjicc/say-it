@@ -28,6 +28,34 @@ const resolveCapabilitySource = source => {
 }
 
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+const SDK_ERROR_MARKER = '[sdk_error]'
+
+// 保留 SDK AiRuntimeError 已脱敏的 code 与 details.providerCode，避免 QuickJS 仅序列化 message+stack 时丢失服务端错误码。
+function rethrowSdkError(error) {
+  if (error && typeof error === 'object') {
+    const code = typeof error.code === 'string' ? error.code.trim() : ''
+    if (code) {
+      const message = typeof error.message === 'string' ? error.message : ''
+      const details = error.details && typeof error.details === 'object' ? error.details : {}
+      const rawProviderCode = details.providerCode
+      const providerCode = typeof rawProviderCode === 'string'
+        ? rawProviderCode.trim()
+        : (typeof rawProviderCode === 'number' && Number.isFinite(rawProviderCode)
+            ? String(rawProviderCode)
+            : '')
+      const payload = {
+        code,
+        message,
+        ...(providerCode ? { providerCode } : {}),
+        ...(typeof details.modelId === 'string' && details.modelId.trim()
+          ? { modelId: details.modelId.trim() }
+          : {}),
+      }
+      throw new Error(`${SDK_ERROR_MARKER}${JSON.stringify(payload)}`)
+    }
+  }
+  throw error
+}
 
 // 纯 JS 分块编码，避免经宿主桥接走 Array.from + JSON.stringify 导致 64 MiB QuickJS 堆 OOM。
 function encodeBytesToBase64(bytes) {
@@ -109,6 +137,8 @@ export default host => {
             return { ...rest, audioBase64: encodeBytesToBase64(audio) }
           }
           return result
+        } catch (error) {
+          rethrowSdkError(error)
         } finally {
           await sdk.dispose()
           globalThis.__sayitDisposeRuntimeContext()
@@ -158,26 +188,36 @@ export default host => {
       // 完成的时长由 Rust 侧 realtime_start 传给 runtime.call 的超时参数负责；
       // 会话生命周期交给 finish()/close() 自然驱动结束。
       // 插件路径的同一决策见 plugin_runtime.rs 的 __sayitPluginCapabilityOpen。
-      realtimeSession = await realtimeRuntime.capabilities.openSession(
-        request.moduleId,
-        request.input,
-        {
-          requestId: request.requestId,
-          onEvent: event => host.emit({ type: 'sdk.capability', event }),
-        },
-      )
-      return null
+      try {
+        realtimeSession = await realtimeRuntime.capabilities.openSession(
+          request.moduleId,
+          request.input,
+          {
+            requestId: request.requestId,
+            onEvent: event => host.emit({ type: 'sdk.capability', event }),
+          },
+        )
+        return null
+      } catch (error) {
+        rethrowSdkError(error)
+      }
     },
 
     async realtimeAudio(audio) {
       if (!realtimeSession) throw new Error('内置 SDK 实时识别尚未开始')
-      await realtimeSession.send({ bytes: audio })
+      try {
+        await realtimeSession.send({ bytes: audio })
+      } catch (error) {
+        rethrowSdkError(error)
+      }
     },
 
     async realtimeFinish() {
       if (!realtimeSession) throw new Error('内置 SDK 实时识别尚未开始')
       try {
         return await realtimeSession.finish()
+      } catch (error) {
+        rethrowSdkError(error)
       } finally {
         await disposeRealtime()
         globalThis.__sayitDisposeRuntimeContext()
