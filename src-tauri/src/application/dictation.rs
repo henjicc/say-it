@@ -1492,8 +1492,18 @@ async fn start_session(
         }
     }
     spawn_raw_consumer(app.clone(), epoch, raw_rx, raw_done, mode, mic.sample_rate);
-    // 实时模式的预热在识别会话第一次建立时发起（见 `open_asr`）；文件模式录音期间没有识别会话。
-    if mode == DictationMode::File && effective_smart_prewarm {
+    // 文件模式录音期间没有识别会话；实时模式且开启静音断流（仅在线模型，本地 ASR 上方已强制关闭）
+    // 会先进入等待说话态，按下快捷键即开始预热智能处理（加载本地润色模型或预连 TLS），不等开口出声。
+    if should_prewarm_smart_at_start(
+        mode,
+        prefs.dictation_silence_disconnect_enabled,
+        effective_smart_prewarm,
+    ) {
+        if let Ok(mut s) = state.dictation_runtime.session.lock() {
+            if s.epoch == epoch {
+                s.smart_prewarmed = true;
+            }
+        }
         spawn_smart_prewarm(&app, &prefs);
     }
     if mode == DictationMode::Realtime && !prefs.dictation_silence_disconnect_enabled {
@@ -2090,6 +2100,16 @@ fn disconnect_silent_asr(app: AppHandle, epoch: u64) {
         let _ = stop_asr_stream_inner(&id, &state);
     }
     publish_state(&app, None);
+}
+
+fn should_prewarm_smart_at_start(
+    mode: DictationMode,
+    silence_disconnect_enabled: bool,
+    effective_smart_prewarm: bool,
+) -> bool {
+    effective_smart_prewarm
+        && (mode == DictationMode::File
+            || (mode == DictationMode::Realtime && silence_disconnect_enabled))
 }
 
 /// 后台连上智能处理的服务器（不调用模型）。识别会话第一次建立时连一次；录音较长时连接可能已被服务端
@@ -6084,5 +6104,13 @@ mod tests {
             crate::providers::capabilities::OcrProvider::Plugin { .. }
         ));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn realtime_silence_disconnect_prewarms_smart_processing_at_start() {
+        assert!(should_prewarm_smart_at_start(DictationMode::File, false, true));
+        assert!(should_prewarm_smart_at_start(DictationMode::Realtime, true, true));
+        assert!(!should_prewarm_smart_at_start(DictationMode::Realtime, false, true));
+        assert!(!should_prewarm_smart_at_start(DictationMode::Realtime, true, false));
     }
 }

@@ -996,13 +996,14 @@ fn local_polish_spec(
 ) -> Result<Option<crate::providers::plugin::LocalModelSpec>, String> {
     let registry = state.plugin_registry.lock().map_err(|_| "插件注册表锁失败")?;
     let providers = state.providers.lock().map_err(|_| "供应商配置锁失败")?;
-    let is_polish_provider = find_profile(&providers, provider_id)
+    let provider_id = resolve_llm_provider_id(&providers, provider_id);
+    let is_polish_provider = find_profile(&providers, &provider_id)
         .is_some_and(|profile| profile.capabilities.iter().any(|value| value == "polish"));
     if !is_polish_provider {
         return Ok(None);
     }
     registry
-        .polish_model(&providers, provider_id)
+        .polish_model(&providers, &provider_id)
         .map(Some)
         .ok_or_else(|| "本地听写整理模型没有启用或还没有下载好，请到扩展里检查".to_string())
 }

@@ -123,49 +123,59 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 按当前的常驻开关和各功能选用的模型，加载该常驻的、卸掉不该常驻的。
-/// 常驻开关、插件增删、听写与字幕的识别模型、转写模型变化后都要调用。
-pub(crate) fn sync_resident_models(
-    app: &tauri::AppHandle,
-    state: &RuntimeState,
-) -> Result<(), String> {
-    let (mut models_in_use, smart_provider) = {
-        let settings = state.app_settings.lock().map_err(|_| "应用配置锁失败")?;
-        let in_use = [&settings.dictation_prefs, &settings.subtitle_prefs]
-            .into_iter()
-            .filter_map(|prefs| prefs.get("asrModel")?.as_str().map(str::to_string))
-            .collect::<std::collections::HashSet<_>>();
-        // 智能处理开着时，它用的大模型供应商也算在用（本地整理模型按供应商选用）；没单独选就是通用大模型。
-        let dictation = &settings.dictation_prefs;
-        let smart_provider = (dictation.get("smartProcessingEnabled").and_then(serde_json::Value::as_bool) == Some(true)).then(|| {
-            dictation
-                .get("smartLlmProviderId")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        });
-        (in_use, smart_provider)
+/// 汇总当前各功能正在使用的识别模型 ID 与智能处理大模型供应商 ID，供常驻模型筛选。
+fn collect_models_in_use(
+    app_settings: &crate::application::settings::AppSettings,
+    profiles: &[crate::state::DictationProfile],
+    providers: &crate::providers::ProviderSettings,
+) -> std::collections::HashSet<String> {
+    let mut models_in_use = [&app_settings.dictation_prefs, &app_settings.subtitle_prefs]
+        .into_iter()
+        .filter_map(|prefs| prefs.get("asrModel")?.as_str().map(str::to_string))
+        .collect::<std::collections::HashSet<_>>();
+    let dictation = &app_settings.dictation_prefs;
+    let global_smart_enabled =
+        dictation.get("smartProcessingEnabled").and_then(serde_json::Value::as_bool) == Some(true);
+    let global_smart_provider = dictation
+        .get("smartLlmProviderId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let resolve_smart = |requested: &str| {
+        let resolved = crate::application::smart_text::resolve_llm_provider_id(providers, requested);
+        (!resolved.is_empty()).then_some(resolved)
     };
-    // 启用的听写方案指定的本地识别模型也算在用（只有开了常驻开关的模型包才会被预载）。
-    if let Ok(dictation) = state.dictation.lock() {
-        for profile in dictation.profiles.iter().filter(|profile| profile.enabled) {
-            if let Some(asr) = profile
-                .asr_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                models_in_use.insert(asr.to_string());
-            }
+    // 智能处理开着时，它用的大模型供应商也算在用（本地整理模型按供应商选用）；没单独选或选「default」时解析为默认大模型。
+    if global_smart_enabled {
+        if let Some(provider) = resolve_smart(global_smart_provider) {
+            models_in_use.insert(provider);
         }
     }
-    let registry = state
-        .plugin_registry
-        .lock()
-        .map_err(|_| "插件注册表锁失败")?;
-    let providers = state.providers.lock().map_err(|_| "供应商配置锁失败")?;
-    if let Some(provider) = smart_provider {
-        models_in_use.insert(if provider.is_empty() { providers.defaults.llm.clone() } else { provider });
+    // 启用的听写方案指定的本地识别模型与本地整理模型也算在用（只有开了常驻开关的模型包才会被预载）。
+    for profile in profiles.iter().filter(|profile| profile.enabled) {
+        if let Some(asr) = profile
+            .asr_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            models_in_use.insert(asr.to_string());
+        }
+        let profile_uses_smart = match profile.processing_mode {
+            crate::state::ProfileProcessingMode::SmartOnly
+            | crate::state::ProfileProcessingMode::SmartAndLocal => true,
+            crate::state::ProfileProcessingMode::Inherit => global_smart_enabled,
+            crate::state::ProfileProcessingMode::Raw
+            | crate::state::ProfileProcessingMode::LocalOnly => false,
+        };
+        if profile_uses_smart {
+            let requested = profile
+                .smart_llm_provider_id
+                .as_deref()
+                .unwrap_or(global_smart_provider);
+            if let Some(provider) = resolve_smart(requested) {
+                models_in_use.insert(provider);
+            }
+        }
     }
     // 转写用的模型存在识别供应商的配置里。
     models_in_use.extend(providers.profiles.iter().filter_map(|profile| {
@@ -176,6 +186,31 @@ pub(crate) fn sync_resident_models(
             .as_str()
             .map(str::to_string)
     }));
+    models_in_use
+}
+
+/// 按当前的常驻开关和各功能选用的模型，加载该常驻的、卸掉不该常驻的。
+/// 常驻开关、插件增删、听写与字幕的识别模型、转写模型变化后都要调用。
+pub(crate) fn sync_resident_models(
+    app: &tauri::AppHandle,
+    state: &RuntimeState,
+) -> Result<(), String> {
+    let app_settings = state
+        .app_settings
+        .lock()
+        .map_err(|_| "应用配置锁失败")?
+        .clone();
+    let profiles = state
+        .dictation
+        .lock()
+        .map(|dictation| dictation.profiles.clone())
+        .unwrap_or_default();
+    let registry = state
+        .plugin_registry
+        .lock()
+        .map_err(|_| "插件注册表锁失败")?;
+    let providers = state.providers.lock().map_err(|_| "供应商配置锁失败")?;
+    let models_in_use = collect_models_in_use(&app_settings, &profiles, &providers);
     let (polish, recognizers): (Vec<_>, Vec<_>) = registry
         .resident_model_specs(&providers, &models_in_use)
         .into_iter()
@@ -986,6 +1021,32 @@ mod tests {
 
         assert_eq!(paths.len(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn collect_models_in_use_resolves_default_and_profile_smart_providers() {
+        let mut settings = crate::application::settings::AppSettings::default();
+        settings.dictation_prefs = serde_json::json!({
+            "asrModel": "qwen-audio-3.1-asr-flash-streaming",
+            "smartProcessingEnabled": true,
+            "smartLlmProviderId": "default",
+        });
+        let mut providers = crate::providers::ProviderSettings::default();
+        providers.defaults.llm = "local-polish-default".into();
+        let mut active_profile = crate::state::DictationProfile::default();
+        active_profile.enabled = true;
+        active_profile.processing_mode = crate::state::ProfileProcessingMode::SmartOnly;
+        active_profile.smart_llm_provider_id = Some("local-polish-4b".into());
+        let mut raw_profile = crate::state::DictationProfile::default();
+        raw_profile.enabled = true;
+        raw_profile.processing_mode = crate::state::ProfileProcessingMode::Raw;
+        raw_profile.smart_llm_provider_id = Some("unused-raw-polish".into());
+
+        let in_use = collect_models_in_use(&settings, &[active_profile, raw_profile], &providers);
+        assert!(in_use.contains("local-polish-default"));
+        assert!(in_use.contains("local-polish-4b"));
+        assert!(!in_use.contains("default"));
+        assert!(!in_use.contains("unused-raw-polish"));
     }
 
     #[cfg(target_os = "macos")]
