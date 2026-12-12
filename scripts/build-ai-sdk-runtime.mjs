@@ -14,10 +14,10 @@ const packageManifest = readJson(path.join(projectRoot, 'package.json'))
 const packageLock = readJson(path.join(projectRoot, 'package-lock.json'))
 const sdkVersion = packageManifest.dependencies?.['@henjicc/ai-sdk']
 const sdkLock = packageLock.packages?.['node_modules/@henjicc/ai-sdk']
-const expectedSdkVersion = '0.23.0'
-const expectedSdkTarball = 'https://registry.npmjs.org/@henjicc/ai-sdk/-/ai-sdk-0.23.0.tgz'
-const expectedSdkShasum = '23752b27e3c074b115e49a613bf721c37563c5c3'
-const expectedSdkIntegrity = 'sha512-opmlsc15BGvW84pTLqOO2rDh9r2GE2Ogs+IB57w0jv1Sgh80oX00AEomFCxqWzYL+Vwc4uxIu2qSvebvzfx//w=='
+const expectedSdkVersion = '0.23.1'
+const expectedSdkTarball = 'https://registry.npmjs.org/@henjicc/ai-sdk/-/ai-sdk-0.23.1.tgz'
+const expectedSdkShasum = '0a4c37d837824ee6eb09c944990669696d261e7b'
+const expectedSdkIntegrity = 'sha512-JZsMUXrt/JemcHZtpfMZxgH1G0kLWH7i5sr4gT81+LvYEYOKXXw0pHO51JuJUUb15v9kq17Ax7Jv7XN4CYZwnw=='
 if (sdkVersion !== expectedSdkVersion || sdkLock?.version !== sdkVersion) {
   throw new Error(`Say-It 必须精确锁定 @henjicc/ai-sdk@${expectedSdkVersion}`)
 }

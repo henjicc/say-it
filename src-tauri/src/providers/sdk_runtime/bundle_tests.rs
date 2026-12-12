@@ -162,10 +162,10 @@ fn spawn_http_response(content_type: &str, body: Vec<u8>) -> (String, thread::Jo
 #[test]
 fn loads_exact_sdk_bundle_and_discovers_only_requested_capabilities() {
     let manifest: Value = serde_json::from_str(AI_SDK_BUNDLE_MANIFEST).unwrap();
-    assert_eq!(manifest["sdk"]["version"], "0.23.0");
+    assert_eq!(manifest["sdk"]["version"], "0.23.1");
     assert_eq!(
         manifest["sdk"]["integrity"],
-        "sha512-opmlsc15BGvW84pTLqOO2rDh9r2GE2Ogs+IB57w0jv1Sgh80oX00AEomFCxqWzYL+Vwc4uxIu2qSvebvzfx//w=="
+        "sha512-JZsMUXrt/JemcHZtpfMZxgH1G0kLWH7i5sr4gT81+LvYEYOKXXw0pHO51JuJUUb15v9kq17Ax7Jv7XN4CYZwnw=="
     );
     assert!(manifest["bundles"]["capabilities"]["bytes"]
         .as_u64()
@@ -239,7 +239,7 @@ export default () => ({
     let result = runtime
         .call("invoke", &json!({}), Duration::from_secs(3))
         .unwrap();
-    assert_eq!(result["version"], "0.23.0");
+    assert_eq!(result["version"], "0.23.1");
     assert_eq!(result["namespace"], "@henjicc/ai-sdk");
     assert_eq!(result["count"], 45);
     assert_eq!(
@@ -785,6 +785,11 @@ fn fun_asr_bundle_ignores_empty_intermediate_frames_and_keeps_final() {
                 r#"{"header":{"event":"result-generated","task_id":"scripted-fun"},"payload":{"output":{"sentence":{"sentence_id":1,"sentence_end":false,"begin_time":0,"end_time":null,"text":"","words":[]}},"usage":null}}"#.into(),
             ))
             .unwrap();
+        socket
+            .send(Message::Text(
+                r#"{"header":{"event":"result-generated","task_id":"scripted-fun"},"payload":{"output":{"sentence":{"sentence_id":1,"sentence_end":true,"begin_time":0,"end_time":0,"text":"","words":[]}},"usage":{"duration":0}}}"#.into(),
+            ))
+            .unwrap();
         assert!(socket.read().unwrap().is_binary());
         let finish_task = socket.read().unwrap().into_text().unwrap();
         assert!(finish_task.contains("finish-task"));
@@ -839,6 +844,82 @@ export default () => ({
         .unwrap();
     assert_eq!(result["text"], "脚本化实时识别");
     assert_eq!(result["events"], json!(["started", "final", "completed"]));
+    assert_eq!(runtime.sdk_resource_counts(), (0, 0, 0));
+    server.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn qwen_audio_streaming_completes_cleanly_after_silent_empty_final() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = accept(stream).unwrap();
+        let run_task = socket.read().unwrap().into_text().unwrap();
+        assert!(run_task.contains("qwen-audio-3.1-asr-flash-streaming"));
+        socket
+            .send(Message::Text(
+                r#"{"header":{"event":"task-started","task_id":"scripted-qwen-silent"}}"#.into(),
+            ))
+            .unwrap();
+        socket
+            .send(Message::Text(
+                r#"{"header":{"event":"result-generated","task_id":"scripted-qwen-silent"},"payload":{"output":{"sentence":{"sentence_id":1,"sentence_begin":true,"sentence_end":false,"begin_time":0,"end_time":null,"text":"","words":[]}},"usage":null}}"#.into(),
+            ))
+            .unwrap();
+        socket
+            .send(Message::Text(
+                r#"{"header":{"event":"result-generated","task_id":"scripted-qwen-silent"},"payload":{"output":{"sentence":{"sentence_id":1,"sentence_end":true,"begin_time":0,"end_time":0,"text":"","words":[]}},"usage":{"duration":0}}}"#.into(),
+            ))
+            .unwrap();
+        let finish_task = socket.read().unwrap().into_text().unwrap();
+        assert!(finish_task.contains("finish-task"));
+        socket
+            .send(Message::Text(
+                r#"{"header":{"event":"task-finished","task_id":"scripted-qwen-silent"},"payload":{}}"#
+                    .into(),
+            ))
+            .unwrap();
+        let _ = socket.close(None);
+    });
+    let source = r#"
+export default () => ({
+  async invoke(request) {
+    const hostRuntime = globalThis.__sayitCreateRuntimeContext();
+    const hostConnect = hostRuntime.realtime.connect;
+    hostRuntime.realtime.connect = (_url, options) => hostConnect(request.payload.url, options);
+    const capabilities = globalThis.__sayitAiSdkCapabilities.createSayItCapabilityRuntime(hostRuntime, {
+      sources: ['bailian-speech-recognition-realtime'],
+      bailianSpeechRecognitionRealtime: { funWebSocketUrl: 'wss://scripted.invalid/realtime' },
+    });
+    const events = [];
+    try {
+      const session = await capabilities.openSession(
+        'bailian.speech-recognition.qwen-audio-3.1-asr-flash-streaming',
+        { mediaType: 'audio/pcm', sampleRateHz: 16000, channels: 1 },
+        { requestId: 'scripted-qwen-silent', onEvent: event => events.push(event.type) },
+      );
+      const output = await session.finish();
+      await session.close();
+      return { text: output.text, events };
+    } finally {
+      await capabilities.dispose();
+      globalThis.__sayitDisposeRuntimeContext();
+    }
+  }
+});
+"#;
+    let (root, runtime) = create_runtime(source, "bailian", &["speech-recognition"]);
+    let result = runtime
+        .call(
+            "invoke",
+            &json!({"payload":{"url":format!("ws://{address}/realtime")}}),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(result["text"], "");
+    assert_eq!(result["events"], json!(["started", "completed"]));
     assert_eq!(runtime.sdk_resource_counts(), (0, 0, 0));
     server.join().unwrap();
     std::fs::remove_dir_all(root).unwrap();
