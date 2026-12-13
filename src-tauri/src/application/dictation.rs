@@ -128,7 +128,7 @@ fn clipboard_delivery_outcome(
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LocalRule {
     #[serde(default)]
@@ -139,6 +139,12 @@ struct LocalRule {
     mode: String,
     #[serde(default)]
     find: String,
+    /// 查找替换的额外别名（与 `find` 一起命中同一目标替换词）。
+    #[serde(default)]
+    aliases: Vec<String>,
+    /// 上下文黑名单：句中出现任一词时跳过本条规则。
+    #[serde(default)]
+    blacklist: Vec<String>,
     #[serde(default)]
     pattern: String,
     #[serde(default = "default_flags")]
@@ -4730,7 +4736,7 @@ fn validate_rules(prefs: &DictationPrefs) -> Result<(), String> {
         return Ok(());
     }
     for rule in prefs.local_rules.iter().filter(|r| r.enabled) {
-        compile_rule(rule)?;
+        validate_local_rule(rule)?;
     }
     Ok(())
 }
@@ -4741,7 +4747,7 @@ fn validate_effective_post_processing(
 ) -> Result<(), String> {
     if effective.local_rules_enabled {
         for rule in prefs.local_rules.iter().filter(|rule| rule.enabled) {
-            compile_rule(rule)?;
+            validate_local_rule(rule)?;
         }
     }
     if effective.smart_processing_enabled {
@@ -4938,27 +4944,7 @@ pub(crate) fn resolve_active_app_context_ocr_provider(
         profile: profile.clone(),
     }
 }
-fn compile_rule(rule: &LocalRule) -> Result<Arc<fancy_regex::Regex>, String> {
-    static REGEX_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<(String, String, String), Arc<fancy_regex::Regex>>>,
-    > = std::sync::OnceLock::new();
-    let raw = if rule.mode == "find" {
-        &rule.find
-    } else {
-        &rule.pattern
-    };
-    let key = (rule.mode.clone(), raw.clone(), rule.flags.clone());
-    let cache = REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(cached) = guard.get(&key) {
-            return Ok(cached.clone());
-        }
-    }
-    let pattern = if rule.mode == "find" {
-        regex_escape_find(&rule.find)
-    } else {
-        rule.pattern.clone()
-    };
+fn validate_rule_flags(rule: &LocalRule) -> Result<String, String> {
     let mut prefix = String::new();
     for flag in rule.flags.chars() {
         match flag {
@@ -4969,38 +4955,316 @@ fn compile_rule(rule: &LocalRule) -> Result<Arc<fancy_regex::Regex>, String> {
             other => return Err(format!("规则 {} 使用不支持的 JS 标志：{other}", rule.id)),
         }
     }
+    Ok(prefix)
+}
+
+fn validate_local_rule(rule: &LocalRule) -> Result<(), String> {
+    if rule.mode == "find" {
+        validate_rule_flags(rule)?;
+        return Ok(());
+    }
+    if rule.pattern.is_empty() {
+        return Ok(());
+    }
+    compile_rule(rule).map(|_| ())
+}
+
+fn compile_rule(rule: &LocalRule) -> Result<Arc<fancy_regex::Regex>, String> {
+    static REGEX_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(String, String, String), Arc<fancy_regex::Regex>>>,
+    > = std::sync::OnceLock::new();
+    let raw = &rule.pattern;
+    let key = (rule.mode.clone(), raw.clone(), rule.flags.clone());
+    let cache = REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return Ok(cached.clone());
+        }
+    }
+    let prefix = validate_rule_flags(rule)?;
     let compiled = Arc::new(
-        RegexBuilder::new(&(prefix + &pattern))
+        RegexBuilder::new(&(prefix + raw))
             .backtrack_limit(1_000_000)
             .build()
             .map_err(|e| format!("规则 {} 不兼容：{e}", rule.id))?,
     );
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 256 {
+        if guard.len() >= 2048 {
             guard.clear();
         }
         guard.insert(key, compiled.clone());
     }
     Ok(compiled)
 }
-fn regex_escape_find(input: &str) -> String {
-    let escaped = fancy_regex::escape(input);
-    let first = input
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphanumeric() || c == '_')
-        .unwrap_or(false);
-    let last = input
-        .chars()
-        .last()
-        .map(|c| c.is_ascii_alphanumeric() || c == '_')
-        .unwrap_or(false);
-    format!(
-        "{}{}{}",
-        if first { "\\b" } else { "" },
-        escaped,
-        if last { "\\b" } else { "" }
-    )
+
+fn is_ascii_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn first_char_lower(s: &str) -> Option<char> {
+    s.chars().next().map(|c| c.to_lowercase().next().unwrap_or(c))
+}
+
+#[derive(Clone, Debug)]
+struct ContextTerm {
+    raw: String,
+    lower_chars: Vec<char>,
+    ascii_only: bool,
+    starts_word: bool,
+    ends_word: bool,
+}
+
+impl ContextTerm {
+    fn new(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let first = trimmed.chars().next()?;
+        let last = trimmed.chars().last()?;
+        let ascii_only = trimmed.is_ascii();
+        let lower_chars = if ascii_only {
+            Vec::new()
+        } else {
+            trimmed.to_lowercase().chars().collect()
+        };
+        Some(Self {
+            raw: trimmed.to_string(),
+            lower_chars,
+            ascii_only,
+            starts_word: is_ascii_word_char(first),
+            ends_word: is_ascii_word_char(last),
+        })
+    }
+
+    fn matches_at(&self, text: &str, byte_idx: usize, ignore_case: bool) -> Option<usize> {
+        if self.starts_word {
+            if let Some(prev) = text[..byte_idx].chars().next_back() {
+                if is_ascii_word_char(prev) {
+                    return None;
+                }
+            }
+        }
+        let rest = &text[byte_idx..];
+        let matched_len = if !ignore_case {
+            if rest.starts_with(&self.raw) {
+                self.raw.len()
+            } else {
+                return None;
+            }
+        } else if self.ascii_only {
+            let need = self.raw.len();
+            if rest.len() < need || !rest.is_char_boundary(need) {
+                return None;
+            }
+            if !rest[..need].eq_ignore_ascii_case(&self.raw) {
+                return None;
+            }
+            need
+        } else {
+            let mut rest_iter = rest.char_indices();
+            let mut matched = 0usize;
+            let mut target_idx = 0usize;
+            while target_idx < self.lower_chars.len() {
+                let (offset, ch) = rest_iter.next()?;
+                for lc in ch.to_lowercase() {
+                    if target_idx >= self.lower_chars.len() || lc != self.lower_chars[target_idx] {
+                        return None;
+                    }
+                    target_idx += 1;
+                }
+                matched = offset + ch.len_utf8();
+            }
+            matched
+        };
+        let end_idx = byte_idx + matched_len;
+        if self.ends_word {
+            if let Some(next) = text[end_idx..].chars().next() {
+                if is_ascii_word_char(next) {
+                    return None;
+                }
+            }
+        }
+        Some(end_idx)
+    }
+
+    fn exists_in(&self, text: &str) -> bool {
+        let Some(first_lower) = first_char_lower(&self.raw) else {
+            return false;
+        };
+        for (byte_idx, ch) in text.char_indices() {
+            let ch_lower = ch.to_lowercase().next().unwrap_or(ch);
+            if ch_lower == first_lower && self.matches_at(text, byte_idx, true).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+struct CompiledFindRule {
+    replacement: String,
+    blacklist: Vec<ContextTerm>,
+}
+
+struct CompiledFindTerm {
+    matcher: ContextTerm,
+    ignore_case: bool,
+    rule_idx: usize,
+    char_len: usize,
+    order: usize,
+}
+
+struct CompiledFindBatch {
+    rules: Vec<CompiledFindRule>,
+    buckets: HashMap<char, Vec<CompiledFindTerm>>,
+}
+
+impl CompiledFindBatch {
+    fn compile(rules: &[&LocalRule]) -> Self {
+        let mut compiled_rules = Vec::with_capacity(rules.len());
+        let mut buckets: HashMap<char, Vec<CompiledFindTerm>> = HashMap::new();
+        let mut order = 0usize;
+        for rule in rules {
+            let rule_idx = compiled_rules.len();
+            let ignore_case = rule.flags.contains('i');
+            let blacklist = rule
+                .blacklist
+                .iter()
+                .filter_map(|item| ContextTerm::new(item))
+                .collect();
+            compiled_rules.push(CompiledFindRule {
+                replacement: rule.replacement.clone(),
+                blacklist,
+            });
+            let mut terms = Vec::with_capacity(1 + rule.aliases.len());
+            if !rule.find.is_empty() {
+                terms.push(rule.find.as_str());
+            }
+            for alias in &rule.aliases {
+                let trimmed = alias.trim();
+                if !trimmed.is_empty() {
+                    terms.push(trimmed);
+                }
+            }
+            for raw in terms {
+                let Some(matcher) = ContextTerm::new(raw) else {
+                    continue;
+                };
+                let Some(key) = first_char_lower(&matcher.raw) else {
+                    continue;
+                };
+                let char_len = matcher.raw.chars().count();
+                buckets.entry(key).or_default().push(CompiledFindTerm {
+                    matcher,
+                    ignore_case,
+                    rule_idx,
+                    char_len,
+                    order,
+                });
+                order += 1;
+            }
+        }
+        for terms in buckets.values_mut() {
+            terms.sort_by(|a, b| b.char_len.cmp(&a.char_len).then_with(|| a.order.cmp(&b.order)));
+        }
+        Self {
+            rules: compiled_rules,
+            buckets,
+        }
+    }
+
+    fn apply(&self, text: &str) -> String {
+        if self.buckets.is_empty() || text.is_empty() {
+            return text.to_string();
+        }
+        let mut blacklist_cache: Vec<Option<bool>> = vec![None; self.rules.len()];
+        let mut out: Option<String> = None;
+        let mut last = 0usize;
+        let mut iter = text.char_indices().peekable();
+        while let Some((byte_idx, ch)) = iter.next() {
+            let key = ch.to_lowercase().next().unwrap_or(ch);
+            let Some(candidates) = self.buckets.get(&key) else {
+                continue;
+            };
+            let mut matched: Option<(usize, usize)> = None;
+            for candidate in candidates {
+                let Some(end_idx) = candidate.matcher.matches_at(text, byte_idx, candidate.ignore_case) else {
+                    continue;
+                };
+                let rule_idx = candidate.rule_idx;
+                let blocked = *blacklist_cache[rule_idx].get_or_insert_with(|| {
+                    self.rules[rule_idx]
+                        .blacklist
+                        .iter()
+                        .any(|term| term.exists_in(text))
+                });
+                if blocked {
+                    continue;
+                }
+                matched = Some((end_idx, rule_idx));
+                break;
+            }
+            if let Some((end_idx, rule_idx)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last..byte_idx]);
+                buf.push_str(&self.rules[rule_idx].replacement);
+                last = end_idx;
+                while iter.peek().is_some_and(|&(next_idx, _)| next_idx < end_idx) {
+                    iter.next();
+                }
+            }
+        }
+        match out {
+            Some(mut buf) => {
+                buf.push_str(&text[last..]);
+                buf
+            }
+            None => text.to_string(),
+        }
+    }
+}
+
+fn find_batch_fingerprint(rules: &[&LocalRule]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rules.len().hash(&mut hasher);
+    for rule in rules {
+        rule.find.hash(&mut hasher);
+        rule.aliases.hash(&mut hasher);
+        rule.blacklist.hash(&mut hasher);
+        rule.flags.hash(&mut hasher);
+        rule.replacement.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn compiled_find_batch(rules: &[&LocalRule]) -> Arc<CompiledFindBatch> {
+    static FIND_BATCH_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<u64, Arc<CompiledFindBatch>>>,
+    > = std::sync::OnceLock::new();
+    let fingerprint = find_batch_fingerprint(rules);
+    let cache = FIND_BATCH_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&fingerprint) {
+            return cached.clone();
+        }
+    }
+    let compiled = Arc::new(CompiledFindBatch::compile(rules));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(fingerprint, compiled.clone());
+    }
+    compiled
+}
+
+fn rule_blacklisted_in_text(blacklist: &[String], text: &str) -> bool {
+    blacklist
+        .iter()
+        .filter_map(|item| ContextTerm::new(item))
+        .any(|term| term.exists_in(text))
 }
 /// 内置「合并连续标点」规则的判定依据，与前端共用 `shared/builtin-punctuation-rule.json`。
 #[derive(Deserialize)]
@@ -5041,14 +5305,29 @@ fn apply_rules(text: &str, prefs: &DictationPrefs, enabled: bool) -> Result<Stri
         return Ok(text.into());
     }
     let mut out = text.to_string();
-    for rule in prefs.local_rules.iter().filter(|r| r.enabled) {
-        if rule.mode == "find" && rule.find.is_empty()
-            || rule.mode != "find" && rule.pattern.is_empty()
-        {
+    let enabled_rules: Vec<&LocalRule> = prefs.local_rules.iter().filter(|r| r.enabled).collect();
+    let mut idx = 0usize;
+    while idx < enabled_rules.len() {
+        if enabled_rules[idx].mode == "find" {
+            let start = idx;
+            while idx < enabled_rules.len() && enabled_rules[idx].mode == "find" {
+                validate_rule_flags(enabled_rules[idx])?;
+                idx += 1;
+            }
+            let batch = compiled_find_batch(&enabled_rules[start..idx]);
+            out = batch.apply(&out);
+            continue;
+        }
+        let rule = enabled_rules[idx];
+        idx += 1;
+        if rule.pattern.is_empty() {
+            continue;
+        }
+        if !rule.blacklist.is_empty() && rule_blacklisted_in_text(&rule.blacklist, &out) {
             continue;
         }
         let regex = compile_rule(rule)?;
-        let global = rule.flags.contains('g') || rule.mode == "find";
+        let global = rule.flags.contains('g');
         let mut next: Option<String> = None;
         let mut last = 0;
         for found in regex.captures_iter(&out) {
@@ -5542,10 +5821,73 @@ mod tests {
                 pattern: "(?<=中)([A-Z])\\1".into(),
                 flags: "g".into(),
                 replacement: "$1".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };
         assert_eq!(apply_rules("中AA", &p, true).unwrap(), "中A");
+    }
+
+    #[test]
+    fn find_rules_support_aliases_blacklist_and_thousands_of_entries_fast() {
+        let mut rules: Vec<LocalRule> = (0..2_000)
+            .map(|i| LocalRule {
+                id: format!("hot-{i}"),
+                enabled: true,
+                mode: "find".into(),
+                find: format!("测试热词{i}"),
+                aliases: vec![format!("term_{i}")],
+                blacklist: Vec::new(),
+                flags: "gi".into(),
+                replacement: format!("替换词{i}"),
+                ..Default::default()
+            })
+            .collect();
+        rules.push(LocalRule {
+            id: "claude".into(),
+            enabled: true,
+            mode: "find".into(),
+            find: "克劳德".into(),
+            aliases: vec!["cloud".into()],
+            blacklist: vec!["weather".into(), "天气".into()],
+            flags: "gi".into(),
+            replacement: "Claude".into(),
+            ..Default::default()
+        });
+        let prefs = DictationPrefs {
+            local_rules_enabled: true,
+            local_rules: rules,
+            ..Default::default()
+        };
+        assert!(validate_rules(&prefs).is_ok());
+        assert_eq!(
+            apply_rules("今天用克劳德和cloud写代码，命中term_1999", &prefs, true).unwrap(),
+            "今天用Claude和Claude写代码，命中替换词1999"
+        );
+        // 黑名单词 weather 或 天气 出现时，不替换 cloud / 克劳德
+        assert_eq!(
+            apply_rules("check the weather cloud today", &prefs, true).unwrap(),
+            "check the weather cloud today"
+        );
+        assert_eq!(
+            apply_rules("今天天气不错，cloud很低", &prefs, true).unwrap(),
+            "今天天气不错，cloud很低"
+        );
+        // 英文单词边界保护：unweathered 不触发 weather 黑名单
+        assert_eq!(
+            apply_rules("unweathered cloud code", &prefs, true).unwrap(),
+            "unweathered Claude code"
+        );
+        // 重复执行 2,000 词条批处理走缓存，单次应在数毫秒内完成
+        let start = Instant::now();
+        for _ in 0..50 {
+            let _ = apply_rules("今天用克劳德写代码测试热词123", &prefs, true).unwrap();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "2000 条热词后处理耗时过长：{:?}",
+            start.elapsed()
+        );
     }
 
     fn punct_rule(pattern: &str, replacement: &str) -> DictationPrefs {
@@ -5559,6 +5901,7 @@ mod tests {
                 pattern: pattern.into(),
                 flags: "g".into(),
                 replacement: replacement.into(),
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -6034,6 +6377,7 @@ mod tests {
                 pattern: "([".into(),
                 flags: "g".into(),
                 replacement: String::new(),
+                ..Default::default()
             }],
             ..Default::default()
         };

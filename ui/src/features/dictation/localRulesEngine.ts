@@ -15,6 +15,8 @@ export interface LocalRule {
   note?: string;
   mode?: "regex" | "find"; // 默认 "regex"；"find" = 简单查找替换（非正则，自动处理中英文边界）
   find?: string; // mode "find" 时的查找文本（字面量，非正则）
+  aliases?: string[]; // mode "find" 时的额外别名，命中后替换为同一个 replacement
+  blacklist?: string[]; // 上下文黑名单：句中出现任一词时跳过本条规则
 }
 
 // 判定依据与 Rust 侧共用同一份定义，避免两端分叉后「试运行预览」与「实际听写」不一致。
@@ -424,61 +426,361 @@ export function mergeLocalRules(stored: LocalRule[] | undefined): LocalRule[] {
   return merged;
 }
 
-interface CompiledLocalRule {
+function isAsciiWordChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+interface ContextTerm {
+  raw: string;
+  lower: string;
+  startsWord: boolean;
+  endsWord: boolean;
+  firstLower: string;
+}
+
+function makeContextTerm(raw: string): ContextTerm | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  return {
+    raw: trimmed,
+    lower,
+    startsWord: isAsciiWordChar(trimmed[0]),
+    endsWord: isAsciiWordChar(trimmed[trimmed.length - 1]),
+    firstLower: lower[0] ?? "",
+  };
+}
+
+function matchesTermAt(text: string, lowerText: string, index: number, term: ContextTerm, ignoreCase: boolean): number {
+  if (term.startsWord && index > 0 && isAsciiWordChar(text[index - 1])) return -1;
+  const target = ignoreCase ? term.lower : term.raw;
+  const source = ignoreCase ? lowerText : text;
+  if (!source.startsWith(target, index)) return -1;
+  const end = index + target.length;
+  if (term.endsWord && end < text.length && isAsciiWordChar(text[end])) return -1;
+  return end;
+}
+
+function textHasBlacklist(text: string, lowerText: string, terms: ContextTerm[]): boolean {
+  for (const term of terms) {
+    let pos = lowerText.indexOf(term.lower);
+    while (pos !== -1) {
+      if (matchesTermAt(text, lowerText, pos, term, true) !== -1) return true;
+      pos = lowerText.indexOf(term.lower, pos + 1);
+    }
+  }
+  return false;
+}
+
+interface CompiledFindRule {
+  replacement: string;
+  blacklist: ContextTerm[];
+}
+
+interface CompiledFindTerm {
+  matcher: ContextTerm;
+  ignoreCase: boolean;
+  ruleIdx: number;
+  order: number;
+}
+
+interface CompiledFindBatch {
+  kind: "findBatch";
+  rules: CompiledFindRule[];
+  buckets: Map<string, CompiledFindTerm[]>;
+}
+
+interface CompiledRegexRule {
+  kind: "regex";
   re: RegExp;
   replacement: string;
   punctuationMerge: boolean;
+  blacklist: ContextTerm[];
 }
 
-const compiledRulesCache = new WeakMap<LocalRule[], CompiledLocalRule[]>();
+type CompiledStep = CompiledFindBatch | CompiledRegexRule;
 
-function compileRules(rules: LocalRule[]): CompiledLocalRule[] {
+function compileFindBatch(rules: LocalRule[]): CompiledFindBatch {
+  const compiledRules: CompiledFindRule[] = [];
+  const buckets = new Map<string, CompiledFindTerm[]>();
+  let order = 0;
+  for (const rule of rules) {
+    const ruleIdx = compiledRules.length;
+    const ignoreCase = rule.flags?.includes("i") ?? false;
+    const blacklist = (rule.blacklist ?? [])
+      .map(makeContextTerm)
+      .filter((item): item is ContextTerm => item !== null);
+    compiledRules.push({ replacement: rule.replacement ?? "", blacklist });
+    const rawTerms: string[] = [];
+    if (rule.find) rawTerms.push(rule.find);
+    if (Array.isArray(rule.aliases)) {
+      for (const alias of rule.aliases) {
+        if (typeof alias === "string" && alias.trim()) rawTerms.push(alias);
+      }
+    }
+    for (const raw of rawTerms) {
+      const matcher = makeContextTerm(raw);
+      if (!matcher || !matcher.firstLower) continue;
+      let list = buckets.get(matcher.firstLower);
+      if (!list) {
+        list = [];
+        buckets.set(matcher.firstLower, list);
+      }
+      list.push({ matcher, ignoreCase, ruleIdx, order: order++ });
+    }
+  }
+  for (const list of buckets.values()) {
+    list.sort((a, b) => b.matcher.raw.length - a.matcher.raw.length || a.order - b.order);
+  }
+  return { kind: "findBatch", rules: compiledRules, buckets };
+}
+
+function applyFindBatch(text: string, batch: CompiledFindBatch): string {
+  if (!text || batch.buckets.size === 0) return text;
+  const lowerText = text.toLowerCase();
+  const blacklistCache: (boolean | undefined)[] = new Array(batch.rules.length);
+  let out = "";
+  let last = 0;
+  let i = 0;
+  while (i < text.length) {
+    const candidates = batch.buckets.get(lowerText[i]);
+    if (!candidates) {
+      i += 1;
+      continue;
+    }
+    let matchedEnd = -1;
+    let matchedRuleIdx = -1;
+    for (const candidate of candidates) {
+      const end = matchesTermAt(text, lowerText, i, candidate.matcher, candidate.ignoreCase);
+      if (end === -1) continue;
+      const ruleIdx = candidate.ruleIdx;
+      let blocked = blacklistCache[ruleIdx];
+      if (blocked === undefined) {
+        const terms = batch.rules[ruleIdx].blacklist;
+        blocked = terms.length > 0 && textHasBlacklist(text, lowerText, terms);
+        blacklistCache[ruleIdx] = blocked;
+      }
+      if (blocked) continue;
+      matchedEnd = end;
+      matchedRuleIdx = ruleIdx;
+      break;
+    }
+    if (matchedEnd !== -1) {
+      out += text.slice(last, i) + batch.rules[matchedRuleIdx].replacement;
+      last = matchedEnd;
+      i = matchedEnd;
+    } else {
+      i += 1;
+    }
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
+const compiledRulesCache = new WeakMap<LocalRule[], CompiledStep[]>();
+
+function compileRules(rules: LocalRule[]): CompiledStep[] {
   const cached = compiledRulesCache.get(rules);
   if (cached) return cached;
-  const compiled: CompiledLocalRule[] = [];
-  for (const r of rules) {
-    if (!r || !r.enabled) continue;
-    let re: RegExp;
-    let replacement: string;
-    if (r.mode === "find") {
-      if (!r.find) continue;
-      try {
-        re = new RegExp(buildFindPattern(r.find), r.flags?.includes("i") ? "gi" : "g");
-      } catch {
-        continue; // 非法正则：跳过
-      }
-      replacement = escapeReplacementLiteral(r.replacement ?? "");
-    } else {
-      if (!r.pattern) continue;
-      try {
-        re = new RegExp(r.pattern, r.flags || "g");
-      } catch {
-        continue; // 非法正则：跳过
-      }
-      replacement = r.replacement ?? "";
+  const steps: CompiledStep[] = [];
+  const enabled = rules.filter((r) => Boolean(r && r.enabled));
+  let idx = 0;
+  while (idx < enabled.length) {
+    if (enabled[idx].mode === "find") {
+      const start = idx;
+      while (idx < enabled.length && enabled[idx].mode === "find") idx += 1;
+      const batch = compileFindBatch(enabled.slice(start, idx));
+      if (batch.buckets.size > 0) steps.push(batch);
+      continue;
     }
-    compiled.push({ re, replacement, punctuationMerge: isBuiltinPunctuationMergeRule(r) });
+    const r = enabled[idx++];
+    if (!r.pattern) continue;
+    let re: RegExp;
+    try {
+      re = new RegExp(r.pattern, r.flags || "g");
+    } catch {
+      continue; // 非法正则：跳过
+    }
+    const blacklist = (r.blacklist ?? [])
+      .map(makeContextTerm)
+      .filter((item): item is ContextTerm => item !== null);
+    steps.push({
+      kind: "regex",
+      re,
+      replacement: r.replacement ?? "",
+      punctuationMerge: isBuiltinPunctuationMergeRule(r),
+      blacklist,
+    });
   }
-  compiledRulesCache.set(rules, compiled);
-  return compiled;
+  compiledRulesCache.set(rules, steps);
+  return steps;
 }
 
 /**
- * 纯管道：按顺序对启用规则做 find→replace（按规则数组引用自动缓存预编译正则）。
- * 单条规则非法 / 出错时跳过该条（不中断整条管道），最后统一去首尾空白。
+ * 纯管道：按顺序对启用规则做 find→replace（查找替换批处理按首字符分桶单趟扫描，
+ * 支持上千词条低延迟匹配、别名与上下文黑名单）。
  */
 export function applyRulesPure(text: string, rules: LocalRule[]): string {
   let out = String(text ?? "");
-  const compiled = compileRules(rules);
-  for (const r of compiled) {
+  const steps = compileRules(rules);
+  for (const step of steps) {
+    if (step.kind === "findBatch") {
+      out = applyFindBatch(out, step);
+      continue;
+    }
+    if (step.blacklist.length > 0 && textHasBlacklist(out, out.toLowerCase(), step.blacklist)) {
+      continue;
+    }
     try {
-      r.re.lastIndex = 0;
-      out = r.punctuationMerge
-        ? out.replace(r.re, normalizePunctuationCluster)
-        : out.replace(r.re, r.replacement);
+      step.re.lastIndex = 0;
+      out = step.punctuationMerge
+        ? out.replace(step.re, normalizePunctuationCluster)
+        : out.replace(step.re, step.replacement);
     } catch {
       continue; // 替换异常（如非法 $ 引用）：跳过
     }
   }
   return out.trim();
+}
+
+const TERM_SPLIT_RE = /[,，、|]+/;
+
+export function splitRuleTerms(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(TERM_SPLIT_RE)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/** 将查找替换规则序列化为纯文本，便于批量编辑数千词条。 */
+export function serializeFindRulesToText(rules: LocalRule[]): string {
+  const lines: string[] = [];
+  for (const r of rules) {
+    if (r.mode !== "find") continue;
+    const terms = [r.find ?? "", ...(r.aliases ?? [])].map((t) => t.trim()).filter(Boolean);
+    if (terms.length === 0) continue;
+    const prefix = r.enabled ? "" : "# ";
+    const caseTag = !(r.flags?.includes("i") ?? true) ? "[Aa] " : "";
+    const blacklist = (r.blacklist ?? []).map((b) => b.trim()).filter(Boolean);
+    const blSuffix = blacklist.length > 0 ? ` ! ${blacklist.join(", ")}` : "";
+    lines.push(`${prefix}${caseTag}${terms.join(", ")} = ${r.replacement ?? ""}${blSuffix}`);
+  }
+  return lines.join("\n");
+}
+
+function splitUnescapedBlacklist(raw: string): { main: string; blacklist: string[] } {
+  const idx = raw.search(/\s[!！]\s*/);
+  if (idx === -1) return { main: raw, blacklist: [] };
+  const main = raw.slice(0, idx);
+  const rest = raw.slice(idx).replace(/^\s*[!！]\s*/, "");
+  return { main, blacklist: splitRuleTerms(rest) };
+}
+
+/** 解析纯文本为查找替换规则列表，支持 `原词1, 原词2 = 替换词 ! 黑名单词1, 黑名单词2` 及 `[Aa]` 区分大小写。 */
+export function parseFindRulesFromText(text: string): LocalRule[] {
+  const rules: LocalRule[] = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i].trim();
+    if (!rawLine || rawLine.startsWith("#") || rawLine.startsWith("//")) continue;
+    let body = rawLine;
+    let ignoreCase = true;
+    if (body.startsWith("[Aa]")) {
+      ignoreCase = false;
+      body = body.slice(4).trimStart();
+    }
+    const sepMatch = body.match(/\s*(?:=>|->|→|=|\t)\s*/);
+    if (!sepMatch || sepMatch.index === undefined) continue;
+    const left = body.slice(0, sepMatch.index).trim();
+    const rightRaw = body.slice(sepMatch.index + sepMatch[0].length);
+    const terms = splitRuleTerms(left);
+    if (terms.length === 0) continue;
+    const { main: replacementRaw, blacklist } = splitUnescapedBlacklist(rightRaw);
+    const [find, ...aliases] = terms;
+    rules.push({
+      id: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `find-${i}-${Date.now()}`,
+      enabled: true,
+      name: "",
+      pattern: "",
+      flags: ignoreCase ? "gi" : "g",
+      replacement: replacementRaw.trim(),
+      mode: "find",
+      find,
+      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(blacklist.length > 0 ? { blacklist } : {}),
+    });
+  }
+  return rules;
+}
+
+/** 将非内置的自定义正则规则序列化为纯文本：`/pattern/flags => replacement [! blacklist]`。 */
+export function serializeRegexRulesToText(rules: LocalRule[]): string {
+  const lines: string[] = [];
+  for (const r of rules) {
+    if (r.mode === "find" || r.builtin || !r.pattern) continue;
+    const flags = r.flags || "g";
+    const blacklist = (r.blacklist ?? []).map((b) => b.trim()).filter(Boolean);
+    const blSuffix = blacklist.length > 0 ? ` ! ${blacklist.join(", ")}` : "";
+    const prefix = r.enabled ? "" : "# ";
+    lines.push(`${prefix}/${r.pattern}/${flags} => ${r.replacement ?? ""}${blSuffix}`);
+  }
+  return lines.join("\n");
+}
+
+/** 解析纯文本为自定义正则规则列表，返回解析结果和逐行校验错误。 */
+export function parseRegexRulesFromText(text: string): { rules: LocalRule[]; errors: string[] } {
+  const rules: LocalRule[] = [];
+  const errors: string[] = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i].trim();
+    if (!rawLine || rawLine.startsWith("#") || rawLine.startsWith("//")) continue;
+    const sepIdx = rawLine.indexOf("=>");
+    if (sepIdx === -1) {
+      errors.push(`第 ${i + 1} 行缺少 "=>" 分隔符`);
+      continue;
+    }
+    const left = rawLine.slice(0, sepIdx).trim();
+    const rightRaw = rawLine.slice(sepIdx + 2);
+    const { main: replacementRaw, blacklist } = splitUnescapedBlacklist(rightRaw);
+    let pattern = left;
+    let flags = "g";
+    const literal = left.match(/^\/(.+)\/([gims]*)$/);
+    if (literal) {
+      pattern = literal[1];
+      flags = literal[2] || "g";
+    }
+    if (!pattern) {
+      errors.push(`第 ${i + 1} 行正则表达式为空`);
+      continue;
+    }
+    const err = validateRule(pattern, flags);
+    if (err) {
+      errors.push(`第 ${i + 1} 行正则无效：${err}`);
+      continue;
+    }
+    rules.push({
+      id: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `regex-${i}-${Date.now()}`,
+      enabled: true,
+      name: pattern.length > 24 ? `${pattern.slice(0, 24)}…` : pattern,
+      pattern,
+      flags,
+      replacement: replacementRaw.trim(),
+      ...(blacklist.length > 0 ? { blacklist } : {}),
+    });
+  }
+  return { rules, errors };
 }
