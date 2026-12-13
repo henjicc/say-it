@@ -4,20 +4,24 @@ import { LocalModelsPanel, PluginsPanel } from "./PluginManagerPanel";
 import type { PluginSnapshot, PluginSummary } from "@/features/plugins/pluginInstaller";
 import { useLocalModels } from "@/features/models/localModels";
 
-const { cmd, listeners, officialPacks, catalog } = vi.hoisted(() => ({
+const { cmd, listeners, officialPacks, officialPlugins, catalog } = vi.hoisted(() => ({
   cmd: vi.fn(),
   listeners: new Map<string, (value: unknown) => void>(),
   officialPacks: [] as unknown[],
+  officialPlugins: [] as unknown[],
   /** 本次运行早先读到的目录，和联网刷新失败时的原因。 */
-  catalog: { cached: null as unknown[] | null, error: "" },
+  catalog: { cached: null as unknown[] | null, error: "", pluginsCached: null as unknown[] | null, pluginsError: "" },
 }));
 vi.mock("@/lib/tauri", async (original) => ({
   ...await original<typeof import("@/lib/tauri")>(),
-  // 官方模型目录和硬件信息单独应答，不占用各用例为插件列表排好的返回顺序。
+  // 官方目录和硬件信息单独应答，不占用各用例为插件列表排好的返回顺序。
   cmd: (name: string, args?: unknown) => name === "list_official_model_packs"
     ? (catalog.error ? Promise.reject(catalog.error) : Promise.resolve(officialPacks))
     : name === "cached_official_model_packs" ? Promise.resolve(catalog.cached)
-      : name === "detect_hardware" ? Promise.resolve(undefined) : cmd(name, args),
+      : name === "list_official_provider_plugins"
+        ? (catalog.pluginsError ? Promise.reject(catalog.pluginsError) : Promise.resolve(officialPlugins))
+        : name === "cached_official_provider_plugins" ? Promise.resolve(catalog.pluginsCached)
+          : name === "detect_hardware" ? Promise.resolve(undefined) : cmd(name, args),
   on: vi.fn(async (event: string, listener: (value: unknown) => void) => {
     listeners.set(event, listener);
     return () => listeners.delete(event);
@@ -38,7 +42,27 @@ function plugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
 
 // 下载状态放在组件之外，各用例之间要清掉。
 function resetDownloads() {
-  useLocalModels.setState({ snapshot: undefined, packs: undefined, packsFresh: false, downloaded: {}, installing: [], updatingIds: [], activeInstallingIds: [], cancellingIds: [], installErrors: {}, loadError: "", packsError: "" });
+  officialPlugins.length = 0;
+  catalog.pluginsCached = null;
+  catalog.pluginsError = "";
+  useLocalModels.setState({
+    snapshot: undefined,
+    packs: undefined,
+    packsFresh: false,
+    officialPlugins: undefined,
+    officialPluginsFresh: false,
+    installingPlugins: [],
+    officialPluginsError: "",
+    pluginInstallErrors: {},
+    downloaded: {},
+    installing: [],
+    updatingIds: [],
+    activeInstallingIds: [],
+    cancellingIds: [],
+    installErrors: {},
+    loadError: "",
+    packsError: "",
+  });
 }
 
 function snapshot(item = plugin()): PluginSnapshot {
@@ -415,5 +439,41 @@ describe("插件页", () => {
     render(<PluginsPanel />);
     expect(await screen.findByText("连接器")).toBeInTheDocument();
     expect(screen.queryByText("本地测试")).not.toBeInTheDocument();
+  });
+
+  it("展示官方插件目录并支持一键安装与版本更新", async () => {
+    officialPlugins.push(
+      {
+        id: "teleai-xingchen-asr",
+        name: "天翼 AI 星辰语音识别",
+        description: "普通话实时语音识别",
+        version: "1.0.0",
+        sizeBytes: 4471,
+        capabilities: ["asr"],
+        allowedHosts: ["api-maas.teleai.com.cn"],
+      },
+      {
+        id: "connector",
+        name: "连接器",
+        description: "测试连接器",
+        version: "1.2.0",
+        sizeBytes: 3200,
+        capabilities: ["asr"],
+        allowedHosts: ["api.example.com"],
+      },
+    );
+    const installedConnector = plugin({ id: "connector", name: "连接器", version: "1.0.0", runtimeKind: "javascript", modelPack: undefined });
+    const installedTeleai = plugin({ id: "teleai-xingchen-asr", name: "天翼 AI 星辰语音识别", version: "1.0.0", providerId: "teleai-xingchen-asr", runtimeKind: "javascript", modelPack: undefined });
+    cmd
+      .mockResolvedValueOnce({ apiVersion: 5, errors: [], plugins: [installedConnector] })
+      .mockResolvedValueOnce({ apiVersion: 5, errors: [], plugins: [installedConnector, installedTeleai] });
+
+    render(<PluginsPanel />);
+    expect(await screen.findByText("天翼 AI 星辰语音识别")).toBeInTheDocument();
+    expect(screen.getByText("访问域名：api-maas.teleai.com.cn")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "更新连接器" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "安装天翼 AI 星辰语音识别" }));
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("install_official_provider_plugin", { pluginId: "teleai-xingchen-asr" }));
   });
 });

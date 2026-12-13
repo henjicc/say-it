@@ -1446,15 +1446,23 @@ pub(crate) fn tray_update_summary(state: &RuntimeState) -> Option<String> {
     });
     let model_count =
         crate::application::official_models::count_available_model_updates(state, &prefs.ignored_model_versions);
-    match (app_version, model_count) {
-        (Some(_), n) if n > 0 => Some(format!("发现可用更新（软件 + {n} 个模型）…")),
-        (Some(ver), 0) => Some(format!("发现软件新版本 v{ver}…")),
-        (None, n) if n > 0 => Some(format!("发现 {n} 个本地模型更新…")),
+    let plugin_count =
+        crate::application::official_models::count_available_plugin_updates(state, &prefs.ignored_model_versions);
+    match (app_version, model_count, plugin_count) {
+        (Some(_), m, p) if m > 0 && p > 0 => {
+            Some(format!("发现可用更新（软件 + {m} 个模型 + {p} 个插件）…"))
+        }
+        (Some(_), m, 0) if m > 0 => Some(format!("发现可用更新（软件 + {m} 个模型）…")),
+        (Some(_), 0, p) if p > 0 => Some(format!("发现可用更新（软件 + {p} 个插件）…")),
+        (Some(ver), 0, 0) => Some(format!("发现软件新版本 v{ver}…")),
+        (None, m, p) if m > 0 && p > 0 => Some(format!("发现 {m} 个模型与 {p} 个插件更新…")),
+        (None, m, 0) if m > 0 => Some(format!("发现 {m} 个本地模型更新…")),
+        (None, 0, p) if p > 0 => Some(format!("发现 {p} 个官方插件更新…")),
         _ => None,
     }
 }
 
-/// 启动后延迟执行一次静默更新检查，并在长驻期间每 24 小时后台复查软件与已安装本地模型。
+/// 启动后延迟执行一次静默更新检查，并在长驻期间每 24 小时后台复查软件、已安装本地模型与官方插件。
 pub(crate) fn schedule_startup_check(app: AppHandle) {
     #[cfg(feature = "performance-acceptance")]
     {
@@ -1465,20 +1473,28 @@ pub(crate) fn schedule_startup_check(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(STARTUP_CHECK_DELAY).await;
         loop {
-            let (auto_check, has_local_models) = {
+            let (auto_check, has_local_models, has_js_plugins) = {
                 let state = app.state::<RuntimeState>();
                 let auto = read_prefs_from_state(&state).auto_check;
-                let has_models = state
+                let (has_models, has_plugins) = state
                     .plugin_registry
                     .lock()
-                    .map(|registry| !registry.installed_model_pack_versions().is_empty())
-                    .unwrap_or(false);
-                (auto, has_models)
+                    .map(|registry| {
+                        (
+                            !registry.installed_model_pack_versions().is_empty(),
+                            !registry.installed_js_plugin_versions().is_empty(),
+                        )
+                    })
+                    .unwrap_or((false, false));
+                (auto, has_models, has_plugins)
             };
             if auto_check {
                 let _ = run_check_for_updates(&app, false).await;
                 if has_local_models {
                     let _ = crate::application::official_models::refresh_official_catalog(&app).await;
+                }
+                if has_js_plugins {
+                    let _ = crate::application::official_models::refresh_official_plugin_catalog(&app).await;
                 }
             }
             tokio::time::sleep(BACKGROUND_CHECK_INTERVAL).await;

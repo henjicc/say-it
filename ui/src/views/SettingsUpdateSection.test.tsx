@@ -55,6 +55,11 @@ describe("SettingsUpdateSection & AppUpdateDialog", () => {
       snapshot: undefined,
       packs: undefined,
       packsFresh: false,
+      officialPlugins: undefined,
+      officialPluginsFresh: false,
+      installingPlugins: [],
+      officialPluginsError: "",
+      pluginInstallErrors: {},
       downloaded: {},
       installing: [],
       updatingIds: [],
@@ -321,5 +326,80 @@ describe("SettingsUpdateSection & AppUpdateDialog", () => {
     expect(screen.queryByRole("status", { name: "发现可用更新" })).toBeNull();
     expect(screen.getByRole("button", { name: "检查更新" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "查看 v2.1.0" })).toBeNull();
+  });
+
+  it("已安装的官方插件存在新版本时在浮卡与统一更新弹窗中展示并支持一键更新", async () => {
+    useUpdaterStore.setState({ snapshot: baseSnapshot({ phase: "upToDate" }) });
+    useLocalModels.setState({
+      snapshot: {
+        apiVersion: 5,
+        errors: [],
+        plugins: [
+          {
+            id: "teleai-xingchen-asr",
+            name: "天翼 AI 星辰语音识别",
+            version: "1.0.0",
+            providerId: "teleai-xingchen-asr",
+            permissions: ["network"],
+            models: ["standard-asr-realtime-160"],
+            trust: "trusted",
+            actions: [],
+            hasBrowserSession: false,
+            enabled: true,
+            runtimeKind: "javascript",
+          },
+        ],
+      },
+      officialPlugins: [
+        {
+          id: "teleai-xingchen-asr",
+          name: "天翼 AI 星辰语音识别",
+          description: "普通话实时语音识别",
+          version: "1.1.0",
+          sizeBytes: 4500,
+          capabilities: ["asr"],
+          allowedHosts: ["api-maas.teleai.com.cn"],
+          notes: "优化重连与标点",
+        },
+      ],
+      officialPluginsFresh: true,
+    });
+    cmdMock.mockResolvedValue({
+      apiVersion: 5,
+      errors: [],
+      plugins: [
+        {
+          id: "teleai-xingchen-asr",
+          name: "天翼 AI 星辰语音识别",
+          version: "1.1.0",
+          providerId: "teleai-xingchen-asr",
+          permissions: ["network"],
+          models: ["standard-asr-realtime-160"],
+          trust: "trusted",
+          actions: [],
+          hasBrowserSession: false,
+          enabled: true,
+          runtimeKind: "javascript",
+        },
+      ],
+    });
+
+    render(
+      <>
+        <SettingsUpdateSection />
+        <UpdateFloatingCard />
+        <AppUpdateDialog />
+      </>,
+    );
+
+    expect(screen.getByText("天翼 AI 星辰语音识别 可更新至 v1.1.0")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "查看 1 个插件更新" }));
+    expect(await screen.findByText("官方插件更新")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "更新天翼 AI 星辰语音识别" }));
+    await waitFor(() =>
+      expect(cmdMock).toHaveBeenCalledWith("install_official_provider_plugin", {
+        pluginId: "teleai-xingchen-asr",
+      }),
+    );
   });
 });

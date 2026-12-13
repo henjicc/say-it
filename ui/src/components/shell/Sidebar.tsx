@@ -47,9 +47,9 @@ export function Sidebar() {
   const view = useUiStore((s) => s.view);
   const setView = useUiStore((s) => s.setView);
   const developer = useDeveloperStore((s) => s.enabled);
-  const { appUpdate, modelUpdates } = useAvailableUpdates();
+  const { appUpdate, modelUpdates, pluginUpdates } = useAvailableUpdates();
   const hasDotFor = (itemView: NavItem["view"]) =>
-    (itemView === "models" && modelUpdates.length > 0)
+    (itemView === "models" && (modelUpdates.length > 0 || pluginUpdates.length > 0))
     || (itemView === "settings" && Boolean(appUpdate));
 
   return (

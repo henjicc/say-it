@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   refreshPluginConsumers,
   type OfficialModelPack,
+  type OfficialProviderPlugin,
   type PluginSnapshot,
   type PluginSummary,
 } from "@/features/plugins/pluginInstaller";
@@ -23,6 +24,30 @@ export function isNewerModelVersion(candidate: string, installed: string) {
 export interface AvailableModelUpdate {
   plugin: PluginSummary;
   pack: OfficialModelPack;
+}
+
+export interface AvailablePluginUpdate {
+  plugin: PluginSummary;
+  official: OfficialProviderPlugin;
+}
+
+/** 列出已安装且官方插件目录有更高版本、且未被忽略该版本的官方 JS 插件。 */
+export function computeAvailablePluginUpdates(
+  snapshot: PluginSnapshot | undefined,
+  officialPlugins: readonly OfficialProviderPlugin[] | undefined,
+  ignoredVersions?: Record<string, string>,
+): AvailablePluginUpdate[] {
+  if (!snapshot || !officialPlugins?.length) return [];
+  const results: AvailablePluginUpdate[] = [];
+  for (const plugin of snapshot.plugins) {
+    if (plugin.runtimeKind === "model-pack") continue;
+    const official = officialPlugins.find((entry) => entry.id === plugin.id);
+    if (!official) continue;
+    if (!isNewerModelVersion(official.version, plugin.version)) continue;
+    if (ignoredVersions?.[plugin.id] === official.version) continue;
+    results.push({ plugin, official });
+  }
+  return results;
 }
 
 /**
@@ -81,6 +106,16 @@ interface LocalModelsState {
   packs?: OfficialModelPack[];
   /** 这个窗口已经联网刷新过官方目录；之前的 packs 可能是本次运行早先读到的。 */
   packsFresh: boolean;
+  /** 官方 JS 插件目录。 */
+  officialPlugins?: OfficialProviderPlugin[];
+  /** 这个窗口已经联网刷新过官方插件目录。 */
+  officialPluginsFresh: boolean;
+  /** 正在下载安装的官方 JS 插件 ID。 */
+  installingPlugins: readonly string[];
+  /** 读官方插件目录失败；只有重新读目录才会清掉。 */
+  officialPluginsError: string;
+  /** 各官方插件最近一次安装/更新失败的原因。 */
+  pluginInstallErrors: Record<string, string>;
   downloaded: Record<string, number>;
   /** 正在下载或排队等待的包；没有时为空。同时下载的不超过 MAX_PARALLEL_DOWNLOADS 个。 */
   installing: readonly string[];
@@ -98,6 +133,14 @@ interface LocalModelsState {
   installErrors: Record<string, string>;
   /** 读插件快照、模型目录并订阅进度；目录先用本次运行读到过的，再联网刷新一次。重复调用只刷新快照。 */
   load: () => Promise<void>;
+  /** 读插件快照并拉取官方插件目录。 */
+  loadOfficialPlugins: () => Promise<void>;
+  /** 强制联网刷新官方插件目录（用于手动检查更新与重试）。 */
+  reloadOfficialPlugins: () => Promise<OfficialProviderPlugin[]>;
+  /** 收到后端后台检查推送的新插件目录时写入状态。 */
+  applyOfficialPlugins: (plugins: OfficialProviderPlugin[]) => void;
+  /** 安装或更新官方 JS 插件。 */
+  installOfficialPlugin: (id: string) => Promise<boolean>;
   /** 仅读取本地插件快照与后端已缓存目录，不发网络请求。 */
   hydrateCached: () => Promise<void>;
   /** 强制联网刷新官方模型目录并同步插件快照（用于手动「检查更新」）。 */
@@ -164,6 +207,14 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
         /* 仅缓存读取，失败不报错 */
       }
     }
+    if (!get().officialPlugins) {
+      try {
+        const cached = await cmd<OfficialProviderPlugin[] | null>(CMD.cachedOfficialProviderPlugins);
+        if (Array.isArray(cached)) set({ officialPlugins: cached });
+      } catch {
+        /* 仅缓存读取，失败不报错 */
+      }
+    }
   };
   const stopDownload = async (id: string, deletePartial: boolean) => {
     const { installing, activeInstallingIds } = get();
@@ -224,6 +275,10 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
   return {
     downloaded: {},
     packsFresh: false,
+    officialPluginsFresh: false,
+    installingPlugins: [],
+    officialPluginsError: "",
+    pluginInstallErrors: {},
     installing: [],
     updatingIds: [],
     activeInstallingIds: [],
@@ -240,6 +295,53 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
         set({ packs: await cmd<OfficialModelPack[]>(CMD.listOfficialModelPacks), packsFresh: true, packsError: "" });
       } catch (reason) {
         set({ packsError: `读取官方模型列表失败：${String(reason)}` });
+      }
+    },
+    loadOfficialPlugins: async () => {
+      await hydrateCached();
+      if (get().officialPluginsFresh) return;
+      try {
+        const plugins = await cmd<OfficialProviderPlugin[]>(CMD.listOfficialProviderPlugins);
+        set({
+          officialPlugins: Array.isArray(plugins) ? plugins : [],
+          officialPluginsFresh: true,
+          officialPluginsError: "",
+        });
+      } catch (reason) {
+        set({ officialPluginsError: `读取官方插件列表失败：${String(reason)}` });
+      }
+    },
+    reloadOfficialPlugins: async () => {
+      await refresh().catch(() => undefined);
+      const plugins = await cmd<OfficialProviderPlugin[]>(CMD.listOfficialProviderPlugins);
+      if (Array.isArray(plugins)) {
+        set({ officialPlugins: plugins, officialPluginsFresh: true, officialPluginsError: "" });
+        return plugins;
+      }
+      return get().officialPlugins ?? [];
+    },
+    applyOfficialPlugins: (plugins) => {
+      set({ officialPlugins: plugins, officialPluginsFresh: true, officialPluginsError: "" });
+      void refresh().catch(() => undefined);
+    },
+    installOfficialPlugin: async (id) => {
+      if (get().installingPlugins.includes(id)) return false;
+      set((state) => {
+        const { [id]: _, ...rest } = state.pluginInstallErrors;
+        return { installingPlugins: [...state.installingPlugins, id], pluginInstallErrors: rest };
+      });
+      try {
+        const snapshot = await cmd<PluginSnapshot>(CMD.installOfficialProviderPlugin, { pluginId: id });
+        set({ snapshot, loadError: "" });
+        await refreshPluginConsumers();
+        return true;
+      } catch (reason) {
+        set((state) => ({
+          pluginInstallErrors: { ...state.pluginInstallErrors, [id]: `安装失败：${String(reason)}` },
+        }));
+        return false;
+      } finally {
+        set((state) => ({ installingPlugins: without(state.installingPlugins, id) }));
       }
     },
     reloadCatalog: async () => {

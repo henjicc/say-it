@@ -43,6 +43,18 @@ export interface OfficialModelPack {
   notes?: string;
 }
 
+/** 官方插件目录里的一项（`list_official_provider_plugins`）。 */
+export interface OfficialProviderPlugin {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  sizeBytes: number;
+  capabilities: string[];
+  allowedHosts: string[];
+  notes?: string;
+}
+
 export function requiresExplicitTrust(error: unknown) {
   const reason = String(error);
   return reason.includes("未签名") || reason.includes("尚未受信任");

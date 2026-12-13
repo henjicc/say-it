@@ -1524,6 +1524,15 @@ impl PluginRegistry {
             .collect()
     }
 
+    /// 已安装的 JavaScript 供应商插件 ID 与版本号（不访问磁盘）。
+    pub(crate) fn installed_js_plugin_versions(&self) -> Vec<(String, String)> {
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.manifest.model_pack.is_none())
+            .map(|plugin| (plugin.manifest.id.clone(), plugin.manifest.version.clone()))
+            .collect()
+    }
+
     pub fn models(&self) -> impl Iterator<Item = &ModelInfo> {
         self.plugins
             .iter()

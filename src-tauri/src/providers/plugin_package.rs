@@ -387,22 +387,24 @@ fn install_from_directory_inner(
     })
 }
 
-pub fn verify_official_model_pack_archive(
+fn verify_official_archive(
     app: &tauri::AppHandle,
     source: &Path,
+    expected_kind: &str,
+    label: &str,
     expected_id: &str,
     expected_version: &str,
 ) -> Result<(), String> {
     let source = source
         .canonicalize()
-        .map_err(|error| format!("官方模型包不存在：{error}"))?;
+        .map_err(|error| format!("{label}不存在：{error}"))?;
     let extracted = plugin_staging_dir(app)?.join(format!(".official-check-{}", Uuid::new_v4()));
     let result = (|| {
         extract_archive(&source, &extracted, Some(app), false)?;
         let declaration = read_package_declaration(&extracted)?;
-        if declaration.kind != "model-pack" {
+        if declaration.kind != expected_kind {
             return Err(format!(
-                "官方模型包声明类型非法（期望 model-pack，实际 {}）",
+                "{label}声明类型非法（期望 {expected_kind}，实际 {}）",
                 declaration.kind
             ));
         }
@@ -410,7 +412,7 @@ pub fn verify_official_model_pack_archive(
         validate_declared_package_kind(&declaration, &manifest)?;
         if manifest.id != expected_id || manifest.version != expected_version {
             return Err(format!(
-                "官方模型包清单与目录不匹配：期望 {expected_id}@{expected_version}，实际 {}@{}",
+                "{label}清单与目录不匹配：期望 {expected_id}@{expected_version}，实际 {}@{}",
                 manifest.id, manifest.version
             ));
         }
@@ -418,13 +420,45 @@ pub fn verify_official_model_pack_archive(
         let trust = verify_installation(&extracted, &manifest, &official_keys)?;
         if trust != "trusted" {
             return Err(format!(
-                "官方模型包必须由官方内置公钥签名验证通过（当前状态：{trust}）"
+                "{label}必须由官方内置公钥签名验证通过（当前状态：{trust}）"
             ));
         }
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&extracted);
     result
+}
+
+pub fn verify_official_model_pack_archive(
+    app: &tauri::AppHandle,
+    source: &Path,
+    expected_id: &str,
+    expected_version: &str,
+) -> Result<(), String> {
+    verify_official_archive(
+        app,
+        source,
+        "model-pack",
+        "官方模型包",
+        expected_id,
+        expected_version,
+    )
+}
+
+pub fn verify_official_provider_plugin_archive(
+    app: &tauri::AppHandle,
+    source: &Path,
+    expected_id: &str,
+    expected_version: &str,
+) -> Result<(), String> {
+    verify_official_archive(
+        app,
+        source,
+        "provider-plugin",
+        "官方插件包",
+        expected_id,
+        expected_version,
+    )
 }
 
 pub fn install_from_path(

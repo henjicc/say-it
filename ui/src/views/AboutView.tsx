@@ -41,7 +41,8 @@ export function AboutDialog({
   const updaterSnapshot = useUpdaterStore((s) => s.snapshot);
   const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
   const openUpdateModal = useUpdaterStore((s) => s.openModal);
-  const { appUpdate, modelUpdates } = useAvailableUpdates();
+  const { appUpdate, modelUpdates, pluginUpdates } = useAvailableUpdates();
+  const extraUpdateCount = modelUpdates.length + pluginUpdates.length;
   const activeAppUpdate = (updaterSnapshot?.phase === "downloading" || updaterSnapshot?.phase === "verifying" || updaterSnapshot?.phase === "ready")
     ? (updaterSnapshot.available ?? null)
     : appUpdate;
@@ -167,7 +168,7 @@ export function AboutDialog({
             </button>
           </Row>
           <Row label="软件更新">
-            {activeAppUpdate || modelUpdates.length > 0 ? (
+            {activeAppUpdate || extraUpdateCount > 0 ? (
               <Button
                 size="sm"
                 variant="primary"
@@ -178,11 +179,15 @@ export function AboutDialog({
               >
                 {updaterSnapshot?.phase === "ready"
                   ? "立即安装"
-                  : activeAppUpdate && modelUpdates.length > 0
+                  : activeAppUpdate && extraUpdateCount > 0
                     ? "查看更新"
                     : activeAppUpdate
                       ? `新版本 v${activeAppUpdate.version}`
-                      : `${modelUpdates.length} 个模型可更新`}
+                      : modelUpdates.length > 0 && pluginUpdates.length > 0
+                        ? `${extraUpdateCount} 项可更新`
+                        : pluginUpdates.length > 0
+                          ? `${pluginUpdates.length} 个插件可更新`
+                          : `${modelUpdates.length} 个模型可更新`}
               </Button>
             ) : (
               <Button
@@ -203,7 +208,7 @@ export function AboutDialog({
                     } else if (store.catalogCheckError) {
                       setError(store.catalogCheckError);
                     } else if (snap.phase === "upToDate" || snap.phase === "available") {
-                      setMessage("软件与本地模型均已是最新版本");
+                      setMessage("软件、本地模型与插件均已是最新版本");
                     } else if (snap.error) {
                       setError(snap.error);
                     }

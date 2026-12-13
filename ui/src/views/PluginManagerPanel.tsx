@@ -15,6 +15,7 @@ import { cn } from "@/lib/cn";
 import {
   refreshPluginConsumers,
   type OfficialModelPack,
+  type OfficialProviderPlugin,
   type PluginSnapshot,
   type PluginSummary,
 } from "@/features/plugins/pluginInstaller";
@@ -48,6 +49,14 @@ const PERMISSION_LABEL: Record<string, string> = {
   localNetwork: "本机网络",
   browserSession: "浏览器会话",
   cookies: "Cookie",
+};
+
+const CAPABILITY_LABEL: Record<string, string> = {
+  asr: "语音识别",
+  llm: "大模型",
+  translation: "翻译",
+  ocr: "屏幕识别",
+  customization: "热词",
 };
 
 const MODEL_STATE_LABEL: Record<string, string> = {
@@ -90,7 +99,7 @@ function modelMode(plugin: PluginSummary): ModelMode {
  * 插件与模型包的各项操作；快照和模型下载状态在 useLocalModels 里，与引导共用，
  * 下载期间切走再回来也能接上进度。withOfficialCatalog 时同时读取官方模型目录。
  */
-function usePluginManager(withOfficialCatalog: boolean) {
+function usePluginManager(withOfficialCatalog: "models" | "plugins" | false) {
   const snapshot = useLocalModels((state) => state.snapshot);
   const loadError = useLocalModels((state) => state.loadError);
   const packsError = useLocalModels((state) => state.packsError);
@@ -112,8 +121,16 @@ function usePluginManager(withOfficialCatalog: boolean) {
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const enqueueImport = usePluginImportStore((state) => state.enqueue);
   const setSnapshot = (next: PluginSnapshot) => useLocalModels.setState({ snapshot: next });
-  const { refresh, load } = useLocalModels.getState();
-  const loadSnapshot = withOfficialCatalog ? load : refresh;
+  const officialPlugins = useLocalModels((state) => state.officialPlugins);
+  const officialPluginsError = useLocalModels((state) => state.officialPluginsError);
+  const installingPlugins = useLocalModels((state) => state.installingPlugins);
+  const pluginInstallErrors = useLocalModels((state) => state.pluginInstallErrors);
+  const { refresh, load, loadOfficialPlugins, reloadOfficialPlugins, installOfficialPlugin } = useLocalModels.getState();
+  const loadSnapshot = withOfficialCatalog === "models"
+    ? load
+    : withOfficialCatalog === "plugins"
+      ? loadOfficialPlugins
+      : refresh;
 
   const clearRowError = (id: string) => setRowErrors(({ [id]: _, ...rest }) => rest);
   const failRow = (id: string, error: unknown) => setRowErrors((current) => ({ ...current, [id]: String(error) }));
@@ -278,12 +295,21 @@ function usePluginManager(withOfficialCatalog: boolean) {
     }
   };
 
+  const installOfficialJsPlugin = async (id: string, name: string, isUpdate = false) => {
+    clearRowError(id);
+    const ok = await installOfficialPlugin(id);
+    if (ok) {
+      notify(isUpdate ? `已更新 ${name}` : `已安装 ${name}，前往「模型来源」配置密钥即可使用`);
+    }
+  };
+
   return {
-    snapshot, loadError, packsError, busyPluginId, cancellingIds, scanning, rowErrors, officialPacks, pendingUninstall, setPendingUninstall, pendingRelease, setPendingRelease,
-    reload, install, setEnabled, setMode, confirmRelease, uninstall, downloadProgress, isQueuedDownload,
+    snapshot, loadError, packsError, officialPlugins, officialPluginsError, installingPlugins, busyPluginId, cancellingIds, scanning, rowErrors, officialPacks, pendingUninstall, setPendingUninstall, pendingRelease, setPendingRelease,
+    reload, install, setEnabled, setMode, confirmRelease, uninstall, downloadProgress, isQueuedDownload, installOfficialJsPlugin,
     /** 重新扫描会重建模型清单，期间不能发起下载。 */
     downloadBusy: scanning,
     downloadError: (id: string) => installErrors[id],
+    pluginInstallError: (id: string) => pluginInstallErrors[id],
     download: (id: string, update = false) => {
       clearRowError(id);
       void installPacks([id], update);
@@ -297,6 +323,9 @@ function usePluginManager(withOfficialCatalog: boolean) {
       void cancelPack(id);
     },
     retryLoad: load,
+    retryLoadPlugins: () => void reloadOfficialPlugins().catch((reason) => {
+      useLocalModels.setState({ officialPluginsError: `读取官方插件列表失败：${String(reason)}` });
+    }),
   };
 }
 
@@ -468,12 +497,14 @@ function ModelModeControl({ plugin, busy, onSelect }: {
 }
 
 /** 已安装的一行：模型包或连接器插件。update 是官方目录里更新的版本。 */
-function InstalledRow({ plugin, manager, hardware, update, description }: {
+function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate, description, onConfigure }: {
   plugin: PluginSummary;
   manager: Manager;
   hardware?: HardwareSummary;
   update?: OfficialModelPack;
+  officialPluginUpdate?: OfficialProviderPlugin;
   description?: string;
+  onConfigure?: () => void;
 }) {
   const busy = manager.busyPluginId === plugin.id;
   const pack = plugin.modelPack;
@@ -481,9 +512,15 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
   const progress = pack && manager.downloadProgress(plugin.id, totalBytes);
   const isQueued = Boolean(pack && manager.isQueuedDownload(plugin.id));
   const isDownloading = progress !== undefined;
+  const isUpdatingJsPlugin = !pack && manager.installingPlugins.includes(plugin.id);
+  const rowBusy = busy || isUpdatingJsPlugin;
   const downloadLabel = pack?.state === "partial" ? "继续下载" : "下载模型";
   const versionText = formatVersion(plugin.version);
-  const updateVersionText = update ? formatVersion(update.version) : "";
+  const updateVersionText = update
+    ? formatVersion(update.version)
+    : officialPluginUpdate
+      ? formatVersion(officialPluginUpdate.version)
+      : "";
   const dimmed = !plugin.enabled && pack?.state !== "superseded" && !isDownloading;
   const showModeControl = pack?.state !== "superseded" && !isDownloading && !(pack?.state === "partial" && !pack.keepLoaded);
   const downloadedBytes = pack ? (pack.downloadedBytes ?? pack.readyBytes) : 0;
@@ -548,8 +585,25 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
                   更新
                 </Button>
               )}
+              {officialPluginUpdate && (
+                <Button
+                  size="sm"
+                  variant="link"
+                  aria-label={`更新${plugin.name}`}
+                  disabled={manager.downloadBusy || busy || isUpdatingJsPlugin}
+                  onClick={() => void manager.installOfficialJsPlugin(plugin.id, plugin.name, true)}
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden />
+                  {isUpdatingJsPlugin ? "更新中…" : "更新"}
+                </Button>
+              )}
+              {onConfigure && plugin.enabled && (
+                <Button size="sm" variant="text" disabled={rowBusy} onClick={onConfigure}>
+                  配置
+                </Button>
+              )}
               {!update && pack?.downloadable && pack.state !== "ready" && (
-                <Button size="sm" variant="link" aria-label={`${downloadLabel}${plugin.name}`} disabled={manager.downloadBusy || busy} onClick={() => manager.download(plugin.id)}>
+                <Button size="sm" variant="link" aria-label={`${downloadLabel}${plugin.name}`} disabled={manager.downloadBusy || rowBusy} onClick={() => manager.download(plugin.id)}>
                   <Download className="h-3.5 w-3.5" aria-hidden />
                   {downloadLabel}
                 </Button>
@@ -558,13 +612,13 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
                 pack?.residency ? (
                   <ModelModeControl
                     plugin={plugin}
-                    busy={busy}
+                    busy={rowBusy}
                     onSelect={(nextMode) => void manager.setMode(plugin, nextMode)}
                   />
                 ) : (
                   <Switch
                     checked={plugin.enabled}
-                    disabled={busy}
+                    disabled={rowBusy}
                     label={`启用${plugin.name}`}
                     onChange={(enabled) => void manager.setEnabled(plugin, enabled)}
                   />
@@ -573,7 +627,7 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
               <IconButton
                 size="sm"
                 variant="dangerText"
-                disabled={busy}
+                disabled={rowBusy}
                 label={`卸载${plugin.name}`}
                 className="opacity-45 transition-opacity duration-[var(--dur-fast)] group-hover/model-row:opacity-100 focus-visible:opacity-100"
                 onClick={() => manager.setPendingUninstall(plugin)}
@@ -593,7 +647,7 @@ function InstalledRow({ plugin, manager, hardware, update, description }: {
       {pack?.residency?.state === "failed" && (
         <p role="alert" className="mt-1 text-xs text-[var(--color-err)]">常驻加载失败：{pack.residency.error}</p>
       )}
-      <RowError text={manager.rowErrors[plugin.id] ?? manager.downloadError(plugin.id)} />
+      <RowError text={manager.rowErrors[plugin.id] ?? manager.downloadError(plugin.id) ?? manager.pluginInstallError(plugin.id)} />
     </div>
   );
 }
@@ -780,7 +834,7 @@ function KindSection({ label, hint, defaultOpen, children }: {
  * 简易模式先给出适合这台电脑的首选，其余折叠在「全部模型」里。
  */
 export function LocalModelsPanel({ simple = false }: { simple?: boolean } = {}) {
-  const manager = usePluginManager(true);
+  const manager = usePluginManager("models");
   const hardware = useHardware(true);
   const [kindKey, setKindKey] = useState<LocalModelKind>("asr");
   const [feature, setFeature] = useState<LocalModelFeature | "all">("all");
@@ -887,16 +941,113 @@ export function LocalModelsPanel({ simple = false }: { simple?: boolean } = {}) 
   );
 }
 
-/** 插件：JavaScript 连接器，提供云端或自建服务的模型。 */
-export function PluginsPanel() {
-  const manager = usePluginManager(false);
-  const plugins = manager.snapshot?.plugins.filter((plugin) => plugin.runtimeKind !== "model-pack") ?? [];
+/** 官方插件目录里尚未安装的一行。 */
+function AvailablePluginRow({ official, manager }: {
+  official: OfficialProviderPlugin;
+  manager: Manager;
+}) {
+  const busy = manager.installingPlugins.includes(official.id);
+  const versionText = formatVersion(official.version);
+  const capabilityLabels = official.capabilities.map((cap) => CAPABILITY_LABEL[cap] || cap);
+  return (
+    <div className="-mx-3 rounded-[var(--radius-sm)] px-3 py-3 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{official.name}</p>
+            {versionText && <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{versionText}</span>}
+            {official.sizeBytes > 0 && (
+              <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{formatBytes(official.sizeBytes)}</span>
+            )}
+            {capabilityLabels.map((label) => (
+              <Pill key={label} className="px-2 py-px text-[11px]">{label}</Pill>
+            ))}
+          </div>
+          <RowDescription text={official.description} />
+          {official.allowedHosts.length > 0 && (
+            <p className="mt-1 text-xs text-[var(--color-fg-subtle)]">
+              访问域名：{official.allowedHosts.join("、")}
+            </p>
+          )}
+        </div>
+        <Button
+          size="sm"
+          variant="link"
+          aria-label={`安装${official.name}`}
+          disabled={manager.downloadBusy || busy}
+          onClick={() => void manager.installOfficialJsPlugin(official.id, official.name, false)}
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden />
+          {busy ? "安装中…" : "安装"}
+        </Button>
+      </div>
+      <RowError text={manager.pluginInstallError(official.id)} />
+    </div>
+  );
+}
+
+/** 插件：JavaScript 连接器，提供云端或自建服务的模型，支持官方插件一键安装与更新。 */
+export function PluginsPanel({ onConfigureProvider, canConfigureProvider }: {
+  onConfigureProvider?: (providerId: string) => void;
+  canConfigureProvider?: (providerId: string) => boolean;
+} = {}) {
+  const manager = usePluginManager("plugins");
+  const installedPlugins = manager.snapshot?.plugins.filter((plugin) => plugin.runtimeKind !== "model-pack") ?? [];
+  const officialCatalog = manager.officialPlugins ?? [];
+  const availableOfficial = officialCatalog.filter(
+    (item) => !installedPlugins.some((installed) => installed.id === item.id),
+  );
+  const officialError = manager.officialPluginsError;
+
   return (
     <>
       <InspectorHeader title="插件" right={<PackageActions manager={manager} primary />} />
       <InspectorBody>
-        {plugins.length > 0 && <Group>{plugins.map((plugin) => <InstalledRow key={plugin.id} plugin={plugin} manager={manager} />)}</Group>}
-        {plugins.length === 0 && <Group><ListStatus manager={manager} empty="把 .sayit 文件拖进窗口也能安装" /></Group>}
+        {installedPlugins.length > 0 && (
+          <Group title="已安装">
+            {installedPlugins.map((plugin) => {
+              const official = officialCatalog.find((entry) => entry.id === plugin.id);
+              const update = official && isNewerModelVersion(official.version, plugin.version) ? official : undefined;
+              return (
+                <InstalledRow
+                  key={plugin.id}
+                  plugin={plugin}
+                  manager={manager}
+                  officialPluginUpdate={update}
+                  description={official?.description}
+                  onConfigure={
+                    onConfigureProvider && plugin.providerId && (!canConfigureProvider || canConfigureProvider(plugin.providerId))
+                      ? () => onConfigureProvider(plugin.providerId)
+                      : undefined
+                  }
+                />
+              );
+            })}
+          </Group>
+        )}
+        {availableOfficial.length > 0 && (
+          <Group title="官方插件">
+            {availableOfficial.map((official) => (
+              <AvailablePluginRow key={official.id} official={official} manager={manager} />
+            ))}
+          </Group>
+        )}
+        {manager.snapshot && (!manager.officialPlugins || officialError) && (
+          <Group>
+            <div className="flex items-center justify-between gap-4 py-3">
+              <p
+                role={officialError ? "alert" : "status"}
+                className={`text-xs ${officialError ? "text-[var(--color-err)]" : "text-[var(--color-fg-subtle)]"}`}
+              >
+                {officialError || "正在读取官方插件列表…"}
+              </p>
+              {officialError && <Button size="sm" onClick={() => manager.retryLoadPlugins()}>重试</Button>}
+            </div>
+          </Group>
+        )}
+        {(!manager.snapshot || (manager.officialPlugins && installedPlugins.length === 0 && availableOfficial.length === 0)) && (
+          <Group><ListStatus manager={manager} empty="把 .sayit 文件拖进窗口也能安装" /></Group>
+        )}
         <ManagerFooter manager={manager} />
       </InspectorBody>
     </>

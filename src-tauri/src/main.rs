@@ -80,7 +80,8 @@ use application::learning::{
 use application::llm_models::refresh_llm_models;
 use application::performance::get_performance_metrics;
 use application::official_models::{
-    cached_official_model_packs, install_official_model_pack, list_official_model_packs,
+    cached_official_model_packs, cached_official_provider_plugins, install_official_model_pack,
+    install_official_provider_plugin, list_official_model_packs, list_official_provider_plugins,
 };
 use application::plugin_management::{
     cancel_provider_model_download, download_provider_model_pack, install_provider_plugin,
@@ -708,6 +709,9 @@ fn main() {
             list_official_model_packs,
             cached_official_model_packs,
             install_official_model_pack,
+            list_official_provider_plugins,
+            cached_official_provider_plugins,
+            install_official_provider_plugin,
             set_provider_model_keep_loaded,
             set_provider_plugin_enabled,
             uninstall_provider_plugin,

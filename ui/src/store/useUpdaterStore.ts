@@ -2,10 +2,12 @@ import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import {
   computeAvailableModelUpdates,
+  computeAvailablePluginUpdates,
   useLocalModels,
   type AvailableModelUpdate,
+  type AvailablePluginUpdate,
 } from "@/features/models/localModels";
-import type { OfficialModelPack } from "@/features/plugins/pluginInstaller";
+import type { OfficialModelPack, OfficialProviderPlugin } from "@/features/plugins/pluginInstaller";
 import {
   CMD,
   EVT,
@@ -22,15 +24,18 @@ export interface UnifiedUpdateSummary {
   appUpdate: AvailableUpdate | null;
   /** 可提醒的本地模型更新（仅已安装且有更高目录版本、且未忽略该版本，以及正在更新下载中的项）。 */
   modelUpdates: AvailableModelUpdate[];
+  /** 可提醒的官方 JS 插件更新（仅已安装且有更高目录版本、且未忽略该版本）。 */
+  pluginUpdates: AvailablePluginUpdate[];
   /** 用于去重浮卡展示的稳定签名；无可用更新时为空字符串。 */
   signature: string;
-  /** 是否存在任意未忽略的软件或本地模型更新。 */
+  /** 是否存在任意未忽略的软件、本地模型或官方插件更新。 */
   hasAny: boolean;
 }
 
 export function buildUnifiedUpdateSummary(
   updaterSnapshot: UpdaterSnapshot | null,
   modelUpdates: AvailableModelUpdate[],
+  pluginUpdates: AvailablePluginUpdate[] = [],
 ): UnifiedUpdateSummary {
   const available = updaterSnapshot?.available ?? null;
   const appUpdate =
@@ -49,9 +54,17 @@ export function buildUnifiedUpdateSummary(
       .join(",");
     parts.push(`models:${modelSig}`);
   }
+  if (pluginUpdates.length > 0) {
+    const pluginSig = [...pluginUpdates]
+      .map((item) => `${item.plugin.id}@${item.official.version}`)
+      .sort()
+      .join(",");
+    parts.push(`plugins:${pluginSig}`);
+  }
   return {
     appUpdate,
     modelUpdates,
+    pluginUpdates,
     signature: parts.join("|"),
     hasAny: parts.length > 0,
   };
@@ -59,10 +72,11 @@ export function buildUnifiedUpdateSummary(
 
 export function useAvailableUpdates(): UnifiedUpdateSummary {
   const updaterSnapshot = useUpdaterStore((s) => s.snapshot);
-  const { localSnapshot, packs, updatingIds } = useLocalModels(
+  const { localSnapshot, packs, officialPlugins, updatingIds } = useLocalModels(
     useShallow((s) => ({
       localSnapshot: s.snapshot,
       packs: s.packs,
+      officialPlugins: s.officialPlugins,
       updatingIds: s.updatingIds,
     })),
   );
@@ -72,7 +86,12 @@ export function useAvailableUpdates(): UnifiedUpdateSummary {
     updaterSnapshot?.ignoredModelVersions,
     updatingIds,
   );
-  return buildUnifiedUpdateSummary(updaterSnapshot, modelUpdates);
+  const pluginUpdates = computeAvailablePluginUpdates(
+    localSnapshot,
+    officialPlugins,
+    updaterSnapshot?.ignoredModelVersions,
+  );
+  return buildUnifiedUpdateSummary(updaterSnapshot, modelUpdates, pluginUpdates);
 }
 
 interface UpdaterStoreState {
@@ -126,18 +145,24 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
   checkForUpdates: async (manual = true) => {
     set({ actionError: null, catalogCheckError: null });
     try {
-      let catalogError: string | null = null;
+      const catalogErrors: string[] = [];
       const [snapshot] = await Promise.all([
         cmd<UpdaterSnapshot>(CMD.checkForUpdates, { manual }),
         manual
           ? useLocalModels.getState().reloadCatalog().catch((error) => {
-              catalogError = `检查本地模型更新失败：${String(error)}`;
+              catalogErrors.push(`检查本地模型更新失败：${String(error)}`);
+              return null;
+            })
+          : Promise.resolve(null),
+        manual
+          ? useLocalModels.getState().reloadOfficialPlugins().catch((error) => {
+              catalogErrors.push(`检查官方插件更新失败：${String(error)}`);
               return null;
             })
           : Promise.resolve(null),
       ]);
       get().applySnapshot(snapshot);
-      set({ catalogCheckError: catalogError });
+      set({ catalogCheckError: catalogErrors.length > 0 ? catalogErrors.join("；") : null });
       if (manual) {
         const local = useLocalModels.getState();
         const modelUpdates = computeAvailableModelUpdates(
@@ -146,7 +171,12 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
           snapshot.ignoredModelVersions,
           local.updatingIds,
         );
-        const summary = buildUnifiedUpdateSummary(snapshot, modelUpdates);
+        const pluginUpdates = computeAvailablePluginUpdates(
+          local.snapshot,
+          local.officialPlugins,
+          snapshot.ignoredModelVersions,
+        );
+        const summary = buildUnifiedUpdateSummary(snapshot, modelUpdates, pluginUpdates);
         if (summary.hasAny) {
           set({
             modalOpen: true,
@@ -249,7 +279,12 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         next?.ignoredModelVersions,
         local.updatingIds,
       );
-      if (remainingModels.length === 0) {
+      const remainingPlugins = computeAvailablePluginUpdates(
+        local.snapshot,
+        local.officialPlugins,
+        next?.ignoredModelVersions,
+      );
+      if (remainingModels.length === 0 && remainingPlugins.length === 0) {
         set({ modalOpen: false });
       }
     } catch (error) {
@@ -282,7 +317,12 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         next?.ignoredModelVersions ?? nextIgnored,
         local.updatingIds,
       );
-      const summary = buildUnifiedUpdateSummary(next ?? get().snapshot, remainingModels);
+      const remainingPlugins = computeAvailablePluginUpdates(
+        local.snapshot,
+        local.officialPlugins,
+        next?.ignoredModelVersions ?? nextIgnored,
+      );
+      const summary = buildUnifiedUpdateSummary(next ?? get().snapshot, remainingModels, remainingPlugins);
       if (!summary.hasAny) {
         set({ modalOpen: false });
       }
@@ -308,7 +348,12 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
       snapshot?.ignoredModelVersions,
       local.updatingIds,
     );
-    const summary = buildUnifiedUpdateSummary(snapshot, modelUpdates);
+    const pluginUpdates = computeAvailablePluginUpdates(
+      local.snapshot,
+      local.officialPlugins,
+      snapshot?.ignoredModelVersions,
+    );
+    const summary = buildUnifiedUpdateSummary(snapshot, modelUpdates, pluginUpdates);
     set({
       modalOpen: true,
       actionError: null,
@@ -332,6 +377,11 @@ export async function subscribeUpdaterEvents(): Promise<() => void> {
     on<OfficialModelPack[]>(EVT.officialModelCatalogUpdated, (packs) => {
       if (Array.isArray(packs)) {
         useLocalModels.getState().applyCatalog(packs);
+      }
+    }),
+    on<OfficialProviderPlugin[]>(EVT.officialPluginCatalogUpdated, (plugins) => {
+      if (Array.isArray(plugins)) {
+        useLocalModels.getState().applyOfficialPlugins(plugins);
       }
     }),
   ]);

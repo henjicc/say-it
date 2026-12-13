@@ -20,7 +20,12 @@ export function SettingsUpdateSection() {
   const setAutoCheck = useUpdaterStore((s) => s.setAutoCheck);
   const setChannel = useUpdaterStore((s) => s.setChannel);
   const openModal = useUpdaterStore((s) => s.openModal);
-  const { appUpdate, modelUpdates } = useAvailableUpdates();
+  const { appUpdate, modelUpdates, pluginUpdates } = useAvailableUpdates();
+  const extraUpdatesCount = modelUpdates.length + pluginUpdates.length;
+  const extraUpdatesText = [
+    modelUpdates.length > 0 ? `${modelUpdates.length} 个本地模型` : "",
+    pluginUpdates.length > 0 ? `${pluginUpdates.length} 个官方插件` : "",
+  ].filter(Boolean).join("与");
 
   useEffect(() => {
     if (!snapshot) void refresh();
@@ -44,15 +49,15 @@ export function SettingsUpdateSection() {
     : ready && activeAvailable
       ? `v${activeAvailable.version} 安装包已就绪，点击即可安装`
       : activeAvailable && phase === "available"
-        ? modelUpdates.length > 0
-          ? `发现新版本 v${activeAvailable.version} 及 ${modelUpdates.length} 个本地模型更新`
+        ? extraUpdatesCount > 0
+          ? `发现新版本 v${activeAvailable.version} 及 ${extraUpdatesText}更新`
           : `发现新版本 v${activeAvailable.version}（${formatBytes(activeAvailable.sizeBytes)}）`
-        : modelUpdates.length > 0
+        : extraUpdatesCount > 0
           ? phase === "upToDate"
-            ? `软件已是最新 · ${modelUpdates.length} 个本地模型可更新`
-            : `发现 ${modelUpdates.length} 个本地模型可更新`
+            ? `软件已是最新 · ${extraUpdatesText}可更新`
+            : `发现 ${extraUpdatesText}可更新`
           : phase === "upToDate"
-            ? `软件与本地模型均已是当前通道最新${sourceLabel ? ` · ${sourceLabel}` : ""}`
+            ? `软件、本地模型与插件均已是当前通道最新${sourceLabel ? ` · ${sourceLabel}` : ""}`
             : undefined;
 
   return (
@@ -96,11 +101,15 @@ export function SettingsUpdateSection() {
           </>
         ) : activeAvailable ? (
           <Button size="sm" variant="primary" onClick={openModal}>
-            {modelUpdates.length > 0 ? "查看更新" : `查看 v${activeAvailable.version}`}
+            {extraUpdatesCount > 0 ? "查看更新" : `查看 v${activeAvailable.version}`}
           </Button>
-        ) : modelUpdates.length > 0 ? (
+        ) : extraUpdatesCount > 0 ? (
           <Button size="sm" variant="primary" onClick={openModal}>
-            查看 {modelUpdates.length} 个模型更新
+            {modelUpdates.length > 0 && pluginUpdates.length > 0
+              ? `查看 ${extraUpdatesCount} 项更新`
+              : pluginUpdates.length > 0
+                ? `查看 ${pluginUpdates.length} 个插件更新`
+                : `查看 ${modelUpdates.length} 个模型更新`}
           </Button>
         ) : (
           <Button size="sm" disabled={checking} onClick={() => void checkForUpdates(true)}>
@@ -144,7 +153,7 @@ export function SettingsUpdateSection() {
 
       <Row
         label="自动检查更新"
-        hint="默认开启。启动时及后台定期静默检查软件本体与已安装本地模型，不打断当前工作。"
+        hint="默认开启。启动时及后台定期静默检查软件本体、已安装本地模型与官方插件，不打断当前工作。"
       >
         <Switch
           checked={snapshot?.autoCheck ?? true}

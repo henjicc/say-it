@@ -11,10 +11,11 @@ import { ApiKeyLink } from "@/features/settings/apiKeyLinks";
 import { useProviderStore } from "@/store/useProviderStore";
 
 
-export function AddProviderModal({ open, onClose, onAdded }: {
+export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
   open: boolean;
   onClose: () => void;
   onAdded: (providerId: string) => void;
+  onOpenPlugins?: () => void;
 }) {
   const add = useProviderStore((state) => state.addLlmProvider);
   const [adapter, setAdapter] = useState<string>(PRESETS[0].adapter);
@@ -92,6 +93,19 @@ export function AddProviderModal({ open, onClose, onAdded }: {
           />
         </Field>
         {error && <p role="alert" className="text-xs text-[var(--color-err)]">{error}</p>}
+        {onOpenPlugins && (
+          <p className="text-xs text-[var(--color-fg-subtle)]">
+            需要更多语音或翻译服务商？可前往{" "}
+            <button
+              type="button"
+              onClick={onOpenPlugins}
+              className="cursor-pointer font-medium text-[var(--color-accent-text)] underline-offset-2 hover:underline"
+            >
+              插件
+            </button>{" "}
+            一键安装官方扩展。
+          </p>
+        )}
       </div>
     </Modal>
   );

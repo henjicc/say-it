@@ -17,6 +17,9 @@ export const CMD = {
   listOfficialModelPacks: "list_official_model_packs",
   cachedOfficialModelPacks: "cached_official_model_packs",
   installOfficialModelPack: "install_official_model_pack",
+  listOfficialProviderPlugins: "list_official_provider_plugins",
+  cachedOfficialProviderPlugins: "cached_official_provider_plugins",
+  installOfficialProviderPlugin: "install_official_provider_plugin",
   setProviderModelKeepLoaded: "set_provider_model_keep_loaded",
   setProviderPluginEnabled: "set_provider_plugin_enabled",
   uninstallProviderPlugin: "uninstall_provider_plugin",
@@ -356,6 +359,7 @@ export const EVT = {
   floatingOrbConfig: "floating-orb-config",
   updaterStateChanged: "updater-state-changed",
   officialModelCatalogUpdated: "official-model-catalog-updated",
+  officialPluginCatalogUpdated: "official-plugin-catalog-updated",
 } as const;
 
 export interface HistoryEntry {

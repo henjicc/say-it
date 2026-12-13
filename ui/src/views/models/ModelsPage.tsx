@@ -91,18 +91,16 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
   const items: NodeItem<ModelsSectionKey>[] = [
     { key: "usage", label: "用途", icon: <SlidersHorizontal {...iconProps} /> },
     ...orderedSourceItems,
+    { key: "plugins" as const, label: "插件", icon: <Puzzle {...iconProps} />, dividerBefore: true },
     ...(!simple
-      ? [
-          { key: "plugins" as const, label: "插件", icon: <Puzzle {...iconProps} />, dividerBefore: true },
-          { key: "compare" as const, label: "模型对比", icon: <GitCompareArrows {...iconProps} /> },
-        ]
+      ? [{ key: "compare" as const, label: "模型对比", icon: <GitCompareArrows {...iconProps} /> }]
       : []),
   ];
   const provider = section.startsWith("provider:")
     ? providers.find((profile) => `provider:${profile.id}` === section)
     : undefined;
   // 供应商被删除后或简易模式下停在专业专属子页时回到「用途」，不留空白检查器。
-  const simpleUnavailable = simple && (section === "plugins" || section === "compare");
+  const simpleUnavailable = simple && section === "compare";
   const active = (section.startsWith("provider:") && !provider) || simpleUnavailable ? "usage" : section;
 
   return (
@@ -117,10 +115,23 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
         {active === "usage" && <><InspectorHeader title="用途" /><UsagePanel simple={simple} /></>}
         {provider && <ProviderPanel key={provider.id} profile={provider} />}
         {active === "local" && <LocalModelsPanel simple={simple} />}
-        {!simple && active === "plugins" && <PluginsPanel />}
+        {active === "plugins" && (
+          <PluginsPanel
+            canConfigureProvider={(id) => providers.some((profile) => profile.id === id)}
+            onConfigureProvider={(id) => setSection(`provider:${id}`)}
+          />
+        )}
         {!simple && active === "compare" && <><InspectorHeader title="模型对比" /><SettingsComparePanel /></>}
       </div>
-      <AddProviderModal open={adding} onClose={() => setAdding(false)} onAdded={(id) => setSection(`provider:${id}`)} />
+      <AddProviderModal
+        open={adding}
+        onClose={() => setAdding(false)}
+        onAdded={(id) => setSection(`provider:${id}`)}
+        onOpenPlugins={() => {
+          setAdding(false);
+          setSection("plugins");
+        }}
+      />
     </MasterDetail>
   );
 }
