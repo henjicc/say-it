@@ -3108,20 +3108,7 @@ static CGEventRef SayItFinalDraftEventCallback(
         return event;
     }
     if (type == kCGEventKeyDown) {
-        if (owner.monitorMouseSide && (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp)) {
-        int64_t buttonNumber = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
-        uint16_t vk = 0;
-        if (buttonNumber == 3) vk = 0x05;
-        else if (buttonNumber == 4) vk = 0x06;
-        if (vk != 0) {
-            bool pressed = (type == kCGEventOtherMouseDown);
-            bool swallow = owner.mouseSideCallback != NULL
-                && owner.mouseSideCallback(owner.context, vk, pressed, (uint64_t)CGEventGetFlags(event));
-            return swallow ? NULL : event;
-        }
-        return event;
-    }
-    int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (keyCode == 36 || keyCode == 76) {
             NSString *value = owner.latestValue;
             SayItFinalDraftInvokeCallback(owner, 3, value.UTF8String);
