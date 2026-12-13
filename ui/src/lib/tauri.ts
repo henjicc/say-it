@@ -146,6 +146,7 @@ export const CMD = {
   retryHistoryInjection: "retry_history_injection",
   deleteHistoryEntry: "delete_history_entry",
   clearHistory: "clear_history",
+  getHistoryAudioPath: "get_history_audio_path",
   openHistoryWindow: "open_history_window",
   takePendingMainView: "take_pending_main_view",
   getLearningOverview: "get_learning_overview",
@@ -381,6 +382,7 @@ export interface HistoryEntry {
   status: "recognized" | "processed" | "succeeded" | "failed" | "cancelled";
   error?: string | null;
   durationMs: number;
+  audioPath?: string | null;
 }
 
 export interface DiagnosticStatus {

@@ -89,4 +89,15 @@ describe("SettingsHistoryPanel", () => {
       value: expect.objectContaining({ cloudLearningContextEnabled: true }),
     }));
   });
+
+  it("toggles saveAudioEnabled and persists it in history preferences", async () => {
+    render(<SettingsHistoryPanel />);
+    const audioSwitch = await screen.findByRole("switch", { name: "保存历史录音" });
+    expect(audioSwitch).not.toBeChecked();
+    fireEvent.click(audioSwitch);
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", {
+      domain: "history",
+      value: expect.objectContaining({ saveAudioEnabled: true }),
+    }));
+  });
 });

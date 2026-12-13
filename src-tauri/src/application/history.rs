@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 const HISTORY_FILE: &str = "history.sqlite3";
+const HISTORY_AUDIO_DIR: &str = "history-audio";
 const RECOVERY_NOTICE_FILE: &str = "history-recovery.json";
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 const MAX_PAGE_SIZE: u32 = 100;
@@ -42,6 +43,7 @@ pub(crate) struct HistoryEntry {
     pub(crate) status: String,
     pub(crate) error: Option<String>,
     pub(crate) duration_ms: u64,
+    pub(crate) audio_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -208,7 +210,8 @@ fn open_path_detailed(path: &Path) -> Result<Connection, OpenHistoryError> {
                model_id TEXT NOT NULL DEFAULT '',
                status TEXT NOT NULL,
                error TEXT,
-               duration_ms INTEGER NOT NULL DEFAULT 0
+               duration_ms INTEGER NOT NULL DEFAULT 0,
+               audio_path TEXT
              );
              CREATE INDEX IF NOT EXISTS history_created_at_idx ON history_entries(created_at DESC);
              CREATE INDEX IF NOT EXISTS history_status_idx ON history_entries(status);
@@ -321,6 +324,7 @@ fn migrate_history_schema(connection: &Connection) -> Result<(), OpenHistoryErro
         ("learning_scope", "TEXT"),
         ("applied_rule_ids", "TEXT NOT NULL DEFAULT '[]'"),
         ("smart_input", "TEXT"),
+        ("audio_path", "TEXT"),
     ] {
         if !history.contains(column) {
             connection
@@ -548,7 +552,8 @@ pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
     let connection = open(app)?;
     migrate_provider_ids(&connection)?;
     recover_interrupted_entries(&connection)?;
-    cleanup_expired_with_connection(&connection, retention_days)?;
+    let audio_dir = history_audio_dir_path(app).ok();
+    cleanup_expired_with_connection(&connection, retention_days, audio_dir.as_deref())?;
     crate::application::learning::migrate_existing_samples(app, &connection)?;
     let memory_days = app
         .state::<crate::state::RuntimeState>()
@@ -627,6 +632,145 @@ fn smart_input_recording_allowed(prefs: &serde_json::Value) -> bool {
         .get("smartInputRecordingEnabled")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
+}
+
+/// 历史录音按需开启，用于在历史页回放诊断收音效果；命中排除应用时也不提前录盘。
+pub(crate) fn audio_recording_allowed(app: &AppHandle, app_name: &str, process_name: &str) -> bool {
+    app.state::<crate::state::RuntimeState>()
+        .app_settings
+        .lock()
+        .ok()
+        .is_some_and(|settings| {
+            history_recording_allowed(&settings.history_prefs, app_name, process_name)
+                && settings
+                    .history_prefs
+                    .get("saveAudioEnabled")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+        })
+}
+
+fn history_audio_dir_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(crate::application::data_root::data_root(app)?.join(HISTORY_AUDIO_DIR))
+}
+
+fn ensure_history_audio_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    crate::application::data_root::data_subdir(app, HISTORY_AUDIO_DIR)
+}
+
+/// 将相对路径（`history-audio/<id>.wav`）安全解析到历史音频目录内，拒绝任何越界路径。
+fn resolve_audio_file(audio_dir: &Path, relative: &str) -> Option<PathBuf> {
+    let file_name = relative
+        .strip_prefix("history-audio/")
+        .or_else(|| relative.strip_prefix("history-audio\\"))?;
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+    {
+        return None;
+    }
+    let mut components = Path::new(file_name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(audio_dir.join(file_name)),
+        _ => None,
+    }
+}
+
+fn remove_audio_file_if_present(audio_dir: Option<&Path>, relative: Option<&str>) {
+    let (Some(dir), Some(rel)) = (audio_dir, relative) else {
+        return;
+    };
+    if let Some(path) = resolve_audio_file(dir, rel) {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("[history] 清理历史录音失败：{error}");
+            }
+        }
+    }
+}
+
+/// 把已录好的 WAV 归档到 `<data_root>/history-audio/<id>.wav` 并关联到指定历史记录。
+pub(crate) fn attach_audio(app: &AppHandle, id: &str, source_wav: &Path) -> Result<(), String> {
+    if id.is_empty() || !source_wav.is_file() {
+        return Ok(());
+    }
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if safe_id.is_empty() {
+        return Err("历史记录 ID 无效".into());
+    }
+    // 先校验数据库可写（含数据目录迁移期写入暂停），避免在无法落库时先留下孤儿音频文件。
+    let connection = open_for_write(app)?;
+    let dir = ensure_history_audio_dir(app)?;
+    let file_name = format!("{safe_id}.wav");
+    let target = dir.join(&file_name);
+    let relative = format!("{HISTORY_AUDIO_DIR}/{file_name}");
+    if std::fs::rename(source_wav, &target).is_err() {
+        let staging = dir.join(format!("{safe_id}.wav.tmp"));
+        if let Err(error) = std::fs::copy(source_wav, &staging) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(format!("保存历史录音失败：{error}"));
+        }
+        if let Err(error) = std::fs::rename(&staging, &target) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(format!("落盘历史录音失败：{error}"));
+        }
+        let _ = std::fs::remove_file(source_wav);
+    }
+    let changed = match connection.execute(
+        "UPDATE history_entries SET audio_path = ?2 WHERE id = ?1",
+        params![id, relative],
+    ) {
+        Ok(changed) => changed,
+        Err(error) => {
+            let _ = std::fs::remove_file(&target);
+            return Err(format!("更新历史录音路径失败：{error}"));
+        }
+    };
+    if changed == 0 {
+        let _ = std::fs::remove_file(&target);
+        return Ok(());
+    }
+    let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"updated","id":id}));
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn get_history_audio_path(app: AppHandle, id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let connection = open(&app)?;
+        let relative: Option<String> = connection
+            .query_row(
+                "SELECT audio_path FROM history_entries WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("读取历史录音路径失败：{error}"))?
+            .flatten();
+        let relative = relative.ok_or_else(|| "该历史记录没有保存录音".to_string())?;
+        let dir = history_audio_dir_path(&app)?;
+        let path = resolve_audio_file(&dir, &relative)
+            .ok_or_else(|| "历史录音路径无效".to_string())?;
+        if !path.is_file() {
+            return Err("历史录音文件不存在或已被清理".into());
+        }
+        let canonical_dir = std::fs::canonicalize(&dir)
+            .map_err(|error| format!("解析历史录音目录失败：{error}"))?;
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|error| format!("解析历史录音文件失败：{error}"))?;
+        if !canonical.starts_with(&canonical_dir) {
+            return Err("历史录音路径越界".into());
+        }
+        let _ = app.asset_protocol_scope().allow_file(&canonical);
+        Ok(canonical.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|error| format!("读取历史录音路径任务异常：{error}"))?
 }
 
 fn history_recording_allowed(
@@ -896,6 +1040,7 @@ fn map_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         status: row.get(20)?,
         error: row.get(21)?,
         duration_ms: row.get::<_, i64>(22)?.max(0) as u64,
+        audio_path: row.get(23)?,
     })
 }
 
@@ -985,7 +1130,7 @@ pub(crate) fn query_history_sync(app: &AppHandle, query: HistoryQuery) -> Result
                     final_text_confidence, final_text_source, final_text_observed_at,
                     smart_processing_applied, learning_status, correction_kind, learning_scope,
                     applied_rule_ids, instruction, app_name, process_name, provider_id,
-                    model_id, status, error, duration_ms
+                    model_id, status, error, duration_ms, audio_path
              FROM history_entries {where_clause}
              ORDER BY created_at DESC LIMIT ?4 OFFSET ?5"
         ))
@@ -1245,7 +1390,7 @@ fn get_entry(connection: &Connection, id: &str) -> Result<HistoryEntry, String> 
                     final_text_confidence, final_text_source, final_text_observed_at,
                     smart_processing_applied, learning_status, correction_kind, learning_scope,
                     applied_rule_ids, instruction, app_name, process_name, provider_id,
-                    model_id, status, error, duration_ms
+                    model_id, status, error, duration_ms, audio_path
              FROM history_entries WHERE id = ?1",
             [id],
             map_entry,
@@ -1325,12 +1470,19 @@ pub(crate) async fn delete_history_entry(app: AppHandle, id: String) -> Result<(
         crate::application::final_draft::cancel_history(&app, &id);
         let connection = open_for_write(&app)?;
         let pairs = crate::application::learning::pairs_for_history(&connection, &id)?;
-        let changed = connection
-            .execute("DELETE FROM history_entries WHERE id = ?1", [&id])
+        let deleted_audio: Option<Option<String>> = connection
+            .query_row(
+                "DELETE FROM history_entries WHERE id = ?1 RETURNING audio_path",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()
             .map_err(|error| format!("删除历史记录失败：{error}"))?;
-        if changed == 0 {
+        let Some(audio_path) = deleted_audio else {
             return Err("历史记录不存在".into());
-        }
+        };
+        let audio_dir = history_audio_dir_path(&app).ok();
+        remove_audio_file_if_present(audio_dir.as_deref(), audio_path.as_deref());
         crate::application::learning::recompute_pairs(&app, &connection, &pairs)?;
         let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"deleted","id":id}));
         Ok(())
@@ -1349,10 +1501,22 @@ pub(crate) async fn clear_history(app: AppHandle) -> Result<(), String> {
                 "DELETE FROM history_rule_applications;
                  DELETE FROM correction_samples;
                  DELETE FROM correction_rules;
-                 DELETE FROM preference_profiles;
-                 DELETE FROM history_entries;",
+                 DELETE FROM preference_profiles;",
             )
             .map_err(|error| format!("清空历史失败：{error}"))?;
+        let removed_audio: Vec<String> = {
+            let mut stmt = connection
+                .prepare("DELETE FROM history_entries RETURNING audio_path")
+                .map_err(|error| format!("清空历史失败：{error}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, Option<String>>(0))
+                .map_err(|error| format!("清空历史失败：{error}"))?;
+            rows.filter_map(Result::ok).flatten().collect()
+        };
+        let audio_dir = history_audio_dir_path(&app).ok();
+        for relative in removed_audio {
+            remove_audio_file_if_present(audio_dir.as_deref(), Some(&relative));
+        }
         crate::application::learning::refresh_cache(&app, &connection)?;
         let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":"cleared"}));
         Ok(())
@@ -1367,20 +1531,36 @@ pub(crate) fn open_history_window(app: AppHandle) -> Result<(), String> {
 }
 
 pub(crate) fn cleanup_expired(app: &AppHandle, retention_days: u32) -> Result<usize, String> {
-    cleanup_expired_with_connection(&open_for_write(app)?, retention_days)
+    let audio_dir = history_audio_dir_path(app).ok();
+    cleanup_expired_with_connection(&open_for_write(app)?, retention_days, audio_dir.as_deref())
 }
 
 fn cleanup_expired_with_connection(
     connection: &Connection,
     retention_days: u32,
+    audio_dir: Option<&Path>,
 ) -> Result<usize, String> {
     let cutoff = now_seconds() - i64::from(retention_days.clamp(1, 3650)) * 86_400;
-    connection
-        .execute(
-            "DELETE FROM history_entries WHERE created_at < ?1",
-            [cutoff],
-        )
-        .map_err(|error| format!("清理过期历史失败：{error}"))
+    let mut removed = 0usize;
+    let mut expired_audio = Vec::new();
+    {
+        let mut stmt = connection
+            .prepare("DELETE FROM history_entries WHERE created_at < ?1 RETURNING audio_path")
+            .map_err(|error| format!("清理过期历史失败：{error}"))?;
+        let rows = stmt
+            .query_map([cutoff], |row| row.get::<_, Option<String>>(0))
+            .map_err(|error| format!("清理过期历史失败：{error}"))?;
+        for row in rows {
+            removed += 1;
+            if let Ok(Some(path)) = row {
+                expired_audio.push(path);
+            }
+        }
+    }
+    for relative in expired_audio {
+        remove_audio_file_if_present(audio_dir, Some(&relative));
+    }
+    Ok(removed)
 }
 
 pub(crate) fn pause_for_data_root_migration(app: &AppHandle) -> Result<(), String> {
@@ -1728,10 +1908,42 @@ mod tests {
                 value.process_name, value.provider_id, value.model_id, value.status, value.duration_ms],
         ).unwrap();
         assert_eq!(get_entry(&connection, "one").unwrap().output_text, "原文");
-        let removed = cleanup_expired_with_connection(&connection, 30).unwrap();
+        let removed = cleanup_expired_with_connection(&connection, 30, None).unwrap();
         assert_eq!(removed, 1);
         drop(connection);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn expired_cleanup_removes_associated_audio_files_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!("sayit-history-audio-{}", Uuid::new_v4()));
+        let audio_dir = dir.join(HISTORY_AUDIO_DIR);
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let wav = audio_dir.join("expired.wav");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        assert!(resolve_audio_file(&audio_dir, "history-audio/expired.wav").is_some());
+        assert!(resolve_audio_file(&audio_dir, "history-audio/../evil.wav").is_none());
+        assert!(resolve_audio_file(&audio_dir, "/etc/passwd").is_none());
+
+        let db_path = dir.join("history.sqlite3");
+        let connection = open_path(&db_path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO history_entries (id, created_at, task_kind, source_text, output_text,
+                 provider_id, model_id, status, audio_path) VALUES ('expired', 1, 'dictation', 'a', 'a',
+                 'local', 'm', 'succeeded', 'history-audio/expired.wav')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            get_entry(&connection, "expired").unwrap().audio_path.as_deref(),
+            Some("history-audio/expired.wav")
+        );
+        let removed = cleanup_expired_with_connection(&connection, 30, Some(&audio_dir)).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!wav.exists(), "过期历史对应的 WAV 录音应一并清理");
+        drop(connection);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

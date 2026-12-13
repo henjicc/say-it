@@ -20,6 +20,7 @@ interface HistoryPrefs {
   retentionDays: number;
   excludedApps: string[];
   smartInputRecordingEnabled: boolean;
+  saveAudioEnabled: boolean;
 }
 
 function normalize(value: Record<string, unknown>): HistoryPrefs {
@@ -32,6 +33,7 @@ function normalize(value: Record<string, unknown>): HistoryPrefs {
     retentionDays: Math.min(3650, Math.max(1, Number(value.retentionDays) || 30)),
     excludedApps: Array.isArray(value.excludedApps) ? value.excludedApps.filter((item): item is string => typeof item === "string") : [],
     smartInputRecordingEnabled: value.smartInputRecordingEnabled === true,
+    saveAudioEnabled: value.saveAudioEnabled === true,
   };
 }
 
@@ -128,9 +130,18 @@ export function SettingsHistoryPanel() {
 
   return (
     <InspectorBody>
-      <Group title="本地历史" description="历史记录只保存在本机，不保存音频，也不会记录密码输入框中的内容。">
+      <Group title="本地历史" description="历史记录只保存在本机，不会记录密码输入框中的内容；可按需开启录音保存以在历史页回放诊断。">
         <Row label="保存历史" controlId="history-enabled" hint="关闭后新任务不再写入，已有记录不会自动删除。">
           <Switch id="history-enabled" checked={prefs.enabled} onChange={(enabled) => void save({ ...prefs, enabled })} label="保存历史" />
+        </Row>
+        <Row label="保存历史录音" controlId="history-save-audio" hint="开启后同时保存单次语音输入的 WAV 录音文件（实时模式最长 5 分钟），可在历史页直接回放以诊断收音；删除记录或到期时自动清理。">
+          <Switch
+            id="history-save-audio"
+            checked={prefs.saveAudioEnabled}
+            disabled={!prefs.enabled}
+            onChange={(saveAudioEnabled) => void save({ ...prefs, saveAudioEnabled })}
+            label="保存历史录音"
+          />
         </Row>
         <Row label="保存智能处理输入" controlId="history-smart-input" hint="同时保存每次智能处理发给模型的完整内容（含屏幕识别出的文字）和模型原始输出，用于以后训练本地模型。屏幕文字较多时，每条记录会明显变大。">
           <Switch

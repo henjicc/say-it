@@ -4,6 +4,9 @@ import { HistoryView } from "./HistoryView";
 
 const cmd = vi.fn();
 const events = vi.hoisted(() => new Map<string, () => void>());
+vi.mock("@tauri-apps/api/core", () => ({
+  convertFileSrc: (path: string) => `asset://${path}`,
+}));
 vi.mock("@/views/history/UsageSummaryLine", () => ({ UsageSummaryLine: () => null }));
 
 vi.mock("@/lib/tauri", () => ({
@@ -13,6 +16,7 @@ vi.mock("@/lib/tauri", () => ({
     discardHistoryFinalText: "discard_history_final_text",
     retryHistoryInjection: "retry_history_injection",
     deleteHistoryEntry: "delete_history_entry",
+    getHistoryAudioPath: "get_history_audio_path",
     getLearningOverview: "get_learning_overview",
     queryLearningRules: "query_learning_rules",
     confirmHistoryLearning: "confirm_history_learning",
@@ -67,6 +71,38 @@ describe("HistoryView", () => {
     expect(screen.getByText("你好")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "复制原文", hidden: true })).toBeInTheDocument();
     await waitFor(() => expect(cmd).toHaveBeenCalledWith("query_history", expect.anything()));
+  });
+
+  it("shows audio playback button only when entry has audioPath and requests backend path", async () => {
+    const playSpy = vi.fn().mockResolvedValue(undefined);
+    const pauseSpy = vi.fn();
+    const loadSpy = vi.fn();
+    vi.stubGlobal(
+      "Audio",
+      class {
+        src = "";
+        onended: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        play = playSpy;
+        pause = pauseSpy;
+        load = loadSpy;
+        removeAttribute() {}
+      },
+    );
+    cmd.mockImplementation((name: string) => {
+      if (name === "get_learning_overview") return Promise.resolve({ observationEnabled: false, learningEnabled: false, cloudContextEnabled: false, pendingCount: 0, activeRuleCount: 0, eligibleSampleCount: 0, eligibleEntryCount: 0, summaryAvailable: false });
+      if (name === "query_learning_rules") return Promise.resolve([]);
+      if (name === "get_history_audio_path") return Promise.resolve("C:/example/history-audio/with-audio.wav");
+      if (name === "query_history") return Promise.resolve({ items: [{ id: "with-audio", createdAt: 1, taskKind: "dictation", sourceText: "测试", outputText: "测试", smartProcessingApplied: false, learningStatus: "none", appliedRuleIds: [], diffSegments: [], instruction: "", appName: "Notes", processName: "notes.exe", providerId: "local", modelId: "sensevoice", status: "succeeded", durationMs: 500, audioPath: "history-audio/with-audio.wav" }], total: 1 });
+      return Promise.resolve(undefined);
+    });
+    render(<HistoryView />);
+    const btn = await screen.findByRole("button", { name: "回放" });
+    fireEvent.click(btn);
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("get_history_audio_path", { id: "with-audio" }));
+    await waitFor(() => expect(playSpy).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "停止" })).toBeInTheDocument();
+    vi.unstubAllGlobals();
   });
 
   it("shows saved recognition while processing and prevents competing edits or injection", async () => {

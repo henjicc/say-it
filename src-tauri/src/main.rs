@@ -68,6 +68,7 @@ use application::dictation::{
 };
 use application::history::{
     clear_history, clear_usage_summary, confirm_history_final_text, delete_history_entry,
+    get_history_audio_path,
     discard_history_final_text, get_usage_summary, open_history_window, query_history,
     retry_history_injection, update_history_text,
 };
@@ -835,6 +836,7 @@ fn main() {
             discard_history_final_text,
             retry_history_injection,
             delete_history_entry,
+            get_history_audio_path,
             clear_history,
             get_diagnostic_status,
             set_content_diagnostics,

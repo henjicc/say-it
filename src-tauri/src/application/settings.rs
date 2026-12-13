@@ -110,7 +110,8 @@ fn default_history_prefs() -> Value {
         "correctionLearningEnabled":false,
         "cloudLearningContextEnabled":false,
         "learningMemoryRetentionDays":180,
-        "smartInputRecordingEnabled":false
+        "smartInputRecordingEnabled":false,
+        "saveAudioEnabled":false
     })
 }
 fn default_diagnostics_prefs() -> Value {
@@ -460,6 +461,7 @@ pub(crate) fn update_app_settings(
             ("correctionLearningEnabled", "纠错学习开关"),
             ("cloudLearningContextEnabled", "云端学习上下文开关"),
             ("smartInputRecordingEnabled", "保存智能处理输入开关"),
+            ("saveAudioEnabled", "保存历史录音开关"),
         ] {
             if value
                 .get(field)

@@ -43,6 +43,8 @@ const MIGRATABLE_DIRS: &[&str] = &[
     "dev-traces",
     // 会议录音。
     "meetings",
+    // 历史记录按需保存的听写录音。
+    "history-audio",
     // 录音识别结果缓存，含识别出的文字。
     "transcription-cache",
     // 应用内更新下载的安装包缓存。

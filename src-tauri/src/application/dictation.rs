@@ -584,6 +584,9 @@ struct Session {
     silence_streaming: bool,
     raw_done: Option<tokio::sync::oneshot::Receiver<RawRecordingResult>>,
     temp_audio_path: Option<PathBuf>,
+    /// 开启「保存历史录音」时暂存的本次录音 WAV；Drop 时自动清理临时文件。
+    history_audio_wav: Option<crate::audio_wav::RecordedWav>,
+    save_history_audio: bool,
     active_app_context: Option<crate::active_app_context::DictationContextCaptureHandle>,
     /// 最近一次同步到本地 ASR 动态热词时的屏幕上下文指纹，避免相同文本重复提取。
     last_screen_vocab_hash: Option<u64>,
@@ -1443,6 +1446,18 @@ async fn start_session(
         allow_native_ime,
     );
     crate::desktop::native_candidate::begin_voice_dictation_suppression(epoch);
+    let save_history_audio = history_allowed
+        && crate::application::history::audio_recording_allowed(
+            &app,
+            app_identity
+                .as_ref()
+                .map(|identity| identity.app_name.as_str())
+                .unwrap_or(""),
+            app_identity
+                .as_ref()
+                .map(|identity| identity.process_name.as_str())
+                .unwrap_or(""),
+        );
     {
         let mut s = state
             .dictation_runtime
@@ -1473,6 +1488,7 @@ async fn start_session(
             last_activity_at: Some(Instant::now()),
             assistant_request,
             history_allowed,
+            save_history_audio,
             silence_streaming: false,
             inline_demo,
             ime_bridge: Some(ime_controller),
@@ -1497,7 +1513,15 @@ async fn start_session(
             s.raw_done = Some(raw_result);
         }
     }
-    spawn_raw_consumer(app.clone(), epoch, raw_rx, raw_done, mode, mic.sample_rate);
+    spawn_raw_consumer(
+        app.clone(),
+        epoch,
+        raw_rx,
+        raw_done,
+        mode,
+        mic.sample_rate,
+        save_history_audio,
+    );
     // 文件模式录音期间没有识别会话；实时模式且开启静音断流（仅在线模型，本地 ASR 上方已强制关闭）
     // 会先进入等待说话态，按下快捷键即开始预热智能处理（加载本地润色模型或预连 TLS），不等开口出声。
     if should_prewarm_smart_at_start(
@@ -1617,6 +1641,8 @@ fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
                 cancellation.cancel();
             }
             s.active_app_context.take();
+            s.save_history_audio = false;
+            s.history_audio_wav = None;
             s.ime_bridge = None;
             s.lease.take()
         });
@@ -1720,24 +1746,32 @@ fn spawn_raw_consumer(
     done: tokio::sync::oneshot::Sender<RawRecordingResult>,
     mode: DictationMode,
     sample_rate: u32,
+    save_history_audio: bool,
 ) {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut recording = if mode == DictationMode::File {
+        let mut recording = if mode == DictationMode::File || save_history_audio {
             match crate::audio_wav::WavRecording::new(
                 sample_rate,
                 crate::audio_wav::Quantization::Round,
             ) {
                 Ok(recording) => Some(recording),
                 Err(error) => {
-                    let error = format!("创建语音输入录音失败：{error}");
-                    let _ = done.send(Err(error.clone()));
-                    let _ = tauri::async_runtime::block_on(fail(app, epoch, error));
-                    return;
+                    if mode == DictationMode::File {
+                        let error = format!("创建语音输入录音失败：{error}");
+                        let _ = done.send(Err(error.clone()));
+                        let _ = tauri::async_runtime::block_on(fail(app, epoch, error));
+                        return;
+                    }
+                    eprintln!("[history] 创建历史录音临时文件失败：{error}");
+                    None
                 }
             }
         } else {
             None
         };
+        // 实时模式仅用于历史回放诊断的录音限制最长 5 分钟，避免忘记关闭时撑满磁盘。
+        let history_audio_sample_cap = (sample_rate as usize).saturating_mul(300);
+        let mut history_audio_written = 0usize;
         let mut write_error = None;
         // 文件听写不建立 ASR 流，因此单独持有一份流式 DSP 只供波形预览使用。
         // 文件直接按原有量化方式写盘；波形预览 DSP 不得改变识别输入。
@@ -1858,10 +1892,21 @@ fn spawn_raw_consumer(
                 (need_open, need_close, waveform_config)
             };
             // 不持有会话状态锁执行磁盘 I/O，查询状态与取消不必等写入。
-            if let Some(recording) = recording.as_mut() {
-                if let Err(error) = recording.append(&samples) {
-                    write_error = Some(format!("写入语音输入录音失败：{error}"));
-                    break;
+            if let Some(rec) = recording.as_mut() {
+                if mode == DictationMode::File {
+                    if let Err(error) = rec.append(&samples) {
+                        write_error = Some(format!("写入语音输入录音失败：{error}"));
+                        break;
+                    }
+                } else if history_audio_written < history_audio_sample_cap {
+                    let remaining = history_audio_sample_cap - history_audio_written;
+                    let slice = &samples[..samples.len().min(remaining)];
+                    if let Err(error) = rec.append(slice) {
+                        eprintln!("[history] 写入历史录音失败，已跳过本次音频保存：{error}");
+                        recording = None;
+                    } else {
+                        history_audio_written += slice.len();
+                    }
                 }
             }
             if let Some((
@@ -2142,7 +2187,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
-    let (epoch, mode, session_id, prefs, raw_done, lease, inline_follow_up, cursor_capsule, trigger, inline_demo, mid_speech) = {
+    let (epoch, mode, session_id, prefs, raw_done, lease, inline_follow_up, cursor_capsule, trigger, inline_demo, save_history_audio, mid_speech) = {
         let mut s = state
             .dictation_runtime
             .session
@@ -2190,6 +2235,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
             uses_cursor_capsule(s.assistant_request.as_ref()),
             s.trigger,
             s.inline_demo,
+            s.save_history_audio,
             mid_speech,
         )
     };
@@ -2210,6 +2256,17 @@ async fn stop(app: AppHandle) -> Result<(), String> {
                 return fail(app, epoch, error).await;
             }
         }
+    } else if save_history_audio {
+        if let Ok(recording) = drain_file_recording(raw_done).await {
+            if recording.samples > 0 {
+                if let Ok(mut session) = state.dictation_runtime.session.lock() {
+                    if session.epoch == epoch {
+                        session.history_audio_wav = Some(recording);
+                    }
+                }
+            }
+        }
+        None
     } else {
         None
     };
@@ -2439,6 +2496,8 @@ async fn cancel_session(
         s.assistant_request = None;
         s.trigger = DictationTrigger::Standard;
         s.inline_demo = false;
+        s.save_history_audio = false;
+        s.history_audio_wav = None;
         s.ime_bridge = None;
         crate::desktop::native_candidate::end_voice_dictation_suppression(cancelled_epoch);
         ids
@@ -2831,7 +2890,9 @@ async fn finalize(app: AppHandle, epoch: u64) {
         mode,
         lease,
         asr,
-        temp_path,
+        mut temp_path,
+        history_audio_wav,
+        save_history_audio,
         active_app_context,
         active_app_context_cancellation,
         activation_target,
@@ -2878,6 +2939,8 @@ async fn finalize(app: AppHandle, epoch: u64) {
             s.lease.take(),
             s.asr_session_id.take(),
             s.temp_audio_path.take(),
+            s.history_audio_wav.take(),
+            s.save_history_audio,
             s.active_app_context.take(),
             s.active_app_context_cancellation.clone(),
             s.activation_target,
@@ -2986,6 +3049,33 @@ async fn finalize(app: AppHandle, epoch: u64) {
     };
     crate::application::dev_trace::mark("trace.historyWritten", serde_json::json!({}));
     let history_id = initial_history.as_ref().ok().cloned().flatten();
+    if let Some(id) = history_id.clone().filter(|id| !id.is_empty() && save_history_audio) {
+        let archived_temp = if history_audio_wav.is_none() {
+            temp_path.take()
+        } else {
+            None
+        };
+        if history_audio_wav.is_some() || archived_temp.is_some() {
+            let app_for_audio = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let source_wav = history_audio_wav
+                    .as_ref()
+                    .map(|wav| wav.path().to_path_buf())
+                    .or_else(|| archived_temp.clone());
+                if let Some(wav_path) = source_wav {
+                    if let Err(error) =
+                        crate::application::history::attach_audio(&app_for_audio, &id, &wav_path)
+                    {
+                        eprintln!("[history] 归档历史录音失败：{error}");
+                    }
+                }
+                drop(history_audio_wav);
+                remove_temp(archived_temp);
+            });
+        }
+    } else {
+        drop(history_audio_wav);
+    }
     if let Ok(mut session) = state.dictation_runtime.session.lock() {
         session.history_id = history_id.clone();
     }
@@ -4246,7 +4336,9 @@ async fn fail_internal(
     let _guard = operation.lock().await;
     let (
         lease,
-        temp_path,
+        mut temp_path,
+        history_audio_wav,
+        save_history_audio,
         asr,
         file_job,
         active_app_context,
@@ -4274,6 +4366,8 @@ async fn fail_internal(
             pending_fallback.as_ref(),
         );
         let floating = s.trigger.is_floating_orb();
+        let save_history_audio = s.save_history_audio;
+        s.save_history_audio = false;
         s.ime_bridge = None;
         s.mark_failed(
             error.clone(),
@@ -4282,6 +4376,8 @@ async fn fail_internal(
         (
             s.lease.take(),
             s.temp_audio_path.take(),
+            s.history_audio_wav.take(),
+            save_history_audio,
             s.asr_session_id.take(),
             s.file_job_id.take(),
             s.active_app_context.take(),
@@ -4302,16 +4398,17 @@ async fn fail_internal(
         let _ = release_backend_mic_inner(&state, &lease);
         let _ = state.audio_session.release(&lease);
     }
-    remove_temp(temp_path);
     if let Some(id) = asr {
         let _ = stop_asr_stream_inner(&id, &state);
     }
     if let Some(id) = file_job {
         let _ = transcription_cancel_inner(&app, &state, &id);
     }
+    let mut attached_history_id: Option<String> = None;
     if let Some(entry) = history {
         match crate::application::history::record_or_update(&app, history_id.as_deref(), entry) {
             Ok(id) => {
+                attached_history_id = Some(id.clone());
                 if let Ok(mut session) = state.dictation_runtime.session.lock() {
                     if session.is_current(epoch) {
                         session.history_id = Some(id);
@@ -4321,6 +4418,7 @@ async fn fail_internal(
             Err(error) => eprintln!("[history] 保存失败结果失败：{error}"),
         }
     } else if let Some(id) = history_id {
+        attached_history_id = Some(id.clone());
         if let Err(error) = crate::application::history::update_result(
             &app,
             &id,
@@ -4333,6 +4431,34 @@ async fn fail_internal(
             eprintln!("[history] 保存失败状态失败：{error}");
         }
     }
+    if let Some(id) = attached_history_id.filter(|id| !id.is_empty() && save_history_audio) {
+        let archived_temp = if history_audio_wav.is_none() {
+            temp_path.take()
+        } else {
+            None
+        };
+        if history_audio_wav.is_some() || archived_temp.is_some() {
+            let app_for_audio = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let source_wav = history_audio_wav
+                    .as_ref()
+                    .map(|wav| wav.path().to_path_buf())
+                    .or_else(|| archived_temp.clone());
+                if let Some(wav_path) = source_wav {
+                    if let Err(error) =
+                        crate::application::history::attach_audio(&app_for_audio, &id, &wav_path)
+                    {
+                        eprintln!("[history] 归档失败历史录音失败：{error}");
+                    }
+                }
+                drop(history_audio_wav);
+                remove_temp(archived_temp);
+            });
+        }
+    } else {
+        drop(history_audio_wav);
+    }
+    remove_temp(temp_path);
     hotkey::set_dictation_active(false);
     crate::desktop::native_candidate::end_voice_dictation_suppression(epoch);
     crate::desktop::native_answer::native_answer_hide_capsule_if_active();

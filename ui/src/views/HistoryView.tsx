@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Brain, Check, Clipboard, Globe2, Pencil, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { Brain, Check, Clipboard, Globe2, Pencil, RefreshCw, Search, Square, Trash2, Volume2, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Input, Select, Textarea } from "@/components/ui/Input";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -71,6 +72,8 @@ export function HistoryView() {
   const [generating, setGenerating] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [playingId, setPlayingId] = useState<string | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const openSettings = useUiStore((state) => state.openSettings);
   const hotwords = useCustomizationStore((state) => state.prefs.hotwords);
   const patchCustomization = useCustomizationStore((state) => state.patch);
@@ -116,7 +119,38 @@ export function HistoryView() {
     ]);
   }, [pageQuery.refresh, learningQuery.refresh, filtered]);
 
-  useTauriEvent(EVT.historyChanged, () => void load());
+  const playSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+  const playingIdRef = useRef<string | null>(null);
+
+  const stopAudio = useCallback(() => {
+    playSeqRef.current += 1;
+    playingIdRef.current = null;
+    const player = audioRef.current;
+    if (player) {
+      player.onended = null;
+      player.onerror = null;
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+    }
+    setPlayingId(null);
+  }, []);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      stopAudio();
+    };
+  }, [stopAudio]);
+
+  useTauriEvent(EVT.historyChanged, (payload?: { kind?: string; id?: string }) => {
+    if (payload?.kind === "cleared" || (payload?.kind === "deleted" && payload.id && payload.id === playingIdRef.current)) {
+      stopAudio();
+    }
+    void load();
+  });
   useEffect(() => setOffset(0), [debouncedSearch, status, taskKind]);
 
   const range = useMemo(() => {
@@ -268,6 +302,46 @@ export function HistoryView() {
     openSettings("history");
   }
 
+  async function toggleAudio(entry: HistoryEntry) {
+    if (playingId === entry.id) {
+      stopAudio();
+      return;
+    }
+    stopAudio();
+    const seq = ++playSeqRef.current;
+    let errorReported = false;
+    try {
+      const path = await cmd<string>(CMD.getHistoryAudioPath, { id: entry.id });
+      if (unmountedRef.current || seq !== playSeqRef.current) return;
+      const player = audioRef.current ?? new Audio();
+      audioRef.current = player;
+      player.onended = () => {
+        if (seq !== playSeqRef.current) return;
+        playingIdRef.current = null;
+        setPlayingId(null);
+      };
+      player.onerror = () => {
+        if (seq !== playSeqRef.current || errorReported) return;
+        errorReported = true;
+        playingIdRef.current = null;
+        setPlayingId(null);
+        notify("播放历史录音失败", "err");
+      };
+      player.src = convertFileSrc(path);
+      playingIdRef.current = entry.id;
+      setPlayingId(entry.id);
+      await player.play();
+    } catch (error) {
+      if (unmountedRef.current || seq !== playSeqRef.current) return;
+      playingIdRef.current = null;
+      setPlayingId(null);
+      if (!errorReported) {
+        errorReported = true;
+        notifyError(error);
+      }
+    }
+  }
+
   async function remove(id: string) {
     if (
       !(await confirm({
@@ -279,6 +353,7 @@ export function HistoryView() {
       return;
     }
     try {
+      if (playingId === id) stopAudio();
       await cmd(CMD.deleteHistoryEntry, { id });
     } catch (error) {
       notifyError(error);
@@ -298,8 +373,8 @@ export function HistoryView() {
     <div className="flex flex-col gap-4">
       <PageHeader
         title="历史"
-        description="默认保留最近 30 天的本地语音输入与智能助手结果，不保存音频。"
-        actions={<Button size="sm" onClick={openLearningSettings}>学习设置</Button>}
+        description="默认保留最近 30 天的本地语音输入与智能助手结果；在历史设置中开启「保存历史录音」后可回放诊断收音。"
+        actions={<Button size="sm" onClick={openLearningSettings}>历史设置</Button>}
       />
       <UsageSummaryLine />
       {page.recoveryNotice && (
@@ -405,6 +480,12 @@ export function HistoryView() {
                   </details>
                 )}
                 <div className="mt-3 flex flex-wrap gap-1.5">
+                  {entry.audioPath && (
+                    <Button size="sm" variant={playingId === entry.id ? "primary" : "text"} onClick={() => void toggleAudio(entry)}>
+                      {playingId === entry.id ? <Square className="h-3.5 w-3.5" aria-hidden /> : <Volume2 className="h-3.5 w-3.5" aria-hidden />}
+                      {playingId === entry.id ? "停止" : "回放"}
+                    </Button>
+                  )}
                   <Button size="sm" variant="text" disabled={!primaryText(entry)} onClick={() => void copy(primaryText(entry))}><Clipboard className="h-3.5 w-3.5" aria-hidden />复制</Button>
                   {entry.error && <Button size="sm" variant="text" onClick={() => void copy(entry.error!)}>复制错误</Button>}
                   <Button size="sm" variant="text" disabled={!entry.outputText || entry.status === "recognized" || entry.status === "processed"} onClick={() => void retry(entry.id)}><RefreshCw className="h-3.5 w-3.5" aria-hidden />重试注入</Button>
