@@ -460,6 +460,7 @@ pub(crate) fn default_inject_method() -> String {
 
 pub(crate) const MAX_DICTATION_PROFILES: usize = 100;
 pub(crate) const MAX_DICTATION_SHORTCUT_PROFILES: usize = 8;
+pub(crate) const MAX_DICTATION_EXTRA_SHORTCUTS: usize = 4;
 pub(crate) const MAX_PROFILE_CONTEXT_NOTE_CHARS: usize = 500;
 
 fn default_profile_enabled() -> bool {
@@ -606,6 +607,41 @@ impl DictationProfile {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExtraDictationShortcut {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) key_code: String,
+    #[serde(default)]
+    pub(crate) ctrl: bool,
+    #[serde(default)]
+    pub(crate) shift: bool,
+    #[serde(default)]
+    pub(crate) alt: bool,
+    #[serde(default)]
+    pub(crate) meta: bool,
+    #[serde(default)]
+    pub(crate) caps_lock: bool,
+    #[serde(default)]
+    pub(crate) trigger_mode: ShortcutTriggerMode,
+}
+
+impl ExtraDictationShortcut {
+    pub(crate) fn has_shortcut(&self) -> bool {
+        !self.key_code.trim().is_empty()
+    }
+
+    pub(crate) fn mods(&self) -> u8 {
+        hotkey_mods(self.ctrl, self.shift, self.alt, self.meta, self.caps_lock)
+    }
+
+    pub(crate) fn press_hold_mode(&self) -> bool {
+        self.trigger_mode == ShortcutTriggerMode::PressHold
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DictationSettings {
     #[serde(default = "default_key_code")]
@@ -625,6 +661,8 @@ pub(crate) struct DictationSettings {
     #[serde(default)]
     pub(crate) press_hold_mode: bool,
     #[serde(default)]
+    pub(crate) extra_shortcuts: Vec<ExtraDictationShortcut>,
+    #[serde(default)]
     pub(crate) profiles: Vec<DictationProfile>,
 }
 
@@ -639,6 +677,7 @@ impl Default for DictationSettings {
             caps_lock: false,
             inject_method: default_inject_method(),
             press_hold_mode: false,
+            extra_shortcuts: Vec::new(),
             profiles: Vec::new(),
         }
     }
@@ -682,7 +721,9 @@ pub(crate) fn hotkey_mods(
 
 /// 应用语音输入热键；key_code 为空表示未设置，直接清除即可。
 pub(crate) fn apply_dictation_hotkey(settings: &DictationSettings) -> Result<(), String> {
-    let mut bindings = Vec::with_capacity(1 + MAX_DICTATION_SHORTCUT_PROFILES);
+    let mut bindings = Vec::with_capacity(
+        1 + MAX_DICTATION_EXTRA_SHORTCUTS + MAX_DICTATION_SHORTCUT_PROFILES,
+    );
     if !settings.key_code.trim().is_empty() {
         let vk = hotkey::code_to_vk(&settings.key_code)
             .ok_or_else(|| format!("不支持的按键：{}", settings.key_code))?;
@@ -691,6 +732,20 @@ pub(crate) fn apply_dictation_hotkey(settings: &DictationSettings) -> Result<(),
             mods: dictation_mods(settings),
             profile_id: None,
             press_hold_mode: settings.press_hold_mode,
+        });
+    }
+    for extra in settings
+        .extra_shortcuts
+        .iter()
+        .filter(|extra| extra.has_shortcut())
+    {
+        let vk = hotkey::code_to_vk(&extra.key_code)
+            .ok_or_else(|| format!("备用快捷键使用了不支持的按键：{}", extra.key_code))?;
+        bindings.push(hotkey::HotkeyBinding {
+            vk,
+            mods: extra.mods(),
+            profile_id: None,
+            press_hold_mode: extra.press_hold_mode(),
         });
     }
     for profile in settings

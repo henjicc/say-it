@@ -8,6 +8,10 @@ const SHORTCUT_CONFLICT_PREFIX: &str = "快捷键冲突：";
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum ShortcutTarget {
     DictationMain,
+    DictationExtra {
+        #[serde(rename = "shortcutId")]
+        shortcut_id: String,
+    },
     DictationProfile {
         #[serde(rename = "profileId")]
         profile_id: String,
@@ -298,6 +302,20 @@ fn apply_binding_update(
             dictation.caps_lock = binding.caps_lock;
             dictation.press_hold_mode = binding.trigger_mode == ShortcutTriggerMode::PressHold;
         }
+        ShortcutTarget::DictationExtra { shortcut_id } => {
+            let extra = dictation
+                .extra_shortcuts
+                .iter_mut()
+                .find(|item| item.id == *shortcut_id)
+                .ok_or_else(|| "对应的备用快捷键已不存在，请刷新后重试".to_string())?;
+            extra.key_code = binding.key_code;
+            extra.ctrl = binding.ctrl;
+            extra.shift = binding.shift;
+            extra.alt = binding.alt;
+            extra.meta = binding.meta;
+            extra.caps_lock = binding.caps_lock;
+            extra.trigger_mode = binding.trigger_mode;
+        }
         ShortcutTarget::DictationProfile { profile_id } => {
             let profile = dictation
                 .profiles
@@ -342,6 +360,13 @@ fn clear_binding(
             &mut dictation.meta,
             &mut dictation.caps_lock,
         ),
+        ShortcutTarget::DictationExtra { shortcut_id } => {
+            let before = dictation.extra_shortcuts.len();
+            dictation.extra_shortcuts.retain(|item| item.id != *shortcut_id);
+            if dictation.extra_shortcuts.len() == before {
+                return Err("对应的备用快捷键已不存在，请刷新后重试".to_string());
+            }
+        }
         ShortcutTarget::DictationProfile { profile_id } => {
             let profile = dictation
                 .profiles
@@ -394,6 +419,11 @@ pub(crate) fn validate_shortcut_settings(
     subtitle: &SubtitleShortcutSettings,
     state: &RuntimeState,
 ) -> Result<(), String> {
+    if dictation.extra_shortcuts.len() > MAX_DICTATION_EXTRA_SHORTCUTS {
+        return Err(format!(
+            "备用语音输入快捷键不能超过 {MAX_DICTATION_EXTRA_SHORTCUTS} 条"
+        ));
+    }
     if dictation.profiles.len() > MAX_DICTATION_PROFILES {
         return Err(format!("听写方案不能超过 {MAX_DICTATION_PROFILES} 条"));
     }
@@ -433,6 +463,30 @@ pub(crate) fn validate_shortcut_settings(
             (vk, dictation_mods(dictation), dictation.press_hold_mode),
             "语音输入 · 主快捷键".to_string(),
         );
+    }
+
+    let mut extra_ids = std::collections::HashSet::new();
+    for (index, extra) in dictation.extra_shortcuts.iter().enumerate() {
+        if extra.id.trim().is_empty() || !extra_ids.insert(extra.id.trim().to_string()) {
+            return Err("备用快捷键 ID 不能为空且不能重复".to_string());
+        }
+        if !extra.has_shortcut() {
+            continue;
+        }
+        let label = format!("备用快捷键 {}", index + 1);
+        let vk = hotkey::code_to_vk(&extra.key_code)
+            .ok_or_else(|| format!("{label}使用了不支持的按键：{}", extra.key_code))?;
+        let mods = extra.mods();
+        validate_reserved_shortcut(vk, mods, &label)?;
+        if let Some(existing) = shortcuts.insert(
+            (vk, mods, extra.press_hold_mode()),
+            format!("语音输入 · {label}"),
+        ) {
+            return Err(format!(
+                "{SHORTCUT_CONFLICT_PREFIX}{label}与“{existing}”使用了相同快捷键和触发方式「{}」，不能重复设置。",
+                shortcut_trigger_label(extra.press_hold_mode()),
+            ));
+        }
     }
 
     for profile in &dictation.profiles {
@@ -582,6 +636,29 @@ fn collect_shortcut_bindings(
     });
     items.extend(
         dictation
+            .extra_shortcuts
+            .iter()
+            .enumerate()
+            .map(|(index, extra)| ShortcutBindingItem {
+                target: ShortcutTarget::DictationExtra {
+                    shortcut_id: extra.id.clone(),
+                },
+                name: format!("语音输入 · 备用快捷键 {}", index + 1),
+                action_label: "跟随当前场景规则".to_string(),
+                enabled: extra.has_shortcut(),
+                key_code: extra.key_code.clone(),
+                ctrl: extra.ctrl,
+                shift: extra.shift,
+                alt: extra.alt,
+                meta: extra.meta,
+                caps_lock: extra.caps_lock,
+                trigger_mode: extra.trigger_mode,
+                trigger_mode_editable: true,
+                registration_error: None,
+            }),
+    );
+    items.extend(
+        dictation
             .profiles
             .iter()
             .filter(|profile| profile.has_shortcut())
@@ -705,6 +782,16 @@ fn validate_assistant_shortcuts(
                 (vk, dictation_mods(dictation)),
                 "语音输入 · 主快捷键".into(),
             );
+        }
+    }
+    for (index, extra) in dictation
+        .extra_shortcuts
+        .iter()
+        .enumerate()
+        .filter(|(_, extra)| extra.has_shortcut())
+    {
+        if let Some(vk) = hotkey::code_to_vk(&extra.key_code) {
+            used.insert((vk, extra.mods()), format!("语音输入 · 备用快捷键 {}", index + 1));
         }
     }
     for profile in dictation
@@ -1236,5 +1323,64 @@ mod tests {
             .expect("assistant shortcut");
         assert_eq!(item.trigger_mode, ShortcutTriggerMode::PressHold);
         assert!(item.trigger_mode_editable);
+    }
+
+    #[test]
+    fn extra_dictation_shortcuts_support_mouse_side_buttons_and_detect_conflicts() {
+        let state = RuntimeState::default();
+        let dictation = DictationSettings {
+            key_code: "CapsLock".into(),
+            press_hold_mode: false,
+            extra_shortcuts: vec![
+                ExtraDictationShortcut {
+                    id: "extra-1".into(),
+                    key_code: "MouseX1".into(),
+                    trigger_mode: ShortcutTriggerMode::PressHold,
+                    ..Default::default()
+                },
+                ExtraDictationShortcut {
+                    id: "extra-2".into(),
+                    key_code: "MouseX2".into(),
+                    trigger_mode: ShortcutTriggerMode::Toggle,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(validate_shortcut_settings(
+            &dictation,
+            &SubtitleShortcutSettings::default(),
+            &state,
+        )
+        .is_ok());
+
+        let items = collect_shortcut_bindings(&dictation, &SubtitleShortcutSettings::default());
+        assert!(items.iter().any(|item| {
+            item.target
+                == ShortcutTarget::DictationExtra {
+                    shortcut_id: "extra-1".into(),
+                }
+                && item.key_code == "MouseX1"
+                && item.trigger_mode == ShortcutTriggerMode::PressHold
+        }));
+
+        // 与主快捷键相同按键和触发方式时必须报冲突
+        let conflicted = DictationSettings {
+            key_code: "CapsLock".into(),
+            press_hold_mode: false,
+            extra_shortcuts: vec![ExtraDictationShortcut {
+                id: "dup".into(),
+                key_code: "CapsLock".into(),
+                trigger_mode: ShortcutTriggerMode::Toggle,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(validate_shortcut_settings(
+            &conflicted,
+            &SubtitleShortcutSettings::default(),
+            &state,
+        )
+        .is_err());
     }
 }

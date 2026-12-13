@@ -6,6 +6,7 @@ import { setQueryData, type Query } from "@/hooks/useCachedQuery";
 
 export type ShortcutTarget =
   | { kind: "dictationMain" }
+  | { kind: "dictationExtra"; shortcutId: string }
   | { kind: "dictationProfile"; profileId: string }
   | { kind: "subtitles" }
   | { kind: "assistant"; action: "translateSpeech" | "editSelection" | "ask" };
@@ -22,9 +23,10 @@ export interface ShortcutBindingItem extends ShortcutCombo {
 }
 
 export function shortcutTargetKey(target: ShortcutTarget): string {
-  return target.kind === "dictationProfile"
-    ? `${target.kind}:${target.profileId}`
-    : target.kind === "assistant" ? `${target.kind}:${target.action}` : target.kind;
+  if (target.kind === "dictationExtra") return `${target.kind}:${target.shortcutId}`;
+  if (target.kind === "dictationProfile") return `${target.kind}:${target.profileId}`;
+  if (target.kind === "assistant") return `${target.kind}:${target.action}`;
+  return target.kind;
 }
 
 export async function loadShortcutBindings(): Promise<ShortcutBindingItem[]> {

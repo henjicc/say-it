@@ -73,6 +73,24 @@ describe("快捷键设置组件", () => {
     expect(shortcutLabel({ ...empty, keyCode: "Minus", ctrl: true })).toBe("Ctrl + -");
     expect(shortcutLabel({ ...empty, keyCode: "Numpad5", capsLock: true })).toBe("Caps Lock + Num 5");
     expect(shortcutLabel({ ...empty, keyCode: "NumpadAdd" })).toBe("Num +");
+    expect(shortcutLabel({ ...empty, keyCode: "MouseX1" })).toBe("鼠标侧键 1 (X1)");
+    expect(shortcutLabel({ ...empty, keyCode: "MouseX2", ctrl: true })).toBe("Ctrl + 鼠标侧键 2 (X2)");
+  });
+
+  it("支持录制鼠标侧键 X1 与 X2（含原生钩子回传和修饰键组合）", () => {
+    const onChange = vi.fn();
+    render(<ShortcutRecorder value={empty} onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    fireEvent.mouseDown(window, { button: 3 });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "MouseX1" });
+    expect(isCapturing()).toBe(false);
+
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    fireEvent.keyDown(window, { code: "ControlLeft", ctrlKey: true });
+    act(() => handleCaptureLockKey(0x06, true));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "MouseX2", ctrl: true });
+    expect(isCapturing()).toBe(false);
   });
 
   it("右侧按钮重新录制而不清除，Esc 保留原值", () => {

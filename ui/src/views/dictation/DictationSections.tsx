@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleAlert } from "lucide-react";
+import { CircleAlert, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
+import { IconButton } from "@/components/ui/IconButton";
 import { Modal } from "@/components/ui/Modal";
 import { Select } from "@/components/ui/Input";
 import { Switch } from "@/components/ui/Switch";
@@ -13,8 +14,18 @@ import { modelInfo, useModelCatalogRevision } from "@/features/asr/modelRegistry
 import { ModelPicker } from "@/features/models/ModelPicker";
 import { useAsrUsageIssue, useOfferedAsrOptions } from "@/features/models/usage";
 import { MicDeviceSelect } from "@/features/audio/MicControls";
-import { setInjectMethod, setMainShortcut, setPressHoldMode } from "@/features/dictation/controller";
-import { EMPTY_SHORTCUT } from "@/features/dictation/hotkeys";
+import {
+  setInjectMethod,
+  setMainShortcut,
+  setPressHoldMode,
+  updateExtraShortcuts,
+} from "@/features/dictation/controller";
+import {
+  EMPTY_SHORTCUT,
+  MAX_DICTATION_EXTRA_SHORTCUTS,
+  type ExtraDictationShortcut,
+  type ShortcutTriggerMode,
+} from "@/features/dictation/hotkeys";
 import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
 import { isMacOS, isWindows } from "@/lib/platform";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
@@ -36,18 +47,40 @@ import { useCachedQuery } from "@/hooks/useCachedQuery";
 
 const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];
 
-/** 主快捷键 + 触发方式，两种模式共用。 */
+/** 主快捷键 + 触发方式 + 备用快捷键（含鼠标侧键 X1 / X2），两种模式共用。 */
 export function ShortcutRows() {
   const shortcut = useDictationStore((s) => s.shortcut);
   const pressHoldMode = useDictationStore((s) => s.pressHoldMode);
+  const extraShortcuts = useDictationStore((s) => s.extraShortcuts);
   const capsHoldUnsupported = isMacOS && shortcut.keyCode === "CapsLock";
+
+  const addExtra = () => {
+    if (extraShortcuts.length >= MAX_DICTATION_EXTRA_SHORTCUTS) return;
+    const next: ExtraDictationShortcut = {
+      ...EMPTY_SHORTCUT,
+      id: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `extra-${Date.now()}`,
+      triggerMode: pressHoldMode ? "pressHold" : "toggle",
+    };
+    void updateExtraShortcuts([...extraShortcuts, next]).catch(() => {});
+  };
+
+  const patchExtra = (id: string, patch: Partial<ExtraDictationShortcut>) => {
+    void updateExtraShortcuts(
+      extraShortcuts.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+    ).catch(() => {});
+  };
+
+  const removeExtra = (id: string) => {
+    void updateExtraShortcuts(extraShortcuts.filter((item) => item.id !== id)).catch(() => {});
+  };
+
   return (
     <>
       <Row
         label="快捷键"
         hint={isWindows
-          ? "点击后按下按键；支持组合键、右 Alt/Ctrl/Shift 或 Caps Lock + 任意键。按 Esc 取消，聚焦后按 Delete 清除。"
-          : "点击后按下想用的按键；按 Esc 取消录制，聚焦后按 Delete 清除。"}
+          ? "点击后按下按键或鼠标侧键（X1 / X2）；支持组合键、右 Alt/Ctrl/Shift 或 Caps Lock + 任意键。按 Esc 取消，聚焦后按 Delete 清除。"
+          : "点击后按下想用的按键或鼠标侧键（X1 / X2）；按 Esc 取消录制，聚焦后按 Delete 清除。"}
       >
         <div className={ROW_CONTROL_W}>
           <ShortcutRecorder
@@ -60,7 +93,7 @@ export function ShortcutRows() {
       <Row
         label="触发方式"
         hint={capsHoldUnsupported
-          ? "macOS 的 Caps Lock 仅支持按一下开关模式；如需按住说话请改用 Fn 或其他快捷键。"
+          ? "macOS 的 Caps Lock 仅支持按一下开关模式；如需按住说话请改用 Fn、鼠标侧键或其他快捷键。"
           : "按一下：按一次开始，再按一次结束；按住：按住说话，松开结束。"}
       >
         <Tabs
@@ -79,6 +112,61 @@ export function ShortcutRows() {
           onChange={(key) => { void setPressHoldMode(key === "hold").catch(() => {}); }}
         />
       </Row>
+      <Row
+        label="备用快捷键"
+        hint={`可额外绑定最多 ${MAX_DICTATION_EXTRA_SHORTCUTS} 个键盘或鼠标侧键（X1 / X2）触发语音输入，并各自独立选择按一下或按住。`}
+      >
+        <Button
+          size="sm"
+          disabled={extraShortcuts.length >= MAX_DICTATION_EXTRA_SHORTCUTS}
+          onClick={addExtra}
+        >
+          <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+          添加备用快捷键
+        </Button>
+      </Row>
+      {extraShortcuts.length > 0 && (
+        <SubRows>
+          {extraShortcuts.map((extra, index) => (
+            <Row key={extra.id} label={`备用快捷键 ${index + 1}`}>
+              <div className="flex items-center gap-2">
+                <Select
+                  className="w-24"
+                  aria-label={`备用快捷键 ${index + 1} 触发方式`}
+                  value={extra.triggerMode}
+                  onChange={(e) =>
+                    patchExtra(extra.id, { triggerMode: e.target.value as ShortcutTriggerMode })
+                  }
+                >
+                  <option value="toggle">按一下</option>
+                  <option
+                    value="pressHold"
+                    disabled={isMacOS && extra.keyCode === "CapsLock"}
+                  >
+                    按住
+                  </option>
+                </Select>
+                <div className={ROW_CONTROL_W}>
+                  <ShortcutRecorder
+                    value={extra}
+                    ariaLabel={`备用快捷键 ${index + 1}`}
+                    onChange={(combo) => patchExtra(extra.id, combo)}
+                    onClear={() => patchExtra(extra.id, { ...EMPTY_SHORTCUT })}
+                  />
+                </div>
+                <IconButton
+                  size="sm"
+                  variant="dangerText"
+                  label={`删除备用快捷键 ${index + 1}`}
+                  onClick={() => removeExtra(extra.id)}
+                >
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                </IconButton>
+              </div>
+            </Row>
+          ))}
+        </SubRows>
+      )}
     </>
   );
 }

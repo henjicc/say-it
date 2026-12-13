@@ -19,6 +19,7 @@ export {
   setInjectMethod,
   setPressHoldMode,
   setMainShortcut,
+  updateExtraShortcuts,
   loadDictationSettings,
   handleCaptureLockKey,
 } from "./hotkeys";

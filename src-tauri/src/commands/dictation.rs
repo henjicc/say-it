@@ -26,6 +26,10 @@ pub(crate) fn set_dictation_settings(
 ) -> Result<(), String> {
     settings.inject_method = normalize_inject_method(Some(&settings.inject_method))
         .unwrap_or_else(|| "paste".to_string());
+    for extra in &mut settings.extra_shortcuts {
+        extra.id = extra.id.trim().to_string();
+        extra.key_code = extra.key_code.trim().to_string();
+    }
     for profile in &mut settings.profiles {
         profile.id = profile.id.trim().to_string();
         profile.name = profile.name.trim().to_string();

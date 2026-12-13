@@ -57,8 +57,14 @@ export interface DictationProfile extends ShortcutCombo {
   injectMethod: "paste" | "type" | null;
 }
 
+export interface ExtraDictationShortcut extends ShortcutCombo {
+  id: string;
+  triggerMode: ShortcutTriggerMode;
+}
+
 export const MAX_DICTATION_PROFILES = 100;
 export const MAX_DICTATION_SHORTCUT_PROFILES = 8;
+export const MAX_DICTATION_EXTRA_SHORTCUTS = 4;
 export const MAX_PROFILE_CONTEXT_NOTE_CHARS = 500;
 
 let hooks: HotkeyHooks = { setStatus: () => {} };
@@ -72,6 +78,7 @@ let mainShortcut: ShortcutCombo = {
 };
 let dictInjectMethod: "paste" | "type" = "paste";
 let dictPressHoldMode = false;
+let dictExtraShortcuts: ExtraDictationShortcut[] = [];
 let dictProfiles: DictationProfile[] = [];
 let settingsMutationRevision = 0;
 
@@ -79,6 +86,7 @@ interface DictationSettingsSnapshot {
   mainShortcut: ShortcutCombo;
   injectMethod: "paste" | "type";
   pressHoldMode: boolean;
+  extraShortcuts: ExtraDictationShortcut[];
   profiles: DictationProfile[];
 }
 
@@ -90,6 +98,8 @@ export function configureHotkeys(next: HotkeyHooks) {
 }
 
 const KEY_DISPLAY_NAMES: Record<string, string> = {
+  MouseX1: "鼠标侧键 1 (X1)",
+  MouseX2: "鼠标侧键 2 (X2)",
   Fn: "Fn",
   CapsLock: "Caps Lock",
   AltRight: isMacOS ? "右 Option" : "右 Alt",
@@ -166,10 +176,15 @@ function cloneProfile(profile: DictationProfile): DictationProfile {
   return { ...profile, matchers: [...profile.matchers] };
 }
 
+function cloneExtraShortcut(shortcut: ExtraDictationShortcut): ExtraDictationShortcut {
+  return { ...shortcut };
+}
+
 function publishSettingsState() {
   useDictationStore.setState({
     shortcutLabel: comboLabel(),
     shortcut: { ...mainShortcut },
+    extraShortcuts: dictExtraShortcuts.map(cloneExtraShortcut),
     profiles: dictProfiles.map(cloneProfile),
     injectMethod: dictInjectMethod,
     pressHoldMode: dictPressHoldMode,
@@ -181,6 +196,7 @@ function settingsSnapshot(): DictationSettingsSnapshot {
     mainShortcut: { ...mainShortcut },
     injectMethod: dictInjectMethod,
     pressHoldMode: dictPressHoldMode,
+    extraShortcuts: dictExtraShortcuts.map(cloneExtraShortcut),
     profiles: dictProfiles.map(cloneProfile),
   };
 }
@@ -189,6 +205,7 @@ function applySettingsSnapshot(snapshot: DictationSettingsSnapshot) {
   mainShortcut = { ...snapshot.mainShortcut };
   dictInjectMethod = snapshot.injectMethod;
   dictPressHoldMode = snapshot.pressHoldMode;
+  dictExtraShortcuts = snapshot.extraShortcuts.map(cloneExtraShortcut);
   dictProfiles = snapshot.profiles.map(cloneProfile);
   publishSettingsState();
 }
@@ -204,6 +221,10 @@ async function sendDictationSettings(snapshot: DictationSettingsSnapshot) {
       caps_lock: Boolean(snapshot.mainShortcut.capsLock),
       inject_method: snapshot.injectMethod,
       press_hold_mode: snapshot.pressHoldMode,
+      extra_shortcuts: snapshot.extraShortcuts.map((item) => ({
+        ...item,
+        capsLock: Boolean(item.capsLock),
+      })),
       profiles: snapshot.profiles.map((profile) => ({
         ...profile,
         capsLock: Boolean(profile.capsLock),
@@ -274,6 +295,9 @@ function teardownCapture(notifyCancel: boolean) {
   activeCapture = null;
   window.removeEventListener("keydown", onCaptureKeydown, true);
   window.removeEventListener("keyup", onCaptureKeyup, true);
+  window.removeEventListener("mousedown", onCaptureMouseDown, true);
+  window.removeEventListener("mouseup", suppressSideButtonEvent, true);
+  window.removeEventListener("auxclick", suppressSideButtonEvent, true);
   cmdSilent(CMD.setHotkeyCapturing, { active: false });
   if (notifyCancel) capture?.cancel();
 }
@@ -300,10 +324,45 @@ export function beginShortcutCapture(
   activeCapture = capture;
   window.addEventListener("keydown", onCaptureKeydown, true);
   window.addEventListener("keyup", onCaptureKeyup, true);
+  window.addEventListener("mousedown", onCaptureMouseDown, true);
+  window.addEventListener("mouseup", suppressSideButtonEvent, true);
+  window.addEventListener("auxclick", suppressSideButtonEvent, true);
   cmdSilent(CMD.setHotkeyCapturing, { active: true });
   return () => {
     if (activeCapture === capture) teardownCapture(true);
   };
+}
+
+function mouseSideButtonCode(button: number): string | null {
+  if (button === 3) return "MouseX1";
+  if (button === 4) return "MouseX2";
+  return null;
+}
+
+function suppressSideButtonEvent(event: MouseEvent) {
+  if (mouseSideButtonCode(event.button)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
+
+async function onCaptureMouseDown(event: MouseEvent) {
+  const code = mouseSideButtonCode(event.button);
+  if (!code) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const capture = activeCapture;
+  if (!capture) return;
+  capture.standaloneRightMod = null;
+  if (capture.capsHeld) capture.capsChordUsed = true;
+  await finishCapture({
+    keyCode: code,
+    ctrl: event.ctrlKey || capture.ctrlHeld,
+    shift: event.shiftKey || capture.shiftHeld,
+    alt: event.altKey || capture.altHeld,
+    meta: event.metaKey || capture.metaHeld,
+    capsLock: capture.capsHeld,
+  });
 }
 
 async function finishCapture(shortcut: ShortcutCombo) {
@@ -387,6 +446,8 @@ async function onCaptureKeyup(event: KeyboardEvent) {
 }
 
 const LOCK_KEY_VK_TO_CODE: Record<number, string> = {
+  0x05: "MouseX1",
+  0x06: "MouseX2",
   0x14: "CapsLock",
   0x90: "NumLock",
   0x91: "ScrollLock",
@@ -482,6 +543,18 @@ export async function setPressHoldMode(enabled: boolean) {
   }
 }
 
+export async function updateExtraShortcuts(next: ExtraDictationShortcut[]) {
+  dictExtraShortcuts = next.slice(0, MAX_DICTATION_EXTRA_SHORTCUTS).map(cloneExtraShortcut);
+  publishSettingsState();
+  try {
+    await persistCurrentSettings();
+    hooks.setStatus("");
+  } catch (error) {
+    if (!reportShortcutConflict(error)) hooks.setStatus(`备用快捷键保存失败：${String(error)}`, "err");
+    throw error;
+  }
+}
+
 export async function updateDictationProfiles(next: DictationProfile[]) {
   dictProfiles = next.map(cloneProfile);
   publishSettingsState();
@@ -566,6 +639,20 @@ function normalizeProfile(value: Partial<DictationProfile>): DictationProfile | 
   };
 }
 
+function normalizeExtraShortcut(value: Partial<ExtraDictationShortcut>): ExtraDictationShortcut | null {
+  if (typeof value.id !== "string" || !value.id.trim()) return null;
+  return {
+    id: value.id.trim(),
+    keyCode: typeof value.keyCode === "string" ? value.keyCode : "",
+    ctrl: value.ctrl === true,
+    shift: value.shift === true,
+    alt: value.alt === true,
+    meta: value.meta === true,
+    capsLock: value.capsLock === true,
+    triggerMode: value.triggerMode === "pressHold" ? "pressHold" : "toggle",
+  };
+}
+
 export async function loadDictationSettings() {
   try {
     const d = await cmd<{
@@ -577,6 +664,7 @@ export async function loadDictationSettings() {
       caps_lock?: boolean;
       inject_method?: "paste" | "type";
       press_hold_mode?: boolean;
+      extra_shortcuts?: Partial<ExtraDictationShortcut>[];
       profiles?: Partial<DictationProfile>[];
     }>(CMD.getDictationSettings);
     mainShortcut = {
@@ -589,6 +677,10 @@ export async function loadDictationSettings() {
     };
     dictInjectMethod = d.inject_method === "type" ? "type" : "paste";
     dictPressHoldMode = d.press_hold_mode === true;
+    dictExtraShortcuts = (d.extra_shortcuts ?? [])
+      .map(normalizeExtraShortcut)
+      .filter((item): item is ExtraDictationShortcut => item !== null)
+      .slice(0, MAX_DICTATION_EXTRA_SHORTCUTS);
     dictProfiles = (d.profiles ?? [])
       .map(normalizeProfile)
       .filter((profile): profile is DictationProfile => profile !== null)

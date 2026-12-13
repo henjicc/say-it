@@ -31,6 +31,7 @@
 typedef bool (*SayItCapsLockCallback)(void *context, uint64_t flags, bool trigger);
 typedef bool (*SayItFnKeyCallback)(void *context, bool pressed, uint64_t flags);
 typedef bool (*SayItEscapeCallback)(void *context, bool pressed);
+typedef bool (*SayItMouseSideCallback)(void *context, uint16_t vk, bool pressed, uint64_t flags);
 typedef void (*SayItAudioCallback)(void *context, const float *samples, size_t count);
 typedef void (*SayItAudioErrorCallback)(void *context, const char *message);
 typedef void (*SayItThemeChangedCallback)(void *context);
@@ -3107,7 +3108,20 @@ static CGEventRef SayItFinalDraftEventCallback(
         return event;
     }
     if (type == kCGEventKeyDown) {
-        int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        if (owner.monitorMouseSide && (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp)) {
+        int64_t buttonNumber = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
+        uint16_t vk = 0;
+        if (buttonNumber == 3) vk = 0x05;
+        else if (buttonNumber == 4) vk = 0x06;
+        if (vk != 0) {
+            bool pressed = (type == kCGEventOtherMouseDown);
+            bool swallow = owner.mouseSideCallback != NULL
+                && owner.mouseSideCallback(owner.context, vk, pressed, (uint64_t)CGEventGetFlags(event));
+            return swallow ? NULL : event;
+        }
+        return event;
+    }
+    int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (keyCode == 36 || keyCode == 76) {
             NSString *value = owner.latestValue;
             SayItFinalDraftInvokeCallback(owner, 3, value.UTF8String);
@@ -3334,6 +3348,7 @@ void sayit_macos_final_draft_observer_stop(void *handle) {
 @property(nonatomic) SayItCapsLockCallback capsLockCallback;
 @property(nonatomic) SayItFnKeyCallback fnKeyCallback;
 @property(nonatomic) SayItEscapeCallback escapeCallback;
+@property(nonatomic) SayItMouseSideCallback mouseSideCallback;
 @property(nonatomic) void *context;
 @property(nonatomic) CFMachPortRef tap;
 @property(nonatomic) CFRunLoopRef runLoop;
@@ -3342,6 +3357,7 @@ void sayit_macos_final_draft_observer_stop(void *handle) {
 @property(nonatomic) bool monitorCapsLock;
 @property(nonatomic) bool monitorFnKey;
 @property(nonatomic) bool monitorEscape;
+@property(nonatomic) bool monitorMouseSide;
 @property(nonatomic) io_connect_t hidConnection;
 @property(nonatomic) IOHIDManagerRef hidManager;
 @property(nonatomic) CFAbsoluteTime lastCapsLockEventAt;
@@ -3378,6 +3394,19 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
     SayItKeyboardTap *owner = (__bridge SayItKeyboardTap *)context;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         if (owner.tap != NULL) CGEventTapEnable(owner.tap, true);
+        return event;
+    }
+    if (owner.monitorMouseSide && (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp)) {
+        int64_t buttonNumber = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
+        uint16_t vk = 0;
+        if (buttonNumber == 3) vk = 0x05;
+        else if (buttonNumber == 4) vk = 0x06;
+        if (vk != 0) {
+            bool pressed = (type == kCGEventOtherMouseDown);
+            bool swallow = owner.mouseSideCallback != NULL
+                && owner.mouseSideCallback(owner.context, vk, pressed, (uint64_t)CGEventGetFlags(event));
+            return swallow ? NULL : event;
+        }
         return event;
     }
     int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
@@ -3469,6 +3498,10 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
         if (self.monitorEscape) {
             mask |= CGEventMaskBit(kCGEventKeyDown);
             mask |= CGEventMaskBit(kCGEventKeyUp);
+        }
+        if (self.monitorMouseSide) {
+            mask |= CGEventMaskBit(kCGEventOtherMouseDown);
+            mask |= CGEventMaskBit(kCGEventOtherMouseUp);
         }
         self.tap = CGEventTapCreate(
             kCGSessionEventTap,
@@ -3579,28 +3612,32 @@ void *sayit_macos_keyboard_tap_start(
     SayItCapsLockCallback capsLockCallback,
     SayItFnKeyCallback fnKeyCallback,
     SayItEscapeCallback escapeCallback,
+    SayItMouseSideCallback mouseSideCallback,
     void *context,
     bool monitorCapsLock,
     bool monitorFnKey,
     bool monitorEscape,
+    bool monitorMouseSide,
     char **error
 ) {
-    if (!monitorCapsLock && !monitorFnKey && !monitorEscape) {
+    if (!monitorCapsLock && !monitorFnKey && !monitorEscape && !monitorMouseSide) {
         SayItSetError(error, @"macOS 键盘监听没有指定目标按键");
         return NULL;
     }
     if (!AXIsProcessTrusted()) {
-        SayItSetError(error, @"监听 Caps Lock、Fn 或 Esc 需要辅助功能权限；授权后请重启说吧!");
+        SayItSetError(error, @"监听 Caps Lock、Fn、鼠标侧键或 Esc 需要辅助功能权限；授权后请重启说吧!");
         return NULL;
     }
     SayItKeyboardTap *owner = [[SayItKeyboardTap alloc] init];
     owner.capsLockCallback = capsLockCallback;
     owner.fnKeyCallback = fnKeyCallback;
     owner.escapeCallback = escapeCallback;
+    owner.mouseSideCallback = mouseSideCallback;
     owner.context = context;
     owner.monitorCapsLock = monitorCapsLock;
     owner.monitorFnKey = monitorFnKey;
     owner.monitorEscape = monitorEscape;
+    owner.monitorMouseSide = monitorMouseSide;
     owner.ready = dispatch_semaphore_create(0);
     owner.hidConnection = IO_OBJECT_NULL;
     if (monitorCapsLock) {

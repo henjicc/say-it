@@ -26,8 +26,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, HC_ACTION,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
+    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 pub const MOD_CTRL: u8 = 1;
@@ -36,12 +36,15 @@ pub const MOD_ALT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
 pub const MOD_CAPSLOCK: u8 = 16;
 
+const VK_XBUTTON1: u16 = 0x05;
+const VK_XBUTTON2: u16 = 0x06;
 const VK_CAPITAL: u16 = 0x14;
 const VK_NUMLOCK: u16 = 0x90;
 const VK_SCROLL: u16 = 0x91;
 const CONTEXT_DEBUG_VK: u16 = 0x77; // F8
 const CONTEXT_DEBUG_MODS: u8 = MOD_CTRL | MOD_SHIFT;
-const MAX_DICTATION_BINDINGS: usize = 1 + crate::state::MAX_DICTATION_SHORTCUT_PROFILES;
+const MAX_DICTATION_BINDINGS: usize =
+    1 + crate::state::MAX_DICTATION_EXTRA_SHORTCUTS + crate::state::MAX_DICTATION_SHORTCUT_PROFILES;
 const MAX_ASSISTANT_BINDINGS: usize = 3;
 /// 远程控制软件（如 UU 远程）同步大小写时会经驱动连发 CapsLock 的按下与抬起，
 /// 不带注入标记、扫描码与真实键盘一致，只有按住时长在 1ms 内；人手按键至少持续数十毫秒。
@@ -355,6 +358,23 @@ pub fn init(app: AppHandle) {
         };
         let _ = hook; // 进程存活期间一直挂着，无需主动卸载。
         crate::dlog!("[hotkey] 键盘钩子已安装");
+
+        let mouse_hook = match SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(mouse_hook_proc),
+            HINSTANCE::default(),
+            0,
+        ) {
+            Ok(h) => {
+                crate::dlog!("[hotkey] 鼠标侧键钩子已安装");
+                Some(h)
+            }
+            Err(e) => {
+                crate::dlog!("[hotkey] 安装鼠标侧键钩子失败（键盘快捷键不受影响）: {e}");
+                None
+            }
+        };
+        let _ = mouse_hook;
 
         // WH_KEYBOARD_LL 要求安装线程有消息循环来分发钩子回调。
         let mut msg = MSG::default();
@@ -1390,6 +1410,46 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             return LRESULT(1);
         }
 
+        if handle_binding_event(vk, is_down, is_up, now_ms, generation) {
+            return LRESULT(1);
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// 低级鼠标钩子：仅在鼠标侧键（X1 / X2）按下或松开时介入，其余鼠标移动与常规点击零开销直通。
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let msg = wparam.0 as u32;
+        if msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let xbutton = ((ms.mouseData >> 16) & 0xFFFF) as u16;
+            let vk = match xbutton {
+                1 => VK_XBUTTON1,
+                2 => VK_XBUTTON2,
+                _ => 0,
+            };
+            if vk != 0 {
+                let is_down = msg == WM_XBUTTONDOWN;
+                let is_up = msg == WM_XBUTTONUP;
+                if CAPTURING.load(Ordering::SeqCst) {
+                    if is_down {
+                        signal_capture_lock_key(vk, true);
+                    }
+                    return LRESULT(1);
+                }
+                let now_ms = hook_now_ms();
+                let generation = HOTKEY_GENERATION.load(Ordering::SeqCst);
+                if handle_binding_event(vk, is_down, is_up, now_ms, generation) {
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, generation: u32) -> bool {
         let mut matched_lock_key = false;
         let mut suppressed_lock_key = false;
         let mut swallowed_current = false;
@@ -1547,7 +1607,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             } else if is_up {
                 clear_swallowed_key(vk);
             }
-            return LRESULT(1);
+            return true;
         }
 
         let sub_target = SUB_TARGET_VK.load(Ordering::SeqCst);
@@ -1575,7 +1635,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     if !lock {
                         set_swallowed_key(vk);
                     }
-                    return LRESULT(1);
+                    return true;
                 }
             } else if is_up && SUB_TRIGGERED.swap(false, Ordering::SeqCst) {
                 if is_synthetic_tap(SUB_DOWN_TIME.load(Ordering::SeqCst), now_ms) {
@@ -1589,7 +1649,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 } else {
                     clear_swallowed_key(vk);
                 }
-                return LRESULT(1);
+                return true;
             }
         }
 
@@ -1635,7 +1695,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     if !lock {
                         set_swallowed_key(vk);
                     }
-                    return LRESULT(1);
+                    return true;
                 }
             } else if is_up && ASSISTANT_TRIGGERED[slot].swap(false, Ordering::SeqCst) {
                 let synthetic =
@@ -1664,7 +1724,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 if !lock {
                     clear_swallowed_key(vk);
                 }
-                return LRESULT(1);
+                return true;
             }
         }
 
@@ -1673,7 +1733,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             if is_up && suppressed_lock_key {
                 signal_lock_key(LockKeyCommand::ForceOff(vk));
             }
-            return LRESULT(1);
+            return true;
         }
 
         // 未命中新热键：若当前键正处于长按录音中（例如用户先松开了修饰键），继续吞掉自动连发避免漏字；
@@ -1681,15 +1741,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         if !is_lock_key(vk) {
             if is_down {
                 if is_press_hold_vk_triggered(vk) {
-                    return LRESULT(1);
+                    return true;
                 }
                 clear_swallowed_key(vk);
             } else if is_up && clear_swallowed_key(vk) {
-                return LRESULT(1);
+                return true;
             }
         }
-    }
-    CallNextHookEx(None, code, wparam, lparam)
+    false
 }
 
 /// 把浏览器 KeyboardEvent.code 映射为 Windows 虚拟键码。
@@ -1724,6 +1783,8 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         }
     }
     let vk = match code {
+        "MouseX1" => VK_XBUTTON1,
+        "MouseX2" => VK_XBUTTON2,
         "CapsLock" => 0x14,
         "AltRight" => VK_RMENU.0,
         "ControlRight" => VK_RCONTROL.0,
@@ -1775,6 +1836,8 @@ mod tests {
 
     #[test]
     fn code_to_vk_maps_onboarding_presets_and_extended_keys() {
+        assert_eq!(code_to_vk("MouseX1"), Some(VK_XBUTTON1));
+        assert_eq!(code_to_vk("MouseX2"), Some(VK_XBUTTON2));
         assert_eq!(code_to_vk("CapsLock"), Some(0x14));
         assert_eq!(code_to_vk("AltRight"), Some(VK_RMENU.0));
         assert_eq!(code_to_vk("ControlRight"), Some(VK_RCONTROL.0));

@@ -186,6 +186,7 @@ struct NativeOcrBlock {
 pub(crate) type CapsLockCallback = unsafe extern "C" fn(*mut c_void, u64, bool) -> bool;
 pub(crate) type FnKeyCallback = unsafe extern "C" fn(*mut c_void, bool, u64) -> bool;
 pub(crate) type EscapeCallback = unsafe extern "C" fn(*mut c_void, bool) -> bool;
+pub(crate) type MouseSideCallback = unsafe extern "C" fn(*mut c_void, u16, bool, u64) -> bool;
 pub(crate) type AudioCallback = unsafe extern "C" fn(*mut c_void, *const f32, usize);
 pub(crate) type AudioErrorCallback = unsafe extern "C" fn(*mut c_void, *const c_char);
 pub(crate) type MouseMonitorCallback =
@@ -285,10 +286,12 @@ unsafe extern "C" {
         caps_lock_callback: CapsLockCallback,
         fn_key_callback: FnKeyCallback,
         escape_callback: EscapeCallback,
+        mouse_side_callback: MouseSideCallback,
         context: *mut c_void,
         monitor_caps_lock: bool,
         monitor_fn_key: bool,
         monitor_escape: bool,
+        monitor_mouse_side: bool,
         error: *mut *mut c_char,
     ) -> *mut c_void;
     fn sayit_macos_keyboard_tap_stop(handle: *mut c_void);
@@ -897,9 +900,11 @@ pub(crate) fn start_keyboard_tap(
     caps_lock_callback: CapsLockCallback,
     fn_key_callback: FnKeyCallback,
     escape_callback: EscapeCallback,
+    mouse_side_callback: MouseSideCallback,
     monitor_caps_lock: bool,
     monitor_fn_key: bool,
     monitor_escape: bool,
+    monitor_mouse_side: bool,
 ) -> Result<usize, String> {
     let mut error = ptr::null_mut();
     let handle = unsafe {
@@ -907,10 +912,12 @@ pub(crate) fn start_keyboard_tap(
             caps_lock_callback,
             fn_key_callback,
             escape_callback,
+            mouse_side_callback,
             ptr::null_mut(),
             monitor_caps_lock,
             monitor_fn_key,
             monitor_escape,
+            monitor_mouse_side,
             &mut error,
         )
     };

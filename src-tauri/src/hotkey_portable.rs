@@ -18,6 +18,10 @@ pub const MOD_CAPSLOCK: u8 = 16;
 #[cfg(target_os = "macos")]
 pub const VK_FN: u16 = 0x100;
 #[cfg(target_os = "macos")]
+pub const VK_MOUSE_X1: u16 = 0x05;
+#[cfg(target_os = "macos")]
+pub const VK_MOUSE_X2: u16 = 0x06;
+#[cfg(target_os = "macos")]
 const CONTEXT_DEBUG_SHORTCUT: &str = "Control+Shift+F8";
 
 #[derive(Clone, Debug)]
@@ -74,12 +78,23 @@ struct FnAssistantBinding {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct MouseSideDictationGroup {
+    vk: u16,
+    mods: u8,
+    toggle_profile_id: Option<Option<String>>,
+    press_hold_profile_id: Option<Option<String>>,
+    press_state: Arc<PortablePressState>,
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct KeyboardTapHandle {
     native: usize,
     monitor_caps_lock: bool,
     monitor_fn_key: bool,
     monitor_escape: bool,
+    monitor_mouse_side: bool,
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -102,6 +117,10 @@ static FN_ACTIVE_ASSISTANT: OnceLock<
     Mutex<Option<(crate::application::assistant::AssistantAction, crate::state::ShortcutTriggerMode)>>,
 > = OnceLock::new();
 #[cfg(target_os = "macos")]
+static MOUSE_SIDE_DICTATION_GROUPS: OnceLock<Mutex<Vec<MouseSideDictationGroup>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static MOUSE_SIDE_ACTIVE_DICTATION: OnceLock<Mutex<Option<(u16, u8)>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
 static KEYBOARD_TAP: OnceLock<Mutex<Option<KeyboardTapHandle>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
 static ESCAPE_TRIGGERED: AtomicBool = AtomicBool::new(false);
@@ -117,6 +136,8 @@ pub fn init(app: AppHandle) {
         let _ = FN_ASSISTANT_BINDINGS.set(Mutex::new(Vec::new()));
         let _ = FN_ACTIVE_DICTATION.set(Mutex::new(None));
         let _ = FN_ACTIVE_ASSISTANT.set(Mutex::new(None));
+        let _ = MOUSE_SIDE_DICTATION_GROUPS.set(Mutex::new(Vec::new()));
+        let _ = MOUSE_SIDE_ACTIVE_DICTATION.set(Mutex::new(None));
         let _ = KEYBOARD_TAP.set(Mutex::new(None));
     }
 }
@@ -266,6 +287,8 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
     let mut caps_lock_bindings = Vec::<CapsLockBinding>::new();
     #[cfg(target_os = "macos")]
     let mut fn_groups = Vec::<FnDictationGroup>::new();
+    #[cfg(target_os = "macos")]
+    let mut mouse_side_groups = Vec::<MouseSideDictationGroup>::new();
     for binding in bindings {
         if binding.mods & MOD_CAPSLOCK != 0 {
             return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
@@ -304,6 +327,34 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
             };
             if target.is_some() {
                 return Err("Fn 快捷键的相同触发方式重复".into());
+            }
+            *target = Some(binding.profile_id.clone());
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if binding.vk == VK_MOUSE_X1 || binding.vk == VK_MOUSE_X2 {
+            let group = if let Some(group) = mouse_side_groups
+                .iter_mut()
+                .find(|group| group.vk == binding.vk && group.mods == binding.mods)
+            {
+                group
+            } else {
+                mouse_side_groups.push(MouseSideDictationGroup {
+                    vk: binding.vk,
+                    mods: binding.mods,
+                    toggle_profile_id: None,
+                    press_hold_profile_id: None,
+                    press_state: Arc::new(PortablePressState::default()),
+                });
+                mouse_side_groups.last_mut().expect("mouse side dictation group")
+            };
+            let target = if binding.press_hold_mode {
+                &mut group.press_hold_profile_id
+            } else {
+                &mut group.toggle_profile_id
+            };
+            if target.is_some() {
+                return Err("鼠标侧键快捷键的相同触发方式重复".into());
             }
             *target = Some(binding.profile_id.clone());
             continue;
@@ -369,6 +420,13 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
         unregister_shortcuts(app, &shortcuts);
         return Err(error);
     }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = configure_mouse_side_dictation(mouse_side_groups) {
+        let _ = configure_fn_dictation(Vec::new());
+        let _ = configure_caps_lock(Vec::new());
+        unregister_shortcuts(app, &shortcuts);
+        return Err(error);
+    }
     Ok(shortcuts)
 }
 
@@ -395,6 +453,8 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
     configure_caps_lock(Vec::new())?;
     #[cfg(target_os = "macos")]
     configure_fn_dictation(Vec::new())?;
+    #[cfg(target_os = "macos")]
+    configure_mouse_side_dictation(Vec::new())?;
     match register_bindings(app, bindings) {
         Ok(shortcuts) => {
             *current = RegisteredSet {
@@ -498,6 +558,10 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         "CapsLock" => Some(0x14),
         #[cfg(target_os = "macos")]
         "Fn" => Some(VK_FN),
+        #[cfg(target_os = "macos")]
+        "MouseX1" => Some(VK_MOUSE_X1),
+        #[cfg(target_os = "macos")]
+        "MouseX2" => Some(VK_MOUSE_X2),
         "Space" => Some(0x20),
         "Enter" => Some(0x0d),
         "Tab" => Some(0x09),
@@ -644,16 +708,40 @@ pub(crate) fn set_assistant_fn_bindings(
 }
 
 #[cfg(target_os = "macos")]
+fn configure_mouse_side_dictation(groups: Vec<MouseSideDictationGroup>) -> Result<(), String> {
+    if let Some(slot) = MOUSE_SIDE_ACTIVE_DICTATION.get() {
+        if let Ok(mut active) = slot.lock() {
+            *active = None;
+        }
+    }
+    let storage = MOUSE_SIDE_DICTATION_GROUPS
+        .get()
+        .ok_or_else(|| "鼠标侧键快捷键状态尚未初始化".to_string())?;
+    *storage
+        .lock()
+        .map_err(|_| "鼠标侧键快捷键状态锁失败".to_string())? = groups;
+    if let Err(error) = refresh_keyboard_tap() {
+        if let Ok(mut current) = storage.lock() {
+            current.clear();
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn keyboard_tap_requirements(
     capturing: bool,
     has_caps_lock_binding: bool,
     has_fn_binding: bool,
     dictation_active: bool,
-) -> (bool, bool, bool) {
+    has_mouse_side_binding: bool,
+) -> (bool, bool, bool, bool) {
     (
         capturing || has_caps_lock_binding,
         capturing || has_fn_binding,
         dictation_active,
+        capturing || has_mouse_side_binding,
     )
 }
 
@@ -679,16 +767,22 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
             .get()
             .and_then(|bindings| bindings.lock().ok())
             .is_some_and(|bindings| !bindings.is_empty());
-    let (want_caps_lock, monitor_fn_key, monitor_escape) = keyboard_tap_requirements(
-        CAPTURING.load(Ordering::SeqCst),
-        has_caps_lock_binding,
-        has_fn_binding,
-        DICTATION_ACTIVE.load(Ordering::SeqCst),
-    );
-    // 缺少输入监控权限时若还需要监听 Fn 或 Esc，先按实际可用能力启动 tap 并如实记录状态，
+    let has_mouse_side_binding = MOUSE_SIDE_DICTATION_GROUPS
+        .get()
+        .and_then(|groups| groups.lock().ok())
+        .is_some_and(|groups| !groups.is_empty());
+    let (want_caps_lock, monitor_fn_key, monitor_escape, monitor_mouse_side) =
+        keyboard_tap_requirements(
+            CAPTURING.load(Ordering::SeqCst),
+            has_caps_lock_binding,
+            has_fn_binding,
+            DICTATION_ACTIVE.load(Ordering::SeqCst),
+            has_mouse_side_binding,
+        );
+    // 缺少输入监控权限时若还需要监听 Fn、鼠标侧键或 Esc，先按实际可用能力启动 tap 并如实记录状态，
     // 避免连带瘫痪 Fn 录制和 Esc 取消；授予输入监控权限后再次调用即可重建补上 Caps Lock。
     let monitor_caps_lock = if want_caps_lock
-        && (monitor_fn_key || monitor_escape)
+        && (monitor_fn_key || monitor_escape || monitor_mouse_side)
         && !crate::macos_native::input_monitoring_granted()
     {
         false
@@ -701,12 +795,18 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
     let mut current = storage
         .lock()
         .map_err(|_| "macOS 键盘事件过滤器状态锁失败".to_string())?;
-    let desired = (monitor_caps_lock, monitor_fn_key, monitor_escape);
+    let desired = (
+        monitor_caps_lock,
+        monitor_fn_key,
+        monitor_escape,
+        monitor_mouse_side,
+    );
     if current.as_ref().is_some_and(|handle| {
         (
             handle.monitor_caps_lock,
             handle.monitor_fn_key,
             handle.monitor_escape,
+            handle.monitor_mouse_side,
         ) == desired
     }) {
         return Ok(());
@@ -714,20 +814,23 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
     if let Some(handle) = current.take() {
         crate::macos_native::stop_keyboard_tap(handle.native);
     }
-    if monitor_caps_lock || monitor_fn_key || monitor_escape {
+    if monitor_caps_lock || monitor_fn_key || monitor_escape || monitor_mouse_side {
         let native = crate::macos_native::start_keyboard_tap(
             handle_caps_lock_event,
             handle_fn_key_event,
             handle_escape_event,
+            handle_mouse_side_event,
             monitor_caps_lock,
             monitor_fn_key,
             monitor_escape,
+            monitor_mouse_side,
         )?;
         *current = Some(KeyboardTapHandle {
             native,
             monitor_caps_lock,
             monitor_fn_key,
             monitor_escape,
+            monitor_mouse_side,
         });
     }
     Ok(())
@@ -864,6 +967,83 @@ unsafe extern "C" fn handle_caps_lock_event(
         }
     }
     true
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn handle_mouse_side_event(
+    _context: *mut std::ffi::c_void,
+    vk: u16,
+    pressed: bool,
+    flags: u64,
+) -> bool {
+    if CAPTURING.load(Ordering::SeqCst) {
+        if pressed {
+            if let Some(app) = APP.get() {
+                let _ = app.emit(
+                    "hotkey-capture-lock-key",
+                    serde_json::json!({ "vk": vk, "down": true }),
+                );
+            }
+        }
+        return true;
+    }
+    let mods = macos_modifiers(flags);
+    if !pressed {
+        let active = MOUSE_SIDE_ACTIVE_DICTATION
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|mut slot| {
+                if slot.is_some_and(|(active_vk, _)| active_vk == vk) {
+                    slot.take()
+                } else {
+                    None
+                }
+            });
+        if let Some((active_vk, active_mods)) = active {
+            let group = MOUSE_SIDE_DICTATION_GROUPS
+                .get()
+                .and_then(|groups| groups.lock().ok())
+                .and_then(|groups| {
+                    groups
+                        .iter()
+                        .find(|g| g.vk == active_vk && g.mods == active_mods)
+                        .cloned()
+                });
+            if let (Some(group), Some(app)) = (group, APP.get()) {
+                dispatch_dictation_group_key(
+                    app,
+                    false,
+                    &group.press_state,
+                    &group.toggle_profile_id,
+                    &group.press_hold_profile_id,
+                );
+            }
+            return true;
+        }
+        return false;
+    }
+    if let Some(group) = MOUSE_SIDE_DICTATION_GROUPS
+        .get()
+        .and_then(|groups| groups.lock().ok())
+        .and_then(|groups| groups.iter().find(|g| g.vk == vk && g.mods == mods).cloned())
+    {
+        if let Some(slot) = MOUSE_SIDE_ACTIVE_DICTATION.get() {
+            if let Ok(mut active) = slot.lock() {
+                *active = Some((group.vk, group.mods));
+            }
+        }
+        if let Some(app) = APP.get() {
+            dispatch_dictation_group_key(
+                app,
+                true,
+                &group.press_state,
+                &group.toggle_profile_id,
+                &group.press_hold_profile_id,
+            );
+        }
+        return true;
+    }
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -1007,6 +1187,8 @@ mod tests {
     fn caps_lock_uses_native_event_tap_key_code() {
         assert_eq!(code_to_vk("CapsLock"), Some(0x14));
         assert_eq!(code_to_vk("Fn"), Some(VK_FN));
+        assert_eq!(code_to_vk("MouseX1"), Some(VK_MOUSE_X1));
+        assert_eq!(code_to_vk("MouseX2"), Some(VK_MOUSE_X2));
         assert_eq!(macos_modifiers((1 << 17) | (1 << 20)), MOD_SHIFT | MOD_WIN);
     }
 
@@ -1014,24 +1196,28 @@ mod tests {
     #[test]
     fn keyboard_tap_only_monitors_escape_while_dictation_is_active() {
         assert_eq!(
-            keyboard_tap_requirements(false, false, false, false),
-            (false, false, false)
+            keyboard_tap_requirements(false, false, false, false, false),
+            (false, false, false, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(false, true, false, false),
-            (true, false, false)
+            keyboard_tap_requirements(false, true, false, false, false),
+            (true, false, false, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(false, false, true, false),
-            (false, true, false)
+            keyboard_tap_requirements(false, false, true, false, false),
+            (false, true, false, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(false, false, false, true),
-            (false, false, true)
+            keyboard_tap_requirements(false, false, false, true, false),
+            (false, false, true, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(true, false, false, true),
-            (true, true, true)
+            keyboard_tap_requirements(false, false, false, false, true),
+            (false, false, false, true)
+        );
+        assert_eq!(
+            keyboard_tap_requirements(true, false, false, true, false),
+            (true, true, true, true)
         );
     }
 }

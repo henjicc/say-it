@@ -76,7 +76,14 @@ export function SettingsKeyBindingsPanel() {
   const error = loadError && !items ? `读取快捷键失败：${loadError}` : "";
 
   const groups = useMemo(() => [
-    { title: "语音输入", items: items?.filter((item) => item.target.kind === "dictationMain" || item.target.kind === "dictationProfile") ?? [] },
+    {
+      title: "语音输入",
+      items: items?.filter((item) =>
+        item.target.kind === "dictationMain"
+        || item.target.kind === "dictationExtra"
+        || item.target.kind === "dictationProfile",
+      ) ?? [],
+    },
     { title: "助手", items: items?.filter((item) => item.target.kind === "assistant") ?? [] },
     { title: "字幕", items: items?.filter((item) => item.target.kind === "subtitles") ?? [] },
   ], [items]);
@@ -99,8 +106,8 @@ export function SettingsKeyBindingsPanel() {
           title={group.title}
           description={index === 0
             ? (isWindows
-              ? "支持单键、组合键、右 Alt/Ctrl/Shift、小键盘以及 Caps Lock + 任意键；点击录入，Esc 取消，Delete 清除。"
-              : "支持单键与组合键；点击录入，Esc 取消，Delete 清除。")
+              ? "支持单键、组合键、鼠标侧键（X1 / X2）、右 Alt/Ctrl/Shift、小键盘以及 Caps Lock + 任意键；点击录入，Esc 取消，Delete 清除。"
+              : "支持单键、组合键与鼠标侧键（X1 / X2）；点击录入，Esc 取消，Delete 清除。")
             : undefined}
         >
           {group.items.map((item) => <BindingRow key={shortcutTargetKey(item.target)} item={item} />)}
