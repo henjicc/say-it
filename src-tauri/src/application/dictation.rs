@@ -294,6 +294,17 @@ fn app_matches_auto_intent_blocklist(
     })
 }
 
+fn app_blocked_from_context_probe(
+    identity: Option<&crate::active_app_context::AppIdentity>,
+    blocked_apps: &[String],
+) -> bool {
+    let Some(identity) = identity else {
+        return false;
+    };
+    crate::active_app_context::is_blocked_app_name(&identity.process_name, blocked_apps)
+        || crate::active_app_context::is_blocked_app_name(&identity.app_name, blocked_apps)
+}
+
 /// 当前听写设置是否允许该意图由自动意图识别触发（`dictationPrefs.smartAutoIntentDisabled`）。
 /// 缺省排除 `ask`（智能助手），避免焦点误判或口述陈述句被劫持为智能助手提问。
 pub(crate) fn auto_intent_allows(
@@ -1386,12 +1397,14 @@ async fn start_session(
     } else {
         None
     };
-    // 悬浮球的结果总是按听写插入，不读选区；命中忽略软件名单或全部意图均已排除时同样按纯听写处理。
-    let auto_intent_blocked_by_app = !effective.force_allow_blocked_auto_intent
+    // 悬浮球的结果总是按听写插入，不读选区；命中自动意图忽略名单、敏感软件/上下文忽略名单或全部意图均已排除时同样按纯听写处理。
+    let auto_intent_blocked_by_app = (!effective.force_allow_blocked_auto_intent
         && app_matches_auto_intent_blocklist(
             app_identity.as_ref(),
             &prefs.smart_auto_intent_blocked_apps,
-        );
+        ))
+        || (!effective.force_allow_blocked_context
+            && app_blocked_from_context_probe(app_identity.as_ref(), &context_blocked_apps));
     let intent_target = activation_target.filter(|_| {
         effective.auto_intent_enabled
             && !auto_intent_blocked_by_app
@@ -6255,6 +6268,12 @@ mod tests {
         assert!(app_matches_auto_intent_blocklist(Some(&wt), &["windowsterminal".into()]));
         assert!(app_matches_auto_intent_blocklist(Some(&wt), &["WindowsTerminal.exe".into()]));
         assert!(!app_matches_auto_intent_blocklist(Some(&wt), &["Antigravity.exe".into()]));
+
+        let pw = identity("1Password.exe");
+        let ima = identity("ima.exe");
+        assert!(app_blocked_from_context_probe(Some(&pw), &[]));
+        assert!(app_blocked_from_context_probe(Some(&ima), &["ima".into()]));
+        assert!(!app_blocked_from_context_probe(Some(&ima), &["Weixin.exe".into()]));
     }
 
     #[test]
