@@ -20,11 +20,11 @@
   [![License](https://img.shields.io/github/license/henjicc/say-it?style=flat-square&label=许可证)](LICENSE)
   [![Stars](https://img.shields.io/github/stars/henjicc/say-it?style=flat-square&label=Stars)](https://github.com/henjicc/say-it/stargazers)
 
-  <a href="https://cdn.jsdelivr.net/gh/henjicc/say-it@8286f37a65703030fbe66803244b37f879232d19/docs/images/say-it.mp4">
-    <img src="docs/images/say-it-cover.png" width="100%" alt="播放 30 秒宣传片《让声音看得见》｜Vibe Coding 时，用说吧！口述和改写提示词，再让它解释屏幕上的代码">
+  <a href="https://www.bilibili.com/video/BV16XyAzzE3F/">
+    <img src="https://i2.hdslb.com/bfs/archive/679d729f7e22fb0ed2cc98b09320c97477e43117.jpg" width="100%" alt="说吧！开源免费、本地运行的 AI 语音输入工具">
+    <br>
+    <strong>▶ 在 B 站观看「说吧！」宣传片</strong>
   </a>
-
-  [下载宣传片（1080p · 60 帧）](https://raw.githubusercontent.com/henjicc/say-it/8286f37a65703030fbe66803244b37f879232d19/docs/images/say-it.mp4)
 
 </div>
 
