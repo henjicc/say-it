@@ -128,10 +128,16 @@ export function ShortcutRows() {
       {extraShortcuts.length > 0 && (
         <SubRows>
           {extraShortcuts.map((extra, index) => (
-            <Row key={extra.id} label={`备用快捷键 ${index + 1}`}>
-              <div className="flex items-center gap-2">
+            <div
+              key={extra.id}
+              className="-mx-2 flex min-h-[42px] items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]"
+            >
+              <span className="shrink-0 whitespace-nowrap text-[13.5px] text-[var(--color-fg-muted)]">
+                备用 {index + 1}
+              </span>
+              <div data-row-controls className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
                 <Select
-                  className="w-24"
+                  className="w-auto shrink-0"
                   aria-label={`备用快捷键 ${index + 1} 触发方式`}
                   value={extra.triggerMode}
                   onChange={(e) =>
@@ -146,7 +152,7 @@ export function ShortcutRows() {
                     按住
                   </option>
                 </Select>
-                <div className={ROW_CONTROL_W}>
+                <div className="min-w-0 max-w-[11rem] flex-initial">
                   <ShortcutRecorder
                     value={extra}
                     ariaLabel={`备用快捷键 ${index + 1}`}
@@ -157,13 +163,14 @@ export function ShortcutRows() {
                 <IconButton
                   size="sm"
                   variant="dangerText"
+                  className="shrink-0"
                   label={`删除备用快捷键 ${index + 1}`}
                   onClick={() => removeExtra(extra.id)}
                 >
                   <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
                 </IconButton>
               </div>
-            </Row>
+            </div>
           ))}
         </SubRows>
       )}

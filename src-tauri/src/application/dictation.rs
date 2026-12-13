@@ -1824,6 +1824,7 @@ fn spawn_raw_consumer(
                         s.phase,
                         DictationPhase::Recording
                             | DictationPhase::WaitingForVoice
+                            | DictationPhase::Finishing
                             | DictationPhase::ProcessingFile
                     )
                 {
@@ -2186,8 +2187,11 @@ fn spawn_smart_prewarm(app: &AppHandle, prefs: &DictationPrefs) {
 }
 
 /// 停止前这么短的时间内还有人声，就认为话音未落。
-const STOP_TAIL_TRIGGER: Duration = Duration::from_millis(200);
-const STOP_TAIL_CAPTURE: Duration = Duration::from_millis(200);
+const STOP_TAIL_TRIGGER: Duration = Duration::from_millis(500);
+/// 话音未落时多录一小段，完整接住尾音与音频驱动缓冲。
+const STOP_TAIL_CAPTURE: Duration = Duration::from_millis(300);
+/// 即使未命中话音未落阈值，也短暂多留一点时间排空音频采集驱动里的尾帧，避免说完立刻停导致漏字。
+const STOP_TAIL_BASE_CAPTURE: Duration = Duration::from_millis(140);
 
 async fn stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
@@ -2246,10 +2250,14 @@ async fn stop(app: AppHandle) -> Result<(), String> {
         )
     };
     let audio_generation = lease.as_ref().map(|v| v.generation).unwrap_or(0);
-    // 人常常在最后一个字的尾音还没落下时就按停止；这时再多录一小段，免得尾字被截掉。
-    if mid_speech {
-        sleep(STOP_TAIL_CAPTURE).await;
-    }
+    // 人常常在最后一个字的尾音还没落下或刚落下、音频驱动缓冲还没吐完时就按停止；
+    // 话音刚落时多录 300ms，其余情况也保留 140ms 排空驱动尾帧，免得尾字被截掉。
+    let tail_capture = if mid_speech {
+        STOP_TAIL_CAPTURE
+    } else {
+        STOP_TAIL_BASE_CAPTURE
+    };
+    sleep(tail_capture).await;
     if let Some(lease) = lease.as_ref() {
         pause_backend_mic_inner(&state, lease)?;
     }

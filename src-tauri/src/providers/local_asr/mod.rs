@@ -103,6 +103,9 @@ impl OnlineSession {
     }
 
     pub fn finish(mut self, cancel: Option<&CancellationFlag>) -> Result<LocalAsrOutput, String> {
+        // 流式 Paraformer / Zipformer 编码器带右向看窗，收尾前补 400ms 静音以完整吐出尾字。
+        let tail_silence = vec![0.0f32; (SAMPLE_RATE as usize) * 400 / 1000];
+        self.stream.accept_waveform(SAMPLE_RATE, &tail_silence);
         self.stream.input_finished();
         let mut output = self.decode_ready(cancel)?;
         let recognizer = lock_recognizer(&self.recognizer, cancel)?;
@@ -425,13 +428,18 @@ impl Preview {
 const REALTIME_MIN_SILENCE_SECONDS: f32 = 1.0;
 /// 实时场景下最短人声时长上限：避免「好的」「确定」等短句被 Silero VAD 当噪声滤掉。
 const REALTIME_MAX_MIN_SPEECH_SECONDS: f32 = 0.12;
-/// 给 SenseVoice（sherpa 离线引擎）在句首补一小段静音，避免直接撞上人声峰值导致吞首字。
+/// 给 SenseVoice（sherpa 离线引擎）在句首和句尾各补一小段静音：
+/// 句首避免直接撞上人声峰值导致吞首字；句尾补足 LFR（7 帧堆叠）与 CTC 输出窗口，避免说完立刻停导致丢尾字。
 const REALTIME_LEAD_SILENCE_SAMPLES: usize = (SAMPLE_RATE as usize) * 160 / 1000;
+const REALTIME_TRAIL_SILENCE_SAMPLES: usize = (SAMPLE_RATE as usize) * 320 / 1000;
 
 fn pad_silence_for_sherpa(samples: &[f32]) -> Vec<f32> {
-    let mut padded = Vec::with_capacity(samples.len() + REALTIME_LEAD_SILENCE_SAMPLES);
+    let mut padded = Vec::with_capacity(
+        REALTIME_LEAD_SILENCE_SAMPLES + samples.len() + REALTIME_TRAIL_SILENCE_SAMPLES,
+    );
     padded.resize(REALTIME_LEAD_SILENCE_SAMPLES, 0.0);
     padded.extend_from_slice(samples);
+    padded.resize(padded.len() + REALTIME_TRAIL_SILENCE_SAMPLES, 0.0);
     padded
 }
 
@@ -595,6 +603,12 @@ impl OfflineVadSession {
         cancel: Option<&CancellationFlag>,
     ) -> Result<Vec<LocalSegment>, String> {
         check_cancel(cancel)?;
+        if self.is_realtime && self.fed_samples > 0 {
+            // Silero VAD 按 512 采样窗口处理，收尾前补 2 帧静音把最后不足一窗的尾音推出缓冲。
+            let pad = vec![0.0f32; self.window_size];
+            self.vad.accept_waveform(&pad);
+            self.vad.accept_waveform(&pad);
+        }
         self.vad.flush();
         let results = self.drain(cancel)?;
         self.vad.reset();
@@ -881,6 +895,22 @@ mod tests {
             transcribe::merge_prompt_context("项目背景", "上一句上下文"),
             Some("项目背景\n上一句上下文".into())
         );
+    }
+
+    #[test]
+    fn sherpa_silence_padding_covers_both_leading_and_trailing_windows() {
+        let speech = vec![0.25f32; 320];
+        let padded = pad_silence_for_sherpa(&speech);
+        assert_eq!(
+            padded.len(),
+            REALTIME_LEAD_SILENCE_SAMPLES + speech.len() + REALTIME_TRAIL_SILENCE_SAMPLES
+        );
+        assert!(padded[..REALTIME_LEAD_SILENCE_SAMPLES].iter().all(|&s| s == 0.0));
+        assert_eq!(
+            &padded[REALTIME_LEAD_SILENCE_SAMPLES..REALTIME_LEAD_SILENCE_SAMPLES + speech.len()],
+            speech.as_slice()
+        );
+        assert!(padded[REALTIME_LEAD_SILENCE_SAMPLES + speech.len()..].iter().all(|&s| s == 0.0));
     }
 
     #[test]

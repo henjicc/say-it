@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
-import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
+import { Group, Row } from "@/components/ui/Group";
 import { Select } from "@/components/ui/Input";
 import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
 import type { ShortcutTriggerMode } from "@/features/dictation/hotkeys";
@@ -40,10 +40,10 @@ function BindingRow({ item }: { item: ShortcutBindingItem }) {
       label={item.name.split(" · ").pop()}
       message={message && <span role="alert" className="text-[var(--color-err)]">{message}</span>}
     >
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 items-center gap-2">
         {item.keyCode && item.triggerModeEditable && (
           <Select
-            className="w-24"
+            className="w-auto shrink-0"
             aria-label={`${item.name}的触发方式`}
             value={item.triggerMode}
             disabled={busy}
@@ -54,9 +54,9 @@ function BindingRow({ item }: { item: ShortcutBindingItem }) {
           </Select>
         )}
         {item.keyCode && !item.triggerModeEditable && (
-          <span className="w-24 text-right text-[12px] text-[var(--color-fg-subtle)]">按一下</span>
+          <span className="shrink-0 whitespace-nowrap text-right text-[12px] text-[var(--color-fg-subtle)]">按一下</span>
         )}
-        <div className={ROW_CONTROL_W}>
+        <div className="min-w-0 max-w-[14rem] flex-initial">
           <ShortcutRecorder
             value={item}
             disabled={busy}
