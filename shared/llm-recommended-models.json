@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "adapters": {
     "deepseek": [
       { "id": "deepseek-flash", "label": "DeepSeek V4.1 Flash" }
@@ -49,6 +49,7 @@
     "minimax": [
       { "id": "MiniMax-M3.1-Flash", "label": "MiniMax-M3.1-Flash" },
       { "id": "MiniMax-M4", "label": "MiniMax-M4" },
+      { "id": "MiniMax-Internal-Model", "label": "MiniMax-Internal-Model", "shownByDefault": false },
       { "id": "MiniMax-M3", "label": "MiniMax-M3", "shownByDefault": false }
     ],
     "bailian": [
@@ -66,7 +67,11 @@
       { "id": "kimi-k3", "label": "Kimi K3", "shownByDefault": false },
       { "id": "glm-5.3", "label": "GLM-5.3", "shownByDefault": false },
       { "id": "xiaomi/mimo-v2.6-pro-ultraspeed", "label": "MiMo-V2.6-Pro-UltraSpeed", "shownByDefault": false },
-      { "id": "stepfun/step-5-preview", "label": "Step-5-Preview", "shownByDefault": false }
+      { "id": "MiniMax/MiniMax-M4", "label": "MiniMax-M4", "shownByDefault": false },
+      { "id": "stepfun/step-5", "label": "Step-5", "shownByDefault": false },
+      { "id": "stepfun/step-5-preview", "label": "Step-5-Preview", "shownByDefault": false },
+      { "id": "antdigital/ling-3.2-air", "label": "Ling-3.2-Air", "shownByDefault": false },
+      { "id": "Xing/Xing4.1-Preview", "label": "Xing4.1-Preview", "shownByDefault": false }
     ],
     "groq": [
       { "id": "qwen/qwen3.8-27b", "label": "Qwen3.8-27B" },

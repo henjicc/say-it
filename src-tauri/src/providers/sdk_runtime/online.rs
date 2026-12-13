@@ -330,7 +330,8 @@ fn sdk_file_asr_input(
     let language = (hints.len() == 1).then(|| hints[0].clone());
     let model = params.model_id();
     let bigmodel = model == "glm-asr-2512";
-    let google_file = model == "gemini-3.5-transcribe";
+    let google_file = matches!(model.as_str(), "gemini-3.5-transcribe" | "gemini-transcribe-1");
+    let google_transcribe_1 = model == "gemini-transcribe-1";
     let timestamps = crate::providers::registry::model_info(&model)
         .is_none_or(|info| info.supports_alignment_timestamps);
     let options = if google_file {
@@ -370,7 +371,17 @@ fn sdk_file_asr_input(
         audio: json!({ "kind": "media-ref", "ref": "input-audio" }),
         language,
         // 火山不收 hints；智谱和 Gemini 把 hints 当作热词/词表，不能混入语种提示。
-        hints: if bigmodel || google_file {
+        // gemini-transcribe-1 支持词表与时间戳同时开启，将全局热词作为 hints 透传。
+        hints: if google_transcribe_1 {
+            let mut seen = HashSet::new();
+            customization
+                .hotwords
+                .iter()
+                .filter_map(|word| non_empty_string(&word.text))
+                .filter(|word| seen.insert(word.clone()))
+                .take(1000)
+                .collect()
+        } else if bigmodel || google_file {
             Vec::new()
         } else {
             hints
@@ -1160,6 +1171,23 @@ mod tests {
         assert_eq!(input["language"], "ja");
         assert!(input.get("hints").is_none());
         assert!(input.get("options").is_none());
+
+        let transcribe1_params = crate::providers::capabilities::TranscriptionParams {
+            model: "gemini-transcribe-1".into(),
+            language_hints: vec!["zh".into()],
+            ..Default::default()
+        };
+        let customization = crate::providers::RequestCustomization {
+            hotwords: vec![
+                crate::providers::alibabacloud::HotwordEntry { text: " 说吧 ".into(), weight: 4 },
+                crate::providers::alibabacloud::HotwordEntry { text: "说吧".into(), weight: 2 },
+            ],
+            ..Default::default()
+        };
+        let transcribe1_input = sdk_file_asr_input(&transcribe1_params, &customization, None);
+        assert_eq!(transcribe1_input["language"], "zh");
+        assert_eq!(transcribe1_input["hints"], json!(["说吧"]));
+        assert!(transcribe1_input.get("options").is_none());
     }
 
     #[test]

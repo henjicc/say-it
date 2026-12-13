@@ -283,8 +283,8 @@ mod tests {
 
     #[test]
     fn test_model_count() {
-        // 10 个百炼、2 个火山（Seed-ASR 实时 + 豆包翻译）、4 个硅基、2 个 Groq、6 个可添加云端 ASR、Apple 本地实时与内置 PP-OCR。
-        assert_eq!(REGISTRY.len(), 26, "当前应有 26 个模型");
+        // 10 个百炼、2 个火山（Seed-ASR 实时 + 豆包翻译）、4 个硅基、2 个 Groq、8 个可添加云端 ASR、Apple 本地实时与内置 PP-OCR。
+        assert_eq!(REGISTRY.len(), 28, "当前应有 28 个模型");
     }
 
     #[test]

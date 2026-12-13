@@ -14,10 +14,10 @@ const packageManifest = readJson(path.join(projectRoot, 'package.json'))
 const packageLock = readJson(path.join(projectRoot, 'package-lock.json'))
 const sdkVersion = packageManifest.dependencies?.['@henjicc/ai-sdk']
 const sdkLock = packageLock.packages?.['node_modules/@henjicc/ai-sdk']
-const expectedSdkVersion = '0.23.1'
-const expectedSdkTarball = 'https://registry.npmjs.org/@henjicc/ai-sdk/-/ai-sdk-0.23.1.tgz'
-const expectedSdkShasum = '0a4c37d837824ee6eb09c944990669696d261e7b'
-const expectedSdkIntegrity = 'sha512-JZsMUXrt/JemcHZtpfMZxgH1G0kLWH7i5sr4gT81+LvYEYOKXXw0pHO51JuJUUb15v9kq17Ax7Jv7XN4CYZwnw=='
+const expectedSdkVersion = '0.24.0'
+const expectedSdkTarball = 'https://registry.npmjs.org/@henjicc/ai-sdk/-/ai-sdk-0.24.0.tgz'
+const expectedSdkShasum = '35417ddfef6f8fa6261988ca62234ff310fb5cd5'
+const expectedSdkIntegrity = 'sha512-laLFUkle2QOeGhCGT1QocyfTsrFVTx+diLKO3u+w9DvMj8s7ghCtg9l5OMaRp48djHqvya5/sOdCgqqIOtOarg=='
 if (sdkVersion !== expectedSdkVersion || sdkLock?.version !== sdkVersion) {
   throw new Error(`Say-It 必须精确锁定 @henjicc/ai-sdk@${expectedSdkVersion}`)
 }
@@ -96,7 +96,7 @@ const { VOLCENGINE_MT_PRESET, VOLCENGINE_MT_LANGUAGES } = await import('@henjicc
 const { volcengineBigAsrFileTurbo } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/volcengine')
 const { mimoV25Asr } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/mimo')
 const { miniMaxAsr10 } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/minimax')
-const { googleGemini35Transcribe } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/google-ai-studio')
+const { googleGemini35Transcribe, googleGeminiTranscribe1, GOOGLE_TRANSCRIBE_MAX_FILE_BYTES } = await import('@henjicc/ai-sdk/capabilities/speech-recognition/google-ai-studio')
 const pricing = await collectPricing()
 const llmHosts = await collectLlmHosts()
 
@@ -151,7 +151,11 @@ const manifest = {
       extensions: ['wav', 'mp3'],
     },
     [googleGemini35Transcribe.id]: {
-      maxBytes: 20_000_000,
+      maxBytes: GOOGLE_TRANSCRIBE_MAX_FILE_BYTES,
+      extensions: ['mp3', 'wav', 'flac', 'ogg', 'mp4', 'webm'],
+    },
+    [googleGeminiTranscribe1.id]: {
+      maxBytes: GOOGLE_TRANSCRIBE_MAX_FILE_BYTES,
       extensions: ['mp3', 'wav', 'flac', 'ogg', 'mp4', 'webm'],
     },
     [miniMaxAsr10.id]: {

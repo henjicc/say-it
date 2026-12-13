@@ -339,6 +339,35 @@
     "isDefaultFile": false
   },
   {
+    "id": "gemini-transcribe-live-1",
+    "label": "Gemini-Transcribe-Live-1",
+    "providerId": "llm-gemini",
+    "category": "realtime",
+    "protocol": "sdk-capability-realtime",
+    "capabilityId": "google-ai-studio.speech-recognition.gemini-transcribe-live-1",
+    "sdkCapabilitySource": "google-ai-studio-speech-recognition-realtime",
+    "supportsVocabulary": true,
+    "supportsAlignmentTimestamps": false,
+    "emitsPartialResults": true,
+    "scenes": ["dictationRealtime", "subtitles"],
+    "isDefaultRealtime": false,
+    "isDefaultFile": false
+  },
+  {
+    "id": "gemini-transcribe-1",
+    "label": "Gemini-Transcribe-1",
+    "providerId": "llm-gemini",
+    "category": "file",
+    "protocol": "sdk-capability-file",
+    "capabilityId": "google-ai-studio.speech-recognition.gemini-transcribe-1",
+    "sdkCapabilitySource": "google-ai-studio-speech-recognition",
+    "supportsVocabulary": true,
+    "supportsAlignmentTimestamps": true,
+    "scenes": ["dictationFile", "transcription"],
+    "isDefaultRealtime": false,
+    "isDefaultFile": false
+  },
+  {
     "id": "gemini-3.5-transcribe-live",
     "label": "Gemini-3.5-Transcribe-Live",
     "providerId": "llm-gemini",
