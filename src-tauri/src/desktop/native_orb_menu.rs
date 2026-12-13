@@ -75,7 +75,11 @@ pub(crate) fn native_orb_menu_hide() {
 
 fn show_error(app: &AppHandle, error: String) {
     let settings = super::floating_orb::floating_orb_settings(app);
-    native_orb_menu_update(super::floating_orb::orb_menu_view(&settings, Some(error)));
+    native_orb_menu_update(super::floating_orb::orb_menu_view_for_app(
+        app,
+        &settings,
+        Some(error),
+    ));
 }
 
 /// 按最新的待写值改大小与不透明度；同一时间只有一个在写。
@@ -127,6 +131,16 @@ fn run(action: OrbMenuAction) {
         OrbMenuAction::SetAutoEnter(enabled) => {
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(error) = orb::set_floating_orb_auto_enter(app.clone(), enabled) {
+                    show_error(&app, error);
+                }
+            });
+        }
+        OrbMenuAction::SetExecutionMode(mode) => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let target = orb::execution_mode_from_orb(mode);
+                if let Err(error) =
+                    crate::application::execution_mode::switch_execution_mode(&app, target)
+                {
                     show_error(&app, error);
                 }
             });

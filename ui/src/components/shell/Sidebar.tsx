@@ -3,6 +3,7 @@ import { cn } from "@/lib/cn";
 import { useDeveloperStore } from "@/store/useDeveloperStore";
 import { useAvailableUpdates } from "@/store/useUpdaterStore";
 import { WindowDragStrip } from "@/components/layout/WindowDragStrip";
+import { ExecutionModeQuickSwitch } from "./ExecutionModeQuickSwitch";
 import { PRO_BOTTOM_NAV, proNavGroups, type NavItem } from "./navConfig";
 
 function RailButton({
@@ -70,6 +71,7 @@ export function Sidebar() {
         </div>
       ))}
       <div className="flex-1" />
+      <ExecutionModeQuickSwitch variant="rail" />
       {PRO_BOTTOM_NAV.map((item) => (
         <RailButton
           key={item.view}

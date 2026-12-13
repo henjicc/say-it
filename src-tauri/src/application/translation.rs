@@ -137,6 +137,7 @@ pub(crate) fn resolve_provider(
     state: &RuntimeState,
     model: &str,
 ) -> Result<TranslationProvider, String> {
+    crate::application::execution_mode::ensure_online_data_allowed(state, "在线翻译")?;
     if model.trim().is_empty() || model == "none" {
         return Err("请先在「模型 › 用途」中选择翻译模型".into());
     }

@@ -370,7 +370,7 @@ fn show_orb_menu(app: &tauri::AppHandle, scene: &str) -> Result<(), String> {
     prepare_look(app);
     native_orb_menu::native_orb_menu_show(
         app,
-        crate::desktop::floating_orb::orb_menu_view(&settings, error),
+        crate::desktop::floating_orb::orb_menu_view_for_app(app, &settings, error),
         orb,
         work,
     );

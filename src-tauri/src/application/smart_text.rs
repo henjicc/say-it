@@ -453,6 +453,7 @@ fn selected_profile(
     requested_provider_id: Option<&str>,
     requested_model: Option<&str>,
 ) -> Result<ProviderProfile, String> {
+    crate::application::execution_mode::ensure_online_data_allowed(state, "在线大模型处理")?;
     // 只持有配置快照。用同名变量遮蔽 MutexGuard 并不会释放原锁，
     // 下方 provider_profile_for_execution 再读配置时会在同一线程永久等待。
     let settings = crate::commands::common::read_provider_settings(state)?;
@@ -2061,6 +2062,7 @@ async fn process_prompt_with_profile(
     structured_json: bool,
     enable_web_search: bool,
 ) -> Result<String, String> {
+    crate::application::execution_mode::ensure_online_data_allowed(state, "在线大模型处理")?;
     let started = StdInstant::now();
     crate::application::diagnostics::event(
         "debug",

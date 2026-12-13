@@ -9,8 +9,9 @@ import { Button } from "@/components/ui/Button";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { ToastHost } from "@/components/ui/Toast";
 import { cn } from "@/lib/cn";
-import { CMD, EVT, cmd, on } from "@/lib/tauri";
+import { CMD, EVT, cmd, on, type ExecutionModeSwitchResponse } from "@/lib/tauri";
 import type { SessionStatus } from "@/store/useUiStore";
+import { applyExecutionModeResponse } from "@/store/useExecutionModeStore";
 import { useTauriBridge } from "@/hooks/useTauriBridge";
 import { applySystemGlassToDocument, applyThemeToDocument, useThemeStore } from "@/store/useThemeStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
@@ -230,6 +231,7 @@ export default function App() {
     register(on(EVT.openMainView, openRequested));
     register(on<Partial<DictPrefs>>(EVT.dictationPrefsChangedExternally, applyExternalDictPrefs));
     register(on<Partial<SubtitlePrefs>>(EVT.subtitlePrefsChangedExternally, applyExternalSubtitlePrefs));
+    register(on<ExecutionModeSwitchResponse>(EVT.executionModeChanged, applyExecutionModeResponse));
     register(subscribeUpdaterEvents());
     void useUpdaterStore.getState().refresh();
     const releaseIme = isMacOS ? () => {} : retainImeEventSubscription();

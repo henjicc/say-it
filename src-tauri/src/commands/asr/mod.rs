@@ -104,6 +104,7 @@ pub(crate) async fn prepare_asr_stream_inner(
         )
         .await;
     }
+    crate::application::execution_mode::ensure_online_data_allowed(state, "实时语音识别")?;
     if let Some(route) = model_override
         .as_deref()
         .and_then(crate::providers::registry::builtin_sdk_asr_route)

@@ -576,6 +576,9 @@ fn resolve_file_recognition_provider(
             registry.local_model_for_model(model),
         )
     };
+    if local_model.is_none() {
+        crate::application::execution_mode::ensure_online_data_allowed(state, "录音转写")?;
+    }
     let model_provider = crate::providers::registry::model_info(model)
         .map(|model| {
             read_provider_settings(state)

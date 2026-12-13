@@ -1292,7 +1292,30 @@ async fn start_session(
             }
         }
     };
+    let global_asr_before = prefs.asr_model.clone();
+    let global_llm_provider_before = prefs.smart_llm_provider_id.clone();
+    let global_llm_model_before = prefs.smart_llm_model.clone();
     apply_profile_model_overrides(&mut prefs, matched_profile.map(|(profile, _)| profile));
+    // 纯本地模式下，听写方案里单独指定的在线识别或在线大模型不得越权联网：自动沿用全局纯本地槽位。
+    if crate::application::execution_mode::is_local_only(&state) {
+        if prefs.asr_model != global_asr_before
+            && !crate::application::execution_mode::is_local_asr_model_for_mode(
+                &state,
+                &prefs.asr_model,
+            )
+        {
+            prefs.asr_model = global_asr_before;
+        }
+        if prefs.smart_llm_provider_id != global_llm_provider_before
+            && !crate::application::smart_text::is_local_polish_provider(
+                &state,
+                &prefs.smart_llm_provider_id,
+            )
+        {
+            prefs.smart_llm_provider_id = global_llm_provider_before;
+            prefs.smart_llm_model = global_llm_model_before;
+        }
+    }
     if prefs.asr_model.trim().is_empty() {
         prefs.asr_model = crate::providers::registry::default_realtime_model().into();
         dlog!("[dictation] 检测到空的听写模型配置，已回退到默认实时模型");
@@ -4954,6 +4977,9 @@ pub(crate) fn resolve_active_app_context_ocr_provider(
             }
         }
     };
+    if crate::application::execution_mode::is_local_only(state) {
+        return OcrProvider::PpOcr;
+    }
     if !approved_providers.iter().any(|id| id == &provider_id) {
         return OcrProvider::Unavailable {
             selection: selected.into(),

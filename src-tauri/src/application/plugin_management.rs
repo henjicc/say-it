@@ -578,6 +578,9 @@ pub(crate) async fn run_provider_plugin_action(
     if spec.trust == "signed-untrusted" {
         return Err("插件签名密钥尚未受信任，请先在「模型 › 插件」中确认发布者".into());
     }
+    if action != "clearSession" {
+        crate::application::execution_mode::ensure_online_data_allowed(&state, "插件在线操作")?;
+    }
     match action.as_str() {
         "openLogin" => {
             let browser = browser.ok_or("该插件没有声明 browserSession")?;

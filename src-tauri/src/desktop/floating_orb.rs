@@ -6,6 +6,7 @@ use crate::state::{
 use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings as EnigoSettings};
 use sayit_overlay_core::geom::PxRect;
 use sayit_overlay_core::look::Look;
+use sayit_overlay_core::orb::OrbExecutionMode;
 use sayit_overlay_core::orb_menu::{self, OrbMenuView};
 #[cfg(any(windows, target_os = "macos", test))]
 use sayit_overlay_core::look::{Theme, Tone};
@@ -1188,17 +1189,65 @@ fn config_payload(settings: &FloatingOrbSettings) -> serde_json::Value {
 fn emit_config(app: &tauri::AppHandle, settings: &FloatingOrbSettings) {
     // 配置是跨窗口状态：只广播一次，主窗口也必须同步菜单中的修改。
     let _ = app.emit("floating-orb-config", config_payload(settings));
-    crate::desktop::native_orb_menu::native_orb_menu_update(orb_menu_view(settings, None));
+    crate::desktop::native_orb_menu::native_orb_menu_update(orb_menu_view_for_app(
+        app, settings, None,
+    ));
+}
+
+pub(crate) fn orb_execution_mode(
+    mode: crate::application::execution_mode::ExecutionMode,
+) -> OrbExecutionMode {
+    match mode {
+        crate::application::execution_mode::ExecutionMode::Custom => OrbExecutionMode::Custom,
+        crate::application::execution_mode::ExecutionMode::Local => OrbExecutionMode::Local,
+        crate::application::execution_mode::ExecutionMode::Cloud => OrbExecutionMode::Cloud,
+    }
+}
+
+pub(crate) fn execution_mode_from_orb(
+    mode: OrbExecutionMode,
+) -> crate::application::execution_mode::ExecutionMode {
+    match mode {
+        OrbExecutionMode::Custom => crate::application::execution_mode::ExecutionMode::Custom,
+        OrbExecutionMode::Local => crate::application::execution_mode::ExecutionMode::Local,
+        OrbExecutionMode::Cloud => crate::application::execution_mode::ExecutionMode::Cloud,
+    }
+}
+
+pub(crate) fn sync_execution_mode(
+    app: &tauri::AppHandle,
+    mode: crate::application::execution_mode::ExecutionMode,
+) {
+    let orb_mode = orb_execution_mode(mode);
+    crate::desktop::native_orb::native_orb_set_execution_mode(orb_mode);
+    let settings = current_settings(app);
+    crate::desktop::native_orb_menu::native_orb_menu_update(orb_menu_view(
+        &settings, orb_mode, None,
+    ));
+}
+
+pub(crate) fn orb_menu_view_for_app(
+    app: &tauri::AppHandle,
+    settings: &FloatingOrbSettings,
+    error: Option<String>,
+) -> OrbMenuView {
+    let mode = crate::application::execution_mode::current_mode(&app.state::<RuntimeState>());
+    orb_menu_view(settings, orb_execution_mode(mode), error)
 }
 
 /// 原生设置面板的快照；取值范围只在这里给出。
-pub(crate) fn orb_menu_view(settings: &FloatingOrbSettings, error: Option<String>) -> OrbMenuView {
+pub(crate) fn orb_menu_view(
+    settings: &FloatingOrbSettings,
+    execution_mode: OrbExecutionMode,
+    error: Option<String>,
+) -> OrbMenuView {
     OrbMenuView {
         size_percent: normalized_orb_size_percent(settings.size_percent),
         size_range: (ORB_SIZE_PERCENT_MIN, ORB_SIZE_PERCENT_MAX),
         opacity: normalized_orb_opacity(settings.opacity),
         opacity_range: (ORB_OPACITY_MIN, ORB_OPACITY_MAX),
         auto_enter: settings.auto_enter,
+        execution_mode,
         error,
     }
 }
@@ -1602,7 +1651,7 @@ fn show_native_orb_menu(app: &tauri::AppHandle) -> Result<(), String> {
     .unwrap_or_default();
     crate::desktop::native_orb_menu::native_orb_menu_show(
         app,
-        orb_menu_view(&current_settings(app), None),
+        orb_menu_view_for_app(app, &current_settings(app), None),
         PxRect::new(x, y, size, size),
         work,
     );

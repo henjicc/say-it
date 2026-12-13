@@ -556,6 +556,17 @@ pub(crate) fn request_toggle(app: AppHandle) {
     });
 }
 
+/// 切入纯本地模式时立即停掉正在运行的云端实时字幕会话，避免旧连接继续上传音频。
+pub(crate) fn request_stop_if_running(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if is_running(&app.state::<RuntimeState>()) {
+            if let Err(error) = stop(app.clone()).await {
+                fail(&app, error);
+            }
+        }
+    });
+}
+
 #[tauri::command]
 pub(crate) async fn subtitle_toggle(app: AppHandle) -> Result<(), String> {
     toggle(app).await

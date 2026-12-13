@@ -37,6 +37,9 @@ pub(crate) struct AppSettings {
     pub(crate) diagnostics_prefs: Value,
     #[serde(default = "default_updater_prefs")]
     pub(crate) updater_prefs: Value,
+    /// 全局运行模式（自定义 / 纯本地 / 纯云端）及各模式独立记忆的模型槽位。
+    #[serde(default = "default_execution_mode_prefs")]
+    pub(crate) execution_mode_prefs: Value,
     #[serde(default)]
     pub(crate) onboarding_version: u32,
     #[serde(default = "empty_object")]
@@ -120,6 +123,9 @@ fn default_diagnostics_prefs() -> Value {
 fn default_updater_prefs() -> Value {
     crate::application::updater::default_updater_prefs_value()
 }
+fn default_execution_mode_prefs() -> Value {
+    crate::application::execution_mode::default_execution_mode_prefs_value()
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -138,6 +144,7 @@ impl Default for AppSettings {
             history_prefs: default_history_prefs(),
             diagnostics_prefs: default_diagnostics_prefs(),
             updater_prefs: default_updater_prefs(),
+            execution_mode_prefs: default_execution_mode_prefs(),
             onboarding_version: 0,
             setup_results: empty_object(),
             theme: default_theme(),

@@ -58,6 +58,7 @@ use application::contract::get_app_snapshot;
 use application::data_root::{
     get_data_root_status, migrate_data_root, request_data_reset, restart_app,
 };
+use application::execution_mode::set_execution_mode;
 use application::diagnostics::{
     clear_diagnostic_logs, export_diagnostic_bundle, get_diagnostic_status,
     open_diagnostic_directory, set_content_diagnostics,
@@ -456,6 +457,9 @@ fn main() {
                 .map(|settings| settings.theme.clone())
                 .unwrap_or_default();
             desktop::floating_orb::sync_floating_orb_theme(app.handle(), &initial_theme);
+            let initial_execution_mode =
+                application::execution_mode::current_mode(&app.state::<RuntimeState>());
+            desktop::floating_orb::sync_execution_mode(app.handle(), initial_execution_mode);
             #[cfg(target_os = "macos")]
             {
                 static THEME_SYNC_APP: std::sync::OnceLock<tauri::AppHandle> =
@@ -722,6 +726,7 @@ fn main() {
             restart_app,
             request_data_reset,
             update_app_settings,
+            set_execution_mode,
             update_custom_cue,
             get_session_status,
             list_providers,

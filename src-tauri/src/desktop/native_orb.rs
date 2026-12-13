@@ -12,13 +12,32 @@ use super::native_common::{post, post_if_started, run_action, started};
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::look::Look;
 use sayit_overlay_core::orb::{
-    Command, Orb, OrbAction, OrbClickAction, OrbContextAction, OrbMirrors, OrbPhase,
+    Command, Orb, OrbAction, OrbClickAction, OrbContextAction, OrbExecutionMode, OrbMirrors,
+    OrbPhase,
 };
 use sayit_overlay_core::spec::{OverlaySpec, Placement};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 /// 投递侧写入请求，窗口的移动、DPI 与拖拽结束由模型回写；任意线程同步读取。
 static MIRRORS: OrbMirrors = OrbMirrors::new();
+static EXECUTION_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn encode_mode(mode: OrbExecutionMode) -> u8 {
+    match mode {
+        OrbExecutionMode::Custom => 0,
+        OrbExecutionMode::Local => 1,
+        OrbExecutionMode::Cloud => 2,
+    }
+}
+
+fn decode_mode(value: u8) -> OrbExecutionMode {
+    match value {
+        1 => OrbExecutionMode::Local,
+        2 => OrbExecutionMode::Cloud,
+        _ => OrbExecutionMode::Custom,
+    }
+}
 
 pub(crate) struct OrbWindow;
 impl OverlaySpec for OrbWindow {
@@ -61,6 +80,14 @@ pub(crate) fn native_orb_configure(x: i32, y: i32, size: i32, opacity_percent: u
     MIRRORS.set_rect(x, y, size);
     post::<OrbWindow>(Command::SetRect { x, y, size });
     post::<OrbWindow>(Command::SetOpacity(f32::from(opacity_percent) / 100.0));
+    post::<OrbWindow>(Command::SetExecutionMode(decode_mode(
+        EXECUTION_MODE.load(Ordering::Acquire),
+    )));
+}
+
+pub(crate) fn native_orb_set_execution_mode(mode: OrbExecutionMode) {
+    EXECUTION_MODE.store(encode_mode(mode), Ordering::Release);
+    post_if_started::<OrbWindow>(Command::SetExecutionMode(mode));
 }
 
 pub(crate) fn native_orb_set_rect(x: i32, y: i32, size: i32) {

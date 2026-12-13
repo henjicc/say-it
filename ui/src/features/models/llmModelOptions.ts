@@ -1,3 +1,4 @@
+import type { ExecutionMode } from "@/lib/tauri";
 import type {
   LlmModelAvailability,
   LlmModelConfig,
@@ -130,4 +131,31 @@ export function llmModelPickerOptions(profiles: readonly ProviderProfile[], sele
       providerLabel: profile.displayName,
       price: llmPrice(adapterOf(profile.kind), model.name),
     })));
+}
+
+/** 按全局运行模式过滤并组装大模型选项：纯本地仅列本地润色模型，纯云端仅列云端大模型，自定义全量展示。 */
+export function llmPickerOptionsForMode({
+  mode,
+  onlineProfiles,
+  localOptions,
+  selected,
+  followOption = FOLLOW_DEFAULT_LLM_OPTION,
+  prefixOptions = [],
+}: {
+  mode: ExecutionMode;
+  onlineProfiles: readonly ProviderProfile[];
+  localOptions: readonly ModelPickerOption[];
+  selected?: string;
+  followOption?: ModelPickerOption | null;
+  prefixOptions?: readonly ModelPickerOption[];
+}): ModelPickerOption[] {
+  if (mode === "local") {
+    return [...localOptions];
+  }
+  const onlineOptions = llmModelPickerOptions(onlineProfiles, selected);
+  const head = [...prefixOptions, ...(followOption ? [followOption] : [])];
+  if (mode === "cloud") {
+    return [...head, ...onlineOptions];
+  }
+  return [...head, ...localOptions, ...onlineOptions];
 }

@@ -124,14 +124,26 @@ pub(crate) fn save_persisted_state_with_app_settings(
     state: &tauri::State<'_, RuntimeState>,
     app_settings_override: Option<&crate::application::settings::AppSettings>,
 ) -> Result<(), String> {
+    save_persisted_state_with_overrides(app, state, app_settings_override, None)
+}
+
+pub(crate) fn save_persisted_state_with_overrides(
+    app: &tauri::AppHandle,
+    state: &tauri::State<'_, RuntimeState>,
+    app_settings_override: Option<&crate::application::settings::AppSettings>,
+    providers_override: Option<&ProviderSettings>,
+) -> Result<(), String> {
     let _write_guard = PERSISTENCE_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let providers = state
-        .providers
-        .lock()
-        .map_err(|_| "Provider settings lock failed".to_string())?
-        .clone();
+    let providers = match providers_override {
+        Some(providers) => providers.clone(),
+        None => state
+            .providers
+            .lock()
+            .map_err(|_| "Provider settings lock failed".to_string())?
+            .clone(),
+    };
     let dictation = state
         .dictation
         .lock()

@@ -10,6 +10,7 @@ import { isMacOS } from "@/lib/platform";
 import { useUiStore } from "@/store/useUiStore";
 import { useAvailableUpdates, useUpdaterStore } from "@/store/useUpdaterStore";
 import { HistoryView } from "@/views/HistoryView";
+import { ExecutionModeQuickSwitch } from "./ExecutionModeQuickSwitch";
 import { SIMPLE_NAV } from "./navConfig";
 import { AppMark } from "./AppMark";
 
@@ -183,6 +184,7 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
               <span>有更新</span>
             </button>
           )}
+          <ExecutionModeQuickSwitch variant="titlebar" />
           <Tooltip content="听写历史">
             <IconButton label="听写历史" size="sm" onClick={() => setHistoryOpen(true)}>
               <History className="h-[15px] w-[15px]" strokeWidth={1.7} aria-hidden />

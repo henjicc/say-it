@@ -26,6 +26,7 @@ export const CMD = {
   runProviderPluginAction: "run_provider_plugin_action",
   importLegacySettings: "import_legacy_settings",
   updateAppSettings: "update_app_settings",
+  setExecutionMode: "set_execution_mode",
   updateCustomCue: "update_custom_cue",
   getSessionStatus: "get_session_status",
   getDictationSettings: "get_dictation_settings",
@@ -298,6 +299,23 @@ export interface FloatingOrbSettings {
   autoEnter: boolean;
 }
 
+export type ExecutionMode = "custom" | "local" | "cloud";
+
+export interface ExecutionModeWarnings {
+  missingLocalAsr: boolean;
+  missingLocalLlm: boolean;
+  missingCloudAsr: boolean;
+  missingCloudLlm: boolean;
+}
+
+export interface ExecutionModeSwitchResponse {
+  switchId?: number;
+  mode: ExecutionMode;
+  settings: AppSettings;
+  providers: unknown;
+  warnings: ExecutionModeWarnings;
+}
+
 export interface AppSettings {
   schemaVersion: number;
   legacyImported: boolean;
@@ -311,6 +329,7 @@ export interface AppSettings {
   historyPrefs: Record<string, unknown>;
   diagnosticsPrefs: Record<string, unknown>;
   updaterPrefs?: Record<string, unknown>;
+  executionModePrefs?: Record<string, unknown>;
   onboardingVersion: number;
   setupResults: Record<string, unknown>;
   theme: Record<string, unknown>;
@@ -355,6 +374,7 @@ export const EVT = {
   openMainView: "open-main-view",
   dictationPrefsChangedExternally: "dictation-prefs-changed-externally",
   subtitlePrefsChangedExternally: "subtitle-prefs-changed-externally",
+  executionModeChanged: "execution-mode-changed",
   themeChanged: "app-theme-changed",
   floatingOrbConfig: "floating-orb-config",
   updaterStateChanged: "updater-state-changed",

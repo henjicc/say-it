@@ -1,6 +1,8 @@
 import { createContext, useContext } from "react";
+import { isLocalProviderTarget } from "@/components/ui/ProviderIcon";
 import { optionsForScene, sdkPricing, useModelCatalogRevision, type AsrModelOption } from "@/features/asr/modelRegistry";
 import { TRANSLATION_MODEL_OPTIONS, TRANSLATION_PROVIDER_ID } from "@/features/translation/models";
+import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore, type ProviderCapability } from "@/store/useProviderStore";
 import { useUiStore } from "@/store/useUiStore";
 import type { ModelPickerOption } from "./ModelPicker";
@@ -22,12 +24,19 @@ export function useInUsagePage(): boolean {
   return useContext(UsageEditContext);
 }
 
-/** 场景下拉框里的识别模型：按供应商密钥与显示开关过滤，当前选中的始终保留。 */
+/** 场景下拉框里的识别模型：按运行模式、供应商密钥与显示开关过滤，当前选中的始终保留。 */
 export function useOfferedAsrOptions(options: readonly AsrModelOption[], selected: string): AsrModelOption[] {
   useModelCatalogRevision();
   const profiles = useProviderStore((state) => state.profiles);
-  return options.filter((option) => option.value === selected
-    || isModelOffered(profiles.find((profile) => profile.id === option.providerId), option.value, option.shownByDefault ?? true, "asr"));
+  const mode = useExecutionModeStore((state) => state.mode);
+  return options.filter((option) => {
+    const profile = profiles.find((item) => item.id === option.providerId);
+    const local = isLocalProviderTarget(profile ?? option.providerId);
+    if (mode === "local" && !local) return false;
+    if (mode === "cloud" && local) return false;
+    return option.value === selected
+      || isModelOffered(profile, option.value, option.shownByDefault ?? true, "asr");
+  });
 }
 
 /**
@@ -39,10 +48,12 @@ export function translationPrice(model: string) {
   return pricing?.billing === "tokens" ? tokenPrice(pricing) : undefined;
 }
 
-/** 专用翻译模型按供应商密钥与显示开关过滤，当前选中的始终保留。 */
+/** 专用翻译模型按运行模式、供应商密钥与显示开关过滤，当前选中的始终保留。 */
 export function useOfferedTranslationOptions(selected: string): Array<ModelPickerOption & { providerId: string }> {
   useModelCatalogRevision();
   const profiles = useProviderStore((state) => state.profiles);
+  const mode = useExecutionModeStore((state) => state.mode);
+  if (mode === "local") return [];
   const providerLabel = profiles.find((profile) => profile.id === TRANSLATION_PROVIDER_ID)?.displayName;
   return [
     ...TRANSLATION_MODEL_OPTIONS.map(({ value, label }) => ({
@@ -64,6 +75,24 @@ export function useUsageIssue(
   capability?: ProviderCapability,
 ): React.ReactNode {
   const profile = useProviderStore((state) => state.profiles.find((item) => item.id === providerId));
+  const mode = useExecutionModeStore((state) => state.mode);
+  if (mode === "local") {
+    const isLocal = Boolean(providerId && isLocalProviderTarget(profile ?? providerId));
+    if (!isLocal) {
+      return (
+        <span role="status" className="text-[var(--color-fg-subtle)]">
+          当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。
+          <button
+            type="button"
+            className="ml-1 text-[var(--color-accent-text)] hover:underline"
+            onClick={() => useUiStore.getState().openModels("local")}
+          >
+            前往安装
+          </button>
+        </span>
+      );
+    }
+  }
   if (providerId && providerId !== "default") {
     if (profile && !profile.enabled) {
       if (profile.capabilities.includes("polish")) {

@@ -20,6 +20,7 @@ const UPDATES: &str = "updates";
 const SUBTITLES: &str = "subtitles";
 const ORB: &str = "orb";
 const SMART: &str = "smart";
+const MODE_PREFIX: &str = "mode:";
 const MIC_PREFIX: &str = "mic:";
 const VIEW_PREFIX: &str = "view:";
 const QUIT: &str = "quit";
@@ -32,6 +33,7 @@ struct MenuState {
     subtitles_running: bool,
     orb_enabled: bool,
     smart_enabled: bool,
+    execution_mode: crate::application::execution_mode::ExecutionMode,
     mic: String,
     inputs: Vec<String>,
 }
@@ -64,12 +66,30 @@ fn read_state(app: &AppHandle, list_microphones: bool) -> MenuState {
         subtitles_running: crate::application::subtitles::is_running(&state),
         orb_enabled: state.floating_orb.lock().map(|orb| orb.enabled).unwrap_or(false),
         smart_enabled: smart_enabled(app),
+        execution_mode: crate::application::execution_mode::current_mode(&state),
         mic,
         inputs,
     }
 }
 
 fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
+    let mode_menu = SubmenuBuilder::new(app, "运行模式")
+        .item(
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}custom"), "自定义")
+                .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Custom)
+                .build(app)?,
+        )
+        .item(
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}local"), "纯本地")
+                .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Local)
+                .build(app)?,
+        )
+        .item(
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}cloud"), "纯云端")
+                .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Cloud)
+                .build(app)?,
+        )
+        .build()?;
     let mut mic = SubmenuBuilder::new(app, "麦克风").item(
         &CheckMenuItemBuilder::with_id(MIC_PREFIX, "系统默认").checked(state.mic.is_empty()).build(app)?,
     );
@@ -96,6 +116,7 @@ fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
         .build(app)?)
         .item(&CheckMenuItemBuilder::with_id(ORB, "悬浮球").checked(state.orb_enabled).build(app)?)
         .item(&CheckMenuItemBuilder::with_id(SMART, "智能处理").checked(state.smart_enabled).build(app)?)
+        .item(&mode_menu)
         .item(&mic.build()?)
         .separator();
     for (view, label) in VIEWS {
@@ -196,9 +217,20 @@ pub(crate) fn handle(app: &AppHandle, id: &str) {
             app.exit(0);
             Ok(())
         }
-        _ => match (id.strip_prefix(MIC_PREFIX), id.strip_prefix(VIEW_PREFIX)) {
-            (Some(name), _) => set_dictation_pref(app, "micDeviceId", Value::String(name.to_string())),
-            (_, Some(view)) => super::open_main_view(app, view),
+        _ => match (
+            id.strip_prefix(MODE_PREFIX),
+            id.strip_prefix(MIC_PREFIX),
+            id.strip_prefix(VIEW_PREFIX),
+        ) {
+            (Some(mode_str), _, _) => {
+                if let Some(mode) = crate::application::execution_mode::ExecutionMode::parse(mode_str) {
+                    crate::application::execution_mode::switch_execution_mode(app, mode).map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+            (_, Some(name), _) => set_dictation_pref(app, "micDeviceId", Value::String(name.to_string())),
+            (_, _, Some(view)) => super::open_main_view(app, view),
             _ => Ok(()),
         },
     };

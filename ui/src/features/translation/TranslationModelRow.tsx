@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
-import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
+import { llmModelValue, llmPickerOptionsForMode, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
 import { useOfferedTranslationOptions, useUsageIssue } from "@/features/models/usage";
+import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useTranslationStore, type TranslationPrefs } from "@/store/useTranslationStore";
 
@@ -29,17 +30,23 @@ export function TranslationModelRow({ label = "翻译模型", hint }: { label?: 
   const prefs = useTranslationStore((state) => state.prefs);
   const save = useTranslationStore((state) => state.save);
   const allProfiles = useProviderStore((state) => state.profiles);
+  const executionMode = useExecutionModeStore((state) => state.mode);
   const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
   const [error, setError] = useState("");
   const value = choiceValue(prefs);
   const dedicated = useOfferedTranslationOptions(prefs.engine === "dedicated" ? prefs.model : "");
   const localOptions = localPolishModelOptions(allProfiles);
-  const options: ModelPickerOption[] = [
-    ...dedicated.map((option) => ({ ...option, providerLabel: `专用翻译模型 · ${option.providerLabel ?? ""}`.replace(/ · $/, "") })),
-    FOLLOW_DEFAULT_LLM_OPTION,
-    ...localOptions,
-    ...llmModelPickerOptions(profiles, value),
-  ];
+  const dedicatedOptions = dedicated.map((option) => ({
+    ...option,
+    providerLabel: `专用翻译模型 · ${option.providerLabel ?? ""}`.replace(/ · $/, ""),
+  }));
+  const options: ModelPickerOption[] = llmPickerOptionsForMode({
+    mode: executionMode,
+    onlineProfiles: profiles,
+    localOptions,
+    selected: value,
+    prefixOptions: dedicatedOptions,
+  });
   const selected = options.find((option) => option.value === value);
   const fallbackLabel = prefs.engine === "llm"
     ? unavailableLlmLabel(prefs.llmProviderId, prefs.llmModel, allProfiles)

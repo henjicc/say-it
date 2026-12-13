@@ -16,9 +16,8 @@ import { TranslationModelRow } from "@/features/translation/TranslationModelRow"
 import { useTranslationStore } from "@/store/useTranslationStore";
 import { ModelPicker } from "@/features/models/ModelPicker";
 import {
-  FOLLOW_DEFAULT_LLM_OPTION,
-  llmModelPickerOptions,
   llmModelValue,
+  llmPickerOptionsForMode,
   localPolishModelOptions,
   unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
@@ -29,6 +28,7 @@ import {
   type OnlineScreenNoticeRequest,
 } from "@/features/models/OnlineScreenNoticeModal";
 import { useDictPrefs } from "@/store/useDictPrefs";
+import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useTranslationLanguageOptions } from "@/features/translation/languages";
 import { CMD, cmd } from "@/lib/tauri";
 import { saveAppSettings, useAppSettings } from "@/store/useAppSettingsStore";
@@ -350,12 +350,21 @@ export function AssistantModelRow({ action, label, prefs, save }: {
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const dictPrefs = useDictPrefs((state) => state.prefs);
   const patchDict = useDictPrefs((state) => state.patch);
+  const executionMode = useExecutionModeStore((state) => state.mode);
   const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
   const feature = prefs[action];
   const selectedLlm = feature.llmProviderId === "default" ? "default" : llmModelValue(feature.llmProviderId, feature.llmModel);
   const localOptions = action === "editSelection" ? localPolishModelOptions(allProfiles) : [];
-  const llmOptions = [FOLLOW_DEFAULT_LLM_OPTION, ...localOptions, ...llmModelPickerOptions(profiles, selectedLlm)];
-  const llmIssue = useUsageIssue(feature.llmProviderId === "default" ? undefined : feature.llmProviderId, true, "llm");
+  const llmOptions = llmPickerOptionsForMode({
+    mode: executionMode,
+    onlineProfiles: profiles,
+    localOptions,
+    selected: selectedLlm,
+  });
+  const rawIssue = useUsageIssue(feature.llmProviderId === "default" ? undefined : feature.llmProviderId, true, "llm");
+  const llmIssue = executionMode === "local" && action === "ask"
+    ? <span role="status" className="text-[var(--color-fg-subtle)]">纯本地模式下暂停使用（智能助手需要在线大模型）。</span>
+    : rawIssue;
   const controlId = `assistant-${action}-model`;
   const fallbackLabel = unavailableLlmLabel(feature.llmProviderId, feature.llmModel, allProfiles);
   const hint = action === "ask" ? "推荐 DeepSeek（自动开启联网、视觉看屏与语音播报）" : undefined;
@@ -397,7 +406,7 @@ export function AssistantModelRow({ action, label, prefs, save }: {
     <>
       <Row label={label} hint={hint} controlId={controlId} message={llmIssue}>
         <div className={ROW_CONTROL_W}>
-          <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} fallbackLabel={fallbackLabel} panelLabel="选择智能模型" onChange={handleModelChange} />
+          <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} fallbackLabel={fallbackLabel} panelLabel="选择智能模型" disabled={executionMode === "local" && action === "ask"} onChange={handleModelChange} />
         </div>
       </Row>
       <OnlineScreenNoticeModal

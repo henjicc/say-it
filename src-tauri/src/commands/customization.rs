@@ -240,6 +240,7 @@ pub(crate) async fn customization_sync_providers(
     app: tauri::AppHandle,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<CustomizationSyncResponse, String> {
+    crate::application::execution_mode::ensure_online_data_allowed(&state, "热词云端同步")?;
     let hotwords = crate::application::customization::prefs(&state).hotwords;
     let targets = sync_targets(&state)?;
     if targets.is_empty() {
@@ -285,6 +286,7 @@ pub(crate) async fn customization_pull_from_provider(
     provider_id: String,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<CustomizationPrefs, String> {
+    crate::application::execution_mode::ensure_online_data_allowed(&state, "云端热词拉取")?;
     let (provider_id, provider, _) = customization_context_for(&state, &provider_id)?;
     provider.ensure_ready()?;
 
@@ -343,6 +345,7 @@ pub(crate) async fn customization_clear_providers(
     app: tauri::AppHandle,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<CustomizationSyncResponse, String> {
+    crate::application::execution_mode::ensure_online_data_allowed(&state, "清除云端热词")?;
     let targets = sync_targets(&state)?;
     if targets.is_empty() {
         return Err("没有已启用且支持热词的供应商".to_string());

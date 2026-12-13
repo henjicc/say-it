@@ -25,6 +25,18 @@ const WAVE_SMOOTH_S: f32 = 0.070;
 
 /// 麦克风图标（SVG path，24x24 viewBox）。
 const MIC_SVG_PATH: &str = "M12 15c1.66 0 2.99-1.34 2.99-3L15 6c0-1.66-1.34-3-3-3S9 4.34 9 6v6c0 1.66 1.34 3 3 3m6.08-3c-.42 0-.77.3-.83.71c-.37 2.61-2.72 4.39-5.25 4.39s-4.88-1.77-5.25-4.39a.84.84 0 0 0-.83-.71c-.52 0-.92.46-.85.97c.46 2.97 2.96 5.3 5.93 5.75V21c0 .55.45 1 1 1s1-.45 1-1v-2.28c2.96-.43 5.47-2.78 5.93-5.75a.857.857 0 0 0-.85-.97";
+/// 纯本地模式盾牌微标（24×24 viewBox）。
+const LOCAL_BADGE_PATH: &str = "M12 3L5 6v6c0 4.5 3 7.8 7 9c4-1.2 7-4.5 7-9V6l-7-3z";
+/// 纯云端模式云朵微标（24×24 viewBox）。
+const CLOUD_BADGE_PATH: &str = "M17.5 19H7a4 4 0 0 1-.4-7.98A5.5 5.5 0 0 1 17.3 9.2A3.8 3.8 0 0 1 17.5 19z";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OrbExecutionMode {
+    #[default]
+    Custom,
+    Local,
+    Cloud,
+}
 
 // 随主窗口色调切换的悬浮球配色：亮色为纯白浮球配深灰/品牌蓝图标，暗色为深灰蓝球配浅色图标。
 const BG_ALPHA_LIGHT: f32 = 0.97;
@@ -187,6 +199,7 @@ pub enum Command {
         level: f32,
         peaks: Vec<f32>,
     },
+    SetExecutionMode(OrbExecutionMode),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -635,6 +648,7 @@ struct MoveAnim {
 pub struct Orb {
     mirrors: Option<&'static OrbMirrors>,
     phase: OrbPhase,
+    execution_mode: OrbExecutionMode,
     transient: bool,
     can_submit: bool,
     hovering: bool,
@@ -660,6 +674,7 @@ impl Orb {
         Self {
             mirrors: None,
             phase: OrbPhase::Idle,
+            execution_mode: OrbExecutionMode::Custom,
             transient: false,
             can_submit: false,
             hovering: false,
@@ -790,6 +805,14 @@ impl<T: TextEngine> OverlayModel<T> for Orb {
                 self.wave_level = level;
                 self.wave_peaks = peaks;
                 Vec::new()
+            }
+            Command::SetExecutionMode(mode) => {
+                if self.execution_mode != mode {
+                    self.execution_mode = mode;
+                    vec![WindowOp::Redraw]
+                } else {
+                    Vec::new()
+                }
             }
         }
     }
@@ -997,6 +1020,53 @@ impl Orb {
             OrbPhase::Error => self.draw_warning(canvas, area, style),
             _ => self.draw_mic(canvas, logical, style),
         }
+        // 非自定义运行模式下在球体右下角叠一枚中性同色系微标（不改变悬浮球主色），
+        // 仅在空闲/待命态展示，录音或处理中隐藏以免干扰波形与进度反馈。
+        if self.execution_mode != OrbExecutionMode::Custom
+            && matches!(self.phase, OrbPhase::Idle | OrbPhase::Armed)
+        {
+            self.draw_mode_badge(canvas, logical, style);
+        }
+    }
+    fn draw_mode_badge<C: Canvas>(&self, canvas: &mut C, logical: f32, style: OrbStyle) {
+        let center = logical / 2.0;
+        let badge_r = (logical * 0.145).clamp(4.5, 7.5);
+        let offset = center * 0.44;
+        let bx = center + offset;
+        let by = center + offset;
+        let (bg, _) = orb_bg(&self.look);
+        canvas.fill_circle(Point::new(bx, by), badge_r, self.color8(bg, 0.98));
+        canvas.stroke_circle(
+            Point::new(bx, by),
+            badge_r - 0.4,
+            self.color8(style.border, (style.border_alpha * 1.35).min(0.65)),
+            Stroke::plain(0.85),
+        );
+        let glyph_size = badge_r * 1.25;
+        let scale = glyph_size / 24.0;
+        let icon = match self.execution_mode {
+            OrbExecutionMode::Local => SvgIcon {
+                key: "orb-mode-local",
+                d: LOCAL_BADGE_PATH,
+            },
+            OrbExecutionMode::Cloud => SvgIcon {
+                key: "orb-mode-cloud",
+                d: CLOUD_BADGE_PATH,
+            },
+            OrbExecutionMode::Custom => return,
+        };
+        canvas.save();
+        canvas.concat_transform(Transform {
+            scale,
+            dx: bx - glyph_size / 2.0,
+            dy: by - glyph_size / 2.0,
+        });
+        canvas.stroke_icon(
+            &icon,
+            self.color8(orb_fg(&self.look), 0.86),
+            Stroke::round(2.1),
+        );
+        canvas.restore();
     }
     fn draw_mic<C: Canvas>(&self, canvas: &mut C, logical: f32, style: OrbStyle) {
         let area = logical * MIC_RATIO;

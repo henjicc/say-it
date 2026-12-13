@@ -8,11 +8,12 @@ import { Modal } from "@/components/ui/Modal";
 import { ocrOptionsForScene, useModelCatalogRevision, type OcrModelOption } from "@/features/asr/modelRegistry";
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
 import { LOCAL_POLISH_TEMPLATES } from "@/features/onboarding/setup";
-import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, llmModelValue, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
+import { llmModelValue, llmPickerOptionsForMode, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
 import { OnlineScreenNoticeModal, resolveOnlineLlm, type OnlineScreenNoticeRequest } from "@/features/models/OnlineScreenNoticeModal";
 import { isManagedProvider, providerReady } from "@/features/models/providerModels";
 import { useUsageIssue } from "@/features/models/usage";
 import { useDictPrefs } from "@/store/useDictPrefs";
+import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useUiStore } from "@/store/useUiStore";
 import { AutoIntentConfigModal } from "@/views/smart-text/AutoIntentConfigModal";
@@ -23,10 +24,16 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
   const patch = useDictPrefs((state) => state.patch);
   const allProfiles = useProviderStore((state) => state.profiles);
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
+  const executionMode = useExecutionModeStore((state) => state.mode);
   const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
   const localOptions = localPolishModelOptions(allProfiles);
   const selected = prefs.smartLlmProviderId === "default" ? "default" : llmModelValue(prefs.smartLlmProviderId, prefs.smartLlmModel);
-  const options: ModelPickerOption[] = [FOLLOW_DEFAULT_LLM_OPTION, ...localOptions, ...llmModelPickerOptions(profiles, selected)];
+  const options: ModelPickerOption[] = llmPickerOptionsForMode({
+    mode: executionMode,
+    onlineProfiles: profiles,
+    localOptions,
+    selected,
+  });
   const local = localOptions.some((option) => option.value === selected);
   const usageIssue = useUsageIssue(prefs.smartLlmProviderId === "default" ? undefined : prefs.smartLlmProviderId, true, "llm");
   const issue = local && !LOCAL_POLISH_TEMPLATES.includes(prefs.smartTemplateId)
@@ -119,6 +126,7 @@ export function AutoIntentRow({
   const [configOpen, setConfigOpen] = useState(false);
   const profiles = useProviderStore((state) => state.profiles);
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
+  const executionMode = useExecutionModeStore((state) => state.mode);
   const effectiveProviderId = prefs.smartLlmProviderId === "default"
     ? defaultLlmId
     : prefs.smartLlmProviderId;
@@ -130,7 +138,8 @@ export function AutoIntentRow({
     prefs.smartLlmModel.trim() || String(selectedProfile?.config?.model ?? "").trim(),
   );
   const isOnlineLlm = Boolean(
-    selectedProfile?.enabled
+    executionMode !== "local"
+    && selectedProfile?.enabled
     && selectedProfile.capabilities.includes("llm")
     && hasOnlineModel
     && (!isManagedProvider(selectedProfile) || providerReady(selectedProfile, "llm")),
@@ -195,9 +204,12 @@ export function OcrModelRow({ label = "OCR 模型" }: { label?: string } = {}) {
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const profiles = useProviderStore((state) => state.profiles);
+  const executionMode = useExecutionModeStore((state) => state.mode);
   const [message, setMessage] = useState("");
   const [pending, setPending] = useState<OcrModelOption>();
-  const models = ocrOptionsForScene("activeAppContext");
+  const models = ocrOptionsForScene("activeAppContext").filter(
+    (option) => executionMode !== "local" || !option.remote,
+  );
   const selected = models.find((option) => option.value === prefs.activeAppContextOcrModel);
 
   const select = async (model: OcrModelOption) => {

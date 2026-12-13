@@ -15,6 +15,7 @@ pub(crate) mod dev_trace;
 pub(crate) mod diagnostics;
 pub(crate) mod dictation;
 pub(crate) mod events;
+pub(crate) mod execution_mode;
 pub(crate) mod final_draft;
 pub(crate) mod history;
 pub(crate) mod idle_reclaim;

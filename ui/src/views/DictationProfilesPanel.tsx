@@ -27,8 +27,8 @@ import { DICTATION_FILE_ASR_MODEL_OPTIONS, REALTIME_ASR_MODEL_OPTIONS } from "@/
 import { useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
 import {
-  llmModelPickerOptions,
   llmModelValue,
+  llmPickerOptionsForMode,
   localPolishModelOptions,
   unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
@@ -47,6 +47,7 @@ import {
   useDictPrefs,
 } from "@/store/useDictPrefs";
 import { useDictationStore } from "@/store/useDictationStore";
+import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore } from "@/store/useProviderStore";
 
 type TriOverride = "inherit" | "on" | "off";
@@ -226,6 +227,7 @@ export function DictationProfilesPanel() {
   const profiles = useDictationStore((state) => state.profiles);
   const allProviderProfiles = useProviderStore((state) => state.profiles);
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
+  const executionMode = useExecutionModeStore((state) => state.mode);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [openSections, setOpenSections] = useState<Record<string, Record<SectionKey, boolean>>>({});
@@ -595,8 +597,13 @@ export function DictationProfilesPanel() {
                 : "";
               const llmOptions: ModelPickerOption[] = [
                 FOLLOW_GLOBAL_LLM_OPTION,
-                ...localPolishOptions,
-                ...llmModelPickerOptions(llmProviders, llmSelected || undefined),
+                ...llmPickerOptionsForMode({
+                  mode: executionMode,
+                  onlineProfiles: llmProviders,
+                  localOptions: localPolishOptions,
+                  selected: llmSelected || undefined,
+                  followOption: null,
+                }),
               ];
               const llmFallbackLabel = profile.smartLlmProviderId
                 ? unavailableLlmLabel(profile.smartLlmProviderId, profile.smartLlmModel ?? "", allProviderProfiles)

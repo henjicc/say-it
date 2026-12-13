@@ -37,6 +37,7 @@ fn view() -> OrbMenuView {
         opacity: 90,
         opacity_range: (40, 100),
         auto_enter: false,
+        execution_mode: sayit_overlay_core::orb::OrbExecutionMode::Custom,
         error: None,
     }
 }

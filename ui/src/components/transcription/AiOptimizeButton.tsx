@@ -5,9 +5,8 @@ import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
 import {
-  FOLLOW_DEFAULT_LLM_OPTION,
-  llmModelPickerOptions,
   llmModelValue,
+  llmPickerOptionsForMode,
   localPolishModelOptions,
   unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
@@ -22,6 +21,7 @@ import {
 import { hasWordTimestamps } from "@/features/transcription/subtitles";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
+import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useTranscriptionStore } from "@/store/useTranscriptionStore";
 
@@ -29,6 +29,7 @@ function useOnlineLlmOptions() {
   const allProfiles = useProviderStore((state) => state.profiles);
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const aiOptimize = useTranscriptionStore((state) => state.aiOptimize);
+  const executionMode = useExecutionModeStore((state) => state.mode);
 
   const onlineProfiles = useMemo(
     () => allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm")),
@@ -42,8 +43,13 @@ function useOnlineLlmOptions() {
     ? "default"
     : llmModelValue(aiOptimize.providerId, aiOptimize.model);
   const options: ModelPickerOption[] = useMemo(
-    () => [FOLLOW_DEFAULT_LLM_OPTION, ...localOptions, ...llmModelPickerOptions(onlineProfiles, selectedValue)],
-    [localOptions, onlineProfiles, selectedValue],
+    () => llmPickerOptionsForMode({
+      mode: executionMode,
+      onlineProfiles,
+      localOptions,
+      selected: selectedValue,
+    }),
+    [executionMode, localOptions, onlineProfiles, selectedValue],
   );
   const llmState = useMemo(
     () => resolveSubtitleOptimizeLlmState(allProfiles, defaultLlmId, aiOptimize),

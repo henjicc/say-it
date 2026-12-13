@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { CMD, cmd } from "@/lib/tauri";
 import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
+import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 
 /** 上下文模板中引用全局热词的变量，与后端 `application::customization` 保持一致。 */
 export const HOTWORDS_PLACEHOLDER = "{{hotwords}}";
@@ -146,6 +147,11 @@ function cancelAutoSync() {
 async function runAutoSync() {
   const state = useCustomizationStore.getState();
   const fingerprint = hotwordsFingerprint(state.prefs);
+  if (useExecutionModeStore.getState().mode === "local") {
+    syncedFingerprint = fingerprint;
+    useCustomizationStore.setState({ syncState: "idle", syncMessage: "", syncResults: [] });
+    return;
+  }
   const clearing = fingerprint === "[]";
   const targets = useProviderStore.getState().profiles.filter(supportsHotwordSync);
   if (targets.length === 0) {
@@ -183,6 +189,12 @@ async function runAutoSync() {
 function scheduleAutoSync() {
   const fingerprint = hotwordsFingerprint(useCustomizationStore.getState().prefs);
   if (fingerprint === syncedFingerprint) return;
+  if (useExecutionModeStore.getState().mode === "local") {
+    cancelAutoSync();
+    syncedFingerprint = fingerprint;
+    useCustomizationStore.setState({ syncState: "idle", syncMessage: "", syncResults: [] });
+    return;
+  }
   cancelAutoSync();
   useCustomizationStore.setState({ syncState: "pending", syncMessage: "待同步" });
   autoSyncTimer = window.setTimeout(() => {

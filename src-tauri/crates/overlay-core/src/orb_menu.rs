@@ -7,6 +7,7 @@ use crate::anim::Transition;
 use crate::canvas::{Canvas, FontFamily, ParagraphAlign, SvgIcon, TextAlign, TextEngine, TextStyle};
 use crate::geom::{Color, Point, PxRect, Rect, Shape, Stroke, Transform};
 use crate::look::{Look, Profile, Tone};
+use crate::orb::OrbExecutionMode;
 use crate::ui::{paint, HitKind, HitMap, UiInput, UiPointer};
 use crate::window::*;
 use std::time::Instant;
@@ -18,6 +19,8 @@ const HEADER: f32 = 26.0;
 const GAP: f32 = 12.0;
 const LABEL_H: f32 = 18.0;
 const LABEL_GAP: f32 = 6.0;
+const SEGMENT_H: f32 = 28.0;
+const SEGMENT_PAD: f32 = 2.0;
 const SLIDER_H: f32 = 20.0;
 const TRACK_H: f32 = 4.0;
 const THUMB: f32 = 14.0;
@@ -41,9 +44,15 @@ const ID_AUTO_ENTER: u16 = 4;
 const ID_OPEN_MAIN: u16 = 5;
 const ID_RESET: u16 = 6;
 const ID_DISABLE: u16 = 7;
+const ID_MODE_CUSTOM: u16 = 8;
+const ID_MODE_LOCAL: u16 = 9;
+const ID_MODE_CLOUD: u16 = 10;
 /// Tab 键的焦点顺序。
-const FOCUS_ORDER: [u16; 7] = [
+const FOCUS_ORDER: [u16; 10] = [
     ID_CLOSE,
+    ID_MODE_CUSTOM,
+    ID_MODE_LOCAL,
+    ID_MODE_CLOUD,
     ID_SIZE,
     ID_OPACITY,
     ID_AUTO_ENTER,
@@ -79,6 +88,7 @@ pub struct OrbMenuView {
     pub opacity: u8,
     pub opacity_range: (u8, u8),
     pub auto_enter: bool,
+    pub execution_mode: OrbExecutionMode,
     /// 最近一次操作失败的原因。
     pub error: Option<String>,
 }
@@ -101,6 +111,7 @@ pub enum OrbMenuAction {
     SetSize(u16),
     SetOpacity(u8),
     SetAutoEnter(bool),
+    SetExecutionMode(OrbExecutionMode),
     /// 大小与不透明度恢复默认值。
     ResetDisplay,
     OpenMainWindow,
@@ -137,6 +148,9 @@ enum Slider {
 /// 各部分的位置（DIP，相对面板左上角）。
 struct Rows {
     close: Rect,
+    mode_label: Rect,
+    mode_track: Rect,
+    mode_segments: [Rect; 3],
     size_label: Rect,
     size: Rect,
     opacity_label: Rect,
@@ -151,6 +165,20 @@ fn rows() -> Rows {
     let inner = Rect::new(PAD, PAD, WIDTH - PAD, 0.0);
     let close = Rect::new(WIDTH - 10.0 - HEADER, PAD, WIDTH - 10.0, PAD + HEADER);
     let mut y = PAD + HEADER + GAP;
+    let mode_label = Rect::new(inner.left, y, inner.right, y + LABEL_H);
+    let seg_top = y + LABEL_H + LABEL_GAP;
+    let mode_track = Rect::new(inner.left, seg_top, inner.right, seg_top + SEGMENT_H);
+    let seg_inner_w = (mode_track.width() - SEGMENT_PAD * 2.0) / 3.0;
+    let mode_segments = [0, 1, 2].map(|index| {
+        let left = mode_track.left + SEGMENT_PAD + seg_inner_w * index as f32;
+        Rect::new(
+            left,
+            mode_track.top + SEGMENT_PAD,
+            left + seg_inner_w,
+            mode_track.bottom - SEGMENT_PAD,
+        )
+    });
+    y = mode_track.bottom + GAP;
     let field = |y: &mut f32| {
         let label = Rect::new(inner.left, *y, inner.right, *y + LABEL_H);
         let top = *y + LABEL_H + LABEL_GAP;
@@ -172,6 +200,9 @@ fn rows() -> Rows {
     let error = Rect::new(inner.left, y - ACTION_GAP + ERROR_GAP, inner.right, 0.0);
     Rows {
         close,
+        mode_label,
+        mode_track,
+        mode_segments,
         size_label,
         size,
         opacity_label,
@@ -292,6 +323,7 @@ impl OrbMenu {
                 opacity: 0,
                 opacity_range: (0, 1),
                 auto_enter: false,
+                execution_mode: OrbExecutionMode::Custom,
                 error: None,
             },
             orb: PxRect::default(),
@@ -428,6 +460,19 @@ impl OrbMenu {
     fn click(&mut self, id: u16, ops: &mut Ops<OrbMenuAction>) {
         let action = match id {
             ID_CLOSE => OrbMenuAction::Close,
+            ID_MODE_CUSTOM | ID_MODE_LOCAL | ID_MODE_CLOUD => {
+                let mode = match id {
+                    ID_MODE_LOCAL => OrbExecutionMode::Local,
+                    ID_MODE_CLOUD => OrbExecutionMode::Cloud,
+                    _ => OrbExecutionMode::Custom,
+                };
+                if self.view.execution_mode == mode {
+                    return;
+                }
+                self.view.execution_mode = mode;
+                ops.push(WindowOp::Redraw);
+                OrbMenuAction::SetExecutionMode(mode)
+            }
             ID_AUTO_ENTER => {
                 self.view.auto_enter = !self.view.auto_enter;
                 ops.push(WindowOp::Redraw);
@@ -445,6 +490,9 @@ impl OrbMenu {
         let rows = rows();
         match id {
             ID_CLOSE => rows.close,
+            ID_MODE_CUSTOM => rows.mode_segments[0],
+            ID_MODE_LOCAL => rows.mode_segments[1],
+            ID_MODE_CLOUD => rows.mode_segments[2],
             ID_SIZE => rows.size,
             ID_OPACITY => rows.opacity,
             ID_AUTO_ENTER => rows.toggle,
@@ -484,6 +532,41 @@ impl OrbMenu {
         };
         let width = engine.metrics(&layout).width;
         canvas.draw_text(&layout, Point::new(rect.right - width, rect.top), color, None);
+    }
+    fn draw_mode_selector<C: Canvas>(&self, canvas: &mut C, rows: &Rows) {
+        let palette = self.palette();
+        paint::label(
+            canvas,
+            "运行模式",
+            &text_style(12.0, 400, false),
+            rows.mode_label,
+            self.color(palette.muted, 1.0),
+        );
+        canvas.fill_rounded_rect(rows.mode_track, 7.0, self.color(palette.track, 1.0));
+        let items = [
+            (ID_MODE_CUSTOM, OrbExecutionMode::Custom, "自定义"),
+            (ID_MODE_LOCAL, OrbExecutionMode::Local, "纯本地"),
+            (ID_MODE_CLOUD, OrbExecutionMode::Cloud, "纯云端"),
+        ];
+        for ((id, mode, label), rect) in items.into_iter().zip(rows.mode_segments) {
+            let active = self.view.execution_mode == mode;
+            if active {
+                canvas.fill_rounded_rect(rect, 5.0, self.color(palette.accent, 1.0));
+            } else if self.hover == Some(id) {
+                let alpha = if self.look.theme.tone == Tone::Light { 0.06 } else { 0.10 };
+                canvas.fill_rounded_rect(rect, 5.0, self.color(palette.backdrop, alpha));
+            }
+            let mut style = text_style(12.0, if active { 600 } else { 400 }, false);
+            style.align = TextAlign::Center;
+            let color = if active {
+                palette.white
+            } else if self.hover == Some(id) {
+                palette.fg
+            } else {
+                palette.muted
+            };
+            paint::label(canvas, label, &style, rect, self.color(color, 1.0));
+        }
     }
     fn draw_slider<C: Canvas>(&self, canvas: &mut C, slider: Slider, label: Rect, name: &str, value: &str) {
         let palette = self.palette();
@@ -771,6 +854,7 @@ impl<T: TextEngine> OverlayModel<T> for OrbMenu {
             Point::new((c.left + c.right) / 2.0, (c.top + c.bottom) / 2.0),
             self.color(close_color, 1.0),
         );
+        self.draw_mode_selector(canvas, &rows);
         let size = format!("{:.1}%", f32::from(self.view.size_percent) / 10.0);
         self.draw_slider(canvas, Slider::Size, rows.size_label, "大小", &size);
         let opacity = format!("{}%", self.view.opacity);
@@ -809,6 +893,12 @@ impl<T: TextEngine> OverlayModel<T> for OrbMenu {
         }
         let rows = rows();
         map.push(ID_CLOSE, rows.close, HitKind::Button);
+        for (id, rect) in [ID_MODE_CUSTOM, ID_MODE_LOCAL, ID_MODE_CLOUD]
+            .into_iter()
+            .zip(rows.mode_segments)
+        {
+            map.push(id, rect, HitKind::Button);
+        }
         map.push(ID_SIZE, rows.size, HitKind::Slider);
         map.push(ID_OPACITY, rows.opacity, HitKind::Slider);
         map.push(ID_AUTO_ENTER, rows.toggle, HitKind::Button);
@@ -851,6 +941,7 @@ mod tests {
             opacity: 90,
             opacity_range: (40, 100),
             auto_enter: false,
+            execution_mode: OrbExecutionMode::Custom,
             error: None,
         }
     }
@@ -944,6 +1035,17 @@ mod tests {
     fn keyboard_moves_focus_adjusts_sliders_and_activates_buttons() {
         let (mut model, _) = shown(PxRect::new(100, 400, 56, 56));
         key(&mut model, Key::Tab, false);
+        assert_eq!(model.focus, Some(ID_CLOSE));
+        key(&mut model, Key::Tab, false);
+        assert_eq!(model.focus, Some(ID_MODE_CUSTOM));
+        key(&mut model, Key::Tab, false);
+        assert_eq!(model.focus, Some(ID_MODE_LOCAL));
+        assert_eq!(
+            key(&mut model, Key::Enter, false),
+            vec![OrbMenuAction::SetExecutionMode(OrbExecutionMode::Local)]
+        );
+        key(&mut model, Key::Tab, false);
+        assert_eq!(model.focus, Some(ID_MODE_CLOUD));
         assert_eq!(key(&mut model, Key::Tab, false), Vec::new());
         assert_eq!(model.focus, Some(ID_SIZE));
         assert_eq!(key(&mut model, Key::Right, false), vec![OrbMenuAction::SetSize(46)]);
