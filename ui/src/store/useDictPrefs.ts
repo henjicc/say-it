@@ -599,6 +599,8 @@ export interface DictPrefs extends DspParams {
   dictationSilenceThreshold: number;
   /** 本地模型包的识别结果用标点模型补标点；未装标点模型包时不生效。 */
   localPunctuationEnabled: boolean;
+  /** 本地识别模型自动执行中文数字转阿拉伯数字（ITN），默认开启。 */
+  localItnEnabled: boolean;
   /** 听写快捷键让本地整理模型自动识别改写、翻译、查词和提问；关闭时只做听写。 */
   smartAutoIntent: boolean;
   /** 自动识别意图排除触发的能力，默认排除智能助手（ask）。 */
@@ -647,6 +649,7 @@ function defaults(): DictPrefs {
     dictationSilenceDisconnectMs: 5000,
     dictationSilenceThreshold: 0.0001,
     localPunctuationEnabled: true,
+    localItnEnabled: true,
     smartAutoIntent: false,
     smartAutoIntentDisabled: [...DEFAULT_AUTO_INTENT_DISABLED],
     smartAutoIntentBlockedApps: [],

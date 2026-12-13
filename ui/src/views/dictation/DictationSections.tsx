@@ -141,6 +141,29 @@ export function LocalPunctuationRow() {
   );
 }
 
+/** 只有本地模型显示数字规范化（ITN）开关。 */
+export function LocalItnRow() {
+  useModelCatalogRevision();
+  const asrModel = useDictPrefs((s) => s.prefs.asrModel);
+  const enabled = useDictPrefs((s) => s.prefs.localItnEnabled);
+  const patch = useDictPrefs((s) => s.patch);
+  if (!modelInfo(asrModel)?.protocol.startsWith("local-")) return null;
+  return (
+    <Row
+      label="数字规范化（ITN）"
+      hint="自动将中文口语数字转为阿拉伯数字（如“零点三到零点五”→“0.3到0.5”）。"
+      controlId="dictation-local-itn"
+    >
+      <Switch
+        id="dictation-local-itn"
+        checked={enabled}
+        onChange={(checked) => patch({ localItnEnabled: checked })}
+        label="数字规范化（ITN）"
+      />
+    </Row>
+  );
+}
+
 export function InjectMethodRow() {
   const injectMethod = useDictationStore((s) => s.injectMethod);
   return (
@@ -179,6 +202,7 @@ export function BasicsSection() {
         <MicRow />
         <AsrModelRow />
         <LocalPunctuationRow />
+        <LocalItnRow />
         <Row label="热词与上下文">
           <button type="button" onClick={openLexicon} className="rounded-[var(--radius-sm)] px-2 py-1 text-[13px] text-[var(--color-accent-text)] hover:bg-[var(--color-surface-hover)]">
             {hotwordCount ? `${hotwordCount} 个热词` : "去词库添加"}

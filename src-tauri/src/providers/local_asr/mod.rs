@@ -19,12 +19,14 @@ const SAMPLE_RATE: i32 = 16_000;
 
 pub mod cache;
 mod file;
+pub(crate) mod itn;
 pub(crate) mod opening;
 mod punctuation;
 pub(crate) mod screen_vocab;
 mod transcribe;
 mod words;
 pub(crate) use file::recognize_audio_file;
+pub(crate) use itn::apply_chinese_itn;
 pub use punctuation::add_punctuation;
 
 #[derive(Default)]

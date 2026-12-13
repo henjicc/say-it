@@ -351,6 +351,8 @@ struct DictationPrefs {
     dictation_silence_threshold: f32,
     /// 本地模型包识别结果是否用标点模型补标点；未装标点模型包时不生效。
     local_punctuation_enabled: bool,
+    /// 本地模型识别结果是否执行中文数字转阿拉伯数字（ITN），默认开启。
+    local_itn_enabled: bool,
     /// 听写快捷键是否让本地整理模型自动识别改写、翻译、查词和提问。关闭时只做听写，
     /// 这些操作走助手各自的快捷键。
     smart_auto_intent: bool,
@@ -394,6 +396,7 @@ impl Default for DictationPrefs {
             dictation_silence_disconnect_ms: 5_000,
             dictation_silence_threshold: 0.0001,
             local_punctuation_enabled: true,
+            local_itn_enabled: true,
             smart_auto_intent: false,
             smart_auto_intent_disabled: default_smart_auto_intent_disabled(),
             smart_auto_intent_blocked_apps: vec![],
@@ -3048,6 +3051,13 @@ async fn finalize(app: AppHandle, epoch: u64) {
     crate::application::dev_trace::mark("trace.historySaved", serde_json::json!({}));
     // 历史里保留识别原文，标点只加在交给后续处理和输出的文本上；
     // 是否做智能处理已在上面按原文字数判断。这次真会做智能处理时由大模型整理标点，不再先补。
+    let text = if prefs.local_itn_enabled
+        && crate::commands::asr::is_local_asr_model(&state, &prefs.asr_model)
+    {
+        crate::providers::local_asr::apply_chinese_itn(&text)
+    } else {
+        text
+    };
     let asr_text = text.clone();
     let text = if assistant_request.is_none() && should_process_smart_text {
         text

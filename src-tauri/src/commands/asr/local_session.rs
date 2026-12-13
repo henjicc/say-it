@@ -16,6 +16,12 @@ pub(super) async fn start_local_asr_stream(
     params: Option<DspParams>,
 ) -> Result<super::PreparedAsrStream, String> {
     let customization = crate::application::customization::resolve_for_model(state, &model);
+    let itn_enabled = state
+        .app_settings
+        .lock()
+        .ok()
+        .and_then(|settings| settings.dictation_prefs.get("localItnEnabled").and_then(|v| v.as_bool()))
+        .unwrap_or(true);
     let session_id = Uuid::new_v4().to_string();
     let (handle, rx) = AsrStreamHandle::channel();
     let dynamic_vocab = handle.dynamic_vocabulary();
@@ -46,6 +52,7 @@ pub(super) async fn start_local_asr_stream(
                     customization,
                     dynamic_vocab,
                     preview_stop,
+                    itn_enabled,
                     opening,
                 );
             });
@@ -70,6 +77,7 @@ fn run_local_session(
     customization: crate::providers::RequestCustomization,
     dynamic_vocab: Arc<Mutex<Vec<String>>>,
     preview_stop: Arc<crate::cancellation::CancellationFlag>,
+    itn_enabled: bool,
     opening: crate::providers::local_asr::opening::Opening,
 ) {
     if rx.is_cancelled() {
@@ -159,7 +167,7 @@ fn run_local_session(
                     break;
                 }
                 match result {
-                    Ok(output) => emit_output(&app, &session_id, output),
+                    Ok(output) => emit_output(&app, &session_id, output, itn_enabled),
                     Err(error) => {
                         emit_asr_stream_event(
                             &app,
@@ -185,7 +193,7 @@ fn run_local_session(
                         break;
                     }
                     match result {
-                        Ok(output) => emit_output(&app, &session_id, output),
+                        Ok(output) => emit_output(&app, &session_id, output, itn_enabled),
                         Err(error) => {
                             emit_asr_stream_event(&app, &session_id, "error", json!({ "message": error }));
                             break;
@@ -205,7 +213,7 @@ fn run_local_session(
                 }
                 match result {
                     Ok(output) => {
-                        emit_output(&app, &session_id, output);
+                        emit_output(&app, &session_id, output, itn_enabled);
                         emit_asr_stream_event(&app, &session_id, "finish", json!({}));
                     }
                     Err(error) => emit_asr_stream_event(
@@ -237,13 +245,20 @@ fn run_local_session(
     );
 }
 
-fn emit_output(app: &tauri::AppHandle, session_id: &str, output: LocalAsrOutput) {
+fn emit_output(app: &tauri::AppHandle, session_id: &str, output: LocalAsrOutput, itn_enabled: bool) {
+    let normalize = |text: String| -> String {
+        if itn_enabled {
+            crate::providers::local_asr::apply_chinese_itn(&text)
+        } else {
+            text
+        }
+    };
     for text in output.finals {
         emit_asr_stream_event(
             app,
             session_id,
             "result",
-            json!({ "text": text, "final": true }),
+            json!({ "text": normalize(text), "final": true }),
         );
     }
     // 中间结果属于最后一个 final 之后正在说的那句，必须排在后面。
@@ -252,7 +267,7 @@ fn emit_output(app: &tauri::AppHandle, session_id: &str, output: LocalAsrOutput)
             app,
             session_id,
             "result",
-            json!({ "text": text, "final": false }),
+            json!({ "text": normalize(text), "final": false }),
         );
     }
 }
