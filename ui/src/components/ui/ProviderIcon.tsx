@@ -8,7 +8,7 @@ import {
   type BrandIconVariant,
 } from "@henjicc/ai-sdk/icons";
 import { Cloud } from "lucide-react";
-import { LocalModelIcon } from "@/components/ui/icons";
+import { LocalModelIcon, TeleAiIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
 import { resolveThemeTone, useThemeStore } from "@/store/useThemeStore";
 
@@ -49,12 +49,11 @@ export function isLocalProviderTarget(target?: ProviderIconTarget | null): boole
   return isLocalProviderTarget(target.providerId) || isLocalProviderTarget(target.id);
 }
 
-/**
- * 将「说吧！」内部供应商标识（`ProviderProfile`、引导配置项、adapter 或 providerId）
- * 解析为 `@henjicc/ai-sdk/icons` 中的规范品牌图标资产；未收录时返回 `null`。
- */
-export function resolveProviderBrandIcon(target?: ProviderIconTarget | null): BrandIconAsset<string> | null {
-  if (!target || isLocalProviderTarget(target)) return null;
+function collectProviderIconCandidates(target?: ProviderIconTarget | null): {
+  candidates: string[];
+  endpointProfile?: string;
+} {
+  if (!target || isLocalProviderTarget(target)) return { candidates: [] };
 
   const candidates: string[] = [];
   let endpointProfile: string | undefined;
@@ -93,6 +92,35 @@ export function resolveProviderBrandIcon(target?: ProviderIconTarget | null): Br
     collectFromRaw(target.providerId);
     collectFromRaw(target.id);
   }
+
+  return { candidates, endpointProfile };
+}
+
+type AppBrandIconId = "teleai";
+
+/** 识别由应用内置补充的品牌矢量图标（例如官方插件供应商，尚未进入 SDK 图标库）。 */
+function resolveAppBrandIcon(target?: ProviderIconTarget | null): AppBrandIconId | null {
+  const { candidates } = collectProviderIconCandidates(target);
+  for (const candidate of candidates) {
+    if (
+      candidate === "teleai"
+      || candidate.startsWith("teleai-")
+      || candidate === "xingchen"
+      || candidate.startsWith("xingchen-")
+    ) {
+      return "teleai";
+    }
+  }
+  return null;
+}
+
+/**
+ * 将「说吧！」内部供应商标识（`ProviderProfile`、引导配置项、adapter 或 providerId）
+ * 解析为 `@henjicc/ai-sdk/icons` 中的规范品牌图标资产；未收录时返回 `null`。
+ */
+export function resolveProviderBrandIcon(target?: ProviderIconTarget | null): BrandIconAsset<string> | null {
+  const { candidates, endpointProfile } = collectProviderIconCandidates(target);
+  if (candidates.length === 0) return null;
 
   for (const candidate of candidates) {
     if (NON_BRAND_IDS.has(candidate)) continue;
@@ -141,6 +169,7 @@ export function ProviderIcon({
   const rawId = useId();
   const idPrefix = useMemo(() => `pi_${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`, [rawId]);
   const asset = useMemo(() => resolveProviderBrandIcon(provider), [provider]);
+  const appBrandIcon = useMemo(() => (asset ? null : resolveAppBrandIcon(provider)), [asset, provider]);
 
   const svg = useMemo(() => {
     if (!asset) return null;
@@ -162,6 +191,21 @@ export function ProviderIcon({
         )}
         dangerouslySetInnerHTML={{ __html: svg }}
       />
+    );
+  }
+
+  if (appBrandIcon === "teleai") {
+    return (
+      <span
+        aria-hidden
+        data-provider-icon="teleai"
+        className={cn(
+          "inline-flex shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full",
+          className,
+        )}
+      >
+        <TeleAiIcon theme={resolvedTheme} variant={variant} idPrefix={idPrefix} />
+      </span>
     );
   }
 

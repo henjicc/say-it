@@ -82,6 +82,38 @@ describe("ProviderIcon", () => {
     expect(darkHtml).not.toBe(lightHtml);
   });
 
+  it("renders bundled TeleAI brand icon with scoped gradient IDs, theme tone, and mono variant", () => {
+    useThemeStore.setState((state) => ({ theme: { ...state.theme, tone: "light" } }));
+    const { container, rerender } = render(
+      <div>
+        <ProviderIcon provider={{ id: "teleai-xingchen-asr", kind: "plugin:teleai-xingchen-asr" }} />
+        <ProviderIcon provider="teleai-xingchen" />
+      </div>,
+    );
+
+    const icons = container.querySelectorAll('[data-provider-icon="teleai"]');
+    expect(icons).toHaveLength(2);
+    const firstId = icons[0].querySelector("linearGradient")?.getAttribute("id");
+    const secondId = icons[1].querySelector("linearGradient")?.getAttribute("id");
+    expect(firstId).toBeTruthy();
+    expect(secondId).toBeTruthy();
+    expect(firstId).not.toBe(secondId);
+
+    const lightHtml = icons[0].innerHTML;
+    useThemeStore.setState((state) => ({ theme: { ...state.theme, tone: "dark" } }));
+    rerender(
+      <div>
+        <ProviderIcon provider={{ id: "teleai-xingchen-asr", kind: "plugin:teleai-xingchen-asr" }} />
+        <ProviderIcon provider="teleai-xingchen" variant="mono" />
+      </div>,
+    );
+
+    const rerenderedIcons = container.querySelectorAll('[data-provider-icon="teleai"]');
+    expect(rerenderedIcons[0].innerHTML).not.toBe(lightHtml);
+    expect(rerenderedIcons[1].querySelector("defs")).toBeNull();
+    expect(rerenderedIcons[1].innerHTML).toContain('fill="currentColor"');
+  });
+
   it("falls back to vector icon when provider has no brand asset", () => {
     const { container } = render(<ProviderIcon provider={{ adapter: "custom" }} />);
     expect(container.querySelector("[data-provider-icon]")).toBeNull();

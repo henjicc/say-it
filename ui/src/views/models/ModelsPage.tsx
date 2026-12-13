@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { GitCompareArrows, Plus, Puzzle, SlidersHorizontal } from "lucide-react";
+import { GitCompareArrows, Plus, SlidersHorizontal } from "lucide-react";
 import { InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
 import { IconButton } from "@/components/ui/IconButton";
+import { PluginIcon } from "@/components/ui/icons";
 import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { useSearchHitHighlight } from "@/features/settings/SettingsSearch";
 import { isManagedProvider, providerReady } from "@/features/models/providerModels";
@@ -91,7 +92,7 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
   const items: NodeItem<ModelsSectionKey>[] = [
     { key: "usage", label: "用途", icon: <SlidersHorizontal {...iconProps} /> },
     ...orderedSourceItems,
-    { key: "plugins" as const, label: "插件", icon: <Puzzle {...iconProps} />, dividerBefore: true },
+    { key: "plugins" as const, label: "插件", icon: <PluginIcon {...iconProps} />, dividerBefore: true },
     ...(!simple
       ? [{ key: "compare" as const, label: "模型对比", icon: <GitCompareArrows {...iconProps} /> }]
       : []),
