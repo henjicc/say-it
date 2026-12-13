@@ -86,6 +86,12 @@ def normalized_manifest(data: dict) -> dict:
     provider.setdefault("config", {})
     provider.setdefault("configFields", [])
     provider.setdefault("actions", [])
+    for cap in value.setdefault("capabilities", []):
+        if isinstance(cap, dict):
+            cap.setdefault("operations", [])
+            cap.setdefault("features", [])
+            cap.setdefault("tags", [])
+            cap.setdefault("modelDiscovery", False)
     value.setdefault("models", [])
     runtime = value.setdefault("runtime", {})
     runtime.setdefault("kind", "javascript")
@@ -173,13 +179,21 @@ def validate(root: Path) -> dict:
     if not isinstance(provider.get("config", {}), dict):
         fail("provider.config 必须是 JSON 对象")
     field_keys: set[str] = set()
+    allowed_field_keys = {"key", "label", "fieldType", "secret"}
     for field in provider.get("configFields", []):
         key = field.get("key")
         if not isinstance(key, str) or not key or key in field_keys:
             fail(f"配置字段 key 为空或重复：{key!r}")
         field_keys.add(key)
+        if not isinstance(field.get("label"), str) or not field["label"].strip():
+            fail(f"配置字段 {key} 缺少 label")
         if field.get("fieldType") not in {"text", "password", "number", "boolean"}:
             fail(f"配置字段 {key} 的 fieldType 不受支持")
+        if not isinstance(field.get("secret"), bool):
+            fail(f"配置字段 {key} 必须显式声明布尔值 secret")
+        unknown_keys = set(field) - allowed_field_keys
+        if unknown_keys:
+            fail(f"配置字段 {key} 包含宿主不支持的字段（会导致签名不一致）：{sorted(unknown_keys)}")
     actions = provider.get("actions", [])
     if len(actions) != len(set(actions)) or any(not isinstance(action, str) or not ACTION_ID.fullmatch(action) for action in actions):
         fail("provider.actions 包含非法或重复操作 ID")
