@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 
-pub(crate) const SETTINGS_SCHEMA_VERSION: u32 = 10;
+pub(crate) const SETTINGS_SCHEMA_VERSION: u32 = 11;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -262,10 +262,32 @@ fn migrate_shared_translation(settings: &mut AppSettings) {
     }
 }
 
+/// 设置 v11：麦克风保活默认从 60 秒提升到 10 分钟（600_000 ms）；
+/// 升级时将此前设为 0（关闭）、60 秒（旧默认）或未配置的老用户一并迁移到 10 分钟，
+/// 避免频繁冷启麦克风造成开口吞首字；其余自定义时长和常开模式保持不变。
+fn migrate_mic_keep_alive(prefs: &mut Value) {
+    let Some(prefs) = prefs.as_object_mut() else {
+        return;
+    };
+    if prefs.is_empty() {
+        return;
+    }
+    if prefs.get("micAlwaysOn").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let current = prefs.get("keepAliveMs").and_then(Value::as_u64);
+    if matches!(current, None | Some(0) | Some(60_000)) {
+        prefs.insert("keepAliveMs".into(), Value::Number(600_000.into()));
+    }
+}
+
 pub(crate) fn migrate_loaded_settings(settings: &mut AppSettings) {
     migrate_ocr_selection(&mut settings.dictation_prefs);
     migrate_shared_translation(settings);
     migrate_superseded_asr_models(settings);
+    if settings.schema_version < 11 {
+        migrate_mic_keep_alive(&mut settings.dictation_prefs);
+    }
     if let Some(history) = settings.history_prefs.as_object_mut() {
         let legacy_learning = history
             .get("finalDraftLearningEnabled")
@@ -345,10 +367,12 @@ pub(crate) fn import_legacy_settings(
         save_settings_then_commit(&app, &state, current.clone())?;
         return Ok(current);
     }
+    let mut imported_dictation = false;
     if current.dictation_prefs == empty_object() {
         if let Some(v) = legacy.dictation_prefs {
             valid_object(&v)?;
             current.dictation_prefs = v;
+            imported_dictation = true;
         }
     }
     if current.subtitle_prefs == empty_object() {
@@ -384,6 +408,9 @@ pub(crate) fn import_legacy_settings(
         }
     }
     migrate_ocr_selection(&mut current.dictation_prefs);
+    if imported_dictation || current.schema_version < 11 {
+        migrate_mic_keep_alive(&mut current.dictation_prefs);
+    }
     migrate_superseded_asr_models(&mut current);
     migrate_shared_translation(&mut current);
     current.schema_version = SETTINGS_SCHEMA_VERSION;
@@ -537,6 +564,7 @@ pub(crate) fn update_app_settings(
     }
     if domain == "dictation" {
         crate::application::dictation::apply_cue_output(&app);
+        crate::application::dictation::apply_mic_keep_alive(&app);
     }
     if domain == "dictation" || domain == "subtitles" {
         crate::application::plugin_management::sync_resident_models(&app, &state)?;
@@ -974,5 +1002,33 @@ mod tests {
             &serde_json::json!({"smartTemplates":[{"id":"remaining"}]}),
         );
         assert!(dictation.profiles[0].smart_template_id.is_none());
+    }
+
+    #[test]
+    fn schema_v11_migrates_legacy_mic_keep_alive_defaults_and_zero_to_ten_minutes() {
+        for legacy in [
+            serde_json::json!({"asrModel": "m"}),
+            serde_json::json!({"keepAliveMs": 0}),
+            serde_json::json!({"keepAliveMs": 60_000}),
+        ] {
+            let mut settings = AppSettings::default();
+            settings.schema_version = 10;
+            settings.dictation_prefs = legacy;
+            migrate_loaded_settings(&mut settings);
+            assert_eq!(settings.dictation_prefs["keepAliveMs"], 600_000);
+        }
+
+        // 其余自定义时长与常开模式不被改写；已是 v11 的显式关闭（0）也不被反复改回。
+        let mut custom = AppSettings::default();
+        custom.schema_version = 10;
+        custom.dictation_prefs = serde_json::json!({"keepAliveMs": 180_000});
+        migrate_loaded_settings(&mut custom);
+        assert_eq!(custom.dictation_prefs["keepAliveMs"], 180_000);
+
+        let mut already_v11 = AppSettings::default();
+        already_v11.schema_version = 11;
+        already_v11.dictation_prefs = serde_json::json!({"keepAliveMs": 0});
+        migrate_loaded_settings(&mut already_v11);
+        assert_eq!(already_v11.dictation_prefs["keepAliveMs"], 0);
     }
 }

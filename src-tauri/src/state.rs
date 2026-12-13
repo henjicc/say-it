@@ -20,6 +20,8 @@ pub(crate) struct RuntimeState {
     pub(crate) shortcut_config_operation: Mutex<()>,
     pub(crate) startup: Mutex<StartupSettings>,
     pub(crate) backend_mic: Arc<Mutex<BackendMicState>>,
+    /// 麦克风常开开关镜像，在共享释放边界统一拦截非强制释放，避免预览/字幕/失败路径误停常开流。
+    pub(crate) mic_always_on: std::sync::atomic::AtomicBool,
     /// 采集设备的启动与释放必须串行：并发启动会各开一条流写进同一份状态，被覆盖的
     /// worker 再也停不掉，所有消费者收到的音频成倍重复（听起来像慢放）。
     pub(crate) backend_mic_lifecycle: Mutex<()>,
@@ -386,6 +388,8 @@ pub(crate) struct BackendMicState {
     pub(crate) raw_txs: Vec<BackendMicRawSubscriber>,
     pub(crate) pending: VecDeque<Vec<f32>>,
     pub(crate) buffer: Vec<f32>,
+    /// 麦克风保活空闲期间保留的最近一小段滚动音频，供听写按下瞬间回补首字。
+    pub(crate) idle_preroll: VecDeque<f32>,
     pub(crate) chunk_count: u64,
     pub(crate) last_rms: f32,
     pub(crate) processed_rms: f32,
@@ -404,6 +408,7 @@ pub(crate) enum BackendMicCommand {
     },
     AttachRaw {
         preroll: AsrPreroll,
+        include_idle_preroll: bool,
         tx: AsrInputSender,
         reply: std::sync::mpsc::Sender<Result<BackendMicAttachResponse, String>>,
     },

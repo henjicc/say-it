@@ -648,6 +648,7 @@ fn main() {
                 }
             }
             application::dictation::apply_cue_output(app.handle());
+            application::dictation::apply_mic_keep_alive(app.handle());
             application::updater::schedule_startup_check(app.handle().clone());
             #[cfg(feature = "performance-acceptance")]
             application::performance_acceptance::start(app.handle().clone());

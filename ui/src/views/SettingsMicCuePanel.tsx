@@ -2,9 +2,9 @@ import { useRef, useState } from "react";
 import { Check, Play } from "lucide-react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
-import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
+import { Group, Row } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
-import { Input, Select } from "@/components/ui/Input";
+import { Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { notify } from "@/store/useToastStore";
@@ -16,6 +16,15 @@ import { CMD, cmd } from "@/lib/tauri";
 import { MicRow } from "@/views/dictation/DictationSections";
 
 const SLOT_LABEL: Record<CueSlot, string> = { start: "开始", end: "结束" };
+const MIC_KEEP_ALIVE_OPTIONS = [
+  { value: "0", label: "用完即关" },
+  { value: "60000", label: "1 分钟" },
+  { value: "300000", label: "5 分钟" },
+  { value: "600000", label: "10 分钟" },
+  { value: "1800000", label: "30 分钟" },
+  { value: "3600000", label: "1 小时" },
+  { value: "always", label: "一直保持（常开）" },
+];
 const HOLD_OPTIONS = [
   { value: 1, label: "1 分钟" },
   { value: 5, label: "5 分钟" },
@@ -204,21 +213,44 @@ export function SettingsMicCuePanel({ showMicControls = true }: { showMicControl
             <MicInputLevelRow />
           </>
         )}
-        <Row label="麦克风保活" hint="单位为秒；0 表示用完即关。" controlId="mic-keep-alive">
-          <Input
+        <Row
+          label="麦克风保活"
+          hint="语音输入结束后保持麦克风待命并保留短暂预录缓冲，避免下次按下快捷键开头吞字。"
+          controlId="mic-keep-alive"
+          message={
+            prefs.micAlwaysOn ? (
+              <span className="text-[var(--color-fg-muted)]">
+                一直保持时，系统会持续显示麦克风使用状态；使用蓝牙耳机时可能停留在通话模式并降低播放音质。
+              </span>
+            ) : undefined
+          }
+        >
+          <Select
             id="mic-keep-alive"
-            className="w-32"
-            type="number"
-            min={0}
-            max={600}
-            step={5}
-            value={Math.round((prefs.keepAliveMs || 0) / 1000)}
-            onChange={(e) =>
-              patch({
-                keepAliveMs: Math.max(0, Math.min(600, Number(e.target.value) || 0)) * 1000,
-              })
-            }
-          />
+            className="w-40"
+            aria-label="麦克风保活"
+            value={prefs.micAlwaysOn ? "always" : String(Math.max(0, prefs.keepAliveMs || 0))}
+            onChange={(e) => {
+              const raw = e.target.value;
+              if (raw === "always") {
+                void patch({ micAlwaysOn: true });
+              } else {
+                void patch({ micAlwaysOn: false, keepAliveMs: Math.max(0, Number(raw) || 0) });
+              }
+            }}
+          >
+            {MIC_KEEP_ALIVE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+            {!prefs.micAlwaysOn
+              && !MIC_KEEP_ALIVE_OPTIONS.some((option) => option.value === String(Math.max(0, prefs.keepAliveMs || 0))) && (
+                <option value={String(Math.max(0, prefs.keepAliveMs || 0))}>
+                  {`${Math.round((prefs.keepAliveMs || 0) / 1000)} 秒`}
+                </option>
+              )}
+          </Select>
         </Row>
       </Group>
 

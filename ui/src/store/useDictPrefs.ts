@@ -556,6 +556,8 @@ export interface DictPrefs extends DspParams {
   /** 语音输入使用的识别模型：实时模型边说边出字，非实时模型停止后再识别。 */
   asrModel: string;
   keepAliveMs: number;
+  /** 麦克风常开：软件启动后保持麦克风待命，消除冷启延迟。 */
+  micAlwaysOn: boolean;
   cueEnabled: boolean;
   cueStart: CueKind;
   cueEnd: CueKind;
@@ -613,7 +615,8 @@ const DICT_PREFS_KEY = "sayItDictPrefs";
 function defaults(): DictPrefs {
   return {
     asrModel: DEFAULT_REALTIME_ASR_MODEL,
-    keepAliveMs: 60000,
+    keepAliveMs: 600000,
+    micAlwaysOn: false,
     cueEnabled: true,
     cueHoldEnabled: true,
     cueHoldMinutes: 10,

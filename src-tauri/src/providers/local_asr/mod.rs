@@ -357,6 +357,8 @@ pub struct OfflineVadSession {
     preview: Option<Preview>,
     /// 置位后不再预览，正在跑的预览立即中止，见 `AsrStreamHandle::finish`。
     preview_stop: Arc<CancellationFlag>,
+    /// 实时会话专用：缩短最短人声门槛，并在向 Sherpa 离线引擎送句段前补短前导静音。
+    is_realtime: bool,
 }
 
 /// 当前这句话的预览：VAD 还没切出句段时，隔一段时间把已说的部分整体识别一遍。
@@ -419,6 +421,17 @@ impl Preview {
 /// 按句断开能让前面的句子说话时就定稿、松手后只剩最后一句；而短于 1 秒会把句中正常思考停顿切碎成孤立短段，
 /// 导致识别模型在半截话末尾补句号/问号且丢失上下文（实测 1.0 秒兼顾断句完整度与响应速度）。
 const REALTIME_MIN_SILENCE_SECONDS: f32 = 1.0;
+/// 实时场景下最短人声时长上限：避免「好的」「确定」等短句被 Silero VAD 当噪声滤掉。
+const REALTIME_MAX_MIN_SPEECH_SECONDS: f32 = 0.12;
+/// 给 SenseVoice（sherpa 离线引擎）在句首补一小段静音，避免直接撞上人声峰值导致吞首字。
+const REALTIME_LEAD_SILENCE_SAMPLES: usize = (SAMPLE_RATE as usize) * 160 / 1000;
+
+fn pad_silence_for_sherpa(samples: &[f32]) -> Vec<f32> {
+    let mut padded = Vec::with_capacity(samples.len() + REALTIME_LEAD_SILENCE_SAMPLES);
+    padded.resize(REALTIME_LEAD_SILENCE_SAMPLES, 0.0);
+    padded.extend_from_slice(samples);
+    padded
+}
 
 /// 跨句段传递给本地识别模型的近期文本窗口上限（按字符数截断），保持术语与语境连贯同时控制提示长度。
 const MAX_ROLLING_CONTEXT_CHARS: usize = 80;
@@ -430,7 +443,7 @@ impl OfflineVadSession {
     ) -> Result<Self, String> {
         let engine = OfflineEngine::create_realtime(spec, customization)?;
         let preview = engine.fast_enough_for_preview().then(Preview::default);
-        let mut session = Self::with_engine(spec, engine, Some(REALTIME_MIN_SILENCE_SECONDS))?;
+        let mut session = Self::with_engine(spec, engine, Some(REALTIME_MIN_SILENCE_SECONDS), true)?;
         session.preview = preview;
         Ok(session)
     }
@@ -439,7 +452,7 @@ impl OfflineVadSession {
         spec: &LocalModelSpec,
         customization: RequestCustomization,
     ) -> Result<Self, String> {
-        Self::with_engine(spec, OfflineEngine::create_temporary(spec, customization)?, None)
+        Self::with_engine(spec, OfflineEngine::create_temporary(spec, customization)?, None, false)
     }
 
     /// 绑定随当前听写屏幕上下文刷新的动态热词槽位；仅对支持热词的引擎生效。
@@ -456,15 +469,21 @@ impl OfflineVadSession {
         spec: &LocalModelSpec,
         engine: OfflineEngine,
         max_silence: Option<f32>,
+        is_realtime: bool,
     ) -> Result<Self, String> {
         let packed_silence = float_param(&spec.params, "vadMinSilenceDuration", 0.6);
+        let packed_speech = float_param(&spec.params, "vadMinSpeechDuration", 0.25);
         let window_size = int_param(&spec.params, "vadWindowSize", 512).max(1);
         let mut config = VadModelConfig::default();
         config.silero_vad = SileroVadModelConfig {
             model: Some(param_path(spec, "vadModel")?),
             threshold: float_param(&spec.params, "vadThreshold", 0.5),
             min_silence_duration: max_silence.map_or(packed_silence, |limit| packed_silence.min(limit)),
-            min_speech_duration: float_param(&spec.params, "vadMinSpeechDuration", 0.25),
+            min_speech_duration: if is_realtime {
+                packed_speech.min(REALTIME_MAX_MIN_SPEECH_SECONDS)
+            } else {
+                packed_speech
+            },
             window_size,
             max_speech_duration: float_param(&spec.params, "vadMaxSpeechDuration", 30.0),
         };
@@ -482,6 +501,7 @@ impl OfflineVadSession {
             recent_context: String::new(),
             preview: None,
             preview_stop: Arc::default(),
+            is_realtime,
         })
     }
 
@@ -529,8 +549,11 @@ impl OfflineVadSession {
         check_cancel(cancel)?;
         let started = std::time::Instant::now();
         // 实时会话停止或取消时都会置位 `preview_stop`，所以预览中途只听它；被中止的预览没有结果，不是错误。
+        let padded_preview = matches!(self.engine.recognizer, SegmentRecognizer::Sherpa(_))
+            .then(|| pad_silence_for_sherpa(&preview.speech));
+        let preview_input = padded_preview.as_deref().unwrap_or(&preview.speech);
         let recognized = self.engine.recognize_timed(
-            &preview.speech,
+            preview_input,
             transcribe::RunMode::Realtime,
             &self.recent_context,
             preview.draft.as_deref(),
@@ -585,14 +608,18 @@ impl OfflineVadSession {
             let started = std::time::Instant::now();
             // 切出的句段就是正在预览的那句话，上一次预览的输出是现成的草稿。
             let draft = self.preview.as_mut().and_then(|preview| preview.draft.take());
+            let padded_segment = (self.is_realtime
+                && matches!(self.engine.recognizer, SegmentRecognizer::Sherpa(_)))
+            .then(|| pad_silence_for_sherpa(segment.samples()));
+            let segment_input = padded_segment.as_deref().unwrap_or(segment.samples());
             let Recognized { text, timing, .. } = self.engine.recognize_timed(
-                segment.samples(),
+                segment_input,
                 self.engine.run_mode,
                 &self.recent_context,
                 draft.as_deref(),
                 cancel,
             )?;
-            trace_recognition("localAsr.segment", segment.samples().len(), started.elapsed());
+            trace_recognition("localAsr.segment", segment_input.len(), started.elapsed());
             if let Some(preview) = &mut self.preview {
                 preview.sentence_finished(!text.is_empty());
             }

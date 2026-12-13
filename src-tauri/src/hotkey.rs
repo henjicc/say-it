@@ -788,6 +788,14 @@ fn emit_toggle(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
     }
 }
 
+fn press_hold_delay_ms(vk: u16, mods: u8, has_paired_toggle: bool) -> u32 {
+    if has_paired_toggle || (is_lock_key(vk) && mods == 0) {
+        PRESS_HOLD_START_MS.load(Ordering::SeqCst)
+    } else {
+        MIN_HUMAN_PRESS_MS
+    }
+}
+
 fn emit_press_start(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
     if delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
@@ -1431,7 +1439,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                                 generation,
                                 sequence,
                             },
-                            PRESS_HOLD_START_MS.load(Ordering::SeqCst),
+                            press_hold_delay_ms(vk, mods, matching_toggle.is_some()),
                             needs_modifier_mask(mods),
                         );
                     }
@@ -1911,5 +1919,23 @@ mod tests {
         set_swallowed_key(0x54);
         assert!(clear_swallowed_key(0x54));
         assert!(!clear_swallowed_key(0x54));
+    }
+
+    #[test]
+    fn non_lock_unpaired_press_hold_starts_without_260ms_wait() {
+        assert_eq!(press_hold_delay_ms(VK_RMENU.0, 0, false), MIN_HUMAN_PRESS_MS);
+        assert_eq!(
+            press_hold_delay_ms(0x78, MOD_CTRL, false),
+            MIN_HUMAN_PRESS_MS
+        );
+        // 锁定键裸长按或同键并存单击仍需 260ms 区分短按与长按。
+        assert_eq!(
+            press_hold_delay_ms(VK_CAPITAL, 0, false),
+            PRESS_HOLD_START_MS.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            press_hold_delay_ms(VK_RMENU.0, 0, true),
+            PRESS_HOLD_START_MS.load(Ordering::SeqCst)
+        );
     }
 }

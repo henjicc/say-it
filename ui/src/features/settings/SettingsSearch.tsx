@@ -31,7 +31,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   ...(!isMacOS
     ? [{ id: "sayit-ime", label: "说吧输入法（Beta）", target: { view: "dictation" as const, section: "ime" as const }, tabLabel: "语音输入", section: "输入法 · Beta", targetText: "启用说吧输入法", keywords: "输入法 beta 测试版 拼音 全拼 双拼 小鹤 自然码 微软 模糊音 候选重排 语法模型 万象 错拼纠错 屏幕热词 流式上屏" }]
     : []),
-  { id: "microphone-keepalive", label: "麦克风保活", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "麦克风", targetText: "麦克风保活", keywords: "麦克风 设备 关闭 延迟 秒" },
+  { id: "microphone-keepalive", label: "麦克风保活", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "麦克风", targetText: "麦克风保活", keywords: "麦克风 设备 关闭 延迟 秒 常开 一直保持 预录" },
   { id: "audio-cues", label: "提示音", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "开始与结束提示", targetText: "提示音", keywords: "声音 开始提示音 结束提示音 自定义音效" },
   { id: "autostart", label: "开机自启", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "启动设置", targetText: "开机自启", keywords: "登录系统 自动启动 开机启动" },
   { id: "silent-start", label: "静默启动", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "启动设置", targetText: "静默启动", keywords: "托盘 不弹窗口 后台启动" },

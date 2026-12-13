@@ -8,7 +8,7 @@ use crate::commands::dictation::{
 };
 use crate::commands::transcription::{transcription_cancel_inner, transcription_start_with_recording};
 use crate::desktop::{
-    attach_backend_mic_raw_inner, attach_backend_mic_to_asr_inner, pause_backend_mic_inner,
+    attach_backend_mic_raw_with_preroll, attach_backend_mic_to_asr_inner, pause_backend_mic_inner,
     prepare_dictation_indicator, release_backend_mic_if_idle, release_backend_mic_inner,
     start_backend_mic_inner,
 };
@@ -322,6 +322,8 @@ pub(crate) fn auto_intent_allows(
 struct DictationPrefs {
     asr_model: String,
     keep_alive_ms: u64,
+    /// 麦克风常开：应用启动后即保持打开，听写结束不自动释放，消除冷启延迟。
+    mic_always_on: bool,
     cue_enabled: bool,
     cue_start: String,
     cue_end: String,
@@ -365,7 +367,8 @@ impl Default for DictationPrefs {
     fn default() -> Self {
         Self {
             asr_model: crate::providers::registry::default_realtime_model().into(),
-            keep_alive_ms: 60_000,
+            keep_alive_ms: 600_000,
+            mic_always_on: false,
             cue_enabled: true,
             cue_start: "beep-up".into(),
             cue_end: "beep-down".into(),
@@ -1478,7 +1481,7 @@ async fn start_session(
     } else {
         crate::state::AsrPreroll::Disabled
     };
-    let (_, raw_rx) = match attach_backend_mic_raw_inner(&state, preroll) {
+    let (_, raw_rx) = match attach_backend_mic_raw_with_preroll(&state, preroll, true) {
         Ok(value) => value,
         Err(error) => {
             cleanup_failed_start(&state, epoch);
@@ -2032,7 +2035,7 @@ async fn open_asr(app: AppHandle, epoch: u64) -> Result<(), String> {
     // 只比 epoch 不够：epoch 只在 `start_internal` 推进，`stop()` / `fail_internal()` 都不推进。
     // stop() 若在建流期间完成，它看到 `asr_session_id` 仍是 None，会走「无 ASR 会话」分支
     // 直接 finalize 把会话收尾，而此处的 epoch 依然相等。于是刚建好的流会被挂回麦克风并
-    // 写进一个已经结束的会话：`Pause` 只清路由不停 cpal 流、`keep_alive_ms` 默认 60 秒，
+    // 写进一个已经结束的会话：`Pause` 只清路由不停 cpal 流、`keep_alive_ms` 默认 10 分钟，
     // 麦克风会在这段时间里继续把真实环境音上传给云端供应商（隐私与计费问题），
     // 而这条流永远不会被 `stop_asr_stream_inner` 关闭。
     //
@@ -2215,7 +2218,9 @@ async fn stop(app: AppHandle) -> Result<(), String> {
             .map_err(|_| "听写状态锁失败")?;
         freeze_recorded_duration(&mut session);
     }
-    if prefs.keep_alive_ms == 0 {
+    if prefs.mic_always_on {
+        // 麦克风常开模式下保留采集流与滚动预录缓冲，不调度空闲释放。
+    } else if prefs.keep_alive_ms == 0 {
         if let Some(lease) = lease.as_ref() {
             let _ = release_backend_mic_inner(&state, lease);
         }
@@ -5074,6 +5079,51 @@ pub(crate) fn apply_cue_output(app: &AppHandle) {
     crate::desktop::configure_cue_output(prefs.cue_enabled, hold);
 }
 
+/// 按麦克风保活设置同步空闲采集流：
+/// - 同步全局 `mic_always_on` 标记，使所有共享释放路径统一遵守常开策略；
+/// - 常开时仅在完全空闲时无侵入预热（不顶掉正在运行的电平预览）；
+/// - 从常开切回「用完即关」或限时保活时，空闲流按新策略立即释放或按新时长调度释放。
+pub(crate) fn apply_mic_keep_alive(app: &AppHandle) {
+    let prefs = app
+        .state::<RuntimeState>()
+        .app_settings
+        .lock()
+        .ok()
+        .and_then(|settings| serde_json::from_value::<DictationPrefs>(settings.dictation_prefs.clone()).ok());
+    let Some(prefs) = prefs else { return };
+    app.state::<RuntimeState>()
+        .mic_always_on
+        .store(prefs.mic_always_on, Ordering::Release);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RuntimeState>();
+        if prefs.mic_always_on {
+            let Ok(Some(lease)) = state.audio_session.try_acquire_if_idle(AudioOwner::Legacy) else {
+                return;
+            };
+            if let Err(error) = start_backend_mic_inner(prefs.mic_device(), &state, &lease) {
+                dlog!("[backend-mic] 常开预热失败：{error}");
+            }
+            let _ = state.audio_session.release(&lease);
+        } else if let Some(generation) = state.audio_session.idle_generation() {
+            let has_worker = state
+                .backend_mic
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.worker.is_some());
+            if !has_worker {
+                return;
+            }
+            if prefs.keep_alive_ms == 0 {
+                let _ = release_backend_mic_if_idle(&state, generation);
+            } else {
+                let epoch = state.dictation_runtime.epochs.load(Ordering::Acquire);
+                schedule_release(app.clone(), epoch, generation, prefs.keep_alive_ms);
+            }
+        }
+    });
+}
+
 /// 听写开始/结束提示音：能原生播放就立即播放，与指示器同时出现；
 /// 否则交给指示器 WebView（不存在时交给主窗口）播放。
 fn play_cue_async(app: AppHandle, which: &'static str, prefs: &DictationPrefs) {
@@ -5575,7 +5625,7 @@ mod tests {
     ///
     /// epoch 只在 `start_internal` 推进，`stop()` / `fail_internal()` 都不推进。只比 epoch
     /// 的话，「建流期间用户按停止」会被误判成会话仍在进行：刚建好的流被挂回麦克风并写进
-    /// 已结束的会话，麦克风在 keep_alive_ms（默认 60 秒）内继续把环境音上传给云端供应商，
+    /// 已结束的会话，麦克风在 keep_alive_ms（默认 10 分钟）内继续把环境音上传给云端供应商，
     /// 而这条流永远不会被关闭。
     #[test]
     fn asr_stream_is_abandoned_once_the_session_left_recording() {

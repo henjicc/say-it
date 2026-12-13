@@ -114,6 +114,29 @@ impl AudioSessionCoordinator {
             .map(|state| state.owner.is_none() && state.generation == generation)
             .unwrap_or(false)
     }
+
+    /// 仅在完全空闲（无任何 owner，包括 Legacy 预览）时取得临时租约，不顶掉正在运行的电平预览。
+    pub(crate) fn try_acquire_if_idle(&self, owner: AudioOwner) -> Result<Option<AudioLease>, String> {
+        let mut state = self.inner.lock().map_err(|_| "音频会话锁失败")?;
+        if state.owner.is_some() {
+            return Ok(None);
+        }
+        state.generation = state.generation.wrapping_add(1).max(1);
+        state.owner = Some(owner);
+        state.consumers.clear();
+        Ok(Some(AudioLease {
+            owner,
+            generation: state.generation,
+        }))
+    }
+
+    /// 若当前处于空闲状态，返回当前 generation 供延迟保活释放校验；忙碌时返回 `None`。
+    pub(crate) fn idle_generation(&self) -> Option<u64> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|state| state.owner.is_none().then_some(state.generation))
+    }
 }
 
 fn validate(state: &AudioSessionState, lease: &AudioLease) -> Result<(), String> {

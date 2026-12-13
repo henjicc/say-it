@@ -303,6 +303,7 @@ pub(crate) fn start_backend_system_audio_inner(
                 BackendMicCommand::AttachRaw {
                     tx,
                     preroll,
+                    include_idle_preroll: _,
                     reply,
                 } => {
                     let result = (|| {
@@ -460,6 +461,7 @@ pub(crate) fn attach_backend_system_audio_raw_inner(
     worker
         .send(BackendMicCommand::AttachRaw {
             preroll: AsrPreroll::Enabled,
+            include_idle_preroll: false,
             tx,
             reply: reply_tx,
         })

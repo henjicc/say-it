@@ -362,3 +362,21 @@ fn concurrent_starts_open_a_single_capture_stream() {
         "每秒 {per_second} 个采样，设备采样率 {sample_rate}"
     );
 }
+
+#[test]
+fn idle_preroll_retains_latest_300ms_samples_only() {
+    let mic = Arc::new(Mutex::new(BackendMicState {
+        sample_rate: 10_000,
+        ..Default::default()
+    }));
+    // 10kHz 下 300ms 应精确保留最后 3000 个样本。
+    for batch in 0..5 {
+        let start = batch * 1000;
+        let samples: Vec<f32> = (start..start + 1000).map(|i| i as f32).collect();
+        push_backend_mic_samples(&mic, samples);
+    }
+    let guard = mic.lock().unwrap();
+    assert_eq!(guard.idle_preroll.len(), 3000);
+    assert_eq!(guard.idle_preroll.front().copied(), Some(2000.0));
+    assert_eq!(guard.idle_preroll.back().copied(), Some(4999.0));
+}

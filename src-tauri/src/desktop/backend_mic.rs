@@ -3,6 +3,8 @@ use crate::prelude::*;
 use crate::state::*;
 
 const BACKEND_MIC_CHUNK_FRAMES: usize = 4096;
+/// 保活空闲期间滚动保留的预录时长，覆盖按键确认与会话初始化空窗，防止开口吞首字。
+const IDLE_PREROLL_MS: usize = 300;
 /// 超过该时长无前端轮询处理后电平时，预览 DSP 线程自动退出，避免闲置占用。
 const PROCESSED_PREVIEW_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 const PROCESSED_PREVIEW_CHANNEL_CAPACITY: usize = 8;
@@ -42,6 +44,21 @@ pub(crate) fn push_backend_mic_samples(mic: &Arc<Mutex<BackendMicState>>, input:
         guard.pending.clear();
     }
     if guard.tx.is_none() && guard.session_id.is_none() && guard.raw_txs.is_empty() {
+        if guard.sample_rate > 0 {
+            let cap = ((guard.sample_rate as usize) * IDLE_PREROLL_MS / 1000).max(1);
+            if input.len() >= cap {
+                guard.idle_preroll.clear();
+                guard
+                    .idle_preroll
+                    .extend(input[input.len() - cap..].iter().copied());
+            } else {
+                guard.idle_preroll.extend(input.iter().copied());
+                if guard.idle_preroll.len() > cap {
+                    let excess = guard.idle_preroll.len() - cap;
+                    guard.idle_preroll.drain(..excess);
+                }
+            }
+        }
         return;
     }
     // 不把整个设备输入块先塞入 buffer 再反复 drain 搬移；只拼齐当前 4096 帧。
@@ -431,6 +448,7 @@ pub(crate) fn start_backend_mic_inner(
         guard.raw_txs.clear();
         guard.pending.clear();
         guard.buffer.clear();
+        guard.idle_preroll.clear();
         guard.chunk_count = 0;
         guard.last_rms = 0.0;
         guard.processed_rms = 0.0;
@@ -499,14 +517,32 @@ pub(crate) fn start_backend_mic_inner(
                 BackendMicCommand::AttachRaw {
                     tx,
                     preroll,
+                    include_idle_preroll,
                     reply,
                 } => {
                     let result = (|| {
                         let mut guard = mic
                             .lock()
                             .map_err(|_| "Backend mic lock failed".to_string())?;
+                        let mut flushed_chunks = 0usize;
+                        if include_idle_preroll && !guard.idle_preroll.is_empty() {
+                            let samples: Vec<f32> = guard.idle_preroll.drain(..).collect();
+                            for slice in samples.chunks(BACKEND_MIC_CHUNK_FRAMES) {
+                                let chunk = slice.to_vec();
+                                if preroll == AsrPreroll::Enabled && guard.tx.is_none() {
+                                    guard.pending.push_back(chunk.clone());
+                                    while guard.pending.len() > 240 {
+                                        guard.pending.pop_front();
+                                    }
+                                }
+                                let _ = tx.send(AsrStreamInput::RawF32(chunk));
+                                flushed_chunks += 1;
+                            }
+                        } else {
+                            guard.idle_preroll.clear();
+                        }
                         guard.raw_txs.push(BackendMicRawSubscriber { tx, preroll });
-                        Ok(BackendMicAttachResponse { flushed_chunks: 0 })
+                        Ok(BackendMicAttachResponse { flushed_chunks })
                     })();
                     let _ = reply.send(result);
                 }
@@ -520,6 +556,7 @@ pub(crate) fn start_backend_mic_inner(
                         guard.tx = None;
                         guard.raw_txs.clear();
                         guard.pending.clear();
+                        guard.idle_preroll.clear();
                         Ok(flushed)
                     })();
                     let _ = reply.send(result);
@@ -550,6 +587,7 @@ pub(crate) fn start_backend_mic_inner(
                 guard.raw_txs.clear();
                 guard.pending.clear();
                 guard.buffer.clear();
+                guard.idle_preroll.clear();
                 guard.chunk_count = 0;
                 guard.last_rms = 0.0;
                 guard.processed_rms = 0.0;
@@ -607,6 +645,15 @@ pub(crate) fn attach_backend_mic_raw_inner(
     state: &RuntimeState,
     preroll: AsrPreroll,
 ) -> Result<(BackendMicAttachResponse, RawAudioReceiver), String> {
+    attach_backend_mic_raw_with_preroll(state, preroll, false)
+}
+
+/// 绑定原始 PCM 并可选回放保活空闲期滚动预录缓冲，供听写消除按键到开始采集的空窗。
+pub(crate) fn attach_backend_mic_raw_with_preroll(
+    state: &RuntimeState,
+    preroll: AsrPreroll,
+    include_idle_preroll: bool,
+) -> Result<(BackendMicAttachResponse, RawAudioReceiver), String> {
     let worker = state
         .backend_mic
         .lock()
@@ -619,6 +666,7 @@ pub(crate) fn attach_backend_mic_raw_inner(
     worker
         .send(BackendMicCommand::AttachRaw {
             preroll,
+            include_idle_preroll,
             tx,
             reply: reply_tx,
         })
@@ -706,6 +754,7 @@ pub(crate) fn pause_backend_mic_inner(
     guard.raw_txs.clear();
     guard.pending.clear();
     guard.buffer.clear();
+    guard.idle_preroll.clear();
     Ok(())
 }
 
@@ -736,11 +785,38 @@ pub(crate) fn release_backend_mic_inner(
     if !state.audio_session.holds(lease) {
         return Ok(());
     }
+    if state.mic_always_on.load(std::sync::atomic::Ordering::Acquire) {
+        // 常开模式下仅清理当前会话路由与残余缓冲，保留采集流待命。
+        let worker = state
+            .backend_mic
+            .lock()
+            .map_err(|_| "Backend mic lock failed".to_string())?
+            .worker
+            .clone();
+        if let Some(worker) = worker {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            if worker
+                .send(BackendMicCommand::Pause { reply: reply_tx })
+                .is_ok()
+            {
+                let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+        if let Ok(mut guard) = state.backend_mic.lock() {
+            guard.session_id = None;
+            guard.tx = None;
+            guard.raw_txs.clear();
+            guard.pending.clear();
+            guard.buffer.clear();
+            guard.idle_preroll.clear();
+        }
+        return Ok(());
+    }
     release_backend_mic_locked(state)
 }
 
 /// 延迟保活到期后释放闲置麦克风：在启停锁内原子确认协调器仍处于同一代空闲状态，
-/// 防止与刚启动的新会话发生竞态误停。
+/// 且未切换为常开模式，防止与刚启动的新会话或常开设置发生竞态误停。
 pub(crate) fn release_backend_mic_if_idle(
     state: &RuntimeState,
     generation: u64,
@@ -749,7 +825,9 @@ pub(crate) fn release_backend_mic_if_idle(
         .backend_mic_lifecycle
         .lock()
         .map_err(|_| "麦克风启停锁失败")?;
-    if !state.audio_session.can_release_device(generation) {
+    if state.mic_always_on.load(std::sync::atomic::Ordering::Acquire)
+        || !state.audio_session.can_release_device(generation)
+    {
         return Ok(());
     }
     release_backend_mic_locked(state)
@@ -785,6 +863,7 @@ fn release_backend_mic_locked(state: &RuntimeState) -> Result<(), String> {
     guard.tx = None;
     guard.raw_txs.clear();
     guard.pending.clear();
+    guard.idle_preroll.clear();
     guard.sample_rate = 0;
     guard.channels = 0;
     guard.chunk_count = 0;

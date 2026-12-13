@@ -198,7 +198,7 @@ pub(crate) fn start_backend_system_audio_inner(
                         })();
                         let _ = reply.send(result);
                     }
-                    BackendMicCommand::AttachRaw { tx, preroll, reply } => {
+                    BackendMicCommand::AttachRaw { tx, preroll, include_idle_preroll: _, reply } => {
                         let result = system_audio
                             .lock()
                             .map_err(|_| "Backend system audio lock failed".to_string())
@@ -311,6 +311,7 @@ pub(crate) fn attach_backend_system_audio_raw_inner(
         .send(BackendMicCommand::AttachRaw {
             tx,
             preroll: AsrPreroll::Enabled,
+            include_idle_preroll: false,
             reply,
         })
         .map_err(|_| "系统音频采集线程已停止".to_string())?;
