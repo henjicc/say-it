@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, Download, Pause, Trash2, X } from "lucide-react";
+import { ChevronDown, Download, LoaderCircle, Pause, Trash2, X } from "lucide-react";
 import { Meter } from "@/components/ui/Meter";
+import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Group } from "@/components/ui/Group";
@@ -99,7 +100,10 @@ function modelMode(plugin: PluginSummary): ModelMode {
  * 插件与模型包的各项操作；快照和模型下载状态在 useLocalModels 里，与引导共用，
  * 下载期间切走再回来也能接上进度。withOfficialCatalog 时同时读取官方模型目录。
  */
-function usePluginManager(withOfficialCatalog: "models" | "plugins" | false) {
+function usePluginManager(
+  withOfficialCatalog: "models" | "plugins" | false,
+  onConfigureProvider?: (providerId: string) => void,
+) {
   const snapshot = useLocalModels((state) => state.snapshot);
   const loadError = useLocalModels((state) => state.loadError);
   const packsError = useLocalModels((state) => state.packsError);
@@ -299,7 +303,20 @@ function usePluginManager(withOfficialCatalog: "models" | "plugins" | false) {
     clearRowError(id);
     const ok = await installOfficialPlugin(id);
     if (ok) {
-      notify(isUpdate ? `已更新 ${name}` : `已安装 ${name}，前往「模型来源」配置密钥即可使用`);
+      if (isUpdate) {
+        notify(`已更新 ${name}`);
+        return;
+      }
+      const installed = useLocalModels.getState().snapshot?.plugins.find((entry) => entry.id === id);
+      const providerId = installed?.providerId || id;
+      if (onConfigureProvider) {
+        notify(`已安装 ${name}，配置密钥后即可使用`, "info", {
+          label: "去配置",
+          onClick: () => onConfigureProvider(providerId),
+        });
+      } else {
+        notify(`已安装 ${name}，前往「模型来源」配置密钥即可使用`);
+      }
     }
   };
 
@@ -392,6 +409,19 @@ function RowDescription({ text }: { text?: string }) {
 
 function RowError({ text }: { text?: string }) {
   return text ? <p role="alert" className="mt-1 break-words text-xs text-[var(--color-err)]">{text}</p> : null;
+}
+
+/** 官方在线插件下载与校验阶段的行内加载反馈，避免体积小但网络慢时界面显得毫无响应。 */
+function PluginInstallStatus({ label }: { label: string }) {
+  return (
+    <div role="status" aria-live="polite" className="mt-2 flex items-center gap-2 text-xs text-[var(--color-accent-text)]">
+      <LoaderCircle className="h-3.5 w-3.5 flex-none animate-spin" aria-hidden />
+      <span className="flex-none">{label}</span>
+      <div className="h-1 max-w-[140px] flex-1 overflow-hidden rounded-full bg-[var(--color-surface-strong)]">
+        <span className="block h-full w-2/5 animate-pulse rounded-full bg-[var(--color-accent)]" />
+      </div>
+    </div>
+  );
 }
 
 const MODE_ORDER: readonly ModelMode[] = ["off", "on_demand", "pinned"];
@@ -529,6 +559,13 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className={cn("min-w-0 flex-1 transition-opacity duration-[var(--dur-fast)]", dimmed && "opacity-55")}>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            {!pack && (
+              <ProviderIcon
+                provider={{ id: plugin.providerId || plugin.id, kind: `plugin:${plugin.id}` }}
+                className="h-4 w-4"
+                fallback={null}
+              />
+            )}
             <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{plugin.name}</p>
             {(versionText || updateVersionText) && (
               <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
@@ -593,7 +630,9 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
                   disabled={manager.downloadBusy || busy || isUpdatingJsPlugin}
                   onClick={() => void manager.installOfficialJsPlugin(plugin.id, plugin.name, true)}
                 >
-                  <Download className="h-3.5 w-3.5" aria-hidden />
+                  {isUpdatingJsPlugin
+                    ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                    : <Download className="h-3.5 w-3.5" aria-hidden />}
                   {isUpdatingJsPlugin ? "更新中…" : "更新"}
                 </Button>
               )}
@@ -647,6 +686,7 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
       {pack?.residency?.state === "failed" && (
         <p role="alert" className="mt-1 text-xs text-[var(--color-err)]">常驻加载失败：{pack.residency.error}</p>
       )}
+      {isUpdatingJsPlugin && <PluginInstallStatus label="正在下载并更新插件…" />}
       <RowError text={manager.rowErrors[plugin.id] ?? manager.downloadError(plugin.id) ?? manager.pluginInstallError(plugin.id)} />
     </div>
   );
@@ -954,6 +994,11 @@ function AvailablePluginRow({ official, manager }: {
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <ProviderIcon
+              provider={{ id: official.id, kind: `plugin:${official.id}` }}
+              className="h-4 w-4"
+              fallback={null}
+            />
             <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{official.name}</p>
             {versionText && <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{versionText}</span>}
             {official.sizeBytes > 0 && (
@@ -977,10 +1022,13 @@ function AvailablePluginRow({ official, manager }: {
           disabled={manager.downloadBusy || busy}
           onClick={() => void manager.installOfficialJsPlugin(official.id, official.name, false)}
         >
-          <Download className="h-3.5 w-3.5" aria-hidden />
+          {busy
+            ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
+            : <Download className="h-3.5 w-3.5" aria-hidden />}
           {busy ? "安装中…" : "安装"}
         </Button>
       </div>
+      {busy && <PluginInstallStatus label="正在下载并校验官方插件包…" />}
       <RowError text={manager.pluginInstallError(official.id)} />
     </div>
   );
@@ -991,7 +1039,7 @@ export function PluginsPanel({ onConfigureProvider, canConfigureProvider }: {
   onConfigureProvider?: (providerId: string) => void;
   canConfigureProvider?: (providerId: string) => boolean;
 } = {}) {
-  const manager = usePluginManager("plugins");
+  const manager = usePluginManager("plugins", onConfigureProvider);
   const installedPlugins = manager.snapshot?.plugins.filter((plugin) => plugin.runtimeKind !== "model-pack") ?? [];
   const officialCatalog = manager.officialPlugins ?? [];
   const availableOfficial = officialCatalog.filter(

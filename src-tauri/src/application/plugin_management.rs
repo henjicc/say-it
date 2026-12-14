@@ -240,6 +240,14 @@ pub(crate) fn reload_provider_plugins(
     app: tauri::AppHandle,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<PluginRegistrySnapshot, String> {
+    reload_provider_plugins_inner(app, state, None)
+}
+
+fn reload_provider_plugins_inner(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, RuntimeState>,
+    auto_enable_plugin_id: Option<&str>,
+) -> Result<PluginRegistrySnapshot, String> {
     let suspension = local_asr_cache::suspend_all()?;
     let registry = match load_registry(&app) {
         Ok(registry) => registry,
@@ -255,6 +263,9 @@ pub(crate) fn reload_provider_plugins(
             .lock()
             .map_err(|_| "供应商配置锁失败".to_string())?;
         registry.merge_provider_profiles(&mut providers);
+        if let Some(plugin_id) = auto_enable_plugin_id {
+            registry.enable_plugin_profile(&mut providers, plugin_id);
+        }
     }
     *state
         .plugin_registry
@@ -302,11 +313,19 @@ pub(crate) async fn install_provider_plugin(
     .await
     .map_err(|error| format!("插件安装任务失败：{error}"));
     drop(suspension);
-    if let Err(error) = result.and_then(|result| result) {
-        sync_resident_models(&app, &state)?;
-        return Err(error);
-    }
-    reload_provider_plugins(app, state)
+    let installed = match result.and_then(|result| result) {
+        Ok(installed) => installed,
+        Err(error) => {
+            sync_resident_models(&app, &state)?;
+            return Err(error);
+        }
+    };
+    // 首次安装或卸载后重装时自动启用，避免保留的旧配置让新装插件保持停用态。
+    let auto_enable = installed
+        .replaced_version
+        .is_none()
+        .then_some(installed.plugin_id.as_str());
+    reload_provider_plugins_inner(app, state, auto_enable)
 }
 
 #[tauri::command]

@@ -1806,6 +1806,25 @@ impl PluginRegistry {
         }
         *settings = super::normalize_settings(settings.clone());
     }
+
+    /// 首次安装或卸载后重装指定插件时，确保其供应商配置处于启用状态（保留先前保存的非敏感配置）。
+    pub fn enable_plugin_profile(&self, settings: &mut ProviderSettings, plugin_id: &str) {
+        let Some(plugin) = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id)
+        else {
+            return;
+        };
+        let provider_id = &plugin.manifest.provider.id;
+        if let Some(profile) = settings.profiles.iter_mut().find(|profile| {
+            profile.id == *provider_id
+                && (profile.kind.starts_with("plugin:") || profile.kind.starts_with("model-pack:"))
+        }) {
+            profile.enabled = true;
+            *settings = super::normalize_settings(settings.clone());
+        }
+    }
 }
 
 fn models_dir_from_plugin_root(plugin_root: &Path) -> PathBuf {
@@ -2035,6 +2054,9 @@ mod tests {
         assert!(!disabled.enabled);
         let snapshot = registry.snapshot_with_provider_settings(Some(&settings));
         assert!(!snapshot.plugins[0].enabled);
+        registry.enable_plugin_profile(&mut settings, "test-provider");
+        let reenabled = registry.snapshot_with_provider_settings(Some(&settings));
+        assert!(reenabled.plugins[0].enabled);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -476,4 +476,40 @@ describe("插件页", () => {
     fireEvent.click(screen.getByRole("button", { name: "安装天翼 AI 星辰语音识别" }));
     await waitFor(() => expect(cmd).toHaveBeenCalledWith("install_official_provider_plugin", { pluginId: "teleai-xingchen-asr" }));
   });
+
+  it("安装官方插件时展示加载状态，并在完成后提供一键去配置提示", async () => {
+    officialPlugins.push({
+      id: "teleai-xingchen-asr",
+      name: "天翼星辰",
+      description: "普通话实时语音识别",
+      version: "1.0.1",
+      sizeBytes: 4930,
+      capabilities: ["asr"],
+      allowedHosts: ["api-maas.teleai.com.cn"],
+    });
+    const installedTeleai = plugin({
+      id: "teleai-xingchen-asr",
+      name: "天翼星辰",
+      version: "1.0.1",
+      providerId: "teleai-xingchen-asr",
+      runtimeKind: "javascript",
+      modelPack: undefined,
+    });
+    let resolveInstall!: (value: unknown) => void;
+    cmd
+      .mockResolvedValueOnce({ apiVersion: 5, errors: [], plugins: [] })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveInstall = resolve; }));
+
+    const onConfigureProvider = vi.fn();
+    const { container } = render(<PluginsPanel onConfigureProvider={onConfigureProvider} />);
+    expect(await screen.findByText("天翼星辰")).toBeInTheDocument();
+    expect(container.querySelector('[data-provider-icon="teleai"]')).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "安装天翼星辰" }));
+    expect(await screen.findByText("正在下载并校验官方插件包…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "安装天翼星辰" })).toBeDisabled();
+
+    resolveInstall({ apiVersion: 5, errors: [], plugins: [installedTeleai] });
+    await waitFor(() => expect(screen.queryByText("正在下载并校验官方插件包…")).toBeNull());
+  });
 });

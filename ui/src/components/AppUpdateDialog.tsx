@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Download, Pause, X } from "lucide-react";
+import { Download, LoaderCircle, Pause, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { IconButton } from "@/components/ui/IconButton";
 import { Meter } from "@/components/ui/Meter";
@@ -558,7 +558,9 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                           aria-label={`更新${plugin.name}`}
                           onClick={() => void installOfficialPlugin(plugin.id)}
                         >
-                          <Download className="h-3.5 w-3.5" aria-hidden />
+                          {busy
+                            ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                            : <Download className="h-3.5 w-3.5" aria-hidden />}
                           {busy ? "更新中…" : "更新"}
                         </Button>
                       </div>
