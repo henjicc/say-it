@@ -287,8 +287,8 @@ export function SimpleDictation() {
                     </Button>
                   </Row>
                   <Row
-                    label="自动替换"
-                    hint="按自定义词表或正则做确定性替换，可在润色之后作最终兜底。"
+                    label="本地规则"
+                    hint="按自定义词表或正则清理语气词、规范标点并纠错，在润色之后作最终兜底。"
                   >
                     <Button
                       size="sm"
@@ -450,7 +450,7 @@ export function SimpleDictation() {
         </CrossSlide>
       }
       />
-      <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} title="自动替换" showToggle />
+      <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} title="本地规则" showToggle />
       <QuickSnippetsModal open={snippetsModalOpen} onClose={() => setSnippetsModalOpen(false)} title="快捷短语" showToggle />
       <PersonaModal open={personaModalOpen} onClose={() => setPersonaModalOpen(false)} />
       {contextToggle.modal}
