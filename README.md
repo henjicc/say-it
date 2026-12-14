@@ -6,7 +6,7 @@
   **开源免费的全能 AI 语音工具 · 说了，就写好了**
 
   <p>
-    <a href="https://henjicc.github.io/say-it/">访问官网</a> ·
+    <a href="https://sayit.henjihenji.com/">访问官网</a> ·
     <a href="#-下载与安装">立即下载</a> ·
     <a href="#-核心功能">核心功能</a> ·
     <a href="#-模型与插件扩展">模型与插件</a> ·
@@ -14,7 +14,7 @@
     <a href="https://github.com/henjicc/say-it/issues">问题反馈</a>
   </p>
 
-  [![Website](https://img.shields.io/badge/官网-henjicc.github.io%2Fsay--it-2563EB?style=flat-square)](https://henjicc.github.io/say-it/)
+  [![Website](https://img.shields.io/badge/官网-sayit.henjihenji.com-2563EB?style=flat-square)](https://sayit.henjihenji.com/)
   [![Latest Release](https://img.shields.io/github/v/release/henjicc/say-it?style=flat-square&label=最新版本)](https://github.com/henjicc/say-it/releases/latest)
   [![Downloads](https://img.shields.io/github/downloads/henjicc/say-it/total?style=flat-square&label=下载量)](https://github.com/henjicc/say-it/releases)
   [![License](https://img.shields.io/github/license/henjicc/say-it?style=flat-square&label=许可证)](LICENSE)
@@ -68,7 +68,7 @@
 
 ## 📥 下载与安装
 
-可直接前往 [官网下载页](https://henjicc.github.io/say-it/) 获取国内加速镜像，或通过 GitHub Releases 下载最新安装包：
+可直接前往 [官网下载页](https://sayit.henjihenji.com/) 获取国内加速镜像，或通过 GitHub Releases 下载最新安装包：
 
 | 平台 | 适用环境 | 安装包 | 下载地址 |
 | --- | --- | --- | --- |
@@ -95,7 +95,7 @@
 - **官方本地模型包**：在专业模式「模型 → 本地模型」（或简易模式「设置 → 模型 → 本地模型」）一键下载（支持断点续传、暂停/取消与自动更新），下载后完全离线运行；完整模型清单与体积见 [`model-packs/RELEASE_NOTES.md`](model-packs/RELEASE_NOTES.md)。
 - **JavaScript 供应商插件（API v5）**：在专业模式「模型 → 插件」拖入或双击 `.sayit` 文件即可安装新的在线语音识别、翻译、OCR 或大模型供应商；所有插件均在 QuickJS 沙箱内运行，由 Rust 宿主强制校验清单、Ed25519 签名、主机白名单与凭据边界。
 - **用 AI Agent 自动适配新服务（推荐）**：
-  - 直接下载完整插件开发 Skill 包（`v1.1.0`，含接口规范、连接器模板与一键校验签名脚本）：[下载 `adapt-sayit-provider-skill.zip`](https://henjicc.github.io/say-it/skills/adapt-sayit-provider-skill.zip)
+  - 直接下载完整插件开发 Skill 包（`v1.1.0`，含接口规范、连接器模板与一键校验签名脚本）：[下载 `adapt-sayit-provider-skill.zip`](https://sayit.henjihenji.com/skills/adapt-sayit-provider-skill.zip)
   - 下载后发给你的 AI Agent（如 Antigravity、Codex、Claude Code 等），让它帮你安装 Skill 并自动适配想用的服务、产出可直接导入的 `.sayit` 文件。
   - 仓库内已同步提供项目级 Skill（`.agents/skills/`、`.codex/skills/`、`.claude/skills/`）：[`SKILL.md`](.codex/skills/adapt-sayit-provider/SKILL.md) · [插件接口规范](.codex/skills/adapt-sayit-provider/references/plugin-api.md)
 
@@ -160,7 +160,7 @@ say-it/
 │   ├── llm-engine/         # 独立本地润色推理进程 sayit-llm
 │   ├── context-probe/      # Windows 上下文探针进程
 │   └── src/                # 领域服务、Tauri 命令、桌面原生交互与 QuickJS 插件运行时
-├── site/                   # 官方宣传页纯前端源码（自动部署至 GitHub Pages）
+├── site/                   # 官方宣传页纯前端源码（自动部署至 Cloudflare Pages，https://sayit.henjihenji.com/）
 ├── model-packs/            # 官方离线模型包清单与发布说明
 ├── .agents/skills/         # 项目级 AI Agent Skill（与 .codex / .claude 自动同步）
 ├── scripts/                # 构建、校验、Skill 同步、签名与发布脚本

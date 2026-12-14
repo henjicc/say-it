@@ -167,7 +167,7 @@ function buildMetaSource(version, zipBytes) {
 export const PLUGIN_SKILL_META = {
   id: "${SKILL_ID}",
   version: "${version}",
-  zipPath: "./skills/${SKILL_ID}-skill.zip",
+  zipPath: "/skills/${SKILL_ID}-skill.zip",
   downloadFilename: "${SKILL_ID}-v${version}.zip",
   sizeKb: ${sizeKb},
 } as const;

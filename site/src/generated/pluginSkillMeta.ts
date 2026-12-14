@@ -2,7 +2,7 @@
 export const PLUGIN_SKILL_META = {
   id: "adapt-sayit-provider",
   version: "1.1.0",
-  zipPath: "./skills/adapt-sayit-provider-skill.zip",
+  zipPath: "/skills/adapt-sayit-provider-skill.zip",
   downloadFilename: "adapt-sayit-provider-v1.1.0.zip",
-  sizeKb: 26,
+  sizeKb: 27,
 } as const;
