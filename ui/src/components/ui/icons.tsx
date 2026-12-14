@@ -174,3 +174,48 @@ export function TeleAiIcon({
     </svg>
   );
 }
+
+/**
+ * 讯飞语音（讯飞开放平台）品牌矢量图标（24×24 光学平衡）：
+ * 按官方云朵对话泡与五段声波徽标几何重绘，支持亮/暗背景色阶适配与单色变体，
+ * 并通过唯一前缀隔离 `<defs>` 渐变 ID，避免同页多实例冲突。
+ */
+export function XfyunIcon({
+  theme = "light",
+  variant = "color",
+  idPrefix,
+  className,
+}: {
+  theme?: "light" | "dark";
+  variant?: "color" | "mono";
+  idPrefix?: string;
+  className?: string;
+}) {
+  const rawId = useId();
+  const prefix = idPrefix ?? `xfyun_${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const mono = variant === "mono";
+  const dark = theme === "dark";
+  const fillId = `${prefix}_cloud`;
+
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      {!mono && (
+        <defs>
+          <linearGradient id={fillId} x1="3.2" y1="2.8" x2="20.6" y2="21.2" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor={dark ? "#66A8FF" : "#4A94FF"} />
+            <stop offset="52%" stopColor={dark ? "#458DFF" : "#3580FF"} />
+            <stop offset="100%" stopColor={dark ? "#2B72F2" : "#1F66EB"} />
+          </linearGradient>
+        </defs>
+      )}
+      <g transform="translate(1.5 1.5) scale(0.875)">
+        <path
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M20.713 6.655c-.414-1.426-1.748-2.472-3.357-2.472a3.62 3.62 0 00-1.7.423C14.62 3.046 12.804 2 10.735 2 7.77 2 5.31 4.16 4.943 6.944 2.138 7.39 0 9.728 0 12.58c0 3.14 2.62 5.68 5.862 5.68 1.61 0 3.08-.646 4.138-1.671.276-.267.529-.557.736-.89a5.02 5.02 0 01-.713.845 8.998 8.998 0 00-1.77 5.39V22a16.682 16.682 0 018.666-2.717h.046c3.035 0 5.633-1.871 6.621-4.499A6.599 6.599 0 0024 12.445c0-2.427-1.31-4.565-3.287-5.79zM6.966 12.869a.836.836 0 01-.851.824.81.81 0 01-.805-.824v-2.183a.81.81 0 01.805-.824c.46 0 .85.379.85.824v2.183zm3.011 1.069a.86.86 0 01-.874.846.86.86 0 01-.873-.846v-4.9a.86.86 0 01.873-.846.86.86 0 01.874.846v4.9zm3.104-1.047c0 .445-.414.824-.874.824s-.85-.379-.85-.824v-2.227c0-.446.367-.824.85-.824.46 0 .873.378.873.824v2.227zm3.149 1.069a.86.86 0 01-.874.846.86.86 0 01-.873-.846v-4.9a.86.86 0 01.873-.846.86.86 0 01.874.846v4.9zm3.08-1.091a.836.836 0 01-.85.824.81.81 0 01-.805-.824v-2.183a.81.81 0 01.805-.824c.46 0 .85.379.85.824v2.183z"
+          fill={mono ? "currentColor" : `url(#${fillId})`}
+        />
+      </g>
+    </svg>
+  );
+}

@@ -8,7 +8,7 @@ import {
   type BrandIconVariant,
 } from "@henjicc/ai-sdk/icons";
 import { Cloud } from "lucide-react";
-import { LocalModelIcon, TeleAiIcon } from "@/components/ui/icons";
+import { LocalModelIcon, TeleAiIcon, XfyunIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
 import { resolveThemeTone, useThemeStore } from "@/store/useThemeStore";
 
@@ -96,7 +96,7 @@ function collectProviderIconCandidates(target?: ProviderIconTarget | null): {
   return { candidates, endpointProfile };
 }
 
-type AppBrandIconId = "teleai";
+type AppBrandIconId = "teleai" | "xfyun";
 
 /** 识别由应用内置补充的品牌矢量图标（例如官方插件供应商，尚未进入 SDK 图标库）。 */
 function resolveAppBrandIcon(target?: ProviderIconTarget | null): AppBrandIconId | null {
@@ -109,6 +109,16 @@ function resolveAppBrandIcon(target?: ProviderIconTarget | null): AppBrandIconId
       || candidate.startsWith("xingchen-")
     ) {
       return "teleai";
+    }
+    if (
+      candidate === "xfyun"
+      || candidate.startsWith("xfyun-")
+      || candidate === "iflytek"
+      || candidate.startsWith("iflytek-")
+      || candidate === "xunfei"
+      || candidate.startsWith("xunfei-")
+    ) {
+      return "xfyun";
     }
   }
   return null;
@@ -205,6 +215,21 @@ export function ProviderIcon({
         )}
       >
         <TeleAiIcon theme={resolvedTheme} variant={variant} idPrefix={idPrefix} />
+      </span>
+    );
+  }
+
+  if (appBrandIcon === "xfyun") {
+    return (
+      <span
+        aria-hidden
+        data-provider-icon="xfyun"
+        className={cn(
+          "inline-flex shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full",
+          className,
+        )}
+      >
+        <XfyunIcon theme={resolvedTheme} variant={variant} idPrefix={idPrefix} />
       </span>
     );
   }

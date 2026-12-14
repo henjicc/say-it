@@ -114,6 +114,38 @@ describe("ProviderIcon", () => {
     expect(rerenderedIcons[1].innerHTML).toContain('fill="currentColor"');
   });
 
+  it("renders bundled iFLYTEK brand icon with scoped gradient IDs, theme tone, and mono variant", () => {
+    useThemeStore.setState((state) => ({ theme: { ...state.theme, tone: "light" } }));
+    const { container, rerender } = render(
+      <div>
+        <ProviderIcon provider={{ id: "xfyun-iat-asr", kind: "plugin:xfyun-iat-asr" }} />
+        <ProviderIcon provider="iflytek" />
+      </div>,
+    );
+
+    const icons = container.querySelectorAll('[data-provider-icon="xfyun"]');
+    expect(icons).toHaveLength(2);
+    const firstId = icons[0].querySelector("linearGradient")?.getAttribute("id");
+    const secondId = icons[1].querySelector("linearGradient")?.getAttribute("id");
+    expect(firstId).toBeTruthy();
+    expect(secondId).toBeTruthy();
+    expect(firstId).not.toBe(secondId);
+
+    const lightHtml = icons[0].innerHTML;
+    useThemeStore.setState((state) => ({ theme: { ...state.theme, tone: "dark" } }));
+    rerender(
+      <div>
+        <ProviderIcon provider={{ id: "xfyun-iat-asr", kind: "plugin:xfyun-iat-asr" }} />
+        <ProviderIcon provider="iflytek" variant="mono" />
+      </div>,
+    );
+
+    const rerenderedIcons = container.querySelectorAll('[data-provider-icon="xfyun"]');
+    expect(rerenderedIcons[0].innerHTML).not.toBe(lightHtml);
+    expect(rerenderedIcons[1].querySelector("defs")).toBeNull();
+    expect(rerenderedIcons[1].innerHTML).toContain('fill="currentColor"');
+  });
+
   it("falls back to vector icon when provider has no brand asset", () => {
     const { container } = render(<ProviderIcon provider={{ adapter: "custom" }} />);
     expect(container.querySelector("[data-provider-icon]")).toBeNull();
