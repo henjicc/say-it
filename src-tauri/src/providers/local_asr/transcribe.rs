@@ -200,18 +200,22 @@ impl TranscribeRecognizer {
             ..Default::default()
         };
         let mut output = run_session_once(&mut session, &self.cancel, samples, &options, cancel)?;
-        // 小参数自回归 ASR（如 Qwen3-ASR-0.6B）在短句/低信噪比下偶发直接复读热词词表或滚动上文；
-        // 检出后立刻清掉热词与上下文重跑同一段音频，既救回真实口述又防止噪声污染下游整理。
+        // 小参数自回归 ASR（如 Qwen3-ASR-0.6B）在短句/低信噪比/歌曲间奏下偶发直接复读热词词表、
+        // 个人背景或滚动上文；检出后立刻清掉热词与上下文重跑同一段音频，防止背景说明污染识别结果。
         if !options.vocabulary.is_empty() || options.prompt.is_some() {
-            if let Some(reason) =
-                detect_prompt_echo(&output.text, &options.vocabulary, rolling_context)
-            {
+            if let Some(reason) = detect_prompt_echo(
+                &output.text,
+                &options.vocabulary,
+                &customization.context,
+                rolling_context,
+            ) {
                 crate::application::diagnostics::event(
                     "warn",
                     "localAsr.vocabEchoRetry",
                     serde_json::json!({
                         "reason": reason,
                         "vocabCount": options.vocabulary.len(),
+                        "contextChars": customization.context.chars().count(),
                         "rollingContextChars": rolling_context.chars().count(),
                         "echoChars": output.text.chars().count(),
                     }),
@@ -345,10 +349,11 @@ fn run_session_once(
     }
 }
 
-/// 检测本地 ASR 输出是否触发了 Prompt 复读幻觉（热词词表泄露或滚动上文原样复读）。
+/// 检测本地 ASR 输出是否触发了 Prompt 复读幻觉（热词词表泄露、个人背景复读或滚动上文复读）。
 pub(super) fn detect_prompt_echo(
     text: &str,
     vocabulary: &[String],
+    base_context: &str,
     rolling_context: &str,
 ) -> Option<&'static str> {
     if text.trim().is_empty() {
@@ -356,6 +361,9 @@ pub(super) fn detect_prompt_echo(
     }
     if !vocabulary.is_empty() && is_vocabulary_echo(text, vocabulary) {
         return Some("vocabulary_echo");
+    }
+    if !base_context.trim().is_empty() && is_base_context_echo(text, base_context) {
+        return Some("context_echo");
     }
     if !rolling_context.trim().is_empty() && is_rolling_context_echo(text, rolling_context) {
         return Some("rolling_context_echo");
@@ -470,6 +478,20 @@ pub(super) fn is_vocabulary_echo(text: &str, vocabulary: &[String]) -> bool {
     }
 
     almost_all_vocab || ordered_echo || ordered_burst
+}
+
+/// 检测本地 ASR 是否复读传入的个人背景（`customization.context`）。
+/// 除长子串复读外，若较短的个人背景（≥ 6 字）几乎整段被原样复读，也一并拦截。
+pub(super) fn is_base_context_echo(text: &str, base_context: &str) -> bool {
+    let text_chars = normalize_echo_chars(text);
+    let ctx_chars = normalize_echo_chars(base_context);
+    if text_chars.len() < 6 || ctx_chars.len() < 6 {
+        return false;
+    }
+    let lcs = longest_common_substring_len(&text_chars, &ctx_chars);
+    lcs >= 18
+        || (lcs >= 12 && lcs.saturating_mul(2) >= text_chars.len())
+        || (lcs == ctx_chars.len() && lcs.saturating_mul(4) >= text_chars.len().saturating_mul(3))
 }
 
 /// 检测本地 ASR 是否直接照抄前一段传入的 `rolling_context`（去标点与空白后比对最长公共子串）。
@@ -678,6 +700,7 @@ mod tests {
             detect_prompt_echo(
                 "AlphaOS Agent 工具箱 Artifacts WorkSpace Nova Redesign 看看有没有一个插件可以装在本地客户端上实现很方便的操作",
                 &vocab,
+                "",
                 rolling,
             ),
             Some("vocabulary_echo"),
@@ -688,6 +711,7 @@ mod tests {
             detect_prompt_echo(
                 "有没有一个插件可以装在本地客户端上实现很方便的操作，或者别的方案？",
                 &vocab,
+                "",
                 rolling,
             ),
             Some("rolling_context_echo"),
@@ -695,7 +719,34 @@ mod tests {
 
         // 正常续说仅复用了前一段中的短名词短语（< 12 字），绝不误判。
         assert_eq!(
-            detect_prompt_echo("本地客户端上装完以后记得重启一下看看效果", &vocab, rolling),
+            detect_prompt_echo("本地客户端上装完以后记得重启一下看看效果", &vocab, "", rolling),
+            None,
+        );
+    }
+
+    #[test]
+    fn detects_personal_context_echo_without_flagging_normal_speech() {
+        let bio = "我从事软件开发，平时常聊代码、架构、Git 与主流开发框架，表达希望简洁准确。";
+
+        // 整句原样复读个人背景必须命中。
+        assert_eq!(
+            detect_prompt_echo(bio, &[], bio, ""),
+            Some("context_echo"),
+        );
+        // 复读其中大段片段（含轻微标点变化）必须命中。
+        assert_eq!(
+            detect_prompt_echo("平时常聊代码架构Git与主流开发框架，表达希望简洁准确", &[], bio, ""),
+            Some("context_echo"),
+        );
+        // 较短的个人背景被整句原样复读也应命中。
+        let short_bio = "我从事软件开发";
+        assert_eq!(
+            detect_prompt_echo("我从事软件开发。", &[], short_bio, ""),
+            Some("context_echo"),
+        );
+        // 正常口述仅提及背景里的少量术语，绝不误判。
+        assert_eq!(
+            detect_prompt_echo("今天帮我看一下这个 Git 分支的架构代码", &[], bio, ""),
             None,
         );
     }

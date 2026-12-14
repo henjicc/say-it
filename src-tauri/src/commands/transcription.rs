@@ -332,7 +332,7 @@ pub(crate) async fn transcription_start_with_recording(
     }
 
     let params = params.unwrap_or_default();
-    let provider_result = resolve_file_recognition_provider(&state, &params.model);
+    let provider_result = resolve_file_recognition_provider(&state, &params.model, kind);
     let job_id = Uuid::new_v4().to_string();
     let cancel = Arc::new(CancellationFlag::new(false));
     startup::register_job(state, &job_id, kind, cancel.clone(), register_owner)?;
@@ -562,9 +562,22 @@ fn normalize_stored_params(
     params
 }
 
+fn apply_transcription_kind_customization(
+    mut customization: crate::providers::RequestCustomization,
+    kind: &str,
+) -> crate::providers::RequestCustomization {
+    // 录音转写/字幕转写/文稿对齐/模型对比面对的是任意外部音视频（歌曲、播客、会议等），
+    // 不向 ASR 注入用户个人背景，避免低信噪比或间奏段被自回归模型复读；仅保留热词纠偏。
+    if kind != "dictation" {
+        customization.context.clear();
+    }
+    customization
+}
+
 fn resolve_file_recognition_provider(
     state: &RuntimeState,
     model: &str,
+    kind: &str,
 ) -> Result<FileRecognitionProvider, String> {
     let (plugin_model_provider, local_model) = {
         let registry = state
@@ -596,12 +609,16 @@ fn resolve_file_recognition_provider(
         .map_err(|_| "插件注册表锁失败".to_string())?
         .runtime_for_provider(&provider_id)?
         .map(|spec| spec.bind_credentials(state.credentials.clone()));
+    let customization = apply_transcription_kind_customization(
+        crate::application::customization::resolve_for_model(state, model),
+        kind,
+    );
     file_recognition_for_with_extensions(
         &profile,
         plugin,
         local_model,
         state.credentials.clone(),
-        crate::application::customization::resolve_for_model(state, model),
+        customization,
     )
     .map_err(|error| error.to_string())
 }
@@ -690,5 +707,24 @@ mod tests {
             let stored = json!({ "diarizationEnabled": true, "speakerCount": count });
             assert_eq!(normalize_stored_params(Some(&stored), exists).speaker_count, expected);
         }
+    }
+
+    #[test]
+    fn non_dictation_transcription_drops_personal_context_but_keeps_hotwords() {
+        let base = crate::providers::RequestCustomization {
+            context: "我从事软件开发，平时常聊代码、架构、Git 与主流开发框架。".into(),
+            hotwords: vec![crate::providers::capabilities::HotwordEntry {
+                text: "SayIt".into(),
+                weight: 4,
+            }],
+        };
+        for kind in ["transcribe", "align", "compare"] {
+            let filtered = apply_transcription_kind_customization(base.clone(), kind);
+            assert!(filtered.context.is_empty(), "{kind} 不应下发个人背景");
+            assert_eq!(filtered.hotwords.len(), 1, "{kind} 应保留热词");
+        }
+        let dictation = apply_transcription_kind_customization(base.clone(), "dictation");
+        assert_eq!(dictation.context, base.context);
+        assert_eq!(dictation.hotwords.len(), 1);
     }
 }
