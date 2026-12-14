@@ -7,6 +7,7 @@ import { Group, Row } from "@/components/ui/Group";
 import { NumberInput, Textarea } from "@/components/ui/Input";
 import { useConfirm } from "@/components/ui/useConfirm";
 import { Switch } from "@/components/ui/Switch";
+import { useT } from "@/i18n";
 import { CMD, cmd } from "@/lib/tauri";
 import { saveAppSettings, useAppSettings } from "@/store/useAppSettingsStore";
 import { McpIntegrationSection } from "@/views/McpIntegrationSection";
@@ -54,6 +55,7 @@ export function useHistoryPrefs() {
 }
 
 export function SettingsHistoryPanel() {
+  const t = useT();
   const { confirm, dialog } = useConfirm();
   const { prefs, save } = useHistoryPrefs();
   const [excludedText, setExcludedText] = useState(() => prefs.excludedApps.join("\n"));
@@ -61,16 +63,16 @@ export function SettingsHistoryPanel() {
   async function clear() {
     if (
       !(await confirm({
-        title: "确认清空全部历史",
-        message: "将清空全部本地历史和纠错样本。此操作不可撤销。",
-        confirmLabel: "清空历史",
+        title: t("settings.history.clearAllTitle"),
+        message: t("settings.history.clearAllMessage"),
+        confirmLabel: t("settings.history.clearAllConfirm"),
       }))
     ) {
       return;
     }
     try {
       await cmd(CMD.clearHistory);
-      notify("历史已清空");
+      notify(t("settings.history.clearedAllToast"));
     } catch (error) {
       notifyError(error);
     }
@@ -79,16 +81,16 @@ export function SettingsHistoryPanel() {
   async function clearUsage() {
     if (
       !(await confirm({
-        title: "确认清空使用统计",
-        message: "将清空本地累计使用统计，历史记录不会受到影响。",
-        confirmLabel: "清空统计",
+        title: t("settings.history.clearUsageTitle"),
+        message: t("settings.history.clearUsageMessage"),
+        confirmLabel: t("settings.history.clearUsageConfirm"),
       }))
     ) {
       return;
     }
     try {
       await cmd(CMD.clearUsageSummary);
-      notify("使用统计已清空");
+      notify(t("settings.history.clearedUsageToast"));
     } catch (error) {
       notifyError(error);
     }
@@ -97,16 +99,16 @@ export function SettingsHistoryPanel() {
   async function clearLearning() {
     if (
       !(await confirm({
-        title: "确认清空学习记忆",
-        message: "将清空全部个性化学习记忆，历史正文会保留。此操作不可撤销。",
-        confirmLabel: "清空记忆",
+        title: t("settings.history.clearLearningTitle"),
+        message: t("settings.history.clearLearningMessage"),
+        confirmLabel: t("settings.history.clearLearningConfirm"),
       }))
     ) {
       return;
     }
     try {
       await cmd(CMD.clearLearningMemory);
-      notify("学习记忆已清空");
+      notify(t("settings.history.clearedLearningToast"));
     } catch (error) {
       notifyError(error);
     }
@@ -116,10 +118,9 @@ export function SettingsHistoryPanel() {
     if (
       enabled &&
       !(await confirm({
-        title: "开启云端学习上下文",
-        message:
-          "开启后，云端智能处理会接收最多三条与当前文本直接相关、已脱敏的局部纠错，以及一条已确认的表达偏好。是否继续？",
-        confirmLabel: "开启",
+        title: t("settings.history.cloudConfirmTitle"),
+        message: t("settings.history.cloudConfirmMessage"),
+        confirmLabel: t("settings.history.cloudConfirmAction"),
         danger: false,
       }))
     ) {
@@ -130,42 +131,42 @@ export function SettingsHistoryPanel() {
 
   return (
     <InspectorBody>
-      <Group title="本地历史" description="历史记录只保存在本机，不会记录密码输入框中的内容；可按需开启录音保存以在历史页回放诊断。">
-        <Row label="保存历史" controlId="history-enabled" hint="关闭后新任务不再写入，已有记录不会自动删除。">
-          <Switch id="history-enabled" checked={prefs.enabled} onChange={(enabled) => void save({ ...prefs, enabled })} label="保存历史" />
+      <Group title={t("settings.history.localGroup")} description={t("settings.history.localDesc")}>
+        <Row label={t("settings.history.saveHistory")} controlId="history-enabled" hint={t("settings.history.saveHistoryHint")}>
+          <Switch id="history-enabled" checked={prefs.enabled} onChange={(enabled) => void save({ ...prefs, enabled })} label={t("settings.history.saveHistory")} />
         </Row>
-        <Row label="保存历史录音" controlId="history-save-audio" hint="开启后同时保存单次语音输入的 WAV 录音文件（实时模式最长 5 分钟），可在历史页直接回放以诊断收音；删除记录或到期时自动清理。">
+        <Row label={t("settings.history.saveAudio")} controlId="history-save-audio" hint={t("settings.history.saveAudioHint")}>
           <Switch
             id="history-save-audio"
             checked={prefs.saveAudioEnabled}
             disabled={!prefs.enabled}
             onChange={(saveAudioEnabled) => void save({ ...prefs, saveAudioEnabled })}
-            label="保存历史录音"
+            label={t("settings.history.saveAudio")}
           />
         </Row>
-        <Row label="保存智能处理输入" controlId="history-smart-input" hint="同时保存每次智能处理发给模型的完整内容（含屏幕识别出的文字）和模型原始输出，用于以后训练本地模型。屏幕文字较多时，每条记录会明显变大。">
+        <Row label={t("settings.history.saveSmartInput")} controlId="history-smart-input" hint={t("settings.history.saveSmartInputHint")}>
           <Switch
             id="history-smart-input"
             checked={prefs.smartInputRecordingEnabled}
             disabled={!prefs.enabled}
             onChange={(smartInputRecordingEnabled) => void save({ ...prefs, smartInputRecordingEnabled })}
-            label="保存智能处理输入"
+            label={t("settings.history.saveSmartInput")}
           />
         </Row>
-        <Row label="保留天数" hint="范围 1～3650 天，过期记录会自动清理。">
-          <NumberInput className="w-32" value={prefs.retentionDays} min={1} max={3650} onValueChange={(retentionDays) => void save({ ...prefs, retentionDays })} aria-label="历史保留天数" />
+        <Row label={t("settings.history.retentionDays")} hint={t("settings.history.retentionDaysHint")}>
+          <NumberInput className="w-32" value={prefs.retentionDays} min={1} max={3650} onValueChange={(retentionDays) => void save({ ...prefs, retentionDays })} aria-label={t("settings.history.retentionDaysAria")} />
         </Row>
         <div className="flex flex-col gap-2 p-3.5">
-          <span className="text-[13px] text-[var(--color-fg)]"><HelpLabel content="每行一个进程名或应用名，不区分大小写。">排除应用</HelpLabel></span>
+          <span className="text-[13px] text-[var(--color-fg)]"><HelpLabel content={t("settings.history.excludedAppsHint")}>{t("settings.history.excludedApps")}</HelpLabel></span>
           <Textarea value={excludedText} onChange={(event) => setExcludedText(event.target.value)} onBlur={() => {
             const excludedApps = excludedText.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
             void save({ ...prefs, excludedApps });
-          }} placeholder="例如：1Password.exe" aria-label="历史排除应用" />
+          }} placeholder={t("settings.history.excludedAppsPlaceholder")} aria-label={t("settings.history.excludedAppsAria")} />
         </div>
       </Group>
 
-      <Group title="个性化学习">
-        <Row label="记录发送前修改" controlId="history-final-draft-observation" hint="仅限本次语音输入对应输入框，最长观察 120 秒；不会常驻采集键盘或其他文本。">
+      <Group title={t("settings.history.learningGroup")}>
+        <Row label={t("settings.history.observeEdits")} controlId="history-final-draft-observation" hint={t("settings.history.observeEditsHint")}>
           <Switch
             id="history-final-draft-observation"
             checked={prefs.finalDraftObservationEnabled}
@@ -176,10 +177,10 @@ export function SettingsHistoryPanel() {
               correctionLearningEnabled: finalDraftObservationEnabled ? prefs.correctionLearningEnabled : false,
               cloudLearningContextEnabled: finalDraftObservationEnabled ? prefs.cloudLearningContextEnabled : false,
             })}
-            label="记录发送前修改"
+            label={t("settings.history.observeEdits")}
           />
         </Row>
-        <Row label="个性化纠错" controlId="history-correction-learning" hint="同一处纠正重复两次或经你确认后，才会用于以后的自动纠错。">
+        <Row label={t("settings.history.correctionLearning")} controlId="history-correction-learning" hint={t("settings.history.correctionLearningHint")}>
           <Switch
             id="history-correction-learning"
             checked={prefs.correctionLearningEnabled}
@@ -189,34 +190,34 @@ export function SettingsHistoryPanel() {
               correctionLearningEnabled,
               cloudLearningContextEnabled: correctionLearningEnabled ? prefs.cloudLearningContextEnabled : false,
             })}
-            label="个性化纠错"
+            label={t("settings.history.correctionLearning")}
           />
         </Row>
-        <Row label="云端参考学习记录" controlId="history-cloud-learning" hint="开启后，会向云端模型提供最多三条已去除敏感信息的纠错片段，帮助它理解你的习惯。默认关闭。">
+        <Row label={t("settings.history.cloudLearning")} controlId="history-cloud-learning" hint={t("settings.history.cloudLearningHint")}>
           <Switch
             id="history-cloud-learning"
             checked={prefs.cloudLearningContextEnabled}
             disabled={!prefs.correctionLearningEnabled}
             onChange={(enabled) => void setCloudLearningContext(enabled)}
-            label="云端参考学习记录"
+            label={t("settings.history.cloudLearning")}
           />
         </Row>
-        <Row label="学习记忆保留天数" hint="已学会的纠错习惯单独保存，可保留 1～3650 天。">
-          <NumberInput className="w-32" value={prefs.learningMemoryRetentionDays} min={1} max={3650} onValueChange={(learningMemoryRetentionDays) => void save({ ...prefs, learningMemoryRetentionDays })} aria-label="学习记忆保留天数" />
+        <Row label={t("settings.history.learningRetentionDays")} hint={t("settings.history.learningRetentionDaysHint")}>
+          <NumberInput className="w-32" value={prefs.learningMemoryRetentionDays} min={1} max={3650} onValueChange={(learningMemoryRetentionDays) => void save({ ...prefs, learningMemoryRetentionDays })} aria-label={t("settings.history.learningRetentionDays")} />
         </Row>
       </Group>
 
       <McpIntegrationSection />
 
-      <Group title="清理数据">
-        <Row label="全部历史" message="立即删除全部历史及其纠错样本，此操作不可撤销。">
-          <Button size="sm" variant="danger" onClick={() => void clear()}>清空全部历史</Button>
+      <Group title={t("settings.history.cleanupGroup")}>
+        <Row label={t("settings.history.cleanupAllLabel")} message={t("settings.history.cleanupAllMessage")}>
+          <Button size="sm" variant="danger" onClick={() => void clear()}>{t("settings.history.cleanupAllButton")}</Button>
         </Row>
-        <Row label="使用统计" hint="统计只包含次数、字数和时长；清空历史不会清除这些统计。">
-          <Button size="sm" variant="danger" onClick={() => void clearUsage()}>清空使用统计</Button>
+        <Row label={t("settings.history.cleanupUsageLabel")} hint={t("settings.history.cleanupUsageHint")}>
+          <Button size="sm" variant="danger" onClick={() => void clearUsage()}>{t("settings.history.cleanupUsageButton")}</Button>
         </Row>
-        <Row label="学习记忆" hint="清除纠错规则和表达偏好，但保留历史正文。">
-          <Button size="sm" variant="danger" onClick={() => void clearLearning()}>清空学习记忆</Button>
+        <Row label={t("settings.history.cleanupLearningLabel")} hint={t("settings.history.cleanupLearningHint")}>
+          <Button size="sm" variant="danger" onClick={() => void clearLearning()}>{t("settings.history.cleanupLearningButton")}</Button>
         </Row>
       </Group>
       {dialog}

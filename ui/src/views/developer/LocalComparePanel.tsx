@@ -8,6 +8,7 @@ import { Tabs } from "@/components/ui/Tabs";
 import { CMD, cmd } from "@/lib/tauri";
 import { formatMs, formatRate, modelKey } from "./format";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
+import { useT, type MessageKey } from "@/i18n";
 import { benchModelsQuery } from "@/views/developer/ModelBenchPanel";
 
 const STATUS_REFRESH_MS = 500;
@@ -50,23 +51,26 @@ interface CompareResult {
 }
 
 /** 与训练集的场景标签一一对应。 */
-const SCENES: [string, string][] = [
-  ["assistant", "向 AI 提需求"],
-  ["code", "写代码"],
-  ["chat", "聊天"],
-  ["writing", "写作"],
-  ["search", "搜索框"],
-  ["general", "通用"],
+const SCENES: [string, MessageKey][] = [
+  ["assistant", "developer.localCompare.scene.assistant"],
+  ["code", "developer.localCompare.scene.code"],
+  ["chat", "developer.localCompare.scene.chat"],
+  ["writing", "developer.localCompare.scene.writing"],
+  ["search", "developer.localCompare.scene.search"],
+  ["general", "developer.localCompare.scene.general"],
 ];
 
-function sceneLabel(scene: string) {
-  return SCENES.find(([key]) => key === scene)?.[1] ?? scene;
+function sceneLabel(scene: string, t: ReturnType<typeof useT>) {
+  const key = SCENES.find(([item]) => item === scene)?.[1];
+  return key ? t(key) : scene;
 }
 
-function statusText(status: LoadStatus | null) {
+function statusText(status: LoadStatus | null, t: ReturnType<typeof useT>) {
   if (status?.state === "failed") return status.error;
-  if (status?.state !== "ready") return "加载中…";
-  return status.loadMs === null ? "已就绪" : `已就绪（加载 ${formatMs(status.loadMs)}）`;
+  if (status?.state !== "ready") return t("developer.localCompare.statusLoading");
+  return status.loadMs === null
+    ? t("developer.localCompare.statusReady")
+    : t("developer.localCompare.statusReadyWithTime", { duration: formatMs(status.loadMs) });
 }
 
 function Metric({ children }: { children: React.ReactNode }) {
@@ -74,21 +78,22 @@ function Metric({ children }: { children: React.ReactNode }) {
 }
 
 function Result({ result }: { result: CompareResult }) {
+  const t = useT();
   return (
     <>
-      <Group title={`识别原文 · ${result.appName || "自定义文本"} · ${sceneLabel(result.scene)}`}>
+      <Group title={t("developer.localCompare.rawTextTitle", { app: result.appName || t("developer.test.sourceText"), scene: sceneLabel(result.scene, t) })}>
         <p className="select-text whitespace-pre-wrap break-words px-3.5 py-3 text-[13px] text-[var(--color-fg-muted)]">{result.rawText}</p>
       </Group>
-      <Group title="速度">
+      <Group title={t("developer.localCompare.speedTitle")}>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[480px] table-fixed text-[13px]">
-            <caption className="sr-only">各模型速度对比</caption>
+            <caption className="sr-only">{t("developer.localCompare.speedCaption")}</caption>
             <thead className="text-xs text-[var(--color-fg-subtle)]">
               <tr>
-                <th scope="col" className="px-3.5 py-2.5 text-left font-normal">模型</th>
-                <th scope="col" className="w-24 px-2 py-2.5 text-right font-normal">首字</th>
-                <th scope="col" className="w-24 px-2 py-2.5 text-right font-normal">token/秒</th>
-                <th scope="col" className="w-24 px-2 pr-3.5 py-2.5 text-right font-normal">总耗时</th>
+                <th scope="col" className="px-3.5 py-2.5 text-left font-normal">{t("developer.table.model")}</th>
+                <th scope="col" className="w-24 px-2 py-2.5 text-right font-normal">{t("developer.table.ttft")}</th>
+                <th scope="col" className="w-24 px-2 py-2.5 text-right font-normal">{t("developer.table.tokensPerSec")}</th>
+                <th scope="col" className="w-24 px-2 pr-3.5 py-2.5 text-right font-normal">{t("developer.table.totalTime")}</th>
               </tr>
             </thead>
             <tbody>
@@ -122,6 +127,7 @@ function Result({ result }: { result: CompareResult }) {
 
 /** 同一段听写同时交给本地微调模型和选中的云端模型，并排看效果和速度。本地模型打开页面就开始预加载。 */
 export function LocalComparePanel() {
+  const t = useT();
   const models = useCachedQuery(benchModelsQuery);
   const options: ModelOption[] = models.data ?? [];
   // 默认勾上本地模型和当前在用的模型；列表第一次读到时才设。
@@ -181,12 +187,12 @@ export function LocalComparePanel() {
 
   return (
     <InspectorBody>
-      <Group title="模型">
+      <Group title={t("developer.localCompare.modelsTitle")}>
         <div className="max-h-72 overflow-y-auto [&>*+*]:border-t [&>*+*]:border-[var(--color-line)]">
           <Row
-            label="本地微调 0.8B"
+            label={t("developer.localCompare.localModelLabel")}
             controlId="local-compare-local"
-            message={<span role={status?.state === "failed" ? "alert" : undefined} className={status?.state === "failed" ? "text-[var(--color-err)]" : undefined}>{statusText(status)}</span>}
+            message={<span role={status?.state === "failed" ? "alert" : undefined} className={status?.state === "failed" ? "text-[var(--color-err)]" : undefined}>{statusText(status, t)}</span>}
           >
             <Checkbox id="local-compare-local" checked={selected.includes(LOCAL_KEY)} onChange={(event) => toggle(LOCAL_KEY, event.target.checked)} />
           </Row>
@@ -194,7 +200,7 @@ export function LocalComparePanel() {
             const key = modelKey(option);
             const id = `local-compare-${key}`;
             return (
-              <Row key={key} label={`${option.providerName} · ${option.model}${option.current ? "（当前）" : ""}`} controlId={id}>
+              <Row key={key} label={`${option.providerName} · ${option.model}${option.current ? t("developer.localCompare.currentSuffix") : ""}`} controlId={id}>
                 <Checkbox id={id} checked={selected.includes(key)} onChange={(event) => toggle(key, event.target.checked)} />
               </Row>
             );
@@ -203,41 +209,41 @@ export function LocalComparePanel() {
       </Group>
       <Group>
         <Row
-          label="本地模型输入"
-          hint="与云端相同：本地也收到完整模板、软件上下文和热词，速度和云端在同样输入下比较；模型没按这种输入训练过，效果只作参考。训练格式：只给场景和识别原文，看微调后的真实效果。"
+          label={t("developer.localCompare.localInputLabel")}
+          hint={t("developer.localCompare.localInputHint")}
         >
           <Tabs
             variant="view"
-            ariaLabel="本地模型输入"
-            tabs={[{ key: "full", label: "与云端相同" }, { key: "trained", label: "训练格式" }]}
+            ariaLabel={t("developer.localCompare.localInputLabel")}
+            tabs={[{ key: "full", label: t("developer.localCompare.inputFull") }, { key: "trained", label: t("developer.localCompare.inputTrained") }]}
             active={localInput}
             onChange={(key) => setLocalInput(key as "full" | "trained")}
           />
         </Row>
-        <Row label="测试内容">
+        <Row label={t("developer.test.sourceLabel")}>
           <Tabs
             variant="view"
-            ariaLabel="测试内容"
-            tabs={[{ key: "replay", label: "重放最近一次语音输入" }, { key: "text", label: "自定义文本" }]}
+            ariaLabel={t("developer.test.sourceLabel")}
+            tabs={[{ key: "replay", label: t("developer.test.sourceReplay") }, { key: "text", label: t("developer.test.sourceText") }]}
             active={source}
             onChange={(key) => setSource(key as "replay" | "text")}
           />
         </Row>
         {source === "text" && (
           <>
-            <Row label="场景">
-              <Select className="w-64" value={scene} aria-label="场景" onChange={(event) => setScene(event.target.value)}>
-                {SCENES.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            <Row label={t("developer.localCompare.sceneLabel")}>
+              <Select className="w-64" value={scene} aria-label={t("developer.localCompare.sceneLabel")} onChange={(event) => setScene(event.target.value)}>
+                {SCENES.map(([key, labelKey]) => <option key={key} value={key}>{t(labelKey)}</option>)}
               </Select>
             </Row>
             <div className="px-3.5 py-3">
-              <Textarea aria-label="测试文本" rows={4} value={text} onChange={(event) => setText(event.target.value)} />
+              <Textarea aria-label={t("developer.test.textAriaLabel")} rows={4} value={text} onChange={(event) => setText(event.target.value)} />
             </div>
           </>
         )}
         <Row
-          label={`同时请求，云端 ${cloudCount} 次`}
-          message={<>云端按量计费的模型会产生费用；本地模型的加载时间不计入。{(error || models.error) && <span role="alert" className="text-[var(--color-err)]"> {error || `读取模型列表失败：${models.error}`}</span>}</>}
+          label={t("developer.localCompare.runLabel", { count: cloudCount })}
+          message={<>{t("developer.localCompare.costNotice")}{(error || models.error) && <span role="alert" className="text-[var(--color-err)]"> {error || t("developer.models.loadFailed", { error: models.error })}</span>}</>}
         >
           <Button
             size="sm"
@@ -245,7 +251,7 @@ export function LocalComparePanel() {
             disabled={running || selected.length === 0 || (source === "text" && !text.trim())}
             onClick={() => void start()}
           >
-            {running ? "对比中…" : "开始对比"}
+            {running ? t("developer.localCompare.running") : t("developer.localCompare.start")}
           </Button>
         </Row>
       </Group>

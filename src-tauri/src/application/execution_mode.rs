@@ -161,6 +161,11 @@ pub(crate) fn ensure_online_data_allowed_for_mode(
     feature: &str,
 ) -> Result<(), String> {
     if mode == ExecutionMode::Local {
+        if crate::i18n::is_en() {
+            return Err(format!(
+                "Local Only mode blocked the online request for \"{feature}\" to keep your data on device. Install a local model or switch to Custom / Cloud Only mode."
+            ));
+        }
         return Err(format!(
             "当前处于「纯本地」模式，已拦截「{feature}」的在线请求以确保数据不上传。请安装对应的本地模型，或切回「自定义 / 纯云端」模式。"
         ));

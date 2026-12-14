@@ -1,4 +1,5 @@
 import { type ReactNode, useId, useRef } from "react";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 
 export interface TabItem<K extends string = string> {
@@ -52,13 +53,15 @@ const VARIANT_STYLES: Record<TabsVariant, {
 
 export function Tabs<K extends string>({
   id,
-  ariaLabel = "页面选项",
+  ariaLabel,
   tabs,
   active,
   onChange,
   variant = "page",
   className,
 }: TabsProps<K>) {
+  const t = useT();
+  const resolvedAriaLabel = ariaLabel ?? t("common.tabs.defaultAria");
   const generatedId = useId().replace(/:/g, "");
   const tabsId = id ?? `tabs-${generatedId}`;
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -98,7 +101,7 @@ export function Tabs<K extends string>({
     <div
       id={tabsId}
       role={choice ? "radiogroup" : "tablist"}
-      aria-label={ariaLabel}
+      aria-label={resolvedAriaLabel}
       className={cn(styles.list, className)}
     >
       {tabs.map((tab, index) => {

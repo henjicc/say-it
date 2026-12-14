@@ -38,6 +38,8 @@ import { isModelVisible, modelVisibilityPatch, providerReady } from "@/features/
 import { isPresetLlmModel, llmModelLabel } from "@/features/models/recommendedLlmModels";
 import { enqueueProviderTask, useProviderConfigQueue } from "@/features/models/providerConfigQueue";
 import { TRANSLATION_MODEL_OPTIONS, TRANSLATION_PROVIDER_ID } from "@/features/translation/models";
+import { formatLocaleDateTime, formatLocaleNumber, useT, type MessageKey } from "@/i18n";
+import { localizeModelLabel, localizeProviderFieldLabel, localizeProviderName } from "@/i18n/catalog";
 import { CMD, cmd } from "@/lib/tauri";
 import {
   useProviderStore,
@@ -47,14 +49,12 @@ import {
 
 type ConfigField = NonNullable<ProviderProfile["configFields"]>[number];
 
-const PLUGIN_ACTION_LABELS: Record<string, string> = {
-  openLogin: "打开登录窗口",
-  syncSession: "获取并保护登录会话",
-  clearSession: "清除登录会话",
-  diagnose: "运行诊断",
+const PLUGIN_ACTION_KEYS: Record<string, MessageKey> = {
+  openLogin: "models.provider.action.openLogin",
+  syncSession: "models.provider.action.syncSession",
+  clearSession: "models.provider.action.clearSession",
+  diagnose: "models.provider.action.diagnose",
 };
-
-const ENDPOINT_FIELD: ConfigField = { key: "endpoint", label: "接口地址", fieldType: "text", secret: false };
 
 function ErrorLine({ text }: { text: string }) {
   return text ? <p role="alert" className="py-3 text-xs text-[var(--color-err)]">{text}</p> : null;
@@ -62,12 +62,19 @@ function ErrorLine({ text }: { text: string }) {
 
 /** 密钥与连接设置：停止输入或失焦后自动保存，密钥保存后立即清掉页面里的明文。 */
 function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
+  const t = useT();
   const { confirm, dialog } = useConfirm();
   const loadProviders = useProviderStore((state) => state.load);
   const queue = useProviderConfigQueue(profile.id);
+  const endpointField: ConfigField = {
+    key: "endpoint",
+    label: t("models.provider.endpoint"),
+    fieldType: "text",
+    secret: false,
+  };
   const fields = [
     ...(profile.configFields ?? []).filter((field) => field.key !== "model"),
-    ...(profile.kind === "llm:custom" ? [ENDPOINT_FIELD] : []),
+    ...(profile.kind === "llm:custom" ? [endpointField] : []),
   ];
   const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...(profile.config ?? {}) }));
   const [error, setError] = useState("");
@@ -91,7 +98,7 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
         setDraft(draftRef.current);
       }
     } catch (reason) {
-      setError(`自动保存失败：${String(reason)}`);
+      setError(t("models.common.autoSaveFailed", { reason: String(reason) }));
     }
   };
 
@@ -111,13 +118,15 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
     }, 500));
   };
 
+  const actionLabel = (action: string) => (PLUGIN_ACTION_KEYS[action] ? t(PLUGIN_ACTION_KEYS[action]) : action);
+
   const runAction = async (action: string) => {
     if (
       ["openLogin", "syncSession", "clearSession"].includes(action)
       && !(await confirm({
-        title: "确认执行插件操作",
-        message: `插件将执行“${PLUGIN_ACTION_LABELS[action] || action}”。是否继续？`,
-        confirmLabel: "继续",
+        title: t("models.provider.confirmActionTitle"),
+        message: t("models.provider.confirmActionMessage", { action: actionLabel(action) }),
+        confirmLabel: t("models.common.continue"),
         danger: action === "clearSession",
       }))
     ) {
@@ -126,41 +135,49 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
     try {
       const result = await cmd<Record<string, unknown>>(CMD.runProviderPluginAction, { providerId: profile.id, action });
       await loadProviders();
-      notify(String(result.message || result.status || "操作完成"));
+      notify(String(result.message || result.status || t("models.provider.actionDone")));
     } catch (reason) {
-      setError(`操作失败：${String(reason)}`);
+      setError(t("models.provider.actionFailed", { reason: String(reason) }));
     }
   };
 
   // 只有 JavaScript 插件有可执行的操作；内置供应商的操作标记另有用途。
-  const actions = profile.kind.startsWith("plugin:") ? (profile.actions ?? []).filter((action) => action in PLUGIN_ACTION_LABELS) : [];
+  const actions = profile.kind.startsWith("plugin:") ? (profile.actions ?? []).filter((action) => action in PLUGIN_ACTION_KEYS) : [];
   if (!fields.length && !actions.length) return null;
 
   return (
     <Group>
       {fields.map((field, index) => {
         const controlId = `provider-${profile.id}-${field.key}`;
+        const fieldLabel = localizeProviderFieldLabel(profile.id, field.key, field.label);
         const keyUrl = providerApiKeyUrl(profile, field.key, index);
         const link = keyUrl
-          ? <ApiKeyLink url={keyUrl} label="获取密钥" ariaLabel={`获取密钥：${field.label}`} onError={(reason) => setError(`打开密钥页面失败：${reason}`)} />
+          ? (
+            <ApiKeyLink
+              url={keyUrl}
+              label={t("models.provider.getKey")}
+              ariaLabel={t("models.provider.getKeyAria", { label: fieldLabel })}
+              onError={(reason) => setError(t("models.common.openKeyPageFailed", { reason }))}
+            />
+          )
           : undefined;
         const hasSecret = configuredSecrets.includes(field.key);
         if (field.fieldType === "boolean") {
           return (
-            <Row key={field.key} label={field.label} labelAside={link}>
-              <Switch checked={Boolean(draft[field.key])} onChange={(value) => update(field, value, true)} label={field.label} />
+            <Row key={field.key} label={fieldLabel} labelAside={link}>
+              <Switch checked={Boolean(draft[field.key])} onChange={(value) => update(field, value, true)} label={fieldLabel} />
             </Row>
           );
         }
         return (
-          <Row key={field.key} label={field.label} controlId={controlId} labelAside={link}>
+          <Row key={field.key} label={fieldLabel} controlId={controlId} labelAside={link}>
             <div className={ROW_CONTROL_W}>
               {field.secret ? (
                 <SecretInput
                   id={controlId}
                   draftValue={String(draft[field.key] ?? "")}
                   hasStoredValue={hasSecret}
-                  placeholder={hasSecret ? "已保存，输入新值可覆盖" : `粘贴 ${field.label}`}
+                  placeholder={hasSecret ? t("models.provider.secretSavedPlaceholder") : t("models.provider.secretPastePlaceholder", { label: fieldLabel })}
                   onDraftChange={(value) => update(field, value)}
                   onBlur={() => update(field, draftRef.current[field.key] ?? "", true)}
                 />
@@ -181,7 +198,7 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
       {actions.length > 0 && (
         <div className="flex flex-wrap gap-2 py-3">
           {actions.map((action) => (
-            <Button key={action} size="sm" onClick={() => void runAction(action)}>{PLUGIN_ACTION_LABELS[action] || action}</Button>
+            <Button key={action} size="sm" onClick={() => void runAction(action)}>{actionLabel(action)}</Button>
           ))}
         </div>
       )}
@@ -191,12 +208,10 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
   );
 }
 
-const PER_MILLION_TOKENS = "每百万 token 输入 / 输出";
-
-const THINKING_CHOICES: { key: ThinkingLevel; label: string }[] = [
-  { key: "zero", label: "不思考" },
-  { key: "low", label: "思考：低" },
-  { key: "high", label: "思考：高" },
+const THINKING_CHOICE_KEYS: { key: ThinkingLevel; labelKey: MessageKey }[] = [
+  { key: "zero", labelKey: "models.provider.thinkingNone" },
+  { key: "low", labelKey: "models.provider.thinkingLow" },
+  { key: "high", labelKey: "models.provider.thinkingHigh" },
 ];
 
 /** 模型名称或 ID 包含搜索词；搜索词为空时都算匹配。 */
@@ -215,12 +230,13 @@ interface CatalogModelRow {
 
 /** 与模型选择面板一致：参考价和识别方式放在名称右侧，不写进名称。 */
 function ModelMeta({ price, mode }: { price?: ModelPrice; mode?: AsrModelMode }) {
+  const t = useT();
   return (
     <>
       {price && (
         <span
           className="text-xs tabular-nums text-[var(--color-fg-subtle)]"
-          aria-label={price.perMillionTokens ? `每百万 token 输入 / 输出 ${price.text}` : undefined}
+          aria-label={price.perMillionTokens ? t("models.price.perMillionTokensAria", { price: price.text }) : undefined}
         >
           {price.text}
         </span>
@@ -246,12 +262,14 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
   models: CatalogModelRow[];
   query: string;
 }) {
+  const t = useT();
   const queue = useProviderConfigQueue(profile.id);
   const [error, setError] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [modalQuery, setModalQuery] = useState("");
   const [modalFilter, setModalFilter] = useState<CatalogModalFilter>("hidden");
   const ready = providerReady(profile, capability);
+  const providerName = localizeProviderName(profile.id, profile.displayName);
   const isShown = (model: CatalogModelRow) => isModelVisible(profile, model.id, model.shownByDefault);
   const allShown = models.filter(isShown);
   const allHidden = models.filter((model) => !isShown(model));
@@ -267,13 +285,13 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
     queue((latest) => modelVisibilityPatch(latest, model.id, visible))
       .then(() => {
         if (!visible && allowUndo && capability === "asr") {
-          notify(`已隐藏 ${model.label}`, "info", {
-            label: "撤销",
+          notify(t("models.provider.hiddenToast", { label: model.label }), "info", {
+            label: t("models.common.undo"),
             onClick: () => toggle(model, true, false),
           });
         }
       })
-      .catch((reason) => setError(`保存失败：${String(reason)}`));
+      .catch((reason) => setError(t("models.common.saveFailed", { reason: String(reason) })));
   };
 
   const openPicker = () => {
@@ -285,12 +303,12 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
   const hasBothModes = models.some((model) => model.mode === "realtime")
     && models.some((model) => model.mode === "nonRealtime");
   const modalTabs: Array<{ key: CatalogModalFilter; label: string }> = [
-    { key: "hidden", label: `未显示 ${allHidden.length}` },
-    { key: "all", label: `全部 ${models.length}` },
+    { key: "hidden", label: t("models.provider.hiddenTab", { count: allHidden.length }) },
+    { key: "all", label: t("models.provider.allTab", { count: models.length }) },
     ...(hasBothModes
       ? [
-          { key: "realtime" as const, label: "实时" },
-          { key: "nonRealtime" as const, label: "非实时" },
+          { key: "realtime" as const, label: t("models.mode.realtime") },
+          { key: "nonRealtime" as const, label: t("models.mode.nonRealtime") },
         ]
       : []),
   ];
@@ -308,12 +326,12 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
       right={(
         <>
           {rows.some((model) => model.price?.perMillionTokens) && (
-            <span className="text-xs text-[var(--color-fg-subtle)]">{PER_MILLION_TOKENS}</span>
+            <span className="text-xs text-[var(--color-fg-subtle)]">{t("models.price.perMillionTokens")}</span>
           )}
           {canManageMore && (
             <Button size="sm" variant="link" disabled={!ready} onClick={openPicker}>
               <Plus className="h-3.5 w-3.5" aria-hidden />
-              {allHidden.length > 0 ? `添加模型 · ${allHidden.length}` : "添加模型"}
+              {allHidden.length > 0 ? t("models.provider.addModelCount", { count: allHidden.length }) : t("models.provider.addModel")}
             </Button>
           )}
         </>
@@ -329,7 +347,7 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
                 <span>{model.label}</span>
                 {!visible && (
                   <span className="rounded-[var(--radius-xs)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
-                    未显示
+                    {t("models.provider.hiddenBadge")}
                   </span>
                 )}
               </span>
@@ -341,26 +359,26 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
               checked={visible}
               disabled={!ready}
               onChange={(next) => toggle(model, next, !searching)}
-              label={`在用途中显示 ${model.label}`}
+              label={t("models.provider.showInUsageAria", { label: model.label })}
             />
           </Row>
         );
       })}
       {!rows.length && !searching && (
-        <Row label={ready ? "暂未启用识别模型，点右上「添加模型」开启" : "填写密钥后可启用模型"} disabled />
+        <Row label={ready ? t("models.provider.noAsrEnabled") : t("models.provider.enterKeyToEnable")} disabled />
       )}
       <ErrorLine text={error} />
       {canManageMore && (
         <Modal
           open={pickerOpen}
           onClose={() => setPickerOpen(false)}
-          title={`${profile.displayName} · 添加识别模型`}
+          title={t("models.provider.addAsrTitle", { provider: providerName })}
           padded={false}
           className="max-w-xl"
           footer={(
             <>
-              <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">开启后将立即出现在用途下拉框中</span>
-              <Button size="sm" variant="primary" onClick={() => setPickerOpen(false)}>完成</Button>
+              <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">{t("models.provider.addAsrFooterHint")}</span>
+              <Button size="sm" variant="primary" onClick={() => setPickerOpen(false)}>{t("models.common.done")}</Button>
             </>
           )}
         >
@@ -370,15 +388,15 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
               <Input
                 value={modalQuery}
                 autoFocus
-                aria-label="搜索可添加的识别模型"
-                placeholder="搜索识别模型名称或 ID…"
+                aria-label={t("models.provider.searchAddAsrAria")}
+                placeholder={t("models.provider.searchAddAsrPlaceholder")}
                 onChange={(event) => setModalQuery(event.target.value)}
                 className="pl-8"
               />
             </div>
             <Tabs<CatalogModalFilter>
               variant="view"
-              ariaLabel="筛选识别模型"
+              ariaLabel={t("models.provider.filterAsrAria")}
               tabs={modalTabs}
               active={modalFilter}
               onChange={setModalFilter}
@@ -403,14 +421,14 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
                   <Switch
                     checked={visible}
                     onChange={(next) => toggle(model, next, false)}
-                    label={`在用途中显示 ${model.label}`}
+                    label={t("models.provider.showInUsageAria", { label: model.label })}
                   />
                 </Row>
               );
             })}
             {!modalRows.length && (
               <p className="py-8 text-center text-xs text-[var(--color-fg-subtle)]">
-                {modalFilter === "hidden" && !modalQuery.trim() ? "所有可用识别模型均已开启" : "没有匹配的识别模型"}
+                {modalFilter === "hidden" && !modalQuery.trim() ? t("models.provider.allAsrEnabled") : t("models.provider.noMatchingAsr")}
               </p>
             )}
           </div>
@@ -420,12 +438,9 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
   );
 }
 
-function formatTimestamp(value: unknown): string {
-  return typeof value === "number" && Number.isFinite(value) ? new Date(value).toLocaleString() : "尚未获取";
-}
-
 /** 大模型列表：主列表展示已启用项，未显示模型与手动添加统一收进标题栏右侧「添加模型」弹窗。 */
 function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: string }) {
+  const t = useT();
   const refreshModels = useProviderStore((state) => state.refreshLlmModels);
   const defaults = useProviderStore((state) => state.defaults);
   const queue = useProviderConfigQueue(profile.id);
@@ -437,6 +452,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
   const autoRefreshStartedRef = useRef(Boolean(profile.config?.modelListAttemptedAt));
   const ready = providerReady(profile, "llm");
   const isPlugin = profile.kind.startsWith("plugin:");
+  const providerName = localizeProviderName(profile.id, profile.displayName);
   const models = llmModelsFromProfile(profile);
   const isShown = (model: LlmModelConfig) => isModelVisible(profile, model.name, llmModelShownByDefault(profile, model));
   const allShown = models.filter(isShown);
@@ -446,13 +462,16 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
     ? models.filter((model) => matchesQuery(query, llmModelLabel(profile, model.name), model.name))
     : allShown;
 
+  const formatTimestamp = (value: unknown): string =>
+    typeof value === "number" && Number.isFinite(value) ? formatLocaleDateTime(new Date(value)) : t("models.provider.notFetchedYet");
+
   const refresh = async () => {
     setRefreshing(true);
     setError("");
     try {
       await enqueueProviderTask(profile.id, () => refreshModels(profile.id));
     } catch (reason) {
-      setError(`模型列表获取失败：${String(reason)}`);
+      setError(t("models.provider.fetchModelsFailed", { reason: String(reason) }));
     } finally {
       setRefreshing(false);
     }
@@ -469,7 +488,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
   const saveModels = (build: (current: LlmModelConfig[]) => LlmModelConfig[], extra?: (latest: ProviderProfile) => Record<string, unknown>) => {
     setError("");
     return queue((latest) => ({ models: build(llmModelsFromProfile(latest)), ...extra?.(latest) }))
-      .catch((reason) => setError(`保存失败：${String(reason)}`));
+      .catch((reason) => setError(t("models.common.saveFailed", { reason: String(reason) })));
   };
 
   const toggle = (name: string, show: boolean, allowUndo = false) => {
@@ -478,13 +497,13 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
     queue((latest) => modelVisibilityPatch(latest, name, show))
       .then(() => {
         if (!show && allowUndo) {
-          notify(`已隐藏 ${label}`, "info", {
-            label: "撤销",
+          notify(t("models.provider.hiddenToast", { label }), "info", {
+            label: t("models.common.undo"),
             onClick: () => toggle(name, true, false),
           });
         }
       })
-      .catch((reason) => setError(`保存失败：${String(reason)}`));
+      .catch((reason) => setError(t("models.common.saveFailed", { reason: String(reason) })));
   };
 
   const addManual = async (rawName: string) => {
@@ -499,7 +518,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
 
   const removeManual = (name: string) => {
     if (defaults.llm === profile.id && String(profile.config?.model ?? "") === name) {
-      setError("这个模型正被用作默认大模型，请先在「用途」里换掉。");
+      setError(t("models.provider.cannotDeleteDefaultLlm"));
       return;
     }
     void saveModels((current) => current.filter((model) => model.name !== name));
@@ -526,6 +545,8 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
     return matchesQuery(modalQuery, llmModelLabel(profile, model.name), model.name);
   });
 
+  const [manualBefore, manualAfter = ""] = t("models.provider.manualAddPrompt").split("{query}");
+
   const renderRow = (model: LlmModelConfig, shown: boolean) => {
     const label = llmModelLabel(profile, model.name);
     // 预设目录里的模型不提供删除：用显示开关隐藏即可，随时可从「添加模型」加回。
@@ -536,72 +557,78 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
         label={(
           <span className="flex items-center gap-2">
             <span>{label}</span>
-            {userAdded && <span className="text-xs text-[var(--color-fg-faint)]">手动</span>}
+            {userAdded && <span className="text-xs text-[var(--color-fg-faint)]">{t("models.provider.manualBadge")}</span>}
             {!shown && (
               <span className="rounded-[var(--radius-xs)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
-                未显示
+                {t("models.provider.hiddenBadge")}
               </span>
             )}
           </span>
         )}
         disabled={!ready}
-        message={shown && model.availability === "missing" && <span className="text-[var(--color-warn)]">最新列表里没有这个模型，能否调用取决于供应商。</span>}
+        message={shown && model.availability === "missing" && <span className="text-[var(--color-warn)]">{t("models.provider.missingFromRemote")}</span>}
       >
         <ModelMeta price={llmPrice(adapterOf(profile.kind), model.name)} />
         {shown && thinkingConfigurable && (
           <Select
             className="w-28"
-            aria-label={`${label} 思考程度`}
+            aria-label={t("models.provider.thinkingAria", { label })}
             disabled={!ready}
             value={thinkingLevel(model.reasoningEffort)}
             onChange={(event) => setThinking(model.name, event.target.value as ThinkingLevel)}
           >
-            {THINKING_CHOICES.map((choice) => <option key={choice.key} value={choice.key}>{choice.label}</option>)}
+            {THINKING_CHOICE_KEYS.map((choice) => <option key={choice.key} value={choice.key}>{t(choice.labelKey)}</option>)}
           </Select>
         )}
         {userAdded && !isPlugin && (
-          <IconButton size="sm" variant="dangerText" label={`删除手动模型 ${label}`} onClick={() => removeManual(model.name)}>
+          <IconButton size="sm" variant="dangerText" label={t("models.provider.deleteManualAria", { label })} onClick={() => removeManual(model.name)}>
             <Trash2 className="h-3.5 w-3.5" aria-hidden />
           </IconButton>
         )}
-        <Switch checked={shown} disabled={!ready} onChange={(show) => toggle(model.name, show, !searching)} label={`在用途中显示 ${label}`} />
+        <Switch checked={shown} disabled={!ready} onChange={(show) => toggle(model.name, show, !searching)} label={t("models.provider.showInUsageAria", { label })} />
       </Row>
     );
   };
 
   return (
     <Group
-      title="大模型"
+      title={t("models.provider.llmGroupTitle")}
       right={!isPlugin && (
         <>
-          <span className="text-xs text-[var(--color-fg-subtle)]">{PER_MILLION_TOKENS} · 更新于 {formatTimestamp(profile.config?.modelsFetchedAt)}</span>
+          <span className="text-xs text-[var(--color-fg-subtle)]">
+            {t("models.provider.updatedAt", {
+              pricing: t("models.price.perMillionTokens"),
+              time: formatTimestamp(profile.config?.modelsFetchedAt),
+            })}
+          </span>
           <Button size="sm" variant="text" disabled={!ready || refreshing} onClick={() => void refresh()}>
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} aria-hidden />{refreshing ? "正在获取" : "刷新"}
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} aria-hidden />
+            {refreshing ? t("models.provider.fetching") : t("models.provider.refresh")}
           </Button>
           <Button size="sm" variant="link" disabled={!ready} onClick={openPicker}>
             <Plus className="h-3.5 w-3.5" aria-hidden />
-            {allHidden.length > 0 ? `添加模型 · ${allHidden.length}` : "添加模型"}
+            {allHidden.length > 0 ? t("models.provider.addModelCount", { count: allHidden.length }) : t("models.provider.addModel")}
           </Button>
         </>
       )}
     >
       {rows.map((model) => renderRow(model, isShown(model)))}
-      {!models.length && <Row label={ready ? "还没有模型，点「刷新」获取列表或点「添加模型」手动添加" : "填写密钥后可获取模型列表"} disabled />}
+      {!models.length && <Row label={ready ? t("models.provider.noLlmModels") : t("models.provider.enterKeyToFetch")} disabled />}
       {models.length > 0 && !rows.length && (
-        <Row label={searching ? "没有匹配的模型" : "暂未启用大模型，点右上「添加模型」开启"} disabled />
+        <Row label={searching ? t("models.provider.noMatchingModels") : t("models.provider.noLlmEnabled")} disabled />
       )}
       <ErrorLine text={error} />
       {!isPlugin && (
         <Modal
           open={pickerOpen}
           onClose={() => setPickerOpen(false)}
-          title={`${profile.displayName} · 添加大模型`}
+          title={t("models.provider.addLlmTitle", { provider: providerName })}
           padded={false}
           className="max-w-xl"
           footer={(
             <>
-              <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">{PER_MILLION_TOKENS}</span>
-              <Button size="sm" variant="primary" onClick={() => setPickerOpen(false)}>完成</Button>
+              <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">{t("models.price.perMillionTokens")}</span>
+              <Button size="sm" variant="primary" onClick={() => setPickerOpen(false)}>{t("models.common.done")}</Button>
             </>
           )}
         >
@@ -612,8 +639,8 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
                 <Input
                   value={modalQuery}
                   autoFocus
-                  aria-label="搜索或输入模型 ID"
-                  placeholder="搜索预设/远端模型，或输入自定义模型 ID…"
+                  aria-label={t("models.provider.searchOrEnterModelIdAria")}
+                  placeholder={t("models.provider.searchOrEnterModelIdPlaceholder")}
                   onChange={(event) => setModalQuery(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" && trimmedModalQuery && !exactExists) {
@@ -626,10 +653,10 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
               </div>
               <Tabs<LlmModalFilter>
                 variant="view"
-                ariaLabel="筛选大模型"
+                ariaLabel={t("models.provider.filterLlmAria")}
                 tabs={[
-                  { key: "hidden", label: `未显示 ${allHidden.length}` },
-                  { key: "all", label: `全部 ${models.length}` },
+                  { key: "hidden", label: t("models.provider.hiddenTab", { count: allHidden.length }) },
+                  { key: "all", label: t("models.provider.allTab", { count: models.length }) },
                 ]}
                 active={modalFilter}
                 onChange={setModalFilter}
@@ -638,10 +665,12 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
             {trimmedModalQuery && !exactExists && (
               <div className="flex items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-bg)] px-3 py-2 text-xs">
                 <span className="min-w-0 truncate text-[var(--color-fg)]">
-                  未在列表中找到，可手动添加 <span className="font-mono font-medium">{trimmedModalQuery}</span>
+                  {manualBefore}
+                  <span className="font-mono font-medium">{trimmedModalQuery}</span>
+                  {manualAfter}
                 </span>
                 <Button size="sm" variant="link" onClick={() => void addManual(trimmedModalQuery)}>
-                  添加并启用
+                  {t("models.provider.addAndEnable")}
                 </Button>
               </div>
             )}
@@ -666,14 +695,14 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
                   <Switch
                     checked={visible}
                     onChange={(next) => toggle(model.name, next, false)}
-                    label={`在用途中显示 ${label}`}
+                    label={t("models.provider.showInUsageAria", { label })}
                   />
                 </Row>
               );
             })}
             {!modalRows.length && (
               <p className="py-8 text-center text-xs text-[var(--color-fg-subtle)]">
-                {modalFilter === "hidden" && !trimmedModalQuery ? "所有模型均已开启，可直接输入模型 ID 手动添加" : "没有匹配的模型"}
+                {modalFilter === "hidden" && !trimmedModalQuery ? t("models.provider.allLlmEnabled") : t("models.provider.noMatchingModels")}
               </p>
             )}
           </div>
@@ -707,6 +736,7 @@ function bailianAdvancedConfig(config: Record<string, unknown> | undefined): Bai
 
 /** 百炼实时识别的高级参数。 */
 function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
+  const t = useT();
   const queue = useProviderConfigQueue(profile.id);
   const [advanced, setAdvanced] = useState(() => bailianAdvancedConfig(profile.config));
   const [error, setError] = useState("");
@@ -730,7 +760,7 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
       }));
       setError("");
     } catch (reason) {
-      setError(`自动保存失败：${String(reason)}`);
+      setError(t("models.common.autoSaveFailed", { reason: String(reason) }));
     }
   };
 
@@ -756,49 +786,55 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
 
   return (
     <Collapse
-      title="识别高级设置"
+      title={t("models.provider.bailianAdvancedTitle")}
       className="rounded-none border-x-0 bg-transparent"
       headerClassName="min-h-[var(--row-h)] px-0 py-2.5 text-[13px]"
       bodyClassName="px-0 py-0 [&>*+*]:border-t [&>*+*]:border-[var(--color-line-soft)]"
     >
-      <Row label="语种提示">
-        {[{ value: "zh", label: "中文" }, { value: "en", label: "英文" }, { value: "ja", label: "日语" }].map((lang) => (
+      <Row label={t("models.provider.languageHints")}>
+        {[
+          { value: "zh", label: t("models.provider.langZh") },
+          { value: "en", label: t("models.provider.langEn") },
+          { value: "ja", label: t("models.provider.langJa") },
+        ].map((lang) => (
           <CheckField key={lang.value} checked={advanced.languageHints.includes(lang.value)} onChange={() => toggleLanguageHint(lang.value)}>
             {lang.label}
           </CheckField>
         ))}
       </Row>
-      <Row label="语义断句" hint="仅 Fun-ASR 实时模型支持，Qwen-Audio 3.1 会自动忽略">
-        <Switch checked={advanced.semanticPunctuationEnabled} onChange={(value) => update({ semanticPunctuationEnabled: value }, true)} label="语义断句" />
+      <Row label={t("models.provider.semanticPunctuation")} hint={t("models.provider.semanticPunctuationHint")}>
+        <Switch checked={advanced.semanticPunctuationEnabled} onChange={(value) => update({ semanticPunctuationEnabled: value }, true)} label={t("models.provider.semanticPunctuation")} />
       </Row>
-      <Row label="断句静音阈值">
+      <Row label={t("models.provider.maxSentenceSilence")}>
         <RangeInput
           className="w-40"
-          ariaLabel="断句静音阈值"
+          ariaLabel={t("models.provider.maxSentenceSilence")}
           min={200}
           max={6000}
           step={100}
           value={advanced.maxSentenceSilence}
           onChange={(value) => update({ maxSentenceSilence: value })}
         />
-        <span className="w-16 text-right text-xs tabular-nums text-[var(--color-fg-muted)]">{advanced.maxSentenceSilence.toFixed(0)} ms</span>
+        <span className="w-16 text-right text-xs tabular-nums text-[var(--color-fg-muted)]">
+          {formatLocaleNumber(advanced.maxSentenceSilence, { maximumFractionDigits: 0 })} ms
+        </span>
       </Row>
       <Row
-        label="多阈值模式"
-        hint="防止静音断句切割过长，仅在语义断句关闭时生效"
+        label={t("models.provider.multiThreshold")}
+        hint={t("models.provider.multiThresholdHint")}
         disabled={advanced.semanticPunctuationEnabled}
       >
         <Switch
           checked={advanced.multiThresholdModeEnabled}
           onChange={(value) => update({ multiThresholdModeEnabled: value }, true)}
           disabled={advanced.semanticPunctuationEnabled}
-          label="多阈值模式"
+          label={t("models.provider.multiThreshold")}
         />
       </Row>
-      <Row label="心跳包" hint="长时间静音时保持连接不断开">
-        <Switch checked={advanced.heartbeat} onChange={(value) => update({ heartbeat: value }, true)} label="心跳包" />
+      <Row label={t("models.provider.heartbeat")} hint={t("models.provider.heartbeatHint")}>
+        <Switch checked={advanced.heartbeat} onChange={(value) => update({ heartbeat: value }, true)} label={t("models.provider.heartbeat")} />
       </Row>
-      <Row label="噪音判定阈值" hint="范围 -1.0 ~ 1.0，留空使用默认" controlId="bailian-speech-noise-threshold">
+      <Row label={t("models.provider.noiseThreshold")} hint={t("models.provider.noiseThresholdHint")} controlId="bailian-speech-noise-threshold">
         <Input
           id="bailian-speech-noise-threshold"
           className="w-32"
@@ -818,10 +854,12 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
 
 /** 一个供应商的全部配置：密钥与设置，以及它提供的识别、翻译、大模型及其显示开关。 */
 export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
+  const t = useT();
   useModelCatalogRevision();
   const { confirm, dialog } = useConfirm();
   const removeLlmProvider = useProviderStore((state) => state.removeLlmProvider);
   const [error, setError] = useState("");
+  const providerName = localizeProviderName(profile.id, profile.displayName);
   const catalog = currentCatalog().models.filter((model) => model.providerId === profile.id);
   const asrModels = catalog
     .filter((model) => asrModelMode(model))
@@ -836,7 +874,7 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
     ...(profile.id === TRANSLATION_PROVIDER_ID
       ? TRANSLATION_MODEL_OPTIONS.map((option) => ({
           id: option.value,
-          label: option.label,
+          label: localizeModelLabel(option.value, option.label),
           shownByDefault: true,
           price: translationPrice(option.value),
         }))
@@ -845,7 +883,7 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
       .filter((model) => model.category === "translation")
       .map((model) => ({
         id: model.id,
-        label: model.label,
+        label: localizeModelLabel(model.id, model.label),
         shownByDefault: model.shownByDefault ?? true,
         price: catalogModelPrice(model),
       })),
@@ -858,19 +896,19 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
   const categories = [
     {
       key: "asr" as const,
-      label: "识别",
+      label: t("models.provider.categoryAsr"),
       total: asrModels.length,
       shown: asrModels.filter((model) => isModelVisible(profile, model.id, model.shownByDefault)).length,
     },
     {
       key: "translation" as const,
-      label: "翻译",
+      label: t("models.provider.categoryTranslation"),
       total: translationModels.length,
       shown: translationModels.filter((model) => isModelVisible(profile, model.id, model.shownByDefault)).length,
     },
     {
       key: "llm" as const,
-      label: "大模型",
+      label: t("models.provider.categoryLlm"),
       total: llmModels.length,
       shown: llmModels.filter((model) => isModelVisible(profile, model.name, llmModelShownByDefault(profile, model))).length,
     },
@@ -879,9 +917,9 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
 
   const remove = async () => {
     if (!(await confirm({
-      title: "确认删除供应商",
-      message: `确定删除“${profile.displayName}”吗？已保存的配置会一并移除。`,
-      confirmLabel: "删除",
+      title: t("models.provider.removeTitle"),
+      message: t("models.provider.removeMessage", { name: providerName }),
+      confirmLabel: t("models.common.delete"),
       danger: true,
     }))) {
       return;
@@ -889,7 +927,7 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
     try {
       await removeLlmProvider(profile.id);
     } catch (reason) {
-      setError(`删除失败：${String(reason)}`);
+      setError(t("models.provider.removeFailed", { reason: String(reason) }));
     }
   };
 
@@ -899,14 +937,14 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
         title={(
           <span className="inline-flex items-center gap-2.5">
             <ProviderIcon provider={profile} className="h-5 w-5" />
-            <span>{profile.displayName}</span>
+            <span>{providerName}</span>
           </span>
         )}
         right={removable && (
           <IconButton
             size="sm"
             variant="dangerText"
-            label="删除供应商"
+            label={t("models.provider.removeAria")}
             onClick={() => void remove()}
           >
             <Trash2 className="h-4 w-4" strokeWidth={1.75} aria-hidden />
@@ -921,8 +959,8 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
             {categories.length > 1 && (
               <Tabs<ModelCategory>
                 variant="view"
-                ariaLabel="按模型类型筛选"
-                tabs={[{ key: "all", label: "全部" }, ...categories.map((item) => ({ key: item.key, label: `${item.label} ${item.shown}` }))]}
+                ariaLabel={t("models.provider.filterByCategoryAria")}
+                tabs={[{ key: "all", label: t("models.common.all") }, ...categories.map((item) => ({ key: item.key, label: `${item.label} ${item.shown}` }))]}
                 active={category}
                 onChange={setCategory}
               />
@@ -931,16 +969,16 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-fg-faint)]" aria-hidden />
               <Input
                 value={query}
-                aria-label="搜索模型"
-                placeholder="搜索模型"
+                aria-label={t("models.provider.searchModels")}
+                placeholder={t("models.provider.searchModels")}
                 onChange={(event) => setQuery(event.target.value)}
                 className="pl-9"
               />
             </div>
           </div>
         )}
-        {showCategory("asr") && <ModelSwitchGroup title="识别模型" capability="asr" profile={profile} models={asrModels} query={query} />}
-        {showCategory("translation") && <ModelSwitchGroup title="翻译模型" capability="translation" profile={profile} models={translationModels} query={query} />}
+        {showCategory("asr") && <ModelSwitchGroup title={t("models.provider.asrModelsTitle")} capability="asr" profile={profile} models={asrModels} query={query} />}
+        {showCategory("translation") && <ModelSwitchGroup title={t("models.provider.translationModelsTitle")} capability="translation" profile={profile} models={translationModels} query={query} />}
         {hasLlm && showCategory("llm") && <LlmModelsGroup profile={profile} query={query} />}
         {profile.kind === "sdk:bailian" && <BailianAdvancedSettings profile={profile} />}
       </InspectorBody>

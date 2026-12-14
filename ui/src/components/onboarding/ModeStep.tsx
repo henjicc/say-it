@@ -1,5 +1,6 @@
 import type { HardwareSummary } from "@/features/models/localModelNeeds";
 import { localPolishFits, type UsageMode } from "@/features/onboarding/setup";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 
 /**
@@ -15,66 +16,69 @@ export function ModeStep({
   onMode: (mode: UsageMode) => void;
   hardware: HardwareSummary | undefined;
 }) {
+  const t = useT();
   const localRecommended = localPolishFits(hardware);
 
   const cards = [
     {
       key: "local" as const,
       code: "LOCAL",
-      title: "离线模式",
-      sub: "独家本地模型，电脑直跑",
+      title: t("onboarding.mode.local.title"),
+      sub: t("onboarding.mode.local.sub"),
       recommended: localRecommended,
       pros: [
-        "独家本地润色，免费不限时长",
-        "隐私留在本机，断网也能用",
+        t("onboarding.mode.local.pro1"),
+        t("onboarding.mode.local.pro2"),
       ],
       notes: [
-        "首次使用需下载模型文件",
-        "AI 润色建议独显或 Apple 芯片",
+        t("onboarding.mode.local.note1"),
+        t("onboarding.mode.local.note2"),
       ],
     },
     {
       key: "online" as const,
       code: "CLOUD",
-      title: "在线服务",
-      sub: "接入第三方云端 API",
+      title: t("onboarding.mode.online.title"),
+      sub: t("onboarding.mode.online.sub"),
       recommended: !localRecommended,
       pros: [
-        "云端识别与大模型，语种更全",
-        "不挑电脑配置，免下载模型",
+        t("onboarding.mode.online.pro1"),
+        t("onboarding.mode.online.pro2"),
       ],
       notes: [
-        "需填入第三方服务商 API Key",
-        "API 费用由服务商收取，与本软件无关",
+        t("onboarding.mode.online.note1"),
+        t("onboarding.mode.note.apiBilling"),
       ],
     },
     {
       key: "hybrid" as const,
       code: "HYBRID",
-      title: "自由组合",
-      sub: "本地与云端按需混搭",
+      title: t("onboarding.mode.hybrid.title"),
+      sub: t("onboarding.mode.hybrid.sub"),
       recommended: false,
       pros: [
-        "识别与润色分开选，自由搭配",
-        "推荐在线识别配独家本地润色",
+        t("onboarding.mode.hybrid.pro1"),
+        t("onboarding.mode.hybrid.pro2"),
       ],
       notes: [
-        "首次使用需下载对应本地模型",
-        "API 费用由服务商收取，与本软件无关",
+        t("onboarding.mode.hybrid.note1"),
+        t("onboarding.mode.note.apiBilling"),
       ],
     },
   ];
 
   return (
-    <div className="space-y-6" aria-label="选择使用方式">
+    <div className="space-y-6" aria-label={t("onboarding.mode.title")}>
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">选择使用方式</h1>
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
+          {t("onboarding.mode.title")}
+        </h1>
         <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
-          后续可在设置中进行更细致的调整
+          {t("onboarding.mode.subtitle")}
         </p>
       </div>
 
-      <div role="radiogroup" aria-label="使用方式" className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-3">
+      <div role="radiogroup" aria-label={t("onboarding.mode.groupLabel")} className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-3">
         {cards.map((card) => {
           const selected = mode === card.key;
           return (
@@ -97,7 +101,7 @@ export function ModeStep({
                       <span className="text-[15px] font-semibold text-[var(--color-fg)]">{card.title}</span>
                       {card.recommended && (
                         <span className="rounded-[var(--radius-xs)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-accent-text)]">
-                          推荐
+                          {t("onboarding.mode.recommended")}
                         </span>
                       )}
                     </div>

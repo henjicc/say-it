@@ -2,9 +2,11 @@ import { Button } from "@/components/ui/Button";
 import { ResultCard } from "@/components/compare/ResultCard";
 import { mergedModelOptions } from "@/features/compare/models";
 import { ModelPicker } from "@/features/models/ModelPicker";
+import { useT } from "@/i18n";
 import { COMPARE_COLS, COMPARE_MAX_ROWS, COMPARE_MIN_ROWS, useCompareStore } from "@/store/useCompareStore";
 
 export function ModelGrid() {
+  const t = useT();
   const cellModels = useCompareStore((s) => s.prefs.cellModels);
   const setCellModel = useCompareStore((s) => s.setCellModel);
   const addRow = useCompareStore((s) => s.addRow);
@@ -14,7 +16,7 @@ export function ModelGrid() {
   const disabled = phase !== "idle";
   const rows = cellModels.length / COMPARE_COLS;
   const options = [
-    { value: "", label: "不选择模型", providerId: "none", providerLabel: "通用" },
+    { value: "", label: t("models.compare.noModel"), providerId: "none", providerLabel: t("models.compare.generalProvider") },
     ...mergedModelOptions(),
   ];
 
@@ -27,8 +29,8 @@ export function ModelGrid() {
               value={value}
               options={options}
               disabled={disabled}
-              aria-label={`对比模型 ${index + 1}`}
-              panelLabel="选择语音识别模型"
+              aria-label={t("models.compare.modelSlot", { index: index + 1 })}
+              panelLabel={t("models.compare.selectAsrModel")}
               onChange={(nextValue) => setCellModel(index, nextValue)}
             />
             {value && <ResultCard runtime={cellRuntime[index]} />}
@@ -38,10 +40,10 @@ export function ModelGrid() {
       {!disabled && (
         <div className="flex gap-2">
           <Button size="sm" onClick={addRow} disabled={rows >= COMPARE_MAX_ROWS}>
-            + 增加一行
+            {t("models.compare.addRow")}
           </Button>
           <Button size="sm" onClick={removeRow} disabled={rows <= COMPARE_MIN_ROWS}>
-            - 删除一行
+            {t("models.compare.removeRow")}
           </Button>
         </div>
       )}

@@ -35,37 +35,38 @@ import {
 } from "@/features/models/localModelNeeds";
 import { CMD, EVT, cmd, on } from "@/lib/tauri";
 import { isNewerModelVersion, useLocalModels } from "@/features/models/localModels";
+import { t, useT, type MessageKey } from "@/i18n";
 import { usePluginImportStore } from "@/store/usePluginImportStore";
 import { notify } from "@/store/useToastStore";
 
-const TRUST_LABEL: Record<PluginSummary["trust"], string> = {
-  trusted: "签名可信",
-  "signed-untrusted": "签名有效，密钥未信任",
-  "integrity-only": "仅完整性校验",
-  unsigned: "未签名",
+const TRUST_KEY: Record<PluginSummary["trust"], MessageKey> = {
+  trusted: "models.plugins.trust.trusted",
+  "signed-untrusted": "models.plugins.trust.signedUntrusted",
+  "integrity-only": "models.plugins.trust.integrityOnly",
+  unsigned: "models.plugins.trust.unsigned",
 };
 
-const PERMISSION_LABEL: Record<string, string> = {
-  network: "网络",
-  localNetwork: "本机网络",
-  browserSession: "浏览器会话",
-  cookies: "Cookie",
+const PERMISSION_KEY: Record<string, MessageKey> = {
+  network: "models.plugins.permission.network",
+  localNetwork: "models.plugins.permission.localNetwork",
+  browserSession: "models.plugins.permission.browserSession",
+  cookies: "models.plugins.permission.cookies",
 };
 
-const CAPABILITY_LABEL: Record<string, string> = {
-  asr: "语音识别",
-  llm: "大模型",
-  translation: "翻译",
-  ocr: "屏幕识别",
-  customization: "热词",
+const CAPABILITY_KEY: Record<string, MessageKey> = {
+  asr: "models.plugins.capability.asr",
+  llm: "models.plugins.capability.llm",
+  translation: "models.plugins.capability.translation",
+  ocr: "models.plugins.capability.ocr",
+  customization: "models.plugins.capability.customization",
 };
 
-const MODEL_STATE_LABEL: Record<string, string> = {
-  superseded: "已内置，可卸载",
-  pending: "等待下载",
-  partial: "已暂停",
-  corrupt: "模型校验失败",
-  downloading: "正在下载",
+const MODEL_STATE_KEY: Record<string, MessageKey> = {
+  superseded: "models.plugins.state.superseded",
+  pending: "models.plugins.state.pending",
+  partial: "models.plugins.state.partial",
+  corrupt: "models.plugins.state.corrupt",
+  downloading: "models.plugins.state.downloading",
 };
 
 function formatVersion(version?: string) {
@@ -140,12 +141,12 @@ function usePluginManager(
   const failRow = (id: string, error: unknown) => setRowErrors((current) => ({ ...current, [id]: String(error) }));
 
   useEffect(() => {
-    void loadSnapshot().catch((error) => useLocalModels.setState({ loadError: `读取插件列表失败：${String(error)}` }));
+    void loadSnapshot().catch((error) => useLocalModels.setState({ loadError: t("models.local.loadPluginsFailed", { reason: String(error) }) }));
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void on(EVT.pluginRegistryChanged, () => {
       if (disposed) return;
-      void refresh().catch((error) => notify(`刷新插件列表失败：${String(error)}`, "err"));
+      void refresh().catch((error) => notify(t("models.local.refreshPluginsFailed", { reason: String(error) }), "err"));
     })
       .then((stop) => {
         if (disposed) stop();
@@ -168,9 +169,9 @@ function usePluginManager(
       setSnapshot(await cmd<PluginSnapshot>(CMD.reloadProviderPlugins));
       await refreshPluginConsumers();
       await refresh();
-      notify("已重新扫描");
+      notify(t("models.plugins.rescanned"));
     } catch (error) {
-      notify(`重新扫描失败：${String(error)}`, "err");
+      notify(t("models.plugins.rescanFailed", { reason: String(error) }), "err");
     } finally {
       setScanning(false);
     }
@@ -193,8 +194,8 @@ function usePluginManager(
   const install = async () => {
     const selected = await open({
       multiple: false,
-      title: "选择说吧插件或模型包",
-      filters: [{ name: "说吧 .sayit 包", extensions: ["sayit"] }],
+      title: t("models.plugins.selectPackageTitle"),
+      filters: [{ name: t("models.plugins.packageFilterName"), extensions: ["sayit"] }],
     });
     if (typeof selected === "string") enqueueImport([selected]);
   };
@@ -207,7 +208,7 @@ function usePluginManager(
       setSnapshot(next);
       await refreshPluginConsumers();
     } catch (error) {
-      failRow(plugin.id, `更新插件状态失败：${String(error)}`);
+      failRow(plugin.id, t("models.plugins.updateStatusFailed", { reason: String(error) }));
     } finally {
       setBusyPluginId("");
     }
@@ -253,7 +254,12 @@ function usePluginManager(
       if (consumersDirty) await refreshPluginConsumers();
     } catch (error) {
       if (consumersDirty) await refreshPluginConsumers();
-      failRow(plugin.id, nextMode === "pinned" ? `更新常驻内存失败：${String(error)}` : `更新插件状态失败：${String(error)}`);
+      failRow(
+        plugin.id,
+        nextMode === "pinned"
+          ? t("models.plugins.updateResidencyFailed", { reason: String(error) })
+          : t("models.plugins.updateStatusFailed", { reason: String(error) }),
+      );
     } finally {
       setBusyPluginId("");
     }
@@ -277,7 +283,7 @@ function usePluginManager(
       }
       setPendingRelease(undefined);
     } catch (error) {
-      failRow(pending.plugin.id, `更新常驻内存失败：${String(error)}`);
+      failRow(pending.plugin.id, t("models.plugins.updateResidencyFailed", { reason: String(error) }));
     } finally {
       setBusyPluginId("");
     }
@@ -291,7 +297,7 @@ function usePluginManager(
       await refreshPluginConsumers();
       await refresh();
     } catch (error) {
-      failRow(plugin.id, `卸载失败：${String(error)}`);
+      failRow(plugin.id, t("models.plugins.uninstallFailed", { reason: String(error) }));
       await refresh();
     } finally {
       setBusyPluginId("");
@@ -304,18 +310,18 @@ function usePluginManager(
     const ok = await installOfficialPlugin(id);
     if (ok) {
       if (isUpdate) {
-        notify(`已更新 ${name}`);
+        notify(t("models.plugins.updatedToast", { name }));
         return;
       }
       const installed = useLocalModels.getState().snapshot?.plugins.find((entry) => entry.id === id);
       const providerId = installed?.providerId || id;
       if (onConfigureProvider) {
-        notify(`已安装 ${name}，配置密钥后即可使用`, "info", {
-          label: "去配置",
+        notify(t("models.plugins.installedConfigureToast", { name }), "info", {
+          label: t("models.plugins.goConfigure"),
           onClick: () => onConfigureProvider(providerId),
         });
       } else {
-        notify(`已安装 ${name}，前往「模型来源」配置密钥即可使用`);
+        notify(t("models.plugins.installedSourcesToast", { name }));
       }
     }
   };
@@ -341,7 +347,7 @@ function usePluginManager(
     },
     retryLoad: load,
     retryLoadPlugins: () => void reloadOfficialPlugins().catch((reason) => {
-      useLocalModels.setState({ officialPluginsError: `读取官方插件列表失败：${String(reason)}` });
+      useLocalModels.setState({ officialPluginsError: t("models.local.loadOfficialPluginsFailed", { reason: String(reason) }) });
     }),
   };
 }
@@ -350,8 +356,9 @@ type Manager = ReturnType<typeof usePluginManager>;
 
 /** 模型在这台电脑上合不合适：首选的标「推荐」，跑不动的写明原因，其余不出字。 */
 function ModelFit({ pluginId, hardware }: { pluginId: string; hardware: HardwareSummary | undefined }) {
+  const tr = useT();
   const plan = recommendedPlan(hardware);
-  if (plan && (plan.asr === pluginId || plan.polish === pluginId)) return <Pill className="px-2 py-px text-[11px]">推荐</Pill>;
+  if (plan && (plan.asr === pluginId || plan.polish === pluginId)) return <Pill className="px-2 py-px text-[11px]">{tr("models.plugins.recommended")}</Pill>;
   const fit = hardwareFit(LOCAL_MODEL_NEEDS[pluginId], hardware);
   return fit && !fit.ok ? <span className="text-xs text-[var(--color-warn)]">{fit.text}</span> : null;
 }
@@ -365,34 +372,35 @@ function DownloadMeter({ name, progress, totalBytes, busy, onPause, onCancel }: 
   onPause: () => void;
   onCancel: () => void;
 }) {
+  const tr = useT();
   return (
     <div className="flex items-center gap-2">
       <div className="flex w-52 items-center gap-2.5">
-        <Meter value={progress} label={`${name}下载进度`} className="flex-1" />
+        <Meter value={progress} label={tr("models.plugins.downloadProgressAria", { name })} className="flex-1" />
         <span className="flex-none text-xs tabular-nums text-[var(--color-fg-subtle)]">
-          {totalBytes ? `${formatBytes(progress * totalBytes)} / ${formatBytes(totalBytes)}` : "准备中…"}
+          {totalBytes ? `${formatBytes(progress * totalBytes)} / ${formatBytes(totalBytes)}` : tr("models.plugins.preparing")}
         </span>
       </div>
       <div className="flex items-center gap-0.5">
-        <Tooltip content="暂停下载">
+        <Tooltip content={tr("models.plugins.pauseDownload")}>
           <IconButton
             size="sm"
             variant="text"
             title=""
             disabled={busy}
-            label={`暂停下载${name}`}
+            label={tr("models.plugins.pauseDownloadAria", { name })}
             onClick={onPause}
           >
             <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
           </IconButton>
         </Tooltip>
-        <Tooltip content="取消下载">
+        <Tooltip content={tr("models.plugins.cancelDownload")}>
           <IconButton
             size="sm"
             variant="dangerText"
             title=""
             disabled={busy}
-            label={`取消下载${name}`}
+            label={tr("models.plugins.cancelDownloadAria", { name })}
             onClick={onCancel}
           >
             <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -432,21 +440,22 @@ function ModelModeControl({ plugin, busy, onSelect }: {
   busy: boolean;
   onSelect: (mode: ModelMode) => void;
 }) {
+  const tr = useT();
   const pack = plugin.modelPack!;
   const mode = modelMode(plugin);
   const activeIndex = MODE_ORDER.indexOf(mode);
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pinDisabled = busy || (!pack.keepLoaded && pack.state !== "ready");
   const options: Array<{ key: ModelMode; label: string; disabled: boolean; tip: string }> = [
-    { key: "off", label: "停用", disabled: busy, tip: "停用该模型，不出现在可用模型列表中" },
-    { key: "on_demand", label: "按需", disabled: busy, tip: "按需加载：启用模型，用时自动载入，闲置几分钟后自动释放内存" },
+    { key: "off", label: tr("models.plugins.modeOff"), disabled: busy, tip: tr("models.plugins.modeOffTip") },
+    { key: "on_demand", label: tr("models.plugins.modeOnDemand"), disabled: busy, tip: tr("models.plugins.modeOnDemandTip") },
     {
       key: "pinned",
-      label: "常驻",
+      label: tr("models.plugins.modePinned"),
       disabled: pinDisabled,
       tip: pack.engine === "sherpa-onnx-punctuation"
-        ? "常驻内存：标点模型一直留在内存里，每次语音输入不用再等加载。"
-        : "常驻内存：模型一直留在内存里，语音输入和字幕不用再等加载；文件识别单独加载。处理长音频时占用会更多。",
+        ? tr("models.plugins.modePinnedTipPunct")
+        : tr("models.plugins.modePinnedTipDefault"),
     },
   ];
 
@@ -474,7 +483,7 @@ function ModelModeControl({ plugin, busy, onSelect }: {
   return (
     <div
       role="radiogroup"
-      aria-label={`${plugin.name}运行模式`}
+      aria-label={tr("models.plugins.runModeAria", { name: plugin.name })}
       className="relative inline-grid h-[28px] flex-none grid-cols-3 items-center rounded-[7px] border border-[var(--color-line-soft)] bg-[var(--color-track)] p-[2px]"
     >
       <span
@@ -536,6 +545,7 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
   description?: string;
   onConfigure?: () => void;
 }) {
+  const tr = useT();
   const busy = manager.busyPluginId === plugin.id;
   const pack = plugin.modelPack;
   const totalBytes = update?.sizeBytes ?? pack?.totalBytes ?? 0;
@@ -544,7 +554,10 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
   const isDownloading = progress !== undefined;
   const isUpdatingJsPlugin = !pack && manager.installingPlugins.includes(plugin.id);
   const rowBusy = busy || isUpdatingJsPlugin;
-  const downloadLabel = pack?.state === "partial" ? "继续下载" : "下载模型";
+  const isPartial = pack?.state === "partial";
+  const downloadLabel = isPartial ? tr("models.plugins.resumeDownload") : tr("models.plugins.downloadModel");
+  const displayName = plugin.name;
+  const listSep = tr("models.common.listSeparator");
   const versionText = formatVersion(plugin.version);
   const updateVersionText = update
     ? formatVersion(update.version)
@@ -566,39 +579,42 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
                 fallback={null}
               />
             )}
-            <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{plugin.name}</p>
+            <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{displayName}</p>
             {(versionText || updateVersionText) && (
               <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
                 {updateVersionText ? (versionText ? `${versionText} → ${updateVersionText}` : updateVersionText) : versionText}
               </span>
             )}
             {pack?.state === "ready" && <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{formatBytes(pack.totalBytes)}</span>}
-            {plugin.trust !== "trusted" && <span className="text-xs text-[var(--color-warn)]">{TRUST_LABEL[plugin.trust]}</span>}
+            {plugin.trust !== "trusted" && <span className="text-xs text-[var(--color-warn)]">{tr(TRUST_KEY[plugin.trust])}</span>}
             <ModelFit pluginId={plugin.id} hardware={hardware} />
           </div>
           <RowDescription text={description} />
           {plugin.permissions.length > 0 && (
             <p className="mt-1 text-xs text-[var(--color-fg-subtle)]">
-              权限：{plugin.permissions.map((permission) => PERMISSION_LABEL[permission] || permission).join("、")}
+              {tr("models.plugins.permissionsLine", {
+                permissions: plugin.permissions.map((permission) => (PERMISSION_KEY[permission] ? tr(PERMISSION_KEY[permission]) : permission)).join(listSep),
+              })}
             </p>
           )}
           {pack && pack.state !== "ready" && !isDownloading && (
             <p className="mt-1 text-xs text-[var(--color-fg-subtle)]">
-              {MODEL_STATE_LABEL[pack.state] || pack.state}{pack.state !== "superseded" && ` · ${formatBytes(downloadedBytes)} / ${formatBytes(pack.totalBytes)}`}
+              {MODEL_STATE_KEY[pack.state] ? tr(MODEL_STATE_KEY[pack.state]) : pack.state}
+              {pack.state !== "superseded" && ` · ${formatBytes(downloadedBytes)} / ${formatBytes(pack.totalBytes)}`}
             </p>
           )}
         </div>
         <div className="flex items-center gap-1.5">
           {isQueued ? (
             <div className="flex items-center gap-1.5">
-              <span className="text-xs text-[var(--color-fg-subtle)]">排队中…</span>
-              <Tooltip content="取消下载">
+              <span className="text-xs text-[var(--color-fg-subtle)]">{tr("models.plugins.queued")}</span>
+              <Tooltip content={tr("models.plugins.cancelDownload")}>
                 <IconButton
                   size="sm"
                   variant="dangerText"
                   title=""
                   disabled={manager.cancellingIds.includes(plugin.id)}
-                  label={`取消下载${plugin.name}`}
+                  label={tr("models.plugins.cancelDownloadAria", { name: displayName })}
                   onClick={() => manager.cancel(plugin.id)}
                 >
                   <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -607,7 +623,7 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
             </div>
           ) : isDownloading ? (
             <DownloadMeter
-              name={plugin.name}
+              name={displayName}
               progress={progress}
               totalBytes={totalBytes}
               busy={manager.cancellingIds.includes(plugin.id)}
@@ -617,32 +633,38 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
           ) : (
             <>
               {update && (
-                <Button size="sm" variant="link" aria-label={`更新${plugin.name}`} disabled={manager.downloadBusy || busy} onClick={() => manager.download(plugin.id, true)}>
+                <Button size="sm" variant="link" aria-label={tr("models.plugins.updateAria", { name: displayName })} disabled={manager.downloadBusy || busy} onClick={() => manager.download(plugin.id, true)}>
                   <Download className="h-3.5 w-3.5" aria-hidden />
-                  更新
+                  {tr("models.plugins.update")}
                 </Button>
               )}
               {officialPluginUpdate && (
                 <Button
                   size="sm"
                   variant="link"
-                  aria-label={`更新${plugin.name}`}
+                  aria-label={tr("models.plugins.updateAria", { name: displayName })}
                   disabled={manager.downloadBusy || busy || isUpdatingJsPlugin}
-                  onClick={() => void manager.installOfficialJsPlugin(plugin.id, plugin.name, true)}
+                  onClick={() => void manager.installOfficialJsPlugin(plugin.id, displayName, true)}
                 >
                   {isUpdatingJsPlugin
                     ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
                     : <Download className="h-3.5 w-3.5" aria-hidden />}
-                  {isUpdatingJsPlugin ? "更新中…" : "更新"}
+                  {isUpdatingJsPlugin ? tr("models.plugins.updating") : tr("models.plugins.update")}
                 </Button>
               )}
               {onConfigure && plugin.enabled && (
                 <Button size="sm" variant="text" disabled={rowBusy} onClick={onConfigure}>
-                  配置
+                  {tr("models.plugins.configure")}
                 </Button>
               )}
               {!update && pack?.downloadable && pack.state !== "ready" && (
-                <Button size="sm" variant="link" aria-label={`${downloadLabel}${plugin.name}`} disabled={manager.downloadBusy || rowBusy} onClick={() => manager.download(plugin.id)}>
+                <Button
+                  size="sm"
+                  variant="link"
+                  aria-label={tr(isPartial ? "models.plugins.resumeDownloadAria" : "models.plugins.downloadModelAria", { name: displayName })}
+                  disabled={manager.downloadBusy || rowBusy}
+                  onClick={() => manager.download(plugin.id)}
+                >
                   <Download className="h-3.5 w-3.5" aria-hidden />
                   {downloadLabel}
                 </Button>
@@ -658,7 +680,7 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
                   <Switch
                     checked={plugin.enabled}
                     disabled={rowBusy}
-                    label={`启用${plugin.name}`}
+                    label={tr("models.plugins.enableAria", { name: displayName })}
                     onChange={(enabled) => void manager.setEnabled(plugin, enabled)}
                   />
                 )
@@ -667,7 +689,7 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
                 size="sm"
                 variant="dangerText"
                 disabled={rowBusy}
-                label={`卸载${plugin.name}`}
+                label={tr("models.plugins.uninstallAria", { name: displayName })}
                 className="opacity-45 transition-opacity duration-[var(--dur-fast)] group-hover/model-row:opacity-100 focus-visible:opacity-100"
                 onClick={() => manager.setPendingUninstall(plugin)}
               >
@@ -678,15 +700,15 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
         </div>
       </div>
       {pack?.keepLoaded && pack.residency?.state === "loading" && (
-        <p role="status" className="mt-1 text-xs text-[var(--color-fg-subtle)]">正在加载到内存…</p>
+        <p role="status" className="mt-1 text-xs text-[var(--color-fg-subtle)]">{tr("models.plugins.loadingMemory")}</p>
       )}
       {pack?.keepLoaded && plugin.enabled && pack.state === "ready" && pack.residency?.state === "unloaded" && (
-        <p role="status" className="mt-1 text-xs text-[var(--color-fg-subtle)]">没有功能在用这个模型，暂不加载</p>
+        <p role="status" className="mt-1 text-xs text-[var(--color-fg-subtle)]">{tr("models.plugins.unusedDeferred")}</p>
       )}
       {pack?.residency?.state === "failed" && (
-        <p role="alert" className="mt-1 text-xs text-[var(--color-err)]">常驻加载失败：{pack.residency.error}</p>
+        <p role="alert" className="mt-1 text-xs text-[var(--color-err)]">{tr("models.plugins.residencyLoadFailed", { error: pack.residency.error ?? "" })}</p>
       )}
-      {isUpdatingJsPlugin && <PluginInstallStatus label="正在下载并更新插件…" />}
+      {isUpdatingJsPlugin && <PluginInstallStatus label={tr("models.plugins.updatingPluginStatus")} />}
       <RowError text={manager.rowErrors[plugin.id] ?? manager.downloadError(plugin.id) ?? manager.pluginInstallError(plugin.id)} />
     </div>
   );
@@ -699,15 +721,17 @@ function AvailableRow({ pack, manager, hardware, description }: {
   hardware?: HardwareSummary;
   description?: string;
 }) {
+  const tr = useT();
   const progress = manager.downloadProgress(pack.id, pack.sizeBytes);
   const isQueued = manager.isQueuedDownload(pack.id);
   const versionText = formatVersion(pack.version);
+  const displayName = pack.name;
   return (
     <div className="-mx-3 rounded-[var(--radius-sm)] px-3 py-3 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{pack.name}</p>
+            <p className="text-[13.5px] font-medium text-[var(--color-fg)]">{displayName}</p>
             {versionText && <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{versionText}</span>}
             <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{formatBytes(pack.sizeBytes)}</span>
             <ModelFit pluginId={pack.id} hardware={hardware} />
@@ -716,14 +740,14 @@ function AvailableRow({ pack, manager, hardware, description }: {
         </div>
         {isQueued ? (
           <div className="flex items-center gap-1.5">
-            <span className="text-xs text-[var(--color-fg-subtle)]">排队中…</span>
-            <Tooltip content="取消下载">
+            <span className="text-xs text-[var(--color-fg-subtle)]">{tr("models.plugins.queued")}</span>
+            <Tooltip content={tr("models.plugins.cancelDownload")}>
               <IconButton
                 size="sm"
                 variant="dangerText"
                 title=""
                 disabled={manager.cancellingIds.includes(pack.id)}
-                label={`取消下载${pack.name}`}
+                label={tr("models.plugins.cancelDownloadAria", { name: displayName })}
                 onClick={() => manager.cancel(pack.id)}
               >
                 <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -733,7 +757,7 @@ function AvailableRow({ pack, manager, hardware, description }: {
         ) : progress !== undefined
           ? (
             <DownloadMeter
-              name={pack.name}
+              name={displayName}
               progress={progress}
               totalBytes={pack.sizeBytes}
               busy={manager.cancellingIds.includes(pack.id)}
@@ -742,9 +766,9 @@ function AvailableRow({ pack, manager, hardware, description }: {
             />
           )
           : (
-            <Button size="sm" variant="link" aria-label={`下载${pack.name}`} disabled={manager.downloadBusy} onClick={() => manager.download(pack.id)}>
+            <Button size="sm" variant="link" aria-label={tr("models.plugins.downloadAria", { name: displayName })} disabled={manager.downloadBusy} onClick={() => manager.download(pack.id)}>
               <Download className="h-3.5 w-3.5" aria-hidden />
-              下载
+              {tr("models.plugins.download")}
             </Button>
           )}
       </div>
@@ -755,55 +779,67 @@ function AvailableRow({ pack, manager, hardware, description }: {
 
 /** 两页共用的收尾：扫描时发现的坏包，以及卸载确认。 */
 function ManagerFooter({ manager }: { manager: Manager }) {
+  const tr = useT();
   const { pendingUninstall, pendingRelease, busyPluginId, snapshot } = manager;
+  const releaseTitle = pendingRelease?.targetMode === "off"
+    ? tr("models.plugins.disableAndUnpinTitle")
+    : tr("models.plugins.unpinTitle");
+  const releaseName = pendingRelease?.plugin.name ?? "";
+  const uninstallName = pendingUninstall?.name ?? "";
   return (
     <>
       {snapshot?.errors.map((error) => (
-        <p key={error.path} role="alert" className="break-words text-xs text-[var(--color-err)]">{error.path}：{error.message}</p>
+        <p key={error.path} role="alert" className="break-words text-xs text-[var(--color-err)]">
+          {tr("models.plugins.scanErrorLine", { path: error.path, message: error.message })}
+        </p>
       ))}
       <Modal
         open={Boolean(pendingRelease)}
         onClose={() => !busyPluginId && manager.setPendingRelease(undefined)}
-        title={pendingRelease?.targetMode === "off" ? "停用并取消常驻" : "取消常驻"}
-        ariaLabel={pendingRelease?.targetMode === "off" ? "停用并取消常驻" : "取消常驻"}
+        title={releaseTitle}
+        ariaLabel={releaseTitle}
         showCloseButton={false}
         className="max-w-[430px]"
         footer={
           <>
-            <Button size="sm" disabled={Boolean(busyPluginId)} onClick={() => manager.setPendingRelease(undefined)}>取消</Button>
+            <Button size="sm" disabled={Boolean(busyPluginId)} onClick={() => manager.setPendingRelease(undefined)}>{tr("models.common.cancel")}</Button>
             <Button size="sm" disabled={Boolean(busyPluginId)} onClick={() => pendingRelease && void manager.confirmRelease(pendingRelease, false)}>
-              {pendingRelease?.targetMode === "off" ? "仅停用" : "仅取消常驻"}
+              {pendingRelease?.targetMode === "off" ? tr("models.plugins.disableOnly") : tr("models.plugins.unpinOnly")}
             </Button>
             <Button size="sm" variant="primary" disabled={Boolean(busyPluginId)} onClick={() => pendingRelease && void manager.confirmRelease(pendingRelease, true)}>
-              {busyPluginId ? "正在处理…" : pendingRelease?.targetMode === "off" ? "停用并释放" : "立即释放"}
+              {busyPluginId
+                ? tr("models.plugins.processing")
+                : pendingRelease?.targetMode === "off"
+                  ? tr("models.plugins.disableAndRelease")
+                  : tr("models.plugins.releaseNow")}
             </Button>
           </>
         }
       >
         <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-          要立即释放“{pendingRelease?.plugin.name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。
+          {tr("models.plugins.releasePrompt", { name: releaseName })}
         </p>
         <RowError text={pendingRelease && manager.rowErrors[pendingRelease.plugin.id]} />
       </Modal>
       <Modal
         open={Boolean(pendingUninstall)}
         onClose={() => !busyPluginId && manager.setPendingUninstall(undefined)}
-        title={pendingUninstall?.runtimeKind === "model-pack" ? "确认卸载模型" : "确认卸载插件"}
+        title={pendingUninstall?.runtimeKind === "model-pack" ? tr("models.plugins.uninstallModelTitle") : tr("models.plugins.uninstallPluginTitle")}
         showCloseButton={false}
         className="max-w-[430px]"
         footer={
           <>
             <Button size="sm" variant="dangerHover" disabled={Boolean(busyPluginId)} onClick={() => pendingUninstall && void manager.uninstall(pendingUninstall)}>
-              {busyPluginId ? "正在卸载..." : "卸载"}
+              {busyPluginId ? tr("models.plugins.uninstalling") : tr("models.plugins.uninstall")}
             </Button>
-            <Button size="sm" variant="primary" autoFocus disabled={Boolean(busyPluginId)} onClick={() => manager.setPendingUninstall(undefined)}>取消</Button>
+            <Button size="sm" variant="primary" autoFocus disabled={Boolean(busyPluginId)} onClick={() => manager.setPendingUninstall(undefined)}>{tr("models.common.cancel")}</Button>
           </>
         }
       >
         <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-          确认卸载“{pendingUninstall?.name}”吗？{pendingUninstall?.runtimeKind === "model-pack"
-            ? "模型文件与该模型包的设置会被删除。"
-            : "插件代码、登录会话、Cookie 与浏览数据会被删除；非敏感配置和本地加密凭据会保留，重新安装后可继续使用。"}
+          {pendingUninstall?.runtimeKind === "model-pack"
+            ? tr("models.plugins.uninstallModelPrompt", { name: uninstallName })
+            : tr("models.plugins.uninstallPluginPrompt", { name: uninstallName })}
         </p>
       </Modal>
     </>
@@ -811,32 +847,34 @@ function ManagerFooter({ manager }: { manager: Manager }) {
 }
 
 function PackageActions({ manager, primary }: { manager: Manager; primary?: boolean }) {
+  const tr = useT();
   return (
     <>
       <Button size="sm" variant="text" disabled={manager.scanning} onClick={() => void manager.reload()}>
-        {manager.scanning ? "扫描中…" : "重新扫描"}
+        {manager.scanning ? tr("models.plugins.scanning") : tr("models.plugins.rescan")}
       </Button>
-      <Button size="sm" variant={primary ? "primary" : undefined} disabled={manager.scanning} onClick={() => void manager.install()}>安装 .sayit 包</Button>
+      <Button size="sm" variant={primary ? "primary" : undefined} disabled={manager.scanning} onClick={() => void manager.install()}>{tr("models.plugins.installSayit")}</Button>
     </>
   );
 }
 
 function ListStatus({ manager, empty }: { manager: Manager; empty: string }) {
+  const tr = useT();
   const { snapshot, loadError } = manager;
   return (
     <p role={loadError ? "alert" : undefined} className={`px-3.5 py-7 text-center text-[13px] break-words ${loadError ? "text-[var(--color-err)]" : "text-[var(--color-fg-subtle)]"}`}>
-      {snapshot ? empty : loadError || "正在读取…"}
+      {snapshot ? empty : loadError || tr("models.plugins.loadingList")}
     </p>
   );
 }
 
 type ModelEntry = { id: string; pack?: OfficialModelPack; installed?: PluginSummary };
 
-const FEATURE_FILTERS: ReadonlyArray<{ key: LocalModelFeature | "all"; label: string }> = [
-  { key: "all", label: "全部" },
-  { key: "subtitle", label: "能生成字幕" },
-  { key: "hotword", label: "支持热词" },
-  { key: "cpu", label: "纯处理器可用" },
+const FEATURE_FILTER_KEYS: ReadonlyArray<{ key: LocalModelFeature | "all"; labelKey: MessageKey }> = [
+  { key: "all", labelKey: "models.common.all" },
+  { key: "subtitle", labelKey: "models.plugins.filterSubtitle" },
+  { key: "hotword", labelKey: "models.plugins.filterHotword" },
+  { key: "cpu", labelKey: "models.plugins.filterCpu" },
 ];
 
 /** 简易模式「全部模型」里的一类：点标题展开收起；没有推荐可看时默认展开。 */
@@ -874,6 +912,7 @@ function KindSection({ label, hint, defaultOpen, children }: {
  * 简易模式先给出适合这台电脑的首选，其余折叠在「全部模型」里。
  */
 export function LocalModelsPanel({ simple = false }: { simple?: boolean } = {}) {
+  const tr = useT();
   const manager = usePluginManager("models");
   const hardware = useHardware(true);
   const [kindKey, setKindKey] = useState<LocalModelKind>("asr");
@@ -914,14 +953,14 @@ export function LocalModelsPanel({ simple = false }: { simple?: boolean } = {}) 
   return (
     <>
       <InspectorHeader
-        title="本地模型"
+        title={tr("models.plugins.localModelsTitle")}
         right={<PackageActions manager={manager} />}
       />
       <InspectorBody>
         {simple ? (
           <>
             {plan && picks.length > 0 && (
-              <Group title="为这台电脑推荐">
+              <Group title={tr("models.plugins.recommendedForDevice")}>
                 {picks.map((entry) => (
                   <div key={entry.id}>
                     <p className="pt-1 text-xs text-[var(--color-fg-subtle)]">{LOCAL_MODEL_KINDS.find(({ kind }) => kind === localModelKind(entry.id))!.label}</p>
@@ -929,13 +968,18 @@ export function LocalModelsPanel({ simple = false }: { simple?: boolean } = {}) 
                   </div>
                 ))}
                 <p className="pt-1 text-xs text-[var(--color-fg-subtle)]">
-                  合计约占 {formatMb(plan.footprintMb)} {hardware?.unifiedMemory || !hardware?.gpuMemoryMb ? "内存" : "显存"}
-                  {plan.eased && " · 当前空闲偏少，已选更轻的组合"}
+                  {tr("models.plugins.totalFootprint", {
+                    size: formatMb(plan.footprintMb),
+                    memoryType: hardware?.unifiedMemory || !hardware?.gpuMemoryMb
+                      ? tr("models.plugins.memoryRam")
+                      : tr("models.plugins.memoryVram"),
+                  })}
+                  {plan.eased && tr("models.plugins.easedComboSuffix")}
                 </p>
               </Group>
             )}
             {kinds.length > 0 && (
-              <Group title="全部模型">
+              <Group title={tr("models.plugins.allModels")}>
                 {kinds.map(({ kind, label, hint }) => (
                   <KindSection key={kind} label={label} hint={hint} defaultOpen={picks.length === 0}>
                     {entries.filter((entry) => localModelKind(entry.id) === kind).map((entry) => renderEntry(entry))}
@@ -949,32 +993,38 @@ export function LocalModelsPanel({ simple = false }: { simple?: boolean } = {}) 
             {activeKind && (
               <div className="flex flex-col gap-3">
                 <Tabs<LocalModelKind>
-                  ariaLabel="模型分类"
+                  ariaLabel={tr("models.plugins.modelCategoriesAria")}
                   tabs={kinds.map(({ kind, label }) => ({ key: kind, label }))}
                   active={activeKind}
                   onChange={setKindKey}
                 />
                 <p className="text-xs text-[var(--color-fg-subtle)]">{kinds.find(({ kind }) => kind === activeKind)?.hint}</p>
                 {activeKind === "asr" && (
-                  <Tabs<LocalModelFeature | "all"> variant="view" ariaLabel="识别模型筛选" tabs={FEATURE_FILTERS.map(({ key, label }) => ({ key, label }))} active={feature} onChange={setFeature} />
+                  <Tabs<LocalModelFeature | "all">
+                    variant="view"
+                    ariaLabel={tr("models.plugins.filterAsrModelsAria")}
+                    tabs={FEATURE_FILTER_KEYS.map(({ key, labelKey }) => ({ key, label: tr(labelKey) }))}
+                    active={feature}
+                    onChange={setFeature}
+                  />
                 )}
               </div>
             )}
-            {tabEntries.some((entry) => !isAvailable(entry)) && <Group title="已下载">{tabEntries.filter((entry) => !isAvailable(entry)).map((entry) => renderEntry(entry))}</Group>}
-            {tabEntries.some(isAvailable) && <Group title="可下载">{tabEntries.filter(isAvailable).map((entry) => renderEntry(entry))}</Group>}
+            {tabEntries.some((entry) => !isAvailable(entry)) && <Group title={tr("models.plugins.downloaded")}>{tabEntries.filter((entry) => !isAvailable(entry)).map((entry) => renderEntry(entry))}</Group>}
+            {tabEntries.some(isAvailable) && <Group title={tr("models.plugins.available")}>{tabEntries.filter(isAvailable).map((entry) => renderEntry(entry))}</Group>}
           </>
         )}
         {snapshot && (!officialPacks || officialError) && (
           <Group>
             <div className="flex items-center justify-between gap-4 py-3">
               <p role={officialError ? "alert" : "status"} className={`text-xs ${officialError ? "text-[var(--color-err)]" : "text-[var(--color-fg-subtle)]"}`}>
-                {officialError || "正在读取官方模型列表…"}
+                {officialError || tr("models.plugins.loadingOfficialModels")}
               </p>
-              {officialError && <Button size="sm" onClick={() => void manager.retryLoad()}>重试</Button>}
+              {officialError && <Button size="sm" onClick={() => void manager.retryLoad()}>{tr("models.common.retry")}</Button>}
             </div>
           </Group>
         )}
-        {(!snapshot || (officialPacks && entries.length === 0)) && <Group><ListStatus manager={manager} empty="还没有本地模型" /></Group>}
+        {(!snapshot || (officialPacks && entries.length === 0)) && <Group><ListStatus manager={manager} empty={tr("models.plugins.noLocalModels")} /></Group>}
         <ManagerFooter manager={manager} />
       </InspectorBody>
     </>
@@ -986,9 +1036,11 @@ function AvailablePluginRow({ official, manager }: {
   official: OfficialProviderPlugin;
   manager: Manager;
 }) {
+  const tr = useT();
   const busy = manager.installingPlugins.includes(official.id);
   const versionText = formatVersion(official.version);
-  const capabilityLabels = official.capabilities.map((cap) => CAPABILITY_LABEL[cap] || cap);
+  const capabilityLabels = official.capabilities.map((cap) => (CAPABILITY_KEY[cap] ? tr(CAPABILITY_KEY[cap]) : cap));
+  const listSep = tr("models.common.listSeparator");
   return (
     <div className="-mx-3 rounded-[var(--radius-sm)] px-3 py-3 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -1011,24 +1063,24 @@ function AvailablePluginRow({ official, manager }: {
           <RowDescription text={official.description} />
           {official.allowedHosts.length > 0 && (
             <p className="mt-1 text-xs text-[var(--color-fg-subtle)]">
-              访问域名：{official.allowedHosts.join("、")}
+              {tr("models.plugins.allowedHostsLine", { hosts: official.allowedHosts.join(listSep) })}
             </p>
           )}
         </div>
         <Button
           size="sm"
           variant="link"
-          aria-label={`安装${official.name}`}
+          aria-label={tr("models.plugins.installAria", { name: official.name })}
           disabled={manager.downloadBusy || busy}
           onClick={() => void manager.installOfficialJsPlugin(official.id, official.name, false)}
         >
           {busy
             ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
             : <Download className="h-3.5 w-3.5" aria-hidden />}
-          {busy ? "安装中…" : "安装"}
+          {busy ? tr("models.plugins.installing") : tr("models.plugins.install")}
         </Button>
       </div>
-      {busy && <PluginInstallStatus label="正在下载并校验官方插件包…" />}
+      {busy && <PluginInstallStatus label={tr("models.plugins.installingOfficialStatus")} />}
       <RowError text={manager.pluginInstallError(official.id)} />
     </div>
   );
@@ -1039,6 +1091,7 @@ export function PluginsPanel({ onConfigureProvider, canConfigureProvider }: {
   onConfigureProvider?: (providerId: string) => void;
   canConfigureProvider?: (providerId: string) => boolean;
 } = {}) {
+  const tr = useT();
   const manager = usePluginManager("plugins", onConfigureProvider);
   const installedPlugins = manager.snapshot?.plugins.filter((plugin) => plugin.runtimeKind !== "model-pack") ?? [];
   const officialCatalog = manager.officialPlugins ?? [];
@@ -1049,10 +1102,10 @@ export function PluginsPanel({ onConfigureProvider, canConfigureProvider }: {
 
   return (
     <>
-      <InspectorHeader title="插件" right={<PackageActions manager={manager} primary />} />
+      <InspectorHeader title={tr("models.plugins.pluginsTitle")} right={<PackageActions manager={manager} primary />} />
       <InspectorBody>
         {installedPlugins.length > 0 && (
-          <Group title="已安装">
+          <Group title={tr("models.plugins.installedGroup")}>
             {installedPlugins.map((plugin) => {
               const official = officialCatalog.find((entry) => entry.id === plugin.id);
               const update = official && isNewerModelVersion(official.version, plugin.version) ? official : undefined;
@@ -1074,7 +1127,7 @@ export function PluginsPanel({ onConfigureProvider, canConfigureProvider }: {
           </Group>
         )}
         {availableOfficial.length > 0 && (
-          <Group title="官方插件">
+          <Group title={tr("models.plugins.officialPluginsGroup")}>
             {availableOfficial.map((official) => (
               <AvailablePluginRow key={official.id} official={official} manager={manager} />
             ))}
@@ -1087,14 +1140,14 @@ export function PluginsPanel({ onConfigureProvider, canConfigureProvider }: {
                 role={officialError ? "alert" : "status"}
                 className={`text-xs ${officialError ? "text-[var(--color-err)]" : "text-[var(--color-fg-subtle)]"}`}
               >
-                {officialError || "正在读取官方插件列表…"}
+                {officialError || tr("models.plugins.loadingOfficialPlugins")}
               </p>
-              {officialError && <Button size="sm" onClick={() => manager.retryLoadPlugins()}>重试</Button>}
+              {officialError && <Button size="sm" onClick={() => manager.retryLoadPlugins()}>{tr("models.common.retry")}</Button>}
             </div>
           </Group>
         )}
         {(!manager.snapshot || (manager.officialPlugins && installedPlugins.length === 0 && availableOfficial.length === 0)) && (
-          <Group><ListStatus manager={manager} empty="把 .sayit 文件拖进窗口也能安装" /></Group>
+          <Group><ListStatus manager={manager} empty={tr("models.plugins.dropEmptyHint")} /></Group>
         )}
         <ManagerFooter manager={manager} />
       </InspectorBody>

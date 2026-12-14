@@ -44,6 +44,7 @@ pub(crate) struct ConfigurationSummary {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppSnapshot {
     pub(crate) revision: u64,
+    pub(crate) system_locale: String,
     pub(crate) configuration: ConfigurationSummary,
     pub(crate) settings: crate::application::settings::AppSettings,
     pub(crate) dictation: DomainSnapshot,
@@ -120,6 +121,7 @@ pub(crate) fn get_app_snapshot(state: State<'_, RuntimeState>) -> Result<AppSnap
 
     Ok(AppSnapshot {
         revision,
+        system_locale: crate::i18n::detect_system_locale().as_str().to_string(),
         configuration: ConfigurationSummary {
             default_provider_id: providers.defaults.asr.clone(),
             dictation_shortcut: dictation.key_code.clone(),

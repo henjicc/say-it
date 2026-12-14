@@ -250,7 +250,8 @@ pub(crate) fn ensure_main_window(app: &tauri::AppHandle) -> Result<(), String> {
                     .cloned()
                     .ok_or_else(|| "Tauri 配置中缺少 main 窗口".to_string())?;
                 let builder = WebviewWindowBuilder::from_config(app, &config)
-                    .map_err(|error| format!("读取主窗口配置失败: {error}"))?
+                    .map_err(|error| format!("{}{error}", crate::i18n::tr("读取主窗口配置失败: ", "Failed to read main window config: ")))?
+                    .title(crate::i18n::app_brand())
                     .theme(crate::desktop::floating_orb::current_window_theme(app))
                     .visible(false);
                 #[cfg(windows)]

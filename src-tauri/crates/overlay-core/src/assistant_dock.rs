@@ -201,13 +201,13 @@ impl<L> AssistantDock<L> {
         }
     }
 
-    fn bubble_label(bubble: &DockBubble) -> &str {
+    fn bubble_label<'a>(&self, bubble: &'a DockBubble) -> &'a str {
         if bubble.status == DockStatus::Running && !bubble.step.trim().is_empty() {
             bubble.step.as_str()
         } else if !bubble.title.trim().is_empty() {
             bubble.title.as_str()
         } else {
-            "新对话"
+            self.look.locale.tr("新对话", "New Chat")
         }
     }
 
@@ -216,7 +216,7 @@ impl<L> AssistantDock<L> {
             .bubbles
             .iter()
             .map(|bubble| {
-                let label = Self::bubble_label(bubble);
+                let label = self.bubble_label(bubble);
                 let style = paint::label_style(12.5, if bubble.unread { 600 } else { 400 });
                 text.layout(label, &style, 10000.0, PILL_HEIGHT).map(|layout| {
                     let width = text.metrics(&layout).width;
@@ -579,6 +579,9 @@ where
     }
 
     fn set_look(&mut self, look: &Look) -> Ops<DockAction> {
+        if self.look.locale != look.locale {
+            self.label_layouts.clear();
+        }
         self.look = *look;
         vec![WindowOp::Redraw]
     }
@@ -795,7 +798,7 @@ where
             } else {
                 paint::label_feathered(
                     canvas,
-                    Self::bubble_label(bubble),
+                    self.bubble_label(bubble),
                     &paint::label_style(12.5, if bubble.unread { 600 } else { 400 }),
                     text_rect,
                     text_color,

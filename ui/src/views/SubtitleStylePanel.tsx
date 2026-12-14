@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useT } from "@/i18n";
 import { Group, Row, SliderRow, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Input, Select } from "@/components/ui/Input";
 import { ColorInput } from "@/components/ui/ColorInput";
@@ -32,19 +33,6 @@ function useSystemFonts() {
   return data?.length ? data : FALLBACK_FONTS;
 }
 
-const anchorLabel: Record<SubtitleAnchor, string> = {
-  bottom: "屏幕底部",
-  center: "屏幕中部",
-  top: "屏幕顶部",
-};
-
-const ANIMATION_EASING_OPTIONS: { value: SubtitleAnimationEasing; label: string }[] = [
-  { value: "ease-out", label: "缓出（先快后慢）" },
-  { value: "ease-in-out", label: "缓入缓出" },
-  { value: "linear", label: "匀速" },
-  { value: "ease-in", label: "缓入（先慢后快）" },
-];
-
 function ColorRow({
   label,
   value,
@@ -54,10 +42,11 @@ function ColorRow({
   value: string;
   onChange: (value: string) => void;
 }) {
+  const t = useT();
   return (
     <Row label={label}>
       <ColorInput value={value} onChange={onChange} label={label} />
-      <Input className="w-28" aria-label={`${label}色值`} value={value} onChange={(event) => onChange(event.target.value)} />
+      <Input className="w-28" aria-label={t("subtitles.style.colorHexAria", { label })} value={value} onChange={(event) => onChange(event.target.value)} />
     </Row>
   );
 }
@@ -71,10 +60,17 @@ function EasingRow({
   value: SubtitleAnimationEasing;
   onChange: (value: SubtitleAnimationEasing) => void;
 }) {
+  const t = useT();
+  const options: { value: SubtitleAnimationEasing; label: string }[] = [
+    { value: "ease-out", label: t("subtitles.style.easing.easeOut") },
+    { value: "ease-in-out", label: t("subtitles.style.easing.easeInOut") },
+    { value: "linear", label: t("subtitles.style.easing.linear") },
+    { value: "ease-in", label: t("subtitles.style.easing.easeIn") },
+  ];
   return (
     <Row label={label}>
       <Select className={ROW_CONTROL_W} aria-label={label} value={value} onChange={(event) => onChange(event.target.value as SubtitleAnimationEasing)}>
-        {ANIMATION_EASING_OPTIONS.map((option) => (
+        {options.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}
           </option>
@@ -85,6 +81,7 @@ function EasingRow({
 }
 
 export function SubtitleStylePanel() {
+  const t = useT();
   const prefs = useSubtitleStore((s) => s.prefs);
   const patch = useSubtitleStore((s) => s.patch);
   const systemFonts = useSystemFonts();
@@ -93,7 +90,12 @@ export function SubtitleStylePanel() {
     : [prefs.fontFamily, ...systemFonts];
   const outputToObs = prefs.outputMode === "obs" || prefs.outputMode === "spout2";
   const [obsPositionNoticeOpen, setObsPositionNoticeOpen] = useState(false);
-  const obsPositionHint = "当前输出到 OBS，请在 OBS 画布中调整字幕的位置。";
+  const obsPositionHint = t("subtitles.style.obsPositionHint");
+  const anchorOptions: { value: SubtitleAnchor; label: string }[] = [
+    { value: "bottom", label: t("subtitles.style.anchor.bottom") },
+    { value: "center", label: t("subtitles.style.anchor.center") },
+    { value: "top", label: t("subtitles.style.anchor.top") },
+  ];
 
   // 输出到 OBS 时位置控件被禁用；盖一层按钮，点击时说明去 OBS 里调整。
   const obsPositionGuard = outputToObs && (
@@ -102,13 +104,13 @@ export function SubtitleStylePanel() {
 
   return (
     <>
-      <Group title="文字">
-        <Row label="字体">
+      <Group title={t("subtitles.style.groupText")}>
+        <Row label={t("subtitles.style.fontFamily")}>
           <Select
             className={ROW_CONTROL_W}
-            aria-label="字体"
+            aria-label={t("subtitles.style.fontFamily")}
             searchable
-            searchPlaceholder="搜索字体…"
+            searchPlaceholder={t("subtitles.style.searchFont")}
             value={prefs.fontFamily}
             onChange={(event) => patch({ fontFamily: event.target.value })}
           >
@@ -119,33 +121,42 @@ export function SubtitleStylePanel() {
             ))}
           </Select>
         </Row>
-        <SliderRow label="字号" min={1.5} max={6} step={0.1} defaultValue={2.6} value={prefs.fontSizePercent} onChange={(fontSizePercent) => patch({ fontSizePercent })} format={(v) => `${v.toFixed(1)}%`} />
-        <ColorRow label="字体颜色" value={prefs.textColor} onChange={(textColor) => patch({ textColor })} />
+        <SliderRow label={t("subtitles.style.fontSize")} min={1.5} max={6} step={0.1} defaultValue={2.6} value={prefs.fontSizePercent} onChange={(fontSizePercent) => patch({ fontSizePercent })} format={(v) => `${v.toFixed(1)}%`} />
+        <ColorRow label={t("subtitles.style.textColor")} value={prefs.textColor} onChange={(textColor) => patch({ textColor })} />
       </Group>
 
-      <Group title="字幕框">
-        <SliderRow label="字幕宽度" min={20} max={70} step={1} defaultValue={46} value={prefs.widthPercent} onChange={(widthPercent) => patch({ widthPercent })} format={(v) => `${v}%`} />
+      <Group title={t("subtitles.style.groupBox")}>
+        <SliderRow label={t("subtitles.style.width")} min={20} max={70} step={1} defaultValue={46} value={prefs.widthPercent} onChange={(widthPercent) => patch({ widthPercent })} format={(v) => `${v}%`} />
         {prefs.mode === "scroll" && (
-          <SliderRow label="显示行数" min={1} max={4} step={1} defaultValue={2} value={prefs.lineCount} onChange={(lineCount) => patch({ lineCount })} format={(v) => `${v} 行`} />
+          <SliderRow
+            label={t("subtitles.style.lineCount")}
+            min={1}
+            max={4}
+            step={1}
+            defaultValue={2}
+            value={prefs.lineCount}
+            onChange={(lineCount) => patch({ lineCount })}
+            format={(v) => (v === 1 ? t("subtitles.style.linesCountOne", { count: v }) : t("subtitles.style.linesCount", { count: v }))}
+          />
         )}
-        <ColorRow label="背景颜色" value={prefs.backgroundColor} onChange={(backgroundColor) => patch({ backgroundColor })} />
-        <SliderRow label="背景不透明" min={0} max={100} step={1} defaultValue={72} value={prefs.backgroundOpacity} onChange={(backgroundOpacity) => patch({ backgroundOpacity })} format={(v) => `${v}%`} />
-        <SliderRow label="圆角" min={0} max={36} step={1} defaultValue={18} value={prefs.rounded} onChange={(rounded) => patch({ rounded })} format={(v) => `${v}px`} />
+        <ColorRow label={t("subtitles.style.backgroundColor")} value={prefs.backgroundColor} onChange={(backgroundColor) => patch({ backgroundColor })} />
+        <SliderRow label={t("subtitles.style.backgroundOpacity")} min={0} max={100} step={1} defaultValue={72} value={prefs.backgroundOpacity} onChange={(backgroundOpacity) => patch({ backgroundOpacity })} format={(v) => `${v}%`} />
+        <SliderRow label={t("subtitles.style.rounded")} min={0} max={36} step={1} defaultValue={18} value={prefs.rounded} onChange={(rounded) => patch({ rounded })} format={(v) => `${v}px`} />
       </Group>
 
-      <Group title="位置">
-        <Row label="位置" message={outputToObs && "字幕位置请在 OBS 中调整，其他样式会自动同步。"}>
+      <Group title={t("subtitles.style.groupPosition")}>
+        <Row label={t("subtitles.style.position")} message={outputToObs && t("subtitles.style.obsPositionMessage")}>
           <div className="relative">
             <Select
               className={ROW_CONTROL_W}
-              aria-label="位置"
+              aria-label={t("subtitles.style.position")}
               value={prefs.anchor}
               disabled={outputToObs}
               onChange={(event) => patch({ anchor: event.target.value as SubtitleAnchor })}
             >
-              {Object.entries(anchorLabel).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
+              {anchorOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
                 </option>
               ))}
             </Select>
@@ -153,36 +164,36 @@ export function SubtitleStylePanel() {
           </div>
         </Row>
         <div className="relative">
-          <SliderRow disabled={outputToObs} label="位置偏移" min={-17} max={20} step={0.5} defaultValue={6} value={prefs.offsetYPercent} onChange={(offsetYPercent) => patch({ offsetYPercent })} format={(v) => `${v.toFixed(1)}%`} />
+          <SliderRow disabled={outputToObs} label={t("subtitles.style.offsetY")} min={-17} max={20} step={0.5} defaultValue={6} value={prefs.offsetYPercent} onChange={(offsetYPercent) => patch({ offsetYPercent })} format={(v) => `${v.toFixed(1)}%`} />
           {obsPositionGuard}
         </div>
       </Group>
 
-      <Group title="动画" description="位移动画控制字幕切换和滚动时的移动效果；淡入动画让新出现的文字逐渐显示。">
-        <Row label="位移动画">
-          <Switch checked={prefs.motionEnabled} onChange={(motionEnabled) => patch({ motionEnabled })} label="位移动画" />
+      <Group title={t("subtitles.style.groupAnimation")} description={t("subtitles.style.animationDescription")}>
+        <Row label={t("subtitles.style.motionEnabled")}>
+          <Switch checked={prefs.motionEnabled} onChange={(motionEnabled) => patch({ motionEnabled })} label={t("subtitles.style.motionEnabled")} />
         </Row>
-        <SliderRow label="位移时长" min={60} max={400} step={10} defaultValue={120} value={prefs.motionDurationMs} onChange={(motionDurationMs) => patch({ motionDurationMs })} format={(v) => `${v}ms`} />
-        <EasingRow label="位移曲线" value={prefs.motionEasing} onChange={(motionEasing) => patch({ motionEasing })} />
-        <Row label="淡入动画">
-          <Switch checked={prefs.fadeEnabled} onChange={(fadeEnabled) => patch({ fadeEnabled })} label="淡入动画" />
+        <SliderRow label={t("subtitles.style.motionDuration")} min={60} max={400} step={10} defaultValue={120} value={prefs.motionDurationMs} onChange={(motionDurationMs) => patch({ motionDurationMs })} format={(v) => `${v}ms`} />
+        <EasingRow label={t("subtitles.style.motionEasing")} value={prefs.motionEasing} onChange={(motionEasing) => patch({ motionEasing })} />
+        <Row label={t("subtitles.style.fadeEnabled")}>
+          <Switch checked={prefs.fadeEnabled} onChange={(fadeEnabled) => patch({ fadeEnabled })} label={t("subtitles.style.fadeEnabled")} />
         </Row>
-        <SliderRow label="淡入时长" min={60} max={500} step={10} defaultValue={180} value={prefs.fadeDurationMs} onChange={(fadeDurationMs) => patch({ fadeDurationMs })} format={(v) => `${v}ms`} />
-        <EasingRow label="淡入曲线" value={prefs.fadeEasing} onChange={(fadeEasing) => patch({ fadeEasing })} />
+        <SliderRow label={t("subtitles.style.fadeDuration")} min={60} max={500} step={10} defaultValue={180} value={prefs.fadeDurationMs} onChange={(fadeDurationMs) => patch({ fadeDurationMs })} format={(v) => `${v}ms`} />
+        <EasingRow label={t("subtitles.style.fadeEasing")} value={prefs.fadeEasing} onChange={(fadeEasing) => patch({ fadeEasing })} />
       </Group>
 
       <Modal
         open={obsPositionNoticeOpen}
         onClose={() => setObsPositionNoticeOpen(false)}
-        title="请在 OBS 中调整字幕位置"
+        title={t("subtitles.style.obsPositionModalTitle")}
         showCloseButton={false}
         className="max-w-md"
         footer={
-          <Button size="sm" variant="primary" autoFocus onClick={() => setObsPositionNoticeOpen(false)}>关闭</Button>
+          <Button size="sm" variant="primary" autoFocus onClick={() => setObsPositionNoticeOpen(false)}>{t("subtitles.style.close")}</Button>
         }
       >
         <p className="text-sm leading-6 text-[var(--color-fg-muted)]">
-          当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。
+          {t("subtitles.style.obsPositionModalBody")}
         </p>
       </Modal>
     </>

@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
 import {
   CMD,
   cmd,
@@ -16,15 +17,27 @@ const EMPTY_WARNINGS: ExecutionModeWarnings = {
 };
 
 export const EXECUTION_MODE_LABELS: Record<ExecutionMode, string> = {
-  custom: "自定义",
-  local: "纯本地",
-  cloud: "纯云端",
+  get custom() {
+    return t("common.executionMode.custom");
+  },
+  get local() {
+    return t("common.executionMode.local");
+  },
+  get cloud() {
+    return t("common.executionMode.cloud");
+  },
 };
 
 export const EXECUTION_MODE_DESCRIPTIONS: Record<ExecutionMode, string> = {
-  custom: "各用途自由搭配本地或云端模型",
-  local: "全部能力仅用本地模型，数据绝不上传",
-  cloud: "全部能力统一使用已配置的云端模型",
+  get custom() {
+    return t("common.executionMode.customDesc");
+  },
+  get local() {
+    return t("common.executionMode.localDesc");
+  },
+  get cloud() {
+    return t("common.executionMode.cloudDesc");
+  },
 };
 
 function parseMode(raw: unknown): ExecutionMode {
@@ -81,30 +94,30 @@ export const useExecutionModeStore = create<ExecutionModeState>((set, get) => ({
       applyExecutionModeResponse(response);
       if (target === "local") {
         const missing: string[] = [];
-        if (response.warnings?.missingLocalAsr) missing.push("本地语音识别");
-        if (response.warnings?.missingLocalLlm) missing.push("本地润色模型");
+        if (response.warnings?.missingLocalAsr) missing.push(t("common.executionMode.missingLocalAsr"));
+        if (response.warnings?.missingLocalLlm) missing.push(t("common.executionMode.missingLocalLlm"));
         notify(
           missing.length
-            ? `已切换至纯本地（缺少${missing.join("、")}，可在「本地模型」安装）`
-            : "已切换至纯本地模式（数据不上传云端）",
+            ? t("common.executionMode.switchedLocalMissing", { missing: missing.join(t("common.listSep")) })
+            : t("common.executionMode.switchedLocal"),
           "info",
         );
       } else if (target === "cloud") {
         const missing: string[] = [];
-        if (response.warnings?.missingCloudAsr) missing.push("云端识别");
-        if (response.warnings?.missingCloudLlm) missing.push("云端大模型");
+        if (response.warnings?.missingCloudAsr) missing.push(t("common.executionMode.missingCloudAsr"));
+        if (response.warnings?.missingCloudLlm) missing.push(t("common.executionMode.missingCloudLlm"));
         notify(
           missing.length
-            ? `已切换至纯云端（尚未配置${missing.join("、")}密钥）`
-            : "已切换至纯云端模式",
+            ? t("common.executionMode.switchedCloudMissing", { missing: missing.join(t("common.listSep")) })
+            : t("common.executionMode.switchedCloud"),
           "info",
         );
       } else {
-        notify("已切回自定义模式，原模型搭配已还原", "info");
+        notify(t("common.executionMode.switchedCustom"), "info");
       }
     } catch (error) {
       set({ switching: false });
-      notifyError(`切换运行模式失败：${String(error)}`);
+      notifyError(t("common.executionMode.switchFailed", { error: String(error) }));
     }
   },
 }));

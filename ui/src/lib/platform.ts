@@ -1,3 +1,5 @@
+import { t } from "@/i18n";
+
 const userAgent = navigator.userAgent;
 
 export const isMacOS = userAgent.includes("Macintosh");
@@ -14,12 +16,16 @@ export function subtitleFontStack(fontFamily?: string) {
 export const defaultOcrModelId = "local-ppocr-v6-tiny";
 export const defaultOcrOption = {
   value: defaultOcrModelId,
-  label: "PP-OCRv6 Tiny（内置）",
+  get label() {
+    return t("common.platform.defaultOcrLabel");
+  },
   providerId: "local-ppocr",
   remote: false,
 };
 export const contextDebugShortcutLabel = isMacOS ? "⌃ + ⇧ + F8" : "Ctrl + Shift + F8";
-export const contextDebugShortcutHint = isMacOS ? "（部分键盘还需按 Fn）" : "";
+export function getContextDebugShortcutHint(): string {
+  return isMacOS ? t("common.platform.contextDebugShortcutHintMac") : "";
+}
 
 export const shortcutModifierLabels = isMacOS
   ? { ctrl: "⌃", alt: "⌥", shift: "⇧", meta: "⌘" }

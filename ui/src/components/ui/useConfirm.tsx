@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from "react";
+import { useT } from "@/i18n";
 
 import { Button } from "./Button";
 import { Modal } from "./Modal";
@@ -44,6 +45,7 @@ interface PendingConfirm extends ConfirmOptions {
  * ```
  */
 export function useConfirm() {
+  const t = useT();
   const [pending, setPending] = useState<PendingConfirm | null>(null);
   // 关闭动画期间 pending 已被清空，用 ref 保证 resolve 只会被调用一次。
   const settledRef = useRef<((confirmed: boolean) => void) | null>(null);
@@ -81,11 +83,11 @@ export function useConfirm() {
             variant={pending?.danger === false ? "primary" : "dangerHover"}
             onClick={() => settle(true)}
           >
-            {pending?.confirmLabel ?? "确定"}
+            {pending?.confirmLabel ?? t("common.action.confirm")}
           </Button>
           {/* 取消是默认焦点：破坏性弹窗里回车不应当直接落在确认上。 */}
           <Button size="sm" variant="primary" autoFocus onClick={() => settle(false)}>
-            {pending?.cancelLabel ?? "取消"}
+            {pending?.cancelLabel ?? t("common.action.cancel")}
           </Button>
         </>
       }

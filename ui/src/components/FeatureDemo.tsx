@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { CMD, EVT, cmd } from "@/lib/tauri";
@@ -23,53 +24,88 @@ const MIC_PATH = ["M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z", "M19 1
 /** 智能处理示意的一段文字：原样保留，或在第 slot 个时刻（1–4，见 CSS）被删掉或改写。 */
 type Edit = string | { from: string; to?: string; slot: 1 | 2 | 3 | 4 };
 
-const POLISH: Edit[] = [
-  { from: "嗯那个，", slot: 1 },
-  "我们明天下午",
-  { from: "呃大概", slot: 2 },
-  "三点",
-  { from: "左右开个会吧", to: "开会", slot: 3 },
-  "，你看",
-  { from: "行不行啊", to: "可以吗？", slot: 4 },
-];
+type TranslateFn = ReturnType<typeof useT>;
 
-function stepsOf(kind: FeatureDemoKind, keyLabel: string, hold: boolean): [string, string, string] {
-  const press = `${hold ? "按住" : "按一下"} ${keyLabel}`;
-  const end = hold ? "松开结束" : "再按一下结束";
+function polishPartsOf(t: TranslateFn): Edit[] {
+  const parts: Edit[] = [
+    { from: t("onboarding.demo.polish.slot1From"), slot: 1 },
+    t("onboarding.demo.polish.text1"),
+    { from: t("onboarding.demo.polish.slot2From"), slot: 2 },
+    t("onboarding.demo.polish.text2"),
+    { from: t("onboarding.demo.polish.slot3From"), to: t("onboarding.demo.polish.slot3To"), slot: 3 },
+    t("onboarding.demo.polish.text3"),
+    { from: t("onboarding.demo.polish.slot4From"), to: t("onboarding.demo.polish.slot4To"), slot: 4 },
+  ];
+  const tail = t("onboarding.demo.polish.text4");
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function stepsOf(t: TranslateFn, kind: FeatureDemoKind, keyLabel: string, hold: boolean): [string, string, string] {
+  const press = t(hold ? "onboarding.demo.pressHold" : "onboarding.demo.pressTap", { key: keyLabel });
+  const end = t(hold ? "onboarding.demo.endHold" : "onboarding.demo.endTap");
   switch (kind) {
-    case "dictate": return [press, `说话，${end}`, "文字出现在输入框"];
-    case "translate": return [press, `说话，${end}`, "译文出现在输入框"];
-    case "edit": return [`选中文字，${press}`, `说出修改要求，${end}`, "原文被替换"];
-    case "ask": return [press, `说出问题，${end}`, "回答浮在旁边"];
-    case "polish": return ["口语原话", "删掉口头语、改写措辞", "整理好的文字"];
-    case "orb": return ["点悬浮球", "说话，再点一下", "文字出现在输入框"];
-    case "shake": return ["晃动鼠标，点出现的悬浮球", "说话，再点一下", "文字出现在输入框"];
-    case "shakeDirect": return ["晃动鼠标", "说话", "文字出现在输入框"];
+    case "dictate":
+      return [press, t("onboarding.demo.step.speak", { end }), t("onboarding.demo.step.textAppears")];
+    case "translate":
+      return [press, t("onboarding.demo.step.speak", { end }), t("onboarding.demo.step.translationAppears")];
+    case "edit":
+      return [
+        t("onboarding.demo.step.selectAndPress", { press }),
+        t("onboarding.demo.step.speakEdit", { end }),
+        t("onboarding.demo.step.textReplaced"),
+      ];
+    case "ask":
+      return [press, t("onboarding.demo.step.speakQuestion", { end }), t("onboarding.demo.step.answerFloats")];
+    case "polish":
+      return [
+        t("onboarding.demo.step.polishRaw"),
+        t("onboarding.demo.step.polishAction"),
+        t("onboarding.demo.step.polishClean"),
+      ];
+    case "orb":
+      return [
+        t("onboarding.demo.step.clickOrb"),
+        t("onboarding.demo.step.speakClickAgain"),
+        t("onboarding.demo.step.textAppears"),
+      ];
+    case "shake":
+      return [
+        t("onboarding.demo.step.shakeClickOrb"),
+        t("onboarding.demo.step.speakClickAgain"),
+        t("onboarding.demo.step.textAppears"),
+      ];
+    case "shakeDirect":
+      return [
+        t("onboarding.demo.step.shakeMouse"),
+        t("onboarding.demo.step.speakOnly"),
+        t("onboarding.demo.step.textAppears"),
+      ];
   }
 }
 
-function liveStepsOf(kind: FeatureDemoKind, keyLabel: string, hold: boolean): [string, string, string] {
+function liveStepsOf(t: TranslateFn, kind: FeatureDemoKind, keyLabel: string, hold: boolean): [string, string, string] {
   if (kind === "polish") {
-    const press = `${hold ? "按住" : "按一下"} ${keyLabel}`;
-    const end = hold ? "松开结束" : "再按一下结束";
-    return [press, `随口说一句，${end}`, "润色后的文字出现在框内"];
+    const press = t(hold ? "onboarding.demo.pressHold" : "onboarding.demo.pressTap", { key: keyLabel });
+    const end = t(hold ? "onboarding.demo.endHold" : "onboarding.demo.endTap");
+    return [press, t("onboarding.demo.liveStep.polishSpeak", { end }), t("onboarding.demo.liveStep.polishResult")];
   }
-  return stepsOf(kind, keyLabel, hold);
+  return stepsOf(t, kind, keyLabel, hold);
 }
 
-function livePlaceholderOf(kind: FeatureDemoKind, keyLabel: string, hold: boolean): string {
-  const press = `${hold ? "按住" : "按一下"} ${keyLabel}`;
+function livePlaceholderOf(t: TranslateFn, kind: FeatureDemoKind, keyLabel: string, hold: boolean): string {
+  const press = t(hold ? "onboarding.demo.pressHold" : "onboarding.demo.pressTap", { key: keyLabel });
   switch (kind) {
     case "polish":
-      return `${press}，带口头语随口说一句试试润色…`;
+      return t("onboarding.demo.livePlaceholder.polish", { press });
     case "orb":
-      return "点桌面悬浮球开始说话…";
+      return t("onboarding.demo.livePlaceholder.orb");
     case "shake":
-      return "晃动鼠标唤出悬浮球，点击开始说话…";
+      return t("onboarding.demo.livePlaceholder.shake");
     case "shakeDirect":
-      return "快速左右晃动鼠标直接开始说话…";
+      return t("onboarding.demo.livePlaceholder.shakeDirect");
     default:
-      return `${press}，直接开始说话…`;
+      return t("onboarding.demo.livePlaceholder.default", { press });
   }
 }
 
@@ -79,7 +115,7 @@ function livePlaceholderOf(kind: FeatureDemoKind, keyLabel: string, hold: boolea
  */
 export function FeatureDemo({
   kind,
-  keyLabel = "快捷键",
+  keyLabel,
   hold = false,
   interactive = false,
   phase = "idle",
@@ -94,6 +130,8 @@ export function FeatureDemo({
   liveText?: string;
   className?: string;
 }) {
+  const t = useT();
+  const resolvedKeyLabel = keyLabel ?? t("onboarding.demo.defaultKey");
   const [trying, setTrying] = useState(false);
   const [tryText, setTryText] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -130,14 +168,16 @@ export function FeatureDemo({
     setTryText("");
   };
 
-  const steps = trying ? liveStepsOf(kind, keyLabel, hold) : stepsOf(kind, keyLabel, hold);
+  const steps = trying
+    ? liveStepsOf(t, kind, resolvedKeyLabel, hold)
+    : stepsOf(t, kind, resolvedKeyLabel, hold);
   const hasText = tryText.trim().length > 0;
   const liveStep: 1 | 2 | 3 = isDictating ? 2 : hasText ? 3 : 1;
 
   return (
     <div
       role={interactive ? "region" : "img"}
-      aria-label={steps.join("，")}
+      aria-label={steps.join(t("onboarding.demo.stepSeparator"))}
       className={cn(
         "fd",
         `fd-${kind === "orb" ? "orb-click" : kind}`,
@@ -150,11 +190,11 @@ export function FeatureDemo({
         {trying ? (
           <LiveScene
             kind={kind}
-            keyLabel={keyLabel}
+            keyLabel={resolvedKeyLabel}
             inputRef={inputRef}
             value={tryText}
             onChange={setTryText}
-            placeholder={livePlaceholderOf(kind, keyLabel, hold)}
+            placeholder={livePlaceholderOf(t, kind, resolvedKeyLabel, hold)}
             hasText={hasText}
             isRecording={isRecording}
             isProcessing={isProcessing}
@@ -165,7 +205,7 @@ export function FeatureDemo({
             onEscape={exitTry}
           />
         ) : (
-          <Scene kind={kind} keyLabel={keyLabel} interactive={interactive} onTry={enterTry} />
+          <Scene kind={kind} keyLabel={resolvedKeyLabel} interactive={interactive} onTry={enterTry} />
         )}
       </div>
       <div className="fd-steps" aria-hidden={!trying}>
@@ -199,29 +239,31 @@ function Scene({
   interactive: boolean;
   onTry: () => void;
 }) {
+  const t = useT();
+  const dictateText = t("onboarding.demo.scene.dictateText");
   switch (kind) {
     case "dictate":
       return <>
-        <InputBox interactive={interactive} onTry={onTry}><Output text="下午三点开会，记得带周报" /></InputBox>
+        <InputBox interactive={interactive} onTry={onTry}><Output text={dictateText} /></InputBox>
         <div className="fd-key">{keyLabel}</div>
-        <Capsule say="下午三点开会，记得带周报" />
+        <Capsule say={dictateText} />
       </>;
     case "translate":
       return <>
-        <InputBox><Output text="I'll send you the proposal tomorrow afternoon." /></InputBox>
+        <InputBox><Output text={t("onboarding.demo.scene.translateOut")} /></InputBox>
         <div className="fd-key">{keyLabel}</div>
-        <Capsule say="明天下午把方案发你" />
+        <Capsule say={t("onboarding.demo.scene.translateSay")} />
       </>;
     case "edit":
       return <>
         <InputBox>
           <span className="fd-sel">
-            <span className="fd-sel-old"><span className="fd-sel-bg" /><span>这个方案我觉得还行吧，你看看</span></span>
-            <span className="fd-sel-new">该方案整体可行，请您审阅。</span>
+            <span className="fd-sel-old"><span className="fd-sel-bg" /><span>{t("onboarding.demo.scene.editOld")}</span></span>
+            <span className="fd-sel-new">{t("onboarding.demo.scene.editNew")}</span>
           </span>
         </InputBox>
         <div className="fd-key">{keyLabel}</div>
-        <Capsule say="改得正式一点" />
+        <Capsule say={t("onboarding.demo.scene.editSay")} />
       </>;
     case "ask":
       return <>
@@ -230,9 +272,9 @@ function Scene({
           <div className="fd-ph" style={{ width: 170, marginLeft: 16 }} />
           <div className="fd-ph" style={{ width: 90, marginLeft: 16 }} />
         </div>
-        <div className="fd-ans"><div className="fd-ans-label">回答</div><div className="fd-txt"><Chars text="按行读取配置，跳过空行。" span={ANSWER_SPAN} /></div></div>
+        <div className="fd-ans"><div className="fd-ans-label">{t("onboarding.demo.scene.askLabel")}</div><div className="fd-txt"><Chars text={t("onboarding.demo.scene.askAnswer")} span={ANSWER_SPAN} /></div></div>
         <div className="fd-key">{keyLabel}</div>
-        <Capsule say="这段代码在做什么？" />
+        <Capsule say={t("onboarding.demo.scene.askSay")} />
       </>;
     case "polish":
       return <>
@@ -242,7 +284,7 @@ function Scene({
         >
           {interactive && <TryBubble onClick={onTry} />}
           <div className="fd-para-inner">
-            {POLISH.map((part, index) => typeof part === "string"
+            {polishPartsOf(t).map((part, index) => typeof part === "string"
               ? <span key={index}>{part}</span>
               : <span key={index}>
                 <span className={`fd-old fd-e${part.slot}`} style={widthOf(part.from)}>{part.from}</span>
@@ -253,7 +295,7 @@ function Scene({
       </>;
     case "orb":
       return <>
-        <InputBox top={LOW_INPUT_TOP} interactive={interactive} onTry={onTry}><Output text="下午三点开会，记得带周报" /></InputBox>
+        <InputBox top={LOW_INPUT_TOP} interactive={interactive} onTry={onTry}><Output text={dictateText} /></InputBox>
         <Orb x={230} y={60} />
         <div className="fd-rp fd-rp-start" style={{ left: 250, top: 80 }} />
         <div className="fd-rp fd-rp-stop" style={{ left: 250, top: 80 }} />
@@ -261,7 +303,7 @@ function Scene({
       </>;
     case "shake":
       return <>
-        <InputBox top={LOW_INPUT_TOP} interactive={interactive} onTry={onTry}><Output text="下午三点开会，记得带周报" /></InputBox>
+        <InputBox top={LOW_INPUT_TOP} interactive={interactive} onTry={onTry}><Output text={dictateText} /></InputBox>
         <Orb x={230} y={60} />
         <div className="fd-rp fd-rp-start" style={{ left: 250, top: 80 }} />
         <div className="fd-rp fd-rp-stop" style={{ left: 250, top: 80 }} />
@@ -269,14 +311,15 @@ function Scene({
       </>;
     case "shakeDirect":
       return <>
-        <InputBox interactive={interactive} onTry={onTry}><Output text="下午三点开会，记得带周报" /></InputBox>
+        <InputBox interactive={interactive} onTry={onTry}><Output text={dictateText} /></InputBox>
         <Cursor x={340} y={96} className="fd-shake-cur" />
-        <Capsule say="下午三点开会，记得带周报" />
+        <Capsule say={dictateText} />
       </>;
   }
 }
 
 function TryBubble({ onClick }: { onClick: () => void }) {
+  const t = useT();
   return (
     <button
       type="button"
@@ -286,7 +329,7 @@ function TryBubble({ onClick }: { onClick: () => void }) {
         onClick();
       }}
     >
-      点这里试说一句
+      {t("onboarding.demo.tryBubble")}
     </button>
   );
 }
@@ -318,11 +361,12 @@ function LiveScene({
   onBlur: () => void;
   onEscape: () => void;
 }) {
+  const t = useT();
   const inputEl = (
     <input
       ref={inputRef}
       type="text"
-      aria-label="现场试说"
+      aria-label={t("onboarding.demo.liveInputAria")}
       value={value}
       onChange={(event) => onChange(event.target.value)}
       onBlur={onBlur}

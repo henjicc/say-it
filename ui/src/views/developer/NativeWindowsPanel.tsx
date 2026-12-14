@@ -2,87 +2,89 @@ import { useEffect, useState } from "react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { SectionHeader } from "@/components/ui/SectionHeader";
+import { useT, type MessageKey } from "@/i18n";
 import { CMD, cmd } from "@/lib/tauri";
 
 /** 每个原生窗口可以摆出来的状态；键是后端认识的窗口名和状态名。测试用假数据，不录音、不识别。 */
-const WINDOWS: { key: string; label: string; hint: string; scenes: [string, string][] }[] = [
+const WINDOWS: { key: string; labelKey: MessageKey; hintKey: MessageKey; scenes: [string, MessageKey][] }[] = [
   {
     key: "indicator",
-    label: "语音输入胶囊",
-    hint: "在 Windows 上，智能处理中可以把鼠标移到胶囊上、点一下，看悬停和点击的反馈；Mac 上胶囊不响应鼠标。",
+    labelKey: "developer.nativeWindows.indicator.label",
+    hintKey: "developer.nativeWindows.indicator.hint",
     scenes: [
-      ["recording", "录音"],
-      ["processing", "处理中"],
-      ["smartProcessing", "智能处理"],
-      ["fallback", "已复制，请粘贴"],
-      ["notice", "通知"],
+      ["recording", "developer.nativeWindows.indicator.recording"],
+      ["processing", "developer.nativeWindows.indicator.processing"],
+      ["smartProcessing", "developer.nativeWindows.indicator.smartProcessing"],
+      ["fallback", "developer.nativeWindows.indicator.fallback"],
+      ["notice", "developer.nativeWindows.indicator.notice"],
     ],
   },
   {
     key: "orb",
-    label: "悬浮球",
-    hint: "可以悬停、点击、右键和拖动；收起后回到原来的位置。",
+    labelKey: "developer.nativeWindows.orb.label",
+    hintKey: "developer.nativeWindows.orb.hint",
     scenes: [
-      ["idle", "空闲"],
-      ["armed", "待命"],
-      ["positioning", "定位中"],
-      ["moving", "移动中"],
-      ["recording", "录音"],
-      ["processing", "处理中"],
-      ["smartProcessing", "智能处理"],
-      ["success", "完成"],
-      ["fallback", "已复制"],
-      ["error", "出错"],
-      ["cancelled", "已取消"],
-      ["busy", "忙碌"],
-      ["submitting", "发送中"],
-      ["submitted", "已发送"],
+      ["idle", "developer.nativeWindows.orb.idle"],
+      ["armed", "developer.nativeWindows.orb.armed"],
+      ["positioning", "developer.nativeWindows.orb.positioning"],
+      ["moving", "developer.nativeWindows.orb.moving"],
+      ["recording", "developer.nativeWindows.orb.recording"],
+      ["processing", "developer.nativeWindows.orb.processing"],
+      ["smartProcessing", "developer.nativeWindows.orb.smartProcessing"],
+      ["success", "developer.nativeWindows.orb.success"],
+      ["fallback", "developer.nativeWindows.orb.fallback"],
+      ["error", "developer.nativeWindows.orb.error"],
+      ["cancelled", "developer.nativeWindows.orb.cancelled"],
+      ["busy", "developer.nativeWindows.orb.busy"],
+      ["submitting", "developer.nativeWindows.orb.submitting"],
+      ["submitted", "developer.nativeWindows.orb.submitted"],
     ],
   },
   {
     key: "subtitle",
-    label: "实时字幕条",
-    hint: "可以悬停看控制条、点锁定和重置、拖动；点关闭只收起字幕条。译文只在字幕设置里开了翻译时显示。",
+    labelKey: "developer.nativeWindows.subtitle.label",
+    hintKey: "developer.nativeWindows.subtitle.hint",
     scenes: [
-      ["original", "原文"],
-      ["translated", "原文和译文"],
+      ["original", "developer.nativeWindows.subtitle.original"],
+      ["translated", "developer.nativeWindows.subtitle.translated"],
     ],
   },
   {
     key: "recorder",
-    label: "会议录制条",
-    hint: "可以拖动、悬停和点停止；点停止只收起录制条，拖到的位置不会保存。",
+    labelKey: "developer.nativeWindows.recorder.label",
+    hintKey: "developer.nativeWindows.recorder.hint",
     scenes: [
-      ["recording", "录制中"],
-      ["micLost", "麦克风断开"],
-      ["systemLost", "电脑声音断开"],
+      ["recording", "developer.nativeWindows.recorder.recording"],
+      ["micLost", "developer.nativeWindows.recorder.micLost"],
+      ["systemLost", "developer.nativeWindows.recorder.systemLost"],
     ],
   },
   {
     key: "answer",
-    label: "智能助手回答窗",
-    hint: "出现在指针附近。可以滚动、拖选和复制正文，在输入框打字，点展开前几轮和关闭；其余按钮在测试中不发请求。",
+    labelKey: "developer.nativeWindows.answer.label",
+    hintKey: "developer.nativeWindows.answer.hint",
     scenes: [
-      ["short", "短结果"],
-      ["thread", "多轮追问"],
-      ["streaming", "生成中"],
-      ["voice", "语音追问"],
-      ["error", "出错"],
+      ["short", "developer.nativeWindows.answer.short"],
+      ["thread", "developer.nativeWindows.answer.thread"],
+      ["streaming", "developer.nativeWindows.answer.streaming"],
+      ["voice", "developer.nativeWindows.answer.voice"],
+      ["error", "developer.nativeWindows.answer.error"],
     ],
   },
   {
     key: "orbMenu",
-    label: "悬浮球设置面板",
-    hint: "贴着屏幕左侧中间出现。可以拖滑块、滚轮微调、点开关和按钮，用 Tab 和方向键操作；测试中不改真实设置，点别处或按 Esc 收起。",
+    labelKey: "developer.nativeWindows.orbMenu.label",
+    hintKey: "developer.nativeWindows.orbMenu.hint",
     scenes: [
-      ["default", "默认"],
-      ["error", "出错"],
+      ["default", "developer.nativeWindows.orbMenu.default"],
+      ["error", "developer.nativeWindows.orbMenu.error"],
     ],
   },
 ];
 
 /** 用假数据把原生窗口摆到屏幕上看外观和手感；窗口上的操作不触发真实动作。一次只摆出一个。 */
 export function NativeWindowsPanel() {
+  const t = useT();
   const [shown, setShown] = useState<{ window: string; scene: string } | null>(null);
   const [message, setMessage] = useState("");
 
@@ -111,9 +113,9 @@ export function NativeWindowsPanel() {
     <InspectorBody>
       {WINDOWS.map((item) => (
         <section key={item.key} className="flex flex-col gap-2">
-          <SectionHeader title={item.label} description={item.hint} />
+          <SectionHeader title={t(item.labelKey)} description={t(item.hintKey)} />
           <div className="flex flex-wrap gap-2">
-            {item.scenes.map(([scene, label]) => {
+            {item.scenes.map(([scene, labelKey]) => {
               const active = shown?.window === item.key && shown.scene === scene;
               return (
                 <Button
@@ -123,7 +125,7 @@ export function NativeWindowsPanel() {
                   aria-pressed={active}
                   onClick={() => show(item.key, scene)}
                 >
-                  {label}
+                  {t(labelKey)}
                 </Button>
               );
             })}
@@ -131,7 +133,7 @@ export function NativeWindowsPanel() {
         </section>
       ))}
       <div className="flex items-center gap-3">
-        <Button size="sm" variant="text" onClick={hide}>收起</Button>
+        <Button size="sm" variant="text" onClick={hide}>{t("developer.nativeWindows.hide")}</Button>
         {message && <span role="alert" className="text-[13px] text-[var(--color-err)]">{message}</span>}
       </div>
     </InspectorBody>

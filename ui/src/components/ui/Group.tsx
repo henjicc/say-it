@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
+import { useT } from "@/i18n";
 import { RangeInput } from "./RangeInput";
 import { SectionHeader } from "./SectionHeader";
 import { Tooltip } from "./Tooltip";
@@ -166,6 +167,7 @@ export function SliderRow({
   disabled?: boolean;
   onChange: (value: number) => void;
 }) {
+  const t = useT();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -210,7 +212,7 @@ export function SliderRow({
           step={step}
           value={value}
           disabled={disabled}
-          title={defaultValue !== undefined ? "双击恢复默认" : undefined}
+          title={defaultValue !== undefined ? t("common.slider.doubleClickReset") : undefined}
           onDoubleClick={defaultValue !== undefined ? resetDefault : undefined}
           onChange={onChange}
         />
@@ -219,7 +221,7 @@ export function SliderRow({
             ref={inputRef}
             type="text"
             inputMode="decimal"
-            aria-label={`${label}数值`}
+            aria-label={t("common.slider.valueInputAria", { label })}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             onBlur={commit}
@@ -238,8 +240,8 @@ export function SliderRow({
           <button
             type="button"
             disabled={disabled}
-            title="点击输入数值"
-            aria-label={`${label}：${format(value)}，点击手动输入`}
+            title={t("common.slider.clickToEdit")}
+            aria-label={t("common.slider.valueButtonAria", { label, value: format(value) })}
             onClick={startEdit}
             className="h-[22px] min-w-[3.25rem] cursor-text rounded-[var(--radius-xs)] px-1 text-right text-xs tabular-nums text-[var(--color-fg-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] disabled:cursor-not-allowed"
           >

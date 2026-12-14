@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { Input } from "./Input";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { InputAffixButton } from "./InputAffixButton";
 
@@ -37,6 +38,7 @@ export function SecretInput({
   onBlur,
   ...props
 }: SecretInputProps) {
+  const t = useT();
   const inputRef = useRef<HTMLInputElement>(null);
   const revealSeqRef = useRef(0);
   const [editing, setEditing] = useState(false);
@@ -119,7 +121,7 @@ export function SecretInput({
         )}
       />
       <InputAffixButton
-        label={visible ? "隐藏密钥" : "显示密钥"}
+        label={visible ? t("common.secret.hide") : t("common.secret.show")}
         pressed={visible}
         keepFocus
         onClick={toggleVisibility}

@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
+import { useI18n, useT } from "@/i18n";
+import { useLocaleStore } from "@/store/useLocaleStore";
 import { CMD, cmd, type SetupStatus } from "@/lib/tauri";
 import { fetchQuery, useQueryData } from "@/hooks/useCachedQuery";
 import { setupStatusQuery } from "@/features/app/pageQueries";
@@ -11,11 +13,20 @@ export { setupStatusQuery };
 
 /** 各项关键能力（麦克风、权限、识别服务、快捷键）的检查结果与处理入口。 */
 export function EnvironmentStatus() {
+  const { t } = useI18n();
+  const backendLocaleSeq = useLocaleStore((s) => s.backendLocaleSeq);
   // 每次打开都重新检查；检查期间先列出上一次的结果。
   const status = useQueryData<SetupStatus>(setupStatusQuery);
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(true);
   const [revision, setRevision] = useState(0);
+  const prevSeqRef = useRef(backendLocaleSeq);
+
+  useEffect(() => {
+    if (prevSeqRef.current === backendLocaleSeq) return;
+    prevSeqRef.current = backendLocaleSeq;
+    setRevision((current) => current + 1);
+  }, [backendLocaleSeq]);
 
   useEffect(() => {
     let active = true;
@@ -42,9 +53,17 @@ export function EnvironmentStatus() {
   return <>
     <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4 px-5">
       <p role="status" className="min-w-0 break-words text-[13px] text-[var(--color-fg-muted)]">
-        {checking ? "正在检查环境…" : error ? "环境检查失败" : !status?.checks.length ? "暂无环境检查结果" : pending ? `${pending} 项需要处理` : "所有关键能力均可用"}
+        {checking
+          ? t("settings.setup.checking")
+          : error
+            ? t("settings.setup.checkFailed")
+            : !status?.checks.length
+              ? t("settings.setup.noResults")
+              : pending
+                ? t(pending === 1 ? "settings.setup.pendingCountOne" : "settings.setup.pendingCountOther", { count: pending })
+                : t("settings.setup.allReady")}
       </p>
-      <Button size="sm" disabled={checking} onClick={() => setRevision((current) => current + 1)}>重新检查</Button>
+      <Button size="sm" disabled={checking} onClick={() => setRevision((current) => current + 1)}>{t("settings.setup.recheck")}</Button>
     </div>
     {error && <p role="alert" className="break-words px-5 pb-3 text-xs text-[var(--color-err)]">{error}</p>}
     {status && <ul className="divide-y divide-[var(--color-line)] border-t border-[var(--color-line)]">
@@ -53,29 +72,41 @@ export function EnvironmentStatus() {
           ? <CheckCircle2 aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-ok)]" />
           : <CircleAlert aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-warn)]" />}
         <div className="min-w-0 flex-1">
-          <p className="text-[13px] text-[var(--color-fg)]">{check.title}<span className="ml-2 text-xs text-[var(--color-fg-muted)]">{check.status === "ready" ? "可用" : "待处理"}</span></p>
+          <p className="text-[13px] text-[var(--color-fg)]">
+            {check.title}
+            <span className="ml-2 text-xs text-[var(--color-fg-muted)]">
+              {check.status === "ready" ? t("settings.setup.statusReady") : t("settings.setup.statusPending")}
+            </span>
+          </p>
           <p className="mt-1 break-words text-xs leading-5 text-[var(--color-fg-muted)]">{check.message}</p>
         </div>
         {check.action?.startsWith("privacy:") && (
-          <Button size="sm" onClick={() => runAction(CMD.openPrivacySettings, { kind: check.action!.slice("privacy:".length) })}>打开系统设置</Button>
+          <Button size="sm" onClick={() => runAction(CMD.openPrivacySettings, { kind: check.action!.slice("privacy:".length) })}>
+            {t("settings.setup.openSystemSettings")}
+          </Button>
         )}
-        {check.action === "permissions" && <Button size="sm" onClick={() => runAction(CMD.requestSetupPermissions)}>授予权限</Button>}
+        {check.action === "permissions" && (
+          <Button size="sm" onClick={() => runAction(CMD.requestSetupPermissions)}>
+            {t("settings.setup.grantPermissions")}
+          </Button>
+        )}
       </li>)}
     </ul>}
   </>;
 }
 
 export function SettingsSetupPanel() {
+  const t = useT();
   const [showStatus, setShowStatus] = useState(false);
   // 每次打开都重新挂载并检查，关闭后立刻重开也拿到最新结果。
   const [opened, setOpened] = useState(0);
   return (
     <Group>
-      <Row label="使用引导">
-        <Button size="sm" aria-haspopup="dialog" onClick={() => { setOpened((count) => count + 1); setShowStatus(true); }}>环境状态</Button>
-        <Button size="sm" onClick={() => window.dispatchEvent(new Event("sayit-open-setup"))}>重新运行使用引导</Button>
+      <Row label={t("settings.setup.rowLabel")}>
+        <Button size="sm" aria-haspopup="dialog" onClick={() => { setOpened((count) => count + 1); setShowStatus(true); }}>{t("settings.setup.envStatus")}</Button>
+        <Button size="sm" onClick={() => window.dispatchEvent(new Event("sayit-open-setup"))}>{t("settings.setup.rerunGuide")}</Button>
       </Row>
-      <Modal open={showStatus} onClose={() => setShowStatus(false)} title="环境状态" padded={false} className="max-w-xl" bodyClassName="py-1">
+      <Modal open={showStatus} onClose={() => setShowStatus(false)} title={t("settings.setup.envStatus")} padded={false} className="max-w-xl" bodyClassName="py-1">
         <EnvironmentStatus key={opened} />
       </Modal>
     </Group>

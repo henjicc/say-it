@@ -1,3 +1,4 @@
+import { t } from "@/i18n";
 import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
 
 const providerQueues = new Map<string, Promise<unknown>>();
@@ -14,7 +15,7 @@ export function useProviderConfigQueue(providerId: string) {
   const updateConfig = useProviderStore((state) => state.updateConfig);
   return (build: (latest: ProviderProfile) => Record<string, unknown>): Promise<ProviderProfile> => enqueueProviderTask(providerId, () => {
     const latest = useProviderStore.getState().profiles.find((profile) => profile.id === providerId);
-    if (!latest) throw new Error("供应商不存在");
+    if (!latest) throw new Error(t("models.providerStore.notFound"));
     return updateConfig(providerId, build(latest));
   });
 }

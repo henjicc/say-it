@@ -98,6 +98,17 @@ void sayit_macos_free_bytes(uint8_t *value) {
     free(value);
 }
 
+char *sayit_macos_preferred_language(void) {
+    @autoreleasepool {
+        NSArray<NSString *> *languages = [NSLocale preferredLanguages];
+        NSString *first = languages.firstObject;
+        if (first == nil || first.length == 0) {
+            return NULL;
+        }
+        return SayItCopyString(first);
+    }
+}
+
 bool sayit_macos_decode_audio_file(const char *path, float **samples, size_t *count, char **error) {
     if (samples == NULL || count == NULL) {
         SayItSetError(error, @"macOS 音频解码输出参数无效");

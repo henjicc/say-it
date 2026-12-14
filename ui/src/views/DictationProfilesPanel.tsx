@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useI18n } from "@/i18n";
+import { localizeProviderName } from "@/i18n/catalog";
 import { ChevronDown, ChevronUp, Plus, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Checkbox";
@@ -44,6 +46,7 @@ import { isMacOS } from "@/lib/platform";
 import {
   DEFAULT_SMART_PROCESSING_MIN_CHARS,
   MAX_SMART_PROCESSING_MIN_CHARS,
+  displaySmartTemplateName,
   useDictPrefs,
 } from "@/store/useDictPrefs";
 import { useDictationStore } from "@/store/useDictationStore";
@@ -56,55 +59,7 @@ type PolishLevelChoice = "inherit" | ProfilePolishLevel;
 type InjectMethodChoice = "inherit" | "paste" | "type";
 type SectionKey = "trigger" | "model" | "output";
 
-const TRI_TABS: TabItem<TriOverride>[] = [
-  { key: "inherit", label: "跟随全局" },
-  { key: "on", label: "开启" },
-  { key: "off", label: "关闭" },
-];
-
-const SHORTCUT_TRIGGER_TABS: TabItem<ShortcutTriggerMode>[] = [
-  { key: "toggle", label: "单击" },
-  { key: "pressHold", label: "长按" },
-];
-
-const POLISH_LEVEL_TABS: TabItem<PolishLevelChoice>[] = [
-  { key: "inherit", label: "跟随全局" },
-  { key: "light", label: "轻" },
-  { key: "medium", label: "中" },
-  { key: "high", label: "高" },
-];
-
-const INJECT_TABS: TabItem<InjectMethodChoice>[] = [
-  { key: "inherit", label: "跟随全局" },
-  { key: "paste", label: "粘贴" },
-  { key: "type", label: "逐字输入" },
-];
-
 const MENU_CLOSE_MS = 125;
-
-const PROCESSING_MODES: Array<{ value: ProfileProcessingMode; label: string; short: string }> = [
-  { value: "inherit", label: "跟随全局", short: "" },
-  { value: "raw", label: "原文直出（不润色）", short: "原文直出" },
-  { value: "localOnly", label: "仅本地规则", short: "仅本地规则" },
-  { value: "smartOnly", label: "仅智能处理", short: "仅智能处理" },
-  { value: "smartAndLocal", label: "智能 + 本地规则", short: "智能+本地" },
-];
-
-const FOLLOW_GLOBAL_ASR_OPTION: ModelPickerOption = {
-  value: "",
-  label: "跟随全局识别模型",
-  triggerLabel: "跟随全局",
-  providerId: "default",
-  providerLabel: "默认",
-};
-
-const FOLLOW_GLOBAL_LLM_OPTION: ModelPickerOption = {
-  value: "",
-  label: "跟随全局智能模型",
-  triggerLabel: "跟随全局",
-  providerId: "default",
-  providerLabel: "默认",
-};
 
 function triValue(value: boolean | null): TriOverride {
   return value === null ? "inherit" : value ? "on" : "off";
@@ -220,6 +175,7 @@ interface PresetDef {
 }
 
 export function DictationProfilesPanel() {
+  const { t, locale } = useI18n();
   useModelCatalogRevision();
   const { confirm, dialog } = useConfirm();
   const prefs = useDictPrefs((state) => state.prefs);
@@ -228,6 +184,54 @@ export function DictationProfilesPanel() {
   const allProviderProfiles = useProviderStore((state) => state.profiles);
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const executionMode = useExecutionModeStore((state) => state.mode);
+
+  const triTabs = useMemo<TabItem<TriOverride>[]>(() => [
+    { key: "inherit", label: t("dictation.common.followGlobal") },
+    { key: "on", label: t("dictation.common.on") },
+    { key: "off", label: t("dictation.common.off") },
+  ], [t]);
+
+  const shortcutTriggerTabs = useMemo<TabItem<ShortcutTriggerMode>[]>(() => [
+    { key: "toggle", label: t("dictation.profiles.triggerToggle") },
+    { key: "pressHold", label: t("dictation.profiles.triggerHold") },
+  ], [t]);
+
+  const polishLevelTabs = useMemo<TabItem<PolishLevelChoice>[]>(() => [
+    { key: "inherit", label: t("dictation.common.followGlobal") },
+    { key: "light", label: t("dictation.polishLevel.light") },
+    { key: "medium", label: t("dictation.polishLevel.medium") },
+    { key: "high", label: t("dictation.polishLevel.high") },
+  ], [t]);
+
+  const injectTabs = useMemo<TabItem<InjectMethodChoice>[]>(() => [
+    { key: "inherit", label: t("dictation.common.followGlobal") },
+    { key: "paste", label: t("dictation.common.paste") },
+    { key: "type", label: t("dictation.common.type") },
+  ], [t]);
+
+  const processingModes = useMemo<Array<{ value: ProfileProcessingMode; label: string; short: string }>>(() => [
+    { value: "inherit", label: t("dictation.profiles.mode.inherit"), short: "" },
+    { value: "raw", label: t("dictation.profiles.mode.raw"), short: t("dictation.profiles.mode.rawShort") },
+    { value: "localOnly", label: t("dictation.profiles.mode.localOnly"), short: t("dictation.profiles.mode.localOnly") },
+    { value: "smartOnly", label: t("dictation.profiles.mode.smartOnly"), short: t("dictation.profiles.mode.smartOnly") },
+    { value: "smartAndLocal", label: t("dictation.profiles.mode.smartAndLocal"), short: t("dictation.profiles.mode.smartAndLocalShort") },
+  ], [t]);
+
+  const followGlobalAsrOption = useMemo<ModelPickerOption>(() => ({
+    value: "",
+    label: t("dictation.profiles.followGlobalAsr"),
+    triggerLabel: t("dictation.common.followGlobal"),
+    providerId: "default",
+    providerLabel: t("dictation.profiles.defaultGroupLabel"),
+  }), [t]);
+
+  const followGlobalLlmOption = useMemo<ModelPickerOption>(() => ({
+    value: "",
+    label: t("dictation.profiles.followGlobalLlm"),
+    triggerLabel: t("dictation.common.followGlobal"),
+    providerId: "default",
+    providerLabel: t("dictation.profiles.defaultGroupLabel"),
+  }), [t]);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [openSections, setOpenSections] = useState<Record<string, Record<SectionKey, boolean>>>({});
@@ -296,10 +300,10 @@ export function DictationProfilesPanel() {
   const presets = useMemo<PresetDef[]>(() => [
     {
       id: "raw-direct",
-      title: "原文直出",
-      desc: "纯语音识别、不润色、关读屏",
+      title: t("dictation.profiles.preset.rawTitle"),
+      desc: t("dictation.profiles.preset.rawDesc"),
       build: () => ({
-        ...emptyProfile("原文直出"),
+        ...emptyProfile(t("dictation.profiles.preset.rawTitle")),
         processingMode: "raw",
         activeAppContextEnabled: false,
         autoIntentEnabled: false,
@@ -307,10 +311,10 @@ export function DictationProfilesPanel() {
     },
     {
       id: "private-chat",
-      title: "私密聊天",
-      desc: "微信 / QQ 本地离线、关读屏",
+      title: t("dictation.profiles.preset.privateChatTitle"),
+      desc: t("dictation.profiles.preset.privateChatDesc"),
       build: () => ({
-        ...emptyProfile("私密聊天"),
+        ...emptyProfile(t("dictation.profiles.preset.privateChatTitle")),
         matchers: isMacOS ? ["WeChat", "QQ"] : ["Weixin.exe", "QQ.exe"],
         asrModel: localAsrOption?.value ?? null,
         smartLlmProviderId: localPolishOptions[0]?.providerId ?? null,
@@ -323,20 +327,20 @@ export function DictationProfilesPanel() {
     },
     {
       id: "formal-writing",
-      title: "正式文档",
-      desc: "文档软件自动生效、读屏脱敏",
+      title: t("dictation.profiles.preset.formalWritingTitle"),
+      desc: t("dictation.profiles.preset.formalWritingDesc"),
       build: () => ({
-        ...emptyProfile("正式文档"),
+        ...emptyProfile(t("dictation.profiles.preset.formalWritingTitle")),
         matchers: isMacOS ? ["Pages", "Notion"] : ["WINWORD.EXE", "Notion.exe"],
         activeAppContextEnabled: true,
         activeAppContextRedactionEnabled: true,
-        contextNote: "使用专业、清晰的书面表达，保留事实与专有名词，避免口语化重复。",
+        contextNote: t("dictation.profiles.preset.formalWritingNote"),
         processingMode: "smartAndLocal",
         polishLevel: "medium",
         smartProcessingMinChars: 0,
       }),
     },
-  ], [localAsrOption, localPolishOptions]);
+  ], [localAsrOption, localPolishOptions, t]);
 
   const sectionState = (id: string): Record<SectionKey, boolean> =>
     openSections[id] ?? { trigger: true, model: false, output: false };
@@ -353,7 +357,7 @@ export function DictationProfilesPanel() {
     setSaveError("");
     void updateDictationProfiles(next).catch((error) => {
       if (!isShortcutConflictError(error)) {
-        setSaveError(`保存失败：${String(error)}`);
+        setSaveError(t("dictation.common.saveFailed", { error: String(error) }));
       }
     });
   };
@@ -378,9 +382,11 @@ export function DictationProfilesPanel() {
   const remove = async (profile: DictationProfile) => {
     if (
       !(await confirm({
-        title: "确认删除听写方案",
-        message: `确定删除听写方案“${profile.name || "未命名方案"}”吗？`,
-        confirmLabel: "删除",
+        title: t("dictation.profiles.deleteConfirmTitle"),
+        message: t("dictation.profiles.deleteConfirmMessage", {
+          name: profile.name || t("dictation.profiles.unnamed"),
+        }),
+        confirmLabel: t("dictation.common.delete"),
       }))
     ) {
       return;
@@ -392,7 +398,7 @@ export function DictationProfilesPanel() {
   const addBlank = () => {
     const latest = useDictationStore.getState().profiles;
     if (latest.length >= MAX_DICTATION_PROFILES) return;
-    const profile = emptyProfile(`听写方案 ${latest.length + 1}`);
+    const profile = emptyProfile(t("dictation.profiles.defaultName", { index: latest.length + 1 }));
     commit((current) => [...current, profile]);
     setEditingId(profile.id);
     setOpenSections((current) => ({
@@ -430,49 +436,52 @@ export function DictationProfilesPanel() {
         parts.push(localOpt.triggerLabel ?? localOpt.label);
       } else {
         const provider = allProviderProfiles.find((item) => item.id === profile.smartLlmProviderId);
+        const providerName = provider
+          ? localizeProviderName(provider.id, provider.displayName, locale)
+          : profile.smartLlmProviderId;
         parts.push(
           profile.smartLlmModel
-            ? `${provider?.displayName ?? profile.smartLlmProviderId} · ${profile.smartLlmModel}`
-            : provider?.displayName ?? profile.smartLlmProviderId,
+            ? `${providerName} · ${profile.smartLlmModel}`
+            : providerName,
         );
       }
     }
-    if (profile.activeAppContextEnabled === true) parts.push("开读屏");
-    else if (profile.activeAppContextEnabled === false) parts.push("关读屏");
+    if (profile.activeAppContextEnabled === true) parts.push(t("dictation.profiles.summary.screenOn"));
+    else if (profile.activeAppContextEnabled === false) parts.push(t("dictation.profiles.summary.screenOff"));
     if (profile.activeAppContextEnabled !== false && profile.activeAppContextRedactionEnabled === false) {
-      parts.push("不脱敏");
+      parts.push(t("dictation.profiles.summary.noRedact"));
     }
-    if (profile.contextNote?.trim()) parts.push("含背景说明");
+    if (profile.contextNote?.trim()) parts.push(t("dictation.profiles.summary.hasNote"));
 
-    const modeMeta = PROCESSING_MODES.find((item) => item.value === profile.processingMode);
+    const modeMeta = processingModes.find((item) => item.value === profile.processingMode);
     if (modeMeta?.short) parts.push(modeMeta.short);
 
     const smartSkipped = profile.processingMode === "raw" || profile.processingMode === "localOnly";
     if (!smartSkipped) {
-      if (profile.polishLevel === "light") parts.push("轻整理");
-      else if (profile.polishLevel === "medium") parts.push("中整理");
-      else if (profile.polishLevel === "high") parts.push("高整理");
+      if (profile.polishLevel === "light") parts.push(t("dictation.profiles.summary.polishLight"));
+      else if (profile.polishLevel === "medium") parts.push(t("dictation.profiles.summary.polishMedium"));
+      else if (profile.polishLevel === "high") parts.push(t("dictation.profiles.summary.polishHigh"));
 
       if (profile.smartTemplateId) {
         const tpl = prefs.smartTemplates.find((item) => item.id === profile.smartTemplateId);
-        if (tpl) parts.push(tpl.name);
+        if (tpl) parts.push(displaySmartTemplateName(tpl, locale));
       }
-      if (profile.autoIntentEnabled === false) parts.push("仅听写");
-      else if (profile.autoIntentEnabled === true) parts.push("开意图识别");
+      if (profile.autoIntentEnabled === false) parts.push(t("dictation.profiles.summary.dictationOnly"));
+      else if (profile.autoIntentEnabled === true) parts.push(t("dictation.profiles.summary.autoIntentOn"));
     }
 
-    if (profile.injectMethod === "type") parts.push("逐字输入");
-    else if (profile.injectMethod === "paste") parts.push("粘贴");
+    if (profile.injectMethod === "type") parts.push(t("dictation.common.type"));
+    else if (profile.injectMethod === "paste") parts.push(t("dictation.common.paste"));
 
-    return parts.length > 0 ? parts.join(" · ") : "全部跟随全局设置";
+    return parts.length > 0 ? parts.join(" · ") : t("dictation.profiles.summary.allFollowGlobal");
   };
 
   return (
     <>
       <InspectorHeader
         title={(
-          <Tooltip content="生效顺序：专属快捷键 > 前台软件匹配（自上而下）> 全局默认。方案内未修改的项自动跟随全局设置。">
-            <span tabIndex={0} className="ui-help-label">听写方案</span>
+          <Tooltip content={t("dictation.profiles.titleTooltip")}>
+            <span tabIndex={0} className="ui-help-label">{t("dictation.profiles.title")}</span>
           </Tooltip>
         )}
         right={(
@@ -486,7 +495,7 @@ export function DictationProfilesPanel() {
                 aria-expanded={presetMenuOpen}
                 onClick={() => setPresetMenuOpen((open) => !open)}
               >
-                <span className="whitespace-nowrap">从预设创建</span>
+                <span className="whitespace-nowrap">{t("dictation.profiles.fromPreset")}</span>
                 <ChevronDown
                   className={cn(
                     "h-3.5 w-3.5 transition-transform duration-[var(--dur-fast)]",
@@ -498,7 +507,7 @@ export function DictationProfilesPanel() {
               {presetMenuRendered && (
                 <div
                   role="menu"
-                  aria-label="推荐听写方案预设"
+                  aria-label={t("dictation.profiles.presetMenuAria")}
                   data-state={presetMenuOpen ? "open" : "closed"}
                   onAnimationEnd={() => {
                     if (!presetMenuOpen) setPresetMenuRendered(false);
@@ -531,7 +540,7 @@ export function DictationProfilesPanel() {
               onClick={addBlank}
             >
               <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-              新建方案
+              {t("dictation.profiles.newProfile")}
             </Button>
           </div>
         )}
@@ -545,7 +554,7 @@ export function DictationProfilesPanel() {
         {profiles.length === 0 ? (
           <div className="flex flex-col gap-4">
             <p className="text-[13px] text-[var(--color-fg-subtle)]">
-              当前还没有听写方案。可点击右上角「新建方案」自定义，或试试以下预设模板：
+              {t("dictation.profiles.emptyHint")}
             </p>
             <div className="flex flex-col gap-2">
               {presets.map((preset) => (
@@ -565,7 +574,7 @@ export function DictationProfilesPanel() {
                   </span>
                   <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium text-[var(--color-fg-muted)] transition-colors group-hover:text-[var(--color-accent-text)]">
                     <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-                    添加预设
+                    {t("dictation.profiles.addPreset")}
                   </span>
                 </button>
               ))}
@@ -588,7 +597,7 @@ export function DictationProfilesPanel() {
 
               const asrSelected = profile.asrModel ?? "";
               const asrOptions: ModelPickerOption[] = [
-                FOLLOW_GLOBAL_ASR_OPTION,
+                followGlobalAsrOption,
                 ...offeredAsrOptions,
               ];
 
@@ -596,7 +605,7 @@ export function DictationProfilesPanel() {
                 ? llmModelValue(profile.smartLlmProviderId, profile.smartLlmModel ?? "")
                 : "";
               const llmOptions: ModelPickerOption[] = [
-                FOLLOW_GLOBAL_LLM_OPTION,
+                followGlobalLlmOption,
                 ...llmPickerOptionsForMode({
                   mode: executionMode,
                   onlineProfiles: llmProviders,
@@ -626,10 +635,13 @@ export function DictationProfilesPanel() {
                 && !LOCAL_POLISH_TEMPLATES.includes(effectiveTemplateId);
               const shortcutLimitReached = !hasShortcut && shortcutBoundCount >= MAX_DICTATION_SHORTCUT_PROFILES;
 
+              const triggerModeLabel = profile.triggerMode === "pressHold"
+                ? t("dictation.profiles.triggerHold")
+                : t("dictation.profiles.triggerToggle");
               const triggerSummary = [
-                hasMatchers ? `${profile.matchers.length} 个软件` : "",
-                keyLabel ? `${keyLabel}（${profile.triggerMode === "pressHold" ? "长按" : "单击"}）` : "",
-              ].filter(Boolean).join(" + ") || "未配置触发";
+                hasMatchers ? t("dictation.profiles.triggerAppsCount", { count: profile.matchers.length }) : "",
+                keyLabel ? t("dictation.profiles.triggerShortcutSummary", { key: keyLabel, mode: triggerModeLabel }) : "",
+              ].filter(Boolean).join(" + ") || t("dictation.profiles.triggerNone");
 
               return (
                 <div key={profile.id} id={`dictation-profile-${profile.id}`}>
@@ -637,7 +649,7 @@ export function DictationProfilesPanel() {
                     <Checkbox
                       checked={profile.enabled}
                       onChange={(event) => update(profile.id, { enabled: event.target.checked })}
-                      title={profile.enabled ? "已启用" : "已停用"}
+                      title={profile.enabled ? t("dictation.common.enabled") : t("dictation.common.disabled")}
                     />
                     <button
                       type="button"
@@ -652,11 +664,11 @@ export function DictationProfilesPanel() {
                             profile.enabled ? "text-[var(--color-fg)]" : "text-[var(--color-fg-subtle)]",
                           )}
                         >
-                          {profile.name || "未命名方案"}
+                          {profile.name || t("dictation.profiles.unnamed")}
                         </span>
                         {keyLabel && (
                           <span className="inline-flex shrink-0 items-center rounded-[var(--radius-xs)] border border-[var(--accent-soft-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-accent-text)]">
-                            {keyLabel} · {profile.triggerMode === "pressHold" ? "长按" : "单击"}
+                            {keyLabel} · {triggerModeLabel}
                           </span>
                         )}
                         {hasMatchers && (
@@ -667,7 +679,7 @@ export function DictationProfilesPanel() {
                           </span>
                         )}
                         {!hasTrigger && (
-                          <span className="shrink-0 text-[11px] text-[var(--color-warn)]">● 未配置触发方式</span>
+                          <span className="shrink-0 text-[11px] text-[var(--color-warn)]">{t("dictation.profiles.noTriggerBadge")}</span>
                         )}
                       </span>
                       <span className="truncate text-[12px] text-[var(--color-fg-subtle)]">
@@ -677,7 +689,7 @@ export function DictationProfilesPanel() {
                     <div className="flex flex-none items-center gap-0.5">
                       <IconButton
                         size="sm"
-                        label="上移"
+                        label={t("dictation.common.moveUp")}
                         disabled={index === 0}
                         onClick={() => move(profile.id, -1)}
                       >
@@ -685,7 +697,7 @@ export function DictationProfilesPanel() {
                       </IconButton>
                       <IconButton
                         size="sm"
-                        label="下移"
+                        label={t("dictation.common.moveDown")}
                         disabled={index === profiles.length - 1}
                         onClick={() => move(profile.id, 1)}
                       >
@@ -694,7 +706,7 @@ export function DictationProfilesPanel() {
                       <IconButton
                         size="sm"
                         variant="dangerText"
-                        label="删除听写方案"
+                        label={t("dictation.profiles.deleteAria")}
                         onClick={() => void remove(profile)}
                       >
                         <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -704,10 +716,10 @@ export function DictationProfilesPanel() {
 
                   <Reveal open={open} className="mx-0">
                     <div className="flex flex-col gap-3 pb-4 pl-[34px] pr-1 pt-1">
-                      <Row label="方案名称">
+                      <Row label={t("dictation.profiles.nameLabel")}>
                         <Input
                           className={ROW_CONTROL_W}
-                          aria-label="方案名称"
+                          aria-label={t("dictation.profiles.nameLabel")}
                           maxLength={80}
                           value={draftNames[profile.id] ?? profile.name}
                           onChange={(event) =>
@@ -726,7 +738,7 @@ export function DictationProfilesPanel() {
                       </Row>
 
                       <SectionToggle
-                        title="触发方式"
+                        title={t("dictation.profiles.sectionTrigger")}
                         summary={triggerSummary}
                         highlighted={hasTrigger}
                         open={sections.trigger}
@@ -735,9 +747,9 @@ export function DictationProfilesPanel() {
                         <div className="flex flex-col gap-2 py-1">
                           <RunningAppPicker
                             value=""
-                            label="按前台软件自动生效"
-                            placeholder="从运行中软件添加…"
-                            hint="可添加多个进程名（大小写不敏感）；列表自上而下匹配第一条启用的方案。"
+                            label={t("dictation.profiles.matchAppsLabel")}
+                            placeholder={t("dictation.profiles.matchAppsPlaceholder")}
+                            hint={t("dictation.profiles.matchAppsHint")}
                             onSelect={(selection) => {
                               const key = selection.processName.trim().toLowerCase();
                               if (!key) return;
@@ -757,7 +769,7 @@ export function DictationProfilesPanel() {
                                   <span>{matcher}</span>
                                   <button
                                     type="button"
-                                    aria-label={`移除 ${matcher}`}
+                                    aria-label={t("dictation.profiles.removeMatcherAria", { matcher })}
                                     onClick={() =>
                                       update(profile.id, {
                                         matchers: profile.matchers.filter((item) => item !== matcher),
@@ -773,11 +785,11 @@ export function DictationProfilesPanel() {
                           )}
 
                           <Row
-                            label="专属快捷键"
-                            hint="绑定后按该快捷键会直接触发本方案，优先级高于前台软件匹配。可与软件匹配同时启用。"
+                            label={t("dictation.profiles.shortcutLabel")}
+                            hint={t("dictation.profiles.shortcutHint")}
                             message={shortcutLimitReached ? (
                               <span role="status" className="text-[var(--color-warn)]">
-                                最多支持 {MAX_DICTATION_SHORTCUT_PROFILES} 条方案同时绑定专属快捷键。
+                                {t("dictation.profiles.shortcutLimitReached", { max: MAX_DICTATION_SHORTCUT_PROFILES })}
                               </span>
                             ) : undefined}
                           >
@@ -785,8 +797,8 @@ export function DictationProfilesPanel() {
                               {hasShortcut && (
                                 <Tabs<ShortcutTriggerMode>
                                   variant="view"
-                                  ariaLabel="快捷键触发方式"
-                                  tabs={SHORTCUT_TRIGGER_TABS}
+                                  ariaLabel={t("dictation.profiles.shortcutTriggerAria")}
+                                  tabs={shortcutTriggerTabs}
                                   active={profile.triggerMode}
                                   onChange={(mode) => update(profile.id, { triggerMode: mode })}
                                 />
@@ -795,7 +807,7 @@ export function DictationProfilesPanel() {
                                 <ShortcutRecorder
                                   value={profile}
                                   disabled={shortcutLimitReached}
-                                  ariaLabel={`${profile.name}的专属快捷键`}
+                                  ariaLabel={t("dictation.profiles.shortcutAria", { name: profile.name })}
                                   onChange={(shortcut) => update(profile.id, { ...shortcut, enabled: true })}
                                   onClear={() =>
                                     update(profile.id, {
@@ -816,29 +828,29 @@ export function DictationProfilesPanel() {
                       </SectionToggle>
 
                       <SectionToggle
-                        title="模型与隐私"
-                        summary={modelCount > 0 ? `已覆写 ${modelCount} 项` : "全部跟随全局"}
+                        title={t("dictation.profiles.sectionModel")}
+                        summary={modelCount > 0 ? t("dictation.profiles.overridesCount", { count: modelCount }) : t("dictation.profiles.overridesNone")}
                         highlighted={modelCount > 0}
                         open={sections.model}
                         onToggle={() => toggleSection(profile.id, "model")}
                       >
-                        <Row label="语音识别模型" hint="可为本方案单独指定本地离线或云端识别模型。">
+                        <Row label={t("dictation.profiles.asrModelLabel")} hint={t("dictation.profiles.asrModelHint")}>
                           <div className={ROW_CONTROL_W}>
                             <ModelPicker
                               value={asrSelected}
                               options={asrOptions}
-                              panelLabel="选择方案语音识别模型"
+                              panelLabel={t("dictation.profiles.asrPickerLabel")}
                               onChange={(value) => update(profile.id, { asrModel: value || null })}
                             />
                           </div>
                         </Row>
 
                         <Row
-                          label="智能润色模型"
-                          hint="可指定本地 SayIt-Polish 档位或云端大模型；留空跟随全局智能模型。"
+                          label={t("dictation.profiles.llmModelLabel")}
+                          hint={t("dictation.profiles.llmModelHint")}
                           message={localTierDiffersFromGlobal ? (
                             <span role="status" className="text-[var(--color-warn)]">
-                              与全局本地整理模型档位不同，触发该方案时会在说话期间自动切换加载。
+                              {t("dictation.profiles.localTierDiffers")}
                             </span>
                           ) : undefined}
                         >
@@ -847,7 +859,7 @@ export function DictationProfilesPanel() {
                               value={llmSelected}
                               options={llmOptions}
                               fallbackLabel={llmFallbackLabel}
-                              panelLabel="选择方案智能润色模型"
+                              panelLabel={t("dictation.profiles.llmPickerLabel")}
                               onChange={(value) => {
                                 const nextPatch: Partial<DictationProfile> = !value
                                   ? { smartLlmProviderId: null, smartLlmModel: null }
@@ -872,7 +884,11 @@ export function DictationProfilesPanel() {
                                       profileId: profile.id,
                                       patch: nextPatch,
                                       disablePatch: { ...nextPatch, activeAppContextEnabled: false },
-                                      notice: { kind: "polish-switch", modelLabel: online.label, contextLabel: "软件屏幕上下文" },
+                                      notice: {
+                                        kind: "polish-switch",
+                                        modelLabel: online.label,
+                                        contextLabel: t("dictation.profiles.screenContextLabel"),
+                                      },
                                     });
                                     return;
                                   }
@@ -884,13 +900,13 @@ export function DictationProfilesPanel() {
                         </Row>
 
                         <Row
-                          label="软件屏幕上下文"
-                          hint="强制开启时会优先读取当前窗口内容（仍保护密码框等敏感窗口）；私密场景建议设为关闭。"
+                          label={t("dictation.profiles.screenContextLabel")}
+                          hint={t("dictation.profiles.screenContextHint")}
                         >
                           <Tabs<TriOverride>
                             variant="view"
-                            ariaLabel="软件屏幕上下文"
-                            tabs={TRI_TABS}
+                            ariaLabel={t("dictation.profiles.screenContextLabel")}
+                            tabs={triTabs}
                             active={triValue(profile.activeAppContextEnabled)}
                             onChange={(value) => {
                               const nextEnabled = parseTri(value);
@@ -912,7 +928,11 @@ export function DictationProfilesPanel() {
                                   setPendingNotice({
                                     profileId: profile.id,
                                     patch: { activeAppContextEnabled: nextEnabled },
-                                    notice: { kind: "polish-toggle", modelLabel: online.label, contextLabel: "软件屏幕上下文" },
+                                    notice: {
+                                      kind: "polish-toggle",
+                                      modelLabel: online.label,
+                                      contextLabel: t("dictation.profiles.screenContextLabel"),
+                                    },
                                   });
                                   return;
                                 }
@@ -924,13 +944,13 @@ export function DictationProfilesPanel() {
 
                         <Reveal open={profile.activeAppContextEnabled !== false} className="mx-0">
                           <Row
-                            label="屏幕内容脱敏"
-                            hint="屏幕文字交给模型前自动遮蔽 API 密钥、手机号、证件号与银行卡号。"
+                            label={t("dictation.profiles.redactionLabel")}
+                            hint={t("dictation.profiles.redactionHint")}
                           >
                             <Tabs<TriOverride>
                               variant="view"
-                              ariaLabel="屏幕内容脱敏"
-                              tabs={TRI_TABS}
+                              ariaLabel={t("dictation.profiles.redactionLabel")}
+                              tabs={triTabs}
                               active={triValue(profile.activeAppContextRedactionEnabled)}
                               onChange={(value) =>
                                 update(profile.id, { activeAppContextRedactionEnabled: parseTri(value) })
@@ -940,16 +960,16 @@ export function DictationProfilesPanel() {
                         </Reveal>
 
                         <div className="flex flex-col gap-1.5 py-2">
-                          <Tooltip content={`可选短文本（最多 ${MAX_PROFILE_CONTEXT_NOTE_CHARS} 字），自动拼入本次上下文供模型参考。`}>
+                          <Tooltip content={t("dictation.profiles.contextNoteTooltip", { max: MAX_PROFILE_CONTEXT_NOTE_CHARS })}>
                             <span tabIndex={0} className="ui-help-label w-fit text-[13.5px] text-[var(--color-fg)]">
-                              补充背景与术语说明
+                              {t("dictation.profiles.contextNoteLabel")}
                             </span>
                           </Tooltip>
                           <textarea
                             rows={2}
                             maxLength={MAX_PROFILE_CONTEXT_NOTE_CHARS}
-                            aria-label="补充背景与术语说明"
-                            placeholder="例如：当前为正式邮件沟通，保留项目专有名词缩写…"
+                            aria-label={t("dictation.profiles.contextNoteLabel")}
+                            placeholder={t("dictation.profiles.contextNotePlaceholder")}
                             value={draftNotes[profile.id] ?? (profile.contextNote ?? "")}
                             onChange={(event) =>
                               setDraftNotes((current) => ({ ...current, [profile.id]: event.target.value }))
@@ -972,16 +992,16 @@ export function DictationProfilesPanel() {
                       </SectionToggle>
 
                       <SectionToggle
-                        title="整理与输出"
-                        summary={outputCount > 0 ? `已覆写 ${outputCount} 项` : "全部跟随全局"}
+                        title={t("dictation.profiles.sectionOutput")}
+                        summary={outputCount > 0 ? t("dictation.profiles.overridesCount", { count: outputCount }) : t("dictation.profiles.overridesNone")}
                         highlighted={outputCount > 0}
                         open={sections.output}
                         onToggle={() => toggleSection(profile.id, "output")}
                       >
-                        <Row label="处理模式">
+                        <Row label={t("dictation.profiles.processingModeLabel")}>
                           <Select
                             className={ROW_CONTROL_W}
-                            aria-label="处理模式"
+                            aria-label={t("dictation.profiles.processingModeLabel")}
                             value={profile.processingMode}
                             onChange={(event) =>
                               update(profile.id, {
@@ -989,18 +1009,18 @@ export function DictationProfilesPanel() {
                               })
                             }
                           >
-                            {PROCESSING_MODES.map((item) => (
+                            {processingModes.map((item) => (
                               <option key={item.value} value={item.value}>{item.label}</option>
                             ))}
                           </Select>
                         </Row>
 
                         <Reveal open={!smartSkipped} className="mx-0">
-                          <Row label="整理程度" hint="仅对内置润色模板和本地整理模型生效。">
+                          <Row label={t("dictation.profiles.polishLevelLabel")} hint={t("dictation.profiles.polishLevelHint")}>
                             <Tabs<PolishLevelChoice>
                               variant="view"
-                              ariaLabel="整理程度"
-                              tabs={POLISH_LEVEL_TABS}
+                              ariaLabel={t("dictation.profiles.polishLevelLabel")}
+                              tabs={polishLevelTabs}
                               active={profile.polishLevel ?? "inherit"}
                               onChange={(value) =>
                                 update(profile.id, { polishLevel: value === "inherit" ? null : value })
@@ -1009,32 +1029,34 @@ export function DictationProfilesPanel() {
                           </Row>
 
                           <Row
-                            label="提示词模板"
+                            label={t("dictation.profiles.templateLabel")}
                             message={localTemplateConflict ? (
                               <span role="alert" className="text-[var(--color-err)]">
-                                本地 SayIt-Polish 模型仅支持内置润色模板；使用该模板请在「模型与隐私」中切为云端大模型。
+                                {t("dictation.profiles.localTemplateConflict")}
                               </span>
                             ) : undefined}
                           >
                             <Select
                               className={ROW_CONTROL_W}
-                              aria-label="提示词模板"
+                              aria-label={t("dictation.profiles.templateLabel")}
                               value={profile.smartTemplateId ?? ""}
                               onChange={(event) =>
                                 update(profile.id, { smartTemplateId: event.target.value || null })
                               }
                             >
-                              <option value="">跟随全局模板</option>
+                              <option value="">{t("dictation.profiles.followGlobalTemplate")}</option>
                               {prefs.smartTemplates.map((template) => (
-                                <option key={template.id} value={template.id}>{template.name}</option>
+                                <option key={template.id} value={template.id}>
+                                  {displaySmartTemplateName(template, locale)}
+                                </option>
                               ))}
                             </Select>
                           </Row>
 
-                          <Row label="智能处理时机">
+                          <Row label={t("dictation.profiles.smartTriggerLabel")}>
                             <Select
                               className={ROW_CONTROL_W}
-                              aria-label="智能处理时机"
+                              aria-label={t("dictation.profiles.smartTriggerLabel")}
                               value={triggerMode}
                               onChange={(event) => {
                                 const mode = event.target.value as SmartTriggerMode;
@@ -1051,20 +1073,22 @@ export function DictationProfilesPanel() {
                               }}
                             >
                               <option value="inherit">
-                                跟随全局（{prefs.smartProcessingMinChars === 0
-                                  ? "每次语音输入"
-                                  : `达到 ${prefs.smartProcessingMinChars} 字符`}）
+                                {t("dictation.profiles.smartTriggerInherit", {
+                                  value: prefs.smartProcessingMinChars === 0
+                                    ? t("dictation.profiles.smartTriggerAlways")
+                                    : t("dictation.profiles.smartTriggerMinChars", { count: prefs.smartProcessingMinChars }),
+                                })}
                               </option>
-                              <option value="always">每次语音输入</option>
-                              <option value="minimum">达到指定长度</option>
+                              <option value="always">{t("dictation.profiles.smartTriggerAlways")}</option>
+                              <option value="minimum">{t("dictation.profiles.smartTriggerMinimum")}</option>
                             </Select>
                           </Row>
 
                           <Reveal open={triggerMode === "minimum"} className="mx-0">
-                            <Row label="最少文本长度">
+                            <Row label={t("dictation.profiles.minCharsLabel")}>
                               <NumberInput
                                 className="w-32"
-                                aria-label="最少文本长度"
+                                aria-label={t("dictation.profiles.minCharsLabel")}
                                 min={1}
                                 max={MAX_SMART_PROCESSING_MIN_CHARS}
                                 step={10}
@@ -1075,24 +1099,24 @@ export function DictationProfilesPanel() {
                           </Reveal>
 
                           <Row
-                            label="自动识别意图"
-                            hint="设为关闭时强制仅做听写，不会触发选区改写、查词或提问。"
+                            label={t("dictation.profiles.autoIntentLabel")}
+                            hint={t("dictation.profiles.autoIntentHint")}
                           >
                             <Tabs<TriOverride>
                               variant="view"
-                              ariaLabel="自动识别意图"
-                              tabs={TRI_TABS}
+                              ariaLabel={t("dictation.profiles.autoIntentLabel")}
+                              tabs={triTabs}
                               active={triValue(profile.autoIntentEnabled)}
                               onChange={(value) => update(profile.id, { autoIntentEnabled: parseTri(value) })}
                             />
                           </Row>
                         </Reveal>
 
-                        <Row label="文字输入方式">
+                        <Row label={t("dictation.profiles.injectMethodLabel")}>
                           <Tabs<InjectMethodChoice>
                             variant="view"
-                            ariaLabel="文字输入方式"
-                            tabs={INJECT_TABS}
+                            ariaLabel={t("dictation.profiles.injectMethodLabel")}
+                            tabs={injectTabs}
                             active={profile.injectMethod ?? "inherit"}
                             onChange={(value) =>
                               update(profile.id, { injectMethod: value === "inherit" ? null : value })

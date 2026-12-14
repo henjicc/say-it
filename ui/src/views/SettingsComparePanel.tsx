@@ -5,23 +5,25 @@ import { StatusBar } from "@/components/ui/StatusBar";
 import { ModelGrid } from "@/components/compare/ModelGrid";
 import { SourcePicker } from "@/components/compare/SourcePicker";
 import { hardAbortCompare, startCompare, stopCompare } from "@/features/compare/controller";
+import { useT, type MessageKey } from "@/i18n";
 import { useCompareStore, type ComparePhase } from "@/store/useCompareStore";
 
-const PHASE_LABEL: Record<ComparePhase, string> = {
-  idle: "等待开始",
-  recording: "录音中…",
-  playing: "播放识别中…",
-  finalizing: "正在收尾…",
+const PHASE_LABEL_KEY: Record<ComparePhase, MessageKey> = {
+  idle: "settings.compare.phase.idle",
+  recording: "settings.compare.phase.recording",
+  playing: "settings.compare.phase.playing",
+  finalizing: "settings.compare.phase.finalizing",
 };
 
-const MAIN_LABEL: Record<ComparePhase, string> = {
-  idle: "开始对比",
-  recording: "停止录音",
-  playing: "停止对比",
-  finalizing: "停止",
+const MAIN_LABEL_KEY: Record<ComparePhase, MessageKey> = {
+  idle: "settings.compare.main.idle",
+  recording: "settings.compare.main.recording",
+  playing: "settings.compare.main.playing",
+  finalizing: "settings.compare.main.finalizing",
 };
 
 export function SettingsComparePanel() {
+  const t = useT();
   const phase = useCompareStore((s) => s.phase);
   const globalError = useCompareStore((s) => s.globalError);
   const playbackProgress = useCompareStore((s) => s.playbackProgress);
@@ -46,7 +48,7 @@ export function SettingsComparePanel() {
       <ModelGrid />
 
       {globalError && <StatusBar tone="err" message={globalError} variant="inline" />}
-      {phase !== "idle" && <StatusBar tone={phase === "finalizing" ? "info" : "running"} message={PHASE_LABEL[phase]} />}
+      {phase !== "idle" && <StatusBar tone={phase === "finalizing" ? "info" : "running"} message={t(PHASE_LABEL_KEY[phase])} />}
 
       {sourceMode === "upload" && playbackProgress && playbackProgress.durationMs > 0 && (
         <div className="h-1.5 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--color-surface-strong)]">
@@ -59,9 +61,9 @@ export function SettingsComparePanel() {
 
       <div className="flex flex-wrap items-center gap-3">
         <Button variant="primary" onClick={onMainClick}>
-          {MAIN_LABEL[phase]}
+          {t(MAIN_LABEL_KEY[phase])}
         </Button>
-        <span className="text-xs text-[var(--color-fg-subtle)]">每个云端模型都会单独产生用量，请留意费用。</span>
+        <span className="text-xs text-[var(--color-fg-subtle)]">{t("settings.compare.costNote")}</span>
       </div>
     </InspectorBody>
   );

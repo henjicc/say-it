@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
 import { CMD, cmd, type AppSettings } from "@/lib/tauri";
 
 /** 设置领域与快照里对应字段；诊断按字段合并保存，其余整份替换。 */
@@ -33,7 +34,7 @@ export function hydrateAppSettings(settings: AppSettings) {
  */
 export async function saveAppSettings(domain: SettingsDomain, value: Record<string, unknown>) {
   const current = useAppSettings.getState().settings;
-  if (!current) throw new Error("设置还没有载入，暂时不能保存，请重启应用");
+  if (!current) throw new Error(t("common.settings.notLoadedError"));
   const field = DOMAIN_FIELDS[domain];
   const previous = current[field];
   const optimistic = domain === "diagnostics" ? { ...previous, ...value } : value;

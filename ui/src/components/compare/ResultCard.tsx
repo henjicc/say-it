@@ -1,16 +1,17 @@
 import { useEffect, useRef } from "react";
 import { StatusDot } from "@/components/ui/StatusDot";
+import { useT, type MessageKey } from "@/i18n";
 import type { CompareCellRuntime, CompareCellStatus } from "@/store/useCompareStore";
 
-const STATUS_LABEL: Record<CompareCellStatus, string> = {
-  idle: "等待中",
-  queued: "等待录音结束",
-  connecting: "连接中…",
-  streaming: "识别中…",
-  uploading: "上传中…",
-  recognizing: "识别中…",
-  done: "已完成",
-  error: "出错",
+const STATUS_KEY: Record<CompareCellStatus, MessageKey> = {
+  idle: "models.compare.status.idle",
+  queued: "models.compare.status.queued",
+  connecting: "models.compare.status.connecting",
+  streaming: "models.compare.status.streaming",
+  uploading: "models.compare.status.uploading",
+  recognizing: "models.compare.status.recognizing",
+  done: "models.compare.status.done",
+  error: "models.compare.status.error",
 };
 
 const STATUS_TONE: Record<CompareCellStatus, "ok" | "err" | "warn" | "idle" | "rec"> = {
@@ -25,6 +26,7 @@ const STATUS_TONE: Record<CompareCellStatus, "ok" | "err" | "warn" | "idle" | "r
 };
 
 export function ResultCard({ runtime }: { runtime?: CompareCellRuntime }) {
+  const t = useT();
   const status = runtime?.status || "idle";
   const text = runtime?.text || "";
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -45,7 +47,7 @@ export function ResultCard({ runtime }: { runtime?: CompareCellRuntime }) {
       </div>
       <div className="pointer-events-none absolute bottom-2 right-2 flex items-center gap-1.5 rounded-[var(--radius-pill)] border border-[var(--color-line)] bg-[var(--color-surface-strong)] px-2 py-0.5">
         <StatusDot tone={STATUS_TONE[status]} />
-        <span className="text-xs text-[var(--color-fg-subtle)]">{STATUS_LABEL[status]}</span>
+        <span className="text-xs text-[var(--color-fg-subtle)]">{t(STATUS_KEY[status])}</span>
       </div>
     </div>
   );

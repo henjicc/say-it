@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { t } from "@/i18n";
 import { isMacOS } from "@/lib/platform";
 import { CMD, cmd, type SetupCheckResult, type SetupStatus } from "@/lib/tauri";
 
@@ -7,16 +8,28 @@ export const PRIVACY_ROWS = [
   {
     id: "screenRecording",
     kind: "screen-recording",
-    label: "读取软件内容",
-    hint: "智能整理会截取当前窗口识别文字作为参考，需要屏幕录制权限。",
-    pending: "允许后要重启说吧!才生效",
+    get label() {
+      return t("onboarding.perm.screenRecording.label");
+    },
+    get hint() {
+      return t("onboarding.perm.screenRecording.hint");
+    },
+    get pending() {
+      return t("onboarding.permission.screenRecording.pending");
+    },
   },
   {
     id: "inputMonitoring",
     kind: "input-monitoring",
-    label: "Caps Lock 快捷键",
-    hint: "用 Caps Lock 触发语音输入需要输入监控权限。",
-    pending: "没有这项权限时 Caps Lock 快捷键无法使用",
+    get label() {
+      return t("onboarding.perm.inputMonitoring.label");
+    },
+    get hint() {
+      return t("onboarding.perm.inputMonitoring.hint");
+    },
+    get pending() {
+      return t("onboarding.perm.inputMonitoring.pending");
+    },
   },
 ] as const;
 
@@ -34,7 +47,7 @@ export function useSetupPermissions() {
     if (!isMacOS) return;
     const refresh = () => void cmd<SetupStatus>(CMD.getSetupStatus)
       .then((status) => setChecks(status.checks))
-      .catch((reason) => setError("permissions", `读取权限状态失败：${String(reason)}`));
+      .catch((reason) => setError("permissions", t("onboarding.perm.error.readStatus", { reason: String(reason) })));
     refresh();
     // 授权在系统设置里完成，回到软件时重新读取。
     window.addEventListener("focus", refresh);
@@ -48,7 +61,7 @@ export function useSetupPermissions() {
       const next = await cmd<SetupCheckResult>(CMD.requestSetupPermissions);
       setChecks((current) => [...current.filter((item) => item.id !== next.id), next]);
     } catch (reason) {
-      setError("permissions", `授予权限失败：${String(reason)}`);
+      setError("permissions", t("onboarding.perm.error.grant", { reason: String(reason) }));
     } finally {
       setRequesting(false);
     }
@@ -57,7 +70,7 @@ export function useSetupPermissions() {
   const openSettings = (id: string, kind: string) => {
     setError(id, "");
     void cmd(CMD.openPrivacySettings, { kind })
-      .catch((reason) => setError(id, `打开系统设置失败：${String(reason)}`));
+      .catch((reason) => setError(id, t("onboarding.perm.error.openSettings", { reason: String(reason) })));
   };
 
   return {

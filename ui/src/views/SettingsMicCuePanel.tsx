@@ -8,6 +8,7 @@ import { Select } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { notify } from "@/store/useToastStore";
+import { useT, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { useDictPrefs, type CueKind } from "@/store/useDictPrefs";
 import { MicInputLevelRow } from "@/features/audio/MicControls";
@@ -15,23 +16,51 @@ import { CUE_DESIGNS, cueLabel, previewCue, type CueSlot } from "@/lib/cues";
 import { CMD, cmd } from "@/lib/tauri";
 import { MicRow } from "@/views/dictation/DictationSections";
 
-const SLOT_LABEL: Record<CueSlot, string> = { start: "开始", end: "结束" };
-const MIC_KEEP_ALIVE_OPTIONS = [
-  { value: "0", label: "用完即关" },
-  { value: "60000", label: "1 分钟" },
-  { value: "300000", label: "5 分钟" },
-  { value: "600000", label: "10 分钟" },
-  { value: "1800000", label: "30 分钟" },
-  { value: "3600000", label: "1 小时" },
-  { value: "always", label: "一直保持（常开）" },
+const CUE_NAME_KEY_BY_START: Record<string, MessageKey> = {
+  "beep-up": "settings.micCue.cue.classic",
+  "beep-double": "settings.micCue.cue.double",
+  "drop-up": "settings.micCue.cue.drop",
+  "marimba-up": "settings.micCue.cue.marimba",
+  "marimba-low-up": "settings.micCue.cue.marimbaLow",
+  "bell-high": "settings.micCue.cue.bell",
+  "tick-up": "settings.micCue.cue.tick",
+  "soft-high": "settings.micCue.cue.soft",
+  "arp-up": "settings.micCue.cue.arp",
+};
+
+export function localizedCueLabel(kind: CueKind, translate: ReturnType<typeof useT>): string {
+  if (kind === "none") return translate("settings.micCue.cue.none");
+  if (kind === "custom") return translate("settings.micCue.cue.custom");
+  const design = CUE_DESIGNS.find((d) => d.start === kind || d.end === kind);
+  if (design) {
+    const key = CUE_NAME_KEY_BY_START[design.start];
+    if (key) return translate(key);
+  }
+  return cueLabel(kind);
+}
+
+const SLOT_LABEL_KEY: Record<CueSlot, MessageKey> = {
+  start: "settings.micCue.slotStart",
+  end: "settings.micCue.slotEnd",
+};
+
+const MIC_KEEP_ALIVE_OPTIONS: ReadonlyArray<{ value: string; labelKey: MessageKey }> = [
+  { value: "0", labelKey: "settings.micCue.keepAliveOff" },
+  { value: "60000", labelKey: "settings.micCue.min1" },
+  { value: "300000", labelKey: "settings.micCue.min5" },
+  { value: "600000", labelKey: "settings.micCue.min10" },
+  { value: "1800000", labelKey: "settings.micCue.min30" },
+  { value: "3600000", labelKey: "settings.micCue.hour1" },
+  { value: "always", labelKey: "settings.micCue.keepAliveAlways" },
 ];
-const HOLD_OPTIONS = [
-  { value: 1, label: "1 分钟" },
-  { value: 5, label: "5 分钟" },
-  { value: 10, label: "10 分钟" },
-  { value: 30, label: "30 分钟" },
-  { value: 60, label: "1 小时" },
-  { value: 0, label: "一直保持" },
+
+const HOLD_OPTIONS: ReadonlyArray<{ value: number; labelKey: MessageKey }> = [
+  { value: 1, labelKey: "settings.micCue.min1" },
+  { value: 5, labelKey: "settings.micCue.min5" },
+  { value: 10, labelKey: "settings.micCue.min10" },
+  { value: 30, labelKey: "settings.micCue.min30" },
+  { value: 60, labelKey: "settings.micCue.hour1" },
+  { value: 0, labelKey: "settings.micCue.holdAlways" },
 ];
 
 /** 音色表里的一格：左边试听，右边选中。 */
@@ -53,6 +82,8 @@ function CueCell({
   action?: string;
   canPreview?: boolean;
 }) {
+  const t = useT();
+  const slotLabel = t(SLOT_LABEL_KEY[slot]);
   return (
     <div
       className={cn(
@@ -62,7 +93,7 @@ function CueCell({
     >
       <IconButton
         size="sm"
-        label={`试听${SLOT_LABEL[slot]}音：${name}`}
+        label={t("settings.micCue.previewAria", { slot: slotLabel, name })}
         disabled={!canPreview}
         onClick={() => previewCue(kind, slot)}
       >
@@ -71,11 +102,13 @@ function CueCell({
       <Button
         size="sm"
         aria-pressed={action ? undefined : selected}
-        aria-label={action ? `${SLOT_LABEL[slot]}提示音：${action}` : `选为${SLOT_LABEL[slot]}提示音：${name}`}
+        aria-label={action
+          ? t("settings.micCue.selectActionAria", { slot: slotLabel, action })
+          : t("settings.micCue.selectCueAria", { slot: slotLabel, name })}
         className={cn("flex-1 justify-center", selected && !action && "text-[var(--color-accent-text)]")}
         onClick={onSelect}
       >
-        {action ?? (selected ? <Check size={14} /> : "选择")}
+        {action ?? (selected ? <Check size={14} /> : t("settings.micCue.select"))}
       </Button>
     </div>
   );
@@ -97,19 +130,26 @@ function CuePicker({
   onSelect: (slot: CueSlot, kind: CueKind) => void;
   onPickFile: (slot: CueSlot) => void;
 }) {
+  const t = useT();
   const current = { start, end };
-  const rows: { name: string; start: CueKind; end: CueKind }[] = [
-    ...CUE_DESIGNS,
-    { name: "无", start: "none", end: "none" },
+  const rows: { id: string; name: string; start: CueKind; end: CueKind }[] = [
+    ...CUE_DESIGNS.map((design) => ({
+      id: design.start,
+      name: localizedCueLabel(design.start, t),
+      start: design.start,
+      end: design.end,
+    })),
+    { id: "none", name: t("settings.micCue.cue.none"), start: "none", end: "none" },
   ];
+  const customLabel = t("settings.micCue.cue.custom");
   return (
-    <Modal open={open} onClose={onClose} title="选择提示音" className="max-w-xl">
+    <Modal open={open} onClose={onClose} title={t("settings.micCue.pickerTitle")} className="max-w-xl">
       <div className="grid grid-cols-[minmax(0,1fr)_9rem_9rem] items-center gap-x-2 gap-y-1">
         <span />
-        <span className="px-1 text-xs text-[var(--color-fg-muted)]">开始</span>
-        <span className="px-1 text-xs text-[var(--color-fg-muted)]">结束</span>
+        <span className="px-1 text-xs text-[var(--color-fg-muted)]">{t("settings.micCue.slotStart")}</span>
+        <span className="px-1 text-xs text-[var(--color-fg-muted)]">{t("settings.micCue.slotEnd")}</span>
         {rows.map((row) => (
-          <div key={row.name} className="contents">
+          <div key={row.id} className="contents">
             <span className="truncate px-2 text-[13px] text-[var(--color-fg)]">{row.name}</span>
             {(["start", "end"] as const).map((slot) =>
               row[slot] === "none" ? (
@@ -120,7 +160,7 @@ function CuePicker({
                   className={cn(current[slot] === "none" && "border-[var(--color-accent)] text-[var(--color-accent-text)]")}
                   onClick={() => onSelect(slot, "none")}
                 >
-                  {current[slot] === "none" ? <Check size={14} /> : "不播放"}
+                  {current[slot] === "none" ? <Check size={14} /> : t("settings.micCue.mute")}
                 </Button>
               ) : (
                 <CueCell
@@ -135,16 +175,16 @@ function CuePicker({
             )}
           </div>
         ))}
-        <span className="truncate px-2 text-[13px] text-[var(--color-fg)]">自定义文件</span>
+        <span className="truncate px-2 text-[13px] text-[var(--color-fg)]">{customLabel}</span>
         {(["start", "end"] as const).map((slot) => (
           <CueCell
             key={slot}
             slot={slot}
             kind="custom"
-            name="自定义文件"
+            name={customLabel}
             selected={current[slot] === "custom"}
             canPreview={current[slot] === "custom"}
-            action={current[slot] === "custom" ? "更换…" : "选择文件…"}
+            action={current[slot] === "custom" ? t("settings.micCue.replaceFile") : t("settings.micCue.chooseFile")}
             onSelect={() => onPickFile(slot)}
           />
         ))}
@@ -154,6 +194,7 @@ function CuePicker({
 }
 
 export function SettingsMicCuePanel({ showMicControls = true }: { showMicControls?: boolean } = {}) {
+  const t = useT();
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
   const cueTargetRef = useRef<"start" | "end" | null>(null);
@@ -172,7 +213,7 @@ export function SettingsMicCuePanel({ showMicControls = true }: { showMicControl
     const target = cueTargetRef.current;
     if (!file || !target) return;
     if (file.size > 2 * 1024 * 1024) {
-      notify("自定义提示音文件不能超过 2 MB", "err");
+      notify(t("settings.micCue.fileTooLarge"), "err");
       cueTargetRef.current = null;
       return;
     }
@@ -191,7 +232,7 @@ export function SettingsMicCuePanel({ showMicControls = true }: { showMicControl
         previewCue("custom", target);
       } catch (error) {
         console.error("自定义提示音保存失败", error);
-        notify(`自定义提示音保存失败：${String(error)}`, "err");
+        notify(t("settings.micCue.saveFailed", { error: String(error) }), "err");
       } finally {
         cueTargetRef.current = null;
       }
@@ -206,21 +247,21 @@ export function SettingsMicCuePanel({ showMicControls = true }: { showMicControl
 
   return (
     <InspectorBody>
-      <Group title="麦克风">
+      <Group title={t("settings.micCue.micGroup")}>
         {showMicControls && (
           <>
-            <MicRow label="输入设备" />
+            <MicRow label={t("settings.micCue.inputDevice")} />
             <MicInputLevelRow />
           </>
         )}
         <Row
-          label="麦克风保活"
-          hint="语音输入结束后保持麦克风待命并保留短暂预录缓冲，避免下次按下快捷键开头吞字。"
+          label={t("settings.micCue.keepAlive")}
+          hint={t("settings.micCue.keepAliveHint")}
           controlId="mic-keep-alive"
           message={
             prefs.micAlwaysOn ? (
               <span className="text-[var(--color-fg-muted)]">
-                一直保持时，系统会持续显示麦克风使用状态；使用蓝牙耳机时可能停留在通话模式并降低播放音质。
+                {t("settings.micCue.alwaysOnNotice")}
               </span>
             ) : undefined
           }
@@ -228,7 +269,7 @@ export function SettingsMicCuePanel({ showMicControls = true }: { showMicControl
           <Select
             id="mic-keep-alive"
             className="w-40"
-            aria-label="麦克风保活"
+            aria-label={t("settings.micCue.keepAlive")}
             value={prefs.micAlwaysOn ? "always" : String(Math.max(0, prefs.keepAliveMs || 0))}
             onChange={(e) => {
               const raw = e.target.value;
@@ -241,57 +282,57 @@ export function SettingsMicCuePanel({ showMicControls = true }: { showMicControl
           >
             {MIC_KEEP_ALIVE_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
-                {option.label}
+                {t(option.labelKey)}
               </option>
             ))}
             {!prefs.micAlwaysOn
               && !MIC_KEEP_ALIVE_OPTIONS.some((option) => option.value === String(Math.max(0, prefs.keepAliveMs || 0))) && (
                 <option value={String(Math.max(0, prefs.keepAliveMs || 0))}>
-                  {`${Math.round((prefs.keepAliveMs || 0) / 1000)} 秒`}
+                  {t("settings.micCue.customSeconds", { seconds: Math.round((prefs.keepAliveMs || 0) / 1000) })}
                 </option>
               )}
           </Select>
         </Row>
       </Group>
 
-      <Group title="提示音">
-        <Row label="启用音频提示" hint="开始和结束语音输入时播放提示音。">
-          <Switch checked={prefs.cueEnabled} onChange={(v) => patch({ cueEnabled: v })} label="启用音频提示" />
+      <Group title={t("settings.micCue.cuesGroup")}>
+        <Row label={t("settings.micCue.enableCues")} hint={t("settings.micCue.enableCuesHint")}>
+          <Switch checked={prefs.cueEnabled} onChange={(v) => patch({ cueEnabled: v })} label={t("settings.micCue.enableCues")} />
         </Row>
-        <Row label="提示音" hint="语音输入开始和结束时各播放哪种声音。">
+        <Row label={t("settings.micCue.cueSoundLabel")} hint={t("settings.micCue.cueSoundHint")}>
           <span className="text-[13px] text-[var(--color-fg-muted)]">
-            {cueLabel(prefs.cueStart)} / {cueLabel(prefs.cueEnd)}
+            {localizedCueLabel(prefs.cueStart, t)} / {localizedCueLabel(prefs.cueEnd, t)}
           </span>
           <Button size="sm" onClick={() => setPickerOpen(true)}>
-            选择…
+            {t("settings.micCue.chooseEllipsis")}
           </Button>
         </Row>
         <Row
-          label="保持音频输出"
-          hint="两次语音输入之间不关闭音频输出，部分音箱就不会在提示音前后发出呲啦声。保持期间系统会认为一直在播放声音。"
+          label={t("settings.micCue.holdAudio")}
+          hint={t("settings.micCue.holdAudioHint")}
         >
-          <Switch checked={prefs.cueHoldEnabled} onChange={(v) => patch({ cueHoldEnabled: v })} label="保持音频输出" />
+          <Switch checked={prefs.cueHoldEnabled} onChange={(v) => patch({ cueHoldEnabled: v })} label={t("settings.micCue.holdAudio")} />
         </Row>
         <Row
-          label="保持时长"
-          hint="最后一次提示音之后再保持多久。"
+          label={t("settings.micCue.holdDuration")}
+          hint={t("settings.micCue.holdDurationHint")}
           disabled={!prefs.cueHoldEnabled}
           message={
             prefs.cueHoldEnabled && prefs.cueHoldMinutes === 0 ? (
-              <span className="text-[var(--color-fg-muted)]">一直保持时，系统不会自动睡眠，蓝牙耳机也不会待机。</span>
+              <span className="text-[var(--color-fg-muted)]">{t("settings.micCue.holdAlwaysNotice")}</span>
             ) : undefined
           }
         >
           <Select
             className="w-40"
-            aria-label="保持时长"
+            aria-label={t("settings.micCue.holdDuration")}
             disabled={!prefs.cueHoldEnabled}
             value={String(prefs.cueHoldMinutes)}
             onChange={(e) => patch({ cueHoldMinutes: Number(e.target.value) })}
           >
             {HOLD_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>
-                {o.label}
+                {t(o.labelKey)}
               </option>
             ))}
           </Select>

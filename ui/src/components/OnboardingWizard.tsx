@@ -36,6 +36,7 @@ import {
   type UsageMode,
 } from "@/features/onboarding/setup";
 import { setQueryData, useCachedQuery } from "@/hooks/useCachedQuery";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
@@ -44,7 +45,14 @@ import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/use
 import { useProviderStore } from "@/store/useProviderStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
 
-const STEPS = ["欢迎", "准备", "模式", "方案", "偏好", "快捷键"] as const;
+const STEP_KEYS = [
+  "onboarding.step.welcome",
+  "onboarding.step.prepare",
+  "onboarding.step.mode",
+  "onboarding.step.plan",
+  "onboarding.step.preferences",
+  "onboarding.step.shortcut",
+] as const;
 const STEP_TRANSITION_MS = 380;
 
 interface StepTransition {
@@ -69,6 +77,7 @@ export function OnboardingWizard({
   onClose: () => void;
   onComplete?: () => void;
 }) {
+  const t = useT();
   const [step, setStep] = useState(0);
   const [stepTransition, setStepTransition] = useState<StepTransition | null>(null);
   const hardware = useHardware();
@@ -168,38 +177,38 @@ export function OnboardingWizard({
 
   let canNext = !saving;
   let footerHint = "";
-  let nextLabel = "下一步 →";
+  let nextLabel = t("onboarding.wizard.next");
 
   if (step === 3) {
     if (mode === "local") {
       canNext = !saving && packProgress.ready;
       footerHint = packProgress.downloading
-        ? "下载完成后即可继续"
+        ? t("onboarding.wizard.hint.waitDownload")
         : packProgress.installError
-          ? "点击「重新下载」重试"
+          ? t("onboarding.wizard.hint.retryDownload")
           : packProgress.hasPartial
-            ? "点击「继续下载」准备模型"
-            : "先点击「开始下载」准备模型";
+            ? t("onboarding.wizard.hint.resumeDownload")
+            : t("onboarding.wizard.hint.startDownload");
     } else if (mode === "hybrid") {
       const activeName = hybridOnlineAsr ? currentHybridAsr.name : currentHybridLlm.name;
       canNext = !saving && hybridKeyReady && packProgress.ready;
       footerHint = !hybridKeyReady
-        ? `请填入 ${activeName} API Key`
+        ? t("onboarding.wizard.hint.enterApiKey", { name: activeName })
         : packProgress.downloading
-          ? "等待本地模型下载完成"
+          ? t("onboarding.wizard.hint.waitLocalDownload")
           : packProgress.installError
-            ? "点击「重新下载」重试"
+            ? t("onboarding.wizard.hint.retryDownload")
             : packProgress.hasPartial
-              ? "点击「继续下载」继续准备本地模型"
+              ? t("onboarding.wizard.hint.resumeLocalDownload")
               : hybridOnlineAsr
-                ? "请先下载本地智能润色模型"
-                : "请先下载本地免费识别模型";
+                ? t("onboarding.wizard.hint.downloadLocalPolish")
+                : t("onboarding.wizard.hint.downloadLocalAsr");
     } else {
       canNext = !saving && onlineKeysReady;
-      footerHint = "填好密钥即可继续";
+      footerHint = t("onboarding.wizard.hint.enterKeys");
     }
   } else if (step === 5) {
-    nextLabel = saving ? "正在保存…" : "开始使用";
+    nextLabel = saving ? t("onboarding.wizard.saving") : t("onboarding.wizard.finish");
   }
 
   const goToStep = (nextStep: number) => {
@@ -240,7 +249,7 @@ export function OnboardingWizard({
         setBackground(useCustomizationStore.getState().prefs.contextTemplate ?? "");
         goToStep(4);
       } catch (reason) {
-        setError(`保存方案配置失败：${String(reason)}`);
+        setError(t("onboarding.wizard.error.savePlan", { reason: String(reason) }));
       } finally {
         setSaving(false);
       }
@@ -270,7 +279,7 @@ export function OnboardingWizard({
         }
         goToStep(5);
       } catch (reason) {
-        setError(`保存偏好设置失败：${String(reason)}`);
+        setError(t("onboarding.wizard.error.savePrefs", { reason: String(reason) }));
       } finally {
         setSaving(false);
       }
@@ -284,13 +293,13 @@ export function OnboardingWizard({
         onComplete?.();
         onClose();
       } catch (reason) {
-        setError(`保存引导状态失败：${String(reason)}`);
+        setError(t("onboarding.wizard.error.saveStatus", { reason: String(reason) }));
       } finally {
         setSaving(false);
       }
       return;
     }
-    goToStep(Math.min(STEPS.length - 1, step + 1));
+    goToStep(Math.min(STEP_KEYS.length - 1, step + 1));
   };
 
   const handleBack = () => {
@@ -410,7 +419,7 @@ export function OnboardingWizard({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="首次使用设置"
+      aria-label={t("onboarding.wizard.dialogLabel")}
       className={cn(
         "ob-shell fixed inset-x-0 bottom-0 z-[var(--z-modal)] flex flex-col overflow-hidden",
         isMacOS ? "top-0" : "top-[var(--titlebar-h)]",
@@ -428,7 +437,7 @@ export function OnboardingWizard({
           <div className="no-drag flex items-center justify-end gap-2">
             {!required && (
               <Button variant="text" size="sm" onClick={onClose}>
-                关闭
+                {t("onboarding.wizard.close")}
               </Button>
             )}
           </div>
@@ -474,21 +483,22 @@ export function OnboardingWizard({
             <div className="flex items-center justify-start">
               {step > 0 && (
                 <Button variant="text" onClick={handleBack} disabled={saving}>
-                  ← 上一步
+                  {t("onboarding.wizard.back")}
                 </Button>
               )}
             </div>
 
-            <nav aria-label="设置步骤" className="flex items-center justify-center gap-2">
-              {STEPS.map((label, index) => {
+            <nav aria-label={t("onboarding.wizard.stepsLabel")} className="flex items-center justify-center gap-2">
+              {STEP_KEYS.map((stepKey, index) => {
+                const label = t(stepKey);
                 const active = index === step;
                 const passed = index < step;
                 return (
                   <button
-                    key={label}
+                    key={stepKey}
                     type="button"
                     title={label}
-                    aria-label={`第 ${index + 1} 步：${label}`}
+                    aria-label={t("onboarding.wizard.stepAria", { num: index + 1, label })}
                     aria-current={active ? "step" : undefined}
                     disabled={index > step}
                     onClick={() => {

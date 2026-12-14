@@ -5,7 +5,8 @@ import { Group, Row } from "@/components/ui/Group";
 import { Textarea } from "@/components/ui/Input";
 import { LogPanel } from "@/components/ui/LogPanel";
 import { cn } from "@/lib/cn";
-import { contextDebugShortcutHint, contextDebugShortcutLabel } from "@/lib/platform";
+import { useT } from "@/i18n";
+import { getContextDebugShortcutHint, contextDebugShortcutLabel } from "@/lib/platform";
 import { useDictationStore } from "@/store/useDictationStore";
 import { toggleDictation, clearDictLog } from "@/features/dictation/controller";
 import { CMD, cmd } from "@/lib/tauri";
@@ -25,6 +26,7 @@ export function DictationDebugSection() {
 }
 
 function DictationDebugSectionBody() {
+  const t = useT();
   const { statusText, statusTone, latestText, log, recording } = useDictationStore(
     useShallow((s) => ({
       statusText: s.statusText,
@@ -42,29 +44,29 @@ function DictationDebugSectionBody() {
     setNotice("");
     try {
       await cmd(CMD.openActiveAppContextDebug);
-      setNotice("调试窗口已打开，快捷键仅在窗口打开期间生效。");
+      setNotice(t("settings.debug.windowOpened"));
     } catch (error) {
-      setNotice(`打开失败：${String(error)}`);
+      setNotice(t("settings.debug.openFailed", { error: String(error) }));
     } finally {
       setOpening(false);
     }
   };
 
   return (
-    <Group title="语音输入调试">
+    <Group title={t("settings.debug.groupTitle")}>
       <Row
-        label="当前软件上下文"
-        hint={`打开预览窗口，切换到要查看的软件，再按 ${contextDebugShortcutLabel}${contextDebugShortcutHint}，即可查看能读取到的文字。预览不会录音、调用智能模型或保存内容。`}
+        label={t("settings.debug.contextLabel")}
+        hint={t("settings.debug.contextHint", { shortcut: contextDebugShortcutLabel, hint: getContextDebugShortcutHint() })}
         message={notice && <span role="status">{notice}</span>}
       >
-        <Button size="sm" disabled={opening} onClick={() => void openContextDebug()}>{opening ? "正在打开…" : "打开调试窗口"}</Button>
+        <Button size="sm" disabled={opening} onClick={() => void openContextDebug()}>{opening ? t("settings.debug.opening") : t("settings.debug.openWindow")}</Button>
       </Row>
-      <Row label="手动语音输入" message={<span role="status" className={cn(toneClass[statusTone])}>{statusText}</span>}>
-        <Button size="sm" variant={recording ? "danger" : "primary"} onClick={toggleDictation}>{recording ? "停止并输入" : "手动开始"}</Button>
+      <Row label={t("settings.debug.manualDictation")} message={<span role="status" className={cn(toneClass[statusTone])}>{statusText}</span>}>
+        <Button size="sm" variant={recording ? "danger" : "primary"} onClick={toggleDictation}>{recording ? t("settings.debug.stopAndInsert") : t("settings.debug.startManual")}</Button>
       </Row>
       <div className="flex flex-col gap-2 p-3.5">
-        <Textarea rows={3} readOnly aria-label="最近识别" value={latestText} placeholder="最近一次识别的完整文本会显示在这里" />
-        <div><Button size="sm" onClick={clearDictLog}>清空日志</Button></div>
+        <Textarea rows={3} readOnly aria-label={t("settings.debug.latestAria")} value={latestText} placeholder={t("settings.debug.latestPlaceholder")} />
+        <div><Button size="sm" onClick={clearDictLog}>{t("settings.debug.clearLog")}</Button></div>
         <LogPanel>{log}</LogPanel>
       </div>
     </Group>

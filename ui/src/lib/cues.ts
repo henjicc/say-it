@@ -1,17 +1,18 @@
+import { t } from "@/i18n";
 import { isWindows } from "@/lib/platform";
 import { CMD, cmdSilent } from "@/lib/tauri";
 
 /** 内置音色：每套一对开始/结束音。文件在 `public/cues/<id>.wav`，后端原生播放用同一批 ID。 */
 export const CUE_DESIGNS = [
-  { name: "经典", start: "beep-up", end: "beep-down" },
-  { name: "双响", start: "beep-double", end: "beep-double" },
-  { name: "水滴", start: "drop-up", end: "drop-down" },
-  { name: "木琴", start: "marimba-up", end: "marimba-down" },
-  { name: "低沉木琴", start: "marimba-low-up", end: "marimba-low-down" },
-  { name: "玻璃铃", start: "bell-high", end: "bell-low" },
-  { name: "轻敲", start: "tick-up", end: "tick-down" },
-  { name: "柔和单音", start: "soft-high", end: "soft-low" },
-  { name: "三连音", start: "arp-up", end: "arp-down" },
+  { get name() { return t("common.cue.classic"); }, start: "beep-up", end: "beep-down" },
+  { get name() { return t("common.cue.double"); }, start: "beep-double", end: "beep-double" },
+  { get name() { return t("common.cue.drop"); }, start: "drop-up", end: "drop-down" },
+  { get name() { return t("common.cue.marimba"); }, start: "marimba-up", end: "marimba-down" },
+  { get name() { return t("common.cue.marimbaLow"); }, start: "marimba-low-up", end: "marimba-low-down" },
+  { get name() { return t("common.cue.bell"); }, start: "bell-high", end: "bell-low" },
+  { get name() { return t("common.cue.tick"); }, start: "tick-up", end: "tick-down" },
+  { get name() { return t("common.cue.soft"); }, start: "soft-high", end: "soft-low" },
+  { get name() { return t("common.cue.arp"); }, start: "arp-up", end: "arp-down" },
 ] as const;
 
 type Design = (typeof CUE_DESIGNS)[number];
@@ -21,8 +22,8 @@ export type CueSlot = "start" | "end";
 
 /** 设置里显示的音色名称。 */
 export function cueLabel(kind: CueKind): string {
-  if (kind === "none") return "无";
-  if (kind === "custom") return "自定义文件";
+  if (kind === "none") return t("common.cue.none");
+  if (kind === "custom") return t("common.cue.custom");
   return CUE_DESIGNS.find((d) => d.start === kind || d.end === kind)?.name ?? kind;
 }
 

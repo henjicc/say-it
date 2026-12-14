@@ -4,6 +4,7 @@ import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { Switch } from "@/components/ui/Switch";
+import { useT } from "@/i18n";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { setQueryData, useCachedQuery } from "@/hooks/useCachedQuery";
 import { dataRootQuery, startupSettingsQuery, type StartupStatus } from "@/features/app/pageQueries";
@@ -19,6 +20,7 @@ import {
 export { dataRootQuery, startupSettingsQuery };
 
 export function DataRootSection() {
+  const t = useT();
   const { data: status, error: statusError, refresh } = useCachedQuery(dataRootQuery);
   const setStatus = (next: DataRootStatus) => setQueryData(dataRootQuery, next);
   const [migrating, setMigrating] = useState(false);
@@ -28,9 +30,9 @@ export function DataRootSection() {
 
   useEffect(() => {
     if (!statusError) return;
-    setMessage(`读取数据目录状态失败：${statusError}`);
+    setMessage(t("settings.dataRoot.loadFailed", { error: String(statusError) }));
     setMessageTone("error");
-  }, [statusError]);
+  }, [statusError, t]);
 
   useTauriEvent<DataRootMigrationEvent>(
     EVT.dataRootMigration,
@@ -47,10 +49,10 @@ export function DataRootSection() {
     try {
       const next = await cmd<DataRootStatus>(CMD.migrateDataRoot, { target });
       setStatus(next);
-      setMessage(next.restartRequired ? "迁移完成。新位置将在重启后生效。" : "数据目录已切换并生效。");
+      setMessage(next.restartRequired ? t("settings.dataRoot.migratedRestart") : t("settings.dataRoot.migratedDone"));
       setMessageTone("info");
     } catch (e) {
-      setMessage(`迁移失败：${String(e)}`);
+      setMessage(t("settings.dataRoot.migrateFailed", { error: String(e) }));
       setMessageTone("error");
       void refresh();
     } finally {
@@ -60,7 +62,7 @@ export function DataRootSection() {
   };
 
   const pickAndMigrate = async () => {
-    const picked = await open({ directory: true, multiple: false, title: "选择新的数据目录" });
+    const picked = await open({ directory: true, multiple: false, title: t("settings.dataRoot.pickTitle") });
     if (typeof picked !== "string" || !picked) return;
     await migrateTo(picked);
   };
@@ -71,16 +73,16 @@ export function DataRootSection() {
       : null;
 
   return (
-    <Group title="数据目录">
+    <Group title={t("settings.dataRoot.title")}>
       <Row
-        label="存储位置"
-        hint="设置、插件和模型保存在这个文件夹。选择任意目录或磁盘根目录时会自动在其下新建 SayItData 专属文件夹。"
+        label={t("settings.dataRoot.storageLocation")}
+        hint={t("settings.dataRoot.storageLocationHint")}
         message={
           <>
-            <span className="block break-all font-mono">{status ? status.configuredRoot : "读取中…"}</span>
+            <span className="block break-all font-mono">{status ? status.configuredRoot : t("settings.dataRoot.loading")}</span>
             {status?.restartRequired && (
               <span className="mt-1.5 block leading-relaxed text-[var(--color-warn)]">
-                上一次更改尚未生效，重启后才会切换到该目录；在此之前无法再次更改位置。
+                {t("settings.dataRoot.restartRequiredNotice")}
               </span>
             )}
           </>
@@ -90,16 +92,16 @@ export function DataRootSection() {
             已经被搬空，再迁一次会把指针指向一个空目录，重启后数据"消失"。
             后端 migrate_blocking 也有同样的校验，这里只是提前把入口关掉。 */}
         <Button size="sm" disabled={migrating || !status || status.restartRequired} onClick={() => void pickAndMigrate()}>
-          {migrating ? "迁移中…" : "更改位置"}
+          {migrating ? t("settings.dataRoot.migrating") : t("settings.dataRoot.changeLocation")}
         </Button>
         {status?.isCustom && (
           <Button size="sm" disabled={migrating || status.restartRequired} onClick={() => void migrateTo(status.defaultRoot)}>
-            恢复默认位置
+            {t("settings.dataRoot.restoreDefault")}
           </Button>
         )}
         {status?.restartRequired && (
           <Button variant="primary" size="sm" disabled={migrating} onClick={() => void cmd(CMD.restartApp)}>
-            立即重启
+            {t("settings.dataRoot.restartNow")}
           </Button>
         )}
       </Row>
@@ -114,7 +116,7 @@ export function DataRootSection() {
                 />
               </div>
               <span className="shrink-0 text-xs tabular-nums text-[var(--color-fg-subtle)]">
-                {progress ? `${progress.copiedFiles}/${progress.totalFiles} 个文件` : "准备中…"}
+                {progress ? t("settings.dataRoot.filesProgress", { copied: progress.copiedFiles, total: progress.totalFiles }) : t("settings.dataRoot.preparing")}
               </span>
             </div>
           )}
@@ -131,11 +133,12 @@ export function DataRootSection() {
 
 /** 读取并保存开机自启与静默启动；设置页与简单模式共用。 */
 export function useStartupSettings() {
+  const t = useT();
   const { data, error, refresh } = useCachedQuery(startupSettingsQuery);
   const startup = data ?? {};
   const setStartup = (next: StartupStatus) => setQueryData(startupSettingsQuery, next);
   const [saveMsg, setStartupMsg] = useState("");
-  const startupMsg = saveMsg || (error && `读取启动设置失败：${error}`);
+  const startupMsg = saveMsg || (error && t("settings.startup.loadFailed", { error: String(error) }));
 
   const saveStartup = async (next: StartupStatus) => {
     const previous = startup;
@@ -149,7 +152,7 @@ export function useStartupSettings() {
       setStartup(status);
     } catch (e) {
       setStartup(previous);
-      setStartupMsg(`保存启动设置失败：${String(e)}`);
+      setStartupMsg(t("settings.startup.saveFailed", { error: String(e) }));
       void refresh();
     }
   };
@@ -158,28 +161,29 @@ export function useStartupSettings() {
 }
 
 export function SettingsStartupPanel() {
+  const t = useT();
   const { startup, startupMsg, saveStartup } = useStartupSettings();
   return (
     <InspectorBody>
-      <Group title="启动设置">
-        <Row label="开机自启" hint="登录系统后自动运行本程序。">
+      <Group title={t("settings.startup.groupTitle")}>
+        <Row label={t("settings.startup.autostart")} hint={t("settings.startup.autostartHint")}>
           <Switch
             checked={!!startup.autostart}
-            label="开机自启"
+            label={t("settings.startup.autostart")}
             onChange={(v) =>
               saveStartup({ autostart: v, silentStart: startup.silentStart })
             }
           />
         </Row>
         <Row
-          label="静默启动"
-          hint="仅开机自启时生效：启动后不弹出窗口，直接驻留托盘。"
+          label={t("settings.startup.silentStart")}
+          hint={t("settings.startup.silentStartHint")}
           disabled={!startup.autostart}
         >
           <Switch
             checked={!!startup.silentStart}
             disabled={!startup.autostart}
-            label="静默启动"
+            label={t("settings.startup.silentStart")}
             onChange={(v) =>
               saveStartup({ autostart: startup.autostart, silentStart: v })
             }

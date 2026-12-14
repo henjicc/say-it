@@ -36,7 +36,7 @@ const PINYIN_INITIAL_BOUNDARIES: ReadonlyArray<readonly [string, string]> = [
 
 /** 归一化来源显示名用于排序：剥离「专用翻译模型 · 」这类用途前缀，确保按真实服务商名称排序。 */
 function normalizeLabelForSort(label: string): string {
-  return label.replace(/^专用翻译模型\s*·\s*/u, "").trim();
+  return label.replace(/^(?:专用翻译模型|Dedicated Translation)\s*·\s*/iu, "").trim();
 }
 
 /** 提取中英文统一的 A–Z 首字母，用于中英文服务商按同一套字母表混排。 */

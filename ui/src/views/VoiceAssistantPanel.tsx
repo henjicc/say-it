@@ -39,6 +39,7 @@ import { useCachedQuery } from "@/hooks/useCachedQuery";
 import { reportShortcutConflict } from "@/features/hotkeys/conflictFeedback";
 import { useProviderStore } from "@/store/useProviderStore";
 import type { AssistantActionKey } from "@/store/useUiStore";
+import { t, tFor, useT, type MessageKey } from "@/i18n";
 
 export interface AssistantPromptTemplate { id: string; name: string; prompt: string }
 export interface DeletedAssistantPromptTemplate { recoveryId: string; template: AssistantPromptTemplate; deletedAt: number }
@@ -50,15 +51,23 @@ export interface AssistantFeaturePreferences {
   templateTrash: DeletedAssistantPromptTemplate[];
 }
 export type AssistantReasoningEffort = "zero" | "low" | "medium" | "high" | "xhigh" | "max";
-const REASONING_EFFORT_OPTIONS: Array<{ value: AssistantReasoningEffort; label: string }> = [
-  { value: "zero", label: "关" },
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
-  { value: "xhigh", label: "超高" },
-  { value: "max", label: "最大" },
+const REASONING_EFFORT_VALUES: readonly AssistantReasoningEffort[] = [
+  "zero",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
 ];
-const REASONING_EFFORT_SET = new Set<string>(REASONING_EFFORT_OPTIONS.map((item) => item.value));
+const REASONING_EFFORT_KEYS: Record<AssistantReasoningEffort, MessageKey> = {
+  zero: "assistant.reasoning.zero",
+  low: "assistant.reasoning.low",
+  medium: "assistant.reasoning.medium",
+  high: "assistant.reasoning.high",
+  xhigh: "assistant.reasoning.xhigh",
+  max: "assistant.reasoning.max",
+};
+const REASONING_EFFORT_SET = new Set<string>(REASONING_EFFORT_VALUES);
 export interface AssistantPrefs {
   templateCatalogVersion: number;
   sourceLanguage: string;
@@ -171,7 +180,96 @@ function parseModel(value: string) {
   return { llmProviderId: "default", llmModel: "" };
 }
 
-export const ACTION_LABELS: Record<AssistantActionKey, string> = { translateSpeech: "翻译输入", editSelection: "选区编辑", ask: "智能助手" };
+const BUILT_IN_TEMPLATE_KEYS: Record<string, { name: MessageKey; prompt: MessageKey }> = {
+  "translate-accurate": {
+    name: "assistant.template.translateAccurate.name",
+    prompt: "assistant.template.translateAccurate.prompt",
+  },
+  "translate-natural": {
+    name: "assistant.template.translateNatural.name",
+    prompt: "assistant.template.translateNatural.prompt",
+  },
+  "translate-business": {
+    name: "assistant.template.translateBusiness.name",
+    prompt: "assistant.template.translateBusiness.prompt",
+  },
+  "edit-smart": {
+    name: "assistant.template.editSmart.name",
+    prompt: "assistant.template.editSmart.prompt",
+  },
+  "edit-concise": {
+    name: "assistant.template.editConcise.name",
+    prompt: "assistant.template.editConcise.prompt",
+  },
+  "edit-email": {
+    name: "assistant.template.editEmail.name",
+    prompt: "assistant.template.editEmail.prompt",
+  },
+  "edit-structured": {
+    name: "assistant.template.editStructured.name",
+    prompt: "assistant.template.editStructured.prompt",
+  },
+  "ask-direct": {
+    name: "assistant.template.askDirect.name",
+    prompt: "assistant.template.askDirect.prompt",
+  },
+  "ask-concise": {
+    name: "assistant.template.askConcise.name",
+    prompt: "assistant.template.askConcise.prompt",
+  },
+  "ask-deep": {
+    name: "assistant.template.askDeep.name",
+    prompt: "assistant.template.askDeep.prompt",
+  },
+};
+
+function isUntouchedBuiltInField(id: string, value: string, field: "name" | "prompt"): boolean {
+  const keys = BUILT_IN_TEMPLATE_KEYS[id];
+  if (!keys) return false;
+  const key = keys[field];
+  return value === tFor("zh", key) || value === tFor("en", key);
+}
+
+function displayTemplateField(
+  template: AssistantPromptTemplate | undefined,
+  field: "name" | "prompt",
+  translate: ReturnType<typeof useT>,
+): string {
+  if (!template) return "";
+  const keys = BUILT_IN_TEMPLATE_KEYS[template.id];
+  if (keys && isUntouchedBuiltInField(template.id, template[field], field)) {
+    return translate(keys[field]);
+  }
+  return template[field];
+}
+
+function resolvePersistedTemplateField(
+  persisted: AssistantPromptTemplate | undefined,
+  id: string,
+  field: "name" | "prompt",
+  nextValue: string,
+): string {
+  if (
+    persisted
+    && isUntouchedBuiltInField(id, nextValue, field)
+    && isUntouchedBuiltInField(id, persisted[field], field)
+  ) {
+    return persisted[field];
+  }
+  return nextValue;
+}
+
+const ACTION_LABEL_KEYS: Record<AssistantActionKey, MessageKey> = {
+  translateSpeech: "assistant.action.translateSpeech",
+  editSelection: "assistant.action.editSelection",
+  ask: "assistant.action.ask",
+};
+
+export const ACTION_LABELS: Record<AssistantActionKey, string> = {
+  get translateSpeech() { return t(ACTION_LABEL_KEYS.translateSpeech); },
+  get editSelection() { return t(ACTION_LABEL_KEYS.editSelection); },
+  get ask() { return t(ACTION_LABEL_KEYS.ask); },
+};
 
 /** 智能助手能力图标条与核心行为开关（专业模式与简易模式共用）。 */
 function AskExperienceRows({ prefs, save, compact = false }: {
@@ -179,6 +277,7 @@ function AskExperienceRows({ prefs, save, compact = false }: {
   save: (next: AssistantPrefs) => Promise<void>;
   compact?: boolean;
 }) {
+  const t = useT();
   const [caps, setCaps] = useState<AssistantCapabilities | null>(null);
   const [visionToggleNotice, setVisionToggleNotice] = useState<OnlineScreenNoticeRequest | null>(null);
   const allProfiles = useProviderStore((state) => state.profiles);
@@ -198,50 +297,51 @@ function AskExperienceRows({ prefs, save, compact = false }: {
     return () => { alive = false; };
   }, [providerId, model]);
 
-  const reasoningLabel =
-    REASONING_EFFORT_OPTIONS.find((item) => item.value === prefs.reasoningEffort)?.label ?? "低";
+  const reasoningLabel = t(REASONING_EFFORT_KEYS[prefs.reasoningEffort] ?? "assistant.reasoning.low");
   const items = [
     {
       key: "reasoning",
       icon: Brain,
       active: Boolean(caps?.reasoning && prefs.reasoningEffort !== "zero"),
       label: caps?.reasoning
-        ? `深度思考：${reasoningLabel}`
-        : "深度思考：当前模型未开放思考模式",
+        ? t("assistant.caps.reasoningEnabled", { level: reasoningLabel })
+        : t("assistant.caps.reasoningUnavailable"),
     },
     {
       key: "web",
       icon: Globe,
       active: Boolean(caps?.webSearch && prefs.webSearchEnabled),
       label: caps?.webSearch
-        ? (prefs.webSearchEnabled ? "联网与读网页：已自动启用" : "联网与读网页：已手动关闭")
-        : "联网与读网页：当前模型未开放内置联网",
+        ? (prefs.webSearchEnabled ? t("assistant.caps.webEnabled") : t("assistant.caps.webDisabled"))
+        : t("assistant.caps.webUnavailable"),
     },
     {
       key: "vision",
       icon: Monitor,
       active: Boolean(caps?.vision && prefs.screenVisionEnabled),
       label: caps?.vision
-        ? (prefs.screenVisionEnabled ? "视觉看屏：已自动启用" : "视觉看屏：已手动关闭")
-        : `视觉看屏：当前模型无视觉，自动回退为${caps?.visionFallback || "本地文字上下文"}`,
+        ? (prefs.screenVisionEnabled ? t("assistant.caps.visionEnabled") : t("assistant.caps.visionDisabled"))
+        : t("assistant.caps.visionUnavailable", {
+            fallback: caps?.visionFallback || t("assistant.caps.visionFallbackDefault"),
+          }),
     },
     {
       key: "tts",
       icon: Volume2,
       active: Boolean(caps?.tts),
-      label: caps?.tts ? "语音播报：已自动启用（回答卡片可一键朗读）" : "语音播报：推荐切换到 DeepSeek 自动开启",
+      label: caps?.tts ? t("assistant.caps.ttsEnabled") : t("assistant.caps.ttsUnavailable"),
     },
   ];
 
   return (
     <>
       <Row
-        label="自动启用能力"
+        label={t("assistant.caps.rowLabel")}
         hint={caps?.isDeepseek
-          ? `当前使用 DeepSeek（${caps.modelName || "默认模型"}），已按能力自动接入配套服务`
-          : "按所选大模型自动启用配套能力；推荐 DeepSeek 获得完整体验"}
+          ? t("assistant.caps.hintDeepseek", { model: caps.modelName || t("assistant.caps.defaultModel") })
+          : t("assistant.caps.hintDefault")}
       >
-        <div className="flex items-center gap-1.5" aria-label="自动启用能力图标">
+        <div className="flex items-center gap-1.5" aria-label={t("assistant.caps.iconsAria")}>
           {items.map((item) => {
             const Icon = item.icon;
             return (
@@ -263,35 +363,35 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           })}
         </div>
       </Row>
-      <Row label="深度思考" hint={compact ? undefined : "与 SDK 思考档位一致，各模型会自动映射到最接近的支持档位；关则最快直接回复。"}>
+      <Row label={t("assistant.ask.reasoningLabel")} hint={compact ? undefined : t("assistant.ask.reasoningHint")}>
         <Select
           className={ROW_CONTROL_W}
-          aria-label="深度思考"
+          aria-label={t("assistant.ask.reasoningLabel")}
           value={prefs.reasoningEffort}
           onChange={(event) => void save({ ...prefs, reasoningEffort: event.target.value as AssistantReasoningEffort })}
         >
-          {REASONING_EFFORT_OPTIONS.map((item) => (
-            <option key={item.value} value={item.value}>{item.label}</option>
+          {REASONING_EFFORT_VALUES.map((value) => (
+            <option key={value} value={value}>{t(REASONING_EFFORT_KEYS[value])}</option>
           ))}
         </Select>
       </Row>
-      <Row label="自动折叠为桌面挂起气泡" hint={compact ? undefined : "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。"}>
+      <Row label={t("assistant.ask.autoFoldLabel")} hint={compact ? undefined : t("assistant.ask.autoFoldHint")}>
         <Switch
-          label="自动折叠为桌面挂起气泡"
+          label={t("assistant.ask.autoFoldLabel")}
           checked={prefs.autoFoldBubble}
           onChange={(checked) => void save({ ...prefs, autoFoldBubble: checked })}
         />
       </Row>
-      <Row label="默认联网与读网页" hint={compact ? undefined : "提问时自动联网检索并读取附带链接正文；翻译与选区编辑不受影响。"}>
+      <Row label={t("assistant.ask.webSearchLabel")} hint={compact ? undefined : t("assistant.ask.webSearchHint")}>
         <Switch
-          label="默认联网与读网页"
+          label={t("assistant.ask.webSearchLabel")}
           checked={prefs.webSearchEnabled}
           onChange={(checked) => void save({ ...prefs, webSearchEnabled: checked })}
         />
       </Row>
-      <Row label="提问时允许看屏截图" hint={compact ? undefined : "捕获前台窗口画面辅助理解；自动避开密码框与隐私黑名单应用。"}>
+      <Row label={t("assistant.ask.screenVisionLabel")} hint={compact ? undefined : t("assistant.ask.screenVisionHint")}>
         <Switch
-          label="提问时允许看屏截图"
+          label={t("assistant.ask.screenVisionLabel")}
           checked={prefs.screenVisionEnabled}
           onChange={(checked) => {
             if (!checked || prefs.screenVisionOnlineNoticeDismissed) {
@@ -319,20 +419,20 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           });
         }}
       />
-      <Row label="回答完成后自动语音播报" hint={compact ? undefined : "所选模型配套支持语音合成时，回答生成完毕自动朗读。"}>
+      <Row label={t("assistant.ask.autoSpeakLabel")} hint={compact ? undefined : t("assistant.ask.autoSpeakHint")}>
         <Switch
-          label="回答完成后自动语音播报"
+          label={t("assistant.ask.autoSpeakLabel")}
           checked={prefs.autoSpeakAnswer}
           onChange={(checked) => void save({ ...prefs, autoSpeakAnswer: checked })}
         />
       </Row>
-      <Row label="历史记录" hint={compact ? undefined : "在智能助手弹窗中查看或继续之前的对话记录。"}>
+      <Row label={t("assistant.ask.historyLabel")} hint={compact ? undefined : t("assistant.ask.historyHint")}>
         <Button
           size="sm"
           variant="text"
-          onClick={() => void cmd(CMD.openAssistantHistory).catch((error) => notify(`打开历史记录失败：${String(error)}`, "err"))}
+          onClick={() => void cmd(CMD.openAssistantHistory).catch((error) => notify(t("assistant.ask.openHistoryFailed", { error: String(error) }), "err"))}
         >
-          查看
+          {t("assistant.ask.viewHistory")}
         </Button>
       </Row>
     </>
@@ -346,6 +446,7 @@ export function AssistantModelRow({ action, label, prefs, save }: {
   prefs: AssistantPrefs;
   save: (next: AssistantPrefs) => Promise<void>;
 }) {
+  const t = useT();
   const allProfiles = useProviderStore((state) => state.profiles);
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const dictPrefs = useDictPrefs((state) => state.prefs);
@@ -363,11 +464,11 @@ export function AssistantModelRow({ action, label, prefs, save }: {
   });
   const rawIssue = useUsageIssue(feature.llmProviderId === "default" ? undefined : feature.llmProviderId, true, "llm");
   const llmIssue = executionMode === "local" && action === "ask"
-    ? <span role="status" className="text-[var(--color-fg-subtle)]">纯本地模式下暂停使用（智能助手需要在线大模型）。</span>
+    ? <span role="status" className="text-[var(--color-fg-subtle)]">{t("assistant.model.localModePaused")}</span>
     : rawIssue;
   const controlId = `assistant-${action}-model`;
   const fallbackLabel = unavailableLlmLabel(feature.llmProviderId, feature.llmModel, allProfiles);
-  const hint = action === "ask" ? "推荐 DeepSeek（自动开启联网、视觉看屏与语音播报）" : undefined;
+  const hint = action === "ask" ? t("assistant.model.askHint") : undefined;
   const [pendingSwitch, setPendingSwitch] = useState<{
     parsed: { llmProviderId: string; llmModel: string };
     target: "vision" | "text";
@@ -406,7 +507,7 @@ export function AssistantModelRow({ action, label, prefs, save }: {
     <>
       <Row label={label} hint={hint} controlId={controlId} message={llmIssue}>
         <div className={ROW_CONTROL_W}>
-          <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} fallbackLabel={fallbackLabel} panelLabel="选择智能模型" disabled={executionMode === "local" && action === "ask"} onChange={handleModelChange} />
+          <ModelPicker id={controlId} value={selectedLlm} options={llmOptions} fallbackLabel={fallbackLabel} panelLabel={t("assistant.model.pickerLabel")} disabled={executionMode === "local" && action === "ask"} onChange={handleModelChange} />
         </div>
       </Row>
       <OnlineScreenNoticeModal
@@ -465,22 +566,24 @@ function useAssistantPrefs() {
 
 /** 「用途」页的助手模型行；保存失败写在分组下方。 */
 export function useUsageAssistantPrefs() {
+  const t = useT();
   const assistant = useAssistantPrefs();
   const [message, setMessage] = useState("");
   const save = async (next: AssistantPrefs) => {
     setMessage("");
     try { await assistant.save(next); }
-    catch (error) { setMessage(`保存失败：${String(error)}`); }
+    catch (error) { setMessage(t("assistant.saveFailed", { error: String(error) })); }
   };
   return { prefs: assistant.prefs, save, message };
 }
 
 /** 这个助手动作的快捷键与触发方式，就地修改；冲突由全局弹窗提示，其他保存错误写在快捷键行下方。 */
 function AssistantShortcutRow({ action, hint }: { action: AssistantActionKey; hint: string }) {
+  const t = useT();
   const bindings = useCachedQuery(shortcutBindingsQuery);
   const item = bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
   const [saveError, setError] = useState("");
-  const error = saveError || (bindings.error && !bindings.data ? `读取快捷键失败：${bindings.error}` : "");
+  const error = saveError || (bindings.error && !bindings.data ? t("assistant.shortcut.loadFailed", { error: String(bindings.error) }) : "");
   const [busy, setBusy] = useState(false);
 
   // 改动成功后 update/clearShortcutBinding 已把新列表写进共用缓存。
@@ -499,27 +602,27 @@ function AssistantShortcutRow({ action, hint }: { action: AssistantActionKey; hi
   };
 
   const message = (item?.registrationError || error) && (
-    <span role="alert" className="text-[var(--color-err)]">{item?.registrationError ? `当前未生效：${item.registrationError}` : error}</span>
+    <span role="alert" className="text-[var(--color-err)]">{item?.registrationError ? t("assistant.shortcut.inactive", { error: item.registrationError }) : error}</span>
   );
   return (
     <>
-      <Row label="快捷键" hint={hint} message={message}>
+      <Row label={t("assistant.shortcut.label")} hint={hint} message={message}>
         <div className={ROW_CONTROL_W}>
           <ShortcutRecorder
             value={item ?? { keyCode: "", ctrl: false, alt: false, shift: false, meta: false, capsLock: false }}
             disabled={!item || busy}
-            ariaLabel="快捷键"
+            ariaLabel={t("assistant.shortcut.label")}
             onChange={(shortcut) => run((current) => updateShortcutBinding(current, shortcut, current.triggerMode))}
             onClear={() => run(clearShortcutBinding)}
           />
         </div>
       </Row>
       {item?.keyCode && (
-        <Row label="触发方式" hint="按一下：按一次开始，再按一次结束；按住：按住说话，松开结束。">
+        <Row label={t("assistant.shortcut.triggerMode")} hint={t("assistant.shortcut.triggerModeHint")}>
           <Tabs
             variant="view"
-            ariaLabel="触发方式"
-            tabs={[{ key: "toggle", label: "按一下" }, { key: "pressHold", label: "按住" }]}
+            ariaLabel={t("assistant.shortcut.triggerMode")}
+            tabs={[{ key: "toggle", label: t("assistant.shortcut.toggle") }, { key: "pressHold", label: t("assistant.shortcut.pressHold") }]}
             active={item.triggerMode}
             onChange={(triggerMode) => void run((current) => updateShortcutBinding(current, current, triggerMode as ShortcutTriggerMode))}
           />
@@ -531,18 +634,45 @@ function AssistantShortcutRow({ action, hint }: { action: AssistantActionKey; hi
 
 /** demo 放在主分组顶部，示意这个功能怎么用。 */
 export function AssistantFeaturePanel({ action, demo }: { action: AssistantActionKey; demo: React.ReactNode }) {
+  const t = useT();
   const { confirm, dialog } = useConfirm();
   const assistant = useAssistantPrefs();
   // 模板名称与提示词边输入边改这份草稿，失焦才保存。
   const [draft, setPrefs] = useState<AssistantPrefs>();
   const prefs = draft ?? assistant.prefs;
-  const [previewSelection, setPreviewSelection] = useState("明天下午把新版方案发给客户，内容要写清楚，但是不要承诺具体上线日期。");
-  const [previewInstruction, setPreviewInstruction] = useState(action === "ask" ? "这段话有哪些潜在风险？" : action === "translateSpeech" ? "Please send the updated proposal tomorrow afternoon." : "改成一封简洁、专业的邮件");
+  const sampleInstructionKey: MessageKey = action === "ask"
+    ? "assistant.preview.sampleInstruction.ask"
+    : action === "translateSpeech"
+      ? "assistant.preview.sampleInstruction.translateSpeech"
+      : "assistant.preview.sampleInstruction.editSelection";
+  const [previewSelection, setPreviewSelection] = useState(() => t("assistant.preview.sampleSelection"));
+  const [previewInstruction, setPreviewInstruction] = useState(() => t(sampleInstructionKey));
   const [previewResult, setPreviewResult] = useState("");
   const [previewing, setPreviewing] = useState(false);
+
+  useEffect(() => {
+    setPreviewSelection((current) => (
+      current === tFor("zh", "assistant.preview.sampleSelection")
+      || current === tFor("en", "assistant.preview.sampleSelection")
+        ? t("assistant.preview.sampleSelection")
+        : current
+    ));
+    setPreviewInstruction((current) => (
+      current === tFor("zh", sampleInstructionKey)
+      || current === tFor("en", sampleInstructionKey)
+        ? t(sampleInstructionKey)
+        : current
+    ));
+  }, [t, sampleInstructionKey]);
+
   const feature = prefs[action];
   const active = feature.templates.find((item) => item.id === feature.activeTemplateId) ?? feature.templates[0];
-  const description = action === "translateSpeech" ? "说出内容，翻译后自动输入到当前输入框。" : action === "editSelection" ? "选中文本后说出修改指令；不选中时修改上一次输入的文字。目标或选区变化时不会覆盖。" : "选中文字后提问，回答会显示在独立窗口。";
+  const persistedActive = assistant.prefs[action].templates.find((item) => item.id === active?.id);
+  const description = action === "translateSpeech"
+    ? t("assistant.feature.translateSpeechDesc")
+    : action === "editSelection"
+      ? t("assistant.feature.editSelectionDesc")
+      : t("assistant.feature.askDesc");
 
   // 保存失败时草稿留着，刚输入的内容不会消失。
   const save = async (next: AssistantPrefs) => {
@@ -551,22 +681,22 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
       setPrefs(undefined);
     } catch (error) {
       setPrefs(next);
-      notify(`保存失败：${String(error)}`, "err");
+      notify(t("assistant.saveFailed", { error: String(error) }), "err");
     }
   };
   const updateFeature = (nextFeature: AssistantFeaturePreferences) => save({ ...prefs, [action]: nextFeature });
   const addTemplate = () => {
-    if (feature.templates.length >= 20) return notify("每个功能最多支持 20 个模板");
-    const item = { id: crypto.randomUUID(), name: "新模板", prompt: "在这里填写这个功能的处理规则。保留事实，不添加未经提供的信息。" };
+    if (feature.templates.length >= 20) return notify(t("assistant.template.limitReached"));
+    const item = { id: crypto.randomUUID(), name: t("assistant.template.newName"), prompt: t("assistant.template.newPrompt") };
     void updateFeature({ ...feature, activeTemplateId: item.id, templates: [...feature.templates, item] });
   };
   const deleteTemplate = async () => {
     if (!active || feature.templates.length <= 1) return;
     if (
       !(await confirm({
-        title: "确认删除模板",
-        message: `确定删除“${active.name}”吗？删除后可在下方回收站找回。`,
-        confirmLabel: "删除",
+        title: t("assistant.template.deleteTitle"),
+        message: t("assistant.template.deleteMessage", { name: displayTemplateField(active, "name", t) }),
+        confirmLabel: t("assistant.template.deleteConfirm"),
       }))
     ) {
       return;
@@ -579,9 +709,9 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
     if (!active) return;
     if (
       !(await confirm({
-        title: "恢复内置内容",
-        message: `将把“${active.name}”恢复为内置内容，当前改动会被覆盖。`,
-        confirmLabel: "恢复",
+        title: t("assistant.template.resetTitle"),
+        message: t("assistant.template.resetMessage", { name: displayTemplateField(active, "name", t) }),
+        confirmLabel: t("assistant.template.resetConfirm"),
       }))
     ) {
       return;
@@ -589,13 +719,19 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
     try {
       const factory = await cmd<AssistantPrefs>(CMD.getDefaultAssistantPreferences);
       const original = factory[action].templates.find((item) => item.id === active.id);
-      if (!original) return notify("当前模板不是内置模板，无法恢复默认内容");
+      if (!original) return notify(t("assistant.template.notBuiltIn"));
       await updateFeature({ ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...original } : item) });
-    } catch (error) { notify(`恢复默认模板失败：${String(error)}`, "err"); }
+    } catch (error) { notify(t("assistant.template.resetFailed", { error: String(error) }), "err"); }
   };
   const restore = (entry: DeletedAssistantPromptTemplate) => {
     if (feature.templates.length >= 20) return;
-    const template = feature.templates.some((item) => item.id === entry.template.id) ? { ...entry.template, id: crypto.randomUUID(), name: `${entry.template.name}（已恢复）` } : entry.template;
+    const template = feature.templates.some((item) => item.id === entry.template.id)
+      ? {
+          ...entry.template,
+          id: crypto.randomUUID(),
+          name: t("assistant.template.restoredName", { name: displayTemplateField(entry.template, "name", t) }),
+        }
+      : entry.template;
     void updateFeature({ ...feature, activeTemplateId: template.id, templates: [...feature.templates, template], templateTrash: feature.templateTrash.filter((item) => item.recoveryId !== entry.recoveryId) });
   };
   const runPreview = async () => {
@@ -604,7 +740,7 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
       await assistant.save(prefs);
       setPrefs(undefined);
       setPreviewResult(await cmd<string>(CMD.previewAssistant, { action, selectedText: action === "translateSpeech" ? "" : previewSelection, spokenText: previewInstruction }));
-    } catch (error) { notify(`试运行失败：${String(error)}`, "err"); } finally { setPreviewing(false); }
+    } catch (error) { notify(t("assistant.preview.failed", { error: String(error) }), "err"); } finally { setPreviewing(false); }
   };
 
   const translationEngine = useTranslationStore((state) => state.prefs.engine);
@@ -613,9 +749,9 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
     (profile) => profile.id === feature.llmProviderId && profile.capabilities.includes("polish"),
   );
   const templateNotice = action === "translateSpeech" && translationEngine === "dedicated"
-    ? "专用翻译模型不使用模板；翻译模型换成大模型后，当前模板会继续生效。"
+    ? t("assistant.template.dedicatedTranslationNotice")
     : action === "editSelection" && localPolish
-      ? "本地整理模型不使用模板；换成大模型后，当前模板会继续生效。"
+      ? t("assistant.template.localPolishNotice")
       : "";
 
   return <InspectorBody>
@@ -623,36 +759,36 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
       {demo}
       <AssistantShortcutRow action={action} hint={description} />
       {action === "translateSpeech" && <>
-        <Row label="源语言"><Select className={ROW_CONTROL_W} aria-label="源语言" value={prefs.sourceLanguage} onChange={(event) => void save({ ...prefs, sourceLanguage: event.target.value })}>{sourceOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}</Select></Row>
-        <Row label="目标语言"><Select className={ROW_CONTROL_W} aria-label="目标语言" value={prefs.targetLanguage} onChange={(event) => void save({ ...prefs, targetLanguage: event.target.value })}>{targetOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}</Select></Row>
+        <Row label={t("assistant.translate.sourceLanguage")}><Select className={ROW_CONTROL_W} aria-label={t("assistant.translate.sourceLanguage")} value={prefs.sourceLanguage} onChange={(event) => void save({ ...prefs, sourceLanguage: event.target.value })}>{sourceOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}</Select></Row>
+        <Row label={t("assistant.translate.targetLanguage")}><Select className={ROW_CONTROL_W} aria-label={t("assistant.translate.targetLanguage")} value={prefs.targetLanguage} onChange={(event) => void save({ ...prefs, targetLanguage: event.target.value })}>{targetOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}</Select></Row>
       </>}
       {action === "translateSpeech"
         ? <TranslationModelRow />
-        : <AssistantModelRow action={action} label="智能模型" prefs={prefs} save={save} />}
+        : <AssistantModelRow action={action} label={t("assistant.model.label")} prefs={prefs} save={save} />}
       {action === "ask" && <AskExperienceRows prefs={prefs} save={save} />}
     </Group>
 
-    <Group title="任务模板" right={<><span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{feature.templates.length} / 20</span><Button size="sm" variant="text" onClick={addTemplate}><Plus className="h-3.5 w-3.5" />新建</Button><Button size="sm" variant="text" disabled={!builtIns[action].some((item) => item.id === active?.id)} onClick={() => void resetTemplate()}><RotateCcw className="h-3.5 w-3.5" />恢复默认</Button></>}>
-      <Row label="当前模板" message={templateNotice}>
-        <Select className={ROW_CONTROL_W} aria-label="当前模板" value={feature.activeTemplateId} onChange={(event) => void updateFeature({ ...feature, activeTemplateId: event.target.value })}>{feature.templates.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select>
-        <Button size="sm" variant="dangerText" aria-label="删除当前模板" disabled={feature.templates.length <= 1} onClick={() => void deleteTemplate()}><Trash2 className="h-3.5 w-3.5" />删除</Button>
+    <Group title={t("assistant.template.groupTitle")} right={<><span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{feature.templates.length} / 20</span><Button size="sm" variant="text" onClick={addTemplate}><Plus className="h-3.5 w-3.5" />{t("assistant.template.create")}</Button><Button size="sm" variant="text" disabled={!builtIns[action].some((item) => item.id === active?.id)} onClick={() => void resetTemplate()}><RotateCcw className="h-3.5 w-3.5" />{t("assistant.template.restoreDefault")}</Button></>}>
+      <Row label={t("assistant.template.current")} message={templateNotice}>
+        <Select className={ROW_CONTROL_W} aria-label={t("assistant.template.current")} value={feature.activeTemplateId} onChange={(event) => void updateFeature({ ...feature, activeTemplateId: event.target.value })}>{feature.templates.map((item) => <option key={item.id} value={item.id}>{displayTemplateField(item, "name", t)}</option>)}</Select>
+        <Button size="sm" variant="dangerText" aria-label={t("assistant.template.deleteAria")} disabled={feature.templates.length <= 1} onClick={() => void deleteTemplate()}><Trash2 className="h-3.5 w-3.5" />{t("assistant.template.deleteConfirm")}</Button>
       </Row>
-      <Row label="模板名称"><Input className={`${ROW_CONTROL_W} ui-inline-field text-right text-ellipsis`} aria-label="模板名称" value={active?.name ?? ""} maxLength={80} onChange={(event) => setPrefs({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: event.target.value } : item) } })} onBlur={(event) => void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: event.currentTarget.value } : item) } })} /></Row>
-      <TextBlock label="任务提示词" hint="写下你希望如何处理文字，例如语气、语言和篇幅。"><Textarea rows={8} value={active?.prompt ?? ""} maxLength={12000} onChange={(event) => setPrefs({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: event.target.value } : item) } })} onBlur={(event) => void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: event.currentTarget.value } : item) } })} /></TextBlock>
+      <Row label={t("assistant.template.nameLabel")}><Input className={`${ROW_CONTROL_W} ui-inline-field text-right text-ellipsis`} aria-label={t("assistant.template.nameLabel")} value={displayTemplateField(active, "name", t)} maxLength={80} onChange={(event) => setPrefs({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: event.target.value } : item) } })} onBlur={(event) => { if (!draft || !active) return; const nextName = resolvePersistedTemplateField(persistedActive, active.id, "name", event.currentTarget.value); void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: nextName } : item) } }); }} /></Row>
+      <TextBlock label={t("assistant.template.promptLabel")} hint={t("assistant.template.promptHint")}><Textarea rows={8} value={displayTemplateField(active, "prompt", t)} maxLength={12000} onChange={(event) => setPrefs({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: event.target.value } : item) } })} onBlur={(event) => { if (!draft || !active) return; const nextPrompt = resolvePersistedTemplateField(persistedActive, active.id, "prompt", event.currentTarget.value); void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: nextPrompt } : item) } }); }} /></TextBlock>
     </Group>
 
-    {feature.templateTrash.length > 0 && <Group title="模板回收站">
-      {feature.templateTrash.map((entry) => <Row key={entry.recoveryId} label={entry.template.name}><Button size="sm" variant="text" onClick={() => restore(entry)}><ArchiveRestore className="h-3.5 w-3.5" />恢复</Button></Row>)}
+    {feature.templateTrash.length > 0 && <Group title={t("assistant.template.trashTitle")}>
+      {feature.templateTrash.map((entry) => <Row key={entry.recoveryId} label={displayTemplateField(entry.template, "name", t)}><Button size="sm" variant="text" onClick={() => restore(entry)}><ArchiveRestore className="h-3.5 w-3.5" />{t("assistant.template.resetConfirm")}</Button></Row>)}
     </Group>}
 
-    <Group title="试运行" description="只在这里显示结果，不会输入到其他软件，也不保存到历史。">
-      {action !== "translateSpeech" && <TextBlock label={action === "ask" ? "模拟选区（可留空）" : "模拟选中文本"}><Textarea rows={4} value={previewSelection} onChange={(event) => setPreviewSelection(event.target.value)} /></TextBlock>}
-      <TextBlock label={action === "translateSpeech" ? "模拟口述内容" : action === "ask" ? "模拟问题" : "模拟语音指令"}><Textarea rows={3} value={previewInstruction} onChange={(event) => setPreviewInstruction(event.target.value)} /></TextBlock>
+    <Group title={t("assistant.preview.groupTitle")} description={t("assistant.preview.groupDesc")}>
+      {action !== "translateSpeech" && <TextBlock label={action === "ask" ? t("assistant.preview.selectionAsk") : t("assistant.preview.selectionEdit")}><Textarea rows={4} value={previewSelection} onChange={(event) => setPreviewSelection(event.target.value)} /></TextBlock>}
+      <TextBlock label={action === "translateSpeech" ? t("assistant.preview.instructionTranslate") : action === "ask" ? t("assistant.preview.instructionAsk") : t("assistant.preview.instructionEdit")}><Textarea rows={3} value={previewInstruction} onChange={(event) => setPreviewInstruction(event.target.value)} /></TextBlock>
       <div className="flex min-h-[var(--row-h)] items-center justify-between gap-4">
-        <span className="text-xs text-[var(--color-fg-subtle)]">试运行可能产生服务费用。</span>
-        <Button size="sm" variant="primary" disabled={previewing || !previewInstruction.trim()} onClick={() => void runPreview()}>{previewing ? "正在调用模型…" : "运行测试"}</Button>
+        <span className="text-xs text-[var(--color-fg-subtle)]">{t("assistant.preview.costHint")}</span>
+        <Button size="sm" variant="primary" disabled={previewing || !previewInstruction.trim()} onClick={() => void runPreview()}>{previewing ? t("assistant.preview.running") : t("assistant.preview.run")}</Button>
       </div>
-      {previewResult && <TextBlock label="模型结果"><Textarea rows={7} readOnly value={previewResult} /></TextBlock>}
+      {previewResult && <TextBlock label={t("assistant.preview.resultLabel")}><Textarea rows={7} readOnly value={previewResult} /></TextBlock>}
     </Group>
     {dialog}
   </InspectorBody>;
@@ -668,6 +804,7 @@ function TextBlock({ label, hint, children }: { label: string; hint?: string; ch
 
 /** 简易模式「更多功能」左侧的智能助手精简配置区：快捷键、语言/模型与模板弹窗管理。 */
 export function SimpleAssistantControls({ action }: { action: AssistantActionKey }) {
+  const t = useT();
   const { confirm, dialog } = useConfirm();
   const assistant = useAssistantPrefs();
   const [draft, setPrefs] = useState<AssistantPrefs>();
@@ -675,11 +812,12 @@ export function SimpleAssistantControls({ action }: { action: AssistantActionKey
   const prefs = draft ?? assistant.prefs;
   const feature = prefs[action];
   const active = feature.templates.find((item) => item.id === feature.activeTemplateId) ?? feature.templates[0];
+  const persistedActive = assistant.prefs[action].templates.find((item) => item.id === active?.id);
   const description = action === "translateSpeech"
-    ? "说出内容，翻译后自动输入到当前输入框。"
+    ? t("assistant.feature.translateSpeechDesc")
     : action === "editSelection"
-      ? "选中文本后说出修改指令；不选中时修改上一次输入的文字。"
-      : "选中文字或直接语音提问，回答会显示在独立窗口。";
+      ? t("assistant.simple.editSelectionDesc")
+      : t("assistant.simple.askDesc");
 
   const save = async (next: AssistantPrefs) => {
     try {
@@ -687,22 +825,22 @@ export function SimpleAssistantControls({ action }: { action: AssistantActionKey
       setPrefs(undefined);
     } catch (error) {
       setPrefs(next);
-      notify(`保存失败：${String(error)}`, "err");
+      notify(t("assistant.saveFailed", { error: String(error) }), "err");
     }
   };
   const updateFeature = (nextFeature: AssistantFeaturePreferences) => save({ ...prefs, [action]: nextFeature });
 
   const addTemplate = () => {
-    if (feature.templates.length >= 20) return notify("每个功能最多支持 20 个模板");
-    const item = { id: crypto.randomUUID(), name: "新模板", prompt: "在这里填写这个功能的处理规则。保留事实，不添加未经提供的信息。" };
+    if (feature.templates.length >= 20) return notify(t("assistant.template.limitReached"));
+    const item = { id: crypto.randomUUID(), name: t("assistant.template.newName"), prompt: t("assistant.template.newPrompt") };
     void updateFeature({ ...feature, activeTemplateId: item.id, templates: [...feature.templates, item] });
   };
   const deleteTemplate = async () => {
     if (!active || feature.templates.length <= 1) return;
     if (!(await confirm({
-      title: "确认删除模板",
-      message: `确定删除“${active.name}”吗？删除后可在下方回收站找回。`,
-      confirmLabel: "删除",
+      title: t("assistant.template.deleteTitle"),
+      message: t("assistant.template.deleteMessage", { name: displayTemplateField(active, "name", t) }),
+      confirmLabel: t("assistant.template.deleteConfirm"),
       danger: true,
     }))) return;
     const templates = feature.templates.filter((item) => item.id !== active.id);
@@ -712,20 +850,26 @@ export function SimpleAssistantControls({ action }: { action: AssistantActionKey
   const resetTemplate = async () => {
     if (!active) return;
     if (!(await confirm({
-      title: "恢复内置内容",
-      message: `将把“${active.name}”恢复为内置内容，当前改动会被覆盖。`,
-      confirmLabel: "恢复",
+      title: t("assistant.template.resetTitle"),
+      message: t("assistant.template.resetMessage", { name: displayTemplateField(active, "name", t) }),
+      confirmLabel: t("assistant.template.resetConfirm"),
     }))) return;
     try {
       const factory = await cmd<AssistantPrefs>(CMD.getDefaultAssistantPreferences);
       const original = factory[action].templates.find((item) => item.id === active.id);
-      if (!original) return notify("当前模板不是内置模板，无法恢复默认内容");
+      if (!original) return notify(t("assistant.template.notBuiltIn"));
       await updateFeature({ ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...original } : item) });
-    } catch (error) { notify(`恢复默认模板失败：${String(error)}`, "err"); }
+    } catch (error) { notify(t("assistant.template.resetFailed", { error: String(error) }), "err"); }
   };
   const restore = (entry: DeletedAssistantPromptTemplate) => {
     if (feature.templates.length >= 20) return;
-    const template = feature.templates.some((item) => item.id === entry.template.id) ? { ...entry.template, id: crypto.randomUUID(), name: `${entry.template.name}（已恢复）` } : entry.template;
+    const template = feature.templates.some((item) => item.id === entry.template.id)
+      ? {
+          ...entry.template,
+          id: crypto.randomUUID(),
+          name: t("assistant.template.restoredName", { name: displayTemplateField(entry.template, "name", t) }),
+        }
+      : entry.template;
     void updateFeature({ ...feature, activeTemplateId: template.id, templates: [...feature.templates, template], templateTrash: feature.templateTrash.filter((item) => item.recoveryId !== entry.recoveryId) });
   };
 
@@ -735,9 +879,9 @@ export function SimpleAssistantControls({ action }: { action: AssistantActionKey
     (profile) => profile.id === feature.llmProviderId && profile.capabilities.includes("polish"),
   );
   const templateNotice = action === "translateSpeech" && translationEngine === "dedicated"
-    ? "专用翻译模型不使用模板；换成大模型后生效。"
+    ? t("assistant.simple.dedicatedTranslationNotice")
     : action === "editSelection" && localPolish
-      ? "本地整理模型不使用模板；换成大模型后生效。"
+      ? t("assistant.simple.localPolishNotice")
       : "";
 
   return (
@@ -746,13 +890,13 @@ export function SimpleAssistantControls({ action }: { action: AssistantActionKey
         <AssistantShortcutRow action={action} hint={description} />
         {action === "translateSpeech" && (
           <>
-            <Row label="源语言">
-              <Select className={ROW_CONTROL_W} aria-label="源语言" value={prefs.sourceLanguage} onChange={(event) => void save({ ...prefs, sourceLanguage: event.target.value })}>
+            <Row label={t("assistant.translate.sourceLanguage")}>
+              <Select className={ROW_CONTROL_W} aria-label={t("assistant.translate.sourceLanguage")} value={prefs.sourceLanguage} onChange={(event) => void save({ ...prefs, sourceLanguage: event.target.value })}>
                 {sourceOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}
               </Select>
             </Row>
-            <Row label="目标语言">
-              <Select className={ROW_CONTROL_W} aria-label="目标语言" value={prefs.targetLanguage} onChange={(event) => void save({ ...prefs, targetLanguage: event.target.value })}>
+            <Row label={t("assistant.translate.targetLanguage")}>
+              <Select className={ROW_CONTROL_W} aria-label={t("assistant.translate.targetLanguage")} value={prefs.targetLanguage} onChange={(event) => void save({ ...prefs, targetLanguage: event.target.value })}>
                 {targetOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}
               </Select>
             </Row>
@@ -760,19 +904,19 @@ export function SimpleAssistantControls({ action }: { action: AssistantActionKey
         )}
         {action === "translateSpeech"
           ? <TranslationModelRow />
-          : <AssistantModelRow action={action} label="智能模型" prefs={prefs} save={save} />}
+          : <AssistantModelRow action={action} label={t("assistant.model.label")} prefs={prefs} save={save} />}
         {action === "ask" && <AskExperienceRows prefs={prefs} save={save} compact />}
-        <Row label="任务模板" message={templateNotice}>
+        <Row label={t("assistant.template.groupTitle")} message={templateNotice}>
           <Select
             className="w-36"
-            aria-label="当前模板"
+            aria-label={t("assistant.template.current")}
             value={feature.activeTemplateId}
             onChange={(event) => void updateFeature({ ...feature, activeTemplateId: event.target.value })}
           >
-            {feature.templates.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            {feature.templates.map((item) => <option key={item.id} value={item.id}>{displayTemplateField(item, "name", t)}</option>)}
           </Select>
           <Button size="sm" variant="text" onClick={() => setTemplateModalOpen(true)}>
-            管理
+            {t("assistant.template.manage")}
           </Button>
         </Row>
       </Group>
@@ -780,60 +924,68 @@ export function SimpleAssistantControls({ action }: { action: AssistantActionKey
       <Modal
         open={templateModalOpen}
         onClose={() => setTemplateModalOpen(false)}
-        title={`${ACTION_LABELS[action]}模板`}
+        title={t("assistant.template.modalTitle", { action: t(ACTION_LABEL_KEYS[action]) })}
         className="h-[74vh] max-h-[640px] max-w-2xl"
         footer={
           <Button size="sm" variant="primary" onClick={() => setTemplateModalOpen(false)}>
-            完成
+            {t("assistant.template.done")}
           </Button>
         }
       >
         <div className="flex flex-col gap-6">
           <Group
-            title="任务模板"
+            title={t("assistant.template.groupTitle")}
             right={
               <>
                 <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{feature.templates.length} / 20</span>
-                <Button size="sm" variant="text" onClick={addTemplate}><Plus className="h-3.5 w-3.5" />新建</Button>
-                <Button size="sm" variant="text" disabled={!builtIns[action].some((item) => item.id === active?.id)} onClick={() => void resetTemplate()}><RotateCcw className="h-3.5 w-3.5" />恢复默认</Button>
+                <Button size="sm" variant="text" onClick={addTemplate}><Plus className="h-3.5 w-3.5" />{t("assistant.template.create")}</Button>
+                <Button size="sm" variant="text" disabled={!builtIns[action].some((item) => item.id === active?.id)} onClick={() => void resetTemplate()}><RotateCcw className="h-3.5 w-3.5" />{t("assistant.template.restoreDefault")}</Button>
               </>
             }
           >
-            <Row label="当前模板" message={templateNotice}>
-              <Select className={ROW_CONTROL_W} aria-label="管理弹窗当前模板" value={feature.activeTemplateId} onChange={(event) => void updateFeature({ ...feature, activeTemplateId: event.target.value })}>
-                {feature.templates.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            <Row label={t("assistant.template.current")} message={templateNotice}>
+              <Select className={ROW_CONTROL_W} aria-label={t("assistant.template.currentModalAria")} value={feature.activeTemplateId} onChange={(event) => void updateFeature({ ...feature, activeTemplateId: event.target.value })}>
+                {feature.templates.map((item) => <option key={item.id} value={item.id}>{displayTemplateField(item, "name", t)}</option>)}
               </Select>
-              <Button size="sm" variant="dangerText" aria-label="删除当前模板" disabled={feature.templates.length <= 1} onClick={() => void deleteTemplate()}>
+              <Button size="sm" variant="dangerText" aria-label={t("assistant.template.deleteAria")} disabled={feature.templates.length <= 1} onClick={() => void deleteTemplate()}>
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
             </Row>
-            <Row label="模板名称">
+            <Row label={t("assistant.template.nameLabel")}>
               <Input
                 className={`${ROW_CONTROL_W} ui-inline-field text-right text-ellipsis`}
-                aria-label="模板名称"
-                value={active?.name ?? ""}
+                aria-label={t("assistant.template.nameLabel")}
+                value={displayTemplateField(active, "name", t)}
                 maxLength={80}
                 onChange={(event) => setPrefs({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: event.target.value } : item) } })}
-                onBlur={(event) => void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: event.currentTarget.value } : item) } })}
+                onBlur={(event) => {
+                  if (!draft || !active) return;
+                  const nextName = resolvePersistedTemplateField(persistedActive, active.id, "name", event.currentTarget.value);
+                  void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, name: nextName } : item) } });
+                }}
               />
             </Row>
-            <TextBlock label="任务提示词" hint="写下你希望如何处理文字，例如语气、语言和篇幅。">
+            <TextBlock label={t("assistant.template.promptLabel")} hint={t("assistant.template.promptHint")}>
               <Textarea
                 rows={8}
-                value={active?.prompt ?? ""}
+                value={displayTemplateField(active, "prompt", t)}
                 maxLength={12000}
                 onChange={(event) => setPrefs({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: event.target.value } : item) } })}
-                onBlur={(event) => void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: event.currentTarget.value } : item) } })}
+                onBlur={(event) => {
+                  if (!draft || !active) return;
+                  const nextPrompt = resolvePersistedTemplateField(persistedActive, active.id, "prompt", event.currentTarget.value);
+                  void save({ ...prefs, [action]: { ...feature, templates: feature.templates.map((item) => item.id === active.id ? { ...item, prompt: nextPrompt } : item) } });
+                }}
               />
             </TextBlock>
           </Group>
 
           {feature.templateTrash.length > 0 && (
-            <Group title="模板回收站">
+            <Group title={t("assistant.template.trashTitle")}>
               {feature.templateTrash.map((entry) => (
-                <Row key={entry.recoveryId} label={entry.template.name}>
+                <Row key={entry.recoveryId} label={displayTemplateField(entry.template, "name", t)}>
                   <Button size="sm" variant="text" onClick={() => restore(entry)}>
-                    <ArchiveRestore className="h-3.5 w-3.5" />恢复
+                    <ArchiveRestore className="h-3.5 w-3.5" />{t("assistant.template.resetConfirm")}
                   </Button>
                 </Row>
               ))}

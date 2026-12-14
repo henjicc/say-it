@@ -259,6 +259,7 @@ export interface DomainSnapshot {
 
 export interface AppSnapshot {
   revision: number;
+  systemLocale?: "zh" | "en";
   configuration: {
     defaultProviderId: string;
     dictationShortcut: string;
@@ -335,6 +336,7 @@ export interface AppSettings {
   onboardingVersion: number;
   setupResults: Record<string, unknown>;
   theme: Record<string, unknown>;
+  uiPrefs?: { locale?: "system" | "zh" | "en" } & Record<string, unknown>;
   customCueStart?: { relativePath: string; mimeType: string };
   customCueEnd?: { relativePath: string; mimeType: string };
 }
@@ -378,6 +380,7 @@ export const EVT = {
   subtitlePrefsChangedExternally: "subtitle-prefs-changed-externally",
   executionModeChanged: "execution-mode-changed",
   themeChanged: "app-theme-changed",
+  localeChanged: "app-locale-changed",
   floatingOrbConfig: "floating-orb-config",
   updaterStateChanged: "updater-state-changed",
   officialModelCatalogUpdated: "official-model-catalog-updated",

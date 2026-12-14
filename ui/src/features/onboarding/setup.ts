@@ -3,6 +3,7 @@ import { gpuEnough, LOCAL_MODEL_NEEDS, type HardwareSummary } from "@/features/m
 import { providerReady, providerSecretFields } from "@/features/models/providerModels";
 import { recommendedLlmModels } from "@/features/models/recommendedLlmModels";
 import { ASR_API_KEY_URLS, providerApiKeyUrl } from "@/features/settings/apiKeyLinks";
+import { t } from "@/i18n";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import {
   useProviderStore,
@@ -28,31 +29,39 @@ export const CUSTOM_DATA_SUBDIR = "SayItData";
 
 export const LOCAL_LITE_ASR_MODEL = "local-funasr-nano-sentence-int8";
 export const LOCAL_LITE_PACKS = [
-  { id: "official.sherpa-funasr-nano-ctc", name: "Fun-ASR-Nano 语音识别", fallbackSize: "约 550 MB" },
-  { id: "official.sherpa-ct-punct-zh-en", name: "中英自动标点", fallbackSize: "约 100 MB" },
+  {
+    id: "official.sherpa-funasr-nano-ctc",
+    get name() { return t("onboarding.setup.pack.funasrNano"); },
+    get fallbackSize() { return t("onboarding.setup.pack.funasrNanoSize"); },
+  },
+  {
+    id: "official.sherpa-ct-punct-zh-en",
+    get name() { return t("onboarding.setup.pack.ctPunct"); },
+    get fallbackSize() { return t("onboarding.setup.pack.ctPunctSize"); },
+  },
 ] as const;
 
 export const LOCAL_FULL_ASR_TIERS = {
   "0.6b": {
     id: "official.transcribe-qwen3-asr-0.6b",
-    name: "Qwen3-ASR-0.6B 听写",
-    label: "0.6B 轻快",
+    get name() { return t("onboarding.setup.pack.qwen3Asr06b"); },
+    get label() { return t("onboarding.setup.tier.06b"); },
     model: "local-qwen3-asr-0.6b-sentence-q5",
-    fallbackSize: "约 620 MB",
+    get fallbackSize() { return t("onboarding.setup.pack.qwen3Asr06bSize"); },
   },
   "1.7b": {
     id: "official.transcribe-qwen3-asr-1.7b",
-    name: "Qwen3-ASR-1.7B 听写",
-    label: "1.7B 高准",
+    get name() { return t("onboarding.setup.pack.qwen3Asr17b"); },
+    get label() { return t("onboarding.setup.tier.17b"); },
     model: "local-qwen3-asr-1.7b-sentence-q5",
-    fallbackSize: "约 1.4 GB",
+    get fallbackSize() { return t("onboarding.setup.pack.qwen3Asr17bSize"); },
   },
 } as const;
 
 export const LOCAL_POLISH_PACK_INFO = {
   id: LOCAL_POLISH_PACK_ID,
-  name: "SayIt-Polish 独家本地润色",
-  fallbackSize: "约 2.6 GB",
+  get name() { return t("onboarding.setup.pack.localPolish"); },
+  get fallbackSize() { return t("onboarding.setup.pack.localPolishSize"); },
 } as const;
 
 export interface LocalPackItem {
@@ -83,9 +92,9 @@ export function localPolishDisallowed(hardware: HardwareSummary | undefined): bo
 export function localPolishVramHint(hardware: HardwareSummary | undefined): string {
   const minGb = Math.round((LOCAL_MODEL_NEEDS[LOCAL_POLISH_PACK_ID].gpuMemoryMb ?? 6144) / 1024);
   if (hardware?.unifiedMemory) {
-    return `当前 Mac 可用显存偏小（建议至少 ${minGb} GB 统一内存余量），不推荐本地运行润色大模型；如需 AI 润色建议改用在线服务。`;
+    return t("onboarding.setup.vramHint.unified", { minGb });
   }
-  return `未检测到满足要求的独立显卡（建议至少 ${minGb} GB 显存），不推荐本地运行润色大模型；如需 AI 润色建议改用在线服务。`;
+  return t("onboarding.setup.vramHint.discrete", { minGb });
 }
 
 /**
@@ -160,26 +169,41 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     id: "bailian",
     providerId: "bailian",
     kind: "sdk:bailian",
-    name: "阿里云百炼",
-    tag: "推荐 · 1 把密钥",
+    get name() { return t("onboarding.setup.provider.bailian"); },
+    get tag() { return t("onboarding.setup.online.bailian.tag"); },
     accent: true,
-    line: "实时边说边出字，识别润色一站搞定",
+    get line() { return t("onboarding.setup.online.bailian.line"); },
     asrModel: "qwen-audio-3.1-asr-flash-streaming",
     keys: [
-      { capability: "asr", field: "apiKey", label: "百炼 API Key", placeholder: "sk-..." },
+      {
+        capability: "asr",
+        field: "apiKey",
+        get label() { return t("onboarding.setup.key.bailian"); },
+        placeholder: "sk-...",
+      },
     ],
   },
   {
     id: "volcengine",
     providerId: "volcengine",
     kind: "sdk:volcengine",
-    name: "火山引擎",
-    tag: "2 把密钥",
-    line: "豆包实时语音，配火山方舟大模型",
+    get name() { return t("onboarding.setup.provider.volcengine"); },
+    get tag() { return t("onboarding.setup.online.volcengine.tag"); },
+    get line() { return t("onboarding.setup.online.volcengine.line"); },
     asrModel: "seed-asr-realtime-2.0",
     keys: [
-      { capability: "asr", field: "apiKey", label: "语音服务密钥", placeholder: "粘贴语音 API Key" },
-      { capability: "llm", field: "arkApiKey", label: "方舟大模型 API Key", placeholder: "粘贴方舟 API Key" },
+      {
+        capability: "asr",
+        field: "apiKey",
+        get label() { return t("onboarding.setup.key.volcAsr"); },
+        get placeholder() { return t("onboarding.setup.key.volcAsrPlaceholder"); },
+      },
+      {
+        capability: "llm",
+        field: "arkApiKey",
+        get label() { return t("onboarding.setup.key.volcArk"); },
+        get placeholder() { return t("onboarding.setup.key.volcArkPlaceholder"); },
+      },
     ],
   },
   {
@@ -187,8 +211,8 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     providerId: "llm-deepseek",
     kind: "llm:deepseek",
     name: "DeepSeek",
-    tag: "1 把密钥",
-    line: "支持语音识别、润色与助手联网搜索",
+    get tag() { return t("onboarding.setup.online.deepseek.tag"); },
+    get line() { return t("onboarding.setup.online.deepseek.line"); },
     asrModel: "deepseek-asr",
     keys: [
       { capability: "llm", field: "apiKey", label: "DeepSeek API Key", placeholder: "sk-..." },
@@ -199,8 +223,8 @@ export const ONLINE_BUNDLES: readonly OnlineBundle[] = [
     providerId: "llm-groq",
     kind: "llm:groq",
     name: "Groq",
-    tag: "免费额度",
-    line: "Whisper 整句识别，配极速海外大模型",
+    get tag() { return t("onboarding.setup.online.groq.tag"); },
+    get line() { return t("onboarding.setup.online.groq.line"); },
     asrModel: "whisper-large-v3-turbo",
     keys: [
       { capability: "asr", field: "apiKey", label: "Groq API Key", placeholder: "gsk_..." },
@@ -226,30 +250,40 @@ export const HYBRID_ASR_OPTIONS: readonly HybridAsrOption[] = [
     id: "bailian",
     providerId: "bailian",
     kind: "sdk:bailian",
-    name: "阿里云百炼",
-    tag: "推荐",
+    get name() { return t("onboarding.setup.provider.bailian"); },
+    get tag() { return t("onboarding.setup.hybridAsr.bailian.tag"); },
     accent: true,
-    line: "实时边说边出字，国内直连稳定",
+    get line() { return t("onboarding.setup.hybridAsr.bailian.line"); },
     asrModel: "qwen-audio-3.1-asr-flash-streaming",
-    key: { capability: "asr", field: "apiKey", label: "百炼 API Key", placeholder: "sk-..." },
+    key: {
+      capability: "asr",
+      field: "apiKey",
+      get label() { return t("onboarding.setup.key.bailian"); },
+      placeholder: "sk-...",
+    },
   },
   {
     id: "volcengine",
     providerId: "volcengine",
     kind: "sdk:volcengine",
-    name: "火山引擎",
-    tag: "中文极准",
-    line: "豆包实时语音识别，只需语音密钥",
+    get name() { return t("onboarding.setup.provider.volcengine"); },
+    get tag() { return t("onboarding.setup.hybridAsr.volcengine.tag"); },
+    get line() { return t("onboarding.setup.hybridAsr.volcengine.line"); },
     asrModel: "seed-asr-realtime-2.0",
-    key: { capability: "asr", field: "apiKey", label: "语音服务密钥", placeholder: "粘贴语音 API Key" },
+    key: {
+      capability: "asr",
+      field: "apiKey",
+      get label() { return t("onboarding.setup.key.volcAsr"); },
+      get placeholder() { return t("onboarding.setup.key.volcAsrPlaceholder"); },
+    },
   },
   {
     id: "deepseek",
     providerId: "llm-deepseek",
     kind: "llm:deepseek",
     name: "DeepSeek",
-    tag: "1 把密钥",
-    line: "短音频识别，同时可用助手联网能力",
+    get tag() { return t("onboarding.setup.hybridAsr.deepseek.tag"); },
+    get line() { return t("onboarding.setup.hybridAsr.deepseek.line"); },
     asrModel: "deepseek-asr",
     key: { capability: "llm", field: "apiKey", label: "DeepSeek API Key", placeholder: "sk-..." },
   },
@@ -258,8 +292,8 @@ export const HYBRID_ASR_OPTIONS: readonly HybridAsrOption[] = [
     providerId: "llm-groq",
     kind: "llm:groq",
     name: "Groq",
-    tag: "免费额度",
-    line: "Whisper 整句识别，响应极快",
+    get tag() { return t("onboarding.setup.hybridAsr.groq.tag"); },
+    get line() { return t("onboarding.setup.hybridAsr.groq.line"); },
     asrModel: "whisper-large-v3-turbo",
     key: { capability: "asr", field: "apiKey", label: "Groq API Key", placeholder: "gsk_..." },
   },
@@ -272,36 +306,46 @@ export const HYBRID_LLM_OPTIONS: readonly HybridLlmOption[] = [
     providerId: "llm-deepseek",
     kind: "llm:deepseek",
     name: "DeepSeek",
-    tag: "推荐",
+    get tag() { return t("onboarding.setup.hybridLlm.deepseek.tag"); },
     accent: true,
-    line: "性价比高，支持润色与助手联网搜索",
+    get line() { return t("onboarding.setup.hybridLlm.deepseek.line"); },
     key: { capability: "llm", field: "apiKey", label: "DeepSeek API Key", placeholder: "sk-..." },
   },
   {
     id: "bailian",
     providerId: "bailian",
     kind: "sdk:bailian",
-    name: "阿里云百炼",
-    tag: "国内直连",
-    line: "通义千问大模型，润色稳定响应快",
-    key: { capability: "llm", field: "apiKey", label: "百炼 API Key", placeholder: "sk-..." },
+    get name() { return t("onboarding.setup.provider.bailian"); },
+    get tag() { return t("onboarding.setup.hybridLlm.bailian.tag"); },
+    get line() { return t("onboarding.setup.hybridLlm.bailian.line"); },
+    key: {
+      capability: "llm",
+      field: "apiKey",
+      get label() { return t("onboarding.setup.key.bailian"); },
+      placeholder: "sk-...",
+    },
   },
   {
     id: "volcengine",
     providerId: "volcengine",
     kind: "sdk:volcengine",
-    name: "火山引擎",
-    tag: "方舟大模型",
-    line: "豆包大模型，支持润色与联网搜索",
-    key: { capability: "llm", field: "arkApiKey", label: "方舟大模型 API Key", placeholder: "粘贴方舟 API Key" },
+    get name() { return t("onboarding.setup.provider.volcengine"); },
+    get tag() { return t("onboarding.setup.hybridLlm.volcengine.tag"); },
+    get line() { return t("onboarding.setup.hybridLlm.volcengine.line"); },
+    key: {
+      capability: "llm",
+      field: "arkApiKey",
+      get label() { return t("onboarding.setup.key.volcArk"); },
+      get placeholder() { return t("onboarding.setup.key.volcArkPlaceholder"); },
+    },
   },
   {
     id: "kimi",
     providerId: "llm-kimi",
     kind: "llm:kimi",
     name: "Kimi",
-    tag: "长文润色",
-    line: "月之暗面大模型，表达自然支持联网",
+    get tag() { return t("onboarding.setup.hybridLlm.kimi.tag"); },
+    get line() { return t("onboarding.setup.hybridLlm.kimi.line"); },
     key: { capability: "llm", field: "apiKey", label: "Kimi API Key", placeholder: "sk-..." },
   },
 ];
@@ -369,7 +413,7 @@ async function ensureProviderSaved(
 
   if (!profile) {
     if (!spec.kind.startsWith("llm:")) {
-      throw new Error(`没有找到 ${spec.name} 供应商`);
+      throw new Error(t("onboarding.setup.error.providerNotFound", { name: spec.name }));
     }
     const adapter = spec.kind.slice("llm:".length);
     const preset = LLM_PROVIDER_PRESETS.find((item) => item.adapter === adapter);

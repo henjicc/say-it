@@ -2,7 +2,9 @@ use crate::persistence::save_persisted_state;
 use crate::prelude::*;
 use crate::state::*;
 
-const SHORTCUT_CONFLICT_PREFIX: &str = "快捷键冲突：";
+fn shortcut_conflict_prefix() -> &'static str {
+    crate::i18n::tr("快捷键冲突：", "Shortcut conflict: ")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -457,102 +459,133 @@ pub(crate) fn validate_shortcut_settings(
     let mut shortcuts = std::collections::HashMap::<(u16, u8, bool), String>::new();
     if !dictation.key_code.trim().is_empty() {
         let vk = hotkey::code_to_vk(&dictation.key_code)
-            .ok_or_else(|| format!("不支持的按键：{}", dictation.key_code))?;
-        validate_reserved_shortcut(vk, dictation_mods(dictation), "主快捷键")?;
+            .ok_or_else(|| format!("{}{}", crate::i18n::tr("不支持的按键：", "Unsupported key: "), dictation.key_code))?;
+        validate_reserved_shortcut(vk, dictation_mods(dictation), crate::i18n::tr("主快捷键", "Primary Shortcut"))?;
         shortcuts.insert(
             (vk, dictation_mods(dictation), dictation.press_hold_mode),
-            "语音输入 · 主快捷键".to_string(),
+            crate::i18n::tr("语音输入 · 主快捷键", "Dictation · Primary Shortcut").to_string(),
         );
     }
 
     let mut extra_ids = std::collections::HashSet::new();
     for (index, extra) in dictation.extra_shortcuts.iter().enumerate() {
         if extra.id.trim().is_empty() || !extra_ids.insert(extra.id.trim().to_string()) {
-            return Err("备用快捷键 ID 不能为空且不能重复".to_string());
+            return Err(crate::i18n::tr("备用快捷键 ID 不能为空且不能重复", "Extra shortcut ID cannot be empty or duplicated").to_string());
         }
         if !extra.has_shortcut() {
             continue;
         }
-        let label = format!("备用快捷键 {}", index + 1);
+        let label = format!("{} {}", crate::i18n::tr("备用快捷键", "Extra Shortcut"), index + 1);
         let vk = hotkey::code_to_vk(&extra.key_code)
-            .ok_or_else(|| format!("{label}使用了不支持的按键：{}", extra.key_code))?;
+            .ok_or_else(|| {
+                if crate::i18n::is_en() {
+                    format!("{label} uses an unsupported key: {}", extra.key_code)
+                } else {
+                    format!("{label}使用了不支持的按键：{}", extra.key_code)
+                }
+            })?;
         let mods = extra.mods();
         validate_reserved_shortcut(vk, mods, &label)?;
         if let Some(existing) = shortcuts.insert(
             (vk, mods, extra.press_hold_mode()),
-            format!("语音输入 · {label}"),
+            format!("{} · {label}", crate::i18n::tr("语音输入", "Dictation")),
         ) {
-            return Err(format!(
-                "{SHORTCUT_CONFLICT_PREFIX}{label}与“{existing}”使用了相同快捷键和触发方式「{}」，不能重复设置。",
-                shortcut_trigger_label(extra.press_hold_mode()),
-            ));
+            let prefix = shortcut_conflict_prefix();
+            let trigger = shortcut_trigger_label(extra.press_hold_mode());
+            return Err(if crate::i18n::is_en() {
+                format!("{prefix}{label} conflicts with \"{existing}\" using the same shortcut and trigger mode ({trigger}).")
+            } else {
+                format!("{prefix}{label}与“{existing}”使用了相同快捷键和触发方式「{trigger}」，不能重复设置。")
+            });
         }
     }
 
     for profile in &dictation.profiles {
         if profile.id.is_empty() || !ids.insert(profile.id.clone()) {
-            return Err("听写方案 ID 不能为空且不能重复".to_string());
+            return Err(crate::i18n::tr("听写方案 ID 不能为空且不能重复", "Dictation profile ID cannot be empty or duplicated").to_string());
         }
         if profile.name.is_empty() {
-            return Err("听写方案名称不能为空".to_string());
+            return Err(crate::i18n::tr("听写方案名称不能为空", "Dictation profile name cannot be empty").to_string());
         }
         if profile.name.chars().count() > 80 {
-            return Err(format!(
-                "听写方案「{}」名称不能超过 80 个字符",
-                profile.name
-            ));
+            return Err(if crate::i18n::is_en() {
+                format!("Profile \"{}\" name cannot exceed 80 characters", profile.name)
+            } else {
+                format!("听写方案「{}」名称不能超过 80 个字符", profile.name)
+            });
         }
         if profile
             .context_note
             .as_deref()
             .is_some_and(|note| note.chars().count() > MAX_PROFILE_CONTEXT_NOTE_CHARS)
         {
-            return Err(format!(
-                "听写方案「{}」的补充背景说明不能超过 {MAX_PROFILE_CONTEXT_NOTE_CHARS} 个字符",
-                profile.name
-            ));
+            return Err(if crate::i18n::is_en() {
+                format!(
+                    "Profile \"{}\" context note cannot exceed {MAX_PROFILE_CONTEXT_NOTE_CHARS} characters",
+                    profile.name
+                )
+            } else {
+                format!(
+                    "听写方案「{}」的补充背景说明不能超过 {MAX_PROFILE_CONTEXT_NOTE_CHARS} 个字符",
+                    profile.name
+                )
+            });
         }
         if profile
             .smart_processing_min_chars
             .is_some_and(|value| value > 10_000)
         {
-            return Err(format!(
-                "听写方案「{}」的智能处理最少字符数不能超过 10000",
-                profile.name
-            ));
+            return Err(if crate::i18n::is_en() {
+                format!("Profile \"{}\" smart processing minimum length cannot exceed 10000", profile.name)
+            } else {
+                format!("听写方案「{}」的智能处理最少字符数不能超过 10000", profile.name)
+            });
         }
         if let Some(template_id) = &profile.smart_template_id {
             if !known_templates.contains(template_id) {
-                return Err(format!(
-                    "听写方案「{}」引用的智能模板不存在",
-                    profile.name
-                ));
+                return Err(if crate::i18n::is_en() {
+                    format!("Profile \"{}\" references a missing smart template", profile.name)
+                } else {
+                    format!("听写方案「{}」引用的智能模板不存在", profile.name)
+                });
             }
         }
         if !profile.has_shortcut() {
             continue;
         }
-        let vk = hotkey::code_to_vk(&profile.key_code)
-            .ok_or_else(|| format!("听写方案「{}」使用了不支持的按键", profile.name))?;
+        let vk = hotkey::code_to_vk(&profile.key_code).ok_or_else(|| {
+            if crate::i18n::is_en() {
+                format!("Profile \"{}\" uses an unsupported key", profile.name)
+            } else {
+                format!("听写方案「{}」使用了不支持的按键", profile.name)
+            }
+        })?;
         let mods = profile.mods();
-        validate_reserved_shortcut(vk, mods, &format!("听写方案「{}」", profile.name))?;
+        let owner_label = if crate::i18n::is_en() {
+            format!("Profile \"{}\"", profile.name)
+        } else {
+            format!("听写方案「{}」", profile.name)
+        };
+        validate_reserved_shortcut(vk, mods, &owner_label)?;
         if let Some(existing) = shortcuts.insert(
             (vk, mods, profile.press_hold_mode()),
-            format!("语音输入 · {}", profile.name),
+            format!("{} · {}", crate::i18n::tr("语音输入", "Dictation"), profile.name),
         ) {
-            return Err(format!(
-                "{SHORTCUT_CONFLICT_PREFIX}听写方案「{}」与“{existing}”使用了相同快捷键和触发方式「{}」，不能重复设置。",
-                profile.name,
-                shortcut_trigger_label(profile.press_hold_mode()),
-            ));
+            let prefix = shortcut_conflict_prefix();
+            let trigger = shortcut_trigger_label(profile.press_hold_mode());
+            return Err(if crate::i18n::is_en() {
+                format!("{prefix}Profile \"{}\" conflicts with \"{existing}\" using the same shortcut and trigger mode ({trigger}).", profile.name)
+            } else {
+                format!("{prefix}听写方案「{}」与“{existing}”使用了相同快捷键和触发方式「{trigger}」，不能重复设置。", profile.name)
+            });
         }
     }
 
     if !subtitle.key_code.trim().is_empty() {
         let subtitle_vk = hotkey::code_to_vk(&subtitle.key_code)
-            .ok_or_else(|| "实时字幕使用了不支持的快捷键".to_string())?;
+            .ok_or_else(|| crate::i18n::tr("实时字幕使用了不支持的快捷键", "Live Subtitles uses an unsupported shortcut").to_string())?;
         let subtitle_mods = subtitle_shortcut_mods(subtitle);
-        validate_reserved_shortcut(subtitle_vk, subtitle_mods, "实时字幕")?;
+        validate_reserved_shortcut(subtitle_vk, subtitle_mods, crate::i18n::tr("实时字幕", "Live Subtitles"))?;
         if let Some((owner, press_hold)) =
             shortcuts
                 .iter()
@@ -560,10 +593,13 @@ pub(crate) fn validate_shortcut_settings(
                     (vk == subtitle_vk && mods == subtitle_mods).then_some((owner, press_hold))
                 })
         {
-            return Err(format!(
-                "{SHORTCUT_CONFLICT_PREFIX}实时字幕与“{owner}（{}）”使用了相同快捷键。实时字幕占用整个物理快捷键，不能与语音输入快捷键共存。",
-                shortcut_trigger_label(press_hold),
-            ));
+            let prefix = shortcut_conflict_prefix();
+            let trigger = shortcut_trigger_label(press_hold);
+            return Err(if crate::i18n::is_en() {
+                format!("{prefix}Live Subtitles conflicts with \"{owner} ({trigger})\". Live Subtitles requires exclusive use of the shortcut.")
+            } else {
+                format!("{prefix}实时字幕与“{owner}（{trigger}）”使用了相同快捷键。实时字幕占用整个物理快捷键，不能与语音输入快捷键共存。")
+            });
         }
     }
     Ok(())
@@ -571,40 +607,54 @@ pub(crate) fn validate_shortcut_settings(
 
 fn shortcut_trigger_label(press_hold: bool) -> &'static str {
     if press_hold {
-        "长按说话"
+        crate::i18n::tr("长按说话", "Hold to speak")
     } else {
-        "单击切换"
+        crate::i18n::tr("单击切换", "Click to toggle")
     }
 }
 
 fn validate_reserved_shortcut(vk: u16, mods: u8, owner: &str) -> Result<(), String> {
     if vk == 0x77 && mods == (hotkey::MOD_CTRL | hotkey::MOD_SHIFT) {
-        return Err(format!(
-            "{owner}不能使用当前软件上下文调试快捷键 Ctrl+Shift+F8"
-        ));
+        return Err(if crate::i18n::is_en() {
+            format!("{owner} cannot use the context debug shortcut Ctrl+Shift+F8")
+        } else {
+            format!("{owner}不能使用当前软件上下文调试快捷键 Ctrl+Shift+F8")
+        });
     }
     #[cfg(windows)]
     {
         if vk == u16::from(b'L') && mods == hotkey::MOD_WIN {
-            return Err(format!(
-                "{owner}不能使用系统锁屏快捷键 Win+L，请更换其他组合"
-            ));
+            return Err(if crate::i18n::is_en() {
+                format!("{owner} cannot use the system lock shortcut Win+L")
+            } else {
+                format!("{owner}不能使用系统锁屏快捷键 Win+L，请更换其他组合")
+            });
         }
         if vk == 0x2e
             && (mods & (hotkey::MOD_CTRL | hotkey::MOD_ALT))
                 == (hotkey::MOD_CTRL | hotkey::MOD_ALT)
         {
-            return Err(format!(
-                "{owner}不能使用系统安全快捷键 Ctrl+Alt+Delete，请更换其他组合"
-            ));
+            return Err(if crate::i18n::is_en() {
+                format!("{owner} cannot use the system security shortcut Ctrl+Alt+Delete")
+            } else {
+                format!("{owner}不能使用系统安全快捷键 Ctrl+Alt+Delete，请更换其他组合")
+            });
         }
     }
     if vk == 0x14 && (mods & hotkey::MOD_CAPSLOCK) != 0 {
-        return Err(format!("{owner}不能将 Caps Lock 同时作为修饰键和主键"));
+        return Err(if crate::i18n::is_en() {
+            format!("{owner} cannot use Caps Lock as both modifier and main key")
+        } else {
+            format!("{owner}不能将 Caps Lock 同时作为修饰键和主键")
+        });
     }
     #[cfg(not(windows))]
     if (mods & hotkey::MOD_CAPSLOCK) != 0 {
-        return Err(format!("{owner}使用的 Caps Lock 组合修饰键目前仅支持 Windows"));
+        return Err(if crate::i18n::is_en() {
+            format!("{owner} uses Caps Lock modifier chords which are currently supported on Windows only")
+        } else {
+            format!("{owner}使用的 Caps Lock 组合修饰键目前仅支持 Windows")
+        });
     }
     Ok(())
 }
@@ -613,12 +663,13 @@ fn collect_shortcut_bindings(
     dictation: &DictationSettings,
     subtitle: &SubtitleShortcutSettings,
 ) -> Vec<ShortcutBindingItem> {
+    use crate::i18n::tr;
     let mut items = Vec::new();
     let main_enabled = !dictation.key_code.trim().is_empty();
     items.push(ShortcutBindingItem {
         target: ShortcutTarget::DictationMain,
-        name: "语音输入 · 主快捷键".to_string(),
-        action_label: "跟随当前场景规则".to_string(),
+        name: tr("语音输入 · 主快捷键", "Dictation · Primary Shortcut").to_string(),
+        action_label: tr("跟随当前场景规则", "Follow current scene rules").to_string(),
         enabled: main_enabled,
         key_code: dictation.key_code.clone(),
         ctrl: dictation.ctrl,
@@ -643,8 +694,8 @@ fn collect_shortcut_bindings(
                 target: ShortcutTarget::DictationExtra {
                     shortcut_id: extra.id.clone(),
                 },
-                name: format!("语音输入 · 备用快捷键 {}", index + 1),
-                action_label: "跟随当前场景规则".to_string(),
+                name: format!("{} {}", tr("语音输入 · 备用快捷键", "Dictation · Extra Shortcut"), index + 1),
+                action_label: tr("跟随当前场景规则", "Follow current scene rules").to_string(),
                 enabled: extra.has_shortcut(),
                 key_code: extra.key_code.clone(),
                 ctrl: extra.ctrl,
@@ -666,7 +717,7 @@ fn collect_shortcut_bindings(
                 target: ShortcutTarget::DictationProfile {
                     profile_id: profile.id.clone(),
                 },
-                name: format!("语音输入 · {}", profile.name),
+                name: format!("{} · {}", tr("语音输入", "Dictation"), profile.name),
                 action_label: processing_mode_label(profile.processing_mode).to_string(),
                 enabled: profile.enabled,
                 key_code: profile.key_code.clone(),
@@ -683,8 +734,8 @@ fn collect_shortcut_bindings(
     let subtitle_enabled = !subtitle.key_code.trim().is_empty();
     items.push(ShortcutBindingItem {
         target: ShortcutTarget::Subtitles,
-        name: "实时字幕".to_string(),
-        action_label: "开启或关闭实时字幕".to_string(),
+        name: tr("实时字幕", "Live Subtitles").to_string(),
+        action_label: tr("开启或关闭实时字幕", "Toggle live subtitles").to_string(),
         enabled: subtitle_enabled,
         key_code: subtitle.key_code.clone(),
         ctrl: subtitle.ctrl,
@@ -718,22 +769,23 @@ fn collect_all_shortcut_bindings_with(
     assistant: &crate::application::assistant::AssistantShortcutSettings,
     assistant_error: Option<&str>,
 ) -> Vec<ShortcutBindingItem> {
+    use crate::i18n::tr;
     let mut items = collect_shortcut_bindings(dictation, subtitle);
     for (action, name, label) in [
         (
             crate::application::assistant::AssistantAction::TranslateSpeech,
-            "助手 · 翻译输入",
-            "说话并翻译到目标语言",
+            tr("助手 · 翻译输入", "Assistant · Translate Input"),
+            tr("说话并翻译到目标语言", "Speak and translate to target language"),
         ),
         (
             crate::application::assistant::AssistantAction::EditSelection,
-            "助手 · 选区编辑",
-            "按语音指令修改选中文本",
+            tr("助手 · 选区编辑", "Assistant · Selection Edit"),
+            tr("按语音指令修改选中文本", "Edit selected text by voice command"),
         ),
         (
             crate::application::assistant::AssistantAction::Ask,
-            "助手 · 智能助手",
-            "携带选区进行语音提问",
+            tr("助手 · 智能助手", "Assistant · AI Assistant"),
+            tr("携带选区进行语音提问", "Ask aloud with selected text & screen"),
         ),
     ] {
         let shortcut = assistant.get(action);
@@ -775,12 +827,13 @@ fn validate_assistant_shortcuts(
     subtitle: &SubtitleShortcutSettings,
     assistant: &crate::application::assistant::AssistantShortcutSettings,
 ) -> Result<(), String> {
+    use crate::i18n::tr;
     let mut used = std::collections::HashMap::<(u16, u8), String>::new();
     if !dictation.key_code.trim().is_empty() {
         if let Some(vk) = hotkey::code_to_vk(&dictation.key_code) {
             used.insert(
                 (vk, dictation_mods(dictation)),
-                "语音输入 · 主快捷键".into(),
+                tr("语音输入 · 主快捷键", "Dictation · Primary Shortcut").into(),
             );
         }
     }
@@ -791,7 +844,10 @@ fn validate_assistant_shortcuts(
         .filter(|(_, extra)| extra.has_shortcut())
     {
         if let Some(vk) = hotkey::code_to_vk(&extra.key_code) {
-            used.insert((vk, extra.mods()), format!("语音输入 · 备用快捷键 {}", index + 1));
+            used.insert(
+                (vk, extra.mods()),
+                format!("{} {}", tr("语音输入 · 备用快捷键", "Dictation · Extra Shortcut"), index + 1),
+            );
         }
     }
     for profile in dictation
@@ -800,39 +856,50 @@ fn validate_assistant_shortcuts(
         .filter(|profile| profile.has_shortcut())
     {
         if let Some(vk) = hotkey::code_to_vk(&profile.key_code) {
-            used.insert((vk, profile.mods()), format!("语音输入 · {}", profile.name));
+            used.insert(
+                (vk, profile.mods()),
+                format!("{} · {}", tr("语音输入", "Dictation"), profile.name),
+            );
         }
     }
     if !subtitle.key_code.trim().is_empty() {
         if let Some(vk) = hotkey::code_to_vk(&subtitle.key_code) {
-            used.insert((vk, subtitle_shortcut_mods(subtitle)), "实时字幕".into());
+            used.insert((vk, subtitle_shortcut_mods(subtitle)), tr("实时字幕", "Live Subtitles").into());
         }
     }
     for (action, label) in [
         (
             crate::application::assistant::AssistantAction::TranslateSpeech,
-            "助手 · 翻译输入",
+            tr("助手 · 翻译输入", "Assistant · Translate Input"),
         ),
         (
             crate::application::assistant::AssistantAction::EditSelection,
-            "助手 · 选区编辑",
+            tr("助手 · 选区编辑", "Assistant · Selection Edit"),
         ),
         (
             crate::application::assistant::AssistantAction::Ask,
-            "助手 · 智能助手",
+            tr("助手 · 智能助手", "Assistant · AI Assistant"),
         ),
     ] {
         let shortcut = assistant.get(action);
         if shortcut.key_code.trim().is_empty() {
             continue;
         }
-        let vk = hotkey::code_to_vk(&shortcut.key_code)
-            .ok_or_else(|| format!("{label}使用了不支持的按键"))?;
+        let vk = hotkey::code_to_vk(&shortcut.key_code).ok_or_else(|| {
+            if crate::i18n::is_en() {
+                format!("{label} uses an unsupported key")
+            } else {
+                format!("{label}使用了不支持的按键")
+            }
+        })?;
         validate_reserved_shortcut(vk, assistant_mods(shortcut), label)?;
         if let Some(owner) = used.insert((vk, assistant_mods(shortcut)), label.into()) {
-            return Err(format!(
-                "{SHORTCUT_CONFLICT_PREFIX}{label}与“{owner}”使用了相同快捷键。"
-            ));
+            let prefix = shortcut_conflict_prefix();
+            return Err(if crate::i18n::is_en() {
+                format!("{prefix}{label} conflicts with \"{owner}\" using the same shortcut.")
+            } else {
+                format!("{prefix}{label}与“{owner}”使用了相同快捷键。")
+            });
         }
     }
     Ok(())
@@ -888,12 +955,13 @@ where
 }
 
 fn processing_mode_label(mode: ProfileProcessingMode) -> &'static str {
+    use crate::i18n::tr;
     match mode {
-        ProfileProcessingMode::Inherit => "跟随全局",
-        ProfileProcessingMode::Raw => "原文输出",
-        ProfileProcessingMode::LocalOnly => "仅本地规则",
-        ProfileProcessingMode::SmartOnly => "仅智能处理",
-        ProfileProcessingMode::SmartAndLocal => "智能 + 本地规则",
+        ProfileProcessingMode::Inherit => tr("跟随全局", "Follow global"),
+        ProfileProcessingMode::Raw => tr("原文输出", "Raw text"),
+        ProfileProcessingMode::LocalOnly => tr("仅本地规则", "Local rules only"),
+        ProfileProcessingMode::SmartOnly => tr("仅智能处理", "Smart polish only"),
+        ProfileProcessingMode::SmartAndLocal => tr("智能 + 本地规则", "Smart + local rules"),
     }
 }
 
@@ -997,7 +1065,7 @@ mod tests {
                 ..Default::default()
             };
             let error = validate_shortcut_settings(&dictation, &subtitle, &state).unwrap_err();
-            assert!(error.starts_with(SHORTCUT_CONFLICT_PREFIX));
+            assert!(error.starts_with(shortcut_conflict_prefix()));
             assert!(error.contains(shortcut_trigger_label(
                 mode == ShortcutTriggerMode::PressHold
             )));
@@ -1016,7 +1084,7 @@ mod tests {
         let error =
             validate_shortcut_settings(&dictation, &SubtitleShortcutSettings::default(), &state)
                 .unwrap_err();
-        assert!(error.starts_with(SHORTCUT_CONFLICT_PREFIX));
+        assert!(error.starts_with(shortcut_conflict_prefix()));
         assert!(error.contains("语音输入 · 主快捷键"));
         assert!(error.contains("单击切换"));
     }

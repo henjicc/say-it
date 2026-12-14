@@ -1475,16 +1475,43 @@ pub(crate) fn tray_update_summary(state: &RuntimeState) -> Option<String> {
         crate::application::official_models::count_available_model_updates(state, &prefs.ignored_model_versions);
     let plugin_count =
         crate::application::official_models::count_available_plugin_updates(state, &prefs.ignored_model_versions);
+    let en = crate::i18n::is_en();
     match (app_version, model_count, plugin_count) {
-        (Some(_), m, p) if m > 0 && p > 0 => {
-            Some(format!("发现可用更新（软件 + {m} 个模型 + {p} 个插件）…"))
-        }
-        (Some(_), m, 0) if m > 0 => Some(format!("发现可用更新（软件 + {m} 个模型）…")),
-        (Some(_), 0, p) if p > 0 => Some(format!("发现可用更新（软件 + {p} 个插件）…")),
-        (Some(ver), 0, 0) => Some(format!("发现软件新版本 v{ver}…")),
-        (None, m, p) if m > 0 && p > 0 => Some(format!("发现 {m} 个模型与 {p} 个插件更新…")),
-        (None, m, 0) if m > 0 => Some(format!("发现 {m} 个本地模型更新…")),
-        (None, 0, p) if p > 0 => Some(format!("发现 {p} 个官方插件更新…")),
+        (Some(_), m, p) if m > 0 && p > 0 => Some(if en {
+            format!("Updates available (App + {m} models + {p} plugins)…")
+        } else {
+            format!("发现可用更新（软件 + {m} 个模型 + {p} 个插件）…")
+        }),
+        (Some(_), m, 0) if m > 0 => Some(if en {
+            format!("Updates available (App + {m} models)…")
+        } else {
+            format!("发现可用更新（软件 + {m} 个模型）…")
+        }),
+        (Some(_), 0, p) if p > 0 => Some(if en {
+            format!("Updates available (App + {p} plugins)…")
+        } else {
+            format!("发现可用更新（软件 + {p} 个插件）…")
+        }),
+        (Some(ver), 0, 0) => Some(if en {
+            format!("New version v{ver} available…")
+        } else {
+            format!("发现软件新版本 v{ver}…")
+        }),
+        (None, m, p) if m > 0 && p > 0 => Some(if en {
+            format!("{m} model & {p} plugin updates available…")
+        } else {
+            format!("发现 {m} 个模型与 {p} 个插件更新…")
+        }),
+        (None, m, 0) if m > 0 => Some(if en {
+            format!("{m} local model updates available…")
+        } else {
+            format!("发现 {m} 个本地模型更新…")
+        }),
+        (None, 0, p) if p > 0 => Some(if en {
+            format!("{p} official plugin updates available…")
+        } else {
+            format!("发现 {p} 个官方插件更新…")
+        }),
         _ => None,
     }
 }

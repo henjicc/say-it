@@ -680,7 +680,7 @@ pub(crate) fn resolve_assistant_capabilities(
         model_override,
     ) else {
         return AssistantCapabilities {
-            vision_fallback: "本地文字与 OCR 上下文".into(),
+            vision_fallback: crate::i18n::tr("本地文字与 OCR 上下文", "Local text & OCR context").into(),
             ..Default::default()
         };
     };
@@ -741,7 +741,7 @@ pub(crate) fn resolve_assistant_capabilities(
         web_search,
         vision,
         tts,
-        vision_fallback: "本地文字与 OCR 上下文".into(),
+        vision_fallback: crate::i18n::tr("本地文字与 OCR 上下文", "Local text & OCR context").into(),
     }
 }
 
@@ -2454,7 +2454,7 @@ fn sync_dock_inner(app: &AppHandle, instant_hide: bool) {
                         id: s.id.clone(),
                         title: s.title.clone(),
                         step: if s.status == SessionStatus::Running {
-                            "深度思考中…".into()
+                            crate::i18n::tr("深度思考中…", "Thinking…").into()
                         } else {
                             String::new()
                         },
@@ -2621,19 +2621,19 @@ fn launch_new_ask_session(
     let mut steps = Vec::new();
     if pre_captured_screenshot.is_some() {
         steps.push(AnswerStep {
-            label: "已捕获窗口画面".into(),
+            label: crate::i18n::tr("已捕获窗口画面", "Captured window screenshot").into(),
             state: StepState::Done,
         });
     } else if has_screen && caps.vision {
         steps.push(AnswerStep {
-            label: "已改用文字上下文".into(),
+            label: crate::i18n::tr("已改用文字上下文", "Switched to text context").into(),
             state: StepState::Done,
         });
     }
     let initial_step = if has_web {
-        "联网检索与分析"
+        crate::i18n::tr("联网检索与分析", "Searching web & analyzing")
     } else {
-        "深度思考分析"
+        crate::i18n::tr("深度思考分析", "Analyzing")
     };
     steps.push(AnswerStep {
         label: initial_step.into(),
@@ -2692,7 +2692,7 @@ fn launch_new_ask_session(
     if from_capsule {
         crate::desktop::native_answer::native_answer_update_capsule(
             sayit_overlay_core::answer::CapsulePhase::Thinking,
-            "深度思考中…",
+            crate::i18n::tr("深度思考中…", "Thinking…"),
         );
         sync_dock(&app);
     } else {
@@ -2775,9 +2775,9 @@ fn launch_continue_or_steer(
             session.citations.clear();
             session.steps = vec![AnswerStep {
                 label: if session.has_web && session.capabilities.web_search {
-                    "联网检索与分析".into()
+                    crate::i18n::tr("联网检索与分析", "Searching web & analyzing").into()
                 } else {
-                    "深度思考分析".into()
+                    crate::i18n::tr("深度思考分析", "Analyzing").into()
                 },
                 state: StepState::Active,
             }];
@@ -2796,11 +2796,11 @@ fn launch_continue_or_steer(
             }
             let preview: String = prompt.chars().take(16).collect();
             session.steps.push(AnswerStep {
-                label: format!("已融入补充：{preview}"),
+                label: format!("{}{preview}", crate::i18n::tr("已融入补充：", "Added note: ")),
                 state: StepState::Done,
             });
             session.steps.push(AnswerStep {
-                label: "复用上下文重新生成".into(),
+                label: crate::i18n::tr("复用上下文重新生成", "Regenerating with context").into(),
                 state: StepState::Active,
             });
             session.text.clear();
@@ -2836,9 +2836,9 @@ fn launch_continue_or_steer(
             session.history_id = None;
             session.steps = vec![AnswerStep {
                 label: if session.has_web && session.capabilities.web_search {
-                    "联网检索与追问分析".into()
+                    crate::i18n::tr("联网检索与追问分析", "Searching web & analyzing follow-up").into()
                 } else {
-                    "思考并组织追问回答".into()
+                    crate::i18n::tr("思考并组织追问回答", "Thinking about follow-up").into()
                 },
                 state: StepState::Active,
             }];
@@ -3125,7 +3125,7 @@ async fn run_ask_session_task(
                     last_stream_sync = Some(now);
                     crate::desktop::native_answer::native_answer_update_capsule(
                         sayit_overlay_core::answer::CapsulePhase::Thinking,
-                        "深度思考中…",
+                        crate::i18n::tr("深度思考中…", "Thinking…"),
                     );
                 }
             } else if should_sync
@@ -4523,7 +4523,7 @@ fn ensure_answer_window(app: &AppHandle) -> Result<(), String> {
         ANSWER_WINDOW_LABEL,
         WebviewUrl::App("assistant.html".into()),
     )
-    .title("说吧!智能助手")
+    .title(crate::i18n::tr("说吧!智能助手", "SayIt Assistant"))
     .inner_size(ANSWER_WINDOW_WIDTH, ANSWER_WINDOW_HEIGHT)
     .min_inner_size(
         420.0 + ANSWER_SHADOW_GUTTER * 2.0,

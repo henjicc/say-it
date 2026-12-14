@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, Loader2, Settings2, Sparkles } from "lucide-react";
+import { useT } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Tooltip } from "@/components/ui/Tooltip";
@@ -26,6 +27,7 @@ import { useProviderStore } from "@/store/useProviderStore";
 import { useTranscriptionStore } from "@/store/useTranscriptionStore";
 
 function useOnlineLlmOptions() {
+  const t = useT();
   const allProfiles = useProviderStore((state) => state.profiles);
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const aiOptimize = useTranscriptionStore((state) => state.aiOptimize);
@@ -49,11 +51,11 @@ function useOnlineLlmOptions() {
       localOptions,
       selected: selectedValue,
     }),
-    [executionMode, localOptions, onlineProfiles, selectedValue],
+    [executionMode, localOptions, onlineProfiles, selectedValue, t],
   );
   const llmState = useMemo(
     () => resolveSubtitleOptimizeLlmState(allProfiles, defaultLlmId, aiOptimize),
-    [allProfiles, defaultLlmId, aiOptimize],
+    [allProfiles, defaultLlmId, aiOptimize, t],
   );
 
   return { selectedValue, options, llmState };
@@ -70,6 +72,7 @@ function handleModelSelection(value: string) {
 
 /** 字幕编辑器工具栏用的「AI 优化」轻按钮 + 复用全站统一的 ModelPicker 模型选择面板（仅列在线大模型）。 */
 export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
+  const t = useT();
   const [pickerOpen, setPickerOpen] = useState(false);
   const result = useTranscriptionStore((state) => state.result);
   const aiOptimizing = useTranscriptionStore((state) => state.aiOptimizing);
@@ -91,11 +94,14 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
   };
 
   const tooltipText = aiOptimizing
-    ? "点击取消当前字幕 AI 优化请求。"
+    ? t("transcription.aiOptimize.tooltipCanceling")
     : !canAlign
-      ? "当前识别结果缺少逐字时间戳，请切换带时间戳的识别模型后再使用 AI 优化。"
+      ? t("transcription.aiOptimize.tooltipNoWordTimestamps")
       : llmState.ready
-        ? `使用 ${llmState.displayLabel} 结合音频停顿做语义断句与轻校对，结果支持 ${isMacOS ? "⌘Z" : "Ctrl+Z"} 撤销。`
+        ? t("transcription.aiOptimize.tooltipReady", {
+            model: llmState.displayLabel,
+            undoKey: isMacOS ? "⌘Z" : "Ctrl+Z",
+          })
         : llmState.issue;
 
   return (
@@ -113,7 +119,7 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
           ) : (
             <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
           )}
-          <span>{aiOptimizing ? "取消优化" : "AI 优化"}</span>
+          <span>{aiOptimizing ? t("transcription.aiOptimize.cancel") : t("transcription.aiOptimize.action")}</span>
         </Button>
       </Tooltip>
 
@@ -123,13 +129,13 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
         open={pickerOpen}
         onOpenChange={setPickerOpen}
         disabled={disabled || aiOptimizing}
-        panelLabel="选择字幕 AI 优化模型"
+        panelLabel={t("transcription.aiOptimize.pickerLabel")}
         onChange={handleModelSelection}
         notice={llmState.issue || undefined}
         footer={
           <div className="flex items-center justify-between gap-2">
             <span className="truncate px-1 text-xs text-[var(--color-fg-subtle)]">
-              当前：{llmState.displayLabel}
+              {t("transcription.aiOptimize.currentModel", { model: llmState.displayLabel })}
             </span>
             <Button
               size="sm"
@@ -140,7 +146,7 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
               }}
             >
               <Settings2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-              <span>配置在线大模型…</span>
+              <span>{t("transcription.aiOptimize.configureOnlineLlm")}</span>
             </Button>
           </div>
         }
@@ -151,11 +157,11 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
             size="sm"
             variant="text"
             disabled={triggerDisabled}
-            aria-label="选择字幕 AI 优化模型"
+            aria-label={t("transcription.aiOptimize.pickerLabel")}
             aria-controls={panelId}
             aria-expanded={open}
             aria-haspopup="dialog"
-            title={`选择字幕优化模型（当前：${llmState.displayLabel}）`}
+            title={t("transcription.aiOptimize.pickerTriggerTitle", { model: llmState.displayLabel })}
             onClick={toggle}
             onKeyDown={(event) => {
               if (event.key === "ArrowDown") {
@@ -180,7 +186,8 @@ export function AiOptimizeButton({ disabled = false }: { disabled?: boolean }) {
 }
 
 /** 专业模式与「用途」页共用的字幕 AI 优化模型行（支持本地多任务模型与在线大模型）。 */
-export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: string } = {}) {
+export function SubtitleOptimizeModelRow({ label }: { label?: string } = {}) {
+  const t = useT();
   const allProfiles = useProviderStore((state) => state.profiles);
   const aiOptimize = useTranscriptionStore((state) => state.aiOptimize);
   const { selectedValue, options } = useOnlineLlmOptions();
@@ -193,9 +200,9 @@ export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: s
 
   return (
     <Row
-      label={label}
+      label={label ?? t("transcription.aiOptimize.rowLabel")}
       controlId="subtitle-ai-optimize-model"
-      hint="用于录音转写字幕的 AI 语义断句与轻校对，支持本地 SayIt-Polish 模型与在线大模型，结果锚定回逐字时间戳。"
+      hint={t("transcription.aiOptimize.rowHint")}
       message={issue}
     >
       <div className={ROW_CONTROL_W}>
@@ -204,7 +211,7 @@ export function SubtitleOptimizeModelRow({ label = "字幕优化" }: { label?: s
           value={selectedValue}
           options={options}
           fallbackLabel={fallbackLabel}
-          panelLabel="选择字幕优化模型"
+          panelLabel={t("transcription.aiOptimize.rowPickerLabel")}
           onChange={handleModelSelection}
         />
       </div>

@@ -4,6 +4,7 @@ import { FolderOpen, RefreshCw } from "lucide-react";
 import { Field } from "@/components/ui/Field";
 import { IconButton } from "@/components/ui/IconButton";
 import { Select } from "@/components/ui/Input";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { isMacOS, isWindows } from "@/lib/platform";
 import { CMD, cmd } from "@/lib/tauri";
@@ -15,8 +16,8 @@ function processKey(processName: string) {
   return processName.trim().toLowerCase();
 }
 
-function errorDetail(error: unknown) {
-  return error instanceof Error ? error.message : String(error || "未知错误");
+function errorDetail(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message : String(error || fallback);
 }
 
 export interface RunningAppSelection {
@@ -30,9 +31,9 @@ export function RunningAppPicker({
   value,
   onSelect,
   onClear,
-  label = "软件",
+  label,
   hint,
-  placeholder = "请选择软件",
+  placeholder,
   disabled = false,
   className,
 }: {
@@ -45,6 +46,9 @@ export function RunningAppPicker({
   disabled?: boolean;
   className?: string;
 }) {
+  const t = useT();
+  const resolvedLabel = label ?? t("dictation.runningApp.label");
+  const resolvedPlaceholder = placeholder ?? t("dictation.runningApp.placeholder");
   const controlId = useId();
   const [runningApps, setRunningApps] = useState<RunningApp[]>([]);
   const [loading, setLoading] = useState(false);
@@ -58,11 +62,11 @@ export function RunningAppPicker({
     try {
       setRunningApps(await cmd<RunningApp[]>(CMD.listRunningApps));
     } catch (error) {
-      setMessage(`读取软件列表失败：${errorDetail(error)}`);
+      setMessage(t("dictation.runningApp.loadFailed", { error: errorDetail(error, t("dictation.common.unknownError")) }));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     void loadRunningApps();
@@ -88,7 +92,7 @@ export function RunningAppPicker({
     try {
       await onSelect(selection);
     } catch (error) {
-      setMessage(`更新软件选择失败：${errorDetail(error)}`);
+      setMessage(t("dictation.runningApp.updateFailed", { error: errorDetail(error, t("dictation.common.unknownError")) }));
     }
   };
 
@@ -98,7 +102,7 @@ export function RunningAppPicker({
     try {
       await onClear();
     } catch (error) {
-      setMessage(`更新软件选择失败：${errorDetail(error)}`);
+      setMessage(t("dictation.runningApp.updateFailed", { error: errorDetail(error, t("dictation.common.unknownError")) }));
     }
   };
 
@@ -112,8 +116,8 @@ export function RunningAppPicker({
         multiple: false,
         directory: false,
         filters: isMacOS
-          ? [{ name: "macOS 应用程序", extensions: ["app"] }]
-          : [{ name: "Windows 应用程序", extensions: ["exe"] }],
+          ? [{ name: t("dictation.runningApp.filterMac"), extensions: ["app"] }]
+          : [{ name: t("dictation.runningApp.filterWin"), extensions: ["exe"] }],
       });
       if (typeof selected !== "string") return;
       const identity = await cmd<RunningApp>(CMD.resolveApplicationIdentity, { path: selected });
@@ -124,7 +128,7 @@ export function RunningAppPicker({
         source: "file",
       });
     } catch (error) {
-      setMessage(`选择应用程序失败：${errorDetail(error)}`);
+      setMessage(t("dictation.runningApp.pickFailed", { error: errorDetail(error, t("dictation.common.unknownError")) }));
     } finally {
       pickingRef.current = false;
       setPicking(false);
@@ -134,14 +138,14 @@ export function RunningAppPicker({
   return (
     <div className={cn("flex flex-col gap-1.5", className)}>
       <Field
-        label={label}
+        label={resolvedLabel}
         controlId={controlId}
         hint={hint}
         actions={(
           <>
             {supportsApplicationBrowse && (
               <IconButton
-                label={isMacOS ? "从本地选择 macOS 应用" : "从本地选择 EXE"}
+                label={isMacOS ? t("dictation.runningApp.browseMac") : t("dictation.runningApp.browseWin")}
                 variant="ghost"
                 disabled={disabled || picking}
                 onClick={() => void browseApplication()}
@@ -150,8 +154,8 @@ export function RunningAppPicker({
               </IconButton>
             )}
             <IconButton
-              label="刷新软件列表"
-                variant="ghost"
+              label={t("dictation.runningApp.refresh")}
+              variant="ghost"
               disabled={disabled || loading}
               onClick={() => void loadRunningApps()}
             >
@@ -167,7 +171,7 @@ export function RunningAppPicker({
         <Select
           id={controlId}
           searchable
-          searchPlaceholder="搜索软件…"
+          searchPlaceholder={t("dictation.runningApp.searchPlaceholder")}
           value={selectedValue}
           disabled={disabled}
           onChange={(event) => {
@@ -187,9 +191,9 @@ export function RunningAppPicker({
             });
           }}
         >
-          <option value="">{loading && uniqueRunningApps.length === 0 ? "正在读取软件列表…" : placeholder}</option>
+          <option value="">{loading && uniqueRunningApps.length === 0 ? t("dictation.runningApp.loading") : resolvedPlaceholder}</option>
           {value && !selectedRunningApp && (
-            <option value={value}>{value}（未运行）</option>
+            <option value={value}>{t("dictation.runningApp.notRunning", { value })}</option>
           )}
           {uniqueRunningApps.map((app) => (
             <option key={processKey(app.processName)} value={app.processName}>

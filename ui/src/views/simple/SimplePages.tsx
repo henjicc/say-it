@@ -8,6 +8,7 @@ import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import {
@@ -38,25 +39,29 @@ type SimpleDictFeature = "dictate" | "polish" | "orb";
 
 const DICTATION_SCENES = ["dictationRealtime", "dictationFile"];
 
-const POLISH_LEVEL_OPTIONS: TabItem<PolishLevel>[] = [
-  { key: "light", label: "轻" },
-  { key: "medium", label: "中" },
-  { key: "high", label: "高" },
+const SIMPLE_DICT_FEATURE_META: Array<{
+  key: SimpleDictFeature;
+  labelKey: "onboarding.simple.dict.tab.dictate" | "onboarding.simple.dict.tab.polish" | "onboarding.simple.dict.tab.orb";
+  icon: React.ReactNode;
+}> = [
+  { key: "dictate", labelKey: "onboarding.simple.dict.tab.dictate", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+  { key: "polish", labelKey: "onboarding.simple.dict.tab.polish", icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+  { key: "orb", labelKey: "onboarding.simple.dict.tab.orb", icon: <FloatingOrbIcon className="h-3.5 w-3.5" strokeWidth={1.8} /> },
 ];
 
-const SIMPLE_DICT_FEATURES: Array<{ key: SimpleDictFeature; label: string; icon: React.ReactNode }> = [
-  { key: "dictate", label: "按键听写", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "polish", label: "智能润色", icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "orb", label: "悬浮球", icon: <FloatingOrbIcon className="h-3.5 w-3.5" strokeWidth={1.8} /> },
-];
-
-const SIMPLE_MORE_FEATURES: Array<{ key: AssistantActionKey; label: string; icon: React.ReactNode; demo: FeatureDemoKind }> = [
-  { key: "translateSpeech", label: "翻译输入", icon: <Languages className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "translate" },
-  { key: "editSelection", label: "选区编辑", icon: <PencilLine className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "edit" },
-  { key: "ask", label: "智能助手", icon: <MessageCircleQuestion className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "ask" },
+const SIMPLE_MORE_FEATURE_META: Array<{
+  key: AssistantActionKey;
+  labelKey: "onboarding.simple.more.tab.translate" | "onboarding.simple.more.tab.edit" | "onboarding.simple.more.tab.ask";
+  icon: React.ReactNode;
+  demo: FeatureDemoKind;
+}> = [
+  { key: "translateSpeech", labelKey: "onboarding.simple.more.tab.translate", icon: <Languages className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "translate" },
+  { key: "editSelection", labelKey: "onboarding.simple.more.tab.edit", icon: <PencilLine className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "edit" },
+  { key: "ask", labelKey: "onboarding.simple.more.tab.ask", icon: <MessageCircleQuestion className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "ask" },
 ];
 
 function SimpleReadinessFoot() {
+  const t = useT();
   const { data: setupStatus, error, refresh } = useCachedQuery(setupStatusQuery);
   const [detailOpen, setDetailOpen] = useState(false);
   const asrModel = useDictPrefs((s) => s.prefs.asrModel);
@@ -80,7 +85,7 @@ function SimpleReadinessFoot() {
     return (
       <div className="flex h-6 items-center gap-2 text-xs text-[var(--color-fg-subtle)]">
         <span className="h-[7px] w-[7px] rounded-full bg-[var(--color-ok)]" aria-hidden />
-        已就绪
+        {t("onboarding.simple.status.ready")}
       </div>
     );
   }
@@ -91,14 +96,25 @@ function SimpleReadinessFoot() {
         <span className="flex min-w-0 items-center gap-1.5">
           <CircleAlert className="h-3.5 w-3.5 flex-none text-[var(--color-warn)]" aria-hidden />
           <span role="status" className="truncate">
-            {failed ? "环境检查失败" : pending > 0 ? `${pending} 项需要处理` : modelIssue}
+            {failed
+              ? t("onboarding.simple.status.checkFailed")
+              : pending > 0
+                ? t("onboarding.simple.status.pendingCount", { count: pending })
+                : modelIssue}
           </span>
         </span>
         {(failed || pending > 0) && (
-          <Button size="sm" onClick={() => setDetailOpen(true)}>查看</Button>
+          <Button size="sm" onClick={() => setDetailOpen(true)}>{t("onboarding.simple.status.view")}</Button>
         )}
       </div>
-      <Modal open={detailOpen} onClose={() => setDetailOpen(false)} title="环境状态" padded={false} className="max-w-xl" bodyClassName="py-1">
+      <Modal
+        open={detailOpen}
+        onClose={() => setDetailOpen(false)}
+        title={t("onboarding.simple.status.modalTitle")}
+        padded={false}
+        className="max-w-xl"
+        bodyClassName="py-1"
+      >
         <EnvironmentStatus />
       </Modal>
     </>
@@ -107,16 +123,23 @@ function SimpleReadinessFoot() {
 
 /** 1. 语音输入：左 368px 顶对齐配置 + 底就绪状态 | 右纯净单一演示动画（可点击气泡原地试说）。 */
 export function SimpleDictation() {
+  const t = useT();
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
   const [featureDir, setFeatureDir] = useState<SlideDirection>(0);
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
   const [snippetsModalOpen, setSnippetsModalOpen] = useState(false);
   const [personaModalOpen, setPersonaModalOpen] = useState(false);
 
+  const polishLevelOptions: TabItem<PolishLevel>[] = [
+    { key: "light", label: t("onboarding.prefs.polishLevel.light") },
+    { key: "medium", label: t("onboarding.prefs.polishLevel.medium") },
+    { key: "high", label: t("onboarding.prefs.polishLevel.high") },
+  ];
+
   const selectFeature = (next: SimpleDictFeature) => {
     if (next === feature) return;
-    const prevIdx = SIMPLE_DICT_FEATURES.findIndex((item) => item.key === feature);
-    const nextIdx = SIMPLE_DICT_FEATURES.findIndex((item) => item.key === next);
+    const prevIdx = SIMPLE_DICT_FEATURE_META.findIndex((item) => item.key === feature);
+    const nextIdx = SIMPLE_DICT_FEATURE_META.findIndex((item) => item.key === next);
     setFeatureDir(nextIdx > prevIdx ? 1 : -1);
     setFeature(next);
   };
@@ -128,7 +151,7 @@ export function SimpleDictation() {
 
   const prefs = useDictPrefs((s) => s.prefs);
   const patchDict = useDictPrefs((s) => s.patch);
-  const contextToggle = useActiveAppContextToggle("看屏识词");
+  const contextToggle = useActiveAppContextToggle(t("onboarding.prefs.screenContext.title"));
 
   const floatingOrb = useFloatingOrbStore((s) => s.settings);
   const floatingOrbError = useFloatingOrbStore((s) => s.error);
@@ -141,7 +164,9 @@ export function SimpleDictation() {
   const errorOnRapidClick = useMouseGestureStore((s) => s.errorTarget === "rapidClick");
   const updateMouseGesture = useMouseGestureStore((s) => s.update);
   const gestureErrorMessage = mouseGestureError && (
-    <span role="alert" className="text-[var(--color-err)]">鼠标手势不可用：{mouseGestureError}</span>
+    <span role="alert" className="text-[var(--color-err)]">
+      {t("onboarding.simple.orb.gestureError", { error: mouseGestureError })}
+    </span>
   );
 
   const demoKind: FeatureDemoKind = feature === "dictate"
@@ -179,10 +204,10 @@ export function SimpleDictation() {
         <>
           <div
             role="tablist"
-            aria-label="语音输入功能"
+            aria-label={t("onboarding.simple.dict.tabsLabel")}
             className="grid h-[32px] w-full grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
           >
-            {SIMPLE_DICT_FEATURES.map((item) => {
+            {SIMPLE_DICT_FEATURE_META.map((item) => {
               const active = feature === item.key;
               return (
                 <button
@@ -200,7 +225,7 @@ export function SimpleDictation() {
                   )}
                 >
                   {item.icon}
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate">{t(item.labelKey)}</span>
                 </button>
               );
             })}
@@ -224,45 +249,51 @@ export function SimpleDictation() {
             {feature === "polish" && (
               <div className="flex flex-col gap-6">
                 <Group>
-                  <Row label="启用智能润色" hint="识别结束后自动去口头禅、纠正改口并补全标点。">
+                  <Row
+                    label={t("onboarding.simple.polish.enable")}
+                    hint={t("onboarding.simple.polish.enableHint")}
+                  >
                     <Switch
                       checked={prefs.smartProcessingEnabled}
                       onChange={(value) => void patchDict({ smartProcessingEnabled: value })}
-                      label="启用智能润色"
+                      label={t("onboarding.simple.polish.enable")}
                     />
                   </Row>
                   <Reveal open={prefs.smartProcessingEnabled}>
                     <SubRows>
-                      <SmartLlmRow label="润色模型" />
-                      <Row label="整理程度" hint="轻：只去语气词加标点；中：去掉口头禅与改口；高：重组语序分点。">
+                      <SmartLlmRow label={t("onboarding.simple.polish.model")} />
+                      <Row
+                        label={t("onboarding.simple.polish.level")}
+                        hint={t("onboarding.simple.polish.levelHint")}
+                      >
                         <Tabs<PolishLevel>
                           variant="view"
-                          ariaLabel="整理程度"
-                          tabs={POLISH_LEVEL_OPTIONS}
+                          ariaLabel={t("onboarding.simple.polish.level")}
+                          tabs={polishLevelOptions}
                           active={activePolishLevel}
                           onChange={setAllPolishLevel}
                         />
                       </Row>
                       <Row
-                        label="看屏识词"
-                        hint="结合当前窗口文字识别专有名词与指代，大幅提高准确率。使用本地模型时全程不出本机。"
+                        label={t("onboarding.prefs.screenContext.title")}
+                        hint={t("onboarding.simple.polish.screenContextHint")}
                       >
                         <Switch
                           checked={prefs.activeAppContextEnabled}
                           onChange={contextToggle.toggle}
-                          label="看屏识词"
+                          label={t("onboarding.prefs.screenContext.title")}
                         />
                       </Row>
                       <Reveal open={prefs.activeAppContextEnabled}>
                         <SubRows>
                           <Row
-                            label="屏幕隐私脱敏"
-                            hint="在屏幕文字交给模型前，自动遮蔽常见 API 密钥、手机号、证件号与银行卡号；不介意可关闭。"
+                            label={t("onboarding.prefs.redaction.title")}
+                            hint={t("onboarding.simple.polish.redactionHint")}
                           >
                             <Switch
                               checked={prefs.activeAppContextRedactionEnabled}
                               onChange={(value) => void patchDict({ activeAppContextRedactionEnabled: value })}
-                              label="屏幕隐私脱敏"
+                              label={t("onboarding.prefs.redaction.title")}
                             />
                           </Row>
                         </SubRows>
@@ -271,10 +302,10 @@ export function SimpleDictation() {
                   </Reveal>
                 </Group>
 
-                <Group title="个性化与规则">
+                <Group title={t("onboarding.simple.rules.groupTitle")}>
                   <Row
-                    label="个性设定"
-                    hint="设置常用人名、专业术语与个人背景，让语音识别和润色更懂你。"
+                    label={t("onboarding.simple.rules.persona")}
+                    hint={t("onboarding.simple.rules.personaHint")}
                   >
                     <Button
                       size="sm"
@@ -282,13 +313,13 @@ export function SimpleDictation() {
                       onClick={() => setPersonaModalOpen(true)}
                       className="pr-1.5 text-[var(--color-fg-muted)]"
                     >
-                      <span>常用词与背景</span>
+                      <span>{t("onboarding.simple.rules.personaAction")}</span>
                       <ChevronRight className="h-3.5 w-3.5 opacity-60" strokeWidth={1.75} aria-hidden />
                     </Button>
                   </Row>
                   <Row
-                    label="本地规则"
-                    hint="按自定义词表或正则清理语气词、规范标点并纠错，在润色之后作最终兜底。"
+                    label={t("onboarding.simple.rules.localRules")}
+                    hint={t("onboarding.simple.rules.localRulesHint")}
                   >
                     <Button
                       size="sm"
@@ -297,16 +328,16 @@ export function SimpleDictation() {
                       className="pr-1.5"
                     >
                       <span className={prefs.localRulesEnabled ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-muted)]"}>
-                        {prefs.localRulesEnabled ? "已开启" : "已关闭"}
+                        {prefs.localRulesEnabled ? t("onboarding.simple.state.on") : t("onboarding.simple.state.off")}
                       </span>
                       <ChevronRight className="h-3.5 w-3.5 text-[var(--color-fg-muted)] opacity-60" strokeWidth={1.75} aria-hidden />
                     </Button>
                   </Row>
                   <Row
-                    label="快捷短语"
+                    label={t("onboarding.simple.rules.snippets")}
                     hint={isMacOS
-                      ? "说完预设触发词直接原样展开整段多行内容，跳过润色零延迟。"
-                      : "说完预设触发词直接原样展开整段多行内容，跳过润色零延迟；也可配置纯字母短码在输入法中秒出。"}
+                      ? t("onboarding.simple.rules.snippetsHintMac")
+                      : t("onboarding.simple.rules.snippetsHintWin")}
                   >
                     <Button
                       size="sm"
@@ -319,10 +350,10 @@ export function SimpleDictation() {
                         return (
                           <span className={prefs.snippetsEnabled && activeCount > 0 ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-muted)]"}>
                             {!prefs.snippetsEnabled
-                              ? "已关闭"
+                              ? t("onboarding.simple.state.off")
                               : activeCount > 0
-                                ? `${activeCount} 条`
-                                : "去添加"}
+                                ? t("onboarding.simple.rules.snippetsCount", { count: activeCount })
+                                : t("onboarding.simple.rules.snippetsAdd")}
                           </span>
                         );
                       })()}
@@ -336,21 +367,21 @@ export function SimpleDictation() {
             {feature === "orb" && (
               <Group>
                 <Row
-                  label="晃动鼠标唤出"
-                  hint="快速左右晃动鼠标，立即在光标旁唤出悬浮球或直接开始说话。"
+                  label={t("onboarding.simple.orb.shake")}
+                  hint={t("onboarding.simple.orb.shakeHint")}
                   message={!errorOnRapidClick ? gestureErrorMessage : undefined}
                 >
                   <Switch
                     checked={mouseGesture.enabled}
                     onChange={(enabled) => void updateMouseGesture({ enabled }).catch(() => undefined)}
-                    label="晃动鼠标唤出"
+                    label={t("onboarding.simple.orb.shake")}
                   />
                 </Row>
                 <Reveal open={mouseGesture.enabled}>
                   <SubRows>
                     <SliderRow
-                      label="晃动灵敏度"
-                      hint="数值越低越不容易误触发。"
+                      label={t("onboarding.simple.orb.sensitivity")}
+                      hint={t("onboarding.simple.orb.sensitivityHint")}
                       min={0}
                       max={100}
                       step={5}
@@ -364,13 +395,16 @@ export function SimpleDictation() {
                 <RapidClickRow message={errorOnRapidClick ? gestureErrorMessage : undefined} />
                 <Reveal open={mouseGesture.enabled || mouseGesture.rapidClickEnabled}>
                   <SubRows>
-                    <Row label="唤出后" hint="弹出悬浮球：先在光标旁浮现悬浮球，点击后开始；直接开始：触发后立刻开始听写。">
+                    <Row
+                      label={t("onboarding.simple.orb.afterSummon")}
+                      hint={t("onboarding.simple.orb.afterSummonHint")}
+                    >
                       <Tabs<"confirm" | "direct">
                         variant="view"
-                        ariaLabel="唤出后"
+                        ariaLabel={t("onboarding.simple.orb.afterSummon")}
                         tabs={[
-                          { key: "confirm", label: "弹出悬浮球" },
-                          { key: "direct", label: "直接开始" },
+                          { key: "confirm", label: t("onboarding.simple.orb.modeConfirm") },
+                          { key: "direct", label: t("onboarding.simple.orb.modeDirect") },
                         ]}
                         active={mouseGesture.mode}
                         onChange={(mode) => void updateMouseGesture({ mode }).catch(() => undefined)}
@@ -378,28 +412,35 @@ export function SimpleDictation() {
                     </Row>
                   </SubRows>
                 </Reveal>
-                <Row label="说完自动回车" hint="识别完成后自动发送。">
+                <Row
+                  label={t("onboarding.simple.orb.autoEnter")}
+                  hint={t("onboarding.simple.orb.autoEnterHint")}
+                >
                   <Switch
                     checked={floatingOrb.autoEnter}
                     onChange={(enabled) => void setFloatingOrbAutoEnter(enabled).catch(() => undefined)}
-                    label="说完自动回车"
+                    label={t("onboarding.simple.orb.autoEnter")}
                   />
                 </Row>
                 <Row
-                  label="常驻桌面悬浮球"
-                  hint="在桌面显示一个可随时点击开始说话的悬浮球；同时开启晃动唤出时，晃动会把悬浮球召到光标旁。"
-                  message={floatingOrbError && <span role="alert" className="text-[var(--color-err)]">保存悬浮球设置失败：{floatingOrbError}</span>}
+                  label={t("onboarding.simple.orb.alwaysOn")}
+                  hint={t("onboarding.simple.orb.alwaysOnHint")}
+                  message={floatingOrbError && (
+                    <span role="alert" className="text-[var(--color-err)]">
+                      {t("onboarding.simple.orb.saveError", { error: floatingOrbError })}
+                    </span>
+                  )}
                 >
                   <Switch
                     checked={floatingOrb.enabled}
                     onChange={(enabled) => void setFloatingOrbEnabled(enabled).catch(() => undefined)}
-                    label="常驻桌面悬浮球"
+                    label={t("onboarding.simple.orb.alwaysOn")}
                   />
                 </Row>
                 <Reveal open={floatingOrb.enabled}>
                   <SubRows>
                     <SliderRow
-                      label="大小"
+                      label={t("onboarding.simple.orb.size")}
                       min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
                       max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
                       step={1}
@@ -410,7 +451,7 @@ export function SimpleDictation() {
                       onChange={(sizePercent) => void updateFloatingOrbAppearance({ sizePercent }).catch(() => undefined)}
                     />
                     <SliderRow
-                      label="不透明度"
+                      label={t("onboarding.simple.orb.opacity")}
                       min={FLOATING_ORB_OPACITY_RANGE.min}
                       max={FLOATING_ORB_OPACITY_RANGE.max}
                       step={1}
@@ -450,8 +491,18 @@ export function SimpleDictation() {
         </CrossSlide>
       }
       />
-      <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} title="本地规则" showToggle />
-      <QuickSnippetsModal open={snippetsModalOpen} onClose={() => setSnippetsModalOpen(false)} title="快捷短语" showToggle />
+      <LocalRulesModal
+        open={rulesModalOpen}
+        onClose={() => setRulesModalOpen(false)}
+        title={t("onboarding.simple.rules.localRules")}
+        showToggle
+      />
+      <QuickSnippetsModal
+        open={snippetsModalOpen}
+        onClose={() => setSnippetsModalOpen(false)}
+        title={t("onboarding.simple.rules.snippets")}
+        showToggle
+      />
       <PersonaModal open={personaModalOpen} onClose={() => setPersonaModalOpen(false)} />
       {contextToggle.modal}
     </>
@@ -461,6 +512,7 @@ export function SimpleDictation() {
 
 /** 4. 更多功能：与语音输入一致的「左 368px 顶部 3 切换配置 + 右动画演示舞台」（翻译输入 / 选区编辑 / 智能助手）。 */
 export function SimpleMore() {
+  const t = useT();
   const action = useUiStore((s) => s.assistantAction);
   const setAction = useUiStore((s) => s.setAssistantAction);
   const [featureDir, setFeatureDir] = useState<SlideDirection>(0);
@@ -468,14 +520,14 @@ export function SimpleMore() {
 
   const selectAction = (next: AssistantActionKey) => {
     if (next === action) return;
-    const prevIdx = SIMPLE_MORE_FEATURES.findIndex((item) => item.key === action);
-    const nextIdx = SIMPLE_MORE_FEATURES.findIndex((item) => item.key === next);
+    const prevIdx = SIMPLE_MORE_FEATURE_META.findIndex((item) => item.key === action);
+    const nextIdx = SIMPLE_MORE_FEATURE_META.findIndex((item) => item.key === next);
     setFeatureDir(nextIdx > prevIdx ? 1 : -1);
     setAction(next);
   };
 
   const binding = bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
-  const current = SIMPLE_MORE_FEATURES.find((item) => item.key === action) ?? SIMPLE_MORE_FEATURES[0];
+  const current = SIMPLE_MORE_FEATURE_META.find((item) => item.key === action) ?? SIMPLE_MORE_FEATURE_META[0];
 
   return (
     <SimpleSplit
@@ -483,10 +535,10 @@ export function SimpleMore() {
         <>
           <div
             role="tablist"
-            aria-label="更多功能切换"
+            aria-label={t("onboarding.simple.more.tabsLabel")}
             className="grid h-[32px] w-full grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
           >
-            {SIMPLE_MORE_FEATURES.map((item) => {
+            {SIMPLE_MORE_FEATURE_META.map((item) => {
               const active = action === item.key;
               return (
                 <button
@@ -504,7 +556,7 @@ export function SimpleMore() {
                   )}
                 >
                   {item.icon}
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate">{t(item.labelKey)}</span>
                 </button>
               );
             })}

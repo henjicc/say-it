@@ -1,4 +1,5 @@
 import { CMD, cmd } from "@/lib/tauri";
+import { t } from "@/i18n";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useCompareStore, type CompareCellRuntime, type CompareCellStatus, type ComparePhase } from "@/store/useCompareStore";
 import { ensureProviderReady } from "@/features/transcription/controller";
@@ -37,15 +38,15 @@ export async function startCompare() {
   const store = useCompareStore.getState();
   if (store.phase !== "idle") return;
   if (!store.prefs.cellModels.some(Boolean)) {
-    store.setRuntime({ globalError: "请至少选择一个模型" });
+    store.setRuntime({ globalError: t("models.compare.selectAtLeastOne") });
     return;
   }
   if (store.prefs.sourceMode === "upload" && !store.selectedFile) {
-    store.setRuntime({ globalError: "请先选择音频文件" });
+    store.setRuntime({ globalError: t("models.compare.selectAudioFile") });
     return;
   }
   if (!(await ensureProviderReady())) {
-    store.setRuntime({ globalError: "请先在设置中保存阿里云百炼 API Key" });
+    store.setRuntime({ globalError: t("models.compare.saveBailianKey") });
     return;
   }
   try {
@@ -59,7 +60,7 @@ export async function startCompare() {
       },
     }));
   } catch (error) {
-    store.setRuntime({ globalError: String(error || "启动对比失败") });
+    store.setRuntime({ globalError: String(error || t("models.compare.startFailed")) });
   }
 }
 
@@ -67,7 +68,7 @@ export async function stopCompare() {
   try {
     applyRuntime(await cmd<RuntimeSnapshot>(CMD.compareStop));
   } catch (error) {
-    useCompareStore.getState().setRuntime({ globalError: String(error || "停止对比失败") });
+    useCompareStore.getState().setRuntime({ globalError: String(error || t("models.compare.stopFailed")) });
   }
 }
 

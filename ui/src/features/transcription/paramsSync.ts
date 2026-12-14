@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { t } from "@/i18n";
 
 import { isSupportedFileModel } from "@/features/asr/modelOptions";
 import { DEFAULT_TRANSCRIPTION_PARAMS, type TranscriptionParams } from "@/store/useTranscriptionStore";
@@ -105,7 +106,7 @@ export function useTranscriptionParamsSync({
         onMessage("");
       } catch (error) {
         lastSavedRef.current = previous;
-        onMessage(`识别参数保存失败：${String(error)}`);
+        onMessage(t("transcription.params.saveFailed", { error: String(error) }));
       }
     }, debounceMs);
     return () => window.clearTimeout(timer);

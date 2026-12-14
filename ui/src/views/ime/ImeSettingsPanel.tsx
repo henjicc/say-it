@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
+import { useT } from "@/i18n";
 import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Group, ROW_CONTROL_W, Reveal, Row } from "@/components/ui/Group";
@@ -19,20 +20,28 @@ import { notify } from "@/store/useToastStore";
 
 interface PinyinSchemeOption {
   value: string;
-  label: string;
+  labelKey:
+    | "dictation.ime.scheme.full"
+    | "dictation.ime.scheme.flypy"
+    | "dictation.ime.scheme.zrm"
+    | "dictation.ime.scheme.mspy"
+    | "dictation.ime.scheme.sogou"
+    | "dictation.ime.scheme.abc"
+    | "dictation.ime.scheme.ziguang"
+    | "dictation.ime.scheme.jiajia";
   schemaId: string;
   shuangpinScheme: string | null;
 }
 
 const PINYIN_SCHEMES: readonly PinyinSchemeOption[] = [
-  { value: "full", label: "全拼", schemaId: "rime_ice", shuangpinScheme: null },
-  { value: "double_pinyin_flypy", label: "小鹤双拼", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_flypy" },
-  { value: "double_pinyin", label: "自然码双拼", schemaId: "rime_ice", shuangpinScheme: "double_pinyin" },
-  { value: "double_pinyin_mspy", label: "微软双拼", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_mspy" },
-  { value: "double_pinyin_sogou", label: "搜狗双拼", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_sogou" },
-  { value: "double_pinyin_abc", label: "智能 ABC 双拼", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_abc" },
-  { value: "double_pinyin_ziguang", label: "紫光双拼", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_ziguang" },
-  { value: "double_pinyin_jiajia", label: "拼音加加双拼", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_jiajia" },
+  { value: "full", labelKey: "dictation.ime.scheme.full", schemaId: "rime_ice", shuangpinScheme: null },
+  { value: "double_pinyin_flypy", labelKey: "dictation.ime.scheme.flypy", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_flypy" },
+  { value: "double_pinyin", labelKey: "dictation.ime.scheme.zrm", schemaId: "rime_ice", shuangpinScheme: "double_pinyin" },
+  { value: "double_pinyin_mspy", labelKey: "dictation.ime.scheme.mspy", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_mspy" },
+  { value: "double_pinyin_sogou", labelKey: "dictation.ime.scheme.sogou", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_sogou" },
+  { value: "double_pinyin_abc", labelKey: "dictation.ime.scheme.abc", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_abc" },
+  { value: "double_pinyin_ziguang", labelKey: "dictation.ime.scheme.ziguang", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_ziguang" },
+  { value: "double_pinyin_jiajia", labelKey: "dictation.ime.scheme.jiajia", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_jiajia" },
 ];
 
 const PAGE_SIZE_OPTIONS = [3, 4, 5, 6, 7, 8, 9] as const;
@@ -50,56 +59,12 @@ function resolveSchemeKey(settings: ImeSettings): string {
   return "full";
 }
 
-function statusBadge(status: ImeStatus | null): { text: string; tone: "neutral" | "ok" | "warn" | "err" } {
-  if (!status) return { text: "读取中", tone: "neutral" };
-  if (!status.supported || status.phase === "unsupported") return { text: "暂未开放", tone: "neutral" };
-  switch (status.phase) {
-    case "ready":
-      return { text: "已启用", tone: "ok" };
-    case "downloading":
-      return { text: "下载中", tone: "warn" };
-    case "registering":
-      return { text: "等待授权", tone: "warn" };
-    case "deploying":
-      return { text: "初始化中", tone: "warn" };
-    case "unregistering":
-      return { text: "关闭中", tone: "warn" };
-    case "unregistered":
-      return { text: "待重新注册", tone: "warn" };
-    case "error":
-      return { text: "异常", tone: "err" };
-    default:
-      return { text: "未启用", tone: "neutral" };
-  }
-}
-
-function phaseProgressMessage(status: ImeStatus | null): string | null {
-  if (!status) return null;
-  if (status.phase === "downloading") {
-    const p = status.downloadProgress;
-    if (p && p.totalBytes > 0) {
-      const pct = Math.min(100, Math.round((p.downloadedBytes / p.totalBytes) * 100));
-      return `正在下载 ${p.filename}（${formatImeBytes(p.downloadedBytes)} / ${formatImeBytes(p.totalBytes)} · ${pct}%）`;
-    }
-    return "正在下载输入法组件与词库…";
-  }
-  if (status.phase === "registering") {
-    return "请在弹出的 Windows 管理员授权窗口中点击「是」，以完成系统输入法注册。";
-  }
-  if (status.phase === "deploying") {
-    return "正在初始化拼音引擎与词库…";
-  }
-  if (status.phase === "unregistering") {
-    return "正在从系统语言栏注销说吧输入法…";
-  }
-  return null;
-}
-
 /**
  * 说吧输入法设置面板（默认关闭，开启后平滑展开二级配置）。
  * 仅在专业模式（语音输入 → 输入法 · Beta）中提供。
  */
 export function ImeSettingsPanel() {
+  const t = useT();
   const status = useImeStore((s) => s.status);
   const busyAction = useImeStore((s) => s.busyAction);
   const actionError = useImeStore((s) => s.actionError);
@@ -114,12 +79,60 @@ export function ImeSettingsPanel() {
     return release;
   }, [refresh]);
 
+  const badge = useMemo((): { text: string; tone: "neutral" | "ok" | "warn" | "err" } => {
+    if (!status) return { text: t("dictation.ime.badge.loading"), tone: "neutral" };
+    if (!status.supported || status.phase === "unsupported") return { text: t("dictation.ime.badge.unsupported"), tone: "neutral" };
+    switch (status.phase) {
+      case "ready":
+        return { text: t("dictation.ime.badge.ready"), tone: "ok" };
+      case "downloading":
+        return { text: t("dictation.ime.badge.downloading"), tone: "warn" };
+      case "registering":
+        return { text: t("dictation.ime.badge.registering"), tone: "warn" };
+      case "deploying":
+        return { text: t("dictation.ime.badge.deploying"), tone: "warn" };
+      case "unregistering":
+        return { text: t("dictation.ime.badge.unregistering"), tone: "warn" };
+      case "unregistered":
+        return { text: t("dictation.ime.badge.unregistered"), tone: "warn" };
+      case "error":
+        return { text: t("dictation.ime.badge.error"), tone: "err" };
+      default:
+        return { text: t("dictation.ime.badge.disabled"), tone: "neutral" };
+    }
+  }, [status, t]);
+
+  const progressText = useMemo((): string | null => {
+    if (!status) return null;
+    if (status.phase === "downloading") {
+      const p = status.downloadProgress;
+      if (p && p.totalBytes > 0) {
+        const pct = Math.min(100, Math.round((p.downloadedBytes / p.totalBytes) * 100));
+        return t("dictation.ime.progress.downloadingFile", {
+          filename: p.filename,
+          downloaded: formatImeBytes(p.downloadedBytes),
+          total: formatImeBytes(p.totalBytes),
+          pct,
+        });
+      }
+      return t("dictation.ime.progress.downloading");
+    }
+    if (status.phase === "registering") {
+      return t("dictation.ime.progress.registering");
+    }
+    if (status.phase === "deploying") {
+      return t("dictation.ime.progress.deploying");
+    }
+    if (status.phase === "unregistering") {
+      return t("dictation.ime.progress.unregistering");
+    }
+    return null;
+  }, [status, t]);
+
   const supported = status ? status.supported && status.phase !== "unsupported" : true;
   const settings = status?.settings ?? DEFAULT_IME_SETTINGS;
   const enabled = Boolean(status?.enabled);
   const busy = busyAction !== null || isImeBusyPhase(status?.phase);
-  const badge = statusBadge(status);
-  const progressText = phaseProgressMessage(status);
   const downloadPercent = status?.phase === "downloading" && status.downloadProgress && status.downloadProgress.totalBytes > 0
     ? Math.min(100, Math.round((status.downloadProgress.downloadedBytes / status.downloadProgress.totalBytes) * 100))
     : null;
@@ -143,18 +156,19 @@ export function ImeSettingsPanel() {
     </span>
   ) : enabled && status?.phase === "ready" ? (
     <span role="status">
-      已就绪，可在系统语言栏切换为「说吧输入法」
-      {status.activeSessions > 0 ? ` · 已接入 ${status.activeSessions} 个输入会话` : ""}
+      {status.activeSessions > 0
+        ? t("dictation.ime.statusReadySessions", { count: status.activeSessions })
+        : t("dictation.ime.statusReady")}
     </span>
   ) : undefined;
 
   const handleToggle = async (next: boolean) => {
     if (next) {
       const ok = await enable();
-      if (ok) notify("已启用说吧输入法，可在系统语言栏切换使用");
+      if (ok) notify(t("dictation.ime.toastEnabled"));
     } else {
       const ok = await disable(true);
-      if (ok) notify("已关闭并从系统语言栏移除说吧输入法");
+      if (ok) notify(t("dictation.ime.toastDisabled"));
     }
   };
 
@@ -176,7 +190,7 @@ export function ImeSettingsPanel() {
   return (
     <div className="flex flex-col gap-6">
       <Group
-        title="说吧输入法（可选 · Beta）"
+        title={t("dictation.ime.groupTitle")}
         right={
           <Pill
             className={cn(
@@ -192,27 +206,27 @@ export function ImeSettingsPanel() {
       >
         {!supported ? (
           <Row
-            label="启用说吧输入法"
+            label={t("dictation.ime.enableLabel")}
             disabled
-            message="当前平台暂未开放系统级内置输入法，语音听写与屏幕感知功能不受影响。"
+            message={t("dictation.ime.unsupportedMessage")}
           >
-            <Switch checked={false} disabled label="启用说吧输入法" onChange={() => undefined} />
+            <Switch checked={false} disabled label={t("dictation.ime.enableLabel")} onChange={() => undefined} />
           </Row>
         ) : (
           <Row
-            label="启用说吧输入法"
-            hint="默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。"
+            label={t("dictation.ime.enableLabel")}
+            hint={t("dictation.ime.enableHint")}
             message={masterMessage}
           >
             {status?.phase === "unregistered" && (
               <Button size="sm" variant="text" disabled={busy} onClick={() => void handleToggle(true)}>
-                重新注册
+                {t("dictation.ime.reregister")}
               </Button>
             )}
             <Switch
               checked={enabled}
               disabled={busy || !status}
-              label="启用说吧输入法"
+              label={t("dictation.ime.enableLabel")}
               onChange={(value) => void handleToggle(value)}
             />
           </Row>
@@ -221,15 +235,15 @@ export function ImeSettingsPanel() {
 
       <Reveal open={showDetails}>
         <div className="flex flex-col gap-6">
-          <Group title="输入方案">
+          <Group title={t("dictation.ime.groupScheme")}>
             <Row
-              label="拼音方案"
+              label={t("dictation.ime.pinyinScheme")}
               controlId="ime-pinyin-scheme"
-              hint="支持全拼与主流双拼布局，切换后实时生效。"
+              hint={t("dictation.ime.pinyinSchemeHint")}
             >
               <Select
                 id="ime-pinyin-scheme"
-                aria-label="拼音方案"
+                aria-label={t("dictation.ime.pinyinScheme")}
                 className={ROW_CONTROL_W}
                 disabled={busy}
                 value={schemeKey}
@@ -237,44 +251,44 @@ export function ImeSettingsPanel() {
               >
                 {PINYIN_SCHEMES.map((option) => (
                   <option key={option.value} value={option.value}>
-                    {option.label}
+                    {t(option.labelKey)}
                   </option>
                 ))}
               </Select>
             </Row>
 
             <Row
-              label="模糊音"
-              hint="开启后对前后鼻音（ang/an、eng/en、ing/in、ian/iang、uan/uang）进行容错匹配；不混同平翘舌与 l/n，避免高频误词。"
+              label={t("dictation.ime.fuzzyPinyin")}
+              hint={t("dictation.ime.fuzzyPinyinHint")}
             >
               <Switch
                 checked={settings.fuzzyPinyin}
                 disabled={busy}
-                label="模糊音"
+                label={t("dictation.ime.fuzzyPinyin")}
                 onChange={(fuzzyPinyin) => handleSettingChange({ fuzzyPinyin })}
               />
             </Row>
 
             <Row
-              label="Shift 切换中英文"
-              hint="轻按 Shift 键在中文与英文直通模式间快速切换。"
+              label={t("dictation.ime.shiftToggleEn")}
+              hint={t("dictation.ime.shiftToggleEnHint")}
             >
               <Switch
                 checked={settings.shiftToggleEn}
                 disabled={busy}
-                label="Shift 切换中英文"
+                label={t("dictation.ime.shiftToggleEn")}
                 onChange={(shiftToggleEn) => handleSettingChange({ shiftToggleEn })}
               />
             </Row>
 
             <Row
-              label="每页候选词数量"
+              label={t("dictation.ime.pageSize")}
               controlId="ime-page-size"
-              hint="单页候选条展示的词条个数（3 至 9 个）。"
+              hint={t("dictation.ime.pageSizeHint")}
             >
               <Select
                 id="ime-page-size"
-                aria-label="每页候选词数量"
+                aria-label={t("dictation.ime.pageSize")}
                 className={ROW_CONTROL_W}
                 disabled={busy}
                 value={String(settings.pageSize)}
@@ -285,61 +299,61 @@ export function ImeSettingsPanel() {
               >
                 {PAGE_SIZE_OPTIONS.map((count) => (
                   <option key={count} value={String(count)}>
-                    {count} 个
+                    {t("dictation.ime.pageSizeOption", { count })}
                   </option>
                 ))}
               </Select>
             </Row>
           </Group>
 
-          <Group title="屏幕与 AI 增强">
+          <Group title={t("dictation.ime.groupEnhance")}>
             <Row
-              label="屏幕动态热词"
-              hint="窗口切换时提取当前屏幕中的专有名词、人名与代码标识符，零延迟展示在候选栏第 2~3 位；切到说吧输入法时语音听写单行终稿优先原生直出上屏，不覆写剪贴板；密码框与隐私黑名单应用内自动静默。"
+              label={t("dictation.ime.screenHotwords")}
+              hint={t("dictation.ime.screenHotwordsHint")}
             >
               <Switch
                 checked={settings.screenHotwordsEnabled}
                 disabled={busy}
-                label="屏幕动态热词"
+                label={t("dictation.ime.screenHotwords")}
                 onChange={(screenHotwordsEnabled) => handleSettingChange({ screenHotwordsEnabled })}
               />
             </Row>
 
             <Row
-              label="候选语义重排"
-              hint="输入长拼音短暂停顿时，利用本地 GPU 模型结合光标前上文与屏幕内容微调同音候选排序；超时自动跳过，绝不阻塞按键。"
+              label={t("dictation.ime.aiRerank")}
+              hint={t("dictation.ime.aiRerankHint")}
               message={
                 status?.dedicatedModel
-                  ? `已启用独立轻量输入法模型（${status.dedicatedModel}），无需常驻大润色模型即可毫秒级响应。`
-                  : "自动重排仅在本地 GPU 模型已驻留时自动生效，不会在后台偷占显存。"
+                  ? t("dictation.ime.aiRerankDedicated", { model: status.dedicatedModel })
+                  : t("dictation.ime.aiRerankGpuHint")
               }
             >
               <Switch
                 checked={settings.aiRerankEnabled}
                 disabled={busy}
-                label="候选语义重排"
+                label={t("dictation.ime.aiRerank")}
                 onChange={(aiRerankEnabled) => handleSettingChange({ aiRerankEnabled })}
               />
             </Row>
 
             <Row
-              label="错拼整句纠错（Ctrl + Enter）"
-              hint="处于拼音组合状态时按 Ctrl + Enter，针对漏字母、错序或同音专词生成整句纠错建议；非输入拼音时不拦截软件原有快捷键。"
+              label={t("dictation.ime.aiCorrection")}
+              hint={t("dictation.ime.aiCorrectionHint")}
             >
               <Switch
                 checked={settings.aiCorrectionEnabled}
                 disabled={busy}
-                label="错拼整句纠错（Ctrl + Enter）"
+                label={t("dictation.ime.aiCorrection")}
                 onChange={(aiCorrectionEnabled) => handleSettingChange({ aiCorrectionEnabled })}
               />
             </Row>
           </Group>
 
-          <Group title="状态与维护">
+          <Group title={t("dictation.ime.groupMaintenance")}>
             <Row
-              label="重新部署与修复注册"
-              hint="重新校验系统输入法注册与词库文件；系统更新或词库异常时可使用。"
-              message="Beta 阶段提示：部分强内核反作弊游戏可能拦截第三方未签名输入法模块，游玩时切换回系统默认输入法即可；若说吧主程序退出，输入法会自动静默直通英文。"
+              label={t("dictation.ime.redeployLabel")}
+              hint={t("dictation.ime.redeployHint")}
+              message={t("dictation.ime.betaNotice")}
             >
               <Button
                 size="sm"
@@ -348,7 +362,7 @@ export function ImeSettingsPanel() {
                 onClick={() => void handleToggle(true)}
               >
                 <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                <span>重新部署</span>
+                <span>{t("dictation.ime.redeployButton")}</span>
               </Button>
             </Row>
           </Group>

@@ -6,6 +6,7 @@ import { Meter } from "@/components/ui/Meter";
 import { useAudioDevices } from "@/features/audio/devices";
 import { useMicLevel } from "@/features/audio/useMicLevel";
 import { floatingOrbWaveScale } from "@/floating-orb/interaction";
+import { useT } from "@/i18n";
 import { CMD, cmd } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
 
@@ -46,7 +47,7 @@ export function useMicPermissionDenied(startError: string) {
 
 /** 麦克风设备选择下拉框：与语音输入、实时字幕、引导页共用全局 `micDeviceId`。 */
 export function MicDeviceSelect({
-  ariaLabel = "麦克风",
+  ariaLabel,
   className,
   onChangeDevice,
 }: {
@@ -54,6 +55,7 @@ export function MicDeviceSelect({
   className?: string;
   onChangeDevice?: (deviceName: string) => void;
 }) {
+  const t = useT();
   const micDeviceId = useDictPrefs((s) => s.prefs.micDeviceId);
   const patch = useDictPrefs((s) => s.patch);
   const { inputs } = useAudioDevices();
@@ -61,9 +63,9 @@ export function MicDeviceSelect({
   return (
     <Select
       className={className}
-      aria-label={ariaLabel}
+      aria-label={ariaLabel ?? t("common.mic.label")}
       searchable={inputs.length > 5}
-      searchPlaceholder="搜索麦克风…"
+      searchPlaceholder={t("common.mic.searchPlaceholder")}
       value={micDeviceId || DEFAULT_INPUT_VALUE}
       onChange={(e) => {
         const next = e.target.value;
@@ -71,7 +73,7 @@ export function MicDeviceSelect({
         onChangeDevice?.(next);
       }}
     >
-      <option value={DEFAULT_INPUT_VALUE}>系统默认</option>
+      <option value={DEFAULT_INPUT_VALUE}>{t("common.mic.systemDefault")}</option>
       {inputs.map((device) => (
         <option key={device.name} value={device.name}>{device.name}</option>
       ))}
@@ -84,6 +86,7 @@ export function MicDeviceSelect({
  * 仅在专门的麦克风/音频设置页挂载，避免驻留主页长期占用麦克风或触发蓝牙耳机切通话模式。
  */
 export function MicInputLevelRow() {
+  const t = useT();
   const micDeviceId = useDictPrefs((s) => s.prefs.micDeviceId);
   const { level, startError } = useMicLevel(micDeviceId, { processed: true });
   const mic = useMicPermissionDenied(startError);
@@ -115,15 +118,17 @@ export function MicInputLevelRow() {
   if (mic.denied) {
     return (
       <Row
-        label="输入电平"
+        label={t("common.mic.inputLevel")}
         message={
           <span role="alert" className="text-[var(--color-err)]">
-            麦克风权限已被拒绝{mic.error && `：${mic.error}`}
+            {mic.error
+              ? t("common.mic.permissionDeniedWithError", { error: mic.error })
+              : t("common.mic.permissionDenied")}
           </span>
         }
       >
         <Button size="sm" variant="primary" onClick={mic.openSettings}>
-          打开系统设置
+          {t("common.mic.openSystemSettings")}
         </Button>
       </Row>
     );
@@ -131,18 +136,18 @@ export function MicInputLevelRow() {
 
   return (
     <Row
-      label="输入电平"
-      hint="对着麦克风说句话，观察电平条是否有变化以确认当前设备能正常收音。"
+      label={t("common.mic.inputLevel")}
+      hint={t("common.mic.inputLevelHint")}
       message={
         startError ? (
           <span role="alert" className="text-[var(--color-err)]">
-            无法使用麦克风：{startError}
+            {t("common.mic.unavailable", { error: startError })}
           </span>
         ) : undefined
       }
     >
       <div className="flex items-center gap-3">
-        <Meter value={fraction} label="输入电平" kind="level" className="h-1.5 w-44" />
+        <Meter value={fraction} label={t("common.mic.inputLevel")} kind="level" className="h-1.5 w-44" />
         <span
           className={
             active
@@ -150,7 +155,7 @@ export function MicInputLevelRow() {
               : "w-14 text-right text-xs text-[var(--color-fg-subtle)]"
           }
         >
-          {active ? "收音正常" : "等待收音"}
+          {active ? t("common.mic.receiving") : t("common.mic.waiting")}
         </span>
       </div>
     </Row>

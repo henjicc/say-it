@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 
 export function CueTextarea({
@@ -16,6 +17,7 @@ export function CueTextarea({
   textareaRef?: (node: HTMLTextAreaElement | null) => void;
   className?: string;
 }) {
+  const t = useT();
   const localRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     const el = localRef.current;
@@ -35,7 +37,7 @@ export function CueTextarea({
       onChange={(event) => onChange(event.target.value)}
       onFocus={onFocus}
       onBlur={onBlur}
-      placeholder="（空字幕）"
+      placeholder={t("transcription.editor.emptyCuePlaceholder")}
       className={cn(
         "block w-full resize-none overflow-hidden rounded-[var(--radius-sm)] border border-transparent bg-transparent px-2 py-1 text-sm leading-6",
         "text-[var(--color-fg-muted)] transition-colors duration-[var(--dur-fast)] placeholder:text-[var(--color-fg-faint)]",

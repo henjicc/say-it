@@ -1,6 +1,7 @@
 import { useCallback, useRef, type RefCallback, type RefObject } from "react";
 import { ChevronDown } from "lucide-react";
 import { useScrollFade } from "@/hooks/useScrollFade";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 
 /**
@@ -21,6 +22,7 @@ export function ScrollFade({
   viewportRef?: RefObject<HTMLElement | null>;
   children: React.ReactNode;
 }) {
+  const t = useT();
   const shellRef = useRef<HTMLDivElement>(null);
   const internalViewportRef = useRef<HTMLElement | null>(null);
   const activeViewportRef = viewportRef ?? internalViewportRef;
@@ -46,7 +48,7 @@ export function ScrollFade({
         type="button"
         tabIndex={-1}
         aria-hidden="true"
-        title="向下滚动查看更多"
+        title={t("common.scrollFade.scrollMore")}
         onClick={scrollDown}
         className="scroll-fade-chevron"
       >

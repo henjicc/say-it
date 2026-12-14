@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
+import { t } from "@/i18n";
 import {
   computeAvailableModelUpdates,
   computeAvailablePluginUpdates,
@@ -150,19 +151,19 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         cmd<UpdaterSnapshot>(CMD.checkForUpdates, { manual }),
         manual
           ? useLocalModels.getState().reloadCatalog().catch((error) => {
-              catalogErrors.push(`检查本地模型更新失败：${String(error)}`);
+              catalogErrors.push(t("common.updater.checkModelsFailed", { error: String(error) }));
               return null;
             })
           : Promise.resolve(null),
         manual
           ? useLocalModels.getState().reloadOfficialPlugins().catch((error) => {
-              catalogErrors.push(`检查官方插件更新失败：${String(error)}`);
+              catalogErrors.push(t("common.updater.checkPluginsFailed", { error: String(error) }));
               return null;
             })
           : Promise.resolve(null),
       ]);
       get().applySnapshot(snapshot);
-      set({ catalogCheckError: catalogErrors.length > 0 ? catalogErrors.join("；") : null });
+      set({ catalogCheckError: catalogErrors.length > 0 ? catalogErrors.join(t("common.semicolonSep")) : null });
       if (manual) {
         const local = useLocalModels.getState();
         const modelUpdates = computeAvailableModelUpdates(
@@ -408,7 +409,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatUpdateSource(source?: "cnb" | "github" | null): string {
-  if (source === "cnb") return "CNB 国内镜像";
+  if (source === "cnb") return t("common.updater.sourceCnb");
   if (source === "github") return "GitHub";
   return "";
 }

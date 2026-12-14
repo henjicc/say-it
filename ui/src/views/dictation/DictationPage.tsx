@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useT } from "@/i18n";
 import { Bookmark, Keyboard, Layers, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Pill } from "@/components/ui/Pill";
@@ -21,22 +22,22 @@ const iconProps = { strokeWidth: 1.6, "aria-hidden": true } as const;
 
 const PANEL_ID = "dictation-node-panel";
 
-const NODE_TITLES: Record<DictationNodeKey, string> = {
-  basics: "基础",
-  smart: "智能处理",
-  rules: "本地规则",
-  snippets: "快捷短语",
-  profiles: "听写方案",
-  orb: "悬浮球",
-  gesture: "鼠标手势",
-  ime: "输入法",
-};
-
 const NODE_ORDER: readonly DictationNodeKey[] = isMacOS
   ? ["basics", "orb", "gesture", "smart", "rules", "snippets", "profiles"]
   : ["basics", "orb", "gesture", "smart", "rules", "snippets", "profiles", "ime"];
 
 export function DictationPage() {
+  const t = useT();
+  const nodeTitles: Record<DictationNodeKey, string> = {
+    basics: t("dictation.page.node.basics"),
+    smart: t("dictation.page.node.smart"),
+    rules: t("dictation.page.node.rules"),
+    snippets: t("dictation.page.node.snippets"),
+    profiles: t("dictation.page.node.profiles"),
+    orb: t("dictation.page.node.orb"),
+    gesture: t("dictation.page.node.gesture"),
+    ime: t("dictation.page.node.ime"),
+  };
   const rawNode = useUiStore((s) => s.dictationNode);
   const node: DictationNodeKey = isMacOS && rawNode === "ime" ? "basics" : rawNode;
   const setNode = useUiStore((s) => s.setDictationNode);
@@ -50,20 +51,20 @@ export function DictationPage() {
   useSearchHitHighlight("dictation", node, PANEL_ID);
   const toggle = (changes: Partial<DictPrefs>) => {
     setSaveError("");
-    void patch(changes).catch((error) => setSaveError(`保存失败：${String(error)}`));
+    void patch(changes).catch((error) => setSaveError(t("dictation.common.saveFailed", { error: String(error) })));
   };
   const errorLine = saveError && <p role="alert" className="-mt-2 mb-4 text-xs text-[var(--color-err)]">{saveError}</p>;
 
   const items: NodeItem<DictationNodeKey>[] = [
     // 顺序即流程：怎么开始说话 → 说完默认怎么处理 → 哪些场景或快捷键换一套方案。
-    { key: "basics", label: NODE_TITLES.basics, icon: <SlidersHorizontal {...iconProps} /> },
-    { key: "orb", label: NODE_TITLES.orb, icon: <FloatingOrbIcon strokeWidth={1.7} /> },
-    { key: "gesture", label: NODE_TITLES.gesture, icon: <MousePointer2 {...iconProps} /> },
-    { key: "smart", label: NODE_TITLES.smart, icon: <Sparkles {...iconProps} />, off: !prefs.smartProcessingEnabled, dividerBefore: true },
-    { key: "rules", label: NODE_TITLES.rules, icon: <ListChecks {...iconProps} />, off: !prefs.localRulesEnabled },
+    { key: "basics", label: nodeTitles.basics, icon: <SlidersHorizontal {...iconProps} /> },
+    { key: "orb", label: nodeTitles.orb, icon: <FloatingOrbIcon strokeWidth={1.7} /> },
+    { key: "gesture", label: nodeTitles.gesture, icon: <MousePointer2 {...iconProps} /> },
+    { key: "smart", label: nodeTitles.smart, icon: <Sparkles {...iconProps} />, off: !prefs.smartProcessingEnabled, dividerBefore: true },
+    { key: "rules", label: nodeTitles.rules, icon: <ListChecks {...iconProps} />, off: !prefs.localRulesEnabled },
     {
       key: "snippets",
-      label: NODE_TITLES.snippets,
+      label: nodeTitles.snippets,
       icon: <Bookmark {...iconProps} />,
       off: !prefs.snippetsEnabled,
       badge: prefs.snippets.filter((item) => item.enabled).length > 0
@@ -72,7 +73,7 @@ export function DictationPage() {
     },
     {
       key: "profiles",
-      label: NODE_TITLES.profiles,
+      label: nodeTitles.profiles,
       icon: <Layers {...iconProps} />,
       badge: enabledProfilesCount > 0 ? String(enabledProfilesCount) : undefined,
       dividerBefore: true,
@@ -80,7 +81,7 @@ export function DictationPage() {
     ...(!isMacOS
       ? [{
         key: "ime" as const,
-        label: NODE_TITLES.ime,
+        label: nodeTitles.ime,
         icon: <Keyboard {...iconProps} />,
         tag: "Beta",
         off: !imeEnabled,
@@ -91,18 +92,18 @@ export function DictationPage() {
 
   return (
     <MasterDetail
-      title="语音输入"
+      title={t("dictation.page.title")}
       activeKey={node}
       keyOrder={NODE_ORDER}
-      list={<NodeList ariaLabel="语音输入设置" items={items} active={node} onSelect={setNode} />}
+      list={<NodeList ariaLabel={t("dictation.page.navAria")} items={items} active={node} onSelect={setNode} />}
     >
       <div id={PANEL_ID} className="contents">
-        {node === "basics" && <><InspectorHeader title={NODE_TITLES.basics} /><InspectorBody><BasicsSection /></InspectorBody></>}
+        {node === "basics" && <><InspectorHeader title={nodeTitles.basics} /><InspectorBody><BasicsSection /></InspectorBody></>}
         {node === "smart" && (
           <>
             <InspectorHeader
-              title={NODE_TITLES.smart}
-              right={<Switch checked={prefs.smartProcessingEnabled} onChange={(value) => toggle({ smartProcessingEnabled: value })} label="启用智能处理" />}
+              title={nodeTitles.smart}
+              right={<Switch checked={prefs.smartProcessingEnabled} onChange={(value) => toggle({ smartProcessingEnabled: value })} label={t("dictation.page.enableSmart")} />}
             />
             {errorLine}
             <SmartTextPanel />
@@ -111,8 +112,8 @@ export function DictationPage() {
         {node === "rules" && (
           <>
             <InspectorHeader
-              title={NODE_TITLES.rules}
-              right={<Switch checked={prefs.localRulesEnabled} onChange={(value) => toggle({ localRulesEnabled: value })} label="启用本地规则" />}
+              title={nodeTitles.rules}
+              right={<Switch checked={prefs.localRulesEnabled} onChange={(value) => toggle({ localRulesEnabled: value })} label={t("dictation.page.enableRules")} />}
             />
             {errorLine}
             <LocalRulesPanel />
@@ -121,22 +122,22 @@ export function DictationPage() {
         {node === "snippets" && (
           <>
             <InspectorHeader
-              title={NODE_TITLES.snippets}
-              right={<Switch checked={prefs.snippetsEnabled} onChange={(value) => toggle({ snippetsEnabled: value })} label="启用快捷短语" />}
+              title={nodeTitles.snippets}
+              right={<Switch checked={prefs.snippetsEnabled} onChange={(value) => toggle({ snippetsEnabled: value })} label={t("dictation.page.enableSnippets")} />}
             />
             {errorLine}
             <QuickSnippetsPanel />
           </>
         )}
         {node === "profiles" && <DictationProfilesPanel />}
-        {node === "orb" && <><InspectorHeader title={NODE_TITLES.orb} /><InspectorBody><OrbSection page /></InspectorBody></>}
-        {node === "gesture" && <><InspectorHeader title={NODE_TITLES.gesture} /><InspectorBody><GestureSection page /></InspectorBody></>}
+        {node === "orb" && <><InspectorHeader title={nodeTitles.orb} /><InspectorBody><OrbSection page /></InspectorBody></>}
+        {node === "gesture" && <><InspectorHeader title={nodeTitles.gesture} /><InspectorBody><GestureSection page /></InspectorBody></>}
         {!isMacOS && node === "ime" && (
           <>
             <InspectorHeader
               title={(
                 <span className="inline-flex items-center gap-2">
-                  <span>{NODE_TITLES.ime}</span>
+                  <span>{nodeTitles.ime}</span>
                   <Pill className="px-1.5 py-0 text-[11px] font-medium">Beta</Pill>
                 </span>
               )}

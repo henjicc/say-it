@@ -1,3 +1,5 @@
+import { t, type MessageKey } from "@/i18n";
+
 export type OrbPhase =
   | "idle"
   | "armed"
@@ -154,23 +156,25 @@ export function floatingOrbContextAction(
   return null;
 }
 
+const PHASE_LABEL_KEYS: Record<Exclude<OrbPhase, "idle" | "busy">, MessageKey> = {
+  moving: "assistant.orb.phase.moving",
+  positioning: "assistant.orb.phase.positioning",
+  armed: "assistant.orb.phase.armed",
+  recording: "assistant.orb.phase.recording",
+  processing: "assistant.orb.phase.processing",
+  smartProcessing: "assistant.orb.phase.smartProcessing",
+  success: "assistant.orb.phase.success",
+  fallback: "assistant.orb.phase.fallback",
+  error: "assistant.orb.phase.error",
+  cancelled: "assistant.orb.phase.cancelled",
+  submitting: "assistant.orb.phase.submitting",
+  submitted: "assistant.orb.phase.submitted",
+};
+
 export function floatingOrbLabel(
   phase: Exclude<OrbPhase, "idle" | "busy">,
   message: string,
 ): string {
   if (message) return message;
-  return ({
-    moving: "正在启动…",
-    positioning: "正在定位…",
-    armed: "点击开始语音输入",
-    recording: "聆听中…",
-    processing: "识别中…",
-    smartProcessing: "处理中…",
-    success: "已完成并复制",
-    fallback: "已复制，请粘贴",
-    error: "语音输入失败",
-    cancelled: "已取消",
-    submitting: "正在发送回车…",
-    submitted: "已发送回车",
-  } as const)[phase];
+  return t(PHASE_LABEL_KEYS[phase]);
 }

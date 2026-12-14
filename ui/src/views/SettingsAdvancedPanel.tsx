@@ -12,6 +12,7 @@ import { RangeInput } from "@/components/ui/RangeInput";
 import { useConfirm } from "@/components/ui/useConfirm";
 import { Switch } from "@/components/ui/Switch";
 import { cn } from "@/lib/cn";
+import { useT } from "@/i18n";
 import { CMD, cmd, cmdSilent, type DiagnosticStatus } from "@/lib/tauri";
 import { setQueryData, useCachedQuery } from "@/hooks/useCachedQuery";
 import { diagnosticStatusQuery } from "@/features/app/pageQueries";
@@ -40,12 +41,12 @@ const fmt = {
   trebleGainDb: fmtGainDb,
 };
 
-const fmtMs = (value: number) => `${(value / 1000).toFixed(1)} 秒`;
 const fmtThreshold = (value: number) => value.toFixed(4);
 
 export { diagnosticStatusQuery };
 
 export function DiagnosticSection() {
+  const t = useT();
   const { confirm, dialog } = useConfirm();
   const verboseLogging = useAppSettings((state) => state.settings?.diagnosticsPrefs.verboseLogging === true);
   const { data: status, error: statusError } = useCachedQuery(diagnosticStatusQuery);
@@ -78,9 +79,9 @@ export function DiagnosticSection() {
     if (
       enabled &&
       !(await confirm({
-        title: "开启临时正文日志",
-        message: "临时正文日志会记录输入文本，可能包含隐私内容。确定开启 30 分钟吗？",
-        confirmLabel: "开启 30 分钟",
+        title: t("settings.diag.contentConfirmTitle"),
+        message: t("settings.diag.contentConfirmMessage"),
+        confirmLabel: t("settings.diag.contentConfirmAction"),
         danger: false,
       }))
     ) {
@@ -96,9 +97,9 @@ export function DiagnosticSection() {
   async function clearLogs() {
     if (
       !(await confirm({
-        title: "确认清空诊断日志",
-        message: "将清空全部诊断日志，包括正文日志。此操作不可撤销。",
-        confirmLabel: "清空日志",
+        title: t("settings.diag.clearConfirmTitle"),
+        message: t("settings.diag.clearConfirmMessage"),
+        confirmLabel: t("settings.diag.clearConfirmAction"),
       }))
     ) {
       return;
@@ -107,7 +108,7 @@ export function DiagnosticSection() {
       await cmd(CMD.clearDiagnosticLogs);
       setIncludeContent(false);
       setStatus(await cmd<DiagnosticStatus>(CMD.getDiagnosticStatus));
-      notify("诊断日志已清空");
+      notify(t("settings.diag.clearedToast"));
     } catch (error) {
       notifyError(error);
     }
@@ -116,12 +117,12 @@ export function DiagnosticSection() {
   async function exportBundle() {
     const destination = await saveDialog({
       defaultPath: "say-it-diagnostics.zip",
-      filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }],
+      filters: [{ name: t("settings.diag.zipFilterName"), extensions: ["zip"] }],
     });
     if (!destination) return;
     try {
       await cmd(CMD.exportDiagnosticBundle, { destination, includeContent });
-      notify(includeContent ? "诊断包已导出，其中包含输入文本" : "诊断包已导出");
+      notify(includeContent ? t("settings.diag.exportedWithContent") : t("settings.diag.exported"));
     } catch (error) {
       notifyError(error);
     }
@@ -129,34 +130,36 @@ export function DiagnosticSection() {
 
   return (
     <>
-      <Group title="诊断日志">
-        <Row label="详细元数据日志" controlId="diagnostic-verbose-logging">
-          <Switch id="diagnostic-verbose-logging" checked={verboseLogging} onChange={(enabled) => void updateVerbose(enabled)} label="详细元数据日志" />
+      <Group title={t("settings.diag.title")}>
+        <Row label={t("settings.diag.verboseLabel")} controlId="diagnostic-verbose-logging">
+          <Switch id="diagnostic-verbose-logging" checked={verboseLogging} onChange={(enabled) => void updateVerbose(enabled)} label={t("settings.diag.verboseLabel")} />
         </Row>
         <Row
-          label="临时正文日志"
+          label={t("settings.diag.contentLabel")}
           controlId="diagnostic-content-logging"
-          hint="默认关闭；开启后记录输入文本，30 分钟后自动关闭，重启不会恢复。"
+          hint={t("settings.diag.contentHint")}
           message={status?.contentLoggingEnabled && (
-            <span className="text-[var(--color-warn)]">包含输入文本，将在 {Math.ceil(status.contentLoggingRemainingSeconds / 60)} 分钟内自动关闭。</span>
+            <span className="text-[var(--color-warn)]">
+              {t("settings.diag.contentRemaining", { minutes: Math.ceil(status.contentLoggingRemainingSeconds / 60) })}
+            </span>
           )}
         >
-          <Switch id="diagnostic-content-logging" checked={status?.contentLoggingEnabled === true} onChange={(enabled) => void updateContent(enabled)} label="临时正文日志" />
+          <Switch id="diagnostic-content-logging" checked={status?.contentLoggingEnabled === true} onChange={(enabled) => void updateContent(enabled)} label={t("settings.diag.contentLabel")} />
         </Row>
-        <Row label="日志目录" controlId="diagnostic-open-directory">
-          <Button id="diagnostic-open-directory" size="sm" onClick={() => void cmd(CMD.openDiagnosticDirectory).catch(notifyError)}>打开日志目录</Button>
+        <Row label={t("settings.diag.logDirLabel")} controlId="diagnostic-open-directory">
+          <Button id="diagnostic-open-directory" size="sm" onClick={() => void cmd(CMD.openDiagnosticDirectory).catch(notifyError)}>{t("settings.diag.openLogDir")}</Button>
         </Row>
-        <Row label="清空日志" controlId="diagnostic-clear-logs">
-          <Button id="diagnostic-clear-logs" size="sm" variant="danger" onClick={() => void clearLogs()}>清空诊断日志</Button>
+        <Row label={t("settings.diag.clearLogsLabel")} controlId="diagnostic-clear-logs">
+          <Button id="diagnostic-clear-logs" size="sm" variant="danger" onClick={() => void clearLogs()}>{t("settings.diag.clearLogsButton")}</Button>
         </Row>
         <Row
-          label="导出诊断包"
+          label={t("settings.diag.exportLabel")}
           controlId="diagnostic-export-bundle"
-          hint="默认仅包含版本、平台、不含隐私的设置和运行日志，不包含历史记录、密钥、音频或截图。"
-          message={includeContent && <span role="alert" className="text-[var(--color-err)]">风险：导出包包含输入文本</span>}
+          hint={t("settings.diag.exportHint")}
+          message={includeContent && <span role="alert" className="text-[var(--color-err)]">{t("settings.diag.exportRisk")}</span>}
         >
-          <CheckField checked={includeContent} onChange={setIncludeContent}>包含正文日志</CheckField>
-          <Button id="diagnostic-export-bundle" size="sm" onClick={() => void exportBundle()}>导出诊断包</Button>
+          <CheckField checked={includeContent} onChange={setIncludeContent}>{t("settings.diag.includeContent")}</CheckField>
+          <Button id="diagnostic-export-bundle" size="sm" onClick={() => void exportBundle()}>{t("settings.diag.exportLabel")}</Button>
         </Row>
       </Group>
       {dialog}
@@ -165,6 +168,7 @@ export function DiagnosticSection() {
 }
 
 export function DataResetSection() {
+  const t = useT();
   const [pendingReset, setPendingReset] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -193,36 +197,36 @@ export function DataResetSection() {
 
   return (
     <>
-      <Group title="重置数据">
+      <Group title={t("settings.reset.title")}>
         <Row
-          label="重置全部数据"
+          label={t("settings.reset.rowLabel")}
           controlId="data-reset"
-          message="清空设置、历史记录、学习记忆、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据不受影响。重置后应用会立即重启。不可撤销，请谨慎操作。"
+          message={t("settings.reset.rowMessage")}
         >
-          <Button id="data-reset" size="sm" variant="danger" onClick={() => setPendingReset(true)}>重置数据并重启</Button>
+          <Button id="data-reset" size="sm" variant="danger" onClick={() => setPendingReset(true)}>{t("settings.reset.button")}</Button>
         </Row>
       </Group>
       <Modal
         open={pendingReset}
         onClose={closeDialog}
-        title="确认重置全部数据"
+        title={t("settings.reset.modalTitle")}
         showCloseButton={false}
         className="max-w-[430px]"
         footer={
           <>
             <Button size="sm" variant="dangerHover" disabled={busy} onClick={() => void reset()}>
-              {busy ? "正在重置…" : "确认重置"}
+              {busy ? t("settings.reset.confirmBusy") : t("settings.reset.confirmButton")}
             </Button>
-            <Button size="sm" variant="primary" autoFocus disabled={busy} onClick={closeDialog}>取消</Button>
+            <Button size="sm" variant="primary" autoFocus disabled={busy} onClick={closeDialog}>{t("settings.reset.cancelButton")}</Button>
           </>
         }
       >
         <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-          将清空设置、历史记录、学习记忆、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据不受影响。此操作不可撤销，确认后应用会立即重启。
+          {t("settings.reset.modalBody")}
         </p>
         {message && (
           <p role="alert" className="mt-4 text-sm text-[var(--color-err)]">
-            重置失败：{message}
+            {t("settings.reset.failed", { error: message })}
           </p>
         )}
       </Modal>
@@ -231,9 +235,10 @@ export function DataResetSection() {
 }
 
 function LevelMeterRow({ value }: { value: number }) {
+  const t = useT();
   return (
-    <Row label="实时电平">
-      <Meter value={micLevelFraction(value)} label="实时电平" kind="level" className="h-2 w-48" />
+    <Row label={t("settings.audio.liveLevel")}>
+      <Meter value={micLevelFraction(value)} label={t("settings.audio.liveLevel")} kind="level" className="h-2 w-48" />
       <span className="w-20 text-right text-xs tabular-nums text-[var(--color-fg-subtle)]">{value.toFixed(4)}</span>
     </Row>
   );
@@ -294,21 +299,23 @@ function SubtitleLevelRow() {
 }
 
 function SilenceDisconnectSection() {
+  const t = useT();
   const dictPrefs = useDictPrefs((s) => s.prefs);
   const patchDictPrefs = useDictPrefs((s) => s.patch);
+  const fmtMs = (value: number) => t("settings.audio.secondsUnit", { value: (value / 1000).toFixed(1) });
 
   return (
     <>
-      <Group title="静音断流" description="开启后，有声音时才连接识别服务；持续安静达到设定时间后会暂停上传。再次有声音时自动恢复。本地识别模型不断开。">
-        <Row label="语音输入">
+      <Group title={t("settings.audio.silenceTitle")} description={t("settings.audio.silenceDesc")}>
+        <Row label={t("settings.audio.dictation")}>
           <Switch
             checked={dictPrefs.dictationSilenceDisconnectEnabled}
             onChange={(value) => patchDictPrefs({ dictationSilenceDisconnectEnabled: value })}
-            label="语音输入静音断流"
+            label={t("settings.audio.dictationSilenceLabel")}
           />
         </Row>
         <SliderRow
-          label="静音时间"
+          label={t("settings.audio.silenceDuration")}
           min={1000}
           max={30000}
           step={500}
@@ -319,7 +326,7 @@ function SilenceDisconnectSection() {
           onChange={(value) => patchDictPrefs({ dictationSilenceDisconnectMs: value })}
         />
         <SliderRow
-          label="静音阈值"
+          label={t("settings.audio.silenceThreshold")}
           min={0.0001}
           max={0.1}
           step={0.0001}
@@ -331,15 +338,15 @@ function SilenceDisconnectSection() {
         <DictationLevelRow />
       </Group>
       <Group>
-        <Row label="实时字幕">
+        <Row label={t("settings.audio.subtitles")}>
           <Switch
             checked={dictPrefs.subtitleSilenceDisconnectEnabled}
             onChange={(value) => patchDictPrefs({ subtitleSilenceDisconnectEnabled: value })}
-            label="实时字幕静音断流"
+            label={t("settings.audio.subtitlesSilenceLabel")}
           />
         </Row>
         <SliderRow
-          label="静音时间"
+          label={t("settings.audio.silenceDuration")}
           min={1000}
           max={30000}
           step={500}
@@ -350,7 +357,7 @@ function SilenceDisconnectSection() {
           onChange={(value) => patchDictPrefs({ subtitleSilenceDisconnectMs: value })}
         />
         <SliderRow
-          label="静音阈值"
+          label={t("settings.audio.silenceThreshold")}
           min={0.0001}
           max={0.1}
           step={0.0001}
@@ -388,16 +395,22 @@ function Playhead({ track }: { track: PlaybackTrack }) {
 }
 
 function PlayButton({ track, label, disabled }: { track: PlaybackTrack; label: string; disabled: boolean }) {
+  const t = useT();
   const playback = useAudioStore((s) => (s.playback?.track === track ? s.playback : null));
   const playing = playback && !playback.paused;
   return (
     <Button size="sm" variant={playback ? "primary" : undefined} disabled={disabled} onClick={() => void lab.togglePlay(track)}>
-      {playing ? `❚❚ 暂停${label}` : playback ? `▶ 继续${label}` : `▶ 播放${label}`}
+      {playing
+        ? t("settings.audio.pauseTrack", { label })
+        : playback
+          ? t("settings.audio.resumeTrack", { label })
+          : t("settings.audio.playTrack", { label })}
     </Button>
   );
 }
 
 function AudioLabSections() {
+  const t = useT();
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
   const { recording, recInfo, recTone, canPlay, meters, labStatus, labStatusTone } = useAudioStore(
@@ -435,52 +448,52 @@ function AudioLabSections() {
   return (
     <>
       <Group
-        title="响度归一化"
-        description="自动将人声音量拉齐到合适水平，设置会自动用于之后的语音输入。"
-        right={<Button size="sm" variant="text" onClick={reset}>恢复默认</Button>}
+        title={t("settings.audio.loudnessTitle")}
+        description={t("settings.audio.loudnessDesc")}
+        right={<Button size="sm" variant="text" onClick={reset}>{t("settings.audio.restoreDefault")}</Button>}
       >
         <SliderRow
-          label="目标响度"
-          hint="让音量更均匀。目标响度建议先用 -20，想更响可试 -18。"
+          label={t("settings.audio.targetLufs")}
+          hint={t("settings.audio.targetLufsHint")}
           min={-30} max={-14} step={0.5} defaultValue={dspDefaults.targetLufs} value={prefs.targetLufs} format={fmt.targetLufs} onChange={(v) => onParam("targetLufs", v)}
         />
         <SliderRow
-          label="最大提升"
-          hint="限制音量放大幅度，避免同时放大背景噪声。"
+          label={t("settings.audio.maxGain")}
+          hint={t("settings.audio.maxGainHint")}
           min={0} max={80} step={1} defaultValue={dspDefaults.maxGainDb} value={prefs.maxGainDb} format={fmt.maxGainDb} onChange={(v) => onParam("maxGainDb", v)}
         />
-        <SliderRow label="峰值上限" min={-6} max={-0.5} step={0.5} defaultValue={dspDefaults.peakLimitDbfs} value={prefs.peakLimitDbfs} format={fmt.peakLimitDbfs} onChange={(v) => onParam("peakLimitDbfs", v)} />
+        <SliderRow label={t("settings.audio.peakLimit")} min={-6} max={-0.5} step={0.5} defaultValue={dspDefaults.peakLimitDbfs} value={prefs.peakLimitDbfs} format={fmt.peakLimitDbfs} onChange={(v) => onParam("peakLimitDbfs", v)} />
         {labStatus && <p role="status" className={cn("py-3 text-xs", toneClass[labStatusTone])}>{labStatus}</p>}
       </Group>
 
-      <Group title="均衡器（高低频）" description="低频影响声音的厚实程度，高频影响明亮程度。数值为 0 时保持原样。">
-        <SliderRow label="低频增益" min={-12} max={12} step={0.5} defaultValue={dspDefaults.bassGainDb} value={prefs.bassGainDb} format={fmt.bassGainDb} onChange={(v) => onParam("bassGainDb", v)} />
-        <SliderRow label="高频增益" min={-12} max={12} step={0.5} defaultValue={dspDefaults.trebleGainDb} value={prefs.trebleGainDb} format={fmt.trebleGainDb} onChange={(v) => onParam("trebleGainDb", v)} />
+      <Group title={t("settings.audio.eqTitle")} description={t("settings.audio.eqDesc")}>
+        <SliderRow label={t("settings.audio.bassGain")} min={-12} max={12} step={0.5} defaultValue={dspDefaults.bassGainDb} value={prefs.bassGainDb} format={fmt.bassGainDb} onChange={(v) => onParam("bassGainDb", v)} />
+        <SliderRow label={t("settings.audio.trebleGain")} min={-12} max={12} step={0.5} defaultValue={dspDefaults.trebleGainDb} value={prefs.trebleGainDb} format={fmt.trebleGainDb} onChange={(v) => onParam("trebleGainDb", v)} />
       </Group>
 
-      <Group title="录音试听与波形" description="先录一段话，再调整参数，分别播放原始和处理后的声音进行比较。">
-        <Row label="试听" message={recInfo && <span className={toneClass[recTone]}>{recInfo}</span>}>
+      <Group title={t("settings.audio.labTitle")} description={t("settings.audio.labDesc")}>
+        <Row label={t("settings.audio.previewRow")} message={recInfo && <span className={toneClass[recTone]}>{recInfo}</span>}>
           <Button size="sm" variant={recording ? "danger" : "primary"} onClick={lab.toggleRecord}>
-            {recording ? "■ 停止录音" : "● 开始录音"}
+            {recording ? t("settings.audio.stopRecord") : t("settings.audio.startRecord")}
           </Button>
-          <PlayButton track="original" label="原始" disabled={!canPlay} />
-          <PlayButton track="processed" label="处理后" disabled={!canPlay} />
+          <PlayButton track="original" label={t("settings.audio.trackOriginal")} disabled={!canPlay} />
+          <PlayButton track="processed" label={t("settings.audio.trackProcessed")} disabled={!canPlay} />
         </Row>
         <div className="flex flex-col gap-3 p-3.5">
           <div className="grid grid-cols-1 gap-2 text-xs text-[var(--color-fg-muted)] sm:grid-cols-3">
-            <div>原始：LUFS <b className="text-[var(--color-fg)]">{meters.olufs}</b>｜RMS <b className="text-[var(--color-fg)]">{meters.orms}</b> dB｜峰值 <b className="text-[var(--color-fg)]">{meters.opeak}</b> dB</div>
-            <div>处理后：LUFS <b className="text-[var(--color-fg)]">{meters.plufs}</b>｜RMS <b className="text-[var(--color-fg)]">{meters.prms}</b> dB｜峰值 <b className="text-[var(--color-fg)]">{meters.ppeak}</b> dB</div>
-            <div>削波样本：<b className="text-[var(--color-fg)]">{meters.clip}</b></div>
+            <div>{t("settings.audio.meterOriginal")}LUFS <b className="text-[var(--color-fg)]">{meters.olufs}</b>｜RMS <b className="text-[var(--color-fg)]">{meters.orms}</b> dB｜{t("settings.audio.meterPeak")} <b className="text-[var(--color-fg)]">{meters.opeak}</b> dB</div>
+            <div>{t("settings.audio.meterProcessed")}LUFS <b className="text-[var(--color-fg)]">{meters.plufs}</b>｜RMS <b className="text-[var(--color-fg)]">{meters.prms}</b> dB｜{t("settings.audio.meterPeak")} <b className="text-[var(--color-fg)]">{meters.ppeak}</b> dB</div>
+            <div>{t("settings.audio.meterClip")}<b className="text-[var(--color-fg)]">{meters.clip}</b></div>
           </div>
           <div>
-            <div className="text-xs text-[var(--color-fg-subtle)]">原始波形</div>
+            <div className="text-xs text-[var(--color-fg-subtle)]">{t("settings.audio.origWaveform")}</div>
             <div className="relative mt-1">
               <canvas ref={origRef} width={860} height={90} className="block w-full rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-bg)]" />
               <Playhead track="original" />
             </div>
           </div>
           <div>
-            <div className="text-xs text-[var(--color-fg-subtle)]">处理后波形（响度 + 均衡）</div>
+            <div className="text-xs text-[var(--color-fg-subtle)]">{t("settings.audio.procWaveform")}</div>
             <div className="relative mt-1">
               <canvas ref={procRef} width={860} height={90} className="block w-full rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-bg)]" />
               <Playhead track="processed" />

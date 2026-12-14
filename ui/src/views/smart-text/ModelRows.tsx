@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { useI18n, useT } from "@/i18n";
+import { localizeModelLabel } from "@/i18n/catalog";
 import { Button } from "@/components/ui/Button";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Select } from "@/components/ui/Input";
@@ -19,7 +21,9 @@ import { useUiStore } from "@/store/useUiStore";
 import { AutoIntentConfigModal } from "@/views/smart-text/AutoIntentConfigModal";
 
 /** 听写智能处理用的大模型。label 是「用途」页里按功能名显示的行名。 */
-export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {}) {
+export function SmartLlmRow({ label }: { label?: string } = {}) {
+  const t = useT();
+  const resolvedLabel = label ?? t("dictation.modelRows.smartModel");
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const allProfiles = useProviderStore((state) => state.profiles);
@@ -37,7 +41,7 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
   const local = localOptions.some((option) => option.value === selected);
   const usageIssue = useUsageIssue(prefs.smartLlmProviderId === "default" ? undefined : prefs.smartLlmProviderId, true, "llm");
   const issue = local && !LOCAL_POLISH_TEMPLATES.includes(prefs.smartTemplateId)
-    ? <span role="status" className="text-[var(--color-err)]">本地整理模型只支持「场景感知润色」和「通用润色」模板，当前模板请换用大模型。</span>
+    ? <span role="status" className="text-[var(--color-err)]">{t("dictation.modelRows.localTemplateOnly")}</span>
     : usageIssue;
   const fallbackLabel = unavailableLlmLabel(prefs.smartLlmProviderId, prefs.smartLlmModel, allProfiles);
   const [pendingSwitch, setPendingSwitch] = useState<{
@@ -69,14 +73,14 @@ export function SmartLlmRow({ label = "智能模型" }: { label?: string } = {})
 
   return (
     <>
-      <Row label={label} controlId="smart-text-llm-model" message={issue}>
+      <Row label={resolvedLabel} controlId="smart-text-llm-model" message={issue}>
         <div className={ROW_CONTROL_W}>
           <ModelPicker
             id="smart-text-llm-model"
             value={selected}
             options={options}
             fallbackLabel={fallbackLabel}
-            panelLabel="选择智能模型"
+            panelLabel={t("dictation.modelRows.pickSmartModel")}
             onChange={handleModelChange}
           />
         </div>
@@ -121,6 +125,7 @@ export function AutoIntentRow({
   onOpenPolish?: () => void;
   simple?: boolean;
 } = {}) {
+  const t = useT();
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const [configOpen, setConfigOpen] = useState(false);
@@ -151,19 +156,19 @@ export function AutoIntentRow({
 
   let unavailableHint: { text: string; action: string } | null = null;
   if (!prefs.smartProcessingEnabled) {
-    unavailableHint = { text: "开启智能润色后可用。", action: "去开启" };
+    unavailableHint = { text: t("dictation.modelRows.needPolishText"), action: t("dictation.modelRows.needPolishAction") };
   } else if (!modelOk) {
-    unavailableHint = { text: "需先配置可用的智能模型后可用。", action: "去配置" };
+    unavailableHint = { text: t("dictation.modelRows.needModelText"), action: t("dictation.modelRows.needModelAction") };
   } else if (!templateOk) {
-    unavailableHint = { text: "本地模型需使用内置润色模板后可用。", action: "去调整" };
+    unavailableHint = { text: t("dictation.modelRows.needTemplateText"), action: t("dictation.modelRows.needTemplateAction") };
   }
 
   return (
     <>
       <Row
-        label="自动识别意图"
+        label={t("dictation.modelRows.autoIntent")}
         controlId="smart-text-auto-intent"
-        hint="开启后，语音输入快捷键会按你说的话自动触发允许的助手能力（默认不包含智能助手，避免误触发）。关闭时只做听写。"
+        hint={t("dictation.modelRows.autoIntentHint")}
         message={unavailableHint ? (
           <span role="status" className="text-[var(--color-fg-subtle)]">
             {unavailableHint.text}
@@ -179,7 +184,7 @@ export function AutoIntentRow({
       >
         {available && prefs.smartAutoIntent && (
           <Button size="sm" variant="text" onClick={() => setConfigOpen(true)}>
-            {simple ? "触发范围" : "配置"}
+            {simple ? t("dictation.modelRows.triggerScope") : t("dictation.modelRows.configure")}
           </Button>
         )}
         <Switch
@@ -199,7 +204,9 @@ export function AutoIntentRow({
 }
 
 /** 听写读取当前窗口文字时用的 OCR 模型；第三方 OCR 首次选择需要确认会发送截图。label 是「用途」页里按功能名显示的行名。 */
-export function OcrModelRow({ label = "OCR 模型" }: { label?: string } = {}) {
+export function OcrModelRow({ label }: { label?: string } = {}) {
+  const { t, locale } = useI18n();
+  const resolvedLabel = label ?? t("dictation.modelRows.ocrModel");
   useModelCatalogRevision();
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
@@ -224,7 +231,7 @@ export function OcrModelRow({ label = "OCR 模型" }: { label?: string } = {}) {
         activeAppContextOcrEngine: model.value === "local-ppocr-v6-tiny" ? "ppocr" : "system",
       });
     } catch (error) {
-      setMessage(`OCR 模型切换失败：${String(error)}`);
+      setMessage(t("dictation.modelRows.ocrSwitchFailed", { error: String(error) }));
     }
   };
 
@@ -242,24 +249,24 @@ export function OcrModelRow({ label = "OCR 模型" }: { label?: string } = {}) {
       });
       setPending(undefined);
     } catch (error) {
-      setMessage(`OCR 模型切换失败：${String(error)}`);
+      setMessage(t("dictation.modelRows.ocrSwitchFailed", { error: String(error) }));
     }
   };
 
   return (
     <>
       <Row
-        label={label}
+        label={resolvedLabel}
         hint={selected?.remote
-          ? "场景感知截图会发送给该第三方 OCR 供应商；首次选择需要确认。"
+          ? t("dictation.modelRows.ocrHintRemote")
           : selected?.value === "local-ppocr-v6-tiny"
-            ? "使用内置 PP-OCRv6 Tiny 本地模型，模型仅在识别期间加载。"
-            : "使用系统自带的文字识别，不会向第三方发送截图。"}
+            ? t("dictation.modelRows.ocrHintPpocr")
+            : t("dictation.modelRows.ocrHintSystem")}
         message={message && <span role="alert" className="text-[var(--color-err)]">{message}</span>}
       >
         <Select
           className={ROW_CONTROL_W}
-          aria-label={label}
+          aria-label={resolvedLabel}
           value={prefs.activeAppContextOcrModel}
           renderOptionIcon={(optionValue) => {
             const option = models.find((item) => item.value === optionValue);
@@ -274,25 +281,31 @@ export function OcrModelRow({ label = "OCR 模型" }: { label?: string } = {}) {
             if (model) void select(model);
           }}
         >
-          {!selected && <option value={prefs.activeAppContextOcrModel} disabled>当前模型不可用，请重新选择</option>}
-          {models.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
+          {!selected && <option value={prefs.activeAppContextOcrModel} disabled>{t("dictation.modelRows.ocrUnavailable")}</option>}
+          {models.map((model) => (
+            <option key={model.value} value={model.value}>
+              {localizeModelLabel(model.value, model.label, locale)}
+            </option>
+          ))}
         </Select>
       </Row>
       <Modal
         open={Boolean(pending)}
         onClose={() => setPending(undefined)}
-        title="确认使用第三方 OCR"
+        title={t("dictation.modelRows.ocrConfirmTitle")}
         showCloseButton={false}
         className="max-w-[460px]"
         footer={
           <>
-            <Button size="sm" autoFocus onClick={() => setPending(undefined)}>取消</Button>
-            <Button size="sm" variant="primary" onClick={() => void approve()}>确认并使用</Button>
+            <Button size="sm" autoFocus onClick={() => setPending(undefined)}>{t("dictation.common.cancel")}</Button>
+            <Button size="sm" variant="primary" onClick={() => void approve()}>{t("dictation.modelRows.ocrConfirmOk")}</Button>
           </>
         }
       >
         <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-          选择“{pending?.label}”后，场景感知会把当前窗口截图发送给该第三方供应商进行识别。确认后才会保存选择并发送截图。
+          {t("dictation.modelRows.ocrConfirmBody", {
+            label: pending ? localizeModelLabel(pending.value, pending.label, locale) : "",
+          })}
         </p>
         {message && <p role="alert" className="mt-3 text-xs text-[var(--color-err)]">{message}</p>}
       </Modal>

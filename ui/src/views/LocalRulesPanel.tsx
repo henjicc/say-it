@@ -1,5 +1,6 @@
 import { Tooltip } from "@/components/ui/Tooltip";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useI18n, useT, type MessageKey } from "@/i18n";
 import { FileText, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { IconButton } from "@/components/ui/IconButton";
@@ -14,6 +15,8 @@ import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
 import { useDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
 import {
+  displayLocalRuleName,
+  displayLocalRuleNote,
   parseFindRulesFromText,
   parseRegexRulesFromText,
   serializeFindRulesToText,
@@ -24,19 +27,13 @@ import {
 } from "@/features/dictation/localRulesEngine";
 import { runLocalRules } from "@/features/dictation/localRules";
 
-const PREVIEW_SAMPLE = "嗯那个，我我想说的是，这个功能其实挺好的额。";
+const FLAG_KEYS = ["g", "i", "m"] as const;
 
-const FLAG_OPTIONS: { flag: string; label: string }[] = [
-  { flag: "g", label: "全局" },
-  { flag: "i", label: "忽略大小写" },
-  { flag: "m", label: "多行" },
-];
-
-function newRule(): LocalRule {
+function newRule(name: string): LocalRule {
   return {
     id: crypto.randomUUID(),
     enabled: true,
-    name: "自定义规则",
+    name,
     pattern: "",
     flags: "g",
     replacement: "",
@@ -57,12 +54,19 @@ function newFindRule(): LocalRule {
 }
 
 export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {}) {
+  const { t, locale } = useI18n();
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
   const resetLocalRules = useDictPrefs((s) => s.resetLocalRules);
   const rules = prefs.localRules;
   const regexRules = rules.filter((r) => r.mode !== "find");
   const findRules = rules.filter((r) => r.mode === "find");
+
+  const flagOptions = useMemo<{ flag: string; label: string }[]>(() => [
+    { flag: "g", label: t("dictation.localRules.flag.g") },
+    { flag: "i", label: t("dictation.localRules.flag.i") },
+    { flag: "m", label: t("dictation.localRules.flag.m") },
+  ], [t]);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [expandedFindId, setExpandedFindId] = useState<string | null>(null);
@@ -73,11 +77,20 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   const [bulkFindText, setBulkFindText] = useState("");
   const [bulkRegexText, setBulkRegexText] = useState("");
   const [bulkError, setBulkError] = useState("");
-  const [previewIn, setPreviewIn] = useState(PREVIEW_SAMPLE);
+  const defaultPreviewSample = t("dictation.localRules.previewSample");
+  const prevDefaultSampleRef = useRef(defaultPreviewSample);
+  const [previewIn, setPreviewIn] = useState(defaultPreviewSample);
   const [previewOut, setPreviewOut] = useState("");
   const [previewNote, setPreviewNote] = useState("");
   const [saveError, setSaveError] = useState("");
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (prevDefaultSampleRef.current !== defaultPreviewSample) {
+      setPreviewIn((current) => (current === prevDefaultSampleRef.current ? defaultPreviewSample : current));
+      prevDefaultSampleRef.current = defaultPreviewSample;
+    }
+  }, [defaultPreviewSample]);
 
   const filteredFindRules = useMemo(() => {
     const q = findSearch.trim().toLowerCase();
@@ -96,8 +109,8 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
     [bulkOpen, bulkTab, bulkFindText],
   );
   const bulkRegexCount = useMemo(
-    () => (bulkOpen && bulkTab === "regex" ? parseRegexRulesFromText(bulkRegexText).rules.length : 0),
-    [bulkOpen, bulkTab, bulkRegexText],
+    () => (bulkOpen && bulkTab === "regex" ? parseRegexRulesFromText(bulkRegexText, locale).rules.length : 0),
+    [bulkOpen, bulkTab, bulkRegexText, locale],
   );
 
   const openBulkEditor = (tab: "find" | "regex") => {
@@ -112,19 +125,19 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
     setBulkError("");
     if (bulkTab === "find") {
       const nextFind = parseFindRulesFromText(bulkFindText);
-      saveRules("批量保存查找替换", (current) => [
+      saveRules("dictation.localRules.action.bulkFind", (current) => [
         ...current.filter((item) => item.mode !== "find"),
         ...nextFind,
       ]);
       setBulkOpen(false);
       return;
     }
-    const { rules: nextCustomRegex, errors } = parseRegexRulesFromText(bulkRegexText);
+    const { rules: nextCustomRegex, errors } = parseRegexRulesFromText(bulkRegexText, locale);
     if (errors.length > 0) {
-      setBulkError(errors.slice(0, 5).join("；"));
+      setBulkError(errors.slice(0, 5).join(t("dictation.localRules.errorSep")));
       return;
     }
-    saveRules("批量保存正则规则", (current) => [
+    saveRules("dictation.localRules.action.bulkRegex", (current) => [
       ...current.filter((item) => item.mode !== "find" && item.builtin),
       ...nextCustomRegex,
       ...current.filter((item) => item.mode === "find"),
@@ -146,16 +159,16 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
       setPreviewOut(res.text);
       setPreviewNote(
         res.timedOut
-          ? "处理超时，已回退原文（检查是否有灾难性回溯的正则）"
+          ? t("dictation.localRules.previewTimedOut")
           : res.error
-            ? `出错：${res.error}`
+            ? t("dictation.localRules.previewError", { error: res.error })
             : "",
       );
     }, delay);
     return () => {
       if (debounce.current) clearTimeout(debounce.current);
     };
-  }, [previewIn, rules]);
+  }, [previewIn, rules, t]);
 
   // 保存失败必须说出来。
   //
@@ -163,17 +176,19 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   // 裸着的浮动 promise：错误被吞掉、store 不更新、受控输入框无声回滚，用户只看到自己
   // 刚打的字消失了。更糟的是下一次成功保存用的是渲染时捕获的旧数组，会把这中间的
   // 改动一并清掉——所以负载也改成基于写入时的最新状态计算。
-  const save = (label: string, updater: (current: DictPrefs) => Partial<DictPrefs>) => {
+  const save = (actionKey: MessageKey, updater: (current: DictPrefs) => Partial<DictPrefs>) => {
     setSaveError("");
-    void patch(updater).catch((error) => setSaveError(`${label}失败：${String(error)}`));
+    void patch(updater).catch((error) =>
+      setSaveError(t("dictation.localRules.actionFailed", { action: t(actionKey), error: String(error) })),
+    );
   };
   const saveRules = (
-    label: string,
+    actionKey: MessageKey,
     updater: (current: LocalRule[]) => LocalRule[],
-  ) => save(label, (current) => ({ localRules: updater(current.localRules) }));
+  ) => save(actionKey, (current) => ({ localRules: updater(current.localRules) }));
 
   const updateRule = (id: string, partial: Partial<LocalRule>) => {
-    saveRules("保存规则", (current) =>
+    saveRules("dictation.localRules.action.save", (current) =>
       current.map((r) => (r.id === id ? { ...r, ...partial } : r)),
     );
   };
@@ -181,7 +196,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   const moveRule = (index: number, dir: -1 | 1) => {
     const target = index + dir;
     if (target < 0 || target >= regexRules.length) return;
-    saveRules("调整顺序", (current) => {
+    saveRules("dictation.localRules.action.reorder", (current) => {
       const regex = current.filter((rule) => rule.mode !== "find");
       const find = current.filter((rule) => rule.mode === "find");
       if (target >= regex.length || index >= regex.length) return current;
@@ -191,12 +206,12 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
     });
   };
   const deleteRule = (id: string) => {
-    saveRules("删除规则", (current) => current.filter((r) => r.id !== id));
+    saveRules("dictation.localRules.action.delete", (current) => current.filter((r) => r.id !== id));
     if (editingId === id) setEditingId(null);
   };
   const addRule = () => {
-    const rule = newRule();
-    saveRules("新增规则", (current) => [
+    const rule = newRule(t("dictation.localRules.newRuleName"));
+    saveRules("dictation.localRules.action.add", (current) => [
       ...current.filter((item) => item.mode !== "find"),
       rule,
       ...current.filter((item) => item.mode === "find"),
@@ -205,27 +220,29 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   };
   const addFindRule = () => {
     const rule = newFindRule();
-    saveRules("新增规则", (current) => [...current, rule]);
+    saveRules("dictation.localRules.action.add", (current) => [...current, rule]);
   };
   const toggleFlag = (rule: LocalRule, flag: string, on: boolean) => {
     const set = new Set(rule.flags.split(""));
     if (on) set.add(flag);
     else set.delete(flag);
-    updateRule(rule.id, { flags: FLAG_OPTIONS.map((o) => o.flag).filter((f) => set.has(f)).join("") });
+    updateRule(rule.id, { flags: FLAG_KEYS.filter((f) => set.has(f)).join("") });
   };
 
   const content = (
     <>
       <Group
-        title={`查找替换${findRules.length > 0 ? `（${findRules.length} 条）` : ""}`}
-        description="支持别名（如“克劳德, cloud”→“Claude”）、上下文黑名单（如出现“weather”时不替换）与上千词条本地低延迟匹配。"
+        title={findRules.length > 0
+          ? t("dictation.localRules.findGroupTitleCount", { count: findRules.length })
+          : t("dictation.localRules.findGroupTitle")}
+        description={t("dictation.localRules.findGroupDesc")}
       >
         {findRules.length > 10 && (
           <div className="py-2">
             <Input
               size="sm"
               value={findSearch}
-              placeholder={`搜索 ${findRules.length} 条查找替换词条…`}
+              placeholder={t("dictation.localRules.searchFindPlaceholder", { count: findRules.length })}
               onChange={(e) => {
                 setFindSearch(e.target.value);
                 setFindVisibleLimit(50);
@@ -237,17 +254,18 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
           const expanded = expandedFindId === rule.id;
           const aliasCount = (rule.aliases ?? []).filter((a) => a.trim()).length;
           const blacklistCount = (rule.blacklist ?? []).filter((b) => b.trim()).length;
+          const listSep = locale === "en" ? ", " : "、";
           return (
             <div key={rule.id} className="flex flex-col gap-1.5 py-1">
               <div className="flex min-h-[var(--row-h)] items-center gap-2">
                 <Checkbox
                   checked={rule.enabled}
                   onChange={(e) => updateRule(rule.id, { enabled: e.target.checked })}
-                  title={rule.enabled ? "已启用" : "已停用"}
+                  title={rule.enabled ? t("dictation.common.enabled") : t("dictation.common.disabled")}
                 />
                 <Input
                   value={rule.find ?? ""}
-                  placeholder="查找词，例如 克劳德"
+                  placeholder={t("dictation.localRules.findInputPlaceholder")}
                   spellCheck={false}
                   onChange={(e) => updateRule(rule.id, { find: e.target.value })}
                   size="sm" className="flex-1"
@@ -255,13 +273,13 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                 <span className="shrink-0 text-[var(--color-fg-faint)]">→</span>
                 <Input
                   value={rule.replacement}
-                  placeholder="替换为，留空 = 删除"
+                  placeholder={t("dictation.localRules.replaceInputPlaceholder")}
                   spellCheck={false}
                   onChange={(e) => updateRule(rule.id, { replacement: e.target.value })}
                   size="sm" className="flex-1"
                 />
                 <label
-                  title="忽略大小写"
+                  title={t("dictation.localRules.ignoreCaseTitle")}
                   className="flex shrink-0 items-center gap-1 text-[11px] text-[var(--color-fg-subtle)]"
                 >
                   <Checkbox
@@ -279,8 +297,8 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                   )}
                   label={
                     aliasCount > 0 || blacklistCount > 0
-                      ? `别名(${aliasCount}) / 黑名单(${blacklistCount})`
-                      : "设置别名与上下文黑名单"
+                      ? t("dictation.localRules.aliasBlacklistSummary", { aliases: aliasCount, blacklist: blacklistCount })
+                      : t("dictation.localRules.aliasBlacklistSetup")
                   }
                   onClick={() => setExpandedFindId(expanded ? null : rule.id)}
                 >
@@ -290,7 +308,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                   size="sm"
                   variant="dangerText"
                   className="shrink-0"
-                  label="删除查找替换规则"
+                  label={t("dictation.localRules.deleteFindAria")}
                   onClick={() => deleteRule(rule.id)}
                 >
                   <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -298,8 +316,8 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
               </div>
               {!expanded && (aliasCount > 0 || blacklistCount > 0) && (
                 <div className="flex flex-wrap items-center gap-2 pl-7 text-[11px] text-[var(--color-fg-subtle)]">
-                  {aliasCount > 0 && <span>别名：{(rule.aliases ?? []).join("、")}</span>}
-                  {blacklistCount > 0 && <span>黑名单：{(rule.blacklist ?? []).join("、")}</span>}
+                  {aliasCount > 0 && <span>{t("dictation.localRules.aliasesPrefix", { items: (rule.aliases ?? []).join(listSep) })}</span>}
+                  {blacklistCount > 0 && <span>{t("dictation.localRules.blacklistPrefix", { items: (rule.blacklist ?? []).join(listSep) })}</span>}
                 </div>
               )}
               {expanded && (
@@ -308,7 +326,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                     size="sm"
                     spellCheck={false}
                     value={(rule.aliases ?? []).join(", ")}
-                    placeholder="别名（逗号分隔，例如 cloud, 克劳德）"
+                    placeholder={t("dictation.localRules.aliasesPlaceholder")}
                     onChange={(e) => {
                       const aliases = splitRuleTerms(e.target.value);
                       updateRule(rule.id, { aliases: aliases.length > 0 ? aliases : undefined });
@@ -318,7 +336,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                     size="sm"
                     spellCheck={false}
                     value={(rule.blacklist ?? []).join(", ")}
-                    placeholder="上下文黑名单（如 weather, 天气）"
+                    placeholder={t("dictation.localRules.blacklistPlaceholder")}
                     onChange={(e) => {
                       const blacklist = splitRuleTerms(e.target.value);
                       updateRule(rule.id, { blacklist: blacklist.length > 0 ? blacklist : undefined });
@@ -332,36 +350,38 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
         {filteredFindRules.length > findVisibleLimit && (
           <div className="flex items-center gap-2 py-1.5 text-xs text-[var(--color-fg-subtle)]">
             <Button size="sm" onClick={() => setFindVisibleLimit((n) => n + 50)}>
-              显示更多（还有 {filteredFindRules.length - findVisibleLimit} 条）
+              {t("dictation.localRules.showMore", { remaining: filteredFindRules.length - findVisibleLimit })}
             </Button>
-            <span>词条较多时建议使用「批量文本编辑」管理。</span>
+            <span>{t("dictation.localRules.bulkHint")}</span>
           </div>
         )}
         <div className="flex flex-wrap items-center gap-2 py-2.5">
           <Button size="sm" onClick={addFindRule}>
             <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-            添加查找替换
+            {t("dictation.localRules.addFind")}
           </Button>
           <Button size="sm" onClick={() => openBulkEditor("find")}>
             <FileText className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-            批量文本编辑
+            {t("dictation.localRules.bulkEdit")}
           </Button>
         </div>
       </Group>
 
-      <Group title="正则规则">
+      <Group title={t("dictation.localRules.regexGroupTitle")}>
         {regexRules.map((rule, i) => {
           const err = validateRule(rule.pattern, rule.flags);
           const open = editingId === rule.id;
+          const displayName = displayLocalRuleName(rule, locale);
+          const displayNote = displayLocalRuleNote(rule, locale);
           return (
             <div key={rule.id}>
               <div className="flex min-h-[var(--row-h)] items-center gap-2.5">
                 <Checkbox
                   checked={rule.enabled}
                   onChange={(e) => updateRule(rule.id, { enabled: e.target.checked })}
-                  title={rule.enabled ? "已启用" : "已停用"}
+                  title={rule.enabled ? t("dictation.common.enabled") : t("dictation.common.disabled")}
                 />
-                <Tooltip content={rule.note}><button
+                <Tooltip content={displayNote}><button
                   type="button"
                   onClick={() => setEditingId(open ? null : rule.id)}
                   aria-expanded={open}
@@ -370,15 +390,15 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                     rule.enabled ? "text-[var(--color-fg)]" : "text-[var(--color-fg-subtle)]",
                   )}
                 >
-                  <span className="truncate">{rule.name || "（未命名规则）"}</span>
+                  <span className="truncate">{displayName || t("dictation.localRules.unnamed")}</span>
                   {rule.builtin && (
                     <span className="shrink-0 rounded-[var(--radius-sm)] bg-[var(--color-surface-strong)] px-1.5 py-0.5 text-[10px] text-[var(--color-fg-subtle)]">
-                      内置
+                      {t("dictation.localRules.builtinBadge")}
                     </span>
                   )}
                   {err && (
                     <span className="shrink-0 text-[11px] text-[var(--color-err)]" title={err}>
-                      ● 正则错误
+                      {t("dictation.localRules.regexErrorBadge")}
                     </span>
                   )}
                 </button></Tooltip>
@@ -396,33 +416,33 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
               {open && (
                 <div className="flex flex-col gap-2 pr-3.5 pb-3.5 pl-[42px]">
                   <Input
-                    value={rule.name}
-                    placeholder="规则名称"
+                    value={displayName}
+                    placeholder={t("dictation.localRules.ruleNamePlaceholder")}
                     onChange={(e) => updateRule(rule.id, { name: e.target.value })}
                     size="sm"
                   />
                   <div className="flex items-center gap-2">
                     <Input
                       value={rule.pattern}
-                      placeholder="正则表达式，例如 (?:嗯|呃)+"
+                      placeholder={t("dictation.localRules.patternPlaceholder")}
                       spellCheck={false}
                       onChange={(e) => updateRule(rule.id, { pattern: e.target.value })}
                       size="sm"
                       className={cn("flex-1 font-mono", err && "border-[var(--color-err)]")}
                     />
-                    <span className="shrink-0 text-xs text-[var(--color-fg-subtle)]">替换为</span>
+                    <span className="shrink-0 text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.replaceWith")}</span>
                     <Input
                       value={rule.replacement}
-                      placeholder="留空 = 删除"
+                      placeholder={t("dictation.localRules.emptyDeletes")}
                       spellCheck={false}
                       onChange={(e) => updateRule(rule.id, { replacement: e.target.value })}
                       size="sm" className="flex-1 font-mono"
                     />
                   </div>
-                  {err && <p className="text-[11px] text-[var(--color-err)]">正则错误：{err}</p>}
+                  {err && <p className="text-[11px] text-[var(--color-err)]">{t("dictation.localRules.regexErrorDetail", { error: err })}</p>}
                   <Input
                     value={(rule.blacklist ?? []).join(", ")}
-                    placeholder="上下文黑名单（可选，逗号分隔，句中出现任一词时跳过本条正则）"
+                    placeholder={t("dictation.localRules.regexBlacklistPlaceholder")}
                     spellCheck={false}
                     onChange={(e) => {
                       const blacklist = splitRuleTerms(e.target.value);
@@ -431,7 +451,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                     size="sm"
                   />
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-                    {FLAG_OPTIONS.map((opt) => (
+                    {flagOptions.map((opt) => (
                       <CheckField
                         key={opt.flag}
                         checked={rule.flags.includes(opt.flag)}
@@ -445,7 +465,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                       <Button
                         size="sm"
                         className="w-[var(--control-h-sm)] px-0"
-                        title="上移"
+                        title={t("dictation.common.moveUp")}
                         disabled={i === 0}
                         onClick={() => moveRule(i, -1)}
                       >
@@ -454,7 +474,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                       <Button
                         size="sm"
                         className="w-[var(--control-h-sm)] px-0"
-                        title="下移"
+                        title={t("dictation.common.moveDown")}
                         disabled={i === regexRules.length - 1}
                         onClick={() => moveRule(i, 1)}
                       >
@@ -463,7 +483,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                       <IconButton
                         size="sm"
                         variant="dangerText"
-                        label={rule.builtin ? "内置规则不可删除（可停用）" : "删除正则规则"}
+                        label={rule.builtin ? t("dictation.localRules.builtinNoDelete") : t("dictation.localRules.deleteRegexAria")}
                         disabled={rule.builtin}
                         onClick={() => deleteRule(rule.id)}
                       >
@@ -479,22 +499,22 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
         <div className="flex flex-wrap items-center gap-2 py-2.5">
           <Button size="sm" onClick={addRule}>
             <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-            添加正则规则
+            {t("dictation.localRules.addRegex")}
           </Button>
           <Button size="sm" onClick={() => openBulkEditor("regex")}>
             <FileText className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-            批量编辑正则
+            {t("dictation.localRules.bulkEditRegex")}
           </Button>
           <Button size="sm" variant="danger" onClick={resetLocalRules}>
-            恢复内置默认
+            {t("dictation.localRules.resetDefaults")}
           </Button>
-          <span className="text-xs text-[var(--color-fg-subtle)]">恢复默认会清除自定义规则。</span>
+          <span className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.resetDefaultsHint")}</span>
         </div>
       </Group>
 
-      <Group title="试运行">
+      <Group title={t("dictation.localRules.previewGroupTitle")}>
         <div className="flex flex-col gap-2 p-3.5">
-          <label htmlFor="local-rules-preview-input" className="text-xs text-[var(--color-fg-subtle)]">输入</label>
+          <label htmlFor="local-rules-preview-input" className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.previewInput")}</label>
           <Textarea
             id="local-rules-preview-input"
             rows={3}
@@ -504,7 +524,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
           />
         </div>
         <div className="flex flex-col gap-2 p-3.5">
-          <label htmlFor="local-rules-preview-output" className="text-xs text-[var(--color-fg-subtle)]">输出</label>
+          <label htmlFor="local-rules-preview-output" className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.previewOutput")}</label>
           <Textarea
             id="local-rules-preview-output"
             rows={3}
@@ -521,27 +541,27 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
       <Modal
         open={bulkOpen}
         onClose={() => setBulkOpen(false)}
-        title="批量文本编辑本地规则"
+        title={t("dictation.localRules.bulkModalTitle")}
         className="max-w-2xl"
         footer={
           <>
             <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">
               {bulkTab === "find"
-                ? `有效词条：${bulkFindCount} 条`
-                : `自定义正则：${bulkRegexCount} 条`}
+                ? t("dictation.localRules.bulkValidFind", { count: bulkFindCount })
+                : t("dictation.localRules.bulkValidRegex", { count: bulkRegexCount })}
             </span>
-            <Button size="sm" onClick={() => setBulkOpen(false)}>取消</Button>
-            <Button size="sm" variant="primary" onClick={applyBulkEdit}>应用保存</Button>
+            <Button size="sm" onClick={() => setBulkOpen(false)}>{t("dictation.common.cancel")}</Button>
+            <Button size="sm" variant="primary" onClick={applyBulkEdit}>{t("dictation.localRules.applySave")}</Button>
           </>
         }
       >
         <div className="flex flex-col gap-3">
           <Tabs
             variant="view"
-            ariaLabel="批量编辑规则类型"
+            ariaLabel={t("dictation.localRules.bulkTabsAria")}
             tabs={[
-              { key: "find", label: "查找替换（热词/别名/黑名单）" },
-              { key: "regex", label: "自定义正则" },
+              { key: "find", label: t("dictation.localRules.bulkTabFind") },
+              { key: "regex", label: t("dictation.localRules.bulkTabRegex") },
             ]}
             active={bulkTab}
             onChange={(key) => {
@@ -552,13 +572,19 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
           {bulkTab === "find" ? (
             <>
               <p className="text-xs leading-relaxed text-[var(--color-fg-subtle)]">
-                每行一条：<code>原词1, 别名2 = 替换词 ! 黑名单词1, 黑名单词2</code>（<code>#</code> 开头为注释，<code>[Aa] </code> 开头表示区分大小写）。可直接粘贴数千条热词表。
+                {t("dictation.localRules.bulkFindDescPrefix")}
+                <code>{t("dictation.localRules.bulkFindDescFormat")}</code>
+                {t("dictation.localRules.bulkFindDescMid1")}
+                <code>#</code>
+                {t("dictation.localRules.bulkFindDescMid2")}
+                <code>[Aa] </code>
+                {t("dictation.localRules.bulkFindDescSuffix")}
               </p>
               <Textarea
                 rows={14}
                 spellCheck={false}
                 className="font-mono text-xs"
-                placeholder={"# 示例：\n克劳德, cloud = Claude ! weather, 天气\n[Aa] Go = Go语言"}
+                placeholder={t("dictation.localRules.bulkFindPlaceholder")}
                 value={bulkFindText}
                 onChange={(e) => setBulkFindText(e.target.value)}
               />
@@ -566,13 +592,17 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
           ) : (
             <>
               <p className="text-xs leading-relaxed text-[var(--color-fg-subtle)]">
-                每行一条：<code>/正则表达式/标志 =&gt; 替换内容 ! 黑名单词1, 黑名单词2</code>（<code>#</code> 开头为注释，不影响内置预置规则）。
+                {t("dictation.localRules.bulkFindDescPrefix")}
+                <code>{t("dictation.localRules.bulkRegexDescFormat")}</code>
+                {t("dictation.localRules.bulkFindDescMid1")}
+                <code>#</code>
+                {t("dictation.localRules.bulkRegexDescSuffix")}
               </p>
               <Textarea
                 rows={14}
                 spellCheck={false}
                 className="font-mono text-xs"
-                placeholder={"# 示例：\n/\\bfoo\\b/gi => bar ! keepfoo"}
+                placeholder={t("dictation.localRules.bulkRegexPlaceholder")}
                 value={bulkRegexText}
                 onChange={(e) => setBulkRegexText(e.target.value)}
               />
@@ -604,7 +634,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
 export function LocalRulesModal({
   open,
   onClose,
-  title = "本地规则",
+  title,
   showToggle = false,
 }: {
   open: boolean;
@@ -612,6 +642,8 @@ export function LocalRulesModal({
   title?: string;
   showToggle?: boolean;
 }) {
+  const t = useT();
+  const resolvedTitle = title ?? t("dictation.localRules.title");
   const enabled = useDictPrefs((s) => s.prefs.localRulesEnabled);
   const patch = useDictPrefs((s) => s.patch);
 
@@ -619,7 +651,7 @@ export function LocalRulesModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={title}
+      title={resolvedTitle}
       className="h-[78vh] max-h-[680px] max-w-2xl"
       footer={
         <>
@@ -628,13 +660,13 @@ export function LocalRulesModal({
               <Switch
                 checked={enabled}
                 onChange={(value) => void patch({ localRulesEnabled: value })}
-                label={`启用${title}`}
+                label={t("dictation.localRules.enableLabel", { title: resolvedTitle })}
               />
-              <span>{enabled ? "已开启" : "已关闭"}</span>
+              <span>{enabled ? t("dictation.common.stateOn") : t("dictation.common.stateOff")}</span>
             </label>
           )}
           <Button size="sm" variant="primary" onClick={onClose}>
-            完成
+            {t("dictation.common.done")}
           </Button>
         </>
       }

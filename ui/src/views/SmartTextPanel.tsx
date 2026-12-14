@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { useI18n } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { Group, Reveal, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { NumberInput, Select } from "@/components/ui/Input";
@@ -14,18 +15,14 @@ import {
   DEFAULT_SMART_PROCESSING_MIN_CHARS,
   MAX_SMART_PROCESSING_MIN_CHARS,
   POLISH_SCENE_GROUPS,
+  displaySmartTemplateName,
   useDictPrefs,
   type PolishLevel,
 } from "@/store/useDictPrefs";
 import { useUiStore } from "@/store/useUiStore";
 
-const POLISH_LEVEL_OPTIONS: TabItem<PolishLevel>[] = [
-  { key: "light", label: "轻" },
-  { key: "medium", label: "中" },
-  { key: "high", label: "高" },
-];
-
 export function SmartTextPanel() {
+  const { t, locale } = useI18n();
   const prefs = useDictPrefs((state) => state.prefs);
   const patch = useDictPrefs((state) => state.patch);
   const setDictationNode = useUiStore((state) => state.setDictationNode);
@@ -33,7 +30,13 @@ export function SmartTextPanel() {
   const active = templates.find((template) => template.id === prefs.smartTemplateId) ?? templates[0];
   const [managerOpen, setManagerOpen] = useState(false);
   const [sceneAppsOpen, setSceneAppsOpen] = useState(false);
-  const contextToggle = useActiveAppContextToggle("软件上下文");
+  const contextToggle = useActiveAppContextToggle(t("dictation.smartText.appContext"));
+
+  const polishLevelOptions = useMemo<TabItem<PolishLevel>[]>(() => [
+    { key: "light", label: t("dictation.polishLevel.light") },
+    { key: "medium", label: t("dictation.polishLevel.medium") },
+    { key: "high", label: t("dictation.polishLevel.high") },
+  ], [t]);
 
   return (
     <InspectorBody>
@@ -41,9 +44,9 @@ export function SmartTextPanel() {
         <FeatureDemo kind="polish" />
         <SmartLlmRow />
         <Row
-          label="软件上下文"
+          label={t("dictation.smartText.appContext")}
           controlId="smart-text-app-context"
-          hint="读取当前软件里的文字一起交给模型，专有名词和指代更准确。文字在本机读取；使用云端模型时会一并发送。"
+          hint={t("dictation.smartText.appContextHint")}
         >
           <Switch
             id="smart-text-app-context"
@@ -53,9 +56,9 @@ export function SmartTextPanel() {
         </Row>
         <Reveal open={prefs.activeAppContextEnabled}>
           <Row
-            label="屏幕内容脱敏"
+            label={t("dictation.smartText.redaction")}
             controlId="smart-text-app-context-redact"
-            hint="屏幕文字送出前自动遮蔽常见 API 密钥、手机号、证件号与银行卡号；不需要时可关闭。"
+            hint={t("dictation.smartText.redactionHint")}
           >
             <Switch
               id="smart-text-app-context-redact"
@@ -64,10 +67,10 @@ export function SmartTextPanel() {
             />
           </Row>
         </Reveal>
-        <Row label="处理时机">
+        <Row label={t("dictation.smartText.timing")}>
           <Select
             className={ROW_CONTROL_W}
-            aria-label="处理时机"
+            aria-label={t("dictation.smartText.timing")}
             value={prefs.smartProcessingMinChars === 0 ? "always" : "minimum"}
             onChange={(event) => void patch({
               smartProcessingMinChars: event.target.value === "always"
@@ -75,18 +78,18 @@ export function SmartTextPanel() {
                 : prefs.smartProcessingMinChars || DEFAULT_SMART_PROCESSING_MIN_CHARS,
             })}
           >
-            <option value="always">每次语音输入</option>
-            <option value="minimum">达到指定长度</option>
+            <option value="always">{t("dictation.smartText.timingAlways")}</option>
+            <option value="minimum">{t("dictation.smartText.timingMinimum")}</option>
           </Select>
         </Row>
         <Reveal open={prefs.smartProcessingMinChars > 0}>
           <Row
-            label="最少文本长度"
-            hint={`少于 ${prefs.smartProcessingMinChars} 个字符时跳过智能处理，仍会执行本地处理。`}
+            label={t("dictation.smartText.minChars")}
+            hint={t("dictation.smartText.minCharsHint", { count: prefs.smartProcessingMinChars })}
           >
             <NumberInput
               className="w-32"
-              aria-label="最少文本长度"
+              aria-label={t("dictation.smartText.minChars")}
               min={1}
               max={MAX_SMART_PROCESSING_MIN_CHARS}
               step={10}
@@ -95,7 +98,7 @@ export function SmartTextPanel() {
             />
           </Row>
         </Reveal>
-        <Row label="润色模板" controlId="smart-text-template">
+        <Row label={t("dictation.smartText.template")} controlId="smart-text-template">
           <Select
             id="smart-text-template"
             className="w-40"
@@ -103,67 +106,72 @@ export function SmartTextPanel() {
             onChange={(event) => void patch({ smartTemplateId: event.target.value })}
           >
             {templates.map((template) => (
-              <option key={template.id} value={template.id}>{template.name}</option>
+              <option key={template.id} value={template.id}>
+                {displaySmartTemplateName(template, locale)}
+              </option>
             ))}
           </Select>
           <Button size="sm" onClick={() => setManagerOpen(true)}>
-            管理模板
+            {t("dictation.smartText.manageTemplates")}
           </Button>
         </Row>
         <Row
-          label="热词与全局上下文"
-          hint="管理人名、专业术语和个人背景模板，提升语音识别与智能处理准确率。"
+          label={t("dictation.smartText.lexicon")}
+          hint={t("dictation.smartText.lexiconHint")}
         >
           <Button
             size="sm"
             variant="text"
             onClick={() => useUiStore.setState({ view: "lexicon", lexiconSection: "hotwords" })}
           >
-            前往词库
+            {t("dictation.smartText.goLexicon")}
           </Button>
         </Row>
         <Row
-          label="本地规则"
+          label={t("dictation.smartText.localRules")}
           controlId="smart-text-local-rules"
-          hint="在智能处理之后执行自定义替换与正则规则，两者可同时开启作确定性兜底。"
+          hint={t("dictation.smartText.localRulesHint")}
         >
           <Button size="sm" variant="text" onClick={() => setDictationNode("rules")}>
-            管理规则
+            {t("dictation.smartText.manageRules")}
           </Button>
           <Switch
             id="smart-text-local-rules"
             checked={prefs.localRulesEnabled}
             onChange={(checked) => void patch({ localRulesEnabled: checked })}
-            label="启用本地规则"
+            label={t("dictation.smartText.enableLocalRules")}
           />
         </Row>
       </Group>
 
       <Group
-        title="整理程度"
-        description="按前台软件自动匹配场景。轻：保留原话，只加标点和去语气词。中：去掉口头禅和改口。高：重组语序，多件事分点。"
+        title={t("dictation.smartText.polishLevelTitle")}
+        description={t("dictation.smartText.polishLevelDesc")}
         right={
           <Button variant="text" size="sm" onClick={() => setSceneAppsOpen(true)}>
-            编辑软件名单
+            {t("dictation.smartText.editSceneApps")}
           </Button>
         }
       >
-        {POLISH_SCENE_GROUPS.map((group) => (
-          <Row key={group.key} label={group.label}>
-            <Tabs<PolishLevel>
-              variant="view"
-              ariaLabel={`${group.label}的整理程度`}
-              tabs={POLISH_LEVEL_OPTIONS}
-              active={prefs.smartPolishLevels[group.scenes[0]]}
-              onChange={(level) => void patch({
-                smartPolishLevels: {
-                  ...prefs.smartPolishLevels,
-                  ...Object.fromEntries(group.scenes.map((scene) => [scene, level])),
-                },
-              })}
-            />
-          </Row>
-        ))}
+        {POLISH_SCENE_GROUPS.map((group) => {
+          const groupLabel = t(`dictation.sceneGroup.${group.key}`);
+          return (
+            <Row key={group.key} label={groupLabel}>
+              <Tabs<PolishLevel>
+                variant="view"
+                ariaLabel={t("dictation.smartText.polishLevelAria", { group: groupLabel })}
+                tabs={polishLevelOptions}
+                active={prefs.smartPolishLevels[group.scenes[0]]}
+                onChange={(level) => void patch({
+                  smartPolishLevels: {
+                    ...prefs.smartPolishLevels,
+                    ...Object.fromEntries(group.scenes.map((scene) => [scene, level])),
+                  },
+                })}
+              />
+            </Row>
+          );
+        })}
       </Group>
 
       <SceneAppsModal

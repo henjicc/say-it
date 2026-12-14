@@ -197,6 +197,7 @@ pub(crate) type ThemeChangedCallback = unsafe extern "C" fn(*mut c_void);
 unsafe extern "C" {
     fn sayit_macos_free_string(value: *mut c_char);
     fn sayit_macos_free_bytes(value: *mut u8);
+    fn sayit_macos_preferred_language() -> *mut c_char;
     fn sayit_macos_decode_audio_file(
         path: *const c_char,
         samples: *mut *mut f32,
@@ -357,6 +358,10 @@ unsafe fn take_string(value: *mut c_char) -> Option<String> {
     let result = CStr::from_ptr(value).to_string_lossy().into_owned();
     sayit_macos_free_string(value);
     Some(result)
+}
+
+pub(crate) fn system_preferred_language() -> Option<String> {
+    unsafe { take_string(sayit_macos_preferred_language()) }
 }
 
 unsafe fn native_result(value: *mut c_char, error: *mut c_char) -> Result<String, String> {

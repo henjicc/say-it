@@ -6,6 +6,7 @@ import { IconButton } from "@/components/ui/IconButton";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { useLocalModelProgress, useLocalModels } from "@/features/models/localModels";
 import type { LocalPackItem } from "@/features/onboarding/setup";
+import { useT } from "@/i18n";
 
 function formatBytes(bytes: number): string {
   return bytes >= 1024 ** 3
@@ -18,13 +19,16 @@ function formatBytes(bytes: number): string {
  */
 export function PackDownloadPanel({
   items,
-  titleIdle = "一键下载并自动配置",
-  titleDone = "模型已下载并自动配好",
+  titleIdle,
+  titleDone,
 }: {
   items: readonly LocalPackItem[];
   titleIdle?: string;
   titleDone?: string;
 }) {
+  const t = useT();
+  const resolvedTitleIdle = titleIdle ?? t("onboarding.pack.titleIdle");
+  const resolvedTitleDone = titleDone ?? t("onboarding.pack.titleDone");
   const ids = items.map((item) => item.id);
   const { snapshot, packs, downloaded, installing, cancellingIds, load, install, pause, cancel, loadError, packsError } = useLocalModels(
     useShallow((s) => ({
@@ -56,37 +60,39 @@ export function PackDownloadPanel({
     <div className="space-y-3 border-t border-[var(--color-line)] pt-4">
       <div className="flex h-7 items-center justify-between gap-3">
         <div className="text-[13px] font-medium text-[var(--color-fg)]">
-          {ready ? titleDone : downloading ? "正在自动下载模型…" : titleIdle}
+          {ready ? resolvedTitleDone : downloading ? t("onboarding.pack.downloadingTitle") : resolvedTitleIdle}
         </div>
         {ready ? (
           <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-ok)]">
             <Check className="h-3.5 w-3.5" aria-hidden />
-            全部就绪
+            {t("onboarding.pack.allReady")}
           </span>
         ) : downloading ? (
           <div className="flex items-center gap-1">
-            <span className="mr-1 text-xs font-medium text-[var(--color-accent-text)]">下载中…</span>
+            <span className="mr-1 text-xs font-medium text-[var(--color-accent-text)]">
+              {t("onboarding.pack.downloading")}
+            </span>
             {runningIds.length > 0 && (
               <>
-                <Tooltip content="暂停下载">
+                <Tooltip content={t("onboarding.pack.pauseTooltip")}>
                   <IconButton
                     size="sm"
                     variant="text"
                     title=""
                     disabled={stopping}
-                    label="暂停下载模型"
+                    label={t("onboarding.pack.pauseLabel")}
                     onClick={() => runningIds.forEach((id) => void pause(id))}
                   >
                     <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
                   </IconButton>
                 </Tooltip>
-                <Tooltip content="取消下载">
+                <Tooltip content={t("onboarding.pack.cancelTooltip")}>
                   <IconButton
                     size="sm"
                     variant="dangerText"
                     title=""
                     disabled={stopping}
-                    label="取消下载模型"
+                    label={t("onboarding.pack.cancelLabel")}
                     onClick={() => runningIds.forEach((id) => void cancel(id))}
                   >
                     <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -104,7 +110,11 @@ export function PackDownloadPanel({
             className="h-7 px-3.5 text-xs"
           >
             <Download className="h-3.5 w-3.5" aria-hidden />
-            {installError ? "重新下载" : hasPartial ? "继续下载" : "开始下载"}
+            {installError
+              ? t("onboarding.pack.redownload")
+              : hasPartial
+                ? t("onboarding.pack.resume")
+                : t("onboarding.pack.start")}
           </Button>
         )}
       </div>
@@ -136,7 +146,11 @@ export function PackDownloadPanel({
                       : "shrink-0 font-mono text-[var(--color-fg-muted)]"
                   }
                 >
-                  {isReady ? "完成" : pct > 0 ? (downloading ? `${pct}%` : installError ? `${pct}%` : `已暂停 ${pct}%`) : sizeLabel}
+                  {isReady
+                    ? t("onboarding.pack.done")
+                    : pct > 0
+                      ? (downloading ? `${pct}%` : installError ? `${pct}%` : t("onboarding.pack.pausedPct", { pct }))
+                      : sizeLabel}
                 </span>
               </div>
               <div className="h-1 overflow-hidden rounded-full bg-[var(--color-line)]">
@@ -155,7 +169,7 @@ export function PackDownloadPanel({
 
       {unavailable && (
         <p role="alert" className="text-xs text-[var(--color-err)]">
-          官方模型列表里暂时没有所选模型包，请切换其他方案或改用在线服务。
+          {t("onboarding.pack.unavailable")}
         </p>
       )}
       {error && (

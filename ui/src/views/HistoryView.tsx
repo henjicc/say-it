@@ -7,6 +7,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { UsageSummaryLine } from "@/views/history/UsageSummaryLine";
 import { Group, Row } from "@/components/ui/Group";
 import { useConfirm } from "@/components/ui/useConfirm";
+import { formatLocaleDateTime, formatLocaleNumber, useI18n } from "@/i18n";
 import { CMD, EVT, cmd, type HistoryEntry, type HistoryPage, type LearningOverview, type LearningRule } from "@/lib/tauri";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { fetchQuery, useCachedQuery, type Query } from "@/hooks/useCachedQuery";
@@ -23,27 +24,63 @@ import {
 
 export { historyFirstPageQuery, historyLearningQuery };
 
-function taskLabel(kind: HistoryEntry["taskKind"]) {
-  return ({ dictation: "语音输入", translateSpeech: "翻译输入", editSelection: "选区编辑", ask: "智能助手" } as const)[kind] || kind;
+function taskLabel(kind: HistoryEntry["taskKind"], t: ReturnType<typeof useI18n>["t"]) {
+  const map = {
+    dictation: t("settings.historyView.task.dictation"),
+    translateSpeech: t("settings.historyView.task.translateSpeech"),
+    editSelection: t("settings.historyView.task.editSelection"),
+    ask: t("settings.historyView.task.ask"),
+  } as const;
+  return map[kind] || kind;
 }
 
-function statusLabel(status: HistoryEntry["status"]) {
-  return ({ recognized: "原文已保存", processed: "结果已保存，待输入", succeeded: "已完成", failed: "失败", cancelled: "已取消" } as const)[status] || status;
+function statusLabel(status: HistoryEntry["status"], t: ReturnType<typeof useI18n>["t"]) {
+  const map = {
+    recognized: t("settings.historyView.status.recognized"),
+    processed: t("settings.historyView.status.processed"),
+    succeeded: t("settings.historyView.status.succeeded"),
+    failed: t("settings.historyView.status.failed"),
+    cancelled: t("settings.historyView.status.cancelled"),
+  } as const;
+  return map[status] || status;
 }
 
-function finalTextLabel(entry: HistoryEntry) {
-  if (entry.learningStatus === "active") return "已学习";
-  if (entry.learningStatus === "candidate") return "候选规则";
-  if (entry.learningStatus === "pending") return entry.finalTextConfidence === "medium" ? "待确认" : "已捕获";
-  if (entry.learningStatus === "rejected") return "不参与学习";
-  if (entry.finalTextConfidence === "confirmed") return "已确认";
-  if (entry.finalTextConfidence === "high") return "已捕获";
-  if (entry.finalTextConfidence === "medium") return "待确认";
+function finalTextLabel(entry: HistoryEntry, t: ReturnType<typeof useI18n>["t"]) {
+  if (entry.learningStatus === "active") return t("settings.historyView.finalText.learned");
+  if (entry.learningStatus === "candidate") return t("settings.historyView.finalText.candidate");
+  if (entry.learningStatus === "pending") {
+    return entry.finalTextConfidence === "medium"
+      ? t("settings.historyView.finalText.pendingConfirm")
+      : t("settings.historyView.finalText.captured");
+  }
+  if (entry.learningStatus === "rejected") return t("settings.historyView.finalText.rejected");
+  if (entry.finalTextConfidence === "confirmed") return t("settings.historyView.finalText.confirmed");
+  if (entry.finalTextConfidence === "high") return t("settings.historyView.finalText.captured");
+  if (entry.finalTextConfidence === "medium") return t("settings.historyView.finalText.pendingConfirm");
   return "";
 }
 
-function finalTextSourceLabel(source: HistoryEntry["finalTextSource"]) {
-  return ({ keyboard: "回车发送", click: "点击发送", autoEnter: "自动回车", manual: "手工确认" } as const)[source || "keyboard"];
+function finalTextSourceLabel(source: HistoryEntry["finalTextSource"], t: ReturnType<typeof useI18n>["t"]) {
+  const map = {
+    keyboard: t("settings.historyView.source.keyboard"),
+    click: t("settings.historyView.source.click"),
+    autoEnter: t("settings.historyView.source.autoEnter"),
+    manual: t("settings.historyView.source.manual"),
+  } as const;
+  return map[source || "keyboard"];
+}
+
+function correctionKindLabel(kind: NonNullable<HistoryEntry["correctionKind"]>, t: ReturnType<typeof useI18n>["t"]) {
+  const map = {
+    lexical: t("settings.historyView.correction.lexical"),
+    punctuation: t("settings.historyView.correction.punctuation"),
+    format: t("settings.historyView.correction.format"),
+    style: t("settings.historyView.correction.style"),
+    rewrite: t("settings.historyView.correction.rewrite"),
+    sensitive: t("settings.historyView.correction.sensitive"),
+    unknown: t("settings.historyView.correction.unknown"),
+  } as const;
+  return map[kind];
 }
 
 function primaryText(entry: HistoryEntry) {
@@ -63,6 +100,7 @@ const EMPTY_OVERVIEW: LearningOverview = {
 };
 
 export function HistoryView() {
+  const { t, locale } = useI18n();
   const { confirm, dialog } = useConfirm();
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -155,16 +193,20 @@ export function HistoryView() {
 
   const range = useMemo(() => {
     if (!loaded && !shownPage.current) return "";
-    if (!page.total) return "暂无记录";
-    return `${offset + 1}–${Math.min(offset + PAGE_SIZE, page.total)} / ${page.total}`;
-  }, [loaded, offset, page.total]);
+    if (!page.total) return t("settings.historyView.emptyCount");
+    return t("settings.historyView.range", {
+      start: formatLocaleNumber(offset + 1, undefined, locale),
+      end: formatLocaleNumber(Math.min(offset + PAGE_SIZE, page.total), undefined, locale),
+      total: formatLocaleNumber(page.total, undefined, locale),
+    });
+  }, [loaded, offset, page.total, t, locale]);
 
   async function copy(text: string) {
     try {
       await navigator.clipboard.writeText(text);
-      notify("已复制");
+      notify(t("settings.historyView.copied"));
     } catch (error) {
-      notify(`复制失败：${String(error)}`, "err");
+      notify(t("settings.historyView.copyFailed", { error: String(error) }), "err");
     }
   }
 
@@ -223,9 +265,9 @@ export function HistoryView() {
   async function removeRule(rule: LearningRule) {
     if (
       !(await confirm({
-        title: "确认删除学习规则",
-        message: `确定删除学习规则“${rule.beforeText} → ${rule.afterText}”吗？`,
-        confirmLabel: "删除",
+        title: t("settings.historyView.deleteRuleTitle"),
+        message: t("settings.historyView.deleteRuleMessage", { before: rule.beforeText, after: rule.afterText }),
+        confirmLabel: t("settings.historyView.delete"),
       }))
     ) {
       return;
@@ -251,16 +293,16 @@ export function HistoryView() {
   async function acceptHotwordSuggestion(rule: LearningRule) {
     const text = rule.afterText.trim();
     if (!text || hotwords.some((item) => item.text.trim().toLocaleLowerCase() === text.toLocaleLowerCase())) {
-      notify("该词已经在热词表中");
+      notify(t("settings.historyView.hotwordExists"));
       return;
     }
     if (hotwords.length >= MAX_HOTWORDS) {
-      notify("热词数量已达到上限");
+      notify(t("settings.historyView.hotwordLimit"));
       return;
     }
     try {
       await patchCustomization({ hotwords: [...hotwords, { text, weight: DEFAULT_HOTWORD_WEIGHT }] });
-      notify(`已将“${text}”加入热词表`);
+      notify(t("settings.historyView.hotwordAdded", { word: text }));
     } catch (error) {
       notifyError(error);
     }
@@ -269,10 +311,9 @@ export function HistoryView() {
   async function generateSummary() {
     if (
       !(await confirm({
-        title: "生成表达偏好草稿",
-        message:
-          "将向当前默认大语言模型发送最多 30 条脱敏的局部修改样本，用于生成表达偏好草稿。是否继续？",
-        confirmLabel: "发送并生成",
+        title: t("settings.historyView.generateSummaryTitle"),
+        message: t("settings.historyView.generateSummaryMessage"),
+        confirmLabel: t("settings.historyView.generateSummaryConfirm"),
         danger: false,
       }))
     ) {
@@ -325,7 +366,7 @@ export function HistoryView() {
         errorReported = true;
         playingIdRef.current = null;
         setPlayingId(null);
-        notify("播放历史录音失败", "err");
+        notify(t("settings.historyView.audioPlayFailed"), "err");
       };
       player.src = convertFileSrc(path);
       playingIdRef.current = entry.id;
@@ -345,9 +386,9 @@ export function HistoryView() {
   async function remove(id: string) {
     if (
       !(await confirm({
-        title: "确认删除历史记录",
-        message: "确定删除这条本地历史吗？删除后不可恢复。",
-        confirmLabel: "删除",
+        title: t("settings.historyView.deleteEntryTitle"),
+        message: t("settings.historyView.deleteEntryMessage"),
+        confirmLabel: t("settings.historyView.delete"),
       }))
     ) {
       return;
@@ -363,7 +404,7 @@ export function HistoryView() {
   async function retry(id: string) {
     try {
       await cmd(CMD.retryHistoryInjection, { id });
-      notify("已重新注入");
+      notify(t("settings.historyView.reinjected"));
     } catch (error) {
       notifyError(error);
     }
@@ -372,9 +413,9 @@ export function HistoryView() {
   return (
     <div className="flex flex-col gap-4">
       <PageHeader
-        title="历史"
-        description="默认保留最近 30 天的本地语音输入与智能助手结果；在历史设置中开启「保存历史录音」后可回放诊断收音。"
-        actions={<Button size="sm" onClick={openLearningSettings}>历史设置</Button>}
+        title={t("settings.historyView.title")}
+        description={t("settings.historyView.description")}
+        actions={<Button size="sm" onClick={openLearningSettings}>{t("settings.historyView.openSettings")}</Button>}
       />
       <UsageSummaryLine />
       {page.recoveryNotice && (
@@ -382,37 +423,74 @@ export function HistoryView() {
           {page.recoveryNotice}
         </p>
       )}
-      <Group title="个性化学习">
+      <Group title={t("settings.historyView.learningGroup")}>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-3 text-xs text-[var(--color-fg-subtle)]">
           <Brain className="h-3.5 w-3.5" aria-hidden />
-          <span>{overview.activeRuleCount} 条生效规则</span>
+          <span>{t("settings.historyView.activeRulesCount", { count: formatLocaleNumber(overview.activeRuleCount, undefined, locale) })}</span>
           <span>·</span>
-          <span>{overview.pendingCount} 条待处理</span>
+          <span>{t("settings.historyView.pendingCount", { count: formatLocaleNumber(overview.pendingCount, undefined, locale) })}</span>
           <span>·</span>
-          <span>{overview.eligibleSampleCount} 条有效证据 / {overview.eligibleEntryCount} 次语音输入</span>
+          <span>
+            {t("settings.historyView.evidenceSummary", {
+              samples: formatLocaleNumber(overview.eligibleSampleCount, undefined, locale),
+              entries: formatLocaleNumber(overview.eligibleEntryCount, undefined, locale),
+            })}
+          </span>
         </div>
-        {overview.activeProfile && <p className="py-3 text-[13px] text-[var(--color-fg)]">当前表达偏好：{overview.activeProfile.summaryText}</p>}
+        {overview.activeProfile && (
+          <p className="py-3 text-[13px] text-[var(--color-fg)]">
+            {t("settings.historyView.activeProfile", { summary: overview.activeProfile.summaryText })}
+          </p>
+        )}
         {overview.draftProfile && (
           <div className="flex flex-wrap items-center gap-3 py-3 text-[13px] text-[var(--color-fg)]">
-            <span className="min-w-0 flex-1">待确认偏好：{overview.draftProfile.summaryText}</span>
-            <Button size="sm" variant="primary" onClick={() => void confirmSummary()}>确认生效</Button>
+            <span className="min-w-0 flex-1">
+              {t("settings.historyView.draftProfile", { summary: overview.draftProfile.summaryText })}
+            </span>
+            <Button size="sm" variant="primary" onClick={() => void confirmSummary()}>
+              {t("settings.historyView.confirmProfile")}
+            </Button>
           </div>
         )}
         <Row
-          label="表达偏好"
-          message={!overview.summaryAvailable && "需要至少 10 条有效证据，来自 5 次不同语音输入"}
+          label={t("settings.historyView.stylePreference")}
+          message={!overview.summaryAvailable && t("settings.historyView.summaryRequirement")}
         >
-          <Button size="sm" disabled={!overview.summaryAvailable || generating} onClick={() => void generateSummary()}>{generating ? "正在生成…" : "生成表达偏好"}</Button>
+          <Button size="sm" disabled={!overview.summaryAvailable || generating} onClick={() => void generateSummary()}>
+            {generating ? t("settings.historyView.generating") : t("settings.historyView.generateButton")}
+          </Button>
         </Row>
         {rules.map((rule) => (
           <div key={rule.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5 text-[13px]">
             <span className="min-w-0 flex-1 basis-40 break-words text-[var(--color-fg)]"><span className="text-[var(--color-fg-subtle)]">{rule.beforeText}</span> → {rule.afterText}</span>
-            <span className="text-xs text-[var(--color-fg-subtle)]">{rule.scope === "global" ? "全局" : rule.appName || "当前应用"} · {rule.evidenceCount} 次证据 · {rule.status === "active" ? "生效中" : rule.status === "disabled" ? "已停用" : "候选"}</span>
+            <span className="text-xs text-[var(--color-fg-subtle)]">
+              {rule.scope === "global" ? t("settings.historyView.scopeGlobal") : rule.appName || t("settings.historyView.scopeCurrentApp")}
+              {" · "}
+              {t("settings.historyView.ruleEvidence", { count: formatLocaleNumber(rule.evidenceCount, undefined, locale) })}
+              {" · "}
+              {rule.status === "active"
+                ? t("settings.historyView.ruleStatusActive")
+                : rule.status === "disabled"
+                  ? t("settings.historyView.ruleStatusDisabled")
+                  : t("settings.historyView.ruleStatusCandidate")}
+            </span>
             <div className="flex flex-wrap gap-1.5">
-              {rule.hotwordSuggested && <Button size="sm" variant="text" onClick={() => void acceptHotwordSuggestion(rule)}>加入热词</Button>}
-              {rule.status === "active" && <Button size="sm" variant="text" onClick={() => void changeRuleScope(rule)}><Globe2 className="h-3.5 w-3.5" aria-hidden />{rule.scope === "global" ? "限制应用" : "设为全局"}</Button>}
-              {rule.status !== "candidate" && <Button size="sm" variant="text" onClick={() => void toggleRule(rule)}>{rule.status === "disabled" ? "启用" : "停用"}</Button>}
-              <Button size="sm" variant="dangerText" onClick={() => void removeRule(rule)}><Trash2 className="h-3.5 w-3.5" aria-hidden />删除</Button>
+              {rule.hotwordSuggested && <Button size="sm" variant="text" onClick={() => void acceptHotwordSuggestion(rule)}>{t("settings.historyView.addHotword")}</Button>}
+              {rule.status === "active" && (
+                <Button size="sm" variant="text" onClick={() => void changeRuleScope(rule)}>
+                  <Globe2 className="h-3.5 w-3.5" aria-hidden />
+                  {rule.scope === "global" ? t("settings.historyView.restrictToApp") : t("settings.historyView.makeGlobal")}
+                </Button>
+              )}
+              {rule.status !== "candidate" && (
+                <Button size="sm" variant="text" onClick={() => void toggleRule(rule)}>
+                  {rule.status === "disabled" ? t("settings.historyView.enable") : t("settings.historyView.disable")}
+                </Button>
+              )}
+              <Button size="sm" variant="dangerText" onClick={() => void removeRule(rule)}>
+                <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                {t("settings.historyView.delete")}
+              </Button>
             </div>
           </div>
         ))}
@@ -421,13 +499,22 @@ export function HistoryView() {
       <div className="flex flex-wrap gap-2">
         <label className="relative min-w-0 flex-1 basis-full sm:basis-56">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--color-fg-faint)]" aria-hidden />
-          <Input size="sm" className="pl-9" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索历史" aria-label="搜索历史" />
+          <Input size="sm" className="pl-9" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("settings.historyView.searchPlaceholder")} aria-label={t("settings.historyView.searchPlaceholder")} />
         </label>
-        <Select size="sm" className="min-w-0 flex-1 basis-32 sm:flex-none sm:basis-40" value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }} aria-label="结果状态">
-          <option value="">全部状态</option><option value="recognized">原文已保存</option><option value="processed">结果已保存，待输入</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option>
+        <Select size="sm" className="min-w-0 flex-1 basis-32 sm:flex-none sm:basis-40" value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }} aria-label={t("settings.historyView.statusFilterLabel")}>
+          <option value="">{t("settings.historyView.allStatuses")}</option>
+          <option value="recognized">{t("settings.historyView.status.recognized")}</option>
+          <option value="processed">{t("settings.historyView.status.processed")}</option>
+          <option value="succeeded">{t("settings.historyView.status.succeeded")}</option>
+          <option value="failed">{t("settings.historyView.status.failed")}</option>
+          <option value="cancelled">{t("settings.historyView.status.cancelled")}</option>
         </Select>
-        <Select size="sm" className="min-w-0 flex-1 basis-32 sm:flex-none sm:basis-40" value={taskKind} onChange={(event) => { setTaskKind(event.target.value); setOffset(0); }} aria-label="任务类型">
-          <option value="">全部类型</option><option value="dictation">语音输入</option><option value="translateSpeech">翻译输入</option><option value="editSelection">选区编辑</option><option value="ask">智能助手</option>
+        <Select size="sm" className="min-w-0 flex-1 basis-32 sm:flex-none sm:basis-40" value={taskKind} onChange={(event) => { setTaskKind(event.target.value); setOffset(0); }} aria-label={t("settings.historyView.taskFilterLabel")}>
+          <option value="">{t("settings.historyView.allTypes")}</option>
+          <option value="dictation">{t("settings.historyView.task.dictation")}</option>
+          <option value="translateSpeech">{t("settings.historyView.task.translateSpeech")}</option>
+          <option value="editSelection">{t("settings.historyView.task.editSelection")}</option>
+          <option value="ask">{t("settings.historyView.task.ask")}</option>
         </Select>
       </div>
 
@@ -437,20 +524,30 @@ export function HistoryView() {
             {page.items.map((entry) => (
               <article key={entry.id} className="py-3">
                 <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--color-fg-subtle)]">
-                  <span>{taskLabel(entry.taskKind)}</span><span>·</span><span>{statusLabel(entry.status)}</span>
-                  {entry.smartProcessingApplied && <><span>·</span><span>经过智能处理</span></>}
-                  {entry.finalTextConfidence && <><span>·</span><span>{finalTextLabel(entry)}（{finalTextSourceLabel(entry.finalTextSource)}）</span></>}
-                  {entry.correctionKind && <><span>·</span><span>{({ lexical: "词语纠错", punctuation: "标点", format: "格式", style: "表达调整", rewrite: "大幅改写", sensitive: "敏感内容", unknown: "未分类" } as const)[entry.correctionKind]}</span></>}
+                  <span>{taskLabel(entry.taskKind, t)}</span><span>·</span><span>{statusLabel(entry.status, t)}</span>
+                  {entry.smartProcessingApplied && <><span>·</span><span>{t("settings.historyView.smartProcessed")}</span></>}
+                  {entry.finalTextConfidence && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        {t("settings.historyView.finalTextWithSource", {
+                          label: finalTextLabel(entry, t),
+                          source: finalTextSourceLabel(entry.finalTextSource, t),
+                        })}
+                      </span>
+                    </>
+                  )}
+                  {entry.correctionKind && <><span>·</span><span>{correctionKindLabel(entry.correctionKind, t)}</span></>}
                   {entry.appName && <><span>·</span><span>{entry.appName}</span></>}
-                  <span className="ml-auto">{new Date(entry.createdAt * 1000).toLocaleString()}</span>
+                  <span className="ml-auto">{formatLocaleDateTime(new Date(entry.createdAt * 1000), undefined, locale)}</span>
                 </div>
                 {editing === entry.id ? (
-                  <Textarea value={draft} onChange={(event) => setDraft(event.target.value)} aria-label="修正结果" autoFocus />
+                  <Textarea value={draft} onChange={(event) => setDraft(event.target.value)} aria-label={t("settings.historyView.editAriaLabel")} autoFocus />
                 ) : (
                   <div>
-                    <p className="whitespace-pre-wrap break-words text-[13px] leading-6 text-[var(--color-fg)]">{primaryText(entry) || "未获得识别文字"}</p>
+                    <p className="whitespace-pre-wrap break-words text-[13px] leading-6 text-[var(--color-fg)]">{primaryText(entry) || t("settings.historyView.noTranscript")}</p>
                     {entry.finalText && entry.diffSegments.length > 0 && (
-                      <div className="mt-2 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-bg)] p-3 text-[13px] leading-6" aria-label="最终草稿差异">
+                      <div className="mt-2 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-bg)] p-3 text-[13px] leading-6" aria-label={t("settings.historyView.diffAriaLabel")}>
                         {entry.diffSegments.map((segment, index) => (
                           <span
                             key={`${segment.kind}-${index}`}
@@ -468,51 +565,57 @@ export function HistoryView() {
                 {entry.error && <p className="mt-2 whitespace-pre-wrap break-words text-xs text-[var(--color-err)]">{entry.error}</p>}
                 {entry.finalText && entry.outputText && entry.finalText !== entry.outputText && (
                   <details className="mt-2 text-[13px] text-[var(--color-fg-subtle)]">
-                    <summary className="cursor-pointer focus-visible:outline focus-visible:outline-2">系统输出</summary>
+                    <summary className="cursor-pointer focus-visible:outline focus-visible:outline-2">{t("settings.historyView.systemOutput")}</summary>
                     <p className="mt-2 whitespace-pre-wrap break-words leading-6">{entry.outputText}</p>
                   </details>
                 )}
                 {entry.sourceText && entry.sourceText !== primaryText(entry) && (
                   <details className="mt-2 text-[13px] text-[var(--color-fg-subtle)]">
-                    <summary className="cursor-pointer focus-visible:outline focus-visible:outline-2">{entry.taskKind === "dictation" ? "识别原文" : "原始内容"}</summary>
+                    <summary className="cursor-pointer focus-visible:outline focus-visible:outline-2">
+                      {entry.taskKind === "dictation" ? t("settings.historyView.recognizedOriginal") : t("settings.historyView.originalContent")}
+                    </summary>
                     <p className="mt-2 whitespace-pre-wrap break-words leading-6">{entry.sourceText}</p>
-                    <Button size="sm" variant="text" className="mt-2" onClick={() => void copy(entry.sourceText)}>复制原文</Button>
+                    <Button size="sm" variant="text" className="mt-2" onClick={() => void copy(entry.sourceText)}>{t("settings.historyView.copyOriginal")}</Button>
                   </details>
                 )}
                 <div className="mt-3 flex flex-wrap gap-1.5">
                   {entry.audioPath && (
                     <Button size="sm" variant={playingId === entry.id ? "primary" : "text"} onClick={() => void toggleAudio(entry)}>
                       {playingId === entry.id ? <Square className="h-3.5 w-3.5" aria-hidden /> : <Volume2 className="h-3.5 w-3.5" aria-hidden />}
-                      {playingId === entry.id ? "停止" : "回放"}
+                      {playingId === entry.id ? t("settings.historyView.stop") : t("settings.historyView.replay")}
                     </Button>
                   )}
-                  <Button size="sm" variant="text" disabled={!primaryText(entry)} onClick={() => void copy(primaryText(entry))}><Clipboard className="h-3.5 w-3.5" aria-hidden />复制</Button>
-                  {entry.error && <Button size="sm" variant="text" onClick={() => void copy(entry.error!)}>复制错误</Button>}
-                  <Button size="sm" variant="text" disabled={!entry.outputText || entry.status === "recognized" || entry.status === "processed"} onClick={() => void retry(entry.id)}><RefreshCw className="h-3.5 w-3.5" aria-hidden />重试注入</Button>
+                  <Button size="sm" variant="text" disabled={!primaryText(entry)} onClick={() => void copy(primaryText(entry))}><Clipboard className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.copy")}</Button>
+                  {entry.error && <Button size="sm" variant="text" onClick={() => void copy(entry.error!)}>{t("settings.historyView.copyError")}</Button>}
+                  <Button size="sm" variant="text" disabled={!entry.outputText || entry.status === "recognized" || entry.status === "processed"} onClick={() => void retry(entry.id)}><RefreshCw className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.retryInject")}</Button>
                   {editing === entry.id ? <>
-                    <Button size="sm" variant="primary" onClick={() => void save(entry)}><Check className="h-3.5 w-3.5" aria-hidden />保存</Button>
-                    <Button size="sm" variant="text" onClick={() => setEditing(null)}><X className="h-3.5 w-3.5" aria-hidden />取消</Button>
-                  </> : <Button size="sm" variant="text" disabled={!primaryText(entry) || entry.status === "recognized" || entry.status === "processed"} onClick={() => { setEditing(entry.id); setDraft(primaryText(entry)); }}><Pencil className="h-3.5 w-3.5" aria-hidden />修正</Button>}
+                    <Button size="sm" variant="primary" onClick={() => void save(entry)}><Check className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.save")}</Button>
+                    <Button size="sm" variant="text" onClick={() => setEditing(null)}><X className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.cancel")}</Button>
+                  </> : <Button size="sm" variant="text" disabled={!primaryText(entry) || entry.status === "recognized" || entry.status === "processed"} onClick={() => { setEditing(entry.id); setDraft(primaryText(entry)); }}><Pencil className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.edit")}</Button>}
                   {entry.finalTextConfidence === "medium" && <>
-                    <Button size="sm" variant="primary" onClick={() => void confirmObserved(entry)}><Check className="h-3.5 w-3.5" aria-hidden />确认并学习</Button>
-                    <Button size="sm" variant="text" onClick={() => void discardObserved(entry)}><X className="h-3.5 w-3.5" aria-hidden />忽略</Button>
+                    <Button size="sm" variant="primary" onClick={() => void confirmObserved(entry)}><Check className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.confirmAndLearn")}</Button>
+                    <Button size="sm" variant="text" onClick={() => void discardObserved(entry)}><X className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.ignore")}</Button>
                   </>}
                   {entry.finalText && entry.learningStatus === "candidate" && <>
-                    <Button size="sm" variant="primary" onClick={() => void confirmLearning(entry)}><Check className="h-3.5 w-3.5" aria-hidden />确认学习</Button>
-                    <Button size="sm" variant="text" onClick={() => void rejectLearning(entry)}><X className="h-3.5 w-3.5" aria-hidden />仅保留记录</Button>
+                    <Button size="sm" variant="primary" onClick={() => void confirmLearning(entry)}><Check className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.confirmLearn")}</Button>
+                    <Button size="sm" variant="text" onClick={() => void rejectLearning(entry)}><X className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.keepRecordOnly")}</Button>
                   </>}
                   {entry.finalText && entry.learningStatus === "pending" && entry.finalTextConfidence !== "medium" && (
-                    <Button size="sm" variant="text" onClick={() => void rejectLearning(entry)}><X className="h-3.5 w-3.5" aria-hidden />不参与学习</Button>
+                    <Button size="sm" variant="text" onClick={() => void rejectLearning(entry)}><X className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.excludeLearning")}</Button>
                   )}
-                  <Button size="sm" variant="dangerText" onClick={() => void remove(entry.id)}><Trash2 className="h-3.5 w-3.5" aria-hidden />删除</Button>
+                  <Button size="sm" variant="dangerText" onClick={() => void remove(entry.id)}><Trash2 className="h-3.5 w-3.5" aria-hidden />{t("settings.historyView.delete")}</Button>
                 </div>
               </article>
             ))}
           </Group>
         )}
-        {loaded && page.items.length === 0 && <div className="py-16 text-center text-[13px] text-[var(--color-fg-subtle)]">没有符合条件的记录</div>}
+        {loaded && page.items.length === 0 && <div className="py-16 text-center text-[13px] text-[var(--color-fg-subtle)]">{t("settings.historyView.noMatches")}</div>}
         <div className="flex items-center justify-between text-xs text-[var(--color-fg-subtle)]">
-          <span>{range}</span><div className="flex gap-2"><Button size="sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>上一页</Button><Button size="sm" disabled={offset + PAGE_SIZE >= page.total} onClick={() => setOffset(offset + PAGE_SIZE)}>下一页</Button></div>
+          <span>{range}</span>
+          <div className="flex gap-2">
+            <Button size="sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>{t("settings.historyView.prevPage")}</Button>
+            <Button size="sm" disabled={offset + PAGE_SIZE >= page.total} onClick={() => setOffset(offset + PAGE_SIZE)}>{t("settings.historyView.nextPage")}</Button>
+          </div>
         </div>
       </section>
       {dialog}

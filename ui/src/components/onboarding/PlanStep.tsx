@@ -28,6 +28,7 @@ import {
   type UsageMode,
 } from "@/features/onboarding/setup";
 import { ApiKeyLink } from "@/features/settings/apiKeyLinks";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import type { DataRootStatus } from "@/lib/tauri";
 import { useProviderStore } from "@/store/useProviderStore";
@@ -152,49 +153,56 @@ function LocalPlanSection({
   onLocalPlan: (plan: LocalPlanKey) => void;
   onAsrTier: (tier: LocalAsrTier) => void;
 }) {
+  const t = useT();
   const gpuFits = localPolishFits(hardware);
   const fullDisabled = localPolishDisallowed(hardware);
   const items = localPlanPacks(localPlan, asrTier);
   const { downloading } = useLocalModelProgress(items.map((item) => item.id));
-  const activeDir = dataRoot?.configuredRoot ?? "读取中…";
+  const activeDir = dataRoot?.configuredRoot ?? t("onboarding.permission.loadingDir");
 
   const plans = [
     {
       key: "lite" as const,
-      title: "轻量极速",
-      badge: fullDisabled ? "适合你的电脑" : "极省资源",
+      title: t("onboarding.plan.local.lite.title"),
+      badge: fullDisabled
+        ? t("onboarding.plan.local.lite.badgeFit")
+        : t("onboarding.plan.local.lite.badgeLight"),
       disabled: false,
-      size: "约 650 MB",
+      size: t("onboarding.plan.local.lite.size"),
       points: [
-        "纯 CPU 流畅运行，不挑电脑",
-        "Fun-ASR-Nano + 中英自动标点 + 本地去语气词",
+        t("onboarding.plan.local.lite.point1"),
+        t("onboarding.plan.local.lite.point2"),
       ],
     },
     {
       key: "full" as const,
-      title: "全能本地",
+      title: t("onboarding.plan.local.full.title"),
       badge: gpuFits
-        ? "推荐"
+        ? t("onboarding.plan.local.full.badgeRecommended")
         : fullDisabled
           ? hardware?.unifiedMemory
-            ? "内存余量不足"
-            : "需要独立显卡"
-          : "高配推荐",
+            ? t("onboarding.plan.local.full.badgeLowMem")
+            : t("onboarding.plan.local.full.badgeNeedGpu")
+          : t("onboarding.plan.local.full.badgeHighSpec"),
       disabled: fullDisabled,
-      size: asrTier === "1.7b" ? "约 4.0 GB" : "约 3.2 GB",
+      size: asrTier === "1.7b"
+        ? t("onboarding.plan.local.full.size17b")
+        : t("onboarding.plan.local.full.size06b"),
       points: [
-        "独家微调 SayIt-Polish 润色，去口误、补标点、不抢答",
-        "搭配 Qwen3-ASR 本地听写，断网也能高准识别与分段",
+        t("onboarding.plan.local.full.point1"),
+        t("onboarding.plan.local.full.point2"),
       ],
     },
   ];
 
   return (
-    <div className="space-y-6" aria-label="选择离线方案">
+    <div className="space-y-6" aria-label={t("onboarding.plan.local.title")}>
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">选择离线方案</h1>
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
+          {t("onboarding.plan.local.title")}
+        </h1>
         <p className="flex min-h-[24px] flex-wrap items-center justify-center gap-x-1.5 text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
-          <span>将自动下载到</span>
+          <span>{t("onboarding.plan.local.downloadTo")}</span>
           <span className="inline-block max-w-[340px] truncate rounded-[var(--radius-xs)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 font-mono text-xs leading-4 text-[var(--color-fg)]" title={activeDir}>
             {activeDir}
           </span>
@@ -204,7 +212,7 @@ function LocalPlanSection({
             onClick={onOpenDirPicker}
             className="text-xs font-medium text-[var(--color-accent-text)] hover:underline disabled:cursor-not-allowed disabled:opacity-45"
           >
-            更改
+            {t("onboarding.permission.dataDir.change")}
           </button>
         </p>
       </div>
@@ -217,12 +225,12 @@ function LocalPlanSection({
             onClick={onSwitchToOnline}
             className="shrink-0 font-medium underline"
           >
-            改选在线
+            {t("onboarding.plan.local.switchToOnline")}
           </button>
         </div>
       )}
 
-      <div role="radiogroup" aria-label="离线方案" className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
+      <div role="radiogroup" aria-label={t("onboarding.plan.local.groupLabel")} className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
         {plans.map((plan) => {
           const selected = localPlan === plan.key;
           return (
@@ -285,10 +293,12 @@ function LocalPlanSection({
                   )}
                   onClick={(event) => event.stopPropagation()}
                 >
-                  <span className="text-[var(--color-fg-muted)]">听写底座</span>
+                  <span className="text-[var(--color-fg-muted)]">{t("onboarding.plan.local.asrBase")}</span>
                   {plan.disabled ? (
                     <span className="text-[var(--color-fg-faint)]">
-                      {hardware?.unifiedMemory ? "需 ≥ 6 GB 统一内存" : "需 ≥ 6 GB 显存"}
+                      {hardware?.unifiedMemory
+                        ? t("onboarding.plan.local.needUnifiedMem")
+                        : t("onboarding.plan.local.needVram")}
                     </span>
                   ) : (
                     <div className="inline-flex rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]">
@@ -318,8 +328,8 @@ function LocalPlanSection({
                 </div>
               ) : (
                 <div className="flex h-10 items-center justify-between border-t border-[var(--color-line)] pt-3 text-xs text-[var(--color-fg-muted)]">
-                  <span>运行方式</span>
-                  <span className="text-[var(--color-fg)]">纯 CPU 本地运行</span>
+                  <span>{t("onboarding.plan.local.runtimeLabel")}</span>
+                  <span className="text-[var(--color-fg)]">{t("onboarding.plan.local.runtimeCpu")}</span>
                 </div>
               )}
             </div>
@@ -365,6 +375,7 @@ function HybridPlanSection({
   onHybridAsrKeyChange: (asrId: OnlineBundleId, value: string) => void;
   onHybridLlmKeyChange: (llmId: HybridLlmId, value: string) => void;
 }) {
+  const t = useT();
   const profiles = useProviderStore((state) => state.profiles);
   const [linkError, setLinkError] = useState("");
   const localPolishBlocked = localPolishDisallowed(hardware);
@@ -381,11 +392,13 @@ function HybridPlanSection({
     : (hybridLlmKeys[currentLlm.id] ?? "");
 
   return (
-    <div className="space-y-4" aria-label="配置自由组合">
+    <div className="space-y-4" aria-label={t("onboarding.plan.hybrid.title")}>
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">配置自由组合</h1>
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
+          {t("onboarding.plan.hybrid.title")}
+        </h1>
         <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
-          推荐在线识别配本地润色，也可自由改为本地识别配在线润色。
+          {t("onboarding.plan.hybrid.subtitle")}
         </p>
       </div>
 
@@ -393,7 +406,7 @@ function HybridPlanSection({
       <div className="flex justify-center">
         <div
           role="radiogroup"
-          aria-label="组合搭配方式"
+          aria-label={t("onboarding.plan.hybrid.directionLabel")}
           className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs"
         >
           <button
@@ -411,7 +424,7 @@ function HybridPlanSection({
                 : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
             )}
           >
-            在线识别 + 本地润色
+            {t("onboarding.plan.hybrid.onlineAsrLocalPolish")}
           </button>
           <button
             type="button"
@@ -425,14 +438,14 @@ function HybridPlanSection({
                 : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
             )}
           >
-            本地识别 + 在线润色
+            {t("onboarding.plan.hybrid.localAsrOnlinePolish")}
           </button>
         </div>
       </div>
 
       <div
         role="radiogroup"
-        aria-label={isOnlineAsr ? "在线语音识别服务商" : "云端润色服务商"}
+        aria-label={isOnlineAsr ? t("onboarding.plan.hybrid.asrProviders") : t("onboarding.plan.hybrid.llmProviders")}
         className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2"
       >
         {(isOnlineAsr ? HYBRID_ASR_OPTIONS : HYBRID_LLM_OPTIONS).map((option) => {
@@ -471,7 +484,7 @@ function HybridPlanSection({
                         : "bg-[var(--color-line)] text-[var(--color-fg-muted)]",
                   )}
                 >
-                  {configured ? "已配置" : option.tag}
+                  {configured ? t("onboarding.plan.configured") : option.tag}
                 </span>
               </div>
               <div className="truncate text-xs text-[var(--color-fg-muted)]">{option.line}</div>
@@ -488,7 +501,7 @@ function HybridPlanSection({
               {activeOption.key.label}
             </label>
           </span>
-          {keyUrl && <ApiKeyLink url={keyUrl} label="获取密钥" onError={setLinkError} />}
+          {keyUrl && <ApiKeyLink url={keyUrl} label={t("onboarding.plan.getKey")} onError={setLinkError} />}
         </div>
         <SecretInput
           id={`ob-hybrid-key-${hybridDirection}-${activeOption.id}`}
@@ -499,7 +512,10 @@ function HybridPlanSection({
             if (isOnlineAsr) onHybridAsrKeyChange(currentAsr.id, value);
             else onHybridLlmKeyChange(currentLlm.id, value);
           }}
-          placeholder={`${activeOption.key.label}（${activeOption.key.placeholder}）`}
+          placeholder={t("onboarding.plan.keyPlaceholder", {
+            label: activeOption.key.label,
+            placeholder: activeOption.key.placeholder,
+          })}
           autoComplete="off"
           spellCheck={false}
         />
@@ -507,8 +523,12 @@ function HybridPlanSection({
 
       <PackDownloadPanel
         items={isOnlineAsr ? [LOCAL_POLISH_PACK_INFO] : LOCAL_LITE_PACKS}
-        titleIdle={isOnlineAsr ? "下载独家本地润色模型" : "下载本地免费语音识别模型"}
-        titleDone={isOnlineAsr ? "独家本地润色模型已就绪" : "本地免费语音识别模型已就绪"}
+        titleIdle={isOnlineAsr
+          ? t("onboarding.plan.hybrid.downloadLocalPolish")
+          : t("onboarding.plan.hybrid.downloadLocalAsr")}
+        titleDone={isOnlineAsr
+          ? t("onboarding.plan.hybrid.localPolishReady")
+          : t("onboarding.plan.hybrid.localAsrReady")}
       />
 
       {(linkError || error) && (
@@ -533,6 +553,7 @@ function OnlinePlanSection({
   onOnlineId: (id: OnlineBundleId) => void;
   onOnlineKeyChange: (bundleId: OnlineBundleId, field: string, value: string) => void;
 }) {
+  const t = useT();
   const profiles = useProviderStore((state) => state.profiles);
   const [linkError, setLinkError] = useState("");
 
@@ -540,15 +561,17 @@ function OnlinePlanSection({
   const currentProfile = findProviderForSpec(currentBundle, profiles);
 
   return (
-    <div className="space-y-6" aria-label="选择在线服务商">
+    <div className="space-y-6" aria-label={t("onboarding.plan.online.title")}>
       <div className="space-y-1.5 text-center">
-        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">选择在线服务商</h1>
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
+          {t("onboarding.plan.online.title")}
+        </h1>
         <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
-          优先推荐同时提供「语音识别 + 大模型润色」的一站式平台。
+          {t("onboarding.plan.online.subtitle")}
         </p>
       </div>
 
-      <div role="radiogroup" aria-label="在线服务商" className="grid grid-cols-1 items-stretch gap-3.5 md:grid-cols-2">
+      <div role="radiogroup" aria-label={t("onboarding.plan.online.groupLabel")} className="grid grid-cols-1 items-stretch gap-3.5 md:grid-cols-2">
         {ONLINE_BUNDLES.map((bundle) => {
           const selected = onlineId === bundle.id;
           const configured = bundleAlreadyConfigured(bundle, profiles);
@@ -580,7 +603,7 @@ function OnlinePlanSection({
                         : "bg-[var(--color-line)] text-[var(--color-fg-muted)]",
                   )}
                 >
-                  {configured ? "已配置" : bundle.tag}
+                  {configured ? t("onboarding.plan.configured") : bundle.tag}
                 </span>
               </div>
               <div className="truncate text-[12.5px] text-[var(--color-fg-muted)]">{bundle.line}</div>
@@ -594,11 +617,11 @@ function OnlinePlanSection({
         <div className="flex h-5 items-center gap-2.5 text-[13px] font-semibold text-[var(--color-fg)]">
           <span className="flex items-center gap-2">
             <ProviderIcon provider={currentBundle} className="h-4 w-4" />
-            <span>填写 {currentBundle.name} 密钥</span>
+            <span>{t("onboarding.plan.online.enterKeyTitle", { name: currentBundle.name })}</span>
           </span>
           {currentBundle.keys.length === 1 && (() => {
             const singleUrl = apiKeyUrlForBundle(currentBundle, currentBundle.keys[0], currentProfile);
-            return singleUrl ? <ApiKeyLink url={singleUrl} label="获取密钥" onError={setLinkError} /> : null;
+            return singleUrl ? <ApiKeyLink url={singleUrl} label={t("onboarding.plan.getKey")} onError={setLinkError} /> : null;
           })()}
         </div>
 
@@ -611,7 +634,7 @@ function OnlinePlanSection({
                 {currentBundle.keys.length > 1 && (
                   <div className="flex h-4 items-center gap-2 text-xs text-[var(--color-fg-subtle)]">
                     <label htmlFor={`ob-key-${currentBundle.id}-${spec.field}`}>{spec.label}</label>
-                    {url && <ApiKeyLink url={url} label="获取" onError={setLinkError} />}
+                    {url && <ApiKeyLink url={url} label={t("onboarding.plan.getKeyShort")} onError={setLinkError} />}
                   </div>
                 )}
                 <SecretInput
@@ -620,7 +643,10 @@ function OnlinePlanSection({
                   draftValue={onlineKeys[currentBundle.id]?.[spec.field] ?? ""}
                   hasStoredValue={keyReady}
                   onDraftChange={(value) => onOnlineKeyChange(currentBundle.id, spec.field, value)}
-                  placeholder={`${spec.label}（${spec.placeholder}）`}
+                  placeholder={t("onboarding.plan.keyPlaceholder", {
+                    label: spec.label,
+                    placeholder: spec.placeholder,
+                  })}
                   autoComplete="off"
                   spellCheck={false}
                 />

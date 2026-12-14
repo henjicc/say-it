@@ -1,6 +1,10 @@
+import { formatLocaleTime, t } from "@/i18n";
+
 export function formatMs(ms: number | null | undefined) {
   if (ms === null || ms === undefined) return "—";
-  return ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(2)} 秒`;
+  return ms < 1000
+    ? t("developer.format.ms", { value: ms })
+    : t("developer.format.seconds", { value: (ms / 1000).toFixed(2) });
 }
 
 /** 生成速度；带 ≈ 的是按字符估算的。 */
@@ -16,5 +20,5 @@ export function modelKey(option: { providerId: string; model: string }) {
 export function formatTime(ms: number) {
   const date = new Date(ms);
   const pad = (value: number) => String(value).padStart(2, "0");
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${date.toLocaleTimeString("zh-CN", { hour12: false })}`;
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${formatLocaleTime(date, { hour12: false })}`;
 }

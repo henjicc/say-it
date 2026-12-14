@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
 
 type Tone = "" | "ok" | "err";
 
@@ -42,7 +43,7 @@ export const useAudioStore = create<AudioState>(() => ({
   recTone: "",
   canPlay: false,
   meters: { ...emptyMeters },
-  labStatus: "参数改动实时生效并自动保存到速记。",
+  labStatus: t("common.audioLab.defaultStatus"),
   labStatusTone: "",
   playback: null,
 }));

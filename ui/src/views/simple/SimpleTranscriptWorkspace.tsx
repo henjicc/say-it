@@ -15,6 +15,7 @@ import {
   Star,
   Upload,
 } from "lucide-react";
+import { useT, type MessageKey } from "@/i18n";
 import { TimelineWeaveLoader } from "@/components/transcription/TimelineWeaveLoader";
 import { AudioTransportBar } from "@/components/ui/AudioTransportBar";
 import { Button } from "@/components/ui/Button";
@@ -54,9 +55,9 @@ import { SimpleSplit } from "./SimpleSplit";
 type InputMode = "upload" | "liveRec";
 type ViewTab = "dialogue" | "summary";
 
-const INPUT_TABS: Array<{ key: InputMode; label: string; icon: React.ReactNode }> = [
-  { key: "upload", label: "上传文件", icon: <Download className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "liveRec", label: "实时录音", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+const INPUT_TABS: Array<{ key: InputMode; labelKey: MessageKey; icon: React.ReactNode }> = [
+  { key: "upload", labelKey: "transcription.simple.inputTab.upload", icon: <Download className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+  { key: "liveRec", labelKey: "transcription.simple.inputTab.liveRec", icon: <Mic className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
 ];
 
 const RATE_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;
@@ -155,6 +156,7 @@ function buildDialogueSegments(
  * 右侧提供对话原文（说话人批量改名、点句回放原声、重点标星）、AI 纪要、极简「导出」菜单与全站统一波形播放器。
  */
 export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean } = {}) {
+  const t = useT();
   useModelCatalogRevision();
   const { hasApiKey } = useTranscriptionSettings();
   const selectedFile = useTranscriptionStore((s) => s.selectedFile);
@@ -215,14 +217,18 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
   const handleSavedMeeting = useCallback(
     async (file: MeetingRecordingFile) => {
       if (!file.jobId) {
-        setMeetingNotice(`${file.warning ? `${file.warning}。` : ""}录音已保存，可在「上传文件」中选择它转写。`);
+        setMeetingNotice(
+          file.warning
+            ? t("transcription.simple.meetingSavedWithWarning", { warning: file.warning })
+            : t("transcription.simple.meetingSaved"),
+        );
         return;
       }
-      if (file.warning) setMeetingNotice(`${file.warning}。`);
+      if (file.warning) setMeetingNotice(t("transcription.meeting.warningNotice", { warning: file.warning }));
       await loadFileInfo(file.path);
       await adoptTranscriptionJob(file.jobId);
     },
-    [loadFileInfo],
+    [loadFileInfo, t],
   );
 
   const isRecording = meetingStatus?.recording ?? false;
@@ -328,8 +334,8 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
   }, [segments]);
 
   const labelForSpeaker = useCallback(
-    (key: string) => speakerNames[key]?.trim() || `说话人 ${key}`,
-    [speakerNames],
+    (key: string) => speakerNames[key]?.trim() || t("transcription.speakerLabel", { speaker: key }),
+    [speakerNames, t],
   );
 
   // 播放器状态 + Rust 高速波形
@@ -464,14 +470,14 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
     if (viewTab === "summary" && mineSummary?.text) {
       return mineSummary.text;
     }
-    const title = selectedFile?.name?.replace(/\.[^.]+$/, "") || "录音转写";
+    const title = selectedFile?.name?.replace(/\.[^.]+$/, "") || t("transcription.simple.defaultTitle");
     const body = segments
       .map((seg) => {
         const parts: string[] = [];
         if (exportIncludeTime) parts.push(`[${formatShortClock(seg.beginMs)}]`);
         if (exportIncludeSpeaker && seg.speakerKey) parts.push(labelForSpeaker(seg.speakerKey));
         const prefix = parts.length > 0
-          ? (format === "md" ? `**${parts.join(" ")}** ` : `${parts.join(" ")}：`)
+          ? (format === "md" ? `**${parts.join(" ")}** ` : t("transcription.simple.exportPlainPrefix", { meta: parts.join(" ") }))
           : "";
         return `${prefix}${seg.text}`;
       })
@@ -483,23 +489,23 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
     setExportOpen(false);
     const content = formatForExport(format);
     if (!content.trim()) return;
-    const baseName = selectedFile?.name?.replace(/\.[^.]+$/, "") || "录音转写";
-    const suffix = viewTab === "summary" && mineSummary?.text ? "_纪要" : "";
+    const baseName = selectedFile?.name?.replace(/\.[^.]+$/, "") || t("transcription.simple.defaultTitle");
+    const suffix = viewTab === "summary" && mineSummary?.text ? t("transcription.simple.summaryFileSuffix") : "";
     try {
       const target = await save({
-        title: format === "md" ? "导出 Markdown" : "导出纯文本",
+        title: format === "md" ? t("transcription.simple.exportMdTitle") : t("transcription.simple.exportTxtTitle"),
         defaultPath: `${baseName}${suffix}.${format}`,
         filters: [
           format === "md"
-            ? { name: "Markdown 文档", extensions: ["md"] }
-            : { name: "纯文本", extensions: ["txt"] },
+            ? { name: t("transcription.simple.exportMdFilter"), extensions: ["md"] }
+            : { name: t("transcription.simple.exportTxtFilter"), extensions: ["txt"] },
         ],
       });
       if (!target) return;
       await cmd(CMD.saveTextFile, { path: target, content });
-      notify("已导出");
+      notify(t("transcription.export.doneNotify"));
     } catch (error) {
-      notifyError(`导出失败：${String(error)}`);
+      notifyError(t("transcription.export.failed", { error: String(error) }));
     }
   };
 
@@ -508,9 +514,9 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
     if (!content.trim()) return;
     try {
       await navigator.clipboard.writeText(content);
-      notify("已复制到剪贴板");
+      notify(t("transcription.simple.copiedNotify"));
     } catch {
-      notifyError("复制失败");
+      notifyError(t("transcription.simple.copyFailedNotify"));
     }
   };
 
@@ -519,7 +525,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
     setSummaryError("");
     const textWithSpeakersAndTime = segments
       .map((seg) => {
-        const sp = seg.speakerKey ? `${labelForSpeaker(seg.speakerKey)}：` : "";
+        const sp = seg.speakerKey ? t("transcription.simple.exportPlainPrefix", { meta: labelForSpeaker(seg.speakerKey) }) : "";
         return `[${formatShortClock(seg.beginMs)}] ${sp}${seg.text}`;
       })
       .join("\n");
@@ -542,7 +548,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
               type="button"
               onClick={() => seekTo(ms, true)}
               className="mx-0.5 inline-flex cursor-pointer items-center rounded-[var(--radius-xs)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-[var(--color-accent-text)] hover:bg-[var(--accent-soft-strong)]"
-              title="点击跳转到此处回听原声"
+              title={t("transcription.simple.summaryAnchorTitle")}
             >
               {cleanToken}
             </button>
@@ -587,7 +593,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
           <>
             <div
               role="tablist"
-              aria-label="录音转写来源"
+              aria-label={t("transcription.simple.sourceAria")}
               className="grid h-[32px] w-full flex-none grid-cols-2 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
             >
               {INPUT_TABS.map((item) => {
@@ -608,7 +614,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                     )}
                   >
                     {item.icon}
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate">{t(item.labelKey)}</span>
                   </button>
                 );
               })}
@@ -659,35 +665,35 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                             void pickFile();
                           }}
                         >
-                          更换
+                          {t("transcription.simple.changeFile")}
                         </Button>
                       </>
                     ) : (
                       <>
                         <Download className="h-4 w-4 text-[var(--color-fg-muted)]" strokeWidth={1.8} aria-hidden />
-                        <div className="text-[13px] font-medium text-[var(--color-fg)]">选择或拖入录音文件</div>
-                        <div className="text-[11.5px] text-[var(--color-fg-subtle)]">会议 · 电话 · 访谈 · MP3 / M4A / WAV</div>
+                        <div className="text-[13px] font-medium text-[var(--color-fg)]">{t("transcription.simple.dropzoneTitle")}</div>
+                        <div className="text-[11.5px] text-[var(--color-fg-subtle)]">{t("transcription.simple.dropzoneSubtitle")}</div>
                       </>
                     )}
                   </div>
 
-                  <Group title="转写设置">
+                  <Group title={t("transcription.simple.settingsGroup")}>
                     <TranscriptionModelRow />
-                    <Row label="区分说话人" hint="自动识别并区分不同发言人，方便会议与电话录音按对话阅读与批量改名。">
+                    <Row label={t("transcription.meeting.diarizationLabel")} hint={t("transcription.simple.diarizationHint")}>
                       <Switch
                         checked={params.diarizationEnabled}
                         onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
-                        label="区分说话人"
+                        label={t("transcription.meeting.diarizationLabel")}
                       />
                     </Row>
-                    <Row label="本地规则" hint="转写完成后自动清理语气词、口吃与自定义替换词，零费用且保留时间戳。">
+                    <Row label={t("transcription.subtitles.localRulesLabel")} hint={t("transcription.simple.localRulesHint")}>
                       <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
-                        管理
+                        {t("transcription.action.manage")}
                       </Button>
                       <Switch
                         checked={subtitleFormat.localRulesEnabled}
                         onChange={(localRulesEnabled) => updateSubtitleFormat({ localRulesEnabled })}
-                        label="本地规则"
+                        label={t("transcription.subtitles.localRulesLabel")}
                       />
                     </Row>
                   </Group>
@@ -696,29 +702,29 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
 
               {inputMode === "liveRec" && (
                 <div className="flex flex-col gap-[22px]">
-                  <Group title="实时会议录音">
+                  <Group title={t("transcription.simple.liveRecGroup")}>
                     <Row
-                      label="录制方式"
-                      hint="同时录下麦克风与系统音频（建议戴耳机避免回声），停止录制后自动保存 WAV 并发起高精度转写与说话人区分。"
+                      label={t("transcription.simple.recordModeLabel")}
+                      hint={t("transcription.simple.recordModeHint")}
                     >
-                      <span className="text-xs text-[var(--color-fg-muted)]">麦克风 + 系统音频</span>
+                      <span className="text-xs text-[var(--color-fg-muted)]">{t("transcription.simple.recordModeValue")}</span>
                     </Row>
                     <TranscriptionModelRow />
-                    <Row label="录后区分说话人" hint="停止录制后自动以文件模式转写并区分发言人。">
+                    <Row label={t("transcription.simple.postRecDiarizationLabel")} hint={t("transcription.simple.postRecDiarizationHint")}>
                       <Switch
                         checked={params.diarizationEnabled}
                         onChange={(diarizationEnabled) => setParams({ diarizationEnabled })}
-                        label="录后区分说话人"
+                        label={t("transcription.simple.postRecDiarizationLabel")}
                       />
                     </Row>
-                    <Row label="录音文件夹">
+                    <Row label={t("transcription.simple.recordingsFolderLabel")}>
                       <Button
                         size="sm"
                         variant="text"
                         onClick={() => void cmd(CMD.openMeetingRecordings).catch((reason: unknown) => setMeetingError(String(reason)))}
                       >
                         <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                        <span>打开</span>
+                        <span>{t("transcription.simple.openFolderShort")}</span>
                       </Button>
                     </Row>
                   </Group>
@@ -742,7 +748,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
             )}
             {!hasApiKey && (
               <Button size="sm" onClick={openProviderSettings}>
-                去配置语音服务密钥
+                {t("transcription.simple.configureAsrKey")}
               </Button>
             )}
             {inputMode === "liveRec" ? (
@@ -754,7 +760,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                   onClick={() => void stopLiveRec()}
                 >
                   <Square className="h-3.5 w-3.5 fill-current" aria-hidden />
-                  <span>停止录制并转写</span>
+                  <span>{t("transcription.simple.stopAndTranscribe")}</span>
                 </Button>
               ) : (
                 <Button
@@ -764,7 +770,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                   onClick={() => void startLiveRec()}
                 >
                   <Mic className="h-3.5 w-3.5" strokeWidth={1.9} aria-hidden />
-                  <span>{meetingStatus?.stopping ? "正在保存录音…" : "开始录制会议"}</span>
+                  <span>{meetingStatus?.stopping ? t("transcription.simple.savingRecording") : t("transcription.simple.startMeetingRec")}</span>
                 </Button>
               )
             ) : running ? (
@@ -773,7 +779,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                 className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
                 onClick={cancelTranscription}
               >
-                取消转写
+                {t("transcription.simple.cancelTranscribe")}
               </Button>
             ) : (
               <Button
@@ -782,7 +788,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                 disabled={!selectedFile || Boolean(fileIssue)}
                 onClick={startTranscription}
               >
-                开始转写
+                {t("transcription.simple.startTranscribe")}
               </Button>
             )}
           </>
@@ -795,7 +801,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
               <div className="flex h-[46px] flex-none items-center justify-between gap-2 border-b border-[var(--color-line)] px-5">
                 <div
                   role="tablist"
-                  aria-label="转写视图"
+                  aria-label={t("transcription.simple.viewTabAria")}
                   className="inline-flex h-[30px] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs"
                 >
                   <button
@@ -810,7 +816,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                         : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
                     )}
                   >
-                    对话原文
+                    {t("transcription.simple.tabDialogue")}
                   </button>
                   <button
                     type="button"
@@ -826,7 +832,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                     )}
                   >
                     <Sparkles className="h-3 w-3" strokeWidth={1.8} aria-hidden />
-                    <span>AI 纪要</span>
+                    <span>{t("transcription.simple.tabSummary")}</span>
                   </button>
                 </div>
 
@@ -839,7 +845,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                           type="search"
                           value={searchQuery}
                           onChange={(event) => setSearchQuery(event.target.value)}
-                          placeholder="搜索原话或说话人"
+                          placeholder={t("transcription.simple.searchPlaceholder")}
                           className="settings-search-input h-[28px] w-[164px] rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] pl-8 pr-2.5 text-xs text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] focus:border-[var(--accent-ring)] focus:outline-none"
                         />
                       </div>
@@ -848,8 +854,8 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                     <Button
                       size="sm"
                       variant="text"
-                      aria-label="复制"
-                      title="复制全文"
+                      aria-label={t("transcription.simple.copyAria")}
+                      title={t("transcription.simple.copyFullTitle")}
                       onClick={() => void handleCopyDoc()}
                       className="w-7 px-0"
                     >
@@ -866,7 +872,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                         onClick={() => setExportOpen((v) => !v)}
                       >
                         <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                        <span>导出</span>
+                        <span>{t("transcription.export.action")}</span>
                       </Button>
                       {exportOpen && (
                         <div
@@ -875,7 +881,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                           className="dropdown-menu-panel absolute top-[calc(100%+6px)] right-0 z-[var(--z-popover)] w-48 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1.5 shadow-[var(--shadow-popover)]"
                         >
                           <div className="px-2 py-1 text-[11px] font-medium text-[var(--color-fg-faint)]">
-                            导出格式
+                            {t("transcription.simple.exportFormatHeader")}
                           </div>
                           <button
                             type="button"
@@ -897,7 +903,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                           >
                             <span className="flex items-center gap-2">
                               <FileText className="h-3.5 w-3.5 text-[var(--color-fg-subtle)]" strokeWidth={1.7} aria-hidden />
-                              <span>纯文本</span>
+                              <span>{t("transcription.simple.exportTxtFilter")}</span>
                             </span>
                             <span className="font-mono text-[11px] text-[var(--color-fg-faint)]">.txt</span>
                           </button>
@@ -905,7 +911,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                             <>
                               <div className="my-1.5 h-px bg-[var(--color-line)]" />
                               <div className="px-2 py-1 text-[11px] font-medium text-[var(--color-fg-faint)]">
-                                导出选项
+                                {t("transcription.simple.exportOptionsHeader")}
                               </div>
                               <button
                                 type="button"
@@ -914,7 +920,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                                 onClick={() => setExportIncludeTime((v) => !v)}
                                 className="flex w-full cursor-pointer items-center justify-between rounded-[var(--radius-xs)] px-2 py-1.5 text-xs text-[var(--color-fg)] hover:bg-[var(--color-surface-hover)]"
                               >
-                                <span>包含时间戳</span>
+                                <span>{t("transcription.simple.exportIncludeTime")}</span>
                                 {exportIncludeTime && <Check className="h-3.5 w-3.5 text-[var(--color-accent-text)]" strokeWidth={2} aria-hidden />}
                               </button>
                               {speakerKeys.length > 0 && (
@@ -925,7 +931,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                                   onClick={() => setExportIncludeSpeaker((v) => !v)}
                                   className="flex w-full cursor-pointer items-center justify-between rounded-[var(--radius-xs)] px-2 py-1.5 text-xs text-[var(--color-fg)] hover:bg-[var(--color-surface-hover)]"
                                 >
-                                  <span>包含说话人</span>
+                                  <span>{t("transcription.simple.exportIncludeSpeaker")}</span>
                                   {exportIncludeSpeaker && <Check className="h-3.5 w-3.5 text-[var(--color-accent-text)]" strokeWidth={2} aria-hidden />}
                                 </button>
                               )}
@@ -943,7 +949,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
             <div className="min-h-0 flex-1 overflow-hidden">
               {running ? (
                 <div className="flex h-full w-full items-center justify-center px-8">
-                  <TimelineWeaveLoader label={statusText || "正在转写录音…"} />
+                  <TimelineWeaveLoader label={statusText || t("transcription.simple.transcribingStatus")} />
                 </div>
               ) : hasContent ? (
                 <CrossSlide
@@ -958,7 +964,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                       {(speakerKeys.length > 0 || starredCount > 0) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pb-1 text-xs text-[var(--color-fg-subtle)]">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            {speakerKeys.length > 0 && <span>说话人（点击改名）：</span>}
+                            {speakerKeys.length > 0 && <span>{t("transcription.simple.speakersRenameHint")}</span>}
                             {speakerKeys.map((key) => (
                               <button
                                 key={key}
@@ -990,7 +996,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                               )}
                             >
                               <Star className="h-3 w-3 fill-current" aria-hidden />
-                              <span>只看重点 ({starredCount})</span>
+                              <span>{t("transcription.simple.onlyStarred", { count: starredCount })}</span>
                             </button>
                           )}
                         </div>
@@ -998,7 +1004,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
 
                       {filteredSegments.length === 0 ? (
                         <div className="py-12 text-center text-xs text-[var(--color-fg-subtle)]">
-                          没有匹配的发言段落
+                          {t("transcription.simple.noMatchingSegments")}
                         </div>
                       ) : (
                         filteredSegments.map((seg) => {
@@ -1038,7 +1044,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                                       type="button"
                                       onClick={() => seekTo(seg.beginMs, true)}
                                       className="cursor-pointer rounded-[var(--radius-xs)] bg-[var(--color-track)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-fg-subtle)] hover:bg-[var(--accent-soft)] hover:text-[var(--color-accent-text)]"
-                                      title="点击从此句回放原声"
+                                      title={t("transcription.simple.playFromHereTitle")}
                                     >
                                       {formatShortClock(seg.beginMs)}
                                     </button>
@@ -1046,8 +1052,8 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                                 </div>
                                 <button
                                   type="button"
-                                  aria-label={isStarred ? "取消重点" : "标记重点"}
-                                  title={isStarred ? "取消重点" : "标记重点"}
+                                  aria-label={isStarred ? t("transcription.simple.unstar") : t("transcription.simple.star")}
+                                  title={isStarred ? t("transcription.simple.unstar") : t("transcription.simple.star")}
                                   onClick={() =>
                                     setStarredIds((prev) => ({ ...prev, [seg.id]: !prev[seg.id] }))
                                   }
@@ -1082,7 +1088,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                     <ScrollFade className="h-full w-full" viewportClassName="flex flex-col px-6 py-5">
                       <div className="mb-4 flex items-center justify-between gap-2">
                         <span className="text-xs text-[var(--color-fg-subtle)]">
-                          基于当前对话稿与说话人信息自动整理要点、结论与待办事项
+                          {t("transcription.simple.summaryHint")}
                         </span>
                         <Button
                           size="sm"
@@ -1091,7 +1097,13 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                           onClick={triggerSummary}
                         >
                           <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-                          <span>{summaryRunning ? "正在生成纪要…" : mineSummary?.text ? "重新生成" : "生成 AI 纪要"}</span>
+                          <span>
+                            {summaryRunning
+                              ? t("transcription.simple.generatingSummary")
+                              : mineSummary?.text
+                                ? t("transcription.summary.regenerate")
+                                : t("transcription.simple.generateAiSummary")}
+                          </span>
                         </Button>
                       </div>
 
@@ -1109,12 +1121,12 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                         <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-center">
                           <Sparkles className="h-6 w-6 text-[var(--color-fg-faint)]" strokeWidth={1.6} aria-hidden />
                           <p className="text-[13px] text-[var(--color-fg-subtle)]">
-                            点击上方「生成 AI 纪要」，自动提炼会议摘要、核心观点与待办行动项
+                            {t("transcription.simple.summaryEmptyHint")}
                           </p>
                         </div>
                       ) : (
                         <div className="flex flex-1 items-center justify-center">
-                          <TimelineWeaveLoader label="正在整理会议纪要…" />
+                          <TimelineWeaveLoader label={t("transcription.simple.summarizingLoader")} />
                         </div>
                       )}
                     </ScrollFade>
@@ -1125,8 +1137,8 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                   <FileAudio className="h-6 w-6 text-[var(--color-fg-faint)]" strokeWidth={1.6} aria-hidden />
                   <p className="text-[13px] text-[var(--color-fg-subtle)]">
                     {isRecording
-                      ? "正在录制会议音频（麦克风 + 系统音频），停止后将自动转写并呈现对话稿"
-                      : "上传会议/电话录音或开始实时录制，转写完成后可声文同步回听并生成 AI 纪要"}
+                      ? t("transcription.simple.recordingEmptyState")
+                      : t("transcription.simple.idleEmptyState")}
                   </p>
                 </div>
               )}
@@ -1140,11 +1152,11 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                   <span role="timer" className="font-mono text-[13px] font-semibold tabular-nums text-[var(--color-fg)]">
                     {formatShortClock(meetingStatus?.startedAtMs ? clockNow - meetingStatus.startedAtMs : 0)}
                   </span>
-                  <span className="text-xs text-[var(--color-fg-subtle)]">正在录制（麦克风 + 系统音频）</span>
+                  <span className="text-xs text-[var(--color-fg-subtle)]">{t("transcription.simple.recordingBarStatus")}</span>
                 </div>
                 <Button size="sm" variant="danger" disabled={meetingBusy} onClick={() => void stopLiveRec()}>
                   <Square className="h-3 w-3 fill-current" aria-hidden />
-                  <span>停止并转写</span>
+                  <span>{t("transcription.simple.stopAndTranscribeShort")}</span>
                 </Button>
               </div>
             ) : mediaSrc ? (
@@ -1170,12 +1182,12 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
       <Modal
         open={renamingSpeaker !== null}
         onClose={() => setRenamingSpeaker(null)}
-        title="重命名说话人"
+        title={t("transcription.simple.renameModalTitle")}
         className="max-w-sm"
         footer={
           <>
             <Button size="sm" variant="ghost" onClick={() => setRenamingSpeaker(null)}>
-              取消
+              {t("transcription.action.cancel")}
             </Button>
             <Button
               size="sm"
@@ -1185,20 +1197,20 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                   const trimmed = renameDraft.trim();
                   setSpeakerNames((prev) => ({
                     ...prev,
-                    [renamingSpeaker]: trimmed || `说话人 ${renamingSpeaker}`,
+                    [renamingSpeaker]: trimmed || t("transcription.speakerLabel", { speaker: renamingSpeaker }),
                   }));
                 }
                 setRenamingSpeaker(null);
               }}
             >
-              确定
+              {t("transcription.action.confirm")}
             </Button>
           </>
         }
       >
         <div className="space-y-2.5">
           <p className="text-xs text-[var(--color-fg-subtle)]">
-            修改后将同步更新本篇转写中该发言人的全部段落，并在导出与生成 AI 纪要时生效。
+            {t("transcription.simple.renameModalDesc")}
           </p>
           <input
             type="text"
@@ -1210,12 +1222,12 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
                 const trimmed = renameDraft.trim();
                 setSpeakerNames((prev) => ({
                   ...prev,
-                  [renamingSpeaker]: trimmed || `说话人 ${renamingSpeaker}`,
+                  [renamingSpeaker]: trimmed || t("transcription.speakerLabel", { speaker: renamingSpeaker }),
                 }));
                 setRenamingSpeaker(null);
               }
             }}
-            placeholder="输入姓名或角色"
+            placeholder={t("transcription.simple.renamePlaceholder")}
             className="h-[32px] w-full rounded-[var(--radius-sm)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3 text-[13px] text-[var(--color-fg)] focus:border-[var(--accent-ring)] focus:outline-none"
           />
         </div>

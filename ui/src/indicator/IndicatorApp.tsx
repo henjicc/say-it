@@ -4,9 +4,13 @@ import { AlertTriangle, ClipboardCheck, Lock, LockOpen, RotateCw, X } from "luci
 import { CMD, EVT, cmd, cmdSilent, emitEvent } from "@/lib/tauri";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { useCuePlayback } from "@/hooks/useCuePlayback";
+import { useEntryLocale } from "@/hooks/useEntryLocale";
+import { tFor, useT, type Locale, type MessageKey } from "@/i18n";
 import { subtitleFontStack } from "@/lib/platform";
 import { OrbWaveform } from "@/floating-orb/OrbWaveform";
 import { floatingOrbWaveScale } from "@/floating-orb/interaction";
+
+const resolveIndicatorWindowTitle = (locale: Locale) => tFor(locale, "assistant.indicatorWindowTitle");
 
 type Phase = "hidden" | "recording" | "processing" | "smartProcessing" | "fallback" | "subtitle" | "error";
 type IndicatorMode = "dictation" | "subtitle";
@@ -36,17 +40,22 @@ interface SubtitleConfig {
   clickThrough?: boolean;
 }
 
-const LABELS: Record<Exclude<Phase, "hidden">, string> = {
-  recording: "聆听中…",
-  processing: "识别中…",
-  smartProcessing: "处理中…",
-  fallback: "已复制，请粘贴",
-  subtitle: "实时字幕",
-  error: "处理失败",
+const LABEL_KEYS: Record<Exclude<Phase, "hidden">, MessageKey> = {
+  recording: "assistant.indicator.recording",
+  processing: "assistant.indicator.processing",
+  smartProcessing: "assistant.indicator.smartProcessing",
+  fallback: "assistant.indicator.fallback",
+  subtitle: "assistant.indicator.subtitle",
+  error: "assistant.indicator.error",
 };
 
 /** 处理阶段：识别结束后依次经过智能处理、本地规则，再输出到光标。 */
-const STAGES = ["识别", "处理", "规则", "输出"] as const;
+const STAGE_KEYS = [
+  "assistant.indicator.stage.recognize",
+  "assistant.indicator.stage.process",
+  "assistant.indicator.stage.rules",
+  "assistant.indicator.stage.output",
+] as const satisfies readonly MessageKey[];
 const ACTIVE_STAGE: Partial<Record<Phase, number>> = { processing: 0, smartProcessing: 1 };
 
 const INDICATOR_WAVE_BAR_COUNT = 9;
@@ -240,6 +249,8 @@ function useTextTrack(isReplaceMode: boolean) {
 }
 
 export function IndicatorApp() {
+  useEntryLocale(resolveIndicatorWindowTitle);
+  const t = useT();
   const [phase, setPhase] = useState<Phase>("hidden");
   const [mode, setMode] = useState<IndicatorMode>("dictation");
   const [subtitleConfig, setSubtitleConfig] = useState<SubtitleConfig>({});
@@ -402,7 +413,7 @@ export function IndicatorApp() {
     } catch (error) {
       setErrorState((current) => ({
         ...current,
-        message: `操作失败：${String(error)}`,
+        message: t("assistant.indicator.actionFailed", { error: String(error) }),
       }));
       setErrorActionBusy(false);
     }
@@ -421,20 +432,20 @@ export function IndicatorApp() {
       {translationFirst && translationBlock}
       <div id="text" ref={original.textElRef} className="empty" onPointerDown={handleSubtitlePointerDown}>
         {mode === "subtitle" && original.hasText && !subtitleConfig.clickThrough && (
-          <div className="subtitle-controls" aria-label="实时字幕控制">
+          <div className="subtitle-controls" aria-label={t("assistant.indicator.subtitleControlsAria")}>
             <button
               type="button"
               className={subtitleLocked ? "active" : ""}
-              aria-label={subtitleLocked ? "解锁字幕条位置" : "锁定字幕条位置"}
-              title={subtitleLocked ? "解锁" : "锁定"}
+              aria-label={subtitleLocked ? t("assistant.indicator.unlockSubtitleAria") : t("assistant.indicator.lockSubtitleAria")}
+              title={subtitleLocked ? t("assistant.indicator.unlock") : t("assistant.indicator.lock")}
               onClick={() => setSubtitleLocked((locked) => !locked)}
             >
               {subtitleLocked ? <Lock className="h-4 w-4" aria-hidden /> : <LockOpen className="h-4 w-4" aria-hidden />}
             </button>
-            <button type="button" aria-label="重置字幕条位置" title="重置" onClick={resetSubtitlePosition}>
+            <button type="button" aria-label={t("assistant.indicator.resetSubtitleAria")} title={t("assistant.indicator.reset")} onClick={resetSubtitlePosition}>
               <RotateCw className="h-4 w-4" aria-hidden />
             </button>
-            <button type="button" aria-label="关闭实时字幕" title="关闭" onClick={closeSubtitles}>
+            <button type="button" aria-label={t("assistant.indicator.closeSubtitleAria")} title={t("assistant.indicator.close")} onClick={closeSubtitles}>
               <X className="h-4 w-4" aria-hidden />
             </button>
           </div>
@@ -448,10 +459,10 @@ export function IndicatorApp() {
         <div id="error-panel" role="alert" aria-live="assertive">
           <div className="error-summary">
             <AlertTriangle aria-hidden="true" />
-            <span>{errorState.message || "处理过程中发生未知错误"}</span>
+            <span>{errorState.message || t("assistant.indicator.unknownError")}</span>
           </div>
           <div className="error-actions">
-            <button type="button" disabled={errorActionBusy} onClick={() => void cmd(CMD.openHistoryWindow)}>打开历史</button>
+            <button type="button" disabled={errorActionBusy} onClick={() => void cmd(CMD.openHistoryWindow)}>{t("assistant.indicator.openHistory")}</button>
             {errorState.canUseRawText && (
               <button
                 type="button"
@@ -459,7 +470,7 @@ export function IndicatorApp() {
                 disabled={errorActionBusy}
                 onClick={() => void handleErrorAction(true)}
               >
-                输入未处理原文
+                {t("assistant.indicator.useRawText")}
               </button>
             )}
             <button
@@ -467,7 +478,7 @@ export function IndicatorApp() {
               disabled={errorActionBusy}
               onClick={() => void handleErrorAction(false)}
             >
-              {errorState.canUseRawText ? "取消" : "关闭"}
+              {errorState.canUseRawText ? t("assistant.indicator.cancel") : t("assistant.indicator.close")}
             </button>
           </div>
         </div>
@@ -475,7 +486,7 @@ export function IndicatorApp() {
       {mode === "dictation" && phase === "fallback" && (
         <div id="fallback-panel" role="status" aria-live="polite">
           <ClipboardCheck aria-hidden="true" />
-          <span>已复制，请粘贴</span>
+          <span>{t("assistant.indicator.fallback")}</span>
         </div>
       )}
       {pillPhase !== "subtitle" && pillPhase !== "fallback" && (
@@ -483,10 +494,10 @@ export function IndicatorApp() {
           {showWaveform ? (
             <OrbWaveform levels={waveformBars} variant="dense" />
           ) : activeStage !== undefined ? (
-            <span className="stages" role="status" aria-label={LABELS[pillPhase]}>
-              {STAGES.map((stage, index) => (
-                <span key={stage} className={index < activeStage ? "done" : index === activeStage ? "active" : undefined}>
-                  {stage}
+            <span className="stages" role="status" aria-label={t(LABEL_KEYS[pillPhase])}>
+              {STAGE_KEYS.map((stageKey, index) => (
+                <span key={stageKey} className={index < activeStage ? "done" : index === activeStage ? "active" : undefined}>
+                  {t(stageKey)}
                 </span>
               ))}
             </span>
@@ -494,7 +505,7 @@ export function IndicatorApp() {
             <>
               <span className="dot" />
               <span className="label" id="label">
-                {LABELS[pillPhase]}
+                {t(LABEL_KEYS[pillPhase])}
               </span>
             </>
           )}

@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { useT } from "@/i18n";
 import {
   Captions,
   ClipboardPaste,
@@ -78,17 +79,13 @@ import { TranscriptionModelRow, useTranscriptionSettings } from "@/views/Transcr
 import { SubtitleLivePreview } from "./SubtitleLivePreview";
 import { SimpleSplit } from "./SimpleSplit";
 
-const SUBTITLE_HUB_TABS: Array<{ key: SimpleSubtitleTabKey; label: string; icon: React.ReactNode }> = [
-  { key: "generate", label: "生成字幕", icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "live", label: "实时字幕", icon: <Radio className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-  { key: "edit", label: "字幕编辑", icon: <PencilLine className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
-];
+const SUBTITLE_HUB_TAB_KEYS: readonly SimpleSubtitleTabKey[] = ["generate", "live", "edit"];
 
-const SUBTITLE_SWATCHES = [
-  { id: "obsidian", label: "纯黑高对比", bg: "#05070a", fg: "#ffffff" },
-  { id: "slate", label: "深蓝灰", bg: "#0f172a", fg: "#f8fafc" },
-  { id: "light", label: "浅色底", bg: "#ffffff", fg: "#0f172a" },
-  { id: "cinema", label: "黑底黄字", bg: "#05070a", fg: "#fde047" },
+const SUBTITLE_SWATCH_DEFS = [
+  { id: "obsidian", labelKey: "subtitles.hub.swatch.obsidian", bg: "#05070a", fg: "#ffffff" },
+  { id: "slate", labelKey: "subtitles.hub.swatch.slate", bg: "#0f172a", fg: "#f8fafc" },
+  { id: "light", labelKey: "subtitles.hub.swatch.light", bg: "#ffffff", fg: "#0f172a" },
+  { id: "cinema", labelKey: "subtitles.hub.swatch.cinema", bg: "#05070a", fg: "#fde047" },
 ] as const;
 
 interface ImportedSubtitleFile {
@@ -102,15 +99,22 @@ interface ImportedSubtitleFile {
  * 顶部 3 格按使用频率依次为「生成字幕 / 实时字幕 / 字幕编辑」，与「语音输入」「更多功能」完全同构。
  */
 export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {}) {
+  const t = useT();
   useModelCatalogRevision();
   const subTab = useUiStore((s) => s.simpleSubtitleTab);
   const setSubTab = useUiStore((s) => s.setSimpleSubtitleTab);
   const [tabDir, setTabDir] = useState<SlideDirection>(0);
 
+  const subtitleHubTabs: Array<{ key: SimpleSubtitleTabKey; label: string; icon: React.ReactNode }> = [
+    { key: "generate", label: t("subtitles.hub.tab.generate"), icon: <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+    { key: "live", label: t("subtitles.hub.tab.live"), icon: <Radio className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+    { key: "edit", label: t("subtitles.hub.tab.edit"), icon: <PencilLine className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden /> },
+  ];
+
   const selectSubTab = (next: SimpleSubtitleTabKey) => {
     if (next === subTab) return;
-    const prevIdx = SUBTITLE_HUB_TABS.findIndex((item) => item.key === subTab);
-    const nextIdx = SUBTITLE_HUB_TABS.findIndex((item) => item.key === next);
+    const prevIdx = SUBTITLE_HUB_TAB_KEYS.indexOf(subTab);
+    const nextIdx = SUBTITLE_HUB_TAB_KEYS.indexOf(next);
     setTabDir(nextIdx > prevIdx ? 1 : -1);
     setSubTab(next);
   };
@@ -154,7 +158,9 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
   const activeGenCues = isAlignMode ? activeAlignCues : editorCues;
   const hasGenSubtitles = Boolean(activeGenCues && activeGenCues.length > 0);
   const activeGenError = (isAlignMode ? alignErrorMessage : errorMessage) || genFileIssue || genFileMessage;
-  const activeGenStatus = alignRunning ? (alignStatusText || "正在对齐文稿…") : (statusText || "正在生成字幕…");
+  const activeGenStatus = alignRunning
+    ? (alignStatusText || t("subtitles.hub.generate.aligningFallback"))
+    : (statusText || t("subtitles.hub.generate.generatingFallback"));
 
   const handleImportScript = async () => {
     setScriptError("");
@@ -171,12 +177,12 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
     try {
       const text = await navigator.clipboard.readText();
       if (!text.trim()) {
-        setScriptError("剪贴板里没有文本内容");
+        setScriptError(t("subtitles.hub.script.clipboardEmpty"));
         return;
       }
       setScriptText(text);
     } catch {
-      setScriptError("读取剪贴板失败，请直接在文本框内按 Ctrl+V 粘贴");
+      setScriptError(t("subtitles.hub.script.clipboardFailed"));
     }
   };
 
@@ -188,9 +194,9 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
         suffix: isAlignMode ? "_aligned" : "",
       });
       if (!path) return;
-      notify("已导出");
+      notify(t("subtitles.hub.exported"));
     } catch (error) {
-      notifyError(`导出失败：${String(error)}`);
+      notifyError(t("subtitles.hub.exportFailed", { error: String(error) }));
     }
   };
 
@@ -232,25 +238,25 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
     try {
       const selected = await open({
         multiple: false,
-        title: "选择字幕文件",
-        filters: [{ name: "字幕文件", extensions: ["srt", "vtt"] }],
+        title: t("subtitles.hub.edit.pickTitle"),
+        filters: [{ name: t("subtitles.hub.edit.filterName"), extensions: ["srt", "vtt"] }],
       });
       if (!selected || typeof selected !== "string") return;
       const content = await cmd<string>(CMD.readTextFile, { path: selected });
       const parsed = parseSubtitleText(content);
       if (parsed.length === 0) {
-        notifyError("未在该文件中解析出有效字幕条目，请确认是标准 SRT 或 VTT 格式");
+        notifyError(t("subtitles.hub.edit.parseEmpty"));
         return;
       }
-      const name = selected.split(/[/\\]/).pop() || "未命名字幕.srt";
+      const name = selected.split(/[/\\]/).pop() || t("subtitles.hub.edit.untitledFile");
       const format = /\.vtt$/i.test(name) ? "vtt" : "srt";
       setImportedFile({ path: selected, name, format });
       setImportedCues(parsed);
       setEditOffsetMs(0);
       setEditScopeSeq((s) => s + 1);
-      notify(`已导入 ${parsed.length} 条字幕`);
+      notify(t("subtitles.hub.edit.importedCount", { count: parsed.length }));
     } catch (error) {
-      notifyError(`导入字幕失败：${String(error)}`);
+      notifyError(t("subtitles.hub.edit.importFailed", { error: String(error) }));
     }
   };
 
@@ -268,18 +274,18 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
         customTerms: currentCustomTerms(),
       }),
     );
-    notify("已应用智能排版");
+    notify(t("subtitles.hub.edit.smartFormatApplied"));
   };
 
   const applyEditLocalRules = () => {
     if (importedCues.length === 0) return;
     const { cues: next, changedCount } = applyLocalRulesToCues(importedCues, localRules);
     if (changedCount === 0) {
-      notify("本地规则：未发现需要清理的内容");
+      notify(t("subtitles.hub.edit.localRulesNoChanges"));
       return;
     }
     setImportedCues(next);
-    notify(`本地规则优化完成：调整 ${changedCount} 条`);
+    notify(t("subtitles.hub.edit.localRulesApplied", { count: changedCount }));
   };
 
   const saveImportedFileInPlace = async () => {
@@ -288,9 +294,9 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
     try {
       const text = importedFile.format === "vtt" ? editableToVtt(importedCues) : editableToSrt(importedCues);
       await cmd(CMD.saveTextFile, { path: importedFile.path, content: text });
-      notify(`已保存到 ${importedFile.name}`);
+      notify(t("subtitles.hub.edit.savedTo", { name: importedFile.name }));
     } catch (error) {
-      notifyError(`保存失败：${String(error)}`);
+      notifyError(t("subtitles.hub.edit.saveFailed", { error: String(error) }));
     } finally {
       setEditSaving(false);
     }
@@ -305,9 +311,9 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
         importedFile ? { path: importedFile.path, name: importedFile.name, size: 0 } : null,
       );
       if (!path) return;
-      notify("已导出");
+      notify(t("subtitles.hub.exported"));
     } catch (error) {
-      notifyError(`导出失败：${String(error)}`);
+      notifyError(t("subtitles.hub.exportFailed", { error: String(error) }));
     }
   };
 
@@ -320,7 +326,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
       )}
       {!hasApiKey && (
         <Button size="sm" onClick={openProviderSettings}>
-          去配置语音服务密钥
+          {t("subtitles.hub.generate.configureKey")}
         </Button>
       )}
       {genRunning ? (
@@ -329,7 +335,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
           className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
           onClick={alignRunning ? cancelAlignment : cancelTranscription}
         >
-          {alignRunning ? "取消对齐" : "取消生成"}
+          {alignRunning ? t("subtitles.hub.generate.cancelAlign") : t("subtitles.hub.generate.cancelGenerate")}
         </Button>
       ) : isAlignMode ? (
         <Button
@@ -338,7 +344,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
           disabled={!selectedFile || Boolean(genFileIssue)}
           onClick={() => void startAlignment(selectedFile)}
         >
-          开始文稿对齐
+          {t("subtitles.hub.generate.startAlign")}
         </Button>
       ) : (
         <Button
@@ -347,7 +353,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
           disabled={!selectedFile || Boolean(genFileIssue)}
           onClick={startTranscription}
         >
-          生成字幕
+          {t("subtitles.page.groupGenerate")}
         </Button>
       )}
     </>
@@ -357,7 +363,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
       onClick={toggleSubtitles}
       className="h-[38px] w-full rounded-[7px] text-[13.5px] font-medium"
     >
-      <span>{subRunning ? "停止字幕" : "开始字幕"}</span>
+      <span>{subRunning ? t("subtitles.page.stopCaptions") : t("subtitles.page.startCaptions")}</span>
       {shortcutLabel && (
         <span className="ml-1 rounded-[4px] bg-white/18 px-1.5 py-0.5 font-mono text-[11px] font-normal">
           {shortcutLabel}
@@ -371,7 +377,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
       disabled={!importedFile || importedCues.length === 0 || editSaving}
       onClick={() => void saveImportedFileInPlace()}
     >
-      {editSaving ? "正在保存…" : "保存字幕修改"}
+      {editSaving ? t("subtitles.hub.edit.saving") : t("subtitles.hub.edit.saveChanges")}
     </Button>
   );
 
@@ -382,10 +388,10 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
           <>
             <div
               role="tablist"
-              aria-label="字幕工具切换"
+              aria-label={t("subtitles.hub.tabsAria")}
               className="grid h-[32px] w-full flex-none grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
             >
-              {SUBTITLE_HUB_TABS.map((item) => {
+              {subtitleHubTabs.map((item) => {
                 const isSelected = subTab === item.key;
                 return (
                   <button
@@ -454,39 +460,39 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                             void pickFile();
                           }}
                         >
-                          更换
+                          {t("subtitles.hub.generate.replaceFile")}
                         </Button>
                       </>
                     ) : (
                       <>
                         <Download className="h-4 w-4 text-[var(--color-fg-muted)]" strokeWidth={1.8} aria-hidden />
-                        <div className="text-[13px] font-medium text-[var(--color-fg)]">选择或拖入音视频文件</div>
+                        <div className="text-[13px] font-medium text-[var(--color-fg)]">{t("subtitles.hub.generate.pickOrDropMedia")}</div>
                         <div className="text-[11.5px] text-[var(--color-fg-subtle)]">MP4 · MOV · MP3 · WAV · M4A</div>
                       </>
                     )}
                   </div>
 
-                  <Group title="生成设置">
+                  <Group title={t("subtitles.hub.generate.settingsGroup")}>
                     <TranscriptionModelRow forSubtitles />
-                    <Row label="文稿对齐" hint="导入或粘贴原始文稿，按音频自动匹配每句起止时间并生成精准字幕。">
+                    <Row label={t("subtitles.hub.generate.scriptAlign")} hint={t("subtitles.hub.generate.scriptAlignHint")}>
                       <Button
                         size="sm"
                         variant={isAlignMode ? "ghost" : "text"}
                         disabled={genRunning || (!modelSupportsTimestamps && !isAlignMode)}
-                        title={!modelSupportsTimestamps && !isAlignMode ? "当前模型不支持时间戳" : undefined}
+                        title={!modelSupportsTimestamps && !isAlignMode ? t("subtitles.hub.generate.noTimestamps") : undefined}
                         onClick={() => {
                           setScriptError("");
                           setScriptModalOpen(true);
                         }}
                       >
                         <PencilLine className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                        <span>{isAlignMode ? `已载入 ${scriptLines.length} 行` : "编辑"}</span>
+                        <span>{isAlignMode ? t("subtitles.hub.generate.scriptLoaded", { count: scriptLines.length }) : t("subtitles.hub.generate.editScript")}</span>
                       </Button>
                       {isAlignMode && (
                         <button
                           type="button"
-                          title="清空文稿"
-                          aria-label="清空文稿"
+                          title={t("subtitles.hub.generate.clearScript")}
+                          aria-label={t("subtitles.hub.generate.clearScript")}
                           disabled={genRunning}
                           onClick={() => setScriptText("")}
                           className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--color-fg-subtle)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
@@ -495,22 +501,22 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                         </button>
                       )}
                     </Row>
-                    <Row label="智能排版" hint="保持英文词组完整不拆分，自动补全中英文空格、规范常见词大小写，并清理字幕行尾弱标点。">
+                    <Row label={t("subtitles.hub.generate.smartFormat")} hint={t("subtitles.hub.generate.smartFormatHint")}>
                       <Switch
                         checked={subtitleFormat.smartFormat}
                         onChange={(smartFormat) => updateSubtitleFormat({ smartFormat })}
-                        label="智能排版"
+                        label={t("subtitles.hub.generate.smartFormat")}
                       />
                     </Row>
                     {!isAlignMode && (
-                      <Row label="本地规则" hint="与语音输入共用同一套本地规则，生成完成后自动清理语气词、口吃与自定义替换词，零费用且保留时间戳。">
+                      <Row label={t("subtitles.hub.generate.localRules")} hint={t("subtitles.hub.generate.localRulesHint")}>
                         <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
-                          管理
+                          {t("subtitles.hub.manage")}
                         </Button>
                         <Switch
                           checked={subtitleFormat.localRulesEnabled}
                           onChange={(localRulesEnabled) => updateSubtitleFormat({ localRulesEnabled })}
-                          label="本地规则"
+                          label={t("subtitles.hub.generate.localRules")}
                         />
                       </Row>
                     )}
@@ -520,23 +526,23 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
 
               {subTab === "live" && (
                 <div className="flex flex-col gap-[22px]">
-                  <Group title="识别">
+                  <Group title={t("subtitles.page.groupRecognition")}>
                     <SubtitleSourceRow />
                     <SubtitleAsrRow />
-                    <Row label="双语翻译" hint="每句话识别完成后自动翻译并同步显示译文。">
+                    <Row label={t("subtitles.hub.live.bilingualTranslation")} hint={t("subtitles.hub.live.bilingualTranslationHint")}>
                       <Switch
                         checked={subPrefs.translationEnabled}
                         onChange={(translationEnabled) => patchSubPrefs({ translationEnabled })}
-                        label="双语翻译"
+                        label={t("subtitles.hub.live.bilingualTranslation")}
                       />
                     </Row>
                     <Reveal open={subPrefs.translationEnabled}>
                       <SubRows>
                         <TranslationModelRow />
-                        <Row label="目标语言">
+                        <Row label={t("subtitles.translation.targetLang")}>
                           <Select
                             className={ROW_CONTROL_W}
-                            aria-label="目标语言"
+                            aria-label={t("subtitles.translation.targetLang")}
                             value={subPrefs.translationTargetLang}
                             onChange={(event) => patchSubPrefs({ translationTargetLang: event.target.value })}
                           >
@@ -551,36 +557,36 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                     </Reveal>
                   </Group>
 
-                  <Group title="样式">
+                  <Group title={t("subtitles.page.node.style")}>
                     <SubtitleModeRow />
                     <Reveal open={subPrefs.mode === "scroll"}>
                       <SubRows>
                         <SliderRow
-                          label="显示行数"
+                          label={t("subtitles.style.lineCount")}
                           min={1}
                           max={4}
                           step={1}
                           defaultValue={2}
                           value={subPrefs.lineCount}
-                          format={(v) => `${v} 行`}
+                          format={(v) => (v === 1 ? t("subtitles.style.linesCountOne", { count: v }) : t("subtitles.style.linesCount", { count: v }))}
                           onChange={(lineCount) => patchSubPrefs({ lineCount })}
                         />
                       </SubRows>
                     </Reveal>
-                    <Row label="位置">
+                    <Row label={t("subtitles.style.position")}>
                       <Tabs<SubtitleAnchor>
                         variant="view"
-                        ariaLabel="位置"
+                        ariaLabel={t("subtitles.style.position")}
                         tabs={[
-                          { key: "bottom", label: "底部" },
-                          { key: "top", label: "顶部" },
+                          { key: "bottom", label: t("subtitles.hub.live.anchorBottom") },
+                          { key: "top", label: t("subtitles.hub.live.anchorTop") },
                         ]}
                         active={subPrefs.anchor === "top" ? "top" : "bottom"}
                         onChange={(anchor) => patchSubPrefs({ anchor })}
                       />
                     </Row>
                     <SliderRow
-                      label="位置偏移"
+                      label={t("subtitles.style.offsetY")}
                       min={-17}
                       max={20}
                       step={0.5}
@@ -590,7 +596,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                       onChange={(offsetYPercent) => patchSubPrefs({ offsetYPercent })}
                     />
                     <SliderRow
-                      label="字号"
+                      label={t("subtitles.style.fontSize")}
                       min={1.5}
                       max={6}
                       step={0.1}
@@ -600,7 +606,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                       onChange={(fontSizePercent) => patchSubPrefs({ fontSizePercent })}
                     />
                     <SliderRow
-                      label="字幕宽度"
+                      label={t("subtitles.style.width")}
                       min={20}
                       max={70}
                       step={1}
@@ -610,7 +616,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                       onChange={(widthPercent) => patchSubPrefs({ widthPercent })}
                     />
                     <SliderRow
-                      label="背景不透明"
+                      label={t("subtitles.style.backgroundOpacity")}
                       min={0}
                       max={100}
                       step={1}
@@ -620,7 +626,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                       onChange={(backgroundOpacity) => patchSubPrefs({ backgroundOpacity })}
                     />
                     <SliderRow
-                      label="圆角"
+                      label={t("subtitles.style.rounded")}
                       min={0}
                       max={36}
                       step={1}
@@ -629,9 +635,10 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                       format={(v) => `${v}px`}
                       onChange={(rounded) => patchSubPrefs({ rounded })}
                     />
-                    <Row label="配色预设">
+                    <Row label={t("subtitles.hub.live.colorPresets")}>
                       <div className="flex items-center gap-1.5">
-                        {SUBTITLE_SWATCHES.map((swatch) => {
+                        {SUBTITLE_SWATCH_DEFS.map((swatch) => {
+                          const swatchLabel = t(swatch.labelKey);
                           const selected =
                             subPrefs.backgroundColor.toLowerCase() === swatch.bg.toLowerCase() &&
                             subPrefs.textColor.toLowerCase() === swatch.fg.toLowerCase();
@@ -639,8 +646,8 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                             <button
                               key={swatch.id}
                               type="button"
-                              title={swatch.label}
-                              aria-label={swatch.label}
+                              title={swatchLabel}
+                              aria-label={swatchLabel}
                               aria-pressed={selected}
                               onClick={() => patchSubPrefs({ backgroundColor: swatch.bg, textColor: swatch.fg })}
                               className={cn(
@@ -655,40 +662,40 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                         })}
                       </div>
                     </Row>
-                    <Row label="自定义颜色">
+                    <Row label={t("subtitles.hub.live.customColors")}>
                       <div className="flex items-center gap-3">
                         <label className="flex items-center gap-1.5 text-xs text-[var(--color-fg-muted)]">
-                          <span>字体</span>
+                          <span>{t("subtitles.hub.live.colorTextShort")}</span>
                           <ColorInput
                             value={subPrefs.textColor}
                             onChange={(textColor) => patchSubPrefs({ textColor })}
-                            label="字体颜色"
+                            label={t("subtitles.style.textColor")}
                             className="h-6 w-6 p-0.5"
                           />
                         </label>
                         <label className="flex items-center gap-1.5 text-xs text-[var(--color-fg-muted)]">
-                          <span>背景</span>
+                          <span>{t("subtitles.hub.live.colorBgShort")}</span>
                           <ColorInput
                             value={subPrefs.backgroundColor}
                             onChange={(backgroundColor) => patchSubPrefs({ backgroundColor })}
-                            label="背景颜色"
+                            label={t("subtitles.style.backgroundColor")}
                             className="h-6 w-6 p-0.5"
                           />
                         </label>
                       </div>
                     </Row>
-                    <Row label="位移动画" hint="字幕新增文字、切换或滚动时的平滑滑动过渡。">
+                    <Row label={t("subtitles.style.motionEnabled")} hint={t("subtitles.hub.live.motionHint")}>
                       <Switch
                         checked={subPrefs.motionEnabled}
                         onChange={(motionEnabled) => patchSubPrefs({ motionEnabled })}
-                        label="位移动画"
+                        label={t("subtitles.style.motionEnabled")}
                       />
                     </Row>
-                    <Row label="淡入动画" hint="新识别出的文字渐显出现。">
+                    <Row label={t("subtitles.style.fadeEnabled")} hint={t("subtitles.hub.live.fadeHint")}>
                       <Switch
                         checked={subPrefs.fadeEnabled}
                         onChange={(fadeEnabled) => patchSubPrefs({ fadeEnabled })}
-                        label="淡入动画"
+                        label={t("subtitles.style.fadeEnabled")}
                       />
                     </Row>
                   </Group>
@@ -721,7 +728,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                           <div className="min-w-0">
                             <div className="truncate text-[13px] font-medium text-[var(--color-fg)]">{importedFile.name}</div>
                             <div className="mt-0.5 text-[11.5px] tabular-nums text-[var(--color-fg-subtle)]">
-                              {importedFile.format.toUpperCase()} · {importedCues.length} 条字幕
+                              {t("subtitles.hub.edit.cueCountMeta", { format: importedFile.format.toUpperCase(), count: importedCues.length })}
                             </div>
                           </div>
                         </div>
@@ -732,42 +739,42 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                             void pickSubtitleFile();
                           }}
                         >
-                          导入
+                          {t("subtitles.hub.import")}
                         </Button>
                       </>
                     ) : (
                       <>
                         <Download className="h-4 w-4 text-[var(--color-fg-muted)]" strokeWidth={1.8} aria-hidden />
-                        <div className="text-[13px] font-medium text-[var(--color-fg)]">导入已有字幕文件</div>
-                        <div className="text-[11.5px] text-[var(--color-fg-subtle)]">支持 SRT · WebVTT 直接打开精修</div>
+                        <div className="text-[13px] font-medium text-[var(--color-fg)]">{t("subtitles.hub.edit.importExistingTitle")}</div>
+                        <div className="text-[11.5px] text-[var(--color-fg-subtle)]">{t("subtitles.hub.edit.importExistingHint")}</div>
                       </>
                     )}
                   </div>
 
-                  <Group title="配对与批量调整">
-                    <Row label="关联音视频" hint="可选：关联对应音频或视频后，底部波形播放器自动启用，边听边校对更准确。">
+                  <Group title={t("subtitles.hub.edit.batchGroup")}>
+                    <Row label={t("subtitles.hub.edit.linkMedia")} hint={t("subtitles.hub.edit.linkMediaHint")}>
                       {editMedia ? (
                         <div className="flex items-center gap-1.5">
                           <span className="max-w-[116px] truncate text-xs text-[var(--color-fg-muted)]" title={editMedia.name}>
                             {editMedia.name}
                           </span>
                           <Button size="sm" variant="text" onClick={() => setEditMedia(null)}>
-                            移除
+                            {t("subtitles.hub.edit.remove")}
                           </Button>
                         </div>
                       ) : (
                         <Button size="sm" variant="text" onClick={() => void pickEditMedia()}>
-                          选择文件
+                          {t("subtitles.hub.edit.chooseFile")}
                         </Button>
                       )}
                     </Row>
-                    <Row label="整体时间偏移" hint="一次性将全部字幕整体提前或延后，适合修整片头剪辑带来的统一时差。">
+                    <Row label={t("subtitles.hub.edit.globalOffset")} hint={t("subtitles.hub.edit.globalOffsetHint")}>
                       <div className="flex items-center gap-1">
                         <Button
                           size="sm"
                           variant="text"
                           disabled={importedCues.length === 0}
-                          aria-label="提前 100 毫秒"
+                          aria-label={t("subtitles.hub.edit.shiftEarlier100ms")}
                           onClick={() => applyEditOffset(-100)}
                           className="w-7 px-0"
                         >
@@ -780,7 +787,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                           size="sm"
                           variant="text"
                           disabled={importedCues.length === 0}
-                          aria-label="延后 100 毫秒"
+                          aria-label={t("subtitles.hub.edit.shiftLater100ms")}
                           onClick={() => applyEditOffset(100)}
                           className="w-7 px-0"
                         >
@@ -788,17 +795,17 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                         </Button>
                       </div>
                     </Row>
-                    <Row label="智能排版" hint="一键规范中英空格、常见词大小写与行尾多余标点。">
+                    <Row label={t("subtitles.hub.generate.smartFormat")} hint={t("subtitles.hub.edit.smartFormatHint")}>
                       <Button size="sm" variant="text" disabled={importedCues.length === 0} onClick={applyEditSmartFormat}>
-                        应用
+                        {t("subtitles.hub.edit.apply")}
                       </Button>
                     </Row>
-                    <Row label="本地规则清理" hint="按本地规则一键清理语气词、口吃与自定义替换词。">
+                    <Row label={t("subtitles.hub.edit.localRulesClean")} hint={t("subtitles.hub.edit.localRulesCleanHint")}>
                       <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
-                        管理
+                        {t("subtitles.hub.manage")}
                       </Button>
                       <Button size="sm" variant="text" disabled={importedCues.length === 0} onClick={applyEditLocalRules}>
-                        清理
+                        {t("subtitles.hub.edit.clean")}
                       </Button>
                     </Row>
                   </Group>
@@ -840,10 +847,10 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                       isAlignMode && alignEditorCues ? (
                         <Tabs<AlignResultView>
                           variant="view"
-                          ariaLabel="对齐结果视图"
+                          ariaLabel={t("subtitles.hub.generate.alignResultViewAria")}
                           tabs={[
-                            { key: "script", label: "完全按文稿" },
-                            { key: "optimized", label: "识别修正" },
+                            { key: "script", label: t("subtitles.hub.generate.alignViewScript") },
+                            { key: "optimized", label: t("subtitles.hub.generate.alignViewOptimized") },
                           ]}
                           active={alignResultView}
                           onChange={(value) => setRuntime({ alignResultView: value })}
@@ -861,7 +868,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                 ) : (
                   <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 text-center px-8">
                     <Captions className="h-6 w-6 text-[var(--color-fg-faint)]" strokeWidth={1.6} aria-hidden />
-                    <p className="text-[13px] text-[var(--color-fg-subtle)]">选择音视频后即可生成带时间轴的 SRT / VTT 字幕</p>
+                    <p className="text-[13px] text-[var(--color-fg-subtle)]">{t("subtitles.hub.generate.emptyHint")}</p>
                   </div>
                 )}
               </div>
@@ -893,7 +900,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                     undoScopeKey={`edit:${importedFile?.path ?? ""}:${editScopeSeq}`}
                     headerLeft={
                       <span className="truncate text-xs font-medium text-[var(--color-fg-muted)]">
-                        {importedFile?.name ?? "字幕精修"}
+                        {importedFile?.name ?? t("subtitles.hub.edit.fallbackTitle")}
                       </span>
                     }
                     headerRight={
@@ -901,9 +908,9 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                     }
                     emptyMediaNotice={
                       <>
-                        <span>纯字幕编辑模式 · 关联对应音视频后将自动启用底部波形播放器</span>
+                        <span>{t("subtitles.hub.edit.emptyMediaNotice")}</span>
                         <Button size="sm" variant="text" onClick={() => void pickEditMedia()}>
-                          关联音视频
+                          {t("subtitles.hub.edit.linkMedia")}
                         </Button>
                       </>
                     }
@@ -912,12 +919,12 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                   <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-center px-8">
                     <FileText className="h-6 w-6 text-[var(--color-fg-faint)]" strokeWidth={1.6} aria-hidden />
                     <div className="space-y-1">
-                      <p className="text-[13px] font-medium text-[var(--color-fg-muted)]">导入已有 SRT / VTT 字幕直接精修</p>
-                      <p className="text-xs text-[var(--color-fg-subtle)]">支持改字、微调时间轴、拆分合并、整体偏移，可选挂载音视频边听边校</p>
+                      <p className="text-[13px] font-medium text-[var(--color-fg-muted)]">{t("subtitles.hub.edit.emptyTitle")}</p>
+                      <p className="text-xs text-[var(--color-fg-subtle)]">{t("subtitles.hub.edit.emptyDesc")}</p>
                     </div>
                     <Button size="sm" variant="primary" onClick={() => void pickSubtitleFile()}>
                       <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                      <span>导入字幕文件</span>
+                      <span>{t("subtitles.hub.edit.importFileBtn")}</span>
                     </Button>
                   </div>
                 )}
@@ -930,7 +937,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
       <Modal
         open={scriptModalOpen}
         onClose={() => setScriptModalOpen(false)}
-        title="文稿对齐"
+        title={t("subtitles.hub.generate.scriptAlign")}
         padded={false}
         className="h-[68vh] max-h-[580px] max-w-[600px]"
         bodyClassName="flex flex-col overflow-hidden"
@@ -942,7 +949,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
               </span>
             )}
             <Button size="sm" variant="primary" onClick={() => setScriptModalOpen(false)}>
-              完成
+              {t("subtitles.hub.done")}
             </Button>
           </>
         }
@@ -951,11 +958,11 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
           <div className="flex items-center gap-1.5">
             <Button size="sm" onClick={() => void handleImportScript()}>
               <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-              <span>导入</span>
+              <span>{t("subtitles.hub.import")}</span>
             </Button>
             <Button size="sm" onClick={() => void handlePasteScript()}>
               <ClipboardPaste className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-              <span>粘贴</span>
+              <span>{t("subtitles.hub.paste")}</span>
             </Button>
           </div>
           <Button
@@ -968,13 +975,13 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
             }}
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-            <span>清空</span>
+            <span>{t("subtitles.hub.clear")}</span>
           </Button>
         </div>
         <textarea
           value={scriptText}
           onChange={(event) => setScriptText(event.target.value)}
-          placeholder="每行一句粘贴或导入完整口播文稿，对齐时将按音频自动匹配每句起止时间…"
+          placeholder={t("subtitles.hub.script.placeholder")}
           className="select-text min-h-0 flex-1 resize-none border-0 bg-transparent px-5 py-4 text-[13.5px] leading-relaxed text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] focus:outline-none"
         />
       </Modal>

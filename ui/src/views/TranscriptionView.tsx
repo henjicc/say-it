@@ -1,6 +1,7 @@
 import { providerReady } from "@/features/models/providerModels";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { useT, type MessageKey } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { CheckField } from "@/components/ui/Field";
 import { Group, Reveal, Row, ROW_CONTROL_W, SliderRow, SubRows } from "@/components/ui/Group";
@@ -55,17 +56,18 @@ import {
   type TranscriptionResult,
 } from "@/store/useTranscriptionStore";
 
-const LANGUAGE_OPTIONS = [
-  { value: "zh", label: "中文" },
-  { value: "en", label: "英文" },
-  { value: "ja", label: "日语" },
+const LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; labelKey: MessageKey }> = [
+  { value: "zh", labelKey: "transcription.settings.lang.zh" },
+  { value: "en", labelKey: "transcription.settings.lang.en" },
+  { value: "ja", labelKey: "transcription.settings.lang.ja" },
 ];
 
 const TRANSCRIPTION_SCENES = ["transcription"];
 
 /** 转写识别模型。参数存在默认识别供应商的配置里；在「用途」页修改时转写页未打开，直接写回那里。label 是「用途」页里按功能名显示的行名。 */
 /** `forSubtitles` 用于生成字幕与文稿对齐：只列有逐字时间的模型，当前选中的始终保留并提示。 */
-export function TranscriptionModelRow({ label = "识别模型", forSubtitles = false }: { label?: string; forSubtitles?: boolean } = {}) {
+export function TranscriptionModelRow({ label, forSubtitles = false }: { label?: string; forSubtitles?: boolean } = {}) {
+  const t = useT();
   useModelCatalogRevision();
   const params = useTranscriptionStore((s) => s.params);
   const setParams = useTranscriptionStore((s) => s.setParams);
@@ -86,22 +88,22 @@ export function TranscriptionModelRow({ label = "识别模型", forSubtitles = f
     // 在这里选和在「用途」里选是同一项设置，两边都写回默认值。
     setParams({ model: value });
     if (!asrProvider) {
-      setError("没有可用的识别供应商，暂时无法保存。");
+      setError(t("transcription.settings.noAsrProvider"));
       return;
     }
     setError("");
     updateProviderConfig(asrProvider.id, { transcription: { ...stored, model: value } })
-      .catch((reason: unknown) => setError(`保存失败：${String(reason)}`));
+      .catch((reason: unknown) => setError(t("transcription.settings.saveFailed", { error: String(reason) })));
   };
   return (
     <Row
-      label={label}
+      label={label ?? t("transcription.settings.asrModelLabel")}
       controlId="transcription-asr-model"
-      hint="识别结果带时间戳，同时用于文稿对齐。"
+      hint={t("transcription.settings.asrModelHint")}
       message={error
         ? <span role="alert" className="text-[var(--color-err)]">{error}</span>
         : issue ?? (model && !supportsAlignmentTimestamps(model) && (
-            <span role="status">这个模型没有逐字时间，字幕整段一条、不能做文稿对齐，只适合转出文字。</span>
+            <span role="status">{t("transcription.settings.noWordTimestampsWarn")}</span>
           ))}
     >
       <div className={ROW_CONTROL_W}>
@@ -109,7 +111,7 @@ export function TranscriptionModelRow({ label = "识别模型", forSubtitles = f
           id="transcription-asr-model"
           value={model}
           options={options}
-          panelLabel="选择语音识别模型"
+          panelLabel={t("transcription.settings.asrPickerLabel")}
           onChange={change}
         />
       </div>
@@ -164,6 +166,7 @@ export function useTranscriptionSettings() {
  * 在一处识别过，另一处直接看到结果。
  */
 export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" }) {
+  const t = useT();
   useModelCatalogRevision();
   const {
     params,
@@ -213,7 +216,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
   const exportFile = async (format: ExportFormat) => {
     const cues = editorCues ?? [];
     if (output === "subtitles" && cues.length === 0) {
-      notify("当前没有可导出的字幕");
+      notify(t("transcription.export.noCuesNotify"));
       return;
     }
     try {
@@ -221,60 +224,64 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
         plainOverride: output === "text" && format === "txt" ? textResult : undefined,
       });
       if (!path) return;
-      notify(`已导出：${path}`);
+      notify(t("transcription.export.saved", { path }));
     } catch (error) {
-      notifyError(`导出失败：${String(error)}`);
+      notifyError(t("transcription.export.failed", { error: String(error) }));
     }
   };
 
   const statusTone: FileCardStatusTone =
     stage === "completed" ? "ok" : stage === "error" ? "err" : running ? "running" : "idle";
   const cardStatusText =
-    statusText || (fileIssue ? "请重新选择文件。" : selectedFile ? "已就绪，可以开始识别。" : "等待选择文件。");
+    statusText || (fileIssue
+      ? t("transcription.fileStatus.reselect")
+      : selectedFile
+        ? t("transcription.fileStatus.ready")
+        : t("transcription.fileStatus.waiting"));
 
   return (
     <>
       {output === "subtitles" && (
         <Group>
           <TranscriptionModelRow forSubtitles />
-          <SubtitleOptimizeModelRow label="AI 优化模型" />
-          <Row label="智能排版" hint="保持英文词组完整不拆分，自动补全中英文空格、规范常见词大小写，并清理字幕行尾弱标点。">
+          <SubtitleOptimizeModelRow label={t("transcription.subtitles.aiOptimizeModelLabel")} />
+          <Row label={t("transcription.subtitles.smartFormatLabel")} hint={t("transcription.subtitles.smartFormatHint")}>
             <Switch
               checked={subtitleFormat.smartFormat}
               onChange={(smartFormat) => updateSubtitleFormat({ smartFormat })}
-              label="智能排版"
+              label={t("transcription.subtitles.smartFormatLabel")}
             />
           </Row>
           <Reveal open={subtitleFormat.smartFormat}>
             <SubRows>
               <SliderRow
-                label="单行字数"
-                hint="单条字幕的目标字数上限（英文按半宽折算），调整后立即重排当前字幕。"
+                label={t("transcription.subtitles.maxWidthLabel")}
+                hint={t("transcription.subtitles.maxWidthHint")}
                 min={12}
                 max={32}
                 step={1}
                 defaultValue={DEFAULT_SUBTITLE_MAX_WIDTH}
                 value={subtitleFormat.maxWidth}
-                format={(value) => `${value} 字`}
+                format={(value) => t("transcription.subtitles.maxWidthUnit", { value })}
                 onChange={(maxWidth) => updateSubtitleFormat({ maxWidth })}
               />
-              <Row label="去除行尾标点" hint="自动去掉每条字幕末尾的逗号、句号和顿号，保留问号与感叹号。">
+              <Row label={t("transcription.subtitles.stripPunctLabel")} hint={t("transcription.subtitles.stripPunctHint")}>
                 <Switch
                   checked={subtitleFormat.stripTrailingPunctuation}
                   onChange={(stripTrailingPunctuation) => updateSubtitleFormat({ stripTrailingPunctuation })}
-                  label="去除行尾标点"
+                  label={t("transcription.subtitles.stripPunctLabel")}
                 />
               </Row>
             </SubRows>
           </Reveal>
-          <Row label="本地规则" hint="与语音输入共用同一套本地规则，转写完成后自动清理语气词、口吃与自定义替换词，零费用且保留时间戳。">
+          <Row label={t("transcription.subtitles.localRulesLabel")} hint={t("transcription.subtitles.localRulesHint")}>
             <Button size="sm" variant="text" onClick={() => setRulesModalOpen(true)}>
-              管理
+              {t("transcription.action.manage")}
             </Button>
             <Switch
               checked={subtitleFormat.localRulesEnabled}
               onChange={(localRulesEnabled) => updateSubtitleFormat({ localRulesEnabled })}
-              label="本地规则"
+              label={t("transcription.subtitles.localRulesLabel")}
             />
           </Row>
         </Group>
@@ -294,35 +301,35 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
         actions={
           <>
             <Button size="sm" onClick={pickFile} disabled={pickState === "loading" || running}>
-              重新选择
+              {t("transcription.action.reselect")}
             </Button>
             {!hasApiKey && (
               <Button size="sm" onClick={openProviderSettings}>
-                去设置 API Key
+                {t("transcription.action.configureApiKey")}
               </Button>
             )}
             {running ? (
               <Button size="sm" variant="danger" onClick={cancelTranscription}>
-                取消
+                {t("transcription.action.cancel")}
               </Button>
             ) : (
               <Button size="sm" variant="primary" onClick={startTranscription} disabled={!selectedFile || Boolean(fileIssue)}>
-                开始识别
+                {t("transcription.action.startTranscribe")}
               </Button>
             )}
           </>
         }
       />
 
-      {running && <TimelineWeaveLoader label={statusText || "正在处理…"} className="py-10" />}
+      {running && <TimelineWeaveLoader label={statusText || t("transcription.status.processing")} className="py-10" />}
 
       {result && output === "text" && (
         <section className="flex flex-col gap-2">
-          <SectionHeader title="识别结果" />
+          <SectionHeader title={t("transcription.result.title")} />
           <Group>
             <textarea
               readOnly
-              aria-label="识别文本"
+              aria-label={t("transcription.result.textAria")}
               value={textResult}
               className="block min-h-72 w-full resize-y bg-transparent py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none"
             />
@@ -330,7 +337,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
               <span className="min-w-0 truncate text-xs text-[var(--color-fg-subtle)]" role="status">{saveMessage}</span>
               <span className="flex items-center gap-2">
                 <Button size="sm" onClick={() => copyText(textResult)}>
-                  复制文本
+                  {t("transcription.action.copyText")}
                 </Button>
                 <ExportMenuButton
                   formats={supportsAlignmentTimestamps(params.model) ? ["txt", "srt", "vtt", "lrc"] : ["txt"]}
@@ -343,7 +350,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
       )}
       {result && output === "subtitles" && (
         <section className="flex flex-col gap-2">
-          <SectionHeader title="字幕" />
+          <SectionHeader title={t("transcription.subtitles.sectionTitle")} />
           <SubtitleEditor
             mediaPath={selectedFile?.path ?? null}
             cues={editorCues ?? []}
@@ -359,7 +366,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
             footer={
               <>
                 <Button size="sm" onClick={() => copyText(editablePlainText(editorCues ?? []))}>
-                  复制文本
+                  {t("transcription.action.copyText")}
                 </Button>
                 <ExportMenuButton
                   disabled={!editorCues || editorCues.length === 0}
@@ -379,6 +386,7 @@ export function FileRecognitionPanel({ output }: { output: "text" | "subtitles" 
 
 /** 转写页内容区；当前显示哪一部分由转写 store 的 tab 决定。 */
 export function TranscriptionView() {
+  const t = useT();
   const { tab, params, saveMessage, setParams } = useTranscriptionStore(
     useShallow((s) => ({
       tab: s.tab,
@@ -407,25 +415,25 @@ export function TranscriptionView() {
         <>
           <Group>
             <TranscriptionModelRow />
-            <Row label="语种提示" hint="指定录音中的主要语言可提升识别准确度；多语混说或不确定时保持「自动」即可。">
+            <Row label={t("transcription.settings.languageHintsLabel")} hint={t("transcription.settings.languageHintsHint")}>
               <div className="flex flex-wrap justify-end gap-x-4 gap-y-2">
                 <CheckField checked={languageHints.length === 0} onChange={() => setParams({ languageHints: [] })}>
-                  自动
+                  {t("transcription.settings.auto")}
                 </CheckField>
                 {LANGUAGE_OPTIONS.map((lang) => (
                   <CheckField key={lang.value} checked={languageHints.includes(lang.value)} onChange={() => toggleLanguageHint(lang.value)}>
-                    {lang.label}
+                    {t(lang.labelKey)}
                   </CheckField>
                 ))}
               </div>
             </Row>
           </Group>
 
-          <Group title="说话人">
-            <Row label="说话人分离" hint="自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。">
-              <Switch checked={params.diarizationEnabled} onChange={(checked) => setParams({ diarizationEnabled: checked })} label="说话人分离" />
+          <Group title={t("transcription.settings.speakersGroup")}>
+            <Row label={t("transcription.settings.diarizationLabel")} hint={t("transcription.settings.diarizationHint")}>
+              <Switch checked={params.diarizationEnabled} onChange={(checked) => setParams({ diarizationEnabled: checked })} label={t("transcription.settings.diarizationLabel")} />
             </Row>
-            <Row label="说话人数" controlId="transcription-speaker-count" hint="留空自动判断；开启说话人分离后可填 2 到 100。" disabled={!params.diarizationEnabled}>
+            <Row label={t("transcription.settings.speakerCountLabel")} controlId="transcription-speaker-count" hint={t("transcription.settings.speakerCountHint")} disabled={!params.diarizationEnabled}>
               <Input
                 id="transcription-speaker-count"
                 className="w-32"
@@ -435,7 +443,7 @@ export function TranscriptionView() {
                 disabled={!params.diarizationEnabled}
                 value={params.speakerCount ?? ""}
                 onChange={(event) => setParams({ speakerCount: parseSpeakerCount(event.target.value) })}
-                placeholder="自动"
+                placeholder={t("transcription.settings.auto")}
               />
             </Row>
           </Group>
@@ -457,6 +465,7 @@ function SummarySection({
   result: TranscriptionResult;
   summary: TranscriptSummary | null;
 }) {
+  const t = useT();
   const [error, setError] = useState("");
   // 纪要属于生成它的识别任务，换了识别结果就不再显示。
   const mine = summary?.jobId === jobId ? summary : null;
@@ -469,20 +478,20 @@ function SummarySection({
   return (
     <section className="flex flex-col gap-2">
       <SectionHeader
-        title="纪要"
-        right={<Button size="sm" variant="text" disabled={running} onClick={generate}>{running ? "正在生成…" : mine?.text ? "重新生成" : "生成纪要"}</Button>}
+        title={t("transcription.summary.sectionTitle")}
+        right={<Button size="sm" variant="text" disabled={running} onClick={generate}>{running ? t("transcription.summary.generating") : mine?.text ? t("transcription.summary.regenerate") : t("transcription.summary.generate")}</Button>}
       />
       {shownError && <p role="alert" className="px-0.5 text-xs text-[var(--color-err)]">{shownError}</p>}
       {mine?.text && (
         <Group>
           <textarea
             readOnly
-            aria-label="会议纪要"
+            aria-label={t("transcription.summary.textareaAria")}
             value={mine.text}
             className="block min-h-48 w-full resize-y bg-transparent py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none"
           />
           <div className="flex min-h-[var(--row-h)] items-center justify-end">
-            <Button size="sm" onClick={() => copyText(mine.text)}>复制纪要</Button>
+            <Button size="sm" onClick={() => copyText(mine.text)}>{t("transcription.summary.copy")}</Button>
           </div>
         </Group>
       )}

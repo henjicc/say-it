@@ -1,5 +1,17 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Button } from "@/components/ui/Button";
+import { useT } from "@/i18n";
+
+function PageErrorFallback({ message }: { message: string }) {
+  const t = useT();
+  return (
+    <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+      <p className="text-sm text-[var(--color-fg)]">{t("common.errorBoundary.message")}</p>
+      <p className="max-w-xl break-all font-mono text-xs text-[var(--color-fg-subtle)]">{message}</p>
+      <Button size="sm" onClick={() => window.location.reload()}>{t("common.action.reload")}</Button>
+    </div>
+  );
+}
 
 /**
  * 页面渲染出错时只换掉内容区，标题栏和导航照常可用，并把错误显示出来。
@@ -19,12 +31,6 @@ export class PageErrorBoundary extends Component<{ children: ReactNode }, { erro
   render() {
     const { error } = this.state;
     if (!error) return this.props.children;
-    return (
-      <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-        <p className="text-sm text-[var(--color-fg)]">这个页面出错了，切到别的页面再回来或重新加载即可恢复。</p>
-        <p className="max-w-xl break-all font-mono text-xs text-[var(--color-fg-subtle)]">{error.message}</p>
-        <Button size="sm" onClick={() => window.location.reload()}>重新加载</Button>
-      </div>
-    );
+    return <PageErrorFallback message={error.message} />;
   }
 }

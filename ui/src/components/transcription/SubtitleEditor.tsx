@@ -2,6 +2,7 @@ import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Combine, Plus, Split, Trash2 } from "lucide-react";
+import { useT } from "@/i18n";
 import { AudioTransportBar } from "@/components/ui/AudioTransportBar";
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/cn";
@@ -86,6 +87,7 @@ export function SubtitleEditor({
   /** 视图处于后台隐藏态时为 false，释放全局快捷键拦截并暂停播放。 */
   active?: boolean;
 }) {
+  const t = useT();
   const compact = variant === "compact";
   const editorRootRef = useRef<HTMLDivElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -900,10 +902,10 @@ export function SubtitleEditor({
         <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2.5 border-b border-[var(--color-line)] px-5 py-2">
           <div className="flex items-center gap-2.5">
             {headerLeft ?? (
-              <span className="text-xs font-medium text-[var(--color-fg-muted)]">字幕工作台</span>
+              <span className="text-xs font-medium text-[var(--color-fg-muted)]">{t("transcription.editor.workbenchTitle")}</span>
             )}
             <span className="rounded-[var(--radius-xs)] bg-[var(--color-track)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--color-fg-subtle)]">
-              {cues.length} 条
+              {t("transcription.editor.cueCountShort", { count: cues.length })}
             </span>
           </div>
           {headerRight && <div className="flex items-center gap-1.5">{headerRight}</div>}
@@ -911,28 +913,37 @@ export function SubtitleEditor({
       ) : (
         <div className="flex flex-wrap items-center gap-3 border-b border-[var(--color-line)] px-4 py-3">
           {headerLeft}
-          <Tooltip content="按空格键也可以播放或暂停。"><Button size="sm" variant="primary" onClick={togglePlay} disabled={!mediaSrc || playbackError} className="w-16">
-            {playing ? "暂停" : "播放"}
+          <Tooltip content={t("transcription.editor.playSpaceHint")}><Button size="sm" variant="primary" onClick={togglePlay} disabled={!mediaSrc || playbackError} className="w-16">
+            {playing ? t("transcription.editor.pause") : t("transcription.editor.play")}
           </Button></Tooltip>
-          <Button size="sm" variant="text" onClick={() => seek(currentMs - 5000)} disabled={!mediaSrc || playbackError} title="后退 5 秒">
+          <Button size="sm" variant="text" onClick={() => seek(currentMs - 5000)} disabled={!mediaSrc || playbackError} title={t("transcription.editor.seekBack5s")}>
             −5s
           </Button>
-          <Button size="sm" variant="text" onClick={() => seek(currentMs + 5000)} disabled={!mediaSrc || playbackError} title="前进 5 秒">
+          <Button size="sm" variant="text" onClick={() => seek(currentMs + 5000)} disabled={!mediaSrc || playbackError} title={t("transcription.editor.seekForward5s")}>
             +5s
           </Button>
-          <Button size="sm" variant="text" onClick={cycleRate} disabled={!mediaSrc || playbackError} title="播放速度" className="w-12 font-mono tabular-nums">
+          <Button size="sm" variant="text" onClick={cycleRate} disabled={!mediaSrc || playbackError} title={t("transcription.editor.playbackSpeed")} className="w-12 font-mono tabular-nums">
             {rate}×
           </Button>
           <span className="inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] text-[var(--color-fg-subtle)]">
-            <HelpLabel content={`按住 ${shortcutModifierLabels.ctrl} 并滚动鼠标滚轮可缩放时间轴；按住鼠标中键可拖动。${isMacOS ? "⌘Z 撤销，⌘⇧Z 重做。" : "Ctrl+Z 撤销，Ctrl+Y 重做。"}`}>时间轴 {formatZoom(timelineZoom)}</HelpLabel>
+            <HelpLabel
+              content={t("transcription.editor.timelineZoomHelp", {
+                modifier: shortcutModifierLabels.ctrl,
+                undoRedo: isMacOS ? t("transcription.editor.undoRedoMac") : t("transcription.editor.undoRedoWin"),
+              })}
+            >
+              {t("transcription.editor.timelineZoomLabel", { zoom: formatZoom(timelineZoom) })}
+            </HelpLabel>
           </span>
           <span className="inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] text-[var(--color-fg-subtle)]">
-            <HelpLabel content={`按住 ${shortcutModifierLabels.alt} 并滚动鼠标滚轮可缩放波形。`}>波形 {formatZoom(waveformZoom)}</HelpLabel>
+            <HelpLabel content={t("transcription.editor.waveformZoomHelp", { modifier: shortcutModifierLabels.alt })}>
+              {t("transcription.editor.waveformZoomLabel", { zoom: formatZoom(waveformZoom) })}
+            </HelpLabel>
           </span>
-          <Tooltip content="把短暂的字幕空白接起来：前一句延长到后一句开始，避免字幕忽隐忽现。"><span
+          <Tooltip content={t("transcription.editor.mergeGapsHint")}><span
             className="inline-flex items-center gap-1.5 rounded-[var(--radius-pill)] border border-[var(--color-line)] px-2 py-1"
           >
-            <span className="text-[11px] text-[var(--color-fg-subtle)]">间隙 ≤</span>
+            <span className="text-[11px] text-[var(--color-fg-subtle)]">{t("transcription.editor.gapThresholdLabel")}</span>
             <input
               type="number"
               min={0}
@@ -944,7 +955,7 @@ export function SubtitleEditor({
             <span className="text-[11px] text-[var(--color-fg-subtle)]">ms</span>
           </span></Tooltip>
           <Button size="sm" onClick={mergeGaps} disabled={cues.length < 2}>
-            合并字幕间隙
+            {t("transcription.editor.mergeGapsAction")}
           </Button>
           <span className="font-mono text-xs tabular-nums text-[var(--color-fg-subtle)]">
             {formatClock(currentMs)} / {formatClock(totalMs)}
@@ -963,7 +974,7 @@ export function SubtitleEditor({
 
       {playbackError && (
         <p className="border-b border-[var(--color-line)] bg-[color-mix(in_srgb,var(--color-warn)_8%,transparent)] px-4 py-2 text-xs text-[var(--color-warn)]">
-          此文件格式无法在应用内预览播放（如 mkv/wmv/amr 等容器），字幕编辑不受影响。
+          {t("transcription.editor.playbackUnsupported")}
         </p>
       )}
 
@@ -1019,7 +1030,7 @@ export function SubtitleEditor({
               />
             ) : (
               <div className="flex h-full items-center justify-center text-[11px] text-[var(--color-fg-subtle)]">
-                {waveformLoading ? "生成波形…" : ""}
+                {waveformLoading ? t("transcription.editor.generatingWaveform") : ""}
               </div>
             )}
           </div>
@@ -1060,7 +1071,7 @@ export function SubtitleEditor({
                 onPointerDown={(event) => onCuePointerDown(event, cue, "move")}
               >
                 <span className="pointer-events-none truncate text-[11px] leading-none text-[var(--color-fg-muted)]">
-                  {cue.text || "（空）"}
+                  {cue.text || t("transcription.editor.emptyCueShort")}
                 </span>
                 <span
                   className="absolute inset-y-0 left-0 w-2 cursor-ew-resize bg-transparent hover:bg-[var(--accent-ring)]"
@@ -1087,7 +1098,7 @@ export function SubtitleEditor({
       </div>
 
       <ScrollFade viewportRef={listRef} className={frameless ? "flex-1" : "max-h-[30rem]"}>
-        {cues.length === 0 && <p className="px-4 py-6 text-sm text-[var(--color-fg-subtle)]">没有字幕条目。</p>}
+        {cues.length === 0 && <p className="px-4 py-6 text-sm text-[var(--color-fg-subtle)]">{t("transcription.editor.noCues")}</p>}
         {cues.map((cue, index) => {
           const cueIndex = index;
           const isHighlighted = cue.id === highlightedCueId;
@@ -1107,7 +1118,7 @@ export function SubtitleEditor({
               >
                 <button
                   type="button"
-                  title={`${formatClock(cue.beginMs)} – ${formatClock(cue.endMs)}（点击跳转）`}
+                  title={t("transcription.editor.jumpRangeTitle", { start: formatClock(cue.beginMs), end: formatClock(cue.endMs) })}
                   onClick={(event) => {
                     event.stopPropagation();
                     selectCue(cue);
@@ -1154,7 +1165,7 @@ export function SubtitleEditor({
                 <span className="mt-[2px] flex flex-none items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                   <button
                     type="button"
-                    title="在光标处拆分（未选光标时按播放头或语意断点拆分）"
+                    title={t("transcription.editor.splitCueTitle")}
                     className={rowIconButton}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={(event) => { event.stopPropagation(); splitCue(cue); }}
@@ -1163,7 +1174,7 @@ export function SubtitleEditor({
                   </button>
                   <button
                     type="button"
-                    title="与下一条合并"
+                    title={t("transcription.editor.mergeNextTitle")}
                     className={rowIconButton}
                     disabled={index === cues.length - 1}
                     onClick={(event) => { event.stopPropagation(); mergeWithNext(cue); }}
@@ -1172,7 +1183,7 @@ export function SubtitleEditor({
                   </button>
                   <button
                     type="button"
-                    title="删除"
+                    title={t("transcription.editor.deleteShort")}
                     className={cn(rowIconButton, "hover:text-[var(--color-err)]")}
                     onClick={(event) => { event.stopPropagation(); deleteCue(cue.id); }}
                   >
@@ -1203,7 +1214,7 @@ export function SubtitleEditor({
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
                 <button
                   type="button"
-                  title="跳转到该条开始位置"
+                  title={t("transcription.editor.jumpStartTitle")}
                   onClick={(event) => {
                     event.stopPropagation();
                     selectCue(cue);
@@ -1232,7 +1243,7 @@ export function SubtitleEditor({
                   </span>
                 )}
                 <TimeControl
-                  label="开始"
+                  label={t("transcription.editor.timeStart")}
                   valueMs={cue.beginMs}
                   onCommit={(ms) => {
                     pushHistory();
@@ -1245,7 +1256,7 @@ export function SubtitleEditor({
                 />
                 <span className="text-xs text-[var(--color-fg-faint)]">→</span>
                 <TimeControl
-                  label="结束"
+                  label={t("transcription.editor.timeEnd")}
                   valueMs={cue.endMs}
                   onCommit={(ms) => {
                     pushHistory();
@@ -1260,7 +1271,7 @@ export function SubtitleEditor({
                 <span className="flex items-center gap-0.5">
                   <button
                     type="button"
-                    title="在光标处拆分（未选光标时按播放头或语意断点拆分）"
+                    title={t("transcription.editor.splitCueTitle")}
                     className={rowIconButton}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={(event) => {
@@ -1272,7 +1283,7 @@ export function SubtitleEditor({
                   </button>
                   <button
                     type="button"
-                    title="与下一条合并"
+                    title={t("transcription.editor.mergeNextTitle")}
                     className={rowIconButton}
                     disabled={index === cues.length - 1}
                     onClick={(event) => {
@@ -1282,7 +1293,7 @@ export function SubtitleEditor({
                   >
                     <Combine className="h-3.5 w-3.5" strokeWidth={1.4} aria-hidden />
                   </button>
-                  <button type="button" title="在下方插入一条" className={rowIconButton} onClick={(event) => {
+                  <button type="button" title={t("transcription.editor.insertBelowTitle")} className={rowIconButton} onClick={(event) => {
                     event.stopPropagation();
                     insertAfter(cue);
                   }}>
@@ -1290,7 +1301,7 @@ export function SubtitleEditor({
                   </button>
                   <button
                     type="button"
-                    title="删除该条"
+                    title={t("transcription.editor.deleteCueTitle")}
                     className={cn(rowIconButton, "hover:text-[var(--color-err)]")}
                     onClick={(event) => {
                       event.stopPropagation();
@@ -1348,7 +1359,7 @@ export function SubtitleEditor({
 
       {(!compact || footer) && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line)] px-4 py-2.5">
-          <span className="text-xs text-[var(--color-fg-subtle)]">共 {cues.length} 条字幕</span>
+          <span className="text-xs text-[var(--color-fg-subtle)]">{t("transcription.editor.totalCues", { count: cues.length })}</span>
           {footer && <span className="flex flex-wrap items-center gap-2">{footer}</span>}
         </div>
       )}

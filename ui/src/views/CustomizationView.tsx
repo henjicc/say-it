@@ -1,5 +1,7 @@
 import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
 import { useEffect, useMemo, useState } from "react";
+import { useI18n, useT } from "@/i18n";
+import { localizeProviderName } from "@/i18n/catalog";
 import { notify } from "@/store/useToastStore";
 import { Download, Plus, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
@@ -30,6 +32,7 @@ import {
 const TABLE_GRID = "grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] items-center gap-3";
 
 function useHotwordsController() {
+  const t = useT();
   const prefs = useCustomizationStore((state) => state.prefs);
   const patch = useCustomizationStore((state) => state.patch);
   const syncState = useCustomizationStore((state) => state.syncState);
@@ -59,18 +62,18 @@ function useHotwordsController() {
   // 覆盖掉；而后端校验（单条 64 字符、模板 4000 字符）拒绝时，浮动的 promise 把错误
   // 吞掉，store 不更新，受控输入框无声回滚，用户完全不知道发生了什么。
   const save = (
-    label: string,
+    errorKey: "dictation.customization.saveHotwordFailed" | "dictation.customization.deleteHotwordFailed",
     updater: (current: CustomizationPrefs) => Partial<CustomizationPrefs>,
   ) => {
-    void patch(updater).catch((error) => notify(`${label}失败：${String(error)}`, "err"));
+    void patch(updater).catch((error) => notify(t(errorKey, { error: String(error) }), "err"));
   };
   const updateHotword = (index: number, partial: Partial<Hotword>) => {
-    save("保存热词", (current) => ({
+    save("dictation.customization.saveHotwordFailed", (current) => ({
       hotwords: current.hotwords.map((item, i) => (i === index ? { ...item, ...partial } : item)),
     }));
   };
   const removeHotword = (index: number) => {
-    save("删除热词", (current) => ({
+    save("dictation.customization.deleteHotwordFailed", (current) => ({
       hotwords: current.hotwords.filter((_, i) => i !== index),
     }));
   };
@@ -78,22 +81,26 @@ function useHotwordsController() {
     const text = newWord.trim();
     if (!text || prefs.hotwords.length >= MAX_HOTWORDS) return;
     if (prefs.hotwords.some((item) => item.text.trim().toLocaleLowerCase() === text.toLocaleLowerCase())) {
-      notify("该词已经在热词表中");
+      notify(t("dictation.customization.duplicateHotword"));
       return;
     }
     // 保存成功后才清空输入框，后端拒绝时（例如超长）原文还在，改一改就能再试。
     void patch((current) => ({ hotwords: [{ text, weight: DEFAULT_HOTWORD_WEIGHT }, ...current.hotwords] }))
       .then(() => setNewWord(""))
-      .catch((error) => notify(`新增热词失败：${String(error)}`, "err"));
+      .catch((error) => notify(t("dictation.customization.addHotwordFailed", { error: String(error) }), "err"));
   };
 
-  const run = async (label: string, action: () => Promise<void>) => {
+  const run = async (
+    doneMessage: string,
+    formatError: (error: string) => string,
+    action: () => Promise<void>,
+  ) => {
     setBusy(true);
     try {
       await action();
-      notify(`${label}完成`);
+      notify(doneMessage);
     } catch (error) {
-      notify(`${label}失败：${String(error)}`, "err");
+      notify(formatError(String(error)), "err");
     } finally {
       setBusy(false);
     }
@@ -124,15 +131,16 @@ function useHotwordsController() {
 type HotwordsController = ReturnType<typeof useHotwordsController>;
 
 function HotwordsAddBar({ ctrl, className }: { ctrl: HotwordsController; className?: string }) {
+  const t = useT();
   const full = ctrl.prefs.hotwords.length >= MAX_HOTWORDS;
   return (
     <div className={cn("flex items-center gap-2", className)}>
       <Input
         size="sm"
         value={ctrl.newWord}
-        placeholder="输入新热词，回车添加（人名、品牌名、专业术语）"
+        placeholder={t("dictation.customization.newWordPlaceholder")}
         spellCheck={false}
-        aria-label="新热词"
+        aria-label={t("dictation.customization.newWordAria")}
         maxLength={64}
         disabled={full}
         onChange={(event) => ctrl.setNewWord(event.target.value)}
@@ -151,7 +159,7 @@ function HotwordsAddBar({ ctrl, className }: { ctrl: HotwordsController; classNa
         onClick={ctrl.addHotword}
       >
         <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-        <span>添加</span>
+        <span>{t("dictation.common.add")}</span>
       </Button>
     </div>
   );
@@ -166,12 +174,13 @@ function HotwordsTable({
   rowPaddingClass: string;
   scrollClassName?: string;
 }) {
+  const t = useT();
   const { hotwords } = ctrl.prefs;
 
   if (hotwords.length === 0) {
     return (
       <div className={cn("flex flex-1 items-center justify-center py-10 text-xs text-[var(--color-fg-subtle)]", rowPaddingClass)}>
-        还没有热词，在上方输入常用人名、品牌名或术语即可添加。
+        {t("dictation.customization.emptyHotwords")}
       </div>
     );
   }
@@ -179,10 +188,10 @@ function HotwordsTable({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className={cn(TABLE_GRID, "h-8 shrink-0 border-b border-[var(--color-line)] text-[11.5px] font-medium text-[var(--color-fg-subtle)]", rowPaddingClass)}>
-        <span>词语</span>
+        <span>{t("dictation.customization.colWord")}</span>
         <div className="flex justify-end pr-1">
-          <HelpLabel content="数值越高，发音相近时越优先识别成这个词。部分识别服务不支持此设置。">
-            权重
+          <HelpLabel content={t("dictation.customization.weightHelp")}>
+            {t("dictation.customization.colWeight")}
           </HelpLabel>
         </div>
         <span aria-hidden />
@@ -201,9 +210,9 @@ function HotwordsTable({
             <input
               type="text"
               value={hotword.text}
-              placeholder="热词"
+              placeholder={t("dictation.customization.hotwordPlaceholder")}
               spellCheck={false}
-              aria-label={`第 ${index + 1} 个热词`}
+              aria-label={t("dictation.customization.hotwordAria", { index: index + 1 })}
               onChange={(event) => ctrl.updateHotword(index, { text: event.target.value })}
               className="h-7 w-full min-w-0 border-b border-transparent bg-transparent px-0 text-[13px] text-[var(--color-fg)] outline-none transition-colors focus:border-[var(--accent-ring)]"
             />
@@ -212,7 +221,7 @@ function HotwordsTable({
                 value={hotword.weight}
                 min={MIN_HOTWORD_WEIGHT}
                 max={MAX_HOTWORD_WEIGHT}
-                aria-label={`第 ${index + 1} 个热词的权重`}
+                aria-label={t("dictation.customization.hotwordWeightAria", { index: index + 1 })}
                 onValueChange={(weight) => ctrl.updateHotword(index, { weight })}
                 className="w-[4.5rem]"
                 inputClassName="ui-inline-field text-right"
@@ -225,7 +234,7 @@ function HotwordsTable({
                 size="sm"
                 variant="dangerText"
                 className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
-                label={`删除热词 ${hotword.text || index + 1}`}
+                label={t("dictation.customization.deleteHotwordAria", { word: hotword.text || index + 1 })}
                 onClick={() => ctrl.removeHotword(index)}
               >
                 <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -239,46 +248,52 @@ function HotwordsTable({
 }
 
 function ClearCloudConfirmModal({ ctrl }: { ctrl: HotwordsController }) {
+  const t = useT();
   return (
     <Modal
       open={ctrl.clearConfirmOpen}
       onClose={() => !ctrl.busy && ctrl.setClearConfirmOpen(false)}
-      title="清除云端词表"
+      title={t("dictation.customization.clearCloudTitle")}
       showCloseButton={false}
       className="max-w-[430px]"
       footer={
         <>
           <Button size="sm" autoFocus disabled={ctrl.busy} onClick={() => ctrl.setClearConfirmOpen(false)}>
-            取消
+            {t("dictation.common.cancel")}
           </Button>
           <Button
             size="sm"
             variant="danger"
             disabled={ctrl.busy}
             onClick={async () => {
-              await ctrl.run("清除云端词表", ctrl.clearProviders);
+              await ctrl.run(
+                t("dictation.customization.clearCloudDone"),
+                (error) => t("dictation.customization.clearCloudFailed", { error }),
+                ctrl.clearProviders,
+              );
               ctrl.setClearConfirmOpen(false);
             }}
           >
-            {ctrl.busy ? "正在清除..." : "清除词表"}
+            {ctrl.busy ? t("dictation.customization.clearing") : t("dictation.customization.clearCloudAction")}
           </Button>
         </>
       }
     >
       <p className="text-sm leading-relaxed text-[var(--color-fg-subtle)]">
-        将删除所有已启用供应商在云端保存的热词词表。上面的热词列表会保留，下次修改时会重新上传。
+        {t("dictation.customization.clearCloudConfirm")}
       </p>
     </Modal>
   );
 }
 
 export function HotwordsTab() {
+  const { t, locale } = useI18n();
   const ctrl = useHotwordsController();
 
   return (
     <>
       <InspectorHeader
-        title="热词"
+        title={t("dictation.customization.hotwordsTitle")}
         right={
           <>
             <SyncStatus state={ctrl.syncState} message={ctrl.syncMessage} />
@@ -298,20 +313,23 @@ export function HotwordsTab() {
         </div>
 
         {ctrl.targets.length > 0 && (
-          <Group title="供应商同步" description="需要云端热词表的服务会自动同步，你无需手动上传。">
+          <Group
+            title={t("dictation.customization.providerSyncTitle")}
+            description={t("dictation.customization.providerSyncDesc")}
+          >
             <Row
-              label="云端词表"
-              hint="获取会用云端词表替换当前热词列表，上下文模板不受影响。"
+              label={t("dictation.customization.cloudVocab")}
+              hint={t("dictation.customization.cloudVocabHint")}
             >
               <Select
                 className="w-36"
                 value={ctrl.pullProviderId}
-                aria-label="云端词表所属的供应商"
+                aria-label={t("dictation.customization.cloudProviderAria")}
                 onChange={(event) => ctrl.setPullProviderId(event.target.value)}
               >
                 {ctrl.targets.map((profile) => (
                   <option key={profile.id} value={profile.id}>
-                    {profile.displayName}
+                    {localizeProviderName(profile.id, profile.displayName, locale)}
                   </option>
                 ))}
               </Select>
@@ -319,10 +337,16 @@ export function HotwordsTab() {
                 size="sm"
                 variant="text"
                 disabled={ctrl.busy || !ctrl.pullProviderId}
-                onClick={() => void ctrl.run("获取热词", () => ctrl.pullFromProvider(ctrl.pullProviderId))}
+                onClick={() =>
+                  void ctrl.run(
+                    t("dictation.customization.pullDone"),
+                    (error) => t("dictation.customization.pullFailed", { error }),
+                    () => ctrl.pullFromProvider(ctrl.pullProviderId),
+                  )
+                }
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                <span>获取</span>
+                <span>{t("dictation.customization.fetch")}</span>
               </Button>
               <Button
                 size="sm"
@@ -330,7 +354,7 @@ export function HotwordsTab() {
                 disabled={ctrl.busy}
                 onClick={() => ctrl.setClearConfirmOpen(true)}
               >
-                清除
+                {t("dictation.customization.clear")}
               </Button>
             </Row>
             {ctrl.syncResults.length > 0 && (
@@ -340,7 +364,10 @@ export function HotwordsTab() {
                     key={result.providerId}
                     className={result.ok ? "text-[var(--color-fg-subtle)]" : "text-[var(--color-err)]"}
                   >
-                    {result.displayName}：{result.message}
+                    {t("dictation.customization.syncResultLine", {
+                      provider: localizeProviderName(result.providerId, result.displayName, locale),
+                      message: result.message,
+                    })}
                   </li>
                 ))}
               </ul>
@@ -362,6 +389,7 @@ export function HotwordsModal({
   open: boolean;
   onClose: () => void;
 }) {
+  const { t, locale } = useI18n();
   const ctrl = useHotwordsController();
   const singleTarget = ctrl.targets.length === 1 ? ctrl.targets[0] : null;
 
@@ -373,7 +401,7 @@ export function HotwordsModal({
         padded={false}
         title={
           <span className="inline-flex items-center gap-2.5">
-            <span>热词词库</span>
+            <span>{t("dictation.customization.hotwordsModalTitle")}</span>
             <span className="text-xs font-normal tabular-nums text-[var(--color-fg-subtle)]">
               {ctrl.prefs.hotwords.length} / {MAX_HOTWORDS}
             </span>
@@ -387,47 +415,55 @@ export function HotwordsModal({
             {ctrl.targets.length > 0 && (
               <div className="mr-auto flex min-w-0 items-center gap-1.5">
                 {singleTarget ? (
-                  <span className="text-xs text-[var(--color-fg-subtle)]">{singleTarget.displayName}</span>
+                  <span className="text-xs text-[var(--color-fg-subtle)]">
+                    {localizeProviderName(singleTarget.id, singleTarget.displayName, locale)}
+                  </span>
                 ) : (
                   <Select
                     size="sm"
                     className="w-32"
                     value={ctrl.pullProviderId}
-                    aria-label="云端词表所属的供应商"
+                    aria-label={t("dictation.customization.cloudProviderAria")}
                     onChange={(event) => ctrl.setPullProviderId(event.target.value)}
                   >
                     {ctrl.targets.map((profile) => (
                       <option key={profile.id} value={profile.id}>
-                        {profile.displayName}
+                        {localizeProviderName(profile.id, profile.displayName, locale)}
                       </option>
                     ))}
                   </Select>
                 )}
-                <Tooltip content="从所选供应商拉取云端词表并替换当前本地热词（不影响上下文模板）。">
+                <Tooltip content={t("dictation.customization.fetchCloudTooltip")}>
                   <Button
                     size="sm"
                     variant="text"
                     disabled={ctrl.busy || !ctrl.pullProviderId}
-                    onClick={() => void ctrl.run("获取热词", () => ctrl.pullFromProvider(ctrl.pullProviderId))}
+                    onClick={() =>
+                      void ctrl.run(
+                        t("dictation.customization.pullDone"),
+                        (error) => t("dictation.customization.pullFailed", { error }),
+                        () => ctrl.pullFromProvider(ctrl.pullProviderId),
+                      )
+                    }
                   >
                     <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-                    <span>云端获取</span>
+                    <span>{t("dictation.customization.fetchCloud")}</span>
                   </Button>
                 </Tooltip>
-                <Tooltip content="清除已启用供应商云端保存的热词表，本地列表会保留。">
+                <Tooltip content={t("dictation.customization.clearCloudTooltip")}>
                   <Button
                     size="sm"
                     variant="dangerText"
                     disabled={ctrl.busy}
                     onClick={() => ctrl.setClearConfirmOpen(true)}
                   >
-                    清除云端
+                    {t("dictation.customization.clearCloudShort")}
                   </Button>
                 </Tooltip>
               </div>
             )}
             <Button size="sm" variant="primary" onClick={onClose}>
-              完成
+              {t("dictation.common.done")}
             </Button>
           </>
         }
@@ -452,6 +488,7 @@ export function PersonaModal({
   onClose: () => void;
   initialTab?: "words" | "background";
 }) {
+  const t = useT();
   const ctrl = useHotwordsController();
   const patch = useCustomizationStore((state) => state.patch);
   const [tab, setTab] = useState<"words" | "background">(initialTab);
@@ -463,13 +500,13 @@ export function PersonaModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="个性设定"
+      title={t("dictation.customization.personaTitle")}
       padded={false}
       className="h-[66vh] max-h-[560px] max-w-[540px]"
       bodyClassName="flex flex-col overflow-hidden"
       footer={
         <Button size="sm" variant="primary" onClick={onClose}>
-          完成
+          {t("dictation.common.done")}
         </Button>
       }
     >
@@ -477,10 +514,10 @@ export function PersonaModal({
         <PersonaProposalBanner open={open} />
         <Tabs<"words" | "background">
           variant="view"
-          ariaLabel="个性设定分页"
+          ariaLabel={t("dictation.customization.personaTabsAria")}
           tabs={[
-            { key: "words", label: "常用词" },
-            { key: "background", label: "个人背景" },
+            { key: "words", label: t("dictation.customization.personaTabWords") },
+            { key: "background", label: t("dictation.customization.personaTabBackground") },
           ]}
           active={tab}
           onChange={setTab}
@@ -493,7 +530,7 @@ export function PersonaModal({
           <HotwordsAddBar ctrl={ctrl} />
           {ctrl.prefs.hotwords.length === 0 ? (
             <p className="py-8 text-center text-xs text-[var(--color-fg-subtle)]">
-              还没有常用词，输入容易听错的人名、品牌名或术语后回车即可添加。
+              {t("dictation.customization.personaEmptyWords")}
             </p>
           ) : (
             <div className="flex flex-wrap gap-2">
@@ -505,7 +542,7 @@ export function PersonaModal({
                   <span className="truncate">{item.text}</span>
                   <button
                     type="button"
-                    aria-label={`删除 ${item.text}`}
+                    aria-label={t("dictation.customization.deleteItemAria", { word: item.text })}
                     onClick={() => ctrl.removeHotword(index)}
                     className="grid h-4 w-4 flex-none cursor-pointer place-items-center rounded-[var(--radius-xs)] text-[var(--color-fg-faint)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)]"
                   >
@@ -516,29 +553,29 @@ export function PersonaModal({
             </div>
           )}
           <p className="mt-auto pt-2 text-xs text-[var(--color-fg-subtle)]">
-            自动用于语音识别与润色纠错；如需调整权重或云端词表，可在专业模式「词库」管理。
+            {t("dictation.customization.personaWordsFooter")}
           </p>
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-4">
           <p className="text-xs leading-relaxed text-[var(--color-fg-muted)]">
-            用一两句话介绍你的职业、常用工具或表达习惯，润色模型会更准确地理解同音词与专业语境。
+            {t("dictation.customization.personaBackgroundDesc")}
           </p>
           <Textarea
             rows={7}
             spellCheck={false}
-            aria-label="个人背景"
+            aria-label={t("dictation.customization.personaTabBackground")}
             maxLength={MAX_CONTEXT_CHARS}
-            placeholder="例如：我做桌面软件开发和视频剪辑，平时经常聊 Rust、React、达芬奇，输出希望简洁直接。"
+            placeholder={t("dictation.customization.personaBackgroundPlaceholder")}
             value={ctrl.prefs.contextTemplate}
             onChange={(event) => {
               void patch({ contextTemplate: event.target.value }).catch((error) =>
-                notify(`保存个人背景失败：${String(error)}`, "err"),
+                notify(t("dictation.customization.saveBackgroundFailed", { error: String(error) }), "err"),
               );
             }}
           />
           <div className="flex items-center justify-between text-xs text-[var(--color-fg-subtle)]">
-            <span>留空则不使用背景说明</span>
+            <span>{t("dictation.customization.personaBackgroundEmptyHint")}</span>
             <span className="tabular-nums">
               {ctrl.prefs.contextTemplate.length} / {MAX_CONTEXT_CHARS}
             </span>
@@ -567,6 +604,7 @@ function SyncStatus({ state, message }: { state: SyncState; message: string }) {
 }
 
 export function ContextTab() {
+  const t = useT();
   const prefs = useCustomizationStore((state) => state.prefs);
   const patch = useCustomizationStore((state) => state.patch);
   const preview = renderContextPreview(prefs);
@@ -580,19 +618,19 @@ export function ContextTab() {
 
   return (
     <>
-    <InspectorHeader title="上下文" />
+    <InspectorHeader title={t("dictation.customization.contextTitle")} />
     <InspectorBody>
       <Group
-        title="模板"
-        description="在这里写下录音中可能出现的人名、术语和背景信息，帮助支持此功能的模型识别。请写出具体人名或术语，只有笼统描述无法帮助纠正这些词。留空则不使用；点击“插入热词”可带上热词表。"
-        right={<Button size="sm" variant="text" onClick={insertHotwordsVariable}>插入热词</Button>}
+        title={t("dictation.customization.contextTemplateTitle")}
+        description={t("dictation.customization.contextTemplateDesc")}
+        right={<Button size="sm" variant="text" onClick={insertHotwordsVariable}>{t("dictation.customization.insertHotwords")}</Button>}
       >
         <div className="py-3">
           <Textarea
             rows={8}
             spellCheck={false}
-            aria-label="上下文模板"
-            placeholder={`例如：\n本次录音涉及以下术语：${HOTWORDS_PLACEHOLDER}。内容为一场关于语音识别的技术分享。`}
+            aria-label={t("dictation.customization.contextTemplateAria")}
+            placeholder={t("dictation.customization.contextTemplatePlaceholder", { placeholder: HOTWORDS_PLACEHOLDER })}
             value={prefs.contextTemplate}
             onChange={(event) => void patch({ contextTemplate: event.target.value })}
           />
@@ -600,12 +638,16 @@ export function ContextTab() {
       </Group>
 
       <Group
-        title="发送内容预览"
-        description={`这里是识别时会使用的背景文字，最多保留 ${MAX_CONTEXT_CHARS} 个字符。`}
-        right={<span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">{preview.length} / {MAX_CONTEXT_CHARS} 字符</span>}
+        title={t("dictation.customization.previewTitle")}
+        description={t("dictation.customization.previewDesc", { max: MAX_CONTEXT_CHARS })}
+        right={
+          <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
+            {t("dictation.customization.previewCount", { count: preview.length, max: MAX_CONTEXT_CHARS })}
+          </span>
+        }
       >
         <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words py-3 text-xs text-[var(--color-fg-muted)]">
-          {preview || "（未填写，识别时不使用背景文字）"}
+          {preview || t("dictation.customization.previewEmpty")}
         </pre>
       </Group>
     </InspectorBody>

@@ -3,6 +3,7 @@ import { Blend, Check, Cloud, ShieldCheck } from "lucide-react";
 import { IconButton } from "@/components/ui/IconButton";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { cn } from "@/lib/cn";
+import { useT } from "@/i18n";
 import type { ExecutionMode } from "@/lib/tauri";
 import {
   EXECUTION_MODE_DESCRIPTIONS,
@@ -10,11 +11,7 @@ import {
   useExecutionModeStore,
 } from "@/store/useExecutionModeStore";
 
-const MODE_OPTIONS: Array<{ key: ExecutionMode; label: string; description: string }> = [
-  { key: "custom", label: EXECUTION_MODE_LABELS.custom, description: EXECUTION_MODE_DESCRIPTIONS.custom },
-  { key: "local", label: EXECUTION_MODE_LABELS.local, description: EXECUTION_MODE_DESCRIPTIONS.local },
-  { key: "cloud", label: EXECUTION_MODE_LABELS.cloud, description: EXECUTION_MODE_DESCRIPTIONS.cloud },
-];
+const MODE_KEYS: readonly ExecutionMode[] = ["custom", "local", "cloud"];
 
 function ModeIcon({ mode, className }: { mode: ExecutionMode; className?: string }) {
   if (mode === "local") return <ShieldCheck className={className} strokeWidth={1.7} aria-hidden />;
@@ -28,12 +25,24 @@ function ModeIcon({ mode, className }: { mode: ExecutionMode; className?: string
  * - `titlebar`：简易模式标题栏右侧（「听写历史」旁），纯线性图标按钮 + 悬停提示。
  */
 export function ExecutionModeQuickSwitch({ variant }: { variant: "rail" | "titlebar" }) {
+  const t = useT();
   const mode = useExecutionModeStore((s) => s.mode);
   const switching = useExecutionModeStore((s) => s.switching);
   const switchMode = useExecutionModeStore((s) => s.switchMode);
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const modeOptions = MODE_KEYS.map((key) => ({
+    key,
+    label: EXECUTION_MODE_LABELS[key],
+    description: EXECUTION_MODE_DESCRIPTIONS[key],
+  }));
+  const railLabel =
+    mode === "local"
+      ? t("common.executionMode.localShort")
+      : mode === "cloud"
+        ? t("common.executionMode.cloudShort")
+        : t("common.executionMode.customShort");
 
   useEffect(() => {
     if (!open) return;
@@ -63,14 +72,14 @@ export function ExecutionModeQuickSwitch({ variant }: { variant: "rail" | "title
   const handleMenuKeyDown = (event: React.KeyboardEvent, index: number) => {
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      itemRefs.current[(index + 1) % MODE_OPTIONS.length]?.focus();
+      itemRefs.current[(index + 1) % modeOptions.length]?.focus();
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      itemRefs.current[(index - 1 + MODE_OPTIONS.length) % MODE_OPTIONS.length]?.focus();
+      itemRefs.current[(index - 1 + modeOptions.length) % modeOptions.length]?.focus();
     }
   };
 
-  const tooltipText = `运行模式：${EXECUTION_MODE_LABELS[mode]}（点击切换）`;
+  const tooltipText = t("common.executionMode.quickSwitchTooltip", { mode: EXECUTION_MODE_LABELS[mode] });
 
   return (
     <div ref={rootRef} className="no-drag relative">
@@ -94,7 +103,7 @@ export function ExecutionModeQuickSwitch({ variant }: { variant: "rail" | "title
             <span className="h-[17px] w-[17px]">
               <ModeIcon mode={mode} className="h-full w-full" />
             </span>
-            {EXECUTION_MODE_LABELS[mode]}
+            {railLabel}
             {mode !== "custom" && (
               <span
                 aria-hidden
@@ -136,7 +145,7 @@ export function ExecutionModeQuickSwitch({ variant }: { variant: "rail" | "title
         <div
           role="menu"
           data-state="open"
-          aria-label="切换运行模式"
+          aria-label={t("common.executionMode.switchAria")}
           className={cn(
             "dropdown-menu-panel absolute z-[var(--z-popover)] w-[228px] rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1 shadow-[var(--shadow-popover)]",
             variant === "rail"
@@ -144,7 +153,7 @@ export function ExecutionModeQuickSwitch({ variant }: { variant: "rail" | "title
               : "[--dropdown-origin:top_right] top-[calc(100%+6px)] right-0",
           )}
         >
-          {MODE_OPTIONS.map((option, index) => {
+          {modeOptions.map((option, index) => {
             const active = mode === option.key;
             return (
               <button

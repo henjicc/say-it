@@ -11,6 +11,8 @@ import { useOrbStroke } from "@/floating-orb/useOrbStroke";
 import { WAVE_BAR_COUNT } from "@/floating-orb/waveform";
 import { applySystemGlassToDocument } from "@/store/useThemeStore";
 import { useEntryTheme } from "@/hooks/useEntryTheme";
+import { useEntryLocale } from "@/hooks/useEntryLocale";
+import { tFor, useT, type Locale } from "@/i18n";
 import {
   DEFAULT_FLOATING_ORB_APPEARANCE,
   floatingOrbCanDrag,
@@ -41,6 +43,7 @@ interface WaveformPayload {
 }
 
 const EMPTY_WAVEFORM = { level: 0, peaks: [] as number[] };
+const resolveOrbWindowTitle = (locale: Locale) => tFor(locale, "assistant.orbWindowTitle");
 
 function clampLevel(value: unknown): number {
   return Math.max(0, Math.min(1, Number(value) || 0));
@@ -63,6 +66,8 @@ function FloatingOrbApp() {
   const dragged = useRef(false);
   const showErrorDetails = useErrorDetailsDialog();
   useEntryTheme();
+  useEntryLocale(resolveOrbWindowTitle);
+  const t = useT();
 
   useEffect(() => {
     void cmd<FloatingOrbSettings>(CMD.getFloatingOrbSettings)
@@ -157,9 +162,9 @@ function FloatingOrbApp() {
   };
 
   const label = phase === "idle"
-    ? "开始悬浮球语音输入；拖动可调整位置"
+    ? t("assistant.orb.idleLabel")
     : phase === "busy"
-      ? "当前有其他音频任务"
+      ? t("assistant.orb.busyLabel")
       : floatingOrbLabel(phase, message);
   const waveformBars = Array.from(
     { length: WAVE_BAR_COUNT },
@@ -175,11 +180,11 @@ function FloatingOrbApp() {
     || floatingOrbCanDrag(phase)
     || floatingOrbContextAction(phase, canSubmit, transient) !== null;
   const title = phase === "idle"
-    ? transient ? label : "点击开始语音输入，拖动调整位置"
+    ? transient ? label : t("assistant.orb.idleTitle")
     : phase === "success" && canSubmit
-      ? "点击发送回车"
+      ? t("assistant.orb.submitTitle")
       : phase === "error"
-        ? "左键查看错误详情，右键清除错误"
+        ? t("assistant.orb.errorTitle")
         : label;
 
   return (
@@ -195,7 +200,7 @@ function FloatingOrbApp() {
       } as CSSProperties}
       disabled={!takesPointer}
       aria-disabled={!interactive}
-      aria-label={phase === "recording" ? "点击停止识别" : phase === "error" ? title : phase === "success" && canSubmit ? "点击发送回车" : label}
+      aria-label={phase === "recording" ? t("assistant.orb.stopRecordingAria") : phase === "error" ? title : phase === "success" && canSubmit ? t("assistant.orb.submitTitle") : label}
       aria-haspopup={phase === "error" ? "dialog" : undefined}
       title={title}
       onPointerDown={onPointerDown}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { Box, Info, LayoutGrid, Play, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
@@ -9,8 +9,9 @@ import { Modal } from "@/components/ui/Modal";
 import { ScrollFade } from "@/components/ui/ScrollFade";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
+import { useI18n, type LocalePreference, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/cn";
-import { cueLabel, previewCue } from "@/lib/cues";
+import { previewCue } from "@/lib/cues";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useThemeStore, type TonePreference } from "@/store/useThemeStore";
@@ -18,35 +19,38 @@ import { useUiStore, type SimpleSettingsSectionKey } from "@/store/useUiStore";
 import { MicInputLevelRow } from "@/features/audio/MicControls";
 import { MicRow } from "@/views/dictation/DictationSections";
 import { ModelsPage } from "@/views/models/ModelsPage";
-import { SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
+import { localizedCueLabel, SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { DataRootSection, useStartupSettings } from "@/views/SettingsStartupPanel";
 import { SettingsUpdateSection } from "@/views/SettingsUpdateSection";
 import { McpIntegrationSection } from "@/views/McpIntegrationSection";
 
-const SECTIONS: Array<{ key: SimpleSettingsSectionKey; label: string; icon: React.ReactNode }> = [
-  { key: "general", label: "通用与外观", icon: <LayoutGrid className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
-  { key: "models", label: "模型与服务", icon: <Box className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
-  { key: "audio", label: "麦克风与提示音", icon: <Volume2 className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
-  { key: "about", label: "引导与关于", icon: <Info className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
+const SECTION_ORDER: readonly SimpleSettingsSectionKey[] = ["general", "models", "audio", "about"];
+
+const ACCENT_PRESETS: ReadonlyArray<{ value: string; labelKey: MessageKey }> = [
+  { value: "#2563EB", labelKey: "settings.simple.accent.blue" },
+  { value: "#7C3AED", labelKey: "settings.simple.accent.violet" },
+  { value: "#059669", labelKey: "settings.simple.accent.emerald" },
+  { value: "#EA580C", labelKey: "settings.simple.accent.orange" },
+  { value: "#E11D48", labelKey: "settings.simple.accent.rose" },
 ];
 
-const ACCENT_PRESETS = [
-  { value: "#2563EB", label: "品牌蓝" },
-  { value: "#7C3AED", label: "紫罗兰" },
-  { value: "#059669", label: "翡翠绿" },
-  { value: "#EA580C", label: "暖橙" },
-  { value: "#E11D48", label: "玫瑰红" },
-] as const;
-
 export function SimpleSettings() {
+  const { t, preference, setPreference } = useI18n();
+  const sections = useMemo<Array<{ key: SimpleSettingsSectionKey; label: string; icon: React.ReactNode }>>(() => [
+    { key: "general", label: t("settings.simple.section.general"), icon: <LayoutGrid className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
+    { key: "models", label: t("settings.simple.section.models"), icon: <Box className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
+    { key: "audio", label: t("settings.simple.section.audio"), icon: <Volume2 className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
+    { key: "about", label: t("settings.simple.section.about"), icon: <Info className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
+  ], [t]);
+
   const section = useUiStore((s) => s.simpleSettingsSection);
   const setSection = useUiStore((s) => s.setSimpleSettingsSection);
   const [prevSection, setPrevSection] = useState<SimpleSettingsSectionKey>(section);
   const [sectionDir, setSectionDir] = useState<SlideDirection>(0);
   if (section !== prevSection) {
-    const prevIdx = SECTIONS.findIndex((item) => item.key === prevSection);
-    const nextIdx = SECTIONS.findIndex((item) => item.key === section);
+    const prevIdx = SECTION_ORDER.indexOf(prevSection);
+    const nextIdx = SECTION_ORDER.indexOf(section);
     setPrevSection(section);
     setSectionDir(nextIdx > prevIdx ? 1 : -1);
   }
@@ -78,10 +82,10 @@ export function SimpleSettings() {
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
       <aside
-        aria-label="简单设置分类"
+        aria-label={t("settings.simple.navAria")}
         className="flex w-[196px] flex-none flex-col gap-0.5 border-r border-[var(--color-line)] px-3 py-4"
       >
-        {SECTIONS.map((item) => {
+        {sections.map((item) => {
           const active = section === item.key;
           return (
             <button
@@ -120,47 +124,61 @@ export function SimpleSettings() {
             <div className="flex max-w-[560px] flex-col gap-6">
             {section === "general" && (
               <>
-                <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">通用与外观</h1>
+                <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">{t("settings.simple.section.general")}</h1>
 
-                <Group title="界面" right={<Button size="sm" variant="text" onClick={resetTheme}>恢复默认</Button>}>
+                <Group title={t("settings.simple.interfaceGroup")} right={<Button size="sm" variant="text" onClick={resetTheme}>{t("settings.appearance.restoreDefault")}</Button>}>
                   <Row
-                    label="界面模式"
-                    hint="专业模式提供词库、历史记录、应用规则、智能助手与高级调试。"
+                    label={t("settings.appearance.layoutMode")}
+                    hint={t("settings.simple.layoutModeHint")}
                   >
                     <Tabs<"simple" | "pro">
                       variant="view"
-                      ariaLabel="界面模式"
+                      ariaLabel={t("settings.appearance.layoutMode")}
                       tabs={[
-                        { key: "simple", label: "简易模式" },
-                        { key: "pro", label: "专业模式" },
+                        { key: "simple", label: t("settings.appearance.layoutSimple") },
+                        { key: "pro", label: t("settings.appearance.layoutPro") },
                       ]}
                       active={layoutMode}
                       onChange={(mode) => switchLayoutMode(mode)}
                     />
                   </Row>
-                  <Row label="外观色调">
+                  <Row label={t("common.language")} hint={t("common.language.hint")}>
+                    <Tabs<LocalePreference>
+                      variant="view"
+                      ariaLabel={t("common.language")}
+                      tabs={[
+                        { key: "system", label: t("common.language.system") },
+                        { key: "zh", label: t("common.language.zh") },
+                        { key: "en", label: t("common.language.en") },
+                      ]}
+                      active={preference}
+                      onChange={(next) => setPreference(next)}
+                    />
+                  </Row>
+                  <Row label={t("settings.simple.toneLabel")}>
                     <Tabs<TonePreference>
                       variant="view"
-                      ariaLabel="外观色调"
+                      ariaLabel={t("settings.simple.toneLabel")}
                       tabs={[
-                        { key: "system", label: "跟随系统" },
-                        { key: "light", label: "浅色" },
-                        { key: "dark", label: "深色" },
+                        { key: "system", label: t("settings.appearance.toneSystem") },
+                        { key: "light", label: t("settings.simple.toneLight") },
+                        { key: "dark", label: t("settings.simple.toneDark") },
                       ]}
                       active={theme.tone}
                       onChange={(tone) => patchTheme({ tone })}
                     />
                   </Row>
-                  <Row label="主题色">
+                  <Row label={t("settings.simple.accentLabel")}>
                     <div className="flex items-center gap-2">
                       {ACCENT_PRESETS.map((preset) => {
                         const selected = theme.accent.toUpperCase() === preset.value;
+                        const label = t(preset.labelKey);
                         return (
                           <button
                             key={preset.value}
                             type="button"
-                            title={preset.label}
-                            aria-label={preset.label}
+                            title={label}
+                            aria-label={label}
                             aria-pressed={selected}
                             onClick={() => patchTheme({ accent: preset.value })}
                             className={cn(
@@ -174,27 +192,27 @@ export function SimpleSettings() {
                       <ColorInput
                         value={theme.accent}
                         onChange={(accent) => patchTheme({ accent })}
-                        label="自定义主题色"
+                        label={t("settings.simple.customAccent")}
                         className="ml-1 h-6 w-6 p-0.5"
                       />
                     </div>
                   </Row>
                 </Group>
 
-                <Group title="启动">
-                  <Row label="开机自动启动">
+                <Group title={t("settings.simple.startupGroup")}>
+                  <Row label={t("settings.simple.autostartLabel")}>
                     <Switch
                       checked={Boolean(startup.autostart)}
-                      label="开机自动启动"
+                      label={t("settings.simple.autostartLabel")}
                       onChange={(v) => void saveStartup({ autostart: v, silentStart: startup.silentStart })}
                     />
                   </Row>
                   <Reveal open={Boolean(startup.autostart)}>
                     <SubRows>
-                      <Row label="静默启动到托盘" hint="开机自启后不弹出主窗口，直接驻留在系统托盘后台运行。">
+                      <Row label={t("settings.simple.silentStartLabel")} hint={t("settings.simple.silentStartHint")}>
                         <Switch
                           checked={Boolean(startup.silentStart)}
-                          label="静默启动到托盘"
+                          label={t("settings.simple.silentStartLabel")}
                           onChange={(v) => void saveStartup({ autostart: startup.autostart, silentStart: v })}
                         />
                       </Row>
@@ -210,36 +228,36 @@ export function SimpleSettings() {
 
             {section === "audio" && (
               <>
-                <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">麦克风与提示音</h1>
+                <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">{t("settings.simple.section.audio")}</h1>
 
-                <Group title="输入设备">
+                <Group title={t("settings.simple.inputDeviceGroup")}>
                   <MicRow />
                   <MicInputLevelRow />
                 </Group>
 
-                <Group title="提示音">
-                  <Row label="开始与结束提示音" hint="开始和结束语音输入时播放简短提示音。">
+                <Group title={t("settings.micCue.cuesGroup")}>
+                  <Row label={t("settings.simple.cueToggle")} hint={t("settings.simple.cueToggleHint")}>
                     <Switch
                       checked={dictPrefs.cueEnabled}
-                      label="开始与结束提示音"
+                      label={t("settings.simple.cueToggle")}
                       onChange={(cueEnabled) => void patchDict({ cueEnabled })}
                     />
                   </Row>
                   <Reveal open={dictPrefs.cueEnabled}>
                     <SubRows>
-                      <Row label="当前音色">
+                      <Row label={t("settings.simple.currentCue")}>
                         <span className="text-[13px] text-[var(--color-fg-muted)]">
-                          {cueLabel(dictPrefs.cueStart)} / {cueLabel(dictPrefs.cueEnd)}
+                          {localizedCueLabel(dictPrefs.cueStart, t)} / {localizedCueLabel(dictPrefs.cueEnd, t)}
                         </span>
                         <Button
                           size="sm"
                           onClick={() => previewCue(dictPrefs.cueStart, "start")}
                         >
                           <Play className="h-3 w-3" aria-hidden />
-                          试听
+                          {t("settings.simple.previewCue")}
                         </Button>
                         <Button size="sm" onClick={() => setCueModalOpen(true)}>
-                          更换音色…
+                          {t("settings.simple.changeCue")}
                         </Button>
                       </Row>
                     </SubRows>
@@ -250,17 +268,17 @@ export function SimpleSettings() {
 
             {section === "about" && (
               <>
-                <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">引导与关于</h1>
+                <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">{t("settings.simple.section.about")}</h1>
 
-                <Group title="环境与引导">
+                <Group title={t("settings.simple.envAndGuideGroup")}>
                   <Row
-                    label="运行环境状态"
+                    label={t("settings.simple.envRowLabel")}
                     message={
                       setupError
-                        ? <span className="text-[var(--color-err)]">环境检查失败</span>
+                        ? <span className="text-[var(--color-err)]">{t("settings.setup.checkFailed")}</span>
                         : pendingChecks > 0
-                          ? `${pendingChecks} 项需要处理`
-                          : "麦克风、快捷键与运行环境均正常"
+                          ? t(pendingChecks === 1 ? "settings.setup.pendingCountOne" : "settings.setup.pendingCountOther", { count: pendingChecks })
+                          : t("settings.simple.envAllNormal")
                     }
                   >
                     <span
@@ -271,22 +289,22 @@ export function SimpleSettings() {
                           : "bg-[color-mix(in_srgb,var(--color-warn)_16%,transparent)] text-[var(--color-warn)]",
                       )}
                     >
-                      {!setupError && pendingChecks === 0 ? "全部可用" : "待处理"}
+                      {!setupError && pendingChecks === 0 ? t("settings.simple.envAllReadyBadge") : t("settings.setup.statusPending")}
                     </span>
-                    <Button size="sm" onClick={() => setEnvOpen(true)}>查看详情</Button>
+                    <Button size="sm" onClick={() => setEnvOpen(true)}>{t("settings.simple.envViewDetails")}</Button>
                   </Row>
-                  <Row label="新手引导">
+                  <Row label={t("settings.simple.guideRowLabel")}>
                     <Button size="sm" onClick={() => window.dispatchEvent(new Event("sayit-open-setup"))}>
-                      重新运行使用引导
+                      {t("settings.setup.rerunGuide")}
                     </Button>
                   </Row>
                 </Group>
 
                 <SettingsUpdateSection />
 
-                <Group title="软件信息">
-                  <Row label={`说吧!${appVersion ? ` v${appVersion}` : ""}`}>
-                    <Button size="sm" onClick={openAbout}>关于说吧!</Button>
+                <Group title={t("settings.simple.appInfoGroup")}>
+                  <Row label={`${t("common.brand")}${appVersion ? ` v${appVersion}` : ""}`}>
+                    <Button size="sm" onClick={openAbout}>{t("settings.simple.aboutButton")}</Button>
                   </Row>
                 </Group>
               </>
@@ -299,7 +317,7 @@ export function SimpleSettings() {
       <Modal
         open={cueModalOpen}
         onClose={() => setCueModalOpen(false)}
-        title="音频与提示音设置"
+        title={t("settings.simple.cueModalTitle")}
         className="max-w-2xl"
       >
         <SettingsMicCuePanel showMicControls={false} />
@@ -311,7 +329,7 @@ export function SimpleSettings() {
           setEnvOpen(false);
           void refreshSetup();
         }}
-        title="环境状态"
+        title={t("settings.setup.envStatus")}
         padded={false}
         className="max-w-xl"
         bodyClassName="py-1"

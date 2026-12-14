@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { InputAffixButton } from "@/components/ui/InputAffixButton";
 import { ClearIcon } from "@/components/ui/icons";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import {
   beginShortcutCapture,
@@ -17,7 +18,9 @@ interface ShortcutRecorderProps {
   ariaLabel?: string;
 }
 
-export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel = "快捷键" }: ShortcutRecorderProps) {
+export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel }: ShortcutRecorderProps) {
+  const t = useT();
+  const resolvedAriaLabel = ariaLabel ?? t("dictation.shortcutRecorder.defaultAriaLabel");
   const [capturing, setCapturing] = useState(false);
   const [preview, setPreview] = useState("");
   const cancelRef = useRef<(() => void) | null>(null);
@@ -73,7 +76,12 @@ export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel
     >
       <Button
         disabled={disabled}
-        aria-label={`${ariaLabel}：${capturing ? preview || "请按下按键，Esc 取消" : label || "点击设置"}`}
+        aria-label={t("dictation.shortcutRecorder.buttonAria", {
+          label: resolvedAriaLabel,
+          value: capturing
+            ? preview || t("dictation.shortcutRecorder.pressKeysEsc")
+            : label || t("dictation.shortcutRecorder.clickToSet"),
+        })}
         aria-pressed={capturing}
         data-empty={!capturing && !label ? "" : undefined}
         onClick={() => { if (!capturing) toggleCapture(); }}
@@ -85,12 +93,16 @@ export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel
         )}
       >
         <span className="truncate" aria-live="polite">
-          {capturing ? preview || "请按下按键…" : label || "点击设置"}
+          {capturing
+            ? preview || t("dictation.shortcutRecorder.pressKeys")
+            : label || t("dictation.shortcutRecorder.clickToSet")}
         </span>
       </Button>
       {(capturing || label) && (
         <InputAffixButton
-          label={capturing ? `取消录制${ariaLabel}` : `重新录制${ariaLabel}`}
+          label={capturing
+            ? t("dictation.shortcutRecorder.cancelCapture", { label: resolvedAriaLabel })
+            : t("dictation.shortcutRecorder.reRecord", { label: resolvedAriaLabel })}
           title=""
           disabled={disabled}
           onClick={toggleCapture}

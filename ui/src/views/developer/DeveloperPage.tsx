@@ -16,6 +16,7 @@ import { NativeWindowsPanel } from "./NativeWindowsPanel";
 import { PointerProbePanel } from "./PointerProbePanel";
 import { SmartPreviewPanel } from "./SmartPreviewPanel";
 import { setQueryData, useCachedQuery, type Query } from "@/hooks/useCachedQuery";
+import { useT, type MessageKey } from "@/i18n";
 
 const RUNS_REFRESH_MS = 3000;
 const COLLECT = "collect";
@@ -97,42 +98,42 @@ interface TraceStatus {
   apiToken?: string;
 }
 
-const VARIANT_LABELS: Record<string, string> = {
-  baseline: "基线：极短提示词",
-  actual: "真实提示词",
-  stream: "真实提示词（流式）",
+const VARIANT_LABEL_KEYS: Record<string, MessageKey> = {
+  baseline: "developer.variant.baseline",
+  actual: "developer.variant.actual",
+  stream: "developer.variant.stream",
 };
 
-const OUTCOME_LABELS: Record<RunSummary["outcome"], string> = {
-  succeeded: "",
-  failed: "失败",
-  cancelled: "已取消",
-  abandoned: "未结束",
+const OUTCOME_LABEL_KEYS: Partial<Record<RunSummary["outcome"], MessageKey>> = {
+  failed: "developer.outcome.failed",
+  cancelled: "developer.outcome.cancelled",
+  abandoned: "developer.outcome.abandoned",
 };
 
-const PROMPT_SOURCES: [string, string][] = [
-  ["templateChars", "模板"],
-  ["textChars", "识别文本"],
-  ["activeAppContextChars", "软件上下文"],
-  ["globalContextChars", "全局上下文"],
-  ["hotwordsChars", "热词"],
-  ["learningChars", "个性化学习"],
-  ["promptChars", "合计"],
+const PROMPT_SOURCES: [string, MessageKey][] = [
+  ["templateChars", "developer.promptSource.template"],
+  ["textChars", "developer.promptSource.text"],
+  ["activeAppContextChars", "developer.promptSource.activeAppContext"],
+  ["globalContextChars", "developer.promptSource.globalContext"],
+  ["hotwordsChars", "developer.promptSource.hotwords"],
+  ["learningChars", "developer.promptSource.learning"],
+  ["promptChars", "developer.promptSource.total"],
 ];
 
 const iconProps = { strokeWidth: 1.6, "aria-hidden": true } as const;
 
-const KIND_LABELS: Record<RunSummary["kind"], string> = {
-  dictation: "听写",
-  assistant: "助手",
-  "smart-test": "智能处理测试",
-  "model-bench": "模型测速",
+const KIND_LABEL_KEYS: Record<RunSummary["kind"], MessageKey> = {
+  dictation: "developer.kind.dictation",
+  assistant: "developer.kind.assistant",
+  "smart-test": "developer.kind.smartTest",
+  "model-bench": "developer.kind.modelBench",
 };
 
-function runLabel(run: RunSummary) {
+function runLabel(run: RunSummary, t: ReturnType<typeof useT>) {
   const duration = formatMs(run.waitMs ?? run.totalMs);
-  const outcome = OUTCOME_LABELS[run.outcome];
-  return `${formatTime(run.startedAtMs)} · ${KIND_LABELS[run.kind]} · ${outcome || duration}`;
+  const outcomeKey = OUTCOME_LABEL_KEYS[run.outcome];
+  const outcome = outcomeKey ? t(outcomeKey) : "";
+  return `${formatTime(run.startedAtMs)} · ${t(KIND_LABEL_KEYS[run.kind])} · ${outcome || duration}`;
 }
 
 function Value({ children }: { children: React.ReactNode }) {
@@ -140,10 +141,11 @@ function Value({ children }: { children: React.ReactNode }) {
 }
 
 function LongText({ label, text }: { label: string; text: string }) {
+  const t = useT();
   return (
     <details className="px-3.5 py-3">
       <summary className="cursor-pointer text-[13px] text-[var(--color-fg)]">
-        {label}（{text.length} 字符）
+        {t("developer.run.charCount", { label, count: text.length })}
       </summary>
       <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-[var(--color-fg-muted)]">{text}</pre>
     </details>
@@ -166,34 +168,38 @@ function PhaseRow({ phase, scale }: { phase: Phase; scale: number }) {
 }
 
 function LlmGroup({ call }: { call: LlmCall }) {
+  const t = useT();
+  const variantKey = call.variant ? VARIANT_LABEL_KEYS[call.variant] : undefined;
+  const title = variantKey ? t(variantKey) : call.variant ?? t("developer.llm.title");
   return (
-    <Group title={call.variant ? VARIANT_LABELS[call.variant] ?? call.variant : "大模型请求"}>
-      <Row label="模型"><Value>{call.providerName} / {call.modelId}</Value></Row>
-      <Row label="推理强度"><Value>{call.reasoningConfigured || "默认"}</Value></Row>
-      <Row label="温度与最大输出"><Value>{call.temperature ?? "默认"} · {call.maxTokens ?? "默认"}</Value></Row>
-      <Row label="请求耗时" message={call.error && <span role="alert" className="text-[var(--color-err)]">{call.error}</span>}>
+    <Group title={title}>
+      <Row label={t("developer.llm.model")}><Value>{call.providerName} / {call.modelId}</Value></Row>
+      <Row label={t("developer.llm.reasoning")}><Value>{call.reasoningConfigured || t("developer.common.default")}</Value></Row>
+      <Row label={t("developer.llm.tempMaxTokens")}><Value>{call.temperature ?? t("developer.common.default")} · {call.maxTokens ?? t("developer.common.default")}</Value></Row>
+      <Row label={t("developer.llm.duration")} message={call.error && <span role="alert" className="text-[var(--color-err)]">{call.error}</span>}>
         <Value>{formatMs(call.durationMs)}</Value>
       </Row>
-      {typeof call.runtimeStartMs === "number" && <Row label="其中：启动运行时"><Value>{formatMs(call.runtimeStartMs)}</Value></Row>}
-      {typeof call.httpMs === "number" && <Row label="其中：网络和模型"><Value>{formatMs(call.httpMs)}</Value></Row>}
-      {call.firstReasoningMs !== undefined && <Row label="首个思考内容"><Value>{formatMs(call.firstReasoningMs)}</Value></Row>}
-      {call.firstOutputMs !== undefined && <Row label="首个正文内容"><Value>{formatMs(call.firstOutputMs)}</Value></Row>}
-      <Row label="字符：提示词 / 输出 / 思考">
+      {typeof call.runtimeStartMs === "number" && <Row label={t("developer.llm.runtimeStart")}><Value>{formatMs(call.runtimeStartMs)}</Value></Row>}
+      {typeof call.httpMs === "number" && <Row label={t("developer.llm.httpAndModel")}><Value>{formatMs(call.httpMs)}</Value></Row>}
+      {call.firstReasoningMs !== undefined && <Row label={t("developer.llm.firstReasoning")}><Value>{formatMs(call.firstReasoningMs)}</Value></Row>}
+      {call.firstOutputMs !== undefined && <Row label={t("developer.llm.firstOutput")}><Value>{formatMs(call.firstOutputMs)}</Value></Row>}
+      <Row label={t("developer.llm.charsBreakdown")}>
         <Value>{call.userPromptChars ?? "—"} / {call.outputChars ?? "—"} / {call.reasoningChars ?? "—"}</Value>
       </Row>
       {call.usage && (
-        <Row label="Token：输入 / 输出 / 思考">
+        <Row label={t("developer.llm.tokensBreakdown")}>
           <Value>{call.usage.inputTokens ?? "—"} / {call.usage.outputTokens ?? "—"} / {call.usage.reasoningTokens ?? "—"}</Value>
         </Row>
       )}
-      {call.systemPrompt && <LongText label="系统提示词" text={call.systemPrompt} />}
-      {call.userPrompt && <LongText label="用户提示词" text={call.userPrompt} />}
-      {call.output && <LongText label="模型输出" text={call.output} />}
+      {call.systemPrompt && <LongText label={t("developer.llm.systemPrompt")} text={call.systemPrompt} />}
+      {call.userPrompt && <LongText label={t("developer.llm.userPrompt")} text={call.userPrompt} />}
+      {call.output && <LongText label={t("developer.llm.output")} text={call.output} />}
     </Group>
   );
 }
 
 function RunDetail({ record }: { record: RunRecord }) {
+  const t = useT();
   if (record.kind === "model-bench") {
     return (
       <InspectorBody>
@@ -206,7 +212,7 @@ function RunDetail({ record }: { record: RunRecord }) {
   const breakdown = record.promptBreakdown;
   return (
     <InspectorBody>
-      <Group title="结论">
+      <Group title={t("developer.run.summary")}>
         <p className="px-3.5 py-3 text-[13px] text-[var(--color-fg)]">{record.analysis.summary}</p>
         {record.error && <p role="alert" className="px-3.5 py-3 text-[13px] text-[var(--color-err)]">{record.error}</p>}
         {record.analysis.hints.map((hint) => (
@@ -214,25 +220,25 @@ function RunDetail({ record }: { record: RunRecord }) {
         ))}
       </Group>
       {phases.length > 0 && (
-        <Group title="耗时">
+        <Group title={t("developer.run.timing")}>
           {phases.map((phase) => <PhaseRow key={phase.name} phase={phase} scale={scale} />)}
         </Group>
       )}
       {record.connection && (
-        <Group title={`连接：${record.connection.origin}`}>
-          <Row label="新建连接"><Value>{formatMs(record.connection.freshMs)}</Value></Row>
-          <Row label="复用连接"><Value>{formatMs(record.connection.reusedMs)}</Value></Row>
-          <Row label="每次新建多花（估算）"><Value>{record.connection.connectionMs === null ? "未测出" : formatMs(record.connection.connectionMs)}</Value></Row>
+        <Group title={t("developer.run.connectionTitle", { origin: record.connection.origin })}>
+          <Row label={t("developer.run.freshConnection")}><Value>{formatMs(record.connection.freshMs)}</Value></Row>
+          <Row label={t("developer.run.reusedConnection")}><Value>{formatMs(record.connection.reusedMs)}</Value></Row>
+          <Row label={t("developer.run.connectionOverhead")}><Value>{record.connection.connectionMs === null ? t("developer.run.unmeasured") : formatMs(record.connection.connectionMs)}</Value></Row>
         </Group>
       )}
       {(record.llm ?? []).map((call, index) => <LlmGroup key={index} call={call} />)}
       {breakdown && (
-        <Group title="提示词构成（字符）">
-          {PROMPT_SOURCES.map(([key, label]) => <Row key={key} label={label}><Value>{breakdown[key] ?? 0}</Value></Row>)}
+        <Group title={t("developer.run.promptBreakdown")}>
+          {PROMPT_SOURCES.map(([key, labelKey]) => <Row key={key} label={t(labelKey)}><Value>{breakdown[key] ?? 0}</Value></Row>)}
         </Group>
       )}
       {(record.timeline ?? []).length > 0 && (
-        <Group title="事件明细">
+        <Group title={t("developer.run.timeline")}>
           {record.timeline?.map((entry, index) => (
             <details key={index} className="px-3.5 py-2">
               <summary className="cursor-pointer font-mono text-xs text-[var(--color-fg-muted)]">
@@ -295,6 +301,7 @@ function CollectSwitchRow<T extends CollectSwitch>({ query, command, label, hint
 }
 
 function CollectPanel() {
+  const t = useT();
   const statusQuery = useCachedQuery(traceStatusQuery);
   const status = statusQuery.data;
   return (
@@ -304,22 +311,22 @@ function CollectPanel() {
         <CollectSwitchRow
           query={trainingSamplesQuery}
           command={CMD.devTrainingSamples}
-          label="保存训练样本"
-          hint={(state) => `每次语音输入成功后记下识别原文、插入的文字和软件上下文，供以后微调本地整理模型。不会自动清理，保存在 ${state?.path ?? "数据目录的 dev-traces/training-samples.jsonl"}`}
+          label={t("developer.collect.trainingSamples.label")}
+          hint={(state) => t("developer.collect.trainingSamples.hint", { path: state?.path ?? t("developer.collect.trainingSamples.defaultPath") })}
         />
         <CollectSwitchRow
           query={audioRecordingQuery}
           command={CMD.devAudioRecording}
-          label="保存语音输入录音"
-          hint={(state) => `每次识别保存两份录音：麦克风原始声音和处理后送去识别的声音，只保留最近 40 次。保存在 ${state?.dir ?? "数据目录的 dev-traces/audio"}`}
+          label={t("developer.collect.audioRecording.label")}
+          hint={(state) => t("developer.collect.audioRecording.hint", { dir: state?.dir ?? t("developer.collect.audioRecording.defaultDir") })}
         />
       </Group>
       {status && (
-        <Group title="数据位置">
-          <Row label="记录目录"><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.tracesDir}</span></Row>
-          <Row label="本地接口"><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.apiUrl}</span></Row>
+        <Group title={t("developer.collect.locationsTitle")}>
+          <Row label={t("developer.collect.tracesDir")}><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.tracesDir}</span></Row>
+          <Row label={t("developer.collect.apiUrl")}><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.apiUrl}</span></Row>
           {status.apiToken && (
-            <Row label="接口令牌（Bearer）"><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.apiToken}</span></Row>
+            <Row label={t("developer.collect.apiToken")}><span className="select-text font-mono text-xs text-[var(--color-fg-muted)]">{status.apiToken}</span></Row>
           )}
         </Group>
       )}
@@ -331,6 +338,7 @@ export const traceStatsQuery: Query<TraceStats> = { key: "devTraceStats", load: 
 export const traceStatusQuery: Query<TraceStatus> = { key: "devTraceStatus", load: () => cmd<TraceStatus>(CMD.devTraceStatus) };
 
 function OverviewPanel() {
+  const t = useT();
   const statsQuery = useCachedQuery(traceStatsQuery);
   const stats = statsQuery.data;
 
@@ -339,16 +347,16 @@ function OverviewPanel() {
       {statsQuery.error && <p role="alert" className="text-xs text-[var(--color-err)]">{statsQuery.error}</p>}
       {stats && (
         <>
-          <Group title={`最近 ${stats.runs} 次成功的语音输入`}>
-            <Row label="松开到出字：中位 / 较慢"><Value>{formatMs(stats.wait.p50Ms)} / {formatMs(stats.wait.p90Ms)}</Value></Row>
+          <Group title={t("developer.overview.recentRuns", { count: stats.runs })}>
+            <Row label={t("developer.overview.waitLabel")}><Value>{formatMs(stats.wait.p50Ms)} / {formatMs(stats.wait.p90Ms)}</Value></Row>
             {stats.phases.map((phase) => (
               <Row key={phase.name} label={phase.name}><Value>{formatMs(phase.p50Ms)} / {formatMs(phase.p90Ms)}</Value></Row>
             ))}
           </Group>
           {stats.models.length > 0 && (
-            <Group title="各模型：中位 / 较慢">
+            <Group title={t("developer.overview.modelsTitle")}>
               {stats.models.map((model) => (
-                <Row key={model.name} label={model.name} hint={`共 ${model.samples} 次请求，提示词平均 ${model.avgPromptChars} 字符`}>
+                <Row key={model.name} label={model.name} hint={t("developer.overview.modelHint", { samples: model.samples, avgPromptChars: model.avgPromptChars ?? 0 })}>
                   <Value>{formatMs(model.p50Ms)} / {formatMs(model.p90Ms)}</Value>
                 </Row>
               ))}
@@ -361,6 +369,7 @@ function OverviewPanel() {
 }
 
 function SmartTestPanel({ onFinished }: { onFinished: () => void }) {
+  const t = useT();
   const [source, setSource] = useState<"replay" | "text">("replay");
   const [text, setText] = useState("");
   const [running, setRunning] = useState(false);
@@ -386,26 +395,26 @@ function SmartTestPanel({ onFinished }: { onFinished: () => void }) {
     <InspectorBody>
       <SmartPreviewPanel />
       <Group>
-        <Row label="测试内容">
+        <Row label={t("developer.test.sourceLabel")}>
           <Tabs
             variant="view"
-            ariaLabel="测试内容"
-            tabs={[{ key: "replay", label: "重放最近一次语音输入" }, { key: "text", label: "自定义文本" }]}
+            ariaLabel={t("developer.test.sourceLabel")}
+            tabs={[{ key: "replay", label: t("developer.test.sourceReplay") }, { key: "text", label: t("developer.test.sourceText") }]}
             active={source}
             onChange={(key) => setSource(key as "replay" | "text")}
           />
         </Row>
         {source === "text" && (
           <div className="px-3.5 py-3">
-            <Textarea aria-label="测试文本" rows={4} value={text} onChange={(event) => setText(event.target.value)} />
+            <Textarea aria-label={t("developer.test.textAriaLabel")} rows={4} value={text} onChange={(event) => setText(event.target.value)} />
           </div>
         )}
         <Row
-          label="向当前模型发 3 次真实请求"
-          message={<>按量计费的模型会产生费用。{error && <span role="alert" className="text-[var(--color-err)]"> {error}</span>}</>}
+          label={t("developer.test.runLabel")}
+          message={<>{t("developer.test.costNotice")}{error && <span role="alert" className="text-[var(--color-err)]"> {error}</span>}</>}
         >
           <Button size="sm" variant="primary" disabled={running || (source === "text" && !text.trim())} onClick={() => void start()}>
-            {running ? "测试中…" : "开始测试"}
+            {running ? t("developer.test.running") : t("developer.test.start")}
           </Button>
         </Row>
       </Group>
@@ -423,6 +432,7 @@ function traceRunQuery(id: string): Query<RunRecord | null> {
 
 /** 开发者模式：采集训练数据、查看每次听写的耗时记录，并测试智能处理和模型速度。 */
 export function DeveloperPage() {
+  const t = useT();
   const runsQuery = useCachedQuery(traceRunsQuery);
   const runs = runsQuery.data ?? [];
   const [active, setActive] = useState<string>(COLLECT);
@@ -440,37 +450,37 @@ export function DeveloperPage() {
   }, [refresh]);
 
   const items: NodeItem<string>[] = [
-    { key: COLLECT, label: "数据采集", icon: <Database {...iconProps} /> },
-    { key: OVERVIEW, label: "统计", icon: <BarChart3 {...iconProps} /> },
-    { key: RUNS, label: "运行记录", icon: <History {...iconProps} /> },
-    { key: TEST, label: "智能处理测试", icon: <FlaskConical {...iconProps} />, dividerBefore: true },
-    { key: BENCH, label: "模型测速", icon: <Gauge {...iconProps} /> },
-    { key: WINDOWS, label: "原生窗口测试", icon: <AppWindow {...iconProps} /> },
-    ...(isMacOS ? [] : [{ key: POINTER, label: "指向测试", icon: <MousePointer2 {...iconProps} /> }]),
+    { key: COLLECT, label: t("developer.nav.collect"), icon: <Database {...iconProps} /> },
+    { key: OVERVIEW, label: t("developer.nav.overview"), icon: <BarChart3 {...iconProps} /> },
+    { key: RUNS, label: t("developer.nav.runs"), icon: <History {...iconProps} /> },
+    { key: TEST, label: t("developer.nav.smartTest"), icon: <FlaskConical {...iconProps} />, dividerBefore: true },
+    { key: BENCH, label: t("developer.nav.modelBench"), icon: <Gauge {...iconProps} /> },
+    { key: WINDOWS, label: t("developer.nav.nativeWindows"), icon: <AppWindow {...iconProps} /> },
+    ...(isMacOS ? [] : [{ key: POINTER, label: t("developer.nav.pointerProbe"), icon: <MousePointer2 {...iconProps} /> }]),
     // 本地模型对比依赖仓库 `.local-data/` 里的模型和 llama.cpp，只有开发构建有。
-    ...(import.meta.env.DEV ? [{ key: LOCAL, label: "本地模型对比", icon: <Cpu {...iconProps} /> }] : []),
+    ...(import.meta.env.DEV ? [{ key: LOCAL, label: t("developer.nav.localCompare"), icon: <Cpu {...iconProps} /> }] : []),
   ];
   const activeItem = items.find((item) => item.key === active);
   const runPicker = active === RUNS && runs.length > 0 && (
-    <Select aria-label="选择运行记录" className="w-80" size="sm" value={runId} onChange={(event) => setPickedRun(event.target.value)}>
-      {runs.map((run) => <option key={run.id} value={run.id}>{runLabel(run)}</option>)}
+    <Select aria-label={t("developer.runs.pickerAriaLabel")} className="w-80" size="sm" value={runId} onChange={(event) => setPickedRun(event.target.value)}>
+      {runs.map((run) => <option key={run.id} value={run.id}>{runLabel(run, t)}</option>)}
     </Select>
   );
 
   return (
     <MasterDetail
       wide
-      title="开发者"
+      title={t("developer.title")}
       activeKey={active}
       keyOrder={items.map((item) => item.key)}
-      list={<NodeList ariaLabel="开发者工具" items={items} active={active} onSelect={setActive} />}
+      list={<NodeList ariaLabel={t("developer.nav.ariaLabel")} items={items} active={active} onSelect={setActive} />}
     >
       <InspectorHeader title={activeItem?.label ?? ""} right={runPicker} />
       {error && <p role="alert" className="-mt-2 mb-4 text-xs text-[var(--color-err)]">{error}</p>}
       {active === COLLECT && <CollectPanel />}
       {active === OVERVIEW && <OverviewPanel />}
       {active === RUNS && runsQuery.data && runs.length === 0 && (
-        <p className="text-[13px] text-[var(--color-fg-muted)]">还没有记录，开发者模式下语音输入一次就会出现。</p>
+        <p className="text-[13px] text-[var(--color-fg-muted)]">{t("developer.runs.empty")}</p>
       )}
       {active === TEST && <SmartTestPanel onFinished={refresh} />}
       {active === BENCH && <ModelBenchPanel onFinished={refresh} />}

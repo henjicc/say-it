@@ -1,3 +1,4 @@
+import { t, type MessageKey } from "@/i18n";
 import { CMD, cmd } from "@/lib/tauri";
 import {
   useDictationStore,
@@ -32,15 +33,19 @@ type RuntimePayload = {
   activeAppContext?: ActiveAppContextSummary | null;
 };
 
-const labels: Record<string, string> = {
-  idle: "速记就绪",
-  waitingForVoice: "正在等待声音…（再次按快捷键停止并注入）",
-  recording: "正在聆听…（再次按快捷键停止并注入）",
-  finishing: "识别中，正在等待完整文本…",
-  processingFile: "识别中，正在处理完整录音…",
-  injecting: "识别完成，正在注入…",
-  failed: "语音输入出错",
+const PHASE_LABEL_KEYS: Record<DictationPhase, MessageKey> = {
+  idle: "dictation.controller.status.idle",
+  waitingForVoice: "dictation.controller.status.waitingForVoice",
+  recording: "dictation.controller.status.recording",
+  finishing: "dictation.controller.status.finishing",
+  processingFile: "dictation.controller.status.processingFile",
+  injecting: "dictation.controller.status.injecting",
+  failed: "dictation.controller.status.failed",
 };
+
+function phaseLabel(phase: DictationPhase): string {
+  return t(PHASE_LABEL_KEYS[phase] ?? PHASE_LABEL_KEYS.idle);
+}
 
 configureHotkeys({
   setStatus: (statusText, statusTone = "") => useDictationStore.setState({ statusText, statusTone }),
@@ -55,7 +60,7 @@ export function applyDictationRuntime(payload: RuntimePayload) {
     recording: !!payload.recording,
     latestText: payload.text || useDictationStore.getState().latestText,
     liveText: active ? (payload.text ?? useDictationStore.getState().liveText) : "",
-    statusText: error ? `语音输入出错：${error}` : labels[phase] || labels.idle,
+    statusText: error ? t("dictation.controller.error", { error }) : phaseLabel(phase),
     statusTone: error || phase === "failed" ? "err" : phase === "idle" ? "" : "ok",
     activeAppContext: payload.activeAppContext ?? useDictationStore.getState().activeAppContext,
   });
@@ -68,7 +73,7 @@ export async function loadDictationRuntime() {
 
 async function invokeRuntime(command: string) {
   try { await cmd(command); }
-  catch (error) { useDictationStore.setState({ statusText: `语音输入出错：${String(error)}`, statusTone: "err" }); }
+  catch (error) { useDictationStore.setState({ statusText: t("dictation.controller.error", { error: String(error) }), statusTone: "err" }); }
 }
 export async function toggleDictation() { await invokeRuntime(CMD.dictationToggle); }
 export async function startDictationByShortcut() { await cmd(CMD.dictationStart); }
@@ -78,5 +83,11 @@ export async function cancelDictation() { await cmd(CMD.dictationCancel); }
 export function shutdownDictationMic() { /* 生命周期由 Rust 服务持有，不随 WebView 卸载。 */ }
 export function clearDictLog() { useDictationStore.setState({ log: "" }); }
 export function handleShortcutError(payload: { key_code?: string; message?: string }) {
-  useDictationStore.setState({ statusText: `快捷键注册失败（${payload.key_code || "?"}）：${payload.message || "未知错误"}`, statusTone: "err" });
+  useDictationStore.setState({
+    statusText: t("dictation.controller.shortcutError", {
+      keyCode: payload.key_code || "?",
+      message: payload.message || t("dictation.common.unknownError"),
+    }),
+    statusTone: "err",
+  });
 }

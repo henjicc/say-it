@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
 import type { DictationProfile, ExtraDictationShortcut, ShortcutCombo } from "@/features/dictation/hotkeys";
 
 type Tone = "" | "ok" | "err";
@@ -51,7 +52,7 @@ interface DictationState {
 }
 
 export const useDictationStore = create<DictationState>(() => ({
-  statusText: "语音输入未激活",
+  statusText: t("common.dictation.idleStatus"),
   statusTone: "",
   latestText: "",
   liveText: "",

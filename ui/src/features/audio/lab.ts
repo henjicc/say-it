@@ -1,5 +1,6 @@
 // 音频调校的 PCM 与 DSP 已在 Rust；前端只消费波形摘要和临时试听文件。
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { t } from "@/i18n";
 import { CMD, cmd } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useAudioStore, emptyMeters, type PlaybackTrack } from "@/store/useAudioStore";
@@ -21,7 +22,7 @@ function apply(snapshot: Snapshot) {
   const stats = snapshot.stats; useAudioStore.setState({ recording: snapshot.recording, canPlay: !snapshot.recording && snapshot.rawWaveform.length > 0, meters: stats ? { olufs: `${stats.inLufs.toFixed(1)} LUFS`, orms: "-", opeak: stats.inPeakDb.toFixed(1), plufs: `${stats.outLufs.toFixed(1)} LUFS`, prms: "-", ppeak: stats.outPeakDb.toFixed(1), clip: String(stats.clippedSamples) } : { ...emptyMeters } });
 }
 export function setCanvases(raw: HTMLCanvasElement | null, processed: HTMLCanvasElement | null) { rawCanvas = raw; processedCanvas = processed; if (last) apply(last); }
-export function applyAudioLabRuntime(snapshot: Snapshot) { apply(snapshot); if (snapshot.error) useAudioStore.setState({ recInfo: `录音失败：${snapshot.error}`, recTone: "err", recording: false }); }
+export function applyAudioLabRuntime(snapshot: Snapshot) { apply(snapshot); if (snapshot.error) useAudioStore.setState({ recInfo: t("common.audioLab.recordFailed", { error: snapshot.error }), recTone: "err", recording: false }); }
 export async function loadAudioLabRuntime() { applyAudioLabRuntime(await cmd<Snapshot>(CMD.getAudioLabRuntime)); }
 /**
  * 连点保护：请求在途时再点一次会直接落到后端的重复启动路径。
@@ -31,7 +32,7 @@ export async function loadAudioLabRuntime() { applyAudioLabRuntime(await cmd<Sna
  */
 let toggling = false;
 let processingRevision = 0;
-export async function toggleRecord() { if (toggling) return; toggling = true; try { if (useAudioStore.getState().recording) { const snapshot = await cmd<Snapshot>(CMD.audioLabStop); apply(snapshot); await reprocess(); useAudioStore.setState({ recInfo: "录音完成", recTone: "ok" }); } else { stopPlayback(); processingRevision += 1; const snapshot = await cmd<Snapshot>(CMD.audioLabStart, { deviceName: useDictPrefs.getState().prefs.micDeviceId || undefined }); apply(snapshot); useAudioStore.setState({ recInfo: "录音中…", recTone: "" }); } } catch (error) { useAudioStore.setState({ recInfo: `录音失败：${error}`, recTone: "err", recording: false }); } finally { toggling = false; } }
+export async function toggleRecord() { if (toggling) return; toggling = true; try { if (useAudioStore.getState().recording) { const snapshot = await cmd<Snapshot>(CMD.audioLabStop); apply(snapshot); await reprocess(); useAudioStore.setState({ recInfo: t("common.audioLab.recordDone"), recTone: "ok" }); } else { stopPlayback(); processingRevision += 1; const snapshot = await cmd<Snapshot>(CMD.audioLabStart, { deviceName: useDictPrefs.getState().prefs.micDeviceId || undefined }); apply(snapshot); useAudioStore.setState({ recInfo: t("common.audioLab.recording"), recTone: "" }); } } catch (error) { useAudioStore.setState({ recInfo: t("common.audioLab.recordFailed", { error: String(error) }), recTone: "err", recording: false }); } finally { toggling = false; } }
 export async function reprocess() {
   const revision = ++processingRevision;
   try {
@@ -41,7 +42,7 @@ export async function reprocess() {
     if (revision === processingRevision) throw error;
   }
 }
-export function paramChanged() { if (timer) clearTimeout(timer); timer = setTimeout(() => { void reprocess().catch((error) => useAudioStore.setState({ recInfo: `处理失败：${error}`, recTone: "err" })); }, 120); }
+export function paramChanged() { if (timer) clearTimeout(timer); timer = setTimeout(() => { void reprocess().catch((error) => useAudioStore.setState({ recInfo: t("common.audioLab.processFailed", { error: String(error) }), recTone: "err" })); }, 120); }
 function ensureAudio() {
   if (audio) return audio;
   audio = new Audio();
@@ -68,7 +69,7 @@ export async function togglePlay(track: PlaybackTrack) {
     await player.play();
     useAudioStore.setState({ playback: { track, paused: false } });
   } catch (error) {
-    useAudioStore.setState({ playback: null, recInfo: `播放失败：${error}`, recTone: "err" });
+    useAudioStore.setState({ playback: null, recInfo: t("common.audioLab.playFailed", { error: String(error) }), recTone: "err" });
   }
 }
 export function stopPlayback() {

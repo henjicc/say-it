@@ -5,6 +5,7 @@ import { MicDeviceSelect, useMicPermissionDenied } from "@/features/audio/MicCon
 import { useMicLevel } from "@/features/audio/useMicLevel";
 import { useSetupPermissions } from "@/features/onboarding/permissions";
 import { floatingOrbWaveScale } from "@/floating-orb/interaction";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
@@ -23,6 +24,7 @@ export function PermissionStep({
   dataRoot: DataRootStatus | undefined;
   onOpenDirPicker: () => void;
 }) {
+  const t = useT();
   const micDeviceId = useDictPrefs((state) => state.prefs.micDeviceId);
   const { level, startError } = useMicLevel(micDeviceId, { processed: true });
   const permissions = useSetupPermissions();
@@ -38,67 +40,75 @@ export function PermissionStep({
   }, [fraction, mic.denied, micDeviceId, startError]);
 
   const micReady = !mic.denied && !startError && heardDevice === micDeviceId;
-  const activeDir = dataRoot?.configuredRoot ?? "读取中…";
+  const activeDir = dataRoot?.configuredRoot ?? t("onboarding.permission.loadingDir");
   const inputMonitoringCheck = permissions.check("inputMonitoring");
   const screenRecordingCheck = permissions.check("screenRecording");
 
   const macPermCards = [
     {
       id: "permissions",
-      title: "辅助功能",
-      tag: "必选",
-      desc: "把整理好的文字自动输入当前软件",
+      title: t("onboarding.permission.accessibility.title"),
+      tag: t("onboarding.permission.tag.required"),
+      desc: t("onboarding.permission.accessibility.desc"),
       ready: permissions.textInputReady,
       required: true,
       pending: "",
       error: permissions.errors.permissions,
-      actionLabel: permissions.requesting ? "请求中…" : "授予权限",
+      actionLabel: permissions.requesting
+        ? t("onboarding.permission.requesting")
+        : t("onboarding.permission.grant"),
       disabled: permissions.requesting,
       onAction: () => void permissions.requestTextInput(),
     },
     {
       id: "inputMonitoring",
-      title: "输入监控",
-      tag: inputMonitoringCheck ? "推荐" : "可选",
-      desc: "支持使用 CapsLock 快捷键触发听写",
+      title: t("onboarding.permission.inputMonitoring.title"),
+      tag: inputMonitoringCheck
+        ? t("onboarding.permission.tag.recommended")
+        : t("onboarding.permission.tag.optional"),
+      desc: t("onboarding.permission.inputMonitoring.desc"),
       ready: inputMonitoringCheck?.status === "ready",
       required: false,
       pending: inputMonitoringCheck && inputMonitoringCheck.status !== "ready"
-        ? "未授权时 CapsLock 快捷键无法使用"
+        ? t("onboarding.permission.inputMonitoring.pending")
         : "",
       error: permissions.errors.inputMonitoring,
-      actionLabel: "打开系统设置",
+      actionLabel: t("onboarding.permission.openSettings"),
       disabled: false,
       onAction: () => permissions.openSettings("inputMonitoring", "input-monitoring"),
     },
     {
       id: "screenRecording",
-      title: "屏幕录制",
-      tag: "可选",
-      desc: "参考当前窗口文字，专有名词更准",
+      title: t("onboarding.permission.screenRecording.title"),
+      tag: t("onboarding.permission.tag.optional"),
+      desc: t("onboarding.permission.screenRecording.desc"),
       ready: screenRecordingCheck?.status === "ready",
       required: false,
       pending: screenRecordingCheck && screenRecordingCheck.status !== "ready"
-        ? "允许后要重启说吧!才生效"
+        ? t("onboarding.permission.screenRecording.pending")
         : "",
       error: permissions.errors.screenRecording,
-      actionLabel: "打开系统设置",
+      actionLabel: t("onboarding.permission.openSettings"),
       disabled: false,
       onAction: () => permissions.openSettings("screenRecording", "screen-recording"),
     },
   ];
 
+  const micDeniedText = mic.error
+    ? t("onboarding.permission.mic.deniedMsgWithError", { error: mic.error })
+    : t("onboarding.permission.mic.deniedMsg");
+
   return (
-    <div className="flex min-h-full flex-col justify-center pb-4" aria-label="权限与目录准备">
+    <div className="flex min-h-full flex-col justify-center pb-4" aria-label={t("onboarding.permission.ariaLabel")}>
       <div className="space-y-6">
         <div className="space-y-1.5 text-center">
           <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
-            {permissions.needed ? "权限与目录准备" : "收音与目录准备"}
+            {permissions.needed ? t("onboarding.permission.titleMac") : t("onboarding.permission.titleWin")}
           </h1>
           <p className="flex min-h-[24px] items-center justify-center text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
             {permissions.needed
-              ? "先确认麦克风收音、数据存放位置与系统权限，后续可随时在设置中调整"
-              : "先确认麦克风正常收音，并选择模型权重与听写记录的存放位置"}
+              ? t("onboarding.permission.subtitleMac")
+              : t("onboarding.permission.subtitleWin")}
           </p>
         </div>
 
@@ -106,24 +116,26 @@ export function PermissionStep({
         <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
           <div className="ob-card flex flex-col justify-between gap-3 p-4">
             <div className="flex h-5 items-center justify-between gap-2">
-              <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">麦克风</span>
+              <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">
+                {t("onboarding.permission.mic.title")}
+              </span>
               {mic.denied ? (
                 <span className="shrink-0 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-err)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-err)]">
-                  未授权
+                  {t("onboarding.permission.mic.denied")}
                 </span>
               ) : micReady ? (
                 <span className="shrink-0 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-ok)_14%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-ok)]">
-                  已就绪
+                  {t("onboarding.permission.mic.ready")}
                 </span>
               ) : (
                 <span className="shrink-0 rounded-[var(--radius-xs)] bg-[var(--color-line)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-fg-subtle)]">
-                  等待收音
+                  {t("onboarding.permission.mic.waiting")}
                 </span>
               )}
             </div>
 
             <div className="flex h-[var(--control-h)] items-center">
-              <MicDeviceSelect ariaLabel="麦克风" onChangeDevice={() => setHeardDevice(null)} />
+              <MicDeviceSelect ariaLabel={t("onboarding.permission.mic.title")} onChangeDevice={() => setHeardDevice(null)} />
             </div>
 
             {mic.denied ? (
@@ -131,16 +143,16 @@ export function PermissionStep({
                 <span
                   role="alert"
                   className="min-w-0 truncate text-xs text-[var(--color-err)]"
-                  title={`麦克风权限已被拒绝${mic.error ? `：${mic.error}` : ""}`}
+                  title={micDeniedText}
                 >
-                  麦克风权限已被拒绝{mic.error && `：${mic.error}`}
+                  {micDeniedText}
                 </span>
                 <button
                   type="button"
                   onClick={mic.openSettings}
                   className="shrink-0 cursor-pointer text-xs font-medium text-[var(--color-accent-text)] hover:underline"
                 >
-                  打开系统设置
+                  {t("onboarding.permission.openSettings")}
                 </button>
               </div>
             ) : startError ? (
@@ -148,14 +160,14 @@ export function PermissionStep({
                 <span
                   role="alert"
                   className="min-w-0 truncate text-xs text-[var(--color-err)]"
-                  title={`无法使用麦克风：${startError}`}
+                  title={t("onboarding.permission.mic.error", { error: startError })}
                 >
-                  无法使用麦克风：{startError}
+                  {t("onboarding.permission.mic.error", { error: startError })}
                 </span>
               </div>
             ) : (
               <div className="flex h-5 items-center justify-between gap-3">
-                <div className="flex h-4 items-end gap-1.5" aria-label="麦克风实时音量">
+                <div className="flex h-4 items-end gap-1.5" aria-label={t("onboarding.permission.mic.levelLabel")}>
                   {WAVE_WEIGHTS.map((weight, index) => {
                     const pct = Math.max(18, Math.min(100, Math.round(18 + fraction * 82 * weight)));
                     return (
@@ -173,7 +185,7 @@ export function PermissionStep({
                     micReady ? "font-medium text-[var(--color-ok)]" : "text-[var(--color-fg-muted)]",
                   )}
                 >
-                  {micReady ? "收音正常" : "对着麦克风说句话"}
+                  {micReady ? t("onboarding.permission.mic.working") : t("onboarding.permission.mic.prompt")}
                 </span>
               </div>
             )}
@@ -181,14 +193,18 @@ export function PermissionStep({
 
           <div className="ob-card flex flex-col justify-between gap-3 p-4">
             <div className="flex h-5 items-center justify-between gap-2">
-              <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">数据存放位置</span>
+              <span className="shrink-0 text-[14px] font-semibold text-[var(--color-fg)]">
+                {t("onboarding.permission.dataDir.title")}
+              </span>
               {dataRoot?.restartRequired ? (
                 <span className="shrink-0 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-warn)_16%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-warn)]">
-                  待重启
+                  {t("onboarding.permission.dataDir.restartPending")}
                 </span>
               ) : (
                 <span className="shrink-0 rounded-[var(--radius-xs)] bg-[var(--color-line)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-fg-subtle)]">
-                  {dataRoot?.isCustom ? "自定义目录" : "默认目录"}
+                  {dataRoot?.isCustom
+                    ? t("onboarding.permission.dataDir.custom")
+                    : t("onboarding.permission.dataDir.default")}
                 </span>
               )}
             </div>
@@ -208,7 +224,7 @@ export function PermissionStep({
                   onClick={() => void cmd(CMD.restartApp)}
                   className="shrink-0 px-2.5 text-xs text-[var(--color-warn)]"
                 >
-                  立即重启
+                  {t("onboarding.permission.dataDir.restartNow")}
                 </Button>
               ) : (
                 <Button
@@ -216,7 +232,7 @@ export function PermissionStep({
                   onClick={onOpenDirPicker}
                   className="shrink-0 px-2.5 text-xs"
                 >
-                  更改
+                  {t("onboarding.permission.dataDir.change")}
                 </Button>
               )}
             </div>
@@ -228,7 +244,9 @@ export function PermissionStep({
                   dataRoot?.restartRequired ? "text-[var(--color-warn)]" : "text-[var(--color-fg-subtle)]",
                 )}
               >
-                {dataRoot?.restartRequired ? "新目录将在重启说吧!后生效" : "存放模型权重与听写记录"}
+                {dataRoot?.restartRequired
+                  ? t("onboarding.permission.dataDir.restartHint")
+                  : t("onboarding.permission.dataDir.hint")}
               </span>
             </div>
           </div>
@@ -238,8 +256,12 @@ export function PermissionStep({
         {permissions.needed && (
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2 px-0.5">
-              <div className="text-[13px] font-semibold text-[var(--color-fg)]">macOS 系统权限</div>
-              <span className="text-xs text-[var(--color-fg-subtle)]">授权后回到窗口将自动刷新</span>
+              <div className="text-[13px] font-semibold text-[var(--color-fg)]">
+                {t("onboarding.permission.macTitle")}
+              </div>
+              <span className="text-xs text-[var(--color-fg-subtle)]">
+                {t("onboarding.permission.macAutoRefresh")}
+              </span>
             </div>
             <div className="grid grid-cols-1 items-stretch gap-3.5 md:grid-cols-3">
               {macPermCards.map((item) => (
@@ -273,7 +295,9 @@ export function PermissionStep({
 
                   <div className="flex min-h-[28px] items-center justify-between">
                     {item.ready ? (
-                      <span className="text-xs font-medium text-[var(--color-ok)]">✓ 已授权</span>
+                      <span className="text-xs font-medium text-[var(--color-ok)]">
+                        {t("onboarding.permission.granted")}
+                      </span>
                     ) : (
                       <Button
                         size="sm"

@@ -1,10 +1,13 @@
+import { useT } from "@/i18n";
+
 /** 品牌标记：图形取自 src-tauri/icons/source/icon-small.svg，底板跟随用户强调色。 */
 export function AppMark({ size = "sm" }: { size?: "sm" | "lg" }) {
+  const t = useT();
   const large = size === "lg";
   return (
     <span
       role="img"
-      aria-label="说吧!"
+      aria-label={t("common.brand")}
       className={
         large
           ? "block h-12 w-12 flex-none overflow-hidden rounded-[11px] bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)]"

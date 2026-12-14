@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { CMD, cmd } from "@/lib/tauri";
+import { t } from "@/i18n";
+import { localizeModelLabel, localizeProviderName } from "@/i18n/catalog";
 import { audioPrice, FREE_PRICE, tokenPrice, type ModelPrice, type SdkPricing } from "@/features/models/pricing";
 
 export interface ModelInfo {
@@ -47,7 +49,7 @@ const catalogListeners = new Set<() => void>();
 
 export async function loadModelCatalog(): Promise<ModelCatalogResponse> {
   catalog = await cmd<ModelCatalogResponse>(CMD.getModelCatalog);
-  if (!catalog.models.length) throw new Error("后端模型目录为空");
+  if (!catalog.models.length) throw new Error(t("models.registry.emptyCatalog"));
   return catalog;
 }
 
@@ -67,7 +69,7 @@ export function useModelCatalogRevision() {
   );
 }
 export function currentCatalog(): ModelCatalogResponse {
-  if (!catalog) throw new Error("模型目录尚未加载");
+  if (!catalog) throw new Error(t("models.registry.notLoaded"));
   return catalog;
 }
 /** 目录尚未加载（如单元测试）时没有价格。 */
@@ -79,18 +81,18 @@ export function asrModelMode(item: Pick<ModelInfo, "category">): AsrModelMode | 
   return undefined;
 }
 export function asrModelModeLabel(mode: AsrModelMode): string {
-  return mode === "realtime" ? "实时" : "非实时";
+  return mode === "realtime" ? t("models.mode.realtime") : t("models.mode.nonRealtime");
 }
 /** 去掉插件名称里自带的识别方式后缀；识别方式用单独的标签显示。 */
-export function asrModelBaseLabel(item: Pick<ModelInfo, "label">): string {
-  return item.label.replace(/\s*[（(](?:实时|非实时)[）)]\s*$/u, "");
+export function asrModelBaseLabel(item: Pick<ModelInfo, "label"> & { id?: string }): string {
+  return localizeModelLabel(item.id ?? "", item.label).replace(/\s*[（(](?:实时|非实时|Realtime|Offline)[）)]\s*$/iu, "");
 }
 export function isLocalAsrModel(item: Pick<ModelInfo, "category" | "protocol">): boolean {
   return Boolean(asrModelMode(item))
     && (item.protocol === "builtin-macos-speech" || item.protocol.startsWith("local-"));
 }
 export function catalogModelPrice(item: ModelInfo): ModelPrice | undefined {
-  if (isLocalAsrModel(item)) return FREE_PRICE;
+  if (isLocalAsrModel(item)) return { text: FREE_PRICE.text };
   const pricing = item.capabilityId ? sdkPricing()?.capabilities[item.capabilityId] : undefined;
   if (item.category === "translation") {
     return item.protocol === "sdk-capability-translation" && pricing?.billing === "tokens" ? tokenPrice(pricing) : undefined;
@@ -100,7 +102,10 @@ export function catalogModelPrice(item: ModelInfo): ModelPrice | undefined {
 export function optionsForScene(scene: string): AsrModelOption[] {
   const current = currentCatalog();
   const providerNames = new Map(
-    (current.providers.profiles || []).map((provider) => [provider.id, provider.displayName]),
+    (current.providers.profiles || []).map((provider) => [
+      provider.id,
+      localizeProviderName(provider.id, provider.displayName),
+    ]),
   );
   return current.models.filter((item) => item.scenes.includes(scene)).map((item) => {
     const local = isLocalAsrModel(item);
@@ -108,9 +113,9 @@ export function optionsForScene(scene: string): AsrModelOption[] {
       value: item.id,
       label: asrModelBaseLabel(item),
       providerId: item.providerId,
-      providerLabel: providerNames.get(item.providerId) || item.providerId,
+      providerLabel: providerNames.get(item.providerId) || localizeProviderName(item.providerId, item.providerId),
       filterProviderId: local ? "local" : undefined,
-      filterProviderLabel: local ? "本地" : undefined,
+      filterProviderLabel: local ? t("models.source.localShort") : undefined,
       mode: asrModelMode(item),
       price: catalogModelPrice(item),
       shownByDefault: item.shownByDefault ?? true,
@@ -129,7 +134,7 @@ export function ocrOptionsForScene(scene: string): OcrModelOption[] {
       const provider = byProvider.get(item.providerId);
       return {
         value: item.id,
-        label: item.label,
+        label: localizeModelLabel(item.id, item.label),
         providerId: item.providerId,
         remote: provider?.kind.startsWith("plugin:") ?? false,
       };
@@ -139,7 +144,7 @@ export function ocrOptionsForScene(scene: string): OcrModelOption[] {
     .filter((provider) => !explicitProviders.has(provider.id))
     .map((provider) => ({
       value: provider.id,
-      label: provider.displayName,
+      label: localizeProviderName(provider.id, provider.displayName),
       providerId: provider.id,
       remote: provider.kind.startsWith("plugin:"),
     }));
@@ -150,7 +155,7 @@ export const supportsAlignmentTimestamps = (id: string) => modelInfo(id)?.suppor
 export function timestampCapableLabels(scene: string): string[] {
   return currentCatalog()
     .models.filter((item) => item.scenes.includes(scene) && item.supportsAlignmentTimestamps)
-    .map((item) => item.label);
+    .map((item) => localizeModelLabel(item.id, item.label));
 }
 export const isQwenRealtimeModel = (id: string) => modelInfo(id)?.isQwenRealtime ?? false;
 export const isQwenFileModel = (id: string) => modelInfo(id)?.isQwenFile ?? false;

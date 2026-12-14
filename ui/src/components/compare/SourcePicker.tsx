@@ -1,14 +1,16 @@
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/cn";
 import { FileCard, useFileDrop, useFilePick } from "@/features/transcription/filePicker";
+import { useT, type MessageKey } from "@/i18n";
 import { useCompareStore, type CompareSourceMode } from "@/store/useCompareStore";
 
-const SOURCE_OPTIONS: { value: CompareSourceMode; label: string }[] = [
-  { value: "record", label: "录音" },
-  { value: "upload", label: "上传音频文件" },
+const SOURCE_OPTIONS: { value: CompareSourceMode; labelKey: MessageKey }[] = [
+  { value: "record", labelKey: "models.compare.sourceRecord" },
+  { value: "upload", labelKey: "models.compare.sourceUpload" },
 ];
 
 export function SourcePicker() {
+  const t = useT();
   const sourceMode = useCompareStore((s) => s.prefs.sourceMode);
   const patch = useCompareStore((s) => s.patch);
   const phase = useCompareStore((s) => s.phase);
@@ -32,7 +34,7 @@ export function SourcePicker() {
             className={cn(sourceMode !== option.value && "border-transparent bg-transparent")}
             onClick={() => patch({ sourceMode: option.value })}
           >
-            {option.label}
+            {t(option.labelKey)}
           </Button>
         ))}
       </div>
@@ -46,7 +48,7 @@ export function SourcePicker() {
           message={message}
           onPick={pickFile}
           statusTone="idle"
-          statusText={selectedFile ? "已选择文件" : ""}
+          statusText={selectedFile ? t("models.compare.fileSelected") : ""}
         />
       )}
     </div>

@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useT } from "@/i18n";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Select } from "@/components/ui/Input";
 import { Tabs } from "@/components/ui/Tabs";
@@ -24,13 +25,14 @@ const SUBTITLE_SCENES = ["subtitles"];
 const systemAudioSupportsDeviceSelection = isWindows;
 
 export function SubtitleShortcutRow() {
+  const t = useT();
   const shortcut = useSubtitleStore((s) => s.shortcut);
   return (
-    <Row label="快捷键" hint="用快捷键开始或停止实时字幕；按 Esc 取消录制，聚焦后按 Delete 清除。">
+    <Row label={t("subtitles.section.shortcut")} hint={t("subtitles.section.shortcutHint")}>
       <div className={ROW_CONTROL_W}>
         <ShortcutRecorder
           value={shortcut}
-          ariaLabel="实时字幕快捷键"
+          ariaLabel={t("subtitles.section.shortcutAria")}
           onChange={setSubtitleShortcut}
           onClear={clearSubtitleShortcut}
         />
@@ -41,6 +43,7 @@ export function SubtitleShortcutRow() {
 
 /** 声音来源。麦克风设备与语音输入共用全局偏好，这里只决定用麦克风还是系统音频。 */
 export function SubtitleSourceRow() {
+  const t = useT();
   const prefs = useSubtitleStore((s) => s.prefs);
   const running = useSubtitleStore((s) => s.running);
   const patch = useSubtitleStore((s) => s.patch);
@@ -61,25 +64,29 @@ export function SubtitleSourceRow() {
   };
 
   return (
-    <Row label="声音来源" hint="麦克风适合识别自己说话；系统音频适合给会议、视频或直播配实时字幕。">
+    <Row label={t("subtitles.section.source")} hint={t("subtitles.section.sourceHint")}>
       <Select
         className={ROW_CONTROL_W}
-        aria-label="声音来源"
+        aria-label={t("subtitles.section.source")}
         searchable={inputs.length + outputs.length > 5}
-        searchPlaceholder="搜索设备…"
+        searchPlaceholder={t("subtitles.section.searchDevice")}
         value={value}
         disabled={running}
         onChange={(event) => onChange(event.target.value)}
       >
-        <option value={buildSubtitleSource("mic")}>麦克风（系统默认）</option>
+        <option value={buildSubtitleSource("mic")}>{t("subtitles.section.sourceMicDefault")}</option>
         <option value={buildSubtitleSource("system")} disabled={!systemAudioSupported}>
-          {systemAudioSupported ? (isMacOS ? "系统音频（需录制权限）" : "系统音频（默认）") : "系统音频（当前平台暂不支持）"}
+          {systemAudioSupported
+            ? isMacOS
+              ? t("subtitles.section.sourceSystemMac")
+              : t("subtitles.section.sourceSystemDefault")
+            : t("subtitles.section.sourceSystemUnsupported")}
         </option>
-        {inputs.length > 0 && <option value="__group_inputs" disabled>— 输入设备 —</option>}
+        {inputs.length > 0 && <option value="__group_inputs" disabled>{t("subtitles.section.groupInputs")}</option>}
         {inputs.map((device) => (
           <option key={`in:${device.name}`} value={buildSubtitleSource("mic", device.name)}>{device.name}</option>
         ))}
-        {systemAudioSupportsDeviceSelection && outputs.length > 0 && <option value="__group_outputs" disabled>— 输出设备 —</option>}
+        {systemAudioSupportsDeviceSelection && outputs.length > 0 && <option value="__group_outputs" disabled>{t("subtitles.section.groupOutputs")}</option>}
         {systemAudioSupportsDeviceSelection && outputs.map((device) => (
           <option key={`out:${device.name}`} value={buildSubtitleSource("system", device.name)}>{device.name}</option>
         ))}
@@ -89,7 +96,8 @@ export function SubtitleSourceRow() {
 }
 
 /** label 是「用途」页里按功能名显示的行名，功能页里用默认名。 */
-export function SubtitleAsrRow({ label = "识别模型", hint }: { label?: string; hint?: string } = {}) {
+export function SubtitleAsrRow({ label, hint }: { label?: string; hint?: string } = {}) {
+  const t = useT();
   useModelCatalogRevision();
   const prefs = useSubtitleStore((s) => s.prefs);
   const running = useSubtitleStore((s) => s.running);
@@ -97,14 +105,14 @@ export function SubtitleAsrRow({ label = "识别模型", hint }: { label?: strin
   const options = useOfferedAsrOptions(SUBTITLE_ASR_MODEL_OPTIONS, prefs.asrModel);
   const issue = useAsrUsageIssue(prefs.asrModel, SUBTITLE_SCENES);
   return (
-    <Row label={label} hint={hint} controlId="subtitle-asr-model" message={issue}>
+    <Row label={label ?? t("subtitles.section.asrModel")} hint={hint} controlId="subtitle-asr-model" message={issue}>
       <div className={ROW_CONTROL_W}>
         <ModelPicker
           id="subtitle-asr-model"
           value={prefs.asrModel}
           disabled={running}
           options={options}
-          panelLabel="选择语音识别模型"
+          panelLabel={t("subtitles.section.asrPanelLabel")}
           onChange={(value) => patch({ asrModel: value })}
         />
       </div>
@@ -113,14 +121,18 @@ export function SubtitleAsrRow({ label = "识别模型", hint }: { label?: strin
 }
 
 export function SubtitleModeRow() {
+  const t = useT();
   const prefs = useSubtitleStore((s) => s.prefs);
   const patch = useSubtitleStore((s) => s.patch);
   return (
-    <Row label="更新方式" hint="单句替换：一句话显示完再换下一句；滚动累积：新内容接在后面滚动。">
+    <Row label={t("subtitles.section.mode")} hint={t("subtitles.section.modeHint")}>
       <Tabs
         variant="view"
-        ariaLabel="字幕更新方式"
-        tabs={[{ key: "replace", label: "单句替换" }, { key: "scroll", label: "滚动累积" }]}
+        ariaLabel={t("subtitles.section.modeAria")}
+        tabs={[
+          { key: "replace", label: t("subtitles.section.modeReplace") },
+          { key: "scroll", label: t("subtitles.section.modeScroll") },
+        ]}
         active={prefs.mode}
         onChange={(mode) => patch({ mode: mode as SubtitleMode })}
       />
@@ -129,26 +141,27 @@ export function SubtitleModeRow() {
 }
 
 export function SubtitleOutputRow() {
+  const t = useT();
   const prefs = useSubtitleStore((s) => s.prefs);
   const patch = useSubtitleStore((s) => s.patch);
   const tabs: Array<{ key: SubtitleOutputMode; label: string }> = isWindows
     ? [
-        { key: "desktop", label: "桌面" },
-        { key: "obs", label: "OBS 浏览器源" },
-        { key: "spout2", label: "OBS (Spout2)" },
+        { key: "desktop", label: t("subtitles.section.outputDesktop") },
+        { key: "obs", label: t("subtitles.section.outputObsBrowser") },
+        { key: "spout2", label: t("subtitles.section.outputObsSpout2") },
       ]
     : [
-        { key: "desktop", label: "桌面" },
-        { key: "obs", label: "OBS" },
+        { key: "desktop", label: t("subtitles.section.outputDesktop") },
+        { key: "obs", label: t("subtitles.section.outputObs") },
       ];
   const hint = isWindows
-    ? "桌面：在屏幕上显示悬浮字幕；OBS 浏览器源：通过本地网页接入 OBS，断连时回到桌面；OBS (Spout2)：通过共享透明纹理输出到 OBS，桌面始终隐藏。"
-    : "输出到 OBS 前需要先连接 OBS 并安装字幕源；OBS 未就绪时会自动回到桌面。";
+    ? t("subtitles.section.outputHintWin")
+    : t("subtitles.section.outputHintOther");
   return (
-    <Row label="显示在" hint={hint}>
+    <Row label={t("subtitles.section.output")} hint={hint}>
       <Tabs<SubtitleOutputMode>
         variant="view"
-        ariaLabel="字幕显示位置"
+        ariaLabel={t("subtitles.section.outputAria")}
         tabs={tabs}
         active={prefs.outputMode}
         onChange={(mode) => {

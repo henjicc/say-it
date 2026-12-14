@@ -238,6 +238,80 @@ export function defaultLocalRules(): LocalRule[] {
   return presets().map((r) => ({ ...r }));
 }
 
+const BUILTIN_RULE_DEFAULT_BY_ID = new Map(presets().map((rule) => [rule.id, rule] as const));
+
+const BUILTIN_RULE_EN: Record<string, { name: string; note?: string }> = {
+  "fillers-core": {
+    name: "Remove Chinese fillers (嗯/呃/唔)",
+    note: "These characters rarely form real words and are removed wherever they appear. Customize as needed.",
+  },
+  "fillers-bound": {
+    name: "Remove standalone Chinese fillers (啊/哦/哎…)",
+    note: "These characters often appear inside normal words. Only removed when isolated by punctuation or spaces and followed by more text; standalone replies like “哦。” are kept.",
+  },
+  "fillers-en": {
+    name: "Remove English fillers (um/uh/er)",
+  },
+  "dedupe-stutter": {
+    name: "Deduplicate Chinese stutters (我我/这这个/然后然后)",
+    note: "Collapses adjacent repeated pronouns and common function words while preserving natural reduplications and repetitions separated by punctuation.",
+  },
+  "fillers-soft": {
+    name: "Remove leading Chinese verbal tics (然后/就是说/那个,)",
+    note: "Removes leading filler phrases at the start of sentences while keeping meaningful phrases intact.",
+  },
+  "start-strip-punct": {
+    name: "Strip leading punctuation",
+    note: "Removes stray commas, periods, and other leading punctuation left after removing leading fillers, while preserving paired quotes and brackets.",
+  },
+  "dedupe-punct": {
+    name: "Merge adjacent punctuation",
+    note: "Combines consecutive punctuation with no text between them (e.g. “,.” → “.”) while keeping valid combinations like “...” and “!?”",
+  },
+  "punct-space": {
+    name: "Trim spaces around CJK punctuation",
+  },
+  "trim-spaces": {
+    name: "Collapse extra spaces",
+  },
+  "collapse-repeat": {
+    name: "Collapse 3+ repeated CJK characters",
+    note: "Compresses stutter-like repeats of 3 or more identical CJK characters. Disabled by default as it may affect emphatic words.",
+  },
+  "cjk-latin-space": {
+    name: "Auto-space between CJK and Latin/digits",
+    note: "Inserts a single space between adjacent Chinese characters and Latin letters or digits without duplicating existing spaces.",
+  },
+  "end-strip-punct": {
+    name: "Strip trailing punctuation (keep ? and !)",
+    note: "Removes trailing periods and commas while preserving question marks, exclamation marks, and ellipses — ideal for casual chat.",
+  },
+};
+
+/** 仅对未改动的内置规则名称按当前界面语言展示，保留用户任何自定义修改。 */
+export function displayLocalRuleName(rule: LocalRule, locale: "zh" | "en" = "zh"): string {
+  if (locale === "en" && rule.builtin) {
+    const orig = BUILTIN_RULE_DEFAULT_BY_ID.get(rule.id);
+    const localized = BUILTIN_RULE_EN[rule.id];
+    if (orig && localized && rule.name === orig.name) {
+      return localized.name;
+    }
+  }
+  return rule.name;
+}
+
+/** 仅对未改动的内置规则说明按当前界面语言展示，保留用户任何自定义修改。 */
+export function displayLocalRuleNote(rule: LocalRule, locale: "zh" | "en" = "zh"): string | undefined {
+  if (locale === "en" && rule.builtin) {
+    const orig = BUILTIN_RULE_DEFAULT_BY_ID.get(rule.id);
+    const localized = BUILTIN_RULE_EN[rule.id];
+    if (orig && localized && rule.note === orig.note) {
+      return localized.note;
+    }
+  }
+  return rule.note;
+}
+
 const ASCII_WORD_CHAR_RE = /[A-Za-z0-9_]/;
 
 function escapeRegExpLiteral(s: string): string {
@@ -741,7 +815,10 @@ export function serializeRegexRulesToText(rules: LocalRule[]): string {
 }
 
 /** 解析纯文本为自定义正则规则列表，返回解析结果和逐行校验错误。 */
-export function parseRegexRulesFromText(text: string): { rules: LocalRule[]; errors: string[] } {
+export function parseRegexRulesFromText(
+  text: string,
+  locale: "zh" | "en" = "zh",
+): { rules: LocalRule[]; errors: string[] } {
   const rules: LocalRule[] = [];
   const errors: string[] = [];
   const lines = text.split(/\r?\n/);
@@ -750,7 +827,7 @@ export function parseRegexRulesFromText(text: string): { rules: LocalRule[]; err
     if (!rawLine || rawLine.startsWith("#") || rawLine.startsWith("//")) continue;
     const sepIdx = rawLine.indexOf("=>");
     if (sepIdx === -1) {
-      errors.push(`第 ${i + 1} 行缺少 "=>" 分隔符`);
+      errors.push(locale === "en" ? `Line ${i + 1}: missing "=>" separator` : `第 ${i + 1} 行缺少 "=>" 分隔符`);
       continue;
     }
     const left = rawLine.slice(0, sepIdx).trim();
@@ -764,12 +841,12 @@ export function parseRegexRulesFromText(text: string): { rules: LocalRule[]; err
       flags = literal[2] || "g";
     }
     if (!pattern) {
-      errors.push(`第 ${i + 1} 行正则表达式为空`);
+      errors.push(locale === "en" ? `Line ${i + 1}: empty regular expression` : `第 ${i + 1} 行正则表达式为空`);
       continue;
     }
     const err = validateRule(pattern, flags);
     if (err) {
-      errors.push(`第 ${i + 1} 行正则无效：${err}`);
+      errors.push(locale === "en" ? `Line ${i + 1}: invalid regex: ${err}` : `第 ${i + 1} 行正则无效：${err}`);
       continue;
     }
     rules.push({

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useT } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { adoptTranscriptionJob } from "@/features/transcription/controller";
@@ -19,6 +20,7 @@ function formatElapsed(ms: number) {
  * 简单模式没有转写的子导航，不显示跳到「识别」设置的那一行。
  */
 export function MeetingPanel({ simple = false }: { simple?: boolean } = {}) {
+  const t = useT();
   const model = useTranscriptionStore((s) => s.params.model);
   const diarizationEnabled = useTranscriptionStore((s) => s.params.diarizationEnabled);
   const setTab = useTranscriptionStore((s) => s.setTab);
@@ -44,10 +46,14 @@ export function MeetingPanel({ simple = false }: { simple?: boolean } = {}) {
   const showSaved = async (file: MeetingRecordingFile) => {
     if (!file.jobId) {
       // 已有识别在进行（不打断它、也不换掉它的文件）或没能开始识别。
-      setNotice(`${file.warning ? `${file.warning}。` : ""}录音已保存：${file.path}。可以稍后在「文件」里选择它识别。`);
+      setNotice(
+        file.warning
+          ? t("transcription.meeting.savedWithWarning", { warning: file.warning, path: file.path })
+          : t("transcription.meeting.saved", { path: file.path }),
+      );
       return;
     }
-    if (file.warning) setNotice(`${file.warning}。`);
+    if (file.warning) setNotice(t("transcription.meeting.warningNotice", { warning: file.warning }));
     await loadFileInfo(file.path);
     await adoptTranscriptionJob(file.jobId);
     if (!file.warning) setTab("transcribe");
@@ -116,28 +122,28 @@ export function MeetingPanel({ simple = false }: { simple?: boolean } = {}) {
   return (
     <Group>
       <Row
-        label="录制会议"
-        hint="同时录下麦克风和电脑播放的声音，停止后自动识别，可以再生成纪要。用扬声器外放时麦克风会把电脑声音再录一遍，建议戴耳机。"
+        label={t("transcription.meeting.recordLabel")}
+        hint={t("transcription.meeting.recordHint")}
         message={rowMessage}
       >
         {recording && status?.startedAtMs && (
-          <span role="timer" aria-label="已录制时长" className="font-mono text-[13px] tabular-nums text-[var(--color-fg-muted)]">
+          <span role="timer" aria-label={t("transcription.meeting.elapsedAria")} className="font-mono text-[13px] tabular-nums text-[var(--color-fg-muted)]">
             {formatElapsed(now - status.startedAtMs)}
           </span>
         )}
         {recording ? (
-          <Button size="sm" variant="danger" disabled={busy} onClick={() => void stop()}>停止录制</Button>
+          <Button size="sm" variant="danger" disabled={busy} onClick={() => void stop()}>{t("transcription.meeting.stopAction")}</Button>
         ) : (
-          <Button size="sm" variant="primary" disabled={busy || !status || status.stopping} onClick={() => void start()}>开始录制</Button>
+          <Button size="sm" variant="primary" disabled={busy || !status || status.stopping} onClick={() => void start()}>{t("transcription.meeting.startAction")}</Button>
         )}
       </Row>
       {!simple && (
-        <Row label="区分说话人">
-          <Button size="sm" variant="text" onClick={() => setTab("settings")}>{diarizationEnabled ? "已开启" : "未开启"}</Button>
+        <Row label={t("transcription.meeting.diarizationLabel")}>
+          <Button size="sm" variant="text" onClick={() => setTab("settings")}>{diarizationEnabled ? t("transcription.meeting.diarizationOn") : t("transcription.meeting.diarizationOff")}</Button>
         </Row>
       )}
-      <Row label="会议录音">
-        <Button size="sm" variant="text" onClick={() => void cmd(CMD.openMeetingRecordings).catch((reason: unknown) => setMessage(String(reason)))}>打开文件夹</Button>
+      <Row label={t("transcription.meeting.recordingsLabel")}>
+        <Button size="sm" variant="text" onClick={() => void cmd(CMD.openMeetingRecordings).catch((reason: unknown) => setMessage(String(reason)))}>{t("transcription.meeting.openFolder")}</Button>
       </Row>
     </Group>
   );

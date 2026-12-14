@@ -1,6 +1,7 @@
 import { X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { IconButton } from "@/components/ui/IconButton";
+import { useT } from "@/i18n";
 import { formatBytes, useAvailableUpdates, useUpdaterStore } from "@/store/useUpdaterStore";
 
 function formatVersion(version: string) {
@@ -13,6 +14,7 @@ function formatVersion(version: string) {
  * 关闭或点击「稍后再说」后本次进程不再对同一更新组合重复提示，持久角标仍保留在侧栏/顶栏与托盘中。
  */
 export function UpdateFloatingCard({ suppressed = false }: { suppressed?: boolean }) {
+  const t = useT();
   const snapshot = useUpdaterStore((s) => s.snapshot);
   const modalOpen = useUpdaterStore((s) => s.modalOpen);
   const dismissedSignature = useUpdaterStore((s) => s.dismissedSignature);
@@ -26,66 +28,93 @@ export function UpdateFloatingCard({ suppressed = false }: { suppressed?: boolea
 
   const ready = snapshot?.phase === "ready";
   const extraCount = modelUpdates.length + pluginUpdates.length;
-  let badge = pluginUpdates.length > 0 && modelUpdates.length === 0 ? "插件更新" : "模型更新";
+  const sep = t("settings.updateCard.listSep");
+  let badge = pluginUpdates.length > 0 && modelUpdates.length === 0
+    ? t("settings.updateCard.badgePlugin")
+    : t("settings.updateCard.badgeModel");
   let title = "";
   let description = "";
 
   if (appUpdate && extraCount > 0) {
     badge = modelUpdates.length > 0 && pluginUpdates.length > 0
-      ? "软件 + 模型与插件"
+      ? t("settings.updateCard.badgeAppModelPlugin")
       : pluginUpdates.length > 0
-        ? "软件 + 插件"
-        : "软件 + 模型";
+        ? t("settings.updateCard.badgeAppPlugin")
+        : t("settings.updateCard.badgeAppModel");
     const extras: string[] = [];
-    if (modelUpdates.length > 0) extras.push(`${modelUpdates.length} 个模型`);
-    if (pluginUpdates.length > 0) extras.push(`${pluginUpdates.length} 个插件`);
-    title = `发现软件 ${formatVersion(appUpdate.version)} 及 ${extras.join("、")}更新`;
+    if (modelUpdates.length > 0) {
+      extras.push(t(modelUpdates.length === 1 ? "settings.updateCard.modelCountOne" : "settings.updateCard.modelCountOther", { count: modelUpdates.length }));
+    }
+    if (pluginUpdates.length > 0) {
+      extras.push(t(pluginUpdates.length === 1 ? "settings.updateCard.pluginCountOne" : "settings.updateCard.pluginCountOther", { count: pluginUpdates.length }));
+    }
+    title = t("settings.updateCard.titleAppAndExtras", {
+      version: formatVersion(appUpdate.version),
+      extras: extras.join(sep),
+    });
     const names = [
       ...modelUpdates.map((item) => item.plugin.name),
       ...pluginUpdates.map((item) => item.plugin.name),
     ];
-    description = `${names.join("、")} 也有新版本可升级`;
+    description = t("settings.updateCard.descExtrasAlso", { names: names.join(sep) });
   } else if (appUpdate) {
-    badge = "软件更新";
+    badge = t("settings.updateCard.badgeApp");
     title = ready
-      ? `软件 ${formatVersion(appUpdate.version)} 已就绪`
-      : `发现软件新版本 ${formatVersion(appUpdate.version)}`;
+      ? t("settings.updateCard.titleAppReady", { version: formatVersion(appUpdate.version) })
+      : t("settings.updateCard.titleAppNew", { version: formatVersion(appUpdate.version) });
     description = ready
-      ? "安装包已下载并校验通过，随时可以安装"
-      : `${formatBytes(appUpdate.sizeBytes)} · 点击查看更新内容并下载`;
+      ? t("settings.updateCard.descAppReady")
+      : t("settings.updateCard.descAppNew", { size: formatBytes(appUpdate.sizeBytes) });
   } else if (modelUpdates.length === 1 && pluginUpdates.length === 0) {
     const item = modelUpdates[0];
-    title = `${item.plugin.name} 可更新至 ${formatVersion(item.pack.version)}`;
-    description = item.pack.notes?.trim() || `当前 ${formatVersion(item.plugin.version)} · ${formatBytes(item.pack.sizeBytes)}`;
+    title = t("settings.updateCard.titleSingleItem", {
+      name: item.plugin.name,
+      version: formatVersion(item.pack.version),
+    });
+    description = item.pack.notes?.trim()
+      || t("settings.updateCard.descCurrentWithSize", {
+        version: formatVersion(item.plugin.version),
+        size: formatBytes(item.pack.sizeBytes),
+      });
   } else if (pluginUpdates.length === 1 && modelUpdates.length === 0) {
     const item = pluginUpdates[0];
-    title = `${item.plugin.name} 可更新至 ${formatVersion(item.official.version)}`;
+    title = t("settings.updateCard.titleSingleItem", {
+      name: item.plugin.name,
+      version: formatVersion(item.official.version),
+    });
     description = item.official.notes?.trim()
-      || `当前 ${formatVersion(item.plugin.version)}${item.official.sizeBytes > 0 ? ` · ${formatBytes(item.official.sizeBytes)}` : ""}`;
+      || (item.official.sizeBytes > 0
+        ? t("settings.updateCard.descCurrentWithSize", {
+            version: formatVersion(item.plugin.version),
+            size: formatBytes(item.official.sizeBytes),
+          })
+        : t("settings.updateCard.descCurrent", { version: formatVersion(item.plugin.version) }));
   } else if (modelUpdates.length > 0 && pluginUpdates.length > 0) {
-    badge = "模型与插件更新";
-    title = `${modelUpdates.length} 个本地模型与 ${pluginUpdates.length} 个插件有更新`;
+    badge = t("settings.updateCard.badgeModelPlugin");
+    const modelsLabel = t(modelUpdates.length === 1 ? "settings.updateCard.localModelCountOne" : "settings.updateCard.localModelCountOther", { count: modelUpdates.length });
+    const pluginsLabel = t(pluginUpdates.length === 1 ? "settings.updateCard.pluginCountOne" : "settings.updateCard.pluginCountOther", { count: pluginUpdates.length });
+    title = t("settings.updateCard.titleModelsAndPlugins", { models: modelsLabel, plugins: pluginsLabel });
     description = [
       ...modelUpdates.map((item) => `${item.plugin.name} (${formatVersion(item.pack.version)})`),
       ...pluginUpdates.map((item) => `${item.plugin.name} (${formatVersion(item.official.version)})`),
-    ].join("、");
+    ].join(sep);
   } else if (pluginUpdates.length > 0) {
-    title = `${pluginUpdates.length} 个官方插件有更新`;
+    title = t(pluginUpdates.length === 1 ? "settings.updateCard.titlePluginsOne" : "settings.updateCard.titlePluginsOther", { count: pluginUpdates.length });
     description = pluginUpdates
       .map((item) => `${item.plugin.name} (${formatVersion(item.official.version)})`)
-      .join("、");
+      .join(sep);
   } else {
-    title = `${modelUpdates.length} 个本地模型有更新`;
+    title = t(modelUpdates.length === 1 ? "settings.updateCard.titleModelsOne" : "settings.updateCard.titleModelsOther", { count: modelUpdates.length });
     description = modelUpdates
       .map((item) => `${item.plugin.name} (${formatVersion(item.pack.version)})`)
-      .join("、");
+      .join(sep);
   }
 
   return (
     <aside
       role="status"
       aria-live="polite"
-      aria-label="发现可用更新"
+      aria-label={t("settings.updateCard.ariaLabel")}
       data-state="open"
       className="dropdown-menu-panel [--dropdown-origin:bottom] fixed right-4 bottom-4 z-[var(--z-popover)] w-[328px] max-w-[calc(100vw-2rem)] rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--theme-overlay)] p-3.5 shadow-[var(--shadow-popover)]"
     >
@@ -100,7 +129,7 @@ export function UpdateFloatingCard({ suppressed = false }: { suppressed?: boolea
         </div>
         <IconButton
           size="sm"
-          label="稍后提醒"
+          label={t("settings.updateCard.remindLater")}
           className="-mt-1 -mr-1 shrink-0"
           onClick={() => dismissFloatingCard(signature)}
         >
@@ -109,10 +138,10 @@ export function UpdateFloatingCard({ suppressed = false }: { suppressed?: boolea
       </div>
       <div className="mt-3 flex items-center justify-end gap-2">
         <Button size="sm" variant="text" onClick={() => dismissFloatingCard(signature)}>
-          稍后再说
+          {t("settings.updateCard.later")}
         </Button>
         <Button size="sm" variant="primary" onClick={openModal}>
-          查看更新
+          {t("settings.updateCard.viewUpdates")}
         </Button>
       </div>
     </aside>

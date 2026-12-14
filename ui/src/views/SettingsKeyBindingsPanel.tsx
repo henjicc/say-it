@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
@@ -13,11 +13,14 @@ import {
   type ShortcutBindingItem,
 } from "@/features/hotkeys/catalog";
 import { reportShortcutConflict } from "@/features/hotkeys/conflictFeedback";
+import { useI18n, useT } from "@/i18n";
+import { useLocaleStore } from "@/store/useLocaleStore";
 import { isWindows } from "@/lib/platform";
 import { fetchQuery, useCachedQuery } from "@/hooks/useCachedQuery";
 
 /** 一个快捷键：这里改和在功能页里改是同一份，改完各处一起更新。 */
 function BindingRow({ item }: { item: ShortcutBindingItem }) {
+  const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const run = async (operation: (current: ShortcutBindingItem) => Promise<ShortcutBindingItem[]>) => {
@@ -33,7 +36,7 @@ function BindingRow({ item }: { item: ShortcutBindingItem }) {
     }
   };
   // 注册失败时必须说出来：否则这里照样显示成已绑定，用户按了没反应也无从得知。
-  const message = error || (item.registrationError && `当前未生效：${item.registrationError}`);
+  const message = error || (item.registrationError && t("settings.keys.notActiveError", { error: item.registrationError }));
   return (
     <Row
       // 名称带着「语音输入 · 」这类前缀，分组标题已经说明了属于哪个功能。
@@ -44,23 +47,23 @@ function BindingRow({ item }: { item: ShortcutBindingItem }) {
         {item.keyCode && item.triggerModeEditable && (
           <Select
             className="w-auto shrink-0"
-            aria-label={`${item.name}的触发方式`}
+            aria-label={t("settings.keys.triggerModeAria", { name: item.name })}
             value={item.triggerMode}
             disabled={busy}
             onChange={(event) => void run((current) => updateShortcutBinding(current, current, event.target.value as ShortcutTriggerMode))}
           >
-            <option value="toggle">按一下</option>
-            <option value="pressHold">按住</option>
+            <option value="toggle">{t("settings.keys.triggerToggle")}</option>
+            <option value="pressHold">{t("settings.keys.triggerHold")}</option>
           </Select>
         )}
         {item.keyCode && !item.triggerModeEditable && (
-          <span className="shrink-0 whitespace-nowrap text-right text-[12px] text-[var(--color-fg-subtle)]">按一下</span>
+          <span className="shrink-0 whitespace-nowrap text-right text-[12px] text-[var(--color-fg-subtle)]">{t("settings.keys.triggerToggle")}</span>
         )}
         <div className="min-w-0 max-w-[14rem] flex-initial">
           <ShortcutRecorder
             value={item}
             disabled={busy}
-            ariaLabel={`${item.name}的快捷键`}
+            ariaLabel={t("settings.keys.shortcutAria", { name: item.name })}
             onChange={(shortcut) => void run((current) => updateShortcutBinding(current, shortcut, current.triggerMode))}
             onClear={() => void run(clearShortcutBinding)}
           />
@@ -72,27 +75,37 @@ function BindingRow({ item }: { item: ShortcutBindingItem }) {
 
 /** 全部快捷键的总览：一眼看清哪些键被占用、哪些没生效，也可以直接在这里改。 */
 export function SettingsKeyBindingsPanel() {
+  const { t } = useI18n();
+  const backendLocaleSeq = useLocaleStore((s) => s.backendLocaleSeq);
   const { data: items, error: loadError, refresh: load } = useCachedQuery(shortcutBindingsQuery);
-  const error = loadError && !items ? `读取快捷键失败：${loadError}` : "";
+  const prevSeqRef = useRef(backendLocaleSeq);
+  useEffect(() => {
+    if (prevSeqRef.current === backendLocaleSeq) return;
+    prevSeqRef.current = backendLocaleSeq;
+    void load();
+  }, [backendLocaleSeq, load]);
+
+  const error = loadError && !items ? t("settings.keys.loadFailed", { error: String(loadError) }) : "";
 
   const groups = useMemo(() => [
     {
-      title: "语音输入",
+      key: "dictation",
+      title: t("settings.keys.groupDictation"),
       items: items?.filter((item) =>
         item.target.kind === "dictationMain"
         || item.target.kind === "dictationExtra"
         || item.target.kind === "dictationProfile",
       ) ?? [],
     },
-    { title: "助手", items: items?.filter((item) => item.target.kind === "assistant") ?? [] },
-    { title: "字幕", items: items?.filter((item) => item.target.kind === "subtitles") ?? [] },
-  ], [items]);
+    { key: "assistant", title: t("settings.keys.groupAssistant"), items: items?.filter((item) => item.target.kind === "assistant") ?? [] },
+    { key: "subtitles", title: t("settings.keys.groupSubtitles"), items: items?.filter((item) => item.target.kind === "subtitles") ?? [] },
+  ], [items, t]);
 
   if (error) {
     return (
       <Group>
-        <Row label="读取快捷键失败" message={<span role="alert" className="text-[var(--color-err)]">{error}</span>}>
-          <Button size="sm" onClick={() => void load()}>重新读取</Button>
+        <Row label={t("settings.keys.loadFailedLabel")} message={<span role="alert" className="text-[var(--color-err)]">{error}</span>}>
+          <Button size="sm" onClick={() => void load()}>{t("settings.keys.reload")}</Button>
         </Row>
       </Group>
     );
@@ -102,12 +115,10 @@ export function SettingsKeyBindingsPanel() {
     <InspectorBody>
       {groups.filter((group) => group.items.length > 0).map((group, index) => (
         <Group
-          key={group.title}
+          key={group.key}
           title={group.title}
           description={index === 0
-            ? (isWindows
-              ? "支持单键、组合键、鼠标侧键（X1 / X2）、右 Alt/Ctrl/Shift、小键盘以及 Caps Lock + 任意键；点击录入，Esc 取消，Delete 清除。"
-              : "支持单键、组合键与鼠标侧键（X1 / X2）；点击录入，Esc 取消，Delete 清除。")
+            ? (isWindows ? t("settings.keys.descWindows") : t("settings.keys.descMac"))
             : undefined}
         >
           {group.items.map((item) => <BindingRow key={shortcutTargetKey(item.target)} item={item} />)}

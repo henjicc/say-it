@@ -1,4 +1,5 @@
 import { modelInfo, useModelCatalogRevision } from "@/features/asr/modelRegistry";
+import { useT, type MessageKey } from "@/i18n";
 import { useTranslationStore } from "@/store/useTranslationStore";
 
 export interface TranslationLanguageOption {
@@ -8,68 +9,88 @@ export interface TranslationLanguageOption {
 }
 
 /** Qwen-MT 支持 92 种语种，这里收录常用子集；用代码而非英文名，API 两者都接受。 */
-const COMMON_LANGUAGES: TranslationLanguageOption[] = [
-  { value: "en", label: "英语" },
-  { value: "zh", label: "简体中文" },
-  { value: "zh_tw", label: "繁体中文" },
-  { value: "ja", label: "日语" },
-  { value: "ko", label: "韩语" },
-  { value: "yue", label: "粤语" },
-  { value: "ru", label: "俄语" },
-  { value: "es", label: "西班牙语" },
-  { value: "fr", label: "法语" },
-  { value: "de", label: "德语" },
-  { value: "it", label: "意大利语" },
-  { value: "pt", label: "葡萄牙语" },
-  { value: "nl", label: "荷兰语" },
-  { value: "pl", label: "波兰语" },
-  { value: "tr", label: "土耳其语" },
-  { value: "vi", label: "越南语" },
-  { value: "th", label: "泰语" },
-  { value: "id", label: "印度尼西亚语" },
-  { value: "ms", label: "马来语" },
-  { value: "ar", label: "阿拉伯语" },
-  { value: "hi", label: "印地语" },
-  { value: "bn", label: "孟加拉语" },
-  { value: "ur", label: "乌尔都语" },
-  { value: "he", label: "希伯来语" },
-  { value: "el", label: "希腊语" },
-  { value: "sv", label: "瑞典语" },
-  { value: "da", label: "丹麦语" },
-  { value: "fi", label: "芬兰语" },
-  { value: "cs", label: "捷克语" },
-  { value: "ro", label: "罗马尼亚语" },
-  { value: "uk", label: "乌克兰语" },
-  { value: "hu", label: "匈牙利语" },
-  { value: "km", label: "高棉语" },
-  { value: "lo", label: "老挝语" },
+const COMMON_LANGUAGE_KEYS: ReadonlyArray<{ value: string; key: MessageKey }> = [
+  { value: "en", key: "common.lang.en" },
+  { value: "zh", key: "common.lang.zh" },
+  { value: "zh_tw", key: "common.lang.zh_tw" },
+  { value: "ja", key: "common.lang.ja" },
+  { value: "ko", key: "common.lang.ko" },
+  { value: "yue", key: "common.lang.yue" },
+  { value: "ru", key: "common.lang.ru" },
+  { value: "es", key: "common.lang.es" },
+  { value: "fr", key: "common.lang.fr" },
+  { value: "de", key: "common.lang.de" },
+  { value: "it", key: "common.lang.it" },
+  { value: "pt", key: "common.lang.pt" },
+  { value: "nl", key: "common.lang.nl" },
+  { value: "pl", key: "common.lang.pl" },
+  { value: "tr", key: "common.lang.tr" },
+  { value: "vi", key: "common.lang.vi" },
+  { value: "th", key: "common.lang.th" },
+  { value: "id", key: "common.lang.id" },
+  { value: "ms", key: "common.lang.ms" },
+  { value: "ar", key: "common.lang.ar" },
+  { value: "hi", key: "common.lang.hi" },
+  { value: "bn", key: "common.lang.bn" },
+  { value: "ur", key: "common.lang.ur" },
+  { value: "he", key: "common.lang.he" },
+  { value: "el", key: "common.lang.el" },
+  { value: "sv", key: "common.lang.sv" },
+  { value: "da", key: "common.lang.da" },
+  { value: "fi", key: "common.lang.fi" },
+  { value: "cs", key: "common.lang.cs" },
+  { value: "ro", key: "common.lang.ro" },
+  { value: "uk", key: "common.lang.uk" },
+  { value: "hu", key: "common.lang.hu" },
+  { value: "km", key: "common.lang.km" },
+  { value: "lo", key: "common.lang.lo" },
 ];
 
-const AUTO_LANGUAGE = { value: "auto", label: "自动检测" };
-const EXTRA_LANGUAGE_LABELS: Record<string, string> = { nb: "挪威语", hr: "克罗地亚语", tl: "塔加洛语" };
+const EXTRA_LANGUAGE_KEYS: Record<string, MessageKey> = {
+  nb: "common.lang.nb",
+  hr: "common.lang.hr",
+  tl: "common.lang.tl",
+};
 
-function keepSelectedLanguage(options: TranslationLanguageOption[], value: string) {
-  if (options.some((option) => option.value === value)) return options;
-  const label = COMMON_LANGUAGES.find((option) => option.value === value)?.label ?? value;
-  return [{ value, label: `${label}（当前模型不支持）`, disabled: true }, ...options];
-}
+const LANGUAGE_KEY_BY_CODE: Record<string, MessageKey> = {
+  auto: "common.lang.auto",
+  ...Object.fromEntries(COMMON_LANGUAGE_KEYS.map((item) => [item.value, item.key])),
+  ...EXTRA_LANGUAGE_KEYS,
+};
 
 export function useTranslationLanguageOptions(source: string, target: string): {
   sourceOptions: TranslationLanguageOption[];
   targetOptions: TranslationLanguageOption[];
 } {
+  const t = useT();
   useModelCatalogRevision();
   const prefs = useTranslationStore((state) => state.prefs);
+  const labelFor = (value: string) => {
+    const key = LANGUAGE_KEY_BY_CODE[value];
+    return key ? t(key) : value;
+  };
+  const autoLanguage: TranslationLanguageOption = { value: "auto", label: t("common.lang.auto") };
+  const commonLanguages: TranslationLanguageOption[] = COMMON_LANGUAGE_KEYS.map((item) => ({
+    value: item.value,
+    label: t(item.key),
+  }));
+  const keepSelectedLanguage = (options: TranslationLanguageOption[], value: string) => {
+    if (options.some((option) => option.value === value)) return options;
+    return [
+      { value, label: t("common.lang.unsupportedByModel", { label: labelFor(value) }), disabled: true },
+      ...options,
+    ];
+  };
+
   const supported = prefs.engine === "dedicated" ? modelInfo(prefs.model)?.translationLanguages : undefined;
-  if (!supported) return { sourceOptions: [AUTO_LANGUAGE, ...COMMON_LANGUAGES], targetOptions: COMMON_LANGUAGES };
+  if (!supported) return { sourceOptions: [autoLanguage, ...commonLanguages], targetOptions: commonLanguages };
 
   const languages = supported.map((code) => {
     const value = code === "zh-Hant" ? "zh_tw" : code;
-    const label = COMMON_LANGUAGES.find((option) => option.value === value)?.label ?? EXTRA_LANGUAGE_LABELS[value] ?? value;
-    return { value, label };
+    return { value, label: labelFor(value) };
   });
   return {
-    sourceOptions: keepSelectedLanguage([AUTO_LANGUAGE, ...languages], source),
+    sourceOptions: keepSelectedLanguage([autoLanguage, ...languages], source),
     targetOptions: keepSelectedLanguage(languages, target),
   };
 }

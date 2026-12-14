@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
 import {
   CMD,
   IME_STATUS_CHANGED_EVENT,
@@ -44,12 +45,12 @@ export function formatImeError(
   if (!message) return "";
   if (/取消|1223|cancelled|canceled|uac|用户拒绝|管理员授权/i.test(message)) {
     if (context === "enable") {
-      return "已取消系统管理员授权，输入法保持未启用状态，可随时重试。";
+      return t("dictation.ime.uacCancelEnable");
     }
     if (context === "disable") {
-      return "已取消系统管理员授权，输入法保持已启用状态。";
+      return t("dictation.ime.uacCancelDisable");
     }
-    return "已取消系统管理员授权，当前输入法状态未变更。";
+    return t("dictation.ime.uacCancelGeneral");
   }
   return message;
 }

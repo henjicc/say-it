@@ -57,7 +57,14 @@ export interface OfficialProviderPlugin {
 
 export function requiresExplicitTrust(error: unknown) {
   const reason = String(error);
-  return reason.includes("未签名") || reason.includes("尚未受信任");
+  const lower = reason.toLowerCase();
+  return (
+    reason.includes("未签名")
+    || reason.includes("尚未受信任")
+    || lower.includes("unsigned")
+    || lower.includes("not trusted")
+    || lower.includes("untrusted")
+  );
 }
 
 export async function refreshPluginConsumers() {

@@ -16,6 +16,7 @@ mod hotkey;
 #[cfg(not(windows))]
 #[path = "hotkey_portable.rs"]
 mod hotkey;
+mod i18n;
 mod ime;
 #[cfg(target_os = "macos")]
 mod macos_native;
@@ -451,12 +452,13 @@ fn main() {
                 }
             }
 
-            let initial_theme = app
+            let (initial_theme, initial_ui_prefs) = app
                 .state::<RuntimeState>()
                 .app_settings
                 .lock()
-                .map(|settings| settings.theme.clone())
+                .map(|settings| (settings.theme.clone(), settings.ui_prefs.clone()))
                 .unwrap_or_default();
+            i18n::init_from_ui_prefs(&initial_ui_prefs);
             desktop::floating_orb::sync_floating_orb_theme(app.handle(), &initial_theme);
             let initial_execution_mode =
                 application::execution_mode::current_mode(&app.state::<RuntimeState>());
@@ -592,7 +594,7 @@ fn main() {
 
             let tray_menu = crate::desktop::tray_menu::initial_menu(app.handle())?;
             let mut tray = TrayIconBuilder::with_id(crate::desktop::tray_menu::TRAY_ID)
-                .tooltip("说吧!")
+                .tooltip(i18n::app_brand())
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| crate::desktop::tray_menu::handle(app, event.id().as_ref()))

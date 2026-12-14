@@ -1,10 +1,11 @@
 // 纯函数工具，移植自旧 ui/app.js 的工具段。
+import { formatLocaleDateTime, formatLocaleTime } from "@/i18n";
 
 export function formatTime(ts: number | string | null | undefined): string {
   if (!ts) return "-";
   const d = new Date(Number(ts));
   if (Number.isNaN(d.getTime())) return "-";
-  return d.toLocaleString();
+  return formatLocaleDateTime(d);
 }
 
 export function formatToMime(format: string | undefined): string {
@@ -46,7 +47,7 @@ export function compactLogJson(value: unknown, limit = 420): string {
 
 /** 追加一行带时间戳的日志，保留末尾 maxLines 行。 */
 export function appendLogLine(prev: string, payload: unknown, maxLines = 20): string {
-  const line = `${new Date().toLocaleTimeString()} ${compactLogJson(payload)}`;
+  const line = `${formatLocaleTime(new Date())} ${compactLogJson(payload)}`;
   const base = prev ? `${prev}\n` : "";
   return `${base}${line}`.split("\n").slice(-maxLines).join("\n");
 }

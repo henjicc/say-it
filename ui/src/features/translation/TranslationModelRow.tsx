@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
+import { useT } from "@/i18n";
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
 import { llmModelValue, llmPickerOptionsForMode, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
 import { useOfferedTranslationOptions, useUsageIssue } from "@/features/models/usage";
@@ -26,7 +27,9 @@ function prefsFromChoice(value: string): TranslationPrefs {
 }
 
 /** 共用的翻译模型：一个下拉框里同时列专用翻译模型和大模型，字幕翻译和助手的翻译输入都用它。 */
-export function TranslationModelRow({ label = "翻译模型", hint }: { label?: string; hint?: string }) {
+export function TranslationModelRow({ label, hint }: { label?: string; hint?: string }) {
+  const t = useT();
+  const resolvedLabel = label ?? t("common.translation.modelLabel");
   const prefs = useTranslationStore((state) => state.prefs);
   const save = useTranslationStore((state) => state.save);
   const allProfiles = useProviderStore((state) => state.profiles);
@@ -38,7 +41,9 @@ export function TranslationModelRow({ label = "翻译模型", hint }: { label?: 
   const localOptions = localPolishModelOptions(allProfiles);
   const dedicatedOptions = dedicated.map((option) => ({
     ...option,
-    providerLabel: `专用翻译模型 · ${option.providerLabel ?? ""}`.replace(/ · $/, ""),
+    providerLabel: option.providerLabel
+      ? t("common.translation.dedicatedWithProvider", { provider: option.providerLabel })
+      : t("common.translation.dedicated"),
   }));
   const options: ModelPickerOption[] = llmPickerOptionsForMode({
     mode: executionMode,
@@ -58,17 +63,17 @@ export function TranslationModelRow({ label = "翻译模型", hint }: { label?: 
   );
   const message = error ? <span role="alert" className="text-[var(--color-err)]">{error}</span> : issue;
   return (
-    <Row label={label} hint={hint} message={message}>
+    <Row label={resolvedLabel} hint={hint} message={message}>
       <div className={ROW_CONTROL_W}>
         <ModelPicker
-          aria-label={label}
+          aria-label={resolvedLabel}
           value={value}
           options={options}
           fallbackLabel={fallbackLabel}
-          panelLabel="选择翻译模型"
+          panelLabel={t("common.translation.selectModel")}
           onChange={(next) => {
             setError("");
-            save(prefsFromChoice(next)).catch((reason) => setError(`保存失败：${String(reason)}`));
+            save(prefsFromChoice(next)).catch((reason) => setError(t("common.error.saveFailed", { error: String(reason) })));
           }}
         />
       </div>

@@ -246,6 +246,7 @@ fn css_native_look(theme: Theme, settings: &FloatingOrbSettings) -> Look {
             tint_percent: settings.glass_tint,
             border_percent: settings.glass_border,
         }),
+        locale: crate::i18n::overlay_locale(),
     }
 }
 
@@ -267,6 +268,7 @@ pub(crate) fn native_look(app: &tauri::AppHandle) -> Look {
             profile: sayit_overlay_core::look::Profile::WindowsLegacy,
             theme,
             glass: None,
+            locale: crate::i18n::overlay_locale(),
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -1070,7 +1072,7 @@ pub(crate) fn ensure_floating_orb_window(
         FLOATING_ORB_LABEL,
         WebviewUrl::App("floating-orb.html".into()),
     )
-    .title("语音输入悬浮球")
+    .title(crate::i18n::tr("语音输入悬浮球", "Voice Floating Orb"))
     .inner_size(extent, extent)
     .resizable(false)
     .decorations(false)
@@ -1514,7 +1516,7 @@ fn ensure_floating_orb_menu_window(app: &tauri::AppHandle) -> Result<tauri::Webv
         FLOATING_ORB_MENU_LABEL,
         WebviewUrl::App("floating-orb-menu.html".into()),
     )
-    .title("悬浮球设置")
+    .title(crate::i18n::tr("悬浮球设置", "Floating Orb Settings"))
     .inner_size(ORB_MENU_WIDTH, ORB_MENU_HEIGHT)
     .resizable(false)
     .maximizable(false)
@@ -3211,6 +3213,7 @@ mod tests {
                         tint_percent: 17,
                         border_percent: 23
                     }),
+                    locale: crate::i18n::overlay_locale(),
                 }
             );
             settings.glass_enabled = false;

@@ -11,6 +11,7 @@ import { Tooltip } from "@/components/ui/Tooltip";
 import { useLocalModels } from "@/features/models/localModels";
 import { CMD, cmd } from "@/lib/tauri";
 import { isMacOS } from "@/lib/platform";
+import { useT } from "@/i18n";
 import {
   formatBytes,
   formatUpdateSource,
@@ -33,6 +34,7 @@ function formatVersion(version: string): string {
  * 统一更新弹窗：分「软件本体」「本地模型」与「官方插件」展示，各自独立下载、校验与忽略。
  */
 export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }) {
+  const t = useT();
   const snapshot = useUpdaterStore((s) => s.snapshot);
   const modalOpen = useUpdaterStore((s) => s.modalOpen);
   const busyAction = useUpdaterStore((s) => s.busyAction);
@@ -121,51 +123,51 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
   const title = showAppSection && !hasSecondarySection && available
     ? (
       <span className="inline-flex items-center gap-2">
-        <span>发现新版本 {formatVersion(available.version)}</span>
-        {available.prerelease && <Pill className="px-2 py-px text-[11px]">测试版</Pill>}
+        <span>{t("settings.updateDialog.titleNewVersion", { version: formatVersion(available.version) })}</span>
+        {available.prerelease && <Pill className="px-2 py-px text-[11px]">{t("settings.updateDialog.prereleaseBadge")}</Pill>}
       </span>
     )
     : showModelSection && !showAppSection && !showPluginSection
-      ? "本地模型更新"
+      ? t("settings.updateDialog.titleLocalModels")
       : showPluginSection && !showAppSection && !showModelSection
-        ? "官方插件更新"
-        : "检查更新";
+        ? t("settings.updateDialog.titlePlugins")
+        : t("settings.updateDialog.titleCheck");
 
   const footer = showAppSection && !hasSecondarySection && available ? (
     <div className="flex w-full flex-wrap items-center justify-between gap-2">
       <div className="flex items-center gap-1">
         {phase === "available" && (
           <Button size="sm" variant="text" onClick={() => void ignoreVersion(available.version)}>
-            忽略此版本
+            {t("settings.updateDialog.ignoreVersion")}
           </Button>
         )}
         {ready && (
           <Button size="sm" variant="text" onClick={() => void revealFile()}>
-            打开所在文件夹
+            {t("settings.updateDialog.openFolder")}
           </Button>
         )}
         <Button size="sm" variant="text" onClick={openReleasePage}>
-          网页下载
+          {t("settings.updateDialog.webDownload")}
         </Button>
       </div>
       <div className="flex items-center gap-2">
         {downloading ? (
           <>
             <Button size="sm" variant="text" onClick={() => void cancelDownload()}>
-              取消下载
+              {t("settings.updateDialog.cancelDownload")}
             </Button>
             <Button size="sm" onClick={closeModal}>
-              后台下载
+              {t("settings.updateDialog.backgroundDownload")}
             </Button>
           </>
         ) : verifying ? (
           <Button size="sm" variant="primary" disabled>
-            正在校验…
+            {t("settings.updateDialog.verifying")}
           </Button>
         ) : ready ? (
           <>
             <Button size="sm" onClick={closeModal}>
-              稍后安装
+              {t("settings.updateDialog.installLater")}
             </Button>
             <Button
               size="sm"
@@ -174,19 +176,19 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
               onClick={() => void installUpdate()}
             >
               {busyAction === "installing"
-                ? "正在启动…"
+                ? t("settings.updateDialog.launching")
                 : isMacOS
-                  ? "打开安装包"
-                  : "立即安装并退出"}
+                  ? t("settings.updateDialog.openInstaller")
+                  : t("settings.updateDialog.installAndQuit")}
             </Button>
           </>
         ) : (
           <>
             <Button size="sm" onClick={closeModal}>
-              稍后再说
+              {t("settings.updateDialog.later")}
             </Button>
             <Button size="sm" variant="primary" onClick={() => void downloadUpdate()}>
-              {errorText ? "重试下载" : "下载安装包"}
+              {errorText ? t("settings.updateDialog.retryDownload") : t("settings.updateDialog.downloadInstaller")}
             </Button>
           </>
         )}
@@ -195,9 +197,9 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
   ) : (
     <div className="flex w-full items-center justify-between gap-3">
       {isBackgroundBusy
-        ? <span className="text-xs text-[var(--color-fg-subtle)]">关闭窗口不影响后台下载进度</span>
+        ? <span className="text-xs text-[var(--color-fg-subtle)]">{t("settings.updateDialog.bgProgressHint")}</span>
         : <span />}
-      <Button size="sm" onClick={closeModal}>关闭</Button>
+      <Button size="sm" onClick={closeModal}>{t("settings.updateDialog.close")}</Button>
     </div>
   );
 
@@ -212,15 +214,17 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
       <div className="flex flex-col gap-5">
         {loading && (
           <p role="status" className="py-6 text-center text-xs text-[var(--color-fg-subtle)]">
-            正在读取更新信息…
+            {t("settings.updateDialog.loading")}
           </p>
         )}
 
         {!loading && !showAppSection && !hasSecondarySection && (
           <div className="py-6 text-center">
-            <p className="text-sm font-medium text-[var(--color-fg)]">全部已是最新版本</p>
+            <p className="text-sm font-medium text-[var(--color-fg)]">{t("settings.updateDialog.allUpToDate")}</p>
             <p className="mt-1 text-xs text-[var(--color-fg-subtle)]">
-              软件本体{snapshot ? `（${formatVersion(snapshot.currentVersion)}）` : ""}、已安装的本地模型与官方插件均暂无更新。
+              {snapshot
+                ? t("settings.updateDialog.allUpToDateDetailWithVersion", { version: formatVersion(snapshot.currentVersion) })
+                : t("settings.updateDialog.allUpToDateDetail")}
             </p>
           </div>
         )}
@@ -230,8 +234,8 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
             {hasSecondarySection && (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <h4 className="text-xs font-semibold text-[var(--color-fg)]">软件本体</h4>
-                  {available.prerelease && <Pill className="px-1.5 py-px text-[11px]">测试版</Pill>}
+                  <h4 className="text-xs font-semibold text-[var(--color-fg)]">{t("settings.updateDialog.appSection")}</h4>
+                  {available.prerelease && <Pill className="px-1.5 py-px text-[11px]">{t("settings.updateDialog.prereleaseBadge")}</Pill>}
                 </div>
                 <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
                   {formatVersion(snapshot.currentVersion)} → {formatVersion(available.version)}
@@ -240,10 +244,17 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
             )}
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-[var(--color-fg-subtle)]">
-              {!hasSecondarySection && <span>当前 {formatVersion(snapshot.currentVersion)} → {formatVersion(available.version)}</span>}
-              {pubDate && <span>发布于 {pubDate}</span>}
-              <span>安装包 {formatBytes(available.sizeBytes)}</span>
-              {sourceLabel && <span>源：{sourceLabel}</span>}
+              {!hasSecondarySection && (
+                <span>
+                  {t("settings.updateDialog.currentToNew", {
+                    current: formatVersion(snapshot.currentVersion),
+                    next: formatVersion(available.version),
+                  })}
+                </span>
+              )}
+              {pubDate && <span>{t("settings.updateDialog.publishedAt", { date: pubDate })}</span>}
+              <span>{t("settings.updateDialog.installerSize", { size: formatBytes(available.sizeBytes) })}</span>
+              {sourceLabel && <span>{t("settings.updateDialog.source", { source: sourceLabel })}</span>}
             </div>
 
             <div className="select-text text-[13px] leading-relaxed text-[var(--color-fg-muted)]">
@@ -304,10 +315,12 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                 <div className="flex items-center justify-between text-xs tabular-nums text-[var(--color-fg-subtle)]">
                   <span>
                     {ready
-                      ? "安装包已下载并校验通过"
+                      ? t("settings.updateDialog.downloadReady")
                       : verifying
-                        ? "正在校验 SHA-256 完整性…"
-                        : `正在下载${sourceLabel ? `（${sourceLabel}）` : ""}…`}
+                        ? t("settings.updateDialog.verifyingSha256")
+                        : sourceLabel
+                          ? t("settings.updateDialog.downloadingWithSource", { source: sourceLabel })
+                          : t("settings.updateDialog.downloading")}
                   </span>
                   <span>
                     {ready
@@ -323,26 +336,26 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                 <div className="flex items-center gap-1">
                   {phase === "available" && (
                     <Button size="sm" variant="text" onClick={() => void ignoreVersion(available.version)}>
-                      忽略此版本
+                      {t("settings.updateDialog.ignoreVersion")}
                     </Button>
                   )}
                   {ready && (
                     <Button size="sm" variant="text" onClick={() => void revealFile()}>
-                      打开所在文件夹
+                      {t("settings.updateDialog.openFolder")}
                     </Button>
                   )}
                   <Button size="sm" variant="text" onClick={openReleasePage}>
-                    网页下载
+                    {t("settings.updateDialog.webDownload")}
                   </Button>
                 </div>
                 <div className="flex items-center gap-2">
                   {downloading ? (
                     <Button size="sm" variant="text" onClick={() => void cancelDownload()}>
-                      取消下载
+                      {t("settings.updateDialog.cancelDownload")}
                     </Button>
                   ) : verifying ? (
                     <Button size="sm" variant="primary" disabled>
-                      正在校验…
+                      {t("settings.updateDialog.verifying")}
                     </Button>
                   ) : ready ? (
                     <Button
@@ -352,14 +365,14 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                       onClick={() => void installUpdate()}
                     >
                       {busyAction === "installing"
-                        ? "正在启动…"
+                        ? t("settings.updateDialog.launching")
                         : isMacOS
-                          ? "打开安装包"
-                          : "立即安装并退出"}
+                          ? t("settings.updateDialog.openInstaller")
+                          : t("settings.updateDialog.installAndQuit")}
                     </Button>
                   ) : (
                     <Button size="sm" variant="primary" onClick={() => void downloadUpdate()}>
-                      {errorText ? "重试下载" : "下载安装包"}
+                      {errorText ? t("settings.updateDialog.retryDownload") : t("settings.updateDialog.downloadInstaller")}
                     </Button>
                   )}
                 </div>
@@ -372,8 +385,8 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
           <section className={showAppSection ? "flex flex-col gap-3 border-t border-[var(--color-line)] pt-4" : "flex flex-col gap-3"}>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <h4 className="text-xs font-semibold text-[var(--color-fg)]">本地模型</h4>
-                <span className="text-xs text-[var(--color-fg-subtle)]">仅列已安装且有新版本的模型</span>
+                <h4 className="text-xs font-semibold text-[var(--color-fg)]">{t("settings.updateDialog.modelsSection")}</h4>
+                <span className="text-xs text-[var(--color-fg-subtle)]">{t("settings.updateDialog.modelsSectionHint")}</span>
               </div>
               {modelUpdates.length > 1 && (
                 <Button
@@ -381,7 +394,7 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                   variant="link"
                   onClick={() => void installPacks(modelUpdates.map((item) => item.plugin.id), true)}
                 >
-                  全部更新
+                  {t("settings.updateDialog.updateAll")}
                 </Button>
               )}
             </div>
@@ -405,7 +418,10 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                           </span>
                           <span className="text-xs tabular-nums text-[var(--color-fg-subtle)]">
                             {isPausedCurrent && state.kind === "idle"
-                              ? `已暂停 · ${formatBytes(pausedBytes)} / ${formatBytes(pack.sizeBytes)}`
+                              ? t("settings.updateDialog.pausedProgress", {
+                                  done: formatBytes(pausedBytes),
+                                  total: formatBytes(pack.sizeBytes),
+                                })
                               : formatBytes(pack.sizeBytes)}
                           </span>
                         </div>
@@ -415,31 +431,31 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
                         {state.kind === "queued" ? (
-                          <span className="text-xs text-[var(--color-fg-subtle)]">排队中…</span>
+                          <span className="text-xs text-[var(--color-fg-subtle)]">{t("settings.updateDialog.queued")}</span>
                         ) : state.kind === "downloading" ? (
                           <div className="flex items-center gap-1">
                             <span className="mr-1 text-xs tabular-nums text-[var(--color-fg-subtle)]">
-                              {pack.sizeBytes > 0 ? `${Math.round(state.progress * 100)}%` : "准备中…"}
+                              {pack.sizeBytes > 0 ? `${Math.round(state.progress * 100)}%` : t("settings.updateDialog.preparing")}
                             </span>
-                            <Tooltip content="暂停下载">
+                            <Tooltip content={t("settings.updateDialog.pauseDownload")}>
                               <IconButton
                                 size="sm"
                                 variant="text"
                                 title=""
                                 disabled={cancellingModelIds.includes(plugin.id)}
-                                label={`暂停更新${plugin.name}`}
+                                label={t("settings.updateDialog.pauseUpdateLabel", { name: plugin.name })}
                                 onClick={() => void pauseModelPack(plugin.id)}
                               >
                                 <Pause className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
                               </IconButton>
                             </Tooltip>
-                            <Tooltip content="取消下载">
+                            <Tooltip content={t("settings.updateDialog.cancelDownload")}>
                               <IconButton
                                 size="sm"
                                 variant="dangerText"
                                 title=""
                                 disabled={cancellingModelIds.includes(plugin.id)}
-                                label={`取消更新${plugin.name}`}
+                                label={t("settings.updateDialog.cancelUpdateLabel", { name: plugin.name })}
                                 onClick={() => void cancelModelPack(plugin.id)}
                               >
                                 <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
@@ -452,20 +468,22 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                               <Button
                                 size="sm"
                                 variant="text"
-                                aria-label={`忽略${plugin.name}此版本`}
+                                aria-label={t("settings.updateDialog.ignoreItemLabel", { name: plugin.name })}
                                 onClick={() => void ignoreModelVersion(plugin.id, pack.version)}
                               >
-                                忽略
+                                {t("settings.updateDialog.ignore")}
                               </Button>
                             )}
                             <Button
                               size="sm"
                               variant="primary"
-                              aria-label={isPausedCurrent ? `继续下载${plugin.name}` : `更新${plugin.name}`}
+                              aria-label={isPausedCurrent
+                                ? t("settings.updateDialog.resumeDownloadLabel", { name: plugin.name })
+                                : t("settings.updateDialog.updateItemLabel", { name: plugin.name })}
                               onClick={() => void installPacks([plugin.id], !isPausedCurrent)}
                             >
                               <Download className="h-3.5 w-3.5" aria-hidden />
-                              {isPausedCurrent ? "继续下载" : "更新"}
+                              {isPausedCurrent ? t("settings.updateDialog.resumeDownload") : t("settings.updateDialog.update")}
                             </Button>
                           </>
                         )}
@@ -475,13 +493,13 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                       <div className="flex items-center gap-2.5">
                         <Meter
                           value={state.progress}
-                          label={`${plugin.name}更新进度`}
+                          label={t("settings.updateDialog.progressLabel", { name: plugin.name })}
                           className="min-w-0 flex-1"
                         />
                         <span className="shrink-0 text-xs tabular-nums text-[var(--color-fg-subtle)]">
                           {pack.sizeBytes > 0
                             ? `${formatBytes(state.progress * pack.sizeBytes)} / ${formatBytes(pack.sizeBytes)}`
-                            : "准备中…"}
+                            : t("settings.updateDialog.preparing")}
                         </span>
                       </div>
                     )}
@@ -499,8 +517,8 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
           <section className={(showAppSection || showModelSection) ? "flex flex-col gap-3 border-t border-[var(--color-line)] pt-4" : "flex flex-col gap-3"}>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <h4 className="text-xs font-semibold text-[var(--color-fg)]">官方插件</h4>
-                <span className="text-xs text-[var(--color-fg-subtle)]">仅列已安装且有新版本的官方插件</span>
+                <h4 className="text-xs font-semibold text-[var(--color-fg)]">{t("settings.updateDialog.pluginsSection")}</h4>
+                <span className="text-xs text-[var(--color-fg-subtle)]">{t("settings.updateDialog.pluginsSectionHint")}</span>
               </div>
               {pluginUpdates.length > 1 && (
                 <Button
@@ -513,7 +531,7 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                     }
                   })()}
                 >
-                  全部更新
+                  {t("settings.updateDialog.updateAll")}
                 </Button>
               )}
             </div>
@@ -546,22 +564,22 @@ export function AppUpdateDialog({ suppressed = false }: { suppressed?: boolean }
                           size="sm"
                           variant="text"
                           disabled={busy}
-                          aria-label={`忽略${plugin.name}此版本`}
+                          aria-label={t("settings.updateDialog.ignoreItemLabel", { name: plugin.name })}
                           onClick={() => void ignoreModelVersion(plugin.id, official.version)}
                         >
-                          忽略
+                          {t("settings.updateDialog.ignore")}
                         </Button>
                         <Button
                           size="sm"
                           variant="primary"
                           disabled={busy}
-                          aria-label={`更新${plugin.name}`}
+                          aria-label={t("settings.updateDialog.updateItemLabel", { name: plugin.name })}
                           onClick={() => void installOfficialPlugin(plugin.id)}
                         >
                           {busy
                             ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
                             : <Download className="h-3.5 w-3.5" aria-hidden />}
-                          {busy ? "更新中…" : "更新"}
+                          {busy ? t("settings.updateDialog.updating") : t("settings.updateDialog.update")}
                         </Button>
                       </div>
                     </div>

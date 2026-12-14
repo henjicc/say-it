@@ -6,8 +6,9 @@ import { Group, Row } from "@/components/ui/Group";
 import { Textarea } from "@/components/ui/Input";
 import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { Tabs } from "@/components/ui/Tabs";
-import { llmModelPickerOptions, llmModelValue, llmPrice, THINKING_OPTIONS, type ThinkingLevel } from "@/features/models/llmModelOptions";
+import { llmModelPickerOptions, llmModelValue, llmPrice, type ThinkingLevel } from "@/features/models/llmModelOptions";
 import { adapterOf, llmModelLabel } from "@/features/models/recommendedLlmModels";
+import { t, useT } from "@/i18n";
 import { CMD, cmd } from "@/lib/tauri";
 import { useProviderStore } from "@/store/useProviderStore";
 import { formatMs, formatRate, modelKey } from "./format";
@@ -90,7 +91,16 @@ function formatTokens(tokens: number | null, estimated: boolean) {
 
 /** 复制出去能直接贴进表格软件。 */
 export function benchToTsv(rows: BenchRow[]) {
-  const header = ["供应商", "模型", "首字(毫秒)", "正文首字(毫秒)", "token/秒", "总耗时(毫秒)", "输出token", "失败轮数"];
+  const header = [
+    t("developer.bench.tsv.provider"),
+    t("developer.bench.tsv.model"),
+    t("developer.bench.tsv.firstTokenMs"),
+    t("developer.bench.tsv.firstOutputMs"),
+    t("developer.bench.tsv.tokensPerSec"),
+    t("developer.bench.tsv.totalMs"),
+    t("developer.bench.tsv.outputTokens"),
+    t("developer.bench.tsv.failures"),
+  ];
   const lines = rows.map((row) => [
     row.providerName,
     row.modelId,
@@ -118,18 +128,19 @@ function MetricCell({ text, best, ratio }: { text: string; best: boolean; ratio?
 }
 
 function RoundDetails({ rows }: { rows: BenchRow[] }) {
+  const t = useT();
   return (
     <details className="px-3.5 py-3">
-      <summary className="cursor-pointer text-[13px] text-[var(--color-fg)]">每轮明细</summary>
+      <summary className="cursor-pointer text-[13px] text-[var(--color-fg)]">{t("developer.bench.roundDetails")}</summary>
       <table className="mt-2 w-full text-xs tabular-nums text-[var(--color-fg-muted)]">
         <thead className="text-[var(--color-fg-subtle)]">
           <tr>
-            <th scope="col" className="py-1 text-left font-normal">模型</th>
-            <th scope="col" className="py-1 text-right font-normal">轮</th>
-            <th scope="col" className="py-1 text-right font-normal">首字</th>
-            <th scope="col" className="py-1 text-right font-normal">正文首字</th>
-            <th scope="col" className="py-1 text-right font-normal">token/秒</th>
-            <th scope="col" className="py-1 text-right font-normal">总耗时</th>
+            <th scope="col" className="py-1 text-left font-normal">{t("developer.table.model")}</th>
+            <th scope="col" className="py-1 text-right font-normal">{t("developer.table.round")}</th>
+            <th scope="col" className="py-1 text-right font-normal">{t("developer.table.ttft")}</th>
+            <th scope="col" className="py-1 text-right font-normal">{t("developer.table.firstOutput")}</th>
+            <th scope="col" className="py-1 text-right font-normal">{t("developer.table.tokensPerSec")}</th>
+            <th scope="col" className="py-1 text-right font-normal">{t("developer.table.totalTime")}</th>
           </tr>
         </thead>
         <tbody>
@@ -157,6 +168,7 @@ function RoundDetails({ rows }: { rows: BenchRow[] }) {
 
 /** 测速结果：进行中实时刷新，结束后按首字排序。首字越短越好，速度越高越好。 */
 export function BenchResult({ state, analysis }: { state: BenchState; analysis?: BenchFinished["analysis"] }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -187,7 +199,7 @@ export function BenchResult({ state, analysis }: { state: BenchState; analysis?:
   return (
     <>
       {analysis && (
-        <Group title="结论">
+        <Group title={t("developer.run.summary")}>
           <p className="px-3.5 py-3 text-[13px] text-[var(--color-fg)]">{analysis.summary}</p>
           {analysis.hints.map((hint) => (
             <p key={hint} className="px-3.5 py-3 text-[13px] text-[var(--color-fg-muted)]">{hint}</p>
@@ -195,20 +207,20 @@ export function BenchResult({ state, analysis }: { state: BenchState; analysis?:
         </Group>
       )}
       <Group
-        title={state.running ? "测速中" : "对比"}
-        right={!state.running && <Button size="sm" variant="text" onClick={() => void copy()}>{copied ? "已复制" : "复制表格"}</Button>}
+        title={state.running ? t("developer.bench.statusRunning") : t("developer.bench.statusCompare")}
+        right={!state.running && <Button size="sm" variant="text" onClick={() => void copy()}>{copied ? t("developer.bench.copied") : t("developer.bench.copyTable")}</Button>}
       >
         <div className="overflow-x-auto">
           <table className="w-full min-w-[560px] table-fixed text-[13px]">
-            <caption className="sr-only">各模型响应速度对比</caption>
+            <caption className="sr-only">{t("developer.bench.tableCaption")}</caption>
             <thead className="text-xs text-[var(--color-fg-subtle)]">
               <tr>
-                <th scope="col" className="px-3.5 py-2.5 text-left font-normal">模型</th>
-                <th scope="col" className="w-20 px-2 py-2.5 text-right font-normal">首字</th>
-                <th scope="col" className="w-20 px-2 py-2.5 text-right font-normal">正文首字</th>
-                <th scope="col" className="w-20 px-2 py-2.5 text-right font-normal">token/秒</th>
-                <th scope="col" className="w-20 px-2 py-2.5 text-right font-normal">总耗时</th>
-                <th scope="col" className="w-20 px-2 pr-3.5 py-2.5 text-right font-normal">输出 token</th>
+                <th scope="col" className="px-3.5 py-2.5 text-left font-normal">{t("developer.table.model")}</th>
+                <th scope="col" className="w-20 px-2 py-2.5 text-right font-normal">{t("developer.table.ttft")}</th>
+                <th scope="col" className="w-20 px-2 py-2.5 text-right font-normal">{t("developer.table.firstOutput")}</th>
+                <th scope="col" className="w-20 px-2 py-2.5 text-right font-normal">{t("developer.table.tokensPerSec")}</th>
+                <th scope="col" className="w-20 px-2 py-2.5 text-right font-normal">{t("developer.table.totalTime")}</th>
+                <th scope="col" className="w-20 px-2 pr-3.5 py-2.5 text-right font-normal">{t("developer.table.outputTokens")}</th>
               </tr>
             </thead>
             <tbody>
@@ -222,11 +234,11 @@ export function BenchResult({ state, analysis }: { state: BenchState; analysis?:
                       <div className="[overflow-wrap:anywhere] text-[var(--color-fg)]">{row.modelId}</div>
                       <div className="text-xs text-[var(--color-fg-subtle)]">
                         {row.providerName}
-                        {state.running && finishedRounds < row.samples.length && ` · 第 ${finishedRounds + 1}/${row.samples.length} 轮`}
+                        {state.running && finishedRounds < row.samples.length && ` · ${t("developer.bench.roundProgress", { current: finishedRounds + 1, total: row.samples.length })}`}
                       </div>
                       {lastError && !state.running && (
                         <div role="alert" className="mt-1 text-xs [overflow-wrap:anywhere] text-[var(--color-err)]">
-                          {row.summary.failures}/{row.samples.length} 轮失败：{lastError}
+                          {t("developer.bench.roundsFailed", { failed: row.summary.failures, total: row.samples.length, error: lastError })}
                         </div>
                       )}
                     </th>
@@ -284,6 +296,7 @@ export const benchModelsQuery: Query<BenchModelOption[]> = {
 };
 
 export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
+  const t = useT();
   const models = useCachedQuery(benchModelsQuery);
   const options = useBenchChoices(models.data ?? []);
   // 默认勾上当前在用的模型，拿它和其他模型比；列表第一次读到时才设。
@@ -367,15 +380,15 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
   return (
     <InspectorBody>
       <Group
-        title={chosen.length ? `模型（已选 ${chosen.length}）` : "模型"}
+        title={chosen.length ? t("developer.bench.modelsSelected", { count: chosen.length }) : t("developer.bench.modelsTitle")}
         right={options.length > 0 && (
           <Button size="sm" onClick={() => setSelected(allSelected ? [] : options.map((option) => option.key))}>
-            {allSelected ? "全不选" : "全选"}
+            {allSelected ? t("developer.bench.deselectAll") : t("developer.bench.selectAll")}
           </Button>
         )}
       >
         {models.data && options.length === 0 && (
-          <p className="px-3.5 py-3 text-[13px] text-[var(--color-fg-muted)]">没有可测的大模型。在「模型」页填好密钥并打开要测的模型后再来。</p>
+          <p className="px-3.5 py-3 text-[13px] text-[var(--color-fg-muted)]">{t("developer.bench.noModels")}</p>
         )}
         {providers.map((provider) => {
           const sampleOption = options.find((option) => option.providerName === provider);
@@ -387,7 +400,7 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
                 <ProviderIcon provider={profile ?? sampleOption?.providerId} className="h-3.5 w-3.5" />
                 <span>{provider}</span>
               </span>
-              {options.some((option) => option.providerName === provider && option.price) && <span>每百万 token 输入 / 输出</span>}
+              {options.some((option) => option.providerName === provider && option.price) && <span>{t("developer.bench.priceHeader")}</span>}
             </div>
             {options.filter((option) => option.providerName === provider).map((option) => {
               const id = `bench-model-${option.key}`;
@@ -398,7 +411,7 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
                   label={(
                     <span className="flex items-center gap-2">
                       {option.label}
-                      {option.current && <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">当前</span>}
+                      {option.current && <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">{t("developer.bench.currentBadge")}</span>}
                     </span>
                   )}
                 >
@@ -417,14 +430,14 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
         })}
       </Group>
       <Group>
-        <Row label="测试内容">
+        <Row label={t("developer.test.sourceLabel")}>
           <Tabs
             variant="view"
-            ariaLabel="测试内容"
+            ariaLabel={t("developer.test.sourceLabel")}
             tabs={[
-              { key: "standard", label: "标准文本" },
-              { key: "replay", label: "重放最近语音输入" },
-              { key: "custom", label: "自定义" },
+              { key: "standard", label: t("developer.bench.sourceStandard") },
+              { key: "replay", label: t("developer.bench.sourceReplay") },
+              { key: "custom", label: t("developer.bench.sourceCustom") },
             ]}
             active={source}
             onChange={(key) => setSource(key as PromptSource)}
@@ -432,33 +445,38 @@ export function ModelBenchPanel({ onFinished }: { onFinished: () => void }) {
         </Row>
         {source === "custom" && (
           <div className="px-3.5 py-3">
-            <Textarea aria-label="测试提示词" rows={4} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
+            <Textarea aria-label={t("developer.bench.customPromptAriaLabel")} rows={4} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
           </div>
         )}
-        <Row label="思考程度" hint="统一设置所有模型这次测速的思考程度，不改动各模型保存的设置。始终思考的模型选「关闭」时按最低档。">
+        <Row label={t("developer.bench.thinkingLabel")} hint={t("developer.bench.thinkingHint")}>
           <Tabs<"model" | ThinkingLevel>
             variant="view"
-            ariaLabel="思考程度"
-            tabs={[{ key: "model", label: "按模型设置" }, ...THINKING_OPTIONS]}
+            ariaLabel={t("developer.bench.thinkingLabel")}
+            tabs={[
+              { key: "model", label: t("developer.bench.thinking.model") },
+              { key: "zero", label: t("developer.bench.thinking.zero") },
+              { key: "low", label: t("developer.bench.thinking.low") },
+              { key: "high", label: t("developer.bench.thinking.high") },
+            ]}
             active={thinking}
             onChange={setThinking}
           />
         </Row>
-        <Row label="轮数" hint="每个模型重复测几次，结果取中位数。网络波动大时多测几轮更准。">
+        <Row label={t("developer.bench.roundsLabel")} hint={t("developer.bench.roundsHint")}>
           <Tabs
             variant="view"
-            ariaLabel="轮数"
+            ariaLabel={t("developer.bench.roundsLabel")}
             tabs={[{ key: "1", label: "1" }, { key: "3", label: "3" }, { key: "5", label: "5" }]}
             active={rounds}
             onChange={setRounds}
           />
         </Row>
         <Row
-          label={chosen.length ? `${chosen.length} 个模型同时测速，共 ${requests} 次真实请求` : "先勾选要测的模型"}
-          message={<>按量计费的模型会产生费用。{(error || models.error) && <span role="alert" className="text-[var(--color-err)]"> {error || `读取模型列表失败：${models.error}`}</span>}</>}
+          label={chosen.length ? t("developer.bench.runLabel", { models: chosen.length, requests }) : t("developer.bench.selectModelsPrompt")}
+          message={<>{t("developer.test.costNotice")}{(error || models.error) && <span role="alert" className="text-[var(--color-err)]"> {error || t("developer.models.loadFailed", { error: models.error })}</span>}</>}
         >
           <Button size="sm" variant="primary" disabled={running || chosen.length === 0 || missingPrompt} onClick={() => void start()}>
-            {running ? "测速中…" : "开始测速"}
+            {running ? t("developer.bench.running") : t("developer.bench.start")}
           </Button>
         </Row>
       </Group>

@@ -2,6 +2,7 @@ import { providerReady } from "@/features/models/providerModels";
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Download } from "lucide-react";
+import { useT } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { Tabs } from "@/components/ui/Tabs";
 import { Group } from "@/components/ui/Group";
@@ -35,6 +36,7 @@ import { useProviderStore } from "@/store/useProviderStore";
 import { useTranscriptionStore, type AlignResultView } from "@/store/useTranscriptionStore";
 
 export function TranscriptAlignPanel() {
+  const t = useT();
   const {
     params,
     alignFile,
@@ -96,24 +98,30 @@ export function TranscriptAlignPanel() {
 
   const exportAlign = async (format: ExportFormat) => {
     if (!currentCues || currentCues.length === 0) {
-      setRuntime({ alignSaveMessage: "当前没有可导出的字幕。" });
+      setRuntime({ alignSaveMessage: t("transcription.export.noCues") });
       return;
     }
     try {
       const path = await exportTranscriptionFile(format, currentCues, alignFile, {
-        suffix: alignResultView === "optimized" ? ".对齐修正" : ".对齐",
+        suffix: alignResultView === "optimized"
+          ? t("transcription.align.exportSuffixOptimized")
+          : t("transcription.align.exportSuffixScript"),
       });
       if (!path) return;
-      setRuntime({ alignSaveMessage: `已导出：${path}` });
+      setRuntime({ alignSaveMessage: t("transcription.export.saved", { path }) });
     } catch (error) {
-      setRuntime({ alignSaveMessage: `导出失败：${String(error)}` });
+      setRuntime({ alignSaveMessage: t("transcription.export.failed", { error: String(error) }) });
     }
   };
 
   const statusTone: FileCardStatusTone =
     alignStage === "completed" ? "ok" : alignStage === "error" ? "err" : running ? "running" : "idle";
   const cardStatusText =
-    alignStatusText || (fileIssue ? "请重新选择文件。" : alignFile ? (lineCount > 0 ? "已就绪，可以开始对齐。" : "请在下方粘贴一行一句的文稿。") : "选择音频并粘贴文稿后开始。");
+    alignStatusText || (fileIssue
+      ? t("transcription.fileStatus.reselect")
+      : alignFile
+        ? (lineCount > 0 ? t("transcription.align.statusReady") : t("transcription.align.statusNeedScript"))
+        : t("transcription.align.statusEmpty"));
 
   return (
     <>
@@ -128,34 +136,34 @@ export function TranscriptAlignPanel() {
         statusTone={statusTone}
         statusText={cardStatusText}
         errorMessage={alignErrorMessage}
-        description="使用“识别”中的设置。同一文件再次对齐时会沿用上次的识别结果，不会重复识别。"
+        description={t("transcription.align.fileDescription")}
         actions={
           <>
             <Button size="sm" onClick={pickFile} disabled={pickState === "loading" || running}>
-              重新选择
+              {t("transcription.action.reselect")}
             </Button>
             {!hasApiKey && (
               <Button size="sm" onClick={openProviderSettings}>
-                去设置 API Key
+                {t("transcription.action.configureApiKey")}
               </Button>
             )}
             {cancellable ? (
               <Button size="sm" variant="danger" onClick={cancelAlignment}>
-                取消
+                {t("transcription.action.cancel")}
               </Button>
             ) : (
               <Button size="sm" variant="primary" onClick={() => void startAlignment()} disabled={!alignFile || Boolean(fileIssue) || lineCount === 0 || running}>
-                开始对齐
+                {t("transcription.align.startAction")}
               </Button>
             )}
           </>
         }
       />
 
-      {running && <TimelineWeaveLoader label={alignStatusText || "正在对齐文稿…"} className="py-10" />}
+      {running && <TimelineWeaveLoader label={alignStatusText || t("transcription.align.statusAligning")} className="py-10" />}
 
       <Group
-        title="文稿"
+        title={t("transcription.align.scriptTitle")}
         right={
           <Button
             size="sm"
@@ -164,16 +172,16 @@ export function TranscriptAlignPanel() {
             onClick={() => void pickScriptFile().catch((error) => setRuntime({ alignErrorMessage: String(error) }))}
           >
             <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-            导入文稿
+            {t("transcription.align.importScript")}
           </Button>
         }
       >
         <textarea
-          aria-label="文稿"
+          aria-label={t("transcription.align.scriptTitle")}
           value={scriptText}
           onChange={(event) => setScriptText(event.target.value)}
           disabled={running}
-          placeholder={"把文稿粘贴到这里，一行一句，字幕文本将完全按照文稿输出。\n空行会被自动忽略。"}
+          placeholder={t("transcription.align.scriptPlaceholder")}
           className="block min-h-44 w-full resize-y rounded-[var(--radius-sm)] bg-transparent py-3 text-sm leading-7 text-[var(--color-fg-muted)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] disabled:opacity-60"
         />
       </Group>
@@ -181,14 +189,19 @@ export function TranscriptAlignPanel() {
       {alignEditorCues && (
         <section className="flex flex-col gap-2">
           <SectionHeader
-            title="对齐结果"
+            title={t("transcription.align.resultTitle")}
             right={
               <Tabs<AlignResultView>
                 variant="view"
-                ariaLabel="对齐结果视图"
+                ariaLabel={t("transcription.align.resultViewAria")}
                 tabs={[
-                  { key: "script", label: "完全按文稿" },
-                  { key: "optimized", label: `识别修正${stats && stats.replaced > 0 ? `（${stats.replaced} 处）` : ""}` },
+                  { key: "script", label: t("transcription.align.tabScript") },
+                  {
+                    key: "optimized",
+                    label: stats && stats.replaced > 0
+                      ? t("transcription.align.tabOptimizedCount", { count: stats.replaced })
+                      : t("transcription.align.tabOptimized"),
+                  },
                 ]}
                 active={alignResultView}
                 onChange={(value) => setRuntime({ alignResultView: value })}
@@ -198,20 +211,25 @@ export function TranscriptAlignPanel() {
           <p className="px-0.5 text-xs leading-relaxed text-[var(--color-fg-muted)]">
             {alignResultView === "script" ? (
               <>
-                共 {alignedLines?.length ?? 0} 行，平均匹配率 {stats ? Math.round(stats.avg * 100) : 0}%
+                {t("transcription.align.statsScriptSummary", {
+                  lines: alignedLines?.length ?? 0,
+                  percent: stats ? Math.round(stats.avg * 100) : 0,
+                })}
                 {stats && stats.low > 0 && (
-                  <span className="text-[var(--color-warn)]">，{stats.low} 行匹配度低（已黄色标注，时间为估算）</span>
+                  <span className="text-[var(--color-warn)]">
+                    {t("transcription.align.statsScriptLow", { count: stats.low })}
+                  </span>
                 )}
-                。
+                {t("transcription.align.statsPeriod")}
               </>
             ) : stats && stats.replaced > 0 ? (
               <>
-                与音频差异过大的片段已改用识别文本，音频中文稿没写但确实说了的内容也已补入（
-                <span className="text-[var(--color-accent-text)]">「识别」标注</span>
-                ，共 {stats.replaced} 处），其余部分仍完全按文稿输出。
+                {t("transcription.align.statsOptimizedPrefix")}
+                <span className="text-[var(--color-accent-text)]">{t("transcription.align.statsOptimizedBadge")}</span>
+                {t("transcription.align.statsOptimizedSuffix", { count: stats.replaced })}
               </>
             ) : (
-              "所有文稿内容与音频匹配良好，无需修正，与「完全按文稿」结果一致。"
+              t("transcription.align.statsOptimizedNone")
             )}
           </p>
 
@@ -222,7 +240,7 @@ export function TranscriptAlignPanel() {
             footer={
               <>
                 <Button size="sm" onClick={() => copyText(editablePlainText(currentCues ?? []))}>
-                  复制文本
+                  {t("transcription.action.copyText")}
                 </Button>
                 <ExportMenuButton
                   disabled={!currentCues || currentCues.length === 0}

@@ -7,6 +7,7 @@ import { ClearIcon } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/Modal";
 import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
+import { useI18n } from "@/i18n";
 import { cmd, CMD } from "@/lib/tauri";
 import { useDeveloperStore } from "@/store/useDeveloperStore";
 import { useAvailableUpdates, useUpdaterStore } from "@/store/useUpdaterStore";
@@ -32,7 +33,8 @@ export function AboutDialog({
   open: boolean;
   onClose: () => void;
 }) {
-  const [appName, setAppName] = useState("说吧!");
+  const { t, locale } = useI18n();
+  const [appName, setAppName] = useState(() => t("common.brand"));
   const [appVersion, setAppVersion] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -55,8 +57,8 @@ export function AboutDialog({
     setMessage("");
     setError("");
     getName().then(setAppName).catch(() => {});
-    getVersion().then(setAppVersion).catch(() => setAppVersion("未知版本"));
-  }, [open]);
+    getVersion().then(setAppVersion).catch(() => setAppVersion(t("settings.about.unknownVersion")));
+  }, [open, t]);
 
   const tapIcon = () => {
     if (developer) return;
@@ -65,16 +67,17 @@ export function AboutDialog({
     taps.current = { count, at: now };
     if (count < DEVELOPER_HINT_FROM) return;
     if (count < DEVELOPER_TAPS) {
-      setMessage(`再点 ${DEVELOPER_TAPS - count} 次开启开发者模式`);
+      const remaining = DEVELOPER_TAPS - count;
+      setMessage(t(remaining === 1 ? "settings.about.devTapRemainingOne" : "settings.about.devTapRemainingOther", { count: remaining }));
       return;
     }
     taps.current = { count: 0, at: 0 };
     setError("");
     setDeveloper(true)
-      .then(() => setMessage("已开启开发者模式，侧栏多了「开发者」页"))
+      .then(() => setMessage(t("settings.about.devEnabled")))
       .catch((reason) => {
         setMessage("");
-        setError(`开启开发者模式失败：${String(reason)}`);
+        setError(t("settings.about.devEnableFailed", { error: String(reason) }));
       });
   };
 
@@ -82,21 +85,24 @@ export function AboutDialog({
     setError("");
     setDeveloper(false)
       .then(() => {
-        setMessage("已关闭开发者模式");
+        setMessage(t("settings.about.devDisabled"));
         // 开关所在的行随之消失，焦点交给图标，键盘用户不会落到页面最外层。
         iconRef.current?.focus();
       })
-      .catch((reason) => setError(`关闭开发者模式失败：${String(reason)}`));
+      .catch((reason) => setError(t("settings.about.devDisableFailed", { error: String(reason) })));
   };
 
   const openExternal = (url: string, label: string) => {
     setError("");
     cmd(CMD.openExternalLink, { url }).catch((reason) => {
-      setError(`打开${label}失败：${String(reason)}`);
+      setError(t("settings.about.openLinkFailed", { label, error: String(reason) }));
     });
   };
 
-  const displayName = appName.replace(/！/g, "!");
+  const normalizedAppName = appName.replace(/！/g, "!");
+  const displayName = locale === "en" && (normalizedAppName === "说吧!" || normalizedAppName === "SayIt")
+    ? t("common.brand")
+    : normalizedAppName;
   const prerelease = appVersion.includes("-");
 
   return (
@@ -104,12 +110,12 @@ export function AboutDialog({
       open={open}
       onClose={onClose}
       scope="container"
-      ariaLabel="关于说吧"
+      ariaLabel={t("settings.about.ariaLabel")}
       padded={false}
       className="max-w-[340px]"
     >
       <div className="relative flex flex-col items-center px-6 pt-7 pb-6">
-        <IconButton size="sm" label="关闭" onClick={onClose} className="absolute top-3 right-3">
+        <IconButton size="sm" label={t("settings.about.close")} onClick={onClose} className="absolute top-3 right-3">
           <ClearIcon />
         </IconButton>
         {/* 图标是可点的：连点打开开发者模式。源图（1024）四周各留 100 的透明边，按 1024/824 放大，
@@ -118,7 +124,7 @@ export function AboutDialog({
           ref={iconRef}
           type="button"
           onClick={tapIcon}
-          aria-label={`${displayName} 图标`}
+          aria-label={t("settings.about.iconAria", { name: displayName })}
           className="block h-20 w-20 rounded-[18px] p-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] focus-visible:ring-offset-4 focus-visible:ring-offset-[var(--color-overlay)]"
         >
           <img src={appIcon} alt="" draggable={false} className="pointer-events-none block h-20 w-20 max-w-none scale-[1.243] select-none" />
@@ -126,9 +132,9 @@ export function AboutDialog({
 
         <h2 className="mt-4 text-xl font-semibold text-[var(--color-fg)]">{displayName}</h2>
         <p className="mt-1 flex items-center gap-2 text-[13px] text-[var(--color-fg-muted)]">
-          <span className="tabular-nums">{appVersion ? `版本 ${appVersion}` : " "}</span>
+          <span className="tabular-nums">{appVersion ? t("settings.about.version", { version: appVersion }) : "\u00A0"}</span>
           {prerelease && (
-            <Pill className="px-2 py-px text-[11px]">测试版</Pill>
+            <Pill className="px-2 py-px text-[11px]">{t("settings.about.prerelease")}</Pill>
           )}
         </p>
         {error ? (
@@ -140,10 +146,10 @@ export function AboutDialog({
         )}
 
         <Group className="mt-3 w-full">
-          <Row label="作者">
+          <Row label={t("settings.about.author")}>
             <button
               type="button"
-              onClick={() => openExternal(AUTHOR_HOME, "主页")}
+              onClick={() => openExternal(AUTHOR_HOME, t("settings.about.homepageLabel"))}
               className={LINK_BUTTON_CLASS}
             >
               {AUTHOR_NAME}
@@ -152,22 +158,22 @@ export function AboutDialog({
           <Row label="GitHub">
             <button
               type="button"
-              onClick={() => openExternal(REPO_HOME, "GitHub 页面")}
+              onClick={() => openExternal(REPO_HOME, t("settings.about.githubLabel"))}
               className={LINK_BUTTON_CLASS}
             >
               {REPO_NAME}
             </button>
           </Row>
-          <Row label="开源协议">
+          <Row label={t("settings.about.license")}>
             <button
               type="button"
-              onClick={() => openExternal(LICENSE_URL, "开源协议")}
+              onClick={() => openExternal(LICENSE_URL, t("settings.about.license"))}
               className={LINK_BUTTON_CLASS}
             >
               GPL-3.0
             </button>
           </Row>
-          <Row label="软件更新">
+          <Row label={t("settings.about.softwareUpdate")}>
             {activeAppUpdate || extraUpdateCount > 0 ? (
               <Button
                 size="sm"
@@ -178,16 +184,16 @@ export function AboutDialog({
                 }}
               >
                 {updaterSnapshot?.phase === "ready"
-                  ? "立即安装"
+                  ? t("settings.about.installNow")
                   : activeAppUpdate && extraUpdateCount > 0
-                    ? "查看更新"
+                    ? t("settings.about.viewUpdates")
                     : activeAppUpdate
-                      ? `新版本 v${activeAppUpdate.version}`
+                      ? t("settings.about.newVersion", { version: activeAppUpdate.version })
                       : modelUpdates.length > 0 && pluginUpdates.length > 0
-                        ? `${extraUpdateCount} 项可更新`
+                        ? t("settings.about.itemsUpdatable", { count: extraUpdateCount })
                         : pluginUpdates.length > 0
-                          ? `${pluginUpdates.length} 个插件可更新`
-                          : `${modelUpdates.length} 个模型可更新`}
+                          ? t(pluginUpdates.length === 1 ? "settings.about.pluginsUpdatableOne" : "settings.about.pluginsUpdatableOther", { count: pluginUpdates.length })
+                          : t(modelUpdates.length === 1 ? "settings.about.modelsUpdatableOne" : "settings.about.modelsUpdatableOther", { count: modelUpdates.length })}
               </Button>
             ) : (
               <Button
@@ -208,20 +214,20 @@ export function AboutDialog({
                     } else if (store.catalogCheckError) {
                       setError(store.catalogCheckError);
                     } else if (snap.phase === "upToDate" || snap.phase === "available") {
-                      setMessage("软件、本地模型与插件均已是最新版本");
+                      setMessage(t("settings.about.allUpToDate"));
                     } else if (snap.error) {
                       setError(snap.error);
                     }
                   });
                 }}
               >
-                {updaterSnapshot?.phase === "checking" ? "检查中…" : "检查更新"}
+                {updaterSnapshot?.phase === "checking" ? t("settings.about.checking") : t("settings.about.checkUpdate")}
               </Button>
             )}
           </Row>
           {developer && !import.meta.env.DEV && (
-            <Row label="开发者模式" controlId="about-developer-mode">
-              <Switch id="about-developer-mode" checked onChange={turnOffDeveloper} label="开发者模式" />
+            <Row label={t("settings.about.developerMode")} controlId="about-developer-mode">
+              <Switch id="about-developer-mode" checked onChange={turnOffDeveloper} label={t("settings.about.developerMode")} />
             </Row>
           )}
         </Group>

@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { useToastStore } from "@/store/useToastStore";
 import { IconButton } from "./IconButton";
@@ -8,6 +9,7 @@ const INFO_DURATION_MS = 3000;
 
 /** 轻提示的唯一出口，在窗口底部居中。普通提示自动消失；错误留到用户关闭或下一条提示出现。 */
 export function ToastHost() {
+  const t = useT();
   const toast = useToastStore((state) => state.toast);
   const dismiss = useToastStore((state) => state.dismiss);
 
@@ -46,7 +48,7 @@ export function ToastHost() {
             </button>
           )}
           {toast.tone === "err" && (
-            <IconButton size="sm" label="关闭提示" className="flex-none" onClick={() => dismiss(toast.id)}>
+            <IconButton size="sm" label={t("common.toast.dismiss")} className="flex-none" onClick={() => dismiss(toast.id)}>
               <ClearIcon />
             </IconButton>
           )}

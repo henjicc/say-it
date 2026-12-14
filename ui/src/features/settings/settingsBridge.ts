@@ -5,6 +5,7 @@ import { hydrateComparePrefs, useCompareStore } from "@/store/useCompareStore";
 import { hydrateCustomizationPrefs } from "@/store/useCustomizationStore";
 import { hydrateTranslationPrefs } from "@/store/useTranslationStore";
 import { hydrateTheme, useThemeStore } from "@/store/useThemeStore";
+import { hydrateLocale } from "@/store/useLocaleStore";
 import { hydrateDeveloperMode } from "@/store/useDeveloperStore";
 import { loadModelCatalog } from "@/features/asr/modelRegistry";
 import { hydrateModelOptions, DEFAULT_FILE_ASR_MODEL } from "@/features/asr/modelOptions";
@@ -48,8 +49,9 @@ function json(key: string): Record<string, unknown> | undefined {
   try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : undefined; } catch { return undefined; }
 }
 
-function apply(settings: AppSettings): boolean {
+function apply(settings: AppSettings, systemLocale?: "zh" | "en"): boolean {
   hydrateAppSettings(settings);
+  hydrateLocale(settings.uiPrefs, systemLocale);
   const dictationNeedsSync = hydrateDictPrefs(settings.dictationPrefs);
   hydrateSubtitlePrefs(settings.subtitlePrefs);
   hydrateComparePrefs(settings.comparePrefs); hydrateTheme(settings.theme);
@@ -84,7 +86,7 @@ export async function initializeSettings(): Promise<void> {
       });
   useFloatingOrbStore.getState().hydrate(snapshot.floatingOrb);
   useMouseGestureStore.getState().hydrate(snapshot.mouseGesture);
-  if (apply(settings)) {
+  if (apply(settings, snapshot.systemLocale)) {
     await useDictPrefs.getState().patch({});
   }
 }

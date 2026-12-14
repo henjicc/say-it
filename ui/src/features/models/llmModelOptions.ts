@@ -1,4 +1,6 @@
 import type { ExecutionMode } from "@/lib/tauri";
+import { t } from "@/i18n";
+import { localizeProviderName } from "@/i18n/catalog";
 import type {
   LlmModelAvailability,
   LlmModelConfig,
@@ -14,34 +16,42 @@ import { adapterOf, findRecommendedLlmModel, llmModelLabel } from "./recommended
 
 export const FOLLOW_DEFAULT_LLM_OPTION: ModelPickerOption = {
   value: "default",
-  label: "跟随默认大模型",
+  get label() {
+    return t("models.llm.followDefault");
+  },
   providerId: "default",
-  providerLabel: "默认",
+  get providerLabel() {
+    return t("models.llm.defaultProvider");
+  },
 };
 
 /**
  * 本地 SayIt-Polish 模型的选项，可用于听写整理、选区编辑、翻译与字幕 AI 优化。
  */
 export function localPolishModelOptions(profiles: ProviderProfile[]): ModelPickerOption[] {
+  const localLabel = t("models.source.localShort");
   return profiles
     .filter((profile) => profile.enabled && profile.capabilities.includes("polish"))
-    .map((profile) => ({
-      value: llmModelValue(profile.id, ""),
-      // 触发按钮与分组里都用图标/分组标识本地来源，名称不再重复「本地」前缀。
-      label: profile.displayName.replace(/^本地\s*/u, "") || profile.displayName,
-      providerId: profile.id,
-      providerLabel: "本地",
-      filterProviderId: "local",
-      filterProviderLabel: "本地",
-    }));
+    .map((profile) => {
+      const displayName = localizeProviderName(profile.id, profile.displayName);
+      return {
+        value: llmModelValue(profile.id, ""),
+        // 触发按钮与分组里都用图标/分组标识本地来源，名称不再重复「本地」前缀。
+        label: displayName.replace(/^(?:本地|Local)\s*/iu, "") || displayName,
+        providerId: profile.id,
+        providerLabel: localLabel,
+        filterProviderId: "local",
+        filterProviderLabel: localLabel,
+      };
+    });
 }
 
 export type ThinkingLevel = "zero" | "low" | "high";
 
 export const THINKING_OPTIONS: { key: ThinkingLevel; label: string }[] = [
-  { key: "zero", label: "关闭" },
-  { key: "low", label: "低" },
-  { key: "high", label: "高" },
+  { key: "zero", get label() { return t("models.thinking.off"); } },
+  { key: "low", get label() { return t("models.thinking.low"); } },
+  { key: "high", get label() { return t("models.thinking.high"); } },
 ];
 
 /** 与后端 `normalized_reasoning_effort` 一致：只有关闭、低、高三档。 */
@@ -101,14 +111,15 @@ export function unavailableLlmLabel(
   if (!providerId || providerId === "default") return undefined;
   const profile = allProfiles.find((item) => item.id === providerId);
   if (profile) {
+    const displayName = localizeProviderName(profile.id, profile.displayName);
     if (profile.capabilities.includes("polish")) {
-      return `${profile.displayName}（已停用）`;
+      return t("models.llm.disabledSuffix", { name: displayName });
     }
     const modelName = model ? llmModelLabel(profile, model) : "";
-    return modelName ? `${profile.displayName} · ${modelName}（已停用）` : `${profile.displayName}（已停用）`;
+    return t("models.llm.disabledSuffix", { name: modelName ? `${displayName} · ${modelName}` : displayName });
   }
-  if (providerId.startsWith("local-")) return "本地模型已停用";
-  return model ? `${model}（不可用）` : "模型不可用，请重新选择";
+  if (providerId.startsWith("local-")) return t("models.llm.localDisabled");
+  return model ? t("models.llm.unavailableSuffix", { name: model }) : t("models.llm.unavailableSelect");
 }
 
 export function llmPrice(adapter: string, model: string) {
@@ -128,7 +139,7 @@ export function llmModelPickerOptions(profiles: readonly ProviderProfile[], sele
       value: llmModelValue(profile.id, model.name),
       label: llmModelLabel(profile, model.name),
       providerId: profile.id,
-      providerLabel: profile.displayName,
+      providerLabel: localizeProviderName(profile.id, profile.displayName),
       price: llmPrice(adapterOf(profile.kind), model.name),
     })));
 }

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { FileAudio, Upload } from "lucide-react";
+import { t, useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { CMD, cmd } from "@/lib/tauri";
 import { extensionOf } from "@/features/fileDrop/routes";
@@ -43,9 +44,9 @@ export { extensionOf };
 
 export function validateFile(file: SelectedTranscriptionFile) {
   const extension = extensionOf(file.name || file.path);
-  if (file.size > MAX_FILE_SIZE) return "文件超过 2GB，Fun-ASR 录音文件识别可能无法处理。";
+  if (file.size > MAX_FILE_SIZE) return t("transcription.filePicker.fileTooLarge");
   if (!SUPPORTED_EXTENSIONS.includes(extension)) {
-    return "文件扩展名不在 Fun-ASR 官方支持列表内，仍可尝试提交，以服务端结果为准。";
+    return t("transcription.filePicker.unsupportedExtWarning");
   }
   return "";
 }
@@ -53,15 +54,19 @@ export function validateFile(file: SelectedTranscriptionFile) {
 export function fileRecognitionIssue(file: SelectedTranscriptionFile | null, model: string) {
   const limits = modelInfo(model)?.fileRecognitionLimits;
   if (!file || !limits) return "";
-  if (file.size > limits.maxBytes) return `所选模型的文件上限为 ${limits.maxBytes / 1_000_000} MB。`;
+  if (file.size > limits.maxBytes) {
+    return t("transcription.filePicker.modelSizeLimit", { maxMb: limits.maxBytes / 1_000_000 });
+  }
   if (!limits.extensions.includes(extensionOf(file.name || file.path))) {
-    return `所选模型支持 ${limits.extensions.map((ext) => ext.toUpperCase()).join("、")} 文件。`;
+    return t("transcription.filePicker.modelExtLimit", {
+      exts: limits.extensions.map((ext) => ext.toUpperCase()).join(t("transcription.listSeparator")),
+    });
   }
   return "";
 }
 
 export function defaultSrtName(file: SelectedTranscriptionFile | null, suffix = "") {
-  const name = file?.name || "字幕转写结果";
+  const name = file?.name || t("transcription.filePicker.defaultSrtBaseName");
   const dot = name.lastIndexOf(".");
   return `${dot > 0 ? name.slice(0, dot) : name}${suffix}.srt`;
 }
@@ -81,7 +86,7 @@ export function useFilePick(onFile: (file: SelectedTranscriptionFile) => void, m
       setPickState("idle");
     } catch (err) {
       setPickState("error");
-      setMessage(err instanceof Error ? err.message : String(err || "读取文件信息失败"));
+      setMessage(err instanceof Error ? err.message : String(err || t("transcription.filePicker.readInfoFailed")));
     }
   };
 
@@ -91,7 +96,7 @@ export function useFilePick(onFile: (file: SelectedTranscriptionFile) => void, m
       const selected = await open({
         multiple: false,
         directory: false,
-        filters: [{ name: "音视频文件", extensions: modelInfo(model)?.fileRecognitionLimits?.extensions ?? SUPPORTED_EXTENSIONS }],
+        filters: [{ name: t("transcription.filePicker.mediaFileFilter"), extensions: modelInfo(model)?.fileRecognitionLimits?.extensions ?? SUPPORTED_EXTENSIONS }],
       });
       if (typeof selected !== "string") {
         setPickState("idle");
@@ -100,7 +105,7 @@ export function useFilePick(onFile: (file: SelectedTranscriptionFile) => void, m
       await loadFileInfo(selected);
     } catch (err) {
       setPickState("error");
-      setMessage(err instanceof Error ? err.message : String(err || "选择文件失败"));
+      setMessage(err instanceof Error ? err.message : String(err || t("transcription.filePicker.pickFailed")));
     }
   };
 
@@ -189,11 +194,15 @@ export function FileCard(props: {
   actions?: React.ReactNode;
 }) {
   const { file, model = "", dragActive, disabled, pickState, message, onPick, statusTone, statusText, errorMessage, hint, description, actions } = props;
+  const translate = useT();
   const limits = modelInfo(model)?.fileRecognitionLimits;
   const validationMessage = file ? (limits ? fileRecognitionIssue(file, model) : validateFile(file)) : "";
   const fileHint = limits
-    ? `支持 ${limits.extensions.map((ext) => ext.toUpperCase()).join("、")}，单个文件最大 ${limits.maxBytes / 1_000_000} MB。`
-    : "支持 mp3、wav、m4a、mp4、flac、ogg、webm 等常见格式，单个文件最大 2GB。";
+    ? translate("transcription.filePicker.modelHint", {
+        exts: limits.extensions.map((ext) => ext.toUpperCase()).join(translate("transcription.listSeparator")),
+        maxMb: limits.maxBytes / 1_000_000,
+      })
+    : translate("transcription.filePicker.defaultHint");
   const running = statusTone === "running";
 
   if (!file) {
@@ -216,7 +225,7 @@ export function FileCard(props: {
             <Upload className="h-5 w-5" strokeWidth={1.8} aria-hidden />
           </span>
           <span className="mt-3 text-base font-medium text-[var(--color-fg)]">
-            {pickState === "loading" ? "正在读取文件信息…" : "选择或拖放音视频文件"}
+            {pickState === "loading" ? translate("transcription.filePicker.readingInfo") : translate("transcription.filePicker.dropzoneTitle")}
           </span>
         </button></Tooltip>
         {message && <p className="text-sm text-[var(--color-err)]">{message}</p>}
@@ -238,12 +247,12 @@ export function FileCard(props: {
         </span>
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-medium text-[var(--color-fg)]">
-            {pickState === "loading" ? "正在读取文件信息…" : file.name}
+            {pickState === "loading" ? translate("transcription.filePicker.readingInfo") : file.name}
           </p>
           <p className="mt-0.5 truncate text-xs text-[var(--color-fg-subtle)]">
             {formatSize(file.size)}
             <span className="mx-1.5 text-[var(--color-fg-faint)]">·</span>
-            {extensionOf(file.name || file.path).toUpperCase() || "未知格式"}
+            {extensionOf(file.name || file.path).toUpperCase() || translate("transcription.filePicker.unknownFormat")}
             <span className="mx-1.5 text-[var(--color-fg-faint)]">·</span>
             {file.path}
           </p>

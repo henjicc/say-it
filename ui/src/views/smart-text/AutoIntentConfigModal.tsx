@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useT } from "@/i18n";
 import { X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
@@ -15,29 +16,6 @@ interface IntentOption {
   hint: string;
 }
 
-const INTENT_OPTIONS: readonly IntentOption[] = [
-  {
-    key: "edit",
-    label: "选区改写",
-    hint: "选中文本后，按口述要求改写、精简、加标点或换语气。",
-  },
-  {
-    key: "translate",
-    label: "翻译",
-    hint: "翻译选中的句子或段落，或直接说“翻译成英文…”翻译口述内容。",
-  },
-  {
-    key: "define",
-    label: "查词",
-    hint: "选中单词、缩写或短语时，在独立窗口显示词典释义。",
-  },
-  {
-    key: "ask",
-    label: "智能助手",
-    hint: "默认关闭。开启后，提问或焦点不可输入时会自动转给智能助手；关闭后仅通过专属快捷键唤起。",
-  },
-];
-
 function normalizeAppEntry(raw: string): string {
   return raw.trim().toLowerCase();
 }
@@ -51,10 +29,34 @@ export function AutoIntentConfigModal({
   onClose: () => void;
   simple?: boolean;
 }) {
+  const t = useT();
   const disabled = useDictPrefs((state) => state.prefs.smartAutoIntentDisabled);
   const blockedApps = useDictPrefs((state) => state.prefs.smartAutoIntentBlockedApps);
   const patch = useDictPrefs((state) => state.patch);
   const [draftApp, setDraftApp] = useState("");
+
+  const intentOptions = useMemo<readonly IntentOption[]>(() => [
+    {
+      key: "edit",
+      label: t("dictation.autoIntent.action.edit"),
+      hint: t("dictation.autoIntent.action.editHint"),
+    },
+    {
+      key: "translate",
+      label: t("dictation.autoIntent.action.translate"),
+      hint: t("dictation.autoIntent.action.translateHint"),
+    },
+    {
+      key: "define",
+      label: t("dictation.autoIntent.action.define"),
+      hint: t("dictation.autoIntent.action.defineHint"),
+    },
+    {
+      key: "ask",
+      label: t("dictation.autoIntent.action.ask"),
+      hint: t("dictation.autoIntent.action.askHint"),
+    },
+  ], [t]);
 
   useEffect(() => {
     if (!open) setDraftApp("");
@@ -91,20 +93,20 @@ export function AutoIntentConfigModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={simple ? "自动识别触发范围" : "自动识别意图配置"}
+      title={simple ? t("dictation.autoIntent.titleSimple") : t("dictation.autoIntent.title")}
       className="max-w-lg"
       footer={(
         <Button size="sm" variant="primary" onClick={onClose}>
-          完成
+          {t("dictation.common.done")}
         </Button>
       )}
     >
       <div className="flex flex-col gap-6">
         <Group
-          title="允许自动触发"
-          description="关闭某项后，语音输入快捷键不会自动触发它，仍可通过「助手」中的专属快捷键使用。"
+          title={t("dictation.autoIntent.allowGroupTitle")}
+          description={t("dictation.autoIntent.allowGroupDesc")}
         >
-          {INTENT_OPTIONS.map((option) => {
+          {intentOptions.map((option) => {
             const enabled = !disabled.includes(option.key);
             return (
               <Row
@@ -126,13 +128,13 @@ export function AutoIntentConfigModal({
 
         {!simple && (
           <Group
-            title="忽略软件名单"
-            description="在这些软件里使用语音输入时，跳过自动意图识别，只做听写与润色。"
+            title={t("dictation.autoIntent.blockedGroupTitle")}
+            description={t("dictation.autoIntent.blockedGroupDesc")}
           >
             <div className="flex flex-col gap-3 py-1">
               <RunningAppPicker
-                label="从运行中或本地软件添加"
-                placeholder="选择要忽略的软件…"
+                label={t("dictation.autoIntent.pickerLabel")}
+                placeholder={t("dictation.autoIntent.pickerPlaceholder")}
                 value=""
                 onSelect={(selection) => {
                   addBlockedApp(selection.processName || selection.appName);
@@ -142,8 +144,8 @@ export function AutoIntentConfigModal({
                 <Input
                   size="sm"
                   className="min-w-0 flex-1"
-                  aria-label="手动输入忽略软件名"
-                  placeholder="也可输入进程名或应用名（如 WindowsTerminal.exe）"
+                  aria-label={t("dictation.autoIntent.manualInputAria")}
+                  placeholder={t("dictation.autoIntent.manualInputPlaceholder")}
                   value={draftApp}
                   onChange={(event) => setDraftApp(event.target.value)}
                   onKeyDown={(event) => {
@@ -164,15 +166,15 @@ export function AutoIntentConfigModal({
                     setDraftApp("");
                   }}
                 >
-                  添加
+                  {t("dictation.common.add")}
                 </Button>
               </div>
               {blockedApps.length === 0 ? (
                 <p className="py-1 text-xs text-[var(--color-fg-subtle)]">
-                  暂无忽略软件。
+                  {t("dictation.autoIntent.emptyBlocked")}
                 </p>
               ) : (
-                <ul className="flex flex-col" aria-label="已忽略软件列表">
+                <ul className="flex flex-col" aria-label={t("dictation.autoIntent.blockedListAria")}>
                   {blockedApps.map((app) => (
                     <li
                       key={app}
@@ -180,7 +182,7 @@ export function AutoIntentConfigModal({
                     >
                       <span className="truncate select-text">{app}</span>
                       <IconButton
-                        label={`移除 ${app}`}
+                        label={t("dictation.autoIntent.removeBlockedAria", { app })}
                         onClick={() => removeBlockedApp(app)}
                       >
                         <X className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />

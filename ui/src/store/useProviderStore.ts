@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
+import { localizeProviderName } from "@/i18n/catalog";
 import { CMD, cmd } from "@/lib/tauri";
 
 export type ProviderCapability = "asr" | "llm" | "translation" | "customization" | "ocr" | "punctuation" | "polish";
@@ -113,9 +115,9 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
     try {
       const response = await cmd<ProviderResponse>(CMD.listProviders);
       const next = normalize(response);
-      set({ ...next, statusText: "供应商配置已同步。", statusTone: "ok" });
+      set({ ...next, statusText: t("models.providerStore.synced"), statusTone: "ok" });
     } catch (error) {
-      set({ statusText: `供应商配置读取失败：${String(error)}`, statusTone: "err" });
+      set({ statusText: t("models.providerStore.loadFailed", { reason: String(error) }), statusTone: "err" });
     }
   },
 
@@ -123,7 +125,7 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
     const response = await cmd<ProviderResponse>(CMD.setDefaultProvider, {
       request: { capability, providerId },
     });
-    set({ ...normalize(response), statusText: "默认供应商已更新。", statusTone: "ok" });
+    set({ ...normalize(response), statusText: t("models.providerStore.defaultUpdated"), statusTone: "ok" });
   },
 
   updateConfig: async (providerId, config) => {
@@ -131,38 +133,38 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
       providerId,
       config,
     });
-    set({ ...normalize(response), statusText: "供应商配置已保存。", statusTone: "ok" });
+    set({ ...normalize(response), statusText: t("models.providerStore.saved"), statusTone: "ok" });
     const profile = response.profiles?.find((item) => item.id === providerId);
-    if (!profile) throw new Error(`供应商 ${providerId} 不存在`);
+    if (!profile) throw new Error(t("models.providerStore.notFoundWithId", { id: providerId }));
     return profile;
   },
 
   addLlmProvider: async (request) => {
     const existingIds = new Set(get().profiles.map((profile) => profile.id));
     const response = await cmd<ProviderResponse>(CMD.addLlmProvider, { request });
-    set({ ...normalize(response), statusText: "大语言模型已添加。", statusTone: "ok" });
+    set({ ...normalize(response), statusText: t("models.providerStore.llmAdded"), statusTone: "ok" });
     const profile = response.profiles?.find((item) => !existingIds.has(item.id));
-    if (!profile) throw new Error("没有找到刚添加的大语言模型供应商");
+    if (!profile) throw new Error(t("models.providerStore.llmAddedNotFound"));
     return profile;
   },
 
   refreshLlmModels: async (providerId) => {
     try {
       const response = await cmd<ProviderResponse>(CMD.refreshLlmModels, { providerId });
-      set({ ...normalize(response), statusText: "模型列表已更新。", statusTone: "ok" });
+      set({ ...normalize(response), statusText: t("models.providerStore.modelsUpdated"), statusTone: "ok" });
       const profile = response.profiles?.find((item) => item.id === providerId);
-      if (!profile) throw new Error(`供应商 ${providerId} 不存在`);
+      if (!profile) throw new Error(t("models.providerStore.notFoundWithId", { id: providerId }));
       return profile;
     } catch (error) {
       const response = await cmd<ProviderResponse>(CMD.listProviders);
-      set({ ...normalize(response), statusText: `模型列表更新失败：${String(error)}`, statusTone: "err" });
+      set({ ...normalize(response), statusText: t("models.providerStore.modelsUpdateFailed", { reason: String(error) }), statusTone: "err" });
       throw error;
     }
   },
 
   removeLlmProvider: async (providerId) => {
     const response = await cmd<ProviderResponse>(CMD.removeLlmProvider, { providerId });
-    set({ ...normalize(response), statusText: "大语言模型已删除。", statusTone: "ok" });
+    set({ ...normalize(response), statusText: t("models.providerStore.llmRemoved"), statusTone: "ok" });
   },
 
   setOverride: (capability, providerId) => {
@@ -184,6 +186,8 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
   optionsFor: (capability) =>
     get().profiles.filter((profile) => profile.enabled && profile.capabilities.includes(capability)),
 
-  labelFor: (providerId) =>
-    get().profiles.find((profile) => profile.id === providerId)?.displayName || providerId,
+  labelFor: (providerId) => {
+    const profile = get().profiles.find((item) => item.id === providerId);
+    return profile ? localizeProviderName(profile.id, profile.displayName) : localizeProviderName(providerId, providerId);
+  },
 }));

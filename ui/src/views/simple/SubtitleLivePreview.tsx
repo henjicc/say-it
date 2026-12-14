@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Monitor } from "lucide-react";
+import { useI18n, type Locale } from "@/i18n";
 import { CrossSlide } from "@/components/ui/CrossSlide";
 import { cn } from "@/lib/cn";
 import { subtitleFontStack } from "@/lib/platform";
@@ -75,10 +76,15 @@ function hexToRgba(hex: string, opacityPercent: number) {
   return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(100, opacityPercent)) / 100})`;
 }
 
-function previewSentenceDuration(index: number, translationEnabled: boolean) {
-  const [source, translation] = NATIVE_PREVIEW_SCRIPT[index];
-  const sourceMs = Array.from(source).length * 60;
-  const translationMs = translationEnabled ? Array.from(translation).length * 26 + 260 : 0;
+function previewSentenceDuration(index: number, translationEnabled: boolean, locale: Locale) {
+  const [zh, en] = NATIVE_PREVIEW_SCRIPT[index];
+  const isEnPrimary = locale === "en";
+  const source = isEnPrimary ? en : zh;
+  const translation = isEnPrimary ? zh : en;
+  const sourceCharMs = isEnPrimary ? 26 : 60;
+  const translationCharMs = isEnPrimary ? 60 : 26;
+  const sourceMs = Array.from(source).length * sourceCharMs;
+  const translationMs = translationEnabled ? Array.from(translation).length * translationCharMs + 260 : 0;
   return Math.max(sourceMs, translationMs) + (index === NATIVE_PREVIEW_SCRIPT.length - 1 ? 3000 : 900);
 }
 
@@ -89,8 +95,12 @@ function previewFrameAt(
   lineCount: number,
   translationEnabled: boolean,
   translationLayout: "bilingual" | "translationOnly",
+  locale: Locale,
 ): [string, string] {
-  const durations = NATIVE_PREVIEW_SCRIPT.map((_, i) => previewSentenceDuration(i, translationEnabled));
+  const isEnPrimary = locale === "en";
+  const pickPair = (pair: readonly [string, string], isTranslation: boolean) =>
+    isTranslation ? (isEnPrimary ? pair[0] : pair[1]) : (isEnPrimary ? pair[1] : pair[0]);
+  const durations = NATIVE_PREVIEW_SCRIPT.map((_, i) => previewSentenceDuration(i, translationEnabled, locale));
   const cycle = durations.reduce((sum, item) => sum + item, 0);
   let ms = cycle > 0 ? Math.floor(elapsedMs) % cycle : 0;
   let index = 0;
@@ -100,14 +110,15 @@ function previewFrameAt(
   }
 
   const buildTrack = (isTranslation: boolean) => {
-    const text = isTranslation ? NATIVE_PREVIEW_SCRIPT[index][1] : NATIVE_PREVIEW_SCRIPT[index][0];
-    const count = isTranslation ? Math.floor(Math.max(0, ms - 260) / 26) + 1 : Math.floor(ms / 60) + 1;
+    const text = pickPair(NATIVE_PREVIEW_SCRIPT[index], isTranslation);
+    const charMs = isTranslation ? (isEnPrimary ? 60 : 26) : (isEnPrimary ? 26 : 60);
+    const count = isTranslation ? Math.floor(Math.max(0, ms - 260) / charMs) + 1 : Math.floor(ms / charMs) + 1;
     const current = Array.from(text).slice(0, count).join("");
     if (mode === "replace") return current;
     const start = Math.max(0, index + 1 - Math.max(1, lineCount));
     const history = NATIVE_PREVIEW_SCRIPT
       .slice(start, index)
-      .map((pair) => (isTranslation ? pair[1] : pair[0]));
+      .map((pair) => pickPair(pair, isTranslation));
     return [...history, current].join("\n");
   };
 
@@ -329,12 +340,13 @@ export function SubtitleLivePreview({
   onSwitchQuick: () => void;
   onSwitchReal: () => void;
 }) {
+  const { t, locale } = useI18n();
   const monitor = useActualMonitorSize();
   const stageRef = useRef<HTMLDivElement>(null);
   const [stageWidth, setStageWidth] = useState(640);
   const elapsedRef = useRef(0);
   const [frame, setFrame] = useState<[string, string]>(() =>
-    previewFrameAt(0, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout),
+    previewFrameAt(0, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout, locale),
   );
 
   const realPreviewActive = previewActive || running;
@@ -356,7 +368,7 @@ export function SubtitleLivePreview({
 
   useEffect(() => {
     const compute = (ms: number) =>
-      previewFrameAt(ms, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout);
+      previewFrameAt(ms, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout, locale);
     const updateFrame = (ms: number) => {
       const next = compute(ms);
       setFrame((prev) => (prev[0] === next[0] && prev[1] === next[1] ? prev : next));
@@ -371,7 +383,7 @@ export function SubtitleLivePreview({
       updateFrame(nextElapsed);
     }, 50);
     return () => window.clearInterval(timer);
-  }, [active, realPreviewActive, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout]);
+  }, [active, realPreviewActive, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout, locale]);
 
   const [streamMain, streamTranslation] = frame;
   const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
@@ -426,7 +438,7 @@ export function SubtitleLivePreview({
         {running && (
           <span className="absolute top-3 left-3.5 z-20 inline-flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-md">
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--color-rec)]" aria-hidden />
-            字幕运行中
+            {t("subtitles.preview.runningBadge")}
           </span>
         )}
 
@@ -452,17 +464,17 @@ export function SubtitleLivePreview({
               >
                 <Monitor className="h-5 w-5 text-white/85" strokeWidth={1.7} aria-hidden />
                 <p className="text-[13.5px] font-medium">
-                  {running ? "实时字幕已在桌面窗口运行" : "真实字幕窗口已在桌面打开"}
+                  {running ? t("subtitles.preview.realRunningTitle") : t("subtitles.preview.realPreviewTitle")}
                 </p>
                 <p className="text-xs leading-relaxed text-white/75">
-                  请直接查看你的桌面窗口，左侧调整样式会实时同步；桌面字幕窗支持直接拖动定位。
+                  {t("subtitles.preview.realHint")}
                 </p>
               </div>
             </div>
           ) : (
             <div className="relative h-full w-full">
               <div
-                aria-label="字幕效果预览"
+                aria-label={t("subtitles.preview.stageAria")}
                 className="pointer-events-none absolute top-0 left-0 flex flex-col items-center"
                 style={{
                   width: monitor.width,
@@ -509,7 +521,7 @@ export function SubtitleLivePreview({
 
       <div
         role="group"
-        aria-label="字幕预览方式"
+        aria-label={t("subtitles.preview.modeGroupAria")}
         className="inline-flex h-[30px] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
       >
         <button
@@ -524,7 +536,7 @@ export function SubtitleLivePreview({
               : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
           )}
         >
-          快速预览
+          {t("subtitles.preview.quickMode")}
         </button>
         <button
           type="button"
@@ -537,7 +549,7 @@ export function SubtitleLivePreview({
               : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
           )}
         >
-          真实预览
+          {t("subtitles.preview.realMode")}
         </button>
       </div>
     </div>

@@ -1,4 +1,5 @@
 import { CMD, cmd, cmdSilent } from "@/lib/tauri";
+import { t } from "@/i18n";
 import { useSubtitleStore, type SubtitlePrefs } from "@/store/useSubtitleStore";
 import {
   configureSubtitleHotkeys,
@@ -48,16 +49,16 @@ function applyRuntime(snapshot: SubtitleRuntimeSnapshot) {
     // 展示 error，其余一律覆盖成「实时字幕已开启」，于是翻译供应商未启用/欠费时
     // 用户只看到译文永远空白 + 绿色的"已开启"，三处 UI 都没有任何线索。
     statusText: failed
-      ? snapshot.error || "实时字幕运行失败"
+      ? snapshot.error || t("subtitles.runtime.failed")
       : snapshot.translationError
         ? snapshot.translationError
         : reconnecting
-          ? "实时字幕重新连接中…"
+          ? t("subtitles.runtime.reconnecting")
           : waiting
-            ? "实时字幕已开启，正在等待声音…"
+            ? t("subtitles.runtime.waiting")
             : running
-              ? "实时字幕已开启"
-              : "实时字幕未开启",
+              ? t("subtitles.runtime.running")
+              : t("subtitles.runtime.idle"),
     statusTone: failed || snapshot.translationError ? "err" : running ? "ok" : "",
   });
 }
@@ -77,7 +78,10 @@ configureSubtitleHotkeys({
 
 export function handleSubtitleShortcutError(payload: { key_code?: string; message?: string }) {
   useSubtitleStore.getState().setRuntime({
-    statusText: `实时字幕快捷键注册失败（${payload.key_code || "?"}）：${payload.message || "未知错误"}`,
+    statusText: t("subtitles.runtime.shortcutRegisterFailed", {
+      key: payload.key_code || "?",
+      message: payload.message || t("subtitles.runtime.unknownError"),
+    }),
     statusTone: "err",
   });
 }
@@ -87,7 +91,7 @@ export async function toggleSubtitles() {
     await cmd(CMD.subtitleToggle);
     await loadSubtitleRuntime().catch(() => undefined);
   } catch (error) {
-    useSubtitleStore.getState().setRuntime({ statusText: `实时字幕切换失败：${String(error)}`, statusTone: "err" });
+    useSubtitleStore.getState().setRuntime({ statusText: t("subtitles.runtime.toggleFailed", { error: String(error) }), statusTone: "err" });
   }
 }
 
@@ -100,7 +104,7 @@ export async function syncSubtitleIndicator(prefs: SubtitlePrefs = useSubtitleSt
   try {
     await cmd(CMD.syncSubtitlePresentation, { previewPrefs: prefs });
   } catch (error) {
-    useSubtitleStore.getState().setRuntime({ statusText: `字幕样式更新失败：${String(error)}`, statusTone: "err" });
+    useSubtitleStore.getState().setRuntime({ statusText: t("subtitles.runtime.styleSyncFailed", { error: String(error) }), statusTone: "err" });
   }
 }
 
@@ -110,7 +114,7 @@ export async function showSubtitlePreview(prefs: SubtitlePrefs) {
     await cmd(CMD.showSubtitlePreview, { prefs });
     await loadSubtitleRuntime();
   } catch (error) {
-    useSubtitleStore.getState().setRuntime({ statusText: `字幕预览失败：${String(error)}`, statusTone: "err" });
+    useSubtitleStore.getState().setRuntime({ statusText: t("subtitles.runtime.previewFailed", { error: String(error) }), statusTone: "err" });
   }
 }
 
@@ -119,6 +123,6 @@ export async function hideSubtitlePreview() {
     await cmd(CMD.hideSubtitlePreview);
     await loadSubtitleRuntime();
   } catch (error) {
-    useSubtitleStore.getState().setRuntime({ statusText: `关闭字幕预览失败：${String(error)}`, statusTone: "err" });
+    useSubtitleStore.getState().setRuntime({ statusText: t("subtitles.runtime.hidePreviewFailed", { error: String(error) }), statusTone: "err" });
   }
 }

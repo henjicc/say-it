@@ -1,4 +1,5 @@
 import { CMD, cmd } from "@/lib/tauri";
+import { t } from "@/i18n";
 import { useSubtitleStore } from "@/store/useSubtitleStore";
 import { reportShortcutConflict } from "@/features/hotkeys/conflictFeedback";
 import {
@@ -72,7 +73,7 @@ export async function setSubtitleShortcut(next: ShortcutCombo) {
   } catch (error) {
     subShortcut = prev;
     updateSubtitleShortcutDisplay();
-    if (!reportShortcutConflict(error)) hooks.setStatus(`设置失败：${String(error)}`, "err");
+    if (!reportShortcutConflict(error)) hooks.setStatus(t("subtitles.hotkey.setFailed", { error: String(error) }), "err");
   }
 }
 
@@ -86,7 +87,7 @@ export async function clearSubtitleShortcut() {
   } catch (error) {
     subShortcut = prev;
     updateSubtitleShortcutDisplay();
-    hooks.setStatus(`清除失败：${String(error)}`, "err");
+    hooks.setStatus(t("subtitles.hotkey.clearFailed", { error: String(error) }), "err");
   }
 }
 
@@ -179,6 +180,6 @@ export async function loadSubtitleShortcut() {
     subGlobalRegistered = !!d.global_registered;
     updateSubtitleShortcutDisplay();
   } catch (error) {
-    hooks.setStatus(`读取实时字幕快捷键失败：${String(error)}`, "err");
+    hooks.setStatus(t("subtitles.hotkey.loadFailed", { error: String(error) }), "err");
   }
 }

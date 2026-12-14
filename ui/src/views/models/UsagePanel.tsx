@@ -10,6 +10,7 @@ import { llmModelPickerOptions, llmModelValue, localPolishModelOptions, unavaila
 import { isVisionCapableLlm, OnlineScreenNoticeModal, resolveOnlineLlm, type OnlineScreenNoticeRequest } from "@/features/models/OnlineScreenNoticeModal";
 import { isManagedProvider, providerReady } from "@/features/models/providerModels";
 import { UsageEditScope, useUsageIssue } from "@/features/models/usage";
+import { useT } from "@/i18n";
 import type { ExecutionMode } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useExecutionModeStore } from "@/store/useExecutionModeStore";
@@ -21,7 +22,7 @@ import { SubtitleAsrRow } from "@/views/subtitles/SubtitleSections";
 import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
 import { SubtitleOptimizeModelRow } from "@/components/transcription/AiOptimizeButton";
 import { TranscriptionModelRow } from "@/views/TranscriptionView";
-import { ACTION_LABELS, AssistantModelRow, useUsageAssistantPrefs } from "@/views/VoiceAssistantPanel";
+import { AssistantModelRow, useUsageAssistantPrefs } from "@/views/VoiceAssistantPanel";
 
 /** 默认大模型：没单独选模型的功能（含「跟随默认大模型」与自动学习）使用它。 */
 function DefaultLlmRow({
@@ -31,6 +32,7 @@ function DefaultLlmRow({
   assistantPrefs: ReturnType<typeof useUsageAssistantPrefs>["prefs"];
   saveAssistantPrefs: ReturnType<typeof useUsageAssistantPrefs>["save"];
 }) {
+  const t = useT();
   const allProfiles = useProviderStore((state) => state.profiles);
   const profiles = allProfiles.filter(
     (profile) => profile.enabled && profile.capabilities.includes("llm"),
@@ -53,7 +55,7 @@ function DefaultLlmRow({
   const fallbackLabel = current ? unavailableLlmLabel(current.id, String(current.config?.model ?? ""), allProfiles) : undefined;
   const rawIssue = useUsageIssue(current?.id, true, "llm");
   const issue = executionMode === "local"
-    ? <span role="status" className="text-[var(--color-fg-subtle)]">纯本地模式下不会使用在线默认大模型。</span>
+    ? <span role="status" className="text-[var(--color-fg-subtle)]">{t("models.usage.defaultLlmLocalNotice")}</span>
     : rawIssue;
 
   const commit = async (providerId: string, model: string): Promise<boolean> => {
@@ -63,7 +65,7 @@ function DefaultLlmRow({
       if (providerId !== defaults.llm) await setDefault("llm", providerId);
       return true;
     } catch (reason) {
-      setError(`保存失败：${String(reason)}`);
+      setError(t("models.common.saveFailed", { reason: String(reason) }));
       return false;
     }
   };
@@ -128,9 +130,9 @@ function DefaultLlmRow({
   return (
     <>
       <Row
-        label="默认大模型"
+        label={t("models.usage.defaultLlmLabel")}
         controlId="usage-general-llm"
-        hint="没有单独选择模型的功能会使用它，例如选了「跟随默认大模型」的语音输入整理和助手。"
+        hint={t("models.usage.defaultLlmHint")}
         message={error ? <span role="alert" className="text-[var(--color-err)]">{error}</span> : issue}
       >
         <div className={ROW_CONTROL_W}>
@@ -139,7 +141,7 @@ function DefaultLlmRow({
             value={selected}
             options={llmModelPickerOptions(profiles, selected)}
             fallbackLabel={fallbackLabel}
-            panelLabel="选择默认大模型"
+            panelLabel={t("models.usage.selectDefaultLlm")}
             disabled={executionMode === "local"}
             onChange={change}
           />
@@ -191,6 +193,7 @@ function DefaultLlmRow({
 }
 
 function ExecutionModeGroup() {
+  const t = useT();
   useModelCatalogRevision();
   const mode = useExecutionModeStore((state) => state.mode);
   const switching = useExecutionModeStore((state) => state.switching);
@@ -218,26 +221,27 @@ function ExecutionModeGroup() {
   );
 
   const missingLocal: string[] = [];
-  if (mode === "local" && !hasLocalAsr) missingLocal.push("本地语音识别");
-  if (mode === "local" && !hasLocalLlm) missingLocal.push("本地润色模型");
+  if (mode === "local" && !hasLocalAsr) missingLocal.push(t("models.usage.missingLocalAsr"));
+  if (mode === "local" && !hasLocalLlm) missingLocal.push(t("models.usage.missingLocalPolish"));
 
   const missingCloud: string[] = [];
-  if (mode === "cloud" && !hasCloudAsr) missingCloud.push("云端识别");
-  if (mode === "cloud" && !hasCloudLlm) missingCloud.push("云端大模型");
+  if (mode === "cloud" && !hasCloudAsr) missingCloud.push(t("models.usage.missingCloudAsr"));
+  if (mode === "cloud" && !hasCloudLlm) missingCloud.push(t("models.usage.missingCloudLlm"));
+  const listSep = t("models.common.listSeparator");
 
   return (
     <Group>
       <Row
-        label="运行模式"
-        hint="一键统一全部能力的模型来源；分别记住自定义、纯本地、纯云端的模型组合，切回自定义自动还原原搭配。"
+        label={t("models.usage.executionMode")}
+        hint={t("models.usage.executionModeHint")}
       >
         <Tabs<ExecutionMode>
           variant="view"
-          ariaLabel="运行模式"
+          ariaLabel={t("models.usage.executionMode")}
           tabs={[
-            { key: "custom", label: "自定义" },
-            { key: "local", label: "纯本地" },
-            { key: "cloud", label: "纯云端" },
+            { key: "custom", label: t("models.usage.modeCustom") },
+            { key: "local", label: t("models.usage.modeLocal") },
+            { key: "cloud", label: t("models.usage.modeCloud") },
           ]}
           active={mode}
           onChange={(next) => {
@@ -251,20 +255,20 @@ function ExecutionModeGroup() {
             <>
               <span>
                 {missingLocal.length > 0
-                  ? `纯本地已生效（数据不上传云端），但尚未安装${missingLocal.join("、")}，对应能力已暂停且不会回落在线。`
-                  : "纯本地已生效：识别、润色、翻译、OCR 与热词均不上传云端，不会静默回落在线。"}
+                  ? t("models.usage.localModeMissing", { missing: missingLocal.join(listSep) })
+                  : t("models.usage.localModeReady")}
               </span>
               {missingLocal.length > 0 && (
                 <Button size="sm" variant="text" onClick={() => openModels("local")}>
-                  前往本地模型
+                  {t("models.usage.goLocalModels")}
                 </Button>
               )}
             </>
           ) : (
             <span>
               {missingCloud.length > 0
-                ? `纯云端已生效，但尚未配置可用的${missingCloud.join("、")}密钥，请在左侧「模型来源」填写。`
-                : "纯云端已生效：全部能力统一使用云端模型；切回「自定义」自动还原原搭配。"}
+                ? t("models.usage.cloudModeMissing", { missing: missingCloud.join(listSep) })
+                : t("models.usage.cloudModeReady")}
             </span>
           )}
         </div>
@@ -279,27 +283,33 @@ function ExecutionModeGroup() {
  * 翻译只有一个，字幕翻译和助手的翻译输入共用；它可以用大模型，所以归在文本处理。
  */
 export function UsagePanel({ simple = false }: { simple?: boolean } = {}) {
+  const t = useT();
   const assistant = useUsageAssistantPrefs();
+  const actionLabels: Record<AssistantActionKey, string> = {
+    translateSpeech: t("models.usage.translation"),
+    editSelection: t("models.usage.action.editSelection"),
+    ask: t("models.usage.action.ask"),
+  };
   const assistantRow = (action: AssistantActionKey) => (
-    <AssistantModelRow action={action} label={ACTION_LABELS[action]} prefs={assistant.prefs} save={assistant.save} />
+    <AssistantModelRow action={action} label={actionLabels[action]} prefs={assistant.prefs} save={assistant.save} />
   );
   return (
     <UsageEditScope>
       <InspectorBody>
         <ExecutionModeGroup />
-        <Group title="识别">
-          <AsrModelRow label="语音输入" hint="边说边识别，说完很快出字，准确优先。" />
-          <SubtitleAsrRow label="实时字幕" hint="边说边出字，要求速度快。" />
-          <TranscriptionModelRow label="录音转写" />
-          {!simple && <OcrModelRow label="屏幕文字" />}
+        <Group title={t("models.usage.groupRecognition")}>
+          <AsrModelRow label={t("models.usage.voiceInput")} hint={t("models.usage.voiceInputHint")} />
+          <SubtitleAsrRow label={t("models.usage.liveSubtitles")} hint={t("models.usage.liveSubtitlesHint")} />
+          <TranscriptionModelRow label={t("models.usage.audioTranscription")} />
+          {!simple && <OcrModelRow label={t("models.usage.screenOcr")} />}
         </Group>
-        <Group title="文本处理">
+        <Group title={t("models.usage.groupText")}>
           <DefaultLlmRow assistantPrefs={assistant.prefs} saveAssistantPrefs={assistant.save} />
-          <SmartLlmRow label="语音输入整理" />
-          <SubtitleOptimizeModelRow label="字幕 AI 优化" />
+          <SmartLlmRow label={t("models.usage.dictationPolish")} />
+          <SubtitleOptimizeModelRow label={t("models.usage.subtitleOptimize")} />
           {!simple && assistantRow("editSelection")}
           {!simple && assistantRow("ask")}
-          <TranslationModelRow label="翻译" hint="字幕翻译和助手的翻译输入共用。可以选专用翻译模型，也可以选大模型。" />
+          <TranslationModelRow label={t("models.usage.translation")} hint={t("models.usage.translationHint")} />
           {!simple && assistant.message && <p role="alert" className="py-3 text-xs text-[var(--color-err)]">{assistant.message}</p>}
         </Group>
       </InspectorBody>

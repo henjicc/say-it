@@ -1,3 +1,4 @@
+import { t, type MessageKey } from "@/i18n";
 import type {
   AlignedLine,
   OptimizedSegment,
@@ -823,8 +824,8 @@ export function editableFromAlignedLines(lines: AlignedLine[]): EditableCue[] {
         badge: low
           ? {
               tone: "warn" as const,
-              label: line.interpolated ? "估算" : `${Math.round(line.matchRatio * 100)}%`,
-              title: "该行与音频匹配度低，时间为估算，建议核对",
+              label: line.interpolated ? t("transcription.align.badgeEstimated") : `${Math.round(line.matchRatio * 100)}%`,
+              title: t("transcription.align.badgeLowMatchTitle"),
             }
           : undefined,
       };
@@ -841,8 +842,8 @@ export function editableFromAlignedResultCues(cues: AlignedResultCue[]): Editabl
       cue.source === "asr"
         ? {
             tone: "accent" as const,
-            label: "识别",
-            title: "该段内容来自识别文本：或是文稿与音频差异过大被替换，或是音频里说了但文稿没写",
+            label: t("transcription.align.badgeAsr"),
+            title: t("transcription.align.badgeAsrTitle"),
           }
         : undefined,
   }));
@@ -1002,17 +1003,47 @@ export type ExportFormat = "srt" | "vtt" | "txt" | "lrc";
 
 export interface ExportFormatSpec {
   key: ExportFormat;
-  label: string;
+  labelKey: MessageKey;
+  readonly label: string;
   extension: string;
-  filterName: string;
+  filterNameKey: MessageKey;
+  readonly filterName: string;
   suffix?: string;
 }
 
 export const EXPORT_FORMATS: readonly ExportFormatSpec[] = [
-  { key: "srt", label: "SRT 字幕", extension: "srt", filterName: "SRT 字幕" },
-  { key: "vtt", label: "WebVTT 字幕", extension: "vtt", filterName: "WebVTT 字幕" },
-  { key: "txt", label: "TXT 纯文本", extension: "txt", filterName: "TXT 纯文本" },
-  { key: "lrc", label: "LRC 歌词", extension: "lrc", filterName: "LRC 时间轴" },
+  {
+    key: "srt",
+    labelKey: "transcription.export.format.srt",
+    get label() { return t(this.labelKey); },
+    extension: "srt",
+    filterNameKey: "transcription.export.filter.srt",
+    get filterName() { return t(this.filterNameKey); },
+  },
+  {
+    key: "vtt",
+    labelKey: "transcription.export.format.vtt",
+    get label() { return t(this.labelKey); },
+    extension: "vtt",
+    filterNameKey: "transcription.export.filter.vtt",
+    get filterName() { return t(this.filterNameKey); },
+  },
+  {
+    key: "txt",
+    labelKey: "transcription.export.format.txt",
+    get label() { return t(this.labelKey); },
+    extension: "txt",
+    filterNameKey: "transcription.export.filter.txt",
+    get filterName() { return t(this.filterNameKey); },
+  },
+  {
+    key: "lrc",
+    labelKey: "transcription.export.format.lrc",
+    get label() { return t(this.labelKey); },
+    extension: "lrc",
+    filterNameKey: "transcription.export.filter.lrc",
+    get filterName() { return t(this.filterNameKey); },
+  },
 ];
 
 export function formatExportContent(format: ExportFormat, cues: EditableCue[], plainOverride?: string) {
@@ -1079,7 +1110,7 @@ export function formatVttTime(ms: number) {
 }
 
 export function cueText(cue: SubtitleCue) {
-  return cue.speakerId ? `说话人 ${cue.speakerId}：${cue.text}` : cue.text;
+  return cue.speakerId ? t("transcription.speakerLine", { speaker: cue.speakerId, text: cue.text }) : cue.text;
 }
 
 export function toSrt(cues: SubtitleCue[]) {
@@ -1111,7 +1142,7 @@ export function speakerText(
       const formatted = options.smartFormat
         ? formatTypography(text, { stripTrailingPunctuation: false, customTerms: options.customTerms })
         : text;
-      return speaker === undefined ? formatted : `说话人 ${speaker}：${formatted}`;
+      return speaker === undefined ? formatted : t("transcription.speakerLine", { speaker, text: formatted });
     })
     .join("\n\n");
 }

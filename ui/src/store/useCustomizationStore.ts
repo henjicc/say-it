@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
 import { CMD, cmd } from "@/lib/tauri";
 import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
 import { useExecutionModeStore } from "@/store/useExecutionModeStore";
@@ -161,7 +162,7 @@ async function runAutoSync() {
   }
   useCustomizationStore.setState({
     syncState: "syncing",
-    syncMessage: clearing ? "正在清除供应商词表…" : "正在同步到供应商…",
+    syncMessage: clearing ? t("dictation.customization.syncClearing") : t("dictation.customization.syncing"),
   });
   try {
     const response = await cmd<SyncResponse>(CMD.customizationSyncProviders);
@@ -172,15 +173,15 @@ async function runAutoSync() {
       syncResults: response.results,
       syncState: failed.length ? "error" : "done",
       syncMessage: failed.length
-        ? "部分供应商同步失败"
+        ? t("dictation.customization.syncPartialFailed")
         : clearing
-          ? "已清除供应商词表"
-          : "已同步到供应商",
+          ? t("dictation.customization.syncCleared")
+          : t("dictation.customization.syncDone"),
     });
   } catch (error) {
     useCustomizationStore.setState({
       syncState: "error",
-      syncMessage: `同步失败：${String(error)}`,
+      syncMessage: t("dictation.customization.syncFailed", { error: String(error) }),
       syncResults: [],
     });
   }
@@ -196,7 +197,7 @@ function scheduleAutoSync() {
     return;
   }
   cancelAutoSync();
-  useCustomizationStore.setState({ syncState: "pending", syncMessage: "待同步" });
+  useCustomizationStore.setState({ syncState: "pending", syncMessage: t("dictation.customization.syncPending") });
   autoSyncTimer = window.setTimeout(() => {
     autoSyncTimer = undefined;
     void runAutoSync();
@@ -213,7 +214,7 @@ export const useCustomizationStore = create<CustomizationState>((set, get) => ({
   patch: (partial) => {
     const run = writeChain.then(async () => {
       if (!get().hydrated) {
-        throw new Error("热词与上下文尚未加载完成，暂时无法保存；请重启应用后重试。");
+        throw new Error(t("dictation.customization.notHydrated"));
       }
       const current = get().prefs;
       const changes = typeof partial === "function" ? partial(current) : partial;

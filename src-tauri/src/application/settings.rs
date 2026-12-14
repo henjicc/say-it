@@ -46,6 +46,8 @@ pub(crate) struct AppSettings {
     pub(crate) setup_results: Value,
     #[serde(default = "default_theme")]
     pub(crate) theme: Value,
+    #[serde(default = "default_ui_prefs")]
+    pub(crate) ui_prefs: Value,
     #[serde(default)]
     pub(crate) custom_cue_start: Option<CustomCueFile>,
     #[serde(default)]
@@ -71,6 +73,11 @@ fn default_theme() -> Value {
         "accent":"#2563EB",
         "backgroundMode":"custom",
         "background":"#F8F9FB"
+    })
+}
+fn default_ui_prefs() -> Value {
+    serde_json::json!({
+        "locale":"system"
     })
 }
 /// 旧版暗色默认主题：供 schema < 9 升级与旧 localStorage 导入保持暗色一致，不把老用户静默切亮。
@@ -148,6 +155,7 @@ impl Default for AppSettings {
             onboarding_version: 0,
             setup_results: empty_object(),
             theme: default_theme(),
+            ui_prefs: default_ui_prefs(),
             custom_cue_start: None,
             custom_cue_end: None,
         }
@@ -517,6 +525,20 @@ pub(crate) fn update_app_settings(
     if domain == "updater" {
         crate::application::updater::validate_updater_prefs_patch(&value)?;
     }
+    if domain == "ui" {
+        if let Some(locale) = value.get("locale") {
+            let valid = locale
+                .as_str()
+                .is_some_and(|item| matches!(item, "system" | "zh" | "en"));
+            if !valid {
+                return Err(crate::i18n::tr(
+                    "界面语言设置无效，仅支持 system / zh / en",
+                    "Invalid UI language setting; expected system, zh, or en",
+                )
+                .into());
+            }
+        }
+    }
     let current = state
         .app_settings
         .lock()
@@ -583,6 +605,25 @@ pub(crate) fn update_app_settings(
         crate::desktop::floating_orb::sync_floating_orb_theme(&app, &next.theme);
         let _ = app.emit("app-theme-changed", next.theme.clone());
     }
+    if domain == "ui" {
+        let pref = crate::i18n::LocalePreference::from_ui_prefs(&next.ui_prefs);
+        let (resolved, system_locale) = crate::i18n::set_preference(pref);
+        let _ = app.emit(
+            "app-locale-changed",
+            serde_json::json!({
+                "locale": pref.as_str(),
+                "resolved": resolved.as_str(),
+                "systemLocale": system_locale.as_str(),
+            }),
+        );
+        if let Some(window) = tauri::Manager::get_webview_window(&app, "main") {
+            let _ = window.set_title(crate::i18n::app_brand());
+        }
+        crate::desktop::tray_menu::refresh_now(&app);
+        crate::desktop::native_common::native_overlay_set_look(
+            crate::desktop::floating_orb::native_look(&app),
+        );
+    }
     if domain == "updater" {
         let updater_channel_changed = previous_updater_channel != next.updater_prefs.get("channel").cloned();
         crate::application::updater::notify_prefs_changed(&app, &state, updater_channel_changed);
@@ -629,7 +670,17 @@ fn settings_with_domain_value(
             prefs.extend(patch);
         }
         "theme" => next.theme = value,
-        _ => return Err(format!("未知配置领域：{domain}")),
+        "ui" => {
+            let Value::Object(patch) = value else {
+                return Err(crate::i18n::tr("界面设置必须是对象", "UI settings must be an object").into());
+            };
+            if !next.ui_prefs.is_object() {
+                next.ui_prefs = default_ui_prefs();
+            }
+            let prefs = next.ui_prefs.as_object_mut().expect("ui_prefs must be object");
+            prefs.extend(patch);
+        }
+        _ => return Err(format!("{}{domain}", crate::i18n::tr("未知配置领域：", "Unknown settings domain: "))),
     }
     next.schema_version = SETTINGS_SCHEMA_VERSION;
     Ok(next)
@@ -892,6 +943,14 @@ mod tests {
         .unwrap();
         assert_eq!(with_updater.updater_prefs["autoCheck"], true);
         assert_eq!(with_updater.updater_prefs["channel"], "beta");
+
+        let with_ui = settings_with_domain_value(
+            with_updater,
+            "ui",
+            serde_json::json!({"locale":"en"}),
+        )
+        .unwrap();
+        assert_eq!(with_ui.ui_prefs["locale"], "en");
     }
     #[test]
     fn translation_models_merge_into_shared_prefs() {

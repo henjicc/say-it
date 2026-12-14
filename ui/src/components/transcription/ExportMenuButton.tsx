@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, FileCode, FileText, Music, Upload } from "lucide-react";
+import { useT } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { SubtitleTrackIcon } from "@/components/ui/icons";
 import { EXPORT_FORMATS, type ExportFormat } from "@/features/transcription/subtitles";
@@ -32,6 +33,7 @@ export function ExportMenuButton({
   variant?: "primary" | "ghost";
   formats?: readonly ExportFormat[];
 }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const [rendered, setRendered] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -75,7 +77,7 @@ export function ExportMenuButton({
         onClick={() => onSelect(singleItem.key)}
       >
         <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-        <span>导出</span>
+        <span>{t("transcription.export.action")}</span>
       </Button>
     );
   }
@@ -91,7 +93,7 @@ export function ExportMenuButton({
         onClick={() => setOpen((value) => !value)}
       >
         <Upload className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
-        <span>导出</span>
+        <span>{t("transcription.export.action")}</span>
         <ChevronDown
           className={cn(
             "h-3 w-3 opacity-80 transition-transform duration-[var(--dur-fast)]",
@@ -130,7 +132,7 @@ export function ExportMenuButton({
               >
                 <span className="flex items-center gap-2">
                   {formatIcon(item.key)}
-                  <span>{item.label}</span>
+                  <span>{t(item.labelKey)}</span>
                 </span>
                 <span className="font-mono text-[11px] opacity-65">.{item.extension}</span>
               </button>

@@ -13,6 +13,13 @@ import { CMD, EVT, cmd, on, type ExecutionModeSwitchResponse } from "@/lib/tauri
 import type { SessionStatus } from "@/store/useUiStore";
 import { applyExecutionModeResponse } from "@/store/useExecutionModeStore";
 import { useTauriBridge } from "@/hooks/useTauriBridge";
+import { useT } from "@/i18n";
+import {
+  applyLiveLocaleChange,
+  applyLocaleToDocument,
+  useLocaleStore,
+  type LocaleChangedPayload,
+} from "@/store/useLocaleStore";
 import { applySystemGlassToDocument, applyThemeToDocument, useThemeStore } from "@/store/useThemeStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { initializeSettings } from "@/features/settings/settingsBridge";
@@ -101,6 +108,8 @@ export default function App() {
   const showProModeTip = useUiStore((s) => s.showProModeTip);
   const theme = useThemeStore((s) => s.theme);
   const systemTone = useThemeStore((s) => s.systemTone);
+  const locale = useLocaleStore((s) => s.locale);
+  const t = useT();
   const systemGlass = useFloatingOrbStore((s) => s.settings);
   const [settingsReady, setSettingsReady] = useState(false);
   // 首次启动必须走完引导；从设置页重新运行的可以随时关闭。
@@ -183,6 +192,10 @@ export default function App() {
     applyThemeToDocument(theme, document, systemTone);
   }, [theme, systemTone]);
 
+  useLayoutEffect(() => {
+    applyLocaleToDocument(locale, document, t("common.brand"));
+  }, [locale, t]);
+
   useEffect(() => {
     applySystemGlassToDocument(systemGlass);
   }, [systemGlass.glassEnabled, systemGlass.glassTint]);
@@ -232,6 +245,7 @@ export default function App() {
     register(on<Partial<DictPrefs>>(EVT.dictationPrefsChangedExternally, applyExternalDictPrefs));
     register(on<Partial<SubtitlePrefs>>(EVT.subtitlePrefsChangedExternally, applyExternalSubtitlePrefs));
     register(on<ExecutionModeSwitchResponse>(EVT.executionModeChanged, applyExecutionModeResponse));
+    register(on<LocaleChangedPayload>(EVT.localeChanged, applyLiveLocaleChange));
     register(subscribeUpdaterEvents());
     void useUpdaterStore.getState().refresh();
     const releaseIme = isMacOS ? () => {} : retainImeEventSubscription();
@@ -255,12 +269,12 @@ export default function App() {
           className="flex flex-none items-start gap-3 border-b border-[var(--color-line)] bg-[color-mix(in_srgb,var(--color-err)_10%,transparent)] px-9 py-3"
         >
           <div className="min-w-0 flex-1 text-xs leading-relaxed text-[var(--color-err)]">
-            应用设置加载失败，当前显示的可能不是你的真实配置。
-            <span className="opacity-80">请先重启应用；在此之前请勿修改设置，以免覆盖磁盘上的配置。</span>
+            {t("common.app.settingsLoadFailed")}
+            <span className="opacity-80">{t("common.app.settingsLoadFailedHint")}</span>
             <span className="mt-1 block break-all font-mono opacity-70">{initError}</span>
           </div>
           <Button size="sm" variant="primary" onClick={() => void cmd(CMD.restartApp)}>
-            立即重启
+            {t("common.action.restartNow")}
           </Button>
         </div>
       )}

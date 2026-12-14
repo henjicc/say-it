@@ -4,16 +4,11 @@ import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { shortcutLabel } from "@/features/dictation/hotkeys";
 import { shortcutBindingsQuery } from "@/features/hotkeys/catalog";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
+import { useT } from "@/i18n";
 import { useUiStore, type AssistantActionKey } from "@/store/useUiStore";
 import { AssistantFeaturePanel } from "@/views/VoiceAssistantPanel";
 
 const iconProps = { strokeWidth: 1.6, "aria-hidden": true } as const;
-
-const ITEMS: NodeItem<AssistantActionKey>[] = [
-  { key: "translateSpeech", label: "翻译输入", icon: <Languages {...iconProps} /> },
-  { key: "editSelection", label: "选区编辑", icon: <PencilLine {...iconProps} /> },
-  { key: "ask", label: "智能助手", icon: <MessageCircleQuestion {...iconProps} /> },
-];
 
 const DEMO_KIND: Record<AssistantActionKey, FeatureDemoKind> = {
   translateSpeech: "translate",
@@ -22,10 +17,16 @@ const DEMO_KIND: Record<AssistantActionKey, FeatureDemoKind> = {
 };
 
 export function AssistantPage() {
+  const t = useT();
   const action = useUiStore((s) => s.assistantAction);
   const setAction = useUiStore((s) => s.setAssistantAction);
   const bindings = useCachedQuery(shortcutBindingsQuery);
   const binding = bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
+  const items: NodeItem<AssistantActionKey>[] = [
+    { key: "translateSpeech", label: t("assistant.action.translateSpeech"), icon: <Languages {...iconProps} /> },
+    { key: "editSelection", label: t("assistant.action.editSelection"), icon: <PencilLine {...iconProps} /> },
+    { key: "ask", label: t("assistant.action.ask"), icon: <MessageCircleQuestion {...iconProps} /> },
+  ];
   const demo = (
     <FeatureDemo
       kind={DEMO_KIND[action]}
@@ -35,12 +36,12 @@ export function AssistantPage() {
   );
   return (
     <MasterDetail
-      title="助手"
+      title={t("assistant.page.title")}
       activeKey={action}
-      keyOrder={ITEMS.map((item) => item.key)}
-      list={<NodeList ariaLabel="助手动作" items={ITEMS} active={action} onSelect={setAction} />}
+      keyOrder={items.map((item) => item.key)}
+      list={<NodeList ariaLabel={t("assistant.page.actionListAria")} items={items} active={action} onSelect={setAction} />}
     >
-      <InspectorHeader title={ITEMS.find((item) => item.key === action)?.label} />
+      <InspectorHeader title={items.find((item) => item.key === action)?.label} />
       <AssistantFeaturePanel key={action} action={action} demo={demo} />
     </MasterDetail>
   );

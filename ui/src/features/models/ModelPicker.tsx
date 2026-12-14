@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/Input";
 import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
+import { t, useT } from "@/i18n";
 import {
   asrModelModeLabel,
   type AsrModelMode,
@@ -65,14 +66,8 @@ export interface ModelPickerProps {
   footer?: React.ReactNode;
 }
 
-const modeFilters: Array<TabItem<"all" | AsrModelMode>> = [
-  { key: "all", label: "全部" },
-  { key: "realtime", label: "实时" },
-  { key: "nonRealtime", label: "非实时" },
-];
-
 const optionProviderId = (option: ModelPickerOption) => option.filterProviderId || option.providerId || "other";
-const optionProviderLabel = (option: ModelPickerOption) => option.filterProviderLabel || option.providerLabel || "其他";
+const optionProviderLabel = (option: ModelPickerOption) => option.filterProviderLabel || option.providerLabel || t("models.common.other");
 
 interface OptionGroup {
   id: string;
@@ -109,9 +104,9 @@ export function ModelPicker({
   disabled,
   className,
   "aria-label": ariaLabel,
-  panelLabel = "选择模型",
-  searchPlaceholder = "搜索模型名称或供应商…",
-  placeholder = "请选择模型",
+  panelLabel,
+  searchPlaceholder,
+  placeholder,
   fallbackLabel,
   open: controlledOpen,
   onOpenChange,
@@ -119,6 +114,16 @@ export function ModelPicker({
   notice,
   footer,
 }: ModelPickerProps) {
+  const tr = useT();
+  const resolvedPanelLabel = panelLabel ?? tr("models.picker.selectModel");
+  const resolvedSearchPlaceholder = searchPlaceholder ?? tr("models.picker.searchPlaceholder");
+  const resolvedPlaceholder = placeholder ?? tr("models.picker.placeholder");
+  const strippedPanelLabel = resolvedPanelLabel.replace(/^(?:选择|Select\s+)/iu, "");
+  const modeFilters: Array<TabItem<"all" | AsrModelMode>> = [
+    { key: "all", label: tr("models.common.all") },
+    { key: "realtime", label: tr("models.mode.realtime") },
+    { key: "nonRealtime", label: tr("models.mode.nonRealtime") },
+  ];
   const generatedId = useId();
   const buttonId = id || generatedId;
   const panelId = `${buttonId}-model-panel`;
@@ -169,7 +174,7 @@ export function ModelPicker({
     || selected?.label
     || fallbackLabel
     || (value && !value.startsWith("[") ? value : "")
-    || (value ? "模型已停用，请重新选择" : placeholder);
+    || (value ? tr("models.picker.modelDisabled") : resolvedPlaceholder);
   const unavailableSelection = Boolean(value) && !selected;
   const supportsModeFilter = options.some((option) => Boolean(option.mode));
   // 左栏按搜索与识别方式过滤后的结果计数；选中某家时右侧只列这一家。
@@ -306,7 +311,7 @@ export function ModelPicker({
           ref={panelRef}
           id={panelId}
           role="dialog"
-          aria-label={panelLabel}
+          aria-label={resolvedPanelLabel}
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               event.preventDefault();
@@ -337,14 +342,14 @@ export function ModelPicker({
               <Input
                 ref={searchRef}
                 value={query}
-                aria-label={`搜索${panelLabel.replace(/^选择/u, "")}`}
-                placeholder={searchPlaceholder}
+                aria-label={tr("models.picker.searchAria", { target: strippedPanelLabel })}
+                placeholder={resolvedSearchPlaceholder}
                 onChange={(event) => setQuery(event.target.value)}
                 className="pl-9"
               />
             </div>
             {supportsModeFilter && (
-              <Tabs<"all" | AsrModelMode> variant="view" ariaLabel="按识别方式筛选" tabs={modeFilters} active={mode} onChange={setMode} />
+              <Tabs<"all" | AsrModelMode> variant="view" ariaLabel={tr("models.picker.filterByMode")} tabs={modeFilters} active={mode} onChange={setMode} />
             )}
           </div>
 
@@ -355,13 +360,13 @@ export function ModelPicker({
           )}
 
           <div className="flex min-h-0 flex-1">
-            <div role="group" aria-label="按供应商筛选" className="w-40 shrink-0 overflow-y-auto border-r border-[var(--color-line)] p-2">
-              {[{ id: "all", label: "全部", count: totalCount }, ...providers.map((provider) => ({ ...provider, count: matchCount(provider.id) }))]
+            <div role="group" aria-label={tr("models.picker.filterByProvider")} className="w-40 shrink-0 overflow-y-auto border-r border-[var(--color-line)] p-2">
+              {[{ id: "all", label: tr("models.common.all"), count: totalCount }, ...providers.map((provider) => ({ ...provider, count: matchCount(provider.id) }))]
                 .map((item) => (
                   <button
                     key={item.id}
                     type="button"
-                    aria-label={`${item.label}，${item.count} 个模型`}
+                    aria-label={tr(item.count === 1 ? "models.picker.providerCountAriaOne" : "models.picker.providerCountAria", { label: item.label, count: item.count })}
                     aria-pressed={providerId === item.id}
                     onClick={() => {
                       setProviderId(item.id);
@@ -388,11 +393,11 @@ export function ModelPicker({
               ref={listboxRef}
               id={listboxId}
               role="listbox"
-              aria-label={panelLabel.replace(/^选择/u, "")}
+              aria-label={strippedPanelLabel}
               className="min-h-0 flex-1 overflow-y-auto px-2 pb-2"
             >
               {visibleGroups.length === 0 && (
-                <div className="px-3 py-8 text-center text-sm text-[var(--color-fg-subtle)]">没有符合条件的模型</div>
+                <div className="px-3 py-8 text-center text-sm text-[var(--color-fg-subtle)]">{tr("models.picker.noMatchingModels")}</div>
               )}
               {visibleGroups.map((group) => (
                 <div
@@ -410,7 +415,7 @@ export function ModelPicker({
                       <span className="min-w-0 truncate">{group.label}</span>
                     </span>
                     {group.options.some((option) => option.price?.perMillionTokens) && (
-                      <span className="shrink-0">每百万 token 输入 / 输出</span>
+                      <span className="shrink-0">{tr("models.price.perMillionTokens")}</span>
                     )}
                   </div>
                   {group.options.map((option) => {

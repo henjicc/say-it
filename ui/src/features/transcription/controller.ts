@@ -1,4 +1,5 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { t } from "@/i18n";
 import { providerReady } from "@/features/models/providerModels";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { CMD, EVT, cmd, on, type TranscriptSummary } from "@/lib/tauri";
@@ -121,7 +122,7 @@ export function applyLocalOptimizeToCurrentSubtitles(presetId?: SubtitleLocalPre
   const store = useTranscriptionStore.getState();
   const cues = store.editorCues;
   if (!cues || cues.length === 0) {
-    notify("当前没有可优化的字幕");
+    notify(t("transcription.localOptimize.noCuesNotify"));
     return false;
   }
 
@@ -130,31 +131,31 @@ export function applyLocalOptimizeToCurrentSubtitles(presetId?: SubtitleLocalPre
   if (rules.every((rule) => !rule.enabled)) {
     notify(
       presetId === "custom-find"
-        ? "暂无已启用的自定义替换规则，可在「管理本地规则」中添加"
-        : "当前没有已启用的本地规则，可在「管理本地规则」中开启",
+        ? t("transcription.localOptimize.noCustomRulesNotify")
+        : t("transcription.localOptimize.noEnabledRulesNotify"),
     );
     return false;
   }
 
   const { cues: next, changedCount, removedCount } = applyLocalRulesToCues(cues, rules);
   const label = presetId
-    ? (SUBTITLE_LOCAL_PRESETS.find((item) => item.id === presetId)?.label ?? "本地优化")
-    : "本地优化";
+    ? (SUBTITLE_LOCAL_PRESETS.find((item) => item.id === presetId)?.label ?? t("transcription.localOptimize.action"))
+    : t("transcription.localOptimize.action");
 
   if (changedCount === 0) {
-    notify(`${label}：未发现需要清理的内容`);
+    notify(t("transcription.localOptimize.nothingChanged", { label }));
     return false;
   }
 
-  const undoHint = isMacOS ? "⌘Z 可撤销" : "Ctrl+Z 可撤销";
+  const undoHint = t("transcription.undoHint", { key: isMacOS ? "⌘Z" : "Ctrl+Z" });
   const detail = removedCount > 0
-    ? `调整 ${changedCount} 条（移除 ${removedCount} 条空句）`
-    : `调整 ${changedCount} 条`;
+    ? t("transcription.localOptimize.detailWithRemoved", { changed: changedCount, removed: removedCount })
+    : t("transcription.localOptimize.detailChanged", { changed: changedCount });
   store.setRuntime({
     aiOptimizeError: "",
     editorCues: next,
   });
-  notify(`${label}完成：${detail}（${undoHint}）`);
+  notify(t("transcription.localOptimize.doneNotify", { label, detail, undoHint }));
   return true;
 }
 
@@ -200,8 +201,8 @@ export function resolveSubtitleOptimizeLlmState(
     if (!picked) {
       return {
         ready: null,
-        displayLabel: aiOptimize.model || "所选模型已停用",
-        issue: "所选模型供应商已停用，请重新选择或前往模型设置启用。",
+        displayLabel: aiOptimize.model || t("transcription.aiOptimize.modelDisabledLabel"),
+        issue: t("transcription.aiOptimize.providerDisabledIssue"),
       };
     }
     const model = aiOptimize.model || String(picked.config?.model ?? "").trim();
@@ -210,7 +211,7 @@ export function resolveSubtitleOptimizeLlmState(
       return {
         ready: null,
         displayLabel: label,
-        issue: `「${picked.displayName}」尚未配置可用密钥，请先前往模型设置填写密钥或切换其他模型。`,
+        issue: t("transcription.aiOptimize.providerMissingKeyIssue", { name: picked.displayName }),
       };
     }
     return { ready: { providerId: picked.id, model }, displayLabel: label, issue: "" };
@@ -220,8 +221,8 @@ export function resolveSubtitleOptimizeLlmState(
   if (!defaultProfile) {
     return {
       ready: null,
-      displayLabel: "未配置默认在线大模型",
-      issue: "请先在模型设置中指定并配置默认在线大模型，或在此下拉中选择一个已配置密钥的在线模型。",
+      displayLabel: t("transcription.aiOptimize.noDefaultLlmLabel"),
+      issue: t("transcription.aiOptimize.noDefaultLlmIssue"),
     };
   }
   const model = String(defaultProfile.config?.model ?? "").trim();
@@ -232,7 +233,7 @@ export function resolveSubtitleOptimizeLlmState(
     return {
       ready: null,
       displayLabel: label,
-      issue: `默认大模型「${defaultProfile.displayName}」尚未配置密钥，请先填写密钥或切换其他在线模型。`,
+      issue: t("transcription.aiOptimize.defaultLlmMissingKeyIssue", { name: defaultProfile.displayName }),
     };
   }
   return { ready: { providerId: defaultProfile.id, model }, displayLabel: label, issue: "" };
@@ -243,7 +244,7 @@ export function cancelSubtitleOptimize() {
   const store = useTranscriptionStore.getState();
   if (store.aiOptimizing) {
     store.setRuntime({ aiOptimizing: false });
-    notify("已取消 AI 优化");
+    notify(t("transcription.aiOptimize.cancelledNotify"));
   }
   void cmd(CMD.cancelSubtitleOptimize).catch(() => undefined);
 }
@@ -254,11 +255,11 @@ export async function optimizeCurrentSubtitles(): Promise<boolean> {
   const targetResult = store.result;
   const targetFilePath = store.selectedFile?.path ?? "";
   if (!targetResult) {
-    notifyError("请先完成录音转写后再执行 AI 优化");
+    notifyError(t("transcription.aiOptimize.needResultError"));
     return false;
   }
   if (!hasWordTimestamps(targetResult)) {
-    notifyError("当前转写结果不包含逐字时间戳，请切换带时间戳的识别模型");
+    notifyError(t("transcription.aiOptimize.noTimestampsError"));
     return false;
   }
 
@@ -312,7 +313,7 @@ export async function optimizeCurrentSubtitles(): Promise<boolean> {
       aiOptimizeError: "",
       editorCues: editableFromOptimizedLines(lines),
     });
-    notify(isMacOS ? "AI 优化完成（⌘Z 可撤销）" : "AI 优化完成（Ctrl+Z 可撤销）");
+    notify(t("transcription.aiOptimize.doneNotify", { undoKey: isMacOS ? "⌘Z" : "Ctrl+Z" }));
     return true;
   } catch (error) {
     if (reqSeq !== aiOptimizeRequestSeq) return false;
@@ -320,7 +321,7 @@ export async function optimizeCurrentSubtitles(): Promise<boolean> {
       aiOptimizing: false,
       aiOptimizeError: "",
     });
-    notifyError(`AI 优化失败：${String(error)}`);
+    notifyError(t("transcription.aiOptimize.failedError", { error: String(error) }));
     return false;
   }
 }
@@ -333,7 +334,7 @@ export async function pickScriptFile(): Promise<string | null> {
   const selected = await open({
     multiple: false,
     directory: false,
-    filters: [{ name: "文稿文件", extensions: ["txt", "md", "srt", "vtt", "lrc"] }],
+    filters: [{ name: t("transcription.align.scriptFileFilter"), extensions: ["txt", "md", "srt", "vtt", "lrc"] }],
   });
   if (typeof selected !== "string") return null;
   const content = await cmd<string>(CMD.readTextFile, { path: selected });
@@ -348,7 +349,7 @@ export async function exportTranscriptionFile(
   options: { suffix?: string; plainOverride?: string } = {},
 ): Promise<string | null> {
   const spec = EXPORT_FORMATS.find((item) => item.key === format) ?? EXPORT_FORMATS[0];
-  const baseName = file?.name || "转写结果";
+  const baseName = file?.name || t("transcription.export.defaultBaseName");
   const dot = baseName.lastIndexOf(".");
   const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
   const suffix = `${options.suffix ?? ""}${spec.suffix ?? ""}`;
@@ -422,14 +423,14 @@ function handleTranscribeEvent(payload: TranscriptionEventPayload) {
   const store = useTranscriptionStore.getState();
 
   if (payload.stage === "uploading") {
-    store.setRuntime({ stage: "uploading", statusText: "正在上传音视频文件…" });
+    store.setRuntime({ stage: "uploading", statusText: t("transcription.status.uploading") });
     return;
   }
   if (payload.stage === "submitted") {
     store.setRuntime({
       stage: "recognizing",
       taskId: payload.taskId || "",
-      statusText: "识别任务已提交，正在等待云端处理…",
+      statusText: t("transcription.status.submitted"),
     });
     return;
   }
@@ -437,7 +438,9 @@ function handleTranscribeEvent(payload: TranscriptionEventPayload) {
     store.setRuntime({
       stage: "recognizing",
       taskId: payload.taskId || store.taskId,
-      statusText: `云端识别中${payload.pollCount ? `（第 ${payload.pollCount} 次查询）` : ""}…`,
+      statusText: payload.pollCount
+        ? t("transcription.status.pollingCount", { count: payload.pollCount })
+        : t("transcription.status.polling"),
     });
     return;
   }
@@ -447,7 +450,9 @@ function handleTranscribeEvent(payload: TranscriptionEventPayload) {
     store.setRuntime({
       stage: "completed",
       taskId: payload.taskId || store.taskId,
-      statusText: payload.cached ? "这个文件识别过，已直接使用上次的结果。" : "识别完成。",
+      statusText: payload.cached
+        ? t("transcription.status.completedCached")
+        : t("transcription.status.completed"),
       errorMessage: "",
       aiOptimizing: false,
       aiOptimizeError: "",
@@ -460,8 +465,10 @@ function handleTranscribeEvent(payload: TranscriptionEventPayload) {
   if (payload.stage === "error") {
     store.setRuntime({
       stage: "error",
-      statusText: payload.cancelled ? "识别已取消。" : "识别失败。",
-      errorMessage: payload.message || "字幕转写失败",
+      statusText: payload.cancelled
+        ? t("transcription.status.cancelled")
+        : t("transcription.status.failed"),
+      errorMessage: payload.message || t("transcription.error.transcribeFailed"),
     });
     stopListening();
   }
@@ -541,7 +548,7 @@ export async function adoptTranscriptionJob(jobId: string) {
     saveMessage: "",
     aiOptimizing: false,
     aiOptimizeError: "",
-    statusText: "正在准备识别任务…",
+    statusText: t("transcription.status.preparing"),
   });
   // 监听建立前已经发出的进度由后端快照补上；快照取回期间若已收到新事件，快照就是旧的。
   const seen = transcribeEventCount;
@@ -572,17 +579,19 @@ function handleAlignEvent(payload: TranscriptionEventPayload) {
   const store = useTranscriptionStore.getState();
 
   if (payload.stage === "uploading") {
-    store.setRuntime({ alignStage: "uploading", alignStatusText: "正在上传音视频文件…" });
+    store.setRuntime({ alignStage: "uploading", alignStatusText: t("transcription.status.uploading") });
     return;
   }
   if (payload.stage === "submitted") {
-    store.setRuntime({ alignStage: "recognizing", alignStatusText: "识别任务已提交，正在等待云端处理…" });
+    store.setRuntime({ alignStage: "recognizing", alignStatusText: t("transcription.status.submitted") });
     return;
   }
   if (payload.stage === "polling") {
     store.setRuntime({
       alignStage: "recognizing",
-      alignStatusText: `云端识别中${payload.pollCount ? `（第 ${payload.pollCount} 次查询）` : ""}…`,
+      alignStatusText: payload.pollCount
+        ? t("transcription.status.pollingCount", { count: payload.pollCount })
+        : t("transcription.status.polling"),
     });
     return;
   }
@@ -592,8 +601,8 @@ function handleAlignEvent(payload: TranscriptionEventPayload) {
     if (!result) {
       store.setRuntime({
         alignStage: "error",
-        alignStatusText: "识别失败。",
-        alignErrorMessage: "识别完成但缺少结果数据",
+        alignStatusText: t("transcription.status.failed"),
+        alignErrorMessage: t("transcription.error.missingResult"),
       });
       return;
     }
@@ -615,8 +624,10 @@ function handleAlignEvent(payload: TranscriptionEventPayload) {
   if (payload.stage === "error") {
     store.setRuntime({
       alignStage: "error",
-      alignStatusText: payload.cancelled ? "已取消。" : "识别失败。",
-      alignErrorMessage: payload.message || "字幕转写失败",
+      alignStatusText: payload.cancelled
+        ? t("transcription.status.alignCancelled")
+        : t("transcription.status.failed"),
+      alignErrorMessage: payload.message || t("transcription.error.transcribeFailed"),
     });
     stopListening();
   }
@@ -636,7 +647,7 @@ function flattenWords(result: TranscriptionResult) {
 }
 
 async function runAlign(result: TranscriptionResult, scriptLines: string[]) {
-  useTranscriptionStore.getState().setRuntime({ alignStage: "aligning", alignStatusText: "正在对齐文稿…" });
+  useTranscriptionStore.getState().setRuntime({ alignStage: "aligning", alignStatusText: t("transcription.align.statusAligning") });
   try {
     const words = flattenWords(result);
     const output = await cmd<AlignOutput>(CMD.alignTranscript, { words, scriptLines });
@@ -648,14 +659,14 @@ async function runAlign(result: TranscriptionResult, scriptLines: string[]) {
         script: editableFromAlignedLines(output.lines),
         optimized: editableFromAlignedResultCues(optimizedCues),
       },
-      alignStatusText: "对齐完成。",
+      alignStatusText: t("transcription.align.statusCompleted"),
       alignErrorMessage: "",
     });
   } catch (error) {
     useTranscriptionStore.getState().setRuntime({
       alignStage: "error",
-      alignStatusText: "对齐失败。",
-      alignErrorMessage: String(error || "文稿对齐失败"),
+      alignStatusText: t("transcription.align.statusFailed"),
+      alignErrorMessage: String(error || t("transcription.align.errorFailed")),
     });
   }
 }
@@ -677,14 +688,18 @@ export async function startTranscription() {
   // 再开一个会覆盖正在跟踪的任务，原任务仍在运行和计费，结果却被丢掉。
   if (startingJob || transcriptionRunning()) return;
   if (!store.selectedFile) {
-    store.setRuntime({ stage: "error", statusText: "未选择文件。", errorMessage: "请先选择一个音视频文件。" });
+    store.setRuntime({
+      stage: "error",
+      statusText: t("transcription.error.noFileStatus"),
+      errorMessage: t("transcription.error.noFileMessage"),
+    });
     return;
   }
   if (store.alignStage === "uploading" || store.alignStage === "recognizing" || store.alignStage === "aligning") {
     store.setRuntime({
       stage: "error",
-      statusText: "任务冲突。",
-      errorMessage: "文稿对齐正在进行中，请等待完成或先取消。",
+      statusText: t("transcription.error.conflictStatus"),
+      errorMessage: t("transcription.error.alignRunningMessage"),
     });
     return;
   }
@@ -694,8 +709,8 @@ export async function startTranscription() {
     if (!(await ensureProviderReady(store.params.model || DEFAULT_FILE_ASR_MODEL))) {
       store.setRuntime({
         stage: "error",
-        statusText: "缺少 API Key。",
-        errorMessage: "请先填写所选识别模型的 API Key。",
+        statusText: t("transcription.error.missingApiKeyStatus"),
+        errorMessage: t("transcription.error.missingApiKeyMessage"),
       });
       return;
     }
@@ -713,7 +728,7 @@ export async function startTranscription() {
       saveMessage: "",
       aiOptimizing: false,
       aiOptimizeError: "",
-      statusText: "正在准备识别任务…",
+      statusText: t("transcription.status.preparing"),
     });
 
     const response = await cmd<{ jobId: string }>(CMD.transcriptionStart, {
@@ -723,15 +738,15 @@ export async function startTranscription() {
     });
     useTranscriptionStore.getState().setRuntime({
       jobId: response.jobId,
-      statusText: "正在上传音视频文件…",
+      statusText: t("transcription.status.uploading"),
     });
     adoptStartedJob(response.jobId);
   } catch (error) {
     stopListening();
     useTranscriptionStore.getState().setRuntime({
       stage: "error",
-      statusText: "识别启动失败。",
-      errorMessage: String(error || "识别启动失败"),
+      statusText: t("transcription.error.startFailedStatus"),
+      errorMessage: String(error || t("transcription.error.startFailedMessage")),
     });
   } finally {
     startingJob = false;
@@ -741,15 +756,15 @@ export async function startTranscription() {
 export async function cancelTranscription() {
   const { jobId, stage } = useTranscriptionStore.getState();
   if (!jobId || (stage !== "uploading" && stage !== "recognizing")) return;
-  useTranscriptionStore.getState().setRuntime({ statusText: "正在取消识别任务…" });
+  useTranscriptionStore.getState().setRuntime({ statusText: t("transcription.status.cancelling") });
   try {
     await cmd(CMD.transcriptionCancel, { jobId });
   } catch (error) {
     stopListening();
     useTranscriptionStore.getState().setRuntime({
       stage: "error",
-      statusText: "取消失败。",
-      errorMessage: String(error || "取消失败"),
+      statusText: t("transcription.error.cancelFailedStatus"),
+      errorMessage: String(error || t("transcription.error.cancelFailedMessage")),
     });
   }
 }
@@ -760,21 +775,29 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
   const file = fileOverride ?? store.alignFile ?? store.selectedFile;
   const scriptLines = splitScriptLines(store.scriptText);
   if (!file) {
-    store.setRuntime({ alignStage: "error", alignStatusText: "未选择文件。", alignErrorMessage: "请先选择一个音视频文件。" });
+    store.setRuntime({
+      alignStage: "error",
+      alignStatusText: t("transcription.error.noFileStatus"),
+      alignErrorMessage: t("transcription.error.noFileMessage"),
+    });
     return;
   }
   if (store.alignFile?.path !== file.path) {
     store.setAlignFile(file);
   }
   if (scriptLines.length === 0) {
-    store.setRuntime({ alignStage: "error", alignStatusText: "缺少文稿。", alignErrorMessage: "请先输入一行一句的文稿。" });
+    store.setRuntime({
+      alignStage: "error",
+      alignStatusText: t("transcription.align.missingScriptStatus"),
+      alignErrorMessage: t("transcription.align.missingScriptMessage"),
+    });
     return;
   }
   if (store.stage === "uploading" || store.stage === "recognizing") {
     store.setRuntime({
       alignStage: "error",
-      alignStatusText: "任务冲突。",
-      alignErrorMessage: "字幕转写正在进行中，请等待完成或先取消。",
+      alignStatusText: t("transcription.error.conflictStatus"),
+      alignErrorMessage: t("transcription.align.transcribeRunningMessage"),
     });
     return;
   }
@@ -784,8 +807,8 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
     if (!(await ensureProviderReady(store.params.model || DEFAULT_FILE_ASR_MODEL))) {
       store.setRuntime({
         alignStage: "error",
-        alignStatusText: "缺少 API Key。",
-        alignErrorMessage: "请先填写所选识别模型的 API Key。",
+        alignStatusText: t("transcription.error.missingApiKeyStatus"),
+        alignErrorMessage: t("transcription.error.missingApiKeyMessage"),
       });
       return;
     }
@@ -795,10 +818,10 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
       const candidates = timestampCapableLabels("transcription");
       store.setRuntime({
         alignStage: "error",
-        alignStatusText: "当前模型不适合文稿对齐。",
+        alignStatusText: t("transcription.align.unsupportedModelStatus"),
         alignErrorMessage: candidates.length
-          ? `文稿对齐需要带时间戳的识别结果，请切换到 ${candidates.join("、")}。`
-          : "文稿对齐需要带时间戳的识别结果，当前没有已启用的支持模型，请先在设置中启用对应供应商。",
+          ? t("transcription.align.unsupportedModelSwitch", { models: candidates.join(t("transcription.listSeparator")) })
+          : t("transcription.align.unsupportedModelNone"),
       });
       return;
     }
@@ -821,7 +844,7 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
         alignEditorCues: null,
         alignErrorMessage: "",
         alignSaveMessage: "",
-        alignStatusText: "复用上次识别结果…",
+        alignStatusText: t("transcription.align.reusingResult"),
       });
       await runAlign(reusableResult, scriptLines);
       return;
@@ -835,7 +858,7 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
       alignEditorCues: null,
       alignErrorMessage: "",
       alignSaveMessage: "",
-      alignStatusText: "正在准备识别任务…",
+      alignStatusText: t("transcription.status.preparing"),
     });
 
     const response = await cmd<{ jobId: string }>(CMD.transcriptionStart, {
@@ -845,15 +868,15 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
     });
     useTranscriptionStore.getState().setRuntime({
       alignJobId: response.jobId,
-      alignStatusText: "正在上传音视频文件…",
+      alignStatusText: t("transcription.status.uploading"),
     });
     adoptStartedJob(response.jobId);
   } catch (error) {
     stopListening();
     useTranscriptionStore.getState().setRuntime({
       alignStage: "error",
-      alignStatusText: "识别启动失败。",
-      alignErrorMessage: String(error || "识别启动失败"),
+      alignStatusText: t("transcription.error.startFailedStatus"),
+      alignErrorMessage: String(error || t("transcription.error.startFailedMessage")),
     });
   } finally {
     startingJob = false;
@@ -863,15 +886,15 @@ export async function startAlignment(fileOverride?: SelectedTranscriptionFile | 
 export async function cancelAlignment() {
   const { alignJobId, alignStage } = useTranscriptionStore.getState();
   if (!alignJobId || (alignStage !== "uploading" && alignStage !== "recognizing")) return;
-  useTranscriptionStore.getState().setRuntime({ alignStatusText: "正在取消识别任务…" });
+  useTranscriptionStore.getState().setRuntime({ alignStatusText: t("transcription.status.cancelling") });
   try {
     await cmd(CMD.transcriptionCancel, { jobId: alignJobId });
   } catch (error) {
     stopListening();
     useTranscriptionStore.getState().setRuntime({
       alignStage: "error",
-      alignStatusText: "取消失败。",
-      alignErrorMessage: String(error || "取消失败"),
+      alignStatusText: t("transcription.error.cancelFailedStatus"),
+      alignErrorMessage: String(error || t("transcription.error.cancelFailedMessage")),
     });
   }
 }

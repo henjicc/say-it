@@ -1,6 +1,7 @@
 import { Children, forwardRef, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp } from "lucide-react";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 
 /**
@@ -88,11 +89,11 @@ export function NumberInput({
       />
       <span className="pointer-events-none absolute inset-y-0 right-0 flex w-6 flex-col justify-center gap-px py-1">
         {[
-          { label: "增加", delta: step, icon: <ChevronUp className="h-3 w-3" strokeWidth={2} aria-hidden /> },
-          { label: "减少", delta: -step, icon: <ChevronDown className="h-3 w-3" strokeWidth={2} aria-hidden /> },
+          { key: "inc", delta: step, icon: <ChevronUp className="h-3 w-3" strokeWidth={2} aria-hidden /> },
+          { key: "dec", delta: -step, icon: <ChevronDown className="h-3 w-3" strokeWidth={2} aria-hidden /> },
         ].map((item) => (
           <button
-            key={item.label}
+            key={item.key}
             type="button"
             tabIndex={-1}
             aria-hidden
@@ -169,11 +170,13 @@ export function Select({
   name,
   id,
   searchable,
-  searchPlaceholder = "搜索…",
+  searchPlaceholder,
   renderOptionIcon,
   size = "md",
   ...props
 }: SelectProps) {
+  const t = useT();
+  const resolvedSearchPlaceholder = searchPlaceholder ?? t("common.select.searchPlaceholder");
   const generatedId = useId();
   const buttonId = id || generatedId;
   const listboxId = `${buttonId}-listbox`;
@@ -397,7 +400,7 @@ export function Select({
       >
         <span className="flex min-w-0 items-center gap-2">
           {selectedOption && renderOptionIcon?.(selectedOption.value)}
-          <span className="min-w-0 truncate">{selectedOption?.label || "请选择"}</span>
+          <span className="min-w-0 truncate">{selectedOption?.label || t("common.select.placeholder")}</span>
         </span>
         <ChevronDownIcon open={open} />
       </button>
@@ -440,14 +443,14 @@ export function Select({
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={handleListKeyDown}
-                placeholder={searchPlaceholder}
+                placeholder={resolvedSearchPlaceholder}
                 className="w-full rounded-[var(--radius-xs)] border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 text-[13px] text-[var(--color-fg)] placeholder:text-[var(--color-fg-faint)] focus:outline-none focus:border-[var(--accent-ring)]"
               />
             </div>
           )}
           <div className="min-h-0 flex-1 overflow-auto p-1">
             {visibleOptions.length === 0 && (
-              <div className="px-3 py-2 text-[13px] text-[var(--color-fg-subtle)]">无匹配结果</div>
+              <div className="px-3 py-2 text-[13px] text-[var(--color-fg-subtle)]">{t("common.select.noMatches")}</div>
             )}
             {visibleOptions.map((option) => {
               const selected = option.value === selectedOption?.value;

@@ -31,7 +31,7 @@ fn ensure_context_debug_window(app: &tauri::AppHandle) -> Result<tauri::WebviewW
         CONTEXT_DEBUG_WINDOW_LABEL,
         WebviewUrl::App("context-debug.html".into()),
     )
-    .title("当前软件上下文调试")
+    .title(crate::i18n::tr("当前软件上下文调试", "Active App Context Debug"))
     .inner_size(DEBUG_WINDOW_WIDTH, DEBUG_WINDOW_HEIGHT)
     .min_inner_size(520.0, 480.0)
     .resizable(true)

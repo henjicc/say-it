@@ -322,15 +322,19 @@ impl Default for Layout {
     }
 }
 
-fn badge_label(badge: CandidateBadge) -> Option<&'static str> {
+fn badge_label(badge: CandidateBadge, locale: crate::look::Locale) -> Option<&'static str> {
     match badge {
         CandidateBadge::None => None,
-        CandidateBadge::ScreenHotword => Some("屏"),
+        CandidateBadge::ScreenHotword => Some(locale.tr("屏", "Scr")),
         CandidateBadge::AiReranked => Some("AI"),
     }
 }
 
-fn compute_layout<T: TextEngine>(view: &ImeCandidateViewModel, engine: &T) -> Layout {
+fn compute_layout<T: TextEngine>(
+    view: &ImeCandidateViewModel,
+    engine: &T,
+    locale: crate::look::Locale,
+) -> Layout {
     let preedit_style = text_style(12.5, 500);
     let label_style = text_style(11.5, 500);
     // 按高亮时的最宽字重（600）测量候选词，避免高亮态加粗比 400 宽出 1~2px 触发省略号截断，
@@ -365,11 +369,11 @@ fn compute_layout<T: TextEngine>(view: &ImeCandidateViewModel, engine: &T) -> La
         }
         AiHintState::CompletionPreview { .. } => {}
         AiHintState::CorrectionPending => {
-            status_hint_w = measure_width(engine, "AI 纠错中…", &hint_style, 120.0).ceil() + 2.0;
+            status_hint_w = measure_width(engine, locale.tr("AI 纠错中…", "AI correcting…"), &hint_style, 120.0).ceil() + 2.0;
             top_extra_w = 10.0 + status_hint_w;
         }
         AiHintState::CorrectionReady { suggestion } if !suggestion.is_empty() => {
-            let text = format!("纠错：{suggestion}");
+            let text = format!("{}{suggestion}", locale.tr("纠错：", "Fix: "));
             status_hint_w =
                 (measure_width(engine, &text, &hint_style, 200.0).ceil() + 2.0).min(200.0);
             top_extra_w = 10.0 + status_hint_w;
@@ -396,7 +400,7 @@ fn compute_layout<T: TextEngine>(view: &ImeCandidateViewModel, engine: &T) -> La
         let label_w = (measure_width(engine, &lbl, &label_style, 24.0).ceil() + 1.0).max(9.0);
         let text_w = (measure_width(engine, &item.text, &cand_style, MAX_ITEM_TEXT_W).ceil() + 3.0)
             .clamp(14.0, MAX_ITEM_TEXT_W);
-        let badge_w = badge_label(item.badge)
+        let badge_w = badge_label(item.badge, locale)
             .map(|b| measure_width(engine, b, &badge_style, 32.0).ceil() + 10.0)
             .unwrap_or(0.0);
         let comment_w = if item.comment.is_empty() || badge_w > 0.0 {
@@ -599,6 +603,7 @@ pub struct ImeCandidate {
     layout: Layout,
     hover: Option<u16>,
     pressed: Option<u16>,
+    locale_dirty: bool,
 }
 
 impl ImeCandidate {
@@ -613,6 +618,7 @@ impl ImeCandidate {
             layout: Layout::default(),
             hover: None,
             pressed: None,
+            locale_dirty: false,
         }
     }
 
@@ -637,7 +643,7 @@ impl ImeCandidate {
     }
 
     fn relayout<T: TextEngine>(&mut self, engine: &T) {
-        self.layout = compute_layout(&self.view, engine);
+        self.layout = compute_layout(&self.view, engine, self.look.locale);
     }
 
     fn draw_chevron<C: Canvas>(canvas: &mut C, icon: &SvgIcon, rect: Rect, color: Color) {
@@ -826,6 +832,9 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
     }
 
     fn set_look(&mut self, look: &Look) -> Ops<CandidateAction> {
+        if self.look.locale != look.locale {
+            self.locale_dirty = true;
+        }
         self.look = *look;
         if self.visible {
             vec![WindowOp::Redraw]
@@ -848,6 +857,10 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
         }
         if cx.dpi != 0 && self.dpi == 0 {
             self.dpi = cx.dpi;
+        }
+        if self.locale_dirty {
+            self.locale_dirty = false;
+            self.layout = compute_layout(&self.view, cx.text, self.look.locale);
         }
         Some(FrameSpec {
             bounds: self.bounds(),
@@ -966,7 +979,7 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
                 if let Some(h_rect) = self.layout.status_hint_rect {
                     paint::label(
                         canvas,
-                        "AI 纠错中…",
+                        self.look.locale.tr("AI 纠错中…", "AI correcting…"),
                         &text_style(11.5, 400),
                         h_rect,
                         palette.subtle,
@@ -975,7 +988,7 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
             }
             AiHintState::CorrectionReady { suggestion } => {
                 if let Some(h_rect) = self.layout.status_hint_rect {
-                    let msg = format!("纠错：{suggestion}");
+                    let msg = format!("{}{suggestion}", self.look.locale.tr("纠错：", "Fix: "));
                     paint::label(
                         canvas,
                         &msg,
@@ -1074,7 +1087,7 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
                 },
             );
 
-            if let (Some(b_rect), Some(b_text)) = (slot.badge_rect, badge_label(item.badge)) {
+            if let (Some(b_rect), Some(b_text)) = (slot.badge_rect, badge_label(item.badge, self.look.locale)) {
                 let (bg, fg) = match item.badge {
                     CandidateBadge::ScreenHotword => {
                         (palette.badge_hotword_bg, palette.badge_hotword_fg)
@@ -1380,7 +1393,7 @@ mod tests {
             highlighted: 0,
             ..Default::default()
         };
-        let layout = compute_layout(&view, &engine);
+        let layout = compute_layout(&view, &engine, crate::look::Locale::Zh);
         let bold_w = measure_width(&engine, "VS", &text_style(13.5, 600), MAX_ITEM_TEXT_W);
         assert!(
             layout.items[0].text_rect.width() >= bold_w + 1.0,

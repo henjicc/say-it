@@ -511,8 +511,11 @@ fn recover_corrupt_path(
             })?;
         }
     }
-    let notice =
-        format!("检测到历史数据库损坏，原文件已保留为 {suffix} 备份，并已创建新的历史数据库。");
+    let notice = if crate::i18n::is_en() {
+        format!("History database corruption detected. The original file was backed up as {suffix} and a new database was created.")
+    } else {
+        format!("检测到历史数据库损坏，原文件已保留为 {suffix} 备份，并已创建新的历史数据库。")
+    };
     std::fs::write(
         notice_path,
         serde_json::to_vec(&serde_json::json!({"message": notice, "createdAt": now_seconds()}))

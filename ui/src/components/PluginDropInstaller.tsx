@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { firstAcceptedPath, PLUGIN_PACKAGE_DROP_ROUTE } from "@/features/fileDrop/routes";
 import { installPluginPackage, requiresExplicitTrust } from "@/features/plugins/pluginInstaller";
+import { useT, type MessageKey } from "@/i18n";
 import { CMD, EVT, cmd, emitEvent, on } from "@/lib/tauri";
 import { usePluginImportStore } from "@/store/usePluginImportStore";
 import { notify } from "@/store/useToastStore";
@@ -21,6 +22,7 @@ type InstallState =
   | { status: "error"; message: string; allowUntrusted: boolean };
 
 export function PluginDropInstaller() {
+  const t = useT();
   const [dragActive, setDragActive] = useState(false);
   const sourcePath = usePluginImportStore((state) => state.pendingPaths[0]);
   const enqueue = usePluginImportStore((state) => state.enqueue);
@@ -144,7 +146,7 @@ export function PluginDropInstaller() {
       // 装完直接回到对应列表：新装的那一行就是结果。
       finishCurrent();
       openModels(preview?.packageKind === "model-pack" ? "local" : "plugins");
-      notify(`${preview?.name ?? fileName(sourcePath)} 已安装`);
+      notify(t("models.pluginDrop.installed", { name: preview?.name ?? fileName(sourcePath) }));
       void emitEvent(EVT.pluginRegistryChanged).catch((error) => {
         console.error("刷新插件目录失败", error);
       });
@@ -158,16 +160,19 @@ export function PluginDropInstaller() {
     }
   };
 
-  const packageName = preview?.name || "所选插件";
-  const installLabel = preview?.packageKind === "model-pack" ? "安装模型包" : "安装插件";
+  const packageName = preview?.name || t("models.pluginDrop.selectedPlugin");
+  const installLabel = preview?.packageKind === "model-pack"
+    ? t("models.pluginDrop.installModelPack")
+    : t("models.pluginDrop.installPlugin");
+  const listSep = t("models.common.listSeparator");
 
   return (
     <>
       {dragActive && (
         <div className="pointer-events-none fixed inset-0 z-[calc(var(--z-modal)-1)] grid place-items-center bg-[var(--accent-soft)] p-8">
           <div className="rounded-[var(--radius-xl)] border border-dashed border-[var(--color-accent)] bg-[var(--color-overlay)] px-7 py-5 text-center shadow-[var(--shadow-popover)]">
-            <p className="text-base font-medium text-[var(--color-fg)]">松开以安装说吧插件</p>
-            <p className="mt-1 text-sm text-[var(--color-fg-subtle)]">支持 .sayit 插件包和模型包</p>
+            <p className="text-base font-medium text-[var(--color-fg)]">{t("models.pluginDrop.dropTitle")}</p>
+            <p className="mt-1 text-sm text-[var(--color-fg-subtle)]">{t("models.pluginDrop.dropSubtitle")}</p>
           </div>
         </div>
       )}
@@ -175,28 +180,28 @@ export function PluginDropInstaller() {
         <Modal
           open
           onClose={close}
-          title={trustReason ? "确认插件来源" : "安装插件"}
+          title={trustReason ? t("models.pluginDrop.confirmSourceTitle") : t("models.pluginDrop.installPlugin")}
           showCloseButton={false}
           className="max-w-[460px]"
           footer={
             installState.status === "error" ? (
               <>
-                <Button size="sm" onClick={close}>关闭</Button>
-                <Button size="sm" variant="primary" autoFocus onClick={() => void install(installState.allowUntrusted)}>重新安装</Button>
+                <Button size="sm" onClick={close}>{t("models.common.close")}</Button>
+                <Button size="sm" variant="primary" autoFocus onClick={() => void install(installState.allowUntrusted)}>{t("models.pluginDrop.retryInstall")}</Button>
               </>
             ) : previewError ? (
-              <Button size="sm" autoFocus onClick={close}>关闭</Button>
+              <Button size="sm" autoFocus onClick={close}>{t("models.common.close")}</Button>
             ) : installing ? (
               <Button size="sm" variant="primary" disabled>
                 <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                正在安装
+                {t("models.pluginDrop.installing")}
               </Button>
             ) : (
               <>
-                <Button size="sm" autoFocus onClick={close}>取消</Button>
+                <Button size="sm" autoFocus onClick={close}>{t("models.common.cancel")}</Button>
                 {preview && (
                   <Button size="sm" variant={trustReason ? "danger" : "primary"} onClick={() => void install(Boolean(trustReason))}>
-                    {trustReason ? "信任并安装" : installLabel}
+                    {trustReason ? t("models.pluginDrop.trustAndInstall") : installLabel}
                   </Button>
                 )}
               </>
@@ -208,8 +213,8 @@ export function PluginDropInstaller() {
               <div className="flex items-start gap-3">
                 <CircleX className="mt-0.5 h-8 w-8 flex-none text-[var(--color-err)]" aria-hidden />
                 <div className="min-w-0">
-                  <h4 className="text-base font-semibold text-[var(--color-fg)]">安装失败</h4>
-                  <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">请检查错误信息后重新安装。</p>
+                  <h4 className="text-base font-semibold text-[var(--color-fg)]">{t("models.pluginDrop.installFailedTitle")}</h4>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">{t("models.pluginDrop.installFailedHint")}</p>
                 </div>
               </div>
               <p className="mt-4 max-h-32 overflow-y-auto break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-err)]">
@@ -220,7 +225,7 @@ export function PluginDropInstaller() {
             <div role="status" aria-live="polite" className="flex items-start gap-3">
               <LoaderCircle className="mt-0.5 h-7 w-7 flex-none animate-spin text-[var(--color-accent-text)]" aria-hidden />
               <div className="min-w-0">
-                <h4 className="text-sm font-semibold text-[var(--color-fg)]">正在安装</h4>
+                <h4 className="text-sm font-semibold text-[var(--color-fg)]">{t("models.pluginDrop.installing")}</h4>
                 <p className="mt-1 break-words text-sm leading-relaxed text-[var(--color-fg-muted)]">
                   {packageName}{installState.progress !== undefined && ` · ${Math.floor(installState.progress * 100)}%`}
                 </p>
@@ -231,8 +236,8 @@ export function PluginDropInstaller() {
               <div className="flex items-start gap-3">
                 <CircleX className="mt-0.5 h-8 w-8 flex-none text-[var(--color-err)]" aria-hidden />
                 <div className="min-w-0">
-                  <h4 className="text-base font-semibold text-[var(--color-fg)]">无法安装插件</h4>
-                  <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">文件未通过校验，请确认这是有效的 .sayit 文件。</p>
+                  <h4 className="text-base font-semibold text-[var(--color-fg)]">{t("models.pluginDrop.cannotInstallTitle")}</h4>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">{t("models.pluginDrop.cannotInstallHint")}</p>
                 </div>
               </div>
               <p className="mt-4 max-h-32 overflow-y-auto break-words rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-err)_12%,transparent)] px-3 py-2.5 text-xs leading-relaxed text-[var(--color-err)]">
@@ -244,9 +249,9 @@ export function PluginDropInstaller() {
               <div className="flex items-start gap-3">
                 <TriangleAlert className="mt-0.5 h-7 w-7 flex-none text-[var(--color-warn)]" aria-hidden />
                 <div className="min-w-0">
-                  <h4 className="text-sm font-semibold text-[var(--color-fg)]">发布者尚未受信任</h4>
+                  <h4 className="text-sm font-semibold text-[var(--color-fg)]">{t("models.pluginDrop.untrustedTitle")}</h4>
                   <p className="mt-1 text-sm leading-relaxed text-[var(--color-fg-muted)]">
-                    仅在确认插件来源可靠时继续。安装后，插件将获得清单中声明的权限。
+                    {t("models.pluginDrop.untrustedHint")}
                   </p>
                 </div>
               </div>
@@ -258,26 +263,28 @@ export function PluginDropInstaller() {
             <>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="rounded-[var(--radius-sm)] bg-[var(--accent-soft)] px-2 py-1 text-xs text-[var(--color-accent-text)]">
-                  {preview.packageKind === "model-pack" ? "本地模型包" : "在线插件"}
+                  {preview.packageKind === "model-pack" ? t("models.pluginDrop.localModelPack") : t("models.pluginDrop.onlinePlugin")}
                 </span>
                 <p className="text-sm font-medium text-[var(--color-fg)]">{preview.name}</p>
                 <span className="text-xs text-[var(--color-fg-subtle)]">v{preview.version}</span>
               </div>
               <dl className="mt-4 grid grid-cols-[76px_1fr] gap-x-3 gap-y-2 text-sm">
-                <dt className="text-[var(--color-fg-subtle)]">能力</dt>
-                <dd className="text-[var(--color-fg)]">{preview.capabilities.map(capabilityLabel).join("、") || "无"}</dd>
-                <dt className="text-[var(--color-fg-subtle)]">模型</dt>
-                <dd className="text-[var(--color-fg)]">{preview.modelLabels.join("、") || "无显式模型"}</dd>
-                <dt className="text-[var(--color-fg-subtle)]">签名</dt>
-                <dd className="text-[var(--color-fg)]">{TRUST_LABEL[preview.trust]}</dd>
+                <dt className="text-[var(--color-fg-subtle)]">{t("models.pluginDrop.capabilities")}</dt>
+                <dd className="text-[var(--color-fg)]">
+                  {preview.capabilities.map((cap) => (CAPABILITY_KEY[cap] ? t(CAPABILITY_KEY[cap]) : cap)).join(listSep) || t("models.common.none")}
+                </dd>
+                <dt className="text-[var(--color-fg-subtle)]">{t("models.pluginDrop.models")}</dt>
+                <dd className="text-[var(--color-fg)]">{preview.modelLabels.join(listSep) || t("models.pluginDrop.noExplicitModels")}</dd>
+                <dt className="text-[var(--color-fg-subtle)]">{t("models.pluginDrop.signature")}</dt>
+                <dd className="text-[var(--color-fg)]">{t(TRUST_KEY[preview.trust])}</dd>
               </dl>
               <p className="mt-4 break-all text-xs text-[var(--color-fg-subtle)]">{fileName(sourcePath)}</p>
-              <p className="mt-3 text-xs leading-relaxed text-[var(--color-fg-subtle)]">安装后，同 ID 的现有版本将被替换。</p>
+              <p className="mt-3 text-xs leading-relaxed text-[var(--color-fg-subtle)]">{t("models.pluginDrop.replaceExistingHint")}</p>
             </>
           ) : (
             <div role="status" aria-live="polite" className="flex items-center gap-3 py-1">
               <LoaderCircle className="h-5 w-5 animate-spin text-[var(--color-accent-text)]" aria-hidden />
-              <p className="text-sm text-[var(--color-fg-muted)]">正在校验插件清单、文件完整性与签名…</p>
+              <p className="text-sm text-[var(--color-fg-muted)]">{t("models.pluginDrop.verifying")}</p>
             </div>
           )}
         </Modal>
@@ -298,13 +305,18 @@ interface PackagePreview {
   archiveStamp: string;
 }
 
-const TRUST_LABEL: Record<PackagePreview["trust"], string> = {
-  trusted: "签名可信",
-  "signed-untrusted": "签名有效，发布者密钥尚未受信任",
-  "integrity-only": "文件完整性有效，但没有签名",
-  unsigned: "未签名",
+const TRUST_KEY: Record<PackagePreview["trust"], MessageKey> = {
+  trusted: "models.pluginDrop.trust.trusted",
+  "signed-untrusted": "models.pluginDrop.trust.signedUntrusted",
+  "integrity-only": "models.pluginDrop.trust.integrityOnly",
+  unsigned: "models.pluginDrop.trust.unsigned",
 };
 
-function capabilityLabel(capability: string) {
-  return ({ asr: "语音识别", ocr: "文字识别", translation: "翻译", customization: "自定义词表", punctuation: "标点", polish: "语音输入整理" } as Record<string, string>)[capability] || capability;
-}
+const CAPABILITY_KEY: Record<string, MessageKey> = {
+  asr: "models.pluginDrop.capability.asr",
+  ocr: "models.pluginDrop.capability.ocr",
+  translation: "models.pluginDrop.capability.translation",
+  customization: "models.pluginDrop.capability.customization",
+  punctuation: "models.pluginDrop.capability.punctuation",
+  polish: "models.pluginDrop.capability.polish",
+};

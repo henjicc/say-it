@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { IconButton } from "./IconButton";
 import { ScrollFade } from "./ScrollFade";
@@ -49,6 +50,7 @@ export function Modal({
   showCloseButton?: boolean;
   ariaLabel?: string;
 }) {
+  const t = useT();
   const [rendered, setRendered] = useState(open);
   // 打开当帧即同步挂载，避免经由 useEffect 晚一帧才进入入场动画。
   if (open && !rendered) setRendered(true);
@@ -181,7 +183,7 @@ export function Modal({
           <div className="flex shrink-0 items-center justify-between border-b border-[var(--color-line)] px-5 py-3.5">
             <h3 className="text-[15px] font-semibold text-[var(--color-fg)]">{visuals.title}</h3>
             {visuals.showCloseButton && onClose && (
-              <IconButton size="sm" label="关闭" onClick={onClose}>
+              <IconButton size="sm" label={t("common.action.close")} onClick={onClose}>
                 <X className="h-4 w-4" strokeWidth={1.8} aria-hidden />
               </IconButton>
             )}

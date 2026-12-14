@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { ScrollFade } from "@/components/ui/ScrollFade";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { WindowDragStrip } from "./WindowDragStrip";
 
@@ -145,6 +146,7 @@ export function NodeList<K extends string>({
   onReorder?: (group: string, orderedKeys: K[]) => void;
   ariaLabel: string;
 }) {
+  const t = useT();
   const itemRefs = useRef(new Map<string, HTMLButtonElement>());
   const dragRef = useRef<DragSession<K> | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -350,7 +352,7 @@ export function NodeList<K extends string>({
                     </span>
                   )}
                 </span>
-                {item.off && <span className="flex-none text-[11px] text-[var(--color-fg-faint)]">已关闭</span>}
+                {item.off && <span className="flex-none text-[11px] text-[var(--color-fg-faint)]">{t("common.status.off")}</span>}
                 {!item.off && item.badge && (
                   <span className="flex-none text-[11px] tabular-nums text-[var(--color-fg-faint)]">{item.badge}</span>
                 )}

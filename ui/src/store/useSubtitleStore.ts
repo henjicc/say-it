@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
 import { CMD, cmd } from "@/lib/tauri";
 import {
   DEFAULT_REALTIME_ASR_MODEL,
@@ -257,7 +258,7 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   prefs: readStored(),
   running: false,
   previewActive: false,
-  statusText: "实时字幕未开启",
+  statusText: t("common.subtitles.idleStatus"),
   statusTone: "",
   latestText: "",
   shortcut: { ...EMPTY_SHORTCUT },

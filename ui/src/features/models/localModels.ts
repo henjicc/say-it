@@ -8,6 +8,7 @@ import {
   type PluginSummary,
 } from "@/features/plugins/pluginInstaller";
 import { CMD, EVT, cmd, on } from "@/lib/tauri";
+import { t } from "@/i18n";
 
 /** 按点分数字段比较模型包版本号，只有目录版本更高才算有更新。 */
 export function isNewerModelVersion(candidate: string, installed: string) {
@@ -197,7 +198,7 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
     try {
       await refresh();
     } catch (reason) {
-      set({ loadError: `读取插件列表失败：${String(reason)}` });
+      set({ loadError: t("models.local.loadPluginsFailed", { reason: String(reason) }) });
     }
     if (!get().packs) {
       try {
@@ -241,7 +242,14 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
         await refresh().catch(() => undefined);
       }
     } catch (reason) {
-      set((state) => ({ installErrors: { ...state.installErrors, [id]: `${deletePartial ? "取消" : "暂停"}下载失败：${String(reason)}` } }));
+      set((state) => ({
+        installErrors: {
+          ...state.installErrors,
+          [id]: deletePartial
+            ? t("models.local.cancelDownloadFailed", { reason: String(reason) })
+            : t("models.local.pauseDownloadFailed", { reason: String(reason) }),
+        },
+      }));
     } finally {
       set((state) => ({ cancellingIds: without(state.cancellingIds, id) }));
     }
@@ -259,7 +267,7 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
     try {
       await installLocalPack(id, update);
     } catch (reason) {
-      set((state) => ({ installErrors: { ...state.installErrors, [id]: `下载失败：${String(reason)}` } }));
+      set((state) => ({ installErrors: { ...state.installErrors, [id]: t("models.local.downloadFailed", { reason: String(reason) }) } }));
     }
     await refresh().catch(() => undefined);
     finish(id);
@@ -294,7 +302,7 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
       try {
         set({ packs: await cmd<OfficialModelPack[]>(CMD.listOfficialModelPacks), packsFresh: true, packsError: "" });
       } catch (reason) {
-        set({ packsError: `读取官方模型列表失败：${String(reason)}` });
+        set({ packsError: t("models.local.loadOfficialPacksFailed", { reason: String(reason) }) });
       }
     },
     loadOfficialPlugins: async () => {
@@ -308,7 +316,7 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
           officialPluginsError: "",
         });
       } catch (reason) {
-        set({ officialPluginsError: `读取官方插件列表失败：${String(reason)}` });
+        set({ officialPluginsError: t("models.local.loadOfficialPluginsFailed", { reason: String(reason) }) });
       }
     },
     reloadOfficialPlugins: async () => {
@@ -337,7 +345,7 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
         return true;
       } catch (reason) {
         set((state) => ({
-          pluginInstallErrors: { ...state.pluginInstallErrors, [id]: `安装失败：${String(reason)}` },
+          pluginInstallErrors: { ...state.pluginInstallErrors, [id]: t("models.local.installFailed", { reason: String(reason) }) },
         }));
         return false;
       } finally {

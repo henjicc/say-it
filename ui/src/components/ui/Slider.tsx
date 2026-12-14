@@ -1,4 +1,5 @@
 import { cn } from "@/lib/cn";
+import { useT } from "@/i18n";
 import { RangeInput } from "@/components/ui/RangeInput";
 
 /** 参数滑块：标签 + range + 数值。 */
@@ -23,11 +24,12 @@ export function Slider({
   className?: string;
   disabled?: boolean;
 }) {
+  const t = useT();
   return (
     <div className={cn("grid grid-cols-[7rem_1fr_3.5rem] items-center gap-3", disabled && "opacity-50", className)}>
       <span className="text-xs text-[var(--color-fg-muted)]">{label}</span>
       <RangeInput
-        ariaLabel={typeof label === "string" ? label : "调整参数"}
+        ariaLabel={typeof label === "string" ? label : t("common.slider.adjustParamAria")}
         min={min}
         max={max}
         step={step}

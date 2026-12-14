@@ -7,6 +7,8 @@ import { ProviderIcon } from "@/components/ui/ProviderIcon";
 import { useSearchHitHighlight } from "@/features/settings/SettingsSearch";
 import { isManagedProvider, providerReady } from "@/features/models/providerModels";
 import { LOCAL_SOURCE_KEY, orderModelSources, useProviderOrderStore } from "@/features/models/providerOrder";
+import { useT } from "@/i18n";
+import { localizeProviderName } from "@/i18n/catalog";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useUiStore, type ModelsSectionKey } from "@/store/useUiStore";
 import { LocalModelsPanel, PluginsPanel } from "@/views/PluginManagerPanel";
@@ -19,6 +21,7 @@ const iconProps = { strokeWidth: 1.6, "aria-hidden": true } as const;
 const PANEL_ID = "models-section-panel";
 
 export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
+  const t = useT();
   const section = useUiStore((s) => s.modelsSection);
   const setSection = useUiStore((s) => s.setModelsSection);
   const profiles = useProviderStore((s) => s.profiles);
@@ -38,7 +41,7 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
       sourceKey: LOCAL_SOURCE_KEY,
       item: {
         key: "local",
-        label: "本地模型",
+        label: t("models.source.localModels"),
         icon: <ProviderIcon provider="local" className="h-full w-full" />,
         draggableGroup: "sources",
       },
@@ -47,11 +50,11 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
       sourceKey: profile.id,
       item: {
         key: `provider:${profile.id}` as ModelsSectionKey,
-        label: profile.displayName,
+        label: localizeProviderName(profile.id, profile.displayName),
         icon: <ProviderIcon provider={profile} className="h-full w-full" />,
         status: providerReady(profile)
-          ? { tone: "ok" as const, label: "已配置" }
-          : { tone: "unset" as const, label: "未配置" },
+          ? { tone: "ok" as const, label: t("models.page.configured") }
+          : { tone: "unset" as const, label: t("models.page.notConfigured") },
         draggableGroup: "sources",
       },
     })),
@@ -67,9 +70,9 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
       ? {
           ...entry.item,
           headingBefore: {
-            label: "模型来源",
+            label: t("models.page.sources"),
             action: (
-              <IconButton size="sm" label="添加大模型服务" onClick={() => setAdding(true)}>
+              <IconButton size="sm" label={t("models.page.addProvider")} onClick={() => setAdding(true)}>
                 <Plus className="h-3.5 w-3.5" aria-hidden />
               </IconButton>
             ),
@@ -90,11 +93,11 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
   };
 
   const items: NodeItem<ModelsSectionKey>[] = [
-    { key: "usage", label: "用途", icon: <SlidersHorizontal {...iconProps} /> },
+    { key: "usage", label: t("models.page.usage"), icon: <SlidersHorizontal {...iconProps} /> },
     ...orderedSourceItems,
-    { key: "plugins" as const, label: "插件", icon: <PluginIcon {...iconProps} />, dividerBefore: true },
+    { key: "plugins" as const, label: t("models.page.plugins"), icon: <PluginIcon {...iconProps} />, dividerBefore: true },
     ...(!simple
-      ? [{ key: "compare" as const, label: "模型对比", icon: <GitCompareArrows {...iconProps} /> }]
+      ? [{ key: "compare" as const, label: t("models.page.compare"), icon: <GitCompareArrows {...iconProps} /> }]
       : []),
   ];
   const provider = section.startsWith("provider:")
@@ -106,14 +109,14 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
 
   return (
     <MasterDetail
-      title="模型与服务"
+      title={t("models.page.title")}
       embedded={simple}
       activeKey={active}
       keyOrder={items.map((item) => item.key)}
-      list={<NodeList ariaLabel="模型分类" items={items} active={active} onSelect={setSection} onReorder={handleReorder} />}
+      list={<NodeList ariaLabel={t("models.page.sectionsAria")} items={items} active={active} onSelect={setSection} onReorder={handleReorder} />}
     >
       <div id={PANEL_ID}>
-        {active === "usage" && <><InspectorHeader title="用途" /><UsagePanel simple={simple} /></>}
+        {active === "usage" && <><InspectorHeader title={t("models.page.usage")} /><UsagePanel simple={simple} /></>}
         {provider && <ProviderPanel key={provider.id} profile={provider} />}
         {active === "local" && <LocalModelsPanel simple={simple} />}
         {active === "plugins" && (
@@ -122,7 +125,7 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
             onConfigureProvider={(id) => setSection(`provider:${id}`)}
           />
         )}
-        {!simple && active === "compare" && <><InspectorHeader title="模型对比" /><SettingsComparePanel /></>}
+        {!simple && active === "compare" && <><InspectorHeader title={t("models.page.compare")} /><SettingsComparePanel /></>}
       </div>
       <AddProviderModal
         open={adding}

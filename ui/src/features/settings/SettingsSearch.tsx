@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import { Input } from "@/components/ui/Input";
 import { cn } from "@/lib/cn";
+import { t as defaultT, useT } from "@/i18n";
 import { isMacOS } from "@/lib/platform";
 import { useUiStore, type DictationNodeKey, type ModelsSectionKey, type SettingsSectionKey } from "@/store/useUiStore";
 
@@ -21,48 +22,295 @@ export interface SettingsSearchItem {
   keywords: string;
 }
 
-export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
-  { id: "model-usage", label: "用途", target: { view: "models", section: "usage" }, tabLabel: "模型与密钥", section: "各功能使用的模型", targetText: "通用大模型", keywords: "识别模型 智能模型 大模型 llm 翻译模型 ocr 读屏 字幕 转写 助手 语音输入 默认模型" },
-  { id: "bailian-provider", label: "阿里云百炼", target: { view: "models", section: "provider:bailian" }, tabLabel: "模型与密钥", section: "供应商", targetText: "API Key", keywords: "百炼 dashscope qwen api key 密钥 供应商 识别 翻译 大模型" },
-  { id: "local-models", label: "本地模型", target: { view: "models", section: "local" }, tabLabel: "模型与密钥", section: "下载、启用与卸载", targetText: "本地模型", keywords: "离线 模型包 下载 常驻内存 启用 卸载" },
-  { id: "plugins", label: "插件", target: { view: "models", section: "plugins" }, tabLabel: "模型与密钥", section: "安装、启用与卸载", targetText: "插件", keywords: "sayit 安装 扫描 启用 卸载 连接器" },
-  { id: "input-device", label: "麦克风", target: { view: "dictation", section: "basics" }, tabLabel: "语音输入", section: "基础", targetText: "麦克风", keywords: "输入设备 录音设备 音频输入" },
-  { id: "local-itn", label: "数字规范化（ITN）", target: { view: "dictation", section: "basics" }, tabLabel: "语音输入", section: "基础", targetText: "数字规范化（ITN）", keywords: "itn 中文数字 阿拉伯数字 小数 百分比 sensevoice 本地模型" },
-  { id: "quick-snippets", label: "快捷短语", target: { view: "dictation", section: "snippets" }, tabLabel: "语音输入", section: "快捷短语", targetText: "快捷短语", keywords: "定型文 常用语 短语 模板 缩写 邮箱 地址 变量 剪贴板 整句触发 同音 短码 输入法" },
-  { id: "dictation-profiles", label: "听写方案", target: { view: "dictation", section: "profiles" }, tabLabel: "语音输入", section: "听写方案", targetText: "听写方案", keywords: "按软件区分 按快捷键区分 方案 预设 私密聊天 原文直出 场景 覆写" },
-  ...(!isMacOS
-    ? [{ id: "sayit-ime", label: "说吧输入法（Beta）", target: { view: "dictation" as const, section: "ime" as const }, tabLabel: "语音输入", section: "输入法 · Beta", targetText: "启用说吧输入法", keywords: "输入法 beta 测试版 拼音 全拼 双拼 小鹤 自然码 微软 模糊音 候选重排 语法模型 万象 错拼纠错 屏幕热词 流式上屏" }]
-    : []),
-  { id: "microphone-keepalive", label: "麦克风保活", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "麦克风", targetText: "麦克风保活", keywords: "麦克风 设备 关闭 延迟 秒 常开 一直保持 预录" },
-  { id: "audio-cues", label: "提示音", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "开始与结束提示", targetText: "提示音", keywords: "声音 开始提示音 结束提示音 自定义音效" },
-  { id: "autostart", label: "开机自启", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "启动设置", targetText: "开机自启", keywords: "登录系统 自动启动 开机启动" },
-  { id: "silent-start", label: "静默启动", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "启动设置", targetText: "静默启动", keywords: "托盘 不弹窗口 后台启动" },
-  { id: "data-root", label: "数据目录", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "存储位置", targetText: "数据目录", keywords: "存储位置 迁移 恢复默认 模型目录 插件目录" },
-  { id: "app-update", label: "软件更新", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "软件更新", targetText: "软件更新", keywords: "检查更新 自动更新 更新通道 测试版 beta 正式版 下载安装包 版本" },
-  { id: "setup", label: "使用引导与环境状态", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "使用引导", targetText: "使用引导", keywords: "首次使用 环境检查 权限 引导" },
-  { id: "tone", label: "整体色调", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "整体色调", keywords: "跟随系统 自动 深色 浅色 暗色 亮色 主题 明暗 外观色调" },
-  { id: "accent", label: "强调色", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "强调色", keywords: "主题色 按钮 选中项 焦点 滑块 颜色" },
-  { id: "background", label: "背景基色", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "背景色", keywords: "背景 柔和背景 自定义 主题 颜色" },
-  { id: "glass", label: "全局系统毛玻璃", target: { view: "settings", section: "general" }, tabLabel: "通用", section: "外观", targetText: "全局系统毛玻璃", keywords: "透明 模糊 材质 底色强度 边框强度" },
-  { id: "history", label: "本地历史", target: { view: "settings", section: "history" }, tabLabel: "历史与学习", section: "本地历史", targetText: "本地历史", keywords: "保存历史 保留天数 排除应用 个性化纠错 学习记忆 清理数据" },
-  { id: "key-bindings", label: "全部快捷键", target: { view: "settings", section: "keys" }, tabLabel: "快捷键", section: "总览", targetText: "主快捷键", keywords: "按键 热键 绑定 单击 长按 冲突" },
-  { id: "model-compare", label: "模型对比", target: { view: "models", section: "compare" }, tabLabel: "模型对比", section: "录音或音频文件", targetText: "开始对比", keywords: "识别效果 多模型 并排比较 上传音频 录音" },
-  { id: "diagnostics", label: "诊断日志", target: { view: "settings", section: "diagnostics" }, tabLabel: "诊断与数据", section: "日志与诊断包", targetText: "诊断日志", keywords: "详细元数据 正文日志 日志目录 清空 导出诊断包" },
-  { id: "silence-disconnect", label: "静音断流", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "连接与阈值", targetText: "静音断流", keywords: "静音 阈值 断开 api 实时字幕 语音输入" },
-  { id: "loudness-denoise", label: "响度归一化", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "音频调校", targetText: "响度归一化", keywords: "lufs 峰值 目标响度 最大提升 均衡 音量" },
-  { id: "equalizer", label: "均衡器（高低频）", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "音频调校", targetText: "均衡器（高低频）", keywords: "eq 低频 高频 增益 厚度 亮度" },
-  { id: "audio-lab", label: "录音试听与波形", target: { view: "settings", section: "audio" }, tabLabel: "音频", section: "音频调校", targetText: "录音试听与波形", keywords: "ab 试听 原始 处理后 波形 音频" },
-];
+export function getSettingsSearchItems(translate: typeof defaultT = defaultT): SettingsSearchItem[] {
+  const modelsTab = translate("settings.search.tab.models");
+  const dictationTab = translate("settings.search.tab.dictation");
+  const generalTab = translate("settings.page.section.general");
+  const audioTab = translate("settings.page.section.audio");
+  const historyTab = translate("settings.page.section.history");
+  const keysTab = translate("settings.page.section.keys");
+  const diagnosticsTab = translate("settings.page.section.diagnostics");
+  const compareTab = translate("settings.search.tab.compare");
+  const appearanceSection = translate("settings.appearance.groupTitle");
+  const startupSection = translate("settings.startup.groupTitle");
+  const audioTuneSection = translate("settings.search.item.audioTune.section");
+
+  return [
+    {
+      id: "model-usage",
+      label: translate("settings.search.item.modelUsage.label"),
+      target: { view: "models", section: "usage" },
+      tabLabel: modelsTab,
+      section: translate("settings.search.item.modelUsage.section"),
+      targetText: translate("settings.search.item.modelUsage.target"),
+      keywords: "用途 识别模型 智能模型 大模型 llm 翻译模型 ocr 读屏 字幕 转写 助手 语音输入 默认模型 usage model asr translation transcription assistant dictation default",
+    },
+    {
+      id: "bailian-provider",
+      label: translate("settings.search.item.bailian.label"),
+      target: { view: "models", section: "provider:bailian" },
+      tabLabel: modelsTab,
+      section: translate("settings.search.item.bailian.section"),
+      targetText: translate("settings.search.item.bailian.target"),
+      keywords: "阿里云百炼 百炼 dashscope qwen api key 密钥 供应商 识别 翻译 大模型 alibaba cloud bailian provider",
+    },
+    {
+      id: "local-models",
+      label: translate("settings.search.item.localModels.label"),
+      target: { view: "models", section: "local" },
+      tabLabel: modelsTab,
+      section: translate("settings.search.item.localModels.section"),
+      targetText: translate("settings.search.item.localModels.target"),
+      keywords: "本地模型 离线 模型包 下载 常驻内存 启用 卸载 local models offline pack download preload",
+    },
+    {
+      id: "plugins",
+      label: translate("settings.search.item.plugins.label"),
+      target: { view: "models", section: "plugins" },
+      tabLabel: modelsTab,
+      section: translate("settings.search.item.plugins.section"),
+      targetText: translate("settings.search.item.plugins.target"),
+      keywords: "插件 sayit 安装 扫描 启用 卸载 连接器 plugins install scan connector",
+    },
+    {
+      id: "input-device",
+      label: translate("settings.search.item.inputDevice.label"),
+      target: { view: "dictation", section: "basics" },
+      tabLabel: dictationTab,
+      section: translate("settings.search.item.inputDevice.section"),
+      targetText: translate("settings.search.item.inputDevice.target"),
+      keywords: "麦克风 输入设备 录音设备 音频输入 microphone input device audio recording",
+    },
+    {
+      id: "local-itn",
+      label: translate("settings.search.item.localItn.label"),
+      target: { view: "dictation", section: "basics" },
+      tabLabel: dictationTab,
+      section: translate("settings.search.item.localItn.section"),
+      targetText: translate("settings.search.item.localItn.target"),
+      keywords: "数字规范化 itn 中文数字 阿拉伯数字 小数 百分比 sensevoice 本地模型 number formatting inverse text normalization",
+    },
+    {
+      id: "quick-snippets",
+      label: translate("settings.search.item.quickSnippets.label"),
+      target: { view: "dictation", section: "snippets" },
+      tabLabel: dictationTab,
+      section: translate("settings.search.item.quickSnippets.section"),
+      targetText: translate("settings.search.item.quickSnippets.target"),
+      keywords: "快捷短语 定型文 常用语 短语 模板 缩写 邮箱 地址 变量 剪贴板 整句触发 同音 短码 输入法 quick snippets phrase template macro clipboard",
+    },
+    {
+      id: "dictation-profiles",
+      label: translate("settings.search.item.dictationProfiles.label"),
+      target: { view: "dictation", section: "profiles" },
+      tabLabel: dictationTab,
+      section: translate("settings.search.item.dictationProfiles.section"),
+      targetText: translate("settings.search.item.dictationProfiles.target"),
+      keywords: "听写方案 按软件区分 按快捷键区分 方案 预设 私密聊天 原文直出 场景 覆写 dictation profiles presets per app shortcut override",
+    },
+    ...(!isMacOS
+      ? [{
+        id: "sayit-ime",
+        label: translate("settings.search.item.sayitIme.label"),
+        target: { view: "dictation" as const, section: "ime" as const },
+        tabLabel: dictationTab,
+        section: translate("settings.search.item.sayitIme.section"),
+        targetText: translate("settings.search.item.sayitIme.target"),
+        keywords: "说吧输入法 输入法 beta 测试版 拼音 全拼 双拼 小鹤 自然码 微软 模糊音 候选重排 语法模型 万象 错拼纠错 屏幕热词 流式上屏 sayit ime pinyin",
+      }]
+      : []),
+    {
+      id: "microphone-keepalive",
+      label: translate("settings.micCue.keepAlive"),
+      target: { view: "settings", section: "audio" },
+      tabLabel: audioTab,
+      section: translate("settings.micCue.micGroup"),
+      targetText: translate("settings.micCue.keepAlive"),
+      keywords: "麦克风保活 麦克风 设备 关闭 延迟 秒 常开 一直保持 预录 microphone keep alive warm pre-roll always on",
+    },
+    {
+      id: "audio-cues",
+      label: translate("settings.micCue.cuesGroup"),
+      target: { view: "settings", section: "audio" },
+      tabLabel: audioTab,
+      section: translate("settings.search.item.audioCues.section"),
+      targetText: translate("settings.micCue.cuesGroup"),
+      keywords: "提示音 声音 开始提示音 结束提示音 自定义音效 audio cues sound beep chime start stop",
+    },
+    {
+      id: "autostart",
+      label: translate("settings.startup.autostart"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: startupSection,
+      targetText: translate("settings.startup.autostart"),
+      keywords: "开机自启 登录系统 自动启动 开机启动 launch at startup autostart boot login",
+    },
+    {
+      id: "silent-start",
+      label: translate("settings.startup.silentStart"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: startupSection,
+      targetText: translate("settings.startup.silentStart"),
+      keywords: "静默启动 托盘 不弹窗口 后台启动 start silently tray minimized background",
+    },
+    {
+      id: "data-root",
+      label: translate("settings.dataRoot.title"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: translate("settings.search.item.dataRoot.section"),
+      targetText: translate("settings.dataRoot.title"),
+      keywords: "数据目录 存储位置 迁移 恢复默认 模型目录 插件目录 data folder storage location migrate directory",
+    },
+    {
+      id: "app-update",
+      label: translate("settings.update.title"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: translate("settings.update.title"),
+      targetText: translate("settings.update.title"),
+      keywords: "软件更新 检查更新 自动更新 更新通道 测试版 beta 正式版 下载安装包 版本 software updates check channel stable version",
+    },
+    {
+      id: "setup",
+      label: translate("settings.search.item.setup.label"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: translate("settings.setup.rowLabel"),
+      targetText: translate("settings.setup.rowLabel"),
+      keywords: "使用引导 首次使用 环境检查 权限 引导 setup guide onboarding environment check permissions",
+    },
+    {
+      id: "language",
+      label: translate("common.language"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: appearanceSection,
+      targetText: translate("common.language"),
+      keywords: "界面语言 语言 中文 英文 跟随系统 language locale chinese english i18n",
+    },
+    {
+      id: "tone",
+      label: translate("settings.appearance.tone"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: appearanceSection,
+      targetText: translate("settings.appearance.tone"),
+      keywords: "整体色调 跟随系统 自动 深色 浅色 暗色 亮色 主题 明暗 外观色调 theme tone light dark system appearance",
+    },
+    {
+      id: "accent",
+      label: translate("settings.appearance.accent"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: appearanceSection,
+      targetText: translate("settings.appearance.accent"),
+      keywords: "强调色 主题色 按钮 选中项 焦点 滑块 颜色 accent color primary highlight",
+    },
+    {
+      id: "background",
+      label: translate("settings.appearance.bgBase"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: appearanceSection,
+      targetText: translate("settings.appearance.background"),
+      keywords: "背景基色 背景色 背景 柔和背景 自定义 主题 颜色 background color subtle custom",
+    },
+    {
+      id: "glass",
+      label: translate("settings.appearance.globalGlass"),
+      target: { view: "settings", section: "general" },
+      tabLabel: generalTab,
+      section: appearanceSection,
+      targetText: translate("settings.appearance.globalGlass"),
+      keywords: "全局系统毛玻璃 透明 模糊 材质 底色强度 边框强度 glass vibrancy blur opacity tint border",
+    },
+    {
+      id: "history",
+      label: translate("settings.history.localGroup"),
+      target: { view: "settings", section: "history" },
+      tabLabel: historyTab,
+      section: translate("settings.history.localGroup"),
+      targetText: translate("settings.history.localGroup"),
+      keywords: "本地历史 保存历史 保留天数 排除应用 个性化纠错 学习记忆 清理数据 local history retention excluded apps learning memory",
+    },
+    {
+      id: "key-bindings",
+      label: translate("settings.search.item.keyBindings.label"),
+      target: { view: "settings", section: "keys" },
+      tabLabel: keysTab,
+      section: translate("settings.search.item.keyBindings.section"),
+      targetText: translate("settings.search.item.keyBindings.target"),
+      keywords: "全部快捷键 按键 热键 绑定 单击 长按 冲突 shortcuts hotkeys key bindings tap hold conflict",
+    },
+    {
+      id: "model-compare",
+      label: translate("settings.search.item.modelCompare.label"),
+      target: { view: "models", section: "compare" },
+      tabLabel: compareTab,
+      section: translate("settings.search.item.modelCompare.section"),
+      targetText: translate("settings.compare.main.idle"),
+      keywords: "模型对比 识别效果 多模型 并排比较 上传音频 录音 model compare side by side benchmark audio",
+    },
+    {
+      id: "diagnostics",
+      label: translate("settings.diag.title"),
+      target: { view: "settings", section: "diagnostics" },
+      tabLabel: diagnosticsTab,
+      section: translate("settings.search.item.diagnostics.section"),
+      targetText: translate("settings.diag.title"),
+      keywords: "诊断日志 详细元数据 正文日志 日志目录 清空 导出诊断包 diagnostic logs verbose content export bundle",
+    },
+    {
+      id: "silence-disconnect",
+      label: translate("settings.audio.silenceTitle"),
+      target: { view: "settings", section: "audio" },
+      tabLabel: audioTab,
+      section: translate("settings.search.item.silenceDisconnect.section"),
+      targetText: translate("settings.audio.silenceTitle"),
+      keywords: "静音断流 静音 阈值 断开 api 实时字幕 语音输入 silence disconnect threshold timeout",
+    },
+    {
+      id: "loudness-denoise",
+      label: translate("settings.audio.loudnessTitle"),
+      target: { view: "settings", section: "audio" },
+      tabLabel: audioTab,
+      section: audioTuneSection,
+      targetText: translate("settings.audio.loudnessTitle"),
+      keywords: "响度归一化 lufs 峰值 目标响度 最大提升 均衡 音量 loudness normalization peak gain volume",
+    },
+    {
+      id: "equalizer",
+      label: translate("settings.audio.eqTitle"),
+      target: { view: "settings", section: "audio" },
+      tabLabel: audioTab,
+      section: audioTuneSection,
+      targetText: translate("settings.audio.eqTitle"),
+      keywords: "均衡器 eq 低频 高频 增益 厚度 亮度 equalizer bass treble gain",
+    },
+    {
+      id: "audio-lab",
+      label: translate("settings.audio.labTitle"),
+      target: { view: "settings", section: "audio" },
+      tabLabel: audioTab,
+      section: audioTuneSection,
+      targetText: translate("settings.audio.labTitle"),
+      keywords: "录音试听与波形 ab 试听 原始 处理后 波形 音频 recording preview waveform lab test",
+    },
+  ];
+}
 
 function normalize(value: string) {
   return value.trim().toLocaleLowerCase().replace(/\s+/g, " ");
 }
 
-export function filterSettings(query: string) {
+export function filterSettings(query: string, translate: typeof defaultT = defaultT) {
   const terms = normalize(query).split(" ").filter(Boolean);
   if (terms.length === 0) return [];
 
-  return SETTINGS_SEARCH_ITEMS
+  return getSettingsSearchItems(translate)
     .filter((item) => {
       const haystack = normalize(`${item.label} ${item.tabLabel} ${item.section} ${item.keywords}`);
       return terms.every((term) => haystack.includes(term));
@@ -80,13 +328,14 @@ export function filterSettings(query: string) {
 const MENU_CLOSE_MS = 125;
 
 export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchItem) => void }) {
+  const t = useT();
   const listboxId = useId().replace(/:/g, "");
   const rootRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [rendered, setRendered] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
-  const results = useMemo(() => filterSettings(query), [query]);
+  const results = useMemo(() => filterSettings(query, t), [query, t]);
   const lastResultsRef = useRef<SettingsSearchItem[]>([]);
 
   useEffect(() => {
@@ -146,12 +395,12 @@ export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchIt
         type="search"
         value={query}
         role="combobox"
-        aria-label="搜索设置项"
+        aria-label={t("settings.search.ariaLabel")}
         aria-autocomplete="list"
         aria-controls={listboxId}
         aria-expanded={showResults}
         aria-activedescendant={showResults && results[activeIndex] ? `${listboxId}-${results[activeIndex].id}` : undefined}
-        placeholder="搜索设置项，例如“开机自启”“提示音”“强调色”"
+        placeholder={t("settings.search.placeholder")}
         className="settings-search-input pl-11 pr-11"
         autoComplete="off"
         spellCheck={false}
@@ -166,7 +415,7 @@ export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchIt
       {query.length > 0 && (
         <button
           type="button"
-          aria-label="清空设置搜索"
+          aria-label={t("settings.search.clearLabel")}
           className="absolute right-2 top-1/2 z-10 grid h-8 w-8 -translate-y-1/2 place-items-center rounded-[var(--radius-sm)] text-[var(--color-fg-faint)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg-muted)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => {
@@ -182,7 +431,7 @@ export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchIt
         <div
           id={listboxId}
           role="listbox"
-          aria-label="设置搜索结果"
+          aria-label={t("settings.search.resultsLabel")}
           data-state={showResults ? "open" : "closed"}
           onAnimationEnd={() => {
             if (!showResults) setRendered(false);
@@ -190,7 +439,7 @@ export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchIt
           className="dropdown-menu-panel [--dropdown-origin:top] absolute left-0 right-0 top-[calc(100%+0.5rem)] z-[var(--z-popover)] max-h-[min(420px,52vh)] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1.5 shadow-[var(--shadow-popover)]"
         >
           {displayResults.length === 0 ? (
-            <p className="px-3 py-3 text-sm text-[var(--color-fg-subtle)]">没有匹配的设置项</p>
+            <p className="px-3 py-3 text-sm text-[var(--color-fg-subtle)]">{t("settings.search.empty")}</p>
           ) : displayResults.map((item, index) => (
             <button
               key={item.id}

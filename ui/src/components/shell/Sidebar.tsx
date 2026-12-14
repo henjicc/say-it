@@ -1,5 +1,6 @@
 import { useUiStore } from "@/store/useUiStore";
 import { cn } from "@/lib/cn";
+import { useT } from "@/i18n";
 import { useDeveloperStore } from "@/store/useDeveloperStore";
 import { useAvailableUpdates } from "@/store/useUpdaterStore";
 import { WindowDragStrip } from "@/components/layout/WindowDragStrip";
@@ -16,11 +17,13 @@ function RailButton({
   hasDot?: boolean;
   onClick: () => void;
 }) {
+  const t = useT();
+  const label = item.label;
   return (
     <button
       type="button"
       aria-current={active ? "page" : undefined}
-      title={hasDot ? `${item.label}（有可用更新）` : undefined}
+      title={hasDot ? t("common.nav.hasUpdateTitle", { label }) : undefined}
       onClick={onClick}
       className={cn(
         "relative flex h-[46px] w-[48px] cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[var(--radius-sm)] border text-[11px] transition-colors duration-[var(--dur-fast)]",
@@ -31,7 +34,7 @@ function RailButton({
       )}
     >
       <span className="h-[17px] w-[17px]">{item.icon}</span>
-      {item.label}
+      {label}
       {hasDot && (
         <span
           aria-hidden
@@ -44,6 +47,7 @@ function RailButton({
 
 /** 专业模式左侧图标导航。 */
 export function Sidebar() {
+  const t = useT();
   const view = useUiStore((s) => s.view);
   const setView = useUiStore((s) => s.setView);
   const developer = useDeveloperStore((s) => s.enabled);
@@ -53,7 +57,7 @@ export function Sidebar() {
     || (itemView === "settings" && Boolean(appUpdate));
 
   return (
-    <nav aria-label="主导航" className="flex w-[var(--rail-w)] flex-none flex-col items-center gap-1 border-r border-[var(--color-line)] bg-[var(--color-bg-sidebar)] pt-2.5 pb-3">
+    <nav aria-label={t("common.nav.mainAria")} className="flex w-[var(--rail-w)] flex-none flex-col items-center gap-1 border-r border-[var(--color-line)] bg-[var(--color-bg-sidebar)] pt-2.5 pb-3">
       <WindowDragStrip />
       {proNavGroups(developer).map((group, index) => (
         <div key={index} className="flex flex-col items-center gap-1">

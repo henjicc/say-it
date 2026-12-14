@@ -1,3 +1,4 @@
+import { t } from "@/i18n";
 import { CMD, cmd, cmdSilent } from "@/lib/tauri";
 import { useDictationStore } from "@/store/useDictationStore";
 import { reportShortcutConflict } from "@/features/hotkeys/conflictFeedback";
@@ -98,13 +99,8 @@ export function configureHotkeys(next: HotkeyHooks) {
 }
 
 const KEY_DISPLAY_NAMES: Record<string, string> = {
-  MouseX1: "鼠标侧键 1 (X1)",
-  MouseX2: "鼠标侧键 2 (X2)",
   Fn: "Fn",
   CapsLock: "Caps Lock",
-  AltRight: isMacOS ? "右 Option" : "右 Alt",
-  ControlRight: "右 Ctrl",
-  ShiftRight: "右 Shift",
   Space: "Space",
   Enter: "Enter",
   Tab: "Tab",
@@ -138,6 +134,11 @@ const KEY_DISPLAY_NAMES: Record<string, string> = {
 
 export function prettyKeyName(code: string): string {
   if (!code) return "";
+  if (code === "MouseX1") return t("dictation.hotkeys.key.mouseX1");
+  if (code === "MouseX2") return t("dictation.hotkeys.key.mouseX2");
+  if (code === "AltRight") return isMacOS ? t("dictation.hotkeys.key.altRightMac") : t("dictation.hotkeys.key.altRightWin");
+  if (code === "ControlRight") return t("dictation.hotkeys.key.controlRight");
+  if (code === "ShiftRight") return t("dictation.hotkeys.key.shiftRight");
   if (KEY_DISPLAY_NAMES[code]) return KEY_DISPLAY_NAMES[code];
   if (code.startsWith("Key")) return code.slice(3);
   if (code.startsWith("Digit")) return code.slice(5);
@@ -504,7 +505,7 @@ export async function setMainShortcut(shortcut: ShortcutCombo) {
     await persistCurrentSettings();
     hooks.setStatus("");
   } catch (error) {
-    if (!reportShortcutConflict(error)) hooks.setStatus(`设置失败：${String(error)}`, "err");
+    if (!reportShortcutConflict(error)) hooks.setStatus(t("dictation.hotkeys.setFailed", { error: String(error) }), "err");
     throw error;
   }
 }
@@ -524,7 +525,7 @@ export async function setInjectMethod(method: "paste" | "type") {
     await persistCurrentSettings();
     hooks.setStatus("");
   } catch (error) {
-    hooks.setStatus(`保存失败：${String(error)}`, "err");
+    hooks.setStatus(t("dictation.common.saveFailed", { error: String(error) }), "err");
   }
 }
 
@@ -538,7 +539,7 @@ export async function setPressHoldMode(enabled: boolean) {
   } catch (error) {
     dictPressHoldMode = previous;
     publishSettingsState();
-    if (!reportShortcutConflict(error)) hooks.setStatus(`保存失败：${String(error)}`, "err");
+    if (!reportShortcutConflict(error)) hooks.setStatus(t("dictation.common.saveFailed", { error: String(error) }), "err");
     throw error;
   }
 }
@@ -550,7 +551,7 @@ export async function updateExtraShortcuts(next: ExtraDictationShortcut[]) {
     await persistCurrentSettings();
     hooks.setStatus("");
   } catch (error) {
-    if (!reportShortcutConflict(error)) hooks.setStatus(`备用快捷键保存失败：${String(error)}`, "err");
+    if (!reportShortcutConflict(error)) hooks.setStatus(t("dictation.hotkeys.extraSaveFailed", { error: String(error) }), "err");
     throw error;
   }
 }
@@ -562,7 +563,7 @@ export async function updateDictationProfiles(next: DictationProfile[]) {
     await persistCurrentSettings();
     hooks.setStatus("");
   } catch (error) {
-    if (!reportShortcutConflict(error)) hooks.setStatus(`听写方案保存失败：${String(error)}`, "err");
+    if (!reportShortcutConflict(error)) hooks.setStatus(t("dictation.hotkeys.profilesSaveFailed", { error: String(error) }), "err");
     throw error;
   }
 }
@@ -687,8 +688,12 @@ export async function loadDictationSettings() {
       .slice(0, MAX_DICTATION_PROFILES);
     persistedSettings = settingsSnapshot();
     publishSettingsState();
-    hooks.setStatus(mainShortcut.keyCode ? `速记就绪，主快捷键：${comboLabel()}` : "速记就绪，当前未设置主快捷键。");
+    hooks.setStatus(
+      mainShortcut.keyCode
+        ? t("dictation.hotkeys.readyWithShortcut", { shortcut: comboLabel() })
+        : t("dictation.hotkeys.readyNoShortcut"),
+    );
   } catch (error) {
-    hooks.setStatus(`读取速记设置失败：${String(error)}`, "err");
+    hooks.setStatus(t("dictation.hotkeys.loadFailed", { error: String(error) }), "err");
   }
 }

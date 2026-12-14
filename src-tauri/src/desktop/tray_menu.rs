@@ -26,7 +26,13 @@ const VIEW_PREFIX: &str = "view:";
 const QUIT: &str = "quit";
 
 /// 菜单里直达的页面：菜单 ID 后缀是前端的页面键。
-const VIEWS: [(&str, &str); 3] = [("transcription", "转写录音…"), ("history", "历史记录"), ("settings", "设置…")];
+fn tray_views() -> [(&'static str, &'static str); 3] {
+    [
+        ("transcription", crate::i18n::tr("转写录音…", "Transcribe Audio…")),
+        ("history", crate::i18n::tr("历史记录", "History")),
+        ("settings", crate::i18n::tr("设置…", "Settings…")),
+    ]
+}
 
 struct MenuState {
     update_label: Option<String>,
@@ -73,25 +79,26 @@ fn read_state(app: &AppHandle, list_microphones: bool) -> MenuState {
 }
 
 fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
-    let mode_menu = SubmenuBuilder::new(app, "运行模式")
+    use crate::i18n::tr;
+    let mode_menu = SubmenuBuilder::new(app, tr("运行模式", "Run Mode"))
         .item(
-            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}custom"), "自定义")
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}custom"), tr("自定义", "Custom"))
                 .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Custom)
                 .build(app)?,
         )
         .item(
-            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}local"), "纯本地")
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}local"), tr("纯本地", "Local Only"))
                 .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Local)
                 .build(app)?,
         )
         .item(
-            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}cloud"), "纯云端")
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}cloud"), tr("纯云端", "Cloud Only"))
                 .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Cloud)
                 .build(app)?,
         )
         .build()?;
-    let mut mic = SubmenuBuilder::new(app, "麦克风").item(
-        &CheckMenuItemBuilder::with_id(MIC_PREFIX, "系统默认").checked(state.mic.is_empty()).build(app)?,
+    let mut mic = SubmenuBuilder::new(app, tr("麦克风", "Microphone")).item(
+        &CheckMenuItemBuilder::with_id(MIC_PREFIX, tr("系统默认", "System Default")).checked(state.mic.is_empty()).build(app)?,
     );
     if !state.inputs.is_empty() {
         mic = mic.separator();
@@ -103,7 +110,7 @@ fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
                 .build(app)?,
         );
     }
-    let mut menu = MenuBuilder::new(app).text(SHOW, "打开说吧!");
+    let mut menu = MenuBuilder::new(app).text(SHOW, tr("打开说吧!", "Open SayIt"));
     if let Some(label) = &state.update_label {
         menu = menu.text(UPDATES, label);
     }
@@ -111,18 +118,22 @@ fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
         .separator()
         .item(&MenuItemBuilder::with_id(
             SUBTITLES,
-            if state.subtitles_running { "停止实时字幕" } else { "开始实时字幕" },
+            if state.subtitles_running {
+                tr("停止实时字幕", "Stop Live Subtitles")
+            } else {
+                tr("开始实时字幕", "Start Live Subtitles")
+            },
         )
         .build(app)?)
-        .item(&CheckMenuItemBuilder::with_id(ORB, "悬浮球").checked(state.orb_enabled).build(app)?)
-        .item(&CheckMenuItemBuilder::with_id(SMART, "智能处理").checked(state.smart_enabled).build(app)?)
+        .item(&CheckMenuItemBuilder::with_id(ORB, tr("悬浮球", "Floating Orb")).checked(state.orb_enabled).build(app)?)
+        .item(&CheckMenuItemBuilder::with_id(SMART, tr("智能处理", "Smart Polish")).checked(state.smart_enabled).build(app)?)
         .item(&mode_menu)
         .item(&mic.build()?)
         .separator();
-    for (view, label) in VIEWS {
+    for (view, label) in tray_views() {
         menu = menu.text(format!("{VIEW_PREFIX}{view}"), label);
     }
-    menu.separator().text(QUIT, "退出说吧!").build()
+    menu.separator().text(QUIT, tr("退出说吧!", "Quit SayIt")).build()
 }
 
 /// 启动时先不列麦克风（枚举设备较慢），托盘建好后由 `refresh` 在后台补上。
@@ -158,7 +169,10 @@ fn spawn_refresh(app: &AppHandle, respect_cooldown: bool) {
                 REFRESH_DIRTY.store(false, Ordering::Release);
                 let state = read_state(&app, true);
                 let result = build(&app, &state).and_then(|menu| match app.tray_by_id(TRAY_ID) {
-                    Some(tray) => tray.set_menu(Some(menu)),
+                    Some(tray) => {
+                        let _ = tray.set_tooltip(Some(crate::i18n::app_brand()));
+                        tray.set_menu(Some(menu))
+                    }
                     None => Ok(()),
                 });
                 if let Err(error) = result {

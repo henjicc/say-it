@@ -8,6 +8,8 @@ import { RangeInput } from "@/components/ui/RangeInput";
 import { Switch } from "@/components/ui/Switch";
 import { applySystemGlassToDocument } from "@/store/useThemeStore";
 import { useEntryTheme } from "@/hooks/useEntryTheme";
+import { useEntryLocale } from "@/hooks/useEntryLocale";
+import { tFor, useT, type Locale } from "@/i18n";
 import {
   DEFAULT_FLOATING_ORB_APPEARANCE,
   FLOATING_ORB_OPACITY_RANGE,
@@ -18,9 +20,12 @@ import "@/index.css";
 import "@/floating-orb-menu.css";
 
 type Appearance = ReturnType<typeof normalizeFloatingOrbAppearance>;
+const resolveOrbMenuWindowTitle = (locale: Locale) => tFor(locale, "assistant.orbMenuWindowTitle");
 
 function FloatingOrbMenuApp() {
   useEntryTheme();
+  useEntryLocale(resolveOrbMenuWindowTitle);
+  const t = useT();
   const [appearance, setAppearance] = useState<Appearance>(DEFAULT_FLOATING_ORB_APPEARANCE);
   const [autoEnter, setAutoEnter] = useState(false);
   const [error, setError] = useState("");
@@ -107,11 +112,11 @@ function FloatingOrbMenuApp() {
       } as CSSProperties}
     >
       <header className="orb-menu-header">
-        <strong>悬浮球设置</strong>
+        <strong>{t("assistant.orbMenuWindowTitle")}</strong>
         <button
           type="button"
           className="orb-menu-close"
-          aria-label="关闭设置面板"
+          aria-label={t("assistant.orbMenu.closeAria")}
           onClick={hideMenu}
         >
           ×
@@ -120,9 +125,9 @@ function FloatingOrbMenuApp() {
 
       <div className="orb-menu-content">
         <label className="orb-menu-field">
-          <span><span>大小</span><output>{(appearance.sizePercent / 10).toFixed(1)}%</output></span>
+          <span><span>{t("assistant.orbMenu.size")}</span><output>{(appearance.sizePercent / 10).toFixed(1)}%</output></span>
           <RangeInput
-            ariaLabel="悬浮球大小"
+            ariaLabel={t("assistant.orbMenu.sizeAria")}
             min={FLOATING_ORB_SIZE_PERCENT_RANGE.min}
             max={FLOATING_ORB_SIZE_PERCENT_RANGE.max}
             step={1}
@@ -132,9 +137,9 @@ function FloatingOrbMenuApp() {
         </label>
 
         <label className="orb-menu-field">
-          <span><span>不透明度</span><output>{appearance.opacity}%</output></span>
+          <span><span>{t("assistant.orbMenu.opacity")}</span><output>{appearance.opacity}%</output></span>
           <RangeInput
-            ariaLabel="悬浮球不透明度"
+            ariaLabel={t("assistant.orbMenu.opacityAria")}
             min={FLOATING_ORB_OPACITY_RANGE.min}
             max={FLOATING_ORB_OPACITY_RANGE.max}
             step={1}
@@ -144,14 +149,14 @@ function FloatingOrbMenuApp() {
         </label>
 
         <div className="orb-menu-toggle">
-          <span><strong>自动回车</strong><small>识别完成后自动发送，不再显示回车图标</small></span>
-          <Switch checked={autoEnter} onChange={toggleAutoEnter} label="自动回车" />
+          <span><strong>{t("assistant.orbMenu.autoEnter")}</strong><small>{t("assistant.orbMenu.autoEnterHint")}</small></span>
+          <Switch checked={autoEnter} onChange={toggleAutoEnter} label={t("assistant.orbMenu.autoEnter")} />
         </div>
 
         <div className="orb-menu-actions">
           <button type="button" className="orb-menu-action" onClick={openMainWindow}>
             <PanelTopOpen aria-hidden />
-            <span><strong>打开软件主界面</strong><small>查看完整设置与历史记录</small></span>
+            <span><strong>{t("assistant.orbMenu.openMain")}</strong><small>{t("assistant.orbMenu.openMainHint")}</small></span>
           </button>
           <button
             type="button"
@@ -162,11 +167,11 @@ function FloatingOrbMenuApp() {
             })}
           >
             <RotateCcw aria-hidden />
-            <span><strong>恢复显示默认值</strong><small>重置大小与不透明度</small></span>
+            <span><strong>{t("assistant.orbMenu.resetDisplay")}</strong><small>{t("assistant.orbMenu.resetDisplayHint")}</small></span>
           </button>
           <button type="button" className="orb-menu-action danger" onClick={disable}>
             <Power aria-hidden />
-            <span><strong>关闭悬浮球</strong><small>可在主界面中重新开启</small></span>
+            <span><strong>{t("assistant.orbMenu.disable")}</strong><small>{t("assistant.orbMenu.disableHint")}</small></span>
           </button>
         </div>
         {error && <p className="orb-menu-error" role="alert">{error}</p>}

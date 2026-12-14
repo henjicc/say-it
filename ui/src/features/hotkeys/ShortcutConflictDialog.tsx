@@ -1,9 +1,11 @@
 import { TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
+import { useT } from "@/i18n";
 import { useShortcutConflictStore } from "./conflictFeedback";
 
 export function ShortcutConflictDialog() {
+  const t = useT();
   const message = useShortcutConflictStore((state) => state.message);
   const close = useShortcutConflictStore((state) => state.close);
 
@@ -11,11 +13,11 @@ export function ShortcutConflictDialog() {
     <Modal
       open={Boolean(message)}
       onClose={close}
-      title="快捷键冲突"
+      title={t("common.shortcutConflict.title")}
       className="max-w-md"
       showCloseButton={false}
       footer={
-        <Button size="sm" variant="primary" autoFocus onClick={close}>知道了</Button>
+        <Button size="sm" variant="primary" autoFocus onClick={close}>{t("common.action.gotIt")}</Button>
       }
     >
       <div className="flex items-start gap-3">

@@ -8,6 +8,7 @@ import { RangeInput } from "@/components/ui/RangeInput";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
+import { useI18n, useT, type LocalePreference } from "@/i18n";
 import {
   backgroundSupportsText,
   resolveThemeTone,
@@ -41,6 +42,7 @@ function ThemeColorRow({
   /** 颜色格式正确但不能用时返回原因，此时不保存。 */
   validate?: (value: string) => string | undefined;
 }) {
+  const t = useT();
   const [draft, setDraft] = useState(value);
   const invalid = draft.trim() !== "" && !isHexColor(draft);
   // 只校验新输入：已保存的值即使不满足也在生效，不在打开设置时就报错。
@@ -61,7 +63,7 @@ function ThemeColorRow({
       hint={description}
       message={(invalid || problem) && (
         <span role="alert" className="text-[var(--color-err)]">
-          {invalid ? "请输入 3 位或 6 位颜色代码，例如 #369 或 #336699。" : problem}
+          {invalid ? t("settings.appearance.hexInvalid") : problem}
         </span>
       )}
     >
@@ -73,7 +75,7 @@ function ThemeColorRow({
           if (event.key === "Enter") commit(draft);
         }}
         size="sm"
-        aria-label={`${label}代码`}
+        aria-label={t("settings.appearance.colorCodeAria", { label })}
         className={cn("w-32 font-mono", (invalid || problem) && "border-[var(--color-err)]")}
         spellCheck={false}
       />
@@ -91,6 +93,7 @@ function ThemeColorRow({
 }
 
 export function SettingsAppearancePanel() {
+  const { t, preference, setPreference } = useI18n();
   const layoutMode = useUiStore((s) => s.layoutMode);
   const switchLayoutMode = useUiStore((s) => s.switchLayoutMode);
   const theme = useThemeStore((s) => s.theme);
@@ -106,24 +109,40 @@ export function SettingsAppearancePanel() {
 
   return (
     <InspectorBody>
-      <Group title="外观" right={<Button size="sm" variant="text" onClick={reset}>恢复默认</Button>}>
-        <Row label="界面模式" hint="简易模式聚焦常用听写、字幕与转写，专业模式展示全部高级能力。">
+      <Group title={t("settings.appearance.groupTitle")} right={<Button size="sm" variant="text" onClick={reset}>{t("settings.appearance.restoreDefault")}</Button>}>
+        <Row label={t("settings.appearance.layoutMode")} hint={t("settings.appearance.layoutModeHint")}>
           <Tabs<"simple" | "pro">
             variant="view"
-            ariaLabel="界面模式"
-            tabs={[{ key: "simple", label: "简易模式" }, { key: "pro", label: "专业模式" }]}
+            ariaLabel={t("settings.appearance.layoutMode")}
+            tabs={[
+              { key: "simple", label: t("settings.appearance.layoutSimple") },
+              { key: "pro", label: t("settings.appearance.layoutPro") },
+            ]}
             active={layoutMode}
             onChange={(mode) => switchLayoutMode(mode)}
           />
         </Row>
-        <Row label="整体色调" hint="跟随系统自动切换，或固定使用浅色/深色界面。">
+        <Row label={t("common.language")} hint={t("common.language.hint")}>
+          <Tabs<LocalePreference>
+            variant="view"
+            ariaLabel={t("common.language")}
+            tabs={[
+              { key: "system", label: t("common.language.system") },
+              { key: "zh", label: t("common.language.zh") },
+              { key: "en", label: t("common.language.en") },
+            ]}
+            active={preference}
+            onChange={(next) => setPreference(next)}
+          />
+        </Row>
+        <Row label={t("settings.appearance.tone")} hint={t("settings.appearance.toneHint")}>
           <Tabs<TonePreference>
             variant="view"
-            ariaLabel="整体色调"
+            ariaLabel={t("settings.appearance.tone")}
             tabs={[
-              { key: "system", label: "跟随系统" },
-              { key: "light", label: "亮色调" },
-              { key: "dark", label: "暗色调" },
+              { key: "system", label: t("settings.appearance.toneSystem") },
+              { key: "light", label: t("settings.appearance.toneLight") },
+              { key: "dark", label: t("settings.appearance.toneDark") },
             ]}
             active={theme.tone}
             onChange={(tone) => patch({ tone })}
@@ -132,14 +151,17 @@ export function SettingsAppearancePanel() {
         <ThemeColorRow
           value={theme.accent}
           onChange={(value) => patch({ accent: value })}
-          label="强调色"
-          description="按钮、选中项、焦点与滑块颜色"
+          label={t("settings.appearance.accent")}
+          description={t("settings.appearance.accentDesc")}
         />
-        <Row label="背景色" hint="使用柔和背景，或自选背景颜色。">
+        <Row label={t("settings.appearance.background")} hint={t("settings.appearance.backgroundHint")}>
           <Tabs
             variant="view"
-            ariaLabel="背景色"
-            tabs={[{ key: "followAccent", label: "柔和背景" }, { key: "custom", label: "自定义" }]}
+            ariaLabel={t("settings.appearance.background")}
+            tabs={[
+              { key: "followAccent", label: t("settings.appearance.bgSoft") },
+              { key: "custom", label: t("settings.appearance.bgCustom") },
+            ]}
             active={theme.backgroundMode}
             onChange={(mode) => patch({ backgroundMode: mode as "followAccent" | "custom" })}
           />
@@ -148,45 +170,49 @@ export function SettingsAppearancePanel() {
           <ThemeColorRow
             value={effectiveBackground}
             onChange={(value) => patch({ background: value })}
-            label="背景基色"
-            description="用于主窗口、侧栏与悬浮窗口的基础背景"
+            label={t("settings.appearance.bgBase")}
+            description={t("settings.appearance.bgBaseDesc")}
             validate={(value) => backgroundSupportsText(value, resolvedTone)
               ? undefined
               : resolvedTone === "light"
-                ? "亮色调需要足够浅的背景，这个颜色下文字会看不清。"
-                : "暗色调需要足够深的背景，这个颜色下文字会看不清。"}
+                ? t("settings.appearance.bgTooDarkForLight")
+                : t("settings.appearance.bgTooLightForDark")}
           />
         )}
-        <div className="flex flex-wrap items-center gap-3 py-3" aria-label="外观预览">
-          <Button size="sm" variant="primary">主要操作</Button>
-          <Button size="sm">次要操作</Button>
+        <div className="flex flex-wrap items-center gap-3 py-3" aria-label={t("settings.appearance.previewAria")}>
+          <Button size="sm" variant="primary">{t("settings.appearance.previewPrimary")}</Button>
+          <Button size="sm">{t("settings.appearance.previewSecondary")}</Button>
           <div className="h-1.5 w-24 rounded-full bg-[var(--color-surface-strong)]">
             <div className="h-full w-2/3 rounded-full bg-[var(--color-accent)]" />
           </div>
           <div className="rounded-[var(--radius-sm)] bg-[var(--color-accent-control)] px-2.5 py-1 text-xs text-[var(--color-accent-control-contrast)]">
-            当前选中状态
+            {t("settings.appearance.previewSelected")}
           </div>
         </div>
       </Group>
 
-      <Group title="系统毛玻璃">
+      <Group title={t("settings.appearance.glassGroup")}>
         <Row
-          label="全局系统毛玻璃"
-          message={floatingOrbError && <span role="alert" className="text-[var(--color-err)]">保存悬浮球外观失败：{floatingOrbError}</span>}
+          label={t("settings.appearance.globalGlass")}
+          message={floatingOrbError && (
+            <span role="alert" className="text-[var(--color-err)]">
+              {t("settings.appearance.orbAppearanceError", { error: floatingOrbError })}
+            </span>
+          )}
         >
           <Switch
             checked={floatingOrb.glassEnabled}
             onChange={(glassEnabled) => void updateFloatingOrbAppearance({ glassEnabled }).catch(() => undefined)}
-            label="启用全局系统毛玻璃"
+            label={t("settings.appearance.globalGlassSwitch")}
           />
         </Row>
         {!glassOff && (
           <SubRows>
-            <Row label="材质">
-              <span className="text-[13px] text-[var(--color-fg-muted)]">简单材质系统</span>
+            <Row label={t("settings.appearance.glassMaterial")}>
+              <span className="text-[13px] text-[var(--color-fg-muted)]">{t("settings.appearance.glassMaterialValue")}</span>
             </Row>
             <SliderRow
-              label="底色强度"
+              label={t("settings.appearance.glassTint")}
               value={floatingOrb.glassTint}
               min={FLOATING_ORB_GLASS_TINT_RANGE.min}
               max={FLOATING_ORB_GLASS_TINT_RANGE.max}
@@ -196,7 +222,7 @@ export function SettingsAppearancePanel() {
               onChange={(glassTint) => void updateFloatingOrbAppearance({ glassTint }).catch(() => undefined)}
             />
             <SliderRow
-              label="边框强度"
+              label={t("settings.appearance.glassBorder")}
               value={floatingOrb.glassBorder}
               min={FLOATING_ORB_GLASS_BORDER_RANGE.min}
               max={FLOATING_ORB_GLASS_BORDER_RANGE.max}

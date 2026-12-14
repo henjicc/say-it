@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 
 function clamp(value: number, min: number, max: number) {
@@ -12,7 +13,7 @@ export function PlaybackScrubber({
   disabled = false,
   onSeek,
   className,
-  ariaLabel = "播放进度",
+  ariaLabel,
   ariaValueText,
 }: {
   value: number;
@@ -23,6 +24,7 @@ export function PlaybackScrubber({
   ariaLabel?: string;
   ariaValueText?: string;
 }) {
+  const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -80,7 +82,7 @@ export function PlaybackScrubber({
       ref={trackRef}
       role="slider"
       tabIndex={disabled ? -1 : 0}
-      aria-label={ariaLabel}
+      aria-label={ariaLabel ?? t("transcription.editor.playbackProgress")}
       aria-disabled={disabled || undefined}
       aria-valuemin={0}
       aria-valuemax={Math.round(max)}

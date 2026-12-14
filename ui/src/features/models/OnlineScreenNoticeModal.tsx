@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { CheckField } from "@/components/ui/Field";
 import { Modal } from "@/components/ui/Modal";
+import { useT } from "@/i18n";
+import { localizeProviderName } from "@/i18n/catalog";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
 import { adapterOf, llmModelLabel } from "./recommendedLlmModels";
@@ -31,7 +33,8 @@ export function resolveOnlineLlm(
   if (!profile.capabilities.includes("llm")) return null;
   const effectiveModel = model.trim() || String(profile.config?.model ?? "").trim();
   const modelDisplay = effectiveModel ? llmModelLabel(profile, effectiveModel) : "";
-  const label = modelDisplay ? `${profile.displayName} · ${modelDisplay}` : profile.displayName;
+  const providerDisplay = localizeProviderName(profile.id, profile.displayName);
+  const label = modelDisplay ? `${providerDisplay} · ${modelDisplay}` : providerDisplay;
   return {
     providerId: profile.id,
     model: effectiveModel,
@@ -82,97 +85,72 @@ export interface OnlineScreenNoticeRequest {
   contextLabel?: string;
 }
 
-function noticeCopy(request: OnlineScreenNoticeRequest) {
-  const ctxName = request.contextLabel || "看屏识词";
+function renderWithBoldModel(template: string, modelLabel: string) {
+  const [before, after = ""] = template.split("{model}");
+  return (
+    <>
+      {before}
+      <strong className="font-semibold text-[var(--color-fg)]">{modelLabel}</strong>
+      {after}
+    </>
+  );
+}
+
+function noticeCopy(request: OnlineScreenNoticeRequest, t: ReturnType<typeof useT>) {
+  const ctxName = request.contextLabel || t("models.screenNotice.defaultContextName");
   switch (request.kind) {
     case "polish-switch":
       return {
-        title: "使用在线模型时的屏幕文字说明",
-        main: (
-          <>
-            当前已开启「{ctxName}」。切换为{" "}
-            <strong className="font-semibold text-[var(--color-fg)]">{request.modelLabel}</strong>{" "}
-            后，听写时的窗口文字会随请求一并发送，以提升专有名词识别准确度。
-          </>
-        ),
-        sub: "本机已自动跳过密码框与黑名单软件，并默认对常见敏感信息脱敏。",
-        disableLabel: "切换并关闭看屏",
-        confirmLabel: "确认切换",
+        title: t("models.screenNotice.polishSwitchTitle"),
+        main: renderWithBoldModel(t("models.screenNotice.polishSwitchMain", { ctxName }), request.modelLabel),
+        sub: t("models.screenNotice.polishSwitchSub"),
+        disableLabel: t("models.screenNotice.disableScreen"),
+        confirmLabel: t("models.screenNotice.confirmSwitch"),
         hasDisableAction: true,
       };
     case "polish-toggle":
       return {
-        title: `开启${ctxName}`,
-        main: (
-          <>
-            当前使用的是在线模型{" "}
-            <strong className="font-semibold text-[var(--color-fg)]">{request.modelLabel}</strong>
-            。开启后，听写时的窗口文字会随请求发送，让专有名词和指代更准确。
-          </>
-        ),
-        sub: "本机已自动跳过密码框与黑名单软件，并默认对常见敏感信息脱敏，可随时关闭。",
+        title: t("models.screenNotice.polishToggleTitle", { ctxName }),
+        main: renderWithBoldModel(t("models.screenNotice.polishToggleMain"), request.modelLabel),
+        sub: t("models.screenNotice.polishToggleSub"),
         disableLabel: "",
-        confirmLabel: "确认开启",
+        confirmLabel: t("models.screenNotice.confirmEnable"),
         hasDisableAction: false,
       };
     case "assistant-vision-switch":
       return {
-        title: "提问时将附带窗口截图",
-        main: (
-          <>
-            当前已开启「提问时允许看屏截图」。切换为支持视觉的{" "}
-            <strong className="font-semibold text-[var(--color-fg)]">{request.modelLabel}</strong>{" "}
-            后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。
-          </>
-        ),
-        sub: "本机已自动跳过密码框与黑名单软件；如不希望发送截图，可选择下方「切换并关闭」。",
-        disableLabel: "切换并关闭截图",
-        confirmLabel: "确认切换",
+        title: t("models.screenNotice.assistantVisionSwitchTitle"),
+        main: renderWithBoldModel(t("models.screenNotice.assistantVisionSwitchMain"), request.modelLabel),
+        sub: t("models.screenNotice.assistantVisionSwitchSub"),
+        disableLabel: t("models.screenNotice.disableScreenshot"),
+        confirmLabel: t("models.screenNotice.confirmSwitch"),
         hasDisableAction: true,
       };
     case "assistant-vision-toggle":
       return {
-        title: "开启提问时看屏截图",
-        main: (
-          <>
-            当前智能助手使用的是支持视觉的在线模型{" "}
-            <strong className="font-semibold text-[var(--color-fg)]">{request.modelLabel}</strong>
-            。开启后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。
-          </>
-        ),
-        sub: "本机已自动跳过密码框与黑名单软件，可随时关闭。",
+        title: t("models.screenNotice.assistantVisionToggleTitle"),
+        main: renderWithBoldModel(t("models.screenNotice.assistantVisionToggleMain"), request.modelLabel),
+        sub: t("models.screenNotice.assistantVisionToggleSub"),
         disableLabel: "",
-        confirmLabel: "确认开启",
+        confirmLabel: t("models.screenNotice.confirmEnable"),
         hasDisableAction: false,
       };
     case "assistant-text-switch":
       return {
-        title: "提问时将附带窗口文字",
-        main: (
-          <>
-            当前已开启「{ctxName}」。切换为{" "}
-            <strong className="font-semibold text-[var(--color-fg)]">{request.modelLabel}</strong>{" "}
-            后，智能助手提问时会发送当前窗口文字帮助理解上下文。
-          </>
-        ),
-        sub: "本机已自动跳过密码框与黑名单软件，并默认脱敏；选择「切换并关闭看屏」将同时关闭全局看屏识词。",
-        disableLabel: "切换并关闭看屏",
-        confirmLabel: "确认切换",
+        title: t("models.screenNotice.assistantTextSwitchTitle"),
+        main: renderWithBoldModel(t("models.screenNotice.assistantTextSwitchMain", { ctxName }), request.modelLabel),
+        sub: t("models.screenNotice.assistantTextSwitchSub"),
+        disableLabel: t("models.screenNotice.disableScreen"),
+        confirmLabel: t("models.screenNotice.confirmSwitch"),
         hasDisableAction: true,
       };
     case "default-both-switch":
       return {
-        title: "默认大模型将使用屏幕内容",
-        main: (
-          <>
-            当前听写「看屏识词」与智能助手「看屏截图」均跟随默认大模型。切换为{" "}
-            <strong className="font-semibold text-[var(--color-fg)]">{request.modelLabel}</strong>{" "}
-            后，听写时的窗口文字与提问时的窗口截图会随请求发送。
-          </>
-        ),
-        sub: "本机已自动跳过密码框与黑名单软件，并默认对文字脱敏；也可直接切换并关闭两项看屏开关。",
-        disableLabel: "切换并关闭看屏",
-        confirmLabel: "确认切换",
+        title: t("models.screenNotice.defaultBothSwitchTitle"),
+        main: renderWithBoldModel(t("models.screenNotice.defaultBothSwitchMain"), request.modelLabel),
+        sub: t("models.screenNotice.defaultBothSwitchSub"),
+        disableLabel: t("models.screenNotice.disableScreen"),
+        confirmLabel: t("models.screenNotice.confirmSwitch"),
         hasDisableAction: true,
       };
   }
@@ -189,13 +167,14 @@ export function OnlineScreenNoticeModal({
   onConfirm: (dontRemind: boolean) => void;
   onDisableAndSwitch?: (dontRemind: boolean) => void;
 }) {
+  const t = useT();
   const [dontRemind, setDontRemind] = useState(false);
 
   useEffect(() => {
     if (request) setDontRemind(false);
   }, [request]);
 
-  const copy = request ? noticeCopy(request) : null;
+  const copy = request ? noticeCopy(request, t) : null;
 
   return (
     <Modal
@@ -210,7 +189,7 @@ export function OnlineScreenNoticeModal({
             onChange={setDontRemind}
             className="gap-2 text-xs text-[var(--color-fg-subtle)]"
           >
-            不再提醒
+            {t("models.screenNotice.dontRemind")}
           </CheckField>
           <div className="flex items-center justify-end gap-2">
             <Button
@@ -218,7 +197,7 @@ export function OnlineScreenNoticeModal({
               variant={copy.hasDisableAction ? "text" : "ghost"}
               onClick={onClose}
             >
-              取消
+              {t("models.common.cancel")}
             </Button>
             {copy.hasDisableAction && onDisableAndSwitch && (
               <Button

@@ -562,15 +562,17 @@ pub(crate) fn hotkey_label(
         }
     }
     let side = |code: &str| {
+        let left = crate::i18n::tr("左", "Left");
+        let right = crate::i18n::tr("右", "Right");
         let (name, side) = match code {
-            "ControlLeft" => ("Ctrl", "左"),
-            "ControlRight" => ("Ctrl", "右"),
-            "AltLeft" => (if mac { "Option" } else { "Alt" }, "左"),
-            "AltRight" => (if mac { "Option" } else { "Alt" }, "右"),
-            "ShiftLeft" => ("Shift", "左"),
-            "ShiftRight" => ("Shift", "右"),
-            "MetaLeft" => (if mac { "Command" } else { "Win" }, "左"),
-            "MetaRight" => (if mac { "Command" } else { "Win" }, "右"),
+            "ControlLeft" => ("Ctrl", left),
+            "ControlRight" => ("Ctrl", right),
+            "AltLeft" => (if mac { "Option" } else { "Alt" }, left),
+            "AltRight" => (if mac { "Option" } else { "Alt" }, right),
+            "ShiftLeft" => ("Shift", left),
+            "ShiftRight" => ("Shift", right),
+            "MetaLeft" => (if mac { "Command" } else { "Win" }, left),
+            "MetaRight" => (if mac { "Command" } else { "Win" }, right),
             _ => return None,
         };
         Some(format!("{side} {name}"))
@@ -684,7 +686,8 @@ fn run(action: AnswerAction) {
                     assistant::continue_assistant_answer(app, prompt.clone()).await
                 {
                     // 已取消（关窗、重新提问）时草稿不再需要；其余失败把草稿还给用户。
-                    if !error.contains("已取消") {
+                    let lower = error.to_ascii_lowercase();
+                    if !error.contains("已取消") && !lower.contains("cancel") {
                         post_if_started::<AnswerWindow>(Command::RestoreDraft(prompt));
                     }
                 }

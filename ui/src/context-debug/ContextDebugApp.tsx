@@ -12,12 +12,16 @@ import {
   type OcrModelOption,
 } from "@/features/asr/modelRegistry";
 import {
-  contextDebugShortcutHint,
   contextDebugShortcutLabel,
   defaultOcrModelId,
   defaultOcrOption,
+  isMacOS,
 } from "@/lib/platform";
 import { useEntryTheme } from "@/hooks/useEntryTheme";
+import { useEntryLocale } from "@/hooks/useEntryLocale";
+import { tFor, useT, type Locale, type MessageKey } from "@/i18n";
+
+const resolveContextDebugWindowTitle = (locale: Locale) => tFor(locale, "assistant.contextDebugWindowTitle");
 
 const MAX_CAPTURE_SIDE_OPTIONS = [1600, 2200, 2800, 3400, 4000] as const;
 
@@ -73,22 +77,23 @@ interface OcrTextBlock {
   bounds: NormalizedRegion;
 }
 
-const STATUS: Record<CaptureStatus, { label: string; tone: string }> = {
-  captured: { label: "捕获成功", tone: "text-[var(--color-ok)]" },
-  empty: { label: "没有可用内容", tone: "text-[var(--color-warn)]" },
-  blocked: { label: "已被黑名单阻止", tone: "text-[var(--color-warn)]" },
-  sensitive: { label: "敏感输入区域，已停止读取", tone: "text-[var(--color-warn)]" },
-  timedOut: { label: "捕获超时", tone: "text-[var(--color-err)]" },
-  unsupported: { label: "当前系统不支持", tone: "text-[var(--color-err)]" },
-  failed: { label: "捕获失败", tone: "text-[var(--color-err)]" },
+const STATUS: Record<CaptureStatus, { labelKey: MessageKey; tone: string }> = {
+  captured: { labelKey: "assistant.contextDebug.status.captured", tone: "text-[var(--color-ok)]" },
+  empty: { labelKey: "assistant.contextDebug.status.empty", tone: "text-[var(--color-warn)]" },
+  blocked: { labelKey: "assistant.contextDebug.status.blocked", tone: "text-[var(--color-warn)]" },
+  sensitive: { labelKey: "assistant.contextDebug.status.sensitive", tone: "text-[var(--color-warn)]" },
+  timedOut: { labelKey: "assistant.contextDebug.status.timedOut", tone: "text-[var(--color-err)]" },
+  unsupported: { labelKey: "assistant.contextDebug.status.unsupported", tone: "text-[var(--color-err)]" },
+  failed: { labelKey: "assistant.contextDebug.status.failed", tone: "text-[var(--color-err)]" },
 };
 
 function ResultSection({ title, value }: { title: string; value?: string | null }) {
+  const t = useT();
   return (
     <section className="rounded-[var(--radius-lg)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4">
       <h2 className="text-xs font-medium text-[var(--color-fg-muted)]">{title}</h2>
       <pre className="mt-2 max-h-52 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5 text-[var(--color-fg)]">
-        {value || "（空）"}
+        {value || t("assistant.contextDebug.emptyValue")}
       </pre>
     </section>
   );
@@ -96,6 +101,8 @@ function ResultSection({ title, value }: { title: string; value?: string | null 
 
 export function ContextDebugApp() {
   useEntryTheme();
+  useEntryLocale(resolveContextDebugWindowTitle);
+  const t = useT();
   const [result, setResult] = useState<DebugResult>();
   const [capturing, setCapturing] = useState(false);
   const [ocrModel, setOcrModel] = useState(defaultOcrModelId);
@@ -156,9 +163,9 @@ export function ContextDebugApp() {
       >
         <div data-tauri-drag-region className="flex items-center gap-2 text-sm font-medium">
           <Crosshair className="h-4 w-4 text-[var(--color-accent-text)]" strokeWidth={1.8} aria-hidden />
-          当前软件上下文调试
+          {t("assistant.contextDebugWindowTitle")}
         </div>
-        <IconButton label="关闭上下文调试" className="no-drag" onClick={() => void close()}>
+        <IconButton label={t("assistant.contextDebug.closeAria")} className="no-drag" onClick={() => void close()}>
           <X className="h-4 w-4" strokeWidth={1.8} aria-hidden />
         </IconButton>
       </header>
@@ -168,23 +175,23 @@ export function ContextDebugApp() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-sm font-medium text-[var(--color-fg)]">
-                {capturing ? "正在读取当前窗口…" : "点击目标应用后按下快捷键"}
+                {capturing ? t("assistant.contextDebug.readingWindow") : t("assistant.contextDebug.pressShortcutPrompt")}
               </p>
               <p className="mt-1 text-xs leading-5 text-[var(--color-fg-subtle)]">
-                调试窗口会保持置顶。先在其他软件中点击目标输入区，再按快捷键捕获一次；结果不会保存，第三方 OCR 模型仍会按已确认的隐私授权发送截图。
+                {t("assistant.contextDebug.instructions")}
               </p>
             </div>
             <kbd className="rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-bg)] px-3 py-2 font-mono text-xs text-[var(--color-accent-text)]">
-              {contextDebugShortcutLabel} {contextDebugShortcutHint}
+              {contextDebugShortcutLabel}{isMacOS ? ` ${t("assistant.contextDebug.macFnHint")}` : ""}
             </kbd>
           </div>
         </section>
 
         <section className="mt-3 rounded-[var(--radius-lg)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4">
-          <h2 className="text-xs font-medium text-[var(--color-fg-muted)]">调试参数（仅影响本窗口触发的捕获，不写入应用设置）</h2>
+          <h2 className="text-xs font-medium text-[var(--color-fg-muted)]">{t("assistant.contextDebug.paramsTitle")}</h2>
           <div className="mt-3 grid grid-cols-2 gap-3">
             <label className="flex flex-col gap-1 text-xs text-[var(--color-fg-subtle)]">
-              OCR 模型
+              {t("assistant.contextDebug.ocrModel")}
               <Select
                 value={ocrModel}
                 onChange={(event) => setOcrModel(event.target.value)}
@@ -195,29 +202,29 @@ export function ContextDebugApp() {
               </Select>
             </label>
             <label className="flex flex-col gap-1 text-xs text-[var(--color-fg-subtle)]">
-              截图长边上限（像素）
+              {t("assistant.contextDebug.maxCaptureSide")}
               <Select
                 value={String(maxCaptureSide)}
                 onChange={(event) => setMaxCaptureSide(Number(event.target.value))}
               >
                 {MAX_CAPTURE_SIDE_OPTIONS.map((side) => (
-                  <option key={side} value={side}>{side === 1600 ? `${side}（默认）` : side}</option>
+                  <option key={side} value={side}>{side === 1600 ? t("assistant.contextDebug.sideDefault", { side }) : side}</option>
                 ))}
               </Select>
             </label>
           </div>
           <p className="mt-2 text-[11px] leading-4 text-[var(--color-fg-subtle)]">
-            在软件提供的文字不够、需要截图识别补充时生效；调整后点击目标应用，再按快捷键重新捕获查看效果。
+            {t("assistant.contextDebug.paramsHint")}
           </p>
         </section>
 
         <div className="mt-4 flex items-center justify-between gap-3">
           <p className={cn("text-sm", status?.tone ?? "text-[var(--color-fg-subtle)]")}>
-            {capturing ? "正在捕获" : status?.label ?? "等待首次捕获"}
+            {capturing ? t("assistant.contextDebug.capturing") : status ? t(status.labelKey) : t("assistant.contextDebug.waitingFirstCapture")}
           </p>
           <Button size="sm" disabled={!result || capturing} onClick={() => setResult(undefined)}>
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-            清空结果
+            {t("assistant.contextDebug.clearResults")}
           </Button>
         </div>
 
@@ -229,29 +236,29 @@ export function ContextDebugApp() {
               </p>
             )}
             {result.diagnostics.length > 0 && (
-              <ResultSection title="捕获诊断" value={result.diagnostics.join("\n")} />
+              <ResultSection title={t("assistant.contextDebug.diagnostics")} value={result.diagnostics.join("\n")} />
             )}
             <section className="grid grid-cols-2 gap-x-5 gap-y-3 rounded-[var(--radius-lg)] border border-[var(--color-line)] p-4 text-xs">
-              <div><span className="text-[var(--color-fg-subtle)]">应用</span><p className="mt-1 break-words text-[var(--color-fg)]">{result.appName || "—"}</p></div>
-              <div><span className="text-[var(--color-fg-subtle)]">进程</span><p className="mt-1 break-words text-[var(--color-fg)]">{result.processName || "—"} {result.processId ? `(PID ${result.processId})` : ""}</p></div>
-              <div className="col-span-2"><span className="text-[var(--color-fg-subtle)]">窗口标题</span><p className="mt-1 break-words text-[var(--color-fg)]">{result.windowTitle || "—"}</p></div>
-              <div><span className="text-[var(--color-fg-subtle)]">模式</span><p className="mt-1 text-[var(--color-fg)]">{result.captureMethod === "ocr" ? "窗口 OCR" : "文本提取"}</p></div>
-              <div><span className="text-[var(--color-fg-subtle)]">来源</span><p className="mt-1 text-[var(--color-fg)]">{result.source || "—"}</p></div>
-              <div><span className="text-[var(--color-fg-subtle)]">总耗时</span><p className="mt-1 text-[var(--color-fg)]">{result.elapsedMs} ms</p></div>
-              {result.captureMethod === "ocr" && <div><span className="text-[var(--color-fg-subtle)]">OCR 模型</span><p className="mt-1 text-[var(--color-fg)]">{ocrModels.find((model) => model.value === result.ocrModel)?.label || result.ocrModel || "—"}</p></div>}
-              {result.captureMethod === "ocr" && <div><span className="text-[var(--color-fg-subtle)]">图像</span><p className="mt-1 text-[var(--color-fg)]">{result.screenshotWidth && result.screenshotHeight ? `${result.screenshotWidth} × ${result.screenshotHeight}` : "—"}{result.maxCaptureSide ? `（长边上限 ${result.maxCaptureSide}）` : ""}</p></div>}
-              {result.captureMethod === "ocr" && <div><span className="text-[var(--color-fg-subtle)]">分项耗时</span><p className="mt-1 text-[var(--color-fg)]">截图 {result.screenshotElapsedMs} ms · 模型初始化 {result.modelInitMs} ms · OCR {result.ocrElapsedMs} ms</p></div>}
-              {result.captureMethod === "ocr" && <div><span className="text-[var(--color-fg-subtle)]">OCR 文字框</span><p className="mt-1 text-[var(--color-fg)]">{result.ocrBlocks.length} 个</p></div>}
-              <div><span className="text-[var(--color-fg-subtle)]">结果</span><p className="mt-1 text-[var(--color-fg)]">{result.truncated ? "已按上下文预算裁剪" : "完整"}</p></div>
+              <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.app")}</span><p className="mt-1 break-words text-[var(--color-fg)]">{result.appName || "—"}</p></div>
+              <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.process")}</span><p className="mt-1 break-words text-[var(--color-fg)]">{result.processName || "—"} {result.processId ? `(PID ${result.processId})` : ""}</p></div>
+              <div className="col-span-2"><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.windowTitle")}</span><p className="mt-1 break-words text-[var(--color-fg)]">{result.windowTitle || "—"}</p></div>
+              <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.mode")}</span><p className="mt-1 text-[var(--color-fg)]">{result.captureMethod === "ocr" ? t("assistant.contextDebug.mode.ocr") : t("assistant.contextDebug.mode.nativeText")}</p></div>
+              <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.source")}</span><p className="mt-1 text-[var(--color-fg)]">{result.source || "—"}</p></div>
+              <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.totalElapsed")}</span><p className="mt-1 text-[var(--color-fg)]">{result.elapsedMs} ms</p></div>
+              {result.captureMethod === "ocr" && <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.ocrModel")}</span><p className="mt-1 text-[var(--color-fg)]">{ocrModels.find((model) => model.value === result.ocrModel)?.label || result.ocrModel || "—"}</p></div>}
+              {result.captureMethod === "ocr" && <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.image")}</span><p className="mt-1 text-[var(--color-fg)]">{result.screenshotWidth && result.screenshotHeight ? `${result.screenshotWidth} × ${result.screenshotHeight}` : "—"}{result.maxCaptureSide ? t("assistant.contextDebug.maxSideNote", { side: result.maxCaptureSide }) : ""}</p></div>}
+              {result.captureMethod === "ocr" && <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.timingBreakdown")}</span><p className="mt-1 text-[var(--color-fg)]">{t("assistant.contextDebug.timingValue", { screenshot: result.screenshotElapsedMs, init: result.modelInitMs, ocr: result.ocrElapsedMs })}</p></div>}
+              {result.captureMethod === "ocr" && <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.ocrBoxes")}</span><p className="mt-1 text-[var(--color-fg)]">{t("assistant.contextDebug.boxCount", { count: result.ocrBlocks.length })}</p></div>}
+              <div><span className="text-[var(--color-fg-subtle)]">{t("assistant.contextDebug.field.result")}</span><p className="mt-1 text-[var(--color-fg)]">{result.truncated ? t("assistant.contextDebug.result.truncated") : t("assistant.contextDebug.result.complete")}</p></div>
             </section>
 
             {result.captureMethod === "ocr" && result.screenshotDataUrl && (
               <section className="rounded-[var(--radius-lg)] border border-[var(--color-line)] bg-[var(--color-surface)] p-4">
                 <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-xs font-medium text-[var(--color-fg-muted)]">激活窗口整窗截图与 OCR 文字框</h2>
+                  <h2 className="text-xs font-medium text-[var(--color-fg-muted)]">{t("assistant.contextDebug.screenshotSection")}</h2>
                 </div>
                 <div className="relative mt-3 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-black">
-                  <img src={result.screenshotDataUrl} alt="当前激活窗口内存截图" className="block h-auto w-full" />
+                  <img src={result.screenshotDataUrl} alt={t("assistant.contextDebug.screenshotAlt")} className="block h-auto w-full" />
                   {result.ocrBlocks.map((block, index) => (
                     <div
                       key={`${block.text}-${index}`}
@@ -269,20 +276,20 @@ export function ContextDebugApp() {
               </section>
             )}
 
-            <ResultSection title="最终会放入提示词的软件上下文" value={result.formattedContext} />
+            <ResultSection title={t("assistant.contextDebug.section.formattedContext")} value={result.formattedContext} />
             {result.captureMethod === "nativeText" ? (
               <>
-                <ResultSection title="选中文本" value={result.selectedText} />
-                <ResultSection title="焦点输入区域内容" value={result.focusedText} />
-                <ResultSection title="光标附近内容" value={result.caretContext} />
-                <ResultSection title={`可见正文（${result.visibleText.length} 项）`} value={result.visibleText.join("\n")} />
-                <ResultSection title={`文档正文（${result.documentText.length} 项）`} value={result.documentText.join("\n")} />
+                <ResultSection title={t("assistant.contextDebug.section.selectedText")} value={result.selectedText} />
+                <ResultSection title={t("assistant.contextDebug.section.focusedText")} value={result.focusedText} />
+                <ResultSection title={t("assistant.contextDebug.section.caretContext")} value={result.caretContext} />
+                <ResultSection title={t("assistant.contextDebug.section.visibleText", { count: result.visibleText.length })} value={result.visibleText.join("\n")} />
+                <ResultSection title={t("assistant.contextDebug.section.documentText", { count: result.documentText.length })} value={result.documentText.join("\n")} />
               </>
             ) : (
               <>
-                <ResultSection title={`整窗 OCR 文本（${result.ocrText.length} 项）`} value={result.ocrText.join("\n")} />
+                <ResultSection title={t("assistant.contextDebug.section.ocrText", { count: result.ocrText.length })} value={result.ocrText.join("\n")} />
                 <ResultSection
-                  title={`OCR 文字框、置信度与归一化坐标（${result.ocrBlocks.length} 项）`}
+                  title={t("assistant.contextDebug.section.ocrBlocks", { count: result.ocrBlocks.length })}
                   value={result.ocrBlocks.map((block) => (
                     `${(block.confidence * 100).toFixed(1)}% · [${block.bounds.left.toFixed(3)}, ${block.bounds.top.toFixed(3)}, ${block.bounds.right.toFixed(3)}, ${block.bounds.bottom.toFixed(3)}] · ${block.text}`
                   )).join("\n")}

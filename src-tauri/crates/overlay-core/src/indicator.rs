@@ -480,11 +480,17 @@ impl<L> Indicator<L> {
         self.notice_size = size;
         self.notice_layout = layout;
     }
+    fn fallback_text(&self) -> &'static str {
+        self.look.locale.tr(FALLBACK_TEXT, "Copied — paste to insert")
+    }
+    fn skip_hint_text(&self) -> &'static str {
+        self.look.locale.tr("直接输入", "Insert raw")
+    }
     fn ensure_skip_hint_layout<T: TextEngine<Layout = L>>(&mut self, text: &T) {
         if self.skip_hint_layout.is_some() {
             return;
         }
-        if let Some(layout) = text.layout("直接输入", &text_style(12.0, false), 200.0, 40.0) {
+        if let Some(layout) = text.layout(self.skip_hint_text(), &text_style(12.0, false), 200.0, 40.0) {
             let width = text.metrics(&layout).width;
             self.skip_hint_layout = Some((layout, width));
         }
@@ -643,7 +649,7 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
                 if state == IndicatorState::Fallback {
                     // 实时文字留着，随文字框一起淡出；下一次听写开始前由 Prepare 清掉。
                     self.reset_wave();
-                    self.notice_text = FALLBACK_TEXT.into();
+                    self.notice_text = self.fallback_text().into();
                     self.notice_warn = false;
                     self.layout_notice(cx.text);
                 }
@@ -761,6 +767,9 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
         Vec::new()
     }
     fn set_look(&mut self, look: &Look) -> Ops<IndicatorAction> {
+        if self.look.locale != look.locale {
+            self.skip_hint_layout = None;
+        }
         self.look = *look;
         vec![WindowOp::Redraw]
     }
@@ -1079,7 +1088,7 @@ impl<L> Indicator<L> {
         } else {
             fallback_layout = canvas
                 .text()
-                .layout("直接输入", &text_style(12.0, false), 200.0, 40.0);
+                .layout(self.skip_hint_text(), &text_style(12.0, false), 200.0, 40.0);
             let w = fallback_layout
                 .as_ref()
                 .map_or(0.0, |l| canvas.text().metrics(l).width);

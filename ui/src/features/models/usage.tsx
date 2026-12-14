@@ -2,6 +2,8 @@ import { createContext, useContext } from "react";
 import { isLocalProviderTarget } from "@/components/ui/ProviderIcon";
 import { optionsForScene, sdkPricing, useModelCatalogRevision, type AsrModelOption } from "@/features/asr/modelRegistry";
 import { TRANSLATION_MODEL_OPTIONS, TRANSLATION_PROVIDER_ID } from "@/features/translation/models";
+import { useT } from "@/i18n";
+import { localizeProviderFieldLabel, localizeProviderName } from "@/i18n/catalog";
 import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore, type ProviderCapability } from "@/store/useProviderStore";
 import { useUiStore } from "@/store/useUiStore";
@@ -26,6 +28,7 @@ export function useInUsagePage(): boolean {
 
 /** 场景下拉框里的识别模型：按运行模式、供应商密钥与显示开关过滤，当前选中的始终保留。 */
 export function useOfferedAsrOptions(options: readonly AsrModelOption[], selected: string): AsrModelOption[] {
+  useT();
   useModelCatalogRevision();
   const profiles = useProviderStore((state) => state.profiles);
   const mode = useExecutionModeStore((state) => state.mode);
@@ -50,11 +53,13 @@ export function translationPrice(model: string) {
 
 /** 专用翻译模型按运行模式、供应商密钥与显示开关过滤，当前选中的始终保留。 */
 export function useOfferedTranslationOptions(selected: string): Array<ModelPickerOption & { providerId: string }> {
+  useT();
   useModelCatalogRevision();
   const profiles = useProviderStore((state) => state.profiles);
   const mode = useExecutionModeStore((state) => state.mode);
   if (mode === "local") return [];
-  const providerLabel = profiles.find((profile) => profile.id === TRANSLATION_PROVIDER_ID)?.displayName;
+  const rawProvider = profiles.find((profile) => profile.id === TRANSLATION_PROVIDER_ID);
+  const providerLabel = rawProvider ? localizeProviderName(rawProvider.id, rawProvider.displayName) : undefined;
   return [
     ...TRANSLATION_MODEL_OPTIONS.map(({ value, label }) => ({
       value,
@@ -74,6 +79,7 @@ export function useUsageIssue(
   modelKnown = true,
   capability?: ProviderCapability,
 ): React.ReactNode {
+  const t = useT();
   const profile = useProviderStore((state) => state.profiles.find((item) => item.id === providerId));
   const mode = useExecutionModeStore((state) => state.mode);
   if (mode === "local") {
@@ -81,61 +87,65 @@ export function useUsageIssue(
     if (!isLocal) {
       return (
         <span role="status" className="text-[var(--color-fg-subtle)]">
-          当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。
+          {t("models.usage.localModePaused")}
           <button
             type="button"
             className="ml-1 text-[var(--color-accent-text)] hover:underline"
             onClick={() => useUiStore.getState().openModels("local")}
           >
-            前往安装
+            {t("models.usage.goInstall")}
           </button>
         </span>
       );
     }
   }
+  const providerName = profile ? localizeProviderName(profile.id, profile.displayName) : "";
   if (providerId && providerId !== "default") {
     if (profile && !profile.enabled) {
       if (profile.capabilities.includes("polish")) {
         return (
           <span role="status" className="text-[var(--color-fg-subtle)]">
-            {profile.displayName}已关闭，请重新选择或
+            {t("models.usage.polishDisabled", { name: providerName })}
             <button
               type="button"
               className="ml-1 text-[var(--color-accent-text)] hover:underline"
               onClick={() => useUiStore.getState().openModels("local")}
             >
-              前往启用
+              {t("models.usage.goEnable")}
             </button>
           </span>
         );
       }
       if (isManagedProvider(profile)) {
-        return <span role="status" className="text-[var(--color-fg-subtle)]">{profile.displayName} 已停用，请重新选择。</span>;
+        return <span role="status" className="text-[var(--color-fg-subtle)]">{t("models.usage.providerDisabled", { name: providerName })}</span>;
       }
     }
     if (!profile && providerId.startsWith("local-")) {
       return (
         <span role="status" className="text-[var(--color-fg-subtle)]">
-          所选本地模型已卸载或未启用，请重新选择或
+          {t("models.usage.localMissing")}
           <button
             type="button"
             className="ml-1 text-[var(--color-accent-text)] hover:underline"
             onClick={() => useUiStore.getState().openModels("local")}
           >
-            管理本地模型
+            {t("models.usage.manageLocalModels")}
           </button>
         </span>
       );
     }
   }
-  if (!modelKnown) return <span role="status" className="text-[var(--color-err)]">这个模型已下线，请重新选择。</span>;
+  if (!modelKnown) return <span role="status" className="text-[var(--color-err)]">{t("models.usage.modelRetired")}</span>;
   if (!profile || !isManagedProvider(profile) || providerReady(profile, capability)) return null;
-  const missingKey = (capability && providerSecretFields(profile, capability)[0]?.label) || "密钥";
+  const secretField = capability ? providerSecretFields(profile, capability)[0] : undefined;
+  const missingKey = secretField
+    ? localizeProviderFieldLabel(profile.id, secretField.key, secretField.label)
+    : t("models.usage.defaultSecretLabel");
   return (
     <span role="status" className="text-[var(--color-err)]">
-      {profile.displayName} 还没有填写{missingKey}。
+      {t("models.usage.missingSecret", { name: providerName, key: missingKey })}
       <button type="button" className="ml-1 text-[var(--color-accent-text)] hover:underline" onClick={() => useUiStore.getState().openModels(`provider:${profile.id}`)}>
-        去填写
+        {t("models.usage.goConfigure")}
       </button>
     </span>
   );

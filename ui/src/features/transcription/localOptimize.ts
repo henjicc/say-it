@@ -1,3 +1,4 @@
+import { t, type MessageKey } from "@/i18n";
 import {
   applyRulesPure,
   mergeLocalRules,
@@ -9,30 +10,40 @@ export type SubtitleLocalPresetId = "fillers" | "stutter" | "punctuation" | "cus
 
 export interface SubtitleLocalPreset {
   id: SubtitleLocalPresetId;
-  label: string;
-  description: string;
+  labelKey: MessageKey;
+  descriptionKey: MessageKey;
+  readonly label: string;
+  readonly description: string;
 }
 
 export const SUBTITLE_LOCAL_PRESETS: readonly SubtitleLocalPreset[] = [
   {
     id: "fillers",
-    label: "去除语气词与口头禅",
-    description: "清理嗯、呃、啊、哦、um/uh 与句首然后/就是说/那个",
+    labelKey: "transcription.localOptimize.preset.fillers.label",
+    descriptionKey: "transcription.localOptimize.preset.fillers.desc",
+    get label() { return t(this.labelKey); },
+    get description() { return t(this.descriptionKey); },
   },
   {
     id: "stutter",
-    label: "去除口吃重复",
-    description: "合并连续重复词，如我我、这这个、然后然后",
+    labelKey: "transcription.localOptimize.preset.stutter.label",
+    descriptionKey: "transcription.localOptimize.preset.stutter.desc",
+    get label() { return t(this.labelKey); },
+    get description() { return t(this.descriptionKey); },
   },
   {
     id: "punctuation",
-    label: "标点与空格规整",
-    description: "清句首残余标点、合并连续标点、中英自动加空格",
+    labelKey: "transcription.localOptimize.preset.punctuation.label",
+    descriptionKey: "transcription.localOptimize.preset.punctuation.desc",
+    get label() { return t(this.labelKey); },
+    get description() { return t(this.descriptionKey); },
   },
   {
     id: "custom-find",
-    label: "仅应用自定义替换",
-    description: "只执行已启用的查找替换词表，不改动语气词",
+    labelKey: "transcription.localOptimize.preset.customFind.label",
+    descriptionKey: "transcription.localOptimize.preset.customFind.desc",
+    get label() { return t(this.labelKey); },
+    get description() { return t(this.descriptionKey); },
   },
 ];
 
@@ -139,9 +150,9 @@ export function applyLocalRulesToCues(
   return { cues: next, changedCount, removedCount };
 }
 
-const SPEAKER_PREFIX_RE = /^(说话人\s*\S+?[：:])\s*/;
+const SPEAKER_PREFIX_RE = /^((?:说话人|Speaker)\s*\S+?[：:])\s*/i;
 
-/** 纯文本转写结果按行应用本地规则，保留「说话人 N：」前缀不被规则误伤。 */
+/** 纯文本转写结果按行应用本地规则，保留中英文说话人前缀（如「说话人 N：」或「Speaker N: 」）不被规则误伤。 */
 export function applyLocalRulesToPlainText(
   text: string,
   rules: readonly LocalRule[],
@@ -155,7 +166,9 @@ export function applyLocalRulesToPlainText(
       const match = line.match(SPEAKER_PREFIX_RE);
       if (match) {
         const body = applyRulesPure(line.slice(match[0].length), activeRules).trim();
-        return body ? `${match[1]}${body}` : "";
+        if (!body) return "";
+        const sep = match[1].endsWith(":") && match[0].length > match[1].length ? " " : "";
+        return `${match[1]}${sep}${body}`;
       }
       return applyRulesPure(line, activeRules).trim();
     })

@@ -7,8 +7,12 @@ import { Button } from "@/components/ui/Button";
 import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
 import { CMD, cmd, on } from "@/lib/tauri";
 import { useEntryTheme } from "@/hooks/useEntryTheme";
+import { useEntryLocale } from "@/hooks/useEntryLocale";
+import { tFor, useT, type Locale } from "@/i18n";
 import "./index.css";
 import "./assistant.css";
+
+const resolveAssistantWindowTitle = (locale: Locale) => tFor(locale, "assistant.windowTitle");
 
 interface Answer {
   action?: "translateSpeech" | "editSelection" | "ask" | null;
@@ -111,6 +115,7 @@ const SafeMarkdown = memo(function SafeMarkdown({ text }: { text: string }) {
 });
 
 function VoiceWave() {
+  const t = useT();
   const barsRef = useRef<Array<HTMLSpanElement | null>>([]);
   const targetsRef = useRef<number[]>(Array(VOICE_WAVE_BAR_COUNT).fill(0));
 
@@ -157,7 +162,7 @@ function VoiceWave() {
     return () => cancelAnimationFrame(animationFrame);
   }, []);
 
-  return <div className="assistant-voice-wave" role="img" aria-label="正在接收语音">
+  return <div className="assistant-voice-wave" role="img" aria-label={t("assistant.answer.receivingVoice")}>
     {Array.from({ length: VOICE_WAVE_BAR_COUNT }, (_, index) => <span
       key={index}
       ref={(node) => { barsRef.current[index] = node; }}
@@ -167,6 +172,8 @@ function VoiceWave() {
 
 export function AssistantAnswerApp() {
   useEntryTheme();
+  useEntryLocale(resolveAssistantWindowTitle);
+  const t = useT();
   const [answer, setAnswer] = useState<Answer>(EMPTY_ANSWER);
   const [message, setMessage] = useState("");
   const [draft, setDraft] = useState("");
@@ -211,7 +218,7 @@ export function AssistantAnswerApp() {
 
   async function copy() {
     await navigator.clipboard.writeText(answer.text);
-    setMessage("已复制");
+    setMessage(t("assistant.answer.copied"));
   }
 
   async function regenerate() {
@@ -267,7 +274,7 @@ export function AssistantAnswerApp() {
       await cmd(CMD.continueAssistantAnswer, { prompt });
     } catch (error) {
       const text = String(error);
-      if (!text.includes("已取消")) {
+      if (!text.includes("已取消") && !text.toLowerCase().includes("cancel")) {
         setMessage(text);
         setDraft(prompt);
       }
@@ -278,48 +285,48 @@ export function AssistantAnswerApp() {
 
   return <div className="assistant-answer-window flex flex-col overflow-hidden text-[var(--color-fg)]">
     <header data-tauri-drag-region className="flex h-12 flex-none items-center border-b border-[var(--color-line)] px-4">
-      <strong data-tauri-drag-region className="text-sm">智能助手</strong>
+      <strong data-tauri-drag-region className="text-sm">{t("assistant.windowTitle")}</strong>
       <button
         type="button"
         className={`assistant-title-button ml-auto ${answer.pinned ? "is-active" : ""}`}
-        aria-label={answer.pinned ? "取消置顶" : "置顶窗口"}
+        aria-label={answer.pinned ? t("assistant.answer.unpin") : t("assistant.answer.pin")}
         aria-pressed={answer.pinned}
-        title={answer.pinned ? "取消置顶" : "置顶窗口"}
+        title={answer.pinned ? t("assistant.answer.unpin") : t("assistant.answer.pin")}
         onClick={() => void togglePinned()}
       >
         <Pin className="h-4 w-4" />
       </button>
-      <button type="button" className="assistant-title-button" aria-label="关闭" onClick={() => void cmd(CMD.closeAssistantAnswer)}>
+      <button type="button" className="assistant-title-button" aria-label={t("assistant.answer.close")} onClick={() => void cmd(CMD.closeAssistantAnswer)}>
         <X className="h-4 w-4" />
       </button>
     </header>
     <main className="min-h-0 flex-1 overflow-y-auto p-5">
       {answer.sourceText && <blockquote className="mb-4 line-clamp-3 whitespace-pre-line border-l-2 border-[var(--color-accent)] pl-3 text-xs text-[var(--color-fg-subtle)]">{answer.sourceText}</blockquote>}
       {answer.reasoning && <details className="assistant-reasoning mb-4" open={answer.streaming}>
-        <summary>思考过程{answer.streaming ? "（进行中）" : ""}</summary>
+        <summary>{answer.streaming ? t("assistant.answer.reasoningStreaming") : t("assistant.answer.reasoning")}</summary>
         <div className="mt-2 whitespace-pre-wrap break-words">{answer.reasoning}</div>
       </details>}
       {/* 正文与错误必须同时渲染：生成中断时后端会把已生成的部分连同错误一起下发，
           二选一的渲染会把用户已经读到一半的回答整段抹掉。 */}
       {answer.text
         ? <SafeMarkdown text={answer.text} />
-        : !answer.error && <p className="text-sm text-[var(--color-fg-subtle)]">{answer.streaming ? "正在生成回答…" : "正在等待回答…"}</p>}
+        : !answer.error && <p className="text-sm text-[var(--color-fg-subtle)]">{answer.streaming ? t("assistant.answer.generating") : t("assistant.answer.waiting")}</p>}
       {answer.error && <p className={`text-sm text-[var(--color-err)]${answer.text ? " mt-4" : ""}`}>{answer.error}</p>}
     </main>
     <footer className="assistant-footer flex-none border-t border-[var(--color-line)]">
       <div className="assistant-actions">
-        <Button size="sm" onClick={() => void copy()} disabled={!answer.text || answer.streaming}><Copy className="h-4 w-4" />复制</Button>
-        <Button size="sm" onClick={() => void regenerate()} disabled={busy || answer.streaming || voiceActive}><RefreshCw className="h-4 w-4" />重新生成</Button>
-        {answer.canInsert && <Button size="sm" variant="primary" onClick={() => void cmd(CMD.insertAssistantAnswer)} disabled={answer.streaming || voiceActive}><CornerDownLeft className="h-4 w-4" />插入当前位置</Button>}
+        <Button size="sm" onClick={() => void copy()} disabled={!answer.text || answer.streaming}><Copy className="h-4 w-4" />{t("assistant.answer.copy")}</Button>
+        <Button size="sm" onClick={() => void regenerate()} disabled={busy || answer.streaming || voiceActive}><RefreshCw className="h-4 w-4" />{t("assistant.answer.regenerate")}</Button>
+        {answer.canInsert && <Button size="sm" variant="primary" onClick={() => void cmd(CMD.insertAssistantAnswer)} disabled={answer.streaming || voiceActive}><CornerDownLeft className="h-4 w-4" />{t("assistant.answer.insert")}</Button>}
         <span role="status" className="ml-auto truncate text-xs text-[var(--color-fg-subtle)]">{message}</span>
       </div>
       <div className={`assistant-composer ${voiceActive ? "is-listening" : ""}`}>
         <button
           type="button"
           className="assistant-composer-button"
-          aria-label={voiceActive ? "正在语音输入" : "开始语音输入"}
+          aria-label={voiceActive ? t("assistant.answer.voiceActive") : t("assistant.answer.startVoice")}
           aria-pressed={voiceActive}
-          title="语音输入"
+          title={t("assistant.answer.voiceTitle")}
           disabled={answer.streaming || busy}
           onClick={() => void startVoiceInput()}
         >
@@ -332,8 +339,8 @@ export function AssistantAnswerApp() {
               value={draft}
               rows={1}
               maxLength={8000}
-              aria-label="继续追问"
-              placeholder="继续追问…"
+              aria-label={t("assistant.answer.followUpAria")}
+              placeholder={t("assistant.answer.followUpPlaceholder")}
               disabled={answer.streaming || busy}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
@@ -347,8 +354,8 @@ export function AssistantAnswerApp() {
         <button
           type="button"
           className="assistant-send-button"
-          aria-label={voiceActive ? "结束语音并发送" : "发送追问"}
-          title={voiceActive ? "结束语音并发送" : "发送追问"}
+          aria-label={voiceActive ? t("assistant.answer.stopVoiceAndSend") : t("assistant.answer.sendFollowUp")}
+          title={voiceActive ? t("assistant.answer.stopVoiceAndSend") : t("assistant.answer.sendFollowUp")}
           disabled={answer.streaming || busy || (!voiceActive && !draft.trim())}
           onClick={() => void sendFollowUp()}
         >

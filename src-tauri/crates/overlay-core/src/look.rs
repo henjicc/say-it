@@ -110,22 +110,41 @@ pub struct Glass {
     pub border_percent: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Locale {
+    #[default]
+    Zh,
+    En,
+}
+
+impl Locale {
+    pub fn tr<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::Zh => zh,
+            Self::En => en,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub profile: Profile,
     pub theme: Theme,
     pub glass: Option<Glass>,
+    pub locale: Locale,
 }
 impl Look {
     pub const WINDOWS_LEGACY: Self = Self {
         profile: Profile::WindowsLegacy,
         theme: Theme::DEFAULT,
         glass: None,
+        locale: Locale::Zh,
     };
     pub const MACOS_DEFAULT: Self = Self {
         profile: Profile::Css,
         theme: Theme::DEFAULT,
         glass: None,
+        locale: Locale::Zh,
     };
     /// 胶囊与悬浮球的 CSS 颜色：WindowsLegacy → Color::rgb_times_alpha（原有双重预乘），Css → Color::new。
     /// 字幕自身已是 straight alpha，直接用 Color::new。

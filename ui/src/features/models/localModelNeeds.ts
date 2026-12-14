@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { useCachedQuery, type Query } from "@/hooks/useCachedQuery";
+import { t } from "@/i18n";
 import { isMacOS } from "@/lib/platform";
 import { CMD, cmd } from "@/lib/tauri";
 
@@ -43,8 +44,8 @@ export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
     footprintMb: 1700,
     kind: "asr",
     features: ["subtitle"],
-    description: "高精度 14 语种本地识别，自带标点、听写自动去口水词，并支持 10ms 逐字时间与文稿对齐；不支持热词。",
-    summary: isMacOS ? "占约 1.7 GB 内存，用显卡运行" : "占约 1.7 GB 显存；没有显卡时用处理器，占约 1.9 GB 内存",
+    get description() { return t("models.localNeed.cohere2.description"); },
+    get summary() { return isMacOS ? t("models.localNeed.cohere2.summaryMac") : t("models.localNeed.cohere2.summaryWin"); },
     gpuMemoryMb: 4 * 1024,
     gpu: "preferred",
   },
@@ -52,15 +53,15 @@ export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
     footprintMb: 600,
     kind: "asr",
     features: ["subtitle", "cpu"],
-    description: "轻量 14 语种本地识别，纯处理器也流畅，自带标点、去口水词与 10ms 逐字时间，支持字幕与文稿对齐。",
-    summary: isMacOS ? "占约 600 MB 内存，用显卡运行" : "占约 600 MB 显存；只用处理器也流畅，占约 800 MB 内存",
+    get description() { return t("models.localNeed.cohere2Nano.description"); },
+    get summary() { return isMacOS ? t("models.localNeed.cohere2Nano.summaryMac") : t("models.localNeed.cohere2Nano.summaryWin"); },
   },
   "official.transcribe-qwen3-asr-1.7b": {
     footprintMb: 1800,
     kind: "asr",
     features: ["hotword"],
-    description: "最准的本地识别，自带标点，支持热词和上下文；没有逐字时间，不能生成字幕。",
-    summary: isMacOS ? "占约 1.8 GB 内存，用显卡运行" : "占约 1.8 GB 显存；没有显卡时用处理器，占约 2.5 GB 内存",
+    get description() { return t("models.localNeed.qwen3Asr17b.description"); },
+    get summary() { return isMacOS ? t("models.localNeed.qwen3Asr17b.summaryMac") : t("models.localNeed.qwen3Asr17b.summaryWin"); },
     gpuMemoryMb: 4 * 1024,
     gpu: "preferred",
   },
@@ -68,8 +69,8 @@ export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
     footprintMb: 1800,
     kind: "polish",
     features: [],
-    description: "轻量本地听写整理，去口误、补标点、自动分段并保留疑问句，速度极快。",
-    summary: isMacOS ? "占约 1.8 GB 内存，用显卡运行" : "占约 1.8 GB 显存，建议 4 GB 以上显卡",
+    get description() { return t("models.localNeed.polish17b.description"); },
+    get summary() { return isMacOS ? t("models.localNeed.polish17b.summaryMac") : t("models.localNeed.polish17b.summaryWin"); },
     gpuMemoryMb: 4 * 1024,
     gpu: "required",
   },
@@ -77,8 +78,8 @@ export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
     footprintMb: 3500,
     kind: "polish",
     features: [],
-    description: "均衡高精度本地听写整理，去口误、同音纠错与长段重组更稳。",
-    summary: isMacOS ? "占约 3.5 GB 内存，用显卡运行" : "占约 3.5 GB 显存，建议 6 GB 以上独立显卡",
+    get description() { return t("models.localNeed.polish4b.description"); },
+    get summary() { return isMacOS ? t("models.localNeed.polish4b.summaryMac") : t("models.localNeed.polish4b.summaryWin"); },
     gpuMemoryMb: 6 * 1024,
     gpu: "required",
   },
@@ -86,8 +87,8 @@ export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
     footprintMb: 5500,
     kind: "polish",
     features: [],
-    description: "旗舰级本地听写整理，复杂口误改口、语境纠错与长段忠实度最高。",
-    summary: isMacOS ? "占约 5.5 GB 内存，建议 24 GB 以上统一内存" : "占约 5.5 GB 显存，建议 8 GB 以上独立显卡",
+    get description() { return t("models.localNeed.polish9b.description"); },
+    get summary() { return isMacOS ? t("models.localNeed.polish9b.summaryMac") : t("models.localNeed.polish9b.summaryWin"); },
     gpuMemoryMb: 8 * 1024,
     gpu: "required",
   },
@@ -95,8 +96,8 @@ export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
     footprintMb: 1000,
     kind: "asr",
     features: ["hotword"],
-    description: "1.7B 的轻量版，稍不准，显存小也能跑；同样不能生成字幕。",
-    summary: isMacOS ? "占约 1 GB 内存，用显卡运行" : "占约 1 GB 显存；没有显卡时用处理器，占约 1.5 GB 内存",
+    get description() { return t("models.localNeed.qwen3Asr06b.description"); },
+    get summary() { return isMacOS ? t("models.localNeed.qwen3Asr06b.summaryMac") : t("models.localNeed.qwen3Asr06b.summaryWin"); },
     gpuMemoryMb: 2 * 1024,
     gpu: "preferred",
   },
@@ -104,29 +105,29 @@ export const LOCAL_MODEL_NEEDS: Record<string, LocalModelNeed> = {
     footprintMb: 550,
     kind: "asr",
     features: ["subtitle", "cpu"],
-    description: "没有显卡时的首选，速度快，带逐字时间、能生成字幕，不带标点。",
-    summary: "只用处理器，占约 550 MB 内存",
+    get description() { return t("models.localNeed.funasrNano.description"); },
+    get summary() { return t("models.localNeed.funasrNano.summary"); },
   },
   "official.sherpa-sensevoice-small": {
     footprintMb: 450,
     kind: "asr",
     features: ["subtitle", "cpu"],
-    description: "多语种识别，还能听粤语、日语和韩语，带逐字时间、能生成字幕，不带标点。",
-    summary: "只用处理器，占约 450 MB 内存",
+    get description() { return t("models.localNeed.sensevoiceSmall.description"); },
+    get summary() { return t("models.localNeed.sensevoiceSmall.summary"); },
   },
   "official.sherpa-paraformer-online": {
     footprintMb: 300,
     kind: "asr",
     features: ["cpu"],
-    description: "边说边出字，适合实时字幕，准确率较低。",
-    summary: "只用处理器，占约 300 MB 内存",
+    get description() { return t("models.localNeed.paraformerOnline.description"); },
+    get summary() { return t("models.localNeed.paraformerOnline.summary"); },
   },
   "official.sherpa-ct-punct-zh-en": {
     footprintMb: 100,
     kind: "punct",
     features: ["cpu"],
-    description: "给不带标点的识别结果自动补标点。",
-    summary: "只用处理器，占约 100 MB 内存",
+    get description() { return t("models.localNeed.ctPunct.description"); },
+    get summary() { return t("models.localNeed.ctPunct.summary"); },
   },
 };
 
@@ -136,10 +137,10 @@ export function localModelKind(id: string): LocalModelKind {
 
 /** 模型页分类与分类说明，按显示顺序排列。 */
 export const LOCAL_MODEL_KINDS: ReadonlyArray<{ kind: LocalModelKind; label: string; hint: string }> = [
-  { kind: "asr", label: "语音识别", hint: "把声音转成文字，至少装一个" },
-  { kind: "polish", label: "听写整理", hint: "给识别出的文字去口误、纠错、分段，可选" },
-  { kind: "punct", label: "标点补全", hint: "给不带标点的识别结果补标点，可选" },
-  { kind: "other", label: "其他", hint: "" },
+  { kind: "asr", get label() { return t("models.localKind.asr.label"); }, get hint() { return t("models.localKind.asr.hint"); } },
+  { kind: "polish", get label() { return t("models.localKind.polish.label"); }, get hint() { return t("models.localKind.polish.hint"); } },
+  { kind: "punct", get label() { return t("models.localKind.punct.label"); }, get hint() { return t("models.localKind.punct.hint"); } },
+  { kind: "other", get label() { return t("models.localKind.other.label"); }, hint: "" },
 ];
 
 /** 模型页上那一行的说明；不认识的模型为空。占用放在名称的悬停提示里。 */
@@ -178,13 +179,17 @@ function known(hardware: HardwareSummary | undefined): hardware is HardwareSumma
 export function hardwareLabel(hardware: HardwareSummary | undefined): string {
   if (!known(hardware)) return "";
   if (hardware.unifiedMemory) {
-    const chip = hardware.gpuName ?? "Apple 芯片";
-    return `${chip} · ${gb(hardware.memoryMb)} 内存，显卡最多可用 ${gb(hardware.gpuMemoryMb)}`;
+    const chip = hardware.gpuName ?? t("models.hardware.appleSilicon");
+    return t("models.hardware.unifiedSummary", {
+      chip,
+      ram: gb(hardware.memoryMb),
+      vram: gb(hardware.gpuMemoryMb),
+    });
   }
   const gpu = hardware.gpuMemoryMb >= 1024 && hardware.gpuName
-    ? `${hardware.gpuName}（${gb(hardware.gpuMemoryMb)} 显存）`
-    : "没有独立显卡";
-  return hardware.memoryMb ? `${gpu} · ${gb(hardware.memoryMb)} 内存` : gpu;
+    ? t("models.hardware.discreteGpu", { gpuName: hardware.gpuName, vram: gb(hardware.gpuMemoryMb) })
+    : t("models.hardware.noDiscreteGpu");
+  return hardware.memoryMb ? t("models.hardware.withRam", { gpu, ram: gb(hardware.memoryMb) }) : gpu;
 }
 
 /** 系统报出的显存比标称值略少（6 GB 的卡报 6000 MB 左右），比较时留出这点余量。 */
@@ -203,15 +208,21 @@ export function hardwareFit(
   if (!need?.gpu || !need.gpuMemoryMb) return undefined;
   const enough = gpuEnough(hardware, need.gpuMemoryMb);
   if (enough === undefined) return undefined;
-  if (enough) return { ok: true, text: "这台电脑可以流畅运行" };
+  if (enough) return { ok: true, text: t("models.hardware.fitOk") };
   if (hardware?.unifiedMemory) {
     return need.gpu === "required"
-      ? { ok: false, text: `这台 Mac 的内存偏小，显卡最多可用 ${gb(hardware.gpuMemoryMb)}，建议至少 ${gb(need.gpuMemoryMb)}` }
-      : { ok: false, text: "这台 Mac 的内存偏小，能用，但可能比较慢" };
+      ? {
+          ok: false,
+          text: t("models.hardware.macTooSmallRequired", {
+            available: gb(hardware.gpuMemoryMb),
+            required: gb(need.gpuMemoryMb),
+          }),
+        }
+      : { ok: false, text: t("models.hardware.macTooSmallPreferred") };
   }
   return need.gpu === "required"
-    ? { ok: false, text: `这台电脑的显卡不够，建议至少 ${gb(need.gpuMemoryMb)} 显存` }
-    : { ok: false, text: "这台电脑的显存偏小，能用，但可能比较慢" };
+    ? { ok: false, text: t("models.hardware.gpuTooSmallRequired", { required: gb(need.gpuMemoryMb) }) }
+    : { ok: false, text: t("models.hardware.gpuTooSmallPreferred") };
 }
 
 const GPU_ASR_PACK_ID = "official.transcribe-qwen3-asr-1.7b";

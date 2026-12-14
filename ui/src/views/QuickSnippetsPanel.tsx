@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useI18n, useT } from "@/i18n";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { IconButton } from "@/components/ui/IconButton";
@@ -26,14 +27,6 @@ interface SnippetMatchResult {
   output: string;
 }
 
-const DYNAMIC_VARIABLES: Array<{ token: string; label: string; hint: string }> = [
-  { token: "{{date}}", label: "日期", hint: "当前本地日期，如 2026-12-14" },
-  { token: "{{time}}", label: "时间", hint: "当前本地时间，如 17:30" },
-  { token: "{{datetime}}", label: "日期时间", hint: "完整本地日期和时间" },
-  { token: "{{weekday}}", label: "星期", hint: "中文星期，如 星期一" },
-  { token: "{{clipboard}}", label: "剪贴板", hint: "当前剪贴板中的纯文本内容" },
-];
-
 function splitAliases(raw: string, primaryTrigger: string): string[] {
   return Array.from(new Set(
     raw
@@ -47,27 +40,36 @@ function normalizeShortcutCodeInput(raw: string): string {
   return raw.replace(/[^a-zA-Z]/g, "").toLowerCase().slice(0, 24);
 }
 
-function summarizeContent(content: string): string {
-  const lines = content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return "（空内容）";
-  const first = lines[0];
-  return lines.length > 1 ? `${first}  (+${lines.length - 1} 行)` : first;
-}
-
-function matchKindLabel(kind: SnippetMatchResult["matchKind"]): string {
-  if (kind === "exact") return "整句精确命中";
-  if (kind === "homophone") return "整句同音命中";
-  if (kind === "shortcutCode") return "输入法短码命中";
-  return "";
-}
-
 export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } = {}) {
+  const { t, locale } = useI18n();
   const prefs = useDictPrefs((s) => s.prefs);
   const patch = useDictPrefs((s) => s.patch);
   const snippets = prefs.snippets;
+
+  const dynamicVariables = useMemo<Array<{ token: string; label: string; hint: string }>>(() => [
+    { token: "{{date}}", label: t("dictation.snippets.var.date"), hint: t("dictation.snippets.var.dateHint") },
+    { token: "{{time}}", label: t("dictation.snippets.var.time"), hint: t("dictation.snippets.var.timeHint") },
+    { token: "{{datetime}}", label: t("dictation.snippets.var.datetime"), hint: t("dictation.snippets.var.datetimeHint") },
+    { token: "{{weekday}}", label: t("dictation.snippets.var.weekday"), hint: t("dictation.snippets.var.weekdayHint") },
+    { token: "{{clipboard}}", label: t("dictation.snippets.var.clipboard"), hint: t("dictation.snippets.var.clipboardHint") },
+  ], [t]);
+
+  const summarizeContent = (content: string): string => {
+    const lines = content
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return t("dictation.snippets.emptyContent");
+    const first = lines[0];
+    return lines.length > 1 ? t("dictation.snippets.moreLines", { first, count: lines.length - 1 }) : first;
+  };
+
+  const matchKindLabel = (kind: SnippetMatchResult["matchKind"]): string => {
+    if (kind === "exact") return t("dictation.snippets.matchExact");
+    if (kind === "homophone") return t("dictation.snippets.matchHomophone");
+    if (kind === "shortcutCode") return t("dictation.snippets.matchShortcutCode");
+    return "";
+  };
 
   const [search, setSearch] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -125,23 +127,23 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
         .catch((error) => {
           if (seq !== testSeqRef.current) return;
           setTestResult(null);
-          setTestError(`试跑失败：${String(error)}`);
+          setTestError(t("dictation.snippets.testFailed", { error: String(error) }));
         });
     }, 150);
     return () => {
       if (testTimer.current) clearTimeout(testTimer.current);
     };
-  }, [testInput, snippets, prefs.snippetsHomophoneMatch]);
+  }, [testInput, snippets, prefs.snippetsHomophoneMatch, t]);
 
   const commitSnippets = (updater: (current: QuickSnippet[]) => QuickSnippet[]) => {
     setSaveError("");
     void patch((current) => ({ snippets: updater(current.snippets) }))
-      .catch((error) => setSaveError(`保存失败：${String(error)}`));
+      .catch((error) => setSaveError(t("dictation.common.saveFailed", { error: String(error) })));
   };
 
   const openCreate = () => {
     if (snippets.length >= MAX_QUICK_SNIPPETS) {
-      setSaveError(`最多支持 ${MAX_QUICK_SNIPPETS} 条快捷短语`);
+      setSaveError(t("dictation.snippets.maxLimit", { max: MAX_QUICK_SNIPPETS }));
       return;
     }
     setEditingId(null);
@@ -156,7 +158,7 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
   const openEdit = (item: QuickSnippet) => {
     setEditingId(item.id);
     setDraftTrigger(item.trigger);
-    setDraftAliases(item.aliases.join("、"));
+    setDraftAliases(item.aliases.join(locale === "en" ? ", " : "、"));
     setDraftCode(item.shortcutCode);
     setDraftContent(item.content);
     setEditorError("");
@@ -185,15 +187,17 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
     const shortcutCode = isMacOS ? "" : normalizeShortcutCodeInput(draftCode);
     const content = draftContent;
     if (!trigger && !shortcutCode) {
-      setEditorError(isMacOS ? "请填写语音触发词" : "请至少填写一个语音触发词或打字短码");
+      setEditorError(
+        isMacOS ? t("dictation.snippets.errTriggerRequiredMac") : t("dictation.snippets.errTriggerRequiredWin"),
+      );
       return;
     }
     if (!content.trim()) {
-      setEditorError("请填写展开后的正文内容");
+      setEditorError(t("dictation.snippets.errContentRequired"));
       return;
     }
     if (content.length > 20_000) {
-      setEditorError("单条快捷短语正文不能超过 20000 个字符");
+      setEditorError(t("dictation.snippets.errContentTooLong"));
       return;
     }
     const aliases = splitAliases(draftAliases, trigger);
@@ -216,7 +220,7 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
       }));
       setEditorOpen(false);
     } catch (error) {
-      setEditorError(`保存失败：${String(error)}`);
+      setEditorError(t("dictation.common.saveFailed", { error: String(error) }));
     } finally {
       setEditorSaving(false);
     }
@@ -242,49 +246,51 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
 
       <Group>
         <Row
-          label="整句同音匹配"
-          hint="仅在整句说出触发词时生效：容忍轻微同音错别字（如「开票新息」→「开票信息」）；句中提到绝不误触，两条短语同音碰撞时自动放弃。"
+          label={t("dictation.snippets.homophoneLabel")}
+          hint={t("dictation.snippets.homophoneHint")}
         >
           <Switch
             checked={prefs.snippetsHomophoneMatch}
             onChange={(value) => {
               setSaveError("");
               void patch({ snippetsHomophoneMatch: value })
-                .catch((error) => setSaveError(`保存失败：${String(error)}`));
+                .catch((error) => setSaveError(t("dictation.common.saveFailed", { error: String(error) })));
             }}
-            label="整句同音匹配"
+            label={t("dictation.snippets.homophoneLabel")}
           />
         </Row>
       </Group>
 
       <Group
-        title={`短语列表${snippets.length > 0 ? `（${snippets.length}）` : ""}`}
+        title={snippets.length > 0
+          ? t("dictation.snippets.listTitleCount", { count: snippets.length })
+          : t("dictation.snippets.listTitle")}
         right={
           <div className="flex items-center gap-2">
             {snippets.length > 0 && (
               <Input
                 size="sm"
                 className="w-40"
-                placeholder="搜索触发词或内容…"
+                placeholder={t("dictation.snippets.searchPlaceholder")}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                aria-label="搜索快捷短语"
+                aria-label={t("dictation.snippets.searchAria")}
               />
             )}
             <Button size="sm" variant="primary" onClick={openCreate}>
               <Plus className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-              新建短语
+              {t("dictation.snippets.newSnippet")}
             </Button>
           </div>
         }
       >
         {snippets.length === 0 ? (
           <div className="flex flex-col items-start gap-2 px-1 py-4 text-[13px] text-[var(--color-fg-subtle)]">
-            <p>暂无快捷短语。按住快捷键整句说出触发词（如「我的邮箱」），会跳过润色直接展开整段多行内容。</p>
+            <p>{t("dictation.snippets.emptyHint")}</p>
           </div>
         ) : filteredSnippets.length === 0 ? (
           <div className="px-1 py-4 text-[13px] text-[var(--color-fg-subtle)]">
-            没有匹配的快捷短语
+            {t("dictation.snippets.noMatch")}
           </div>
         ) : (
           <div className="flex flex-col">
@@ -299,15 +305,15 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
                 <Switch
                   checked={item.enabled}
                   onChange={(value) => toggleItem(item.id, value)}
-                  label={`启用快捷短语 ${item.trigger || item.shortcutCode}`}
+                  label={t("dictation.snippets.enableItemAria", { name: item.trigger || item.shortcutCode })}
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate text-[13.5px] font-medium text-[var(--color-fg)]">
-                      {item.trigger || "（仅打字短码）"}
+                      {item.trigger || t("dictation.snippets.codeOnly")}
                     </span>
                     {item.shortcutCode && (
-                      <Tooltip content={isMacOS ? "打字短码（Windows 内置输入法可用）" : "在说吧输入法中敲此短码可直接在首位候选展开"}>
+                      <Tooltip content={isMacOS ? t("dictation.snippets.codeTooltipMac") : t("dictation.snippets.codeTooltipWin")}>
                         <Pill className="font-mono text-[11px] text-[var(--color-accent-text)]">
                           {item.shortcutCode}
                         </Pill>
@@ -329,21 +335,21 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
                   </p>
                 </div>
                 <div className="flex flex-none items-center gap-1">
-                  <Tooltip content="编辑">
+                  <Tooltip content={t("dictation.common.edit")}>
                     <IconButton
                       size="sm"
-                      label={`编辑 ${item.trigger || item.shortcutCode}`}
+                      label={t("dictation.snippets.editItemAria", { name: item.trigger || item.shortcutCode })}
                       title=""
                       onClick={() => openEdit(item)}
                     >
                       <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
                     </IconButton>
                   </Tooltip>
-                  <Tooltip content="删除">
+                  <Tooltip content={t("dictation.common.delete")}>
                     <IconButton
                       size="sm"
                       variant="dangerText"
-                      label={`删除 ${item.trigger || item.shortcutCode}`}
+                      label={t("dictation.snippets.deleteItemAria", { name: item.trigger || item.shortcutCode })}
                       title=""
                       onClick={() => removeItem(item.id)}
                     >
@@ -358,14 +364,14 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
       </Group>
 
       {snippets.length > 0 && (
-        <Group title="试一试">
+        <Group title={t("dictation.snippets.testTitle")}>
           <div className="flex flex-col gap-2 px-1 py-1">
             <Input
               size="sm"
-              placeholder="输入一句模拟语音或打字短码（如：呃，我的邮箱啊。 或 yx）"
+              placeholder={t("dictation.snippets.testPlaceholder")}
               value={testInput}
               onChange={(e) => setTestInput(e.target.value)}
-              aria-label="测试快捷短语匹配"
+              aria-label={t("dictation.snippets.testAria")}
             />
             {testError && <p role="alert" className="text-xs text-[var(--color-err)]">{testError}</p>}
             {testResult && (
@@ -380,8 +386,11 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
                 <div className="flex items-center gap-2 text-[var(--color-fg-subtle)]">
                   <span className={testResult.matched ? "font-medium text-[var(--color-ok)]" : ""}>
                     {testResult.matched
-                      ? `${matchKindLabel(testResult.matchKind)}（${testResult.trigger || testInput.trim()}）`
-                      : "未命中快捷短语（将走正常听写流程）"}
+                      ? t("dictation.snippets.testMatched", {
+                          kind: matchKindLabel(testResult.matchKind),
+                          trigger: testResult.trigger || testInput.trim(),
+                        })
+                      : t("dictation.snippets.testUnmatched")}
                   </span>
                 </div>
                 {testResult.matched && (
@@ -398,15 +407,15 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
       <Modal
         open={editorOpen}
         onClose={editorSaving ? undefined : () => setEditorOpen(false)}
-        title={editingId ? "编辑快捷短语" : "新建快捷短语"}
+        title={editingId ? t("dictation.snippets.modalEditTitle") : t("dictation.snippets.modalCreateTitle")}
         className="max-w-lg"
         footer={
           <>
             <Button size="sm" variant="ghost" disabled={editorSaving} onClick={() => setEditorOpen(false)}>
-              取消
+              {t("dictation.common.cancel")}
             </Button>
             <Button size="sm" variant="primary" disabled={editorSaving} onClick={() => void saveDraft()}>
-              保存
+              {t("dictation.common.save")}
             </Button>
           </>
         }
@@ -414,11 +423,11 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
         <div className="flex flex-col gap-4">
           <label className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-[var(--color-fg-muted)]">
-              语音触发词
+              {t("dictation.snippets.triggerLabel")}
             </span>
             <Input
               autoFocus
-              placeholder="如：我的邮箱、开票信息、公司地址"
+              placeholder={t("dictation.snippets.triggerPlaceholder")}
               value={draftTrigger}
               onChange={(e) => {
                 setDraftTrigger(e.target.value);
@@ -429,13 +438,13 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
 
           <div className={cn("grid grid-cols-1 gap-3", !isMacOS && "sm:grid-cols-2")}>
             <label className="flex flex-col gap-1.5">
-              <Tooltip content="可填多个顺口说法，用逗号或顿号分隔，任一命中都会展开。">
+              <Tooltip content={t("dictation.snippets.aliasesTooltip")}>
                 <span tabIndex={0} className="ui-help-label w-fit text-xs font-medium text-[var(--color-fg-muted)]">
-                  别名（选填）
+                  {t("dictation.snippets.aliasesLabel")}
                 </span>
               </Tooltip>
               <Input
-                placeholder="如：常用邮箱、发邮箱"
+                placeholder={t("dictation.snippets.aliasesPlaceholder")}
                 value={draftAliases}
                 onChange={(e) => setDraftAliases(e.target.value)}
               />
@@ -443,13 +452,13 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
 
             {!isMacOS && (
               <label className="flex flex-col gap-1.5">
-                <Tooltip content="在说吧内置输入法（Beta）中敲此纯字母短码，将在首位候选直接展开；未填短码也可用触发词简拼或全拼唤出。">
+                <Tooltip content={t("dictation.snippets.codeTooltip")}>
                   <span tabIndex={0} className="ui-help-label w-fit text-xs font-medium text-[var(--color-fg-muted)]">
-                    输入法打字短码（选填）
+                    {t("dictation.snippets.codeLabel")}
                   </span>
                 </Tooltip>
                 <Input
-                  placeholder="纯字母，如：yx、dz"
+                  placeholder={t("dictation.snippets.codePlaceholder")}
                   value={draftCode}
                   onChange={(e) => setDraftCode(normalizeShortcutCodeInput(e.target.value))}
                 />
@@ -459,14 +468,14 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
 
           <div className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Tooltip content="支持多行文本与动态变量；命中后跳过智能润色和本地规则，原样上屏。">
+              <Tooltip content={t("dictation.snippets.contentTooltip")}>
                 <span tabIndex={0} className="ui-help-label text-xs font-medium text-[var(--color-fg-muted)]">
-                  展开内容
+                  {t("dictation.snippets.contentLabel")}
                 </span>
               </Tooltip>
               <div className="flex flex-wrap items-center gap-1">
-                {DYNAMIC_VARIABLES.map((item) => (
-                  <Tooltip key={item.token} content={`${item.hint}（插入 ${item.token}）`}>
+                {dynamicVariables.map((item) => (
+                  <Tooltip key={item.token} content={t("dictation.snippets.insertVarTooltip", { hint: item.hint, token: item.token })}>
                     <Button
                       size="sm"
                       variant="text"
@@ -483,7 +492,7 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
             <Textarea
               ref={contentRef}
               rows={6}
-              placeholder={"填写要展开的完整内容，可包含换行或动态变量，如：\n今天是 {{date}}（{{weekday}}）"}
+              placeholder={t("dictation.snippets.contentPlaceholder")}
               value={draftContent}
               onChange={(e) => {
                 setDraftContent(e.target.value);
@@ -524,7 +533,7 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
 export function QuickSnippetsModal({
   open,
   onClose,
-  title = "快捷短语",
+  title,
   showToggle = false,
 }: {
   open: boolean;
@@ -532,6 +541,8 @@ export function QuickSnippetsModal({
   title?: string;
   showToggle?: boolean;
 }) {
+  const t = useT();
+  const resolvedTitle = title ?? t("dictation.snippets.title");
   const enabled = useDictPrefs((s) => s.prefs.snippetsEnabled);
   const patch = useDictPrefs((s) => s.patch);
 
@@ -539,7 +550,7 @@ export function QuickSnippetsModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={title}
+      title={resolvedTitle}
       className="h-[78vh] max-h-[680px] max-w-2xl"
       footer={
         <>
@@ -548,13 +559,13 @@ export function QuickSnippetsModal({
               <Switch
                 checked={enabled}
                 onChange={(value) => void patch({ snippetsEnabled: value })}
-                label={`启用${title}`}
+                label={t("dictation.snippets.enableLabel", { title: resolvedTitle })}
               />
-              <span>{enabled ? "已开启" : "已关闭"}</span>
+              <span>{enabled ? t("dictation.common.stateOn") : t("dictation.common.stateOff")}</span>
             </label>
           )}
           <Button size="sm" variant="primary" onClick={onClose}>
-            完成
+            {t("dictation.common.done")}
           </Button>
         </>
       }

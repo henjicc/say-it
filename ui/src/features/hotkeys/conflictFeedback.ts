@@ -1,6 +1,7 @@
 import { create } from "zustand";
+import { t } from "@/i18n";
 
-const SHORTCUT_CONFLICT_PREFIX = "快捷键冲突：";
+const SHORTCUT_CONFLICT_PREFIXES = ["快捷键冲突：", "Shortcut conflict: "] as const;
 
 interface ShortcutConflictState {
   message: string | null;
@@ -15,19 +16,27 @@ export const useShortcutConflictStore = create<ShortcutConflictState>((set) => (
 }));
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error || "未知错误");
+  return error instanceof Error ? error.message : String(error || t("common.error.unknown"));
+}
+
+function matchConflictPrefix(text: string): { index: number; length: number } | null {
+  for (const prefix of SHORTCUT_CONFLICT_PREFIXES) {
+    const index = text.indexOf(prefix);
+    if (index >= 0) return { index, length: prefix.length };
+  }
+  return null;
 }
 
 export function isShortcutConflictError(error: unknown): boolean {
-  return errorText(error).includes(SHORTCUT_CONFLICT_PREFIX);
+  return matchConflictPrefix(errorText(error)) !== null;
 }
 
 /** 仅接管后端明确标记的快捷键冲突，其他保存错误仍由原页面展示。 */
 export function reportShortcutConflict(error: unknown): boolean {
   const text = errorText(error);
-  const marker = text.indexOf(SHORTCUT_CONFLICT_PREFIX);
-  if (marker < 0) return false;
-  const message = text.slice(marker + SHORTCUT_CONFLICT_PREFIX.length).trim();
-  useShortcutConflictStore.getState().show(message || "当前快捷键已被其他功能使用，不能重复设置。");
+  const match = matchConflictPrefix(text);
+  if (!match) return false;
+  const message = text.slice(match.index + match.length).trim();
+  useShortcutConflictStore.getState().show(message || t("common.shortcutConflict.defaultMessage"));
   return true;
 }

@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { AlignLeft, FileAudio, Languages, RadioTower, SlidersHorizontal, Type } from "lucide-react";
+import { useT } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { Group } from "@/components/ui/Group";
 import { InspectorBody, InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
@@ -15,15 +16,6 @@ import { FileRecognitionPanel, TranscriptionModelRow, useTranscriptionSettings }
 import { SubtitleAsrRow, SubtitleModeRow, SubtitleOutputRow, SubtitleShortcutRow, SubtitleSourceRow } from "./SubtitleSections";
 
 const iconProps = { strokeWidth: 1.6, "aria-hidden": true } as const;
-
-const TITLES: Record<SubtitleNodeKey, string> = {
-  basics: "基础",
-  translation: "翻译",
-  style: "样式",
-  output: "输出",
-  fromRecording: "从录音识别",
-  align: "按文稿对齐",
-};
 
 /** 生成字幕文件的两项：选文件识别，或按已有文稿对齐。 */
 const FILE_NODES: SubtitleNodeKey[] = ["fromRecording", "align"];
@@ -52,15 +44,17 @@ export function useSubtitlePreviewLifecycle(active = true) {
 }
 
 export function SubtitleRunButton({ className, size }: { className?: string; size?: "sm" }) {
+  const t = useT();
   const running = useSubtitleStore((s) => s.running);
   return (
     <Button variant={running ? "danger" : "primary"} size={size} className={className} onClick={toggleSubtitles}>
-      {running ? "停止字幕" : "开始字幕"}
+      {running ? t("subtitles.page.stopCaptions") : t("subtitles.page.startCaptions")}
     </Button>
   );
 }
 
 export function SubtitlesPage() {
+  const t = useT();
   useSubtitlePreviewLifecycle();
   const node = useUiStore((s) => s.subtitleNode);
   const setNode = useUiStore((s) => s.setSubtitleNode);
@@ -68,34 +62,43 @@ export function SubtitlesPage() {
   const running = useSubtitleStore((s) => s.running);
   const previewActive = useSubtitleStore((s) => s.previewActive);
 
+  const titles: Record<SubtitleNodeKey, string> = {
+    basics: t("subtitles.page.node.basics"),
+    translation: t("subtitles.page.node.translation"),
+    style: t("subtitles.page.node.style"),
+    output: t("subtitles.page.node.output"),
+    fromRecording: t("subtitles.page.node.fromRecording"),
+    align: t("subtitles.page.node.align"),
+  };
+
   const fileNode = FILE_NODES.includes(node);
   const items: NodeItem<SubtitleNodeKey>[] = [
     {
       key: "basics",
-      label: TITLES.basics,
+      label: titles.basics,
       icon: <SlidersHorizontal {...iconProps} />,
       headingBefore: {
-        label: "实时字幕",
-        action: <span className={cn("text-xs", running ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-faint)]")}>{running ? "运行中" : "未运行"}</span>,
+        label: t("subtitles.page.groupLive"),
+        action: <span className={cn("text-xs", running ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-faint)]")}>{running ? t("subtitles.page.statusRunning") : t("subtitles.page.statusIdle")}</span>,
       },
     },
-    { key: "translation", label: TITLES.translation, icon: <Languages {...iconProps} />, off: !prefs.translationEnabled },
-    { key: "style", label: TITLES.style, icon: <Type {...iconProps} /> },
-    { key: "output", label: TITLES.output, icon: <RadioTower {...iconProps} /> },
-    { key: "fromRecording", label: TITLES.fromRecording, icon: <FileAudio {...iconProps} />, headingBefore: { label: "生成字幕" } },
-    { key: "align", label: TITLES.align, icon: <AlignLeft {...iconProps} /> },
+    { key: "translation", label: titles.translation, icon: <Languages {...iconProps} />, off: !prefs.translationEnabled },
+    { key: "style", label: titles.style, icon: <Type {...iconProps} /> },
+    { key: "output", label: titles.output, icon: <RadioTower {...iconProps} /> },
+    { key: "fromRecording", label: titles.fromRecording, icon: <FileAudio {...iconProps} />, headingBefore: { label: t("subtitles.page.groupGenerate") } },
+    { key: "align", label: titles.align, icon: <AlignLeft {...iconProps} /> },
   ];
 
   return (
     <MasterDetail
       wide={fileNode}
-      title="字幕"
+      title={t("subtitles.page.title")}
       activeKey={node}
       keyOrder={items.map((item) => item.key)}
-      list={<NodeList ariaLabel="字幕设置" items={items} active={node} onSelect={setNode} />}
+      list={<NodeList ariaLabel={t("subtitles.page.navAria")} items={items} active={node} onSelect={setNode} />}
     >
       <InspectorHeader
-        title={TITLES[node]}
+        title={titles[node]}
         right={!fileNode && <>
           <Button
             size="sm"
@@ -103,15 +106,15 @@ export function SubtitlesPage() {
             disabled={running}
             onClick={() => { void (previewActive ? hideSubtitlePreview() : showSubtitlePreview(prefs)); }}
           >
-            {previewActive ? "关闭预览" : "预览"}
+            {previewActive ? t("subtitles.page.closePreview") : t("subtitles.page.preview")}
           </Button>
           <SubtitleRunButton size="sm" />
         </>}
       />
       {node === "basics" && (
         <InspectorBody>
-          <Group title="触发"><SubtitleShortcutRow /></Group>
-          <Group title="识别"><SubtitleSourceRow /><SubtitleAsrRow /></Group>
+          <Group title={t("subtitles.page.groupTrigger")}><SubtitleShortcutRow /></Group>
+          <Group title={t("subtitles.page.groupRecognition")}><SubtitleSourceRow /><SubtitleAsrRow /></Group>
         </InspectorBody>
       )}
       {node === "translation" && <SubtitleTranslationPanel />}

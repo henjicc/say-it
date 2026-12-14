@@ -7,6 +7,7 @@ import {
   shortcutLabel,
   type ShortcutCombo,
 } from "@/features/dictation/hotkeys";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { useDictationStore } from "@/store/useDictationStore";
@@ -50,6 +51,7 @@ function matchesShortcut(shortcut: ShortcutCombo, target: ShortcutCombo) {
  * 默认 CapsLock 单击（pressHoldMode = false）；切换预设、录制自定义按键或切换触发方式时舞台实时联动。
  */
 export function TriggerStep({ error }: { error: string }) {
+  const t = useT();
   const shortcut = useDictationStore((state) => state.shortcut);
   const pressHoldMode = useDictationStore((state) => state.pressHoldMode);
   const [capturing, setCapturing] = useState(false);
@@ -121,7 +123,7 @@ export function TriggerStep({ error }: { error: string }) {
 
   const applyTriggerMode = async (hold: boolean) => {
     if (hold && capsHoldUnsupported) {
-      setSaveError("macOS 的 Caps Lock 仅支持按一下开关模式，如需按住说话请改用 Fn 或 ⌥ + Space");
+      setSaveError(t("onboarding.trigger.capsHoldUnsupported"));
       return;
     }
     setSaveError("");
@@ -137,17 +139,20 @@ export function TriggerStep({ error }: { error: string }) {
   const isLit = demoPhase === 1 || demoPhase === 2;
   const capsuleVisible = demoPhase === 1 || demoPhase === 2;
 
-  const step1Text = `${pressHoldMode ? "按住" : "按一下"} ${capText}`;
-  const step2Text = pressHoldMode ? "说话，松开结束" : "说话，再按一下结束";
+  const step1Text = t(pressHoldMode ? "onboarding.trigger.step1Hold" : "onboarding.trigger.step1Tap", { key: capText });
+  const step2Text = t(pressHoldMode ? "onboarding.trigger.step2Hold" : "onboarding.trigger.step2Tap");
+  const step3Text = t("onboarding.trigger.step3");
 
   return (
-    <div className="space-y-4" aria-label="设置唤起快捷键">
+    <div className="space-y-4" aria-label={t("onboarding.trigger.ariaLabel")}>
       <div className="space-y-1 text-center">
-        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">设置你的唤起快捷键</h1>
+        <h1 className="text-[22px] leading-[1.3] font-semibold tracking-tight text-[var(--color-fg)]">
+          {t("onboarding.trigger.title")}
+        </h1>
         <p className="flex min-h-[24px] items-center justify-center gap-1 text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
-          <span>默认单击</span>
+          <span>{t("onboarding.trigger.subtitleBefore")}</span>
           <span className="font-medium text-[var(--color-fg)]">CapsLock</span>
-          <span>即可开始说话，也可随时录成其他键。</span>
+          <span>{t("onboarding.trigger.subtitleAfter")}</span>
         </p>
       </div>
 
@@ -155,18 +160,18 @@ export function TriggerStep({ error }: { error: string }) {
       <div className="space-y-4 py-1">
         <div
           role="img"
-          aria-label={`${step1Text}，${step2Text}，文字直接输入`}
+          aria-label={t("onboarding.trigger.demoAria", { step1: step1Text, step2: step2Text, step3: step3Text })}
           className="relative flex flex-col items-center gap-5"
         >
           {/* 模拟目标软件输入框（同心圆：外 7px = 内发送键 4px + 3px 内边距） */}
           <div className="ob-card flex h-10 w-full max-w-[440px] items-center justify-between gap-2 rounded-[7px] py-[3px] pr-[3px] pl-3.5 text-[13px]">
             <div className="truncate">
               {demoPhase === 0 || demoPhase === 1 ? (
-                <span className="text-[var(--color-fg-faint)]">光标所在输入框…</span>
+                <span className="text-[var(--color-fg-faint)]">{t("onboarding.trigger.demoPlaceholder")}</span>
               ) : demoPhase === 2 ? (
-                <span className="text-[var(--color-fg-muted)]">下午三点开会，记得带…</span>
+                <span className="text-[var(--color-fg-muted)]">{t("onboarding.trigger.demoPartial")}</span>
               ) : (
-                <span className="text-[var(--color-fg)]">下午三点开会，记得带周报。</span>
+                <span className="text-[var(--color-fg)]">{t("onboarding.trigger.demoFinal")}</span>
               )}
               <span className="ob-demo-caret" aria-hidden />
             </div>
@@ -209,14 +214,16 @@ export function TriggerStep({ error }: { error: string }) {
                   />
                 ))}
               </div>
-              <span className="text-xs font-medium text-[var(--color-fg-muted)]">聆听中</span>
+              <span className="text-xs font-medium text-[var(--color-fg-muted)]">
+                {t("onboarding.trigger.listening")}
+              </span>
             </div>
           </div>
         </div>
 
         {/* 同步 3 步说明条 */}
         <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs">
-          {[step1Text, step2Text, "文字直接输入"].map((label, index) => {
+          {[step1Text, step2Text, step3Text].map((label, index) => {
             const active = demoPhase === index + 1;
             return (
               <span
@@ -246,7 +253,9 @@ export function TriggerStep({ error }: { error: string }) {
       {/* 快捷键预设 + 自定义录制 + 触发方式（平铺分隔，无外框套盒） */}
       <div className="flex flex-col gap-3.5 border-y border-[var(--color-line)] py-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <span className="text-[13px] font-medium text-[var(--color-fg)]">选择或自定义按键</span>
+          <span className="text-[13px] font-medium text-[var(--color-fg)]">
+            {t("onboarding.trigger.chooseKey")}
+          </span>
           <div className="flex flex-wrap items-center gap-2">
             {presets.map((preset) => {
               const selected = !capturing && activePreset?.id === preset.id;
@@ -283,17 +292,19 @@ export function TriggerStep({ error }: { error: string }) {
               )}
             >
               {capturing
-                ? capturePreview || "按下按键…（Esc 取消）"
+                ? capturePreview || t("onboarding.trigger.capturePrompt")
                 : !activePreset && shortcutLabel(shortcut)
-                  ? `${shortcutLabel(shortcut)}（重录）`
-                  : "自定义录制"}
+                  ? t("onboarding.trigger.rerecord", { label: shortcutLabel(shortcut) })
+                  : t("onboarding.trigger.customRecord")}
             </button>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-line-soft)] pt-3.5">
-          <span className="text-[13px] font-medium text-[var(--color-fg)]">触发方式</span>
-          <div role="radiogroup" aria-label="触发方式" className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs">
+          <span className="text-[13px] font-medium text-[var(--color-fg)]">
+            {t("onboarding.trigger.modeLabel")}
+          </span>
+          <div role="radiogroup" aria-label={t("onboarding.trigger.modeLabel")} className="inline-flex h-[var(--control-h)] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px] text-xs">
             <button
               type="button"
               role="radio"
@@ -306,14 +317,14 @@ export function TriggerStep({ error }: { error: string }) {
                   : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
-              按一下
+              {t("onboarding.trigger.modeTap")}
             </button>
             <button
               type="button"
               role="radio"
               aria-checked={pressHoldMode}
               disabled={capsHoldUnsupported && !pressHoldMode}
-              title={capsHoldUnsupported ? "macOS 的 Caps Lock 仅支持按一下开关模式" : undefined}
+              title={capsHoldUnsupported ? t("onboarding.trigger.capsHoldTitle") : undefined}
               onClick={() => void applyTriggerMode(true)}
               className={cn(
                 "h-full rounded-[5px] border px-3 transition-colors",
@@ -324,7 +335,7 @@ export function TriggerStep({ error }: { error: string }) {
                     : "cursor-pointer border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
               )}
             >
-              按住说话
+              {t("onboarding.trigger.modeHold")}
             </button>
           </div>
         </div>

@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from "lucide-react";
 import { cn } from "@/lib/cn";
+import { useT } from "@/i18n";
 import type { WaveformColumn } from "@/components/transcription/subtitle-editor/waveform";
 
 const BAR_COUNT = 76;
@@ -85,6 +86,7 @@ export function AudioTransportBar({
   onToggleMute,
   className,
 }: AudioTransportBarProps) {
+  const t = useT();
   const waveRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
@@ -123,8 +125,8 @@ export function AudioTransportBar({
           type="button"
           className={iconBtn}
           disabled={disabled || scrubberDisabled}
-          aria-label="后退 5 秒"
-          title="后退 5 秒"
+          aria-label={t("common.audioTransport.seekBack5s")}
+          title={t("common.audioTransport.seekBack5s")}
           onClick={() => onSeek(Math.max(0, clamped - SEEK_SKIP_MS))}
         >
           <span className="relative grid place-items-center">
@@ -136,8 +138,8 @@ export function AudioTransportBar({
         <button
           type="button"
           disabled={disabled}
-          aria-label={playing ? "暂停" : "播放"}
-          title={playing ? "暂停（空格）" : "播放（空格）"}
+          aria-label={playing ? t("common.audioTransport.pause") : t("common.audioTransport.play")}
+          title={playing ? t("common.audioTransport.pauseTitle") : t("common.audioTransport.playTitle")}
           onClick={onTogglePlay}
           className={cn(
             "grid h-[34px] w-[34px] flex-none cursor-pointer place-items-center rounded-full bg-[var(--color-accent-control)] text-[var(--color-accent-control-contrast)] shadow-[var(--shadow-sm)] transition-transform duration-[var(--dur-fast)] hover:scale-[1.03] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-bg)]",
@@ -154,8 +156,8 @@ export function AudioTransportBar({
           type="button"
           className={iconBtn}
           disabled={disabled || scrubberDisabled}
-          aria-label="前进 5 秒"
-          title="前进 5 秒"
+          aria-label={t("common.audioTransport.seekForward5s")}
+          title={t("common.audioTransport.seekForward5s")}
           onClick={() => onSeek(Math.min(safeMax, clamped + SEEK_SKIP_MS))}
         >
           <span className="relative grid place-items-center">
@@ -174,7 +176,7 @@ export function AudioTransportBar({
         <div
           ref={waveRef}
           role="slider"
-          aria-label="播放进度"
+          aria-label={t("common.audioTransport.progressAria")}
           aria-valuemin={0}
           aria-valuemax={Math.round(safeMax)}
           aria-valuenow={Math.round(clamped)}
@@ -296,8 +298,8 @@ export function AudioTransportBar({
         <button
           type="button"
           disabled={disabled}
-          title="切换播放速度"
-          aria-label="播放速度"
+          title={t("common.audioTransport.rateTitle")}
+          aria-label={t("common.audioTransport.rateAria")}
           onClick={onCycleRate}
           className="h-[26px] min-w-[44px] cursor-pointer rounded-[var(--radius-sm)] px-2 font-mono text-[11.5px] font-medium tabular-nums text-[var(--color-fg-muted)] transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)] disabled:cursor-not-allowed disabled:opacity-40 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
         >
@@ -308,8 +310,8 @@ export function AudioTransportBar({
           <button
             type="button"
             disabled={disabled}
-            aria-label={muted ? "取消静音" : "静音"}
-            title={muted ? "取消静音" : "静音"}
+            aria-label={muted ? t("common.audioTransport.unmute") : t("common.audioTransport.mute")}
+            title={muted ? t("common.audioTransport.unmute") : t("common.audioTransport.mute")}
             onClick={onToggleMute}
             className={iconBtn}
           >
