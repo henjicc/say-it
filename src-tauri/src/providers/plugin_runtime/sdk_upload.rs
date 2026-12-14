@@ -176,7 +176,10 @@ impl HostState {
                 if proxied {
                     super::reject_forbidden_proxied_dns(&url).await?;
                 }
-                request.send().await.map_err(|error| error.to_string())
+                request
+                    .send()
+                    .await
+                    .map_err(|error| crate::providers::shared_http::format_error_chain(&error))
             };
             let result = tokio::select! {
                 result = send_fut => result,

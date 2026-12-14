@@ -1,6 +1,35 @@
 use std::sync::Mutex;
 
 use hyper_util::client::proxy::matcher::Matcher;
+use serde_json::{json, Value};
+
+/// 沿着 `std::error::Error::source()` 展开完整错误链并去重，避免 `reqwest::Error` 等封装错误
+/// 只显示顶层摘要而隐藏代理、TLS、DNS 或连接拒绝等真实原因。
+pub(crate) fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(current) = source {
+        let text = current.to_string();
+        if !text.is_empty() && !parts.iter().any(|existing| existing == &text) {
+            parts.push(text);
+        }
+        source = current.source();
+    }
+    parts.join(": ")
+}
+
+/// 提取 `reqwest::Error` 的非敏感结构化分类字段，供普通诊断日志记录（不含 URL 查询参数或凭据，
+/// 也不会触发 `diagnostics::sanitize` 的敏感键脱敏）。
+pub(crate) fn reqwest_error_diagnostics(error: &reqwest::Error) -> Value {
+    json!({
+        "isConnect": error.is_connect(),
+        "isTimeout": error.is_timeout(),
+        "isRedirect": error.is_redirect(),
+        "isRequest": error.is_request(),
+        "isBody": error.is_body(),
+        "status": error.status().map(|s| s.as_u16()),
+    })
+}
 
 /// 进程内共用的 HTTP 客户端：同一域名的后续请求复用连接池，不必重做 TLS 握手（走代理时约 1.5 秒）。
 ///
@@ -59,5 +88,41 @@ mod tests {
         }
         assert_eq!(BUILDS.load(Ordering::SeqCst), 2);
         assert_eq!(changed, 1);
+    }
+
+    #[test]
+    fn error_chain_expands_nested_sources_and_deduplicates() {
+        #[derive(Debug)]
+        struct NestedError {
+            message: &'static str,
+            inner: Option<Box<NestedError>>,
+        }
+        impl std::fmt::Display for NestedError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.message)
+            }
+        }
+        impl std::error::Error for NestedError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.inner
+                    .as_deref()
+                    .map(|inner| inner as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let err = NestedError {
+            message: "error sending request",
+            inner: Some(Box::new(NestedError {
+                message: "error sending request",
+                inner: Some(Box::new(NestedError {
+                    message: "tcp connect error: connection refused",
+                    inner: None,
+                })),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&err),
+            "error sending request: tcp connect error: connection refused"
+        );
     }
 }

@@ -45,12 +45,12 @@ async fn post_customization(api_key: &str, body: Value) -> Result<Value, String>
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("请求热词接口失败：{e}"))?;
+        .map_err(|e| format!("请求热词接口失败：{}", crate::providers::shared_http::format_error_chain(&e)))?;
     let status = resp.status();
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("读取热词接口响应失败：{e}"))?;
+        .map_err(|e| format!("读取热词接口响应失败：{}", crate::providers::shared_http::format_error_chain(&e)))?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|e| format!("热词接口响应解析失败：{e}（{}）", truncate(&text, 200)))?;
     if !status.is_success() {

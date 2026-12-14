@@ -244,7 +244,7 @@ pub(crate) async fn prewarm_connection(url: &str) -> Result<(), String> {
         .send()
         .await
         .map(drop)
-        .map_err(|error| error.to_string())
+        .map_err(|error| super::shared_http::format_error_chain(&error))
 }
 
 fn wait_for_host_io<T, F>(future: F) -> Result<T, String>
@@ -911,7 +911,7 @@ impl HostState {
             let mut bytes = Vec::new();
             loop {
                 let chunk = tokio::select! {
-                    chunk = stream.next() => chunk.transpose().map_err(|error| error.to_string())?,
+                    chunk = stream.next() => chunk.transpose().map_err(|error| super::shared_http::format_error_chain(&error))?,
                     _ = wait_for_stop(cancelled.clone(), deadline.clone()) => {
                         return Err(stop_reason(&cancelled, &deadline));
                     }
@@ -992,7 +992,7 @@ impl HostState {
             let (next_state, chunk) = wait_for_host_io(async move {
                 tokio::select! {
                     chunk = state.response.chunk() => {
-                        let chunk = chunk.map_err(|error| error.to_string())?;
+                        let chunk = chunk.map_err(|error| super::shared_http::format_error_chain(&error))?;
                         Ok((state, chunk))
                     },
                     _ = wait_for_stop(cancelled.clone(), deadline.clone()) => {
@@ -1080,7 +1080,7 @@ impl HostState {
                     None => {}
                 }
                 let response = tokio::select! {
-                    response = request.send() => response.map_err(|error| error.to_string())?,
+                    response = request.send() => response.map_err(|error| super::shared_http::format_error_chain(&error))?,
                     _ = wait_for_stop(cancelled.clone(), deadline.clone()) => {
                         return Err(stop_reason(&cancelled, &deadline));
                     },

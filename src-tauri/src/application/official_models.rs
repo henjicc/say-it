@@ -9,6 +9,7 @@ use crate::application::plugin_management::{
     download_model_pack_files, install_provider_plugin, list_provider_plugins,
 };
 use crate::providers::model_download;
+use crate::providers::shared_http::{format_error_chain, reqwest_error_diagnostics};
 use crate::providers::plugin::{plugin_staging_dir, safe_model_file_path, PluginRegistrySnapshot};
 use crate::state::RuntimeState;
 
@@ -85,6 +86,7 @@ async fn read_bounded_response(
     response: reqwest::Response,
     max_bytes: usize,
     label: &str,
+    target: &str,
 ) -> Result<Vec<u8>, String> {
     use futures_util::StreamExt;
     if let Some(len) = response.content_length() {
@@ -95,7 +97,18 @@ async fn read_bounded_response(
     let mut out = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("读取{label}失败：{error}"))?;
+        let chunk = chunk.map_err(|error| {
+            crate::application::diagnostics::event(
+                "warn",
+                "officialCatalog.requestFailed",
+                serde_json::json!({
+                    "target": target,
+                    "stage": "stream",
+                    "cause": reqwest_error_diagnostics(&error),
+                }),
+            );
+            format!("读取{label}失败：{}", format_error_chain(&error))
+        })?;
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!("{label}过大"));
         }
@@ -150,8 +163,19 @@ async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<OfficialModelPack
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("读取官方模型目录失败：{error}"))?;
-    let bytes = read_bounded_response(response, MAX_CATALOG_BYTES, "官方模型目录").await?;
+        .map_err(|error| {
+            crate::application::diagnostics::event(
+                "warn",
+                "officialCatalog.requestFailed",
+                serde_json::json!({
+                    "target": "catalog.json",
+                    "stage": "send",
+                    "cause": reqwest_error_diagnostics(&error),
+                }),
+            );
+            format!("读取官方模型目录失败：{}", format_error_chain(&error))
+        })?;
+    let bytes = read_bounded_response(response, MAX_CATALOG_BYTES, "官方模型目录", "catalog.json").await?;
     let catalog: Catalog =
         serde_json::from_slice(&bytes).map_err(|error| format!("官方模型目录格式错误：{error}"))?;
     if catalog.format_version != CATALOG_FORMAT_VERSION {
@@ -177,8 +201,19 @@ async fn fetch_plugin_catalog(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("读取官方插件目录失败：{error}"))?;
-    let bytes = read_bounded_response(response, MAX_CATALOG_BYTES, "官方插件目录").await?;
+        .map_err(|error| {
+            crate::application::diagnostics::event(
+                "warn",
+                "officialCatalog.requestFailed",
+                serde_json::json!({
+                    "target": "plugins.json",
+                    "stage": "send",
+                    "cause": reqwest_error_diagnostics(&error),
+                }),
+            );
+            format!("读取官方插件目录失败：{}", format_error_chain(&error))
+        })?;
+    let bytes = read_bounded_response(response, MAX_CATALOG_BYTES, "官方插件目录", "plugins.json").await?;
     parse_plugin_catalog_bytes(&bytes)
 }
 
@@ -347,9 +382,21 @@ pub(crate) async fn install_official_provider_plugin(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("下载官方插件包失败：{error}"))?;
+        .map_err(|error| {
+            crate::application::diagnostics::event(
+                "warn",
+                "officialCatalog.requestFailed",
+                serde_json::json!({
+                    "target": plugin.package.path,
+                    "stage": "send",
+                    "cause": reqwest_error_diagnostics(&error),
+                }),
+            );
+            format!("下载官方插件包失败：{}", format_error_chain(&error))
+        })?;
     let max_bytes = (plugin.package.size_bytes as usize).min(MAX_OFFICIAL_PLUGIN_BYTES as usize);
-    let bytes = read_bounded_response(response, max_bytes, "官方插件包").await?;
+    let bytes =
+        read_bounded_response(response, max_bytes, "官方插件包", &plugin.package.path).await?;
     if bytes.len() as u64 != plugin.package.size_bytes
         || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&plugin.package.sha256)
     {
@@ -439,7 +486,18 @@ pub(crate) async fn install_official_model_pack(
         result = client.get(format!("{REPO_BASE}/{}", pack.manifest.path)).send() => {
             result
                 .and_then(reqwest::Response::error_for_status)
-                .map_err(|error| format!("下载模型包清单失败：{error}"))?
+                .map_err(|error| {
+                    crate::application::diagnostics::event(
+                        "warn",
+                        "officialCatalog.requestFailed",
+                        serde_json::json!({
+                            "target": pack.manifest.path,
+                            "stage": "send",
+                            "cause": reqwest_error_diagnostics(&error),
+                        }),
+                    );
+                    format!("下载模型包清单失败：{}", format_error_chain(&error))
+                })?
         }
     };
     let max_pack_bytes = (pack.manifest.size_bytes as usize).min(MAX_MANIFEST_PACK_BYTES as usize);
@@ -449,7 +507,7 @@ pub(crate) async fn install_official_model_pack(
             drop(lease);
             return list_provider_plugins(state);
         }
-        result = read_bounded_response(response, max_pack_bytes, "模型包清单") => result?,
+        result = read_bounded_response(response, max_pack_bytes, "模型包清单", &pack.manifest.path) => result?,
     };
     if lease.cancel_action().is_some() {
         drop(lease);

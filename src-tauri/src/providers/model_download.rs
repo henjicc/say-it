@@ -572,9 +572,31 @@ async fn download_file(
             )
             .await);
         }
-        result = request.send() => result.map_err(|error| format!("下载模型失败：{error}"))?,
+        result = request.send() => result.map_err(|error| {
+            crate::application::diagnostics::event(
+                "warn",
+                "modelDownload.requestFailed",
+                serde_json::json!({
+                    "pluginId": plugin_id,
+                    "file": file.path,
+                    "stage": "send",
+                    "cause": super::shared_http::reqwest_error_diagnostics(&error),
+                }),
+            );
+            format!("下载模型失败：{}", super::shared_http::format_error_chain(&error))
+        })?,
     };
     if !response.status().is_success() {
+        crate::application::diagnostics::event(
+            "warn",
+            "modelDownload.requestFailed",
+            serde_json::json!({
+                "pluginId": plugin_id,
+                "file": file.path,
+                "stage": "status",
+                "status": response.status().as_u16(),
+            }),
+        );
         return Err(format!("下载模型失败：HTTP {}", response.status()));
     }
     let resume = offset > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
@@ -621,7 +643,19 @@ async fn download_file(
         let Some(chunk) = next else {
             break;
         };
-        let chunk = chunk.map_err(|error| format!("下载模型中断：{error}"))?;
+        let chunk = chunk.map_err(|error| {
+            crate::application::diagnostics::event(
+                "warn",
+                "modelDownload.requestFailed",
+                serde_json::json!({
+                    "pluginId": plugin_id,
+                    "file": file.path,
+                    "stage": "stream",
+                    "cause": super::shared_http::reqwest_error_diagnostics(&error),
+                }),
+            );
+            format!("下载模型中断：{}", super::shared_http::format_error_chain(&error))
+        })?;
         if let Some(hasher) = stream_hasher.as_mut() {
             hasher.update(&chunk);
         }

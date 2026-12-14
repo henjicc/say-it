@@ -435,7 +435,7 @@ fn save_connection_settings(
 
 fn obs_connect_error(error: obws::error::Error, host: &str, port: u16) -> String {
     let endpoint = format!("ws://{host}:{port}");
-    let detail = error_chain(&error);
+    let detail = crate::providers::shared_http::format_error_chain(&error);
     let guidance = match &error {
         obws::error::Error::Connect(_) => {
             "无法建立网络连接。请确认 OBS 已启动，并在“工具 → WebSocket 服务器设置”中启用 WebSocket 服务器，且端口与此处一致。"
@@ -454,19 +454,6 @@ fn obs_connect_error(error: obws::error::Error, host: &str, port: u16) -> String
         _ => "连接 OBS WebSocket 时发生异常。",
     };
     format!("无法连接 OBS WebSocket（{endpoint}）。{guidance}\n技术详情：{detail}")
-}
-
-fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut messages = vec![error.to_string()];
-    let mut source = error.source();
-    while let Some(current) = source {
-        let message = current.to_string();
-        if !messages.iter().any(|existing| existing == &message) {
-            messages.push(message);
-        }
-        source = current.source();
-    }
-    messages.join(": ")
 }
 
 async fn ensure_obs_support(client: &Client) -> Result<(), String> {

@@ -676,7 +676,8 @@ async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("读取响应失败：{e}"))?;
+        let chunk = chunk
+            .map_err(|e| format!("读取响应失败：{}", crate::providers::shared_http::format_error_chain(&e)))?;
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err("更新清单体积超出限制".into());
         }
@@ -704,7 +705,10 @@ async fn fetch_verified_manifest() -> Result<ManifestFetchOutcome, String> {
         let resp = match client.get(*url).send().await {
             Ok(resp) => resp,
             Err(error) => {
-                errors.push(format!("{source}: {error}"));
+                errors.push(format!(
+                    "{source}: {}",
+                    crate::providers::shared_http::format_error_chain(&error)
+                ));
                 continue;
             }
         };
@@ -923,7 +927,7 @@ async fn download_from_url(
         }
         let resp = tokio::select! {
             _ = cancel_flag.cancelled() => return Err("CANCELLED".into()),
-            res = req.send() => res.map_err(|e| format!("连接失败：{e}"))?,
+            res = req.send() => res.map_err(|e| format!("连接失败：{}", crate::providers::shared_http::format_error_chain(&e)))?,
         };
         if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 && attempt == 0 {
             let _ = tokio::fs::remove_file(part_path).await;
@@ -967,7 +971,8 @@ async fn download_from_url(
             let Some(chunk_res) = chunk_opt else {
                 break;
             };
-            let chunk = chunk_res.map_err(|e| format!("下载中断：{e}"))?;
+            let chunk = chunk_res
+                .map_err(|e| format!("下载中断：{}", crate::providers::shared_http::format_error_chain(&e)))?;
             file.write_all(&chunk)
                 .await
                 .map_err(|e| format!("写入安装包失败：{e}"))?;
