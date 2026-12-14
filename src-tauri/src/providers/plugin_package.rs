@@ -35,8 +35,43 @@ struct SayItPackageDeclaration {
 pub struct InstallResult {
     pub plugin_id: String,
     pub version: String,
+    pub runtime_kind: String,
     pub trust: String,
     pub replaced_version: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InstallTargetPeek {
+    pub plugin_id: String,
+    pub is_model_pack: bool,
+}
+
+/// 安装前轻量读取包目标 ID 与类型，决定需要释放的局部资源范围：
+/// 在线 JS 插件不应终止运行中的本地 LLM 进程或清空本地 ASR 缓存。
+pub fn peek_install_target(source: &Path) -> Option<InstallTargetPeek> {
+    const MAX_PEEK_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let manifest: PluginManifest = if source.is_dir() {
+        super::plugin::read_manifest(source).ok()?
+    } else if source.is_file() {
+        let file = std::fs::File::open(source).ok()?;
+        let mut archive = ZipArchive::new(file).ok()?;
+        let entry = archive.by_name("manifest.json").ok()?;
+        if entry.size() > MAX_PEEK_MANIFEST_BYTES {
+            return None;
+        }
+        let mut text = String::new();
+        entry
+            .take(MAX_PEEK_MANIFEST_BYTES)
+            .read_to_string(&mut text)
+            .ok()?;
+        serde_json::from_str(&text).ok()?
+    } else {
+        return None;
+    };
+    Some(InstallTargetPeek {
+        is_model_pack: manifest.runtime.kind == "model-pack",
+        plugin_id: manifest.id,
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -378,6 +413,7 @@ fn install_from_directory_inner(
     Ok(InstallResult {
         plugin_id: manifest.id,
         version: manifest.version,
+        runtime_kind: staged_manifest.runtime.kind.clone(),
         trust: if staged_manifest.runtime.kind == "model-pack" {
             verify_installed_model_pack(&target, &staged_manifest, &trusted)?
         } else {
@@ -1441,6 +1477,56 @@ mod tests {
         std::fs::write(models.join(&first.path), b"tampered").unwrap();
         assert!(verify_installed_model_pack(&installed, &manifest, &HashMap::new()).is_err());
         std::fs::remove_dir_all(data).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn peek_install_target_identifies_directory_and_archive_runtime_kind() {
+        let root = std::env::temp_dir().join(format!("sayit-peek-{}", Uuid::new_v4()));
+        let dir = root.join("demo-js");
+        std::fs::create_dir_all(dir.join("connector")).unwrap();
+        let manifest = serde_json::json!({
+            "apiVersion": 5,
+            "id": "demo-js",
+            "name": "Demo JS",
+            "version": "1.0.0",
+            "provider": { "id": "demo-js", "displayName": "Demo", "capabilities": ["asr"], "config": {}, "configFields": [] },
+            "source": { "namespace": "demo-js" },
+            "capabilities": [],
+            "models": [],
+            "runtime": { "kind": "javascript", "entrypoint": "connector/index.js", "hostApiVersion": 1, "permissions": [] }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        std::fs::write(dir.join("manifest.json"), &manifest_bytes).unwrap();
+
+        let dir_peek = peek_install_target(&dir).expect("directory peek");
+        assert_eq!(dir_peek.plugin_id, "demo-js");
+        assert!(!dir_peek.is_model_pack);
+
+        let archive_path = root.join("demo-pack.sayit");
+        let pack_manifest = serde_json::json!({
+            "apiVersion": 5,
+            "id": "demo-pack",
+            "name": "Demo Pack",
+            "version": "1.0.0",
+            "provider": { "id": "demo-pack", "displayName": "Demo Pack", "capabilities": ["asr"], "config": {}, "configFields": [] },
+            "source": { "namespace": "demo-pack" },
+            "capabilities": [],
+            "models": [],
+            "runtime": { "kind": "model-pack" }
+        });
+        let file = std::fs::File::create(&archive_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&serde_json::to_vec(&pack_manifest).unwrap())
+            .unwrap();
+        zip.finish().unwrap();
+
+        let zip_peek = peek_install_target(&archive_path).expect("archive peek");
+        assert_eq!(zip_peek.plugin_id, "demo-pack");
+        assert!(zip_peek.is_model_pack);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -391,15 +391,6 @@ fn load_registry_from_with_trust(
 ) -> Result<PluginRegistry, String> {
     std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
     let mut registry = PluginRegistry::default();
-    let mut ids = HashSet::new();
-    let mut provider_ids = super::builtin_profiles()
-        .into_iter()
-        .map(|profile| profile.id)
-        .collect::<HashSet<_>>();
-    let mut model_ids = super::registry::models()
-        .iter()
-        .map(|model| model.id.clone())
-        .collect::<HashSet<_>>();
     let mut entries = std::fs::read_dir(root)
         .map_err(|error| error.to_string())?
         .filter_map(Result::ok)
@@ -421,78 +412,36 @@ fn load_registry_from_with_trust(
             continue;
         }
         let dir_name = entry.file_name().to_string_lossy().to_string();
-        match load_manifest(&plugin_root, &manifest_path, trusted) {
-            Ok(plugin) => {
-                if plugin.manifest.id != dir_name {
-                    registry.errors.push(PluginLoadError {
-                        path: plugin_root.display().to_string(),
-                        message: format!(
-                            "插件目录名 {dir_name} 与 manifest.id ({}) 不一致，已拒绝加载",
-                            plugin.manifest.id
-                        ),
-                    });
-                    continue;
-                }
-                let manifest = &plugin.manifest;
-                // 旧包只进入管理清单，不占用内置供应商与模型的 ID。
-                if is_superseded_ppocr(manifest) && ids.insert(manifest.id.clone()) {
-                    registry.plugins.push(plugin);
-                    continue;
-                }
-                let duplicate = ids.contains(&manifest.id)
-                    || provider_ids.contains(&manifest.provider.id)
-                    || manifest
-                        .models
-                        .iter()
-                        .any(|model| model_ids.contains(model.id()));
-                let capability_registry_error = if !duplicate {
-                    let mut definitions = registry
-                        .plugins
-                        .iter()
-                        .filter(|installed| installed.manifest.runtime.kind == "javascript")
-                        .map(|installed| {
-                            (
-                                installed.manifest.id.as_str(),
-                                installed.manifest.source.namespace.as_str(),
-                                installed.manifest.capabilities.as_slice(),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    if manifest.runtime.kind == "javascript" {
-                        definitions.push((
-                            manifest.id.as_str(),
-                            manifest.source.namespace.as_str(),
-                            manifest.capabilities.as_slice(),
-                        ));
-                    }
-                    super::plugin_capability::validate_registry_with_sdk(&definitions).err()
-                } else {
-                    None
-                };
-                if duplicate {
-                    registry.errors.push(PluginLoadError {
-                        path: manifest_path.display().to_string(),
-                        message: "插件、供应商或模型 ID 与已加载插件重复".into(),
-                    });
-                } else if let Some(message) = capability_registry_error {
-                    registry.errors.push(PluginLoadError {
-                        path: manifest_path.display().to_string(),
-                        message,
-                    });
-                } else {
-                    ids.insert(manifest.id.clone());
-                    provider_ids.insert(manifest.provider.id.clone());
-                    model_ids.extend(plugin.models.iter().map(|model| model.id.clone()));
-                    registry.plugins.push(plugin);
-                }
-            }
-            Err(message) => registry.errors.push(PluginLoadError {
-                path: manifest_path.display().to_string(),
-                message,
-            }),
-        }
+        let loaded = load_manifest(&plugin_root, &manifest_path, trusted);
+        registry.register_loaded_plugin(&plugin_root, &dir_name, loaded);
     }
     Ok(registry)
+}
+
+/// 独立于 `PluginRegistry` 锁在磁盘上加载并校验单个已安装插件目录，供 `apply_loaded_plugin` 原子合入。
+pub struct LoadedPluginEntry {
+    plugin_root: PathBuf,
+    dir_name: String,
+    loaded: Result<InstalledPlugin, String>,
+}
+
+pub fn load_single_installed_plugin(
+    app: &tauri::AppHandle,
+    plugin_id: &str,
+) -> Result<LoadedPluginEntry, String> {
+    super::model_download::remember_hashes_in(crate::application::data_root::data_file(
+        app,
+        "model-file-hashes.json",
+    )?);
+    let trusted = super::plugin_package::load_trusted_keys(app)?;
+    let plugin_root = plugins_dir(app)?.join(plugin_id);
+    let manifest_path = plugin_root.join(MANIFEST_FILE_NAME);
+    let loaded = load_manifest(&plugin_root, &manifest_path, &trusted);
+    Ok(LoadedPluginEntry {
+        plugin_root,
+        dir_name: plugin_id.to_string(),
+        loaded,
+    })
 }
 
 pub(crate) fn is_superseded_ppocr(manifest: &PluginManifest) -> bool {
@@ -513,8 +462,7 @@ fn load_manifest(
     let text = std::fs::read_to_string(manifest_path).map_err(|error| error.to_string())?;
     let manifest: PluginManifest =
         serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    validate_manifest(plugin_root, &manifest)?;
-    let models = project_manifest_models(&manifest)?;
+    let models = validate_manifest(plugin_root, &manifest)?;
     let trust = if is_superseded_ppocr(&manifest) {
         // 文件只保留供用户卸载，不参与推理；缺失的旧权重也不影响显示替代状态。
         super::plugin_package::installed_trust(&manifest, trusted)?
@@ -543,11 +491,11 @@ pub(crate) fn validate_plugin_dir(root: &Path) -> Result<PluginManifest, String>
     let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let manifest: PluginManifest =
         serde_json::from_str(&text).map_err(|error| error.to_string())?;
-    validate_manifest(root, &manifest)?;
+    let _ = validate_manifest(root, &manifest)?;
     Ok(manifest)
 }
 
-fn validate_manifest(root: &Path, manifest: &PluginManifest) -> Result<(), String> {
+fn validate_manifest(root: &Path, manifest: &PluginManifest) -> Result<Vec<ModelInfo>, String> {
     if manifest.api_version != PLUGIN_API_VERSION {
         return Err(format!(
             "插件 API 仅支持 v{PLUGIN_API_VERSION}；当前为 v{}，请用新版 Skill 重新生成",
@@ -865,7 +813,7 @@ fn validate_manifest(root: &Path, manifest: &PluginManifest) -> Result<(), Strin
             return Err(format!("模型 {} 的类别、协议或场景组合不受支持", model.id));
         }
     }
-    Ok(())
+    Ok(projected_models)
 }
 
 fn project_manifest_models(manifest: &PluginManifest) -> Result<Vec<ModelInfo>, String> {
@@ -1825,6 +1773,148 @@ impl PluginRegistry {
             *settings = super::normalize_settings(settings.clone());
         }
     }
+
+    pub fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    pub fn remove_plugin(&mut self, plugin_id: &str) -> bool {
+        let before = self.plugins.len();
+        self.plugins.retain(|plugin| plugin.manifest.id != plugin_id);
+        self.plugins.len() != before
+    }
+
+    /// 原子合入已由 `load_single_installed_plugin` 加载并验签的单个插件，避免跨异步边界覆盖整张注册表。
+    pub fn apply_loaded_plugin(&mut self, entry: LoadedPluginEntry) {
+        self.register_loaded_plugin(&entry.plugin_root, &entry.dir_name, entry.loaded);
+    }
+
+    /// 全量扫描与单包增量安装共用的唯一校验与入表入口（含目录名一致性、去重与 SDK 能力注册校验）。
+    fn register_loaded_plugin(
+        &mut self,
+        plugin_root: &Path,
+        dir_name: &str,
+        loaded: Result<InstalledPlugin, String>,
+    ) {
+        let manifest_path = plugin_root.join(MANIFEST_FILE_NAME);
+        let root_str = plugin_root.display().to_string();
+        let manifest_str = manifest_path.display().to_string();
+        self.errors
+            .retain(|error| error.path != root_str && error.path != manifest_str);
+        self.plugins.retain(|plugin| plugin.manifest.id != dir_name);
+
+        let plugin = match loaded {
+            Ok(plugin) => plugin,
+            Err(message) => {
+                self.errors.push(PluginLoadError {
+                    path: manifest_str,
+                    message,
+                });
+                return;
+            }
+        };
+        if plugin.manifest.id != dir_name {
+            self.errors.push(PluginLoadError {
+                path: root_str,
+                message: format!(
+                    "插件目录名 {dir_name} 与 manifest.id ({}) 不一致，已拒绝加载",
+                    plugin.manifest.id
+                ),
+            });
+            return;
+        }
+        let manifest = &plugin.manifest;
+        // 旧包只进入管理清单，不占用内置供应商与模型的 ID。
+        if is_superseded_ppocr(manifest) {
+            if !self
+                .plugins
+                .iter()
+                .any(|existing| existing.manifest.id == manifest.id)
+            {
+                self.plugins.push(plugin);
+                self.plugins
+                    .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+            }
+            return;
+        }
+        let mut ids = HashSet::new();
+        let mut provider_ids = super::builtin_profiles()
+            .into_iter()
+            .map(|profile| profile.id)
+            .collect::<HashSet<_>>();
+        let mut model_ids = super::registry::models()
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<HashSet<_>>();
+        for existing in &self.plugins {
+            if is_superseded_ppocr(&existing.manifest) {
+                continue;
+            }
+            ids.insert(existing.manifest.id.as_str());
+            provider_ids.insert(existing.manifest.provider.id.clone());
+            model_ids.extend(existing.models.iter().map(|model| model.id.clone()));
+        }
+        let duplicate = ids.contains(manifest.id.as_str())
+            || provider_ids.contains(&manifest.provider.id)
+            || manifest
+                .models
+                .iter()
+                .any(|model| model_ids.contains(model.id()));
+        if duplicate {
+            self.errors.push(PluginLoadError {
+                path: manifest_str,
+                message: "插件、供应商或模型 ID 与已加载插件重复".into(),
+            });
+            return;
+        }
+        if manifest.runtime.kind == "javascript" {
+            let mut definitions = self
+                .plugins
+                .iter()
+                .filter(|installed| installed.manifest.runtime.kind == "javascript")
+                .map(|installed| {
+                    (
+                        installed.manifest.id.as_str(),
+                        installed.manifest.source.namespace.as_str(),
+                        installed.manifest.capabilities.as_slice(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            definitions.push((
+                manifest.id.as_str(),
+                manifest.source.namespace.as_str(),
+                manifest.capabilities.as_slice(),
+            ));
+            if let Err(message) =
+                super::plugin_capability::validate_registry_with_sdk(&definitions)
+            {
+                self.errors.push(PluginLoadError {
+                    path: manifest_str,
+                    message,
+                });
+                return;
+            }
+        }
+        self.plugins.push(plugin);
+        self.plugins
+            .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+    }
+
+    #[cfg(test)]
+    fn upsert_from_dir(
+        &mut self,
+        plugin_root: &Path,
+        trusted: &HashMap<String, String>,
+    ) -> Result<(), String> {
+        let dir_name = plugin_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("非法插件目录：{}", plugin_root.display()))?;
+        let manifest_path = plugin_root.join(MANIFEST_FILE_NAME);
+        let loaded = load_manifest(plugin_root, &manifest_path, trusted);
+        self.register_loaded_plugin(plugin_root, dir_name, loaded);
+        Ok(())
+    }
 }
 
 fn models_dir_from_plugin_root(plugin_root: &Path) -> PathBuf {
@@ -2019,7 +2109,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let registry = load_registry_from(&root).unwrap();
+        let mut registry = load_registry_from(&root).unwrap();
         assert_eq!(
             registry.snapshot_with_provider_settings(None).plugins.len(),
             1
@@ -2057,6 +2147,51 @@ mod tests {
         registry.enable_plugin_profile(&mut settings, "test-provider");
         let reenabled = registry.snapshot_with_provider_settings(Some(&settings));
         assert!(reenabled.plugins[0].enabled);
+
+        // 增量更新与移除：无需全盘重扫即可完成版本替换和卸载清理。
+        assert!(registry.remove_plugin("test-provider"));
+        assert!(registry.snapshot_with_provider_settings(Some(&settings)).plugins.is_empty());
+        registry.upsert_from_dir(&plugin, &HashMap::new()).unwrap();
+        assert_eq!(registry.snapshot_with_provider_settings(Some(&settings)).plugins.len(), 1);
+
+        // 增量合入遇到冲突（同 providerId）时拒绝入表并记录错误，修复后可自动清掉旧错误。
+        let conflict = root.join("conflict-provider");
+        std::fs::create_dir_all(conflict.join("connector")).unwrap();
+        std::fs::write(conflict.join("connector/index.js"), b"export default () => ({})").unwrap();
+        std::fs::write(
+            conflict.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion": 5,
+                "id": "conflict-provider",
+                "name": "Conflict Provider",
+                "version": "1.0.0",
+                "provider": { "id": "test-provider", "displayName": "Conflict", "capabilities": ["asr"], "config": {}, "configFields": [] },
+                "source": { "namespace": "conflict-provider" },
+                "capabilities": [{
+                    "moduleId": "conflict-provider.speech-recognition.conflict-rt",
+                    "kind": "speech-recognition", "providerIds": ["test-provider"],
+                    "modelId": "conflict-rt", "operations": ["speech-recognition"],
+                    "features": ["streaming"], "tags": [], "executionModes": ["realtime"]
+                }],
+                "models": [{
+                    "id": "conflict-rt", "label": "Conflict RT",
+                    "providerId": "test-provider",
+                    "capabilityId": "conflict-provider.speech-recognition.conflict-rt"
+                }],
+                "runtime": { "kind": "javascript", "entrypoint": "connector/index.js", "hostApiVersion": 1, "permissions": [], "network": {"allowedHosts": []} }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        registry.upsert_from_dir(&conflict, &HashMap::new()).unwrap();
+        assert!(registry.has_errors());
+        assert_eq!(registry.snapshot_with_provider_settings(Some(&settings)).plugins.len(), 1);
+
+        // 修复 providerId 后再次增量合入，旧错误应自动清除并成功加载。
+        write_plugin_fixture(&conflict, "conflict-provider", "1.0.1");
+        registry.upsert_from_dir(&conflict, &HashMap::new()).unwrap();
+        assert!(!registry.has_errors());
+        assert_eq!(registry.snapshot_with_provider_settings(Some(&settings)).plugins.len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

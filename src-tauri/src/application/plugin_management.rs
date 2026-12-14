@@ -7,7 +7,8 @@ use crate::providers::browser_session_capture::{requires_capture, validate_captu
 use crate::providers::find_profile;
 use crate::providers::local_asr::cache as local_asr_cache;
 use crate::providers::plugin::{
-    load_registry, PluginBrowserSessionManifest, PluginRegistrySnapshot, PluginRuntimeSpec,
+    load_registry, load_single_installed_plugin, PluginBrowserSessionManifest,
+    PluginRegistrySnapshot, PluginRuntimeSpec,
 };
 use crate::providers::{model_download, plugin_package, plugin_runtime, plugin_secrets};
 use crate::state::RuntimeState;
@@ -240,14 +241,6 @@ pub(crate) fn reload_provider_plugins(
     app: tauri::AppHandle,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<PluginRegistrySnapshot, String> {
-    reload_provider_plugins_inner(app, state, None)
-}
-
-fn reload_provider_plugins_inner(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, RuntimeState>,
-    auto_enable_plugin_id: Option<&str>,
-) -> Result<PluginRegistrySnapshot, String> {
     let suspension = local_asr_cache::suspend_all()?;
     let registry = match load_registry(&app) {
         Ok(registry) => registry,
@@ -263,9 +256,6 @@ fn reload_provider_plugins_inner(
             .lock()
             .map_err(|_| "供应商配置锁失败".to_string())?;
         registry.merge_provider_profiles(&mut providers);
-        if let Some(plugin_id) = auto_enable_plugin_id {
-            registry.enable_plugin_profile(&mut providers, plugin_id);
-        }
     }
     *state
         .plugin_registry
@@ -298,8 +288,48 @@ pub(crate) async fn install_provider_plugin(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<PluginRegistrySnapshot, String> {
     crate::application::data_root::ensure_writable(&app)?;
-    crate::providers::local_llm::release(None);
-    let suspension = local_asr_cache::suspend_all()?;
+    let peek_path = PathBuf::from(&source_path);
+    let peek = tauri::async_runtime::spawn_blocking(move || {
+        plugin_package::peek_install_target(&peek_path)
+    })
+    .await
+    .map_err(|error| format!("读取插件包元数据失败：{error}"))?;
+
+    let mut touched_local_models = false;
+    let suspension = match &peek {
+        Some(target) => {
+            // 同时检查已有同名插件的实际运行时类型，妥善处理同 ID 跨类型（JS <-> model-pack）覆盖。
+            let existing = state
+                .plugin_registry
+                .lock()
+                .map_err(|_| "插件注册表锁失败".to_string())?
+                .runtime_for_provider_id_by_plugin(&target.plugin_id)?;
+            let existing_is_model_pack = matches!(existing, Some((_, None)));
+            if let Some((_, Some(spec))) = existing {
+                let namespace = spec.source_namespace;
+                tauri::async_runtime::spawn_blocking(move || {
+                    plugin_runtime::drain_plugin_namespace(
+                        &namespace,
+                        std::time::Duration::from_secs(5),
+                    )
+                })
+                .await
+                .map_err(|error| format!("等待插件运行时释放失败：{error}"))??;
+            }
+            if target.is_model_pack || existing_is_model_pack {
+                touched_local_models = true;
+                crate::providers::local_llm::release(Some(&target.plugin_id));
+                Some(local_asr_cache::suspend(&target.plugin_id)?)
+            } else {
+                None
+            }
+        }
+        None => {
+            touched_local_models = true;
+            crate::providers::local_llm::release(None);
+            Some(local_asr_cache::suspend_all()?)
+        }
+    };
     let install_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         plugin_package::install_from_path(
@@ -316,16 +346,63 @@ pub(crate) async fn install_provider_plugin(
     let installed = match result.and_then(|result| result) {
         Ok(installed) => installed,
         Err(error) => {
-            sync_resident_models(&app, &state)?;
+            if touched_local_models {
+                sync_resident_models(&app, &state)?;
+            }
             return Err(error);
         }
     };
-    // 首次安装或卸载后重装时自动启用，避免保留的旧配置让新装插件保持停用态。
-    let auto_enable = installed
-        .replaced_version
-        .is_none()
-        .then_some(installed.plugin_id.as_str());
-    reload_provider_plugins_inner(app, state, auto_enable)
+    let is_model_pack = installed.runtime_kind == "model-pack";
+    let load_app = app.clone();
+    let plugin_id = installed.plugin_id.clone();
+    let loaded = match tauri::async_runtime::spawn_blocking(move || {
+        load_single_installed_plugin(&load_app, &plugin_id)
+    })
+    .await
+    .map_err(|error| format!("加载新安装插件失败：{error}"))
+    .and_then(|result| result)
+    {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            if is_model_pack || touched_local_models {
+                let _ = sync_resident_models(&app, &state);
+            }
+            return Err(error);
+        }
+    };
+    // 在实时注册表锁内原子合入单包结果，杜绝跨 await 整表覆盖导致并发写丢失。
+    let (had_errors, providers) = {
+        let mut registry = state
+            .plugin_registry
+            .lock()
+            .map_err(|_| "插件注册表锁失败".to_string())?;
+        let had_errors = registry.has_errors();
+        registry.apply_loaded_plugin(loaded);
+        let mut providers = state
+            .providers
+            .lock()
+            .map_err(|_| "供应商配置锁失败".to_string())?;
+        registry.merge_provider_profiles(&mut providers);
+        // 首次安装或卸载后重装时自动启用，避免保留的旧配置让新装插件保持停用态。
+        if installed.replaced_version.is_none() {
+            registry.enable_plugin_profile(&mut providers, &installed.plugin_id);
+        }
+        (had_errors, providers.clone())
+    };
+    if had_errors && installed.replaced_version.is_some() {
+        return reload_provider_plugins(app, state);
+    }
+    if is_model_pack || touched_local_models {
+        sync_resident_models(&app, &state)?;
+    }
+    let snapshot = state
+        .plugin_registry
+        .lock()
+        .map_err(|_| "插件注册表锁失败".to_string())?
+        .snapshot_with_provider_settings(Some(&providers));
+    save_persisted_state(&app, &state)?;
+    crate::desktop::tray_menu::refresh_now(&app);
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -526,6 +603,7 @@ fn uninstall_provider_plugin_inner(
         .map_err(|_| "插件注册表锁失败".to_string())?
         .runtime_for_provider_id_by_plugin(&plugin_id)?
         .ok_or_else(|| format!("插件 {plugin_id} 不存在"))?;
+    let is_model_pack = spec.is_none();
     if let Some(spec) = spec {
         plugin_runtime::drain_plugin_namespace(
             &spec.source_namespace,
@@ -539,14 +617,28 @@ fn uninstall_provider_plugin_inner(
             window.close().map_err(|error| error.to_string())?;
         }
     }
-    crate::providers::local_llm::release(Some(&plugin_id));
-    let suspension = local_asr_cache::suspend(&plugin_id)?;
+    let suspension = if is_model_pack {
+        crate::providers::local_llm::release(Some(&plugin_id));
+        Some(local_asr_cache::suspend(&plugin_id)?)
+    } else {
+        None
+    };
     if let Err(error) = plugin_package::uninstall(&app, &plugin_id) {
         drop(suspension);
-        sync_resident_models(&app, &state)?;
+        if is_model_pack {
+            sync_resident_models(&app, &state)?;
+        }
         return Err(error);
     }
-    {
+    let has_registry_errors = {
+        let mut registry = state
+            .plugin_registry
+            .lock()
+            .map_err(|_| "插件注册表锁失败".to_string())?;
+        registry.remove_plugin(&plugin_id);
+        registry.has_errors()
+    };
+    let providers = {
         let mut providers = state
             .providers
             .lock()
@@ -558,14 +650,29 @@ fn uninstall_provider_plugin_inner(
             profile.id == provider_id
                 && (profile.kind.starts_with("plugin:") || profile.kind.starts_with("model-pack:"))
         }) {
-            // 项目尚未发布：卸载删除执行包与运行数据，但保留一次配置，重装时直接恢复。
+            // 卸载删除执行包与运行数据，但保留一次配置，重装时直接恢复。
             // secret 本就只在 CredentialStore，不在 profile.config 中。
             profile.enabled = false;
         }
         *providers = crate::providers::normalize_settings(providers.clone());
-    }
+        providers.clone()
+    };
     drop(suspension);
-    reload_provider_plugins(app, state)
+    if has_registry_errors {
+        // 先前若存在因 ID 冲突未加载的损坏/重复目录，全量重扫一次以保持状态准确。
+        return reload_provider_plugins(app, state);
+    }
+    if is_model_pack {
+        sync_resident_models(&app, &state)?;
+    }
+    let snapshot = state
+        .plugin_registry
+        .lock()
+        .map_err(|_| "插件注册表锁失败".to_string())?
+        .snapshot_with_provider_settings(Some(&providers));
+    save_persisted_state(&app, &state)?;
+    crate::desktop::tray_menu::refresh_now(&app);
+    Ok(snapshot)
 }
 
 #[tauri::command]

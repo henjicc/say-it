@@ -70,26 +70,22 @@ struct ValidatedDescriptor {
 pub fn validate_registry_with_sdk(
     plugins: &[(&str, &str, &[PluginCapabilityManifest])],
 ) -> Result<(), String> {
-    let capability_payload = plugins
+    for (plugin_id, namespace, _) in plugins {
+        if plugin_id != namespace {
+            return Err(format!(
+                "插件 {plugin_id} 的 source.namespace ({namespace}) 必须与插件 ID 一致"
+            ));
+        }
+    }
+    let has_non_llm = plugins
         .iter()
-        .map(|(plugin_id, namespace, capabilities)| {
-            serde_json::json!({
-                "pluginId": plugin_id,
-                "sourceNamespace": namespace,
-                "capabilities": capabilities.iter().filter(|item| item.kind != "llm").collect::<Vec<_>>(),
-            })
-        })
-        .collect::<Vec<_>>();
-    let llm_payload = plugins
+        .any(|(_, _, capabilities)| capabilities.iter().any(|item| item.kind != "llm"));
+    let has_llm = plugins
         .iter()
-        .map(|(plugin_id, namespace, capabilities)| {
-            serde_json::json!({
-                "pluginId": plugin_id,
-                "sourceNamespace": namespace,
-                "capabilities": capabilities.iter().filter(|item| item.kind == "llm").collect::<Vec<_>>(),
-            })
-        })
-        .collect::<Vec<_>>();
+        .any(|(_, _, capabilities)| capabilities.iter().any(|item| item.kind == "llm"));
+    if !has_non_llm && !has_llm {
+        return Ok(());
+    }
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_memory_limit(32 * 1024 * 1024);
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
@@ -117,66 +113,92 @@ pub fn validate_registry_with_sdk(
             .map_err(|error| error.to_string())?;
         ctx.eval::<(), _>(super::sdk_runtime::QUICKJS_RUNTIME_BOOTSTRAP)
             .map_err(|error| error.to_string())?;
-        ctx.eval::<(), _>(super::sdk_runtime::AI_SDK_CAPABILITIES_BUNDLE)
-            .map_err(|error| error.to_string())?;
-        let bundle: rquickjs::Object = ctx
-            .globals()
-            .get("__sayitAiSdkCapabilities")
-            .map_err(|error| error.to_string())?;
-        let validate: Function = bundle
-            .get("validateSayItPluginCapabilityRegistry")
-            .map_err(|_| "AI SDK capability bundle 缺少插件 v5 validator".to_string())?;
-        let json = serde_json::to_string(&capability_payload).map_err(|error| error.to_string())?;
-        let builtin_catalog_models =
-            rquickjs::Object::new(ctx.clone()).map_err(|error| error.to_string())?;
-        for model in super::registry::models()
-            .iter()
-            .filter(|model| model.sdk_capability_source.is_some())
-        {
-            if let Some(module_id) = &model.capability_id {
-                builtin_catalog_models
-                    .set(module_id.as_str(), model.id.as_str())
-                    .map_err(|error| error.to_string())?;
+        if has_non_llm {
+            let capability_payload = plugins
+                .iter()
+                .map(|(plugin_id, namespace, capabilities)| {
+                    serde_json::json!({
+                        "pluginId": plugin_id,
+                        "sourceNamespace": namespace,
+                        "capabilities": capabilities.iter().filter(|item| item.kind != "llm").collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            ctx.eval::<(), _>(super::sdk_runtime::AI_SDK_CAPABILITIES_BUNDLE)
+                .map_err(|error| error.to_string())?;
+            let bundle: rquickjs::Object = ctx
+                .globals()
+                .get("__sayitAiSdkCapabilities")
+                .map_err(|error| error.to_string())?;
+            let validate: Function = bundle
+                .get("validateSayItPluginCapabilityRegistry")
+                .map_err(|_| "AI SDK capability bundle 缺少插件 v5 validator".to_string())?;
+            let json =
+                serde_json::to_string(&capability_payload).map_err(|error| error.to_string())?;
+            let builtin_catalog_models =
+                rquickjs::Object::new(ctx.clone()).map_err(|error| error.to_string())?;
+            for model in super::registry::models()
+                .iter()
+                .filter(|model| model.sdk_capability_source.is_some())
+            {
+                if let Some(module_id) = &model.capability_id {
+                    builtin_catalog_models
+                        .set(module_id.as_str(), model.id.as_str())
+                        .map_err(|error| error.to_string())?;
+                }
             }
+            validate
+                .call::<_, String>((json, builtin_catalog_models))
+                .map_err(|error| {
+                    format!(
+                        "SDK capability 注册校验失败：{}",
+                        CaughtError::from_error(&ctx, error)
+                    )
+                })?;
         }
-        validate
-            .call::<_, String>((json, builtin_catalog_models))
-            .map_err(|error| {
-                format!(
-                    "SDK capability 注册校验失败：{}",
-                    CaughtError::from_error(&ctx, error)
-                )
-            })?;
-        ctx.eval::<(), _>(super::sdk_runtime::AI_SDK_LLM_BUNDLE)
-            .map_err(|error| error.to_string())?;
-        ctx.eval::<(), _>(super::sdk_runtime::AI_SDK_LLM_MODULES_BUNDLE)
-            .map_err(|error| error.to_string())?;
-        let llm: rquickjs::Object = ctx
-            .globals()
-            .get("__sayitAiSdkLlm")
-            .map_err(|error| error.to_string())?;
-        let builtin_descriptors: Function = llm
-            .get("sayItBuiltinLlmModuleDescriptorJson")
-            .map_err(|_| "AI SDK LLM bundle 缺少内置 module descriptor".to_string())?;
-        let builtin_json: String = builtin_descriptors
-            .call(())
-            .map_err(|error| error.to_string())?;
-        let llm_bundle: rquickjs::Object = ctx
-            .globals()
-            .get("__sayitAiSdkLlmModules")
-            .map_err(|error| error.to_string())?;
-        let validate_llm: Function = llm_bundle
-            .get("validateSayItPluginLlmRegistry")
-            .map_err(|_| "AI SDK LLM modules bundle 缺少插件 validator".to_string())?;
-        let llm_json = serde_json::to_string(&llm_payload).map_err(|error| error.to_string())?;
-        validate_llm
-            .call::<_, String>((llm_json, builtin_json))
-            .map_err(|error| {
-                format!(
-                    "SDK LLM module 注册校验失败：{}",
-                    CaughtError::from_error(&ctx, error)
-                )
-            })?;
+        if has_llm {
+            let llm_payload = plugins
+                .iter()
+                .map(|(plugin_id, namespace, capabilities)| {
+                    serde_json::json!({
+                        "pluginId": plugin_id,
+                        "sourceNamespace": namespace,
+                        "capabilities": capabilities.iter().filter(|item| item.kind == "llm").collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            ctx.eval::<(), _>(super::sdk_runtime::AI_SDK_LLM_BUNDLE)
+                .map_err(|error| error.to_string())?;
+            ctx.eval::<(), _>(super::sdk_runtime::AI_SDK_LLM_MODULES_BUNDLE)
+                .map_err(|error| error.to_string())?;
+            let llm: rquickjs::Object = ctx
+                .globals()
+                .get("__sayitAiSdkLlm")
+                .map_err(|error| error.to_string())?;
+            let builtin_descriptors: Function = llm
+                .get("sayItBuiltinLlmModuleDescriptorJson")
+                .map_err(|_| "AI SDK LLM bundle 缺少内置 module descriptor".to_string())?;
+            let builtin_json: String = builtin_descriptors
+                .call(())
+                .map_err(|error| error.to_string())?;
+            let llm_bundle: rquickjs::Object = ctx
+                .globals()
+                .get("__sayitAiSdkLlmModules")
+                .map_err(|error| error.to_string())?;
+            let validate_llm: Function = llm_bundle
+                .get("validateSayItPluginLlmRegistry")
+                .map_err(|_| "AI SDK LLM modules bundle 缺少插件 validator".to_string())?;
+            let llm_json =
+                serde_json::to_string(&llm_payload).map_err(|error| error.to_string())?;
+            validate_llm
+                .call::<_, String>((llm_json, builtin_json))
+                .map_err(|error| {
+                    format!(
+                        "SDK LLM module 注册校验失败：{}",
+                        CaughtError::from_error(&ctx, error)
+                    )
+                })?;
+        }
         Ok(())
     })
 }
@@ -291,6 +313,9 @@ pub fn project_models(
 fn validate_and_snapshot(
     capabilities: &[PluginCapabilityManifest],
 ) -> Result<Vec<ValidatedDescriptor>, String> {
+    if capabilities.is_empty() {
+        return Ok(Vec::new());
+    }
     let json = serde_json::to_string(capabilities).map_err(|error| error.to_string())?;
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_memory_limit(32 * 1024 * 1024);
@@ -460,5 +485,12 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("first.llm.chat"), "{error}");
         assert!(error.contains("second.llm.chat"), "{error}");
+    }
+
+    #[test]
+    fn registry_validator_short_circuits_empty_capabilities_while_enforcing_namespace() {
+        validate_registry_with_sdk(&[("demo", "demo", &[])]).unwrap();
+        let error = validate_registry_with_sdk(&[("demo", "other", &[])]).unwrap_err();
+        assert!(error.contains("source.namespace"), "{error}");
     }
 }
