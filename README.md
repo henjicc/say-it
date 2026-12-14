@@ -72,12 +72,12 @@
 
 ## 📥 下载与安装
 
-可直接前往 [官网下载页](https://sayit.henjihenji.com/) 获取国内加速镜像，或通过 GitHub Releases 下载最新安装包：
+点击下方 **国内加速直链** 即可直接下载最新正式版安装包（无需跳转 Releases 页面），也可前往 [官网](https://sayit.henjihenji.com/) 或 [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) 查看历史版本与校验文件：
 
 | 平台 | 适用环境 | 安装包 | 下载地址 |
 | --- | --- | --- | --- |
-| **Windows** | Windows 10 / 11（64 位） | `SayIt_<version>_x64-setup.exe` | [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) |
-| **macOS** | Apple 芯片 Mac（macOS 15.5+） | `SayIt_<version>_arm64.dmg` | [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) |
+| **Windows** | Windows 10 / 11（64 位） | `SayIt-x64-setup.exe` | [**国内加速直链**](https://cnb.cool/henjicc/say-it/-/releases/download/latest/SayIt-x64-setup.exe) · [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) |
+| **macOS** | Apple 芯片 Mac（macOS 15.5+） | `SayIt-arm64.dmg` | [**国内加速直链**](https://cnb.cool/henjicc/say-it/-/releases/download/latest/SayIt-arm64.dmg) · [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) |
 
 ### 安装说明
 
