@@ -1,0 +1,92 @@
+# 官网相关文件推送到 main（或手动在 main 分支触发）时，校验、构建并增量同步至独立静态源站。
+# 服务器连接信息与目标路径全部存放在仓库 Secrets 中，不写入仓库文件。
+name: 同步官网至源站
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'site/**'
+      - 'vite.site.config.ts'
+      - 'tsconfig.site.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'scripts/sync-skills.mjs'
+      - '.codex/skills/adapt-sayit-provider/**'
+      - '.github/workflows/deploy-site-ecs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-site-ecs
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'henjicc/say-it' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 私人内容与 Skill 同步门禁
+        run: |
+          npm run check:private
+          npm run skills:check
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查与构建官网
+        run: |
+          npm run site:typecheck
+          npm run site:build
+
+      - name: 增量同步至源站
+        shell: bash
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_USER: ${{ secrets.ECS_USER }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_SSH_KNOWN_HOSTS: ${{ secrets.ECS_SSH_KNOWN_HOSTS }}
+          ECS_REMOTE_DIR: ${{ secrets.ECS_REMOTE_DIR }}
+        run: |
+          missing=()
+          for var in ECS_HOST ECS_USER ECS_SSH_KEY ECS_SSH_KNOWN_HOSTS ECS_REMOTE_DIR; do
+            if [ -z "${!var}" ]; then
+              missing+=("$var")
+            fi
+          done
+          if [ "${#missing[@]}" -eq 5 ] && [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            echo "::notice::未配置源站部署 Secrets，跳过同步"
+            exit 0
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::缺少必填源站部署 Secrets：${missing[*]}"
+            exit 1
+          fi
+
+          remote_dir="$(printf '%s' "$ECS_REMOTE_DIR" | tr -d '\r\n')"
+          if [[ "$remote_dir" =~ ^/+$ ]] || [[ "$remote_dir" == *".."* ]] || [[ "$remote_dir" =~ [[:space:]] ]]; then
+            echo "::error::ECS_REMOTE_DIR 配置不安全（禁止根目录、空白或路径穿越）"
+            exit 1
+          fi
+          remote_dir="${remote_dir%/}/"
+
+          umask 077
+          ssh_dir="$(mktemp -d)"
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$ECS_SSH_KEY" | tr -d '\r' > "$ssh_dir/deploy_key"
+          printf '%s\n' "$ECS_SSH_KNOWN_HOSTS" | tr -d '\r' > "$ssh_dir/known_hosts"
+
+          rsync -rlpzc --omit-dir-times --delay-updates --delete-delay --chmod=D755,F644 \
+            -e "ssh -i $ssh_dir/deploy_key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o ConnectTimeout=20 -o ServerAliveInterval=15" \
+            site/dist/ "${ECS_USER}@${ECS_HOST}:${remote_dir}"
