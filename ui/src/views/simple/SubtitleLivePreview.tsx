@@ -17,11 +17,27 @@ import {
 export { prefetchSubtitlePreviewAssets } from "@/features/subtitles/previewAssets";
 
 /** 与原生字幕预览（src-tauri/src/application/subtitles/preview.rs）完全一致的示例句库。 */
-const NATIVE_PREVIEW_SCRIPT: ReadonlyArray<readonly [string, string]> = [
-  ["嗨，很高兴认识你，这是实时字幕的预览效果。", "Hi, nice to meet you — this is a preview of the live captions."],
-  ["你可以在这里调整字体、颜色、位置和动画，所见即所得。", "You can adjust the font, color, position and animation here, and see the result instantly."],
-  ["开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。", "Once translation is turned on, recognized speech is translated into your chosen language in real time."],
-  ["调整满意后，点击开始字幕就可以正式使用啦。", "Once you're happy with the look, just click Start Captions to begin using it."],
+const NATIVE_PREVIEW_SCRIPT: ReadonlyArray<readonly [string, string, string]> = [
+  [
+    "嗨，很高兴认识你，这是实时字幕的预览效果。",
+    "嗨，很高興認識你，這是即時字幕的預覽效果。",
+    "Hi, nice to meet you — this is a preview of the live captions.",
+  ],
+  [
+    "你可以在这里调整字体、颜色、位置和动画，所见即所得。",
+    "你可以在這裡調整字型、顏色、位置與動畫，所見即所得。",
+    "You can adjust the font, color, position and animation here, and see the result instantly.",
+  ],
+  [
+    "开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。",
+    "開啟字幕翻譯後，辨識到的內容會即時翻譯成你選擇的語言。",
+    "Once translation is turned on, recognized speech is translated into your chosen language in real time.",
+  ],
+  [
+    "调整满意后，点击开始字幕就可以正式使用啦。",
+    "調整滿意後，點擊開始字幕就可以正式使用囉。",
+    "Once you're happy with the look, just click Start Captions to begin using it.",
+  ],
 ];
 
 const FRESH_FADE_MAX = 10;
@@ -76,11 +92,18 @@ function hexToRgba(hex: string, opacityPercent: number) {
   return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(100, opacityPercent)) / 100})`;
 }
 
-function previewSentenceDuration(index: number, translationEnabled: boolean, locale: Locale) {
-  const [zh, en] = NATIVE_PREVIEW_SCRIPT[index];
+function pickPreviewLine(pair: readonly [string, string, string], locale: Locale, isTranslation: boolean): string {
+  const [zhHans, zhHant, en] = pair;
+  const zh = locale === "zh-Hant" ? zhHant : zhHans;
   const isEnPrimary = locale === "en";
-  const source = isEnPrimary ? en : zh;
-  const translation = isEnPrimary ? zh : en;
+  return isTranslation ? (isEnPrimary ? zh : en) : (isEnPrimary ? en : zh);
+}
+
+function previewSentenceDuration(index: number, translationEnabled: boolean, locale: Locale) {
+  const pair = NATIVE_PREVIEW_SCRIPT[index];
+  const isEnPrimary = locale === "en";
+  const source = pickPreviewLine(pair, locale, false);
+  const translation = pickPreviewLine(pair, locale, true);
   const sourceCharMs = isEnPrimary ? 26 : 60;
   const translationCharMs = isEnPrimary ? 60 : 26;
   const sourceMs = Array.from(source).length * sourceCharMs;
@@ -98,8 +121,8 @@ function previewFrameAt(
   locale: Locale,
 ): [string, string] {
   const isEnPrimary = locale === "en";
-  const pickPair = (pair: readonly [string, string], isTranslation: boolean) =>
-    isTranslation ? (isEnPrimary ? pair[0] : pair[1]) : (isEnPrimary ? pair[1] : pair[0]);
+  const pickPair = (pair: readonly [string, string, string], isTranslation: boolean) =>
+    pickPreviewLine(pair, locale, isTranslation);
   const durations = NATIVE_PREVIEW_SCRIPT.map((_, i) => previewSentenceDuration(i, translationEnabled, locale));
   const cycle = durations.reduce((sum, item) => sum + item, 0);
   let ms = cycle > 0 ? Math.floor(elapsedMs) % cycle : 0;

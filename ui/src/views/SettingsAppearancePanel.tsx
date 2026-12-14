@@ -3,12 +3,13 @@ import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { ColorInput } from "@/components/ui/ColorInput";
-import { Group, Row, SliderRow, SubRows } from "@/components/ui/Group";
+import { Group, ROW_CONTROL_W, Row, SliderRow, SubRows } from "@/components/ui/Group";
+import { LanguageSelect } from "@/components/ui/LanguageSelect";
 import { RangeInput } from "@/components/ui/RangeInput";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
-import { useI18n, useT, type LocalePreference } from "@/i18n";
+import { useT } from "@/i18n";
 import {
   backgroundSupportsText,
   resolveThemeTone,
@@ -93,7 +94,7 @@ function ThemeColorRow({
 }
 
 export function SettingsAppearancePanel() {
-  const { t, preference, setPreference } = useI18n();
+  const t = useT();
   const layoutMode = useUiStore((s) => s.layoutMode);
   const switchLayoutMode = useUiStore((s) => s.switchLayoutMode);
   const theme = useThemeStore((s) => s.theme);
@@ -123,17 +124,7 @@ export function SettingsAppearancePanel() {
           />
         </Row>
         <Row label={t("common.language")} hint={t("common.language.hint")}>
-          <Tabs<LocalePreference>
-            variant="view"
-            ariaLabel={t("common.language")}
-            tabs={[
-              { key: "system", label: t("common.language.system") },
-              { key: "zh", label: t("common.language.zh") },
-              { key: "en", label: t("common.language.en") },
-            ]}
-            active={preference}
-            onChange={(next) => setPreference(next)}
-          />
+          <LanguageSelect className={ROW_CONTROL_W} />
         </Row>
         <Row label={t("settings.appearance.tone")} hint={t("settings.appearance.toneHint")}>
           <Tabs<TonePreference>

@@ -1,19 +1,13 @@
 import { AppMark } from "@/components/shell/AppMark";
-import { Tabs, type TabItem } from "@/components/ui/Tabs";
-import { useI18n, type LocalePreference } from "@/i18n";
+import { LanguageSelect } from "@/components/ui/LanguageSelect";
+import { useT } from "@/i18n";
 
 /**
  * 第 1 步 · 欢迎与软件介绍：
  * 独立承载品牌视觉与三大核心能力，在舞台中光学居中展示，不与权限配置项混排。
  */
 export function WelcomeStep() {
-  const { preference, setPreference, t } = useI18n();
-
-  const languageTabs: TabItem<LocalePreference>[] = [
-    { key: "system", label: t("common.language.system") },
-    { key: "zh", label: t("common.language.zh") },
-    { key: "en", label: t("common.language.en") },
-  ];
+  const t = useT();
 
   const productHighlights = [
     {
@@ -45,13 +39,7 @@ export function WelcomeStep() {
   return (
     <div className="flex min-h-full flex-col pb-6" aria-label={t("onboarding.welcome.ariaLabel")}>
       <div className="flex flex-none items-center justify-end pb-2">
-        <Tabs<LocalePreference>
-          variant="view"
-          ariaLabel={t("common.language")}
-          tabs={languageTabs}
-          active={preference}
-          onChange={setPreference}
-        />
+        <LanguageSelect size="sm" className="w-36" />
       </div>
 
       <div className="my-auto space-y-9">

@@ -189,7 +189,7 @@ export function getSettingsSearchItems(translate: typeof defaultT = defaultT): S
       tabLabel: generalTab,
       section: appearanceSection,
       targetText: translate("common.language"),
-      keywords: "界面语言 语言 中文 英文 跟随系统 language locale chinese english i18n",
+      keywords: "界面语言 介面語言 语言 語言 中文 简体 簡體 繁体 繁體 英文 跟随系统 跟隨系統 language locale chinese english i18n",
     },
     {
       id: "tone",

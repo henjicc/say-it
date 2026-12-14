@@ -325,7 +325,7 @@ impl Default for Layout {
 fn badge_label(badge: CandidateBadge, locale: crate::look::Locale) -> Option<&'static str> {
     match badge {
         CandidateBadge::None => None,
-        CandidateBadge::ScreenHotword => Some(locale.tr("屏", "Scr")),
+        CandidateBadge::ScreenHotword => Some(locale.tr("屏", "螢", "Scr")),
         CandidateBadge::AiReranked => Some("AI"),
     }
 }
@@ -369,11 +369,11 @@ fn compute_layout<T: TextEngine>(
         }
         AiHintState::CompletionPreview { .. } => {}
         AiHintState::CorrectionPending => {
-            status_hint_w = measure_width(engine, locale.tr("AI 纠错中…", "AI correcting…"), &hint_style, 120.0).ceil() + 2.0;
+            status_hint_w = measure_width(engine, locale.tr("AI 纠错中…", "AI 校正中…", "AI correcting…"), &hint_style, 120.0).ceil() + 2.0;
             top_extra_w = 10.0 + status_hint_w;
         }
         AiHintState::CorrectionReady { suggestion } if !suggestion.is_empty() => {
-            let text = format!("{}{suggestion}", locale.tr("纠错：", "Fix: "));
+            let text = format!("{}{suggestion}", locale.tr("纠错：", "校正：", "Fix: "));
             status_hint_w =
                 (measure_width(engine, &text, &hint_style, 200.0).ceil() + 2.0).min(200.0);
             top_extra_w = 10.0 + status_hint_w;
@@ -979,7 +979,7 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
                 if let Some(h_rect) = self.layout.status_hint_rect {
                     paint::label(
                         canvas,
-                        self.look.locale.tr("AI 纠错中…", "AI correcting…"),
+                        self.look.locale.tr("AI 纠错中…", "AI 校正中…", "AI correcting…"),
                         &text_style(11.5, 400),
                         h_rect,
                         palette.subtle,
@@ -988,7 +988,7 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
             }
             AiHintState::CorrectionReady { suggestion } => {
                 if let Some(h_rect) = self.layout.status_hint_rect {
-                    let msg = format!("{}{suggestion}", self.look.locale.tr("纠错：", "Fix: "));
+                    let msg = format!("{}{suggestion}", self.look.locale.tr("纠错：", "校正：", "Fix: "));
                     paint::label(
                         canvas,
                         &msg,
@@ -1393,7 +1393,7 @@ mod tests {
             highlighted: 0,
             ..Default::default()
         };
-        let layout = compute_layout(&view, &engine, crate::look::Locale::Zh);
+        let layout = compute_layout(&view, &engine, crate::look::Locale::ZhHans);
         let bold_w = measure_width(&engine, "VS", &text_style(13.5, 600), MAX_ITEM_TEXT_W);
         assert!(
             layout.items[0].text_rect.width() >= bold_w + 1.0,

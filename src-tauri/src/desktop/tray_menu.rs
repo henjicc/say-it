@@ -27,10 +27,11 @@ const QUIT: &str = "quit";
 
 /// 菜单里直达的页面：菜单 ID 后缀是前端的页面键。
 fn tray_views() -> [(&'static str, &'static str); 3] {
+    use crate::i18n::tr3;
     [
-        ("transcription", crate::i18n::tr("转写录音…", "Transcribe Audio…")),
-        ("history", crate::i18n::tr("历史记录", "History")),
-        ("settings", crate::i18n::tr("设置…", "Settings…")),
+        ("transcription", tr3("转写录音…", "轉錄錄音…", "Transcribe Audio…")),
+        ("history", tr3("历史记录", "歷史紀錄", "History")),
+        ("settings", tr3("设置…", "設定…", "Settings…")),
     ]
 }
 
@@ -79,26 +80,26 @@ fn read_state(app: &AppHandle, list_microphones: bool) -> MenuState {
 }
 
 fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
-    use crate::i18n::tr;
-    let mode_menu = SubmenuBuilder::new(app, tr("运行模式", "Run Mode"))
+    use crate::i18n::tr3;
+    let mode_menu = SubmenuBuilder::new(app, tr3("运行模式", "執行模式", "Run Mode"))
         .item(
-            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}custom"), tr("自定义", "Custom"))
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}custom"), tr3("自定义", "自訂", "Custom"))
                 .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Custom)
                 .build(app)?,
         )
         .item(
-            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}local"), tr("纯本地", "Local Only"))
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}local"), tr3("纯本地", "純本機", "Local Only"))
                 .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Local)
                 .build(app)?,
         )
         .item(
-            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}cloud"), tr("纯云端", "Cloud Only"))
+            &CheckMenuItemBuilder::with_id(format!("{MODE_PREFIX}cloud"), tr3("纯云端", "純雲端", "Cloud Only"))
                 .checked(state.execution_mode == crate::application::execution_mode::ExecutionMode::Cloud)
                 .build(app)?,
         )
         .build()?;
-    let mut mic = SubmenuBuilder::new(app, tr("麦克风", "Microphone")).item(
-        &CheckMenuItemBuilder::with_id(MIC_PREFIX, tr("系统默认", "System Default")).checked(state.mic.is_empty()).build(app)?,
+    let mut mic = SubmenuBuilder::new(app, tr3("麦克风", "麥克風", "Microphone")).item(
+        &CheckMenuItemBuilder::with_id(MIC_PREFIX, tr3("系统默认", "系統預設", "System Default")).checked(state.mic.is_empty()).build(app)?,
     );
     if !state.inputs.is_empty() {
         mic = mic.separator();
@@ -110,7 +111,7 @@ fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
                 .build(app)?,
         );
     }
-    let mut menu = MenuBuilder::new(app).text(SHOW, tr("打开说吧!", "Open SayIt"));
+    let mut menu = MenuBuilder::new(app).text(SHOW, tr3("打开说吧!", "開啟說吧!", "Open SayIt"));
     if let Some(label) = &state.update_label {
         menu = menu.text(UPDATES, label);
     }
@@ -119,21 +120,21 @@ fn build(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<Wry>> {
         .item(&MenuItemBuilder::with_id(
             SUBTITLES,
             if state.subtitles_running {
-                tr("停止实时字幕", "Stop Live Subtitles")
+                tr3("停止实时字幕", "停止即時字幕", "Stop Live Subtitles")
             } else {
-                tr("开始实时字幕", "Start Live Subtitles")
+                tr3("开始实时字幕", "開始即時字幕", "Start Live Subtitles")
             },
         )
         .build(app)?)
-        .item(&CheckMenuItemBuilder::with_id(ORB, tr("悬浮球", "Floating Orb")).checked(state.orb_enabled).build(app)?)
-        .item(&CheckMenuItemBuilder::with_id(SMART, tr("智能处理", "Smart Polish")).checked(state.smart_enabled).build(app)?)
+        .item(&CheckMenuItemBuilder::with_id(ORB, tr3("悬浮球", "懸浮球", "Floating Orb")).checked(state.orb_enabled).build(app)?)
+        .item(&CheckMenuItemBuilder::with_id(SMART, tr3("智能处理", "智慧處理", "Smart Polish")).checked(state.smart_enabled).build(app)?)
         .item(&mode_menu)
         .item(&mic.build()?)
         .separator();
     for (view, label) in tray_views() {
         menu = menu.text(format!("{VIEW_PREFIX}{view}"), label);
     }
-    menu.separator().text(QUIT, tr("退出说吧!", "Quit SayIt")).build()
+    menu.separator().text(QUIT, tr3("退出说吧!", "結束說吧!", "Quit SayIt")).build()
 }
 
 /// 启动时先不列麦克风（枚举设备较慢），托盘建好后由 `refresh` 在后台补上。

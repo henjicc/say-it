@@ -7,7 +7,7 @@ import { ClearIcon } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/Modal";
 import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
-import { useI18n } from "@/i18n";
+import { useT } from "@/i18n";
 import { cmd, CMD } from "@/lib/tauri";
 import { useDeveloperStore } from "@/store/useDeveloperStore";
 import { useAvailableUpdates, useUpdaterStore } from "@/store/useUpdaterStore";
@@ -33,7 +33,7 @@ export function AboutDialog({
   open: boolean;
   onClose: () => void;
 }) {
-  const { t, locale } = useI18n();
+  const t = useT();
   const [appName, setAppName] = useState(() => t("common.brand"));
   const [appVersion, setAppVersion] = useState("");
   const [message, setMessage] = useState("");
@@ -100,7 +100,7 @@ export function AboutDialog({
   };
 
   const normalizedAppName = appName.replace(/！/g, "!");
-  const displayName = locale === "en" && (normalizedAppName === "说吧!" || normalizedAppName === "SayIt")
+  const displayName = normalizedAppName === "说吧!" || normalizedAppName === "說吧!" || normalizedAppName === "SayIt"
     ? t("common.brand")
     : normalizedAppName;
   const prerelease = appVersion.includes("-");

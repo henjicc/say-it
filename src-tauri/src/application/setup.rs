@@ -41,15 +41,15 @@ fn check(
 }
 
 fn microphone_check() -> SetupCheckResult {
-    use crate::i18n::{is_en, tr};
-    let title = tr("麦克风", "Microphone");
+    use crate::i18n::{current, tr3, Locale};
+    let title = tr3("麦克风", "麥克風", "Microphone");
     match crate::desktop::list_audio_devices() {
         Ok(devices) if !devices.inputs.is_empty() => {
             let count = devices.inputs.len();
-            let ready = if is_en() {
-                format!("{count} input device(s) detected")
-            } else {
-                format!("检测到 {count} 个输入设备")
+            let ready = match current() {
+                Locale::En => format!("{count} input device(s) detected"),
+                Locale::ZhHant => format!("偵測到 {count} 個輸入裝置"),
+                Locale::ZhHans => format!("检测到 {count} 个输入设备"),
             };
             #[cfg(target_os = "macos")]
             {
@@ -62,10 +62,10 @@ fn microphone_check() -> SetupCheckResult {
                         "microphone",
                         "ready",
                         title,
-                        if is_en() {
-                            format!("{ready}; macOS will ask for permission on first use")
-                        } else {
-                            format!("{ready}，第一次使用时系统会询问是否允许")
+                        match current() {
+                            Locale::En => format!("{ready}; macOS will ask for permission on first use"),
+                            Locale::ZhHant => format!("{ready}，首次使用時系統會詢問是否允許"),
+                            Locale::ZhHans => format!("{ready}，第一次使用时系统会询问是否允许"),
                         },
                         None,
                     ),
@@ -73,8 +73,9 @@ fn microphone_check() -> SetupCheckResult {
                         "microphone",
                         "blocked",
                         title,
-                        tr(
+                        tr3(
                             "麦克风权限已被拒绝，需要在系统设置里允许",
+                            "麥克風權限已被拒絕，需要在系統設定中允許",
                             "Microphone access was denied; allow it in System Settings",
                         ),
                         Some("privacy:microphone"),
@@ -83,8 +84,9 @@ fn microphone_check() -> SetupCheckResult {
                         "microphone",
                         "blocked",
                         title,
-                        tr(
+                        tr3(
                             "麦克风被这台电脑的管理策略禁用",
+                            "麥克風受到這台電腦的管理原則限制",
                             "Microphone access is restricted by device policy",
                         ),
                         None,
@@ -97,8 +99,9 @@ fn microphone_check() -> SetupCheckResult {
                     "microphone",
                     "blocked",
                     title,
-                    tr(
+                    tr3(
                         "麦克风访问已在系统隐私设置里关闭，需要打开",
+                        "麥克風存取已在系統隱私權設定中關閉，請重新開啟",
                         "Microphone access is turned off in Windows Privacy Settings",
                     ),
                     Some("privacy:microphone"),
@@ -111,7 +114,7 @@ fn microphone_check() -> SetupCheckResult {
             "microphone",
             "blocked",
             title,
-            tr("没有检测到输入设备", "No input devices detected"),
+            tr3("没有检测到输入设备", "未偵測到輸入裝置", "No input devices detected"),
             Some("audio"),
         ),
         Err(error) => check("microphone", "blocked", title, error, Some("audio")),
@@ -119,7 +122,7 @@ fn microphone_check() -> SetupCheckResult {
 }
 
 fn permission_check(app: &AppHandle) -> SetupCheckResult {
-    use crate::i18n::tr;
+    use crate::i18n::tr3;
     #[cfg(target_os = "macos")]
     {
         let permissions = crate::macos_native::context_ocr_permissions(false);
@@ -132,9 +135,10 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
             crate::desktop::mouse_gesture::refresh_after_permission_change(app);
         }
         let message = match permissions.accessibility {
-            true => tr("文字输入权限已授予", "Accessibility permission granted").to_string(),
-            false => tr(
+            true => tr3("文字输入权限已授予", "文字輸入權限已授與", "Accessibility permission granted").to_string(),
+            false => tr3(
                 "需要辅助功能权限，才能把识别文字输入其他软件",
+                "需要輔助使用權限，才能將辨識文字輸入到其他應用程式",
                 "Accessibility permission is required to type dictated text into other apps",
             )
             .to_string(),
@@ -142,7 +146,7 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
         return check(
             "permissions",
             if ready { "ready" } else { "blocked" },
-            tr("文字输入权限", "Text Input Permission"),
+            tr3("文字输入权限", "文字輸入權限", "Text Input Permission"),
             message,
             (!ready).then_some("permissions"),
         );
@@ -153,9 +157,10 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
         check(
             "permissions",
             "ready",
-            tr("系统权限", "System Permissions"),
-            tr(
+            tr3("系统权限", "系統權限", "System Permissions"),
+            tr3(
                 "Windows 基础语音输入无需额外辅助功能授权",
+                "Windows 基礎語音輸入無需額外輔助使用授權",
                 "Basic dictation on Windows requires no extra accessibility permission",
             ),
             None,
@@ -167,8 +172,8 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
         check(
             "permissions",
             "warning",
-            tr("系统权限", "System Permissions"),
-            tr("当前平台未纳入本阶段支持范围", "Current platform is not yet supported"),
+            tr3("系统权限", "系統權限", "System Permissions"),
+            tr3("当前平台未纳入本阶段支持范围", "目前平台尚未納入支援範圍", "Current platform is not yet supported"),
             None,
         )
     }
@@ -177,15 +182,16 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
 /// macOS 上用截图读取当前软件上下文，需要屏幕录制权限。
 #[cfg(target_os = "macos")]
 fn screen_recording_check(_state: &RuntimeState) -> Option<SetupCheckResult> {
-    use crate::i18n::tr;
-    let title = tr("屏幕录制权限", "Screen Recording Permission");
+    use crate::i18n::tr3;
+    let title = tr3("屏幕录制权限", "螢幕錄製權限", "Screen Recording Permission");
     Some(if crate::macos_native::context_ocr_permissions(false).screen_recording {
         check(
             "screenRecording",
             "ready",
             title,
-            tr(
+            tr3(
                 "截图读取软件上下文所需的权限已授予",
+                "螢幕截圖讀取應用程式脈絡所需的權限已授與",
                 "Screen recording permission for app context is granted",
             ),
             None,
@@ -195,8 +201,9 @@ fn screen_recording_check(_state: &RuntimeState) -> Option<SetupCheckResult> {
             "screenRecording",
             "blocked",
             title,
-            tr(
+            tr3(
                 "截图读取软件上下文需要屏幕录制权限，允许后要重启说吧!才生效",
+                "螢幕截圖讀取應用程式脈絡需要螢幕錄製權限，允許後需重新啟動說吧!才會生效",
                 "Screen recording permission is required for screen context; restart SayIt after granting",
             ),
             Some("privacy:screen-recording"),
@@ -207,8 +214,8 @@ fn screen_recording_check(_state: &RuntimeState) -> Option<SetupCheckResult> {
 /// 已授予输入监控时始终返回就绪并补齐键盘监听；未授予时仅在绑定了 Caps Lock 时标为阻断。
 #[cfg(target_os = "macos")]
 fn input_monitoring_check() -> Option<SetupCheckResult> {
-    use crate::i18n::tr;
-    let title = tr("输入监控权限", "Input Monitoring Permission");
+    use crate::i18n::tr3;
+    let title = tr3("输入监控权限", "輸入監控權限", "Input Monitoring Permission");
     if crate::macos_native::input_monitoring_granted() {
         if let Err(error) = crate::hotkey::refresh_keyboard_tap() {
             eprintln!("[hotkey] 输入监控授权后刷新键盘监听失败：{error}");
@@ -217,8 +224,9 @@ fn input_monitoring_check() -> Option<SetupCheckResult> {
             "inputMonitoring",
             "ready",
             title,
-            tr(
+            tr3(
                 "Caps Lock 快捷键所需的权限已授予",
+                "Caps Lock 快捷鍵所需的權限已授與",
                 "Input monitoring permission for Caps Lock hotkey is granted",
             ),
             None,
@@ -231,8 +239,9 @@ fn input_monitoring_check() -> Option<SetupCheckResult> {
         "inputMonitoring",
         "blocked",
         title,
-        tr(
+        tr3(
             "没有输入监控权限时 Caps Lock 快捷键无法使用",
+            "沒有輸入監控權限時無法使用 Caps Lock 快捷鍵",
             "Caps Lock hotkey requires Input Monitoring permission",
         ),
         Some("privacy:input-monitoring"),
@@ -279,16 +288,16 @@ fn provider_check(state: &RuntimeState) -> SetupCheckResult {
                 })
         })
         .unwrap_or_default();
-    let title = crate::i18n::tr("识别能力", "Speech Recognition");
+    let title = crate::i18n::tr3("识别能力", "語音辨識", "Speech Recognition");
     if configured > 0 {
         check(
             "provider",
             "ready",
             title,
-            if crate::i18n::is_en() {
-                format!("{configured} enabled speech service(s) or local engine(s) detected")
-            } else {
-                format!("检测到 {configured} 个已启用的语音识别服务或本地引擎")
+            match crate::i18n::current() {
+                crate::i18n::Locale::En => format!("{configured} enabled speech service(s) or local engine(s) detected"),
+                crate::i18n::Locale::ZhHant => format!("偵測到 {configured} 個已啟用的語音辨識服務或本機引擎"),
+                crate::i18n::Locale::ZhHans => format!("检测到 {configured} 个已启用的语音识别服务或本地引擎"),
             },
             None,
         )
@@ -297,10 +306,10 @@ fn provider_check(state: &RuntimeState) -> SetupCheckResult {
             "provider",
             "blocked",
             title,
-            if crate::i18n::is_en() {
-                format!("{incomplete} enabled service(s) found, but credentials are incomplete")
-            } else {
-                format!("检测到 {incomplete} 个已启用服务，但认证信息尚未配置完整")
+            match crate::i18n::current() {
+                crate::i18n::Locale::En => format!("{incomplete} enabled service(s) found, but credentials are incomplete"),
+                crate::i18n::Locale::ZhHant => format!("偵測到 {incomplete} 個已啟用服務，但驗證資訊尚未設定完成"),
+                crate::i18n::Locale::ZhHans => format!("检测到 {incomplete} 个已启用服务，但认证信息尚未配置完整"),
             },
             Some("model"),
         )
@@ -309,8 +318,9 @@ fn provider_check(state: &RuntimeState) -> SetupCheckResult {
             "provider",
             "blocked",
             title,
-            crate::i18n::tr(
+            crate::i18n::tr3(
                 "尚未启用语音识别服务或本地模型",
+                "尚未啟用語音辨識服務或本機模型",
                 "No speech recognition service or local model enabled",
             ),
             Some("model"),
@@ -319,17 +329,17 @@ fn provider_check(state: &RuntimeState) -> SetupCheckResult {
 }
 
 fn shortcut_check(state: &RuntimeState) -> SetupCheckResult {
-    use crate::i18n::{is_en, tr};
-    let title = tr("主快捷键", "Primary Shortcut");
+    use crate::i18n::{current, tr3, Locale};
+    let title = tr3("主快捷键", "主快捷鍵", "Primary Shortcut");
     match state.dictation.lock() {
         Ok(settings) if !settings.key_code.trim().is_empty() => check(
             "shortcut",
             "ready",
             title,
-            if is_en() {
-                format!("Set to {}", settings.key_code)
-            } else {
-                format!("已设置 {}", settings.key_code)
+            match current() {
+                Locale::En => format!("Set to {}", settings.key_code),
+                Locale::ZhHant => format!("已設定 {}", settings.key_code),
+                Locale::ZhHans => format!("已设置 {}", settings.key_code),
             },
             None,
         ),
@@ -337,8 +347,9 @@ fn shortcut_check(state: &RuntimeState) -> SetupCheckResult {
             "shortcut",
             "blocked",
             title,
-            tr(
+            tr3(
                 "语音输入的主快捷键尚未设置",
+                "語音輸入的主快捷鍵尚未設定",
                 "Primary dictation shortcut is not set",
             ),
             Some("keys"),
@@ -347,7 +358,7 @@ fn shortcut_check(state: &RuntimeState) -> SetupCheckResult {
             "shortcut",
             "blocked",
             title,
-            tr("读取快捷键配置失败", "Failed to read shortcut configuration"),
+            tr3("读取快捷键配置失败", "讀取快捷鍵設定失敗", "Failed to read shortcut configuration"),
             Some("keys"),
         ),
     }

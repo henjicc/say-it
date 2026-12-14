@@ -49,7 +49,7 @@ function json(key: string): Record<string, unknown> | undefined {
   try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : undefined; } catch { return undefined; }
 }
 
-function apply(settings: AppSettings, systemLocale?: "zh" | "en"): boolean {
+function apply(settings: AppSettings, systemLocale?: "zh-Hans" | "zh-Hant" | "en"): boolean {
   hydrateAppSettings(settings);
   hydrateLocale(settings.uiPrefs, systemLocale);
   const dictationNeedsSync = hydrateDictPrefs(settings.dictationPrefs);

@@ -5,9 +5,10 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
   "common.brandFull": "SayIt",
   "common.language": "Language",
   "common.language.system": "Follow System",
-  "common.language.zh": "中文",
+  "common.language.zhHans": "简体中文",
+  "common.language.zhHant": "繁體中文",
   "common.language.en": "English",
-  "common.language.hint": "Follows your OS language by default: Chinese systems (Simplified or Traditional) use 中文; other languages use English.",
+  "common.language.hint": "Follows your OS language by default: Simplified Chinese for zh-CN/SG, Traditional Chinese for zh-TW/HK/MO, and English for other languages.",
 
   // Common actions & separators
   "common.action.close": "Close",

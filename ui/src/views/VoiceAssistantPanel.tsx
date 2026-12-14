@@ -227,7 +227,7 @@ function isUntouchedBuiltInField(id: string, value: string, field: "name" | "pro
   const keys = BUILT_IN_TEMPLATE_KEYS[id];
   if (!keys) return false;
   const key = keys[field];
-  return value === tFor("zh", key) || value === tFor("en", key);
+  return value === tFor("zh-Hans", key) || value === tFor("zh-Hant", key) || value === tFor("en", key);
 }
 
 function displayTemplateField(
@@ -652,13 +652,15 @@ export function AssistantFeaturePanel({ action, demo }: { action: AssistantActio
 
   useEffect(() => {
     setPreviewSelection((current) => (
-      current === tFor("zh", "assistant.preview.sampleSelection")
+      current === tFor("zh-Hans", "assistant.preview.sampleSelection")
+      || current === tFor("zh-Hant", "assistant.preview.sampleSelection")
       || current === tFor("en", "assistant.preview.sampleSelection")
         ? t("assistant.preview.sampleSelection")
         : current
     ));
     setPreviewInstruction((current) => (
-      current === tFor("zh", sampleInstructionKey)
+      current === tFor("zh-Hans", sampleInstructionKey)
+      || current === tFor("zh-Hant", sampleInstructionKey)
       || current === tFor("en", sampleInstructionKey)
         ? t(sampleInstructionKey)
         : current

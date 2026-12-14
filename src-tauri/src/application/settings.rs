@@ -529,11 +529,12 @@ pub(crate) fn update_app_settings(
         if let Some(locale) = value.get("locale") {
             let valid = locale
                 .as_str()
-                .is_some_and(|item| matches!(item, "system" | "zh" | "en"));
+                .is_some_and(crate::i18n::LocalePreference::is_valid_input);
             if !valid {
-                return Err(crate::i18n::tr(
-                    "界面语言设置无效，仅支持 system / zh / en",
-                    "Invalid UI language setting; expected system, zh, or en",
+                return Err(crate::i18n::tr3(
+                    "界面语言设置无效，仅支持 system / zh-Hans / zh-Hant / en",
+                    "介面語言設定無效，僅支援 system / zh-Hans / zh-Hant / en",
+                    "Invalid UI language setting; expected system, zh-Hans, zh-Hant, or en",
                 )
                 .into());
             }
@@ -671,16 +672,30 @@ fn settings_with_domain_value(
         }
         "theme" => next.theme = value,
         "ui" => {
-            let Value::Object(patch) = value else {
-                return Err(crate::i18n::tr("界面设置必须是对象", "UI settings must be an object").into());
+            let Value::Object(mut patch) = value else {
+                return Err(crate::i18n::tr3(
+                    "界面设置必须是对象",
+                    "介面設定必須是物件",
+                    "UI settings must be an object",
+                )
+                .into());
             };
+            if let Some(raw_locale) = patch.get("locale").and_then(Value::as_str) {
+                let normalized = crate::i18n::LocalePreference::parse(Some(raw_locale));
+                patch.insert("locale".into(), Value::String(normalized.as_str().into()));
+            }
             if !next.ui_prefs.is_object() {
                 next.ui_prefs = default_ui_prefs();
             }
             let prefs = next.ui_prefs.as_object_mut().expect("ui_prefs must be object");
             prefs.extend(patch);
         }
-        _ => return Err(format!("{}{domain}", crate::i18n::tr("未知配置领域：", "Unknown settings domain: "))),
+        _ => {
+            return Err(format!(
+                "{}{domain}",
+                crate::i18n::tr3("未知配置领域：", "未知設定領域：", "Unknown settings domain: ")
+            ))
+        }
     }
     next.schema_version = SETTINGS_SCHEMA_VERSION;
     Ok(next)

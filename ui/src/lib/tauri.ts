@@ -259,7 +259,7 @@ export interface DomainSnapshot {
 
 export interface AppSnapshot {
   revision: number;
-  systemLocale?: "zh" | "en";
+  systemLocale?: "zh-Hans" | "zh-Hant" | "en";
   configuration: {
     defaultProviderId: string;
     dictationShortcut: string;
@@ -336,7 +336,7 @@ export interface AppSettings {
   onboardingVersion: number;
   setupResults: Record<string, unknown>;
   theme: Record<string, unknown>;
-  uiPrefs?: { locale?: "system" | "zh" | "en" } & Record<string, unknown>;
+  uiPrefs?: { locale?: "system" | "zh" | "zh-Hans" | "zh-Hant" | "en" } & Record<string, unknown>;
   customCueStart?: { relativePath: string; mimeType: string };
   customCueEnd?: { relativePath: string; mimeType: string };
 }

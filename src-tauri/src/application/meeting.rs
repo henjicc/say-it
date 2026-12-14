@@ -124,14 +124,17 @@ impl MeetingRecordingFile {
     /// 没有主窗口时告诉用户的一句结果。
     pub(crate) fn notice(&self) -> String {
         match &self.warning {
-            Some(warning) => {
-                if crate::i18n::is_en() {
-                    format!("Meeting recording saved. {warning}")
-                } else {
-                    format!("会议录音已保存。{warning}")
-                }
-            }
-            None => crate::i18n::tr("会议录音已保存，正在识别", "Meeting recording saved, transcribing…").into(),
+            Some(warning) => match crate::i18n::current() {
+                crate::i18n::Locale::En => format!("Meeting recording saved. {warning}"),
+                crate::i18n::Locale::ZhHant => format!("會議錄音已儲存。{warning}"),
+                crate::i18n::Locale::ZhHans => format!("会议录音已保存。{warning}"),
+            },
+            None => crate::i18n::tr3(
+                "会议录音已保存，正在识别",
+                "會議錄音已儲存，正在辨識",
+                "Meeting recording saved, transcribing…",
+            )
+            .into(),
         }
     }
 }

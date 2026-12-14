@@ -288,11 +288,59 @@ const BUILTIN_RULE_EN: Record<string, { name: string; note?: string }> = {
   },
 };
 
+const BUILTIN_RULE_ZH_HANT: Record<string, { name: string; note?: string }> = {
+  "fillers-core": {
+    name: "去除語氣詞（嗯/呃/唔）",
+    note: "這些字幾乎不構成正常詞彙，任何位置出現都會視為語氣詞刪除，可依需求自行增減。",
+  },
+  "fillers-bound": {
+    name: "去除語氣詞（啊/哦/哎…，僅獨立出現）",
+    note: "這些字常出現在正常詞彙中（如「好啊」「哎呀」），僅在被標點或空格隔開、獨立成詞且後面還有話時才刪除；單獨回覆「哦。」會保留。",
+  },
+  "fillers-en": {
+    name: "去除英文語氣詞（um/uh/er）",
+  },
+  "dedupe-stutter": {
+    name: "去除口吃重複（我我/這這個/然後然後）",
+    note: "只合併代名詞與常見虛詞緊鄰的重複；「看看」「研究研究」等正常疊詞，以及被標點隔開的重複不受影響。",
+  },
+  "fillers-soft": {
+    name: "去除句首口頭禪（然後/就是說/那個，）",
+    note: "只刪除出現在句首的口頭禪，保留有實際語意的說法。",
+  },
+  "start-strip-punct": {
+    name: "刪除句首殘留標點",
+    note: "清除去除句首口頭禪後殘留的孤立逗號、句號等標點，保留成對引號與括號。",
+  },
+  "dedupe-punct": {
+    name: "合併連續重複標點",
+    note: "將沒有正文夾在中間的連續標點合併為更自然的結果（如「，。」→「。」），並保留「……」與「！？」等合法組合。",
+  },
+  "punct-space": {
+    name: "清理中文標點前後多餘空格",
+  },
+  "trim-spaces": {
+    name: "合併連續多餘空格",
+  },
+  "collapse-repeat": {
+    name: "壓縮連續 3 次以上重複中文字",
+    note: "將連續重複 3 次以上的單個中文字壓縮為一次，預設關閉以免影響強調語氣。",
+  },
+  "cjk-latin-space": {
+    name: "中英文與數字之間自動補空格",
+    note: "在相鄰的中文字與英文字母或數字之間插入單個半形空格，不會重複累加既有空格。",
+  },
+  "end-strip-punct": {
+    name: "刪除句末標點（保留問號與驚嘆號）",
+    note: "移除結尾的句號與逗號等標點，同時保留問號、驚嘆號與刪節號，適合聊天輸入情境。",
+  },
+};
+
 /** 仅对未改动的内置规则名称按当前界面语言展示，保留用户任何自定义修改。 */
-export function displayLocalRuleName(rule: LocalRule, locale: "zh" | "en" = "zh"): string {
-  if (locale === "en" && rule.builtin) {
+export function displayLocalRuleName(rule: LocalRule, locale: "zh-Hans" | "zh-Hant" | "en" = "zh-Hans"): string {
+  if (locale !== "zh-Hans" && rule.builtin) {
     const orig = BUILTIN_RULE_DEFAULT_BY_ID.get(rule.id);
-    const localized = BUILTIN_RULE_EN[rule.id];
+    const localized = locale === "zh-Hant" ? BUILTIN_RULE_ZH_HANT[rule.id] : BUILTIN_RULE_EN[rule.id];
     if (orig && localized && rule.name === orig.name) {
       return localized.name;
     }
@@ -301,10 +349,10 @@ export function displayLocalRuleName(rule: LocalRule, locale: "zh" | "en" = "zh"
 }
 
 /** 仅对未改动的内置规则说明按当前界面语言展示，保留用户任何自定义修改。 */
-export function displayLocalRuleNote(rule: LocalRule, locale: "zh" | "en" = "zh"): string | undefined {
-  if (locale === "en" && rule.builtin) {
+export function displayLocalRuleNote(rule: LocalRule, locale: "zh-Hans" | "zh-Hant" | "en" = "zh-Hans"): string | undefined {
+  if (locale !== "zh-Hans" && rule.builtin) {
     const orig = BUILTIN_RULE_DEFAULT_BY_ID.get(rule.id);
-    const localized = BUILTIN_RULE_EN[rule.id];
+    const localized = locale === "zh-Hant" ? BUILTIN_RULE_ZH_HANT[rule.id] : BUILTIN_RULE_EN[rule.id];
     if (orig && localized && rule.note === orig.note) {
       return localized.note;
     }
@@ -817,7 +865,7 @@ export function serializeRegexRulesToText(rules: LocalRule[]): string {
 /** 解析纯文本为自定义正则规则列表，返回解析结果和逐行校验错误。 */
 export function parseRegexRulesFromText(
   text: string,
-  locale: "zh" | "en" = "zh",
+  locale: "zh-Hans" | "zh-Hant" | "en" = "zh-Hans",
 ): { rules: LocalRule[]; errors: string[] } {
   const rules: LocalRule[] = [];
   const errors: string[] = [];
@@ -827,7 +875,13 @@ export function parseRegexRulesFromText(
     if (!rawLine || rawLine.startsWith("#") || rawLine.startsWith("//")) continue;
     const sepIdx = rawLine.indexOf("=>");
     if (sepIdx === -1) {
-      errors.push(locale === "en" ? `Line ${i + 1}: missing "=>" separator` : `第 ${i + 1} 行缺少 "=>" 分隔符`);
+      errors.push(
+        locale === "en"
+          ? `Line ${i + 1}: missing "=>" separator`
+          : locale === "zh-Hant"
+            ? `第 ${i + 1} 行缺少 "=>" 分隔符號`
+            : `第 ${i + 1} 行缺少 "=>" 分隔符`,
+      );
       continue;
     }
     const left = rawLine.slice(0, sepIdx).trim();
@@ -841,12 +895,24 @@ export function parseRegexRulesFromText(
       flags = literal[2] || "g";
     }
     if (!pattern) {
-      errors.push(locale === "en" ? `Line ${i + 1}: empty regular expression` : `第 ${i + 1} 行正则表达式为空`);
+      errors.push(
+        locale === "en"
+          ? `Line ${i + 1}: empty regular expression`
+          : locale === "zh-Hant"
+            ? `第 ${i + 1} 行正規表示式為空`
+            : `第 ${i + 1} 行正则表达式为空`,
+      );
       continue;
     }
     const err = validateRule(pattern, flags);
     if (err) {
-      errors.push(locale === "en" ? `Line ${i + 1}: invalid regex: ${err}` : `第 ${i + 1} 行正则无效：${err}`);
+      errors.push(
+        locale === "en"
+          ? `Line ${i + 1}: invalid regex: ${err}`
+          : locale === "zh-Hant"
+            ? `第 ${i + 1} 行正規表示式無效：${err}`
+            : `第 ${i + 1} 行正则无效：${err}`,
+      );
       continue;
     }
     rules.push({

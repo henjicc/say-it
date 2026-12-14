@@ -207,7 +207,7 @@ impl<L> AssistantDock<L> {
         } else if !bubble.title.trim().is_empty() {
             bubble.title.as_str()
         } else {
-            self.look.locale.tr("新对话", "New Chat")
+            self.look.locale.tr("新对话", "新對話", "New Chat")
         }
     }
 

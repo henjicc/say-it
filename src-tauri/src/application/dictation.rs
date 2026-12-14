@@ -122,10 +122,10 @@ fn clipboard_delivery_outcome(
 ) -> DeliveryOutcome {
     match clipboard_result {
         Ok(()) => DeliveryOutcome::ClipboardFallback { delivery_error },
-        Err(clipboard_error) => DeliveryOutcome::Failed(if crate::i18n::is_en() {
-            format!("{delivery_error}; copying to clipboard also failed: {clipboard_error}")
-        } else {
-            format!("{delivery_error}；写入剪贴板也失败：{clipboard_error}")
+        Err(clipboard_error) => DeliveryOutcome::Failed(match crate::i18n::current() {
+            crate::i18n::Locale::En => format!("{delivery_error}; copying to clipboard also failed: {clipboard_error}"),
+            crate::i18n::Locale::ZhHant => format!("{delivery_error}；寫入剪貼簿也失敗：{clipboard_error}"),
+            crate::i18n::Locale::ZhHans => format!("{delivery_error}；写入剪贴板也失败：{clipboard_error}"),
         }),
     }
 }
@@ -2608,7 +2608,7 @@ async fn cancel_session(
         crate::desktop::complete_floating_orb(
             app.clone(),
             "cancelled",
-            crate::i18n::tr("已取消", "Cancelled").to_string(),
+            crate::i18n::tr3("已取消", "已取消", "Cancelled").to_string(),
             800,
         );
     }
@@ -3823,8 +3823,9 @@ async fn finalize(app: AppHandle, epoch: u64) {
         match write_clipboard_text_inner(processed.clone()).await {
             Err(error) => Err(error),
             Ok(()) if !trigger.target_confirmed() => {
-                Err(crate::i18n::tr(
+                Err(crate::i18n::tr3(
                     "未能确认底层目标窗口，结果已复制到剪贴板",
+                    "未能確認目標視窗，結果已複製到剪貼簿",
                     "Could not verify target window; result copied to clipboard",
                 )
                 .into())
@@ -3877,8 +3878,9 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     }
                     Err(error) => Err(error),
                 },
-                None => Err(crate::i18n::tr(
+                None => Err(crate::i18n::tr3(
                     "语音输入开始时的目标窗口已丢失，结果已复制到剪贴板",
+                    "開始語音輸入時的目標視窗已遺失，結果已複製到剪貼簿",
                     "Original target window was lost; result copied to clipboard",
                 )
                 .into()),
@@ -4267,17 +4269,17 @@ async fn finalize(app: AppHandle, epoch: u64) {
             crate::desktop::complete_floating_orb(
                 app.clone(),
                 "fallback",
-                crate::i18n::tr("已复制，请粘贴", "Copied — paste to insert").to_string(),
+                crate::i18n::tr3("已复制，请粘贴", "已複製，請貼上", "Copied — paste to insert").to_string(),
                 CLIPBOARD_FALLBACK_NOTICE_MS,
             );
         } else {
             let (message, delay) = if processed.is_empty() {
-                (crate::i18n::tr("未识别到内容", "No speech detected"), 2000)
+                (crate::i18n::tr3("未识别到内容", "未辨識到內容", "No speech detected"), 2000)
             } else if submit_enter_target.is_some() {
                 // 悬浮球需要保持展示到快捷回车窗口结束，用户才有机会点击。
-                (crate::i18n::tr("已完成并复制", "Done & copied"), crate::desktop::ORB_SUBMIT_ENTER_WINDOW_MS)
+                (crate::i18n::tr3("已完成并复制", "已完成並複製", "Done & copied"), crate::desktop::ORB_SUBMIT_ENTER_WINDOW_MS)
             } else {
-                (crate::i18n::tr("已完成并复制", "Done & copied"), 1200)
+                (crate::i18n::tr3("已完成并复制", "已完成並複製", "Done & copied"), 1200)
             };
             crate::desktop::complete_floating_orb(
                 app.clone(),
@@ -4447,28 +4449,28 @@ async fn fail_with_raw_fallback(
         let (phase, message) = if injected {
             (
                 "success",
-                if crate::i18n::is_en() {
-                    format!("{step} failed; inserted raw text")
-                } else {
-                    format!("{step}失败，已注入原文")
+                match crate::i18n::current() {
+                    crate::i18n::Locale::En => format!("{step} failed; inserted raw text"),
+                    crate::i18n::Locale::ZhHant => format!("{step}失敗，已輸入原文"),
+                    crate::i18n::Locale::ZhHans => format!("{step}失败，已注入原文"),
                 },
             )
         } else if clipboard_ok {
             (
                 "fallback",
-                if crate::i18n::is_en() {
-                    format!("{step} failed; raw text copied to clipboard")
-                } else {
-                    format!("{step}失败，原文已复制到剪贴板")
+                match crate::i18n::current() {
+                    crate::i18n::Locale::En => format!("{step} failed; raw text copied to clipboard"),
+                    crate::i18n::Locale::ZhHant => format!("{step}失敗，原文已複製到剪貼簿"),
+                    crate::i18n::Locale::ZhHans => format!("{step}失败，原文已复制到剪贴板"),
                 },
             )
         } else {
             (
                 "error",
-                if crate::i18n::is_en() {
-                    format!("{step} failed; raw text saved in history")
-                } else {
-                    format!("{step}失败，原文已保存在历史记录")
+                match crate::i18n::current() {
+                    crate::i18n::Locale::En => format!("{step} failed; raw text saved in history"),
+                    crate::i18n::Locale::ZhHant => format!("{step}失敗，原文已儲存在歷史紀錄"),
+                    crate::i18n::Locale::ZhHans => format!("{step}失败，原文已保存在历史记录"),
                 },
             )
         };

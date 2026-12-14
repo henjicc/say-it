@@ -123,7 +123,7 @@ pub(crate) fn ensure_indicator_window(
         DICTATION_INDICATOR_LABEL,
         WebviewUrl::App("indicator.html".into()),
     )
-    .title(crate::i18n::tr("语音输入", "Voice Input"))
+    .title(crate::i18n::tr3("语音输入", "語音輸入", "Voice Input"))
     .inner_size(DEFAULT_INDICATOR_WIDTH, DEFAULT_INDICATOR_HEIGHT)
     .resizable(false)
     .decorations(false)

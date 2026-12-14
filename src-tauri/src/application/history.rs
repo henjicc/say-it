@@ -511,10 +511,10 @@ fn recover_corrupt_path(
             })?;
         }
     }
-    let notice = if crate::i18n::is_en() {
-        format!("History database corruption detected. The original file was backed up as {suffix} and a new database was created.")
-    } else {
-        format!("检测到历史数据库损坏，原文件已保留为 {suffix} 备份，并已创建新的历史数据库。")
+    let notice = match crate::i18n::current() {
+        crate::i18n::Locale::En => format!("History database corruption detected. The original file was backed up as {suffix} and a new database was created."),
+        crate::i18n::Locale::ZhHant => format!("偵測到歷史資料庫損毀，原檔案已保留為 {suffix} 備份，並已建立新的歷史資料庫。"),
+        crate::i18n::Locale::ZhHans => format!("检测到历史数据库损坏，原文件已保留为 {suffix} 备份，并已创建新的历史数据库。"),
     };
     std::fs::write(
         notice_path,

@@ -1022,7 +1022,7 @@ fn ensure_login_window(
         .join("plugin-webviews")
         .join(plugin_id);
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-        .title(browser.window_title.as_deref().unwrap_or(crate::i18n::tr("供应商登录", "Provider Sign In")))
+        .title(browser.window_title.as_deref().unwrap_or(crate::i18n::tr3("供应商登录", "服務商登入", "Provider Sign In")))
         .inner_size(1200.0, 860.0)
         .resizable(true)
         .focused(visible)

@@ -481,10 +481,10 @@ impl<L> Indicator<L> {
         self.notice_layout = layout;
     }
     fn fallback_text(&self) -> &'static str {
-        self.look.locale.tr(FALLBACK_TEXT, "Copied — paste to insert")
+        self.look.locale.tr(FALLBACK_TEXT, "已複製，請貼上", "Copied — paste to insert")
     }
     fn skip_hint_text(&self) -> &'static str {
-        self.look.locale.tr("直接输入", "Insert raw")
+        self.look.locale.tr("直接输入", "直接輸入", "Insert raw")
     }
     fn ensure_skip_hint_layout<T: TextEngine<Layout = L>>(&mut self, text: &T) {
         if self.skip_hint_layout.is_some() {

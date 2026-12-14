@@ -3,9 +3,10 @@ export const zhCommon = {
   "common.brandFull": "说吧！",
   "common.language": "界面语言",
   "common.language.system": "跟随系统",
-  "common.language.zh": "中文",
+  "common.language.zhHans": "简体中文",
+  "common.language.zhHant": "繁體中文",
   "common.language.en": "English",
-  "common.language.hint": "默认跟随系统语言：中文系统（含简体、繁体）显示中文，其他语言显示 English。",
+  "common.language.hint": "默认跟随系统语言：简体中文系统显示简体中文，繁体中文系统显示繁體中文，其他语言显示 English。",
 
   // 通用动作与分隔符
   "common.action.close": "关闭",

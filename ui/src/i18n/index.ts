@@ -22,8 +22,8 @@ export function getLocale(): Locale {
 }
 
 export function tFor(locale: Locale, key: MessageKey, vars?: MessageVars): string {
-  const table = MESSAGES[locale] ?? MESSAGES.zh;
-  const template = table[key] ?? MESSAGES.zh[key] ?? key;
+  const table = MESSAGES[locale] ?? MESSAGES["zh-Hans"];
+  const template = table[key] ?? MESSAGES["zh-Hans"][key] ?? key;
   return interpolate(template, vars);
 }
 

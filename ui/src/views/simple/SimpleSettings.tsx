@@ -4,12 +4,13 @@ import { Box, Info, LayoutGrid, Play, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ColorInput } from "@/components/ui/ColorInput";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
-import { Group, Reveal, Row, SubRows } from "@/components/ui/Group";
+import { Group, ROW_CONTROL_W, Reveal, Row, SubRows } from "@/components/ui/Group";
+import { LanguageSelect } from "@/components/ui/LanguageSelect";
 import { Modal } from "@/components/ui/Modal";
 import { ScrollFade } from "@/components/ui/ScrollFade";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
-import { useI18n, type LocalePreference, type MessageKey } from "@/i18n";
+import { useT, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { previewCue } from "@/lib/cues";
 import { useCachedQuery } from "@/hooks/useCachedQuery";
@@ -36,7 +37,7 @@ const ACCENT_PRESETS: ReadonlyArray<{ value: string; labelKey: MessageKey }> = [
 ];
 
 export function SimpleSettings() {
-  const { t, preference, setPreference } = useI18n();
+  const t = useT();
   const sections = useMemo<Array<{ key: SimpleSettingsSectionKey; label: string; icon: React.ReactNode }>>(() => [
     { key: "general", label: t("settings.simple.section.general"), icon: <LayoutGrid className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
     { key: "models", label: t("settings.simple.section.models"), icon: <Box className="h-4 w-4" strokeWidth={1.6} aria-hidden /> },
@@ -143,17 +144,7 @@ export function SimpleSettings() {
                     />
                   </Row>
                   <Row label={t("common.language")} hint={t("common.language.hint")}>
-                    <Tabs<LocalePreference>
-                      variant="view"
-                      ariaLabel={t("common.language")}
-                      tabs={[
-                        { key: "system", label: t("common.language.system") },
-                        { key: "zh", label: t("common.language.zh") },
-                        { key: "en", label: t("common.language.en") },
-                      ]}
-                      active={preference}
-                      onChange={(next) => setPreference(next)}
-                    />
+                    <LanguageSelect className={ROW_CONTROL_W} />
                   </Row>
                   <Row label={t("settings.simple.toneLabel")}>
                     <Tabs<TonePreference>

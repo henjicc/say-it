@@ -562,8 +562,8 @@ pub(crate) fn hotkey_label(
         }
     }
     let side = |code: &str| {
-        let left = crate::i18n::tr("左", "Left");
-        let right = crate::i18n::tr("右", "Right");
+        let left = crate::i18n::tr3("左", "左", "Left");
+        let right = crate::i18n::tr3("右", "右", "Right");
         let (name, side) = match code {
             "ControlLeft" => ("Ctrl", left),
             "ControlRight" => ("Ctrl", right),

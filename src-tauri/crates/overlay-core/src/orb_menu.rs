@@ -538,16 +538,16 @@ impl OrbMenu {
         let loc = self.look.locale;
         paint::label(
             canvas,
-            loc.tr("运行模式", "Run Mode"),
+            loc.tr("运行模式", "執行模式", "Run Mode"),
             &text_style(12.0, 400, false),
             rows.mode_label,
             self.color(palette.muted, 1.0),
         );
         canvas.fill_rounded_rect(rows.mode_track, 7.0, self.color(palette.track, 1.0));
         let items = [
-            (ID_MODE_CUSTOM, OrbExecutionMode::Custom, loc.tr("自定义", "Custom")),
-            (ID_MODE_LOCAL, OrbExecutionMode::Local, loc.tr("纯本地", "Local")),
-            (ID_MODE_CLOUD, OrbExecutionMode::Cloud, loc.tr("纯云端", "Cloud")),
+            (ID_MODE_CUSTOM, OrbExecutionMode::Custom, loc.tr("自定义", "自訂", "Custom")),
+            (ID_MODE_LOCAL, OrbExecutionMode::Local, loc.tr("纯本地", "純本機", "Local")),
+            (ID_MODE_CLOUD, OrbExecutionMode::Cloud, loc.tr("纯云端", "純雲端", "Cloud")),
         ];
         for ((id, mode, label), rect) in items.into_iter().zip(rows.mode_segments) {
             let active = self.view.execution_mode == mode;
@@ -591,14 +591,14 @@ impl OrbMenu {
         let mid = (rect.top + rect.bottom) / 2.0;
         paint::label(
             canvas,
-            loc.tr("自动回车", "Auto Enter"),
+            loc.tr("自动回车", "自動按 Enter", "Auto Enter"),
             &text_style(13.0, 400, false),
             Rect::new(text.left, rect.top, text.right, mid + 1.0),
             self.color(palette.fg, 1.0),
         );
         paint::label(
             canvas,
-            loc.tr("识别完成后自动发送", "Press Enter after dictation"),
+            loc.tr("识别完成后自动发送", "辨識完成後自動送出", "Press Enter after dictation"),
             &text_style(11.0, 400, false),
             Rect::new(text.left, mid + 1.0, text.right, rect.bottom),
             self.color(palette.subtle, 1.0),
@@ -843,7 +843,7 @@ impl<T: TextEngine> OverlayModel<T> for OrbMenu {
         let loc = self.look.locale;
         paint::label(
             canvas,
-            loc.tr("悬浮球设置", "Floating Orb"),
+            loc.tr("悬浮球设置", "懸浮球設定", "Floating Orb"),
             &text_style(14.0, 600, false),
             Rect::new(PAD, PAD, rows.close.left, PAD + HEADER),
             self.color(palette.fg, 1.0),
@@ -859,9 +859,9 @@ impl<T: TextEngine> OverlayModel<T> for OrbMenu {
         );
         self.draw_mode_selector(canvas, &rows);
         let size = format!("{:.1}%", f32::from(self.view.size_percent) / 10.0);
-        self.draw_slider(canvas, Slider::Size, rows.size_label, loc.tr("大小", "Size"), &size);
+        self.draw_slider(canvas, Slider::Size, rows.size_label, loc.tr("大小", "大小", "Size"), &size);
         let opacity = format!("{}%", self.view.opacity);
-        self.draw_slider(canvas, Slider::Opacity, rows.opacity_label, loc.tr("不透明度", "Opacity"), &opacity);
+        self.draw_slider(canvas, Slider::Opacity, rows.opacity_label, loc.tr("不透明度", "不透明度", "Opacity"), &opacity);
         self.draw_toggle(canvas, rows.toggle);
         canvas.line(
             Point::new(PAD, rows.divider + 0.5),
@@ -869,9 +869,9 @@ impl<T: TextEngine> OverlayModel<T> for OrbMenu {
             self.color(palette.line, palette.line_alpha),
             Stroke::plain(1.0),
         );
-        self.draw_action(canvas, ID_OPEN_MAIN, rows.actions[0], &OPEN_MAIN_ICON, loc.tr("打开软件主界面", "Open Main Window"), false);
-        self.draw_action(canvas, ID_RESET, rows.actions[1], &RESET_ICON, loc.tr("恢复大小与不透明度", "Reset Size & Opacity"), false);
-        self.draw_action(canvas, ID_DISABLE, rows.actions[2], &POWER_ICON, loc.tr("关闭悬浮球", "Hide Floating Orb"), true);
+        self.draw_action(canvas, ID_OPEN_MAIN, rows.actions[0], &OPEN_MAIN_ICON, loc.tr("打开软件主界面", "開啟主視窗", "Open Main Window"), false);
+        self.draw_action(canvas, ID_RESET, rows.actions[1], &RESET_ICON, loc.tr("恢复大小与不透明度", "還原大小與不透明度", "Reset Size & Opacity"), false);
+        self.draw_action(canvas, ID_DISABLE, rows.actions[2], &POWER_ICON, loc.tr("关闭悬浮球", "關閉懸浮球", "Hide Floating Orb"), true);
         if let Some(error) = &self.view.error {
             let rect = Rect::new(rows.error.left, rows.error.top, rows.error.right, rows.error.top + self.error_height);
             let engine = canvas.text();

@@ -1072,7 +1072,7 @@ pub(crate) fn ensure_floating_orb_window(
         FLOATING_ORB_LABEL,
         WebviewUrl::App("floating-orb.html".into()),
     )
-    .title(crate::i18n::tr("语音输入悬浮球", "Voice Floating Orb"))
+    .title(crate::i18n::tr3("语音输入悬浮球", "語音輸入懸浮球", "Voice Floating Orb"))
     .inner_size(extent, extent)
     .resizable(false)
     .decorations(false)
@@ -1516,7 +1516,7 @@ fn ensure_floating_orb_menu_window(app: &tauri::AppHandle) -> Result<tauri::Webv
         FLOATING_ORB_MENU_LABEL,
         WebviewUrl::App("floating-orb-menu.html".into()),
     )
-    .title(crate::i18n::tr("悬浮球设置", "Floating Orb Settings"))
+    .title(crate::i18n::tr3("悬浮球设置", "懸浮球設定", "Floating Orb Settings"))
     .inner_size(ORB_MENU_WIDTH, ORB_MENU_HEIGHT)
     .resizable(false)
     .maximizable(false)

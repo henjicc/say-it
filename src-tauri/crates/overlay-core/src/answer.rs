@@ -918,7 +918,7 @@ impl<L: Clone> Answer<L> {
             }
             CapsulePhase::Thinking => {
                 let display = if trimmed.is_empty() {
-                    locale.tr(CAPSULE_THINK_LABEL, "Thinking…")
+                    locale.tr(CAPSULE_THINK_LABEL, "深度思考中…", "Thinking…")
                 } else {
                     trimmed
                 };
@@ -1060,30 +1060,42 @@ impl<L: Clone> Answer<L> {
         }
     }
     fn capsule_think_label(&self) -> &'static str {
-        self.look.locale.tr(CAPSULE_THINK_LABEL, "Thinking…")
+        self.look.locale.tr(CAPSULE_THINK_LABEL, "深度思考中…", "Thinking…")
     }
     fn placeholder(&self) -> String {
         let loc = self.look.locale;
         if self.view.is_blank {
             return match &self.view.hotkey {
                 Some(key) if self.focused => match loc {
-                    crate::look::Locale::Zh => format!("输入问题，或按住 {key} 说…"),
+                    crate::look::Locale::ZhHans => format!("输入问题，或按住 {key} 说…"),
+                    crate::look::Locale::ZhHant => format!("輸入問題，或按住 {key} 說話…"),
                     crate::look::Locale::En => format!("Ask a question, or hold {key} to speak…"),
                 },
-                _ => loc.tr("输入问题或按快捷键说话…", "Ask a question or use hotkey to speak…").into(),
+                _ => loc
+                    .tr(
+                        "输入问题或按快捷键说话…",
+                        "輸入問題或按快捷鍵說話…",
+                        "Ask a question or use hotkey to speak…",
+                    )
+                    .into(),
             };
         }
         if self.view.streaming {
             return loc
-                .tr("随时插话补充，立即融入当前回答…", "Add a note anytime to steer this answer…")
+                .tr(
+                    "随时插话补充，立即融入当前回答…",
+                    "隨時插話補充，立即融入目前回答…",
+                    "Add a note anytime to steer this answer…",
+                )
                 .into();
         }
         match (&self.view.hotkey, self.focused) {
             (Some(key), true) => match loc {
-                crate::look::Locale::Zh => format!("继续追问，或按住 {key} 说…"),
+                crate::look::Locale::ZhHans => format!("继续追问，或按住 {key} 说…"),
+                crate::look::Locale::ZhHant => format!("繼續追問，或按住 {key} 說話…"),
                 crate::look::Locale::En => format!("Follow up, or hold {key} to speak…"),
             },
-            _ => loc.tr("继续追问…", "Ask a follow-up…").into(),
+            _ => loc.tr("继续追问…", "繼續追問…", "Ask a follow-up…").into(),
         }
     }
     fn has_answer_actions(&self) -> bool {
@@ -1377,14 +1389,24 @@ impl<L: Clone> Answer<L> {
         let status = match (&self.view.error, self.view.text.is_empty()) {
             (Some(error), _) => Some((error.clone(), true)),
             (None, true) if self.view.is_blank => Some((
-                loc.tr("问我任何问题，支持看屏理解与联网检索", "Ask anything — supports screen context & web search")
-                    .into(),
+                loc.tr(
+                    "问我任何问题，支持看屏理解与联网检索",
+                    "問我任何問題，支援螢幕理解與連網檢索",
+                    "Ask anything — supports screen context & web search",
+                )
+                .into(),
                 false,
             )),
             (None, true) if self.view.streaming && self.view.steps.is_empty() => {
-                Some((loc.tr("正在思考并生成回答…", "Thinking and generating answer…").into(), false))
+                Some((
+                    loc.tr("正在思考并生成回答…", "正在思考並生成回答…", "Thinking and generating answer…")
+                        .into(),
+                    false,
+                ))
             }
-            (None, true) if !self.view.streaming => Some((loc.tr("正在等待回答…", "Waiting for response…").into(), false)),
+            (None, true) if !self.view.streaming => {
+                Some((loc.tr("正在等待回答…", "正在等待回答…", "Waiting for response…").into(), false))
+            }
             _ => None,
         };
         if let Some((text, error)) = status {
@@ -1758,7 +1780,8 @@ impl<L: Clone> Answer<L> {
                 })
                 .unwrap_or_default();
             let label = match self.look.locale {
-                crate::look::Locale::Zh => format!("前 {} 轮 · {summary}", self.view.earlier.len()),
+                crate::look::Locale::ZhHans => format!("前 {} 轮 · {summary}", self.view.earlier.len()),
+                crate::look::Locale::ZhHant => format!("前 {} 輪 · {summary}", self.view.earlier.len()),
                 crate::look::Locale::En => format!("{} earlier · {summary}", self.view.earlier.len()),
             };
             paint::label(
@@ -1815,7 +1838,8 @@ impl<L: Clone> Answer<L> {
                 self.color(palette.subtle, dim),
             );
             let label = match self.look.locale {
-                crate::look::Locale::Zh => format!("已完成 {} 步处理", self.view.steps.len()),
+                crate::look::Locale::ZhHans => format!("已完成 {} 步处理", self.view.steps.len()),
+                crate::look::Locale::ZhHant => format!("已完成 {} 步處理", self.view.steps.len()),
                 crate::look::Locale::En => format!("{} steps completed", self.view.steps.len()),
             };
             paint::label(
@@ -1900,9 +1924,9 @@ impl<L: Clone> Answer<L> {
                 self.color(palette.subtle, dim),
             );
             let label = if self.view.streaming && self.view.text.is_empty() {
-                self.look.locale.tr("思考中…", "Thinking…")
+                self.look.locale.tr("思考中…", "思考中…", "Thinking…")
             } else {
-                self.look.locale.tr("思考过程", "Reasoning")
+                self.look.locale.tr("思考过程", "思考過程", "Reasoning")
             };
             let color = if self.hover == Some(ID_REASONING) {
                 palette.muted
@@ -2050,7 +2074,7 @@ impl<L: Clone> Answer<L> {
             st.align = TextAlign::Center;
             paint::label(
                 canvas,
-                self.look.locale.tr("正在载入历史记录…", "Loading history…"),
+                self.look.locale.tr("正在载入历史记录…", "正在載入歷史紀錄…", "Loading history…"),
                 &st,
                 Rect::new(PAD_X, self.body.top + 36.0, WIDTH - PAD_X, self.body.top + 64.0),
                 self.color(palette.subtle, 0.9 * opacity),
@@ -2060,7 +2084,7 @@ impl<L: Clone> Answer<L> {
             st.align = TextAlign::Center;
             paint::label(
                 canvas,
-                self.look.locale.tr("暂无智能助手历史记录", "No assistant history yet"),
+                self.look.locale.tr("暂无智能助手历史记录", "尚無智慧助手歷史紀錄", "No assistant history yet"),
                 &st,
                 Rect::new(PAD_X, self.body.top + 36.0, WIDTH - PAD_X, self.body.top + 64.0),
                 self.color(palette.subtle, 0.85 * opacity),
@@ -2205,7 +2229,7 @@ impl<L: Clone> Answer<L> {
                 x += bar + gap;
             }
             let shown = if text.is_empty() {
-                self.look.locale.tr("请说…", "Speak…")
+                self.look.locale.tr("请说…", "請說…", "Speak…")
             } else {
                 text.as_str()
             };
@@ -2221,9 +2245,16 @@ impl<L: Clone> Answer<L> {
                 );
             }
             let hint = match (&self.view.hotkey, hotkey, self.look.locale) {
-                (Some(key), true, crate::look::Locale::Zh) => format!("松开 {key} 发送 · Esc 取消"),
+                (Some(key), true, crate::look::Locale::ZhHans) => format!("松开 {key} 发送 · Esc 取消"),
+                (Some(key), true, crate::look::Locale::ZhHant) => format!("放開 {key} 送出 · Esc 取消"),
                 (Some(key), true, crate::look::Locale::En) => format!("Release {key} to send · Esc to cancel"),
-                (_, _, loc) => loc.tr("说完点这里发送 · Esc 取消", "Click here to send · Esc to cancel").into(),
+                (_, _, loc) => loc
+                    .tr(
+                        "说完点这里发送 · Esc 取消",
+                        "說完點這裡送出 · Esc 取消",
+                        "Click here to send · Esc to cancel",
+                    )
+                    .into(),
             };
             let mut caption = paint::label_style(CAPTION_SIZE, 400);
             caption.align = TextAlign::Center;
@@ -2297,58 +2328,58 @@ impl<L: Clone> Answer<L> {
         if self.history_open {
             let (back, new_btn, pin, close) = history_header_buttons();
             return match id {
-                ID_HISTORY_BACK => Some((back, loc.tr("返回当前对话", "Back to chat"))),
-                ID_HISTORY_NEW => Some((new_btn, loc.tr("新建对话", "New chat"))),
-                ID_PIN => Some((pin, if self.view.pinned { loc.tr("取消置顶", "Unpin") } else { loc.tr("置顶窗口", "Pin window") })),
-                ID_CLOSE => Some((close, loc.tr("关闭", "Close"))),
+                ID_HISTORY_BACK => Some((back, loc.tr("返回当前对话", "返回目前對話", "Back to chat"))),
+                ID_HISTORY_NEW => Some((new_btn, loc.tr("新建对话", "新增對話", "New chat"))),
+                ID_PIN => Some((pin, if self.view.pinned { loc.tr("取消置顶", "取消置頂", "Unpin") } else { loc.tr("置顶窗口", "視窗置頂", "Pin window") })),
+                ID_CLOSE => Some((close, loc.tr("关闭", "關閉", "Close"))),
                 _ => None,
             };
         }
         let (history, fold, pin, close) = header_buttons(self.view.can_fold);
         match id {
-            ID_HISTORY if self.view.can_fold => Some((history?, loc.tr("历史记录", "History"))),
-            ID_FOLD if self.view.can_fold => Some((fold?, loc.tr("挂起为桌面气泡", "Minimize to bubble"))),
-            ID_PIN => Some((pin, if self.view.pinned { loc.tr("取消置顶", "Unpin") } else { loc.tr("置顶窗口", "Pin window") })),
-            ID_CLOSE => Some((close, loc.tr("关闭", "Close"))),
+            ID_HISTORY if self.view.can_fold => Some((history?, loc.tr("历史记录", "歷史紀錄", "History"))),
+            ID_FOLD if self.view.can_fold => Some((fold?, loc.tr("挂起为桌面气泡", "收合為桌面氣泡", "Minimize to bubble"))),
+            ID_PIN => Some((pin, if self.view.pinned { loc.tr("取消置顶", "取消置頂", "Unpin") } else { loc.tr("置顶窗口", "視窗置頂", "Pin window") })),
+            ID_CLOSE => Some((close, loc.tr("关闭", "關閉", "Close"))),
             ID_TTS => self
                 .on_screen(self.content.tts)
-                .map(|r| (r, if self.view.tts_playing { loc.tr("停止朗读", "Stop reading") } else { loc.tr("朗读回答", "Read aloud") })),
+                .map(|r| (r, if self.view.tts_playing { loc.tr("停止朗读", "停止朗讀", "Stop reading") } else { loc.tr("朗读回答", "朗讀回答", "Read aloud") })),
             ID_COPY => self
                 .on_screen(self.content.copy)
-                .map(|r| (r, if self.copied { loc.tr("已复制", "Copied") } else { loc.tr("复制全文", "Copy all") })),
+                .map(|r| (r, if self.copied { loc.tr("已复制", "已複製", "Copied") } else { loc.tr("复制全文", "複製全文", "Copy all") })),
             ID_INSERT => self
                 .on_screen(self.content.insert)
-                .map(|r| (r, loc.tr("插入到光标处", "Insert at cursor"))),
+                .map(|r| (r, loc.tr("插入到光标处", "插入到游標處", "Insert at cursor"))),
             ID_REGENERATE => self
                 .on_screen(self.content.regenerate)
-                .map(|r| (r, loc.tr("重新生成", "Regenerate"))),
+                .map(|r| (r, loc.tr("重新生成", "重新生成", "Regenerate"))),
             ID_TOGGLE_SCREEN if self.show_composer_toggles() => Some((
                 self.toggle_screen_rect(),
                 if !self.view.vision_supported {
-                    loc.tr("当前模型无视觉，自动回退文字上下文", "Model lacks vision; using text context")
+                    loc.tr("当前模型无视觉，自动回退文字上下文", "目前模型不支援視覺，自動改用文字脈絡", "Model lacks vision; using text context")
                 } else if self.view.has_screen {
-                    loc.tr("看屏截图：已开启", "Screen capture: On")
+                    loc.tr("看屏截图：已开启", "螢幕截圖：已開啟", "Screen capture: On")
                 } else {
-                    loc.tr("看屏截图：已关闭", "Screen capture: Off")
+                    loc.tr("看屏截图：已关闭", "螢幕截圖：已關閉", "Screen capture: Off")
                 },
             )),
             ID_TOGGLE_WEB if self.show_composer_toggles() => Some((
                 self.toggle_web_rect(),
                 if !self.view.web_supported {
-                    loc.tr("当前模型不支持联网", "Web search not supported by model")
+                    loc.tr("当前模型不支持联网", "目前模型不支援連網", "Web search not supported by model")
                 } else if self.view.has_web {
-                    loc.tr("联网搜索：已开启", "Web search: On")
+                    loc.tr("联网搜索：已开启", "連網搜尋：已開啟", "Web search: On")
                 } else {
-                    loc.tr("联网搜索：已关闭", "Web search: Off")
+                    loc.tr("联网搜索：已关闭", "連網搜尋：已關閉", "Web search: Off")
                 },
             )),
             ID_MIC if self.view.can_follow_up && self.voice.is_none() => Some((
                 self.mic_button(),
-                if self.view.streaming { loc.tr("语音插话补充", "Voice interject") } else { loc.tr("语音追问", "Voice follow-up") },
+                if self.view.streaming { loc.tr("语音插话补充", "語音插話補充", "Voice interject") } else { loc.tr("语音追问", "語音追問", "Voice follow-up") },
             )),
             ID_SEND if self.view.can_follow_up && self.voice.is_none() => Some((
                 self.send_button(),
-                if self.view.streaming { loc.tr("插话补充", "Interject") } else { loc.tr("发送", "Send") },
+                if self.view.streaming { loc.tr("插话补充", "插話補充", "Interject") } else { loc.tr("发送", "送出", "Send") },
             )),
             _ => None,
         }
@@ -2689,7 +2720,7 @@ impl<L: Clone> Answer<L> {
         } else if !title.trim().is_empty() {
             title.trim()
         } else {
-            self.look.locale.tr("新对话", "New Chat")
+            self.look.locale.tr("新对话", "新對話", "New Chat")
         };
         let text_left = if streaming {
             rect.left + 36.0
@@ -2729,9 +2760,13 @@ impl<L: Clone> Answer<L> {
             let (back, new_btn, pin, close) = history_header_buttons();
             self.icon_button(canvas, ID_HISTORY_BACK, &BACK_ICON, back, false, opacity);
             let title = if self.history_items.is_empty() {
-                self.look.locale.tr("历史记录", "History").to_string()
+                self.look.locale.tr("历史记录", "歷史紀錄", "History").to_string()
             } else {
-                format!("{} · {}", self.look.locale.tr("历史记录", "History"), self.history_items.len())
+                format!(
+                    "{} · {}",
+                    self.look.locale.tr("历史记录", "歷史紀錄", "History"),
+                    self.history_items.len()
+                )
             };
             paint::label(
                 canvas,
