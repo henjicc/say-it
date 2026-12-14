@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Cloud, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Blend, Check, Cloud, ShieldCheck } from "lucide-react";
 import { IconButton } from "@/components/ui/IconButton";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { cn } from "@/lib/cn";
@@ -19,7 +19,7 @@ const MODE_OPTIONS: Array<{ key: ExecutionMode; label: string; description: stri
 function ModeIcon({ mode, className }: { mode: ExecutionMode; className?: string }) {
   if (mode === "local") return <ShieldCheck className={className} strokeWidth={1.7} aria-hidden />;
   if (mode === "cloud") return <Cloud className={className} strokeWidth={1.7} aria-hidden />;
-  return <SlidersHorizontal className={className} strokeWidth={1.7} aria-hidden />;
+  return <Blend className={className} strokeWidth={1.7} aria-hidden />;
 }
 
 /**
