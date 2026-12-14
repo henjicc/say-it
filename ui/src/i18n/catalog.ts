@@ -34,6 +34,7 @@ const PROVIDER_CONFIG_FIELD_LABELS: Record<string, LocalizedTriple> = {
   arkApiKey: { "zh-Hans": "方舟 API Key", "zh-Hant": "方舟 API Key", en: "Ark API Key" },
   model: { "zh-Hans": "模型", "zh-Hant": "模型", en: "Model" },
   baseUrl: { "zh-Hans": "接口地址", "zh-Hant": "API 位址", en: "Base URL" },
+  workspaceId: { "zh-Hans": "业务空间 ID（可选）", "zh-Hant": "業務空間 ID（可選）", en: "Workspace ID (Optional)" },
 };
 
 const BUILTIN_MODEL_LABELS: Record<string, LocalizedTriple> = {

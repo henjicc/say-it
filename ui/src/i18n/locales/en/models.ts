@@ -313,6 +313,8 @@ export const enModels: Record<keyof typeof zhModels, string> = {
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} installed",
+  "models.pluginDrop.installedLiveInterpret": "Added Live Interpretation model ({models}); opened More → Live Interpret",
+  "models.pluginDrop.installedLiveInterpretShared": "Added Live Interpretation model ({models}); automatically shares your {provider} API Key",
   "models.pluginDrop.selectedPlugin": "Selected plugin",
   "models.pluginDrop.installModelPack": "Install Model Pack",
   "models.pluginDrop.installPlugin": "Install Plugin",
@@ -332,6 +334,8 @@ export const enModels: Record<keyof typeof zhModels, string> = {
   "models.pluginDrop.onlinePlugin": "Online Plugin",
   "models.pluginDrop.capabilities": "Capabilities",
   "models.pluginDrop.models": "Models",
+  "models.pluginDrop.sharedKey": "Credentials",
+  "models.pluginDrop.sharedKeyValue": "Shares {provider} API Key",
   "models.pluginDrop.noExplicitModels": "No explicit models",
   "models.pluginDrop.signature": "Signature",
   "models.pluginDrop.replaceExistingHint": "Installing replaces any existing version with the same ID.",
@@ -343,6 +347,7 @@ export const enModels: Record<keyof typeof zhModels, string> = {
   "models.pluginDrop.capability.asr": "Speech Recognition",
   "models.pluginDrop.capability.ocr": "OCR",
   "models.pluginDrop.capability.translation": "Translation",
+  "models.pluginDrop.capability.speechTranslation": "Live Interpretation",
   "models.pluginDrop.capability.customization": "Custom Vocabulary",
   "models.pluginDrop.capability.punctuation": "Punctuation",
   "models.pluginDrop.capability.polish": "Dictation Polish",
@@ -359,6 +364,7 @@ export const enModels: Record<keyof typeof zhModels, string> = {
   "models.plugins.capability.asr": "Speech",
   "models.plugins.capability.llm": "LLM",
   "models.plugins.capability.translation": "Translation",
+  "models.plugins.capability.speechTranslation": "Live Interpret",
   "models.plugins.capability.ocr": "Screen OCR",
   "models.plugins.capability.customization": "Hotwords",
   "models.plugins.state.superseded": "Built-in, safe to uninstall",

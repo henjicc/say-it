@@ -101,6 +101,10 @@ use application::subtitles::{
     hide_subtitle_preview, show_subtitle_preview, subtitle_stop, subtitle_toggle,
     sync_subtitle_presentation,
 };
+use application::live_interpret::{
+    get_live_interpret_state, list_live_interpret_models, start_live_interpret,
+    stop_live_interpret, toggle_live_interpret,
+};
 use application::transcription::{
     get_transcript_summary, get_transcription_runtime, summarize_transcript,
 };
@@ -837,10 +841,18 @@ fn main() {
             list_system_fonts,
             list_audio_devices,
             get_obs_overlay_status,
+            get_obs_interpret_audio_status,
             get_obs_connection_settings,
             connect_obs,
             install_obs_overlay,
             uninstall_obs_overlay,
+            install_obs_interpret_audio,
+            uninstall_obs_interpret_audio,
+            get_live_interpret_state,
+            list_live_interpret_models,
+            start_live_interpret,
+            stop_live_interpret,
+            toggle_live_interpret,
             get_ime_status,
             enable_ime,
             disable_ime,

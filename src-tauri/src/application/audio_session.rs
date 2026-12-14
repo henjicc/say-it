@@ -6,6 +6,7 @@ use std::sync::Mutex;
 pub(crate) enum AudioOwner {
     Dictation,
     Subtitles,
+    LiveInterpret,
     Comparison,
     AudioLab,
     Meeting,
@@ -18,6 +19,7 @@ impl AudioOwner {
         match self {
             Self::Dictation => "语音输入",
             Self::Subtitles => "实时字幕",
+            Self::LiveInterpret => "同声传译",
             Self::Comparison => "模型对比",
             Self::AudioLab => "音频调校",
             Self::Meeting => "会议记录",

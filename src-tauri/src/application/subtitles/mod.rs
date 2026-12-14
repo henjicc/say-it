@@ -664,6 +664,96 @@ pub(crate) fn init_spout_from_settings(app: &AppHandle) {
     }
 }
 
+static EXTERNAL_DESKTOP_OVERLAY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 供同声传译等外部实时语音翻译会话复用当前字幕输出管线（桌面悬浮窗 / OBS 浏览器源 / Windows Spout2）。
+pub(crate) fn begin_external_bilingual_caption(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    let mut prefs = read_subtitle_prefs(&state).unwrap_or_default();
+    prefs.translation_enabled = true;
+    let mode = prefs.effective_output_mode();
+    let obs_active = mode == SubtitleOutputMode::Obs
+        && overlay_status(&state)
+            .map(|status| status.connected)
+            .unwrap_or(false);
+    let _ = sync_presentation_with_prefs(app, &prefs, obs_active);
+    if mode == SubtitleOutputMode::Spout2 {
+        EXTERNAL_DESKTOP_OVERLAY_ACTIVE.store(false, Ordering::Release);
+        crate::desktop::spout_subtitle::ensure_started();
+        crate::desktop::spout_subtitle::set_text(String::new(), false);
+        crate::desktop::spout_subtitle::set_translation(String::new());
+        crate::desktop::spout_subtitle::show();
+        hide_desktop_subtitle_if_safe(app);
+    } else if !obs_active {
+        EXTERNAL_DESKTOP_OVERLAY_ACTIVE.store(true, Ordering::Release);
+        let _ = crate::desktop::set_indicator_text(app.clone(), String::new(), None);
+        let _ = crate::desktop::set_indicator_translation(app.clone(), String::new());
+        let _ = crate::desktop::set_indicator_state(app.clone(), "subtitle".into());
+    } else {
+        EXTERNAL_DESKTOP_OVERLAY_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn push_external_bilingual_caption(app: &AppHandle, original: &str, translation: &str) {
+    let state = app.state::<RuntimeState>();
+    let mut prefs = read_subtitle_prefs(&state).unwrap_or_default();
+    prefs.translation_enabled = true;
+    let mode = prefs.effective_output_mode();
+    let obs_active = mode == SubtitleOutputMode::Obs
+        && overlay_status(&state)
+            .map(|status| status.connected)
+            .unwrap_or(false);
+    if mode == SubtitleOutputMode::Obs {
+        publish_overlay_snapshot(
+            &state,
+            ObsOverlaySnapshot {
+                original_text: original.to_string(),
+                translation_text: translation.to_string(),
+                style: overlay_style(&prefs),
+            },
+        );
+    }
+    let (main, secondary) = if prefs.translation_layout == "translationOnly" {
+        (translation.to_string(), String::new())
+    } else {
+        (original.to_string(), translation.to_string())
+    };
+    if mode == SubtitleOutputMode::Spout2 {
+        crate::desktop::spout_subtitle::ensure_started();
+        crate::desktop::spout_subtitle::set_text(main, false);
+        crate::desktop::spout_subtitle::set_translation(secondary);
+        crate::desktop::spout_subtitle::show();
+    } else if !obs_active && EXTERNAL_DESKTOP_OVERLAY_ACTIVE.load(Ordering::Acquire) {
+        let _ = crate::desktop::set_indicator_text(app.clone(), main, None);
+        let _ = crate::desktop::set_indicator_translation(app.clone(), secondary);
+    }
+}
+
+pub(crate) fn end_external_bilingual_caption(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    let prefs = read_subtitle_prefs(&state).unwrap_or_default();
+    let mode = prefs.effective_output_mode();
+    if mode == SubtitleOutputMode::Obs {
+        publish_overlay_snapshot(
+            &state,
+            ObsOverlaySnapshot {
+                original_text: String::new(),
+                translation_text: String::new(),
+                style: overlay_style(&prefs),
+            },
+        );
+    }
+    if mode == SubtitleOutputMode::Spout2 {
+        crate::desktop::spout_subtitle::clear();
+    }
+    if EXTERNAL_DESKTOP_OVERLAY_ACTIVE.swap(false, Ordering::AcqRel) {
+        let _ = crate::desktop::set_indicator_text(app.clone(), String::new(), None);
+        let _ = crate::desktop::set_indicator_translation(app.clone(), String::new());
+        let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+    }
+}
+
 /// 字幕悬浮窗右上角按钮切换「鼠标穿透」后，写回配置并通知主窗口同步开关状态。
 pub(crate) fn set_subtitle_click_through_from_overlay(
     app: AppHandle,

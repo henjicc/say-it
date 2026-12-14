@@ -86,6 +86,9 @@ pub struct PackagePreview {
     pub trust: String,
     pub signing_key_id: Option<String>,
     pub signing_key_fingerprint: Option<String>,
+    /// 官方签名扩展插件声明复用的内置供应商 ID（如 `bailian`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_provider_id: Option<String>,
     /// 预览时包文件的大小和修改时间；安装时对不上说明文件在确认后被换过。
     pub archive_stamp: String,
 }
@@ -146,6 +149,20 @@ pub fn official_signing_keys() -> HashMap<String, String> {
         .iter()
         .map(|(key_id, public_key)| ((*key_id).into(), (*public_key).into()))
         .collect()
+}
+
+/// 仅当插件已通过签名校验且签名密钥精确命中内置官方发布者公钥时返回 `true`。
+/// 用户手动信任的第三方公钥不享有内置供应商凭据复用权限。
+pub fn is_official_signed(manifest: &PluginManifest, trust: &str) -> bool {
+    if trust != "trusted" {
+        return false;
+    }
+    let Some(signature) = &manifest.signature else {
+        return false;
+    };
+    OFFICIAL_SIGNING_KEYS.iter().any(|(key_id, public_key)| {
+        *key_id == signature.key_id.as_str() && *public_key == signature.public_key.as_str()
+    })
 }
 
 fn public_key_fingerprint(public_key: &str) -> String {
@@ -327,6 +344,11 @@ fn install_from_directory_inner(
     ensure_no_native_files(&source)?;
     let mut trusted = load_trusted_keys(app)?;
     let trust = verify_installation(&source, &manifest, &trusted)?;
+    if manifest.provider.credential_provider_id.is_some()
+        && !is_official_signed(&manifest, &trust)
+    {
+        return Err("仅官方签名插件允许复用内置供应商密钥".into());
+    }
     match trust.as_str() {
         "unsigned" | "integrity-only" if !allow_unsigned => {
             return Err("插件未签名；只有明确允许未签名插件后才能安装".into())
@@ -367,7 +389,12 @@ fn install_from_directory_inner(
             return Err(error);
         }
         match validate_plugin_dir(&stage).and_then(|manifest| {
-            verify_installation(&stage, &manifest, &trusted)?;
+            let staged_trust = verify_installation(&stage, &manifest, &trusted)?;
+            if manifest.provider.credential_provider_id.is_some()
+                && !is_official_signed(&manifest, &staged_trust)
+            {
+                return Err("仅官方签名插件允许复用内置供应商密钥".into());
+            }
             Ok(manifest)
         }) {
             Ok(manifest) => manifest,
@@ -574,6 +601,9 @@ pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<Packag
         let mut capabilities = manifest.provider.capabilities.clone();
         capabilities.sort();
         capabilities.dedup();
+        let credential_provider_id = is_official_signed(&manifest, &trust)
+            .then(|| manifest.provider.credential_provider_id.clone())
+            .flatten();
         Ok(PackagePreview {
             source_path: source.to_string_lossy().into_owned(),
             package_kind: declaration.kind,
@@ -591,6 +621,7 @@ pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<Packag
                 .signature
                 .as_ref()
                 .map(|signature| public_key_fingerprint(&signature.public_key)),
+            credential_provider_id,
             archive_stamp,
         })
     })();

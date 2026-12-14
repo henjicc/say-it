@@ -1095,6 +1095,9 @@ pub(crate) fn switch_execution_mode(
     {
         crate::application::subtitles::request_stop_if_running(app.clone());
     }
+    if target_mode == ExecutionMode::Local {
+        crate::application::live_interpret::request_stop_if_running(app.clone());
+    }
 
     let _ = crate::application::plugin_management::sync_resident_models(app, &state);
     crate::desktop::floating_orb::sync_execution_mode(app, target_mode);

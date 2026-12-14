@@ -1,4 +1,5 @@
 pub(crate) mod audio_devices;
+pub(crate) mod audio_player;
 pub(crate) mod backend_mic;
 #[cfg(windows)]
 pub(crate) mod backend_system_audio;

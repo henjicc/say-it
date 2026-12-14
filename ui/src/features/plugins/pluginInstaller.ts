@@ -1,6 +1,7 @@
 import { loadModelCatalog } from "@/features/asr/modelRegistry";
 import { hydrateModelOptions } from "@/features/asr/modelOptions";
 import { CMD, cmd, type ModelPackState, type ModelResidencyStatus } from "@/lib/tauri";
+import { useLiveInterpretStore } from "@/store/useLiveInterpretStore";
 import { useProviderStore } from "@/store/useProviderStore";
 
 export interface PluginSummary {
@@ -8,6 +9,8 @@ export interface PluginSummary {
   name: string;
   version: string;
   providerId: string;
+  capabilities?: string[];
+  credentialProviderId?: string;
   permissions: string[];
   models: string[];
   trust: "trusted" | "signed-untrusted" | "integrity-only" | "unsigned";
@@ -71,6 +74,7 @@ export async function refreshPluginConsumers() {
   await loadModelCatalog();
   hydrateModelOptions();
   await useProviderStore.getState().load();
+  await useLiveInterpretStore.getState().refreshModels();
 }
 
 export async function installPluginPackage(

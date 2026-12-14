@@ -6,7 +6,8 @@ export type LayoutMode = "simple" | "pro";
 export type DictationNodeKey = "basics" | "smart" | "rules" | "snippets" | "profiles" | "orb" | "gesture" | "ime";
 export type SubtitleNodeKey = "basics" | "translation" | "style" | "output" | "fromRecording" | "align";
 export type SimpleSubtitleTabKey = "generate" | "live" | "edit";
-export type AssistantActionKey = "translateSpeech" | "editSelection" | "ask";
+export type AssistantActionKey = "translateSpeech" | "editSelection" | "ask" | "liveInterpret";
+export type VoiceAssistantActionKey = Exclude<AssistantActionKey, "liveInterpret">;
 /** 模型页中栏：用途、本地模型、某个供应商（`provider:<id>`）、插件、模型对比。 */
 export type ModelsSectionKey = "usage" | "local" | "plugins" | "compare" | `provider:${string}`;
 export type LexiconSectionKey = "hotwords" | "context";

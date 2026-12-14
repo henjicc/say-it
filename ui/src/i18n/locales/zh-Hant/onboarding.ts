@@ -358,6 +358,7 @@ export const zhHantOnboarding: Record<keyof typeof zhOnboarding, string> = {
   "onboarding.simple.more.tab.translate": "翻譯輸入",
   "onboarding.simple.more.tab.edit": "選取文字編輯",
   "onboarding.simple.more.tab.ask": "智慧助手",
+  "onboarding.simple.more.tab.liveInterpret": "同步口譯",
   "onboarding.simple.status.ready": "已就緒",
   "onboarding.simple.status.checkFailed": "環境檢查失敗",
   "onboarding.simple.status.pendingCount": "{count} 項需要處理",

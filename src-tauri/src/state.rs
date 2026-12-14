@@ -32,6 +32,7 @@ pub(crate) struct RuntimeState {
     pub(crate) final_draft_runtime: crate::application::final_draft::FinalDraftRuntime,
     pub(crate) active_app_context: crate::active_app_context::ContextCaptureService,
     pub(crate) subtitle_runtime: crate::application::subtitles::SubtitleRuntime,
+    pub(crate) live_interpret_runtime: crate::application::live_interpret::LiveInterpretRuntime,
     pub(crate) transcription_runtime: crate::application::transcription::TranscriptionRuntime,
     pub(crate) compare_runtime: crate::application::compare::CompareRuntime,
     pub(crate) audio_lab_runtime: crate::application::audio_lab::AudioLabRuntime,

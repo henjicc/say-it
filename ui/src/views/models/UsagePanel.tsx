@@ -15,7 +15,7 @@ import type { ExecutionMode } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore } from "@/store/useProviderStore";
-import { useUiStore, type AssistantActionKey } from "@/store/useUiStore";
+import { useUiStore, type VoiceAssistantActionKey } from "@/store/useUiStore";
 import { AsrModelRow } from "@/views/dictation/DictationSections";
 import { OcrModelRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SubtitleAsrRow } from "@/views/subtitles/SubtitleSections";
@@ -285,12 +285,12 @@ function ExecutionModeGroup() {
 export function UsagePanel({ simple = false }: { simple?: boolean } = {}) {
   const t = useT();
   const assistant = useUsageAssistantPrefs();
-  const actionLabels: Record<AssistantActionKey, string> = {
+  const actionLabels: Record<VoiceAssistantActionKey, string> = {
     translateSpeech: t("models.usage.translation"),
     editSelection: t("models.usage.action.editSelection"),
     ask: t("models.usage.action.ask"),
   };
-  const assistantRow = (action: AssistantActionKey) => (
+  const assistantRow = (action: VoiceAssistantActionKey) => (
     <AssistantModelRow action={action} label={actionLabels[action]} prefs={assistant.prefs} save={assistant.save} />
   );
   return (

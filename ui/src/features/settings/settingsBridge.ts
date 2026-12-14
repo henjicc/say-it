@@ -4,6 +4,7 @@ import { hydrateSubtitlePrefs, useSubtitleStore } from "@/store/useSubtitleStore
 import { hydrateComparePrefs, useCompareStore } from "@/store/useCompareStore";
 import { hydrateCustomizationPrefs } from "@/store/useCustomizationStore";
 import { hydrateTranslationPrefs } from "@/store/useTranslationStore";
+import { hydrateLiveInterpretPrefs } from "@/store/useLiveInterpretStore";
 import { hydrateTheme, useThemeStore } from "@/store/useThemeStore";
 import { hydrateLocale } from "@/store/useLocaleStore";
 import { hydrateDeveloperMode } from "@/store/useDeveloperStore";
@@ -57,6 +58,7 @@ function apply(settings: AppSettings, systemLocale?: "zh-Hans" | "zh-Hant" | "en
   hydrateComparePrefs(settings.comparePrefs); hydrateTheme(settings.theme);
   hydrateCustomizationPrefs(settings.customizationPrefs);
   hydrateTranslationPrefs(settings.translationPrefs);
+  hydrateLiveInterpretPrefs(settings.liveInterpretPrefs);
   hydrateTranscriptionPrefs(settings.transcriptionPrefs);
   hydrateDeveloperMode(settings.diagnosticsPrefs);
   hydrateExecutionMode(settings.executionModePrefs);

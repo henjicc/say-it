@@ -496,7 +496,6 @@ impl AsrStreamReceiver {
         };
         self.take_terminal().or(Some(input))
     }
-    #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<AsrStreamInput, mpsc::error::TryRecvError> {
         if let Some(terminal) = self.take_terminal() {
             return Ok(terminal);
@@ -617,7 +616,6 @@ impl RawAudioReceiver {
     pub(crate) async fn recv(&mut self) -> Result<Option<Vec<f32>>, String> {
         Self::samples(self.0.recv().await)
     }
-    #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<AsrStreamInput, mpsc::error::TryRecvError> {
         self.0.try_recv()
     }

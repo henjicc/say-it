@@ -16,7 +16,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::{persistence::save_persisted_state, state::RuntimeState};
@@ -24,6 +24,8 @@ use crate::{persistence::save_persisted_state, state::RuntimeState};
 pub(crate) const OBS_OVERLAY_PORT: u16 = 57_321;
 const OBS_OVERLAY_PATH: &str = "/obs/overlay";
 const OBS_STREAM_PATH: &str = "/obs/caption-stream";
+const OBS_INTERPRET_AUDIO_PATH: &str = "/obs/interpret-audio";
+const OBS_INTERPRET_AUDIO_STREAM_PATH: &str = "/obs/interpret-audio-stream";
 static ACTIVE_OBS_OVERLAY_PORT: AtomicU16 = AtomicU16::new(OBS_OVERLAY_PORT);
 
 pub(crate) fn is_obs_overlay_port(port: u16) -> bool {
@@ -54,6 +56,12 @@ pub(crate) struct ObsOverlaySettings {
     pub(crate) obs_canvas_width: u32,
     #[serde(default = "default_obs_canvas_height")]
     pub(crate) obs_canvas_height: u32,
+    #[serde(default)]
+    pub(crate) interpret_audio_input_uuid: Option<String>,
+    #[serde(default)]
+    pub(crate) interpret_audio_scene_uuid: Option<String>,
+    #[serde(default)]
+    pub(crate) interpret_audio_source_name: Option<String>,
 }
 
 fn default_overlay_port() -> u16 {
@@ -112,6 +120,7 @@ const MAX_OBS_WS_MESSAGE_BYTES: usize = 1024;
 
 pub(crate) struct ObsOverlayRuntime {
     pub(crate) snapshot_tx: watch::Sender<ObsOverlaySnapshot>,
+    pub(crate) interpret_audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub(crate) started: Arc<AtomicBool>,
     pub(crate) error: Arc<Mutex<Option<String>>>,
 }
@@ -119,8 +128,10 @@ pub(crate) struct ObsOverlayRuntime {
 impl Default for ObsOverlayRuntime {
     fn default() -> Self {
         let (snapshot_tx, _) = watch::channel(ObsOverlaySnapshot::default());
+        let (interpret_audio_tx, _) = broadcast::channel(128);
         Self {
             snapshot_tx,
+            interpret_audio_tx,
             started: Arc::new(AtomicBool::new(false)),
             error: Arc::new(Mutex::new(None)),
         }
@@ -132,6 +143,7 @@ struct OverlayServerState {
     port: u16,
     token: String,
     snapshot_tx: watch::Sender<ObsOverlaySnapshot>,
+    interpret_audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
     active_connections: Arc<AtomicUsize>,
 }
 
@@ -205,6 +217,7 @@ pub(crate) fn start_obs_overlay_server(
         port: settings.port,
         token: settings.token,
         snapshot_tx: state.obs_overlay_runtime.snapshot_tx.clone(),
+        interpret_audio_tx: state.obs_overlay_runtime.interpret_audio_tx.clone(),
         active_connections: Arc::new(AtomicUsize::new(0)),
     };
     let started_flag = state.obs_overlay_runtime.started.clone();
@@ -212,6 +225,8 @@ pub(crate) fn start_obs_overlay_server(
     let app = Router::new()
         .route(OBS_OVERLAY_PATH, get(overlay_page))
         .route(OBS_STREAM_PATH, get(overlay_stream))
+        .route(OBS_INTERPRET_AUDIO_PATH, get(interpret_audio_page))
+        .route(OBS_INTERPRET_AUDIO_STREAM_PATH, get(interpret_audio_stream))
         .with_state(server_state);
     tauri::async_runtime::spawn(async move {
         // Tokio listener registration requires an active runtime context. Tauri's setup hook is
@@ -284,6 +299,65 @@ pub(crate) fn overlay_status(state: &RuntimeState) -> Result<ObsOverlayStatus, S
     })
 }
 
+fn interpret_audio_page_version() -> u64 {
+    INTERPRET_AUDIO_PAGE
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
+pub(crate) fn interpret_audio_url(settings: &ObsOverlaySettings) -> String {
+    format!(
+        "http://127.0.0.1:{}{}?token={}&v={:x}",
+        settings.port,
+        OBS_INTERPRET_AUDIO_PATH,
+        settings.token,
+        interpret_audio_page_version()
+    )
+}
+
+pub(crate) fn interpret_audio_status(
+    state: &RuntimeState,
+) -> Result<ObsInterpretAudioStatus, String> {
+    let settings = state
+        .obs_overlay_settings
+        .lock()
+        .map_err(|_| "OBS overlay settings lock failed".to_string())?
+        .clone();
+    let error = state
+        .obs_overlay_runtime
+        .error
+        .lock()
+        .map_err(|_| "OBS overlay server status lock failed".to_string())?
+        .clone();
+    Ok(ObsInterpretAudioStatus {
+        ready: state.obs_overlay_runtime.started.load(Ordering::Relaxed) && error.is_none(),
+        connected: state.obs_overlay_runtime.interpret_audio_tx.receiver_count() > 0,
+        url: interpret_audio_url(&settings),
+        installed: settings.interpret_audio_input_uuid.is_some()
+            && settings.interpret_audio_scene_uuid.is_some(),
+        source_name: settings.interpret_audio_source_name,
+        error,
+    })
+}
+
+/// 广播同声传译的 24 kHz 单声道 16-bit LE PCM 帧到所有已连接的 OBS 译音浏览器源。
+/// 帧首 4 字节为小端 u32 采样率，紧接原始 PCM16 字节。
+pub(crate) fn publish_interpret_audio_pcm16(
+    state: &RuntimeState,
+    sample_rate: u32,
+    pcm16: &[u8],
+) {
+    if pcm16.is_empty() || state.obs_overlay_runtime.interpret_audio_tx.receiver_count() == 0 {
+        return;
+    }
+    let mut frame = Vec::with_capacity(4 + pcm16.len());
+    frame.extend_from_slice(&sample_rate.to_le_bytes());
+    frame.extend_from_slice(pcm16);
+    let _ = state.obs_overlay_runtime.interpret_audio_tx.send(Arc::new(frame));
+}
+
 pub(crate) fn publish_overlay_snapshot(state: &RuntimeState, snapshot: ObsOverlaySnapshot) {
     state.obs_overlay_runtime.snapshot_tx.send_replace(snapshot);
 }
@@ -306,6 +380,17 @@ pub(crate) fn save_obs_overlay_settings(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ObsOverlayStatus {
+    pub(crate) ready: bool,
+    pub(crate) connected: bool,
+    pub(crate) url: String,
+    pub(crate) installed: bool,
+    pub(crate) source_name: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ObsInterpretAudioStatus {
     pub(crate) ready: bool,
     pub(crate) connected: bool,
     pub(crate) url: String,
@@ -454,6 +539,109 @@ async fn send_snapshot(socket: &mut WebSocket, snapshot: &ObsOverlaySnapshot) ->
         .await
         .map_err(|_| ())
 }
+
+async fn interpret_audio_page(
+    State(state): State<OverlayServerState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    if !is_valid_local_host(&headers, state.port) || !authorized(&state.token, query.token.as_deref()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut response = INTERPRET_AUDIO_PAGE.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ws://127.0.0.1:* ws://localhost:*; img-src 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn interpret_audio_stream(
+    State(state): State<OverlayServerState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !is_valid_local_host(&headers, state.port)
+        || !is_valid_local_origin(&headers, state.port)
+        || !authorized(&state.token, query.token.as_deref())
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let prev = state
+        .active_connections
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < MAX_OBS_WS_CONNECTIONS).then_some(current + 1)
+        });
+    if prev.is_err() {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let guard = WsConnectionGuard {
+        counter: state.active_connections.clone(),
+    };
+    ws.max_message_size(MAX_OBS_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_OBS_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _guard = guard;
+            stream_interpret_audio(socket, state.interpret_audio_tx.subscribe()).await;
+        })
+}
+
+async fn stream_interpret_audio(
+    mut socket: WebSocket,
+    mut rx: broadcast::Receiver<Arc<Vec<u8>>>,
+) {
+    loop {
+        tokio::select! {
+            chunk = rx.recv() => {
+                match chunk {
+                    Ok(bytes) => {
+                        if socket.send(WsMessage::Binary((*bytes).clone().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => return,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// 专用于 OBS Browser Source 的独立同声传译译音播放页（1×1 透明页，搭配 OBS「通过 OBS 控制音频」
+/// 输出独立音轨，与 Spout2 / OBS 字幕源彻底解耦）。
+const INTERPRET_AUDIO_PAGE: &str = r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;background:transparent;overflow:hidden}</style></head><body><script>
+const q=new URLSearchParams(location.search),token=q.get('token')||'';
+let ctx=null,nextTime=0,retry=500;
+function ensureCtx(){if(!ctx){const AC=window.AudioContext||window.webkitAudioContext;ctx=new AC();}if(ctx.state==='suspended')ctx.resume().catch(()=>{});return ctx;}
+function enqueuePcm(buf){if(!buf||buf.byteLength<6)return;const view=new DataView(buf);const rate=view.getUint32(0,true)||24000;const count=((buf.byteLength-4)>>1);if(count<=0)return;const ac=ensureCtx();const now=ac.currentTime;if(nextTime<now+0.02)nextTime=now+0.04;if(nextTime-now>6.0)return;const ab=ac.createBuffer(1,count,rate);const ch=ab.getChannelData(0);for(let i=0;i<count;i++)ch[i]=view.getInt16(4+i*2,true)/32768;const src=ac.createBufferSource();src.buffer=ab;src.connect(ac.destination);src.start(nextTime);nextTime+=ab.duration;}
+function connect(){const scheme=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(scheme+'://'+location.host+'/obs/interpret-audio-stream?token='+encodeURIComponent(token));ws.binaryType='arraybuffer';ws.onopen=()=>{retry=500;ensureCtx();};ws.onmessage=e=>{if(e.data instanceof ArrayBuffer)enqueuePcm(e.data);};ws.onclose=()=>{setTimeout(connect,retry);retry=Math.min(10000,retry*2);};ws.onerror=()=>ws.close();}
+connect();
+</script></body></html>"#;
 
 const OVERLAY_PAGE: &str = r#"<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>

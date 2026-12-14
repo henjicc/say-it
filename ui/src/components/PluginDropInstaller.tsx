@@ -6,6 +6,7 @@ import { Modal } from "@/components/ui/Modal";
 import { firstAcceptedPath, PLUGIN_PACKAGE_DROP_ROUTE } from "@/features/fileDrop/routes";
 import { installPluginPackage, requiresExplicitTrust } from "@/features/plugins/pluginInstaller";
 import { useT, type MessageKey } from "@/i18n";
+import { localizeProviderName } from "@/i18n/catalog";
 import { CMD, EVT, cmd, emitEvent, on } from "@/lib/tauri";
 import { usePluginImportStore } from "@/store/usePluginImportStore";
 import { notify } from "@/store/useToastStore";
@@ -28,6 +29,8 @@ export function PluginDropInstaller() {
   const enqueue = usePluginImportStore((state) => state.enqueue);
   const finishCurrent = usePluginImportStore((state) => state.finishCurrent);
   const openModels = useUiStore((state) => state.openModels);
+  const setView = useUiStore((state) => state.setView);
+  const setAssistantAction = useUiStore((state) => state.setAssistantAction);
   const [preview, setPreview] = useState<PackagePreview>();
   const [previewError, setPreviewError] = useState("");
   const [trustReason, setTrustReason] = useState("");
@@ -143,10 +146,29 @@ export function PluginDropInstaller() {
         trustSigningKey: allowUntrusted,
         expectedArchiveStamp: preview?.archiveStamp,
       });
-      // 装完直接回到对应列表：新装的那一行就是结果。
+      // 装完后给出清晰引导：同声传译插件直接跳到「更多功能 → 同声传译」，其余回到对应列表。
       finishCurrent();
-      openModels(preview?.packageKind === "model-pack" ? "local" : "plugins");
-      notify(t("models.pluginDrop.installed", { name: preview?.name ?? fileName(sourcePath) }));
+      const isLiveInterpret = Boolean(preview?.capabilities.includes("speech-translation"));
+      if (isLiveInterpret) {
+        setAssistantAction("liveInterpret");
+        setView("assistant");
+        const sharedProvider = preview?.credentialProviderId
+          ? localizeProviderName(preview.credentialProviderId, preview.credentialProviderId)
+          : undefined;
+        notify(
+          sharedProvider
+            ? t("models.pluginDrop.installedLiveInterpretShared", {
+                provider: sharedProvider,
+                models: preview?.modelLabels.join(listSep) || preview?.name || fileName(sourcePath),
+              })
+            : t("models.pluginDrop.installedLiveInterpret", {
+                models: preview?.modelLabels.join(listSep) || preview?.name || fileName(sourcePath),
+              }),
+        );
+      } else {
+        openModels(preview?.packageKind === "model-pack" ? "local" : "plugins");
+        notify(t("models.pluginDrop.installed", { name: preview?.name ?? fileName(sourcePath) }));
+      }
       void emitEvent(EVT.pluginRegistryChanged).catch((error) => {
         console.error("刷新插件目录失败", error);
       });
@@ -275,6 +297,16 @@ export function PluginDropInstaller() {
                 </dd>
                 <dt className="text-[var(--color-fg-subtle)]">{t("models.pluginDrop.models")}</dt>
                 <dd className="text-[var(--color-fg)]">{preview.modelLabels.join(listSep) || t("models.pluginDrop.noExplicitModels")}</dd>
+                {preview.credentialProviderId && (
+                  <>
+                    <dt className="text-[var(--color-fg-subtle)]">{t("models.pluginDrop.sharedKey")}</dt>
+                    <dd className="text-[var(--color-fg)]">
+                      {t("models.pluginDrop.sharedKeyValue", {
+                        provider: localizeProviderName(preview.credentialProviderId, preview.credentialProviderId),
+                      })}
+                    </dd>
+                  </>
+                )}
                 <dt className="text-[var(--color-fg-subtle)]">{t("models.pluginDrop.signature")}</dt>
                 <dd className="text-[var(--color-fg)]">{t(TRUST_KEY[preview.trust])}</dd>
               </dl>
@@ -302,6 +334,7 @@ interface PackagePreview {
   modelLabels: string[];
   trust: "trusted" | "signed-untrusted" | "integrity-only" | "unsigned";
   signingKeyId?: string;
+  credentialProviderId?: string;
   archiveStamp: string;
 }
 
@@ -316,6 +349,7 @@ const CAPABILITY_KEY: Record<string, MessageKey> = {
   asr: "models.pluginDrop.capability.asr",
   ocr: "models.pluginDrop.capability.ocr",
   translation: "models.pluginDrop.capability.translation",
+  "speech-translation": "models.pluginDrop.capability.speechTranslation",
   customization: "models.pluginDrop.capability.customization",
   punctuation: "models.pluginDrop.capability.punctuation",
   polish: "models.pluginDrop.capability.polish",

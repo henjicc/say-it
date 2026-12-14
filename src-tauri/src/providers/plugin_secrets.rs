@@ -73,6 +73,8 @@ mod tests {
             browser_session: None,
             data_dir: root.join("plugin-data").join(plugin_id),
             trust: "trusted".into(),
+            credential_provider_id: None,
+            official_signed: false,
         }
     }
 

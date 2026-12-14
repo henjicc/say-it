@@ -39,6 +39,8 @@ fn fixture(source: &str) -> (PathBuf, PluginRuntimeSpec, ProviderProfile) {
         browser_session: None,
         data_dir: root.join("data"),
         trust: "unsigned".into(),
+        credential_provider_id: None,
+        official_signed: false,
     };
     let profile = ProviderProfile {
         keep_loaded: false,

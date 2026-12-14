@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, CircleAlert, Languages, MessageCircleQuestion, Mic, PencilLine, Sparkles } from "lucide-react";
+import { ChevronRight, CircleAlert, Mic, Sparkles } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { Button } from "@/components/ui/Button";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
@@ -33,6 +33,7 @@ import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel"
 import { AutoIntentRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { useActiveAppContextToggle } from "@/features/models/OnlineScreenNoticeModal";
 import { SimpleAssistantControls } from "@/views/VoiceAssistantPanel";
+import { LiveInterpretControls, LiveInterpretStage } from "@/views/assistant/LiveInterpretPanel";
 import { SimpleSplit } from "./SimpleSplit";
 
 type SimpleDictFeature = "dictate" | "polish" | "orb";
@@ -51,13 +52,13 @@ const SIMPLE_DICT_FEATURE_META: Array<{
 
 const SIMPLE_MORE_FEATURE_META: Array<{
   key: AssistantActionKey;
-  labelKey: "onboarding.simple.more.tab.translate" | "onboarding.simple.more.tab.edit" | "onboarding.simple.more.tab.ask";
-  icon: React.ReactNode;
-  demo: FeatureDemoKind;
+  labelKey: "onboarding.simple.more.tab.translate" | "onboarding.simple.more.tab.edit" | "onboarding.simple.more.tab.ask" | "onboarding.simple.more.tab.liveInterpret";
+  demo?: FeatureDemoKind;
 }> = [
-  { key: "translateSpeech", labelKey: "onboarding.simple.more.tab.translate", icon: <Languages className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "translate" },
-  { key: "editSelection", labelKey: "onboarding.simple.more.tab.edit", icon: <PencilLine className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "edit" },
-  { key: "ask", labelKey: "onboarding.simple.more.tab.ask", icon: <MessageCircleQuestion className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />, demo: "ask" },
+  { key: "translateSpeech", labelKey: "onboarding.simple.more.tab.translate", demo: "translate" },
+  { key: "editSelection", labelKey: "onboarding.simple.more.tab.edit", demo: "edit" },
+  { key: "ask", labelKey: "onboarding.simple.more.tab.ask", demo: "ask" },
+  { key: "liveInterpret", labelKey: "onboarding.simple.more.tab.liveInterpret" },
 ];
 
 function SimpleReadinessFoot() {
@@ -526,41 +527,22 @@ export function SimpleMore() {
     setAction(next);
   };
 
-  const binding = bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
+  const binding = action === "liveInterpret"
+    ? undefined
+    : bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
   const current = SIMPLE_MORE_FEATURE_META.find((item) => item.key === action) ?? SIMPLE_MORE_FEATURE_META[0];
 
   return (
     <SimpleSplit
       controls={
         <>
-          <div
-            role="tablist"
-            aria-label={t("onboarding.simple.more.tabsLabel")}
-            className="grid h-[32px] w-full grid-cols-3 gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
-          >
-            {SIMPLE_MORE_FEATURE_META.map((item) => {
-              const active = action === item.key;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => selectAction(item.key)}
-                  className={cn(
-                    "inline-flex h-full cursor-pointer items-center justify-center gap-1.5 rounded-[5px] border px-2 text-[12px] transition-colors duration-[var(--dur-base)]",
-                    "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
-                    active
-                      ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-semibold text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
-                      : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
-                  )}
-                >
-                  {item.icon}
-                  <span className="truncate">{t(item.labelKey)}</span>
-                </button>
-              );
-            })}
-          </div>
+          <Tabs<AssistantActionKey>
+            variant="subpage"
+            ariaLabel={t("onboarding.simple.more.tabsLabel")}
+            tabs={SIMPLE_MORE_FEATURE_META.map((item) => ({ key: item.key, label: t(item.labelKey) }))}
+            active={action}
+            onChange={selectAction}
+          />
 
           <CrossSlide
             activeKey={action}
@@ -568,28 +550,36 @@ export function SimpleMore() {
             layout="flow"
             surfaceClassName="bg-[var(--color-bg)]"
           >
-            <SimpleAssistantControls action={action} />
+            {action === "liveInterpret" ? (
+              <LiveInterpretControls simple />
+            ) : (
+              <SimpleAssistantControls action={action} />
+            )}
           </CrossSlide>
         </>
       }
       footer={<SimpleReadinessFoot />}
       stage={
         <CrossSlide
-          activeKey={current.demo}
+          activeKey={action === "liveInterpret" ? "liveInterpret" : (current.demo ?? "translate")}
           direction={featureDir}
           layout="fill"
           className="h-full w-full"
           panelClassName="items-center justify-center"
           surfaceClassName="bg-[var(--color-bg-stage)]"
         >
-          <div className="w-full max-w-[620px]">
-            <FeatureDemo
-              className="fd-simple"
-              kind={current.demo}
-              keyLabel={(binding && shortcutLabel(binding)) || undefined}
-              hold={binding?.triggerMode === "pressHold"}
-            />
-          </div>
+          {action === "liveInterpret" ? (
+            <LiveInterpretStage />
+          ) : (
+            <div className="w-full max-w-[620px]">
+              <FeatureDemo
+                className="fd-simple"
+                kind={current.demo ?? "translate"}
+                keyLabel={(binding && shortcutLabel(binding)) || undefined}
+                hold={binding?.triggerMode === "pressHold"}
+              />
+            </div>
+          )}
         </CrossSlide>
       }
     />

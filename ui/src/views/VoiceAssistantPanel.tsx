@@ -38,7 +38,7 @@ import { clearShortcutBinding, shortcutBindingsQuery, updateShortcutBinding, typ
 import { useCachedQuery } from "@/hooks/useCachedQuery";
 import { reportShortcutConflict } from "@/features/hotkeys/conflictFeedback";
 import { useProviderStore } from "@/store/useProviderStore";
-import type { AssistantActionKey } from "@/store/useUiStore";
+import type { VoiceAssistantActionKey } from "@/store/useUiStore";
 import { t, tFor, useT, type MessageKey } from "@/i18n";
 
 export interface AssistantPromptTemplate { id: string; name: string; prompt: string }
@@ -114,15 +114,15 @@ const builtIns = {
     { id: "ask-concise", name: "简洁回答", prompt: "用尽可能简短、明确的方式回答问题；除非问题要求，不展开背景和延伸建议。" },
     { id: "ask-deep", name: "深入分析", prompt: "系统分析问题，说明关键依据、权衡和限制；区分事实、推断与不确定内容，避免无关展开。" },
   ],
-} satisfies Record<AssistantActionKey, AssistantPromptTemplate[]>;
+} satisfies Record<VoiceAssistantActionKey, AssistantPromptTemplate[]>;
 
 
-function defaultFeature(action: AssistantActionKey): AssistantFeaturePreferences {
+function defaultFeature(action: VoiceAssistantActionKey): AssistantFeaturePreferences {
   const templates = builtIns[action].map((item) => ({ ...item }));
   return { llmProviderId: "default", llmModel: "", activeTemplateId: templates[0].id, templates, templateTrash: [] };
 }
 
-function normalizeFeature(value: unknown, action: AssistantActionKey): AssistantFeaturePreferences {
+function normalizeFeature(value: unknown, action: VoiceAssistantActionKey): AssistantFeaturePreferences {
   const source = value && typeof value === "object" ? value as Partial<AssistantFeaturePreferences> : {};
   const fallback = defaultFeature(action);
   const templates = Array.isArray(source.templates) && source.templates.length
@@ -259,13 +259,13 @@ function resolvePersistedTemplateField(
   return nextValue;
 }
 
-const ACTION_LABEL_KEYS: Record<AssistantActionKey, MessageKey> = {
+const ACTION_LABEL_KEYS: Record<VoiceAssistantActionKey, MessageKey> = {
   translateSpeech: "assistant.action.translateSpeech",
   editSelection: "assistant.action.editSelection",
   ask: "assistant.action.ask",
 };
 
-export const ACTION_LABELS: Record<AssistantActionKey, string> = {
+export const ACTION_LABELS: Record<VoiceAssistantActionKey, string> = {
   get translateSpeech() { return t(ACTION_LABEL_KEYS.translateSpeech); },
   get editSelection() { return t(ACTION_LABEL_KEYS.editSelection); },
   get ask() { return t(ACTION_LABEL_KEYS.ask); },
@@ -441,7 +441,7 @@ function AskExperienceRows({ prefs, save, compact = false }: {
 
 /** 某个助手功能用的大模型；翻译输入用的是共用的翻译模型，见 `TranslationModelRow`。 */
 export function AssistantModelRow({ action, label, prefs, save }: {
-  action: AssistantActionKey;
+  action: VoiceAssistantActionKey;
   label: string;
   prefs: AssistantPrefs;
   save: (next: AssistantPrefs) => Promise<void>;
@@ -578,7 +578,7 @@ export function useUsageAssistantPrefs() {
 }
 
 /** 这个助手动作的快捷键与触发方式，就地修改；冲突由全局弹窗提示，其他保存错误写在快捷键行下方。 */
-function AssistantShortcutRow({ action, hint }: { action: AssistantActionKey; hint: string }) {
+function AssistantShortcutRow({ action, hint }: { action: VoiceAssistantActionKey; hint: string }) {
   const t = useT();
   const bindings = useCachedQuery(shortcutBindingsQuery);
   const item = bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
@@ -633,7 +633,7 @@ function AssistantShortcutRow({ action, hint }: { action: AssistantActionKey; hi
 }
 
 /** demo 放在主分组顶部，示意这个功能怎么用。 */
-export function AssistantFeaturePanel({ action, demo }: { action: AssistantActionKey; demo: React.ReactNode }) {
+export function AssistantFeaturePanel({ action, demo }: { action: VoiceAssistantActionKey; demo: React.ReactNode }) {
   const t = useT();
   const { confirm, dialog } = useConfirm();
   const assistant = useAssistantPrefs();
@@ -805,7 +805,7 @@ function TextBlock({ label, hint, children }: { label: string; hint?: string; ch
 }
 
 /** 简易模式「更多功能」左侧的智能助手精简配置区：快捷键、语言/模型与模板弹窗管理。 */
-export function SimpleAssistantControls({ action }: { action: AssistantActionKey }) {
+export function SimpleAssistantControls({ action }: { action: VoiceAssistantActionKey }) {
   const t = useT();
   const { confirm, dialog } = useConfirm();
   const assistant = useAssistantPrefs();

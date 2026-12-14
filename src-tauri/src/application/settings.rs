@@ -28,6 +28,9 @@ pub(crate) struct AppSettings {
     /// 字幕翻译与助手翻译输入共用的翻译设置，见 `application::translation`。
     #[serde(default = "empty_object")]
     pub(crate) translation_prefs: Value,
+    /// 同声传译（语音→克隆语音+字幕）设置，见 `application::live_interpret`。
+    #[serde(default = "empty_object")]
+    pub(crate) live_interpret_prefs: Value,
     /// 录音转写与字幕 AI 优化偏好（单行字数、排版选项、独立在线优化模型等）。
     #[serde(default = "empty_object")]
     pub(crate) transcription_prefs: Value,
@@ -147,6 +150,7 @@ impl Default for AppSettings {
             translation_prefs: serde_json::json!({
                 "engine": "llm", "model": "", "llmProviderId": "default", "llmModel": ""
             }),
+            live_interpret_prefs: empty_object(),
             transcription_prefs: empty_object(),
             history_prefs: default_history_prefs(),
             diagnostics_prefs: default_diagnostics_prefs(),
@@ -647,6 +651,7 @@ fn settings_with_domain_value(
         "customization" => next.customization_prefs = value,
         "assistant" => next.assistant_prefs = value,
         "translation" => next.translation_prefs = value,
+        "liveInterpret" => next.live_interpret_prefs = value,
         "transcription" => next.transcription_prefs = value,
         "history" => next.history_prefs = value,
         // 诊断设置是几个互不相关的开关，按字段合并，改一个不会冲掉另一个。

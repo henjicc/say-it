@@ -1205,7 +1205,14 @@ impl HostState {
             .credentials
             .as_ref()
             .ok_or("插件运行时未绑定 CredentialStore")?;
-        let key = CredentialKey::plugin(&self.spec.plugin_id, &self.sdk_provider_id(), field)?;
+        let key = if let Some(shared_provider_id) = self.spec.credential_provider_id.as_deref() {
+            if !self.spec.official_signed {
+                return Err("非官方签名插件禁止复用内置供应商凭据".into());
+            }
+            CredentialKey::provider(shared_provider_id, field)?
+        } else {
+            CredentialKey::plugin(&self.spec.plugin_id, &self.sdk_provider_id(), field)?
+        };
         Ok(self
             .read_credential(credentials, &key)?
             .map(Value::String)
@@ -1632,7 +1639,14 @@ fn plugin_sdk_bindings(
             .iter()
             .map(|capability| capability.kind.clone())
             .collect(),
-        credential_key: CredentialKey::plugin(&spec.plugin_id, &profile.id, field)?,
+        credential_key: if let Some(shared_provider_id) = spec.credential_provider_id.as_deref() {
+            if !spec.official_signed {
+                return Err("非官方签名插件禁止复用内置供应商凭据".into());
+            }
+            CredentialKey::provider(shared_provider_id, field)?
+        } else {
+            CredentialKey::plugin(&spec.plugin_id, &profile.id, field)?
+        },
         credentials: spec.credentials.clone().unwrap_or_default(),
         recorder: Arc::new(PluginRuntimeRecorder),
     })
@@ -1671,7 +1685,6 @@ pub fn create_plugin_llm_runtime(
 }
 
 impl JsProviderRuntime {
-    #[cfg(test)]
     pub fn create(
         spec: PluginRuntimeSpec,
         profile: &ProviderProfile,
@@ -2213,6 +2226,7 @@ impl JsProviderRuntime {
             .map_err(|_| "宿主状态锁定失败")?
             .take_host_events();
         for event in events {
+            self.deadline.set(Instant::now() + Duration::from_secs(5))?;
             self.context
                 .with(|ctx| self.dispatch_sdk_host_event(&ctx, &event))?;
             self.call("onHostEvent", &event, Duration::from_secs(5))?;
@@ -3149,6 +3163,8 @@ mod tests {
             browser_session: None,
             data_dir: root.join("data"),
             trust: "unsigned".into(),
+            credential_provider_id: None,
+            official_signed: false,
         };
         let profile = ProviderProfile {
             keep_loaded: false,
@@ -3180,6 +3196,8 @@ mod tests {
             browser_session: None,
             data_dir: PathBuf::new(),
             trust: "unsigned".into(),
+            credential_provider_id: None,
+            official_signed: false,
         };
         assert!(parse_allowed_url(&spec, "https://api.example.com/v1", &["https"]).is_ok());
         assert!(parse_allowed_url(&spec, "wss://live.vendor.test/ws", &["wss"]).is_ok());
@@ -3204,6 +3222,8 @@ mod tests {
             browser_session: None,
             data_dir: PathBuf::new(),
             trust: "unsigned".into(),
+            credential_provider_id: None,
+            official_signed: false,
         }
     }
 
@@ -3377,6 +3397,8 @@ mod tests {
             browser_session: None,
             data_dir: PathBuf::new(),
             trust: "unsigned".into(),
+            credential_provider_id: None,
+            official_signed: false,
         };
         // 回环地址放行明文与加密协议，且无需出现在 allowedHosts。
         assert!(parse_allowed_url(&spec, "ws://127.0.0.1:8000/v1/ws", &["wss"]).is_ok());
@@ -4171,6 +4193,79 @@ mod tests {
         );
         assert_eq!(runtime.sdk_resource_counts(), (0, 0, 0));
         drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_builtin_credential_requires_official_signature() {
+        struct FakeBailianStore;
+        impl super::super::credential_store::CredentialStore for FakeBailianStore {
+            fn get(&self, key: &CredentialKey) -> Result<Option<String>, String> {
+                let expected = CredentialKey::provider("bailian", "apiKey")?;
+                if key == &expected {
+                    Ok(Some("sk-shared-bailian-test".into()))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn set(&self, _key: &CredentialKey, _value: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&self, _key: &CredentialKey) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let source = r#"
+export default function createProvider(host) {
+  return {
+    ping() {
+      return { key: host.credentials.get("apiKey") };
+    }
+  };
+}
+"#;
+        let (root, mut spec, profile) = fixture(source, None);
+        spec.secret_fields = vec!["apiKey".into()];
+        spec.credential_provider_id = Some("bailian".into());
+        spec.credentials = Some(
+            super::super::credential_store::CredentialStoreHandle::from_store(Arc::new(
+                FakeBailianStore,
+            )),
+        );
+
+        // 非官方签名时必须拒绝读取共享内置凭据
+        spec.official_signed = false;
+        let untrusted = JsProviderRuntime::create(
+            spec.clone(),
+            &profile,
+            Duration::from_secs(5),
+            Arc::new(CancellationFlag::new(false)),
+            HashMap::new(),
+        )
+        .unwrap();
+        let err = untrusted
+            .call("ping", &json!({}), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(err.contains("非官方签名"), "{err}");
+
+        // 官方签名时读取 provider:bailian:apiKey 成功
+        spec.official_signed = true;
+        let official = JsProviderRuntime::create(
+            spec,
+            &profile,
+            Duration::from_secs(5),
+            Arc::new(CancellationFlag::new(false)),
+            HashMap::new(),
+        )
+        .unwrap();
+        let out = official
+            .call("ping", &json!({}), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(out["key"], "sk-shared-bailian-test");
+
+        drop(untrusted);
+        drop(official);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -313,6 +313,8 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} 已安裝",
+  "models.pluginDrop.installedLiveInterpret": "已新增同步口譯模型（{models}），已為您開啟「更多功能 → 同步口譯」",
+  "models.pluginDrop.installedLiveInterpretShared": "已新增同步口譯模型（{models}），將自動共用「{provider}」API Key",
   "models.pluginDrop.selectedPlugin": "所選外掛",
   "models.pluginDrop.installModelPack": "安裝模型套件",
   "models.pluginDrop.installPlugin": "安裝外掛",
@@ -332,6 +334,8 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
   "models.pluginDrop.onlinePlugin": "線上外掛",
   "models.pluginDrop.capabilities": "能力",
   "models.pluginDrop.models": "模型",
+  "models.pluginDrop.sharedKey": "金鑰共用",
+  "models.pluginDrop.sharedKeyValue": "自動共用「{provider}」API Key",
   "models.pluginDrop.noExplicitModels": "無顯式模型",
   "models.pluginDrop.signature": "簽章",
   "models.pluginDrop.replaceExistingHint": "安裝後，同 ID 的現有版本將被取代。",
@@ -343,6 +347,7 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
   "models.pluginDrop.capability.asr": "語音辨識",
   "models.pluginDrop.capability.ocr": "文字辨識",
   "models.pluginDrop.capability.translation": "翻譯",
+  "models.pluginDrop.capability.speechTranslation": "同步口譯",
   "models.pluginDrop.capability.customization": "自訂詞表",
   "models.pluginDrop.capability.punctuation": "標點",
   "models.pluginDrop.capability.polish": "語音輸入整理",
@@ -359,6 +364,7 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
   "models.plugins.capability.asr": "語音辨識",
   "models.plugins.capability.llm": "大模型",
   "models.plugins.capability.translation": "翻譯",
+  "models.plugins.capability.speechTranslation": "同步口譯",
   "models.plugins.capability.ocr": "螢幕辨識",
   "models.plugins.capability.customization": "熱詞",
   "models.plugins.state.superseded": "已內建，可解除安裝",

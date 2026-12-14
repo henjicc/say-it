@@ -1,8 +1,10 @@
 import type { ProviderCapability, ProviderProfile } from "@/store/useProviderStore";
 
-/** 需要填写密钥或设置的供应商才在模型页单独列出；内置 OCR、本机识别等无需配置的不列。 */
+/** 需要填写密钥或设置的供应商才在模型页单独列出；内置 OCR、本机识别、或复用内置密钥的官方扩展插件不重复列出。 */
 export function isManagedProvider(profile: ProviderProfile): boolean {
-  return profile.enabled && (profile.authKind !== "none" || Boolean(profile.configFields?.length));
+  if (!profile.enabled) return false;
+  if (profile.authKind === "shared-builtin") return false;
+  return profile.authKind !== "none" || Boolean(profile.configFields?.length);
 }
 
 export function providerSecretFields(profile: ProviderProfile, capability: ProviderCapability) {

@@ -136,10 +136,18 @@ export const CMD = {
   listSystemFonts: "list_system_fonts",
   listAudioDevices: "list_audio_devices",
   getObsOverlayStatus: "get_obs_overlay_status",
+  getObsInterpretAudioStatus: "get_obs_interpret_audio_status",
   getObsConnectionSettings: "get_obs_connection_settings",
   connectObs: "connect_obs",
   installObsOverlay: "install_obs_overlay",
   uninstallObsOverlay: "uninstall_obs_overlay",
+  installObsInterpretAudio: "install_obs_interpret_audio",
+  uninstallObsInterpretAudio: "uninstall_obs_interpret_audio",
+  getLiveInterpretState: "get_live_interpret_state",
+  listLiveInterpretModels: "list_live_interpret_models",
+  startLiveInterpret: "start_live_interpret",
+  stopLiveInterpret: "stop_live_interpret",
+  toggleLiveInterpret: "toggle_live_interpret",
   getImeStatus: "get_ime_status",
   enableIme: "enable_ime",
   disableIme: "disable_ime",
@@ -328,6 +336,7 @@ export interface AppSettings {
   customizationPrefs: Record<string, unknown>;
   assistantPrefs: Record<string, unknown>;
   translationPrefs: Record<string, unknown>;
+  liveInterpretPrefs?: Record<string, unknown>;
   transcriptionPrefs?: Record<string, unknown>;
   historyPrefs: Record<string, unknown>;
   diagnosticsPrefs: Record<string, unknown>;
@@ -385,6 +394,7 @@ export const EVT = {
   updaterStateChanged: "updater-state-changed",
   officialModelCatalogUpdated: "official-model-catalog-updated",
   officialPluginCatalogUpdated: "official-plugin-catalog-updated",
+  liveInterpretState: "live-interpret-state",
 } as const;
 
 export interface HistoryEntry {

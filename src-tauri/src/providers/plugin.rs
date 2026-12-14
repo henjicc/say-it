@@ -109,6 +109,9 @@ pub struct PluginProviderManifest {
     pub config_fields: Vec<ProviderConfigField>,
     #[serde(default)]
     pub actions: Vec<String>,
+    /// 仅官方签名插件可声明：复用指定内置供应商（如 `bailian`）的加密密钥与非敏感配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_provider_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -204,6 +207,8 @@ pub struct PluginRuntimeSpec {
     pub browser_session: Option<PluginBrowserSessionManifest>,
     pub data_dir: PathBuf,
     pub trust: String,
+    pub credential_provider_id: Option<String>,
+    pub official_signed: bool,
 }
 
 impl PluginRuntimeSpec {
@@ -261,6 +266,9 @@ pub struct PluginSummary {
     pub name: String,
     pub version: String,
     pub provider_id: String,
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_provider_id: Option<String>,
     pub permissions: Vec<String>,
     pub models: Vec<String>,
     pub trust: String,
@@ -471,6 +479,11 @@ fn load_manifest(
     } else {
         super::plugin_package::verify_installation(plugin_root, &manifest, trusted)?
     };
+    if manifest.provider.credential_provider_id.is_some()
+        && !super::plugin_package::is_official_signed(&manifest, &trust)
+    {
+        return Err("仅官方签名插件允许复用内置供应商密钥".into());
+    }
     Ok(InstalledPlugin {
         root: plugin_root.to_path_buf(),
         manifest,
@@ -510,10 +523,32 @@ fn validate_manifest(root: &Path, manifest: &PluginManifest) -> Result<Vec<Model
     if !manifest.provider.capabilities.iter().any(|capability| {
         matches!(
             capability.as_str(),
-            "asr" | "translation" | "customization" | "ocr" | "llm" | "punctuation" | "polish"
+            "asr"
+                | "translation"
+                | "speech-translation"
+                | "customization"
+                | "ocr"
+                | "llm"
+                | "punctuation"
+                | "polish"
         )
     }) {
         return Err("插件供应商未声明受支持的能力".into());
+    }
+    if let Some(shared_id) = manifest.provider.credential_provider_id.as_deref() {
+        if !matches!(
+            shared_id,
+            super::BAILIAN_PROVIDER_ID
+                | super::VOLCENGINE_PROVIDER_ID
+                | super::SILICONFLOW_PROVIDER_ID
+        ) {
+            return Err(format!(
+                "credentialProviderId 仅支持复用受支持内置供应商，当前为：{shared_id}"
+            ));
+        }
+        if shared_id == manifest.provider.id {
+            return Err("credentialProviderId 不能与插件自身 provider.id 相同".into());
+        }
     }
     if !manifest.provider.config.is_object() {
         return Err("provider.config 必须是 JSON 对象".into());
@@ -1388,6 +1423,8 @@ impl PluginRegistry {
                     name: plugin.manifest.name.clone(),
                     version: plugin.manifest.version.clone(),
                     provider_id: plugin.manifest.provider.id.clone(),
+                    capabilities: plugin.manifest.provider.capabilities.clone(),
+                    credential_provider_id: plugin.manifest.provider.credential_provider_id.clone(),
                     permissions: plugin.manifest.runtime.permissions.clone(),
                     models: plugin.models.iter().map(|model| model.id.clone()).collect(),
                     trust: plugin.trust.clone(),
@@ -1496,6 +1533,31 @@ impl PluginRegistry {
         self.model(model).map(|model| model.provider_id.clone())
     }
 
+    pub fn credential_provider_id_for_provider(&self, provider_id: &str) -> Option<&str> {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.manifest.provider.id == provider_id)
+            .and_then(|plugin| plugin.manifest.provider.credential_provider_id.as_deref())
+    }
+
+    pub fn live_interpret_models(&self, settings: &ProviderSettings) -> Vec<ModelInfo> {
+        self.plugins
+            .iter()
+            .filter(|plugin| {
+                !is_superseded_ppocr(&plugin.manifest)
+                    && settings
+                        .profiles
+                        .iter()
+                        .find(|profile| profile.id == plugin.manifest.provider.id)
+                        .map(|profile| profile.enabled)
+                        .unwrap_or(true)
+            })
+            .flat_map(|plugin| plugin.models.iter())
+            .filter(|model| model.category == "liveInterpret")
+            .cloned()
+            .collect()
+    }
+
     pub fn llm_capability(
         &self,
         provider_id: &str,
@@ -1561,15 +1623,38 @@ impl PluginRegistry {
             config_fields: plugin.manifest.provider.config_fields.clone(),
             actions: plugin.manifest.provider.actions.clone(),
         };
+        let official_signed =
+            super::plugin_package::is_official_signed(&plugin.manifest, &plugin.trust);
+        let credential_provider_id = if official_signed {
+            plugin.manifest.provider.credential_provider_id.clone()
+        } else {
+            None
+        };
+        let mut secret_fields: Vec<String> = super::config_fields_for(&profile)
+            .into_iter()
+            .filter(|field| field.secret)
+            .map(|field| field.key)
+            .collect();
+        if let Some(shared_id) = credential_provider_id.as_deref() {
+            if let Some(builtin) = super::builtin_profiles()
+                .into_iter()
+                .find(|candidate| candidate.id == shared_id)
+            {
+                for field in super::config_fields_for(&builtin)
+                    .into_iter()
+                    .filter(|field| field.secret)
+                {
+                    if !secret_fields.contains(&field.key) {
+                        secret_fields.push(field.key);
+                    }
+                }
+            }
+        }
         Ok(Some(PluginRuntimeSpec {
             plugin_id: plugin.manifest.id.clone(),
             source_namespace: plugin.manifest.source.namespace.clone(),
             capabilities: plugin.manifest.capabilities.clone(),
-            secret_fields: super::config_fields_for(&profile)
-                .into_iter()
-                .filter(|field| field.secret)
-                .map(|field| field.key)
-                .collect(),
+            secret_fields,
             credentials: None,
             root: plugin.root.clone(),
             entrypoint: safe_entrypoint(&plugin.root, entrypoint)?,
@@ -1584,6 +1669,8 @@ impl PluginRegistry {
                 .join("plugin-data")
                 .join(&plugin.manifest.id),
             trust: plugin.trust.clone(),
+            credential_provider_id,
+            official_signed,
         }))
     }
 

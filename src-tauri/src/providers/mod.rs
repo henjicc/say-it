@@ -287,13 +287,22 @@ pub fn config_fields_for(profile: &ProviderProfile) -> Vec<ProviderConfigField> 
         profile.config_fields.clone()
     } else {
         match profile.kind.as_str() {
-            "sdk:bailian" => vec![ProviderConfigField {
-                key: "apiKey".into(),
-                label: "API Key".into(),
-                field_type: "password".into(),
-                secret: true,
-                capability: None,
-            }],
+            "sdk:bailian" => vec![
+                ProviderConfigField {
+                    key: "apiKey".into(),
+                    label: "API Key".into(),
+                    field_type: "password".into(),
+                    secret: true,
+                    capability: None,
+                },
+                ProviderConfigField {
+                    key: "workspaceId".into(),
+                    label: "业务空间 ID（可选）".into(),
+                    field_type: "text".into(),
+                    secret: false,
+                    capability: None,
+                },
+            ],
             // 豆包语音的 Key 同时用于识别与机器翻译，方舟大模型使用专用密钥。
             "sdk:volcengine" => vec![
                 ProviderConfigField {

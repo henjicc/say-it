@@ -758,6 +758,8 @@ mod tests {
             browser_session: None,
             data_dir: root.join("data"),
             trust: "unsigned".into(),
+            credential_provider_id: None,
+            official_signed: false,
         };
         let mut profile = fake();
         profile.capabilities = vec!["ocr".into()];

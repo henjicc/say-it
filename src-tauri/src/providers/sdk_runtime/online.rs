@@ -1074,6 +1074,8 @@ fn runtime_spec(scope: &BuiltinSdkScope) -> Result<PluginRuntimeSpec, String> {
         browser_session: None,
         data_dir: PathBuf::new(),
         trust: "builtin".into(),
+        credential_provider_id: None,
+        official_signed: false,
     })
 }
 

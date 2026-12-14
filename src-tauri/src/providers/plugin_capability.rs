@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::registry::ModelInfo;
 
 pub const PLUGIN_CAPABILITY_PROTOCOL: &str = "sdk-capability";
+pub const SPEECH_TRANSLATION_KIND: &str = "speech-translation";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -70,16 +71,62 @@ struct ValidatedDescriptor {
 pub fn validate_registry_with_sdk(
     plugins: &[(&str, &str, &[PluginCapabilityManifest])],
 ) -> Result<(), String> {
-    for (plugin_id, namespace, _) in plugins {
+    let mut seen_speech_translation_modules = HashSet::new();
+    for (plugin_id, namespace, capabilities) in plugins {
         if plugin_id != namespace {
             return Err(format!(
                 "插件 {plugin_id} 的 source.namespace ({namespace}) 必须与插件 ID 一致"
             ));
         }
+        for capability in capabilities
+            .iter()
+            .filter(|item| item.kind == SPEECH_TRANSLATION_KIND)
+        {
+            if !capability.module_id.starts_with(&format!("{plugin_id}.")) {
+                return Err(format!(
+                    "speech-translation module {} 必须以插件 namespace 开头",
+                    capability.module_id
+                ));
+            }
+            if !seen_speech_translation_modules.insert(capability.module_id.clone()) {
+                return Err(format!(
+                    "speech-translation module ID 重复：{}",
+                    capability.module_id
+                ));
+            }
+            if capability.provider_ids.is_empty() {
+                return Err(format!(
+                    "speech-translation module {} 缺少 providerIds",
+                    capability.module_id
+                ));
+            }
+            if !capability
+                .operations
+                .iter()
+                .any(|op| op == SPEECH_TRANSLATION_KIND)
+            {
+                return Err(format!(
+                    "speech-translation module {} 的 operations 必须包含 {SPEECH_TRANSLATION_KIND}",
+                    capability.module_id
+                ));
+            }
+            if !capability
+                .execution_modes
+                .iter()
+                .any(|mode| mode == "realtime")
+            {
+                return Err(format!(
+                    "speech-translation module {} 的 executionModes 必须包含 realtime",
+                    capability.module_id
+                ));
+            }
+        }
     }
-    let has_non_llm = plugins
-        .iter()
-        .any(|(_, _, capabilities)| capabilities.iter().any(|item| item.kind != "llm"));
+    let has_non_llm = plugins.iter().any(|(_, _, capabilities)| {
+        capabilities
+            .iter()
+            .any(|item| item.kind != "llm" && item.kind != SPEECH_TRANSLATION_KIND)
+    });
     let has_llm = plugins
         .iter()
         .any(|(_, _, capabilities)| capabilities.iter().any(|item| item.kind == "llm"));
@@ -120,7 +167,10 @@ pub fn validate_registry_with_sdk(
                     serde_json::json!({
                         "pluginId": plugin_id,
                         "sourceNamespace": namespace,
-                        "capabilities": capabilities.iter().filter(|item| item.kind != "llm").collect::<Vec<_>>(),
+                        "capabilities": capabilities
+                            .iter()
+                            .filter(|item| item.kind != "llm" && item.kind != SPEECH_TRANSLATION_KIND)
+                            .collect::<Vec<_>>(),
                     })
                 })
                 .collect::<Vec<_>>();
@@ -210,7 +260,9 @@ pub fn project_models(
 ) -> Result<Vec<ModelInfo>, String> {
     let executable_capabilities = capabilities
         .iter()
-        .filter(|capability| capability.kind != "llm")
+        .filter(|capability| {
+            capability.kind != "llm" && capability.kind != SPEECH_TRANSLATION_KIND
+        })
         .cloned()
         .collect::<Vec<_>>();
     let descriptors = validate_and_snapshot(&executable_capabilities)?;
@@ -248,6 +300,40 @@ pub fn project_models(
                     model.id, manifest_descriptor.module_id
                 ));
             }
+            continue;
+        }
+        if manifest_descriptor.kind == SPEECH_TRANSLATION_KIND {
+            if manifest_descriptor.model_id != model.id
+                || manifest_descriptor.provider_ids.as_slice() != [provider_id]
+            {
+                return Err(format!(
+                    "模型 {} 与 capability {} 的 provider/model 坐标不一致",
+                    model.id, manifest_descriptor.module_id
+                ));
+            }
+            let feature = |name: &str| {
+                manifest_descriptor
+                    .features
+                    .iter()
+                    .any(|value| value == name)
+            };
+            result.push(ModelInfo {
+                id: model.id.clone(),
+                label: model.label.clone(),
+                provider_id: model.provider_id.clone(),
+                category: "liveInterpret".into(),
+                protocol: PLUGIN_CAPABILITY_PROTOCOL.into(),
+                capability_id: Some(manifest_descriptor.module_id.clone()),
+                sdk_capability_source: None,
+                supports_vocabulary: feature("vocabulary"),
+                supports_context: feature("context").then_some(true),
+                supports_alignment_timestamps: feature("timestamps"),
+                emits_partial_results: Some(true),
+                shown_by_default: None,
+                scenes: vec!["liveInterpret".into()],
+                is_default_realtime: model.is_default_realtime,
+                is_default_file: model.is_default_file,
+            });
             continue;
         }
         let descriptor = by_id
@@ -304,6 +390,20 @@ pub fn project_models(
             return Err(format!(
                 "capability {} 没有对应的 models 条目",
                 descriptor.id
+            ));
+        }
+    }
+    for descriptor in capabilities
+        .iter()
+        .filter(|capability| capability.kind == SPEECH_TRANSLATION_KIND)
+    {
+        if !models
+            .iter()
+            .any(|model| model.capability_id == descriptor.module_id)
+        {
+            return Err(format!(
+                "capability {} 没有对应的 models 条目",
+                descriptor.module_id
             ));
         }
     }
@@ -492,5 +592,45 @@ mod tests {
         validate_registry_with_sdk(&[("demo", "demo", &[])]).unwrap();
         let error = validate_registry_with_sdk(&[("demo", "other", &[])]).unwrap_err();
         assert!(error.contains("source.namespace"), "{error}");
+    }
+
+    #[test]
+    fn speech_translation_capability_validates_and_projects_live_interpret_model() {
+        let cap = PluginCapabilityManifest {
+            module_id: "official.demo.st.live".into(),
+            kind: SPEECH_TRANSLATION_KIND.into(),
+            provider_ids: vec!["bailian-livetranslate".into()],
+            model_id: "qwen3.8-livetranslate-flash-realtime".into(),
+            operations: vec!["speech-translation".into()],
+            features: vec!["voice-clone".into()],
+            tags: vec![],
+            execution_modes: vec!["realtime".into()],
+            accepted_input_kinds: vec!["audio".into()],
+            model_discovery: false,
+            context_window: None,
+            max_output_tokens: None,
+        };
+        validate_registry_with_sdk(&[("official.demo", "official.demo", std::slice::from_ref(&cap))])
+            .unwrap();
+
+        let model = PluginModelManifest {
+            id: "qwen3.8-livetranslate-flash-realtime".into(),
+            label: "Qwen3.8 LiveTranslate".into(),
+            provider_id: "bailian-livetranslate".into(),
+            capability_id: "official.demo.st.live".into(),
+            is_default_realtime: true,
+            is_default_file: false,
+        };
+        let projected = project_models("bailian-livetranslate", &[cap.clone()], &[model]).unwrap();
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].category, "liveInterpret");
+        assert_eq!(projected[0].scenes, vec!["liveInterpret".to_string()]);
+
+        let mut invalid = cap;
+        invalid.execution_modes = vec!["request-response".into()];
+        let err =
+            validate_registry_with_sdk(&[("official.demo", "official.demo", &[invalid])])
+                .unwrap_err();
+        assert!(err.contains("realtime"), "{err}");
     }
 }

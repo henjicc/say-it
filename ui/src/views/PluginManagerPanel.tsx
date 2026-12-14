@@ -57,6 +57,7 @@ const CAPABILITY_KEY: Record<string, MessageKey> = {
   asr: "models.plugins.capability.asr",
   llm: "models.plugins.capability.llm",
   translation: "models.plugins.capability.translation",
+  "speech-translation": "models.plugins.capability.speechTranslation",
   ocr: "models.plugins.capability.ocr",
   customization: "models.plugins.capability.customization",
 };

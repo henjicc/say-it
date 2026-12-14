@@ -311,6 +311,8 @@ export const zhModels = {
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} 已安装",
+  "models.pluginDrop.installedLiveInterpret": "已新增同声传译模型（{models}），已为你打开「更多功能 → 同声传译」",
+  "models.pluginDrop.installedLiveInterpretShared": "已新增同声传译模型（{models}），将自动复用「{provider}」API Key",
   "models.pluginDrop.selectedPlugin": "所选插件",
   "models.pluginDrop.installModelPack": "安装模型包",
   "models.pluginDrop.installPlugin": "安装插件",
@@ -330,6 +332,8 @@ export const zhModels = {
   "models.pluginDrop.onlinePlugin": "在线插件",
   "models.pluginDrop.capabilities": "能力",
   "models.pluginDrop.models": "模型",
+  "models.pluginDrop.sharedKey": "密钥复用",
+  "models.pluginDrop.sharedKeyValue": "自动复用「{provider}」API Key",
   "models.pluginDrop.noExplicitModels": "无显式模型",
   "models.pluginDrop.signature": "签名",
   "models.pluginDrop.replaceExistingHint": "安装后，同 ID 的现有版本将被替换。",
@@ -341,6 +345,7 @@ export const zhModels = {
   "models.pluginDrop.capability.asr": "语音识别",
   "models.pluginDrop.capability.ocr": "文字识别",
   "models.pluginDrop.capability.translation": "翻译",
+  "models.pluginDrop.capability.speechTranslation": "同声传译",
   "models.pluginDrop.capability.customization": "自定义词表",
   "models.pluginDrop.capability.punctuation": "标点",
   "models.pluginDrop.capability.polish": "语音输入整理",
@@ -357,6 +362,7 @@ export const zhModels = {
   "models.plugins.capability.asr": "语音识别",
   "models.plugins.capability.llm": "大模型",
   "models.plugins.capability.translation": "翻译",
+  "models.plugins.capability.speechTranslation": "同声传译",
   "models.plugins.capability.ocr": "屏幕识别",
   "models.plugins.capability.customization": "热词",
   "models.plugins.state.superseded": "已内置，可卸载",

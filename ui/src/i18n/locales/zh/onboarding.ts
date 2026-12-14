@@ -356,6 +356,7 @@ export const zhOnboarding = {
   "onboarding.simple.more.tab.translate": "翻译输入",
   "onboarding.simple.more.tab.edit": "选区编辑",
   "onboarding.simple.more.tab.ask": "智能助手",
+  "onboarding.simple.more.tab.liveInterpret": "同声传译",
   "onboarding.simple.status.ready": "已就绪",
   "onboarding.simple.status.checkFailed": "环境检查失败",
   "onboarding.simple.status.pendingCount": "{count} 项需要处理",

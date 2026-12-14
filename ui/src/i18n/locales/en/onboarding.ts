@@ -358,6 +358,7 @@ export const enOnboarding: Record<keyof typeof zhOnboarding, string> = {
   "onboarding.simple.more.tab.translate": "Translate",
   "onboarding.simple.more.tab.edit": "Rewrite",
   "onboarding.simple.more.tab.ask": "Assistant",
+  "onboarding.simple.more.tab.liveInterpret": "Interpret",
   "onboarding.simple.status.ready": "Ready",
   "onboarding.simple.status.checkFailed": "Environment check failed",
   "onboarding.simple.status.pendingCount": "{count} item(s) need attention",
