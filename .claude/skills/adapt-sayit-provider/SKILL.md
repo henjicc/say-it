@@ -23,7 +23,7 @@ metadata:
 
 1. 将本 Skill 目录记为 `SKILL_DIR`，运行：`python "$SKILL_DIR/scripts/init_plugin_workspace.py" "$WORK_ROOT/sayit-plugin-work/<插件 ID>" --template "$SKILL_DIR/assets/plugin-template" --work-root "$WORK_ROOT"`。
 2. 完整阅读 [插件接口规范](references/plugin-api.md)。涉及网页登录、Cookie、网页逆向或非官方接口时，再完整阅读 [特权与逆向供应商](references/privileged-providers.md)。
-3. 仅在 `source/` 内修改 `manifest.json` 与 `connector/`。按实际能力调研并确认鉴权、请求/响应、音频或图像格式、临时/最终结果、收尾、取消、超时和会话续期。实测供应商是否返回中间结果、时间戳与标点，据此回填模型能力字段，不要沿用模板默认值。若网页登录会话还依赖短时签名 URL，必须在 `browserSession.capturedUrlCookie` 声明 Cookie、有效期和 URL 规则；不得要求或实现按插件 ID 的宿主侧特判。
+3. 仅在 `source/` 内修改 `manifest.json` 与 `connector/`。**必须直接抓取并阅读目标供应商最新的官方 API 文档原文**（以及用户明确提供的参考实现原文），逐项核对鉴权签名、请求/响应字段、必传与可选参数、音频分帧或图像格式、临时/最终结果、收尾、取消、超时、会话续期与状态码，**严禁凭记忆或仅靠二手搜索摘要编写协议**；若本地无账号无法端到端实测，须用官方签名样例校验并做最小握手探测，交付时明确标注未实测范围。插件名与 `provider.displayName` 应简短易辨认（如「讯飞语音」「天翼星辰」），避免冗长堆砌；发布官方在线供应商插件时，须按 `docs/rules/新增供应商与模型操作手册.md` 同步查验官方徽标并重绘统一的 `24×24` 品牌矢量图标。实测供应商是否返回中间结果、时间戳与标点，据此回填模型能力字段，不要沿用模板默认值。若网页登录会话还依赖短时签名 URL，必须在 `browserSession.capturedUrlCookie` 声明 Cookie、有效期和 URL 规则；不得要求或实现按插件 ID 的宿主侧特判。
 4. 插件默认导出 `createProvider(host)`；只使用规范中的 `host`，不要引用 Node、DOM、文件系统、环境变量、进程、Shell、Tauri IPC 或原生模块。
 5. 运行 `python "$SKILL_DIR/scripts/smoke_test_plugin.py" "$PLUGIN_ROOT/source"`，再用模拟响应覆盖已声明方法的解析、错误、取消与断连。
 6. 生成纯源码包目录：`python "$SKILL_DIR/scripts/package_plugin.py" "$PLUGIN_ROOT/source" "$PLUGIN_ROOT/build/<插件 ID>-<版本>" --work-root "$WORK_ROOT"`。
