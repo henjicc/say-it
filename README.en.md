@@ -25,9 +25,7 @@
   [![Stars](https://img.shields.io/github/stars/henjicc/say-it?style=flat-square&label=Stars)](https://github.com/henjicc/say-it/stargazers)
 
   <a href="https://www.bilibili.com/video/BV16XyAzzE3F/">
-    <img src="https://i2.hdslb.com/bfs/archive/679d729f7e22fb0ed2cc98b09320c97477e43117.jpg" width="100%" alt="SayIt — Free, open-source, locally running AI voice input tool">
-    <br>
-    <strong>▶ Watch the SayIt Promo Video on Bilibili</strong>
+    <img src="docs/images/video-cover-en.jpg" width="100%" alt="Watch SayIt Video Introduction">
   </a>
 
 </div>

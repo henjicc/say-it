@@ -25,9 +25,7 @@
   [![Stars](https://img.shields.io/github/stars/henjicc/say-it?style=flat-square&label=Stars)](https://github.com/henjicc/say-it/stargazers)
 
   <a href="https://www.bilibili.com/video/BV16XyAzzE3F/">
-    <img src="https://i2.hdslb.com/bfs/archive/679d729f7e22fb0ed2cc98b09320c97477e43117.jpg" width="100%" alt="说吧！开源免费、本地运行的 AI 语音输入工具">
-    <br>
-    <strong>▶ 在 B 站观看「说吧！」宣传片</strong>
+    <img src="docs/images/video-cover-zh.jpg" width="100%" alt="点击观看「说吧！」视频介绍">
   </a>
 
 </div>

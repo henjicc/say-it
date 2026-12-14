@@ -24,6 +24,8 @@ const MEDIA_ALLOWED = [
   "docs/images/04设置.jpg",
   "docs/images/say-it-cover.png",
   "docs/images/say-it.mp4",
+  "docs/images/video-cover-zh.jpg",
+  "docs/images/video-cover-en.jpg",
 ];
 const SELF_EXEMPT = [
   "scripts/check-private-content.mjs",
