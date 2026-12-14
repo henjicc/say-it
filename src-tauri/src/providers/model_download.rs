@@ -319,35 +319,57 @@ pub fn verify_pack(model_dir: &Path, pack: &ModelPackManifest) -> Result<(), Str
     Ok(())
 }
 
-/// 模型相关下载共用的客户端：只跟随公网 HTTPS 重定向，最多 5 跳，且接入进程共享连接池。
+/// 模型相关下载共用的客户端构建逻辑：只跟随公网 HTTPS 重定向，最多 5 跳。
 /// ModelScope 对不带 User-Agent 的大文件请求返回 403（小文本文件不受限），所以必须带上。
+fn build_model_download_client(direct: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("SayIt")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("模型下载重定向次数过多")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("模型下载禁止重定向到非 HTTPS 地址")
+            } else if attempt
+                .url()
+                .host_str()
+                .is_none_or(super::plugin::is_forbidden_public_host)
+            {
+                attempt.error("模型下载禁止重定向到回环或内网地址")
+            } else {
+                attempt.follow()
+            }
+        }));
+    if direct {
+        builder = builder.no_proxy();
+    }
+    builder.build().expect("模型下载 HTTP 客户端初始化失败")
+}
+
 static SHARED_MODEL_DOWNLOAD_CLIENT: super::shared_http::SharedHttpClient<reqwest::Client> =
-    super::shared_http::SharedHttpClient::new(|| {
-        reqwest::Client::builder()
-            .user_agent("SayIt")
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .read_timeout(std::time::Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 5 {
-                    attempt.error("模型下载重定向次数过多")
-                } else if attempt.url().scheme() != "https" {
-                    attempt.error("模型下载禁止重定向到非 HTTPS 地址")
-                } else if attempt
-                    .url()
-                    .host_str()
-                    .is_none_or(super::plugin::is_forbidden_public_host)
-                {
-                    attempt.error("模型下载禁止重定向到回环或内网地址")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .expect("模型下载 HTTP 客户端初始化失败")
-    });
+    super::shared_http::SharedHttpClient::new(|| build_model_download_client(false));
+
+static DIRECT_MODEL_DOWNLOAD_CLIENT: std::sync::OnceLock<reqwest::Client> =
+    std::sync::OnceLock::new();
 
 pub fn https_client() -> Result<reqwest::Client, String> {
     Ok(SHARED_MODEL_DOWNLOAD_CLIENT.get())
+}
+
+fn direct_https_client() -> Result<reqwest::Client, String> {
+    Ok(DIRECT_MODEL_DOWNLOAD_CLIENT
+        .get_or_init(|| build_model_download_client(true))
+        .clone())
+}
+
+pub(crate) async fn send_https_get(
+    client: &reqwest::Client,
+    url: &str,
+    range_offset: Option<u64>,
+) -> Result<reqwest::Response, super::shared_http::HttpSendError> {
+    super::shared_http::send_get_with_proxy_fallback(client, direct_https_client, url, range_offset)
+        .await
 }
 
 async fn cleanup_partial_files(model_dir: &Path, pack: &ModelPackManifest) {
@@ -425,7 +447,6 @@ pub async fn download_pack(
     tokio::fs::create_dir_all(model_dir)
         .await
         .map_err(|error| error.to_string())?;
-    let client = https_client()?;
 
     for file in &pack.files {
         if let Some(action) = lease.cancel_action() {
@@ -461,6 +482,7 @@ pub async fn download_pack(
                 .map_err(|error| error.to_string())?;
         }
         let pack_ready = inspect_pack(model_dir, pack).ready_bytes;
+        let client = https_client()?;
         let outcome = download_file(
             &client,
             Some(app),
@@ -553,10 +575,6 @@ async fn download_file(
             .map_err(|error| error.to_string())?;
         offset = 0;
     }
-    let mut request = client.get(url);
-    if offset > 0 {
-        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-    }
     let response = tokio::select! {
         biased;
         action = wait_cancel(&mut cancel_rx) => {
@@ -572,7 +590,7 @@ async fn download_file(
             )
             .await);
         }
-        result = request.send() => result.map_err(|error| {
+        result = send_https_get(client, url, (offset > 0).then_some(offset)) => result.map_err(|error| {
             crate::application::diagnostics::event(
                 "warn",
                 "modelDownload.requestFailed",
@@ -580,10 +598,10 @@ async fn download_file(
                     "pluginId": plugin_id,
                     "file": file.path,
                     "stage": "send",
-                    "cause": super::shared_http::reqwest_error_diagnostics(&error),
+                    "cause": error.diagnostics(),
                 }),
             );
-            format!("下载模型失败：{}", super::shared_http::format_error_chain(&error))
+            format!("下载模型失败：{}", error.format_chain())
         })?,
     };
     if !response.status().is_success() {

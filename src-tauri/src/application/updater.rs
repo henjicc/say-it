@@ -651,8 +651,19 @@ fn emit_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<UpdaterSnapsho
     Ok(snapshot)
 }
 
-fn build_http_client(connect_timeout: Duration, read_timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+fn build_http_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    build_http_client_inner(connect_timeout, read_timeout, false)
+}
+
+fn build_http_client_inner(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    direct: bool,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .user_agent("SayIt")
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
@@ -664,7 +675,11 @@ fn build_http_client(connect_timeout: Duration, read_timeout: Duration) -> Resul
             } else {
                 attempt.follow()
             }
-        }))
+        }));
+    if direct {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| format!("初始化网络客户端失败：{e}"))
 }
@@ -702,13 +717,17 @@ async fn fetch_verified_manifest() -> Result<ManifestFetchOutcome, String> {
             (Duration::from_secs(8), Duration::from_secs(15))
         };
         let client = build_http_client(connect_t, read_t)?;
-        let resp = match client.get(*url).send().await {
+        let resp = match crate::providers::shared_http::send_get_with_proxy_fallback(
+            &client,
+            || build_http_client_inner(connect_t, read_t, true),
+            url,
+            None,
+        )
+        .await
+        {
             Ok(resp) => resp,
             Err(error) => {
-                errors.push(format!(
-                    "{source}: {}",
-                    crate::providers::shared_http::format_error_chain(&error)
-                ));
+                errors.push(format!("{source}: {}", error.format_chain()));
                 continue;
             }
         };
@@ -904,7 +923,9 @@ async fn download_from_url(
     expected_size: u64,
     cancel_flag: &CancellationFlag,
 ) -> Result<(), String> {
-    let client = build_http_client(Duration::from_secs(8), Duration::from_secs(30))?;
+    let connect_t = Duration::from_secs(8);
+    let read_t = Duration::from_secs(30);
+    let client = build_http_client(connect_t, read_t)?;
     let mut existing = tokio::fs::metadata(part_path)
         .await
         .map(|m| m.len())
@@ -921,13 +942,14 @@ async fn download_from_url(
         if cancel_flag.load(Ordering::Acquire) {
             return Err("CANCELLED".into());
         }
-        let mut req = client.get(url);
-        if existing > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
-        }
         let resp = tokio::select! {
             _ = cancel_flag.cancelled() => return Err("CANCELLED".into()),
-            res = req.send() => res.map_err(|e| format!("连接失败：{}", crate::providers::shared_http::format_error_chain(&e)))?,
+            res = crate::providers::shared_http::send_get_with_proxy_fallback(
+                &client,
+                || build_http_client_inner(connect_t, read_t, true),
+                url,
+                (existing > 0).then_some(existing),
+            ) => res.map_err(|e| format!("连接失败：{}", e.format_chain()))?,
         };
         if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 && attempt == 0 {
             let _ = tokio::fs::remove_file(part_path).await;
