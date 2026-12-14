@@ -17,6 +17,9 @@ export interface SiteMessages {
   brand: string;
   tagline: string;
   docTitle: string;
+  backHome: string;
+  backHomeShort: string;
+  backHomeLabel: string;
   navDownload: string;
   toggleToneLabel: string;
   toggleLangLabel: string;
@@ -109,6 +112,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     brand: "说吧!",
     tagline: "开源免费的全能 AI 语音工具",
     docTitle: "说吧! — 开源免费的全能 AI 语音工具",
+    backHome: "痕继痕迹",
+    backHomeShort: "主页",
+    backHomeLabel: "返回痕继痕迹主页",
     navDownload: "免费下载",
     toggleToneLabel: "切换明暗色调",
     toggleLangLabel: "Switch to English",
@@ -259,6 +265,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
     brand: "SayIt",
     tagline: "Free Open-Source All-in-One AI Voice Tool",
     docTitle: "SayIt — Free Open-Source All-in-One AI Voice Tool",
+    backHome: "Henji",
+    backHomeShort: "Home",
+    backHomeLabel: "Back to henjihenji.com",
     navDownload: "Download",
     toggleToneLabel: "Toggle light or dark mode",
     toggleLangLabel: "切换到中文",

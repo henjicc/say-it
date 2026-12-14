@@ -1,6 +1,6 @@
 import type { Locale, SiteMessages } from "@site/i18n/messages";
 import { REPO_LINKS } from "@site/lib/releases";
-import { AppMark, GitHubIcon, MoonIcon, SunIcon } from "./Icons";
+import { AppMark, ArrowLeftIcon, GitHubIcon, MoonIcon, SunIcon } from "./Icons";
 
 export function TopBar({
   messages,
@@ -33,7 +33,26 @@ export function TopBar({
         className="mx-auto flex h-13 w-full max-w-[1040px] items-center justify-between border-b px-4 sm:h-16 sm:px-10"
         style={{ borderColor: "var(--si-line)" }}
       >
-        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+          <a
+            href={REPO_LINKS.authorHome}
+            className="si-home-link -ml-1.5 inline-flex h-8 flex-none items-center gap-1 rounded-[6px] px-1.5 text-xs font-medium no-underline sm:-ml-2 sm:px-2"
+            aria-label={messages.backHomeLabel}
+            title={messages.backHomeLabel}
+          >
+            <ArrowLeftIcon className="h-3.5 w-3.5 flex-none" />
+            <span className="sm:hidden">{messages.backHomeShort}</span>
+            <span className="hidden sm:inline">{messages.backHome}</span>
+          </a>
+
+          <span
+            className="flex-none text-xs select-none"
+            style={{ color: "var(--si-line-strong)" }}
+            aria-hidden="true"
+          >
+            /
+          </span>
+
           <button
             type="button"
             onClick={onGoHome}

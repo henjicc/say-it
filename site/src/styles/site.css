@@ -123,8 +123,18 @@ body,
 }
 .si-ghost:hover { background: var(--si-surface-2); }
 
+.si-home-link {
+  color: var(--si-fg-subtle);
+  transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+}
+.si-home-link:hover {
+  color: var(--si-fg);
+  background: var(--si-surface-2);
+}
+
 .si-btn:focus-visible,
 .si-ghost:focus-visible,
+.si-home-link:focus-visible,
 .chapter-tab:focus-visible {
   outline: 2px solid var(--si-accent-text);
   outline-offset: 2px;
