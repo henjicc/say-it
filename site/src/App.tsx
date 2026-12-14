@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MESSAGES, type Locale } from "./i18n/messages";
+import { persistLocaleChoice, readInitialLocale } from "./i18n/locale";
 import {
   DOWNLOAD_LINKS,
   type DownloadLinks,
@@ -24,16 +25,6 @@ const TRACKPAD_INERTIA_COOLDOWN_MS = 260;
 const TRACKPAD_THRESHOLD = 48;
 
 type Tone = "light" | "dark";
-
-function readInitialLocale(): Locale {
-  try {
-    const stored = window.localStorage.getItem("sayitSiteLocale");
-    if (stored === "zh" || stored === "en") return stored;
-  } catch {
-    // 忽略受限存储
-  }
-  return "zh";
-}
 
 function readInitialTone(): Tone {
   try {
@@ -95,12 +86,13 @@ export default function App() {
     if (!prefsReadyRef.current) return;
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
     document.title = messages.docTitle;
-    try {
-      window.localStorage.setItem("sayitSiteLocale", locale);
-    } catch {
-      // 忽略受限存储
-    }
   }, [locale, messages.docTitle]);
+
+  const handleToggleLocale = useCallback(() => {
+    const next: Locale = locale === "zh" ? "en" : "zh";
+    setLocale(next);
+    persistLocaleChoice(next);
+  }, [locale]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -273,7 +265,7 @@ export default function App() {
         tone={tone}
         current={current}
         total={TOTAL_SCENES}
-        onToggleLocale={() => setLocale((prev) => (prev === "zh" ? "en" : "zh"))}
+        onToggleLocale={handleToggleLocale}
         onToggleTone={() => setTone((prev) => (prev === "light" ? "dark" : "light"))}
         onGoHome={() => goTo(0)}
         onGoDownload={() => goTo(TOTAL_SCENES - 1)}

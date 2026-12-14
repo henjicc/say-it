@@ -10,7 +10,7 @@
   </p>
 
   <p>
-    <a href="https://sayit.henjihenji.com/">Website</a> ·
+    <a href="https://sayit.henjihenji.com/?lang=en">Website</a> ·
     <a href="#-download-and-installation">Download</a> ·
     <a href="#-key-features">Features</a> ·
     <a href="#-models-and-plugins">Models &amp; Plugins</a> ·
@@ -18,7 +18,7 @@
     <a href="https://github.com/henjicc/say-it/issues">Issues</a>
   </p>
 
-  [![Website](https://img.shields.io/badge/Website-sayit.henjihenji.com-2563EB?style=flat-square)](https://sayit.henjihenji.com/)
+  [![Website](https://img.shields.io/badge/Website-sayit.henjihenji.com-2563EB?style=flat-square)](https://sayit.henjihenji.com/?lang=en)
   [![Latest Release](https://img.shields.io/github/v/release/henjicc/say-it?style=flat-square&label=Latest%20Release)](https://github.com/henjicc/say-it/releases/latest)
   [![Downloads](https://img.shields.io/github/downloads/henjicc/say-it/total?style=flat-square&label=Downloads)](https://github.com/henjicc/say-it/releases)
   [![License](https://img.shields.io/github/license/henjicc/say-it?style=flat-square&label=License)](LICENSE)
@@ -72,7 +72,7 @@ It brings together **voice dictation with smart polishing, a shake-to-summon flo
 
 ## 📥 Download and Installation
 
-Download from the [official website](https://sayit.henjihenji.com/) (with accelerated mirrors in Mainland China) or grab the latest installer from GitHub Releases:
+Download from the [official website](https://sayit.henjihenji.com/?lang=en) (with accelerated mirrors in Mainland China) or grab the latest installer from GitHub Releases:
 
 | Platform | Requirements | Installer | Download |
 | --- | --- | --- | --- |
