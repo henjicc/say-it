@@ -4,7 +4,6 @@ import { AppMark, ArrowLeftIcon, GitHubIcon, MoonIcon, SunIcon } from "./Icons";
 
 export function TopBar({
   messages,
-  version,
   locale,
   tone,
   current,
@@ -15,7 +14,6 @@ export function TopBar({
   onGoDownload,
 }: {
   messages: SiteMessages;
-  version: string | null;
   locale: Locale;
   tone: "light" | "dark";
   current: number;
@@ -30,61 +28,47 @@ export function TopBar({
   return (
     <header className="relative z-40 flex-none">
       <div
-        className="mx-auto flex h-13 w-full max-w-[1040px] items-center justify-between border-b px-4 sm:h-16 sm:px-10"
+        className="mx-auto flex h-13 w-full max-w-[1040px] items-center justify-between gap-3 border-b px-4 sm:h-16 sm:gap-4 sm:px-10"
         style={{ borderColor: "var(--si-line)" }}
       >
-        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+        <div className="flex min-w-0 items-center gap-2.5 sm:gap-4">
           <a
             href={REPO_LINKS.authorHome}
-            className="si-home-link -ml-1.5 inline-flex h-8 flex-none items-center gap-1 rounded-[6px] px-1.5 text-xs font-medium no-underline sm:-ml-2 sm:px-2"
+            className="si-home-link group inline-flex h-8 flex-none items-center gap-1.5 rounded-[6px] px-2 text-xs font-medium no-underline sm:px-2.5"
             aria-label={messages.backHomeLabel}
             title={messages.backHomeLabel}
           >
-            <ArrowLeftIcon className="h-3.5 w-3.5 flex-none" />
+            <ArrowLeftIcon className="h-3.5 w-3.5 flex-none transition-transform duration-150 group-hover:-translate-x-0.5" />
             <span className="sm:hidden">{messages.backHomeShort}</span>
             <span className="hidden sm:inline">{messages.backHome}</span>
           </a>
 
-          <span
-            className="flex-none text-xs select-none"
-            style={{ color: "var(--si-line-strong)" }}
-            aria-hidden="true"
-          >
-            /
-          </span>
+          <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+            <button
+              type="button"
+              onClick={onGoHome}
+              className="flex flex-none cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-sm font-semibold tracking-tight sm:gap-2.5"
+              style={{ color: "var(--si-fg)" }}
+            >
+              <AppMark size="sm" />
+              <span>{messages.brand}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={onGoHome}
-            className="flex flex-none cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-sm font-semibold tracking-tight sm:gap-2.5"
-            style={{ color: "var(--si-fg)" }}
-          >
-            <AppMark size="sm" />
-            <span>{messages.brand}</span>
-            {version && (
-              <span
-                className="si-mono hidden rounded-[4px] border px-1.5 py-0.5 text-xs font-normal sm:inline-block"
-                style={{ borderColor: "var(--si-line)", color: "var(--si-fg-subtle)" }}
-              >
-                v{version}
-              </span>
-            )}
-          </button>
-
-          <span
-            className="hidden h-3.5 w-[1px] flex-none md:inline-block"
-            style={{ background: "var(--si-line-strong)" }}
-            aria-hidden="true"
-          />
-          <span
-            className="hidden truncate text-xs md:inline sm:text-[13px]"
-            style={{ color: "var(--si-fg-subtle)" }}
-          >
-            {messages.tagline}
-          </span>
+            <span
+              className="hidden h-3.5 w-[1px] flex-none md:inline-block"
+              style={{ background: "var(--si-line-strong)" }}
+              aria-hidden="true"
+            />
+            <span
+              className="hidden truncate text-xs md:inline sm:text-[13px]"
+              style={{ color: "var(--si-fg-subtle)" }}
+            >
+              {messages.tagline}
+            </span>
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2">
+        <div className="flex flex-none items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={onToggleLocale}

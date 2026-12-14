@@ -124,8 +124,10 @@ body,
 .si-ghost:hover { background: var(--si-surface-2); }
 
 .si-home-link {
-  color: var(--si-fg-subtle);
-  transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  background: var(--si-surface);
+  color: var(--si-fg-muted);
+  border: 1px solid var(--si-line-strong);
+  transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
 }
 .si-home-link:hover {
   color: var(--si-fg);

@@ -258,7 +258,6 @@ export default function App() {
       {/* 顶栏 */}
       <TopBar
         messages={messages}
-        version={version}
         locale={locale}
         tone={tone}
         current={current}
