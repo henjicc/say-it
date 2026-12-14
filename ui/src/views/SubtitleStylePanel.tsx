@@ -91,7 +91,7 @@ export function SubtitleStylePanel() {
   const fontOptions = systemFonts.includes(prefs.fontFamily)
     ? systemFonts
     : [prefs.fontFamily, ...systemFonts];
-  const outputToObs = prefs.obsOutputEnabled;
+  const outputToObs = prefs.outputMode === "obs" || prefs.outputMode === "spout2";
   const [obsPositionNoticeOpen, setObsPositionNoticeOpen] = useState(false);
   const obsPositionHint = "当前输出到 OBS，请在 OBS 画布中调整字幕的位置。";
 

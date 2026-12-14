@@ -5,9 +5,14 @@ vi.mock("@/lib/tauri", () => ({
   CMD: {
     updateAppSettings: "update_app_settings",
     syncSubtitlePresentation: "sync_subtitle_presentation",
+    applySubtitleObsRouting: "apply_subtitle_obs_routing",
   },
   cmd: (...args: unknown[]) => cmd(...args),
 }));
+vi.mock("@/lib/platform", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/platform")>();
+  return { ...actual, isWindows: true };
+});
 
 const { useSubtitleStore, hydrateSubtitlePrefs } = await import("./useSubtitleStore");
 
@@ -81,5 +86,22 @@ describe("字幕外观参数的夹取", () => {
       domain: "subtitles",
       value: expect.objectContaining({ clickThrough: true }),
     });
+  });
+
+  it("输出模式兼容旧版 obsOutputEnabled 并在切换 Spout2 时同步后端路由", async () => {
+    hydrateSubtitlePrefs({ obsOutputEnabled: true });
+    expect(useSubtitleStore.getState().prefs.outputMode).toBe("obs");
+    expect(useSubtitleStore.getState().prefs.obsOutputEnabled).toBe(true);
+
+    useSubtitleStore.getState().patch({ outputMode: "spout2" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useSubtitleStore.getState().prefs.outputMode).toBe("spout2");
+    expect(useSubtitleStore.getState().prefs.obsOutputEnabled).toBe(false);
+    expect(cmd).toHaveBeenCalledWith("update_app_settings", {
+      domain: "subtitles",
+      value: expect.objectContaining({ outputMode: "spout2", obsOutputEnabled: false }),
+    });
+    expect(cmd).toHaveBeenCalledWith("apply_subtitle_obs_routing");
   });
 });

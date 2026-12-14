@@ -3,8 +3,14 @@ import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Select } from "@/components/ui/Input";
 import { Tabs } from "@/components/ui/Tabs";
 import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
-import { applyObsOutputRouting, clearSubtitleShortcut, setSubtitleShortcut } from "@/features/subtitles/controller";
-import { useSubtitleStore, buildSubtitleSource, parseSubtitleSource, type SubtitleMode } from "@/store/useSubtitleStore";
+import { clearSubtitleShortcut, setSubtitleShortcut } from "@/features/subtitles/controller";
+import {
+  useSubtitleStore,
+  buildSubtitleSource,
+  parseSubtitleSource,
+  type SubtitleMode,
+  type SubtitleOutputMode,
+} from "@/store/useSubtitleStore";
 import { useAudioDevices } from "@/features/audio/devices";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { SUBTITLE_ASR_MODEL_OPTIONS } from "@/features/asr/modelOptions";
@@ -125,16 +131,28 @@ export function SubtitleModeRow() {
 export function SubtitleOutputRow() {
   const prefs = useSubtitleStore((s) => s.prefs);
   const patch = useSubtitleStore((s) => s.patch);
+  const tabs: Array<{ key: SubtitleOutputMode; label: string }> = isWindows
+    ? [
+        { key: "desktop", label: "桌面" },
+        { key: "obs", label: "OBS 浏览器源" },
+        { key: "spout2", label: "OBS (Spout2)" },
+      ]
+    : [
+        { key: "desktop", label: "桌面" },
+        { key: "obs", label: "OBS" },
+      ];
+  const hint = isWindows
+    ? "桌面：在屏幕上显示悬浮字幕；OBS 浏览器源：通过本地网页接入 OBS，断连时回到桌面；OBS (Spout2)：通过共享透明纹理输出到 OBS，桌面始终隐藏。"
+    : "输出到 OBS 前需要先连接 OBS 并安装字幕源；OBS 未就绪时会自动回到桌面。";
   return (
-    <Row label="显示在" hint="输出到 OBS 前需要先连接 OBS 并安装字幕源；OBS 未就绪时会自动回到桌面。">
-      <Tabs
+    <Row label="显示在" hint={hint}>
+      <Tabs<SubtitleOutputMode>
         variant="view"
         ariaLabel="字幕显示位置"
-        tabs={[{ key: "desktop", label: "桌面" }, { key: "obs", label: "OBS" }]}
-        active={prefs.obsOutputEnabled ? "obs" : "desktop"}
-        onChange={(key) => {
-          patch({ obsOutputEnabled: key === "obs" });
-          void applyObsOutputRouting();
+        tabs={tabs}
+        active={prefs.outputMode}
+        onChange={(mode) => {
+          patch({ outputMode: mode });
         }}
       />
     </Row>

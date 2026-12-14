@@ -86,7 +86,16 @@ pub(crate) struct SubtitlePrefs {
     translation_layout: String,
     translation_order: String,
     obs_output_enabled: bool,
+    /// 输出目标：`"desktop"` | `"obs"` | `"spout2"`；旧版本缺省时从 `obs_output_enabled` 推导。
+    output_mode: String,
     click_through: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubtitleOutputMode {
+    Desktop,
+    Obs,
+    Spout2,
 }
 
 impl Default for SubtitlePrefs {
@@ -117,6 +126,7 @@ impl Default for SubtitlePrefs {
             translation_layout: "bilingual".into(),
             translation_order: "translationFirst".into(),
             obs_output_enabled: false,
+            output_mode: String::new(),
             click_through: false,
         }
     }
@@ -146,6 +156,22 @@ impl SubtitlePrefs {
 
     fn translation_enabled(&self) -> bool {
         self.translation_enabled
+    }
+
+    pub(super) fn effective_output_mode(&self) -> SubtitleOutputMode {
+        match self.output_mode.trim() {
+            "spout2" if cfg!(windows) => SubtitleOutputMode::Spout2,
+            "spout2" => SubtitleOutputMode::Desktop,
+            "obs" => SubtitleOutputMode::Obs,
+            "desktop" => SubtitleOutputMode::Desktop,
+            _ => {
+                if self.obs_output_enabled {
+                    SubtitleOutputMode::Obs
+                } else {
+                    SubtitleOutputMode::Desktop
+                }
+            }
+        }
     }
 }
 
@@ -610,13 +636,32 @@ pub(crate) async fn sync_subtitle_presentation(
     };
     if running {
         reload_prefs_and_render(&app)?;
+    } else if let Ok(prefs) = read_subtitle_prefs(&state) {
+        if prefs.effective_output_mode() == SubtitleOutputMode::Spout2 {
+            sync_spout_lifecycle_from_prefs(&app, &prefs);
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn apply_subtitle_obs_routing(app: AppHandle) -> Result<(), String> {
+pub(crate) async fn apply_subtitle_obs_routing(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<RuntimeState>();
+    let _guard = state.subtitle_runtime.operation.lock().await;
     reload_prefs_and_render(&app)
+}
+
+#[tauri::command]
+pub(crate) fn get_spout_subtitle_status() -> crate::desktop::spout_subtitle::SpoutSubtitleStatus {
+    crate::desktop::spout_subtitle::status()
+}
+
+/// 应用启动时按持久化配置预拉起 Spout2 发送端，让 OBS 在未开启字幕前就能发现固定发送端。
+pub(crate) fn init_spout_from_settings(app: &AppHandle) {
+    let state = app.state::<RuntimeState>();
+    if let Ok(prefs) = read_subtitle_prefs(&state) {
+        sync_spout_lifecycle_from_prefs(app, &prefs);
+    }
 }
 
 /// 字幕悬浮窗右上角按钮切换「鼠标穿透」后，写回配置并通知主窗口同步开关状态。
@@ -657,24 +702,31 @@ pub(crate) fn set_subtitle_click_through_from_overlay(
 /// 听写提示条与字幕条是**同一个**指示窗，任何延时执行的「隐藏指示窗」都必须先问一下
 /// 字幕这边，否则会把用户刚开起来的字幕条一并关掉。
 pub(crate) fn owns_indicator(state: &RuntimeState) -> bool {
-    preview::is_active(state)
+    (preview::is_active(state) && !preview::is_spout_active(state))
         || state
             .subtitle_runtime
             .session
             .lock()
-            .map(|session| !matches!(session.phase, SubtitlePhase::Idle))
+            .map(|session| {
+                !matches!(session.phase, SubtitlePhase::Idle)
+                    && session.prefs.effective_output_mode() != SubtitleOutputMode::Spout2
+            })
             .unwrap_or(false)
 }
 
-/// 字幕会话仍在运行且应该在屏幕上占有字幕条（OBS 接管输出时不占）。
+/// 字幕会话仍在运行且应该在屏幕上占有字幕条（OBS 接管输出或 Spout2 模式时不占）。
 /// 原生字幕窗用它判断「owner 空缺时文本更新要不要重新亮出字幕条」。
 pub(crate) fn wants_indicator_visible(state: &RuntimeState) -> bool {
-    preview::is_active(state)
+    (preview::is_active(state) && !preview::is_spout_active(state))
         || state
             .subtitle_runtime
             .session
             .lock()
-            .map(|session| !matches!(session.phase, SubtitlePhase::Idle) && !session.obs_active)
+            .map(|session| {
+                !matches!(session.phase, SubtitlePhase::Idle)
+                    && !session.obs_active
+                    && session.prefs.effective_output_mode() != SubtitleOutputMode::Spout2
+            })
             .unwrap_or(false)
 }
 
@@ -761,6 +813,7 @@ async fn start(app: AppHandle) -> Result<(), String> {
             source,
             sample_rate: audio.sample_rate,
             lease: Some(lease),
+            obs_active: prefs.effective_output_mode() == SubtitleOutputMode::Spout2,
             prefs,
             audio_prefs,
             translation_cancellation: CancellationToken::new(),
@@ -1181,6 +1234,10 @@ fn handle_translation(app: &AppHandle, epoch: u64, seq: u64, text: &str, done: b
 fn reload_prefs_and_render(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
     let prefs = read_subtitle_prefs(&state)?;
+    sync_spout_lifecycle_from_prefs(app, &prefs);
+    if preview::is_active(&state) {
+        return preview::refresh(app, Some(prefs));
+    }
     {
         let mut session = state
             .subtitle_runtime
@@ -1229,17 +1286,28 @@ fn render(app: &AppHandle) {
             return;
         };
         let active_before = session.obs_active;
-        let obs_active = if !session.prefs.obs_output_enabled {
-            session.obs_disconnected_at = None;
-            false
-        } else if raw_obs_active {
-            session.obs_disconnected_at = None;
-            true
-        } else if session.obs_active {
-            let disconnected_at = *session.obs_disconnected_at.get_or_insert_with(Instant::now);
-            disconnected_at.elapsed() < Duration::from_secs(2)
-        } else {
-            false
+        let mode = session.prefs.effective_output_mode();
+        let obs_active = match mode {
+            SubtitleOutputMode::Spout2 => {
+                // Spout2 模式下桌面字幕始终隐藏，即便 OBS 未启动或中途断开也不回落到桌面。
+                session.obs_disconnected_at = None;
+                true
+            }
+            SubtitleOutputMode::Desktop => {
+                session.obs_disconnected_at = None;
+                false
+            }
+            SubtitleOutputMode::Obs => {
+                if raw_obs_active {
+                    session.obs_disconnected_at = None;
+                    true
+                } else if session.obs_active {
+                    let disconnected_at = *session.obs_disconnected_at.get_or_insert_with(Instant::now);
+                    disconnected_at.elapsed() < Duration::from_secs(2)
+                } else {
+                    false
+                }
+            }
         };
         session.obs_active = obs_active;
         (
@@ -1250,21 +1318,23 @@ fn render(app: &AppHandle) {
             obs_active,
         )
     };
+    let mode = prefs.effective_output_mode();
+    let obs_browser_enabled = mode == SubtitleOutputMode::Obs;
     let obs_has_text = {
         let current = state.obs_overlay_runtime.snapshot_tx.borrow();
         !current.original_text.is_empty() || !current.translation_text.is_empty()
     };
-    if prefs.obs_output_enabled || active_before || obs_has_text {
+    if obs_browser_enabled || active_before || obs_has_text {
         let style = overlay_style(&prefs);
         publish_overlay_snapshot(
             &state,
             ObsOverlaySnapshot {
-                original_text: if prefs.obs_output_enabled {
+                original_text: if obs_browser_enabled {
                     original.clone()
                 } else {
                     String::new()
                 },
-                translation_text: if prefs.obs_output_enabled {
+                translation_text: if obs_browser_enabled {
                     translation.clone()
                 } else {
                     String::new()
@@ -1280,17 +1350,28 @@ fn render(app: &AppHandle) {
     } else {
         (original.clone(), translation.clone())
     };
-    let _ = crate::desktop::set_indicator_text(app.clone(), main, None);
-    let _ = crate::desktop::set_indicator_translation(app.clone(), secondary);
-    if active_before != obs_active {
-        let _ = crate::desktop::set_indicator_state(
-            app.clone(),
-            if obs_active {
-                "hidden".into()
-            } else {
-                "subtitle".into()
-            },
-        );
+    if mode == SubtitleOutputMode::Spout2 {
+        crate::desktop::spout_subtitle::ensure_started();
+        crate::desktop::spout_subtitle::set_text(main, false);
+        crate::desktop::spout_subtitle::set_translation(secondary);
+        crate::desktop::spout_subtitle::show();
+        if !active_before {
+            hide_desktop_subtitle_if_safe(app);
+        }
+    } else {
+        crate::desktop::spout_subtitle::shutdown();
+        let _ = crate::desktop::set_indicator_text(app.clone(), main, None);
+        let _ = crate::desktop::set_indicator_translation(app.clone(), secondary);
+        if active_before != obs_active {
+            let _ = crate::desktop::set_indicator_state(
+                app.clone(),
+                if obs_active {
+                    "hidden".into()
+                } else {
+                    "subtitle".into()
+                },
+            );
+        }
     }
     publish_state(app);
 }
@@ -1308,21 +1389,11 @@ fn sync_presentation(app: &AppHandle) -> Result<(), String> {
     sync_presentation_with_prefs(app, &prefs, obs_active)
 }
 
-// 正式字幕与本地预览共用尺寸、样式和原生/WebView 路由。
-fn sync_presentation_with_prefs(
+fn compute_subtitle_presentation(
     app: &AppHandle,
     prefs: &SubtitlePrefs,
-    obs_active: bool,
-) -> Result<(), String> {
-    let native_subtitle = crate::desktop::native_subtitle::native_subtitle_enabled();
-    if native_subtitle {
-        crate::desktop::native_subtitle::native_subtitle_attach(app);
-        crate::desktop::native_common::native_overlay_set_look(
-            crate::desktop::floating_orb::native_look(app),
-        );
-    }
-    // 原生后端报告百分比布局参考尺寸；未提供时沿用主显示器测量。
-    // WebView 模式沿用指示窗当前所在显示器的测量。
+    native_subtitle: bool,
+) -> Result<(f64, f64, f64, Value), String> {
     let (monitor_width, monitor_height) = if native_subtitle {
         crate::desktop::native_subtitle::native_subtitle_reference_size().unwrap_or_else(|| {
             app.primary_monitor()
@@ -1365,14 +1436,6 @@ fn sync_presentation_with_prefs(
         0.0
     };
     let height = line_height * lines as f64 + extra + 28.0;
-    // 原生模式下 set_indicator_layout 内部路由到原生字幕窗，不会创建 WebView。
-    crate::desktop::set_indicator_layout(
-        app.clone(),
-        Some(width),
-        Some(height),
-        Some(prefs.anchor.clone()),
-        Some(offset_y),
-    )?;
     let subtitle_config = json!({
         "displayMode": prefs.mode, "fontFamily": prefs.font_family, "fontSize": font_size,
         "lineCount": lines, "textColor": prefs.text_color,
@@ -1386,6 +1449,63 @@ fn sync_presentation_with_prefs(
         "translationOrder": prefs.translation_order,
         "clickThrough": prefs.click_through
     });
+    Ok((width, height, offset_y, subtitle_config))
+}
+
+fn sync_spout_lifecycle_from_prefs(app: &AppHandle, prefs: &SubtitlePrefs) {
+    if prefs.effective_output_mode() == SubtitleOutputMode::Spout2 {
+        crate::desktop::spout_subtitle::ensure_started();
+        if let Ok((width, height, offset_y, subtitle_config)) =
+            compute_subtitle_presentation(app, prefs, true)
+        {
+            crate::desktop::spout_subtitle::set_layout(width, height, &prefs.anchor, offset_y);
+            crate::desktop::spout_subtitle::set_config(subtitle_config);
+        }
+    } else {
+        crate::desktop::spout_subtitle::shutdown();
+    }
+}
+
+fn hide_desktop_subtitle_if_safe(app: &AppHandle) {
+    if !crate::desktop::indicator::dictation_owns_indicator() {
+        let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+    }
+}
+
+// 正式字幕与本地预览共用尺寸、样式和原生/WebView/Spout2 路由。
+fn sync_presentation_with_prefs(
+    app: &AppHandle,
+    prefs: &SubtitlePrefs,
+    obs_active: bool,
+) -> Result<(), String> {
+    if prefs.effective_output_mode() == SubtitleOutputMode::Spout2 {
+        let (width, height, offset_y, subtitle_config) =
+            compute_subtitle_presentation(app, prefs, true)?;
+        crate::desktop::spout_subtitle::ensure_started();
+        crate::desktop::spout_subtitle::set_layout(width, height, &prefs.anchor, offset_y);
+        crate::desktop::spout_subtitle::set_config(subtitle_config);
+        crate::desktop::spout_subtitle::show();
+        hide_desktop_subtitle_if_safe(app);
+        return Ok(());
+    }
+    crate::desktop::spout_subtitle::shutdown();
+    let native_subtitle = crate::desktop::native_subtitle::native_subtitle_enabled();
+    if native_subtitle {
+        crate::desktop::native_subtitle::native_subtitle_attach(app);
+        crate::desktop::native_common::native_overlay_set_look(
+            crate::desktop::floating_orb::native_look(app),
+        );
+    }
+    let (width, height, offset_y, subtitle_config) =
+        compute_subtitle_presentation(app, prefs, native_subtitle)?;
+    // 原生模式下 set_indicator_layout 内部路由到原生字幕窗，不会创建 WebView。
+    crate::desktop::set_indicator_layout(
+        app.clone(),
+        Some(width),
+        Some(height),
+        Some(prefs.anchor.clone()),
+        Some(offset_y),
+    )?;
     crate::desktop::indicator::set_subtitle_click_through(prefs.click_through);
     if native_subtitle {
         crate::desktop::native_subtitle::native_subtitle_set_config(subtitle_config);
@@ -1462,6 +1582,9 @@ fn spawn_obs_monitor(app: AppHandle, epoch: u64) {
                 .session
                 .lock()
                 .map(|mut s| {
+                    if s.prefs.effective_output_mode() != SubtitleOutputMode::Obs {
+                        return false;
+                    }
                     if raw_active && !s.obs_active {
                         return true;
                     }
@@ -1542,6 +1665,7 @@ async fn fail_and_cleanup(app: AppHandle, error: String) {
 fn clear_outputs(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     publish_overlay_snapshot(&state, ObsOverlaySnapshot::default());
+    crate::desktop::spout_subtitle::clear();
     let _ = crate::desktop::set_indicator_text(app.clone(), String::new(), None);
     let _ = crate::desktop::set_indicator_translation(app.clone(), String::new());
     let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
@@ -1827,5 +1951,30 @@ mod tests {
             assert!(session.translation.completed.is_empty());
         }
         assert!(!session.translation_cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn subtitle_output_mode_migrates_legacy_obs_flag_and_respects_explicit_mode() {
+        let legacy_desktop: SubtitlePrefs =
+            serde_json::from_value(json!({ "obsOutputEnabled": false })).unwrap();
+        assert_eq!(legacy_desktop.effective_output_mode(), SubtitleOutputMode::Desktop);
+
+        let legacy_obs: SubtitlePrefs =
+            serde_json::from_value(json!({ "obsOutputEnabled": true })).unwrap();
+        assert_eq!(legacy_obs.effective_output_mode(), SubtitleOutputMode::Obs);
+
+        let explicit_desktop: SubtitlePrefs = serde_json::from_value(json!({
+            "obsOutputEnabled": true,
+            "outputMode": "desktop"
+        }))
+        .unwrap();
+        assert_eq!(explicit_desktop.effective_output_mode(), SubtitleOutputMode::Desktop);
+
+        let spout: SubtitlePrefs =
+            serde_json::from_value(json!({ "outputMode": "spout2" })).unwrap();
+        #[cfg(windows)]
+        assert_eq!(spout.effective_output_mode(), SubtitleOutputMode::Spout2);
+        #[cfg(not(windows))]
+        assert_eq!(spout.effective_output_mode(), SubtitleOutputMode::Desktop);
     }
 }

@@ -9,7 +9,7 @@ import { useSubtitleStore } from "@/store/useSubtitleStore";
 import { useUiStore, type SubtitleNodeKey } from "@/store/useUiStore";
 import { SubtitleStylePanel } from "@/views/SubtitleStylePanel";
 import { SubtitleTranslationPanel } from "@/views/SubtitleTranslationPanel";
-import { ObsOverlayPanel } from "@/views/ObsOverlayPanel";
+import { ObsOverlayPanel, SpoutOutputPanel } from "@/views/ObsOverlayPanel";
 import { TranscriptAlignPanel } from "@/views/TranscriptAlignPanel";
 import { FileRecognitionPanel, TranscriptionModelRow, useTranscriptionSettings } from "@/views/TranscriptionView";
 import { SubtitleAsrRow, SubtitleModeRow, SubtitleOutputRow, SubtitleShortcutRow, SubtitleSourceRow } from "./SubtitleSections";
@@ -116,7 +116,12 @@ export function SubtitlesPage() {
       )}
       {node === "translation" && <SubtitleTranslationPanel />}
       {node === "style" && <InspectorBody><Group><SubtitleModeRow /></Group><SubtitleStylePanel /></InspectorBody>}
-      {node === "output" && <InspectorBody><Group><SubtitleOutputRow /></Group><ObsOverlayPanel /></InspectorBody>}
+      {node === "output" && (
+        <InspectorBody>
+          <Group><SubtitleOutputRow /></Group>
+          {prefs.outputMode === "spout2" ? <SpoutOutputPanel /> : <ObsOverlayPanel />}
+        </InspectorBody>
+      )}
       {node === "fromRecording" && <InspectorBody><FileRecognitionPanel output="subtitles" /></InspectorBody>}
       {node === "align" && <InspectorBody><AlignNode /></InspectorBody>}
     </MasterDetail>

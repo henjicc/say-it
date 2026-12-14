@@ -96,8 +96,9 @@ use application::setup::{
 };
 use application::smart_text::preview_smart_text;
 use application::subtitles::{
-    apply_subtitle_obs_routing, get_subtitle_runtime, hide_subtitle_preview,
-    show_subtitle_preview, subtitle_stop, subtitle_toggle, sync_subtitle_presentation,
+    apply_subtitle_obs_routing, get_spout_subtitle_status, get_subtitle_runtime,
+    hide_subtitle_preview, show_subtitle_preview, subtitle_stop, subtitle_toggle,
+    sync_subtitle_presentation,
 };
 use application::transcription::{
     get_transcript_summary, get_transcription_runtime, summarize_transcript,
@@ -587,6 +588,7 @@ fn main() {
             if let Err(error) = sync_floating_orb_window(&app.handle()) {
                 eprintln!("[floating-orb] 启动悬浮球失败: {error}");
             }
+            application::subtitles::init_spout_from_settings(&app.handle());
 
             let tray_menu = crate::desktop::tray_menu::initial_menu(app.handle())?;
             let mut tray = TrayIconBuilder::with_id(crate::desktop::tray_menu::TRAY_ID)
@@ -816,6 +818,7 @@ fn main() {
             show_subtitle_preview,
             hide_subtitle_preview,
             apply_subtitle_obs_routing,
+            get_spout_subtitle_status,
             set_debug_log,
             set_hotkey_capturing,
             debug_model_call_state,
@@ -975,6 +978,7 @@ fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
     match event {
         tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         tauri::RunEvent::Exit => {
+            desktop::spout_subtitle::shutdown();
             ime::shutdown(app);
             providers::local_llm::release(None);
             #[cfg(debug_assertions)]

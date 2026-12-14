@@ -40,6 +40,105 @@ const connectionSettingsQuery: Query<{ host: string; port: number; hasPassword: 
   load: () => cmd(CMD.getObsConnectionSettings),
 };
 
+interface SpoutSubtitleStatus {
+  supported: boolean;
+  active: boolean;
+  senderName: string;
+  width: number;
+  height: number;
+  error?: string;
+}
+
+const defaultSpoutStatus: SpoutSubtitleStatus = {
+  supported: true,
+  active: false,
+  senderName: "SayIt Live Captions",
+  width: 0,
+  height: 0,
+};
+
+export function SpoutOutputPanel() {
+  const [status, setStatus] = useState<SpoutSubtitleStatus>(defaultSpoutStatus);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const loadStatus = async () => {
+    setRefreshing(true);
+    try {
+      const next = await cmd<SpoutSubtitleStatus>(CMD.getSpoutSubtitleStatus);
+      setStatus(next);
+    } catch (reason) {
+      setStatus((prev) => ({ ...prev, active: false, error: String(reason) }));
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadStatus();
+    const timer = window.setInterval(() => {
+      void cmd<SpoutSubtitleStatus>(CMD.getSpoutSubtitleStatus)
+        .then(setStatus)
+        .catch(() => undefined);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const copySenderName = async () => {
+    try {
+      await navigator.clipboard.writeText(status.senderName);
+      notify("已复制发送端名称");
+    } catch {
+      notify("复制失败，请手动复制下方发送端名称", "err");
+    }
+  };
+
+  const statusText = status.error
+    ? "初始化失败"
+    : status.active
+      ? status.width > 0 && status.height > 0
+        ? `已就绪 · ${status.width} × ${status.height}`
+        : "已就绪"
+      : "正在初始化…";
+
+  return (
+    <Group
+      title="Spout2 共享纹理输出"
+      description="在 OBS 安装 Spout2 插件后添加一次「Spout2 Capture」，选择下方固定发送端并将混合模式设为 Premultiplied Alpha（预乘透明）或 Alpha，重启后可直接复用。该模式下桌面字幕始终保持隐藏，样式、双语顺序与动画自动同步，停止字幕时立即清空画面。"
+      right={
+        <Button size="sm" variant="text" onClick={() => void loadStatus()} disabled={refreshing}>
+          刷新状态
+        </Button>
+      }
+    >
+      <Row label="发送端名称">
+        <div className="relative w-64">
+          <Input className="pr-11" aria-label="Spout2 发送端名称" readOnly value={status.senderName} />
+          <InputAffixButton label="复制 Spout2 发送端名称" onClick={copySenderName}>
+            <Copy className="h-4 w-4" strokeWidth={1.8} aria-hidden />
+          </InputAffixButton>
+        </div>
+      </Row>
+      <Row
+        label="发送端状态"
+        hint="若 OBS 捕获黑屏，请在 Windows「系统 → 显示 → 显示卡」中将 OBS 与「说吧!」指定到同一块 GPU。"
+        message={status.error}
+      >
+        <span
+          className={
+            status.error
+              ? "text-[13px] text-[var(--color-err)]"
+              : status.active
+                ? "text-[13px] text-[var(--color-ok)]"
+                : "text-[13px] text-[var(--color-fg-subtle)]"
+          }
+        >
+          {statusText}
+        </span>
+      </Row>
+    </Group>
+  );
+}
+
 export function ObsOverlayPanel() {
   const overlayQuery = useCachedQuery(overlayStatusQuery);
   const overlay = overlayQuery.data ?? defaultStatus;

@@ -30,6 +30,18 @@ pub(super) fn is_active(state: &RuntimeState) -> bool {
         .unwrap_or(false)
 }
 
+pub(super) fn is_spout_active(state: &RuntimeState) -> bool {
+    state
+        .subtitle_runtime
+        .preview
+        .lock()
+        .map(|p| {
+            p.as_ref()
+                .is_some_and(|preview| preview.prefs.effective_output_mode() == SubtitleOutputMode::Spout2)
+        })
+        .unwrap_or(false)
+}
+
 // 独立于识别会话：不读取凭据、不占用音频，也不把演示内容发送到 OBS。
 #[tauri::command]
 pub(crate) async fn show_subtitle_preview(
@@ -108,8 +120,14 @@ pub(super) fn stop_locked(app: &AppHandle) -> Result<(), String> {
     if preview.is_none() {
         return Ok(());
     }
+    let was_spout = preview
+        .as_ref()
+        .is_some_and(|p| p.prefs.effective_output_mode() == SubtitleOutputMode::Spout2);
     drop(preview);
     publish_state(app);
+    if was_spout {
+        crate::desktop::spout_subtitle::clear();
+    }
     if !crate::desktop::indicator::dictation_owns_indicator() {
         crate::desktop::set_indicator_text(app.clone(), String::new(), None)?;
         crate::desktop::set_indicator_translation(app.clone(), String::new())?;
@@ -171,11 +189,18 @@ fn render_frame(app: &AppHandle) -> Result<(), String> {
         (preview.prefs.clone(), frame, present)
     };
     // 桌面路由会反查字幕状态，调用期间不能持有预览锁。
+    let spout_mode = prefs.effective_output_mode() == SubtitleOutputMode::Spout2;
     if present {
-        sync_presentation_with_prefs(app, &prefs, false)?;
+        sync_presentation_with_prefs(app, &prefs, spout_mode)?;
     }
-    crate::desktop::set_indicator_text(app.clone(), frame.0, None)?;
-    crate::desktop::set_indicator_translation(app.clone(), frame.1)
+    if spout_mode {
+        crate::desktop::spout_subtitle::set_text(frame.0, false);
+        crate::desktop::spout_subtitle::set_translation(frame.1);
+        Ok(())
+    } else {
+        crate::desktop::set_indicator_text(app.clone(), frame.0, None)?;
+        crate::desktop::set_indicator_translation(app.clone(), frame.1)
+    }
 }
 
 fn sentence_duration(index: usize, prefs: &SubtitlePrefs) -> u64 {

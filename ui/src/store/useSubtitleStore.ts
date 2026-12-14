@@ -4,7 +4,7 @@ import {
   DEFAULT_REALTIME_ASR_MODEL,
   isSupportedRealtimeModel,
 } from "@/features/asr/modelOptions";
-import { defaultSubtitleFontFamily } from "@/lib/platform";
+import { defaultSubtitleFontFamily, isWindows } from "@/lib/platform";
 import {
   DEFAULT_TRANSLATION_SOURCE_LANG,
   DEFAULT_TRANSLATION_TARGET_LANG,
@@ -40,6 +40,8 @@ export type SubtitleAnimationEasing = "ease-out" | "ease-in-out" | "linear" | "e
 export type SubtitleTranslationLayout = "bilingual" | "translationOnly";
 /** 双语时的上下顺序。 */
 export type SubtitleTranslationOrder = "sourceFirst" | "translationFirst";
+/** 实时字幕输出位置：desktop = 桌面悬浮窗，obs = OBS 浏览器源，spout2 = 仅输出到 OBS（Spout2 共享纹理，仅 Windows）。 */
+export type SubtitleOutputMode = "desktop" | "obs" | "spout2";
 
 export interface SubtitlePrefs {
   source: SubtitleSource;
@@ -72,8 +74,10 @@ export interface SubtitlePrefs {
   translationTargetLang: string;
   translationLayout: SubtitleTranslationLayout;
   translationOrder: SubtitleTranslationOrder;
-  /** 输出到 OBS：关闭后即使 OBS 字幕源在线，字幕也回到桌面悬浮窗显示（不断开 OBS 连接）。 */
+  /** 输出到 OBS 浏览器源（旧版兼容字段，与 outputMode === "obs" 保持同步）。 */
   obsOutputEnabled: boolean;
+  /** 实时字幕输出方式：桌面 / OBS 浏览器源 / OBS (Spout2)。 */
+  outputMode: SubtitleOutputMode;
   /** 鼠标穿透：开启后鼠标点击直接穿过桌面字幕窗口，不遮挡下方窗口操作。 */
   clickThrough: boolean;
 }
@@ -130,6 +134,7 @@ const defaults = (): SubtitlePrefs => ({
   translationLayout: "bilingual",
   translationOrder: "translationFirst",
   obsOutputEnabled: false,
+  outputMode: "desktop",
   clickThrough: false,
 });
 
@@ -163,9 +168,17 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   return Math.min(max, Math.max(min, Number.isFinite(parsed) ? parsed : fallback));
 }
 
+function resolveOutputMode(rawMode: unknown, obsOutputEnabled: unknown): SubtitleOutputMode {
+  if (rawMode === "spout2") return isWindows ? "spout2" : "desktop";
+  if (rawMode === "obs") return "obs";
+  if (rawMode === "desktop") return "desktop";
+  return obsOutputEnabled === true ? "obs" : "desktop";
+}
+
 function clampPrefs(prefs: SubtitlePrefs): SubtitlePrefs {
   // 旧版的 translationModel 可能还留在 localStorage 回退镜像里，不能随字幕设置写回后端。
   const { translationModel: _legacy, ...current } = prefs as SubtitlePrefs & { translationModel?: unknown };
+  const outputMode = resolveOutputMode(prefs.outputMode, prefs.obsOutputEnabled);
   return {
     ...current,
     asrModel: isSupportedRealtimeModel(prefs.asrModel) ? prefs.asrModel : DEFAULT_REALTIME_ASR_MODEL,
@@ -187,7 +200,8 @@ function clampPrefs(prefs: SubtitlePrefs): SubtitlePrefs {
     translationTargetLang: prefs.translationTargetLang || DEFAULT_TRANSLATION_TARGET_LANG,
     translationLayout: prefs.translationLayout === "translationOnly" ? "translationOnly" : "bilingual",
     translationOrder: prefs.translationOrder === "translationFirst" ? "translationFirst" : "sourceFirst",
-    obsOutputEnabled: prefs.obsOutputEnabled === true,
+    obsOutputEnabled: outputMode === "obs",
+    outputMode,
     clickThrough: prefs.clickThrough === true,
   };
 }
@@ -213,6 +227,7 @@ function persist(prefs: SubtitlePrefs) {
 
 let subtitleSaveInFlight = false;
 let subtitleSaveQueued = false;
+let subtitleRoutingSyncQueued = false;
 
 async function flushSubtitleSettings(get: () => SubtitleState) {
   if (subtitleSaveInFlight) {
@@ -223,9 +238,13 @@ async function flushSubtitleSettings(get: () => SubtitleState) {
   try {
     do {
       subtitleSaveQueued = false;
+      const syncRouting = subtitleRoutingSyncQueued;
+      subtitleRoutingSyncQueued = false;
       const latest = get().prefs;
       await cmd(CMD.updateAppSettings, { domain: "subtitles", value: latest }).catch(() => undefined);
-      if (get().running) {
+      if (syncRouting) {
+        await cmd(CMD.applySubtitleObsRouting).catch(() => undefined);
+      } else if (get().running || latest.outputMode === "spout2") {
         await cmd(CMD.syncSubtitlePresentation).catch(() => undefined);
       }
     } while (subtitleSaveQueued);
@@ -245,7 +264,15 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   shortcutLabel: "",
   obsOutputActive: false,
   patch: (partial) => {
-    const next = clampPrefs({ ...get().prefs, ...partial });
+    const normalizedPartial: Partial<SubtitlePrefs> = { ...partial };
+    if ("outputMode" in partial && partial.outputMode) {
+      normalizedPartial.obsOutputEnabled = partial.outputMode === "obs";
+      subtitleRoutingSyncQueued = true;
+    } else if ("obsOutputEnabled" in partial && !("outputMode" in partial)) {
+      normalizedPartial.outputMode = partial.obsOutputEnabled ? "obs" : "desktop";
+      subtitleRoutingSyncQueued = true;
+    }
+    const next = clampPrefs({ ...get().prefs, ...normalizedPartial });
     persist(next);
     set({ prefs: next });
     void flushSubtitleSettings(get);
@@ -254,7 +281,14 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
 }));
 
 export function hydrateSubtitlePrefs(value: Record<string, unknown>) {
-  const next = clampPrefs({ ...readStored(), ...value } as SubtitlePrefs); persist(next); useSubtitleStore.setState({ prefs: next });
+  // 后端配置若只含旧版 obsOutputEnabled 而缺省 outputMode，不能被本地镜像的 outputMode 覆盖。
+  const merged: Record<string, unknown> = { ...readStored(), ...value };
+  if (!("outputMode" in value) && "obsOutputEnabled" in value) {
+    delete merged.outputMode;
+  }
+  const next = clampPrefs(merged as unknown as SubtitlePrefs);
+  persist(next);
+  useSubtitleStore.setState({ prefs: next });
 }
 
 /** 字幕条右上角按钮在主窗口外改写配置时同步到前端，不再回写后端。 */

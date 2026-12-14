@@ -96,10 +96,6 @@ export async function shutdownSubtitles() {
   await loadSubtitleRuntime().catch(() => undefined);
 }
 
-export async function applyObsOutputRouting() {
-  await cmdSilent(CMD.applySubtitleObsRouting);
-}
-
 export async function syncSubtitleIndicator(prefs: SubtitlePrefs = useSubtitleStore.getState().prefs) {
   try {
     await cmd(CMD.syncSubtitlePresentation, { previewPrefs: prefs });
