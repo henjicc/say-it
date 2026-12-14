@@ -10,7 +10,7 @@
     "ui:build": "vite build",
     "ui:preview": "vite preview",
     "site:dev": "vite --config vite.site.config.ts",
-    "site:build": "node scripts/sync-skills.mjs && vite build --config vite.site.config.ts",
+    "site:build": "node scripts/sync-skills.mjs && vite build --config vite.site.config.ts && node site/scripts/prerender.mjs",
     "site:preview": "vite preview --config vite.site.config.ts",
     "site:typecheck": "tsc -p tsconfig.site.json --noEmit",
     "skills:sync": "node scripts/sync-skills.mjs",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { MESSAGES, type Locale } from "./i18n/messages";
 import {
   DOWNLOAD_LINKS,
@@ -51,16 +51,18 @@ function sceneStateClass(index: number, current: number): string {
 }
 
 export default function App() {
-  const [locale, setLocale] = useState<Locale>(readInitialLocale);
-  const [tone, setTone] = useState<Tone>(readInitialTone);
+  // 首屏初始值与构建期静态预渲染保持一致（zh / light / win），挂载后再同步本地偏好与平台检测，避免水合错位
+  const [locale, setLocale] = useState<Locale>("zh");
+  const [tone, setTone] = useState<Tone>("light");
+  const [platform, setPlatform] = useState<"mac" | "win">("win");
   const [current, setCurrent] = useState(0);
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [version, setVersion] = useState<string | null>(null);
   const [downloadLinks, setDownloadLinks] = useState<DownloadLinks>(DOWNLOAD_LINKS);
 
-  const platform = useMemo(() => detectPlatform(), []);
   const messages = MESSAGES[locale];
 
+  const prefsReadyRef = useRef(false);
   const lastStepTimeRef = useRef(0);
   const wheelAccumRef = useRef(0);
   const wheelPrevAbsRef = useRef(0);
@@ -69,10 +71,18 @@ export default function App() {
   const currentRef = useRef(0);
 
   useEffect(() => {
+    setLocale(readInitialLocale());
+    setTone(readInitialTone());
+    setPlatform(detectPlatform());
+    prefsReadyRef.current = true;
+  }, []);
+
+  useEffect(() => {
     currentRef.current = current;
   }, [current]);
 
   useEffect(() => {
+    if (!prefsReadyRef.current) return;
     document.documentElement.dataset.tone = tone;
     try {
       window.localStorage.setItem("sayitSiteTone", tone);
@@ -82,6 +92,7 @@ export default function App() {
   }, [tone]);
 
   useEffect(() => {
+    if (!prefsReadyRef.current) return;
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
     document.title = messages.docTitle;
     try {

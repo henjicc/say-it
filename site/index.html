@@ -6,22 +6,132 @@
     <title>说吧! — 开源免费的全能 AI 语音工具</title>
     <meta
       name="description"
-      content="说吧!（SayIt）— 开源免费的全能 AI 语音工具，支持本地与在线模型听写润色、悬浮球、选区改写、随行智能助手与字幕生成校对"
+      content="说吧!（SayIt）— 开源免费的全能 AI 语音工具，支持本地离线与主流在线模型听写润色、晃鼠悬浮球、选区改写、看屏智能助手与音视频字幕生成校对，提供 Windows 与 Apple 芯片 macOS 客户端。"
     />
     <link rel="canonical" href="https://sayit.henjihenji.com/" />
+    <link rel="alternate" type="text/plain" href="/llms.txt" title="LLMs.txt" />
     <meta property="og:type" content="website" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:locale:alternate" content="en_US" />
     <meta property="og:site_name" content="说吧!" />
     <meta property="og:title" content="说吧! — 开源免费的全能 AI 语音工具" />
     <meta
       property="og:description"
-      content="说吧!（SayIt）— 开源免费的全能 AI 语音工具，支持本地与在线模型听写润色、悬浮球、选区改写、随行智能助手与字幕生成校对"
+      content="说吧!（SayIt）— 开源免费的全能 AI 语音工具，支持本地离线与主流在线模型听写润色、晃鼠悬浮球、选区改写、看屏智能助手与音视频字幕生成校对。"
     />
     <meta property="og:url" content="https://sayit.henjihenji.com/" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="说吧! — 开源免费的全能 AI 语音工具" />
+    <meta
+      name="twitter:description"
+      content="开源免费的全能 AI 语音工具，支持离线识别与独家微调 SayIt-Polish 润色、悬浮球、选区改写、智能助手与字幕校对。"
+    />
     <link
       rel="icon"
       type="image/svg+xml"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3Crect width='1024' height='1024' rx='220' fill='%232563EB'/%3E%3Cpath fill='%23FFF' opacity='0.55' d='M189.8 416C209.7 416 224.5 434.3 220.4 453.8L192.9 583.2C189.8 597.7 177 608 162.2 608C142.3 608 127.5 589.7 131.6 570.2L159.1 440.8C162.2 426.3 175 416 189.8 416Z'/%3E%3Cpath fill='%23FFF' opacity='0.8' d='M337.2 384C367.1 384 389.4 411.5 383.2 440.7L348.7 602.8C344.1 624.5 324.9 640 302.8 640C272.9 640 250.6 612.5 256.8 583.3L291.3 421.2C295.9 399.5 315.1 384 337.2 384Z'/%3E%3Cpath fill='%23FFF' d='M597.2 320L667.1 320C732.1 320 764.5 320 787.1 333.4C807.1 345.1 821.9 363.6 829.2 385.4C837.6 410.3 830.9 442 817.4 505.5L801 582.3C791.8 625.7 787.2 647.4 775.7 663.6C765.5 677.9 751.7 689.1 735.6 696.1C717.3 704 695.2 704 650.8 704L580.9 704C515.9 704 483.5 704 460.9 690.6C441 678.9 426.1 660.4 418.8 638.6C410.4 613.7 417.1 582 430.6 518.5L447 441.7C456.2 398.3 460.8 376.6 472.3 360.4C482.5 346.1 496.3 334.9 512.4 327.9C530.7 320 552.8 320 597.2 320Z'/%3E%3C/svg%3E"
     />
+    <script>
+      try {
+        var t = window.localStorage.getItem("sayitSiteTone");
+        if (t === "dark" || t === "light") document.documentElement.dataset.tone = t;
+      } catch (e) {}
+    </script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://sayit.henjihenji.com/#website",
+            "name": "说吧! (SayIt) 官网",
+            "url": "https://sayit.henjihenji.com/",
+            "inLanguage": ["zh-CN", "en"]
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://sayit.henjihenji.com/#software",
+            "name": "说吧! (SayIt)",
+            "alternateName": ["说吧!", "说吧", "SayIt"],
+            "description": "开源免费的全能桌面端 AI 语音工具，集本地与在线语音听写润色、晃鼠悬浮球、选区语音改写、看屏智能助手、音视频字幕生成校对与实时双语字幕于一体。",
+            "applicationCategory": "UtilitiesApplication",
+            "operatingSystem": "Windows 10, Windows 11 (x64), macOS 15.5+ (Apple Silicon)",
+            "softwareVersion": "%SAYIT_VERSION%",
+            "url": "https://sayit.henjihenji.com/",
+            "downloadUrl": "https://sayit.henjihenji.com/",
+            "codeRepository": "https://github.com/henjicc/say-it",
+            "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+            "isAccessibleForFree": true,
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "CNY"
+            },
+            "author": {
+              "@type": "Person",
+              "name": "痕继痕迹",
+              "url": "https://www.henjihenji.com/"
+            },
+            "featureList": [
+              "离线本地语音识别（Cohere Transcribe 2、Qwen3-ASR、Fun-ASR、SenseVoice）",
+              "基于通义千问 Qwen 微调的本地 SayIt-Polish 1.7B / 4B / 9B 听写润色模型",
+              "边说边整理，本地短句松手即出字",
+              "支持阿里云百炼、火山引擎、OpenAI、Anthropic、Gemini、DeepSeek、Kimi、智谱 GLM、Groq、MiniMax 与 .sayit 插件扩展",
+              "晃动鼠标呼出悬浮球语音听写",
+              "框选任意软件文字开口原地改写与翻译",
+              "看屏随行智能助手，原生浮窗即时回答",
+              "音视频字幕生成、波形校对与 SRT / VTT 导出，支持实时双语字幕"
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://sayit.henjihenji.com/#faq",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "「说吧!」(SayIt) 是否免费开源？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "是的。「说吧!」采用 GPL-3.0 协议完全免费开源，客户端本身无订阅收费，所有核心功能均可直接使用，源码托管在 GitHub（henjicc/say-it）。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "「说吧!」支持哪些操作系统？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "支持 Windows 10 / 11（64 位 x64）与 Apple 芯片 Mac（macOS 15.5 及以上 Apple Silicon），内置软件与本地模型自动检查更新，国内镜像优先下载。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "完全断网也能使用语音听写和润色吗？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "可以。内置 Cohere Transcribe 2、Qwen3-ASR、Fun-ASR、SenseVoice 等离线语音识别模型，并配套基于 Qwen 微调的 SayIt-Polish 1.7B / 4B / 9B 本地润色模型，断网即可实现边说边整理、松手出字。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "可以接入自己的在线大模型或自定义接口吗？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "支持。内置阿里云百炼、火山引擎、OpenAI、Anthropic、Gemini、DeepSeek、Kimi、智谱 GLM、Groq、MiniMax 等云端服务，兼容 OpenAI 接口，并可通过 .sayit 插件与官网提供的插件开发 Skill 自由扩展。"
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "除了语音输入，「说吧!」还能做什么？",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "除了快捷键与晃鼠悬浮球听写外，还内置选区语音改写/翻译、读懂当前屏幕内容的随行智能助手、桌面/OBS 实时双语字幕，以及导入音视频生成时间轴字幕、波形逐句校对与导出 SRT/VTT 功能。"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

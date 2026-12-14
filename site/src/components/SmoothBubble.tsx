@@ -1,4 +1,6 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /**
  * 复刻原生听写气泡（overlay-core/src/indicator.rs）的丝滑宽度跟随动效：
@@ -17,7 +19,7 @@ export function SmoothBubble({
   const innerRef = useRef<HTMLSpanElement>(null);
   const [boxWidth, setBoxWidth] = useState<number | null>(null);
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const el = innerRef.current;
     if (!el) return;
 

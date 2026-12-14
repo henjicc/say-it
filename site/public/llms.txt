@@ -1,0 +1,33 @@
+# 说吧! (SayIt)
+
+> 开源免费的全能桌面端 AI 语音工具——集本地离线与在线语音听写润色、晃鼠悬浮球、选区改写、看屏智能助手、实时双语字幕与音视频字幕校对于一体。
+
+- 官网与国内加速下载：https://sayit.henjihenji.com/
+- 开源仓库（GPL-3.0）：https://github.com/henjicc/say-it
+- 最新版本发布页：https://github.com/henjicc/say-it/releases/latest
+- 作者主页与工具箱：https://www.henjihenji.com/
+
+## 支持平台
+
+- **Windows**：Windows 10 / 11（64 位 x64 安装包 `SayIt-x64-setup.exe`）
+- **macOS**：Apple 芯片 Mac（macOS 15.5+，Apple Silicon `arm64` 安装包 `SayIt-arm64.dmg`）
+- 支持国内镜像（CNB）高速下载及 GitHub Releases 备用下载，客户端与本地模型均支持内置自动更新。
+
+## 核心能力
+
+1. **开口即成文（听写 + 智能润色）**：按下快捷键（如 CapsLock）开口说话，自动去除口头语、补全标点并结合当前屏幕上下文纠错后直接上屏。
+2. **完全离线本地识别 + 独家微调润色**：
+   - 本地语音识别（ASR）：内置 `Cohere Transcribe 2`（词级时间轴）、`Qwen3-ASR`（中英高精度）、`Fun-ASR`（轻量极速）、`SenseVoice`（低配流畅）等多款离线模型。
+   - 独家微调本地润色：基于通义千问（Qwen）微调的 `SayIt-Polish` 听写润色模型，提供 `1.7B`（4 GB+ 显存轻量）、`4B`（6 GB+ 显存推荐）、`9B`（8 GB+ 显存旗舰）三档；本地模式下识别与润色同步推进，日常短句松手瞬间出字。
+3. **主流在线模型与插件扩展**：支持阿里云百炼、火山引擎、OpenAI、Anthropic、Google Gemini、DeepSeek、Kimi、智谱 GLM、Groq、MiniMax 及 OpenAI 兼容自定义接口；支持 `.sayit` 插件与官网提供的插件开发 Skill（`/skills/adapt-sayit-provider-skill.zip`）自由扩展。
+4. **晃动鼠标呼出悬浮球**：不碰键盘也能随时开口听写，晃动鼠标即在指针旁唤出原生悬浮球。
+5. **选区语音改写**：框选任意软件中的文字，直接说出「改得正式一点」「翻译成英文」「精简为要点」等要求，处理后原地替换。
+6. **看屏随行智能助手**：自动理解当前活跃窗口与屏幕上下文，语音提问后以原生轻量浮窗就近给出回答。
+7. **字幕生成、波形校对与实时双语字幕**：导入本地音视频生成时间轴字幕、逐句波形校对并导出 `SRT` / `VTT`；支持桌面与 OBS 实时双语字幕及会议录音纪要。
+
+## 关键链接
+
+- [插件 API v5 开发规范](https://github.com/henjicc/say-it/blob/main/.codex/skills/adapt-sayit-provider/references/plugin-api.md)
+- [插件开发 Skill 打包下载](https://sayit.henjihenji.com/skills/adapt-sayit-provider-skill.zip)
+- [更新日志 (CHANGELOG)](https://github.com/henjicc/say-it/blob/main/CHANGELOG.md)
+- [问题反馈 (GitHub Issues)](https://github.com/henjicc/say-it/issues)
