@@ -182,7 +182,7 @@ export function buildSiteLatestScript(
     const primaryUrl = urls.find((url) => typeof url === "string" && url.startsWith(`https://cnb.cool/${cnbRepo}/-/releases/download/`))
       || `https://cnb.cool/${cnbRepo}/-/releases/download/${LATEST_TAG}/${STABLE_ALIAS_FILENAMES[platform]}`;
     const githubUrl = urls.find((url) => typeof url === "string" && url.startsWith(`https://github.com/${githubRepo}/releases/download/`))
-      || `https://github.com/${githubRepo}/releases/latest`;
+      || `https://github.com/${githubRepo}/releases/latest/download/${STABLE_ALIAS_FILENAMES[platform]}`;
     return { primaryUrl, githubUrl };
   };
   const payload = {

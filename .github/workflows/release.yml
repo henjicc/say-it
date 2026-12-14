@@ -248,15 +248,29 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           current_latest_tag="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
           eval "$(VERSION="$version" CURRENT_LATEST_TAG="$current_latest_tag" node --input-type=module -e '
-            import { isPrerelease, shouldAdvanceStableLatest } from "./scripts/updater-manifest.mjs";
+            import { STABLE_ALIAS_FILENAMES, isPrerelease, shouldAdvanceStableLatest } from "./scripts/updater-manifest.mjs";
             const version = process.env.VERSION;
             const currentStable = (process.env.CURRENT_LATEST_TAG || "").replace(/^v/i, "") || null;
             console.log(`is_prerelease=${isPrerelease(version) ? "true" : "false"}`);
             console.log(`should_mark_latest=${shouldAdvanceStableLatest(version, currentStable) ? "true" : "false"}`);
+            console.log(`win_alias=${JSON.stringify(STABLE_ALIAS_FILENAMES["windows-x86_64"])}`);
+            console.log(`mac_alias=${JSON.stringify(STABLE_ALIAS_FILENAMES["macos-aarch64"])}`);
           ')"
           if [[ "$is_prerelease" == "true" ]]; then
             release_flags=(--prerelease --latest=false)
           else
+            # 正式版附带无版本号固定别名，使 GitHub /releases/latest/download/<alias> 永久免跳页直达最新版
+            alias_dir="$RUNNER_TEMP/alias-assets"
+            rm -rf "$alias_dir"
+            mkdir -p "$alias_dir"
+            win_src="release-assets/SayIt_${version}_x64-setup.exe"
+            mac_src="release-assets/SayIt_${version}_arm64.dmg"
+            test -f "$win_src"
+            test -f "$mac_src"
+            cp "$win_src" "$alias_dir/$win_alias"
+            cp "$mac_src" "$alias_dir/$mac_alias"
+            (cd "$alias_dir" && sha256sum "$win_alias" "$mac_alias") >> release-assets/SHA256SUMS.txt
+            upload_assets+=("$alias_dir/$win_alias" "$alias_dir/$mac_alias")
             if [[ "$should_mark_latest" == "true" ]]; then
               release_flags=(--latest)
             else

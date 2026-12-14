@@ -147,5 +147,22 @@ test("官网 latest.js 仅取 stable 通道并优先带版本号的 CNB 与 GitH
     parsed.links.macArm.githubUrl,
     "https://github.com/henjicc/say-it/releases/download/v2.0.1/SayIt_2.0.1_arm64.dmg",
   );
+  const fallbackScript = buildSiteLatestScript({
+    channels: {
+      stable: { version: "2.0.1", tag: "v2.0.1", assets: {} },
+      beta: null,
+    },
+  });
+  const fallbackParsed = JSON.parse(
+    fallbackScript.trim().slice("window.__sayitLatestRelease&&window.__sayitLatestRelease(".length, -2),
+  );
+  assert.equal(
+    fallbackParsed.links.windows.githubUrl,
+    "https://github.com/henjicc/say-it/releases/latest/download/SayIt-x64-setup.exe",
+  );
+  assert.equal(
+    fallbackParsed.links.macArm.githubUrl,
+    "https://github.com/henjicc/say-it/releases/latest/download/SayIt-arm64.dmg",
+  );
   assert.equal(buildSiteLatestScript({ channels: { stable: null, beta: payload.channels.beta } }), null);
 });

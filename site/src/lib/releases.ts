@@ -17,9 +17,9 @@ const REPO = "henjicc/say-it";
 const CNB_LATEST_SCRIPT_URL = `https://cnb.cool/${REPO}/-/releases/download/update-manifest/latest.js`;
 const CNB_DOWNLOAD_PREFIX = `https://cnb.cool/${REPO}/-/releases/download/`;
 const GITHUB_DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
-const GITHUB_LATEST_PAGE = `https://github.com/${REPO}/releases/latest`;
-const CNB_WINDOWS_ASSET = "SayIt-x64-setup.exe";
-const CNB_MAC_ARM_ASSET = "SayIt-arm64.dmg";
+const GITHUB_LATEST_DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/latest/download/`;
+const WINDOWS_ALIAS_ASSET = "SayIt-x64-setup.exe";
+const MAC_ARM_ALIAS_ASSET = "SayIt-arm64.dmg";
 const LATEST_SCRIPT_TIMEOUT_MS = 6_000;
 
 export const REPO_LINKS = {
@@ -32,12 +32,12 @@ export const REPO_LINKS = {
 
 export const DOWNLOAD_LINKS: DownloadLinks = {
   windows: {
-    primaryUrl: `${CNB_DOWNLOAD_PREFIX}latest/${CNB_WINDOWS_ASSET}`,
-    githubUrl: GITHUB_LATEST_PAGE,
+    primaryUrl: `${CNB_DOWNLOAD_PREFIX}latest/${WINDOWS_ALIAS_ASSET}`,
+    githubUrl: `${GITHUB_LATEST_DOWNLOAD_PREFIX}${WINDOWS_ALIAS_ASSET}`,
   },
   macArm: {
-    primaryUrl: `${CNB_DOWNLOAD_PREFIX}latest/${CNB_MAC_ARM_ASSET}`,
-    githubUrl: GITHUB_LATEST_PAGE,
+    primaryUrl: `${CNB_DOWNLOAD_PREFIX}latest/${MAC_ARM_ALIAS_ASSET}`,
+    githubUrl: `${GITHUB_LATEST_DOWNLOAD_PREFIX}${MAC_ARM_ALIAS_ASSET}`,
   },
 };
 
@@ -47,10 +47,11 @@ function normalizeVersion(value: unknown): string | null {
   return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(trimmed) ? trimmed : null;
 }
 
-function safeUrlWithPrefix(url: unknown, prefix: string): string | null {
+function safeUrlWithPrefix(url: unknown, prefixes: string | readonly string[]): string | null {
   if (typeof url !== "string") return null;
   const trimmed = url.trim();
-  return trimmed.startsWith(prefix) ? trimmed : null;
+  const list = typeof prefixes === "string" ? [prefixes] : prefixes;
+  return list.some((prefix) => trimmed.startsWith(prefix)) ? trimmed : null;
 }
 
 function parseLatestReleasePayload(raw: unknown): LatestReleaseInfo | null {
@@ -64,10 +65,11 @@ function parseLatestReleasePayload(raw: unknown): LatestReleaseInfo | null {
   };
   const version = normalizeVersion(record.version);
   if (!version) return null;
+  const githubPrefixes = [GITHUB_DOWNLOAD_PREFIX, GITHUB_LATEST_DOWNLOAD_PREFIX];
   const winPrimary = safeUrlWithPrefix(record.links?.windows?.primaryUrl, CNB_DOWNLOAD_PREFIX);
   const macPrimary = safeUrlWithPrefix(record.links?.macArm?.primaryUrl, CNB_DOWNLOAD_PREFIX);
-  const winGithub = safeUrlWithPrefix(record.links?.windows?.githubUrl, GITHUB_DOWNLOAD_PREFIX);
-  const macGithub = safeUrlWithPrefix(record.links?.macArm?.githubUrl, GITHUB_DOWNLOAD_PREFIX);
+  const winGithub = safeUrlWithPrefix(record.links?.windows?.githubUrl, githubPrefixes);
+  const macGithub = safeUrlWithPrefix(record.links?.macArm?.githubUrl, githubPrefixes);
   if (!winPrimary && !macPrimary && !winGithub && !macGithub) {
     return null;
   }

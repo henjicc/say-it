@@ -72,12 +72,12 @@ It brings together **voice dictation with smart polishing, a shake-to-summon flo
 
 ## 📥 Download and Installation
 
-Use the **Direct Download (China Mirror)** links below to download the latest stable installer directly without opening the Releases page, or visit the [official website](https://sayit.henjihenji.com/?lang=en) / [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) for checksums and earlier versions:
+Click a direct link below to download the latest stable installer without opening the Releases page, or visit the [official website](https://sayit.henjihenji.com/?lang=en) / [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) for checksums and earlier versions:
 
 | Platform | Requirements | Installer | Download |
 | --- | --- | --- | --- |
-| **Windows** | Windows 10 / 11 (64-bit) | `SayIt-x64-setup.exe` | [**Direct Download (China Mirror)**](https://cnb.cool/henjicc/say-it/-/releases/download/latest/SayIt-x64-setup.exe) · [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) |
-| **macOS** | Apple Silicon Mac (macOS 15.5+) | `SayIt-arm64.dmg` | [**Direct Download (China Mirror)**](https://cnb.cool/henjicc/say-it/-/releases/download/latest/SayIt-arm64.dmg) · [GitHub Releases](https://github.com/henjicc/say-it/releases/latest) |
+| **Windows** | Windows 10 / 11 (64-bit) | `SayIt-x64-setup.exe` | [**GitHub Direct**](https://github.com/henjicc/say-it/releases/latest/download/SayIt-x64-setup.exe) · [China Mirror Direct](https://cnb.cool/henjicc/say-it/-/releases/download/latest/SayIt-x64-setup.exe) |
+| **macOS** | Apple Silicon Mac (macOS 15.5+) | `SayIt-arm64.dmg` | [**GitHub Direct**](https://github.com/henjicc/say-it/releases/latest/download/SayIt-arm64.dmg) · [China Mirror Direct](https://cnb.cool/henjicc/say-it/-/releases/download/latest/SayIt-arm64.dmg) |
 
 ### Installation Notes
 
