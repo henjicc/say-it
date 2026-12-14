@@ -143,12 +143,40 @@ fn capabilities_of(state: &RuntimeState, model: &str) -> (bool, bool) {
 
 /// 按模型声明裁剪全局配置：支持热词的模型才拿到 `hotwords`，
 /// 支持上下文的模型才拿到渲染后的 `context`。两者互不影响，可同时下发。
+/// 已启用的快捷短语触发词会自动以中等权重并入本次下发的热词（不改写用户保存的热词表），
+/// 以提升语音短语触发词的识别命中率。
 pub(crate) fn resolve_for_model(state: &RuntimeState, model: &str) -> RequestCustomization {
     let (supports_vocabulary, supports_context) = capabilities_of(state, model);
     if !supports_vocabulary && !supports_context {
         return RequestCustomization::default();
     }
-    let prefs = prefs(state);
+    let mut prefs = prefs(state);
+    let snippet_terms = state
+        .app_settings
+        .lock()
+        .ok()
+        .map(|settings| {
+            crate::application::snippets::collect_snippet_hotwords(&settings.dictation_prefs)
+        })
+        .unwrap_or_default();
+    if !snippet_terms.is_empty() {
+        let mut seen: std::collections::HashSet<String> = prefs
+            .hotwords
+            .iter()
+            .map(|item| item.text.clone())
+            .collect();
+        for term in snippet_terms {
+            if prefs.hotwords.len() >= MAX_HOTWORDS {
+                break;
+            }
+            if seen.insert(term.clone()) {
+                prefs.hotwords.push(HotwordEntry {
+                    text: term,
+                    weight: 4,
+                });
+            }
+        }
+    }
     RequestCustomization {
         context: if supports_context {
             render_context(&prefs)

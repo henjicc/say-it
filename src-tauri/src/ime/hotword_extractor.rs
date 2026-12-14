@@ -519,6 +519,44 @@ impl PinyinTable {
         }
         (!out.is_empty()).then_some(out)
     }
+
+    /// 提取中文词条的拼音首字母简拼（如「我的邮箱」→ `wdyx`）；含生僻字时返回 `None`。
+    pub(crate) fn encode_initials(&self, term: &str) -> Option<String> {
+        let mut out = String::new();
+        for ch in term.chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch.to_ascii_lowercase());
+            } else if is_cjk(ch) {
+                let py = self.map.get(&ch)?;
+                if let Some(first) = py.chars().next() {
+                    out.push(first);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// 按逐字音节序列编码（如「方案」→ `["fang", "an"]`，「反感」→ `["fan", "gan"]`），
+    /// 避免无分隔拼接带来的跨音节碰撞；存在无法映射的生僻汉字时返回 `None`。
+    pub(crate) fn encode_syllables(&self, term: &str) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        let mut ascii_buf = String::new();
+        for ch in term.chars() {
+            if ch.is_ascii_alphanumeric() {
+                ascii_buf.push(ch.to_ascii_lowercase());
+            } else if is_cjk(ch) {
+                if !ascii_buf.is_empty() {
+                    out.push(std::mem::take(&mut ascii_buf));
+                }
+                let py = self.map.get(&ch)?;
+                out.push(py.clone());
+            }
+        }
+        if !ascii_buf.is_empty() {
+            out.push(ascii_buf);
+        }
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 fn is_cjk(ch: char) -> bool {

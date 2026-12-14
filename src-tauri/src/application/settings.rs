@@ -574,6 +574,7 @@ pub(crate) fn update_app_settings(
     if domain == "dictation" {
         crate::application::dictation::apply_cue_output(&app);
         crate::application::dictation::apply_mic_keep_alive(&app);
+        crate::ime::sync_snippets(&state);
     }
     if domain == "dictation" || domain == "subtitles" {
         crate::application::plugin_management::sync_resident_models(&app, &state)?;

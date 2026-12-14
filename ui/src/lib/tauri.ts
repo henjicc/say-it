@@ -26,6 +26,7 @@ export const CMD = {
   runProviderPluginAction: "run_provider_plugin_action",
   importLegacySettings: "import_legacy_settings",
   updateAppSettings: "update_app_settings",
+  testQuickSnippetMatch: "test_quick_snippet_match",
   setExecutionMode: "set_execution_mode",
   updateCustomCue: "update_custom_cue",
   getSessionStatus: "get_session_status",

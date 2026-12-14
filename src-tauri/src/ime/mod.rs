@@ -142,6 +142,62 @@ impl ImeRuntime {
     }
 }
 
+/// 将 `AppSettings.dictation_prefs` 中的快捷短语同步到内置输入法会话管理器，
+/// 保存设置后立即生效无需重启。
+pub(crate) fn sync_snippets(state: &RuntimeState) {
+    let settings = state
+        .app_settings
+        .lock()
+        .ok()
+        .map(|s| crate::application::snippets::parse_snippets_from_dictation_prefs(&s.dictation_prefs))
+        .unwrap_or_default();
+    if !settings.snippets_enabled || settings.snippets.is_empty() {
+        state.ime_runtime.sessions.set_snippets(Vec::new());
+        return;
+    }
+    let pinyin = crate::application::snippets::shared_pinyin_table();
+    let guard = pinyin.read().ok();
+    let entries = settings
+        .snippets
+        .into_iter()
+        .filter(|s| s.enabled && !s.content.is_empty())
+        .map(|s| {
+            let shortcut_code =
+                crate::application::snippets::normalize_shortcut_code(&s.shortcut_code);
+            let mut trigger_pinyins = Vec::new();
+            let mut trigger_initials = Vec::new();
+            if let Some(table) = guard.as_deref() {
+                for raw in std::iter::once(s.trigger.as_str())
+                    .chain(s.aliases.iter().map(String::as_str))
+                {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(py) = table.encode_term(trimmed) {
+                        if !trigger_pinyins.contains(&py) {
+                            trigger_pinyins.push(py);
+                        }
+                    }
+                    if let Some(init) = table.encode_initials(trimmed) {
+                        if init.len() >= 2 && !trigger_initials.contains(&init) {
+                            trigger_initials.push(init);
+                        }
+                    }
+                }
+            }
+            crate::ime::session::ImeSnippetEntry {
+                trigger: s.trigger.trim().to_string(),
+                shortcut_code,
+                trigger_pinyins,
+                trigger_initials,
+                content: s.content,
+            }
+        })
+        .collect();
+    state.ime_runtime.sessions.set_snippets(entries);
+}
+
 /// 进程内 `librime` 单例安全替换：严格保证先彻底释放旧实例，再打开新实例，
 /// 避免同进程共享的 `rime.dll` 全局态被延迟释放的旧实例 `finalize()` 销毁。
 fn replace_engine_slot<E, R, O>(
@@ -339,6 +395,7 @@ pub(crate) fn restore_after_failed_migration(app: &tauri::AppHandle, was_active:
         }
         match try_load_cached_rime_engine(app, &state.ime_runtime, &settings) {
             Ok(true) => {
+                sync_snippets(&state);
                 state.ime_runtime.sessions.set_settings(settings.clone());
                 attach_candidate_bar(app, &state.ime_runtime);
                 state.ime_runtime.sessions.set_enabled(true);
@@ -598,7 +655,9 @@ pub(crate) fn initialize_if_enabled(app: &tauri::AppHandle) {
         state.ime_runtime.sessions.set_enabled(true);
         attach_candidate_bar(app, &state.ime_runtime);
         match try_load_cached_rime_engine(app, &state.ime_runtime, &settings) {
-            Ok(true) => {}
+            Ok(true) => {
+                sync_snippets(&state);
+            }
             Ok(false) => {
                 state.ime_runtime.set_error(Some(
                     "输入法核心词库尚未就绪，请在设置中重新启用以补全词库".to_string(),
@@ -788,6 +847,7 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
                     .ime_runtime
                     .ai_reranker
                     .reload_lexicon(&shared_dir_for_pinyin);
+                sync_snippets(&state);
             }
             Err(err) => {
                 stop_ipc_async(&state.ime_runtime).await;

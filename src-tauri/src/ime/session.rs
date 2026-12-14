@@ -380,7 +380,7 @@ impl ImeEngine for LoopbackEngine {
     }
 }
 
-/// AI 重排/纠错覆盖层中每个展示位对应的真实选词动作。
+/// AI 重排/纠错/快捷短语覆盖层中每个展示位对应的真实选词动作。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CandidateOverrideTarget {
     /// 指向底层引擎当前页的原始候选索引：选中时委托 `engine.select_candidate(idx)`，
@@ -388,6 +388,154 @@ pub(crate) enum CandidateOverrideTarget {
     EngineIndex(usize),
     /// 仅用于 AI 纠错生成的整句替换结果：选中时清空组合串并提交合成文本。
     CommitSynthesized(String),
+    /// 快捷短语候选：选中时清空组合串并实时渲染动态变量后提交完整正文。
+    CommitSnippet(String),
+}
+
+/// 供输入法实时匹配的内存快捷短语索引条目（由应用设置同步写入，不落盘）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImeSnippetEntry {
+    pub(crate) trigger: String,
+    pub(crate) shortcut_code: String,
+    pub(crate) trigger_pinyins: Vec<String>,
+    pub(crate) trigger_initials: Vec<String>,
+    pub(crate) content: String,
+}
+
+const MAX_IME_SNIPPET_CANDIDATES: usize = 3;
+const MAX_IME_SNIPPET_PREVIEW_CHARS: usize = 22;
+
+fn snippet_preview_text(content: &str) -> String {
+    let single_line: String = content
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' || ch == '\t' { ' ' } else { ch })
+        .collect();
+    let compact = single_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = compact.chars().collect();
+    if chars.len() <= MAX_IME_SNIPPET_PREVIEW_CHARS {
+        compact
+    } else {
+        let mut out: String = chars[..MAX_IME_SNIPPET_PREVIEW_CHARS].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+fn normalize_ime_code(preedit: &str) -> String {
+    preedit
+        .chars()
+        .filter(|ch| ch.is_ascii_alphabetic())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+/// 按当前组合编码为首页候选注入匹配的快捷短语。
+/// - 若组合串中已包含非 ASCII 汉字（部分已选词的长句组合），跳过注入以免清空前段已选汉字；
+/// - 自定义打字短码完全相等：置顶第 1 位（可直接按空格秒出）；
+/// - 触发词全拼/简拼完全匹配或 ≥2 字符短码前缀匹配：插在第 2 位，不抢占常规打字首候选。
+fn apply_snippet_candidates_to_response(
+    response: &mut KeyResponseData,
+    snippets: &[ImeSnippetEntry],
+) -> Option<Vec<CandidateOverrideTarget>> {
+    if !response.composing || response.page != 0 || snippets.is_empty() {
+        return None;
+    }
+    if response.preedit.chars().any(|ch| !ch.is_ascii()) {
+        return None;
+    }
+    let code = normalize_ime_code(&response.preedit);
+    if code.is_empty() {
+        return None;
+    }
+
+    let mut exact_code_hits: Vec<&ImeSnippetEntry> = Vec::new();
+    let mut secondary_hits: Vec<&ImeSnippetEntry> = Vec::new();
+    for entry in snippets {
+        if entry.content.is_empty() {
+            continue;
+        }
+        if !entry.shortcut_code.is_empty() && entry.shortcut_code == code {
+            exact_code_hits.push(entry);
+            continue;
+        }
+        let code_prefix = code.len() >= 2
+            && !entry.shortcut_code.is_empty()
+            && entry.shortcut_code.starts_with(&code);
+        let pinyin_hit = code.len() >= 2
+            && (entry.trigger_pinyins.iter().any(|py| py == &code)
+                || entry.trigger_initials.iter().any(|init| init == &code));
+        if code_prefix || pinyin_hit {
+            secondary_hits.push(entry);
+        }
+    }
+
+    if exact_code_hits.is_empty() && secondary_hits.is_empty() {
+        return None;
+    }
+
+    let orig_candidates = std::mem::take(&mut response.candidates);
+    let snippet_slots = (exact_code_hits.len() + secondary_hits.len()).min(MAX_IME_SNIPPET_CANDIDATES);
+    let cap = (orig_candidates.len() + snippet_slots).max(5).min(9);
+    let mut merged: Vec<CandidatePayload> = Vec::with_capacity(cap);
+    let mut targets: Vec<CandidateOverrideTarget> = Vec::with_capacity(cap);
+    let mut inserted = 0usize;
+
+    let make_candidate = |entry: &ImeSnippetEntry| CandidatePayload {
+        text: snippet_preview_text(&entry.content),
+        comment: if entry.trigger.is_empty() {
+            "短语".to_string()
+        } else {
+            format!("短语·{}", entry.trigger)
+        },
+        label: String::new(),
+        source: CandidateSource::Normal,
+    };
+
+    // 1. 精确短码命中放首位（高亮第 1 项）
+    let has_exact_top = !exact_code_hits.is_empty();
+    for entry in exact_code_hits {
+        if merged.len() >= cap || inserted >= MAX_IME_SNIPPET_CANDIDATES {
+            break;
+        }
+        merged.push(make_candidate(entry));
+        targets.push(CandidateOverrideTarget::CommitSnippet(entry.content.clone()));
+        inserted += 1;
+    }
+
+    let mut orig_iter = orig_candidates.into_iter().enumerate();
+    // 2. 若无精确短码置顶，保留原第 1 位日常打字候选不被抢占
+    if !has_exact_top {
+        if let Some((orig_idx, first)) = orig_iter.next() {
+            merged.push(first);
+            targets.push(CandidateOverrideTarget::EngineIndex(orig_idx));
+        }
+    }
+
+    // 3. 次级命中（短码前缀 / 触发词全拼与简拼）紧随第 1 位之后
+    for entry in secondary_hits {
+        if merged.len() >= cap || inserted >= MAX_IME_SNIPPET_CANDIDATES {
+            break;
+        }
+        merged.push(make_candidate(entry));
+        targets.push(CandidateOverrideTarget::CommitSnippet(entry.content.clone()));
+        inserted += 1;
+    }
+
+    // 4. 补齐剩余原有候选
+    for (orig_idx, cand) in orig_iter {
+        if merged.len() >= cap {
+            break;
+        }
+        merged.push(cand);
+        targets.push(CandidateOverrideTarget::EngineIndex(orig_idx));
+    }
+
+    for (idx, cand) in merged.iter_mut().enumerate() {
+        cand.label = (idx + 1).to_string();
+    }
+    response.candidates = merged;
+    response.highlighted = 0;
+    Some(targets)
 }
 
 struct ActiveSession {
@@ -538,6 +686,7 @@ pub(crate) struct SessionManager {
     enabled: AtomicBool,
     shift_toggle_en: AtomicBool,
     settings: RwLock<ImeSettings>,
+    snippets: RwLock<Vec<ImeSnippetEntry>>,
     engine: Mutex<Arc<dyn ImeEngine>>,
     ui_observer: Mutex<Option<CandidateUiObserver>>,
     event_observer: Mutex<Option<SessionEventObserver>>,
@@ -551,6 +700,7 @@ impl Default for SessionManager {
             enabled: AtomicBool::new(false),
             shift_toggle_en: AtomicBool::new(true),
             settings: RwLock::new(ImeSettings::default()),
+            snippets: RwLock::new(Vec::new()),
             engine: Mutex::new(Arc::new(LoopbackEngine::default())),
             ui_observer: Mutex::new(None),
             event_observer: Mutex::new(None),
@@ -574,6 +724,32 @@ impl SessionManager {
         if !enabled {
             self.notify_ui(CandidateUiUpdate::Hide);
         }
+    }
+
+    pub(crate) fn set_snippets(&self, entries: Vec<ImeSnippetEntry>) {
+        if let Ok(mut guard) = self.snippets.write() {
+            *guard = entries;
+        }
+    }
+
+    fn maybe_inject_snippet_candidates(
+        &self,
+        active: &mut ActiveSession,
+        data: &mut KeyResponseData,
+    ) -> bool {
+        if active.state.is_protected() || active.state.ascii_mode || !data.composing {
+            return false;
+        }
+        let Ok(snippets) = self.snippets.read() else {
+            return false;
+        };
+        if let Some(targets) = apply_snippet_candidates_to_response(data, &snippets) {
+            active.ai_candidates_override = Some(targets);
+            active.ai_highlighted = 0;
+            // 任意短语命中（含首位与次级位）均抑制当帧异步 AI 重排，避免重排覆写短语索引映射。
+            return true;
+        }
+        false
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -746,7 +922,23 @@ impl SessionManager {
                             composing: true,
                             ..Default::default()
                         });
-                    let (updated, targets) = inject_correction_candidate(&base, &text);
+                    let prev_targets = active.ai_candidates_override.clone();
+                    let (updated, raw_targets) = inject_correction_candidate(&base, &text);
+                    // 保留既有覆盖层（如快捷短语）的真实选词目标，防止后续候选索引错位。
+                    let targets = if let Some(existing) = prev_targets {
+                        raw_targets
+                            .into_iter()
+                            .map(|item| match item {
+                                CandidateOverrideTarget::EngineIndex(idx) => existing
+                                    .get(idx)
+                                    .cloned()
+                                    .unwrap_or(CandidateOverrideTarget::EngineIndex(idx)),
+                                other => other,
+                            })
+                            .collect()
+                    } else {
+                        raw_targets
+                    };
                     active.ai_candidates_override = Some(targets);
                     active.ai_highlighted = 0;
                     active.last_response = Some(updated.clone());
@@ -798,6 +990,8 @@ impl SessionManager {
             }
             let now = now_ms();
             active.state.last_active_ms = now;
+            let mut pending_snippet_template: Option<String> = None;
+            let mut snippet_injected = false;
             let resp = match action {
                 CandidateAction::SelectCandidate(idx) => {
                     let target = active
@@ -815,6 +1009,14 @@ impl SessionManager {
                             let mut cleared = engine.clear_composition(&mut active.state);
                             cleared.eaten = true;
                             cleared.commit = chosen;
+                            cleared
+                        }
+                        Some(CandidateOverrideTarget::CommitSnippet(template)) => {
+                            // 仅在锁内清组合串，释放会话锁后再渲染动态变量（如剪贴板）以防阻塞。
+                            pending_snippet_template = Some(template);
+                            let mut cleared = engine.clear_composition(&mut active.state);
+                            cleared.eaten = true;
+                            cleared.commit.clear();
                             cleared
                         }
                         None => engine.select_candidate(&mut active.state, idx),
@@ -838,7 +1040,9 @@ impl SessionManager {
                 CandidateAction::PrevPage => {
                     active.clear_ai_transient();
                     active.bump_revision();
-                    engine.change_page(&mut active.state, true)
+                    let mut paged = engine.change_page(&mut active.state, true);
+                    snippet_injected = self.maybe_inject_snippet_candidates(active, &mut paged);
+                    paged
                 }
                 CandidateAction::NextPage => {
                     active.clear_ai_transient();
@@ -858,13 +1062,37 @@ impl SessionManager {
                 active.push_tx.clone(),
                 active.state.caret_rect,
                 resp,
+                pending_snippet_template,
+                snippet_injected,
                 key_rev,
                 recent,
                 sess_snap,
             ))
         };
 
-        if let Some((sid, push_tx, caret, resp, key_rev, recent, sess_snap)) = outcome {
+        if let Some((
+            sid,
+            push_tx,
+            caret,
+            mut resp,
+            pending_snippet_template,
+            snippet_injected,
+            key_rev,
+            recent,
+            sess_snap,
+        )) = outcome
+        {
+            if let Some(template) = pending_snippet_template {
+                let rendered = crate::application::snippets::render_snippet_content(&template);
+                if !rendered.is_empty() {
+                    if let Ok(mut table) = self.table.lock() {
+                        if let Some(active) = table.sessions.get_mut(&sid) {
+                            active.record_commit(&rendered, now_ms());
+                        }
+                    }
+                }
+                resp.commit = rendered;
+            }
             if !resp.commit.is_empty() {
                 let _ = push_tx.try_send(ServerPush::commit_text(sid, &resp.commit));
             }
@@ -898,10 +1126,8 @@ impl SessionManager {
                     key_revision: key_rev,
                     response: resp,
                     recent_committed: recent,
-                    suppress_rerank: matches!(
-                        action,
-                        CandidateAction::PrevPage | CandidateAction::NextPage
-                    ),
+                    suppress_rerank: snippet_injected
+                        || matches!(action, CandidateAction::PrevPage | CandidateAction::NextPage),
                 });
             }
         }
@@ -1307,6 +1533,15 @@ impl SessionManager {
                         ai_hint: AiHintState,
                         event: Option<SessionEvent>,
                     },
+                    SnippetCommit {
+                        session_id: u64,
+                        template: String,
+                        data: KeyResponseData,
+                        caret: Option<InputRect>,
+                        session: ImeSessionState,
+                        key_revision: u64,
+                        recent_committed: String,
+                    },
                     Protected,
                     NotFound,
                     LockErr,
@@ -1395,11 +1630,13 @@ impl SessionManager {
                                             // 任意其他键（含 Shift+Tab）静默取消续写并继续正常处理原键。
                                             active.active_completion = None;
                                             let key_rev = active.bump_revision();
-                                            let data = engine.process_key(
+                                            let mut data = engine.process_key(
                                                 &mut active.state,
                                                 payload,
                                                 shift_toggle,
                                             );
+                                            let snippet_top = self
+                                                .maybe_inject_snippet_candidates(active, &mut data);
                                             if !data.commit.is_empty() {
                                                 active.record_commit(&data.commit, now);
                                             }
@@ -1415,7 +1652,7 @@ impl SessionManager {
                                                     key_revision: key_rev,
                                                     response: data,
                                                     recent_committed: recent,
-                                                    suppress_rerank: false,
+                                                    suppress_rerank: snippet_top,
                                                 }),
                                             }
                                         }
@@ -1475,11 +1712,13 @@ impl SessionManager {
                                         } else {
                                             active.clear_ai_transient();
                                             let key_rev = active.bump_revision();
-                                            let data = engine.process_key(
+                                            let mut data = engine.process_key(
                                                 &mut active.state,
                                                 payload,
                                                 shift_toggle,
                                             );
+                                            let snippet_top = self
+                                                .maybe_inject_snippet_candidates(active, &mut data);
                                             if !data.commit.is_empty() {
                                                 active.record_commit(&data.commit, now);
                                             }
@@ -1495,7 +1734,7 @@ impl SessionManager {
                                                     key_revision: key_rev,
                                                     response: data,
                                                     recent_committed: recent,
-                                                    suppress_rerank: false,
+                                                    suppress_rerank: snippet_top,
                                                 }),
                                             }
                                         }
@@ -1575,6 +1814,7 @@ impl SessionManager {
                                             if let Some(target) = list.get(pick_idx).cloned() {
                                                 active.clear_ai_transient();
                                                 let key_rev = active.bump_revision();
+                                                let mut pending_snippet_template: Option<String> = None;
                                                 let data = match target {
                                                     CandidateOverrideTarget::EngineIndex(
                                                         orig_idx,
@@ -1591,6 +1831,16 @@ impl SessionManager {
                                                         cleared.commit = chosen;
                                                         cleared
                                                     }
+                                                    CandidateOverrideTarget::CommitSnippet(
+                                                        template,
+                                                    ) => {
+                                                        pending_snippet_template = Some(template);
+                                                        let mut cleared = engine
+                                                            .clear_composition(&mut active.state);
+                                                        cleared.eaten = true;
+                                                        cleared.commit.clear();
+                                                        cleared
+                                                    }
                                                 };
                                                 if !data.commit.is_empty() {
                                                     active.record_commit(&data.commit, now);
@@ -1598,17 +1848,29 @@ impl SessionManager {
                                                 active.last_response =
                                                     data.composing.then(|| data.clone());
                                                 let recent = active.fresh_recent_committed(now);
-                                                KeyOutcome::Normal {
-                                                    data: data.clone(),
-                                                    caret: active.state.caret_rect,
-                                                    ai_hint: AiHintState::None,
-                                                    event: Some(SessionEvent::KeyActivity {
+                                                if let Some(template) = pending_snippet_template {
+                                                    KeyOutcome::SnippetCommit {
+                                                        session_id: req.session_id,
+                                                        template,
+                                                        data,
+                                                        caret: active.state.caret_rect,
                                                         session: active.state.clone(),
                                                         key_revision: key_rev,
-                                                        response: data,
                                                         recent_committed: recent,
-                                                        suppress_rerank: false,
-                                                    }),
+                                                    }
+                                                } else {
+                                                    KeyOutcome::Normal {
+                                                        data: data.clone(),
+                                                        caret: active.state.caret_rect,
+                                                        ai_hint: AiHintState::None,
+                                                        event: Some(SessionEvent::KeyActivity {
+                                                            session: active.state.clone(),
+                                                            key_revision: key_rev,
+                                                            response: data,
+                                                            recent_committed: recent,
+                                                            suppress_rerank: false,
+                                                        }),
+                                                    }
                                                 }
                                             } else {
                                                 active.clear_ai_transient();
@@ -1662,11 +1924,16 @@ impl SessionManager {
                                         } else {
                                             active.key_revision
                                         };
-                                        let data = engine.process_key(
+                                        let mut data = engine.process_key(
                                             &mut active.state,
                                             payload,
                                             shift_toggle,
                                         );
+                                        let snippet_top = if !is_release {
+                                            self.maybe_inject_snippet_candidates(active, &mut data)
+                                        } else {
+                                            false
+                                        };
                                         if !data.commit.is_empty() {
                                             active.record_commit(&data.commit, now);
                                         }
@@ -1682,7 +1949,7 @@ impl SessionManager {
                                                 key_revision: key_rev,
                                                 response: data.clone(),
                                                 recent_committed: recent,
-                                                suppress_rerank: is_candidate_nav,
+                                                suppress_rerank: is_candidate_nav || snippet_top,
                                             }
                                         });
                                         KeyOutcome::Normal {
@@ -1712,6 +1979,47 @@ impl SessionManager {
                             ERR_PROTECTED_FIELD,
                             "密码框或只读字段禁止处理按键",
                         );
+                    }
+                    KeyOutcome::SnippetCommit {
+                        session_id,
+                        template,
+                        mut data,
+                        caret,
+                        session,
+                        key_revision,
+                        recent_committed,
+                    } => {
+                        // 在释放会话锁后渲染动态变量（如剪贴板），避免阻塞输入法会话锁。
+                        let rendered =
+                            crate::application::snippets::render_snippet_content(&template);
+                        if !rendered.is_empty() {
+                            if let Ok(mut table) = self.table.lock() {
+                                if let Some(active) = table.sessions.get_mut(&session_id) {
+                                    active.record_commit(&rendered, now_ms());
+                                }
+                            }
+                        }
+                        data.commit = rendered;
+                        self.notify_ui(if data.composing {
+                            CandidateUiUpdate::Sync {
+                                response: data.clone(),
+                                caret,
+                                ai_hint: AiHintState::None,
+                            }
+                        } else {
+                            CandidateUiUpdate::Hide
+                        });
+                        self.notify_event(SessionEvent::KeyActivity {
+                            session,
+                            key_revision,
+                            response: data.clone(),
+                            recent_committed,
+                            suppress_rerank: true,
+                        });
+                        ServerResponse::ok(
+                            req.id,
+                            serde_json::to_value(data).unwrap_or(Value::Null),
+                        )
                     }
                     KeyOutcome::Normal {
                         data,
@@ -1837,6 +2145,14 @@ impl SessionManager {
                             let mut cleared = engine.clear_composition(&mut active.state);
                             cleared.eaten = true;
                             cleared.commit = chosen;
+                            cleared
+                        }
+                        Some(CandidateOverrideTarget::CommitSnippet(template)) => {
+                            let rendered =
+                                crate::application::snippets::render_snippet_content(&template);
+                            let mut cleared = engine.clear_composition(&mut active.state);
+                            cleared.eaten = true;
+                            cleared.commit = rendered;
                             cleared
                         }
                         None => engine.select_candidate(&mut active.state, idx),
@@ -2958,5 +3274,78 @@ mod tests {
         );
         assert_eq!(bs.data["eaten"], false);
         assert_eq!(bs.data["composing"], false);
+    }
+
+    #[test]
+    fn ime_snippet_exact_code_places_first_and_commits_full_content() {
+        let mgr = SessionManager::default();
+        mgr.set_enabled(true);
+        mgr.set_snippets(vec![
+            ImeSnippetEntry {
+                trigger: "我的邮箱".into(),
+                shortcut_code: "yx".into(),
+                trigger_pinyins: vec!["wodeyouxiang".into()],
+                trigger_initials: vec!["wdyx".into()],
+                content: "user@example.com\n第二行".into(),
+            },
+            ImeSnippetEntry {
+                trigger: "公司地址".into(),
+                shortcut_code: "gsdz".into(),
+                trigger_pinyins: vec!["gongsidizhi".into()],
+                trigger_initials: vec!["gsdz".into()],
+                content: "北京市海淀区中关村大街 1 号".into(),
+            },
+        ]);
+
+        let (tx, _rx) = mpsc::channel(8);
+        let mut conn_sid = None;
+        let start = mgr.handle_request(
+            req(1, 0, "start_session", serde_json::json!({ "app_name": "notepad.exe" })),
+            &tx,
+            &mut conn_sid,
+        );
+        let sid = start.data["session_id"].as_u64().unwrap();
+        let _ = mgr.handle_request(
+            req(2, sid, "focus_in", serde_json::json!({ "is_password": false })),
+            &tx,
+            &mut conn_sid,
+        );
+
+        // 1. 敲精确自定义短码 "yx"：第 1 位即短语预览，按空格提交完整多行正文
+        let _ = mgr.handle_request(
+            req(3, sid, "key_event", serde_json::json!({ "keycode": b'y' as u32, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        let r_yx = mgr.handle_request(
+            req(4, sid, "key_event", serde_json::json!({ "keycode": b'x' as u32, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(r_yx.data["candidates"][0]["comment"], "短语·我的邮箱");
+        let commit_yx = mgr.handle_request(
+            req(5, sid, "key_event", serde_json::json!({ "keycode": IBUS_SPACE, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(commit_yx.data["commit"], "user@example.com\n第二行");
+        assert_eq!(commit_yx.data["composing"], false);
+
+        // 2. 敲触发词简拼 "wdyx"：保留第 1 位原有候选，第 2 位出现短语，按 2 提交
+        let mut last = ServerResponse::ok(0, serde_json::json!({}));
+        for (i, ch) in "wdyx".bytes().enumerate() {
+            last = mgr.handle_request(
+                req(10 + i as u32, sid, "key_event", serde_json::json!({ "keycode": ch as u32, "mask": 0 })),
+                &tx,
+                &mut conn_sid,
+            );
+        }
+        assert_eq!(last.data["candidates"][1]["comment"], "短语·我的邮箱");
+        let pick2 = mgr.handle_request(
+            req(20, sid, "key_event", serde_json::json!({ "keycode": b'2' as u32, "mask": 0 })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(pick2.data["commit"], "user@example.com\n第二行");
     }
 }

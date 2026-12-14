@@ -26,6 +26,17 @@ export interface SmartTextTemplate {
   prompt: string;
 }
 
+export interface QuickSnippet {
+  id: string;
+  enabled: boolean;
+  trigger: string;
+  aliases: string[];
+  shortcutCode: string;
+  content: string;
+}
+
+export const MAX_QUICK_SNIPPETS = 500;
+
 export interface DeletedSmartTextTemplate {
   recoveryId: string;
   template: SmartTextTemplate;
@@ -552,6 +563,42 @@ function normalizeSmartTemplateTrash(stored: unknown): DeletedSmartTextTemplate[
     .map((entry) => ({ ...entry, template: { ...entry.template } }));
 }
 
+export function normalizeQuickSnippets(stored: unknown): QuickSnippet[] {
+  if (!Array.isArray(stored)) return [];
+  const seen = new Set<string>();
+  const out: QuickSnippet[] = [];
+  for (const item of stored) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Partial<QuickSnippet>;
+    const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : crypto.randomUUID();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const trigger = typeof raw.trigger === "string" ? raw.trigger.trim().slice(0, 64) : "";
+    const aliases = Array.isArray(raw.aliases)
+      ? Array.from(new Set(
+        raw.aliases
+          .filter((a): a is string => typeof a === "string")
+          .map((a) => a.trim().slice(0, 64))
+          .filter((a) => Boolean(a) && a !== trigger),
+      )).slice(0, 20)
+      : [];
+    const shortcutCode = typeof raw.shortcutCode === "string"
+      ? raw.shortcutCode.trim().replace(/[^a-zA-Z]/g, "").toLowerCase().slice(0, 24)
+      : "";
+    const content = typeof raw.content === "string" ? raw.content.slice(0, 20_000) : "";
+    out.push({
+      id,
+      enabled: raw.enabled !== false,
+      trigger,
+      aliases,
+      shortcutCode,
+      content,
+    });
+    if (out.length >= MAX_QUICK_SNIPPETS) break;
+  }
+  return out;
+}
+
 export interface DictPrefs extends DspParams {
   /** 语音输入使用的识别模型：实时模型边说边出字，非实时模型停止后再识别。 */
   asrModel: string;
@@ -568,6 +615,9 @@ export interface DictPrefs extends DspParams {
   debugLog: boolean;
   localRulesEnabled: boolean;
   localRules: LocalRule[];
+  snippetsEnabled: boolean;
+  snippetsHomophoneMatch: boolean;
+  snippets: QuickSnippet[];
   smartProcessingEnabled: boolean;
   smartLlmProviderId: string;
   smartLlmModel: string;
@@ -627,6 +677,9 @@ function defaults(): DictPrefs {
     debugLog: false,
     localRulesEnabled: false,
     localRules: defaultLocalRules(),
+    snippetsEnabled: true,
+    snippetsHomophoneMatch: true,
+    snippets: [],
     smartProcessingEnabled: false,
     smartLlmProviderId: "default",
     smartLlmModel: "",
@@ -708,6 +761,9 @@ function readStored(): DictPrefs {
     base.asrModel = DEFAULT_REALTIME_ASR_MODEL;
   }
   base.localRules = mergeLocalRules(base.localRules);
+  base.snippetsEnabled = base.snippetsEnabled !== false;
+  base.snippetsHomophoneMatch = base.snippetsHomophoneMatch !== false;
+  base.snippets = normalizeQuickSnippets(base.snippets);
   base.smartPolishLevels = normalizePolishLevels(base.smartPolishLevels);
   base.smartSceneAppOverrides = normalizeSceneAppOverrides(base.smartSceneAppOverrides);
   base.smartTemplates = mergeSmartTextTemplates(base.smartTemplates);
@@ -851,6 +907,9 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
   const storedOcrModel = value.activeAppContextOcrModel;
   const storedOcrApprovals = value.activeAppContextOcrApprovedProviders;
   const storedLocalRules = value.localRules;
+  const storedSnippetsEnabled = value.snippetsEnabled;
+  const storedSnippetsHomophoneMatch = value.snippetsHomophoneMatch;
+  const storedSnippets = value.snippets;
   const storedSmartProcessingMinChars = value.smartProcessingMinChars;
   const storedSmartProcessingMinCharsPresent = Object.prototype.hasOwnProperty.call(
     value,
@@ -870,6 +929,11 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     ? normalizeSmartProcessingMinChars(storedSmartProcessingMinChars, 0) ?? 0
     : 0;
   next.localRules = mergeLocalRules(next.localRules);
+  next.snippetsEnabled = typeof storedSnippetsEnabled === "boolean" ? storedSnippetsEnabled : true;
+  next.snippetsHomophoneMatch = typeof storedSnippetsHomophoneMatch === "boolean"
+    ? storedSnippetsHomophoneMatch
+    : true;
+  next.snippets = normalizeQuickSnippets(storedSnippets);
   next.smartPolishLevels = normalizePolishLevels(value.smartPolishLevels);
   next.smartSceneAppOverrides = normalizeSceneAppOverrides(value.smartSceneAppOverrides);
   next.smartTemplates = mergeSmartTextTemplates(next.smartTemplates);
@@ -923,6 +987,7 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     JSON.stringify(storedBlockedApps ?? []) !== JSON.stringify(next.activeAppContextBlockedApps) ||
     JSON.stringify(storedAutoIntentDisabled) !== JSON.stringify(next.smartAutoIntentDisabled) ||
     JSON.stringify(storedAutoIntentBlockedApps ?? []) !== JSON.stringify(next.smartAutoIntentBlockedApps) ||
-    JSON.stringify(storedLocalRules ?? []) !== JSON.stringify(next.localRules)
+    JSON.stringify(storedLocalRules ?? []) !== JSON.stringify(next.localRules) ||
+    (storedSnippets !== undefined && JSON.stringify(storedSnippets) !== JSON.stringify(next.snippets))
   );
 }

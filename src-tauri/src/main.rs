@@ -655,6 +655,7 @@ fn main() {
             }
             application::dictation::apply_cue_output(app.handle());
             application::dictation::apply_mic_keep_alive(app.handle());
+            ime::sync_snippets(&app.state::<RuntimeState>());
             application::updater::schedule_startup_check(app.handle().clone());
             #[cfg(feature = "performance-acceptance")]
             application::performance_acceptance::start(app.handle().clone());
@@ -726,6 +727,7 @@ fn main() {
             restart_app,
             request_data_reset,
             update_app_settings,
+            application::snippets::test_quick_snippet_match,
             set_execution_mode,
             update_custom_cue,
             get_session_status,

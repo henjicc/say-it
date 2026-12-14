@@ -334,6 +334,10 @@ pub(crate) fn auto_intent_allows(
     !intent_disabled_in_list(&disabled, key)
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct DictationPrefs {
@@ -349,6 +353,12 @@ struct DictationPrefs {
     cue_hold_minutes: u64,
     local_rules_enabled: bool,
     local_rules: Vec<LocalRule>,
+    #[serde(default = "default_true_bool")]
+    snippets_enabled: bool,
+    #[serde(default = "default_true_bool")]
+    snippets_homophone_match: bool,
+    #[serde(default)]
+    snippets: Vec<crate::application::snippets::QuickSnippet>,
     smart_processing_enabled: bool,
     smart_llm_provider_id: String,
     smart_llm_model: String,
@@ -395,6 +405,9 @@ impl Default for DictationPrefs {
             cue_hold_minutes: 10,
             local_rules_enabled: false,
             local_rules: vec![],
+            snippets_enabled: true,
+            snippets_homophone_match: true,
+            snippets: vec![],
             smart_processing_enabled: false,
             smart_llm_provider_id: "default".into(),
             smart_llm_model: String::new(),
@@ -1327,6 +1340,7 @@ async fn start_session(
         prefs.dictation_silence_disconnect_enabled = false;
     }
     validate_rules(&prefs)?;
+    crate::application::snippets::validate_snippets(&prefs.snippets)?;
     validate_smart_processing(&prefs)?;
     let inject_method = resolve_inject_method(
         &dictation_settings.inject_method,
@@ -3026,12 +3040,42 @@ async fn finalize(app: AppHandle, epoch: u64) {
     let ready_intent_context = intent_receiver
         .as_ref()
         .and_then(|receiver| receiver.borrow().clone());
-    let should_process_smart_text = should_run_smart_processing_with_intent(
-        &effective,
-        &text,
-        ready_intent_context.as_ref(),
-        auto_intent_allows(&state, crate::providers::local_llm::Intent::Ask),
-    );
+    // 快捷短语（定型文）纯内存整句预匹配（同时兼容 ITN 前原文与 ITN 后数字形式）：
+    // 提前到 smart_processing 判定、历史写入与胶囊切态之前，命中时避免误切 smartProcessing 态与残留 smart_skip。
+    let matched_snippet = if assistant_request.is_none() {
+        let direct = crate::application::snippets::match_voice_snippet_template(
+            &text,
+            &prefs.snippets,
+            prefs.snippets_enabled,
+            prefs.snippets_homophone_match,
+        );
+        direct.or_else(|| {
+            if prefs.local_itn_enabled
+                && crate::commands::asr::is_local_asr_model(&state, &prefs.asr_model)
+            {
+                let itn_text = crate::providers::local_asr::apply_chinese_itn(&text);
+                if itn_text != text {
+                    return crate::application::snippets::match_voice_snippet_template(
+                        &itn_text,
+                        &prefs.snippets,
+                        prefs.snippets_enabled,
+                        prefs.snippets_homophone_match,
+                    );
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+    let snippet_matched = matched_snippet.is_some();
+    let should_process_smart_text = !snippet_matched
+        && should_run_smart_processing_with_intent(
+            &effective,
+            &text,
+            ready_intent_context.as_ref(),
+            auto_intent_allows(&state, crate::providers::local_llm::Intent::Ask),
+        );
     if !history_allowed {
         crate::application::dev_trace::mark_sensitive();
     }
@@ -3199,394 +3243,234 @@ async fn finalize(app: AppHandle, epoch: u64) {
         text
     };
     let asr_text = text.clone();
-    let text = if assistant_request.is_none() && should_process_smart_text {
-        text
-    } else {
-        punctuate_local_asr_text(&state, &prefs, text).await
-    };
-    let asks_with_screen = assistant_request.as_ref().is_some_and(|request| {
-        request.action == crate::application::assistant::AssistantAction::Ask
-    });
-    // 留着这次的上下文记录（含动态上下文），整理之后给“这个”“这里”补注。
-    let mut referents: Option<crate::active_app_context::CapturedActiveAppContext> = None;
-    let mut active_app_context = if assistant_request.is_some() && !asks_with_screen {
-        drop(active_app_context);
-        String::new()
-    } else if assistant_request.is_none() && !should_process_smart_text {
-        // 延迟截图不会自行进入 OCR；尽早释放句柄与截图，短文本不占用后续资源。
-        drop(active_app_context);
-        if effective.smart_processing_enabled && !text.is_empty() {
-            crate::development_debug_log(
-                "dictation",
-                format_args!(
-                    "智能处理已跳过：识别文本字符数={}，最少字符数={}",
-                    smart_text_char_count(&text),
-                    effective.smart_processing_min_chars,
-                ),
-            );
-        }
-        String::new()
-    } else if let Some(handle) = active_app_context {
-        'capture: {
-            let Some(captured) = processing::until_cancelled(&processing_cancellation, async {
-                tokio::select! {
-                    biased;
-                    _ = smart_skip.cancelled() => None,
-                    captured = state.active_app_context.resolve_dictation_capture(handle) => {
-                        Some(captured)
-                    }
-                }
-            })
+    let mut smart_run = None;
+    let mut smart_skipped = false;
+    let mut intent_dispatched = false;
+    let mut assistant_processed = None;
+    let (processed, raw_text, active_app_context, smart_applied, learned_rule_ids) =
+        if let Some((template_content, _trigger, kind)) = matched_snippet {
+            drop(active_app_context);
+            let Some(expanded) = processing::until_cancelled(
+                &processing_cancellation,
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        crate::application::snippets::render_snippet_content(&template_content)
+                    })
+                    .await
+                    .unwrap_or_default()
+                },
+            )
             .await
             else {
                 cleanup_stale_finalize(&state, lease, temp_path);
                 return;
             };
-            // 用户已点跳过：不再等截图识别，智能处理也不会再用到上下文。
-            let Some(captured) = captured else {
-                break 'capture String::new();
-            };
-            let current_session = state.dictation_runtime.session.lock().ok();
-            if current_session.as_deref().is_some_and(|session| {
-                session.epoch == epoch
-                    && session.phase == DictationPhase::Injecting
-                    && !active_app_context_cancellation
-                        .as_ref()
-                        .is_some_and(|cancellation| cancellation.is_cancelled())
-            }) {
-                // 保持会话锁直到 summary 写入完成，避免取消或新会话插在
-                // current 检查与 remember 之间，让旧会话覆盖最近上下文。
-                state.active_app_context.remember(&captured);
-                let raw_prompt = captured.format_for_prompt();
-                let prompt = if effective.active_app_context_redaction_enabled {
-                    crate::active_app_context::redact_sensitive_text(&raw_prompt)
-                } else {
-                    raw_prompt
-                };
+            crate::application::dev_trace::mark(
+                "trace.snippetMatched",
+                serde_json::json!({
+                    "matchKind": kind.as_str(),
+                    "outputTextChars": expanded.chars().count(),
+                }),
+            );
+            crate::application::dev_trace::mark(
+                "trace.rulesDone",
+                serde_json::json!({
+                    "outputTextChars": expanded.chars().count(),
+                    "outputText": &expanded,
+                    "learnedRuleIds": [],
+                }),
+            );
+            (expanded, asr_text.clone(), String::new(), false, Vec::new())
+        } else {
+        let text = if assistant_request.is_none() && should_process_smart_text {
+            text
+        } else {
+            punctuate_local_asr_text(&state, &prefs, text).await
+        };
+        let asks_with_screen = assistant_request.as_ref().is_some_and(|request| {
+            request.action == crate::application::assistant::AssistantAction::Ask
+        });
+        // 留着这次的上下文记录（含动态上下文），整理之后给“这个”“这里”补注。
+        let mut referents: Option<crate::active_app_context::CapturedActiveAppContext> = None;
+        let mut active_app_context = if assistant_request.is_some() && !asks_with_screen {
+            drop(active_app_context);
+            String::new()
+        } else if assistant_request.is_none() && !should_process_smart_text {
+            // 延迟截图不会自行进入 OCR；尽早释放句柄与截图，短文本不占用后续资源。
+            drop(active_app_context);
+            if effective.smart_processing_enabled && !text.is_empty() {
                 crate::development_debug_log(
                     "dictation",
                     format_args!(
-                        "本次语音输入采用的软件上下文：状态={:?}，字符数={}，脱敏={}\n--- 上下文开始 ---\n{}\n--- 上下文结束 ---",
-                        captured.status,
-                        prompt.chars().count(),
-                        effective.active_app_context_redaction_enabled,
-                        prompt,
+                        "智能处理已跳过：识别文本字符数={}，最少字符数={}",
+                        smart_text_char_count(&text),
+                        effective.smart_processing_min_chars,
                     ),
                 );
-                referents = Some(captured);
-                prompt
-            } else {
-                String::new()
             }
-        }
-    } else {
-        String::new()
-    };
-    crate::application::dev_trace::mark(
-        "trace.contextReady",
-        serde_json::json!({"activeAppContextChars":active_app_context.chars().count()}),
-    );
-    if let Some(request) = assistant_request.as_mut() {
-        request.screen = std::mem::take(&mut active_app_context);
-    }
-    // 回答问题的大模型看不到用户的屏幕：问题里的“这个”“这里”补上说话时指着或选中的内容。
-    let text = match &referents {
-        Some(context) if asks_with_screen => context.annotate_references(&text, &text),
-        _ => text,
-    };
-    // 延迟 OCR 最长会等待新的 5 秒截止。等待期间若用户取消或开始了新会话，
-    // 旧会话不得继续调用智能处理，更不能注入文本。
-    if !finalize_session_is_current(&state, epoch, active_app_context_cancellation.as_ref()) {
-        cleanup_stale_finalize(&state, lease, temp_path);
-        return;
-    }
-    // 普通听写固定采用：ASR 原文 → 智能处理 → 本地规则 → 个性化精确纠错。
-    // 本地规则是用户对**最终文本**的确定性兜底修正，必须作用在大模型输出之上；
-    // 顺序反过来的话，用户为聊天框关掉的句末标点会被 LLM 重新补回、自定义查找替换
-    // 也会被改回去，现象是「规则开着但没生效」且没有任何提示。
-    // 智能助手有独立任务语义，不参与这条个性化纠错流水线。
-    let raw_text = text.clone();
-    let mut assistant_processed = if let Some(request) = assistant_request.as_mut() {
-        request.history_id = history_id.clone();
-        request.history_allowed = history_allowed;
-        let Some(result) = processing::until_cancelled(
-            &processing_cancellation,
-            crate::application::assistant::process(&app, &state, request, &text),
-        )
-        .await else {
-            cleanup_stale_finalize(&state, lease, temp_path);
-            return;
-        };
-        match result {
-            Ok(value) => Some(value),
-            Err(error) => {
-                if !finalize_session_is_current(
-                    &state,
-                    epoch,
-                    active_app_context_cancellation.as_ref(),
-                ) {
+            String::new()
+        } else if let Some(handle) = active_app_context {
+            'capture: {
+                let Some(captured) = processing::until_cancelled(&processing_cancellation, async {
+                    tokio::select! {
+                        biased;
+                        _ = smart_skip.cancelled() => None,
+                        captured = state.active_app_context.resolve_dictation_capture(handle) => {
+                            Some(captured)
+                        }
+                    }
+                })
+                .await
+                else {
                     cleanup_stale_finalize(&state, lease, temp_path);
                     return;
+                };
+                // 用户已点跳过：不再等截图识别，智能处理也不会再用到上下文。
+                let Some(captured) = captured else {
+                    break 'capture String::new();
+                };
+                let current_session = state.dictation_runtime.session.lock().ok();
+                if current_session.as_deref().is_some_and(|session| {
+                    session.epoch == epoch
+                        && session.phase == DictationPhase::Injecting
+                        && !active_app_context_cancellation
+                            .as_ref()
+                            .is_some_and(|cancellation| cancellation.is_cancelled())
+                }) {
+                    // 保持会话锁直到 summary 写入完成，避免取消或新会话插在
+                    // current 检查与 remember 之间，让旧会话覆盖最近上下文。
+                    state.active_app_context.remember(&captured);
+                    let raw_prompt = captured.format_for_prompt();
+                    let prompt = if effective.active_app_context_redaction_enabled {
+                        crate::active_app_context::redact_sensitive_text(&raw_prompt)
+                    } else {
+                        raw_prompt
+                    };
+                    crate::development_debug_log(
+                        "dictation",
+                        format_args!(
+                            "本次语音输入采用的软件上下文：状态={:?}，字符数={}，脱敏={}\n--- 上下文开始 ---\n{}\n--- 上下文结束 ---",
+                            captured.status,
+                            prompt.chars().count(),
+                            effective.active_app_context_redaction_enabled,
+                            prompt,
+                        ),
+                    );
+                    referents = Some(captured);
+                    prompt
+                } else {
+                    String::new()
                 }
-                if let Some(lease) = &lease {
-                    let _ = state.audio_session.release(lease);
-                }
-                remove_temp(temp_path.clone());
-                let identity = request.identity.clone().unwrap_or_default();
-                if history_allowed {
-                    if let Err(error) = crate::application::history::record_or_update(
-                        &app,
-                        history_id.as_deref(),
-                        crate::application::history::NewHistoryEntry {
-                            task_kind: request.action.task_kind().into(),
-                            source_text: request
-                                .selection
-                                .as_ref()
-                                .map(|value| value.text.clone())
-                                .unwrap_or_else(|| raw_text.clone()),
-                            output_text: raw_text.clone(),
-                            smart_processing_applied: false,
-                            instruction: if request.action
-                                == crate::application::assistant::AssistantAction::TranslateSpeech
-                            {
-                                String::new()
-                            } else {
-                                raw_text.clone()
-                            },
-                            app_name: identity.app_name,
-                            process_name: identity.process_name,
-                            provider_id: history_provider_id(&state, &prefs.asr_model),
-                            model_id: prefs.asr_model.clone(),
-                            status: "failed".into(),
-                            error: Some(error.clone()),
-                            duration_ms: request.started_at.elapsed().as_millis() as u64,
-                        },
-                    ) {
-                        eprintln!("[history] 保存助手失败结果失败：{error}");
-                    }
-                }
-                crate::application::assistant::publish_answer(
-                    &app,
-                    request,
-                    String::new(),
-                    Some(error.clone()),
-                    false,
-                );
-                let _ = fail(app, epoch, error).await;
+            }
+        } else {
+            String::new()
+        };
+        crate::application::dev_trace::mark(
+            "trace.contextReady",
+            serde_json::json!({"activeAppContextChars":active_app_context.chars().count()}),
+        );
+        if let Some(request) = assistant_request.as_mut() {
+            request.screen = std::mem::take(&mut active_app_context);
+        }
+        // 回答问题的大模型看不到用户的屏幕：问题里的“这个”“这里”补上说话时指着或选中的内容。
+        let text = match &referents {
+            Some(context) if asks_with_screen => context.annotate_references(&text, &text),
+            _ => text,
+        };
+        // 延迟 OCR 最长会等待新的 5 秒截止。等待期间若用户取消或开始了新会话，
+        // 旧会话不得继续调用智能处理，更不能注入文本。
+        if !finalize_session_is_current(&state, epoch, active_app_context_cancellation.as_ref()) {
+            cleanup_stale_finalize(&state, lease, temp_path);
+            return;
+        }
+        // 普通听写固定采用：ASR 原文 → 智能处理 → 本地规则 → 个性化精确纠错。
+        // 本地规则是用户对**最终文本**的确定性兜底修正，必须作用在大模型输出之上；
+        // 顺序反过来的话，用户为聊天框关掉的句末标点会被 LLM 重新补回、自定义查找替换
+        // 也会被改回去，现象是「规则开着但没生效」且没有任何提示。
+        // 智能助手有独立任务语义，不参与这条个性化纠错流水线。
+        let raw_text = text.clone();
+        assistant_processed = if let Some(request) = assistant_request.as_mut() {
+            request.history_id = history_id.clone();
+            request.history_allowed = history_allowed;
+            let Some(result) = processing::until_cancelled(
+                &processing_cancellation,
+                crate::application::assistant::process(&app, &state, request, &text),
+            )
+            .await else {
+                cleanup_stale_finalize(&state, lease, temp_path);
                 return;
-            }
-        }
-    } else {
-        None
-    };
-    let mut smart_run = None;
-    let mut smart_skipped = false;
-    // 本地模型把这句话判成了指令，并交给了助手功能执行。
-    let mut intent_dispatched = false;
-    let smart_processed = if let Some(result) = &assistant_processed {
-        result.output.clone()
-    } else if should_process_smart_text {
-        let Some(template) = prefs
-            .smart_templates
-            .iter()
-            .find(|template| template.id == effective.smart_template_id)
-        else {
-            let state = app.state::<RuntimeState>();
-            if let Some(lease) = &lease {
-                let _ = state.audio_session.release(lease);
-            }
-            remove_temp(temp_path.clone());
-            let fallback =
-                smart_failure_fallback_text(&state, &prefs, &effective, text.clone()).await;
-            let _ = fail_with_raw_fallback(
-                app,
-                epoch,
-                "当前智能处理模板不存在".to_string(),
-                fallback,
-                method.clone(),
-                FloatingFallbackKind::Processing,
-            )
-            .await;
-            return;
-        };
-        if !finalize_session_is_current(&state, epoch, active_app_context_cancellation.as_ref()) {
-            cleanup_stale_finalize(&state, lease, temp_path);
-            return;
-        }
-        let mut intent_context = match intent_receiver {
-            Some(mut receiver) => tokio::time::timeout(
-                INTENT_CONTEXT_WAIT,
-                receiver.wait_for(Option::is_some),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|context| context.clone()),
-            None => None,
-        };
-        if let Some(context) = intent_context.as_mut() {
-            crate::application::assistant::recheck_editable_if_needed(context, activation_target)
-                .await;
-        }
-        let smart_result = processing::until_cancelled(&processing_cancellation, async {
-            tokio::select! {
-                biased;
-                _ = smart_skip.cancelled() => None,
-                result = crate::application::smart_text::process_smart_text(
-                    &state,
-                    &text,
-                    &template.id,
-                    &template.prompt,
-                    &active_app_context,
-                    app_identity
-                        .as_ref()
-                        .map(|identity| identity.app_name.as_str())
-                        .unwrap_or_default(),
-                    &prefs.smart_llm_provider_id,
-                    &prefs.smart_llm_model,
-                    intent_context.as_ref(),
-                    effective.smart_overrides(),
-                ) => Some(result),
-            }
-        })
-        .await;
-        if let Ok(mut session) = state.dictation_runtime.session.lock() {
-            if session.is_current(epoch) {
-                session.smart_skip = None;
-            }
-        }
-        let Some(smart_result) = smart_result else {
-            cleanup_stale_finalize(&state, lease, temp_path);
-            return;
-        };
-        if !finalize_session_is_current(&state, epoch, active_app_context_cancellation.as_ref()) {
-            cleanup_stale_finalize(&state, lease, temp_path);
-            return;
-        }
-        match smart_result {
-            // 用户跳过：智能处理时没补标点，这里补上再交给本地规则。
-            None => {
-                smart_skipped = true;
-                punctuate_local_asr_text(&state, &prefs, text.clone()).await
-            }
-            Some(Ok(run)) => {
-                let mut output = run.output.clone();
-                let command = run
-                    .intent
-                    .as_ref()
-                    .filter(|intent| intent.intent != crate::providers::local_llm::Intent::Dictate)
-                    .map(|intent| (intent.intent, intent.output.clone()));
-                smart_run = Some(run);
-                if let Some((intent, local_output)) = command {
-                    let dispatched = match intent_context.clone() {
-                        Some(context) => {
-                            let Some(dispatched) = processing::until_cancelled(
-                                &processing_cancellation,
-                                crate::application::assistant::dispatch_intent(
-                                    &app,
-                                    &state,
-                                    intent,
-                                    &local_output,
-                                    context,
-                                    activation_target,
-                                    app_identity.clone(),
-                                    &text,
-                                ),
-                            )
-                            .await
-                            else {
-                                cleanup_stale_finalize(&state, lease, temp_path);
-                                return;
-                            };
-                            dispatched
-                        }
-                        None => None,
-                    };
-                    let as_dictation = match dispatched {
-                        Some((request, Ok(processed))) => {
-                            output = processed.output.clone();
-                            assistant_processed = Some(processed);
-                            assistant_request = Some(request);
-                            intent_dispatched = true;
-                            false
-                        }
-                        // 有选中时按听写插入会覆盖选区，只报错；没有选中时插入不会弄丢任何内容，
-                        // 而判成指令却执行失败的多半本来就是听写，按听写插入。
-                        Some((request, Err(error))) if request.selection.is_some() => {
-                            if let Some(lease) = &lease {
-                                let _ = state.audio_session.release(lease);
-                            }
-                            remove_temp(temp_path.clone());
-                            crate::application::assistant::publish_answer(
-                                &app,
-                                &request,
-                                String::new(),
-                                Some(error.clone()),
-                                false,
-                            );
-                            let _ = fail(app, epoch, error).await;
-                            return;
-                        }
-                        Some((request, Err(error))) => {
-                            crate::application::assistant::publish_answer(
-                                &app,
-                                &request,
-                                String::new(),
-                                Some(format!("{error}（已按听写插入）")),
-                                false,
-                            );
-                            true
-                        }
-                        None => true,
-                    };
-                    if as_dictation {
-                        let Some(result) = processing::until_cancelled(
-                            &processing_cancellation,
-                            crate::application::smart_text::polish_as_dictation(
-                                &state,
-                                &prefs.smart_llm_provider_id,
-                                &prefs.smart_llm_model,
-                                &template.id,
-                                &template.prompt,
-                                &text,
-                                &active_app_context,
-                                app_identity
+            };
+            match result {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    if !finalize_session_is_current(
+                        &state,
+                        epoch,
+                        active_app_context_cancellation.as_ref(),
+                    ) {
+                        cleanup_stale_finalize(&state, lease, temp_path);
+                        return;
+                    }
+                    if let Some(lease) = &lease {
+                        let _ = state.audio_session.release(lease);
+                    }
+                    remove_temp(temp_path.clone());
+                    let identity = request.identity.clone().unwrap_or_default();
+                    if history_allowed {
+                        if let Err(error) = crate::application::history::record_or_update(
+                            &app,
+                            history_id.as_deref(),
+                            crate::application::history::NewHistoryEntry {
+                                task_kind: request.action.task_kind().into(),
+                                source_text: request
+                                    .selection
                                     .as_ref()
-                                    .map(|identity| identity.app_name.as_str())
-                                    .unwrap_or_default(),
-                                intent_context.as_ref(),
-                                effective.smart_overrides(),
-                            ),
-                        )
-                        .await
-                        else {
-                            cleanup_stale_finalize(&state, lease, temp_path);
-                            return;
-                        };
-                        match result {
-                            Ok(value) => output = value,
-                            Err(error) => {
-                                if let Some(lease) = &lease {
-                                    let _ = state.audio_session.release(lease);
-                                }
-                                remove_temp(temp_path.clone());
-                                let _ = fail_with_raw_fallback(
-                                    app,
-                                    epoch,
-                                    error,
-                                    text.clone(),
-                                    method.clone(),
-                                    FloatingFallbackKind::Processing,
-                                )
-                                .await;
-                                return;
-                            }
+                                    .map(|value| value.text.clone())
+                                    .unwrap_or_else(|| raw_text.clone()),
+                                output_text: raw_text.clone(),
+                                smart_processing_applied: false,
+                                instruction: if request.action
+                                    == crate::application::assistant::AssistantAction::TranslateSpeech
+                                {
+                                    String::new()
+                                } else {
+                                    raw_text.clone()
+                                },
+                                app_name: identity.app_name,
+                                process_name: identity.process_name,
+                                provider_id: history_provider_id(&state, &prefs.asr_model),
+                                model_id: prefs.asr_model.clone(),
+                                status: "failed".into(),
+                                error: Some(error.clone()),
+                                duration_ms: request.started_at.elapsed().as_millis() as u64,
+                            },
+                        ) {
+                            eprintln!("[history] 保存助手失败结果失败：{error}");
                         }
                     }
+                    crate::application::assistant::publish_answer(
+                        &app,
+                        request,
+                        String::new(),
+                        Some(error.clone()),
+                        false,
+                    );
+                    let _ = fail(app, epoch, error).await;
+                    return;
                 }
-                output
             }
-            Some(Err(error)) => {
+        } else {
+            None
+        };
+        let smart_processed = if let Some(result) = &assistant_processed {
+            result.output.clone()
+        } else if should_process_smart_text {
+            let Some(template) = prefs
+                .smart_templates
+                .iter()
+                .find(|template| template.id == effective.smart_template_id)
+            else {
+                let state = app.state::<RuntimeState>();
                 if let Some(lease) = &lease {
                     let _ = state.audio_session.release(lease);
                 }
@@ -3596,88 +3480,285 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 let _ = fail_with_raw_fallback(
                     app,
                     epoch,
-                    error,
+                    "当前智能处理模板不存在".to_string(),
                     fallback,
                     method.clone(),
                     FloatingFallbackKind::Processing,
                 )
                 .await;
                 return;
-            }
-        }
-    } else {
-        text.clone()
-    };
-    let smart_applied = assistant_request.is_none() && should_process_smart_text && !smart_skipped;
-    crate::application::dev_trace::mark(
-        "trace.smartDone",
-        serde_json::json!({"smartTextChars":smart_processed.chars().count()}),
-    );
-    // 对 AI 说话时对面看不到用户的屏幕，给“这个”“这里”补上说话时选中或鼠标指着的内容；
-    // 发给人的话不动。补注在本地规则之前，规则仍作用在最终文本上。
-    let talks_to_ai = app_identity.as_ref().is_some_and(|identity| {
-        matches!(
-            crate::application::smart_text::app_scene_for_state(&state, &identity.app_name),
-            "AI 对话" | "终端"
-        )
-    });
-    let smart_processed = match &referents {
-        Some(context) if assistant_request.is_none() && talks_to_ai => {
-            context.annotate_references(&text, &smart_processed)
-        }
-        _ => smart_processed,
-    };
-    // 本地规则在这里才执行：作用对象是智能处理之后的最终文本。
-    let locally_processed = if assistant_request.is_some() {
-        smart_processed
-    } else {
-        match apply_rules(&smart_processed, &prefs, effective.local_rules_enabled) {
-            Ok(value) => value,
-            Err(error) => {
-                if let Some(lease) = &lease {
-                    let _ = state.audio_session.release(lease);
-                }
-                remove_temp(temp_path.clone());
-                let _ = fail_with_raw_fallback(
-                    app,
-                    epoch,
-                    error,
-                    raw_text.clone(),
-                    method.clone(),
-                    FloatingFallbackKind::Processing,
-                )
-                .await;
+            };
+            if !finalize_session_is_current(&state, epoch, active_app_context_cancellation.as_ref()) {
+                cleanup_stale_finalize(&state, lease, temp_path);
                 return;
             }
-        }
+            let mut intent_context = match intent_receiver {
+                Some(mut receiver) => tokio::time::timeout(
+                    INTENT_CONTEXT_WAIT,
+                    receiver.wait_for(Option::is_some),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|context| context.clone()),
+                None => None,
+            };
+            if let Some(context) = intent_context.as_mut() {
+                crate::application::assistant::recheck_editable_if_needed(context, activation_target)
+                    .await;
+            }
+            let smart_result = processing::until_cancelled(&processing_cancellation, async {
+                tokio::select! {
+                    biased;
+                    _ = smart_skip.cancelled() => None,
+                    result = crate::application::smart_text::process_smart_text(
+                        &state,
+                        &text,
+                        &template.id,
+                        &template.prompt,
+                        &active_app_context,
+                        app_identity
+                            .as_ref()
+                            .map(|identity| identity.app_name.as_str())
+                            .unwrap_or_default(),
+                        &prefs.smart_llm_provider_id,
+                        &prefs.smart_llm_model,
+                        intent_context.as_ref(),
+                        effective.smart_overrides(),
+                    ) => Some(result),
+                }
+            })
+            .await;
+            if let Ok(mut session) = state.dictation_runtime.session.lock() {
+                if session.is_current(epoch) {
+                    session.smart_skip = None;
+                }
+            }
+            let Some(smart_result) = smart_result else {
+                cleanup_stale_finalize(&state, lease, temp_path);
+                return;
+            };
+            if !finalize_session_is_current(&state, epoch, active_app_context_cancellation.as_ref()) {
+                cleanup_stale_finalize(&state, lease, temp_path);
+                return;
+            }
+            match smart_result {
+                // 用户跳过：智能处理时没补标点，这里补上再交给本地规则。
+                None => {
+                    smart_skipped = true;
+                    punctuate_local_asr_text(&state, &prefs, text.clone()).await
+                }
+                Some(Ok(run)) => {
+                    let mut output = run.output.clone();
+                    let command = run
+                        .intent
+                        .as_ref()
+                        .filter(|intent| intent.intent != crate::providers::local_llm::Intent::Dictate)
+                        .map(|intent| (intent.intent, intent.output.clone()));
+                    smart_run = Some(run);
+                    if let Some((intent, local_output)) = command {
+                        let dispatched = match intent_context.clone() {
+                            Some(context) => {
+                                let Some(dispatched) = processing::until_cancelled(
+                                    &processing_cancellation,
+                                    crate::application::assistant::dispatch_intent(
+                                        &app,
+                                        &state,
+                                        intent,
+                                        &local_output,
+                                        context,
+                                        activation_target,
+                                        app_identity.clone(),
+                                        &text,
+                                    ),
+                                )
+                                .await
+                                else {
+                                    cleanup_stale_finalize(&state, lease, temp_path);
+                                    return;
+                                };
+                                dispatched
+                            }
+                            None => None,
+                        };
+                        let as_dictation = match dispatched {
+                            Some((request, Ok(processed))) => {
+                                output = processed.output.clone();
+                                assistant_processed = Some(processed);
+                                assistant_request = Some(request);
+                                intent_dispatched = true;
+                                false
+                            }
+                            // 有选中时按听写插入会覆盖选区，只报错；没有选中时插入不会弄丢任何内容，
+                            // 而判成指令却执行失败的多半本来就是听写，按听写插入。
+                            Some((request, Err(error))) if request.selection.is_some() => {
+                                if let Some(lease) = &lease {
+                                    let _ = state.audio_session.release(lease);
+                                }
+                                remove_temp(temp_path.clone());
+                                crate::application::assistant::publish_answer(
+                                    &app,
+                                    &request,
+                                    String::new(),
+                                    Some(error.clone()),
+                                    false,
+                                );
+                                let _ = fail(app, epoch, error).await;
+                                return;
+                            }
+                            Some((request, Err(error))) => {
+                                crate::application::assistant::publish_answer(
+                                    &app,
+                                    &request,
+                                    String::new(),
+                                    Some(format!("{error}（已按听写插入）")),
+                                    false,
+                                );
+                                true
+                            }
+                            None => true,
+                        };
+                        if as_dictation {
+                            let Some(result) = processing::until_cancelled(
+                                &processing_cancellation,
+                                crate::application::smart_text::polish_as_dictation(
+                                    &state,
+                                    &prefs.smart_llm_provider_id,
+                                    &prefs.smart_llm_model,
+                                    &template.id,
+                                    &template.prompt,
+                                    &text,
+                                    &active_app_context,
+                                    app_identity
+                                        .as_ref()
+                                        .map(|identity| identity.app_name.as_str())
+                                        .unwrap_or_default(),
+                                    intent_context.as_ref(),
+                                    effective.smart_overrides(),
+                                ),
+                            )
+                            .await
+                            else {
+                                cleanup_stale_finalize(&state, lease, temp_path);
+                                return;
+                            };
+                            match result {
+                                Ok(value) => output = value,
+                                Err(error) => {
+                                    if let Some(lease) = &lease {
+                                        let _ = state.audio_session.release(lease);
+                                    }
+                                    remove_temp(temp_path.clone());
+                                    let _ = fail_with_raw_fallback(
+                                        app,
+                                        epoch,
+                                        error,
+                                        text.clone(),
+                                        method.clone(),
+                                        FloatingFallbackKind::Processing,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    output
+                }
+                Some(Err(error)) => {
+                    if let Some(lease) = &lease {
+                        let _ = state.audio_session.release(lease);
+                    }
+                    remove_temp(temp_path.clone());
+                    let fallback =
+                        smart_failure_fallback_text(&state, &prefs, &effective, text.clone()).await;
+                    let _ = fail_with_raw_fallback(
+                        app,
+                        epoch,
+                        error,
+                        fallback,
+                        method.clone(),
+                        FloatingFallbackKind::Processing,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        } else {
+            text.clone()
+        };
+        let smart_applied = assistant_request.is_none() && should_process_smart_text && !smart_skipped;
+        crate::application::dev_trace::mark(
+            "trace.smartDone",
+            serde_json::json!({"smartTextChars":smart_processed.chars().count()}),
+        );
+        // 对 AI 说话时对面看不到用户的屏幕，给“这个”“这里”补上说话时选中或鼠标指着的内容；
+        // 发给人的话不动。补注在本地规则之前，规则仍作用在最终文本上。
+        let talks_to_ai = app_identity.as_ref().is_some_and(|identity| {
+            matches!(
+                crate::application::smart_text::app_scene_for_state(&state, &identity.app_name),
+                "AI 对话" | "终端"
+            )
+        });
+        let smart_processed = match &referents {
+            Some(context) if assistant_request.is_none() && talks_to_ai => {
+                context.annotate_references(&text, &smart_processed)
+            }
+            _ => smart_processed,
+        };
+        // 本地规则在这里才执行：作用对象是智能处理之后的最终文本。
+        let locally_processed = if assistant_request.is_some() {
+            smart_processed
+        } else {
+            match apply_rules(&smart_processed, &prefs, effective.local_rules_enabled) {
+                Ok(value) => value,
+                Err(error) => {
+                    if let Some(lease) = &lease {
+                        let _ = state.audio_session.release(lease);
+                    }
+                    remove_temp(temp_path.clone());
+                    let _ = fail_with_raw_fallback(
+                        app,
+                        epoch,
+                        error,
+                        raw_text.clone(),
+                        method.clone(),
+                        FloatingFallbackKind::Processing,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
+        let learning_app_name = assistant_request
+            .as_ref()
+            .and_then(|request| request.identity.as_ref())
+            .or(app_identity.as_ref())
+            .map(|identity| identity.app_name.as_str())
+            .unwrap_or_default();
+        let learned = if assistant_processed.is_none() {
+            crate::application::learning::apply_active_rules(
+                &state,
+                &locally_processed,
+                learning_app_name,
+            )
+        } else {
+            crate::application::learning::AppliedLearning {
+                text: locally_processed,
+                rule_ids: Vec::new(),
+            }
+        };
+        let processed = learned.text;
+        crate::application::dev_trace::mark(
+            "trace.rulesDone",
+            serde_json::json!({
+                "outputTextChars":processed.chars().count(),
+                "outputText":&processed,
+                "learnedRuleIds":&learned.rule_ids,
+            }),
+        );
+        (processed, raw_text, active_app_context, smart_applied, learned.rule_ids)
     };
-    let learning_app_name = assistant_request
-        .as_ref()
-        .and_then(|request| request.identity.as_ref())
-        .or(app_identity.as_ref())
-        .map(|identity| identity.app_name.as_str())
-        .unwrap_or_default();
-    let learned = if assistant_processed.is_none() {
-        crate::application::learning::apply_active_rules(
-            &state,
-            &locally_processed,
-            learning_app_name,
-        )
-    } else {
-        crate::application::learning::AppliedLearning {
-            text: locally_processed,
-            rule_ids: Vec::new(),
-        }
-    };
-    let processed = learned.text;
-    crate::application::dev_trace::mark(
-        "trace.rulesDone",
-        serde_json::json!({
-            "outputTextChars":processed.chars().count(),
-            "outputText":&processed,
-            "learnedRuleIds":&learned.rule_ids,
-        }),
-    );
     if !finalize_session_is_current(&state, epoch, active_app_context_cancellation.as_ref()) {
         cleanup_stale_finalize(&state, lease, temp_path);
         return;
@@ -3710,7 +3791,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                 eprintln!("[history] 保存处理结果失败（原文已保留）：{error}");
             }
             if let Err(error) =
-                crate::application::learning::record_rule_applications(&app, id, &learned.rule_ids)
+                crate::application::learning::record_rule_applications(&app, id, &learned_rule_ids)
             {
                 crate::application::diagnostics::event(
                     "warn",
@@ -3744,8 +3825,10 @@ async fn finalize(app: AppHandle, epoch: u64) {
                             .clone()
                             .or_else(|| crate::active_app_context::app_identity(target))
                             .unwrap_or_default();
-                        let observation =
-                            if assistant_request.is_none() && mode != Some(DictationMode::File) {
+                        let observation = if assistant_request.is_none()
+                            && !snippet_matched
+                            && mode != Some(DictationMode::File)
+                        {
                                 crate::application::final_draft::prepare(
                                     &app,
                                     history_id.as_deref(),
@@ -3828,7 +3911,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                         .clone()
                         .or_else(|| crate::active_app_context::app_identity(target))
                         .unwrap_or_default();
-                    let observation = if mode != Some(DictationMode::File) {
+                    let observation = if !snippet_matched && mode != Some(DictationMode::File) {
                         crate::application::final_draft::prepare(
                             &app,
                             history_id.as_deref(),
@@ -4039,6 +4122,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             s.error = None;
             s.pending_fallback = None;
             s.assistant_request = None;
+            s.smart_skip = None;
             true
         } else {
             false
@@ -4054,9 +4138,10 @@ async fn finalize(app: AppHandle, epoch: u64) {
         .and_then(|request| request.identity.clone())
         .or(app_identity)
         .unwrap_or_default();
-    // 敏感输入框和助手指令不进训练样本；处理结果只是当时实际插入的文字，供参考。
+    // 敏感输入框、助手指令和快捷短语展开不进训练样本；处理结果只是当时实际插入的文字，供参考。
     if crate::application::dev_trace::training_samples_enabled()
         && history_allowed
+        && !snippet_matched
         && (assistant_request.is_none() || intent_dispatched)
         && !asr_text.is_empty()
     {
@@ -4866,6 +4951,7 @@ pub(crate) fn validate_dictation_settings_value(value: &Value) -> Result<(), Str
         return Err("语音输入模型不能为空".into());
     }
     validate_rules(&prefs)?;
+    crate::application::snippets::validate_snippets(&prefs.snippets)?;
     validate_smart_processing(&prefs)?;
     validate_ocr_preferences(&prefs)
 }

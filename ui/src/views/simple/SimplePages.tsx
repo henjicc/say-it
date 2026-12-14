@@ -9,6 +9,7 @@ import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
+import { isMacOS } from "@/lib/platform";
 import {
   DEFAULT_FLOATING_ORB_APPEARANCE,
   FLOATING_ORB_OPACITY_RANGE,
@@ -26,6 +27,7 @@ import { useUiStore, type AssistantActionKey } from "@/store/useUiStore";
 import { AsrModelRow, MicRow, RapidClickRow, ShortcutRows } from "@/views/dictation/DictationSections";
 import { PersonaModal } from "@/views/CustomizationView";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
+import { QuickSnippetsModal } from "@/views/QuickSnippetsPanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { AutoIntentRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { useActiveAppContextToggle } from "@/features/models/OnlineScreenNoticeModal";
@@ -108,6 +110,7 @@ export function SimpleDictation() {
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
   const [featureDir, setFeatureDir] = useState<SlideDirection>(0);
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const [snippetsModalOpen, setSnippetsModalOpen] = useState(false);
   const [personaModalOpen, setPersonaModalOpen] = useState(false);
 
   const selectFeature = (next: SimpleDictFeature) => {
@@ -299,6 +302,33 @@ export function SimpleDictation() {
                       <ChevronRight className="h-3.5 w-3.5 text-[var(--color-fg-muted)] opacity-60" strokeWidth={1.75} aria-hidden />
                     </Button>
                   </Row>
+                  <Row
+                    label="快捷短语"
+                    hint={isMacOS
+                      ? "说完预设触发词直接原样展开整段多行内容，跳过润色零延迟。"
+                      : "说完预设触发词直接原样展开整段多行内容，跳过润色零延迟；也可配置纯字母短码在输入法中秒出。"}
+                  >
+                    <Button
+                      size="sm"
+                      variant="text"
+                      onClick={() => setSnippetsModalOpen(true)}
+                      className="pr-1.5"
+                    >
+                      {(() => {
+                        const activeCount = prefs.snippets.filter((item) => item.enabled).length;
+                        return (
+                          <span className={prefs.snippetsEnabled && activeCount > 0 ? "text-[var(--color-accent-text)]" : "text-[var(--color-fg-muted)]"}>
+                            {!prefs.snippetsEnabled
+                              ? "已关闭"
+                              : activeCount > 0
+                                ? `${activeCount} 条`
+                                : "去添加"}
+                          </span>
+                        );
+                      })()}
+                      <ChevronRight className="h-3.5 w-3.5 text-[var(--color-fg-muted)] opacity-60" strokeWidth={1.75} aria-hidden />
+                    </Button>
+                  </Row>
                 </Group>
               </div>
             )}
@@ -421,6 +451,7 @@ export function SimpleDictation() {
       }
       />
       <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} title="自动替换" showToggle />
+      <QuickSnippetsModal open={snippetsModalOpen} onClose={() => setSnippetsModalOpen(false)} title="快捷短语" showToggle />
       <PersonaModal open={personaModalOpen} onClose={() => setPersonaModalOpen(false)} />
       {contextToggle.modal}
     </>

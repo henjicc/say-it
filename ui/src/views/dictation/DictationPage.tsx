@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Keyboard, Layers, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
+import { Bookmark, Keyboard, Layers, ListChecks, MousePointer2, SlidersHorizontal, Sparkles } from "lucide-react";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
@@ -11,6 +11,7 @@ import { useImeStore } from "@/store/useImeStore";
 import { useSearchHitHighlight } from "@/features/settings/SettingsSearch";
 import { useUiStore, type DictationNodeKey } from "@/store/useUiStore";
 import { LocalRulesPanel } from "@/views/LocalRulesPanel";
+import { QuickSnippetsPanel } from "@/views/QuickSnippetsPanel";
 import { SmartTextPanel } from "@/views/SmartTextPanel";
 import { DictationProfilesPanel } from "@/views/DictationProfilesPanel";
 import { ImeSettingsPanel } from "@/views/ime/ImeSettingsPanel";
@@ -24,6 +25,7 @@ const NODE_TITLES: Record<DictationNodeKey, string> = {
   basics: "基础",
   smart: "智能处理",
   rules: "本地规则",
+  snippets: "快捷短语",
   profiles: "听写方案",
   orb: "悬浮球",
   gesture: "鼠标手势",
@@ -31,8 +33,8 @@ const NODE_TITLES: Record<DictationNodeKey, string> = {
 };
 
 const NODE_ORDER: readonly DictationNodeKey[] = isMacOS
-  ? ["basics", "orb", "gesture", "smart", "rules", "profiles"]
-  : ["basics", "orb", "gesture", "smart", "rules", "profiles", "ime"];
+  ? ["basics", "orb", "gesture", "smart", "rules", "snippets", "profiles"]
+  : ["basics", "orb", "gesture", "smart", "rules", "snippets", "profiles", "ime"];
 
 export function DictationPage() {
   const rawNode = useUiStore((s) => s.dictationNode);
@@ -59,6 +61,15 @@ export function DictationPage() {
     { key: "gesture", label: NODE_TITLES.gesture, icon: <MousePointer2 {...iconProps} /> },
     { key: "smart", label: NODE_TITLES.smart, icon: <Sparkles {...iconProps} />, off: !prefs.smartProcessingEnabled, dividerBefore: true },
     { key: "rules", label: NODE_TITLES.rules, icon: <ListChecks {...iconProps} />, off: !prefs.localRulesEnabled },
+    {
+      key: "snippets",
+      label: NODE_TITLES.snippets,
+      icon: <Bookmark {...iconProps} />,
+      off: !prefs.snippetsEnabled,
+      badge: prefs.snippets.filter((item) => item.enabled).length > 0
+        ? String(prefs.snippets.filter((item) => item.enabled).length)
+        : undefined,
+    },
     {
       key: "profiles",
       label: NODE_TITLES.profiles,
@@ -105,6 +116,16 @@ export function DictationPage() {
             />
             {errorLine}
             <LocalRulesPanel />
+          </>
+        )}
+        {node === "snippets" && (
+          <>
+            <InspectorHeader
+              title={NODE_TITLES.snippets}
+              right={<Switch checked={prefs.snippetsEnabled} onChange={(value) => toggle({ snippetsEnabled: value })} label="启用快捷短语" />}
+            />
+            {errorLine}
+            <QuickSnippetsPanel />
           </>
         )}
         {node === "profiles" && <DictationProfilesPanel />}

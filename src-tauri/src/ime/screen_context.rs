@@ -226,6 +226,7 @@ impl ImeScreenContextService {
         if let Ok(mut guard) = self.pinyin.write() {
             *guard = loaded;
         }
+        crate::application::snippets::refresh_shared_pinyin_from_rime_dir(shared_dir);
     }
 
     pub(crate) fn pinyin_table(&self) -> Arc<PinyinTable> {
