@@ -6,6 +6,10 @@
   **开源免费的全能 AI 语音工具 · 说了，就写好了**
 
   <p>
+    <strong>简体中文</strong> | <a href="README.en.md">English</a>
+  </p>
+
+  <p>
     <a href="https://sayit.henjihenji.com/">访问官网</a> ·
     <a href="#-下载与安装">立即下载</a> ·
     <a href="#-核心功能">核心功能</a> ·
