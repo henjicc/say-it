@@ -26,6 +26,7 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
   const mode = useUiStore((s) => s.layoutMode);
   const view = useUiStore((s) => s.view);
   const setView = useUiStore((s) => s.setView);
+  const openSimpleMoreFeature = useUiStore((s) => s.openSimpleMoreFeature);
   const proModeTipOpen = useUiStore((s) => s.proModeTipOpen);
   const dismissProModeTip = useUiStore((s) => s.dismissProModeTip);
   const openUpdateModal = useUpdaterStore((s) => s.openModal);
@@ -114,7 +115,10 @@ export function Titlebar({ onboardingOpen = false }: { onboardingOpen?: boolean 
                 <button
                   type="button"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => setView(item.view)}
+                  onClick={() => {
+                    if (item.view === "assistant") openSimpleMoreFeature(null);
+                    setView(item.view);
+                  }}
                   className={cn(
                     "inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-3 text-[12.5px] transition-colors duration-[var(--dur-base)]",
                     "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",

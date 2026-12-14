@@ -63,6 +63,9 @@ interface UiState {
   setSimpleSubtitleTab: (tab: SimpleSubtitleTabKey) => void;
   assistantAction: AssistantActionKey;
   setAssistantAction: (action: AssistantActionKey) => void;
+  /** 简单模式「更多功能」当前点进的具体功能；`null` 表示停留在功能卡片总览页。 */
+  simpleMoreFeature: AssistantActionKey | null;
+  openSimpleMoreFeature: (feature: AssistantActionKey | null) => void;
   modelsSection: ModelsSectionKey;
   setModelsSection: (section: ModelsSectionKey) => void;
   lexiconSection: LexiconSectionKey;
@@ -106,6 +109,11 @@ export const useUiStore = create<UiState>((set) => {
   setSimpleSubtitleTab: (simpleSubtitleTab) => set({ simpleSubtitleTab }),
   assistantAction: "translateSpeech",
   setAssistantAction: (assistantAction) => set({ assistantAction }),
+  simpleMoreFeature: null,
+  openSimpleMoreFeature: (feature) => set((state) => ({
+    simpleMoreFeature: feature,
+    assistantAction: feature ?? state.assistantAction,
+  })),
   modelsSection: "usage",
   setModelsSection: (modelsSection) => set({ modelsSection }),
   lexiconSection: "hotwords",

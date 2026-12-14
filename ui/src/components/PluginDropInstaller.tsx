@@ -30,7 +30,7 @@ export function PluginDropInstaller() {
   const finishCurrent = usePluginImportStore((state) => state.finishCurrent);
   const openModels = useUiStore((state) => state.openModels);
   const setView = useUiStore((state) => state.setView);
-  const setAssistantAction = useUiStore((state) => state.setAssistantAction);
+  const openSimpleMoreFeature = useUiStore((state) => state.openSimpleMoreFeature);
   const [preview, setPreview] = useState<PackagePreview>();
   const [previewError, setPreviewError] = useState("");
   const [trustReason, setTrustReason] = useState("");
@@ -150,7 +150,7 @@ export function PluginDropInstaller() {
       finishCurrent();
       const isLiveInterpret = Boolean(preview?.capabilities.includes("speech-translation"));
       if (isLiveInterpret) {
-        setAssistantAction("liveInterpret");
+        openSimpleMoreFeature("liveInterpret");
         setView("assistant");
         const sharedProvider = preview?.credentialProviderId
           ? localizeProviderName(preview.credentialProviderId, preview.credentialProviderId)

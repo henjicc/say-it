@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, CircleAlert, Mic, Sparkles } from "lucide-react";
+import { AudioLines, ChevronLeft, ChevronRight, CircleAlert, Languages, MessageCircleQuestion, Mic, PencilLine, Sparkles } from "lucide-react";
 import { FeatureDemo, type FeatureDemoKind } from "@/components/FeatureDemo";
 import { Button } from "@/components/ui/Button";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
 import { Group, Reveal, Row, SliderRow, SubRows } from "@/components/ui/Group";
 import { FloatingOrbIcon } from "@/components/ui/icons";
 import { Modal } from "@/components/ui/Modal";
+import { ScrollFade } from "@/components/ui/ScrollFade";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
 import { useT } from "@/i18n";
@@ -23,6 +24,7 @@ import { shortcutBindingsQuery } from "@/features/hotkeys/catalog";
 import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/useDictPrefs";
 import { useDictationStore } from "@/store/useDictationStore";
 import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
+import { useLiveInterpretStore } from "@/store/useLiveInterpretStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { useUiStore, type AssistantActionKey } from "@/store/useUiStore";
 import { AsrModelRow, MicRow, RapidClickRow, ShortcutRows } from "@/views/dictation/DictationSections";
@@ -53,12 +55,42 @@ const SIMPLE_DICT_FEATURE_META: Array<{
 const SIMPLE_MORE_FEATURE_META: Array<{
   key: AssistantActionKey;
   labelKey: "onboarding.simple.more.tab.translate" | "onboarding.simple.more.tab.edit" | "onboarding.simple.more.tab.ask" | "onboarding.simple.more.tab.liveInterpret";
+  descKey: "onboarding.simple.more.desc.translate" | "onboarding.simple.more.desc.edit" | "onboarding.simple.more.desc.ask" | "onboarding.simple.more.desc.liveInterpret";
+  icon: React.ReactNode;
+  compactIcon: React.ReactNode;
   demo?: FeatureDemoKind;
 }> = [
-  { key: "translateSpeech", labelKey: "onboarding.simple.more.tab.translate", demo: "translate" },
-  { key: "editSelection", labelKey: "onboarding.simple.more.tab.edit", demo: "edit" },
-  { key: "ask", labelKey: "onboarding.simple.more.tab.ask", demo: "ask" },
-  { key: "liveInterpret", labelKey: "onboarding.simple.more.tab.liveInterpret" },
+  {
+    key: "translateSpeech",
+    labelKey: "onboarding.simple.more.tab.translate",
+    descKey: "onboarding.simple.more.desc.translate",
+    icon: <Languages className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden />,
+    compactIcon: <Languages className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />,
+    demo: "translate",
+  },
+  {
+    key: "editSelection",
+    labelKey: "onboarding.simple.more.tab.edit",
+    descKey: "onboarding.simple.more.desc.edit",
+    icon: <PencilLine className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden />,
+    compactIcon: <PencilLine className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />,
+    demo: "edit",
+  },
+  {
+    key: "ask",
+    labelKey: "onboarding.simple.more.tab.ask",
+    descKey: "onboarding.simple.more.desc.ask",
+    icon: <MessageCircleQuestion className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden />,
+    compactIcon: <MessageCircleQuestion className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />,
+    demo: "ask",
+  },
+  {
+    key: "liveInterpret",
+    labelKey: "onboarding.simple.more.tab.liveInterpret",
+    descKey: "onboarding.simple.more.desc.liveInterpret",
+    icon: <AudioLines className="h-[18px] w-[18px]" strokeWidth={1.75} aria-hidden />,
+    compactIcon: <AudioLines className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />,
+  },
 ];
 
 function SimpleReadinessFoot() {
@@ -511,77 +543,168 @@ export function SimpleDictation() {
 }
 
 
-/** 4. 更多功能：与语音输入一致的「左 368px 顶部 3 切换配置 + 右动画演示舞台」（翻译输入 / 选区编辑 / 智能助手）。 */
+/** 4. 更多功能：首屏展示可扩展的功能卡片网格，点击卡片再进入对应的「左配置 + 右舞台」详情页。 */
 export function SimpleMore() {
   const t = useT();
-  const action = useUiStore((s) => s.assistantAction);
-  const setAction = useUiStore((s) => s.setAssistantAction);
-  const [featureDir, setFeatureDir] = useState<SlideDirection>(0);
+  const opened = useUiStore((s) => s.simpleMoreFeature);
+  const openFeature = useUiStore((s) => s.openSimpleMoreFeature);
   const bindings = useCachedQuery(shortcutBindingsQuery);
+  const liveInterpretPhase = useLiveInterpretStore((s) => s.runtime.phase);
+  const liveInterpretModels = useLiveInterpretStore((s) => s.models);
+  const liveInterpretModelsLoaded = useLiveInterpretStore((s) => s.modelsLoaded);
+  const refreshLiveInterpretModels = useLiveInterpretStore((s) => s.refreshModels);
+  const refreshLiveInterpretRuntime = useLiveInterpretStore((s) => s.refreshRuntime);
 
-  const selectAction = (next: AssistantActionKey) => {
-    if (next === action) return;
-    const prevIdx = SIMPLE_MORE_FEATURE_META.findIndex((item) => item.key === action);
-    const nextIdx = SIMPLE_MORE_FEATURE_META.findIndex((item) => item.key === next);
-    setFeatureDir(nextIdx > prevIdx ? 1 : -1);
-    setAction(next);
-  };
+  const [prevOpened, setPrevOpened] = useState<AssistantActionKey | null>(opened);
+  const [navDir, setNavDir] = useState<SlideDirection>(0);
+  if (opened !== prevOpened) {
+    setNavDir(opened ? 1 : -1);
+    setPrevOpened(opened);
+  }
 
-  const binding = action === "liveInterpret"
-    ? undefined
-    : bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === action);
-  const current = SIMPLE_MORE_FEATURE_META.find((item) => item.key === action) ?? SIMPLE_MORE_FEATURE_META[0];
+  useEffect(() => {
+    if (opened !== null) return;
+    void refreshLiveInterpretModels();
+    void refreshLiveInterpretRuntime();
+  }, [opened, refreshLiveInterpretModels, refreshLiveInterpretRuntime]);
+
+  const current = opened
+    ? (SIMPLE_MORE_FEATURE_META.find((item) => item.key === opened) ?? SIMPLE_MORE_FEATURE_META[0])
+    : null;
+  const binding = opened && opened !== "liveInterpret"
+    ? bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === opened)
+    : undefined;
+  const liveInterpretActive = liveInterpretPhase === "running" || liveInterpretPhase === "starting";
 
   return (
-    <SimpleSplit
-      controls={
-        <>
-          <Tabs<AssistantActionKey>
-            variant="subpage"
-            ariaLabel={t("onboarding.simple.more.tabsLabel")}
-            tabs={SIMPLE_MORE_FEATURE_META.map((item) => ({ key: item.key, label: t(item.labelKey) }))}
-            active={action}
-            onChange={selectAction}
-          />
-
-          <CrossSlide
-            activeKey={action}
-            direction={featureDir}
-            layout="flow"
-            surfaceClassName="bg-[var(--color-bg)]"
-          >
-            {action === "liveInterpret" ? (
-              <LiveInterpretControls simple />
-            ) : (
-              <SimpleAssistantControls action={action} />
-            )}
-          </CrossSlide>
-        </>
-      }
-      footer={<SimpleReadinessFoot />}
-      stage={
-        <CrossSlide
-          activeKey={action === "liveInterpret" ? "liveInterpret" : (current.demo ?? "translate")}
-          direction={featureDir}
-          layout="fill"
+    <CrossSlide
+      activeKey={opened ?? "__hub__"}
+      direction={navDir}
+      layout="fill"
+      className="h-full w-full"
+      surfaceClassName="bg-[var(--color-bg)]"
+    >
+      {!opened || !current ? (
+        <ScrollFade
           className="h-full w-full"
-          panelClassName="items-center justify-center"
-          surfaceClassName="bg-[var(--color-bg-stage)]"
+          viewportClassName="px-7 py-8 md:px-10 md:py-9"
         >
-          {action === "liveInterpret" ? (
-            <LiveInterpretStage />
-          ) : (
-            <div className="w-full max-w-[620px]">
-              <FeatureDemo
-                className="fd-simple"
-                kind={current.demo ?? "translate"}
-                keyLabel={(binding && shortcutLabel(binding)) || undefined}
-                hold={binding?.triggerMode === "pressHold"}
-              />
+          <div className="mx-auto w-full max-w-[820px]">
+            <header>
+              <h1 className="text-[18px] font-semibold tracking-tight text-[var(--color-fg)]">
+                {t("onboarding.simple.more.hubTitle")}
+              </h1>
+              <p className="mt-1 text-[12.5px] text-[var(--color-fg-subtle)]">
+                {t("onboarding.simple.more.hubSubtitle")}
+              </p>
+            </header>
+
+            <div className="mt-6 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              {SIMPLE_MORE_FEATURE_META.map((item) => {
+                const itemBinding = item.key === "liveInterpret"
+                  ? undefined
+                  : bindings.data?.find((entry) => entry.target.kind === "assistant" && entry.target.action === item.key);
+                const keyBadge = itemBinding ? shortcutLabel(itemBinding) : "";
+                const showLiveBadge = item.key === "liveInterpret" && liveInterpretActive;
+                const showPluginBadge = item.key === "liveInterpret" && !liveInterpretActive && liveInterpretModelsLoaded && liveInterpretModels.length === 0;
+
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => openFeature(item.key)}
+                    className={cn(
+                      "group flex min-h-[136px] cursor-pointer flex-col justify-between rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] p-5 text-left transition-colors duration-[var(--dur-base)]",
+                      "hover:border-[var(--color-line-strong)] hover:bg-[var(--color-surface-hover)]",
+                      "focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]",
+                    )}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="inline-flex h-9 w-9 flex-none items-center justify-center rounded-[var(--radius-sm)] border border-[var(--accent-soft-border)] bg-[var(--accent-soft)] text-[var(--color-accent-text)]">
+                        {item.icon}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {keyBadge && (
+                          <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] bg-[var(--color-bg)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--color-fg-muted)]">
+                            {keyBadge}
+                          </span>
+                        )}
+                        {showLiveBadge && (
+                          <span className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] bg-[color-mix(in_srgb,var(--color-ok)_12%,transparent)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-ok)]">
+                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-ok)]" aria-hidden />
+                            {t("onboarding.simple.more.badge.running")}
+                          </span>
+                        )}
+                        {showPluginBadge && (
+                          <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] bg-[var(--color-bg)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
+                            {t("onboarding.simple.more.badge.needsPlugin")}
+                          </span>
+                        )}
+                        <ChevronRight
+                          className="h-4 w-4 text-[var(--color-fg-faint)] transition-transform duration-[var(--dur-fast)] group-hover:translate-x-0.5 group-hover:text-[var(--color-fg-muted)]"
+                          strokeWidth={1.75}
+                          aria-hidden
+                        />
+                      </div>
+                    </div>
+
+                    <div className="mt-4">
+                      <h2 className="text-[14.5px] font-semibold tracking-tight text-[var(--color-fg)]">
+                        {t(item.labelKey)}
+                      </h2>
+                      <p className="mt-1 text-[12.5px] leading-[1.55] text-[var(--color-fg-muted)]">
+                        {t(item.descKey)}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
-          )}
-        </CrossSlide>
-      }
-    />
+          </div>
+        </ScrollFade>
+      ) : (
+        <SimpleSplit
+          controls={
+            <>
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <button
+                  type="button"
+                  onClick={() => openFeature(null)}
+                  className="inline-flex h-[28px] -ml-1.5 cursor-pointer items-center gap-1 rounded-[var(--radius-sm)] px-1.5 text-[12.5px] font-medium text-[var(--color-fg-muted)] transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-fg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+                >
+                  <ChevronLeft className="h-4 w-4" strokeWidth={1.8} aria-hidden />
+                  <span>{t("onboarding.simple.more.back")}</span>
+                </button>
+                <div className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-[var(--color-fg)]">
+                  <span className="flex-none text-[var(--color-accent-text)]">{current.compactIcon}</span>
+                  <span className="truncate">{t(current.labelKey)}</span>
+                </div>
+              </div>
+
+              {opened === "liveInterpret" ? (
+                <LiveInterpretControls simple />
+              ) : (
+                <SimpleAssistantControls action={opened} />
+              )}
+            </>
+          }
+          footer={<SimpleReadinessFoot />}
+          stage={
+            opened === "liveInterpret" ? (
+              <LiveInterpretStage />
+            ) : (
+              <div className="w-full max-w-[620px]">
+                <FeatureDemo
+                  className="fd-simple"
+                  kind={current.demo ?? "translate"}
+                  keyLabel={(binding && shortcutLabel(binding)) || undefined}
+                  hold={binding?.triggerMode === "pressHold"}
+                />
+              </div>
+            )
+          }
+        />
+      )}
+    </CrossSlide>
   );
 }
