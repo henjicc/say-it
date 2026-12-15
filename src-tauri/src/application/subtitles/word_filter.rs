@@ -1,7 +1,7 @@
-//! 实时字幕本地词语过滤引擎与热重载缓存。
+//! 实时字幕过滤热重载缓存与执行入口（复用 `local_rules_engine` 共享引擎）。
 //!
-//! 唯一持久化文件：`<data_root>/subtitle-filter.json`（主程序与 `sayit-mcp` 共用同一份文件）。
-//! 运行中检测到文件修改时间或大小变化时自动热重载，支持外部 MCP 在直播中途无感切换词库。
+//! 唯一持久化文件：`<data_root>/subtitle-filter.json`（主程序与 `sayit-mcp` 共用）。
+//! 规则数据与听写「本地规则」完全独立，底层共用同一套 `LocalRule`（查找替换 + 正则表达式 + 黑名单）引擎。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -9,119 +9,27 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tauri::AppHandle;
 
-pub(crate) use super::word_filter_shared::{
-    is_ignorable_separator, sanitize_config, to_halfwidth, write_filter_config_atomically,
-    SubtitleFilterConfig, MAX_FILTER_FILE_BYTES, SUBTITLE_FILTER_FILE,
+use crate::application::local_rules_engine::{
+    apply_local_rules, validate_local_rule, ApplyOptions,
+};
+pub(crate) use crate::application::local_rules_schema::{
+    sanitize_subtitle_filter_config, write_filter_config_atomically, SubtitleFilterConfig,
+    MAX_FILTER_FILE_BYTES, SUBTITLE_FILTER_FILE,
 };
 #[cfg(test)]
-pub(crate) use super::word_filter_shared::SubtitleFilterRule;
+pub(crate) use crate::application::local_rules_schema::LocalRule;
 
 const STAT_POLL_INTERVAL: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Debug)]
-struct CompiledPattern {
-    chars: Vec<char>,
-    starts_ascii_alnum: bool,
-    ends_ascii_alnum: bool,
-    replacement: Option<String>,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct CompiledWordFilter {
     config: SubtitleFilterConfig,
-    patterns: Vec<CompiledPattern>,
-    max_pattern_len: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct NormChar {
-    ch: char,
-    byte_start: usize,
-    byte_end: usize,
-}
-
-fn normalize_stream(text: &str) -> Vec<NormChar> {
-    let mut out = Vec::with_capacity(text.len());
-    for (byte_start, raw) in text.char_indices() {
-        let byte_end = byte_start + raw.len_utf8();
-        let hw = to_halfwidth(raw);
-        if hw == '\n' || hw == '\r' {
-            out.push(NormChar {
-                ch: '\n',
-                byte_start,
-                byte_end,
-            });
-            continue;
-        }
-        if is_ignorable_separator(hw) {
-            continue;
-        }
-        for lower in hw.to_lowercase() {
-            out.push(NormChar {
-                ch: lower,
-                byte_start,
-                byte_end,
-            });
-        }
-    }
-    out
-}
-
-fn left_boundary_ok(text: &str, byte_start: usize, starts_ascii_alnum: bool) -> bool {
-    if !starts_ascii_alnum || byte_start == 0 {
-        return true;
-    }
-    let Some(prev) = text[..byte_start].chars().next_back() else {
-        return true;
-    };
-    !to_halfwidth(prev).is_ascii_alphanumeric()
-}
-
-fn right_boundary_ok(text: &str, byte_end: usize, ends_ascii_alnum: bool) -> bool {
-    if !ends_ascii_alnum || byte_end >= text.len() {
-        return true;
-    }
-    let Some(next) = text[byte_end..].chars().next() else {
-        return true;
-    };
-    !to_halfwidth(next).is_ascii_alphanumeric()
 }
 
 impl CompiledWordFilter {
     pub(crate) fn from_config(config: SubtitleFilterConfig) -> Self {
-        let config = sanitize_config(config);
-        let mut patterns = Vec::new();
-        for rule in &config.rules {
-            if !rule.enabled {
-                continue;
-            }
-            let replacement = (!rule.replacement.is_empty()).then(|| rule.replacement.clone());
-            for phrase in std::iter::once(&rule.term).chain(rule.aliases.iter()) {
-                let chars: Vec<char> = normalize_stream(phrase)
-                    .into_iter()
-                    .filter(|item| item.ch != '\n')
-                    .map(|item| item.ch)
-                    .collect();
-                if chars.is_empty() {
-                    continue;
-                }
-                let starts_ascii_alnum = chars[0].is_ascii_alphanumeric();
-                let ends_ascii_alnum = chars.last().is_some_and(|c| c.is_ascii_alphanumeric());
-                patterns.push(CompiledPattern {
-                    chars,
-                    starts_ascii_alnum,
-                    ends_ascii_alnum,
-                    replacement: replacement.clone(),
-                });
-            }
-        }
-        // 长词优先匹配，避免短别名先吞掉长词组的一半。
-        patterns.sort_by(|a, b| b.chars.len().cmp(&a.chars.len()));
-        let max_pattern_len = patterns.first().map_or(0, |p| p.chars.len());
         Self {
-            config,
-            patterns,
-            max_pattern_len,
+            config: sanitize_subtitle_filter_config(config),
         }
     }
 
@@ -129,127 +37,29 @@ impl CompiledWordFilter {
         &self.config
     }
 
-    fn mask_for(&self, pattern: &CompiledPattern) -> String {
-        if let Some(custom) = &pattern.replacement {
-            return custom.clone();
-        }
-        if self.config.mask_mode == "custom" {
-            return self.config.custom_mask.clone();
-        }
-        "*".repeat(pattern.chars.len().clamp(3, 6))
-    }
-
     pub(crate) fn filter_original(&self, text: &str, is_partial: bool) -> String {
-        if !self.config.enabled || !self.config.filter_original || self.patterns.is_empty() {
+        if !self.config.enabled || !self.config.filter_original || self.config.rules.is_empty() {
             return text.to_string();
         }
         self.apply(text, is_partial)
     }
 
     pub(crate) fn filter_translation(&self, text: &str, is_partial: bool) -> String {
-        if !self.config.enabled || !self.config.filter_translation || self.patterns.is_empty() {
+        if !self.config.enabled || !self.config.filter_translation || self.config.rules.is_empty() {
             return text.to_string();
         }
         self.apply(text, is_partial)
     }
 
     fn apply(&self, text: &str, is_partial: bool) -> String {
-        if text.is_empty() {
-            return String::new();
-        }
-        let norm = normalize_stream(text);
-        if norm.is_empty() {
-            return text.to_string();
-        }
-
-        let mut output = String::with_capacity(text.len());
-        let mut raw_cursor = 0usize;
-        let mut idx = 0usize;
-        let mut last_match_norm_end = 0usize;
-
-        while idx < norm.len() {
-            if norm[idx].ch == '\n' {
-                idx += 1;
-                continue;
-            }
-            let mut matched: Option<(&CompiledPattern, usize)> = None;
-            for pattern in &self.patterns {
-                let len = pattern.chars.len();
-                if idx + len > norm.len() {
-                    continue;
-                }
-                if !left_boundary_ok(text, norm[idx].byte_start, pattern.starts_ascii_alnum) {
-                    continue;
-                }
-                let mut same = true;
-                for offset in 0..len {
-                    if norm[idx + offset].ch != pattern.chars[offset] {
-                        same = false;
-                        break;
-                    }
-                }
-                if !same {
-                    continue;
-                }
-                let end_byte = norm[idx + len - 1].byte_end;
-                if !right_boundary_ok(text, end_byte, pattern.ends_ascii_alnum) {
-                    continue;
-                }
-                matched = Some((pattern, len));
-                break;
-            }
-            if let Some((pattern, len)) = matched {
-                let start_byte = norm[idx].byte_start;
-                let end_byte = norm[idx + len - 1].byte_end;
-                if start_byte > raw_cursor {
-                    output.push_str(&text[raw_cursor..start_byte]);
-                }
-                output.push_str(&self.mask_for(pattern));
-                raw_cursor = end_byte;
-                idx += len;
-                last_match_norm_end = idx;
-            } else {
-                idx += 1;
-            }
-        }
-
-        let mut tail_cut_byte = text.len();
-        if is_partial && self.config.holdback_enabled && self.max_pattern_len > 1 {
-            let search_start =
-                last_match_norm_end.max(norm.len().saturating_sub(self.max_pattern_len - 1));
-            for k in search_start..norm.len() {
-                if norm[k].ch == '\n' {
-                    continue;
-                }
-                let tail_slice = &norm[k..];
-                if tail_slice.iter().any(|item| item.ch == '\n') {
-                    continue;
-                }
-                let suf_len = tail_slice.len();
-                let is_prefix = self.patterns.iter().any(|pattern| {
-                    pattern.chars.len() > suf_len
-                        && left_boundary_ok(text, norm[k].byte_start, pattern.starts_ascii_alnum)
-                        && tail_slice
-                            .iter()
-                            .enumerate()
-                            .all(|(i, item)| item.ch == pattern.chars[i])
-                });
-                if is_prefix {
-                    tail_cut_byte = norm[k].byte_start;
-                    break;
-                }
-            }
-        }
-
-        if tail_cut_byte > raw_cursor {
-            let slice = &text[raw_cursor..tail_cut_byte];
-            if tail_cut_byte < text.len() {
-                output.push_str(slice.trim_end_matches(|c: char| c != '\n' && c.is_whitespace()));
-            } else {
-                output.push_str(slice);
-            }
-        }
-        output
+        let options = ApplyOptions::subtitle_filter(
+            &self.config.mask_mode,
+            &self.config.custom_mask,
+            is_partial,
+            self.config.holdback_enabled,
+        );
+        apply_local_rules(text, &self.config.rules, &options)
+            .unwrap_or_else(|_| text.to_string())
     }
 }
 
@@ -300,7 +110,7 @@ fn read_config_from_path(path: &Path) -> ReadOutcome {
         Err(err) => return ReadOutcome::Invalid(format!("读取配置文件失败：{err}"), Some(stamp)),
     };
     match serde_json::from_str::<SubtitleFilterConfig>(&text) {
-        Ok(parsed) => ReadOutcome::Loaded(sanitize_config(parsed), stamp),
+        Ok(parsed) => ReadOutcome::Loaded(sanitize_subtitle_filter_config(parsed), stamp),
         Err(err) => ReadOutcome::Invalid(format!("解析配置 JSON 失败：{err}"), Some(stamp)),
     }
 }
@@ -378,7 +188,6 @@ pub(crate) fn current_filter_for_path(path: &Path, force_stat: bool) -> Compiled
         ReadOutcome::Invalid(reason, stamp) => {
             eprintln!("[subtitle-filter] 热重载失败（{}）：{reason}", path.display());
             if let Some(prev) = prev_valid_same_path {
-                // 文件损坏或短暂不可读时保留上一次有效过滤引擎，避免静默关闭敏感词遮挡。
                 if let Some(entry) = guard.as_mut() {
                     entry.last_stat = now;
                     entry.stamp = stamp;
@@ -406,8 +215,11 @@ pub(crate) fn save_config(
     app: &AppHandle,
     config: SubtitleFilterConfig,
 ) -> Result<SubtitleFilterConfig, String> {
+    let sanitized = sanitize_subtitle_filter_config(config);
+    for rule in sanitized.rules.iter().filter(|r| r.enabled) {
+        validate_local_rule(rule)?;
+    }
     let path = filter_path(app)?;
-    let sanitized = sanitize_config(config);
     write_filter_config_atomically(&path, &sanitized)?;
     let stamp = read_file_stamp(&path);
     let compiled = CompiledWordFilter::from_config(sanitized.clone());
@@ -426,17 +238,33 @@ pub(crate) fn save_config(
 mod tests {
     use super::*;
 
-    fn rule(term: &str, aliases: &[&str], replacement: &str) -> SubtitleFilterRule {
-        SubtitleFilterRule {
+    fn find_rule(term: &str, aliases: &[&str], replacement: &str) -> LocalRule {
+        LocalRule {
             id: format!("r-{term}"),
-            term: term.into(),
-            aliases: aliases.iter().map(|s| (*s).into()).collect(),
-            replacement: replacement.into(),
             enabled: true,
+            mode: "find".into(),
+            find: term.into(),
+            aliases: aliases.iter().map(|s| (*s).into()).collect(),
+            flags: "gi".into(),
+            replacement: replacement.into(),
+            ..LocalRule::default()
         }
     }
 
-    fn enabled_filter(rules: Vec<SubtitleFilterRule>) -> CompiledWordFilter {
+    fn regex_rule(name: &str, pattern: &str, flags: &str, replacement: &str) -> LocalRule {
+        LocalRule {
+            id: format!("re-{name}"),
+            enabled: true,
+            name: name.into(),
+            mode: "regex".into(),
+            pattern: pattern.into(),
+            flags: flags.into(),
+            replacement: replacement.into(),
+            ..LocalRule::default()
+        }
+    }
+
+    fn enabled_filter(rules: Vec<LocalRule>) -> CompiledWordFilter {
         CompiledWordFilter::from_config(SubtitleFilterConfig {
             enabled: true,
             filter_original: true,
@@ -449,11 +277,15 @@ mod tests {
     }
 
     #[test]
-    fn masks_case_punctuation_fullwidth_and_mixed_cjk_latin_variants() {
+    fn masks_case_punctuation_fullwidth_mixed_cjk_latin_and_regex_rules() {
+        let mut bl_rule = find_rule("Cloud", &[], "[MASK]");
+        bl_rule.blacklist = vec!["weather".into()];
         let filter = enabled_filter(vec![
-            rule("CCP", &[], ""),
-            rule("President Xi", &[], ""),
-            rule("天安门 Square", &["天安门广场"], "[敏感词]"),
+            find_rule("CCP", &[], ""),
+            find_rule("President Xi", &[], ""),
+            find_rule("天安门 Square", &["天安门广场"], "[敏感词]"),
+            bl_rule,
+            regex_rule("手机号脱敏", r"1[3-9]\d(\d{4})(\d{4})", "g", "1**$2"),
         ]);
 
         assert_eq!(
@@ -465,17 +297,26 @@ mod tests {
             "We saw ****** at [敏感词]"
         );
         assert_eq!(
-            filter.filter_translation("不要提天安门广场和关于CCP的事", false),
-            "不要提[敏感词]和关于***的事"
+            filter.filter_translation("不要提天安门广场和关于CCP的事，联系13812345678", false),
+            "不要提[敏感词]和关于***的事，联系1**5678"
+        );
+        // 上下文黑名单：含 weather 时跳过 Cloud 规则
+        assert_eq!(
+            filter.filter_original("Check weather cloud today", false),
+            "Check weather cloud today"
+        );
+        assert_eq!(
+            filter.filter_original("Check cloud server today", false),
+            "Check [MASK] server today"
         );
     }
 
     #[test]
     fn ascii_word_boundary_and_clause_punctuation_prevent_false_positives() {
         let filter = enabled_filter(vec![
-            rule("CCP", &[], ""),
-            rule("ass", &[], ""),
-            rule("不安全", &[], ""),
+            find_rule("CCP", &[], ""),
+            find_rule("ass", &[], ""),
+            find_rule("不安全", &[], ""),
         ]);
         assert_eq!(
             filter.filter_original("classic grass and accp stay intact", false),
@@ -485,7 +326,6 @@ mod tests {
             filter.filter_original("关于CCP的讨论", false),
             "关于***的讨论"
         );
-        // 逗号与顿号不应跨越分句误杀。
         assert_eq!(
             filter.filter_original("这事不，安全第一；也不、安全第二", false),
             "这事不，安全第一；也不、安全第二"
@@ -494,25 +334,32 @@ mod tests {
 
     #[test]
     fn sanitize_drops_pure_separator_terms_and_deduplicates_normalized_terms() {
-        let cfg = sanitize_config(SubtitleFilterConfig {
+        let cfg = sanitize_subtitle_filter_config(SubtitleFilterConfig {
             enabled: true,
             rules: vec![
-                rule("---", &[], ""),
-                rule("...", &[], ""),
-                rule("CCP", &["C-C-P"], ""),
-                rule("c.c.p.", &["中共"], "[屏蔽]"),
+                find_rule("---", &[], ""),
+                find_rule("...", &[], ""),
+                find_rule("CCP", &["C-C-P"], ""),
+                find_rule("c.c.p.", &["中共"], "[屏蔽]"),
+                regex_rule("ip", r"\b\d+\.\d+\.\d+\.\d+\b", "g", "[IP]"),
             ],
             ..SubtitleFilterConfig::default()
         });
-        assert_eq!(cfg.rules.len(), 1);
-        assert_eq!(cfg.rules[0].term, "CCP");
+        assert_eq!(cfg.rules.len(), 2);
+        assert_eq!(cfg.rules[0].mode, "find");
+        assert_eq!(cfg.rules[0].find, "CCP");
         assert_eq!(cfg.rules[0].aliases, vec!["中共"]);
         assert_eq!(cfg.rules[0].replacement, "[屏蔽]");
+        assert_eq!(cfg.rules[1].mode, "regex");
+        assert_eq!(cfg.rules[1].pattern, r"\b\d+\.\d+\.\d+\.\d+\b");
     }
 
     #[test]
     fn streaming_holdback_prevents_partial_flash_and_flushes_on_mismatch_or_final() {
-        let filter = enabled_filter(vec![rule("President Xi", &[], ""), rule("CCP", &[], "")]);
+        let filter = enabled_filter(vec![
+            find_rule("President Xi", &[], ""),
+            find_rule("CCP", &[], ""),
+        ]);
 
         assert_eq!(
             filter.filter_original("Please ask President", true),
@@ -543,7 +390,7 @@ mod tests {
             mask_mode: "custom".into(),
             custom_mask: "[已隐藏]".into(),
             holdback_enabled: false,
-            rules: vec![rule("SecretRoom", &[], "")],
+            rules: vec![find_rule("SecretRoom", &[], "")],
         });
         assert_eq!(
             filter.filter_original("Join SecretRoom now", false),
@@ -557,7 +404,8 @@ mod tests {
 
     #[test]
     fn hot_reloads_on_external_update_and_retains_valid_cache_on_corrupt_file() {
-        let dir = std::env::temp_dir().join(format!("sayit-word-filter-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("sayit-word-filter-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(SUBTITLE_FILTER_FILE);
 
@@ -566,7 +414,7 @@ mod tests {
 
         let updated = SubtitleFilterConfig {
             enabled: true,
-            rules: vec![rule("AlphaSecret", &["BetaAlias"], "[MASK]")],
+            rules: vec![find_rule("AlphaSecret", &["BetaAlias"], "[MASK]")],
             ..SubtitleFilterConfig::default()
         };
         write_filter_config_atomically(&path, &updated).unwrap();
@@ -575,7 +423,6 @@ mod tests {
         assert!(reloaded.config().enabled);
         assert_eq!(reloaded.filter_original("Say BetaAlias", false), "Say [MASK]");
 
-        // 写入损坏 JSON 时保留上一次有效过滤引擎，避免静默停用。
         std::fs::write(&path, "{corrupt json").unwrap();
         let retained = current_filter_for_path(&path, true);
         assert!(retained.config().enabled);

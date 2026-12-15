@@ -1,15 +1,17 @@
 import { create } from "zustand";
 import { CMD, cmd } from "@/lib/tauri";
+import {
+  applyRulesPure,
+  normalizeFuzzyFindKey,
+  parseFindRulesFromText,
+  parseRegexRulesFromText,
+  serializeFindRulesToText,
+  serializeRegexRulesToText,
+  type ApplyRulesOptions,
+  type LocalRule,
+} from "@/features/dictation/localRulesEngine";
 
 export type SubtitleFilterMaskMode = "stars" | "custom";
-
-export interface SubtitleFilterRule {
-  id: string;
-  term: string;
-  aliases: string[];
-  replacement: string;
-  enabled: boolean;
-}
 
 export interface SubtitleFilterConfig {
   enabled: boolean;
@@ -18,7 +20,7 @@ export interface SubtitleFilterConfig {
   maskMode: SubtitleFilterMaskMode;
   customMask: string;
   holdbackEnabled: boolean;
-  rules: SubtitleFilterRule[];
+  rules: LocalRule[];
 }
 
 export function defaultSubtitleFilterConfig(): SubtitleFilterConfig {
@@ -33,25 +35,46 @@ export function defaultSubtitleFilterConfig(): SubtitleFilterConfig {
   };
 }
 
+function normalizeRule(raw: unknown, idx: number): LocalRule | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Partial<LocalRule> & { term?: unknown };
+  const findVal = typeof item.find === "string"
+    ? item.find
+    : typeof item.term === "string"
+      ? item.term
+      : "";
+  const patternVal = typeof item.pattern === "string" ? item.pattern : "";
+  const isFind = item.mode === "find" || (!item.mode && Boolean(findVal) && !patternVal);
+  const aliases = Array.isArray(item.aliases)
+    ? item.aliases.filter((a): a is string => typeof a === "string").map((a) => a.trim()).filter(Boolean)
+    : [];
+  const blacklist = Array.isArray(item.blacklist)
+    ? item.blacklist.filter((b): b is string => typeof b === "string").map((b) => b.trim()).filter(Boolean)
+    : [];
+  const id = typeof item.id === "string" && item.id.trim()
+    ? item.id.trim()
+    : `sf-${idx}-${crypto.randomUUID()}`;
+  return {
+    id,
+    enabled: item.enabled !== false,
+    name: typeof item.name === "string" ? item.name : "",
+    mode: isFind ? "find" : "regex",
+    find: isFind ? findVal : "",
+    pattern: isFind ? "" : patternVal,
+    flags: typeof item.flags === "string" && item.flags.trim() ? item.flags : (isFind ? "gi" : "g"),
+    replacement: typeof item.replacement === "string" ? item.replacement : "",
+    ...(aliases.length > 0 ? { aliases } : {}),
+    ...(blacklist.length > 0 ? { blacklist } : {}),
+  };
+}
+
 function normalizeConfig(raw: Partial<SubtitleFilterConfig> | null | undefined): SubtitleFilterConfig {
   const base = defaultSubtitleFilterConfig();
   if (!raw || typeof raw !== "object") return base;
   const rawRules: unknown[] = Array.isArray(raw.rules) ? raw.rules : [];
-  const rules: SubtitleFilterRule[] = rawRules
-    .filter((item): item is Partial<SubtitleFilterRule> => Boolean(item && typeof item === "object"))
-    .map((item, idx) => ({
-      id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : `sf-${idx}-${crypto.randomUUID()}`,
-      term: typeof item.term === "string" ? item.term.trim() : "",
-      aliases: Array.isArray(item.aliases)
-        ? item.aliases
-            .filter((a): a is string => typeof a === "string")
-            .map((a) => a.trim())
-            .filter(Boolean)
-        : [],
-      replacement: typeof item.replacement === "string" ? item.replacement.trim() : "",
-      enabled: item.enabled !== false,
-    }))
-    .filter((item) => item.term.length > 0);
+  const rules = rawRules
+    .map((item, idx) => normalizeRule(item, idx))
+    .filter((item): item is LocalRule => item !== null);
   return {
     enabled: raw.enabled === true,
     filterOriginal: raw.filterOriginal !== false,
@@ -63,69 +86,19 @@ function normalizeConfig(raw: Partial<SubtitleFilterConfig> | null | undefined):
   };
 }
 
-/**
- * 批量文本解析：每行一条，支持以下格式（空行与 `#` 注释行自动忽略）：
- * - `原词`
- * - `原词 => 替换文字`（亦兼容 `=`）
- * - `原词 | 别名1, 别名2`
- * - `原词 | 别名1, 别名2 => 替换文字`
- */
-export function parseSubtitleFilterText(text: string): SubtitleFilterRule[] {
-  const rules: SubtitleFilterRule[] = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const arrowIndex = line.indexOf("=>");
-    const eqIndex = arrowIndex >= 0 ? -1 : line.indexOf("=");
-    const left = (
-      arrowIndex >= 0
-        ? line.slice(0, arrowIndex)
-        : eqIndex >= 0
-          ? line.slice(0, eqIndex)
-          : line
-    ).trim();
-    const replacement = (
-      arrowIndex >= 0
-        ? line.slice(arrowIndex + 2)
-        : eqIndex >= 0
-          ? line.slice(eqIndex + 1)
-          : ""
-    ).trim();
-    if (!left) continue;
-    const pipeIndex = left.indexOf("|");
-    const term = (pipeIndex >= 0 ? left.slice(0, pipeIndex) : left).trim();
-    if (!term || !normalizeFilterTermKey(term)) continue;
-    const aliases = pipeIndex >= 0
-      ? left
-          .slice(pipeIndex + 1)
-          .split(/[,，、|]+/)
-          .map((item) => item.trim())
-          .filter((item) => Boolean(item && normalizeFilterTermKey(item)))
-      : [];
-    rules.push({
-      id: `sf-${crypto.randomUUID()}`,
-      term,
-      aliases,
-      replacement,
-      enabled: true,
-    });
-  }
-  return rules;
+/** 将字幕过滤规则序列化为纯文本（同时包含查找替换与正则表达式，支持直接导出/再导入）。 */
+export function serializeSubtitleFilterText(rules: LocalRule[]): string {
+  const findText = serializeFindRulesToText(rules);
+  const regexText = serializeRegexRulesToText(rules);
+  return [findText, regexText].filter(Boolean).join("\n\n");
 }
 
-export function serializeSubtitleFilterText(rules: SubtitleFilterRule[]): string {
-  return rules
-    .map((rule) => {
-      const left = rule.aliases.length > 0
-        ? `${rule.term} | ${rule.aliases.join(", ")}`
-        : rule.term;
-      return rule.replacement ? `${left} => ${rule.replacement}` : left;
-    })
-    .join("\n");
-}
-
-/** 导入 `.json` 或 `.txt` 词表文件，兼容数组、完整配置对象及纯文本逐行词表。 */
-export function parseImportedFilterFile(content: string, fileName: string): SubtitleFilterRule[] {
+/** 导入 `.json` 或 `.txt` 规则文件，兼容数组、完整配置对象、查找替换文本与 `/regex/flags => ...` 正则文本。 */
+export function parseImportedFilterFile(
+  content: string,
+  fileName: string,
+  locale: "zh-Hans" | "zh-Hant" | "en" = "zh-Hans",
+): LocalRule[] {
   const trimmed = content.trim();
   if (!trimmed) return [];
   if (/\.json$/i.test(fileName) || trimmed.startsWith("{") || trimmed.startsWith("[")) {
@@ -137,122 +110,97 @@ export function parseImportedFilterFile(content: string, fileName: string): Subt
           ? (parsed as { rules: unknown[] }).rules
           : null;
       if (rawList) {
-        return normalizeConfig({ rules: rawList as SubtitleFilterRule[] }).rules;
+        return normalizeConfig({ rules: rawList as LocalRule[] }).rules.filter(
+          (r) => (r.mode === "find" ? Boolean(normalizeFuzzyFindKey(r.find ?? "")) : Boolean(r.pattern)),
+        );
       }
     } catch {
       /* 回退到纯文本行解析 */
     }
   }
-  return parseSubtitleFilterText(content);
-}
 
-function toHalfwidthChar(ch: string): string {
-  const code = ch.charCodeAt(0);
-  if (code === 0x3000) return " ";
-  if (code >= 0xff01 && code <= 0xff5e) return String.fromCharCode(code - 0xfee0);
-  return ch;
-}
-
-const SEP_RE = /[\s._\-·•・'’"`/\\*~|\u200B\u200C\u200D\uFEFF]/;
-const ASCII_ALNUM_RE = /^[A-Za-z0-9]$/;
-
-export function normalizeFilterTermKey(text: string): string {
-  return normalizePreviewChars(text)
-    .filter((item) => item.ch !== "\n")
-    .map((item) => item.ch)
-    .join("");
-}
-
-interface NormChar {
-  ch: string;
-  start: number;
-  end: number;
-}
-
-function normalizePreviewChars(text: string): NormChar[] {
-  const out: NormChar[] = [];
-  for (let i = 0; i < text.length; ) {
-    const cp = text.codePointAt(i)!;
-    const raw = String.fromCodePoint(cp);
-    const next = i + raw.length;
-    const hw = toHalfwidthChar(raw);
-    if (hw === "\n" || hw === "\r") {
-      out.push({ ch: "\n", start: i, end: next });
-    } else if (!SEP_RE.test(hw)) {
-      out.push({ ch: hw.toLowerCase(), start: i, end: next });
+  const regexLines: string[] = [];
+  const findLines: string[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+    if (/^\/.+\/[gims]*\s*=>/.test(line)) {
+      regexLines.push(line);
+    } else {
+      findLines.push(line);
     }
-    i = next;
   }
-  return out;
+  const importedRegex = regexLines.length > 0
+    ? parseRegexRulesFromText(regexLines.join("\n"), locale).rules.map((r) => ({ ...r, mode: "regex" as const }))
+    : [];
+  const importedFind = findLines.length > 0
+    ? parseFindRulesFromText(findLines.join("\n"), { allowBareTerm: true }).filter((r) =>
+        Boolean(normalizeFuzzyFindKey(r.find ?? "")),
+      )
+    : [];
+  return [...importedRegex, ...importedFind];
 }
 
-/** 仅用于前端舞台预览的轻量过滤实现（实际字幕输出过滤以 Rust 后端 `word_filter.rs` 为唯一权威）。 */
+export function buildSubtitleFilterPreviewOptions(config: SubtitleFilterConfig): ApplyRulesOptions {
+  return {
+    trim: false,
+    fuzzyFind: true,
+    defaultFindMask: {
+      mode: config.maskMode,
+      customMask: config.customMask,
+    },
+  };
+}
+
+/** 前端舞台预览（共用 `localRulesEngine.ts` 的 `applyRulesPure`；实际输出过滤以 Rust 端为唯一权威）。 */
 export function applySubtitleFilterPreview(
   text: string,
   config: SubtitleFilterConfig,
   kind: "original" | "translation",
 ): string {
-  if (!text || !config.enabled) return text;
+  if (!text || !config.enabled || config.rules.length === 0) return text;
   if (kind === "original" && !config.filterOriginal) return text;
   if (kind === "translation" && !config.filterTranslation) return text;
-  const patterns = config.rules
-    .filter((rule) => rule.enabled)
-    .flatMap((rule) => [rule.term, ...rule.aliases].map((phrase) => ({
-      chars: normalizePreviewChars(phrase).filter((c) => c.ch !== "\n").map((c) => c.ch),
-      replacement: rule.replacement.trim(),
-    })))
-    .filter((p) => p.chars.length > 0)
-    .sort((a, b) => b.chars.length - a.chars.length);
-  if (patterns.length === 0) return text;
+  return applyRulesPure(text, config.rules, buildSubtitleFilterPreviewOptions(config));
+}
 
-  const norm = normalizePreviewChars(text);
-  let out = "";
-  let cursor = 0;
-  let i = 0;
-  while (i < norm.length) {
-    if (norm[i].ch === "\n") {
-      i += 1;
-      continue;
-    }
-    let hit: (typeof patterns)[number] | null = null;
-    for (const p of patterns) {
-      if (i + p.chars.length > norm.length) continue;
-      const startAscii = ASCII_ALNUM_RE.test(p.chars[0]);
-      if (startAscii && norm[i].start > 0) {
-        const prev = toHalfwidthChar(text[norm[i].start - 1]);
-        if (ASCII_ALNUM_RE.test(prev)) continue;
+export function mergeImportedSubtitleFilterRules(
+  existing: LocalRule[],
+  imported: LocalRule[],
+): LocalRule[] {
+  const next = existing.map((r) => ({ ...r }));
+  for (const item of imported) {
+    if (item.mode === "find") {
+      const key = normalizeFuzzyFindKey(item.find ?? "");
+      if (!key) continue;
+      const idx = next.findIndex((r) => r.mode === "find" && normalizeFuzzyFindKey(r.find ?? "") === key);
+      if (idx >= 0) {
+        const prev = next[idx];
+        const aliases = Array.from(new Set([...(prev.aliases ?? []), ...(item.aliases ?? [])]));
+        const blacklist = Array.from(new Set([...(prev.blacklist ?? []), ...(item.blacklist ?? [])]));
+        next[idx] = {
+          ...prev,
+          replacement: item.replacement || prev.replacement,
+          flags: item.flags || prev.flags,
+          enabled: item.enabled,
+          ...(aliases.length > 0 ? { aliases } : {}),
+          ...(blacklist.length > 0 ? { blacklist } : {}),
+        };
+      } else {
+        next.push(item);
       }
-      let ok = true;
-      for (let k = 0; k < p.chars.length; k++) {
-        if (norm[i + k].ch !== p.chars[k]) {
-          ok = false;
-          break;
-        }
+    } else if (item.pattern) {
+      const idx = next.findIndex(
+        (r) => r.mode !== "find" && ((item.name && r.name === item.name) || r.pattern === item.pattern),
+      );
+      if (idx >= 0) {
+        next[idx] = { ...next[idx], ...item, id: next[idx].id };
+      } else {
+        next.unshift(item);
       }
-      if (!ok) continue;
-      const endPos = norm[i + p.chars.length - 1].end;
-      const endAscii = ASCII_ALNUM_RE.test(p.chars[p.chars.length - 1]);
-      if (endAscii && endPos < text.length) {
-        const next = toHalfwidthChar(text[endPos]);
-        if (ASCII_ALNUM_RE.test(next)) continue;
-      }
-      hit = p;
-      break;
-    }
-    if (hit) {
-      const startPos = norm[i].start;
-      const endPos = norm[i + hit.chars.length - 1].end;
-      out += text.slice(cursor, startPos);
-      out += hit.replacement
-        || (config.maskMode === "custom" ? config.customMask : "*".repeat(Math.max(3, Math.min(hit.chars.length, 6))));
-      cursor = endPos;
-      i += hit.chars.length;
-    } else {
-      i += 1;
     }
   }
-  out += text.slice(cursor);
-  return out;
+  return next;
 }
 
 interface SubtitleFilterState {
@@ -260,8 +208,9 @@ interface SubtitleFilterState {
   loaded: boolean;
   saving: boolean;
   load: (force?: boolean) => Promise<void>;
-  save: (next: SubtitleFilterConfig) => Promise<SubtitleFilterConfig>;
-  patch: (partial: Partial<SubtitleFilterConfig>) => Promise<SubtitleFilterConfig>;
+  patch: (
+    partial: Partial<SubtitleFilterConfig> | ((current: SubtitleFilterConfig) => Partial<SubtitleFilterConfig>),
+  ) => Promise<SubtitleFilterConfig>;
 }
 
 let writeQueue: Promise<unknown> = Promise.resolve();
@@ -288,34 +237,14 @@ export const useSubtitleFilterStore = create<SubtitleFilterState>((set, get) => 
       set({ config: clean, loaded: true });
     }
   },
-  save: async (next) => {
-    const normalized = normalizeConfig(next);
+  patch: async (partialOrUpdater) => {
     const seq = ++latestSaveSeq;
-    const fallback = lastConfirmedConfig ?? get().config;
-    set({ config: normalized, loaded: true, saving: true });
-    return enqueueWrite(async () => {
-      try {
-        const saved = await cmd<SubtitleFilterConfig>(CMD.saveSubtitleFilterConfig, { config: normalized });
-        const clean = normalizeConfig(saved);
-        lastConfirmedConfig = clean;
-        if (seq === latestSaveSeq) {
-          set({ config: clean, loaded: true, saving: false });
-        }
-        return clean;
-      } catch (error) {
-        if (seq === latestSaveSeq) {
-          set({ config: fallback, saving: false });
-        }
-        throw error;
-      }
-    });
-  },
-  patch: async (partial) => {
-    const seq = ++latestSaveSeq;
-    const needsFreshRead = !get().loaded || partial.rules === undefined;
+    const isFn = typeof partialOrUpdater === "function";
+    const needsFreshRead = !get().loaded || (!isFn && partialOrUpdater.rules === undefined);
     const optimisticBase = get().config;
     if (get().loaded) {
-      set({ config: normalizeConfig({ ...optimisticBase, ...partial }), saving: true });
+      const delta = isFn ? partialOrUpdater(optimisticBase) : partialOrUpdater;
+      set({ config: normalizeConfig({ ...optimisticBase, ...delta }), saving: true });
     } else {
       set({ saving: true });
     }
@@ -327,7 +256,8 @@ export const useSubtitleFilterStore = create<SubtitleFilterState>((set, get) => 
           base = normalizeConfig(remote);
           lastConfirmedConfig = base;
         }
-        const merged = normalizeConfig({ ...base, ...partial });
+        const delta = isFn ? partialOrUpdater(base) : partialOrUpdater;
+        const merged = normalizeConfig({ ...base, ...delta });
         const saved = await cmd<SubtitleFilterConfig>(CMD.saveSubtitleFilterConfig, { config: merged });
         const clean = normalizeConfig(saved);
         lastConfirmedConfig = clean;

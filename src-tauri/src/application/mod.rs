@@ -22,6 +22,8 @@ pub(crate) mod idle_reclaim;
 pub(crate) mod learning;
 pub(crate) mod live_interpret;
 pub(crate) mod llm_models;
+pub(crate) mod local_rules_engine;
+pub(crate) mod local_rules_schema;
 pub(crate) mod mcp_bridge;
 pub(crate) mod meeting;
 pub(crate) mod performance;

@@ -744,12 +744,205 @@ function compileRules(rules: LocalRule[]): CompiledStep[] {
   return steps;
 }
 
+export interface DefaultFindMask {
+  mode: "stars" | "custom";
+  customMask: string;
+}
+
+export interface ApplyRulesOptions {
+  /** 是否对结果做首尾 trim，听写默认 true；实时字幕保留换行传 false。 */
+  trim?: boolean;
+  /** 开启词内分隔符/全半角宽容查找（实时字幕过滤使用）。 */
+  fuzzyFind?: boolean;
+  /** `find` 规则 replacement 为空时的默认遮挡方式（实时字幕过滤使用）。 */
+  defaultFindMask?: DefaultFindMask;
+}
+
+function toHalfwidthChar(ch: string): string {
+  const code = ch.charCodeAt(0);
+  if (code === 0x3000) return " ";
+  if (code >= 0xff01 && code <= 0xff5e) return String.fromCharCode(code - 0xfee0);
+  return ch;
+}
+
+const FUZZY_SEP_RE = /[\s._\-·•・'’"`/\\*~|\u200B\u200C\u200D\uFEFF]/;
+const FUZZY_ASCII_ALNUM_RE = /^[A-Za-z0-9]$/;
+
+interface FuzzyNormChar {
+  ch: string;
+  rawHw: string;
+  start: number;
+  end: number;
+}
+
+function normalizeFuzzyChars(text: string): FuzzyNormChar[] {
+  const out: FuzzyNormChar[] = [];
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    const raw = String.fromCodePoint(cp);
+    const next = i + raw.length;
+    const hw = toHalfwidthChar(raw);
+    if (hw === "\n" || hw === "\r") {
+      out.push({ ch: "\n", rawHw: "\n", start: i, end: next });
+    } else if (!FUZZY_SEP_RE.test(hw)) {
+      out.push({ ch: hw.toLowerCase(), rawHw: hw, start: i, end: next });
+    }
+    i = next;
+  }
+  return out;
+}
+
+export function normalizeFuzzyFindKey(text: string): string {
+  return normalizeFuzzyChars(text)
+    .filter((item) => item.ch !== "\n")
+    .map((item) => item.ch)
+    .join("");
+}
+
+function applyFuzzyFindRules(
+  text: string,
+  rules: LocalRule[],
+  defaultMask?: DefaultFindMask,
+): string {
+  if (!text || rules.length === 0) return text;
+  const compiledRules = rules.map((rule) => ({
+    replacement: rule.replacement ?? "",
+    blacklist: (rule.blacklist ?? [])
+      .map(makeContextTerm)
+      .filter((item): item is ContextTerm => item !== null),
+  }));
+  const patterns: Array<{
+    lowerChars: string[];
+    rawHwChars: string[];
+    ignoreCase: boolean;
+    ruleIdx: number;
+  }> = [];
+  rules.forEach((rule, ruleIdx) => {
+    const ignoreCase = rule.flags?.includes("i") ?? true;
+    const rawTerms = [rule.find ?? "", ...(rule.aliases ?? [])]
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const phrase of rawTerms) {
+      const items = normalizeFuzzyChars(phrase).filter((c) => c.ch !== "\n");
+      if (items.length === 0) continue;
+      patterns.push({
+        lowerChars: items.map((c) => c.ch),
+        rawHwChars: items.map((c) => c.rawHw),
+        ignoreCase,
+        ruleIdx,
+      });
+    }
+  });
+  if (patterns.length === 0) return text;
+  patterns.sort((a, b) => b.lowerChars.length - a.lowerChars.length);
+
+  const norm = normalizeFuzzyChars(text);
+  const lowerText = text.toLowerCase();
+  const blacklistCache: (boolean | undefined)[] = new Array(compiledRules.length);
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  while (i < norm.length) {
+    if (norm[i].ch === "\n") {
+      i += 1;
+      continue;
+    }
+    let hit: (typeof patterns)[number] | null = null;
+    for (const p of patterns) {
+      const len = p.lowerChars.length;
+      if (i + len > norm.length) continue;
+      const startAscii = FUZZY_ASCII_ALNUM_RE.test(p.lowerChars[0]);
+      if (startAscii && norm[i].start > 0) {
+        const prev = toHalfwidthChar(text[norm[i].start - 1]);
+        if (FUZZY_ASCII_ALNUM_RE.test(prev)) continue;
+      }
+      let ok = true;
+      for (let k = 0; k < len; k += 1) {
+        const match = p.ignoreCase
+          ? norm[i + k].ch === p.lowerChars[k]
+          : norm[i + k].rawHw === p.rawHwChars[k];
+        if (!match) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      const endPos = norm[i + len - 1].end;
+      const endAscii = FUZZY_ASCII_ALNUM_RE.test(p.lowerChars[len - 1]);
+      if (endAscii && endPos < text.length) {
+        const next = toHalfwidthChar(text[endPos]);
+        if (FUZZY_ASCII_ALNUM_RE.test(next)) continue;
+      }
+      let blocked = blacklistCache[p.ruleIdx];
+      if (blocked === undefined) {
+        const bl = compiledRules[p.ruleIdx].blacklist;
+        blocked = bl.length > 0 && textHasBlacklist(text, lowerText, bl);
+        blacklistCache[p.ruleIdx] = blocked;
+      }
+      if (blocked) continue;
+      hit = p;
+      break;
+    }
+    if (hit) {
+      const startPos = norm[i].start;
+      const endPos = norm[i + hit.lowerChars.length - 1].end;
+      out += text.slice(cursor, startPos);
+      const explicit = compiledRules[hit.ruleIdx].replacement;
+      if (explicit) {
+        out += explicit;
+      } else if (defaultMask) {
+        out += defaultMask.mode === "custom"
+          ? defaultMask.customMask
+          : "*".repeat(Math.max(3, Math.min(hit.lowerChars.length, 6)));
+      }
+      cursor = endPos;
+      i += hit.lowerChars.length;
+    } else {
+      i += 1;
+    }
+  }
+  return out + text.slice(cursor);
+}
+
 /**
  * 纯管道：按顺序对启用规则做 find→replace（查找替换批处理按首字符分桶单趟扫描，
- * 支持上千词条低延迟匹配、别名与上下文黑名单）。
+ * 支持上千词条低延迟匹配、别名与上下文黑名单；可选启用模糊分隔符匹配与默认遮挡，供实时字幕过滤共用）。
  */
-export function applyRulesPure(text: string, rules: LocalRule[]): string {
+export function applyRulesPure(
+  text: string,
+  rules: LocalRule[],
+  options?: ApplyRulesOptions,
+): string {
   let out = String(text ?? "");
+  const shouldTrim = options?.trim !== false;
+  if (options?.fuzzyFind) {
+    const enabled = rules.filter((r) => Boolean(r && r.enabled));
+    let idx = 0;
+    while (idx < enabled.length) {
+      if (enabled[idx].mode === "find") {
+        const start = idx;
+        while (idx < enabled.length && enabled[idx].mode === "find") idx += 1;
+        out = applyFuzzyFindRules(out, enabled.slice(start, idx), options.defaultFindMask);
+        continue;
+      }
+      const r = enabled[idx++];
+      if (!r.pattern) continue;
+      const blacklist = (r.blacklist ?? [])
+        .map(makeContextTerm)
+        .filter((item): item is ContextTerm => item !== null);
+      if (blacklist.length > 0 && textHasBlacklist(out, out.toLowerCase(), blacklist)) {
+        continue;
+      }
+      try {
+        const re = new RegExp(r.pattern, r.flags || "g");
+        out = out.replace(re, r.replacement ?? "");
+      } catch {
+        continue;
+      }
+    }
+    return shouldTrim ? out.trim() : out;
+  }
+
   const steps = compileRules(rules);
   for (const step of steps) {
     if (step.kind === "findBatch") {
@@ -768,7 +961,7 @@ export function applyRulesPure(text: string, rules: LocalRule[]): string {
       continue; // 替换异常（如非法 $ 引用）：跳过
     }
   }
-  return out.trim();
+  return shouldTrim ? out.trim() : out;
 }
 
 const TERM_SPLIT_RE = /[,，、|]+/;
@@ -812,7 +1005,10 @@ function splitUnescapedBlacklist(raw: string): { main: string; blacklist: string
 }
 
 /** 解析纯文本为查找替换规则列表，支持 `原词1, 原词2 = 替换词 ! 黑名单词1, 黑名单词2` 及 `[Aa]` 区分大小写。 */
-export function parseFindRulesFromText(text: string): LocalRule[] {
+export function parseFindRulesFromText(
+  text: string,
+  options?: { allowBareTerm?: boolean },
+): LocalRule[] {
   const rules: LocalRule[] = [];
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
@@ -825,9 +1021,17 @@ export function parseFindRulesFromText(text: string): LocalRule[] {
       body = body.slice(4).trimStart();
     }
     const sepMatch = body.match(/\s*(?:=>|->|→|=|\t)\s*/);
-    if (!sepMatch || sepMatch.index === undefined) continue;
-    const left = body.slice(0, sepMatch.index).trim();
-    const rightRaw = body.slice(sepMatch.index + sepMatch[0].length);
+    let left: string;
+    let rightRaw: string;
+    if (!sepMatch || sepMatch.index === undefined) {
+      if (!options?.allowBareTerm) continue;
+      const splitBl = splitUnescapedBlacklist(body);
+      left = splitBl.main.trim();
+      rightRaw = splitBl.blacklist.length > 0 ? ` ! ${splitBl.blacklist.join(", ")}` : "";
+    } else {
+      left = body.slice(0, sepMatch.index).trim();
+      rightRaw = body.slice(sepMatch.index + sepMatch[0].length);
+    }
     const terms = splitRuleTerms(left);
     if (terms.length === 0) continue;
     const { main: replacementRaw, blacklist } = splitUnescapedBlacklist(rightRaw);

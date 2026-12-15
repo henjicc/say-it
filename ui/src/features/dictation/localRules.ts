@@ -1,6 +1,6 @@
 // 本地处理对外入口：在 Web Worker 里跑正则管道，带超时保护。
 // 超时 / worker 创建失败时回退原文（或主线程同步执行），保证听写流程不被卡住。
-import { applyRulesPure, type LocalRule } from "./localRulesEngine";
+import { applyRulesPure, type ApplyRulesOptions, type LocalRule } from "./localRulesEngine";
 
 export interface LocalRunResult {
   text: string;
@@ -14,6 +14,7 @@ export function runLocalRules(
   text: string,
   rules: LocalRule[],
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  options?: ApplyRulesOptions,
 ): Promise<LocalRunResult> {
   const active = rules.filter((r) => r.enabled && (r.mode === "find" ? r.find : r.pattern));
   // 没有可执行规则：直接返回，省去 worker 启动开销。
@@ -42,11 +43,11 @@ export function runLocalRules(
         else finish({ text, timedOut: false, error: d.error });
       };
       worker.onerror = (e) => finish({ text, timedOut: false, error: String(e.message || e) });
-      worker.postMessage({ text, rules: active });
+      worker.postMessage({ text, rules: active, options });
     } catch (err) {
       // worker 不可用：退回主线程同步执行（无超时保护，但保证功能可用）。
       try {
-        finish({ text: applyRulesPure(text, active), timedOut: false });
+        finish({ text: applyRulesPure(text, active, options), timedOut: false });
       } catch (e) {
         finish({ text, timedOut: false, error: String(e) });
       }

@@ -13,7 +13,7 @@ import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
-import { useDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
+import { useDictPrefs } from "@/store/useDictPrefs";
 import {
   displayLocalRuleName,
   displayLocalRuleNote,
@@ -23,6 +23,7 @@ import {
   serializeRegexRulesToText,
   splitRuleTerms,
   validateRule,
+  type ApplyRulesOptions,
   type LocalRule,
 } from "@/features/dictation/localRulesEngine";
 import { runLocalRules } from "@/features/dictation/localRules";
@@ -53,12 +54,33 @@ function newFindRule(): LocalRule {
   };
 }
 
-export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {}) {
+export interface LocalRulesEditorProps {
+  rules: LocalRule[];
+  onChangeRules: (actionKey: MessageKey, updater: (current: LocalRule[]) => LocalRule[]) => void;
+  saveError?: string;
+  onResetDefaults?: () => void;
+  findGroupRight?: React.ReactNode;
+  findReplacePlaceholder?: string;
+  allowBareTermBulk?: boolean;
+  previewOptions?: ApplyRulesOptions;
+  defaultPreviewSample?: string;
+  showPreview?: boolean;
+}
+
+/** 听写「本地规则」与实时字幕「过滤」共用的查找替换 + 正则表达式规则编辑器。 */
+export function LocalRulesEditor({
+  rules,
+  onChangeRules,
+  saveError = "",
+  onResetDefaults,
+  findGroupRight,
+  findReplacePlaceholder,
+  allowBareTermBulk = false,
+  previewOptions,
+  defaultPreviewSample: defaultPreviewSampleProp,
+  showPreview = true,
+}: LocalRulesEditorProps) {
   const { t, locale } = useI18n();
-  const prefs = useDictPrefs((s) => s.prefs);
-  const patch = useDictPrefs((s) => s.patch);
-  const resetLocalRules = useDictPrefs((s) => s.resetLocalRules);
-  const rules = prefs.localRules;
   const regexRules = rules.filter((r) => r.mode !== "find");
   const findRules = rules.filter((r) => r.mode === "find");
 
@@ -77,12 +99,11 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   const [bulkFindText, setBulkFindText] = useState("");
   const [bulkRegexText, setBulkRegexText] = useState("");
   const [bulkError, setBulkError] = useState("");
-  const defaultPreviewSample = t("dictation.localRules.previewSample");
+  const defaultPreviewSample = defaultPreviewSampleProp ?? t("dictation.localRules.previewSample");
   const prevDefaultSampleRef = useRef(defaultPreviewSample);
   const [previewIn, setPreviewIn] = useState(defaultPreviewSample);
   const [previewOut, setPreviewOut] = useState("");
   const [previewNote, setPreviewNote] = useState("");
-  const [saveError, setSaveError] = useState("");
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -105,8 +126,8 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   const visibleFindRules = filteredFindRules.slice(0, findVisibleLimit);
 
   const bulkFindCount = useMemo(
-    () => (bulkOpen && bulkTab === "find" ? parseFindRulesFromText(bulkFindText).length : 0),
-    [bulkOpen, bulkTab, bulkFindText],
+    () => (bulkOpen && bulkTab === "find" ? parseFindRulesFromText(bulkFindText, { allowBareTerm: allowBareTermBulk }).length : 0),
+    [bulkOpen, bulkTab, bulkFindText, allowBareTermBulk],
   );
   const bulkRegexCount = useMemo(
     () => (bulkOpen && bulkTab === "regex" ? parseRegexRulesFromText(bulkRegexText, locale).rules.length : 0),
@@ -124,8 +145,8 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   const applyBulkEdit = () => {
     setBulkError("");
     if (bulkTab === "find") {
-      const nextFind = parseFindRulesFromText(bulkFindText);
-      saveRules("dictation.localRules.action.bulkFind", (current) => [
+      const nextFind = parseFindRulesFromText(bulkFindText, { allowBareTerm: allowBareTermBulk });
+      onChangeRules("dictation.localRules.action.bulkFind", (current) => [
         ...current.filter((item) => item.mode !== "find"),
         ...nextFind,
       ]);
@@ -137,7 +158,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
       setBulkError(errors.slice(0, 5).join(t("dictation.localRules.errorSep")));
       return;
     }
-    saveRules("dictation.localRules.action.bulkRegex", (current) => [
+    onChangeRules("dictation.localRules.action.bulkRegex", (current) => [
       ...current.filter((item) => item.mode !== "find" && item.builtin),
       ...nextCustomRegex,
       ...current.filter((item) => item.mode === "find"),
@@ -149,12 +170,13 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   const previewed = useRef(false);
   const previewSeq = useRef(0);
   useEffect(() => {
+    if (!showPreview) return;
     if (debounce.current) clearTimeout(debounce.current);
     const delay = previewed.current ? 250 : 0;
     const seq = ++previewSeq.current;
     debounce.current = setTimeout(async () => {
       previewed.current = true;
-      const res = await runLocalRules(previewIn, rules);
+      const res = await runLocalRules(previewIn, rules, undefined, previewOptions);
       if (seq !== previewSeq.current) return;
       setPreviewOut(res.text);
       setPreviewNote(
@@ -168,27 +190,10 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
     return () => {
       if (debounce.current) clearTimeout(debounce.current);
     };
-  }, [previewIn, rules, t]);
-
-  // 保存失败必须说出来。
-  //
-  // 后端 `validate_rules` 会拒绝写不完整的正则（例如刚敲到 `([`），而这些调用原本是
-  // 裸着的浮动 promise：错误被吞掉、store 不更新、受控输入框无声回滚，用户只看到自己
-  // 刚打的字消失了。更糟的是下一次成功保存用的是渲染时捕获的旧数组，会把这中间的
-  // 改动一并清掉——所以负载也改成基于写入时的最新状态计算。
-  const save = (actionKey: MessageKey, updater: (current: DictPrefs) => Partial<DictPrefs>) => {
-    setSaveError("");
-    void patch(updater).catch((error) =>
-      setSaveError(t("dictation.localRules.actionFailed", { action: t(actionKey), error: String(error) })),
-    );
-  };
-  const saveRules = (
-    actionKey: MessageKey,
-    updater: (current: LocalRule[]) => LocalRule[],
-  ) => save(actionKey, (current) => ({ localRules: updater(current.localRules) }));
+  }, [showPreview, previewIn, rules, previewOptions, t]);
 
   const updateRule = (id: string, partial: Partial<LocalRule>) => {
-    saveRules("dictation.localRules.action.save", (current) =>
+    onChangeRules("dictation.localRules.action.save", (current) =>
       current.map((r) => (r.id === id ? { ...r, ...partial } : r)),
     );
   };
@@ -196,7 +201,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   const moveRule = (index: number, dir: -1 | 1) => {
     const target = index + dir;
     if (target < 0 || target >= regexRules.length) return;
-    saveRules("dictation.localRules.action.reorder", (current) => {
+    onChangeRules("dictation.localRules.action.reorder", (current) => {
       const regex = current.filter((rule) => rule.mode !== "find");
       const find = current.filter((rule) => rule.mode === "find");
       if (target >= regex.length || index >= regex.length) return current;
@@ -206,12 +211,12 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
     });
   };
   const deleteRule = (id: string) => {
-    saveRules("dictation.localRules.action.delete", (current) => current.filter((r) => r.id !== id));
+    onChangeRules("dictation.localRules.action.delete", (current) => current.filter((r) => r.id !== id));
     if (editingId === id) setEditingId(null);
   };
   const addRule = () => {
     const rule = newRule(t("dictation.localRules.newRuleName"));
-    saveRules("dictation.localRules.action.add", (current) => [
+    onChangeRules("dictation.localRules.action.add", (current) => [
       ...current.filter((item) => item.mode !== "find"),
       rule,
       ...current.filter((item) => item.mode === "find"),
@@ -220,7 +225,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
   };
   const addFindRule = () => {
     const rule = newFindRule();
-    saveRules("dictation.localRules.action.add", (current) => [...current, rule]);
+    onChangeRules("dictation.localRules.action.add", (current) => [...current, rule]);
   };
   const toggleFlag = (rule: LocalRule, flag: string, on: boolean) => {
     const set = new Set(rule.flags.split(""));
@@ -229,13 +234,14 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
     updateRule(rule.id, { flags: FLAG_KEYS.filter((f) => set.has(f)).join("") });
   };
 
-  const content = (
+  return (
     <>
       <Group
         title={findRules.length > 0
           ? t("dictation.localRules.findGroupTitleCount", { count: findRules.length })
           : t("dictation.localRules.findGroupTitle")}
         description={t("dictation.localRules.findGroupDesc")}
+        right={findGroupRight}
       >
         {findRules.length > 10 && (
           <div className="py-2">
@@ -273,7 +279,7 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
                 <span className="shrink-0 text-[var(--color-fg-faint)]">→</span>
                 <Input
                   value={rule.replacement}
-                  placeholder={t("dictation.localRules.replaceInputPlaceholder")}
+                  placeholder={findReplacePlaceholder ?? t("dictation.localRules.replaceInputPlaceholder")}
                   spellCheck={false}
                   onChange={(e) => updateRule(rule.id, { replacement: e.target.value })}
                   size="sm" className="flex-1"
@@ -505,37 +511,43 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
             <FileText className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
             {t("dictation.localRules.bulkEditRegex")}
           </Button>
-          <Button size="sm" variant="danger" onClick={resetLocalRules}>
-            {t("dictation.localRules.resetDefaults")}
-          </Button>
-          <span className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.resetDefaultsHint")}</span>
+          {onResetDefaults && (
+            <>
+              <Button size="sm" variant="danger" onClick={onResetDefaults}>
+                {t("dictation.localRules.resetDefaults")}
+              </Button>
+              <span className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.resetDefaultsHint")}</span>
+            </>
+          )}
         </div>
       </Group>
 
-      <Group title={t("dictation.localRules.previewGroupTitle")}>
-        <div className="flex flex-col gap-2 p-3.5">
-          <label htmlFor="local-rules-preview-input" className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.previewInput")}</label>
-          <Textarea
-            id="local-rules-preview-input"
-            rows={3}
-            spellCheck={false}
-            value={previewIn}
-            onChange={(e) => setPreviewIn(e.target.value)}
-          />
-        </div>
-        <div className="flex flex-col gap-2 p-3.5">
-          <label htmlFor="local-rules-preview-output" className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.previewOutput")}</label>
-          <Textarea
-            id="local-rules-preview-output"
-            rows={3}
-            readOnly
-            spellCheck={false}
-            value={previewOut}
-            className="bg-[var(--color-bg)]"
-          />
-          {previewNote && <p className="text-[11px] text-[var(--color-err)]">{previewNote}</p>}
-        </div>
-      </Group>
+      {showPreview && (
+        <Group title={t("dictation.localRules.previewGroupTitle")}>
+          <div className="flex flex-col gap-2 p-3.5">
+            <label htmlFor="local-rules-preview-input" className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.previewInput")}</label>
+            <Textarea
+              id="local-rules-preview-input"
+              rows={3}
+              spellCheck={false}
+              value={previewIn}
+              onChange={(e) => setPreviewIn(e.target.value)}
+            />
+          </div>
+          <div className="flex flex-col gap-2 p-3.5">
+            <label htmlFor="local-rules-preview-output" className="text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.previewOutput")}</label>
+            <Textarea
+              id="local-rules-preview-output"
+              rows={3}
+              readOnly
+              spellCheck={false}
+              value={previewOut}
+              className="bg-[var(--color-bg)]"
+            />
+            {previewNote && <p className="text-[11px] text-[var(--color-err)]">{previewNote}</p>}
+          </div>
+        </Group>
+      )}
       {saveError && <p role="alert" className="text-xs text-[var(--color-err)]">{saveError}</p>}
 
       <Modal
@@ -612,6 +624,34 @@ export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {
         </div>
       </Modal>
     </>
+  );
+}
+
+export function LocalRulesPanel({ embedded = false }: { embedded?: boolean } = {}) {
+  const t = useT();
+  const prefs = useDictPrefs((s) => s.prefs);
+  const patch = useDictPrefs((s) => s.patch);
+  const resetLocalRules = useDictPrefs((s) => s.resetLocalRules);
+  const [saveError, setSaveError] = useState("");
+
+  // 保存失败必须说出来：后端 validate_rules 会拒绝不完整正则，基于写入时最新状态计算避免覆盖。
+  const saveRules = (
+    actionKey: MessageKey,
+    updater: (current: LocalRule[]) => LocalRule[],
+  ) => {
+    setSaveError("");
+    void patch((current) => ({ localRules: updater(current.localRules) })).catch((error) =>
+      setSaveError(t("dictation.localRules.actionFailed", { action: t(actionKey), error: String(error) })),
+    );
+  };
+
+  const content = (
+    <LocalRulesEditor
+      rules={prefs.localRules}
+      onChangeRules={saveRules}
+      saveError={saveError}
+      onResetDefaults={resetLocalRules}
+    />
   );
 
   if (embedded) {

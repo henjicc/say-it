@@ -28,7 +28,6 @@ mod retention;
 mod translation_queue;
 mod translation_work;
 pub(crate) mod word_filter;
-pub(crate) mod word_filter_shared;
 #[cfg(test)]
 mod delivery_tests;
 pub(crate) use preview::{hide_subtitle_preview, show_subtitle_preview};
@@ -2191,12 +2190,13 @@ mod tests {
                 filter_original: true,
                 filter_translation: true,
                 holdback_enabled: true,
-                rules: vec![word_filter::SubtitleFilterRule {
+                rules: vec![word_filter::LocalRule {
                     id: "r1".into(),
-                    term: "President Xi".into(),
-                    aliases: vec![],
-                    replacement: String::new(),
                     enabled: true,
+                    mode: "find".into(),
+                    find: "President Xi".into(),
+                    flags: "gi".into(),
+                    ..word_filter::LocalRule::default()
                 }],
                 ..word_filter::SubtitleFilterConfig::default()
             },

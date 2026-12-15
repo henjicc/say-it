@@ -196,52 +196,62 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "update_subtitle_filter",
-                "description": "管理「说吧!」实时字幕的本地屏蔽词与别名（支持增改单条词与别名、删除词条、整表切换场景词库及调整开关），保存后运行中的实时字幕会自动热重载生效。",
+                "description": "管理「说吧!」实时字幕的过滤规则（与本地规则共用同一引擎，支持查找替换 find 与正则表达式 regex、别名、上下文黑名单、场景切换与开关调整），保存后运行中的实时字幕自动热重载生效。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "enabled": { "type": "boolean", "description": "可选：是否开启实时字幕词语过滤。" },
+                        "enabled": { "type": "boolean", "description": "可选：是否开启实时字幕过滤。" },
                         "filter_original": { "type": "boolean", "description": "可选：是否过滤识别原文。" },
                         "filter_translation": { "type": "boolean", "description": "可选：是否过滤实时译文。" },
                         "mask_mode": {
                             "type": "string",
                             "enum": ["stars", "custom"],
-                            "description": "可选：默认遮罩方式，stars 为等长星号，custom 为自定义替代词。"
+                            "description": "可选：find 规则未指定 replacement 时的默认遮挡方式（stars 等长星号 / custom 自定义文字）。"
                         },
-                        "custom_mask": { "type": "string", "description": "可选：默认自定义替代文字（不超过 64 字符）。" },
+                        "custom_mask": { "type": "string", "description": "可选：默认自定义替换文字（不超过 128 字符）。" },
                         "holdback_enabled": { "type": "boolean", "description": "可选：是否启用流式出字防闪烁（暂留句尾可能命中的词组前缀）。" },
                         "replace_all_rules": {
                             "type": "array",
-                            "description": "可选：整体替换为一套新的屏蔽词列表（适合一键切换不同直播场景词库）。",
+                            "description": "可选：整体替换为一套新的过滤规则列表（适合一键切换直播场景词库）。",
                             "items": {
                                 "type": "object",
-                                "required": ["term"],
                                 "properties": {
-                                    "term": { "type": "string", "description": "主屏蔽词" },
-                                    "aliases": { "type": "array", "items": { "type": "string" }, "description": "可选别名或变体写法" },
-                                    "replacement": { "type": "string", "description": "可选单条自定义替换文字，留空使用默认遮罩" },
-                                    "enabled": { "type": "boolean", "description": "是否启用该词条，默认 true" }
+                                    "mode": { "type": "string", "enum": ["find", "regex"], "description": "规则类型，默认 find；传入 pattern 时为 regex" },
+                                    "find": { "type": "string", "description": "find 模式主查找词（亦兼容字段名 term）" },
+                                    "term": { "type": "string", "description": "find 的兼容别名字段" },
+                                    "aliases": { "type": "array", "items": { "type": "string" }, "description": "find 模式额外别名/变体" },
+                                    "name": { "type": "string", "description": "regex 模式规则名称" },
+                                    "pattern": { "type": "string", "description": "regex 模式正则表达式源串" },
+                                    "flags": { "type": "string", "description": "正则/查找标志（如 gi、g、gm）" },
+                                    "blacklist": { "type": "array", "items": { "type": "string" }, "description": "上下文黑名单：句中出现任一词时跳过本条规则" },
+                                    "replacement": { "type": "string", "description": "替换文字（find 模式留空使用默认遮挡；regex 模式支持 $1 引用，留空删除）" },
+                                    "enabled": { "type": "boolean", "description": "是否启用，默认 true" }
                                 }
                             }
                         },
                         "upsert_rules": {
                             "type": "array",
-                            "description": "可选：新增或按主词更新屏蔽词（已存在同主词时合并别名并更新传入字段）。",
+                            "description": "可选：新增或更新过滤规则（find 按主词合并别名与黑名单；regex 按 name 或 pattern 更新）。",
                             "items": {
                                 "type": "object",
-                                "required": ["term"],
                                 "properties": {
-                                    "term": { "type": "string", "description": "主屏蔽词" },
-                                    "aliases": { "type": "array", "items": { "type": "string" }, "description": "要追加/合并的别名列表" },
-                                    "replacement": { "type": "string", "description": "可选替换文字" },
-                                    "enabled": { "type": "boolean", "description": "可选启用状态" }
+                                    "mode": { "type": "string", "enum": ["find", "regex"] },
+                                    "find": { "type": "string" },
+                                    "term": { "type": "string" },
+                                    "aliases": { "type": "array", "items": { "type": "string" } },
+                                    "name": { "type": "string" },
+                                    "pattern": { "type": "string" },
+                                    "flags": { "type": "string" },
+                                    "blacklist": { "type": "array", "items": { "type": "string" } },
+                                    "replacement": { "type": "string" },
+                                    "enabled": { "type": "boolean" }
                                 }
                             }
                         },
                         "remove_terms": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "可选：按主屏蔽词删除对应词条。"
+                            "description": "可选：按主查找词、正则名称或规则 id 删除对应规则。"
                         }
                     }
                 }
@@ -514,39 +524,133 @@ fn run_propose_persona_update(data_dir: &Path, args: &Value) -> Result<Value, St
     }))
 }
 
-fn read_subtitle_filter(data_dir: &Path) -> Result<shared_word_filter::SubtitleFilterConfig, String> {
-    let path = data_dir.join(shared_word_filter::SUBTITLE_FILTER_FILE);
+fn read_subtitle_filter(
+    data_dir: &Path,
+) -> Result<shared_local_rules::SubtitleFilterConfig, String> {
+    let path = data_dir.join(shared_local_rules::SUBTITLE_FILTER_FILE);
     let Ok(meta) = std::fs::metadata(&path) else {
-        return Ok(shared_word_filter::SubtitleFilterConfig::default());
+        return Ok(shared_local_rules::SubtitleFilterConfig::default());
     };
-    if !meta.is_file() || meta.len() > shared_word_filter::MAX_FILTER_FILE_BYTES {
+    if !meta.is_file() || meta.len() > shared_local_rules::MAX_FILTER_FILE_BYTES {
         return Err("实时字幕过滤配置文件无效或体积超出上限".into());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("读取字幕过滤配置失败：{e}"))?;
-    let parsed = serde_json::from_str::<shared_word_filter::SubtitleFilterConfig>(&text)
+    let parsed = serde_json::from_str::<shared_local_rules::SubtitleFilterConfig>(&text)
         .map_err(|e| format!("解析字幕过滤配置失败：{e}"))?;
-    Ok(shared_word_filter::sanitize_config(parsed))
+    Ok(shared_local_rules::sanitize_subtitle_filter_config(parsed))
 }
 
-fn parse_rule_input(item: &Value) -> Option<(String, Option<Vec<String>>, Option<String>, Option<bool>)> {
-    let term = item.get("term").and_then(Value::as_str)?.trim();
-    if term.is_empty() || shared_word_filter::normalize_key(term).is_empty() {
-        return None;
-    }
-    let aliases = item.get("aliases").and_then(Value::as_array).map(|arr| {
+struct ParsedMcpRuleInput {
+    is_find: bool,
+    find: String,
+    name: String,
+    pattern: String,
+    flags: Option<String>,
+    aliases: Option<Vec<String>>,
+    blacklist: Option<Vec<String>>,
+    replacement: Option<String>,
+    enabled: Option<bool>,
+}
+
+fn parse_string_list(item: &Value, key: &str) -> Option<Vec<String>> {
+    item.get(key).and_then(Value::as_array).map(|arr| {
         arr.iter()
             .filter_map(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect::<Vec<_>>()
-    });
+    })
+}
+
+fn parse_rule_input(item: &Value) -> Option<ParsedMcpRuleInput> {
+    let mode_raw = item.get("mode").and_then(Value::as_str).map(str::trim);
+    let pattern = item
+        .get("pattern")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let find = item
+        .get("find")
+        .or_else(|| item.get("term"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let is_find = match mode_raw {
+        Some("regex") => false,
+        Some("find") => true,
+        _ => pattern.is_empty(),
+    };
+    if is_find {
+        if find.is_empty() || shared_local_rules::normalize_fuzzy_key(&find).is_empty() {
+            return None;
+        }
+    } else if pattern.is_empty() {
+        return None;
+    }
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let flags = item
+        .get("flags")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string());
+    let aliases = parse_string_list(item, "aliases");
+    let blacklist = parse_string_list(item, "blacklist");
     let replacement = item
         .get("replacement")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_string());
+        .map(|s| s.to_string());
     let enabled = item.get("enabled").and_then(Value::as_bool);
-    Some((term.to_string(), aliases, replacement, enabled))
+    Some(ParsedMcpRuleInput {
+        is_find,
+        find,
+        name,
+        pattern,
+        flags,
+        aliases,
+        blacklist,
+        replacement,
+        enabled,
+    })
+}
+
+fn into_local_rule(input: ParsedMcpRuleInput) -> shared_local_rules::LocalRule {
+    if input.is_find {
+        shared_local_rules::LocalRule {
+            id: String::new(),
+            enabled: input.enabled.unwrap_or(true),
+            mode: "find".into(),
+            find: input.find,
+            aliases: input.aliases.unwrap_or_default(),
+            blacklist: input.blacklist.unwrap_or_default(),
+            flags: input.flags.unwrap_or_else(|| "gi".into()),
+            replacement: input.replacement.unwrap_or_default(),
+            ..shared_local_rules::LocalRule::default()
+        }
+    } else {
+        let name = if input.name.is_empty() {
+            input.pattern.chars().take(24).collect()
+        } else {
+            input.name
+        };
+        shared_local_rules::LocalRule {
+            id: String::new(),
+            enabled: input.enabled.unwrap_or(true),
+            name,
+            mode: "regex".into(),
+            pattern: input.pattern,
+            flags: input.flags.unwrap_or_else(|| "g".into()),
+            blacklist: input.blacklist.unwrap_or_default(),
+            replacement: input.replacement.unwrap_or_default(),
+            ..shared_local_rules::LocalRule::default()
+        }
+    }
 }
 
 fn run_get_subtitle_filter(data_dir: &Path) -> Result<Value, String> {
@@ -590,80 +694,112 @@ fn run_update_subtitle_filter(data_dir: &Path, args: &Value) -> Result<Value, St
         config.rules = replace_arr
             .iter()
             .filter_map(parse_rule_input)
-            .map(
-                |(term, aliases, replacement, enabled)| shared_word_filter::SubtitleFilterRule {
-                    id: String::new(),
-                    term,
-                    aliases: aliases.unwrap_or_default(),
-                    replacement: replacement.unwrap_or_default(),
-                    enabled: enabled.unwrap_or(true),
-                },
-            )
+            .map(into_local_rule)
             .collect();
         touched = true;
     }
 
     if let Some(upsert_arr) = args.get("upsert_rules").and_then(Value::as_array) {
         for item in upsert_arr {
-            let Some((term, aliases, replacement, enabled)) = parse_rule_input(item) else {
+            let Some(parsed) = parse_rule_input(item) else {
                 continue;
             };
-            let key = shared_word_filter::normalize_key(&term);
-            if let Some(existing) = config
-                .rules
-                .iter_mut()
-                .find(|r| shared_word_filter::normalize_key(&r.term) == key)
-            {
-                if let Some(extra_aliases) = aliases {
-                    existing.aliases.extend(extra_aliases);
+            if parsed.is_find {
+                let key = shared_local_rules::normalize_fuzzy_key(&parsed.find);
+                if let Some(existing) = config.rules.iter_mut().find(|r| {
+                    r.is_find_mode() && shared_local_rules::normalize_fuzzy_key(&r.find) == key
+                }) {
+                    if let Some(extra_aliases) = parsed.aliases {
+                        existing.aliases.extend(extra_aliases);
+                    }
+                    if let Some(extra_bl) = parsed.blacklist {
+                        existing.blacklist.extend(extra_bl);
+                    }
+                    if let Some(rep) = parsed.replacement {
+                        existing.replacement = rep;
+                    }
+                    if let Some(fl) = parsed.flags {
+                        existing.flags = fl;
+                    }
+                    if let Some(en) = parsed.enabled {
+                        existing.enabled = en;
+                    }
+                } else {
+                    config.rules.push(into_local_rule(parsed));
                 }
-                if let Some(rep) = replacement {
+            } else if let Some(existing) = config.rules.iter_mut().find(|r| {
+                !r.is_find_mode()
+                    && ((!parsed.name.is_empty() && r.name == parsed.name)
+                        || r.pattern == parsed.pattern)
+            }) {
+                existing.pattern = parsed.pattern;
+                if !parsed.name.is_empty() {
+                    existing.name = parsed.name;
+                }
+                if let Some(fl) = parsed.flags {
+                    existing.flags = fl;
+                }
+                if let Some(extra_bl) = parsed.blacklist {
+                    existing.blacklist.extend(extra_bl);
+                }
+                if let Some(rep) = parsed.replacement {
                     existing.replacement = rep;
                 }
-                if let Some(en) = enabled {
+                if let Some(en) = parsed.enabled {
                     existing.enabled = en;
                 }
             } else {
-                config.rules.push(shared_word_filter::SubtitleFilterRule {
-                    id: String::new(),
-                    term,
-                    aliases: aliases.unwrap_or_default(),
-                    replacement: replacement.unwrap_or_default(),
-                    enabled: enabled.unwrap_or(true),
-                });
+                config.rules.push(into_local_rule(parsed));
             }
         }
         touched = true;
     }
 
     if let Some(remove_arr) = args.get("remove_terms").and_then(Value::as_array) {
-        let remove_keys: std::collections::HashSet<String> = remove_arr
+        let remove_raw: std::collections::HashSet<String> = remove_arr
             .iter()
             .filter_map(Value::as_str)
-            .map(shared_word_filter::normalize_key)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let remove_keys: std::collections::HashSet<String> = remove_raw
+            .iter()
+            .map(|s| shared_local_rules::normalize_fuzzy_key(s))
             .filter(|k| !k.is_empty())
             .collect();
-        if !remove_keys.is_empty() {
-            config
-                .rules
-                .retain(|r| !remove_keys.contains(&shared_word_filter::normalize_key(&r.term)));
+        if !remove_raw.is_empty() {
+            config.rules.retain(|r| {
+                if remove_raw.contains(&r.id) || (!r.name.is_empty() && remove_raw.contains(&r.name))
+                {
+                    return false;
+                }
+                if r.is_find_mode() {
+                    !remove_keys.contains(&shared_local_rules::normalize_fuzzy_key(&r.find))
+                } else {
+                    !remove_raw.contains(&r.pattern)
+                }
+            });
             touched = true;
         }
     }
 
     if !touched {
-        return Err("至少需要提供一个可更新的字段或词条操作参数".into());
+        return Err("至少需要提供一个可更新的字段或规则操作参数".into());
     }
 
-    let sanitized = shared_word_filter::sanitize_config(config);
-    let target = data_dir.join(shared_word_filter::SUBTITLE_FILTER_FILE);
-    shared_word_filter::write_filter_config_atomically(&target, &sanitized)?;
+    let sanitized = shared_local_rules::sanitize_subtitle_filter_config(config);
+    for rule in sanitized.rules.iter().filter(|r| r.enabled) {
+        shared_local_rules::validate_rule_flags(rule)?;
+    }
+    let target = data_dir.join(shared_local_rules::SUBTITLE_FILTER_FILE);
+    shared_local_rules::write_filter_config_atomically(&target, &sanitized)?;
 
     Ok(json!({
         "ok": true,
         "ruleCount": sanitized.rules.len(),
         "config": sanitized,
-        "message": "已保存实时字幕屏蔽词配置，运行中的实时字幕将自动热重载生效。",
+        "message": "已保存实时字幕过滤配置，运行中的实时字幕将自动热重载生效。",
     }))
 }
 
@@ -749,8 +885,8 @@ fn parse_data_dir_arg() -> Option<PathBuf> {
 #[path = "../active_app_context/redact.rs"]
 mod shared_redact;
 
-#[path = "../application/subtitles/word_filter_shared.rs"]
-mod shared_word_filter;
+#[path = "../application/local_rules_schema.rs"]
+mod shared_local_rules;
 
 /// 外发给外部 AI 客户端前的统一敏感信息脱敏（与主程序 `active_app_context/redact.rs` 共用实现）。
 fn redact_mcp_text(text: &str) -> String {
@@ -950,7 +1086,7 @@ mod tests {
         let dir = temp_dir("subtitle-filter");
         std::fs::write(dir.join(MCP_CONFIG_FILE), r#"{"enabled":true}"#).unwrap();
 
-        // 新增规则并启用过滤
+        // 新增查找词（兼容 term）与正则规则并启用过滤
         let upsert = handle_request(
             &dir,
             &json!({
@@ -963,7 +1099,8 @@ mod tests {
                         "enabled": true,
                         "upsert_rules": [
                             { "term": "President Xi", "aliases": ["Xi"] },
-                            { "term": "CCP", "replacement": "[MASK]" }
+                            { "find": "CCP", "replacement": "[MASK]" },
+                            { "mode": "regex", "name": "手机号", "pattern": "1[3-9]\\d{9}", "flags": "g", "replacement": "[PHONE]" }
                         ]
                     }
                 }
@@ -983,7 +1120,7 @@ mod tests {
                     "name": "update_subtitle_filter",
                     "arguments": {
                         "upsert_rules": [
-                            { "term": "president   xi", "aliases": ["XJP", "xi"] }
+                            { "find": "president   xi", "aliases": ["XJP", "xi"], "blacklist": ["history"] }
                         ],
                         "remove_terms": ["C.C.P."]
                     }
@@ -1003,12 +1140,17 @@ mod tests {
             }),
         )
         .unwrap();
-        let parsed: shared_word_filter::SubtitleFilterConfig =
+        let parsed: shared_local_rules::SubtitleFilterConfig =
             serde_json::from_str(got["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(parsed.enabled);
-        assert_eq!(parsed.rules.len(), 1);
-        assert_eq!(parsed.rules[0].term, "President Xi");
+        assert_eq!(parsed.rules.len(), 2);
+        assert_eq!(parsed.rules[0].mode, "find");
+        assert_eq!(parsed.rules[0].find, "President Xi");
         assert_eq!(parsed.rules[0].aliases, vec!["Xi", "XJP"]);
+        assert_eq!(parsed.rules[0].blacklist, vec!["history"]);
+        assert_eq!(parsed.rules[1].mode, "regex");
+        assert_eq!(parsed.rules[1].name, "手机号");
+        assert_eq!(parsed.rules[1].pattern, r"1[3-9]\d{9}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
