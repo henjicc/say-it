@@ -228,7 +228,7 @@ describe("AssistantPage", () => {
           isAcp: true,
           llmReady: true,
           reasoning: true,
-          webSearch: false,
+          webSearch: true,
           vision: true,
           tts: false,
           visionFallback: "本地文字与 OCR 上下文",
@@ -239,9 +239,15 @@ describe("AssistantPage", () => {
     useUiStore.setState({ view: "assistant", assistantAction: "ask" });
     render(<AssistantPage />);
 
-    const permTrigger = await screen.findByRole("combobox", { name: "Agent 执行权限" });
+    // 仅展示当前模型实际支持的能力，隐藏无用的语音播报图标与开关。
+    const capsBar = await screen.findByLabelText("自动启用能力图标");
+    expect(within(capsBar).getByLabelText("联网与读网页：已自动启用")).toBeInTheDocument();
+    expect(within(capsBar).queryByLabelText(/语音播报/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "回答完成后自动语音播报" })).not.toBeInTheDocument();
+
+    const permTrigger = await screen.findByRole("combobox", { name: "执行权限" });
     fireEvent.click(permTrigger);
-    fireEvent.click(await screen.findByRole("option", { name: "完全放开（Bypass）" }));
+    fireEvent.click(await screen.findByRole("option", { name: "完全放开" }));
     const confirmDialog = await screen.findByRole("dialog", { name: "确认开启完全放开（Bypass）？" });
     fireEvent.click(within(confirmDialog).getByRole("button", { name: "确认开启 Bypass" }));
 

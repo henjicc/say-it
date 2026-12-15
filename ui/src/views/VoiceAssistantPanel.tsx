@@ -337,13 +337,14 @@ function AskExperienceRows({ prefs, save, compact = false }: {
       .then((res) => { if (alive && res) setCaps(res); })
       .catch(() => { if (alive) setCaps(null); });
     return () => { alive = false; };
-  }, [providerId, model]);
+  }, [providerId, model, defaultLlmId]);
 
   const reasoningLabel = t(REASONING_EFFORT_KEYS[prefs.reasoningEffort] ?? "assistant.reasoning.low");
   const items = [
     {
       key: "reasoning",
       icon: Brain,
+      supported: Boolean(caps?.reasoning),
       active: Boolean(caps?.reasoning && prefs.reasoningEffort !== "zero"),
       label: caps?.reasoning
         ? t("assistant.caps.reasoningEnabled", { level: reasoningLabel })
@@ -352,6 +353,7 @@ function AskExperienceRows({ prefs, save, compact = false }: {
     {
       key: "web",
       icon: Globe,
+      supported: Boolean(caps?.webSearch),
       active: Boolean(caps?.webSearch && prefs.webSearchEnabled),
       label: caps?.webSearch
         ? (prefs.webSearchEnabled ? t("assistant.caps.webEnabled") : t("assistant.caps.webDisabled"))
@@ -360,6 +362,7 @@ function AskExperienceRows({ prefs, save, compact = false }: {
     {
       key: "vision",
       icon: Monitor,
+      supported: Boolean(caps?.vision),
       active: Boolean(caps?.vision && prefs.screenVisionEnabled),
       label: caps?.vision
         ? (prefs.screenVisionEnabled ? t("assistant.caps.visionEnabled") : t("assistant.caps.visionDisabled"))
@@ -370,53 +373,59 @@ function AskExperienceRows({ prefs, save, compact = false }: {
     {
       key: "tts",
       icon: Volume2,
+      supported: Boolean(caps?.tts),
       active: Boolean(caps?.tts),
       label: caps?.tts ? t("assistant.caps.ttsEnabled") : t("assistant.caps.ttsUnavailable"),
     },
   ];
+  const visibleItems = caps ? items.filter((item) => item.supported) : [];
 
   return (
     <>
-      <Row
-        label={t("assistant.caps.rowLabel")}
-        hint={caps?.isDeepseek
-          ? t("assistant.caps.hintDeepseek", { model: caps.modelName || t("assistant.caps.defaultModel") })
-          : t("assistant.caps.hintDefault")}
-      >
-        <div className="flex items-center gap-1.5" aria-label={t("assistant.caps.iconsAria")}>
-          {items.map((item) => {
-            const Icon = item.icon;
-            return (
-              <Tooltip key={item.key} content={item.label}>
-                <span
-                  tabIndex={0}
-                  aria-label={item.label}
-                  className={cn(
-                    "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
-                    item.active
-                      ? "bg-[color-mix(in_srgb,var(--color-accent)_12%,transparent)] text-[var(--color-accent)]"
-                      : "bg-[var(--color-surface-2)] text-[var(--color-fg-subtle)] opacity-55",
-                  )}
-                >
-                  <Icon className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-                </span>
-              </Tooltip>
-            );
-          })}
-        </div>
-      </Row>
-      <Row label={t("assistant.ask.reasoningLabel")} hint={compact ? undefined : t("assistant.ask.reasoningHint")}>
-        <Select
-          className={ROW_CONTROL_W}
-          aria-label={t("assistant.ask.reasoningLabel")}
-          value={prefs.reasoningEffort}
-          onChange={(event) => void save({ ...prefs, reasoningEffort: event.target.value as AssistantReasoningEffort })}
+      {visibleItems.length > 0 && (
+        <Row
+          label={t("assistant.caps.rowLabel")}
+          hint={caps?.isDeepseek
+            ? t("assistant.caps.hintDeepseek", { model: caps.modelName || t("assistant.caps.defaultModel") })
+            : t("assistant.caps.hintDefault")}
         >
-          {REASONING_EFFORT_VALUES.map((value) => (
-            <option key={value} value={value}>{t(REASONING_EFFORT_KEYS[value])}</option>
-          ))}
-        </Select>
-      </Row>
+          <div className="flex items-center gap-1.5" aria-label={t("assistant.caps.iconsAria")}>
+            {visibleItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <Tooltip key={item.key} content={item.label}>
+                  <span
+                    tabIndex={0}
+                    aria-label={item.label}
+                    className={cn(
+                      "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
+                      item.active
+                        ? "bg-[color-mix(in_srgb,var(--color-accent)_12%,transparent)] text-[var(--color-accent)]"
+                        : "bg-[var(--color-surface-2)] text-[var(--color-fg-subtle)] opacity-55",
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                  </span>
+                </Tooltip>
+              );
+            })}
+          </div>
+        </Row>
+      )}
+      {(!caps || caps.reasoning) && (
+        <Row label={t("assistant.ask.reasoningLabel")} hint={compact ? undefined : t("assistant.ask.reasoningHint")}>
+          <Select
+            className={ROW_CONTROL_W}
+            aria-label={t("assistant.ask.reasoningLabel")}
+            value={prefs.reasoningEffort}
+            onChange={(event) => void save({ ...prefs, reasoningEffort: event.target.value as AssistantReasoningEffort })}
+          >
+            {REASONING_EFFORT_VALUES.map((value) => (
+              <option key={value} value={value}>{t(REASONING_EFFORT_KEYS[value])}</option>
+            ))}
+          </Select>
+        </Row>
+      )}
       <Reveal open={isAcp}>
         <Row
           label={t("assistant.acp.permissionLabel")}
@@ -446,10 +455,10 @@ function AskExperienceRows({ prefs, save, compact = false }: {
             hint={compact ? undefined : t("assistant.acp.workspaceHint")}
             controlId="assistant-acp-workspace"
           >
-            <div className="flex items-center gap-1.5">
+            <div className={cn("flex items-center justify-end gap-1", ROW_CONTROL_W)}>
               <Input
                 id="assistant-acp-workspace"
-                className="w-44"
+                className="min-w-0 flex-1"
                 value={workspaceDraft}
                 placeholder={t("assistant.acp.workspacePlaceholder")}
                 onChange={(event) => setWorkspaceDraft(event.target.value)}
@@ -460,7 +469,7 @@ function AskExperienceRows({ prefs, save, compact = false }: {
                   }
                 }}
               />
-              <Button size="sm" variant="text" onClick={() => void browseWorkspace()}>
+              <Button size="sm" variant="text" className="shrink-0" onClick={() => void browseWorkspace()}>
                 <FolderOpen className="h-3.5 w-3.5" aria-hidden />
                 {t("assistant.acp.browseWorkspace")}
               </Button>
@@ -468,6 +477,7 @@ function AskExperienceRows({ prefs, save, compact = false }: {
                 <Button
                   size="sm"
                   variant="text"
+                  className="shrink-0"
                   onClick={() => {
                     setWorkspaceDraft("");
                     void save({ ...prefs, acpWorkspaceDir: "" });
@@ -515,31 +525,35 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           onChange={(checked) => void save({ ...prefs, autoFoldBubble: checked })}
         />
       </Row>
-      <Row label={t("assistant.ask.webSearchLabel")} hint={compact ? undefined : t("assistant.ask.webSearchHint")}>
-        <Switch
-          label={t("assistant.ask.webSearchLabel")}
-          checked={prefs.webSearchEnabled}
-          onChange={(checked) => void save({ ...prefs, webSearchEnabled: checked })}
-        />
-      </Row>
-      <Row label={t("assistant.ask.screenVisionLabel")} hint={compact ? undefined : t("assistant.ask.screenVisionHint")}>
-        <Switch
-          label={t("assistant.ask.screenVisionLabel")}
-          checked={prefs.screenVisionEnabled}
-          onChange={(checked) => {
-            if (!checked || prefs.screenVisionOnlineNoticeDismissed) {
-              void save({ ...prefs, screenVisionEnabled: checked });
-              return;
-            }
-            const online = resolveOnlineLlm(providerId, model, allProfiles, defaultLlmId);
-            if (online && (caps?.vision || isVisionCapableLlm(online.profile, online.model))) {
-              setVisionToggleNotice({ kind: "assistant-vision-toggle", modelLabel: online.label });
-              return;
-            }
-            void save({ ...prefs, screenVisionEnabled: true });
-          }}
-        />
-      </Row>
+      {(!caps || caps.webSearch) && (
+        <Row label={t("assistant.ask.webSearchLabel")} hint={compact ? undefined : t("assistant.ask.webSearchHint")}>
+          <Switch
+            label={t("assistant.ask.webSearchLabel")}
+            checked={prefs.webSearchEnabled}
+            onChange={(checked) => void save({ ...prefs, webSearchEnabled: checked })}
+          />
+        </Row>
+      )}
+      {(!caps || caps.vision) && (
+        <Row label={t("assistant.ask.screenVisionLabel")} hint={compact ? undefined : t("assistant.ask.screenVisionHint")}>
+          <Switch
+            label={t("assistant.ask.screenVisionLabel")}
+            checked={prefs.screenVisionEnabled}
+            onChange={(checked) => {
+              if (!checked || prefs.screenVisionOnlineNoticeDismissed) {
+                void save({ ...prefs, screenVisionEnabled: checked });
+                return;
+              }
+              const online = resolveOnlineLlm(providerId, model, allProfiles, defaultLlmId);
+              if (online && (caps?.vision || isVisionCapableLlm(online.profile, online.model))) {
+                setVisionToggleNotice({ kind: "assistant-vision-toggle", modelLabel: online.label });
+                return;
+              }
+              void save({ ...prefs, screenVisionEnabled: true });
+            }}
+          />
+        </Row>
+      )}
       <OnlineScreenNoticeModal
         request={visionToggleNotice}
         onClose={() => setVisionToggleNotice(null)}
@@ -552,13 +566,15 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           });
         }}
       />
-      <Row label={t("assistant.ask.autoSpeakLabel")} hint={compact ? undefined : t("assistant.ask.autoSpeakHint")}>
-        <Switch
-          label={t("assistant.ask.autoSpeakLabel")}
-          checked={prefs.autoSpeakAnswer}
-          onChange={(checked) => void save({ ...prefs, autoSpeakAnswer: checked })}
-        />
-      </Row>
+      {Boolean(caps?.tts) && (
+        <Row label={t("assistant.ask.autoSpeakLabel")} hint={compact ? undefined : t("assistant.ask.autoSpeakHint")}>
+          <Switch
+            label={t("assistant.ask.autoSpeakLabel")}
+            checked={prefs.autoSpeakAnswer}
+            onChange={(checked) => void save({ ...prefs, autoSpeakAnswer: checked })}
+          />
+        </Row>
+      )}
       <Row label={t("assistant.ask.historyLabel")} hint={compact ? undefined : t("assistant.ask.historyHint")}>
         <Button
           size="sm"

@@ -649,6 +649,7 @@ async fn run_acp_llm(
         model: profile_value(&profile, "model").to_string(),
         reasoning_effort: acp_reasoning_for_profile(&profile),
         permission_mode: crate::providers::acp::AcpPermissionMode::NoTools,
+        allow_web: false,
         workspace_dir: None,
         reuse_session_key: None,
     };
@@ -671,6 +672,7 @@ async fn run_acp_llm_stream<F, FT, FP>(
     user_prompt: &str,
     user_images: &[String],
     history: &[PromptConversationTurn],
+    allow_web: bool,
     permission_mode: crate::providers::acp::AcpPermissionMode,
     workspace_dir: Option<std::path::PathBuf>,
     reuse_session_key: Option<String>,
@@ -698,6 +700,7 @@ where
         model: profile_value(&profile, "model").to_string(),
         reasoning_effort: acp_reasoning_for_profile(&profile),
         permission_mode,
+        allow_web,
         workspace_dir,
         reuse_session_key,
     };
@@ -2555,6 +2558,7 @@ where
             user_prompt,
             user_images,
             history,
+            enable_web_search,
             acp_permission_mode,
             acp_workspace_dir,
             acp_reuse_session_key,

@@ -122,6 +122,7 @@ struct ReusableSession {
     worker_key: WorkerKey,
     session_id: String,
     permission_mode: AcpPermissionMode,
+    allow_web: bool,
     cwd: String,
     meta: ParsedSession,
 }
@@ -142,6 +143,8 @@ pub struct AcpPromptInput {
     pub model: String,
     pub reasoning_effort: String,
     pub permission_mode: AcpPermissionMode,
+    /// 是否允许 Agent 联网检索/抓取网页；关闭时在提示词与 `fetch` 权限拦截层双重约束。
+    pub allow_web: bool,
     /// 智能助手问答时可指定工作目录；润色/改写/纯对话固定为 `None`（使用空沙箱）。
     pub workspace_dir: Option<PathBuf>,
     /// 传入时复用同一个 ACP Session（用于智能助手多轮对话）。
@@ -391,6 +394,7 @@ impl AcpRuntime {
                     s.worker_key == worker_key
                         && s.cwd == cwd_str
                         && s.permission_mode == input.permission_mode
+                        && s.allow_web == input.allow_web
                 })
             })
         });
@@ -502,6 +506,10 @@ impl AcpRuntime {
                             on_event(stream_ev);
                         }
                         IncomingTurnEvent::Permission { request, reply } => {
+                            if !input.allow_web && request.tool_kind == "fetch" {
+                                let _ = reply.send(build_permission_response(&request.options, false, false));
+                                continue;
+                            }
                             match input.permission_mode {
                                 AcpPermissionMode::NoTools => {
                                     let _ = reply.send(build_permission_response(&request.options, false, false));
@@ -586,6 +594,7 @@ impl AcpRuntime {
                             worker_key,
                             session_id: session_id.clone(),
                             permission_mode: input.permission_mode,
+                            allow_web: input.allow_web,
                             cwd: cwd_str,
                             meta: session_meta,
                         },
@@ -1108,6 +1117,7 @@ rl.on('line', (line) => {
                     model: "mock-pro".into(),
                     reasoning_effort: "high".into(),
                     permission_mode: AcpPermissionMode::Conservative,
+                    allow_web: true,
                     workspace_dir: None,
                     reuse_session_key: Some("ask-1".into()),
                 },
@@ -1141,6 +1151,7 @@ rl.on('line', (line) => {
                     model: "mock-fast".into(),
                     reasoning_effort: "zero".into(),
                     permission_mode: AcpPermissionMode::NoTools,
+                    allow_web: false,
                     workspace_dir: None,
                     reuse_session_key: None,
                 },
