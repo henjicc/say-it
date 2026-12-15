@@ -32,9 +32,9 @@ export function useTauriBridge() {
   useTauriEvent(EVT.subtitleShortcutError, (payload) => handleSubtitleShortcutError(payload as never));
 
   useTauriEvent(EVT.hotkeyCaptureLockKey, (payload) => {
-    const data = (payload || {}) as { vk?: number; down?: boolean };
+    const data = (payload || {}) as { vk?: number; down?: boolean; mods?: number };
     if (typeof data.vk !== "number") return;
-    handleCaptureLockKey(data.vk, data.down);
+    handleCaptureLockKey(data.vk, data.down, data.mods);
   });
   useCuePlayback(EVT.dictationPlayCue, "main");
   useFloatingOrbSync();

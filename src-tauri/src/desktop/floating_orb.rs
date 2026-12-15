@@ -2757,8 +2757,11 @@ async fn send_return_key(
         {
             use enigo::{Direction, Enigo, Key, Keyboard, Settings};
             let _ = target;
-            let mut enigo = Enigo::new(&Settings::default())
-                .map_err(|error| format!("初始化键盘模拟失败：{error}"))?;
+            let mut enigo = Enigo::new(&Settings {
+                windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
+                ..Settings::default()
+            })
+            .map_err(|error| format!("初始化键盘模拟失败：{error}"))?;
             enigo
                 .key(Key::Return, Direction::Click)
                 .map_err(|error| format!("模拟回车失败：{error}"))

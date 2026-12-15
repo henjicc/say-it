@@ -259,6 +259,13 @@ fn set_shortcuts_inner(
                     .into(),
             );
         }
+        #[cfg(target_os = "macos")]
+        if matches!(
+            binding.key_code.trim(),
+            "MouseMiddle" | "MouseX1" | "MouseX2" | "MouseX3" | "MouseX4"
+        ) {
+            return Err("macOS 端鼠标按键目前仅支持语音输入快捷键，智能助手请改用键盘快捷键".into());
+        }
         let Some(shortcut) = accelerator(binding)? else {
             continue;
         };
@@ -1671,8 +1678,11 @@ async fn wait_modifiers_released() -> Result<(), String> {
 async fn move_caret(steps: usize, select: bool) -> Result<(), String> {
     use enigo::{Direction, Enigo, Key, Keyboard, Settings};
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let mut enigo =
-            Enigo::new(&Settings::default()).map_err(|e| format!("初始化输入失败：{e}"))?;
+        let mut enigo = Enigo::new(&Settings {
+            windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
+            ..Settings::default()
+        })
+        .map_err(|e| format!("初始化输入失败：{e}"))?;
         if !select {
             return enigo
                 .key(Key::RightArrow, Direction::Click)

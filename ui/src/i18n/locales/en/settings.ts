@@ -493,8 +493,8 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.keys.groupDictation": "Dictation",
   "settings.keys.groupAssistant": "AI Assistant",
   "settings.keys.groupSubtitles": "Live Subtitles",
-  "settings.keys.descWindows": "Supports single keys, combos, side mouse buttons (X1 / X2), right Alt/Ctrl/Shift, numpad, and Caps Lock + any key. Click to record, Esc to cancel, Delete to clear.",
-  "settings.keys.descMac": "Supports single keys, combos, and side mouse buttons (X1 / X2). Click to record, Esc to cancel, Delete to clear.",
+  "settings.keys.descWindows": "Supports single keys, combos, middle & side mouse buttons (X1 / X2), media & function keys (including F13–F24 and Logi Options+ mappings), right Alt/Ctrl/Shift/Win, numpad, and Caps Lock + any key. Click to record, Esc to cancel, Delete to clear.",
+  "settings.keys.descMac": "Supports single keys, combos, and Fn; Dictation also supports middle click and extra mouse buttons. Click to record, Esc to cancel, Delete to clear.",
 
   // SettingsMicCuePanel
   "settings.micCue.slotStart": "Start",

@@ -26,8 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, HC_ACTION,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
-    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 pub const MOD_CTRL: u8 = 1;
@@ -36,15 +37,34 @@ pub const MOD_ALT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
 pub const MOD_CAPSLOCK: u8 = 16;
 
+const VK_MBUTTON: u16 = 0x04;
 const VK_XBUTTON1: u16 = 0x05;
 const VK_XBUTTON2: u16 = 0x06;
 const VK_CAPITAL: u16 = 0x14;
+const VK_APPS: u16 = 0x5D;
 const VK_NUMLOCK: u16 = 0x90;
 const VK_SCROLL: u16 = 0x91;
+const VK_BROWSER_BACK: u16 = 0xA6;
+const VK_BROWSER_FORWARD: u16 = 0xA7;
+const VK_BROWSER_REFRESH: u16 = 0xA8;
+const VK_BROWSER_STOP: u16 = 0xA9;
+const VK_BROWSER_SEARCH: u16 = 0xAA;
+const VK_BROWSER_FAVORITES: u16 = 0xAB;
+const VK_BROWSER_HOME: u16 = 0xAC;
+const VK_VOLUME_MUTE: u16 = 0xAD;
+const VK_VOLUME_DOWN: u16 = 0xAE;
+const VK_VOLUME_UP: u16 = 0xAF;
 const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
 const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
 const VK_MEDIA_STOP: u16 = 0xB2;
 const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
+const VK_LAUNCH_MAIL: u16 = 0xB4;
+const VK_LAUNCH_MEDIA_SELECT: u16 = 0xB5;
+const VK_LAUNCH_APP1: u16 = 0xB6;
+const VK_LAUNCH_APP2: u16 = 0xB7;
+const VK_OEM_102: u16 = 0xE2;
+/// 内部扩展虚拟键码：小键盘回车在 Win32 中与主回车共享 VK_RETURN(0x0D)，通过 LLKHF_EXTENDED 区分。
+const VK_NUMPAD_ENTER: u16 = 0x10D;
 const CONTEXT_DEBUG_VK: u16 = 0x77; // F8
 const CONTEXT_DEBUG_MODS: u8 = MOD_CTRL | MOD_SHIFT;
 const MAX_DICTATION_BINDINGS: usize =
@@ -54,9 +74,9 @@ const MAX_ASSISTANT_BINDINGS: usize = 3;
 /// 不带注入标记、扫描码与真实键盘一致，只有按住时长在 1ms 内；人手按键至少持续数十毫秒。
 /// 快捷键按下后延迟这么久才生效，期间抬起的视为模拟点击：作废触发，不再补发成锁定键切换。
 const MIN_HUMAN_PRESS_MS: u32 = 15;
-/// 本模块自行注入的按键标记（关闭已开启的锁定键、长按模式短按补发、屏蔽修饰键抬起）。
-/// 钩子只放行带此标记的锁定键，外部程序注入的同款锁定键在非长按绑定下会被拦截。
-const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
+/// 本应用自行注入的按键标记（关闭已开启的锁定键、长按模式短按补发、屏蔽修饰键抬起、模拟粘贴/键入）。
+/// 钩子识别到此标记后始终放行且绝不触发热键，避免自我回环，同时放开 Logi Options+ 等外设软件映射。
+pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
 /// `SendInput` 切换锁定键状态异步生效，短时间内不重复关闭同一锁定键，避免再次翻开。
 const FORCE_LOCK_OFF_COOLDOWN: Duration = Duration::from_millis(150);
 
@@ -148,17 +168,18 @@ static CAPSLOCK_HELD: AtomicBool = AtomicBool::new(false);
 static CAPSLOCK_CHORD_USED: AtomicBool = AtomicBool::new(false);
 static CAPSLOCK_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
 
-// 记录被热键吞掉 KEYDOWN 的非锁定键（256 位无锁位图），确保对应 KEYUP 也被成对吞掉、
-// 即使修饰键先抬起或中途切换了热键也不会向前台软件泄漏孤立按键。
-static SWALLOWED_DOWN_KEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+// 记录被热键吞掉 KEYDOWN 的非锁定键（512 位无锁位图，覆盖 0..=0x1FF 含 NumpadEnter），
+// 确保对应 KEYUP 也被成对吞掉、即使修饰键先抬起或中途切换了热键也不会向前台软件泄漏孤立按键。
+static SWALLOWED_DOWN_KEYS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 static CONTEXT_DEBUG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONTEXT_DEBUG_TRIGGERED: AtomicBool = AtomicBool::new(false);
 
-// 正在“设置快捷键”界面等待用户按键：此时任意锁定键（CapsLock/NumLock/ScrollLock）
-// 一律吞掉、只上报按键，不让它真的切换锁定状态——避免设置过程中意外切换大小写。
+// 正在“设置快捷键”界面等待用户按键：此时锁定键、右 Win、鼠标中/侧键及系统功能键
+// 一律吞掉并上报按键，避免录入期间切换锁定状态、弹出开始菜单/截图/计算器或误触媒体播放。
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 static CAPTURING_CAPS_HELD: AtomicBool = AtomicBool::new(false);
+static CAPTURING_RWIN_HELD: AtomicBool = AtomicBool::new(false);
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 // 钩子回调 → 发送线程的信号通道。钩子回调里只做 send()（极快、非阻塞），
@@ -202,7 +223,7 @@ struct HotkeySignal {
 static BINDING_PROFILE_IDS: OnceLock<RwLock<Vec<Option<String>>>> = OnceLock::new();
 static SUB_TOGGLE_TX: OnceLock<Mutex<Sender<(u32, u32, bool)>>> = OnceLock::new();
 static ASSISTANT_TX: OnceLock<Mutex<Sender<AssistantSignal>>> = OnceLock::new();
-static CAPTURE_TX: OnceLock<Mutex<Sender<(u16, bool)>>> = OnceLock::new();
+static CAPTURE_TX: OnceLock<Mutex<Sender<(u16, bool, u8)>>> = OnceLock::new();
 static CONTEXT_DEBUG_TX: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 static LOCK_KEY_TX: OnceLock<Mutex<Sender<LockKeyCommand>>> = OnceLock::new();
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -299,11 +320,11 @@ pub fn init(app: AppHandle) {
         }
     });
 
-    let (capture_tx, capture_rx) = channel::<(u16, bool)>();
+    let (capture_tx, capture_rx) = channel::<(u16, bool, u8)>();
     let _ = CAPTURE_TX.set(Mutex::new(capture_tx));
     std::thread::spawn(move || {
-        while let Ok((vk, down)) = capture_rx.recv() {
-            emit_capture_lock_key(vk, down);
+        while let Ok((vk, down, mods)) = capture_rx.recv() {
+            emit_capture_lock_key(vk, down, mods);
         }
     });
 
@@ -621,6 +642,7 @@ pub fn set_capturing(active: bool) {
     CAPSLOCK_CHORD_USED.store(false, Ordering::SeqCst);
     if !active {
         CAPTURING_CAPS_HELD.store(false, Ordering::SeqCst);
+        CAPTURING_RWIN_HELD.store(false, Ordering::SeqCst);
     }
 }
 
@@ -637,7 +659,7 @@ fn is_press_hold_vk_triggered(vk: u16) -> bool {
 }
 
 fn set_swallowed_key(vk: u16) {
-    if vk < 256 {
+    if vk < 512 {
         let word = (vk / 64) as usize;
         let bit = 1u64 << (vk % 64);
         SWALLOWED_DOWN_KEYS[word].fetch_or(bit, Ordering::SeqCst);
@@ -645,7 +667,7 @@ fn set_swallowed_key(vk: u16) {
 }
 
 fn clear_swallowed_key(vk: u16) -> bool {
-    if vk < 256 {
+    if vk < 512 {
         let word = (vk / 64) as usize;
         let bit = 1u64 << (vk % 64);
         (SWALLOWED_DOWN_KEYS[word].fetch_and(!bit, Ordering::SeqCst) & bit) != 0
@@ -658,6 +680,10 @@ fn is_lock_key(vk: u16) -> bool {
     vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL
 }
 
+fn is_mouse_button(vk: u16) -> bool {
+    matches!(vk, VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2)
+}
+
 fn is_media_key(vk: u16) -> bool {
     matches!(
         vk,
@@ -665,18 +691,61 @@ fn is_media_key(vk: u16) -> bool {
     )
 }
 
-/// 蓝牙/USB 耳机媒体键（AVRCP / HID Consumer Control）常在 0~5ms 内成对上报按下与抬起，
-/// 不能套用 15ms 防抖，否则单击播放/暂停键会被误判为模拟点击并丢弃。
-fn toggle_trigger_delay_ms(vk: u16) -> u32 {
-    if is_media_key(vk) {
+fn is_volume_key(vk: u16) -> bool {
+    matches!(vk, VK_VOLUME_MUTE | VK_VOLUME_DOWN | VK_VOLUME_UP)
+}
+
+fn is_browser_or_launch_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_BROWSER_BACK..=VK_BROWSER_HOME | VK_LAUNCH_MAIL..=VK_LAUNCH_APP2
+    )
+}
+
+fn is_extended_function_key(vk: u16) -> bool {
+    (0x7C..=0x87).contains(&vk) // F13..=F24
+}
+
+/// 耳机/外设媒体键、功能键、鼠标键以及软件映射注入的按键常在 0~5ms 内成对上报按下与抬起，
+/// 不能套用 15ms 防抖，否则蓝牙耳机按钮或罗技 Logi Options+ 映射按键会被误判为模拟点击并丢弃。
+fn is_instant_trigger_key(vk: u16) -> bool {
+    is_mouse_button(vk)
+        || is_media_key(vk)
+        || is_volume_key(vk)
+        || is_browser_or_launch_key(vk)
+        || is_extended_function_key(vk)
+}
+
+/// 录入快捷键时由钩子直接拦截并上报的非锁定键：
+/// 避免触发系统截图、计算器、右键菜单、浏览器刷新/后退、音量/媒体控制，
+/// 并确保 Logi Options+ 等外设软件映射出的 F13~F24 也能稳定录进 WebView。
+fn is_capture_intercepted_key(vk: u16) -> bool {
+    is_media_key(vk)
+        || is_volume_key(vk)
+        || is_browser_or_launch_key(vk)
+        || is_extended_function_key(vk)
+        || vk == 0x2C // PrintScreen
+        || vk == VK_APPS
+}
+
+fn normalize_hook_vk(raw_vk: u16, flags: u32) -> u16 {
+    if raw_vk == 0x0D && (flags & LLKHF_EXTENDED.0) != 0 {
+        VK_NUMPAD_ENTER
+    } else {
+        raw_vk
+    }
+}
+
+fn toggle_trigger_delay_ms(vk: u16, is_injected: bool) -> u32 {
+    if is_instant_trigger_key(vk) || is_injected {
         0
     } else {
         MIN_HUMAN_PRESS_MS
     }
 }
 
-fn is_rejected_synthetic_tap(vk: u16, down_time: u32, up_time: u32) -> bool {
-    !is_media_key(vk) && is_synthetic_tap(down_time, up_time)
+fn is_rejected_synthetic_tap(vk: u16, is_injected: bool, down_time: u32, up_time: u32) -> bool {
+    !is_instant_trigger_key(vk) && !is_injected && is_synthetic_tap(down_time, up_time)
 }
 
 /// 当前锁定键是否已被非长按快捷键（或 CapsLock 修饰模式、快捷键录入）接管，需要禁止其切出锁定状态。
@@ -768,6 +837,50 @@ fn needs_modifier_mask(mods: u8) -> bool {
     (mods & (MOD_ALT | MOD_WIN)) != 0
 }
 
+fn needs_modifier_mask_for_vk(mods: u8, vk: u16) -> bool {
+    needs_modifier_mask(mods) || vk == VK_RMENU.0 || vk == VK_RWIN.0
+}
+
+fn current_capture_mods(vk: u16) -> u8 {
+    let mut mods = 0;
+    let ctrl = if vk == VK_RCONTROL.0 {
+        key_down(VK_LCONTROL.0)
+    } else {
+        key_down(VK_CONTROL.0)
+    };
+    let shift = if vk == VK_RSHIFT.0 {
+        key_down(VK_LSHIFT.0)
+    } else {
+        key_down(VK_SHIFT.0)
+    };
+    let alt = if vk == VK_RMENU.0 {
+        key_down(VK_LMENU.0)
+    } else {
+        key_down(VK_MENU.0)
+    };
+    let win = if vk == VK_RWIN.0 {
+        key_down(VK_LWIN.0)
+    } else {
+        key_down(VK_LWIN.0) || key_down(VK_RWIN.0) || CAPTURING_RWIN_HELD.load(Ordering::SeqCst)
+    };
+    if ctrl {
+        mods |= MOD_CTRL;
+    }
+    if shift {
+        mods |= MOD_SHIFT;
+    }
+    if alt {
+        mods |= MOD_ALT;
+    }
+    if win {
+        mods |= MOD_WIN;
+    }
+    if vk != VK_CAPITAL && CAPTURING_CAPS_HELD.load(Ordering::SeqCst) {
+        mods |= MOD_CAPSLOCK;
+    }
+    mods
+}
+
 fn modifiers_match_for_vk(mods: u8, vk: u16) -> bool {
     let ctrl = if vk == VK_RCONTROL.0 {
         key_down(VK_LCONTROL.0)
@@ -785,7 +898,11 @@ fn modifiers_match_for_vk(mods: u8, vk: u16) -> bool {
     } else {
         key_down(VK_MENU.0)
     };
-    let win = key_down(VK_LWIN.0) || key_down(VK_RWIN.0);
+    let win = if vk == VK_RWIN.0 {
+        key_down(VK_LWIN.0)
+    } else {
+        key_down(VK_LWIN.0) || key_down(VK_RWIN.0)
+    };
     let caps_lock = if vk == VK_CAPITAL {
         false
     } else {
@@ -935,16 +1052,19 @@ fn emit_context_debug_capture() {
     }
 }
 
-fn emit_capture_lock_key(vk: u16, down: bool) {
+fn emit_capture_lock_key(vk: u16, down: bool, mods: u8) {
     if let Some(app) = APP.get() {
-        let _ = app.emit("hotkey-capture-lock-key", json!({ "vk": vk, "down": down }));
+        let _ = app.emit(
+            "hotkey-capture-lock-key",
+            json!({ "vk": vk, "down": down, "mods": mods }),
+        );
     }
 }
 
-fn signal_capture_lock_key(vk: u16, down: bool) {
+fn signal_capture_lock_key(vk: u16, down: bool, mods: u8) {
     if let Some(lock) = CAPTURE_TX.get() {
         if let Ok(tx) = lock.lock() {
-            let _ = tx.send((vk, down));
+            let _ = tx.send((vk, down, mods));
         }
     }
 }
@@ -1019,7 +1139,7 @@ fn release_active_capslock_press_hold(generation: u32, now_ms: u32) {
                     sequence,
                 },
                 0,
-                needs_modifier_mask(mods),
+                needs_modifier_mask_for_vk(mods, target_vk),
             );
         } else {
             PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
@@ -1346,10 +1466,9 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
     }
 }
 
-/// 判断注入按键（`LLKHF_INJECTED`）是否应被吞掉。
-/// - 带 `INTERNAL_EXTRA_INFO` 的是我们自己发出的关闭/补发/掩码按键，始终放行；
-/// - 其余来源注入的已接管非长按锁定键直接吞掉，避免外部程序偷偷翻开大写锁定；
-/// - 非锁定键（如 enigo 模拟的粘贴/键入）放行且不触发热键。
+/// 判断外部程序注入的锁定键（`LLKHF_INJECTED`）是否应被吞掉。
+/// - 带 `INTERNAL_EXTRA_INFO` 的是本应用自行发出的按键，始终放行；
+/// - 其余来源注入的受控锁定键直接吞掉，避免外部程序翻开大写锁定或数字/滚动锁定。
 fn should_swallow_injected_key(vk: u16, extra_info: usize) -> bool {
     extra_info != INTERNAL_EXTRA_INFO && has_suppressed_lock_binding(vk)
 }
@@ -1357,49 +1476,74 @@ fn should_swallow_injected_key(vk: u16, extra_info: usize) -> bool {
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let vk = kb.vkCode as u16;
+        let vk = normalize_hook_vk(kb.vkCode as u16, kb.flags.0);
         let message = wparam.0 as u32;
         let is_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         let is_up = message == WM_KEYUP || message == WM_SYSKEYUP;
+        let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
 
-        // 注入按键不触发热键；但外部程序注入的已接管锁定键仍要拦截，防止打开大写锁定。
-        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
-            if should_swallow_injected_key(vk, kb.dwExtraInfo) {
-                if is_down {
-                    signal_lock_key(LockKeyCommand::LogBlocked("injected", vk));
-                } else if is_up {
-                    signal_lock_key(LockKeyCommand::ForceOff(vk));
-                }
-                return LRESULT(1);
+        // 注入按键分级处理：
+        // - 本应用自行注入的按键（粘贴/补发/掩码/enigo 键入，均携带 INTERNAL_EXTRA_INFO）一律放行且不触发热键；
+        // - 外部程序注入的锁定键不触发热键，受控时拦截并关闭锁定状态；
+        // - 其余外部软件注入的非锁定键（如 Logi Options+、G HUB、Stream Deck、脚踏板映射的
+        //   F13~F24 / 媒体键 / 自定义组合键）继续进入录制与全局热键匹配。
+        if is_injected {
+            if kb.dwExtraInfo == INTERNAL_EXTRA_INFO {
+                return CallNextHookEx(None, code, wparam, lparam);
             }
-            return CallNextHookEx(None, code, wparam, lparam);
+            if is_lock_key(vk) {
+                if should_swallow_injected_key(vk, kb.dwExtraInfo) {
+                    if is_down {
+                        signal_lock_key(LockKeyCommand::LogBlocked("injected", vk));
+                    } else if is_up {
+                        signal_lock_key(LockKeyCommand::ForceOff(vk));
+                    }
+                    return LRESULT(1);
+                }
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
         }
 
-        // 正在设置快捷键：锁定键与媒体键一律吞掉并上报，避免切换锁定状态或误触系统媒体播放，
-        // 其余按键直接透传给前端录制器，避免录制过程中误触已绑定的全局热键。
+        // 正在设置快捷键：锁定键、右 Win 与系统特殊键（媒体/音量/浏览器/应用/PrtSc/Menu/F13~F24）
+        // 一律由钩子吞掉并附带修饰键快照上报，避免触发系统副作用或 WebView 丢事件。
         if CAPTURING.load(Ordering::SeqCst) {
             if is_lock_key(vk) {
+                let mods = current_capture_mods(vk);
                 if vk == VK_CAPITAL {
                     if is_down {
                         if !CAPTURING_CAPS_HELD.swap(true, Ordering::SeqCst) {
-                            signal_capture_lock_key(vk, true);
+                            signal_capture_lock_key(vk, true, mods);
                         }
                     } else if is_up {
                         CAPTURING_CAPS_HELD.store(false, Ordering::SeqCst);
-                        signal_capture_lock_key(vk, false);
+                        signal_capture_lock_key(vk, false, mods);
                         signal_lock_key(LockKeyCommand::ForceOff(vk));
                     }
                 } else if is_down {
-                    signal_capture_lock_key(vk, true);
+                    signal_capture_lock_key(vk, true, mods);
                 } else if is_up {
                     signal_lock_key(LockKeyCommand::ForceOff(vk));
                 }
                 return LRESULT(1);
             }
-            if is_media_key(vk) {
+            if vk == VK_RWIN.0 {
+                let mods = current_capture_mods(vk);
                 if is_down {
                     set_swallowed_key(vk);
-                    signal_capture_lock_key(vk, true);
+                    if !CAPTURING_RWIN_HELD.swap(true, Ordering::SeqCst) {
+                        signal_capture_lock_key(vk, true, mods);
+                    }
+                } else if is_up {
+                    clear_swallowed_key(vk);
+                    CAPTURING_RWIN_HELD.store(false, Ordering::SeqCst);
+                    signal_capture_lock_key(vk, false, mods);
+                }
+                return LRESULT(1);
+            }
+            if is_capture_intercepted_key(vk) {
+                if is_down {
+                    set_swallowed_key(vk);
+                    signal_capture_lock_key(vk, true, current_capture_mods(vk));
                 } else if is_up {
                     clear_swallowed_key(vk);
                 }
@@ -1444,46 +1588,64 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             return LRESULT(1);
         }
 
-        if handle_binding_event(vk, is_down, is_up, now_ms, generation) {
+        if handle_binding_event(vk, is_down, is_up, now_ms, generation, is_injected) {
             return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-/// 低级鼠标钩子：仅在鼠标侧键（X1 / X2）按下或松开时介入，其余鼠标移动与常规点击零开销直通。
+/// 低级鼠标钩子：仅在鼠标中键与侧键（Middle / X1 / X2）按下或松开时介入，其余鼠标移动与左右键点击零开销直通。
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let msg = wparam.0 as u32;
-        if msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP {
-            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let xbutton = ((ms.mouseData >> 16) & 0xFFFF) as u16;
-            let vk = match xbutton {
-                1 => VK_XBUTTON1,
-                2 => VK_XBUTTON2,
-                _ => 0,
-            };
-            if vk != 0 {
-                let is_down = msg == WM_XBUTTONDOWN;
-                let is_up = msg == WM_XBUTTONUP;
-                if CAPTURING.load(Ordering::SeqCst) {
-                    if is_down {
-                        signal_capture_lock_key(vk, true);
-                    }
-                    return LRESULT(1);
+        let parsed = match msg {
+            WM_MBUTTONDOWN => Some((VK_MBUTTON, true, false)),
+            WM_MBUTTONUP => Some((VK_MBUTTON, false, true)),
+            WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let xbutton = ((ms.mouseData >> 16) & 0xFFFF) as u16;
+                let vk = match xbutton {
+                    1 => VK_XBUTTON1,
+                    2 => VK_XBUTTON2,
+                    _ => 0,
+                };
+                if vk != 0 {
+                    Some((vk, msg == WM_XBUTTONDOWN, msg == WM_XBUTTONUP))
+                } else {
+                    None
                 }
-                let now_ms = hook_now_ms();
-                let generation = HOTKEY_GENERATION.load(Ordering::SeqCst);
-                if handle_binding_event(vk, is_down, is_up, now_ms, generation) {
-                    return LRESULT(1);
+            }
+            _ => None,
+        };
+        if let Some((vk, is_down, is_up)) = parsed {
+            if CAPTURING.load(Ordering::SeqCst) {
+                if is_down {
+                    set_swallowed_key(vk);
+                    signal_capture_lock_key(vk, true, current_capture_mods(vk));
+                } else if is_up {
+                    clear_swallowed_key(vk);
                 }
+                return LRESULT(1);
+            }
+            let now_ms = hook_now_ms();
+            let generation = HOTKEY_GENERATION.load(Ordering::SeqCst);
+            if handle_binding_event(vk, is_down, is_up, now_ms, generation, false) {
+                return LRESULT(1);
             }
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, generation: u32) -> bool {
+fn handle_binding_event(
+    vk: u16,
+    is_down: bool,
+    is_up: bool,
+    now_ms: u32,
+    generation: u32,
+    is_injected: bool,
+) -> bool {
         let mut matched_lock_key = false;
         let mut suppressed_lock_key = false;
         let mut swallowed_current = false;
@@ -1534,7 +1696,7 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                                 sequence,
                             },
                             press_hold_delay_ms(vk, mods, matching_toggle.is_some()),
-                            needs_modifier_mask(mods),
+                            needs_modifier_mask_for_vk(mods, vk),
                         );
                     }
                 }
@@ -1555,8 +1717,8 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                             generation,
                             sequence,
                         },
-                        toggle_trigger_delay_ms(vk),
-                        needs_modifier_mask(mods),
+                        toggle_trigger_delay_ms(vk, is_injected),
+                        needs_modifier_mask_for_vk(mods, vk),
                     );
                 }
                 swallowed_current = true;
@@ -1583,7 +1745,12 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                     handled_toggle_slots[toggle_slot] = true;
                 }
                 let stops_active = PRESS_STOPS_ACTIVE[slot].swap(false, Ordering::SeqCst);
-                if is_rejected_synthetic_tap(vk, PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
+                if is_rejected_synthetic_tap(
+                    vk,
+                    is_injected,
+                    PRESS_DOWN_TIME[slot].load(Ordering::SeqCst),
+                    now_ms,
+                ) {
                     PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
                     PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
                     saw_synthetic_lock |= is_lock_key(vk);
@@ -1607,7 +1774,7 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                             sequence,
                         },
                         0,
-                        needs_modifier_mask(mods),
+                        needs_modifier_mask_for_vk(mods, vk),
                     );
                 } else if is_lock_key(vk) && mods == 0 {
                     // 无修饰键纯长按模式下的真实短按：保留锁定键原有功能，异步补发避免在钩子里重入。
@@ -1623,6 +1790,7 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                     swallowed_current = true;
                     if is_rejected_synthetic_tap(
                         vk,
+                        is_injected,
                         PRESS_DOWN_TIME[slot].load(Ordering::SeqCst),
                         now_ms,
                     ) {
@@ -1666,8 +1834,8 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                         let sequence = SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
                         signal_subtitle_toggle(
                             sequence,
-                            toggle_trigger_delay_ms(vk),
-                            needs_modifier_mask(sub_mods),
+                            toggle_trigger_delay_ms(vk, is_injected),
+                            needs_modifier_mask_for_vk(sub_mods, vk),
                         );
                     }
                     if !lock {
@@ -1676,7 +1844,12 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                     return true;
                 }
             } else if is_up && SUB_TRIGGERED.swap(false, Ordering::SeqCst) {
-                if is_rejected_synthetic_tap(vk, SUB_DOWN_TIME.load(Ordering::SeqCst), now_ms) {
+                if is_rejected_synthetic_tap(
+                    vk,
+                    is_injected,
+                    SUB_DOWN_TIME.load(Ordering::SeqCst),
+                    now_ms,
+                ) {
                     SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst);
                     if lock {
                         signal_lock_key(LockKeyCommand::LogBlocked("subtitle-synthetic", vk));
@@ -1725,10 +1898,10 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                                 } else if press_hold {
                                     MIN_HUMAN_PRESS_MS
                                 } else {
-                                    toggle_trigger_delay_ms(vk)
+                                    toggle_trigger_delay_ms(vk, is_injected)
                                 },
                                 press_hold,
-                                needs_modifier_mask(mods),
+                                needs_modifier_mask_for_vk(mods, vk),
                             );
                         }
                     }
@@ -1740,6 +1913,7 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
             } else if is_up && ASSISTANT_TRIGGERED[slot].swap(false, Ordering::SeqCst) {
                 let synthetic = is_rejected_synthetic_tap(
                     vk,
+                    is_injected,
                     ASSISTANT_DOWN_TIME[slot].load(Ordering::SeqCst),
                     now_ms,
                 );
@@ -1826,18 +2000,23 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         }
     }
     let vk = match code {
+        "MouseMiddle" => VK_MBUTTON,
         "MouseX1" => VK_XBUTTON1,
         "MouseX2" => VK_XBUTTON2,
         "CapsLock" => 0x14,
         "AltRight" => VK_RMENU.0,
         "ControlRight" => VK_RCONTROL.0,
         "ShiftRight" => VK_RSHIFT.0,
+        "MetaRight" => VK_RWIN.0,
+        "ContextMenu" => VK_APPS,
         "Space" => 0x20,
         "Enter" => 0x0D,
+        "NumpadEnter" => VK_NUMPAD_ENTER,
         "Tab" => 0x09,
         "Backspace" => 0x08,
         "Backquote" => 0xC0,
         "Backslash" => 0xDC,
+        "IntlBackslash" => VK_OEM_102,
         "Minus" => 0xBD,
         "Equal" => 0xBB,
         "BracketLeft" => 0xDB,
@@ -1866,10 +2045,24 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         "NumpadSubtract" => 0x6D,
         "NumpadDecimal" => 0x6E,
         "NumpadDivide" => 0x6F,
+        "BrowserBack" => VK_BROWSER_BACK,
+        "BrowserForward" => VK_BROWSER_FORWARD,
+        "BrowserRefresh" => VK_BROWSER_REFRESH,
+        "BrowserStop" => VK_BROWSER_STOP,
+        "BrowserSearch" => VK_BROWSER_SEARCH,
+        "BrowserFavorites" => VK_BROWSER_FAVORITES,
+        "BrowserHome" => VK_BROWSER_HOME,
+        "AudioVolumeMute" => VK_VOLUME_MUTE,
+        "AudioVolumeDown" => VK_VOLUME_DOWN,
+        "AudioVolumeUp" => VK_VOLUME_UP,
         "MediaTrackNext" => VK_MEDIA_NEXT_TRACK,
         "MediaTrackPrevious" => VK_MEDIA_PREV_TRACK,
         "MediaStop" => VK_MEDIA_STOP,
         "MediaPlayPause" => VK_MEDIA_PLAY_PAUSE,
+        "LaunchMail" => VK_LAUNCH_MAIL,
+        "LaunchMediaPlayer" => VK_LAUNCH_MEDIA_SELECT,
+        "LaunchApp1" => VK_LAUNCH_APP1,
+        "LaunchApp2" => VK_LAUNCH_APP2,
         _ => return None,
     };
     Some(vk)
@@ -1883,30 +2076,56 @@ mod tests {
 
     #[test]
     fn code_to_vk_maps_onboarding_presets_and_extended_keys() {
+        assert_eq!(code_to_vk("MouseMiddle"), Some(VK_MBUTTON));
         assert_eq!(code_to_vk("MouseX1"), Some(VK_XBUTTON1));
         assert_eq!(code_to_vk("MouseX2"), Some(VK_XBUTTON2));
         assert_eq!(code_to_vk("CapsLock"), Some(0x14));
         assert_eq!(code_to_vk("AltRight"), Some(VK_RMENU.0));
         assert_eq!(code_to_vk("ControlRight"), Some(VK_RCONTROL.0));
         assert_eq!(code_to_vk("ShiftRight"), Some(VK_RSHIFT.0));
+        assert_eq!(code_to_vk("MetaRight"), Some(VK_RWIN.0));
+        assert_eq!(code_to_vk("ContextMenu"), Some(VK_APPS));
+        assert_eq!(code_to_vk("NumpadEnter"), Some(VK_NUMPAD_ENTER));
+        assert_eq!(code_to_vk("IntlBackslash"), Some(VK_OEM_102));
         assert_eq!(code_to_vk("F8"), Some(0x77));
+        assert_eq!(code_to_vk("F13"), Some(0x7C));
+        assert_eq!(code_to_vk("F24"), Some(0x87));
         assert_eq!(code_to_vk("Numpad0"), Some(0x60));
         assert_eq!(code_to_vk("Numpad9"), Some(0x69));
         assert_eq!(code_to_vk("NumpadAdd"), Some(0x6B));
         assert_eq!(code_to_vk("NumpadDecimal"), Some(0x6E));
         assert_eq!(code_to_vk("NumpadDivide"), Some(0x6F));
+        assert_eq!(code_to_vk("BrowserSearch"), Some(VK_BROWSER_SEARCH));
+        assert_eq!(code_to_vk("AudioVolumeMute"), Some(VK_VOLUME_MUTE));
         assert_eq!(code_to_vk("MediaPlayPause"), Some(VK_MEDIA_PLAY_PAUSE));
         assert_eq!(code_to_vk("MediaStop"), Some(VK_MEDIA_STOP));
         assert_eq!(code_to_vk("MediaTrackNext"), Some(VK_MEDIA_NEXT_TRACK));
         assert_eq!(code_to_vk("MediaTrackPrevious"), Some(VK_MEDIA_PREV_TRACK));
+        assert_eq!(code_to_vk("LaunchApp2"), Some(VK_LAUNCH_APP2));
     }
 
     #[test]
-    fn media_keys_trigger_without_synthetic_tap_rejection() {
-        assert_eq!(toggle_trigger_delay_ms(VK_MEDIA_PLAY_PAUSE), 0);
-        assert_eq!(toggle_trigger_delay_ms(VK_CAPITAL), MIN_HUMAN_PRESS_MS);
-        assert!(!is_rejected_synthetic_tap(VK_MEDIA_PLAY_PAUSE, 1000, 1001));
-        assert!(is_rejected_synthetic_tap(VK_CAPITAL, 1000, 1001));
+    fn peripheral_and_injected_keys_trigger_without_synthetic_tap_rejection() {
+        assert_eq!(toggle_trigger_delay_ms(VK_MEDIA_PLAY_PAUSE, false), 0);
+        assert_eq!(toggle_trigger_delay_ms(VK_MBUTTON, false), 0);
+        assert_eq!(toggle_trigger_delay_ms(0x7C, false), 0); // F13
+        assert_eq!(toggle_trigger_delay_ms(0x41, true), 0); // Logi Options+ 等外设软件映射注入
+        assert_eq!(toggle_trigger_delay_ms(VK_CAPITAL, false), MIN_HUMAN_PRESS_MS);
+        assert!(!is_rejected_synthetic_tap(VK_MEDIA_PLAY_PAUSE, false, 1000, 1001));
+        assert!(!is_rejected_synthetic_tap(VK_MBUTTON, false, 1000, 1001));
+        assert!(!is_rejected_synthetic_tap(0x7C, true, 1000, 1001));
+        assert!(is_rejected_synthetic_tap(VK_CAPITAL, false, 1000, 1001));
+    }
+
+    #[test]
+    fn numpad_enter_is_distinguished_from_main_enter_and_swallow_bitmap_covers_extended_vks() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(normalize_hook_vk(0x0D, 0), 0x0D);
+        assert_eq!(normalize_hook_vk(0x0D, LLKHF_EXTENDED.0), VK_NUMPAD_ENTER);
+        clear_swallowed_key(VK_NUMPAD_ENTER);
+        set_swallowed_key(VK_NUMPAD_ENTER);
+        assert!(clear_swallowed_key(VK_NUMPAD_ENTER));
+        assert!(!clear_swallowed_key(VK_NUMPAD_ENTER));
     }
 
     #[test]

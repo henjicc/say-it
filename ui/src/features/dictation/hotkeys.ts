@@ -130,19 +130,41 @@ const KEY_DISPLAY_NAMES: Record<string, string> = {
   NumpadMultiply: "Num *",
   NumpadDivide: "Num /",
   NumpadDecimal: "Num .",
+  NumpadEnter: "Num Enter",
+  NumpadEqual: "Num =",
+  IntlBackslash: "\\",
 };
 
 export function prettyKeyName(code: string): string {
   if (!code) return "";
+  if (code === "MouseMiddle") return t("dictation.hotkeys.key.mouseMiddle");
   if (code === "MouseX1") return t("dictation.hotkeys.key.mouseX1");
   if (code === "MouseX2") return t("dictation.hotkeys.key.mouseX2");
+  if (code === "MouseX3") return t("dictation.hotkeys.key.mouseX3");
+  if (code === "MouseX4") return t("dictation.hotkeys.key.mouseX4");
+  if (code === "ContextMenu") return t("dictation.hotkeys.key.contextMenu");
   if (code === "MediaPlayPause") return t("dictation.hotkeys.key.mediaPlayPause");
   if (code === "MediaStop") return t("dictation.hotkeys.key.mediaStop");
   if (code === "MediaTrackNext") return t("dictation.hotkeys.key.mediaTrackNext");
   if (code === "MediaTrackPrevious") return t("dictation.hotkeys.key.mediaTrackPrevious");
+  if (code === "AudioVolumeMute") return t("dictation.hotkeys.key.volumeMute");
+  if (code === "AudioVolumeDown") return t("dictation.hotkeys.key.volumeDown");
+  if (code === "AudioVolumeUp") return t("dictation.hotkeys.key.volumeUp");
+  if (code === "BrowserBack") return t("dictation.hotkeys.key.browserBack");
+  if (code === "BrowserForward") return t("dictation.hotkeys.key.browserForward");
+  if (code === "BrowserRefresh") return t("dictation.hotkeys.key.browserRefresh");
+  if (code === "BrowserStop") return t("dictation.hotkeys.key.browserStop");
+  if (code === "BrowserSearch") return t("dictation.hotkeys.key.browserSearch");
+  if (code === "BrowserFavorites") return t("dictation.hotkeys.key.browserFavorites");
+  if (code === "BrowserHome") return t("dictation.hotkeys.key.browserHome");
+  if (code === "LaunchMail") return t("dictation.hotkeys.key.launchMail");
+  if (code === "LaunchMediaPlayer") return t("dictation.hotkeys.key.launchMediaPlayer");
+  if (code === "LaunchApp1") return t("dictation.hotkeys.key.launchApp1");
+  if (code === "LaunchApp2") return t("dictation.hotkeys.key.launchApp2");
   if (code === "AltRight") return isMacOS ? t("dictation.hotkeys.key.altRightMac") : t("dictation.hotkeys.key.altRightWin");
   if (code === "ControlRight") return t("dictation.hotkeys.key.controlRight");
   if (code === "ShiftRight") return t("dictation.hotkeys.key.shiftRight");
+  if (code === "MetaRight") return isMacOS ? t("dictation.hotkeys.key.metaRightMac") : t("dictation.hotkeys.key.metaRightWin");
   if (KEY_DISPLAY_NAMES[code]) return KEY_DISPLAY_NAMES[code];
   if (code.startsWith("Key")) return code.slice(3);
   if (code.startsWith("Digit")) return code.slice(5);
@@ -272,6 +294,8 @@ interface ActiveCapture {
   onPreview?: (preview: string) => void;
   capsHeld: boolean;
   capsChordUsed: boolean;
+  rwinHeld: boolean;
+  rwinChordUsed: boolean;
   ctrlHeld: boolean;
   shiftHeld: boolean;
   altHeld: boolean;
@@ -286,12 +310,15 @@ function buildCapturePreview(capture: ActiveCapture): string {
   if (capture.standaloneRightMod) {
     return `${prettyKeyName(capture.standaloneRightMod)} + …`;
   }
+  if (capture.rwinHeld && !capture.capsHeld && !capture.ctrlHeld && !capture.altHeld && !capture.shiftHeld) {
+    return `${prettyKeyName("MetaRight")} + …`;
+  }
   const parts: string[] = [];
   if (capture.capsHeld) parts.push("Caps Lock");
   if (capture.ctrlHeld) parts.push(shortcutModifierLabels.ctrl);
   if (capture.altHeld) parts.push(shortcutModifierLabels.alt);
   if (capture.shiftHeld) parts.push(shortcutModifierLabels.shift);
-  if (capture.metaHeld) parts.push(shortcutModifierLabels.meta);
+  if (capture.metaHeld || capture.rwinHeld) parts.push(shortcutModifierLabels.meta);
   return parts.length > 0 ? `${parts.join(" + ")} + …` : "";
 }
 
@@ -319,6 +346,8 @@ export function beginShortcutCapture(
     onPreview,
     capsHeld: false,
     capsChordUsed: false,
+    rwinHeld: false,
+    rwinChordUsed: false,
     ctrlHeld: false,
     shiftHeld: false,
     altHeld: false,
@@ -339,6 +368,7 @@ export function beginShortcutCapture(
 }
 
 function mouseSideButtonCode(button: number): string | null {
+  if (button === 1) return "MouseMiddle";
   if (button === 3) return "MouseX1";
   if (button === 4) return "MouseX2";
   return null;
@@ -360,12 +390,13 @@ async function onCaptureMouseDown(event: MouseEvent) {
   if (!capture) return;
   capture.standaloneRightMod = null;
   if (capture.capsHeld) capture.capsChordUsed = true;
+  if (capture.rwinHeld) capture.rwinChordUsed = true;
   await finishCapture({
     keyCode: code,
     ctrl: event.ctrlKey || capture.ctrlHeld,
     shift: event.shiftKey || capture.shiftHeld,
     alt: event.altKey || capture.altHeld,
-    meta: event.metaKey || capture.metaHeld,
+    meta: event.metaKey || capture.metaHeld || capture.rwinHeld,
     capsLock: capture.capsHeld,
   });
 }
@@ -402,7 +433,14 @@ async function onCaptureKeydown(event: KeyboardEvent) {
 
   if (MODIFIER_CODES.has(event.code)) {
     capture.pressedModCodes.add(event.code);
-    if (!isMacOS && STANDALONE_RIGHT_MODIFIERS.has(event.code) && capture.pressedModCodes.size === 1 && !capture.capsHeld) {
+    if (capture.rwinHeld) capture.rwinChordUsed = true;
+    if (
+      !isMacOS
+      && STANDALONE_RIGHT_MODIFIERS.has(event.code)
+      && capture.pressedModCodes.size === 1
+      && !capture.capsHeld
+      && !capture.rwinHeld
+    ) {
       capture.standaloneRightMod = event.code;
     } else {
       capture.standaloneRightMod = null;
@@ -413,12 +451,13 @@ async function onCaptureKeydown(event: KeyboardEvent) {
 
   capture.standaloneRightMod = null;
   if (capture.capsHeld) capture.capsChordUsed = true;
+  if (capture.rwinHeld) capture.rwinChordUsed = true;
   await finishCapture({
     keyCode: event.code,
     ctrl: event.ctrlKey,
     shift: event.shiftKey,
     alt: event.altKey,
-    meta: event.metaKey,
+    meta: event.metaKey || capture.rwinHeld,
     capsLock: capture.capsHeld,
   });
 }
@@ -451,22 +490,61 @@ async function onCaptureKeyup(event: KeyboardEvent) {
 }
 
 const LOCK_KEY_VK_TO_CODE: Record<number, string> = {
+  0x04: "MouseMiddle",
   0x05: "MouseX1",
   0x06: "MouseX2",
   0x14: "CapsLock",
+  0x2c: "PrintScreen",
+  0x5c: "MetaRight",
+  0x5d: "ContextMenu",
+  0x7c: "F13",
+  0x7d: "F14",
+  0x7e: "F15",
+  0x7f: "F16",
+  0x80: "F17",
+  0x81: "F18",
+  0x82: "F19",
+  0x83: "F20",
+  0x84: "F21",
+  0x85: "F22",
+  0x86: "F23",
+  0x87: "F24",
   0x90: "NumLock",
   0x91: "ScrollLock",
+  0xa6: "BrowserBack",
+  0xa7: "BrowserForward",
+  0xa8: "BrowserRefresh",
+  0xa9: "BrowserStop",
+  0xaa: "BrowserSearch",
+  0xab: "BrowserFavorites",
+  0xac: "BrowserHome",
+  0xad: "AudioVolumeMute",
+  0xae: "AudioVolumeDown",
+  0xaf: "AudioVolumeUp",
   0xb0: "MediaTrackNext",
   0xb1: "MediaTrackPrevious",
   0xb2: "MediaStop",
   0xb3: "MediaPlayPause",
+  0xb4: "LaunchMail",
+  0xb5: "LaunchMediaPlayer",
+  0xb6: "LaunchApp1",
+  0xb7: "LaunchApp2",
   0x100: "Fn",
+  0x101: "MouseX3",
+  0x102: "MouseX4",
 };
 
-export function handleCaptureLockKey(vk: number, down?: boolean) {
+export function handleCaptureLockKey(vk: number, down?: boolean, nativeMods?: number) {
   const code = LOCK_KEY_VK_TO_CODE[vk];
   const capture = activeCapture;
   if (!code || !capture) return;
+
+  const mods = typeof nativeMods === "number" ? nativeMods : 0;
+  const ctrl = capture.ctrlHeld || Boolean(mods & 1);
+  const shift = capture.shiftHeld || Boolean(mods & 2);
+  const alt = capture.altHeld || Boolean(mods & 4);
+  const meta = capture.metaHeld || Boolean(mods & 8);
+  const capsLock = capture.capsHeld || Boolean(mods & 16);
 
   if (code === "CapsLock" && typeof down === "boolean" && !isMacOS) {
     if (down) {
@@ -481,10 +559,36 @@ export function handleCaptureLockKey(vk: number, down?: boolean) {
       if (wasHeld && !chordUsed) {
         void finishCapture({
           keyCode: "CapsLock",
-          ctrl: capture.ctrlHeld,
-          shift: capture.shiftHeld,
-          alt: capture.altHeld,
-          meta: capture.metaHeld,
+          ctrl,
+          shift,
+          alt,
+          meta: meta || capture.rwinHeld,
+          capsLock: false,
+        });
+      } else {
+        capture.onPreview?.(buildCapturePreview(capture));
+      }
+    }
+    return;
+  }
+
+  if (code === "MetaRight" && typeof down === "boolean" && !isMacOS) {
+    if (down) {
+      capture.rwinHeld = true;
+      capture.rwinChordUsed = ctrl || shift || alt || meta || capsLock;
+      capture.standaloneRightMod = null;
+      capture.onPreview?.(buildCapturePreview(capture));
+    } else {
+      const wasHeld = capture.rwinHeld;
+      const chordUsed = capture.rwinChordUsed;
+      capture.rwinHeld = false;
+      if (wasHeld && !chordUsed && !ctrl && !shift && !alt && !meta && !capsLock) {
+        void finishCapture({
+          keyCode: "MetaRight",
+          ctrl: false,
+          shift: false,
+          alt: false,
+          meta: false,
           capsLock: false,
         });
       } else {
@@ -496,13 +600,14 @@ export function handleCaptureLockKey(vk: number, down?: boolean) {
 
   if (down === false) return;
   if (capture.capsHeld) capture.capsChordUsed = true;
+  if (capture.rwinHeld) capture.rwinChordUsed = true;
   void finishCapture({
     keyCode: code,
-    ctrl: capture.ctrlHeld,
-    shift: capture.shiftHeld,
-    alt: capture.altHeld,
-    meta: capture.metaHeld,
-    capsLock: capture.capsHeld,
+    ctrl,
+    shift,
+    alt,
+    meta: meta || capture.rwinHeld,
+    capsLock,
   });
 }
 

@@ -1,6 +1,8 @@
 //! macOS 等非 Windows 平台使用 Tauri 全局快捷键；macOS 的 Caps Lock 与
 //! 听写期间的 Esc 由 Quartz 事件过滤器处理，以便吞掉系统按键并触发领域操作。
 
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU16;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -18,9 +20,25 @@ pub const MOD_CAPSLOCK: u8 = 16;
 #[cfg(target_os = "macos")]
 pub const VK_FN: u16 = 0x100;
 #[cfg(target_os = "macos")]
+pub const VK_MOUSE_MIDDLE: u16 = 0x04;
+#[cfg(target_os = "macos")]
 pub const VK_MOUSE_X1: u16 = 0x05;
 #[cfg(target_os = "macos")]
 pub const VK_MOUSE_X2: u16 = 0x06;
+#[cfg(target_os = "macos")]
+pub const VK_MOUSE_X3: u16 = 0x101;
+#[cfg(target_os = "macos")]
+pub const VK_MOUSE_X4: u16 = 0x102;
+
+#[cfg(target_os = "macos")]
+fn is_mouse_button_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_MOUSE_MIDDLE | VK_MOUSE_X1 | VK_MOUSE_X2 | VK_MOUSE_X3 | VK_MOUSE_X4
+    )
+}
+
+pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
 #[cfg(target_os = "macos")]
 const CONTEXT_DEBUG_SHORTCUT: &str = "Control+Shift+F8";
 
@@ -120,6 +138,8 @@ static FN_ACTIVE_ASSISTANT: OnceLock<
 static MOUSE_SIDE_DICTATION_GROUPS: OnceLock<Mutex<Vec<MouseSideDictationGroup>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
 static MOUSE_SIDE_ACTIVE_DICTATION: OnceLock<Mutex<Option<(u16, u8)>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static MOUSE_CAPTURED_DOWN_VK: AtomicU16 = AtomicU16::new(0);
 #[cfg(target_os = "macos")]
 static KEYBOARD_TAP: OnceLock<Mutex<Option<KeyboardTapHandle>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
@@ -332,7 +352,7 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
             continue;
         }
         #[cfg(target_os = "macos")]
-        if binding.vk == VK_MOUSE_X1 || binding.vk == VK_MOUSE_X2 {
+        if is_mouse_button_vk(binding.vk) {
             let group = if let Some(group) = mouse_side_groups
                 .iter_mut()
                 .find(|group| group.vk == binding.vk && group.mods == binding.mods)
@@ -498,6 +518,10 @@ pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
     if mods & MOD_CAPSLOCK != 0 {
         return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
     }
+    #[cfg(target_os = "macos")]
+    if is_mouse_button_vk(vk) {
+        return Err("macOS 端鼠标按键目前仅支持语音输入快捷键，实时字幕请改用键盘快捷键".into());
+    }
     let app = APP
         .get()
         .ok_or_else(|| "全局快捷键尚未初始化".to_string())?;
@@ -559,11 +583,19 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         #[cfg(target_os = "macos")]
         "Fn" => Some(VK_FN),
         #[cfg(target_os = "macos")]
+        "MouseMiddle" => Some(VK_MOUSE_MIDDLE),
+        #[cfg(target_os = "macos")]
         "MouseX1" => Some(VK_MOUSE_X1),
         #[cfg(target_os = "macos")]
         "MouseX2" => Some(VK_MOUSE_X2),
+        #[cfg(target_os = "macos")]
+        "MouseX3" => Some(VK_MOUSE_X3),
+        #[cfg(target_os = "macos")]
+        "MouseX4" => Some(VK_MOUSE_X4),
         "Space" => Some(0x20),
         "Enter" => Some(0x0d),
+        "NumpadEnter" => Some(0x10d),
+        "NumpadEqual" => Some(0x10e),
         "Tab" => Some(0x09),
         "Escape" => Some(0x1b),
         "Backspace" => Some(0x08),
@@ -847,7 +879,7 @@ unsafe extern "C" fn handle_fn_key_event(
             if let Some(app) = APP.get() {
                 let _ = app.emit(
                     "hotkey-capture-lock-key",
-                    serde_json::json!({ "vk": VK_FN }),
+                    serde_json::json!({ "vk": VK_FN, "mods": macos_modifiers(flags) }),
                 );
             }
         }
@@ -945,7 +977,10 @@ unsafe extern "C" fn handle_caps_lock_event(
     if CAPTURING.load(Ordering::SeqCst) {
         if trigger {
             if let Some(app) = APP.get() {
-                let _ = app.emit("hotkey-capture-lock-key", serde_json::json!({ "vk": 0x14 }));
+                let _ = app.emit(
+                    "hotkey-capture-lock-key",
+                    serde_json::json!({ "vk": 0x14, "mods": macos_modifiers(flags) }),
+                );
             }
         }
         return true;
@@ -978,13 +1013,28 @@ unsafe extern "C" fn handle_mouse_side_event(
 ) -> bool {
     if CAPTURING.load(Ordering::SeqCst) {
         if pressed {
+            MOUSE_CAPTURED_DOWN_VK.store(vk, Ordering::SeqCst);
             if let Some(app) = APP.get() {
                 let _ = app.emit(
                     "hotkey-capture-lock-key",
-                    serde_json::json!({ "vk": vk, "down": true }),
+                    serde_json::json!({ "vk": vk, "down": true, "mods": macos_modifiers(flags) }),
                 );
             }
+        } else {
+            let _ = MOUSE_CAPTURED_DOWN_VK.compare_exchange(
+                vk,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
         }
+        return true;
+    }
+    if !pressed
+        && MOUSE_CAPTURED_DOWN_VK
+            .compare_exchange(vk, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
         return true;
     }
     let mods = macos_modifiers(flags);
@@ -1105,6 +1155,8 @@ pub(crate) fn shortcut_string(vk: u16, mods: u8) -> Option<String> {
     let key = match vk {
         0x20 => "Space".to_string(),
         0x0d => "Enter".to_string(),
+        0x10d => "NumpadEnter".to_string(),
+        0x10e => "NumpadEqual".to_string(),
         0x09 => "Tab".to_string(),
         0x1b => "Escape".to_string(),
         0x08 => "Backspace".to_string(),
@@ -1166,11 +1218,20 @@ mod tests {
             ("Backquote", "Backquote"),
             ("ArrowLeft", "ArrowLeft"),
             ("PageDown", "PageDown"),
+            ("NumpadEnter", "NumpadEnter"),
+            ("NumpadEqual", "NumpadEqual"),
             ("F20", "F20"),
             ("F24", "F24"),
         ] {
             let vk = code_to_vk(code).expect("supported browser key code");
-            assert_eq!(shortcut_string(vk, 0).as_deref(), Some(expected));
+            let shortcut = shortcut_string(vk, 0).expect("portable shortcut string");
+            assert_eq!(shortcut, expected);
+            assert!(
+                shortcut
+                    .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                    .is_ok(),
+                "global-shortcut parser should accept {shortcut}"
+            );
         }
     }
 
@@ -1187,8 +1248,11 @@ mod tests {
     fn caps_lock_uses_native_event_tap_key_code() {
         assert_eq!(code_to_vk("CapsLock"), Some(0x14));
         assert_eq!(code_to_vk("Fn"), Some(VK_FN));
+        assert_eq!(code_to_vk("MouseMiddle"), Some(VK_MOUSE_MIDDLE));
         assert_eq!(code_to_vk("MouseX1"), Some(VK_MOUSE_X1));
         assert_eq!(code_to_vk("MouseX2"), Some(VK_MOUSE_X2));
+        assert_eq!(code_to_vk("MouseX3"), Some(VK_MOUSE_X3));
+        assert_eq!(code_to_vk("MouseX4"), Some(VK_MOUSE_X4));
         assert_eq!(macos_modifiers((1 << 17) | (1 << 20)), MOD_SHIFT | MOD_WIN);
     }
 

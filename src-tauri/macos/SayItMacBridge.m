@@ -3397,8 +3397,11 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
     if (owner.monitorMouseSide && (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp)) {
         int64_t buttonNumber = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
         uint16_t vk = 0;
-        if (buttonNumber == 3) vk = 0x05;
+        if (buttonNumber == 2) vk = 0x04;
+        else if (buttonNumber == 3) vk = 0x05;
         else if (buttonNumber == 4) vk = 0x06;
+        else if (buttonNumber == 5) vk = 0x101;
+        else if (buttonNumber == 6) vk = 0x102;
         if (vk != 0) {
             bool pressed = (type == kCGEventOtherMouseDown);
             bool swallow = owner.mouseSideCallback != NULL

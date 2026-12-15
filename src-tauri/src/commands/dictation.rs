@@ -254,8 +254,11 @@ pub(crate) async fn inject_text_with_policy(
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let mut enigo = Enigo::new(&EnigoSettings::default())
-                        .map_err(|e| format!("初始化输入失败: {e}"))?;
+                    let mut enigo = Enigo::new(&EnigoSettings {
+                        windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
+                        ..EnigoSettings::default()
+                    })
+                    .map_err(|e| format!("初始化输入失败: {e}"))?;
                     return enigo.text(&text).map_err(|e| format!("模拟输入失败: {e}"));
                 }
             }
@@ -278,8 +281,11 @@ pub(crate) async fn inject_text_with_policy(
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let mut enigo = Enigo::new(&EnigoSettings::default())
-                    .map_err(|e| format!("初始化输入失败: {e}"))?;
+                let mut enigo = Enigo::new(&EnigoSettings {
+                    windows_dw_extra_info: Some(crate::hotkey::INTERNAL_EXTRA_INFO),
+                    ..EnigoSettings::default()
+                })
+                .map_err(|e| format!("初始化输入失败: {e}"))?;
                 enigo
                     .text(&text)
                     .map_err(|e| format!("模拟输入失败: {e}"))?;

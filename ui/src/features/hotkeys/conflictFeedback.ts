@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { t } from "@/i18n";
 
-const SHORTCUT_CONFLICT_PREFIXES = ["快捷键冲突：", "Shortcut conflict: "] as const;
+const SHORTCUT_CONFLICT_PREFIXES = ["快捷键冲突：", "快捷鍵衝突：", "Shortcut conflict: "] as const;
 
 interface ShortcutConflictState {
   message: string | null;

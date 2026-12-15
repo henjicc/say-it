@@ -491,8 +491,8 @@ export const zhSettings = {
   "settings.keys.groupDictation": "语音输入",
   "settings.keys.groupAssistant": "助手",
   "settings.keys.groupSubtitles": "字幕",
-  "settings.keys.descWindows": "支持单键、组合键、鼠标侧键（X1 / X2）、右 Alt/Ctrl/Shift、小键盘以及 Caps Lock + 任意键；点击录入，Esc 取消，Delete 清除。",
-  "settings.keys.descMac": "支持单键、组合键与鼠标侧键（X1 / X2）；点击录入，Esc 取消，Delete 清除。",
+  "settings.keys.descWindows": "支持单键、组合键、鼠标中键/侧键（X1 / X2）、媒体与功能键（含 F13–F24、罗技 Logi Options+ 等外设映射）、右 Alt/Ctrl/Shift/Win、小键盘以及 Caps Lock + 任意键；点击录入，Esc 取消，Delete 清除。",
+  "settings.keys.descMac": "支持单键、组合键与 Fn，语音输入还支持鼠标中键与多侧键；点击录入，Esc 取消，Delete 清除。",
 
   // SettingsMicCuePanel
   "settings.micCue.slotStart": "开始",

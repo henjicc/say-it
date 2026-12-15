@@ -73,19 +73,63 @@ describe("快捷键设置组件", () => {
     expect(shortcutLabel({ ...empty, keyCode: "Minus", ctrl: true })).toBe("Ctrl + -");
     expect(shortcutLabel({ ...empty, keyCode: "Numpad5", capsLock: true })).toBe("Caps Lock + Num 5");
     expect(shortcutLabel({ ...empty, keyCode: "NumpadAdd" })).toBe("Num +");
+    expect(shortcutLabel({ ...empty, keyCode: "MouseMiddle" })).toBe("鼠标中键");
     expect(shortcutLabel({ ...empty, keyCode: "MouseX1" })).toBe("鼠标侧键 1 (X1)");
     expect(shortcutLabel({ ...empty, keyCode: "MouseX2", ctrl: true })).toBe("Ctrl + 鼠标侧键 2 (X2)");
+    expect(shortcutLabel({ ...empty, keyCode: "NumpadEnter" })).toBe("Num Enter");
+    expect(shortcutLabel({ ...empty, keyCode: "ContextMenu" })).toBe("菜单键");
+    expect(shortcutLabel({ ...empty, keyCode: "MetaRight" })).toBe("右 Win");
+    expect(shortcutLabel({ ...empty, keyCode: "LaunchApp2" })).toBe("计算器键");
     expect(shortcutLabel({ ...empty, keyCode: "MediaPlayPause" })).toBe("播放/暂停");
     expect(shortcutLabel({ ...empty, keyCode: "MediaTrackNext", ctrl: true })).toBe("Ctrl + 下一曲");
   });
 
-  it("支持通过原生钩子回传录制媒体键（如耳机播放/暂停键）", () => {
+  it("支持通过原生钩子回传录制媒体键、鼠标中键、外设 F13 组合键与独立右 Win", () => {
     const onChange = vi.fn();
     render(<ShortcutRecorder value={empty} onChange={onChange} />);
     fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
     act(() => handleCaptureLockKey(0xb3, true));
     expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "MediaPlayPause" });
     expect(isCapturing()).toBe(false);
+
+    // 模拟 Logi Options+ 原子发送 Ctrl+Shift+F13：原生钩子携带修饰键位图直接合并，无需依赖 WebView 先收到修饰键 keydown。
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    act(() => handleCaptureLockKey(0x7c, true, 1 | 2));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "F13", ctrl: true, shift: true });
+    expect(isCapturing()).toBe(false);
+
+    // 鼠标中键录制（DOM 与原生钩子均支持）。
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    fireEvent.mouseDown(window, { button: 1 });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "MouseMiddle" });
+    expect(isCapturing()).toBe(false);
+
+    // 右 Win 单独轻按录为 MetaRight，按住右 Win 再按 K 录为 Win + K；
+    // 按住右 Win 再按右 Alt/Ctrl 时不丢失 Win 也不误录为独立修饰键。
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    act(() => handleCaptureLockKey(0x5c, true, 0));
+    expect(screen.getByText("右 Win + …")).toBeVisible();
+    act(() => handleCaptureLockKey(0x5c, false, 0));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "MetaRight" });
+
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    act(() => handleCaptureLockKey(0x5c, true, 0));
+    fireEvent.keyDown(window, { code: "KeyK" });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "KeyK", meta: true });
+
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    act(() => handleCaptureLockKey(0x5c, true, 0));
+    fireEvent.keyDown(window, { code: "AltRight", altKey: true });
+    fireEvent.keyUp(window, { code: "AltRight", altKey: false });
+    expect(onChange).not.toHaveBeenCalled();
+    act(() => handleCaptureLockKey(0x5c, false, 0));
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { code: "Escape" });
 
     onChange.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));

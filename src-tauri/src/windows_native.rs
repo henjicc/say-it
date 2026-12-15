@@ -672,7 +672,7 @@ fn key_input(vk: VIRTUAL_KEY, scan: u16, up: bool) -> INPUT {
                     KEYBD_EVENT_FLAGS(0)
                 },
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::hotkey::INTERNAL_EXTRA_INFO,
             },
         },
     }

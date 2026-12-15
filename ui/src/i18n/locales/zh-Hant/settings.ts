@@ -493,8 +493,8 @@ export const zhHantSettings: Record<keyof typeof zhSettings, string> = {
   "settings.keys.groupDictation": "語音輸入",
   "settings.keys.groupAssistant": "助手",
   "settings.keys.groupSubtitles": "字幕",
-  "settings.keys.descWindows": "支援單鍵、組合鍵、滑鼠側鍵（X1 / X2）、右 Alt/Ctrl/Shift、數字鍵盤以及 Caps Lock + 任意鍵；點擊錄製，Esc 取消，Delete 清除。",
-  "settings.keys.descMac": "支援單鍵、組合鍵與滑鼠側鍵（X1 / X2）；點擊錄製，Esc 取消，Delete 清除。",
+  "settings.keys.descWindows": "支援單鍵、組合鍵、滑鼠中鍵/側鍵（X1 / X2）、媒體與功能鍵（含 F13–F24、Logi Options+ 等外設映射）、右 Alt/Ctrl/Shift/Win、數字鍵盤以及 Caps Lock + 任意鍵；點擊錄製，Esc 取消，Delete 清除。",
+  "settings.keys.descMac": "支援單鍵、組合鍵與 Fn，語音輸入另支援滑鼠中鍵與多側鍵；點擊錄製，Esc 取消，Delete 清除。",
 
   // SettingsMicCuePanel
   "settings.micCue.slotStart": "開始",
