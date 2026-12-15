@@ -9,9 +9,9 @@ use crate::geom::{Color, Point, PxRect, Rect, Shape, Stroke, Transform};
 use crate::look::{Look, Tone};
 use crate::ui::{paint, HitKind, HitMap, UiInput, UiPointer};
 use crate::window::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-const PILL_WIDTH: f32 = 212.0;
+pub const PILL_WIDTH: f32 = 180.0;
 const PILL_HEIGHT: f32 = 38.0;
 const PILL_RADIUS: f32 = 19.0;
 const PILL_GAP: f32 = 8.0;
@@ -19,9 +19,17 @@ const ADD_SIZE: f32 = 34.0;
 /// 四周透明留白（DIP）：为柔和扩散阴影（约 12 DIP）与悬停微移留足余量，绝不裁切阴影外缘。
 const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 14.0;
+/// 停靠栏窗口逻辑总宽（胶囊宽 + 左右阴影留白，DIP），供外部对齐与预测共用。
+pub const DOCK_DIP_WIDTH: f32 = PILL_WIDTH + PAD_X * 2.0;
 const EDGE: f32 = 14.0;
 const ENTER_SLIDE_DIP: f32 = 24.0;
-const SNAP_ANIM_DURATION_SECS: f32 = 0.18;
+/// 距工作区最近边缘不超过此阈值（DIP）时松手立即吸附；更靠内区域先短暂驻留再从容吸附。
+const IMMEDIATE_SNAP_EDGE_DIP: f32 = 56.0;
+const MID_SNAP_EDGE_DIP: f32 = 140.0;
+const NEAR_MID_SNAP_DELAY_SECS: f32 = 0.65;
+const CENTER_SNAP_DELAY_SECS: f32 = 1.15;
+const SNAP_ANIM_MIN_SECS: f32 = 0.28;
+const SNAP_ANIM_MAX_SECS: f32 = 0.42;
 const MAX_BUBBLES: usize = 5;
 
 /// 停靠栏贴边吸附方向（屏幕上下左右四边就近吸附）。
@@ -102,6 +110,38 @@ pub fn snap_dock_to_nearest_edge(
         PxRect::new(snap_x, snap_y, dropped.width, dropped.height),
         dock_edge,
     )
+}
+
+/// 按松手点到工作区四边的内侧余量计算驻留延迟与滑行时长：
+/// 紧贴边缘或拖出工作区外侧时立即平滑回弹贴边，落在屏幕内侧中间区域时先原位停留片刻再从容滑入。
+fn snap_delay_and_duration(from: PxRect, to: PxRect, work: PxRect, scale: f64) -> (Duration, f32) {
+    let s = scale.max(1.0) as f32;
+    let dist_dip = ((to.x - from.x) as f32).hypot((to.y - from.y) as f32) / s;
+    let inward_dip = if work.width > 0 && work.height > 0 {
+        let edge = (f64::from(EDGE) * scale.max(1.0)).round() as i32;
+        let min_x = work.x + edge;
+        let max_x = (work.right() - from.width - edge).max(min_x);
+        let min_y = work.y + edge;
+        let max_y = (work.bottom() - from.height - edge).max(min_y);
+        let clearance = (from.x - min_x)
+            .min(max_x - from.x)
+            .min(from.y - min_y)
+            .min(max_y - from.y);
+        (clearance.max(0) as f32) / s
+    } else {
+        dist_dip
+    };
+    let delay_secs = if inward_dip <= IMMEDIATE_SNAP_EDGE_DIP {
+        0.0
+    } else if inward_dip <= MID_SNAP_EDGE_DIP {
+        NEAR_MID_SNAP_DELAY_SECS
+    } else {
+        CENTER_SNAP_DELAY_SECS
+    };
+    let duration = (SNAP_ANIM_MIN_SECS
+        + (dist_dip / 1200.0) * (SNAP_ANIM_MAX_SECS - SNAP_ANIM_MIN_SECS))
+        .clamp(SNAP_ANIM_MIN_SECS, SNAP_ANIM_MAX_SECS);
+    (Duration::from_secs_f32(delay_secs), duration)
 }
 
 /// 停靠栏窗口屏幕矩形的唯一权威算法（与 `AssistantDock::base_bounds` 完全一致）：
@@ -206,6 +246,9 @@ pub enum DockAction {
 struct SnapAnim {
     from: PxRect,
     to: PxRect,
+    /// 开始向边缘滑行的时刻；未到达前静停在 `from`，由 `next_wakeup` 一次性唤醒。
+    start_at: Instant,
+    duration_secs: f32,
     progress: f32,
 }
 
@@ -348,9 +391,10 @@ impl<L> AssistantDock<L> {
         )
     }
 
-    fn animated_bounds(&self) -> PxRect {
-        let mut rect = if let Some(snap) = self.snap_anim {
-            let t = ease_out_cubic(snap.progress.clamp(0.0, 1.0));
+    /// 当前实时停靠栏矩形（含松手驻留与吸附滑行插值，不含入/退场淡入位移）。
+    fn current_bounds(&self) -> PxRect {
+        if let Some(snap) = self.snap_anim {
+            let t = ease_in_out_cubic(snap.progress.clamp(0.0, 1.0));
             let lerp = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
             PxRect::new(
                 lerp(snap.from.x, snap.to.x),
@@ -360,7 +404,11 @@ impl<L> AssistantDock<L> {
             )
         } else {
             self.base_bounds()
-        };
+        }
+    }
+
+    fn animated_bounds(&self) -> PxRect {
+        let mut rect = self.current_bounds();
         let visual = self.transition.visual();
         if visual < 0.999 {
             let slide = ((1.0 - visual) * ENTER_SLIDE_DIP * self.scale()).round() as i32;
@@ -534,15 +582,18 @@ where
                 }
                 let base = self.base_bounds();
                 if let Some(snap) = &mut self.snap_anim {
+                    snap.from.width = base.width;
+                    snap.from.height = base.height;
                     snap.to = base;
                 }
+                let current_bounds = self.current_bounds();
                 vec![
                     WindowOp::SetBounds(self.animated_bounds()),
                     WindowOp::SetInteractive(true),
                     WindowOp::Redraw,
                     WindowOp::RaiseTopmost,
                     WindowOp::Action(DockAction::BoundsChanged {
-                        bounds: base,
+                        bounds: current_bounds,
                         custom_pos: self.custom_pos,
                         edge: self.dock_edge,
                         work: self.work,
@@ -606,7 +657,7 @@ where
             }
             UiInput::Click(id) => {
                 if id == ID_NEW {
-                    let base = self.base_bounds();
+                    let base = self.current_bounds();
                     let add = self.add_rect();
                     let s = self.scale();
                     let add_rect = PxRect::new(
@@ -659,19 +710,24 @@ where
                 self.custom_pos = Some((target.x, target.y));
                 let start = PxRect::new(bounds.x, bounds.y, target.width, target.height);
                 if start.x != target.x || start.y != target.y {
+                    let (delay, duration_secs) =
+                        snap_delay_and_duration(start, target, self.work, f64::from(self.scale()));
                     self.snap_anim = Some(SnapAnim {
                         from: start,
                         to: target,
+                        start_at: cx.now + delay,
+                        duration_secs,
                         progress: 0.0,
                     });
                 } else {
                     self.snap_anim = None;
                 }
+                let current_bounds = self.current_bounds();
                 vec![
                     WindowOp::SetBounds(self.animated_bounds()),
                     WindowOp::Redraw,
                     WindowOp::Action(DockAction::BoundsChanged {
-                        bounds: target,
+                        bounds: current_bounds,
                         custom_pos: self.custom_pos,
                         edge: self.dock_edge,
                         work: self.work,
@@ -689,13 +745,16 @@ where
                     return vec![WindowOp::SetBounds(next), WindowOp::Redraw];
                 }
                 if let Some(snap) = &mut self.snap_anim {
+                    snap.from.width = sized.width;
+                    snap.from.height = sized.height;
                     snap.to = sized;
                 }
+                let current_bounds = self.current_bounds();
                 vec![
                     WindowOp::SetBounds(self.animated_bounds()),
                     WindowOp::Redraw,
                     WindowOp::Action(DockAction::BoundsChanged {
-                        bounds: sized,
+                        bounds: current_bounds,
                         custom_pos: self.custom_pos,
                         edge: self.dock_edge,
                         work: self.work,
@@ -743,11 +802,16 @@ where
             anim.hover = nh;
         }
         let mut snap_moved = false;
+        let mut snap_finished = false;
         if let Some(snap) = &mut self.snap_anim {
-            snap.progress = (snap.progress + dt / SNAP_ANIM_DURATION_SECS).min(1.0);
-            snap_moved = true;
-            if snap.progress >= 1.0 {
-                self.snap_anim = None;
+            let can_advance = cx.now >= snap.start_at && (snap.progress > 0.0 || self.pressed.is_none());
+            if can_advance {
+                snap.progress = (snap.progress + dt / snap.duration_secs.max(0.05)).min(1.0);
+                snap_moved = true;
+                if snap.progress >= 1.0 {
+                    self.snap_anim = None;
+                    snap_finished = true;
+                }
             }
         }
         let mut ops = Vec::new();
@@ -761,19 +825,41 @@ where
             return ops;
         }
         if snap_moved {
+            let current = self.current_bounds();
             ops.push(WindowOp::SetBounds(self.animated_bounds()));
+            if snap_finished {
+                ops.push(WindowOp::Action(DockAction::BoundsChanged {
+                    bounds: current,
+                    custom_pos: self.custom_pos,
+                    edge: self.dock_edge,
+                    work: self.work,
+                }));
+            }
         }
         ops.push(WindowOp::Redraw);
         ops
     }
 
-    fn wants_frames(&self, _: Instant) -> bool {
+    fn wants_frames(&self, now: Instant) -> bool {
+        let snap_active = self.snap_anim.is_some_and(|snap| {
+            now >= snap.start_at && (snap.progress > 0.0 || self.pressed.is_none())
+        });
         self.transition.is_animating()
             || (self.visible
-                && (self.snap_anim.is_some()
+                && (snap_active
                     || self.has_running()
                     || self.has_unread_done()
                     || !self.anims_settled()))
+    }
+
+    fn next_wakeup(&self, now: Instant) -> Option<Instant> {
+        self.visible
+            .then(|| {
+                self.snap_anim
+                    .filter(|snap| now < snap.start_at && self.pressed.is_none())
+                    .map(|snap| snap.start_at)
+            })
+            .flatten()
     }
 
     fn is_static_transition(&self) -> bool {
@@ -1141,12 +1227,20 @@ mod tests {
         dock.on_frame(0.2, &cx(&FakeText));
         assert_eq!(dock.pill_rect(0).left, before_hover.left);
 
-        // 拖到靠近左侧的位置：松手后自动就近吸附到左边缘，并平滑滑到位。
+        // 1) 紧贴左边缘松手（距目标边 <= 56 DIP）：无需驻留，立即平滑吸附到左边缘。
+        let t0 = Instant::now();
+        let cx_at = |now: Instant| Cx {
+            now,
+            dpi: 96,
+            area: PxRect::default(),
+            text: &FakeText,
+        };
+        let dock_w = DOCK_DIP_WIDTH as i32;
         let ops = dock.window_event(
             WindowEvent::SystemDragEnded {
-                bounds: PxRect::new(60, 220, 244, 108),
+                bounds: PxRect::new(60, 220, dock_w, 108),
             },
-            &cx(&FakeText),
+            &cx_at(t0),
         );
         assert!(ops.iter().any(|op| matches!(
             op,
@@ -1155,62 +1249,87 @@ mod tests {
                 custom_pos: Some((14, 220)),
                 edge: DockEdge::Left,
                 ..
-            }) if r.x == 14 && r.y == 220
+            }) if r.x == 60 && r.y == 220 && r.width == dock_w
         )));
         assert!(dock.anchored_left());
-        // 推进平滑吸附动画后精准落位到左边缘。
-        let settled_cx = Cx {
-            now: Instant::now() + std::time::Duration::from_millis(500),
-            dpi: 96,
-            area: PxRect::default(),
-            text: &FakeText,
-        };
-        dock.on_frame(0.25, &settled_cx);
+        assert_eq!(OverlayModel::<FakeText>::next_wakeup(&dock, t0), None);
+        assert!(OverlayModel::<FakeText>::wants_frames(&dock, t0));
+        // 推进平滑吸附动画后精准落位到左边缘，并保持宽度不变。
+        let settled_t = t0 + Duration::from_millis(500);
+        let settled_ops = dock.on_frame(0.5, &cx_at(settled_t));
         assert_eq!(dock.animated_bounds().x, 14);
         assert_eq!(dock.animated_bounds().y, 220);
+        assert_eq!(dock.animated_bounds().width, dock_w);
+        assert!(settled_ops.iter().any(|op| matches!(
+            op,
+            WindowOp::Action(DockAction::BoundsChanged {
+                bounds: r,
+                edge: DockEdge::Left,
+                ..
+            }) if r.x == 14 && r.y == 220 && r.width == dock_w
+        )));
 
         let predicted =
             predict_dock_pill_screen_rect(Some((14, 220)), DockEdge::Left, WORK, 1, 0, 1.0);
         assert_eq!((predicted.x, predicted.y), (14 + PAD_X as i32, 220 + PAD_Y as i32));
 
-        // 拖到靠近顶部：吸附上边缘。
-        let top_ops = dock.window_event(
+        // 2) 放在屏幕中间区域松手（距四边 > 140 DIP）：先稳稳原位驻留约 1.15s，到点后再平滑吸附。
+        let mid_t = settled_t + Duration::from_millis(100);
+        dock.window_event(
             WindowEvent::SystemDragEnded {
-                bounds: PxRect::new(820, 50, 244, 108),
+                bounds: PxRect::new(820, 320, dock_w, 108),
             },
-            &cx(&FakeText),
+            &cx_at(mid_t),
         );
-        assert!(top_ops.iter().any(|op| matches!(
-            op,
-            WindowOp::Action(DockAction::BoundsChanged {
-                bounds: r,
-                edge: DockEdge::Top,
-                ..
-            }) if r.x == 820 && r.y == EDGE as i32
-        )));
+        let wakeup = OverlayModel::<FakeText>::next_wakeup(&dock, mid_t)
+            .expect("center drop should schedule delayed snap wakeup");
+        assert!(wakeup.saturating_duration_since(mid_t) >= Duration::from_secs(1));
+        // 驻留期间保持原位不提前滑动。
+        dock.on_frame(0.2, &cx_at(mid_t + Duration::from_millis(400)));
+        assert_eq!((dock.animated_bounds().x, dock.animated_bounds().y), (820, 320));
+        // 超过驻留时间后平滑吸附到最近的上边缘（320 - 14 < 1040 - 14 - 108 - 320）。
+        let after_delay = wakeup + Duration::from_millis(10);
+        assert!(OverlayModel::<FakeText>::wants_frames(&dock, after_delay));
+        dock.on_frame(0.5, &cx_at(after_delay));
+        assert_eq!((dock.animated_bounds().x, dock.animated_bounds().y), (820, EDGE as i32));
+        assert_eq!(dock.animated_bounds().width, dock_w);
 
-        // 拖到靠近底部：吸附下边缘，且新增气泡增高后仍紧贴下边缘向上生长。
+        // 3) 拖出工作区外侧松手：无驻留延迟，立即平滑回弹贴边。
+        let out_t = after_delay + Duration::from_millis(50);
+        dock.window_event(
+            WindowEvent::SystemDragEnded {
+                bounds: PxRect::new(WORK.right() + 80, 420, dock_w, 108),
+            },
+            &cx_at(out_t),
+        );
+        assert_eq!(OverlayModel::<FakeText>::next_wakeup(&dock, out_t), None);
+        assert!(OverlayModel::<FakeText>::wants_frames(&dock, out_t));
+
+        // 4) 拖到靠近底部：吸附下边缘，且新增气泡增高后仍紧贴下边缘向上生长。
+        let bot_t = after_delay + Duration::from_millis(100);
         let bottom_ops = dock.window_event(
             WindowEvent::SystemDragEnded {
-                bounds: PxRect::new(900, 880, 244, 108),
+                bounds: PxRect::new(900, 880, dock_w, 108),
             },
-            &cx(&FakeText),
+            &cx_at(bot_t),
         );
         assert!(bottom_ops.iter().any(|op| matches!(
             op,
             WindowOp::Action(DockAction::BoundsChanged {
-                bounds: r,
+                custom_pos: Some((900, y)),
                 edge: DockEdge::Bottom,
                 ..
-            }) if r.bottom() == WORK.bottom() - EDGE as i32
+            }) if y + 108 == WORK.bottom() - EDGE as i32
         )));
+        dock.on_frame(0.5, &cx_at(bot_t + Duration::from_millis(500)));
+        assert_eq!(dock.animated_bounds().bottom(), WORK.bottom() - EDGE as i32);
 
         let sync_ops = dock.apply(
             DockCommand::Sync {
                 bubbles: vec![bubble("s1", DockStatus::Done), bubble("s2", DockStatus::Done)],
                 work: WORK,
             },
-            &cx(&FakeText),
+            &cx_at(bot_t + Duration::from_millis(600)),
         );
         let moved_rect = sync_ops
             .iter()

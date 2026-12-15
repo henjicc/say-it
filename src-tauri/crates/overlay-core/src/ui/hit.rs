@@ -15,6 +15,8 @@ pub enum HitKind {
     Drag,
     /// 可选中的文字或输入框：按下、拖动、抬起的位置原样交给模型，指针显示为文本光标。
     Text,
+    /// 可选中文本中的链接区域：交互与 `Text` 相同（支持点开也支持跨区拖选），悬停时显示手型光标。
+    TextLink,
     /// 滑块：按下、拖动、抬起的位置原样交给模型，指针保持箭头。
     Slider,
 }
@@ -58,6 +60,9 @@ impl HitMap {
         assert!(self.len < MAX_REGIONS, "overlay hit map is full");
         self.regions[self.len] = Region { id, rect, kind };
         self.len += 1;
+    }
+    pub fn remaining(&self) -> usize {
+        MAX_REGIONS.saturating_sub(self.len)
     }
     pub fn set_hover(&mut self, hover: Option<u16>) {
         self.hover = hover;

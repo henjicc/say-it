@@ -65,7 +65,8 @@ impl<A> UiPointer<A> {
     }
     fn pressed_point(&self) -> Option<u16> {
         let region = self.press?.region?;
-        matches!(region.kind, HitKind::Text | HitKind::Slider).then_some(region.id)
+        matches!(region.kind, HitKind::Text | HitKind::TextLink | HitKind::Slider)
+            .then_some(region.id)
     }
     fn cancel_press(&mut self, steps: &mut Vec<PointerStep<A, UiInput>>) {
         if self.pressed_button().is_some() {
@@ -183,14 +184,16 @@ impl<A: Send + 'static> PointerModel for UiPointer<A> {
         if hit.hover().is_some() {
             return CursorShape::Hand;
         }
-        let over_text = self
-            .last
-            .and_then(|client| hit.at(client))
-            .is_some_and(|region| region.kind == HitKind::Text);
-        let pressing_text = self
-            .press
-            .and_then(|press| press.region)
-            .is_some_and(|region| region.kind == HitKind::Text);
+        let over_region = self.last.and_then(|client| hit.at(client));
+        let pressing_kind = self.press.and_then(|press| press.region).map(|r| r.kind);
+        if over_region.is_some_and(|r| r.kind == HitKind::TextLink)
+            && matches!(pressing_kind, None | Some(HitKind::TextLink))
+        {
+            return CursorShape::Hand;
+        }
+        let over_text =
+            over_region.is_some_and(|r| matches!(r.kind, HitKind::Text | HitKind::TextLink));
+        let pressing_text = matches!(pressing_kind, Some(HitKind::Text | HitKind::TextLink));
         if over_text || pressing_text {
             CursorShape::Text
         } else {

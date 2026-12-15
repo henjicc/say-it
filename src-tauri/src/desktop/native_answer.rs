@@ -131,7 +131,9 @@ fn dock_motion_for_work(work: PxRect, scale: f64) -> MotionKind {
         DockEdge::Right => return MotionKind::RightDock,
         DockEdge::Top | DockEdge::Bottom => {}
     }
-    let half_dock_w = (122.0 * scale.max(1.0)).round() as i32;
+    let half_dock_w =
+        (f64::from(sayit_overlay_core::assistant_dock::DOCK_DIP_WIDTH) * 0.5 * scale.max(1.0))
+            .round() as i32;
     let center_x = DOCK_CUSTOM_POS
         .lock()
         .ok()
@@ -753,13 +755,15 @@ fn run(action: AnswerAction) {
             }
         }
         AnswerAction::OpenLink(url) => {
-            use tauri_plugin_opener::OpenerExt;
-            // 只打开经严格校验的网页链接：回答来自大模型，其它协议或畸形 URL 可能触发本机程序。
-            if let Ok(validated) = crate::commands::common::validate_http_external_url(&url) {
-                if let Err(error) = app.opener().open_url(validated, None::<&str>) {
-                    eprintln!("[native-answer] 打开链接失败：{error}");
+            // 磁盘探测与 ShellExecuteW / open 均切到阻塞线程池，绝不卡住共享原生悬浮窗 UI 线程。
+            tauri::async_runtime::spawn_blocking(move || {
+                let base_dir = assistant::active_session_workspace_dir(&app);
+                if let Err(error) =
+                    crate::commands::common::open_assistant_link(&app, &url, base_dir.as_deref())
+                {
+                    eprintln!("[native-answer] 打开链接或路径失败：{error}");
                 }
-            }
+            });
         }
         AnswerAction::OpenHistory => {
             assistant::load_assistant_history_into_popup(&app);

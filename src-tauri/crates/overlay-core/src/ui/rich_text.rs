@@ -59,7 +59,8 @@ struct Piece<L> {
     /// 复制时放在这一段前面的分隔符（块首段为换行，同行单元格为制表符）。
     joint: &'static str,
     tints: Vec<TextTint>,
-    links: Vec<(u32, u32, String)>,
+    /// 每段链接对应的块内局部几何矩形（含折行后的多行分段），用于精准点击命中与手型光标。
+    link_rects: Vec<(Rect, String)>,
     /// 行内代码的底色矩形。
     code_rects: Vec<Rect>,
 }
@@ -106,7 +107,10 @@ pub struct RichText<L> {
     dirty: bool,
     anchor: Option<TextPos>,
     focus: Option<TextPos>,
-    /// 按下后是否拖动过：没拖动的单击才算点链接。
+    /// 按下时的内容坐标（DIP）与命中的链接地址，仅对链接单击启用 4 DIP 抖动容错并校验按下/抬起同链。
+    press_point: Option<Point>,
+    pressed_link: Option<String>,
+    /// 按下后是否拖动过：未拖动的单击才触发链接打开。
     dragged: bool,
     /// 流式输出新增文字的尾部淡入范围，让新出现的字柔和浮现而非硬闪。
     fresh: Option<FreshTail>,
@@ -122,6 +126,8 @@ impl<L: Clone> Default for RichText<L> {
             dirty: false,
             anchor: None,
             focus: None,
+            press_point: None,
+            pressed_link: None,
             dragged: false,
             fresh: None,
         }
@@ -204,7 +210,7 @@ fn inline_piece<T: TextEngine>(
     let layout = engine.layout_rich(&inline.text, style, &runs(inline), width, f32::MAX)?;
     let metrics = engine.metrics(&layout);
     let mut tints = Vec::new();
-    let mut links = Vec::new();
+    let mut link_rects = Vec::new();
     let mut code_rects = Vec::new();
     for span in &inline.spans {
         if let Some(url) = &span.link {
@@ -213,7 +219,9 @@ fn inline_piece<T: TextEngine>(
                 utf16_len: span.utf16_len,
                 color: theme.link,
             });
-            links.push((span.utf16_start, span.utf16_len, url.clone()));
+            for r in engine.range_rects(&layout, span.utf16_start, span.utf16_len) {
+                link_rects.push((offset(r, origin), url.clone()));
+            }
         }
         if span.style.code {
             code_rects.extend(
@@ -236,7 +244,7 @@ fn inline_piece<T: TextEngine>(
         text: inline.text.clone(),
         joint,
         tints,
-        links,
+        link_rects,
         code_rects,
     })
 }
@@ -709,6 +717,10 @@ impl<L: Clone> RichText<L> {
     /// 按下：clicks = 1 放下光标，2 选词，3 选整段。
     pub fn press<T: TextEngine<Layout = L>>(&mut self, engine: &T, point: Point, clicks: u8) {
         self.dragged = false;
+        self.press_point = Some(point);
+        self.pressed_link = (clicks == 1)
+            .then(|| self.link_at(point).map(str::to_owned))
+            .flatten();
         let Some(pos) = self.pos_at(engine, point) else {
             self.anchor = None;
             self.focus = None;
@@ -730,6 +742,14 @@ impl<L: Clone> RichText<L> {
         if self.anchor.is_none() {
             return;
         }
+        // 仅在按下命中链接时容忍 4 DIP 以内的手抖；普通文本立即可精细拖选单个字符。
+        if !self.dragged && self.pressed_link.is_some() {
+            if let Some(p0) = self.press_point {
+                if (point.x - p0.x).hypot(point.y - p0.y) < 4.0 {
+                    return;
+                }
+            }
+        }
         if let Some(pos) = self.pos_at(engine, point) {
             if Some(pos) != self.focus {
                 self.dragged = true;
@@ -737,38 +757,44 @@ impl<L: Clone> RichText<L> {
             self.focus = Some(pos);
         }
     }
-    /// 抬起；没拖动、没选中文字的单击落在链接上时返回链接地址。
-    pub fn release<T: TextEngine<Layout = L>>(
-        &mut self,
-        engine: &T,
-        point: Point,
-    ) -> Option<String> {
+    /// 内容坐标处命中的链接地址（精准几何命中，支持折行、列表、表格单元格）。
+    pub fn link_at(&self, point: Point) -> Option<&str> {
+        for laid in &self.laid {
+            if point.y < laid.top - 1.0 || point.y > laid.top + laid.height + 1.0 {
+                continue;
+            }
+            let local = Point::new(point.x, point.y - laid.top);
+            for piece in &laid.pieces {
+                for (rect, url) in &piece.link_rects {
+                    let hit_rect = Rect::new(rect.left, rect.top - 1.0, rect.right, rect.bottom + 1.0);
+                    if hit_rect.contains(local) {
+                        return Some(url.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+    /// 与纵向可见区间相交的所有链接几何矩形（内容坐标），供宿主登记手型光标命中区。
+    pub fn visible_link_rects(&self, visible: (f32, f32)) -> impl Iterator<Item = Rect> + '_ {
+        self.laid
+            .iter()
+            .filter(move |laid| laid.top + laid.height >= visible.0 && laid.top <= visible.1)
+            .flat_map(|laid| {
+                let top = laid.top;
+                laid.pieces
+                    .iter()
+                    .flat_map(move |piece| piece.link_rects.iter().map(move |(r, _)| offset(*r, Point::new(0.0, top))))
+            })
+    }
+    /// 抬起；没拖动、没选中文字，且按下与抬起均落在同一链接上时返回链接地址。
+    pub fn release(&mut self, point: Point) -> Option<String> {
+        self.press_point = None;
+        let pressed = self.pressed_link.take()?;
         if self.dragged || self.has_selection() {
             return None;
         }
-        let pos = self.pos_at(engine, point)?;
-        let piece = self.piece(pos)?;
-        let laid = &self.laid[pos.block];
-        let local = Point::new(
-            point.x - piece.origin.x,
-            point.y - laid.top - piece.origin.y,
-        );
-        if local.x < 0.0 || local.y < 0.0 || local.y > piece.size.1 {
-            return None;
-        }
-        // 命中测试给的是最近的字符边界；点在某字后半时边界在它之后，要退回到这个字。
-        let boundary = pos.index;
-        let char_index =
-            if boundary > 0 && engine.caret_rect(&piece.layout, boundary).left > local.x {
-                boundary - 1
-            } else {
-                boundary
-            };
-        piece
-            .links
-            .iter()
-            .find(|(start, len, _)| char_index >= *start && char_index < start + len)
-            .map(|(_, _, url)| url.clone())
+        (self.link_at(point) == Some(pressed.as_str())).then_some(pressed)
     }
     pub fn has_selection(&self) -> bool {
         matches!((self.anchor, self.focus), (Some(a), Some(b)) if a != b)
@@ -1092,7 +1118,7 @@ mod tests {
         rich.press(&FakeText, Point::new(12.0, 5.0), 1);
         rich.drag(&FakeText, Point::new(18.0, 35.0));
         assert_eq!(rich.selected_text().as_deref(), Some("cdef\nghi"));
-        assert_eq!(rich.release(&FakeText, Point::new(18.0, 35.0)), None);
+        assert_eq!(rich.release(Point::new(18.0, 35.0)), None);
     }
 
     #[test]
@@ -1113,12 +1139,17 @@ mod tests {
     fn clicking_a_link_without_dragging_returns_its_url() {
         let mut rich = laid("见[文档](https://a.b)吧", 400.0);
         rich.press(&FakeText, Point::new(9.0, 5.0), 1);
+        // 微小抖动（< 4 DIP）不应吞掉链接点击。
+        rich.drag(&FakeText, Point::new(11.0, 5.5));
         assert_eq!(
-            rich.release(&FakeText, Point::new(9.0, 5.0)).as_deref(),
+            rich.release(Point::new(11.0, 5.5)).as_deref(),
             Some("https://a.b")
         );
+        // 在链接旁普通文字按下并滑入链接抬起，不得误触发链接打开。
         rich.press(&FakeText, Point::new(1.0, 5.0), 1);
-        assert_eq!(rich.release(&FakeText, Point::new(1.0, 5.0)), None);
+        assert_eq!(rich.release(Point::new(9.0, 5.0)), None);
+        rich.press(&FakeText, Point::new(1.0, 5.0), 1);
+        assert_eq!(rich.release(Point::new(1.0, 5.0)), None);
     }
 
     #[test]

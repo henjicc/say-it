@@ -3692,6 +3692,35 @@ fn finish_session_error(
     sync_expanded_session_view(app, was_capsule, was_capsule, true);
 }
 
+/// 当前展开智能助手会话的工作目录（用于解析回答中的相对本地路径链接）。
+pub(crate) fn active_session_workspace_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    let state = app.state::<RuntimeState>();
+    let expanded_id = state
+        .assistant_runtime
+        .expanded_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(id) = expanded_id {
+        if let Ok(sessions) = state.assistant_runtime.sessions.lock() {
+            if let Some(cwd) = sessions
+                .iter()
+                .find(|s| s.id == id)
+                .and_then(|s| s.acp_cwd.as_deref())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                return Some(std::path::PathBuf::from(cwd));
+            }
+        }
+    }
+    current_assistant_prefs(&state)
+        .ok()
+        .map(|p| p.acp_workspace_dir.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// 将当前展开卡片折叠到桌面气泡栏，后台任务继续运行不中断。
 pub(crate) fn fold_active_session(app: &AppHandle) {
     let state = app.state::<RuntimeState>();

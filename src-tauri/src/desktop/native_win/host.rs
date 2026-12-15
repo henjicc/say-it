@@ -768,7 +768,12 @@ fn coalesce_redraws<A>(ops: Ops<A>) -> Ops<A> {
 
 fn dispatch_batch<W: OverlaySpec>(hwnd: HWND, messages: Vec<HostMessage<Command<W>>>) {
     let now = overlay_now();
+    let actual_dpi = window_dpi(hwnd);
     let result = with_state::<W, _>(hwnd, |state| {
+        if actual_dpi != 0 && actual_dpi != state.cached_dpi {
+            state.cached_dpi = actual_dpi;
+            state.surface.discard_dib();
+        }
         let (dpi, area) = state.layout_context(true);
         state.surface_dirty = true;
         state.cached_hit = None;
@@ -855,7 +860,12 @@ fn window_event_with_area<W: OverlaySpec>(
     now: Instant,
     area_override: PxRect,
 ) {
+    let actual_dpi = window_dpi(hwnd);
     let result = with_state::<W, _>(hwnd, |state| {
+        if actual_dpi != 0 && actual_dpi != state.cached_dpi {
+            state.cached_dpi = actual_dpi;
+            state.surface.discard_dib();
+        }
         let (dpi, fallback_area) = state.layout_context(false);
         let area = if area_override.width > 0 && area_override.height > 0 {
             area_override
@@ -1052,7 +1062,7 @@ fn execute<W: OverlaySpec>(
     hwnd: HWND,
     ops: Ops<Action<W>>,
     now: Instant,
-    cached_layout: Option<(u32, PxRect)>,
+    mut cached_layout: Option<(u32, PxRect)>,
 ) {
     let last_redraw = ops
         .iter()
@@ -1108,6 +1118,27 @@ fn execute<W: OverlaySpec>(
                             bounds.height,
                             flags,
                         );
+                    }
+                    // 隐藏窗口首次跨不同 DPI 屏移动后系统可能未发 WM_DPICHANGED，仅同步缓存 DPI 供后续重绘读取，
+                    // 不伪造 suggested=0 的 DpiChanged 以免影响窗口定位。
+                    if !lock_drag_pos {
+                        let actual_dpi = window_dpi(hwnd);
+                        let dpi_changed = with_state::<W, _>(hwnd, |state| {
+                            if actual_dpi != 0 && actual_dpi != state.cached_dpi {
+                                state.cached_dpi = actual_dpi;
+                                state.cached_area = None;
+                                state.cached_hit = None;
+                                state.surface.discard_dib();
+                                state.surface_dirty = true;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                        if dpi_changed {
+                            cached_layout = None;
+                        }
                     }
                 }
             }

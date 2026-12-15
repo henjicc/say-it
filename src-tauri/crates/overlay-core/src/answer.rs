@@ -42,7 +42,7 @@ const CAPSULE_WAVE_SMOOTH_S: f32 = 0.070;
 const CAPSULE_THINK_LABEL: &str = "深度思考中…";
 const MORPH_MS: f32 = 420.0;
 const FOLD_MORPH_MS: f32 = 380.0;
-const DOCK_PILL_WIDTH: f32 = 212.0;
+const DOCK_PILL_WIDTH: f32 = crate::assistant_dock::PILL_WIDTH;
 const DOCK_PILL_HEIGHT: f32 = 38.0;
 const DOCK_PILL_RADIUS: f32 = 19.0;
 const MIN_HEIGHT: f32 = 148.0;
@@ -614,6 +614,8 @@ pub struct Answer<L> {
     last_text_len: usize,
     rich: RichText<L>,
     earlier_rich: Vec<RichText<L>>,
+    /// 当前正在交互/选中的富文本段：`None` 为本轮回答，`Some(i)` 为第 `i` 轮前序回答。
+    active_rich_turn: Option<usize>,
     field: TextField<L>,
     scroll: Scroll,
     /// 流式输出期间是否跟随底部；用户向上滚动后立即解除，滚回最底才重新开启。
@@ -817,6 +819,7 @@ impl<L: Clone> Answer<L> {
             last_text_len: 0,
             rich: RichText::default(),
             earlier_rich: Vec::new(),
+            active_rich_turn: None,
             field: TextField::new(MAX_PROMPT_CHARS),
             scroll: Scroll::default(),
             follow_bottom: true,
@@ -951,7 +954,7 @@ impl<L: Clone> Answer<L> {
                     .map(|l| engine.metrics(&l).width)
                     .unwrap_or(68.0);
                 CapsuleGeom {
-                    w: (text_w + 68.0).clamp(152.0, 248.0),
+                    w: (text_w + 68.0).clamp(DOCK_PILL_WIDTH, 248.0),
                     h: CAPSULE_THINK_HEIGHT,
                     r: CAPSULE_THINK_RADIUS,
                 }
@@ -989,7 +992,6 @@ impl<L: Clone> Answer<L> {
         let pad_x = (CAPSULE_PAD_X * scale).round() as i32;
         let pad_y = (CAPSULE_PAD_Y * scale).round() as i32;
         let work = self.work;
-        let clamp = |value: i32, low: i32, high: i32| value.min(high).max(low);
         let raw_x = if self.capsule_grow_left {
             // 右缘锚定：self.x 表示视觉胶囊的右边界，舞台向左铺开。
             self.x + pad_x - width
@@ -998,14 +1000,38 @@ impl<L: Clone> Answer<L> {
         };
         let raw_y = self.y - pad_y;
         let (x, y) = if work.width > 0 && work.height > 0 {
-            (
-                clamp(raw_x, work.x + edge - pad_x, work.right() - width - edge + pad_x),
-                clamp(raw_y, work.y + edge - pad_y, work.bottom() - height - edge + pad_y),
-            )
+            // 按当前可见胶囊边缘而非整张透明舞台夹紧，避免拖近右/下边时被透明余白顶向左上。
+            let (vis, _) = self.capsule_rect();
+            let vis_left = (vis.left * scale).round() as i32;
+            let vis_right = (vis.right * scale).round() as i32;
+            let vis_top = (vis.top * scale).round() as i32;
+            let vis_bottom = (vis.bottom * scale).round() as i32;
+            let min_x = work.x + edge - vis_left;
+            let max_x = (work.right() - edge - vis_right).max(min_x);
+            let min_y = work.y + edge - vis_top;
+            let max_y = (work.bottom() - edge - vis_bottom).max(min_y);
+            (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
         } else {
             (raw_x, raw_y)
         };
         PxRect::new(x, y, width, height)
+    }
+    /// 把操作系统回传的窗口外框矩形反推为模型内部锚点：胶囊态需扣回阴影留白与锚定侧。
+    fn adopt_window_origin(&mut self, bounds: PxRect) {
+        if self.capsule.is_some() {
+            let scale = self.scale();
+            let pad_x = (CAPSULE_PAD_X * scale).round() as i32;
+            let pad_y = (CAPSULE_PAD_Y * scale).round() as i32;
+            self.x = if self.capsule_grow_left {
+                bounds.right() - pad_x
+            } else {
+                bounds.x + pad_x
+            };
+            self.y = bounds.y + pad_y;
+        } else {
+            self.x = bounds.x;
+            self.y = bounds.y;
+        }
     }
     fn is_folding_to_dock(&self) -> bool {
         self.flight.as_ref().is_some_and(FlightMorph::is_fold)
@@ -1324,6 +1350,7 @@ impl<L: Clone> Answer<L> {
         self.last_text_len = 0;
         self.rich = RichText::default();
         self.earlier_rich = Vec::new();
+        self.active_rich_turn = None;
         self.content = Content::default();
         self.history_open = false;
         self.history_loading = false;
@@ -1372,6 +1399,12 @@ impl<L: Clone> Answer<L> {
             if self.earlier_open {
                 self.earlier_rich
                     .resize_with(self.view.earlier.len(), RichText::default);
+                if self
+                    .active_rich_turn
+                    .is_some_and(|idx| idx >= self.earlier_rich.len())
+                {
+                    self.active_rich_turn = None;
+                }
                 let theme = self.rich_theme(1.0);
                 for (turn, rich) in self.view.earlier.iter().zip(&mut self.earlier_rich) {
                     let (rect, layout) = bubble(engine, &turn.question, y);
@@ -1629,11 +1662,53 @@ impl<L: Clone> Answer<L> {
         let r = moved(rect.rect, PAD_X, self.body.top - self.scroll.display_offset());
         intersect(r, self.body)
     }
-    fn answer_point(&self, point: Point) -> Point {
-        Point::new(
-            point.x - PAD_X,
-            point.y - self.body.top + self.scroll.display_offset() - self.content.answer_top,
-        )
+    fn rich_target_at(&self, point: Point) -> (Option<usize>, Point) {
+        let content_x = point.x - PAD_X;
+        let content_y = point.y - self.body.top + self.scroll.display_offset();
+        if self.earlier_open {
+            for (idx, ((_, _, answer_top), rich)) in
+                self.content.earlier.iter().zip(&self.earlier_rich).enumerate()
+            {
+                if content_y >= *answer_top - 2.0 && content_y <= *answer_top + rich.height() + 2.0
+                {
+                    return (Some(idx), Point::new(content_x, content_y - *answer_top));
+                }
+            }
+        }
+        (None, Point::new(content_x, content_y - self.content.answer_top))
+    }
+    fn point_for_rich_turn(&self, turn: Option<usize>, point: Point) -> Point {
+        let content_x = point.x - PAD_X;
+        let content_y = point.y - self.body.top + self.scroll.display_offset();
+        let top = turn
+            .and_then(|idx| self.content.earlier.get(idx).map(|(_, _, y)| *y))
+            .unwrap_or(self.content.answer_top);
+        Point::new(content_x, content_y - top)
+    }
+    fn clear_body_selection(&mut self) {
+        self.rich.clear_selection();
+        for rich in &mut self.earlier_rich {
+            rich.clear_selection();
+        }
+        self.active_rich_turn = None;
+    }
+    fn body_has_selection(&self) -> bool {
+        self.rich.has_selection()
+            || (self.earlier_open && self.earlier_rich.iter().any(RichText::has_selection))
+    }
+    fn body_selected_text(&self) -> Option<String> {
+        if self.earlier_open {
+            if let Some(idx) = self.active_rich_turn {
+                if let Some(text) = self.earlier_rich.get(idx).and_then(RichText::selected_text) {
+                    return Some(text);
+                }
+            }
+        }
+        self.rich.selected_text().or_else(|| {
+            self.earlier_open
+                .then(|| self.earlier_rich.iter().find_map(RichText::selected_text))
+                .flatten()
+        })
     }
     /// 运行中也允许发送：即「中途插话补充」，取消旧流并保留上下文重新生成。
     fn can_send(&self) -> bool {
@@ -1703,7 +1778,15 @@ impl<L: Clone> Answer<L> {
             ID_FOLD => ops.push(WindowOp::Action(AnswerAction::Fold)),
             ID_PIN => ops.push(WindowOp::Action(AnswerAction::SetPinned(!self.view.pinned))),
             ID_CLOSE => ops.push(WindowOp::Action(AnswerAction::Close)),
-            ID_EARLIER => self.earlier_open = !self.earlier_open,
+            ID_EARLIER => {
+                self.earlier_open = !self.earlier_open;
+                if !self.earlier_open {
+                    for rich in &mut self.earlier_rich {
+                        rich.clear_selection();
+                    }
+                    self.active_rich_turn = None;
+                }
+            }
             ID_STEPS => self.steps_open = !self.steps_open,
             ID_REASONING => self.reasoning_open = !self.reasoning_open,
             ID_TTS => ops.push(WindowOp::Action(AnswerAction::ToggleTts)),
@@ -3154,7 +3237,7 @@ where
                     self.steps_open = false;
                     self.reasoning_open = false;
                     self.voice = None;
-                    self.rich.clear_selection();
+                    self.clear_body_selection();
                     self.scroll = Scroll::default();
                     self.follow_bottom = true;
                     self.area = Area::Field;
@@ -3383,7 +3466,7 @@ where
                     self.reasoning_open = false;
                     self.voice = None;
                     self.field.set_text("");
-                    self.rich.clear_selection();
+                    self.clear_body_selection();
                     self.scroll = Scroll::default();
                     self.follow_bottom = true;
                 } else if !was_streaming && view.streaming {
@@ -3530,11 +3613,21 @@ where
                 match id {
                     ID_BODY => {
                         self.area = Area::Body;
-                        self.rich.press(cx.text, self.answer_point(point), clicks);
+                        let (target, local) = self.rich_target_at(point);
+                        self.clear_body_selection();
+                        self.active_rich_turn = target;
+                        match target {
+                            Some(idx) => {
+                                if let Some(rich) = self.earlier_rich.get_mut(idx) {
+                                    rich.press(cx.text, local, clicks);
+                                }
+                            }
+                            None => self.rich.press(cx.text, local, clicks),
+                        }
                     }
                     ID_FIELD => {
                         self.area = Area::Field;
-                        self.rich.clear_selection();
+                        self.clear_body_selection();
                         let local = Point::new(
                             point.x - self.field_text.left,
                             point.y - self.field_text.top,
@@ -3559,7 +3652,15 @@ where
                             self.follow_bottom = true;
                         }
                     }
-                    self.rich.drag(cx.text, self.answer_point(point));
+                    let local = self.point_for_rich_turn(self.active_rich_turn, point);
+                    match self.active_rich_turn {
+                        Some(idx) => {
+                            if let Some(rich) = self.earlier_rich.get_mut(idx) {
+                                rich.drag(cx.text, local);
+                            }
+                        }
+                        None => self.rich.drag(cx.text, local),
+                    }
                 }
                 ID_FIELD => {
                     let local = Point::new(
@@ -3572,7 +3673,15 @@ where
             },
             UiInput::PointRelease { id, point } => {
                 if id == ID_BODY {
-                    if let Some(url) = self.rich.release(cx.text, self.answer_point(point)) {
+                    let local = self.point_for_rich_turn(self.active_rich_turn, point);
+                    let opened = match self.active_rich_turn {
+                        Some(idx) => self
+                            .earlier_rich
+                            .get_mut(idx)
+                            .and_then(|rich| rich.release(local)),
+                        None => self.rich.release(local),
+                    };
+                    if let Some(url) = opened {
                         ops.push(WindowOp::Action(AnswerAction::OpenLink(url)));
                     }
                 }
@@ -3585,7 +3694,7 @@ where
     fn key(&mut self, input: KeyInput, cx: &Cx<'_, T>) -> Ops<AnswerAction> {
         let mut ops = Vec::new();
         if let KeyInput::Down { key, modifiers } = &input {
-            let body_selected = !self.history_open && self.area == Area::Body && self.rich.has_selection();
+            let body_selected = !self.history_open && self.area == Area::Body && self.body_has_selection();
             match key {
                 Key::Escape if self.voice.is_some() => {
                     ops.push(WindowOp::Action(AnswerAction::CancelVoice));
@@ -3602,13 +3711,20 @@ where
                     return ops;
                 }
                 Key::Letter('C') if modifiers.command && body_selected => {
-                    if let Some(text) = self.rich.selected_text() {
+                    if let Some(text) = self.body_selected_text() {
                         ops.push(WindowOp::Action(AnswerAction::Copy(text)));
                     }
                     return ops;
                 }
                 Key::Letter('A') if modifiers.command && !self.history_open && self.area == Area::Body => {
-                    self.rich.select_all();
+                    match self.active_rich_turn {
+                        Some(idx) => {
+                            if let Some(rich) = self.earlier_rich.get_mut(idx) {
+                                rich.select_all();
+                            }
+                        }
+                        None => self.rich.select_all(),
+                    }
                     self.refresh(cx.text, None, &mut ops);
                     return ops;
                 }
@@ -3637,7 +3753,7 @@ where
         }
         if !matches!(input, KeyInput::Down { .. }) {
             self.area = Area::Field;
-            self.rich.clear_selection();
+            self.clear_body_selection();
         }
         match self.field.key(cx.text, input) {
             FieldEvent::None | FieldEvent::Unhandled(_) => return ops,
@@ -3675,8 +3791,22 @@ where
         match event {
             WindowEvent::Moved { .. } => Vec::new(),
             WindowEvent::SystemDragEnded { bounds } => {
-                self.x = bounds.x;
-                self.y = bounds.y;
+                let dpi_changed = cx.dpi != 0 && cx.dpi != self.dpi;
+                if dpi_changed {
+                    self.dpi = cx.dpi;
+                }
+                if cx.area.width > 0 && cx.area.height > 0 {
+                    self.work = cx.area;
+                }
+                self.adopt_window_origin(bounds);
+                if dpi_changed {
+                    if self.capsule.is_none() {
+                        self.relayout(cx.text, None);
+                        self.display_height = self.height;
+                        self.sync_rects_for_height(self.height);
+                    }
+                    return vec![WindowOp::SetBounds(self.animated_bounds()), WindowOp::Redraw];
+                }
                 Vec::new()
             }
             WindowEvent::DpiChanged { dpi, suggested } => {
@@ -3684,8 +3814,9 @@ where
                     return Vec::new();
                 }
                 self.dpi = dpi;
-                self.x = suggested.x;
-                self.y = suggested.y;
+                if suggested.width > 0 && suggested.height > 0 {
+                    self.adopt_window_origin(suggested);
+                }
                 self.relayout(cx.text, None);
                 self.display_height = self.height;
                 self.sync_rects_for_height(self.height);
@@ -4070,6 +4201,28 @@ where
         map.push(ID_PIN, pin, HitKind::Button);
         map.push(ID_CLOSE, close, HitKind::Button);
         map.push(ID_BODY, self.body, HitKind::Text);
+        // 为可视区内的正文与前序轮次链接登记 TextLink 命中区（预留至少 24 槽给操作按钮与输入区），
+        // 让悬停时展示手型光标同时不阻断跨区文字拖选。
+        let scroll_y = self.scroll.display_offset();
+        let origin_y = self.body.top - scroll_y;
+        let visible = (scroll_y, scroll_y + self.body.height());
+        let mut push_rich_links = |rich: &RichText<T::Layout>, top: f32| {
+            for r in rich.visible_link_rects((visible.0 - top, visible.1 - top)) {
+                if map.remaining() <= 24 {
+                    break;
+                }
+                let screen = moved(r, PAD_X, origin_y + top);
+                if let Some(clipped) = intersect(screen, self.body) {
+                    map.push(ID_BODY, clipped, HitKind::TextLink);
+                }
+            }
+        };
+        if self.earlier_open {
+            for ((_, _, answer_top), rich) in self.content.earlier.iter().zip(&self.earlier_rich) {
+                push_rich_links(rich, *answer_top);
+            }
+        }
+        push_rich_links(&self.rich, self.content.answer_top);
         let content = &self.content;
         for (id, rect) in [
             (ID_EARLIER, content.earlier_row),
@@ -4796,5 +4949,109 @@ mod tests {
         assert!(model.earlier_open);
         assert_eq!(model.content.earlier.len(), 1);
         assert!(<Answer<Rc<FakeLayout>> as OverlayModel<FakeText>>::glass(&model).is_empty());
+    }
+
+    #[test]
+    fn capsule_drag_release_preserves_exact_position_and_matches_dock_width() {
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::ShowCapsule {
+                phase: CapsulePhase::Thinking,
+                text: "深度思考中…".into(),
+                pointer: (300, 200),
+                work: WORK,
+                anchor: CapsuleAnchor::CursorLeft,
+            },
+            &cx(&FakeText),
+        );
+        assert_eq!(model.capsule_target.w, DOCK_PILL_WIDTH);
+        let stage_w = CAPSULE_STAGE_WIDTH as i32;
+        let stage_h = CAPSULE_STAGE_HEIGHT as i32;
+        let dropped = PxRect::new(640, 410, stage_w, stage_h);
+        model.window_event(WindowEvent::SystemDragEnded { bounds: dropped }, &cx(&FakeText));
+        // 松手后保持精确落位，不重复扣除 CAPSULE_PAD_X/Y 导致向左上偏移。
+        assert_eq!(model.bounds_for_capsule(), dropped);
+
+        // 右缘锚定（从右侧 `+` 变身）拖放同样零位移。
+        model.capsule_grow_left = true;
+        let dropped_right = PxRect::new(900, 320, stage_w, stage_h);
+        model.window_event(
+            WindowEvent::SystemDragEnded {
+                bounds: dropped_right,
+            },
+            &cx(&FakeText),
+        );
+        assert_eq!(model.bounds_for_capsule(), dropped_right);
+    }
+
+    #[test]
+    fn earlier_turn_links_and_local_paths_open_with_hand_cursor() {
+        let mut v = view("配置文件在 D:\\Demo\\config.json");
+        v.earlier = vec![Turn {
+            question: "官方文档在哪？".into(),
+            answer: "见[官网](https://example.com/docs)".into(),
+        }];
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::Show {
+                view: v,
+                pointer: (0, 0),
+                work: WORK,
+                focus: true,
+                motion: MotionKind::Appear,
+                dock_rect: None,
+                open_history: false,
+            },
+            &cx(&FakeText),
+        );
+        let earlier_top = model.content.earlier[0].2;
+        let earlier_link_pt = Point::new(PAD_X + 18.0, model.body.top + earlier_top + 8.0);
+        let hit = <Answer<Rc<FakeLayout>> as OverlayModel<FakeText>>::hit(&model);
+        assert_eq!(
+            hit.at((earlier_link_pt.x as i32, earlier_link_pt.y as i32))
+                .map(|r| r.kind),
+            Some(HitKind::TextLink)
+        );
+        model.input(
+            UiInput::PointPress {
+                id: ID_BODY,
+                point: earlier_link_pt,
+            },
+            &cx(&FakeText),
+        );
+        let opened_earlier = actions(model.input(
+            UiInput::PointRelease {
+                id: ID_BODY,
+                point: earlier_link_pt,
+            },
+            &cx(&FakeText),
+        ));
+        assert_eq!(
+            opened_earlier,
+            vec![AnswerAction::OpenLink("https://example.com/docs".into())]
+        );
+
+        let path_pt = Point::new(
+            PAD_X + 72.0,
+            model.body.top + model.content.answer_top + 8.0,
+        );
+        model.input(
+            UiInput::PointPress {
+                id: ID_BODY,
+                point: path_pt,
+            },
+            &cx(&FakeText),
+        );
+        let opened_path = actions(model.input(
+            UiInput::PointRelease {
+                id: ID_BODY,
+                point: path_pt,
+            },
+            &cx(&FakeText),
+        ));
+        assert_eq!(
+            opened_path,
+            vec![AnswerAction::OpenLink("D:\\Demo\\config.json".into())]
+        );
     }
 }

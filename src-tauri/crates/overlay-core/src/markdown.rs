@@ -177,6 +177,7 @@ impl Builder {
             span.utf16_len = span.utf16_len.min(len.saturating_sub(span.utf16_start));
             span.utf16_len > 0
         });
+        autolink_inline(&mut inline);
         self.blocks.push(Block {
             kind: BlockKind::Text {
                 inline,
@@ -313,7 +314,15 @@ impl Builder {
                 }
             }
             TagEnd::Table => {
-                if let Some(table) = self.table.take() {
+                if let Some(mut table) = self.table.take() {
+                    for cell in &mut table.header {
+                        autolink_inline(cell);
+                    }
+                    for row in &mut table.rows {
+                        for cell in row {
+                            autolink_inline(cell);
+                        }
+                    }
                     self.push(BlockKind::Table {
                         header: table.header,
                         rows: table.rows,
@@ -327,6 +336,286 @@ impl Builder {
             _ => {}
         }
     }
+}
+
+/// 在整段行内文本合并完毕后再统一扫描裸链接与本地路径，避免 pulldown-cmark 按 `_`/`~` 切碎 Event::Text 导致 URL/路径断链。
+fn autolink_inline(inline: &mut Inline) {
+    if inline.text.is_empty() {
+        return;
+    }
+    let text = inline.text.as_str();
+    let mut iter = text.char_indices().peekable();
+    let mut u16_cursor = 0u32;
+    let mut advance_to_u16 = |target_u16: u32| -> usize {
+        while let Some(&(byte_idx, ch)) = iter.peek() {
+            if u16_cursor >= target_u16 {
+                return byte_idx;
+            }
+            u16_cursor += ch.len_utf16() as u32;
+            iter.next();
+        }
+        text.len()
+    };
+    let mut out = Inline::default();
+    let mut byte_cursor = 0usize;
+    for span in &inline.spans {
+        let span_start = advance_to_u16(span.utf16_start);
+        let span_end = advance_to_u16(span.utf16_start + span.utf16_len);
+        if span_start > byte_cursor {
+            push_with_autolinks(
+                &mut out,
+                &text[byte_cursor..span_start],
+                InlineStyle::default(),
+                false,
+            );
+        }
+        if span_end > span_start {
+            if let Some(link) = span.link.as_deref() {
+                out.push(&text[span_start..span_end], span.style, Some(link));
+            } else {
+                push_with_autolinks(
+                    &mut out,
+                    &text[span_start..span_end],
+                    span.style,
+                    span.style.code,
+                );
+            }
+        }
+        byte_cursor = byte_cursor.max(span_end);
+    }
+    if byte_cursor < text.len() {
+        push_with_autolinks(
+            &mut out,
+            &text[byte_cursor..],
+            InlineStyle::default(),
+            false,
+        );
+    }
+    *inline = out;
+}
+
+/// 将普通文本或行内代码中的裸网页链接、file:// 链接与本地绝对/家目录路径切分为可点击区间。
+fn push_with_autolinks(inline: &mut Inline, text: &str, style: InlineStyle, is_code: bool) {
+    if is_code {
+        let trimmed = text.trim();
+        if is_standalone_code_target(trimmed) {
+            let leading = text.len() - text.trim_start().len();
+            let trailing_start = leading + trimmed.len();
+            inline.push(&text[..leading], style, None);
+            inline.push(trimmed, style, Some(trimmed));
+            inline.push(&text[trailing_start..], style, None);
+            return;
+        }
+    }
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let Some((start, end)) = find_next_autolink(text, cursor) else {
+            inline.push(&text[cursor..], style, None);
+            break;
+        };
+        if start > cursor {
+            inline.push(&text[cursor..start], style, None);
+        }
+        let target = &text[start..end];
+        inline.push(target, style, Some(target));
+        cursor = end;
+    }
+}
+
+/// 常见 POSIX 绝对路径根前缀（避免把正文中的 `A/B`、`HTTP/2` 等误识别为本地路径）。
+const POSIX_ROOT_PREFIXES: &[&str] = &[
+    "/Users/",
+    "/home/",
+    "/Applications/",
+    "/Library/",
+    "/Volumes/",
+    "/System/",
+    "/private/",
+    "/usr/",
+    "/tmp/",
+    "/var/",
+    "/opt/",
+    "/etc/",
+];
+
+fn has_ascii_prefix_ignore_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_windows_drive_start(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !is_autolink_stop_char(s[3..].chars().next().unwrap_or(' '))
+}
+
+fn is_home_path_start(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0] == b'~'
+        && matches!(bytes[1], b'/' | b'\\')
+        && !is_autolink_stop_char(s[2..].chars().next().unwrap_or(' '))
+}
+
+fn is_posix_root_start(s: &str) -> bool {
+    POSIX_ROOT_PREFIXES.iter().any(|prefix| {
+        s.starts_with(prefix)
+            && s[prefix.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| !is_autolink_stop_char(c))
+    })
+}
+
+fn is_standalone_code_target(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.contains(['\n', '\r', '\t', '|', '<', '>', ';', '"', '\''])
+        || trimmed.contains("&&")
+        || trimmed.contains(" --")
+        || trimmed.contains(" -")
+    {
+        return false;
+    }
+    if has_ascii_prefix_ignore_case(trimmed, "https://")
+        || has_ascii_prefix_ignore_case(trimmed, "http://")
+        || has_ascii_prefix_ignore_case(trimmed, "file://")
+    {
+        return !trimmed.chars().any(char::is_whitespace);
+    }
+    is_windows_drive_start(trimmed) || is_home_path_start(trimmed) || is_posix_root_start(trimmed)
+}
+
+fn is_autolink_stop_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '<' | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '|'
+                | '*'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '\u{3000}'
+                | '，'
+                | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
+}
+
+fn is_valid_left_boundary(prev: Option<char>, kind: AutolinkKind) -> bool {
+    let Some(c) = prev else {
+        return true;
+    };
+    match kind {
+        AutolinkKind::Url => !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'),
+        AutolinkKind::WinDrive => !c.is_ascii_alphanumeric() && !matches!(c, ':' | '/' | '\\'),
+        AutolinkKind::Home | AutolinkKind::Posix => {
+            !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | ':' | '/' | '\\')
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AutolinkKind {
+    Url,
+    WinDrive,
+    Home,
+    Posix,
+}
+
+fn find_next_autolink(text: &str, from: usize) -> Option<(usize, usize)> {
+    let mut prev: Option<char> = text[..from].chars().next_back();
+    for (rel_idx, ch) in text[from..].char_indices() {
+        let idx = from + rel_idx;
+        let rest = &text[idx..];
+        let kind = if (ch == 'h' || ch == 'H' || ch == 'f' || ch == 'F')
+            && (has_ascii_prefix_ignore_case(rest, "https://")
+                || has_ascii_prefix_ignore_case(rest, "http://")
+                || has_ascii_prefix_ignore_case(rest, "file://"))
+        {
+            Some(AutolinkKind::Url)
+        } else if ch.is_ascii_alphabetic() && is_windows_drive_start(rest) {
+            Some(AutolinkKind::WinDrive)
+        } else if ch == '~' && is_home_path_start(rest) {
+            Some(AutolinkKind::Home)
+        } else if ch == '/' && is_posix_root_start(rest) {
+            Some(AutolinkKind::Posix)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            if is_valid_left_boundary(prev, kind) {
+                let raw_end = rest
+                    .char_indices()
+                    .find(|&(_, c)| is_autolink_stop_char(c))
+                    .map(|(i, _)| idx + i)
+                    .unwrap_or(text.len());
+                let trimmed_end = trim_autolink_end(&text[idx..raw_end]) + idx;
+                let min_len = match kind {
+                    AutolinkKind::Url => 9,
+                    AutolinkKind::WinDrive => 4,
+                    AutolinkKind::Home => 3,
+                    AutolinkKind::Posix => 6,
+                };
+                if trimmed_end > idx && trimmed_end - idx >= min_len {
+                    return Some((idx, trimmed_end));
+                }
+            }
+        }
+        prev = Some(ch);
+    }
+    None
+}
+
+fn trim_autolink_end(token: &str) -> usize {
+    let mut end = token.len();
+    loop {
+        let slice = &token[..end];
+        let Some(last) = slice.chars().next_back() else {
+            break;
+        };
+        let drop_last = match last {
+            '.' | ',' | ';' | '!' | ':' | '?' => true,
+            ')' => {
+                let open = slice.bytes().filter(|&b| b == b'(').count();
+                let close = slice.bytes().filter(|&b| b == b')').count();
+                close > open
+            }
+            _ => false,
+        };
+        if drop_last {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
 }
 
 /// 解析整段 Markdown。流式回答每次增量都整段重解析：回答只有几千字，解析是微秒级，
@@ -461,6 +750,31 @@ mod tests {
                 text: "print(1)".into(),
                 lang: "py".into()
             }
+        );
+    }
+
+    #[test]
+    fn autolinks_bare_urls_and_local_paths_without_false_positives() {
+        let blocks = parse(
+            "见 https://en.wikipedia.org/wiki/Foo_(bar)，路径 D:\\Demo\\notes.md:12 和 `C:\\Program Files\\App\\doc.pdf` 以及 ~/Documents/a.txt 或 /Users/example/work/app.rs；但 HTTP/2 与 A/B 不是路径。",
+        );
+        let BlockKind::Text { inline, .. } = &blocks[0].kind else {
+            panic!()
+        };
+        let links: Vec<&str> = inline
+            .spans
+            .iter()
+            .filter_map(|s| s.link.as_deref())
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                "https://en.wikipedia.org/wiki/Foo_(bar)",
+                "D:\\Demo\\notes.md:12",
+                "C:\\Program Files\\App\\doc.pdf",
+                "~/Documents/a.txt",
+                "/Users/example/work/app.rs",
+            ]
         );
     }
 }
