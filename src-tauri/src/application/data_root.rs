@@ -52,6 +52,8 @@ const MIGRATABLE_DIRS: &[&str] = &[
     "updates",
     // 内置输入法外壳与词库等按需下载组件缓存。
     "ime",
+    // ACP Agent 空沙箱目录：迁移与重置数据时一并清理。
+    "acp-sandbox",
 ];
 
 pub(crate) const MIGRATION_EVENT: &str = "data-root-migration";
@@ -143,6 +145,11 @@ pub(crate) fn data_root(app: &AppHandle) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&resolved).map_err(|error| format!("创建数据根目录失败：{error}"))?;
     *slot = Some(resolved.clone());
     Ok(resolved)
+}
+
+/// 返回当前已初始化的数据根目录；未初始化（如单测环境）时返回 `None`。
+pub(crate) fn current_data_root() -> Option<PathBuf> {
+    DATA_ROOT.read().ok().and_then(|slot| slot.clone())
 }
 
 fn set_active_data_root(next: PathBuf) -> Result<(), String> {
@@ -579,6 +586,11 @@ fn migrate_blocking(app: &AppHandle, target: &str) -> Result<(), String> {
         crate::ime::restore_after_failed_migration(app, ime_was_active);
         return Err(error);
     }
+
+    // 迁移/切换前先关闭所有常驻 ACP 子进程，避免 Windows 下 `acp-sandbox` 被进程 cwd 锁住无法清理。
+    app.state::<crate::state::RuntimeState>()
+        .acp_runtime
+        .shutdown_all();
 
     let live_switch = can_switch_immediately(app);
     if live_switch {

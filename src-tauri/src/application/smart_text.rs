@@ -561,11 +561,172 @@ pub(crate) fn validate_available_for(
     model: Option<&str>,
 ) -> Result<(), String> {
     let profile = selected_profile(state, provider_id, model)?;
+    if is_acp_llm(&profile) {
+        return validate_acp_profile(&profile);
+    }
     if is_plugin_llm(&profile) {
         resolve_plugin_llm(state, &profile).map(|_| ())?;
         return Ok(());
     }
     sdk_llm_request(&profile, Vec::new(), false).map(|_| ())
+}
+
+fn is_acp_llm(profile: &ProviderProfile) -> bool {
+    crate::providers::acp::is_acp_provider(profile)
+        && profile.capabilities.iter().any(|value| value == "llm")
+}
+
+fn validate_acp_profile(profile: &ProviderProfile) -> Result<(), String> {
+    if !crate::providers::acp::acp_profile_ready(profile) {
+        let detail = profile
+            .config
+            .pointer("/acpSnapshot/lastError")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                profile
+                    .config
+                    .pointer("/acpSnapshot/authHint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("")
+            .trim();
+        return Err(if detail.is_empty() {
+            format!("请先在「设置 → 模型」中检测并登录 {}", profile.display_name)
+        } else {
+            format!("{} 尚未就绪：{detail}", profile.display_name)
+        });
+    }
+    crate::providers::acp::resolve_launch_for_profile(
+        profile,
+        crate::providers::acp::AcpPermissionMode::NoTools,
+    )
+    .map(|_| ())
+}
+
+fn acp_reasoning_for_profile(profile: &ProviderProfile) -> String {
+    let model_name = profile_value(profile, "model");
+    llm_models_from_config(&profile.config)
+        .into_iter()
+        .find(|model| model.name == model_name)
+        .map(|model| model.reasoning_effort)
+        .unwrap_or_else(|| "zero".to_string())
+}
+
+fn build_acp_history_prefix(history: &[PromptConversationTurn]) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<conversation_history>\n");
+    for turn in history {
+        out.push_str("User: ");
+        out.push_str(turn.user.trim());
+        out.push_str("\nAssistant: ");
+        out.push_str(turn.assistant.trim());
+        out.push_str("\n\n");
+    }
+    out.push_str("</conversation_history>");
+    out
+}
+
+async fn run_acp_llm(
+    state: &RuntimeState,
+    profile: ProviderProfile,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<LlmOutput, String> {
+    validate_acp_profile(&profile)?;
+    state.acp_runtime.reclaim_idle();
+    let input = crate::providers::acp::AcpPromptInput {
+        system_prompt: system_prompt.to_string(),
+        user_prompt: user_prompt.to_string(),
+        images: Vec::new(),
+        history_prefix: String::new(),
+        model: profile_value(&profile, "model").to_string(),
+        reasoning_effort: acp_reasoning_for_profile(&profile),
+        permission_mode: crate::providers::acp::AcpPermissionMode::NoTools,
+        workspace_dir: None,
+        reuse_session_key: None,
+    };
+    let result = state
+        .acp_runtime
+        .run_prompt(&profile, input, CancellationToken::new(), |_| {}, |_| {})
+        .await?;
+    Ok(LlmOutput {
+        output: result.output,
+        reasoning: result.reasoning,
+        usage: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_acp_llm_stream<F, FT, FP>(
+    state: &RuntimeState,
+    profile: ProviderProfile,
+    system_prompt: &str,
+    user_prompt: &str,
+    user_images: &[String],
+    history: &[PromptConversationTurn],
+    permission_mode: crate::providers::acp::AcpPermissionMode,
+    workspace_dir: Option<std::path::PathBuf>,
+    reuse_session_key: Option<String>,
+    cancellation: CancellationToken,
+    mut on_update: F,
+    mut on_tool_step: FT,
+    mut on_permission: FP,
+) -> Result<LlmOutput, String>
+where
+    F: FnMut(&str, &str),
+    FT: FnMut(crate::providers::acp::AcpToolStep),
+    FP: FnMut(crate::providers::acp::AcpPermissionPrompt),
+{
+    validate_acp_profile(&profile)?;
+    state.acp_runtime.reclaim_idle();
+    let images = user_images
+        .iter()
+        .filter_map(|url| crate::providers::acp::AcpImageInput::from_data_url(url))
+        .collect();
+    let input = crate::providers::acp::AcpPromptInput {
+        system_prompt: system_prompt.to_string(),
+        user_prompt: user_prompt.to_string(),
+        images,
+        history_prefix: build_acp_history_prefix(history),
+        model: profile_value(&profile, "model").to_string(),
+        reasoning_effort: acp_reasoning_for_profile(&profile),
+        permission_mode,
+        workspace_dir,
+        reuse_session_key,
+    };
+    let mut output = String::new();
+    let mut reasoning = String::new();
+    let result = state
+        .acp_runtime
+        .run_prompt(
+            &profile,
+            input,
+            cancellation,
+            |event| match event {
+                crate::providers::acp::AcpStreamEvent::TextDelta(chunk) => {
+                    output.push_str(&chunk);
+                    on_update(&output, &reasoning);
+                }
+                crate::providers::acp::AcpStreamEvent::ThoughtDelta(chunk) => {
+                    reasoning.push_str(&chunk);
+                    on_update(&output, &reasoning);
+                }
+                crate::providers::acp::AcpStreamEvent::ToolStep(step) => {
+                    on_tool_step(step);
+                }
+            },
+            |prompt| on_permission(prompt),
+        )
+        .await?;
+    Ok(LlmOutput {
+        output: result.output,
+        reasoning: result.reasoning,
+        usage: None,
+    })
 }
 
 fn is_plugin_llm(profile: &ProviderProfile) -> bool {
@@ -929,7 +1090,7 @@ pub(crate) async fn prewarm_connection(state: &RuntimeState, provider_id: &str, 
             return crate::providers::local_llm::prewarm(&spec).await;
         }
         let profile = selected_profile(state, Some(provider_id), Some(model_override))?;
-        if is_plugin_llm(&profile) {
+        if is_plugin_llm(&profile) || is_acp_llm(&profile) {
             return Ok(());
         }
         sdk_llm_scope(&profile)?.prewarm().await
@@ -2087,7 +2248,9 @@ async fn process_prompt_with_profile(
         json!({ "role": "user", "content": user_prompt }),
     ];
     let trace_settings = llm_trace_settings(&profile);
-    let response = if is_plugin_llm(&profile) {
+    let response = if is_acp_llm(&profile) {
+        run_acp_llm(state, profile, system_prompt, user_prompt).await
+    } else if is_plugin_llm(&profile) {
         run_plugin_llm(state, profile, messages, structured_json, request_id).await
     } else {
         let request = sdk_llm_request(&profile, messages, enable_web_search)?;
@@ -2330,9 +2493,79 @@ pub(crate) async fn stream_prompt_with_images<F>(
 where
     F: FnMut(&str, &str),
 {
+    stream_prompt_with_acp(
+        state,
+        system_prompt,
+        user_prompt,
+        user_images,
+        provider_id,
+        model_override,
+        reasoning_override,
+        log_scope,
+        enable_web_search,
+        history,
+        crate::providers::acp::AcpPermissionMode::NoTools,
+        None,
+        None,
+        cancellation,
+        on_update,
+        |_| {},
+        |_| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_prompt_with_acp<F, FT, FP>(
+    state: &RuntimeState,
+    system_prompt: &str,
+    user_prompt: &str,
+    user_images: &[String],
+    provider_id: Option<&str>,
+    model_override: Option<&str>,
+    reasoning_override: Option<&str>,
+    log_scope: &str,
+    enable_web_search: bool,
+    history: &[PromptConversationTurn],
+    acp_permission_mode: crate::providers::acp::AcpPermissionMode,
+    acp_workspace_dir: Option<std::path::PathBuf>,
+    acp_reuse_session_key: Option<String>,
+    cancellation: CancellationToken,
+    on_update: F,
+    on_tool_step: FT,
+    on_permission: FP,
+) -> Result<LlmOutput, String>
+where
+    F: FnMut(&str, &str),
+    FT: FnMut(crate::providers::acp::AcpToolStep),
+    FP: FnMut(crate::providers::acp::AcpPermissionPrompt),
+{
     let mut profile = selected_profile(state, provider_id, model_override)?;
     if let Some(effort) = reasoning_override {
         override_model_reasoning(&mut profile, effort);
+    }
+    if is_acp_llm(&profile) {
+        let response = run_acp_llm_stream(
+            state,
+            profile,
+            system_prompt,
+            user_prompt,
+            user_images,
+            history,
+            acp_permission_mode,
+            acp_workspace_dir,
+            acp_reuse_session_key,
+            cancellation,
+            on_update,
+            on_tool_step,
+            on_permission,
+        )
+        .await?;
+        return Ok(LlmOutput {
+            output: final_text_from_output(&response.output)?,
+            reasoning: response.reasoning.trim().to_string(),
+            usage: response.usage,
+        });
     }
     let request_id = format!("{log_scope}-{}", uuid::Uuid::new_v4());
     // 两种协议都是无状态请求，每次带上完整历史。

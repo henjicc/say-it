@@ -222,6 +222,9 @@ fn is_provider_ready_for(
     if profile.auth_kind == "none" {
         return true;
     }
+    if crate::providers::acp::is_acp_provider(profile) {
+        return crate::providers::acp::acp_profile_ready(profile);
+    }
     let fields = config_fields_for(profile);
     let secrets: Vec<_> = fields.into_iter().filter(|field| field.secret).collect();
     if secrets.is_empty() {
@@ -489,13 +492,17 @@ fn is_ready_cloud_llm(
     providers: &ProviderSettings,
     credentials: &CredentialStoreHandle,
     provider_id: &str,
+    allow_acp: bool,
 ) -> Option<(String, String)> {
     let provider_id = provider_id.trim();
     if provider_id.is_empty() || provider_id == "default" {
         return None;
     }
     let profile = find_profile(providers, provider_id)?;
-    if is_local_provider_profile(profile) || !is_provider_ready_for(profile, credentials, "llm") {
+    if is_local_provider_profile(profile)
+        || (!allow_acp && crate::providers::acp::is_acp_provider(profile))
+        || !is_provider_ready_for(profile, credentials, "llm")
+    {
         return None;
     }
     let model = default_model_for_cloud_llm(profile)?;
@@ -507,9 +514,12 @@ fn pick_cloud_llm(
     credentials: &CredentialStoreHandle,
     remembered_provider: Option<&str>,
     remembered_model: Option<&str>,
+    allow_acp: bool,
 ) -> Option<(String, String)> {
     if let Some(pid) = remembered_provider {
-        if let Some((resolved_pid, fallback_model)) = is_ready_cloud_llm(providers, credentials, pid) {
+        if let Some((resolved_pid, fallback_model)) =
+            is_ready_cloud_llm(providers, credentials, pid, allow_acp)
+        {
             let model = remembered_model
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
@@ -519,11 +529,14 @@ fn pick_cloud_llm(
         }
     }
     let current_default = default_provider_id(providers, "llm");
-    if let Some(pair) = is_ready_cloud_llm(providers, credentials, &current_default) {
+    if let Some(pair) = is_ready_cloud_llm(providers, credentials, &current_default, allow_acp) {
         return Some(pair);
     }
     providers.profiles.iter().find_map(|profile| {
-        if is_local_provider_profile(profile) || !is_provider_ready_for(profile, credentials, "llm") {
+        if is_local_provider_profile(profile)
+            || (!allow_acp && crate::providers::acp::is_acp_provider(profile))
+            || !is_provider_ready_for(profile, credentials, "llm")
+        {
             return None;
         }
         let model = default_model_for_cloud_llm(profile)?;
@@ -879,18 +892,32 @@ fn build_cloud_target_snapshot(
         credentials,
         remembered.and_then(|s| s.default_llm_provider_id.as_deref()),
         remembered.and_then(|s| s.default_llm_model.as_deref()),
+        true,
     );
     if default_llm.is_none() {
         warnings.missing_cloud_llm = true;
     }
+    let default_llm_is_acp = default_llm
+        .as_ref()
+        .and_then(|(pid, _)| find_profile(providers, pid))
+        .is_some_and(crate::providers::acp::is_acp_provider);
+    let fallback_non_acp_llm = if default_llm_is_acp {
+        pick_cloud_llm(providers, credentials, None, None, false)
+    } else {
+        None
+    };
 
-    let pick_llm_slot = |rem_pid: Option<&str>, rem_model: Option<&str>| -> (Option<String>, Option<String>) {
+    let pick_llm_slot = |rem_pid: Option<&str>,
+                         rem_model: Option<&str>,
+                         allow_acp: bool|
+     -> (Option<String>, Option<String>) {
         if let Some(pid) = rem_pid {
             if pid == "default" {
-                return (Some("default".into()), Some(String::new()));
-            }
-            if let Some((resolved_pid, fallback_model)) =
-                is_ready_cloud_llm(providers, credentials, pid)
+                if allow_acp || !default_llm_is_acp {
+                    return (Some("default".into()), Some(String::new()));
+                }
+            } else if let Some((resolved_pid, fallback_model)) =
+                is_ready_cloud_llm(providers, credentials, pid, allow_acp)
             {
                 let model = rem_model
                     .map(str::trim)
@@ -899,6 +926,12 @@ fn build_cloud_target_snapshot(
                     .unwrap_or(fallback_model);
                 return (Some(resolved_pid), Some(model));
             }
+        }
+        if !allow_acp && default_llm_is_acp {
+            return match &fallback_non_acp_llm {
+                Some((pid, model)) => (Some(pid.clone()), Some(model.clone())),
+                None => (None, None),
+            };
         }
         if default_llm.is_some() {
             (Some("default".into()), Some(String::new()))
@@ -910,18 +943,22 @@ fn build_cloud_target_snapshot(
     let (smart_pid, smart_model) = pick_llm_slot(
         remembered.and_then(|s| s.smart_llm_provider_id.as_deref()),
         remembered.and_then(|s| s.smart_llm_model.as_deref()),
+        true,
     );
     let (sub_opt_pid, sub_opt_model) = pick_llm_slot(
         remembered.and_then(|s| s.subtitle_optimize_provider_id.as_deref()),
         remembered.and_then(|s| s.subtitle_optimize_model.as_deref()),
+        false,
     );
     let (edit_pid, edit_model) = pick_llm_slot(
         remembered.and_then(|s| s.assistant_edit_provider_id.as_deref()),
         remembered.and_then(|s| s.assistant_edit_model.as_deref()),
+        true,
     );
     let (ask_pid, ask_model) = pick_llm_slot(
         remembered.and_then(|s| s.assistant_ask_provider_id.as_deref()),
         remembered.and_then(|s| s.assistant_ask_model.as_deref()),
+        true,
     );
 
     let (tr_engine, tr_model, tr_llm_pid, tr_llm_model) =
@@ -940,6 +977,7 @@ fn build_cloud_target_snapshot(
             let (pid, model) = pick_llm_slot(
                 remembered.and_then(|s| s.translation_llm_provider_id.as_deref()),
                 remembered.and_then(|s| s.translation_llm_model.as_deref()),
+                false,
             );
             (Some("llm".into()), Some(String::new()), pid, model)
         };
@@ -1010,6 +1048,18 @@ pub(crate) fn apply_mode_switch(
 
     if let Some(snapshot) = target_snapshot.as_ref() {
         apply_snapshot_fields(settings, providers, snapshot);
+    }
+    if target_mode == ExecutionMode::Local {
+        // 纯本地模式清掉翻译输入可能残留的 ACP 覆盖，确保全部链路走本地模型。
+        if let Some(ts) = settings
+            .assistant_prefs
+            .as_object_mut()
+            .and_then(|obj| obj.get_mut("translateSpeech"))
+            .and_then(Value::as_object_mut)
+        {
+            ts.insert("llmProviderId".into(), Value::String("default".into()));
+            ts.insert("llmModel".into(), Value::String(String::new()));
+        }
     }
     settings.execution_mode_prefs =
         serde_json::to_value(mode_prefs).expect("execution mode prefs must serialize");
@@ -1441,5 +1491,37 @@ mod tests {
             prefs_from_value(&settings.execution_mode_prefs).mode,
             ExecutionMode::Local
         );
+    }
+
+    #[test]
+    fn cloud_mode_excludes_acp_from_subtitle_slots_even_when_default_llm_is_acp() {
+        let dir = TempTestDir::new();
+        let registry = load_registry_from(dir.path()).unwrap();
+        let mut providers = normalize_settings(ProviderSettings::default());
+        providers.profiles.push(ProviderProfile {
+            id: "acp-codex-1".into(),
+            kind: "acp:codex".into(),
+            display_name: "Codex".into(),
+            auth_kind: "external".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            keep_loaded: true,
+            config: json!({
+                "model": "gpt-5.3-codex",
+                "acpSnapshot": { "ready": true }
+            }),
+            config_fields: vec![],
+            actions: vec![],
+        });
+        providers.defaults.llm = "acp-codex-1".into();
+        let credentials = memory_credentials();
+        credentials
+            .write_verified(&CredentialKey::provider("bailian", "apiKey").unwrap(), "sk-test")
+            .unwrap();
+
+        let (snapshot, _) = build_cloud_target_snapshot(None, &registry, &providers, &credentials);
+        assert_eq!(snapshot.default_llm_provider_id.as_deref(), Some("acp-codex-1"));
+        assert_eq!(snapshot.subtitle_optimize_provider_id.as_deref(), Some("bailian"));
+        assert_eq!(snapshot.translation_llm_provider_id.as_deref(), Some("bailian"));
     }
 }

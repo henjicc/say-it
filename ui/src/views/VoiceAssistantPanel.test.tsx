@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "@/store/useUiStore";
 import { useProviderStore } from "@/store/useProviderStore";
 import { AssistantPage } from "@/views/assistant/AssistantPage";
+import { resolveSubtitleOptimizeLlmState } from "@/features/transcription/controller";
 import { hydrateAppSettings, useAppSettings } from "@/store/useAppSettingsStore";
 import type { AppSettings } from "@/lib/tauri";
 
@@ -193,5 +194,65 @@ describe("AssistantPage", () => {
         screenVisionOnlineNoticeDismissed: true,
       }),
     })));
+  });
+
+  it("智能助手选用 ACP Agent 时展示执行权限并在切到 Bypass 前二次确认", async () => {
+    useProviderStore.setState({
+      defaults: { asr: "", llm: "acp-codex-1", translation: "", ocr: "" },
+      profiles: [
+        {
+          id: "acp-codex-1",
+          kind: "acp:codex",
+          displayName: "Codex",
+          authKind: "external",
+          enabled: true,
+          capabilities: ["llm"],
+          status: { configured: true, hasApiKey: false },
+          config: {
+            model: "gpt-5.4",
+            models: [{ name: "gpt-5.4", source: "remote" }],
+            acpSnapshot: { ready: true, supportsImage: true },
+          },
+        } as never,
+      ],
+    });
+    cmd.mockImplementation(async (name: string, args?: { value: Record<string, unknown> }) => {
+      if (name === "update_app_settings") return { ...useAppSettings.getState().settings, assistantPrefs: args!.value };
+      if (name === "get_assistant_capabilities") {
+        return {
+          providerId: "acp-codex-1",
+          providerName: "Codex",
+          providerKind: "acp:codex",
+          modelName: "gpt-5.4",
+          isDeepseek: false,
+          isAcp: true,
+          llmReady: true,
+          reasoning: true,
+          webSearch: false,
+          vision: true,
+          tts: false,
+          visionFallback: "本地文字与 OCR 上下文",
+        };
+      }
+      return undefined;
+    });
+    useUiStore.setState({ view: "assistant", assistantAction: "ask" });
+    render(<AssistantPage />);
+
+    const permTrigger = await screen.findByRole("combobox", { name: "Agent 执行权限" });
+    fireEvent.click(permTrigger);
+    fireEvent.click(await screen.findByRole("option", { name: "完全放开（Bypass）" }));
+    const confirmDialog = await screen.findByRole("dialog", { name: "确认开启完全放开（Bypass）？" });
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "确认开启 Bypass" }));
+
+    await waitFor(() => expect(cmd).toHaveBeenCalledWith("update_app_settings", expect.objectContaining({
+      domain: "assistant",
+      value: expect.objectContaining({ acpPermissionMode: "bypass" }),
+    })));
+
+    // 字幕 AI 优化彻底拒绝 ACP 模型（无论直接选择还是跟随默认大模型）
+    const acpProfiles = useProviderStore.getState().profiles;
+    expect(resolveSubtitleOptimizeLlmState(acpProfiles, "acp-codex-1", { providerId: "default", model: "" }).ready).toBeNull();
+    expect(resolveSubtitleOptimizeLlmState(acpProfiles, "acp-codex-1", { providerId: "acp-codex-1", model: "gpt-5.4" }).ready).toBeNull();
   });
 });

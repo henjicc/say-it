@@ -395,4 +395,20 @@ export const enAssistant: Record<keyof typeof zhAssistant, string> = {
   "assistant.liveInterpret.exportConfirm": "Choose Location & Export",
   "assistant.liveInterpret.exporting": "Exporting…",
   "assistant.liveInterpret.exportSuccess": "Exported {count} file(s)",
+
+  // ACP Agent permissions (Ask)
+  "assistant.acp.permissionLabel": "Agent Permissions",
+  "assistant.acp.permissionHint": "Controls which tools the Agent may use during Ask. Dictation polish, selection edits, and speech translation always disable tools.",
+  "assistant.acp.permNoTools": "Chat Only (No Tools)",
+  "assistant.acp.permConservative": "Conservative (Ask Before Writes)",
+  "assistant.acp.permAuto": "Auto-Approve (Workspace Safe)",
+  "assistant.acp.permBypass": "Bypass Permissions",
+  "assistant.acp.workspaceLabel": "Agent Workspace",
+  "assistant.acp.workspaceHint": "Directory the Agent can operate in; leave blank to use an isolated empty sandbox.",
+  "assistant.acp.workspacePlaceholder": "Isolated empty sandbox",
+  "assistant.acp.browseWorkspace": "Browse",
+  "assistant.acp.clearWorkspace": "Clear",
+  "assistant.acp.bypassConfirmTitle": "Enable Bypass Permissions?",
+  "assistant.acp.bypassConfirmMessage": "With Bypass enabled, the Agent will execute file changes, terminal commands, and tool actions without asking for confirmation. Use only in trusted directories, or choose Conservative / Auto-Approve instead.",
+  "assistant.acp.bypassConfirmAction": "Enable Bypass",
 };

@@ -33,6 +33,20 @@ pub(crate) struct AddLlmProviderRequest {
     endpoint: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AddAcpProviderRequest {
+    preset: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    keep_loaded: Option<bool>,
+}
+
 type CredentialJournal = Vec<(CredentialKey, Option<String>)>;
 
 fn rollback_credential_changes(
@@ -182,6 +196,7 @@ pub(crate) fn update_provider_config(
         let patch = config
             .as_object()
             .ok_or_else(|| "config 必须是 JSON 对象".to_string())?;
+        let is_acp = crate::providers::acp::is_acp_provider(profile);
         let secret_fields = crate::providers::secret_config_keys(profile);
         let credential_profile = profile.clone();
         let mut credential_changes = Vec::new();
@@ -190,6 +205,9 @@ pub(crate) fn update_provider_config(
             .as_object_mut()
             .ok_or_else(|| "供应商配置格式异常".to_string())?;
         for (key, value) in patch {
+            if is_acp && key == "env" {
+                return Err("ACP Agent 不支持在配置中持久化环境变量".to_string());
+            }
             if secret_fields.contains(key) || crate::providers::is_sensitive_config_key(key) {
                 let value = value
                     .as_str()
@@ -231,6 +249,15 @@ pub(crate) fn update_provider_config(
     }
     if config.get("transcription").is_some() {
         crate::application::plugin_management::sync_resident_models(&app, &state)?;
+    }
+    if settings
+        .profiles
+        .iter()
+        .find(|p| p.id == provider_id)
+        .is_some_and(crate::providers::acp::is_acp_provider)
+        && (config.get("command").is_some() || config.get("args").is_some())
+    {
+        state.acp_runtime.invalidate_provider(&provider_id);
     }
     Ok(provider_settings_response(
         settings,
@@ -348,14 +375,195 @@ pub(crate) fn remove_llm_provider(
         let mut settings = normalize_settings(guard.clone());
         let profile = find_profile(&settings, &provider_id)
             .ok_or_else(|| format!("供应商 {provider_id} 不存在"))?;
-        if !profile.kind.starts_with("llm:") {
-            return Err("只能删除大语言模型供应商".to_string());
+        let is_acp = crate::providers::acp::is_acp_provider(profile);
+        if !profile.kind.starts_with("llm:") && !is_acp {
+            return Err("只能删除大语言模型或 Agent 供应商".to_string());
         }
         crate::providers::remove_profile_preserving_credentials(&mut settings, &provider_id);
         settings = normalize_settings(settings);
         *guard = settings.clone();
         settings
     };
+    state.acp_runtime.invalidate_provider(&provider_id);
+    save_persisted_state(&app, &state)?;
+    Ok(provider_settings_response(
+        settings,
+        Some(&state.credentials),
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn detect_acp_presets() -> Result<Vec<crate::providers::acp::AcpPresetStatus>, String> {
+    tokio::task::spawn_blocking(crate::providers::acp::detect_acp_presets)
+        .await
+        .map_err(|error| format!("检测本地 Agent 环境失败：{error}"))
+}
+
+#[tauri::command]
+pub(crate) async fn add_acp_provider(
+    app: tauri::AppHandle,
+    request: AddAcpProviderRequest,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<ProviderSettingsResponse, String> {
+    let preset = crate::providers::acp::AcpPresetId::from_str(&request.preset)
+        .ok_or_else(|| format!("不支持的 Agent 预设：{}", request.preset))?;
+    let command = request.command.trim().to_string();
+    if preset == crate::providers::acp::AcpPresetId::Custom && command.is_empty() {
+        return Err("自定义 Agent 必须填写可执行命令或路径".to_string());
+    }
+    let display_name = {
+        let trimmed = request.display_name.trim();
+        if trimmed.is_empty() {
+            preset.default_display_name().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let id = format!("acp-{}-{short_id}", preset.as_str());
+    let args: Vec<String> = request
+        .args
+        .into_iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let mut config_obj = serde_json::Map::new();
+    if !command.is_empty() {
+        config_obj.insert("command".to_string(), json!(command));
+    }
+    if !args.is_empty() {
+        config_obj.insert("args".to_string(), json!(args));
+    }
+    let mut profile = ProviderProfile {
+        keep_loaded: request.keep_loaded.unwrap_or(true),
+        id: id.clone(),
+        kind: preset.kind().to_string(),
+        display_name,
+        auth_kind: "external".to_string(),
+        capabilities: vec!["llm".to_string()],
+        enabled: true,
+        config: Value::Object(config_obj),
+        config_fields: vec![],
+        actions: vec![],
+    };
+
+    match state.acp_runtime.probe_profile(&profile).await {
+        Ok(probe) => {
+            crate::providers::acp::apply_probe_to_profile(&mut profile, &probe)?;
+        }
+        Err(error) => {
+            crate::providers::acp::apply_probe_error_to_profile(&mut profile, &error);
+        }
+    }
+
+    let (previous_settings, settings) = {
+        let mut guard = state
+            .providers
+            .lock()
+            .map_err(|_| "Provider settings lock failed".to_string())?;
+        let previous_settings = guard.clone();
+        let mut settings = normalize_settings(previous_settings.clone());
+        settings.profiles.push(profile);
+        *guard = settings.clone();
+        (previous_settings, settings)
+    };
+    if let Err(error) = save_persisted_state(&app, &state) {
+        if let Ok(mut guard) = state.providers.lock() {
+            *guard = previous_settings;
+        }
+        return Err(error);
+    }
+    Ok(provider_settings_response(
+        settings,
+        Some(&state.credentials),
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn probe_acp_provider(
+    app: tauri::AppHandle,
+    provider_id: String,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<ProviderSettingsResponse, String> {
+    let profile = {
+        let settings = read_provider_settings(&state)?;
+        find_profile(&settings, &provider_id)
+            .cloned()
+            .ok_or_else(|| format!("供应商 {provider_id} 不存在"))?
+    };
+    if !crate::providers::acp::is_acp_provider(&profile) {
+        return Err(format!("{} 不是 ACP Agent 供应商", profile.display_name));
+    }
+    // 重新探测前回收旧进程，避免用户在终端完成登录后仍命中旧进程里的未登录缓存态。
+    state.acp_runtime.invalidate_provider(&provider_id);
+    let probe_res = state.acp_runtime.probe_profile(&profile).await;
+    let settings = {
+        let mut guard = state
+            .providers
+            .lock()
+            .map_err(|_| "Provider settings lock failed".to_string())?;
+        let mut settings = normalize_settings(guard.clone());
+        let target = settings
+            .profiles
+            .iter_mut()
+            .find(|item| item.id == provider_id)
+            .ok_or_else(|| format!("供应商 {provider_id} 已被删除"))?;
+        match &probe_res {
+            Ok(probe) => crate::providers::acp::apply_probe_to_profile(target, probe)?,
+            Err(error) => crate::providers::acp::apply_probe_error_to_profile(target, error),
+        }
+        *guard = settings.clone();
+        settings
+    };
+    save_persisted_state(&app, &state)?;
+    Ok(provider_settings_response(
+        settings,
+        Some(&state.credentials),
+    ))
+}
+
+#[tauri::command]
+pub(crate) fn launch_acp_login(
+    provider_id: String,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<String, String> {
+    let settings = read_provider_settings(&state)?;
+    let profile = find_profile(&settings, &provider_id)
+        .ok_or_else(|| format!("供应商 {provider_id} 不存在"))?;
+    if !crate::providers::acp::is_acp_provider(profile) {
+        return Err(format!("{} 不是 ACP Agent 供应商", profile.display_name));
+    }
+    crate::providers::acp::launch_acp_login(profile)
+}
+
+#[tauri::command]
+pub(crate) fn set_provider_keep_loaded(
+    app: tauri::AppHandle,
+    provider_id: String,
+    keep_loaded: bool,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<ProviderSettingsResponse, String> {
+    let settings = {
+        let mut guard = state
+            .providers
+            .lock()
+            .map_err(|_| "Provider settings lock failed".to_string())?;
+        let mut settings = normalize_settings(guard.clone());
+        let profile = settings
+            .profiles
+            .iter_mut()
+            .find(|item| item.id == provider_id)
+            .ok_or_else(|| format!("供应商 {provider_id} 不存在"))?;
+        if !crate::providers::acp::is_acp_provider(profile) {
+            return Err(format!("{} 不是 ACP Agent 供应商", profile.display_name));
+        }
+        profile.keep_loaded = keep_loaded;
+        *guard = settings.clone();
+        settings
+    };
+    state
+        .acp_runtime
+        .set_provider_keep_loaded(&provider_id, keep_loaded);
     save_persisted_state(&app, &state)?;
     Ok(provider_settings_response(
         settings,

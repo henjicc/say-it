@@ -738,6 +738,11 @@ fn run(action: AnswerAction) {
         AnswerAction::ExpandCapsule => {
             assistant::expand_capsule_session(&app);
         }
+        AnswerAction::RespondPermission { request_id, allow } => {
+            if let Err(error) = assistant::respond_assistant_permission_inner(&app, &request_id, allow) {
+                eprintln!("[native-answer] 处理 ACP 权限回复失败：{error}");
+            }
+        }
         AnswerAction::OpenLink(url) => {
             use tauri_plugin_opener::OpenerExt;
             // 只打开经严格校验的网页链接：回答来自大模型，其它协议或畸形 URL 可能触发本机程序。

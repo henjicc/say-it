@@ -11,6 +11,7 @@ import {
   localPolishModelOptions,
   unavailableLlmLabel,
 } from "@/features/models/llmModelOptions";
+import { isAcpProvider } from "@/features/models/providerModels";
 import { useUsageIssue } from "@/features/models/usage";
 import {
   cancelSubtitleOptimize,
@@ -34,7 +35,7 @@ function useOnlineLlmOptions() {
   const executionMode = useExecutionModeStore((state) => state.mode);
 
   const onlineProfiles = useMemo(
-    () => allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm")),
+    () => allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm") && !isAcpProvider(profile)),
     [allProfiles],
   );
   const localOptions = useMemo(
@@ -50,6 +51,7 @@ function useOnlineLlmOptions() {
       onlineProfiles,
       localOptions,
       selected: selectedValue,
+      excludeAcp: true,
     }),
     [executionMode, localOptions, onlineProfiles, selectedValue, t],
   );

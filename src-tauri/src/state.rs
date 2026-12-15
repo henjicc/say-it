@@ -11,6 +11,7 @@ pub(crate) struct RuntimeState {
     pub(crate) providers: Mutex<ProviderSettings>,
     pub(crate) credentials: crate::providers::credential_store::CredentialStoreHandle,
     pub(crate) plugin_registry: Mutex<crate::providers::plugin::PluginRegistry>,
+    pub(crate) acp_runtime: crate::providers::acp::AcpRuntime,
     pub(crate) pending_plugin_imports: Mutex<VecDeque<String>>,
     pub(crate) asr_streams: Arc<Mutex<HashMap<String, AsrStreamHandle>>>,
     pub(crate) transcriptions: Arc<Mutex<HashMap<String, Arc<crate::cancellation::CancellationFlag>>>>,

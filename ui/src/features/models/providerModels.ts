@@ -1,4 +1,69 @@
-import type { ProviderCapability, ProviderProfile } from "@/store/useProviderStore";
+import type { AcpAgentSnapshot, ProviderCapability, ProviderProfile } from "@/store/useProviderStore";
+
+/** 按 shell 习惯拆分命令行参数，保留单/双引号内含空格的参数。 */
+export function parseCliArgs(raw: string): string[] {
+  const args: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (const ch of raw) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        args.push(current);
+        current = "";
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) args.push(current);
+  return args;
+}
+
+export function formatCliArgs(args: unknown): string {
+  if (!Array.isArray(args)) return "";
+  return args
+    .map((item) => String(item))
+    .filter(Boolean)
+    .map((item) => (/\s/.test(item) ? `"${item.replace(/"/g, '\\"')}"` : item))
+    .join(" ");
+}
+
+/** 是否为通过 ACP 协议接入的本地 Agent 供应商。 */
+export function isAcpProvider(profile: ProviderProfile | undefined | null): boolean {
+  return Boolean(profile?.kind?.startsWith("acp:"));
+}
+
+export function acpSnapshotOf(profile: ProviderProfile | undefined | null): AcpAgentSnapshot | null {
+  const raw = profile?.config?.acpSnapshot;
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const strList = (val: unknown) => (Array.isArray(val) ? val.filter((v): v is string => typeof v === "string") : []);
+  return {
+    agentName: typeof obj.agentName === "string" ? obj.agentName : "",
+    agentTitle: typeof obj.agentTitle === "string" ? obj.agentTitle : "",
+    agentVersion: typeof obj.agentVersion === "string" ? obj.agentVersion : "",
+    supportsImage: typeof obj.supportsImage === "boolean" ? obj.supportsImage : true,
+    supportsSystemPromptAppend: Boolean(obj.supportsSystemPromptAppend),
+    supportsSystemPromptOverride: Boolean(obj.supportsSystemPromptOverride),
+    supportsClose: Boolean(obj.supportsClose),
+    authMethods: strList(obj.authMethods),
+    authRequired: Boolean(obj.authRequired),
+    authHint: typeof obj.authHint === "string" ? obj.authHint : "",
+    detectedRuntime: typeof obj.detectedRuntime === "string" ? obj.detectedRuntime : "",
+    ready: Boolean(obj.ready),
+    lastError: typeof obj.lastError === "string" ? obj.lastError : "",
+    modelConfigId: typeof obj.modelConfigId === "string" ? obj.modelConfigId : null,
+    reasoningConfigId: typeof obj.reasoningConfigId === "string" ? obj.reasoningConfigId : null,
+    modeConfigId: typeof obj.modeConfigId === "string" ? obj.modeConfigId : null,
+    availableReasoningValues: strList(obj.availableReasoningValues),
+    availableModes: strList(obj.availableModes),
+  };
+}
 
 /** 需要填写密钥或设置的供应商才在模型页单独列出；内置 OCR、本机识别、或复用内置密钥的官方扩展插件不重复列出。 */
 export function isManagedProvider(profile: ProviderProfile): boolean {

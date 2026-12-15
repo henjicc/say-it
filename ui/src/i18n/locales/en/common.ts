@@ -204,4 +204,5 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
   "common.updater.checkModelsFailed": "Failed to check local model updates: {error}",
   "common.updater.checkPluginsFailed": "Failed to check official plugin updates: {error}",
   "common.updater.sourceCnb": "CNB Mirror",
+  "common.translation.acpUnsupportedForSubtitles": "Live subtitle translation does not support Agent (ACP). Please select a cloud or local model.",
 };

@@ -10,6 +10,11 @@ const invoke = vi.fn();
 const updateConfig = vi.fn();
 const refreshLlmModels = vi.fn();
 const addLlmProvider = vi.fn();
+const detectAcpPresets = vi.fn();
+const addAcpProvider = vi.fn();
+const probeAcpProvider = vi.fn();
+const launchAcpLogin = vi.fn();
+const setKeepLoaded = vi.fn();
 let profiles: ProviderProfile[] = [];
 
 vi.mock("@/lib/tauri", () => ({
@@ -45,6 +50,11 @@ vi.mock("@/store/useProviderStore", () => {
     updateConfig,
     refreshLlmModels,
     addLlmProvider,
+    detectAcpPresets,
+    addAcpProvider,
+    probeAcpProvider,
+    launchAcpLogin,
+    setKeepLoaded,
     removeLlmProvider: vi.fn(),
   });
   const useProviderStore = (selector: (value: ReturnType<typeof state>) => unknown) => selector(state());
@@ -73,6 +83,16 @@ describe("ProviderPanel", () => {
     extraCapabilityPricing = {};
     invoke.mockReset().mockResolvedValue(undefined);
     refreshLlmModels.mockReset().mockResolvedValue(undefined);
+    detectAcpPresets.mockReset().mockResolvedValue([
+      { id: "codex", name: "Codex", detected: true, runtimeLabel: "codex-acp", missingHint: "", needsNode: true, complianceWarning: false, complianceNote: "" },
+      { id: "antigravity", name: "Antigravity", detected: false, runtimeLabel: "", missingHint: "请安装 Antigravity", needsNode: false, complianceWarning: false, complianceNote: "" },
+      { id: "claude", name: "Claude Code", detected: false, runtimeLabel: "", missingHint: "", needsNode: true, complianceWarning: true, complianceNote: "" },
+      { id: "custom", name: "自定义 Agent", detected: true, runtimeLabel: "", missingHint: "", needsNode: false, complianceWarning: false, complianceNote: "" },
+    ]);
+    addAcpProvider.mockReset().mockResolvedValue({ id: "acp-codex-1" });
+    probeAcpProvider.mockReset().mockImplementation(async (id: string) => profiles.find((profile) => profile.id === id));
+    launchAcpLogin.mockReset().mockResolvedValue("已打开终端");
+    setKeepLoaded.mockReset().mockImplementation(async (id: string) => profiles.find((profile) => profile.id === id));
     updateConfig.mockReset().mockImplementation(async (id: string) => profiles.find((profile) => profile.id === id));
   });
 
@@ -272,6 +292,29 @@ describe("llmModelPickerOptions", () => {
     const withArk = { ...volcengine, status: { ...volcengine.status, configuredSecrets: ["apiKey", "arkApiKey"] } };
     expect(llmModelPickerOptions([withArk]).map((option) => option.value)).toEqual([JSON.stringify(["volcengine", "doubao-seed-2-1-lite-260915"])]);
   });
+
+  it("ACP 模型带 ACP 标签且可通过 excludeAcp 在字幕链路中彻底过滤", () => {
+    const acpCodex: ProviderProfile = {
+      id: "acp-codex-1",
+      kind: "acp:codex",
+      displayName: "Codex",
+      authKind: "external",
+      capabilities: ["llm"],
+      enabled: true,
+      keepLoaded: true,
+      status: { configured: true, hasApiKey: false },
+      config: {
+        model: "gpt-5.4",
+        models: [llmModel("gpt-5.4", "remote")],
+        acpModelLabels: { "gpt-5.4": "GPT-5.4" },
+        acpSnapshot: { ready: true, supportsImage: true },
+      },
+    };
+    const included = llmModelPickerOptions([acpCodex]);
+    expect(included).toHaveLength(1);
+    expect(included[0]).toMatchObject({ label: "GPT-5.4", badge: "ACP", price: undefined });
+    expect(llmModelPickerOptions([acpCodex], undefined, { excludeAcp: true })).toEqual([]);
+  });
 });
 
 describe("AddProviderModal", () => {
@@ -295,5 +338,58 @@ describe("AddProviderModal", () => {
     fireEvent.click(add);
     await waitFor(() => expect(addLlmProvider).toHaveBeenCalledWith(expect.objectContaining({ adapter: "deepseek", apiKey: "sk-test" })));
     expect(onAdded).toHaveBeenCalledWith("llm-deepseek");
+  });
+
+  it("支持切换到 Agent 页签探测并添加 ACP 预设，不使用本地代理文案", async () => {
+    detectAcpPresets.mockResolvedValueOnce([
+      { id: "codex", name: "Codex", detected: true, runtimeLabel: "codex-acp", missingHint: "", needsNode: true, complianceWarning: false, complianceNote: "" },
+      { id: "antigravity", name: "Antigravity", detected: false, runtimeLabel: "", missingHint: "", needsNode: false, complianceWarning: false, complianceNote: "" },
+      { id: "claude", name: "Claude Code", detected: false, runtimeLabel: "", missingHint: "", needsNode: true, complianceWarning: true, complianceNote: "" },
+      { id: "custom", name: "自定义 Agent", detected: true, runtimeLabel: "", missingHint: "", needsNode: false, complianceWarning: false, complianceNote: "" },
+    ]);
+    addAcpProvider.mockResolvedValueOnce({ id: "acp-codex-99" });
+    const onAdded = vi.fn();
+    render(<AddProviderModal open onClose={vi.fn()} onAdded={onAdded} />);
+    const dialog = screen.getByRole("dialog", { name: "添加大模型服务" });
+
+    expect(within(dialog).queryByText("本地代理")).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Agent" }));
+    await waitFor(() => expect(detectAcpPresets).toHaveBeenCalled());
+    expect(await within(dialog).findByText("已检测到：codex-acp")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加并连接" }));
+    await waitFor(() => expect(addAcpProvider).toHaveBeenCalledWith(expect.objectContaining({ preset: "codex", keepLoaded: true })));
+    expect(onAdded).toHaveBeenCalledWith("acp-codex-99");
+  });
+});
+
+describe("ProviderPanel (ACP)", () => {
+  afterEach(cleanup);
+
+  it("渲染 Agent 连接控制区与模型列表，不展示 API Key 输入框", async () => {
+    const acpProfile: ProviderProfile = {
+      id: "acp-codex-1",
+      kind: "acp:codex",
+      displayName: "Codex",
+      authKind: "external",
+      capabilities: ["llm"],
+      enabled: true,
+      keepLoaded: true,
+      status: { configured: true, hasApiKey: false },
+      config: {
+        model: "gpt-5.4",
+        models: [llmModel("gpt-5.4", "remote")],
+        acpModelLabels: { "gpt-5.4": "GPT-5.4" },
+        acpSnapshot: { ready: true, agentName: "Codex ACP", agentVersion: "1.0", detectedRuntime: "codex-acp", supportsImage: true },
+      },
+    };
+    profiles = [acpProfile];
+    render(<ProviderPanel profile={acpProfile} />);
+
+    expect(screen.queryByLabelText("API Key")).not.toBeInTheDocument();
+    expect(screen.getByText(/已就绪 · Codex ACP 1\.0/)).toBeInTheDocument();
+    expect(screen.getByText("GPT-5.4")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "登录" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "检测连接" })).toBeInTheDocument();
   });
 });

@@ -233,6 +233,14 @@ pub(crate) async fn optimize_subtitles(
         .map(|id| smart_text::local_task_spec(state, id))
         .transpose()?
         .flatten();
+    if local_spec.is_none()
+        && crate::application::translation::is_acp_llm_target(
+            state,
+            provider_id.unwrap_or("default"),
+        )
+    {
+        return Err("字幕 AI 优化不支持 Agent（ACP），请在模型列表中改选云端或本地模型".into());
+    }
     let local_hotwords: Vec<String> = custom_prefs
         .hotwords
         .iter()

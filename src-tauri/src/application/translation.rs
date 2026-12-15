@@ -58,10 +58,27 @@ pub(crate) fn current(state: &RuntimeState) -> Result<TranslationPrefs, String> 
     ))
 }
 
+pub(crate) fn is_acp_llm_target(state: &RuntimeState, requested_provider_id: &str) -> bool {
+    let Ok(settings) = crate::commands::common::read_provider_settings(state) else {
+        return false;
+    };
+    let resolved = crate::application::smart_text::resolve_llm_provider_id(
+        &settings,
+        requested_provider_id,
+    );
+    crate::providers::find_profile(&settings, &resolved)
+        .is_some_and(crate::providers::acp::is_acp_provider)
+}
+
 pub(crate) fn validate(state: &RuntimeState, prefs: &TranslationPrefs) -> Result<(), String> {
     if prefs.uses_llm() {
         if crate::application::smart_text::local_task_spec(state, &prefs.llm_provider_id)?.is_some() {
             return Ok(());
+        }
+        if is_acp_llm_target(state, &prefs.llm_provider_id) {
+            return Err(
+                "实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型".into(),
+            );
         }
         crate::application::smart_text::validate_available_for(
             state,
@@ -105,6 +122,9 @@ where
             on_delta(&translated);
         }
         return Ok(translated);
+    }
+    if is_acp_llm_target(state, &prefs.llm_provider_id) {
+        return Err("实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型".into());
     }
     let payload = serde_json::json!({ "text": text, "source": source_language, "target": target_language });
     // 字幕每句一次请求：思考固定最低档，否则模型在供应商页设了高思考时每句都要先等推理。
@@ -161,4 +181,52 @@ pub(crate) fn resolve_provider(
         .map(|spec| spec.bind_credentials(state.credentials.clone()));
     translation_for_with_plugin(&profile, plugin, state.credentials.clone())
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ProviderProfile;
+    use serde_json::json;
+
+    #[test]
+    fn subtitle_translation_rejects_acp_provider_directly_and_via_default() {
+        let state = RuntimeState::default();
+        {
+            let mut providers = state.providers.lock().unwrap();
+            providers.profiles.push(ProviderProfile {
+                keep_loaded: true,
+                id: "acp-codex-test".into(),
+                kind: "acp:codex".into(),
+                display_name: "Codex".into(),
+                auth_kind: "external".into(),
+                capabilities: vec!["llm".into()],
+                enabled: true,
+                config: json!({
+                    "model": "gpt-5.4",
+                    "acpSnapshot": { "ready": true }
+                }),
+                config_fields: vec![],
+                actions: vec![],
+            });
+            providers.defaults.llm = "acp-codex-test".into();
+        }
+        let direct = TranslationPrefs {
+            engine: "llm".into(),
+            model: String::new(),
+            llm_provider_id: "acp-codex-test".into(),
+            llm_model: "gpt-5.4".into(),
+        };
+        let err = validate(&state, &direct).unwrap_err();
+        assert!(err.contains("Agent（ACP）"));
+
+        let via_default = TranslationPrefs {
+            engine: "llm".into(),
+            model: String::new(),
+            llm_provider_id: "default".into(),
+            llm_model: String::new(),
+        };
+        let err_default = validate(&state, &via_default).unwrap_err();
+        assert!(err_default.contains("Agent（ACP）"));
+    }
 }

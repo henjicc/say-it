@@ -24,6 +24,7 @@ export interface ModelPickerOption {
   filterProviderLabel?: string;
   mode?: AsrModelMode;
   price?: ModelPrice;
+  badge?: string;
 }
 
 interface PickerLayout {
@@ -446,6 +447,11 @@ export function ModelPicker({
                         {option.mode && (
                           <span className={cn("shrink-0 rounded-[var(--radius-xs)] border px-1.5 py-0.5 text-[11px]", isSelected ? "border-current" : "border-[var(--color-line)] text-[var(--color-fg-subtle)]")}>
                             {asrModelModeLabel(option.mode)}
+                          </span>
+                        )}
+                        {option.badge && (
+                          <span className={cn("shrink-0 rounded-[var(--radius-xs)] border px-1.5 py-0.5 text-[10px] font-medium tracking-wide", isSelected ? "border-current" : "border-[var(--color-line)] text-[var(--color-fg-subtle)]")}>
+                            {option.badge}
                           </span>
                         )}
                       </button>

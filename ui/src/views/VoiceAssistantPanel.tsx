@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArchiveRestore, Brain, Globe, Monitor, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { ArchiveRestore, Brain, FolderOpen, Globe, Monitor, Plus, RotateCcw, Trash2, Volume2 } from "lucide-react";
 import { notify } from "@/store/useToastStore";
 import { Button } from "@/components/ui/Button";
 import { InspectorBody } from "@/components/layout/MasterDetail";
-import { Group, Row, ROW_CONTROL_W } from "@/components/ui/Group";
+import { Group, Reveal, Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { Input, Select, Textarea } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
@@ -11,8 +12,8 @@ import { Tabs } from "@/components/ui/Tabs";
 import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
 import { cn } from "@/lib/cn";
 import { useConfirm } from "@/components/ui/useConfirm";
-import { useUsageIssue } from "@/features/models/usage";
-import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
+import { useUsageIssue, useOfferedTranslationOptions } from "@/features/models/usage";
+import { isAcpProvider } from "@/features/models/providerModels";
 import { useTranslationStore } from "@/store/useTranslationStore";
 import { ModelPicker } from "@/features/models/ModelPicker";
 import {
@@ -68,6 +69,16 @@ const REASONING_EFFORT_KEYS: Record<AssistantReasoningEffort, MessageKey> = {
   max: "assistant.reasoning.max",
 };
 const REASONING_EFFORT_SET = new Set<string>(REASONING_EFFORT_VALUES);
+export type AcpPermissionMode = "noTools" | "conservative" | "auto" | "bypass";
+const ACP_PERMISSION_MODES: readonly AcpPermissionMode[] = ["noTools", "conservative", "auto", "bypass"];
+const ACP_PERMISSION_MODE_KEYS: Record<AcpPermissionMode, MessageKey> = {
+  noTools: "assistant.acp.permNoTools",
+  conservative: "assistant.acp.permConservative",
+  auto: "assistant.acp.permAuto",
+  bypass: "assistant.acp.permBypass",
+};
+const ACP_PERMISSION_MODE_SET = new Set<string>(ACP_PERMISSION_MODES);
+
 export interface AssistantPrefs {
   templateCatalogVersion: number;
   sourceLanguage: string;
@@ -81,6 +92,8 @@ export interface AssistantPrefs {
   screenVisionOnlineNoticeDismissed: boolean;
   autoSpeakAnswer: boolean;
   reasoningEffort: AssistantReasoningEffort;
+  acpPermissionMode: AcpPermissionMode;
+  acpWorkspaceDir: string;
 }
 
 interface AssistantCapabilities {
@@ -89,6 +102,7 @@ interface AssistantCapabilities {
   providerKind: string;
   modelName: string;
   isDeepseek: boolean;
+  isAcp?: boolean;
   llmReady: boolean;
   reasoning: boolean;
   webSearch: boolean;
@@ -160,6 +174,10 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     typeof value.reasoningEffort === "string" && REASONING_EFFORT_SET.has(value.reasoningEffort)
       ? (value.reasoningEffort as AssistantReasoningEffort)
       : "low";
+  const acpPermissionMode: AcpPermissionMode =
+    typeof value.acpPermissionMode === "string" && ACP_PERMISSION_MODE_SET.has(value.acpPermissionMode)
+      ? (value.acpPermissionMode as AcpPermissionMode)
+      : "conservative";
   return {
     templateCatalogVersion: typeof value.templateCatalogVersion === "number" ? value.templateCatalogVersion : 3,
     sourceLanguage: typeof value.sourceLanguage === "string" ? value.sourceLanguage : "auto",
@@ -171,6 +189,8 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
     screenVisionOnlineNoticeDismissed: value.screenVisionOnlineNoticeDismissed === true,
     autoSpeakAnswer: typeof value.autoSpeakAnswer === "boolean" ? value.autoSpeakAnswer : false,
     reasoningEffort,
+    acpPermissionMode,
+    acpWorkspaceDir: typeof value.acpWorkspaceDir === "string" ? value.acpWorkspaceDir : "",
   };
 }
 
@@ -280,10 +300,32 @@ function AskExperienceRows({ prefs, save, compact = false }: {
   const t = useT();
   const [caps, setCaps] = useState<AssistantCapabilities | null>(null);
   const [visionToggleNotice, setVisionToggleNotice] = useState<OnlineScreenNoticeRequest | null>(null);
+  const [bypassConfirmOpen, setBypassConfirmOpen] = useState(false);
+  const [workspaceDraft, setWorkspaceDraft] = useState(prefs.acpWorkspaceDir);
   const allProfiles = useProviderStore((state) => state.profiles);
   const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const providerId = prefs.ask.llmProviderId;
   const model = prefs.ask.llmModel;
+  const resolvedAskProfile = allProfiles.find(
+    (item) => item.id === (providerId === "default" ? defaultLlmId : providerId),
+  );
+  const isAcp = isAcpProvider(resolvedAskProfile);
+
+  useEffect(() => {
+    setWorkspaceDraft(prefs.acpWorkspaceDir);
+  }, [prefs.acpWorkspaceDir]);
+
+  const browseWorkspace = async () => {
+    try {
+      const selected = await openDialog({ directory: true, multiple: false });
+      if (typeof selected === "string" && selected.trim()) {
+        setWorkspaceDraft(selected);
+        void save({ ...prefs, acpWorkspaceDir: selected });
+      }
+    } catch (reason) {
+      notify(t("assistant.saveFailed", { error: String(reason) }), "err");
+    }
+  };
 
   useEffect(() => {
     let alive = true;
@@ -375,6 +417,97 @@ function AskExperienceRows({ prefs, save, compact = false }: {
           ))}
         </Select>
       </Row>
+      <Reveal open={isAcp}>
+        <Row
+          label={t("assistant.acp.permissionLabel")}
+          hint={compact ? undefined : t("assistant.acp.permissionHint")}
+        >
+          <Select
+            className={ROW_CONTROL_W}
+            aria-label={t("assistant.acp.permissionLabel")}
+            value={prefs.acpPermissionMode}
+            onChange={(event) => {
+              const next = event.target.value as AcpPermissionMode;
+              if (next === "bypass" && prefs.acpPermissionMode !== "bypass") {
+                setBypassConfirmOpen(true);
+                return;
+              }
+              void save({ ...prefs, acpPermissionMode: next });
+            }}
+          >
+            {ACP_PERMISSION_MODES.map((value) => (
+              <option key={value} value={value}>{t(ACP_PERMISSION_MODE_KEYS[value])}</option>
+            ))}
+          </Select>
+        </Row>
+        <Reveal open={prefs.acpPermissionMode !== "noTools"}>
+          <Row
+            label={t("assistant.acp.workspaceLabel")}
+            hint={compact ? undefined : t("assistant.acp.workspaceHint")}
+            controlId="assistant-acp-workspace"
+          >
+            <div className="flex items-center gap-1.5">
+              <Input
+                id="assistant-acp-workspace"
+                className="w-44"
+                value={workspaceDraft}
+                placeholder={t("assistant.acp.workspacePlaceholder")}
+                onChange={(event) => setWorkspaceDraft(event.target.value)}
+                onBlur={() => {
+                  const trimmed = workspaceDraft.trim();
+                  if (trimmed !== prefs.acpWorkspaceDir) {
+                    void save({ ...prefs, acpWorkspaceDir: trimmed });
+                  }
+                }}
+              />
+              <Button size="sm" variant="text" onClick={() => void browseWorkspace()}>
+                <FolderOpen className="h-3.5 w-3.5" aria-hidden />
+                {t("assistant.acp.browseWorkspace")}
+              </Button>
+              {workspaceDraft && (
+                <Button
+                  size="sm"
+                  variant="text"
+                  onClick={() => {
+                    setWorkspaceDraft("");
+                    void save({ ...prefs, acpWorkspaceDir: "" });
+                  }}
+                >
+                  {t("assistant.acp.clearWorkspace")}
+                </Button>
+              )}
+            </div>
+          </Row>
+        </Reveal>
+      </Reveal>
+      <Modal
+        open={bypassConfirmOpen}
+        onClose={() => setBypassConfirmOpen(false)}
+        title={t("assistant.acp.bypassConfirmTitle")}
+        ariaLabel={t("assistant.acp.bypassConfirmTitle")}
+        className="max-w-md"
+        footer={
+          <>
+            <Button size="sm" onClick={() => setBypassConfirmOpen(false)}>
+              {t("models.common.cancel")}
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => {
+                setBypassConfirmOpen(false);
+                void save({ ...prefs, acpPermissionMode: "bypass" });
+              }}
+            >
+              {t("assistant.acp.bypassConfirmAction")}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-[var(--color-fg-muted)]">
+          {t("assistant.acp.bypassConfirmMessage")}
+        </p>
+      </Modal>
       <Row label={t("assistant.ask.autoFoldLabel")} hint={compact ? undefined : t("assistant.ask.autoFoldHint")}>
         <Switch
           label={t("assistant.ask.autoFoldLabel")}
@@ -439,7 +572,129 @@ function AskExperienceRows({ prefs, save, compact = false }: {
   );
 }
 
-/** 某个助手功能用的大模型；翻译输入用的是共用的翻译模型，见 `TranslationModelRow`。 */
+/** 翻译输入的模型选择：默认复用全局翻译模型（含专用翻译与云端/本地大模型），也支持单独选用 ACP Agent 而不影响实时字幕翻译。 */
+function TranslateSpeechModelRow({ prefs, save }: {
+  prefs: AssistantPrefs;
+  save: (next: AssistantPrefs) => Promise<void>;
+}) {
+  const t = useT();
+  const resolvedLabel = t("common.translation.modelLabel");
+  const sharedPrefs = useTranslationStore((state) => state.prefs);
+  const saveShared = useTranslationStore((state) => state.save);
+  const allProfiles = useProviderStore((state) => state.profiles);
+  const executionMode = useExecutionModeStore((state) => state.mode);
+  const [error, setError] = useState("");
+
+  const explicitAcp = executionMode !== "local"
+    && prefs.translateSpeech.llmProviderId !== "default"
+    && isAcpProvider(allProfiles.find((p) => p.id === prefs.translateSpeech.llmProviderId));
+
+  const value = explicitAcp
+    ? llmModelValue(prefs.translateSpeech.llmProviderId, prefs.translateSpeech.llmModel)
+    : sharedPrefs.engine === "dedicated"
+      ? sharedPrefs.model
+      : sharedPrefs.llmProviderId === "default"
+        ? "default"
+        : llmModelValue(sharedPrefs.llmProviderId, sharedPrefs.llmModel);
+
+  const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
+  const dedicated = useOfferedTranslationOptions(!explicitAcp && sharedPrefs.engine === "dedicated" ? sharedPrefs.model : "");
+  const localOptions = localPolishModelOptions(allProfiles);
+  const dedicatedOptions = dedicated.map((option) => ({
+    ...option,
+    providerLabel: option.providerLabel
+      ? t("common.translation.dedicatedWithProvider", { provider: option.providerLabel })
+      : t("common.translation.dedicated"),
+  }));
+  const options = llmPickerOptionsForMode({
+    mode: executionMode,
+    onlineProfiles: profiles,
+    localOptions,
+    selected: value,
+    prefixOptions: dedicatedOptions,
+  });
+  const selected = options.find((option) => option.value === value);
+  const activeProviderId = explicitAcp
+    ? prefs.translateSpeech.llmProviderId
+    : sharedPrefs.engine === "dedicated"
+      ? selected?.providerId
+      : sharedPrefs.llmProviderId === "default"
+        ? undefined
+        : sharedPrefs.llmProviderId;
+  const activeModel = explicitAcp ? prefs.translateSpeech.llmModel : sharedPrefs.llmModel;
+  const fallbackLabel = explicitAcp || sharedPrefs.engine === "llm"
+    ? unavailableLlmLabel(activeProviderId ?? "default", activeModel, allProfiles)
+    : undefined;
+  const issue = useUsageIssue(
+    activeProviderId,
+    Boolean(selected),
+    !explicitAcp && sharedPrefs.engine === "dedicated" ? "translation" : "llm",
+  );
+  const message = error ? <span role="alert" className="text-[var(--color-err)]">{error}</span> : issue;
+
+  const handleChange = (next: string) => {
+    setError("");
+    if (next.startsWith("[")) {
+      const [llmProviderId, llmModel] = JSON.parse(next) as [string, string];
+      const targetProfile = allProfiles.find((p) => p.id === llmProviderId);
+      if (isAcpProvider(targetProfile)) {
+        void save({
+          ...prefs,
+          translateSpeech: { ...prefs.translateSpeech, llmProviderId, llmModel },
+        }).catch((reason) => setError(t("common.error.saveFailed", { error: String(reason) })));
+        return;
+      }
+      void (async () => {
+        try {
+          if (explicitAcp) {
+            await save({
+              ...prefs,
+              translateSpeech: { ...prefs.translateSpeech, llmProviderId: "default", llmModel: "" },
+            });
+          }
+          await saveShared({ engine: "llm", model: "", llmProviderId, llmModel });
+        } catch (reason) {
+          setError(t("common.error.saveFailed", { error: String(reason) }));
+        }
+      })();
+      return;
+    }
+    void (async () => {
+      try {
+        if (explicitAcp) {
+          await save({
+            ...prefs,
+            translateSpeech: { ...prefs.translateSpeech, llmProviderId: "default", llmModel: "" },
+          });
+        }
+        if (next === "default") {
+          await saveShared({ engine: "llm", model: "", llmProviderId: "default", llmModel: "" });
+        } else {
+          await saveShared({ engine: "dedicated", model: next, llmProviderId: "default", llmModel: "" });
+        }
+      } catch (reason) {
+        setError(t("common.error.saveFailed", { error: String(reason) }));
+      }
+    })();
+  };
+
+  return (
+    <Row label={resolvedLabel} message={message}>
+      <div className={ROW_CONTROL_W}>
+        <ModelPicker
+          aria-label={resolvedLabel}
+          value={value}
+          options={options}
+          fallbackLabel={fallbackLabel}
+          panelLabel={t("common.translation.selectModel")}
+          onChange={handleChange}
+        />
+      </div>
+    </Row>
+  );
+}
+
+/** 某个助手功能用的大模型；翻译输入见 `TranslateSpeechModelRow`。 */
 export function AssistantModelRow({ action, label, prefs, save }: {
   action: VoiceAssistantActionKey;
   label: string;
@@ -765,7 +1020,7 @@ export function AssistantFeaturePanel({ action, demo }: { action: VoiceAssistant
         <Row label={t("assistant.translate.targetLanguage")}><Select className={ROW_CONTROL_W} aria-label={t("assistant.translate.targetLanguage")} value={prefs.targetLanguage} onChange={(event) => void save({ ...prefs, targetLanguage: event.target.value })}>{targetOptions.map((item) => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}</Select></Row>
       </>}
       {action === "translateSpeech"
-        ? <TranslationModelRow />
+        ? <TranslateSpeechModelRow prefs={prefs} save={save} />
         : <AssistantModelRow action={action} label={t("assistant.model.label")} prefs={prefs} save={save} />}
       {action === "ask" && <AskExperienceRows prefs={prefs} save={save} />}
     </Group>
@@ -905,7 +1160,7 @@ export function SimpleAssistantControls({ action }: { action: VoiceAssistantActi
           </>
         )}
         {action === "translateSpeech"
-          ? <TranslationModelRow />
+          ? <TranslateSpeechModelRow prefs={prefs} save={save} />
           : <AssistantModelRow action={action} label={t("assistant.model.label")} prefs={prefs} save={save} />}
         {action === "ask" && <AskExperienceRows prefs={prefs} save={save} compact />}
         <Row label={t("assistant.template.groupTitle")} message={templateNotice}>

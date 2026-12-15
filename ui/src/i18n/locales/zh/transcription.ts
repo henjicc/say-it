@@ -328,4 +328,5 @@ export const zhTranscription = {
   "transcription.simple.renameModalTitle": "重命名说话人",
   "transcription.simple.renameModalDesc": "修改后将同步更新本篇转写中该发言人的全部段落，并在导出与生成 AI 纪要时生效。",
   "transcription.simple.renamePlaceholder": "输入姓名或角色",
+  "transcription.aiOptimize.acpUnsupportedIssue": "字幕 AI 优化不支持 Agent（ACP），请改选云端或本地模型",
 } as const;

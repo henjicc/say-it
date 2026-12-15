@@ -219,3 +219,58 @@ export function XfyunIcon({
     </svg>
   );
 }
+
+/** Antigravity Agent 矢量图标（24×24 光学平衡几何飞翼徽标）。 */
+export function AntigravityIcon({
+  theme = "light",
+  variant = "color",
+  className,
+}: {
+  theme?: "light" | "dark";
+  variant?: "color" | "mono";
+  className?: string;
+}) {
+  const mono = variant === "mono";
+  const fill = mono ? "currentColor" : theme === "dark" ? "#60A5FA" : "#2563EB";
+  const accent = mono ? "var(--color-bg)" : theme === "dark" ? "#93C5FD" : "#1D4ED8";
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path
+        d="M12 2.8L20.4 19.8c.35.72-.35 1.48-1.08 1.16l-5.75-2.55a3.9 3.9 0 0 0-3.14 0l-5.75 2.55c-.73.32-1.43-.44-1.08-1.16L12 2.8z"
+        fill={fill}
+      />
+      <path
+        d="M12 7.4l3.85 7.9-2.85-1.2a2.6 2.6 0 0 0-2 0l-2.85 1.2L12 7.4z"
+        fill={accent}
+        fillOpacity={mono ? 0.85 : 0.4}
+      />
+    </svg>
+  );
+}
+
+/** 自定义 ACP Agent 终端协议矢量图标（24×24 光学平衡）。 */
+export function AcpAgentIcon({
+  theme = "light",
+  variant = "color",
+  className,
+}: {
+  theme?: "light" | "dark";
+  variant?: "color" | "mono";
+  className?: string;
+}) {
+  const mono = variant === "mono";
+  const bg = mono ? "currentColor" : theme === "dark" ? "#52525B" : "#1E293B";
+  const stroke = mono ? "var(--color-bg)" : theme === "dark" ? "#F4F4F5" : "#F8FAFC";
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <rect x="2.5" y="3.5" width="19" height="17" rx="3.2" fill={bg} fillOpacity={mono ? 0.82 : 1} />
+      <path
+        d="M7.2 9.3l3.1 2.7-3.1 2.7M12.5 14.8h4.3"
+        stroke={stroke}
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}

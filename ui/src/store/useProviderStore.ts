@@ -54,6 +54,38 @@ export type LlmReasoningEffort = "zero" | "low" | "high";
 export type LlmModelSource = "remote" | "manual";
 export type LlmModelAvailability = "available" | "missing" | "unknown";
 
+export interface AcpPresetStatus {
+  id: string;
+  name: string;
+  detected: boolean;
+  runtimeLabel: string;
+  missingHint: string;
+  needsNode: boolean;
+  complianceWarning: boolean;
+  complianceNote: string;
+}
+
+export interface AcpAgentSnapshot {
+  agentName: string;
+  agentTitle: string;
+  agentVersion: string;
+  supportsImage: boolean;
+  supportsSystemPromptAppend: boolean;
+  supportsSystemPromptOverride: boolean;
+  supportsClose: boolean;
+  authMethods: string[];
+  authRequired: boolean;
+  authHint: string;
+  detectedRuntime: string;
+  ready: boolean;
+  lastError: string;
+  modelConfigId?: string | null;
+  reasoningConfigId?: string | null;
+  modeConfigId?: string | null;
+  availableReasoningValues: string[];
+  availableModes: string[];
+}
+
 export interface LlmModelConfig {
   name: string;
   source: LlmModelSource;
@@ -81,6 +113,17 @@ interface ProviderState {
     apiKey: string;
     endpoint: string;
   }) => Promise<ProviderProfile>;
+  detectAcpPresets: () => Promise<AcpPresetStatus[]>;
+  addAcpProvider: (request: {
+    preset: string;
+    displayName?: string;
+    command?: string;
+    args?: string[];
+    keepLoaded?: boolean;
+  }) => Promise<ProviderProfile>;
+  probeAcpProvider: (providerId: string) => Promise<ProviderProfile>;
+  launchAcpLogin: (providerId: string) => Promise<string>;
+  setKeepLoaded: (providerId: string, keepLoaded: boolean) => Promise<ProviderProfile>;
   refreshLlmModels: (providerId: string) => Promise<ProviderProfile>;
   removeLlmProvider: (providerId: string) => Promise<void>;
   setOverride: (capability: ProviderCapability, providerId: string) => void;
@@ -145,6 +188,35 @@ export const useProviderStore = create<ProviderState>((set, get) => ({
     set({ ...normalize(response), statusText: t("models.providerStore.llmAdded"), statusTone: "ok" });
     const profile = response.profiles?.find((item) => !existingIds.has(item.id));
     if (!profile) throw new Error(t("models.providerStore.llmAddedNotFound"));
+    return profile;
+  },
+
+  detectAcpPresets: async () => cmd<AcpPresetStatus[]>(CMD.detectAcpPresets),
+
+  addAcpProvider: async (request) => {
+    const existingIds = new Set(get().profiles.map((profile) => profile.id));
+    const response = await cmd<ProviderResponse>(CMD.addAcpProvider, { request });
+    set({ ...normalize(response), statusText: t("models.providerStore.llmAdded"), statusTone: "ok" });
+    const profile = response.profiles?.find((item) => !existingIds.has(item.id));
+    if (!profile) throw new Error(t("models.providerStore.llmAddedNotFound"));
+    return profile;
+  },
+
+  probeAcpProvider: async (providerId) => {
+    const response = await cmd<ProviderResponse>(CMD.probeAcpProvider, { providerId });
+    set({ ...normalize(response), statusText: t("models.providerStore.synced"), statusTone: "ok" });
+    const profile = response.profiles?.find((item) => item.id === providerId);
+    if (!profile) throw new Error(t("models.providerStore.notFoundWithId", { id: providerId }));
+    return profile;
+  },
+
+  launchAcpLogin: async (providerId) => cmd<string>(CMD.launchAcpLogin, { providerId }),
+
+  setKeepLoaded: async (providerId, keepLoaded) => {
+    const response = await cmd<ProviderResponse>(CMD.setProviderKeepLoaded, { providerId, keepLoaded });
+    set({ ...normalize(response), statusText: t("models.providerStore.saved"), statusTone: "ok" });
+    const profile = response.profiles?.find((item) => item.id === providerId);
+    if (!profile) throw new Error(t("models.providerStore.notFoundWithId", { id: providerId }));
     return profile;
   },
 

@@ -202,4 +202,5 @@ export const zhCommon = {
   "common.updater.checkModelsFailed": "检查本地模型更新失败：{error}",
   "common.updater.checkPluginsFailed": "检查官方插件更新失败：{error}",
   "common.updater.sourceCnb": "CNB 国内镜像",
+  "common.translation.acpUnsupportedForSubtitles": "实时字幕翻译不支持 Agent（ACP），请改选云端或本地模型。",
 } as const;

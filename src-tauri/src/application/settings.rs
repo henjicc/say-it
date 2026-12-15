@@ -650,7 +650,19 @@ fn settings_with_domain_value(
         "comparison" => next.compare_prefs = value,
         "customization" => next.customization_prefs = value,
         "assistant" => next.assistant_prefs = value,
-        "translation" => next.translation_prefs = value,
+        "translation" => {
+            next.translation_prefs = value;
+            // 修改全局翻译模型时同步清掉助手翻译输入的 ACP 单独覆盖，保持「模型 › 用途」与助手设置一致。
+            if let Some(ts) = next
+                .assistant_prefs
+                .as_object_mut()
+                .and_then(|obj| obj.get_mut("translateSpeech"))
+                .and_then(Value::as_object_mut)
+            {
+                ts.insert("llmProviderId".into(), Value::String("default".into()));
+                ts.insert("llmModel".into(), Value::String(String::new()));
+            }
+        }
         "liveInterpret" => next.live_interpret_prefs = value,
         "transcription" => next.transcription_prefs = value,
         "history" => next.history_prefs = value,

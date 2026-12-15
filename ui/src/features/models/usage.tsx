@@ -16,7 +16,7 @@ import { useProviderStore, type ProviderCapability } from "@/store/useProviderSt
 import { useUiStore } from "@/store/useUiStore";
 import type { ModelPickerOption } from "./ModelPicker";
 import { tokenPrice } from "./pricing";
-import { isManagedProvider, isModelOffered, providerReady, providerSecretFields } from "./providerModels";
+import { isAcpProvider, isManagedProvider, isModelOffered, providerReady, providerSecretFields } from "./providerModels";
 
 /**
  * 各功能用哪个模型，在模型页「用途」和各功能页都能直接选，写的是同一份设置。
@@ -182,6 +182,16 @@ export function useUsageIssue(
   }
   if (!modelKnown) return <span role="status" className="text-[var(--color-err)]">{t("models.usage.modelRetired")}</span>;
   if (!profile || !isManagedProvider(profile) || providerReady(profile, capability)) return null;
+  if (isAcpProvider(profile)) {
+    return (
+      <span role="status" className="text-[var(--color-err)]">
+        {t("models.usage.acpNotReady", { name: providerName })}
+        <button type="button" className="ml-1 text-[var(--color-accent-text)] hover:underline" onClick={() => useUiStore.getState().openModels(`provider:${profile.id}`)}>
+          {t("models.usage.goConfigure")}
+        </button>
+      </span>
+    );
+  }
   const secretField = capability ? providerSecretFields(profile, capability)[0] : undefined;
   const missingKey = secretField
     ? localizeProviderFieldLabel(profile.id, secretField.key, secretField.label)

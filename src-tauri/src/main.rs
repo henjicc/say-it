@@ -43,8 +43,8 @@ use application::assistant::{
     close_assistant_answer, continue_assistant_answer, get_assistant_answer,
     get_assistant_capabilities, get_default_assistant_preferences, insert_assistant_answer,
     open_assistant_history, preview_assistant,
-    regenerate_assistant_answer, set_assistant_answer_pinned, start_assistant_follow_up_voice,
-    stop_assistant_follow_up_voice,
+    regenerate_assistant_answer, respond_assistant_permission, set_assistant_answer_pinned,
+    start_assistant_follow_up_voice, stop_assistant_follow_up_voice,
 };
 use application::audio_lab::{
     audio_lab_audio_path, audio_lab_reprocess, audio_lab_start, audio_lab_stop,
@@ -743,6 +743,11 @@ fn main() {
             set_default_provider,
             update_provider_config,
             add_llm_provider,
+            detect_acp_presets,
+            add_acp_provider,
+            probe_acp_provider,
+            launch_acp_login,
+            set_provider_keep_loaded,
             refresh_llm_models,
             remove_llm_provider,
             preview_smart_text,
@@ -910,6 +915,7 @@ fn main() {
             stop_assistant_follow_up_voice,
             set_assistant_answer_pinned,
             close_assistant_answer,
+            respond_assistant_permission,
             get_performance_metrics,
             get_updater_status,
             check_for_updates,
@@ -999,6 +1005,7 @@ fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
             desktop::spout_subtitle::shutdown();
             ime::shutdown(app);
             providers::local_llm::release(None);
+            app.state::<RuntimeState>().acp_runtime.shutdown_all();
             #[cfg(debug_assertions)]
             application::dev_local_model::shutdown();
         }

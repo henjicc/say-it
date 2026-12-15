@@ -1,7 +1,7 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { useThemeStore } from "@/store/useThemeStore";
-import { ProviderIcon, resolveProviderBrandIcon } from "./ProviderIcon";
+import { isLocalProviderTarget, ProviderIcon, resolveProviderBrandIcon } from "./ProviderIcon";
 
 describe("resolveProviderBrandIcon", () => {
   it("resolves builtin, addable LLM, and alias providers to SDK brand icons", () => {
@@ -152,5 +152,19 @@ describe("ProviderIcon", () => {
     const { container } = render(<ProviderIcon provider={{ adapter: "custom" }} />);
     expect(container.querySelector("[data-provider-icon]")).toBeNull();
     expect(container.querySelector("svg")).not.toBeNull();
+  });
+
+  it("renders ACP Agent brand icons and treats ACP as non-local", () => {
+    expect(isLocalProviderTarget({ id: "acp-codex-1", kind: "acp:codex" })).toBe(false);
+    expect(resolveProviderBrandIcon({ id: "acp-codex-1", kind: "acp:codex" })?.id).toBe("openai");
+    expect(resolveProviderBrandIcon({ id: "acp-claude-1", kind: "acp:claude" })?.id).toBe("anthropic");
+    const { container } = render(
+      <div>
+        <ProviderIcon provider={{ id: "acp-antigravity-1", kind: "acp:antigravity" }} />
+        <ProviderIcon provider={{ id: "acp-custom-1", kind: "acp:custom" }} />
+      </div>,
+    );
+    expect(container.querySelector('[data-provider-icon="antigravity"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-provider-icon="acp-agent"]')).toBeInTheDocument();
   });
 });

@@ -97,7 +97,13 @@ const ID_MIC: u16 = 17;
 const ID_HISTORY: u16 = 18;
 const ID_HISTORY_BACK: u16 = 19;
 const ID_HISTORY_NEW: u16 = 20;
+const PERM_BAR_H: f32 = 44.0;
+const PERM_BAR_GAP: f32 = 8.0;
+const PERM_BTN_W: f32 = 54.0;
+const PERM_BTN_H: f32 = 26.0;
 const ID_CAPSULE: u16 = 21;
+const ID_PERM_ALLOW: u16 = 22;
+const ID_PERM_DENY: u16 = 23;
 const ID_CITATION_BASE: u16 = 40;
 const ID_HISTORY_ITEM_BASE: u16 = 100;
 
@@ -239,6 +245,14 @@ pub struct Citation {
     pub url: String,
 }
 
+/// ACP 本地 Agent 执行敏感工具前请求用户行内确认。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub request_id: String,
+    pub title: String,
+    pub detail: String,
+}
+
 /// 后端给的回答快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnswerView {
@@ -275,6 +289,8 @@ pub struct AnswerView {
     pub can_fold: bool,
     /// 通过 `+` 新建的空白提问卡片。
     pub is_blank: bool,
+    /// ACP 本地 Agent 正在等待用户确认的操作请求；为 `None` 时不占用布局空间。
+    pub pending_permission: Option<PermissionPrompt>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -365,6 +381,11 @@ pub enum AnswerAction {
     NewSession,
     /// 点击思考中的智能助手胶囊，提前展开为完整回答卡片。
     ExpandCapsule,
+    /// 用户在行内审批条点击「允许」或「拒绝」。
+    RespondPermission {
+        request_id: String,
+        allow: bool,
+    },
 }
 
 /// 正文里的一个可点区域与它所在的内容坐标。
@@ -608,6 +629,7 @@ pub struct Answer<L> {
     height: f32,
     display_height: f32,
     body: Rect,
+    perm_bar: Rect,
     composer: Rect,
     field_text: Rect,
     /// 希望的窗口左上角（DesktopPx）：出现时是锚点位置，拖动后是拖到的位置。
@@ -808,6 +830,7 @@ impl<L: Clone> Answer<L> {
             height: MIN_HEIGHT,
             display_height: MIN_HEIGHT,
             body: Rect::ZERO,
+            perm_bar: Rect::ZERO,
             composer: Rect::ZERO,
             field_text: Rect::ZERO,
             x: 0,
@@ -1108,20 +1131,52 @@ impl<L: Clone> Answer<L> {
         !self.view.steps.is_empty() && (self.view.streaming || self.steps_open)
     }
 
-    /// 根据给定窗口高度更新正文与底部输入区位置，保证高度平滑过渡时底部胶囊始终贴底。
+    fn permission_bar_height(&self) -> f32 {
+        if !self.history_open && self.view.pending_permission.is_some() {
+            PERM_BAR_H + PERM_BAR_GAP
+        } else {
+            0.0
+        }
+    }
+
+    fn permission_buttons(&self) -> (Rect, Rect) {
+        let r = self.perm_bar;
+        let top = (r.top + r.bottom - PERM_BTN_H) * 0.5;
+        let allow = Rect::new(r.right - 8.0 - PERM_BTN_W, top, r.right - 8.0, top + PERM_BTN_H);
+        let deny = moved(allow, -PERM_BTN_W - 6.0, 0.0);
+        (deny, allow)
+    }
+
+    /// 根据给定窗口高度更新正文、审批条与底部输入区位置，保证高度平滑过渡时底部胶囊始终贴底。
     fn sync_rects_for_height(&mut self, dip_height: f32) {
         let composer_h = if self.history_open {
             0.0
         } else {
             self.composer_height()
         };
+        let perm_h = self.permission_bar_height();
         let left_toggles_w = if self.show_composer_toggles() {
             SMALL_BTN * 2.0 + 12.0
         } else {
             0.0
         };
         let right_actions_w = SMALL_BTN * 2.0 + 10.0;
-        self.body = Rect::new(0.0, HEADER, WIDTH, (dip_height - composer_h).max(HEADER + 24.0));
+        self.body = Rect::new(
+            0.0,
+            HEADER,
+            WIDTH,
+            (dip_height - composer_h - perm_h).max(HEADER + 24.0),
+        );
+        self.perm_bar = if perm_h > 0.0 {
+            let bottom = if composer_h > 0.0 {
+                dip_height - composer_h + COMPOSER_PAD - PERM_BAR_GAP
+            } else {
+                dip_height - COMPOSER_PAD
+            };
+            Rect::new(COMPOSER_PAD, bottom - PERM_BAR_H, WIDTH - COMPOSER_PAD, bottom)
+        } else {
+            Rect::ZERO
+        };
         self.composer = Rect::new(
             COMPOSER_PAD,
             dip_height - composer_h + COMPOSER_PAD,
@@ -1525,7 +1580,7 @@ impl<L: Clone> Answer<L> {
         };
         // 先用最新输入盒高度记录到 composer，供 sync_rects_for_height 复用。
         self.composer = Rect::new(0.0, 0.0, WIDTH - COMPOSER_PAD * 2.0, composer_box_h);
-        let wanted = HEADER + self.content.height + composer_h;
+        let wanted = HEADER + self.content.height + self.permission_bar_height() + composer_h;
         self.height = wanted.clamp(MIN_HEIGHT, MAX_HEIGHT);
         // 先同步最新窗口高度与正文视口，再更新滚动范围，避免流式增高期间用旧视口高度算错滚动位置导致跳动。
         self.display_height = self.height;
@@ -1668,6 +1723,22 @@ impl<L: Clone> Answer<L> {
             ID_MIC => ops.push(WindowOp::Action(AnswerAction::StartVoice)),
             ID_SEND => self.send(ops),
             ID_STRIP => ops.push(WindowOp::Action(AnswerAction::StopVoice)),
+            ID_PERM_ALLOW => {
+                if let Some(prompt) = &self.view.pending_permission {
+                    ops.push(WindowOp::Action(AnswerAction::RespondPermission {
+                        request_id: prompt.request_id.clone(),
+                        allow: true,
+                    }));
+                }
+            }
+            ID_PERM_DENY => {
+                if let Some(prompt) = &self.view.pending_permission {
+                    ops.push(WindowOp::Action(AnswerAction::RespondPermission {
+                        request_id: prompt.request_id.clone(),
+                        allow: false,
+                    }));
+                }
+            }
             ID_CAPSULE => match self.capsule.as_ref().map(|(phase, _)| *phase) {
                 Some(CapsulePhase::Listening) => ops.push(WindowOp::Action(AnswerAction::StopVoice)),
                 Some(CapsulePhase::Thinking) => ops.push(WindowOp::Action(AnswerAction::ExpandCapsule)),
@@ -2192,6 +2263,127 @@ impl<L: Clone> Answer<L> {
         let size = SMALL_BTN;
         let top = self.composer_btn_top();
         Rect::new(c.right - 7.0 - size, top, c.right - 7.0, top + size)
+    }
+
+    fn draw_permission_bar<C: Canvas>(&self, canvas: &mut C, opacity: f32)
+    where
+        C::Text: TextEngine<Layout = L>,
+    {
+        let Some(prompt) = &self.view.pending_permission else {
+            return;
+        };
+        if self.perm_bar.height() <= 0.0 {
+            return;
+        }
+        let palette = self.palette();
+        let light = self.look.theme.tone == Tone::Light;
+        let r = self.perm_bar;
+        // 与 DESIGN.md `--color-warn` (#F59E0B) 对齐的警告底色。
+        let warn_rgb = (245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0);
+        canvas.fill_rounded_rect(
+            r,
+            8.0,
+            Color::new(
+                warn_rgb.0,
+                warn_rgb.1,
+                warn_rgb.2,
+                (if light { 0.11 } else { 0.15 }) * opacity,
+            ),
+        );
+        canvas.stroke_rounded_rect(
+            Rect::new(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
+            7.5,
+            Color::new(warn_rgb.0, warn_rgb.1, warn_rgb.2, 0.36 * opacity),
+            Stroke::plain(1.0),
+        );
+
+        let (deny_rect, allow_rect) = self.permission_buttons();
+        let text_left = r.left + 10.0;
+        let text_right = (deny_rect.left - 8.0).max(text_left + 40.0);
+        let title = if prompt.title.trim().is_empty() {
+            self.look
+                .locale
+                .tr("Agent 请求执行操作", "Agent 請求執行操作", "Agent requests action")
+        } else {
+            prompt.title.trim()
+        };
+        if prompt.detail.trim().is_empty() {
+            paint::label(
+                canvas,
+                title,
+                &paint::label_style(12.0, 600),
+                Rect::new(text_left, r.top, text_right, r.bottom),
+                self.color(palette.fg, 0.95 * opacity),
+            );
+        } else {
+            paint::label(
+                canvas,
+                title,
+                &paint::label_style(12.0, 600),
+                Rect::new(text_left, r.top + 4.0, text_right, r.top + 22.0),
+                self.color(palette.fg, 0.95 * opacity),
+            );
+            paint::label(
+                canvas,
+                prompt.detail.trim(),
+                &paint::label_style(11.0, 400),
+                Rect::new(text_left, r.top + 21.0, text_right, r.bottom - 4.0),
+                self.color(palette.subtle, 0.92 * opacity),
+            );
+        }
+
+        let deny_hovered = self.hover == Some(ID_PERM_DENY);
+        let deny_pressed = self.pressed == Some(ID_PERM_DENY);
+        let deny_bg_alpha = if deny_pressed {
+            palette.surface_alpha * 2.6
+        } else if deny_hovered {
+            palette.surface_alpha * 1.9
+        } else {
+            palette.surface_alpha * 1.25
+        };
+        canvas.fill_rounded_rect(deny_rect, 6.0, self.color(palette.surface, deny_bg_alpha * opacity));
+        canvas.stroke_rounded_rect(
+            Rect::new(
+                deny_rect.left + 0.5,
+                deny_rect.top + 0.5,
+                deny_rect.right - 0.5,
+                deny_rect.bottom - 0.5,
+            ),
+            5.5,
+            self.color(palette.border, palette.border_alpha * opacity),
+            Stroke::plain(1.0),
+        );
+        let mut btn_style = paint::label_style(11.5, 500);
+        btn_style.align = TextAlign::Center;
+        paint::label(
+            canvas,
+            self.look.locale.tr("拒绝", "拒絕", "Deny"),
+            &btn_style,
+            deny_rect,
+            self.color(palette.fg, 0.88 * opacity),
+        );
+
+        let allow_hovered = self.hover == Some(ID_PERM_ALLOW);
+        let allow_pressed = self.pressed == Some(ID_PERM_ALLOW);
+        let allow_alpha = if allow_pressed {
+            0.82
+        } else if allow_hovered {
+            0.94
+        } else {
+            1.0
+        };
+        canvas.fill_rounded_rect(
+            allow_rect,
+            6.0,
+            self.color(palette.accent, allow_alpha * opacity),
+        );
+        paint::label(
+            canvas,
+            self.look.locale.tr("允许", "允許", "Allow"),
+            &btn_style,
+            allow_rect,
+            self.color(palette.white, opacity),
+        );
     }
 
     fn draw_composer<C: Canvas>(&self, canvas: &mut C, opacity: f32)
@@ -2880,6 +3072,7 @@ impl<L: Clone> Answer<L> {
             }
 
             self.draw_body(canvas, now, opacity);
+            self.draw_permission_bar(canvas, opacity);
             self.draw_composer(canvas, opacity);
             if opacity > 0.95 {
                 self.draw_tooltip(canvas);
@@ -3884,6 +4077,11 @@ where
                 map.push(ID_CITATION_BASE + idx as u16, rect, HitKind::Button);
             }
         }
+        if self.view.pending_permission.is_some() && self.perm_bar.height() > 0.0 {
+            let (deny, allow) = self.permission_buttons();
+            map.push(ID_PERM_DENY, deny, HitKind::Button);
+            map.push(ID_PERM_ALLOW, allow, HitKind::Button);
+        }
         if self.voice.is_some() {
             map.push(ID_STRIP, self.composer, HitKind::Button);
         } else if self.view.can_follow_up {
@@ -4520,5 +4718,52 @@ mod tests {
         model.apply(Command::Update(v), &cx(&FakeText));
         let screen_y_after = model.content.answer_top - model.scroll.offset();
         assert!((screen_y_after - screen_y_before).abs() < 0.5);
+    }
+
+    #[test]
+    fn inline_permission_bar_emits_allow_and_deny_actions() {
+        let mut v = view("正在分析项目文件…");
+        v.streaming = true;
+        v.pending_permission = Some(PermissionPrompt {
+            request_id: "perm-1".into(),
+            title: "执行终端命令".into(),
+            detail: "git status".into(),
+        });
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::Show {
+                view: v,
+                pointer: (0, 0),
+                work: WORK,
+                focus: true,
+                motion: MotionKind::Appear,
+                dock_rect: None,
+                open_history: false,
+            },
+            &cx(&FakeText),
+        );
+        assert!(model.perm_bar.height() > 0.0);
+        let (deny_rect, allow_rect) = model.permission_buttons();
+        let hit = <Answer<Rc<FakeLayout>> as OverlayModel<FakeText>>::hit(&model);
+        let to_px = |r: Rect| {
+            let c = center(r);
+            (c.x.round() as i32, c.y.round() as i32)
+        };
+        assert_eq!(hit.at(to_px(allow_rect)).map(|r| r.id), Some(ID_PERM_ALLOW));
+        assert_eq!(hit.at(to_px(deny_rect)).map(|r| r.id), Some(ID_PERM_DENY));
+
+        let mut ops = Vec::new();
+        model.click(ID_PERM_ALLOW, Instant::now(), &mut ops);
+        assert!(ops.contains(&WindowOp::Action(AnswerAction::RespondPermission {
+            request_id: "perm-1".into(),
+            allow: true,
+        })));
+
+        let mut ops = Vec::new();
+        model.click(ID_PERM_DENY, Instant::now(), &mut ops);
+        assert!(ops.contains(&WindowOp::Action(AnswerAction::RespondPermission {
+            request_id: "perm-1".into(),
+            allow: false,
+        })));
     }
 }

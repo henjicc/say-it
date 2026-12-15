@@ -9,7 +9,7 @@ import type {
   ProviderProfile,
 } from "@/store/useProviderStore";
 import type { ModelPickerOption } from "./ModelPicker";
-import { isModelOffered } from "./providerModels";
+import { isAcpProvider, isModelOffered } from "./providerModels";
 import { sdkPricing } from "@/features/asr/modelRegistry";
 import { tokenPrice } from "./pricing";
 import { adapterOf, findRecommendedLlmModel, llmModelLabel } from "./recommendedLlmModels";
@@ -92,8 +92,9 @@ export function llmModelsFromProfile(profile: ProviderProfile): LlmModelConfig[]
   return models.sort((left, right) => left.name.localeCompare(right.name));
 }
 
-/** 大模型列表可能有上百个，没设过显示开关时只显示当前模型、主力推荐项与用户手动添加的自定义模型。 */
+/** 大模型列表可能有上百个，没设过显示开关时只显示当前模型、主力推荐项与用户手动添加的自定义模型；ACP 模型数量精简，默认全部显示。 */
 export function llmModelShownByDefault(profile: ProviderProfile, model: LlmModelConfig): boolean {
+  if (isAcpProvider(profile)) return true;
   if (String(profile.config?.model ?? "").trim() === model.name) return true;
   const preset = findRecommendedLlmModel(profile, model.name);
   if (preset) return preset.shownByDefault !== false;
@@ -129,19 +130,30 @@ export function llmPrice(adapter: string, model: string) {
 }
 
 /** 用途下拉框里的大模型：只列已配置且设为显示的；当前选中的即使被隐藏也保留，避免下拉框显示空白。 */
-export function llmModelPickerOptions(profiles: readonly ProviderProfile[], selected?: string): ModelPickerOption[] {
-  return profiles.flatMap((profile) => llmModelsFromProfile(profile)
+export function llmModelPickerOptions(
+  profiles: readonly ProviderProfile[],
+  selected?: string,
+  options?: { excludeAcp?: boolean },
+): ModelPickerOption[] {
+  const filtered = options?.excludeAcp
+    ? profiles.filter((profile) => !isAcpProvider(profile))
+    : profiles;
+  return filtered.flatMap((profile) => llmModelsFromProfile(profile)
     .filter((model) => {
       const value = llmModelValue(profile.id, model.name);
       return value === selected || isModelOffered(profile, model.name, llmModelShownByDefault(profile, model), "llm");
     })
-    .map((model) => ({
-      value: llmModelValue(profile.id, model.name),
-      label: llmModelLabel(profile, model.name),
-      providerId: profile.id,
-      providerLabel: localizeProviderName(profile.id, profile.displayName),
-      price: llmPrice(adapterOf(profile.kind), model.name),
-    })));
+    .map((model) => {
+      const acp = isAcpProvider(profile);
+      return {
+        value: llmModelValue(profile.id, model.name),
+        label: llmModelLabel(profile, model.name),
+        providerId: profile.id,
+        providerLabel: localizeProviderName(profile.id, profile.displayName),
+        price: acp ? undefined : llmPrice(adapterOf(profile.kind), model.name),
+        badge: acp ? "ACP" : undefined,
+      };
+    }));
 }
 
 /** 按全局运行模式过滤并组装大模型选项：纯本地仅列本地润色模型，纯云端仅列云端大模型，自定义全量展示。 */
@@ -152,6 +164,7 @@ export function llmPickerOptionsForMode({
   selected,
   followOption = FOLLOW_DEFAULT_LLM_OPTION,
   prefixOptions = [],
+  excludeAcp = false,
 }: {
   mode: ExecutionMode;
   onlineProfiles: readonly ProviderProfile[];
@@ -159,11 +172,12 @@ export function llmPickerOptionsForMode({
   selected?: string;
   followOption?: ModelPickerOption | null;
   prefixOptions?: readonly ModelPickerOption[];
+  excludeAcp?: boolean;
 }): ModelPickerOption[] {
   if (mode === "local") {
     return [...localOptions];
   }
-  const onlineOptions = llmModelPickerOptions(onlineProfiles, selected);
+  const onlineOptions = llmModelPickerOptions(onlineProfiles, selected, { excludeAcp });
   const head = [...prefixOptions, ...(followOption ? [followOption] : [])];
   if (mode === "cloud") {
     return [...head, ...onlineOptions];

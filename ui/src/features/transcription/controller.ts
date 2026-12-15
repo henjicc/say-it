@@ -1,6 +1,6 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { t } from "@/i18n";
-import { providerReady } from "@/features/models/providerModels";
+import { isAcpProvider, providerReady } from "@/features/models/providerModels";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { CMD, EVT, cmd, on, type TranscriptSummary } from "@/lib/tauri";
 import {
@@ -205,6 +205,13 @@ export function resolveSubtitleOptimizeLlmState(
         issue: t("transcription.aiOptimize.providerDisabledIssue"),
       };
     }
+    if (isAcpProvider(picked)) {
+      return {
+        ready: null,
+        displayLabel: picked.displayName,
+        issue: t("transcription.aiOptimize.acpUnsupportedIssue"),
+      };
+    }
     const model = aiOptimize.model || String(picked.config?.model ?? "").trim();
     const label = model ? `${picked.displayName} · ${llmModelLabel(picked, model)}` : picked.displayName;
     if (!providerReady(picked, "llm")) {
@@ -223,6 +230,13 @@ export function resolveSubtitleOptimizeLlmState(
       ready: null,
       displayLabel: t("transcription.aiOptimize.noDefaultLlmLabel"),
       issue: t("transcription.aiOptimize.noDefaultLlmIssue"),
+    };
+  }
+  if (isAcpProvider(defaultProfile)) {
+    return {
+      ready: null,
+      displayLabel: defaultProfile.displayName,
+      issue: t("transcription.aiOptimize.acpUnsupportedIssue"),
     };
   }
   const model = String(defaultProfile.config?.model ?? "").trim();

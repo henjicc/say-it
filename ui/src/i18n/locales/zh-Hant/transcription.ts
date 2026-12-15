@@ -330,4 +330,5 @@ export const zhHantTranscription: Record<keyof typeof zhTranscription, string> =
   "transcription.simple.renameModalTitle": "重新命名說話者",
   "transcription.simple.renameModalDesc": "修改後將同步更新本篇轉錄中該發言者的全部段落，並在匯出與產生 AI 摘要時生效。",
   "transcription.simple.renamePlaceholder": "輸入姓名或角色",
+  "transcription.aiOptimize.acpUnsupportedIssue": "字幕 AI 最佳化不支援 Agent（ACP），請改選雲端或本機模型",
 };

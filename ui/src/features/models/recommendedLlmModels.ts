@@ -36,7 +36,12 @@ export function isRecommendedLlmModel(profile: ProviderProfile, name: string): b
   return Boolean(model) && model?.shownByDefault !== false;
 }
 
-/** 预设模型用规范的英文显示名，其余直接显示模型 ID。 */
+/** 预设模型用规范的英文显示名，ACP 模型优先展示 Agent 声明的名称，其余直接显示模型 ID。 */
 export function llmModelLabel(profile: ProviderProfile, name: string): string {
+  const acpLabels = profile.config?.acpModelLabels;
+  if (acpLabels && typeof acpLabels === "object") {
+    const label = (acpLabels as Record<string, unknown>)[name];
+    if (typeof label === "string" && label.trim()) return label.trim();
+  }
   return findRecommendedLlmModel(profile, name)?.label ?? name;
 }

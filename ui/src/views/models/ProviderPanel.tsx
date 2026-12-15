@@ -14,6 +14,7 @@ import { RangeInput } from "@/components/ui/RangeInput";
 import { SecretInput } from "@/components/ui/SecretInput";
 import { Tabs } from "@/components/ui/Tabs";
 import { Switch } from "@/components/ui/Switch";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { useConfirm } from "@/components/ui/useConfirm";
 import {
   asrModelBaseLabel,
@@ -34,7 +35,15 @@ import {
   llmModelsFromProfile,
   manualLlmModel,
 } from "@/features/models/llmModelOptions";
-import { isModelVisible, modelVisibilityPatch, providerReady } from "@/features/models/providerModels";
+import {
+  acpSnapshotOf,
+  formatCliArgs,
+  isAcpProvider,
+  isModelVisible,
+  modelVisibilityPatch,
+  parseCliArgs,
+  providerReady,
+} from "@/features/models/providerModels";
 import { isPresetLlmModel, llmModelLabel } from "@/features/models/recommendedLlmModels";
 import { enqueueProviderTask, useProviderConfigQueue } from "@/features/models/providerConfigQueue";
 import { TRANSLATION_MODEL_OPTIONS, TRANSLATION_PROVIDER_ID } from "@/features/translation/models";
@@ -58,6 +67,182 @@ const PLUGIN_ACTION_KEYS: Record<string, MessageKey> = {
 
 function ErrorLine({ text }: { text: string }) {
   return text ? <p role="alert" className="py-3 text-xs text-[var(--color-err)]">{text}</p> : null;
+}
+
+/** ACP 本地 Agent 连接状态、登录入口、后台常驻与高级启动命令配置。 */
+function AcpConnectionGroup({ profile }: { profile: ProviderProfile }) {
+  const t = useT();
+  const probeAcp = useProviderStore((state) => state.probeAcpProvider);
+  const launchLogin = useProviderStore((state) => state.launchAcpLogin);
+  const setKeepLoaded = useProviderStore((state) => state.setKeepLoaded);
+  const queue = useProviderConfigQueue(profile.id);
+  const snapshot = acpSnapshotOf(profile);
+  const [probing, setProbing] = useState(false);
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [error, setError] = useState("");
+  const [command, setCommand] = useState(() => String(profile.config?.command ?? ""));
+  const [argsText, setArgsText] = useState(() => formatCliArgs(profile.config?.args));
+  const isCustom = profile.kind === "acp:custom";
+  const isClaude = profile.kind === "acp:claude";
+
+  useEffect(() => {
+    setCommand(String(profile.config?.command ?? ""));
+    setArgsText(formatCliArgs(profile.config?.args));
+  }, [profile.id, profile.config?.command, profile.config?.args]);
+
+  const handleProbe = async () => {
+    setProbing(true);
+    setError("");
+    try {
+      const updated = await probeAcp(profile.id);
+      const next = acpSnapshotOf(updated);
+      if (next?.ready) {
+        notify(t("models.acp.probeSuccess"));
+      } else if (next?.authRequired) {
+        notify(t("models.acp.probeNeedLogin"), "info");
+      } else if (next?.lastError) {
+        setError(next.lastError);
+      }
+    } catch (reason) {
+      setError(t("models.acp.probeFailed", { reason: String(reason) }));
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleLogin = async () => {
+    setLoggingIn(true);
+    setError("");
+    try {
+      const message = await launchLogin(profile.id);
+      notify(message || t("models.acp.loginLaunched"));
+    } catch (reason) {
+      setError(t("models.acp.loginFailed", { reason: String(reason) }));
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const persistAdvanced = async (nextCommand: string, nextArgsText: string) => {
+    setError("");
+    try {
+      const args = parseCliArgs(nextArgsText);
+      await queue(() => ({
+        command: nextCommand.trim(),
+        args,
+      }));
+    } catch (reason) {
+      setError(t("models.common.autoSaveFailed", { reason: String(reason) }));
+    }
+  };
+
+  const statusText = snapshot?.ready
+    ? t("models.acp.statusReady", {
+        agent: [snapshot.agentTitle || snapshot.agentName, snapshot.agentVersion].filter(Boolean).join(" ") || profile.displayName,
+      })
+    : snapshot?.authRequired
+      ? t("models.acp.statusAuthRequired")
+      : t("models.acp.statusNotReady");
+
+  const statusHint = snapshot?.ready
+    ? undefined
+    : (snapshot?.lastError || snapshot?.authHint || t("models.acp.statusNotReadyHint"));
+
+  const runtimeSummary = snapshot?.detectedRuntime || t("models.acp.runtimeAuto");
+
+  return (
+    <Group title={t("models.acp.connectionGroupTitle")}>
+      <Row
+        label={t("models.acp.connectionStatusLabel")}
+        hint={statusHint}
+      >
+        <span
+          className={`text-xs font-medium ${
+            snapshot?.ready
+              ? "text-[var(--color-ok)]"
+              : snapshot?.authRequired
+                ? "text-[var(--color-warn)]"
+                : "text-[var(--color-fg-subtle)]"
+          }`}
+        >
+          {statusText}
+        </span>
+        {!isCustom && (
+          <Button size="sm" variant="text" disabled={loggingIn} onClick={() => void handleLogin()}>
+            {loggingIn ? t("models.acp.openingLogin") : t("models.acp.loginButton")}
+          </Button>
+        )}
+        <Button size="sm" disabled={probing} onClick={() => void handleProbe()}>
+          <RefreshCw className={`h-3.5 w-3.5 ${probing ? "animate-spin" : ""}`} aria-hidden />
+          {probing ? t("models.acp.probing") : t("models.acp.probeButton")}
+        </Button>
+      </Row>
+      <Row label={t("models.acp.runtimeLabel")}>
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          <Tooltip content={runtimeSummary}>
+            <span className="max-w-[260px] truncate text-xs text-[var(--color-fg-muted)]">
+              {runtimeSummary}
+            </span>
+          </Tooltip>
+          {snapshot?.supportsImage && (
+            <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
+              {t("models.acp.capVision")}
+            </span>
+          )}
+          <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
+            {t("models.acp.capAcp")}
+          </span>
+        </div>
+      </Row>
+      <Row label={t("models.acp.keepLoadedLabel")} hint={t("models.acp.keepLoadedHint")}>
+        <Switch
+          checked={Boolean(profile.keepLoaded)}
+          onChange={(checked) => {
+            setError("");
+            void setKeepLoaded(profile.id, checked).catch((reason) =>
+              setError(t("models.common.saveFailed", { reason: String(reason) })),
+            );
+          }}
+          label={t("models.acp.keepLoadedLabel")}
+        />
+      </Row>
+      <Collapse
+        title={t("models.acp.advancedTitle")}
+        className="rounded-none border-x-0 bg-transparent"
+        headerClassName="min-h-[var(--row-h)] px-0 py-2.5 text-[13px]"
+        bodyClassName="px-0 py-0"
+      >
+        <Row label={t("models.acp.commandLabel")} hint={t("models.acp.commandOverrideHint")} controlId={`acp-cmd-${profile.id}`}>
+          <div className={ROW_CONTROL_W}>
+            <Input
+              id={`acp-cmd-${profile.id}`}
+              value={command}
+              placeholder={t("models.acp.commandDefaultPlaceholder")}
+              onChange={(event) => setCommand(event.target.value)}
+              onBlur={() => void persistAdvanced(command, argsText)}
+            />
+          </div>
+        </Row>
+        <Row label={t("models.acp.argsLabel")} controlId={`acp-args-${profile.id}`}>
+          <div className={ROW_CONTROL_W}>
+            <Input
+              id={`acp-args-${profile.id}`}
+              value={argsText}
+              placeholder={t("models.acp.argsDefaultPlaceholder")}
+              onChange={(event) => setArgsText(event.target.value)}
+              onBlur={() => void persistAdvanced(command, argsText)}
+            />
+          </div>
+        </Row>
+      </Collapse>
+      {isClaude && (
+        <p className="py-2 text-xs leading-relaxed text-[var(--color-warn)]">
+          {t("models.acp.complianceClaude")}
+        </p>
+      )}
+      <ErrorLine text={error} />
+    </Group>
+  );
 }
 
 /** 密钥与连接设置：停止输入或失焦后自动保存，密钥保存后立即清掉页面里的明文。 */
@@ -451,6 +636,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
   const autoRefreshStartedRef = useRef(Boolean(profile.config?.modelListAttemptedAt));
   const ready = providerReady(profile, "llm");
   const isPlugin = profile.kind.startsWith("plugin:");
+  const isAcp = isAcpProvider(profile);
   const providerName = localizeProviderName(profile.id, profile.displayName);
   const models = llmModelsFromProfile(profile);
   const isShown = (model: LlmModelConfig) => isModelVisible(profile, model.name, llmModelShownByDefault(profile, model));
@@ -476,9 +662,9 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
     }
   };
 
-  // 第一次填好密钥后自动取一次模型列表；自定义接口要等地址填好。
+  // 第一次填好密钥后自动取一次模型列表；自定义接口要等地址填好；ACP 已在添加或检测时探测，不重复触发。
   useEffect(() => {
-    if (autoRefreshStartedRef.current || !ready || isPlugin) return;
+    if (autoRefreshStartedRef.current || !ready || isPlugin || isAcp) return;
     if (profile.kind === "llm:custom" && !/^https?:\/\//.test(String(profile.config?.endpoint ?? ""))) return;
     autoRefreshStartedRef.current = true;
     void refresh();
@@ -523,8 +709,11 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
     void saveModels((current) => current.filter((model) => model.name !== name));
   };
 
-  // 思考程度存在模型上，所有用这个模型的功能共用，所以只在这里设。派欧云的思考不可配置。
-  const thinkingConfigurable = adapterOf(profile.kind) !== "ppio";
+  // 思考程度存在模型上，所有用这个模型的功能共用，所以只在这里设。派欧云以及未声明思考档位的 ACP Agent 不可配置。
+  const acpSnapshot = isAcp ? acpSnapshotOf(profile) : null;
+  const thinkingConfigurable = isAcp
+    ? Boolean(acpSnapshot?.availableReasoningValues.length)
+    : adapterOf(profile.kind) !== "ppio";
   const setThinking = (name: string, reasoningEffort: ThinkingLevel) =>
     void saveModels((current) => current.map((item) => item.name === name ? { ...item, reasoningEffort } : item));
 
@@ -567,7 +756,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
         disabled={!ready}
         message={shown && model.availability === "missing" && <span className="text-[var(--color-warn)]">{t("models.provider.missingFromRemote")}</span>}
       >
-        <ModelMeta price={llmPrice(adapterOf(profile.kind), model.name)} />
+        <ModelMeta price={isAcp ? undefined : llmPrice(adapterOf(profile.kind), model.name)} />
         {shown && thinkingConfigurable && (
           <Select
             className="w-28"
@@ -595,10 +784,12 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
       right={!isPlugin && (
         <>
           <span className="text-xs text-[var(--color-fg-subtle)]">
-            {t("models.provider.updatedAt", {
-              pricing: t("models.price.perMillionTokens"),
-              time: formatTimestamp(profile.config?.modelsFetchedAt),
-            })}
+            {isAcp
+              ? formatTimestamp(profile.config?.modelsFetchedAt)
+              : t("models.provider.updatedAt", {
+                  pricing: t("models.price.perMillionTokens"),
+                  time: formatTimestamp(profile.config?.modelsFetchedAt),
+                })}
           </span>
           <Button size="sm" variant="text" disabled={!ready || refreshing} onClick={() => void refresh()}>
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} aria-hidden />
@@ -612,7 +803,12 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
       )}
     >
       {rows.map((model) => renderRow(model, isShown(model)))}
-      {!models.length && <Row label={ready ? t("models.provider.noLlmModels") : t("models.provider.enterKeyToFetch")} disabled />}
+      {!models.length && (
+        <Row
+          label={ready ? t("models.provider.noLlmModels") : (isAcp ? t("models.acp.connectToFetchModels") : t("models.provider.enterKeyToFetch"))}
+          disabled
+        />
+      )}
       {models.length > 0 && !rows.length && (
         <Row label={searching ? t("models.provider.noMatchingModels") : t("models.provider.noLlmEnabled")} disabled />
       )}
@@ -626,7 +822,9 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
           className="max-w-xl"
           footer={(
             <>
-              <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">{t("models.price.perMillionTokens")}</span>
+              {!isAcp && (
+                <span className="mr-auto text-xs text-[var(--color-fg-subtle)]">{t("models.price.perMillionTokens")}</span>
+              )}
               <Button size="sm" variant="primary" onClick={() => setPickerOpen(false)}>{t("models.common.done")}</Button>
             </>
           )}
@@ -690,7 +888,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
                     </span>
                   )}
                 >
-                  <ModelMeta price={llmPrice(adapterOf(profile.kind), model.name)} />
+                  <ModelMeta price={isAcp ? undefined : llmPrice(adapterOf(profile.kind), model.name)} />
                   <Switch
                     checked={visible}
                     onChange={(next) => toggle(model.name, next, false)}
@@ -897,7 +1095,8 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
       shownByDefault: model.shownByDefault ?? true,
       price: catalogModelPrice(model),
     }));
-  const removable = profile.kind.startsWith("llm:") && profile.id !== "llm-groq";
+  const isAcp = isAcpProvider(profile);
+  const removable = (profile.kind.startsWith("llm:") && profile.id !== "llm-groq") || isAcp;
   const hasLlm = profile.capabilities.includes("llm");
   const llmModels = hasLlm ? llmModelsFromProfile(profile) : [];
   const [category, setCategory] = useState<ModelCategory>("all");
@@ -968,7 +1167,7 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
       />
       <InspectorBody>
         {error && <p role="alert" className="text-xs text-[var(--color-err)]">{error}</p>}
-        <CredentialsGroup profile={profile} />
+        {isAcp ? <AcpConnectionGroup profile={profile} /> : <CredentialsGroup profile={profile} />}
         {categories.length > 0 && (
           <div className="flex items-center gap-2">
             {categories.length > 1 && (

@@ -1,0 +1,1118 @@
+//! ACP 常驻子进程池、助手多轮会话复用、空沙箱目录隔离与空闲回收。
+
+use crate::providers::ProviderProfile;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::client::{AcpConnection, IncomingTurnEvent};
+use super::presets::{acp_preset_from_kind, resolve_launch_for_profile, AcpPresetId, ResolvedLaunch};
+use super::protocol::{
+    build_new_session_params, build_permission_response, build_prompt_blocks, match_mode_option,
+    match_reasoning_option, parse_new_session_result, AcpAgentSnapshot, AcpImageInput,
+    AcpPermissionMode, AcpProbeResult, AcpPromptResult, AcpStreamEvent, ParsedSession,
+};
+
+const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
+/// 发送 `session/cancel` 后给 Agent 收尾的宽限时间，超时则强杀以免锁死后续请求。
+const CANCEL_GRACE: Duration = Duration::from_secs(3);
+/// 关闭常驻保活时，空闲超过 3 分钟自动退出子进程释放内存。
+const IDLE_LINGER: Duration = Duration::from_secs(3 * 60);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct WorkerKey {
+    provider_id: String,
+    launch_signature: String,
+}
+
+impl WorkerKey {
+    fn new(provider_id: &str, launch: &ResolvedLaunch) -> Self {
+        Self {
+            provider_id: provider_id.to_string(),
+            launch_signature: format!(
+                "{}|{}",
+                launch.program.display(),
+                launch.args.join("\u{1f}"),
+            ),
+        }
+    }
+}
+
+struct PooledWorker {
+    conn: Arc<AcpConnection>,
+    /// 同一个子进程一次执行一个 prompt 轮次，保证 `session/update` 与权限回调不串台。
+    turn_lock: Arc<AsyncMutex<()>>,
+    keep_loaded: AtomicBool,
+    in_flight: AtomicUsize,
+    last_used: StdMutex<Instant>,
+}
+
+impl PooledWorker {
+    fn touch(&self) {
+        if let Ok(mut guard) = self.last_used.lock() {
+            *guard = Instant::now();
+        }
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_used
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or_default()
+    }
+
+    fn begin_in_flight(self: &Arc<Self>) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        InFlightGuard {
+            worker: self.clone(),
+        }
+    }
+}
+
+struct InFlightGuard {
+    worker: Arc<PooledWorker>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.worker.touch();
+        self.worker.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 当调用方直接 drop `run_prompt` Future 或取消宽限超时时，中止后台任务并销毁连接防止孤儿轮次串台。
+struct PromptTurnDropGuard {
+    abort_handle: AbortHandle,
+    conn: Arc<AcpConnection>,
+    disarmed: bool,
+}
+
+impl PromptTurnDropGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    fn abort_and_kill(&mut self) {
+        if !self.disarmed {
+            self.disarmed = true;
+            self.abort_handle.abort();
+            self.conn.kill_immediately();
+        }
+    }
+}
+
+impl Drop for PromptTurnDropGuard {
+    fn drop(&mut self) {
+        self.abort_and_kill();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReusableSession {
+    worker_key: WorkerKey,
+    session_id: String,
+    permission_mode: AcpPermissionMode,
+    cwd: String,
+    meta: ParsedSession,
+}
+
+pub struct AcpPermissionPrompt {
+    pub request_id: String,
+    pub title: String,
+    pub detail: String,
+    pub decision: oneshot::Sender<bool>,
+}
+
+pub struct AcpPromptInput {
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub images: Vec<AcpImageInput>,
+    /// 首次新建会话且存在历史轮次时附带的前置上下文摘要。
+    pub history_prefix: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub permission_mode: AcpPermissionMode,
+    /// 智能助手问答时可指定工作目录；润色/改写/纯对话固定为 `None`（使用空沙箱）。
+    pub workspace_dir: Option<PathBuf>,
+    /// 传入时复用同一个 ACP Session（用于智能助手多轮对话）。
+    pub reuse_session_key: Option<String>,
+}
+
+#[derive(Default)]
+pub struct AcpRuntime {
+    workers: StdMutex<HashMap<WorkerKey, Arc<PooledWorker>>>,
+    sessions: StdMutex<HashMap<String, ReusableSession>>,
+}
+
+impl AcpRuntime {
+    fn sandbox_dir() -> Result<PathBuf, String> {
+        let base = crate::application::data_root::current_data_root()
+            .unwrap_or_else(|| std::env::temp_dir().join("sayit-acp"));
+        let dir = base.join("acp-sandbox");
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("创建 ACP 沙箱目录失败：{error}"))?;
+        Ok(dir)
+    }
+
+    fn effective_cwd(
+        permission_mode: AcpPermissionMode,
+        workspace_dir: Option<&PathBuf>,
+    ) -> Result<PathBuf, String> {
+        if permission_mode != AcpPermissionMode::NoTools {
+            if let Some(dir) = workspace_dir.filter(|p| p.is_dir()) {
+                return Ok(dir.clone());
+            }
+        }
+        Self::sandbox_dir()
+    }
+
+    async fn get_or_spawn_worker(
+        &self,
+        profile: &ProviderProfile,
+        launch: &ResolvedLaunch,
+        cwd: &PathBuf,
+    ) -> Result<(WorkerKey, Arc<PooledWorker>), String> {
+        let key = WorkerKey::new(&profile.id, launch);
+        if let Some(existing) = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).cloned())
+        {
+            if existing.conn.is_alive() {
+                existing.keep_loaded.store(profile.keep_loaded, Ordering::Relaxed);
+                existing.touch();
+                return Ok((key, existing));
+            }
+            if let Ok(mut map) = self.workers.lock() {
+                map.remove(&key);
+            }
+        }
+
+        let conn = AcpConnection::spawn(launch, cwd).await?;
+        let worker = Arc::new(PooledWorker {
+            conn: Arc::new(conn),
+            turn_lock: Arc::new(AsyncMutex::new(())),
+            keep_loaded: AtomicBool::new(profile.keep_loaded),
+            in_flight: AtomicUsize::new(0),
+            last_used: StdMutex::new(Instant::now()),
+        });
+        if let Ok(mut map) = self.workers.lock() {
+            // 同一 provider 切换了启动参数（如切到 bypass）时允许并存，不打断其它场景；
+            // 但移除已死亡的旧 worker。
+            map.retain(|_, w| w.conn.is_alive());
+            map.insert(key.clone(), worker.clone());
+        }
+        Ok((key, worker))
+    }
+
+    /// 探测 ACP Agent 连通性、登录态、能力标志与可用模型列表。
+    pub async fn probe_profile(&self, profile: &ProviderProfile) -> Result<AcpProbeResult, String> {
+        let preset = acp_preset_from_kind(&profile.kind)
+            .ok_or_else(|| format!("{} 不是 ACP Agent 供应商", profile.display_name))?;
+        let launch = resolve_launch_for_profile(profile, AcpPermissionMode::NoTools)?;
+        let sandbox = Self::sandbox_dir()?;
+        let (_, worker) = self.get_or_spawn_worker(profile, &launch, &sandbox).await?;
+        let _in_flight = worker.begin_in_flight();
+        let _guard = worker.turn_lock.lock().await;
+        worker.touch();
+
+        let init = worker.conn.init_info().clone();
+        let cwd_str = sandbox.to_string_lossy().to_string();
+        let new_params =
+            build_new_session_params(&cwd_str, None, &init, preset, AcpPermissionMode::NoTools);
+
+        let mut snapshot = AcpAgentSnapshot {
+            agent_name: init.agent_name.clone(),
+            agent_title: init.agent_title.clone(),
+            agent_version: init.agent_version.clone(),
+            supports_image: init.supports_image,
+            supports_system_prompt_append: init.supports_system_prompt_append,
+            supports_system_prompt_override: init.supports_system_prompt_override,
+            supports_close: init.supports_close,
+            auth_methods: init.auth_methods.clone(),
+            detected_runtime: launch.runtime_label.clone(),
+            ..Default::default()
+        };
+
+        match worker
+            .conn
+            .request("session/new", new_params, SESSION_NEW_TIMEOUT)
+            .await
+        {
+            Ok(session_val) => {
+                let parsed = parse_new_session_result(&session_val)?;
+                if init.supports_close {
+                    let _ = worker
+                        .conn
+                        .request(
+                            "session/close",
+                            json!({ "sessionId": parsed.session_id }),
+                            CONFIG_TIMEOUT,
+                        )
+                        .await;
+                }
+                snapshot.ready = true;
+                snapshot.auth_required = false;
+                snapshot.model_config_id = parsed.model_config_id.clone();
+                snapshot.reasoning_config_id = parsed.reasoning_config_id.clone();
+                snapshot.mode_config_id = parsed.mode_config_id.clone();
+                snapshot.available_reasoning_values = parsed.available_reasoning_values.clone();
+                snapshot.available_modes = parsed.available_modes.clone();
+                snapshot.auth_hint = describe_auth_methods(preset, &init.auth_methods);
+                Ok(AcpProbeResult {
+                    snapshot,
+                    models: parsed.models,
+                    current_model: parsed.current_model,
+                })
+            }
+            Err(error) => {
+                let auth_required = error.contains("-32000")
+                    || error.to_ascii_lowercase().contains("authentication required");
+                snapshot.ready = false;
+                snapshot.auth_required = auth_required;
+                snapshot.last_error = error;
+                snapshot.auth_hint = if auth_required {
+                    crate::i18n::tr3(
+                        "尚未登录该 Agent，请点击「登录」完成后再重新检测",
+                        "尚未登入該 Agent，請點擊「登入」完成後再重新偵測",
+                        "Not signed in yet. Click Sign In, finish login, then click Check Connection.",
+                    )
+                    .into()
+                } else {
+                    describe_auth_methods(preset, &init.auth_methods)
+                };
+                Ok(AcpProbeResult {
+                    snapshot,
+                    models: Vec::new(),
+                    current_model: None,
+                })
+            }
+        }
+    }
+
+    /// 执行一次 ACP 对话轮次（支持流式文本/思考/工具步骤与回答窗行内权限审批）。
+    pub async fn run_prompt<F, P>(
+        &self,
+        profile: &ProviderProfile,
+        input: AcpPromptInput,
+        cancellation: CancellationToken,
+        mut on_event: F,
+        mut on_permission: P,
+    ) -> Result<AcpPromptResult, String>
+    where
+        F: FnMut(AcpStreamEvent),
+        P: FnMut(AcpPermissionPrompt),
+    {
+        let preset = acp_preset_from_kind(&profile.kind)
+            .ok_or_else(|| format!("{} 不是 ACP Agent 供应商", profile.display_name))?;
+        let launch = resolve_launch_for_profile(profile, input.permission_mode)?;
+        let cwd = Self::effective_cwd(input.permission_mode, input.workspace_dir.as_ref())?;
+        let cwd_str = cwd.to_string_lossy().to_string();
+
+        let (worker_key, worker) = self.get_or_spawn_worker(profile, &launch, &cwd).await?;
+        let _in_flight = worker.begin_in_flight();
+        let _turn_guard = worker.turn_lock.lock().await;
+        worker.touch();
+
+        let init = worker.conn.init_info().clone();
+
+        // 判断是否可复用已绑定的多轮会话。
+        let reused = input.reuse_session_key.as_ref().and_then(|key| {
+            self.sessions.lock().ok().and_then(|map| {
+                map.get(key).cloned().filter(|s| {
+                    s.worker_key == worker_key
+                        && s.cwd == cwd_str
+                        && s.permission_mode == input.permission_mode
+                })
+            })
+        });
+
+        let (session_id, session_meta, is_fresh_session) = if let Some(existing) = reused {
+            (existing.session_id, existing.meta, false)
+        } else {
+            // 如果存在旧的但参数变更的绑定会话，先尝试关闭旧会话。
+            if let Some(key) = input.reuse_session_key.as_deref() {
+                self.close_session_by_key_inner(key).await;
+            }
+            let new_params = build_new_session_params(
+                &cwd_str,
+                Some(&input.system_prompt),
+                &init,
+                preset,
+                input.permission_mode,
+            );
+            let session_val = worker
+                .conn
+                .request("session/new", new_params, SESSION_NEW_TIMEOUT)
+                .await?;
+            let parsed = parse_new_session_result(&session_val)?;
+            (parsed.session_id.clone(), parsed, true)
+        };
+
+        // 同步模型、思考档位与权限模式。
+        apply_session_options(
+            &worker.conn,
+            &session_id,
+            &session_meta,
+            &input.model,
+            &input.reasoning_effort,
+            input.permission_mode,
+        )
+        .await;
+
+        // 组装本轮 prompt 文本：若 Agent 不支持 systemPrompt 或首次新建需附带上下文，把系统提示显式包裹进首轮文本。
+        let prompt_text = build_effective_user_prompt(
+            &input.system_prompt,
+            &input.history_prefix,
+            &input.user_prompt,
+            is_fresh_session,
+            init.supports_system_prompt_append || init.supports_system_prompt_override,
+            input.permission_mode,
+        );
+        let blocks = if init.supports_image {
+            build_prompt_blocks(&prompt_text, &input.images)
+        } else {
+            build_prompt_blocks(&prompt_text, &[])
+        };
+
+        let (mut event_rx, _sink_guard) = worker.conn.attach_turn_sink(session_id.clone());
+        let conn_for_prompt = worker.conn.clone();
+        let sid_for_prompt = session_id.clone();
+        let prompt_future = tokio::spawn(async move {
+            conn_for_prompt
+                .request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": sid_for_prompt,
+                        "prompt": blocks,
+                    }),
+                    PROMPT_TIMEOUT,
+                )
+                .await
+        });
+        let mut drop_guard = PromptTurnDropGuard {
+            abort_handle: prompt_future.abort_handle(),
+            conn: worker.conn.clone(),
+            disarmed: false,
+        };
+        tokio::pin!(prompt_future);
+        let cancel_deadline = tokio::time::sleep(CANCEL_GRACE);
+        tokio::pin!(cancel_deadline);
+
+        let mut output = String::new();
+        let mut reasoning = String::new();
+        let mut cancelled = false;
+        let mut force_killed = false;
+        let mut prompt_result: Option<Result<serde_json::Value, String>> = None;
+
+        while prompt_result.is_none() {
+            tokio::select! {
+                _ = cancellation.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    cancel_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + CANCEL_GRACE);
+                    let _ = worker.conn.notify("session/cancel", json!({ "sessionId": session_id })).await;
+                }
+                _ = &mut cancel_deadline, if cancelled => {
+                    force_killed = true;
+                    drop_guard.abort_and_kill();
+                    prompt_result = Some(Err("大语言模型请求已取消".into()));
+                }
+                maybe_ev = event_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        continue;
+                    };
+                    worker.touch();
+                    match ev {
+                        IncomingTurnEvent::Stream(stream_ev) => {
+                            match &stream_ev {
+                                AcpStreamEvent::TextDelta(delta) => output.push_str(delta),
+                                AcpStreamEvent::ThoughtDelta(delta) => reasoning.push_str(delta),
+                                AcpStreamEvent::ToolStep(_) => {}
+                            }
+                            on_event(stream_ev);
+                        }
+                        IncomingTurnEvent::Permission { request, reply } => {
+                            match input.permission_mode {
+                                AcpPermissionMode::NoTools => {
+                                    let _ = reply.send(build_permission_response(&request.options, false, false));
+                                }
+                                AcpPermissionMode::Bypass => {
+                                    let _ = reply.send(build_permission_response(&request.options, true, false));
+                                }
+                                AcpPermissionMode::Conservative | AcpPermissionMode::Auto => {
+                                    if should_auto_allow(input.permission_mode, &request.tool_kind) {
+                                        let _ = reply.send(build_permission_response(&request.options, true, false));
+                                    } else {
+                                        let (decision_tx, decision_rx) = oneshot::channel();
+                                        let request_id = format!("acp-perm-{}", uuid::Uuid::new_v4());
+                                        let options = request.options.clone();
+                                        let cancel_clone = cancellation.clone();
+                                        on_permission(AcpPermissionPrompt {
+                                            request_id,
+                                            title: request.title,
+                                            detail: request.detail,
+                                            decision: decision_tx,
+                                        });
+                                        tokio::spawn(async move {
+                                            let response = tokio::select! {
+                                                _ = cancel_clone.cancelled() => {
+                                                    build_permission_response(&options, false, true)
+                                                }
+                                                res = decision_rx => match res {
+                                                    Ok(allow) => build_permission_response(&options, allow, false),
+                                                    Err(_) => build_permission_response(&options, false, true),
+                                                }
+                                            };
+                                            let _ = reply.send(response);
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                join_res = &mut prompt_future => {
+                    drop_guard.disarm();
+                    prompt_result = Some(
+                        join_res
+                            .map_err(|error| format!("ACP 响应任务异常：{error}"))
+                            .and_then(|inner| inner),
+                    );
+                }
+            }
+        }
+
+        if force_killed {
+            if let Ok(mut map) = self.workers.lock() {
+                map.remove(&worker_key);
+            }
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.retain(|_, s| s.worker_key != worker_key);
+            }
+        }
+
+        // 排空管道里紧随其后已经到达的最后几条 chunk。
+        while let Ok(ev) = event_rx.try_recv() {
+            if let IncomingTurnEvent::Stream(stream_ev) = ev {
+                match &stream_ev {
+                    AcpStreamEvent::TextDelta(delta) => output.push_str(delta),
+                    AcpStreamEvent::ThoughtDelta(delta) => reasoning.push_str(delta),
+                    AcpStreamEvent::ToolStep(_) => {}
+                }
+                on_event(stream_ev);
+            }
+        }
+        worker.touch();
+
+        let response = prompt_result.unwrap_or_else(|| Err("ACP 请求未返回结果".into()));
+
+        // 会话收尾：成功的可复用会话记录绑定；失败/取消清掉旧绑定并关闭会话；一次性任务直接关闭。
+        if let Some(reuse_key) = input.reuse_session_key {
+            if response.is_ok() && !cancelled && worker.conn.is_alive() {
+                if let Ok(mut map) = self.sessions.lock() {
+                    map.insert(
+                        reuse_key,
+                        ReusableSession {
+                            worker_key,
+                            session_id: session_id.clone(),
+                            permission_mode: input.permission_mode,
+                            cwd: cwd_str,
+                            meta: session_meta,
+                        },
+                    );
+                }
+            } else {
+                if let Ok(mut map) = self.sessions.lock() {
+                    map.remove(&reuse_key);
+                }
+                if worker.conn.is_alive() && init.supports_close {
+                    let _ = worker
+                        .conn
+                        .request(
+                            "session/close",
+                            json!({ "sessionId": session_id }),
+                            CONFIG_TIMEOUT,
+                        )
+                        .await;
+                }
+            }
+        } else if worker.conn.is_alive() && init.supports_close {
+            let _ = worker
+                .conn
+                .request(
+                    "session/close",
+                    json!({ "sessionId": session_id }),
+                    CONFIG_TIMEOUT,
+                )
+                .await;
+        }
+
+        if cancelled {
+            return Err("大语言模型请求已取消".into());
+        }
+
+        let value = response?;
+        let stop_reason = value
+            .get("stopReason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("end_turn")
+            .to_string();
+
+        Ok(AcpPromptResult {
+            output,
+            reasoning,
+            stop_reason,
+        })
+    }
+
+    async fn close_session_by_key_inner(&self, key: &str) {
+        let removed = self.sessions.lock().ok().and_then(|mut map| map.remove(key));
+        let Some(entry) = removed else {
+            return;
+        };
+        let worker = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&entry.worker_key).cloned());
+        if let Some(worker) = worker {
+            if worker.conn.is_alive() && worker.conn.init_info().supports_close {
+                let _ = worker
+                    .conn
+                    .request(
+                        "session/close",
+                        json!({ "sessionId": entry.session_id }),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    pub fn close_session_by_key(&self, key: &str) {
+        let removed = self.sessions.lock().ok().and_then(|mut map| map.remove(key));
+        let Some(entry) = removed else {
+            return;
+        };
+        let worker = self
+            .workers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&entry.worker_key).cloned());
+        if let Some(worker) = worker {
+            if worker.conn.is_alive() && worker.conn.init_info().supports_close {
+                tauri::async_runtime::spawn(async move {
+                    let _ = worker
+                        .conn
+                        .request(
+                            "session/close",
+                            json!({ "sessionId": entry.session_id }),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                });
+            }
+        }
+    }
+
+    /// 配置变更或删除供应商时清理对应常驻子进程与绑定会话。
+    pub fn invalidate_provider(&self, provider_id: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.retain(|_, s| s.worker_key.provider_id != provider_id);
+        }
+        let victims: Vec<Arc<PooledWorker>> = self
+            .workers
+            .lock()
+            .ok()
+            .map(|mut map| {
+                let keys: Vec<WorkerKey> = map
+                    .keys()
+                    .filter(|k| k.provider_id == provider_id)
+                    .cloned()
+                    .collect();
+                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            })
+            .unwrap_or_default();
+        for worker in victims {
+            worker.conn.kill_immediately();
+        }
+    }
+
+    /// 更新常驻保活开关，不打断进行中的轮次；关闭后在空闲回收时自动退出。
+    pub fn set_provider_keep_loaded(&self, provider_id: &str, keep_loaded: bool) {
+        if let Ok(map) = self.workers.lock() {
+            for (key, worker) in map.iter() {
+                if key.provider_id == provider_id {
+                    worker.keep_loaded.store(keep_loaded, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// 供空闲回收钩子调用：仅释放未开启 `keep_loaded`、无进行中轮次且空闲超过阈值的子进程。
+    pub fn reclaim_idle(&self) {
+        let victims: Vec<(WorkerKey, Arc<PooledWorker>)> = self
+            .workers
+            .lock()
+            .ok()
+            .map(|mut map| {
+                let stale: Vec<WorkerKey> = map
+                    .iter()
+                    .filter(|(_, w)| {
+                        !w.conn.is_alive()
+                            || (!w.keep_loaded.load(Ordering::Relaxed)
+                                && w.in_flight.load(Ordering::Acquire) == 0
+                                && w.idle_for() >= IDLE_LINGER)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                stale
+                    .into_iter()
+                    .filter_map(|k| map.remove(&k).map(|w| (k, w)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if victims.is_empty() {
+            return;
+        }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.retain(|_, s| !victims.iter().any(|(k, _)| *k == s.worker_key));
+        }
+        for (_, worker) in victims {
+            tauri::async_runtime::spawn(async move {
+                worker.conn.shutdown().await;
+            });
+        }
+    }
+
+    pub fn shutdown_all(&self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.clear();
+        }
+        let victims: Vec<Arc<PooledWorker>> = self
+            .workers
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, w)| w).collect())
+            .unwrap_or_default();
+        for worker in victims {
+            worker.conn.kill_immediately();
+        }
+    }
+}
+
+async fn apply_session_options(
+    conn: &AcpConnection,
+    session_id: &str,
+    meta: &ParsedSession,
+    model: &str,
+    reasoning_effort: &str,
+    permission_mode: AcpPermissionMode,
+) {
+    let model = model.trim();
+    if !model.is_empty() {
+        if let Some(config_id) = meta.model_config_id.as_deref() {
+            let _ = conn
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": model,
+                    }),
+                    CONFIG_TIMEOUT,
+                )
+                .await;
+        } else {
+            let _ = conn
+                .request(
+                    "session/set_model",
+                    json!({
+                        "sessionId": session_id,
+                        "modelId": model,
+                    }),
+                    CONFIG_TIMEOUT,
+                )
+                .await;
+        }
+    }
+
+    if let (Some(config_id), Some(value)) = (
+        meta.reasoning_config_id.as_deref(),
+        match_reasoning_option(reasoning_effort, &meta.available_reasoning_values),
+    ) {
+        let _ = conn
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value,
+                }),
+                CONFIG_TIMEOUT,
+            )
+            .await;
+    }
+
+    if let Some(mode_id) = match_mode_option(permission_mode, &meta.available_modes) {
+        if let Some(config_id) = meta.mode_config_id.as_deref() {
+            let _ = conn
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": mode_id,
+                    }),
+                    CONFIG_TIMEOUT,
+                )
+                .await;
+        } else {
+            let _ = conn
+                .request(
+                    "session/set_mode",
+                    json!({
+                        "sessionId": session_id,
+                        "modeId": mode_id,
+                    }),
+                    CONFIG_TIMEOUT,
+                )
+                .await;
+        }
+    }
+}
+
+fn build_effective_user_prompt(
+    system_prompt: &str,
+    history_prefix: &str,
+    user_prompt: &str,
+    is_fresh_session: bool,
+    sent_system_prompt_in_header: bool,
+    permission_mode: AcpPermissionMode,
+) -> String {
+    let mut parts = Vec::new();
+    let sys = system_prompt.trim();
+    if is_fresh_session && !sys.is_empty() && !sent_system_prompt_in_header {
+        parts.push(format!("<instructions>\n{sys}\n</instructions>"));
+    }
+    if is_fresh_session && permission_mode == AcpPermissionMode::NoTools {
+        parts.push(
+            "请直接完成本次文本处理，不要调用任何文件、终端或外部工具，不要添加开场白或额外解释。"
+                .to_string(),
+        );
+    }
+    let hist = history_prefix.trim();
+    if is_fresh_session && !hist.is_empty() {
+        parts.push(hist.to_string());
+    }
+    parts.push(user_prompt.to_string());
+    parts.join("\n\n")
+}
+
+fn should_auto_allow(mode: AcpPermissionMode, tool_kind: &str) -> bool {
+    match mode {
+        AcpPermissionMode::NoTools => false,
+        AcpPermissionMode::Bypass => true,
+        AcpPermissionMode::Conservative => matches!(tool_kind, "read" | "search" | "think"),
+        AcpPermissionMode::Auto => matches!(tool_kind, "read" | "search" | "think" | "edit"),
+    }
+}
+
+fn describe_auth_methods(preset: AcpPresetId, methods: &[String]) -> String {
+    match preset {
+        AcpPresetId::Codex => {
+            if methods.iter().any(|m| m.contains("chat-gpt")) {
+                crate::i18n::tr3(
+                    "支持 ChatGPT 订阅与 API Key（由本机 Codex 管理）",
+                    "支援 ChatGPT 訂閱與 API Key（由本機 Codex 管理）",
+                    "Supports ChatGPT subscription and API key via local Codex CLI.",
+                )
+                .into()
+            } else {
+                crate::i18n::tr3(
+                    "由本机 Codex CLI 管理认证",
+                    "由本機 Codex CLI 管理認證",
+                    "Authentication managed by local Codex CLI.",
+                )
+                .into()
+            }
+        }
+        AcpPresetId::Antigravity => crate::i18n::tr3(
+            "支持 Google 账号与 Gemini API Key（由本机 agy 管理）",
+            "支援 Google 帳號與 Gemini API Key（由本機 agy 管理）",
+            "Supports Google account and Gemini API key via local agy CLI.",
+        )
+        .into(),
+        AcpPresetId::Claude => crate::i18n::tr3(
+            "由本机 Claude Code 管理认证（建议 API Key 或遵循官方本机登录）",
+            "由本機 Claude Code 管理認證（建議 API Key 或遵循官方本機登入）",
+            "Authentication managed by local Claude Code CLI.",
+        )
+        .into(),
+        AcpPresetId::Custom => {
+            if methods.is_empty() {
+                crate::i18n::tr3(
+                    "由目标 Agent 自行管理认证",
+                    "由目標 Agent 自行管理認證",
+                    "Authentication managed by the target Agent.",
+                )
+                .into()
+            } else {
+                format!(
+                    "{}{}",
+                    crate::i18n::tr3("支持认证方式：", "支援認證方式：", "Auth methods: "),
+                    methods.join(" / ")
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::acp::presets::resolve_executable;
+
+    /// 使用本机 Node.js 运行一个最小 Mock ACP v1 Server，端到端验证 stdio 握手、
+    /// 模型发现、流式文本+思考、图片块透传、工具步骤、权限审批与会话复用。
+    #[tokio::test]
+    async fn mock_acp_server_round_trip_probe_stream_and_permission() {
+        let Some(node) = resolve_executable("node") else {
+            return;
+        };
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let sessSeq = 0;
+let currentModel = 'mock-fast';
+let currentEffort = 'low';
+let currentMode = 'default';
+const pendingPerms = new Map();
+let permId = 1000;
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (!msg.method && msg.id && pendingPerms.has(msg.id)) {
+    const fn = pendingPerms.get(msg.id);
+    pendingPerms.delete(msg.id);
+    fn(msg.result);
+    return;
+  }
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    send({ jsonrpc: '2.0', id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: 'mock-acp', title: 'Mock ACP', version: '1.0.0' },
+      agentCapabilities: {
+        promptCapabilities: { image: true, audio: false },
+        sessionCapabilities: { close: {}, systemPrompt: { mode: { override: {} } } }
+      },
+      authMethods: [{ id: 'mock-auth' }]
+    }});
+  } else if (method === 'session/new') {
+    sessSeq += 1;
+    send({ jsonrpc: '2.0', id, result: {
+      sessionId: 'mock-sess-' + sessSeq,
+      configOptions: [
+        { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: currentModel,
+          options: [{ value: 'mock-fast', name: 'Mock Fast' }, { value: 'mock-pro', name: 'Mock Pro' }] },
+        { id: 'thought_level', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: currentEffort,
+          options: [{ value: 'none', name: 'None' }, { value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] },
+        { id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: currentMode,
+          options: [{ value: 'default', name: 'Default' }, { value: 'auto', name: 'Auto' }, { value: 'bypass', name: 'Bypass' }] }
+      ]
+    }});
+  } else if (method === 'session/set_config_option') {
+    if (params.configId === 'model') currentModel = params.value;
+    if (params.configId === 'thought_level') currentEffort = params.value;
+    if (params.configId === 'mode') currentMode = params.value;
+    send({ jsonrpc: '2.0', id, result: {} });
+  } else if (method === 'session/prompt') {
+    const hasImg = (params.prompt || []).some(b => b.type === 'image');
+    send({ jsonrpc: '2.0', method: 'session/update', params: {
+      sessionId: params.sessionId,
+      update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking:' + currentEffort } }
+    }});
+    send({ jsonrpc: '2.0', method: 'session/update', params: {
+      sessionId: params.sessionId,
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: '编辑 config.json', status: 'in_progress' }
+    }});
+    const pid = ++permId;
+    pendingPerms.set(pid, (res) => {
+      const approved = res && res.outcome && res.outcome.optionId === 'allow-1';
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: {
+          type: 'text',
+          text: `model=${currentModel};img=${hasImg};approved=${approved};sess=${params.sessionId}`
+        }}
+      }});
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    });
+    send({ jsonrpc: '2.0', id: pid, method: 'session/request_permission', params: {
+      sessionId: params.sessionId,
+      toolCall: { toolCallId: 'tc-1', title: '编辑 config.json', rawInput: { path: 'config.json' } },
+      options: [
+        { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'deny-1', name: 'Reject once', kind: 'reject_once' }
+      ]
+    }});
+  } else if (method === 'session/close') {
+    send({ jsonrpc: '2.0', id, result: {} });
+  } else if (id !== undefined) {
+    send({ jsonrpc: '2.0', id, result: {} });
+  }
+});
+"#;
+        let profile = ProviderProfile {
+            keep_loaded: true,
+            id: "acp-mock-test".into(),
+            kind: "acp:custom".into(),
+            display_name: "Mock ACP".into(),
+            auth_kind: "external".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            config: json!({
+                "command": node.to_string_lossy().to_string(),
+                "args": ["-e", script],
+            }),
+            config_fields: vec![],
+            actions: vec![],
+        };
+
+        let runtime = AcpRuntime::default();
+        let probe = runtime.probe_profile(&profile).await.unwrap();
+        assert!(probe.snapshot.ready);
+        assert!(probe.snapshot.supports_image);
+        assert_eq!(probe.models.len(), 2);
+
+        // 1. 保守模式 + 图片 + 审批通过 + 会话复用
+        let mut saw_step = false;
+        let mut saw_perm_title = String::new();
+        let result = runtime
+            .run_prompt(
+                &profile,
+                AcpPromptInput {
+                    system_prompt: "sys".into(),
+                    user_prompt: "hi".into(),
+                    images: vec![AcpImageInput {
+                        mime_type: "image/png".into(),
+                        base64_data: "QUJD".into(),
+                    }],
+                    history_prefix: String::new(),
+                    model: "mock-pro".into(),
+                    reasoning_effort: "high".into(),
+                    permission_mode: AcpPermissionMode::Conservative,
+                    workspace_dir: None,
+                    reuse_session_key: Some("ask-1".into()),
+                },
+                CancellationToken::new(),
+                |ev| {
+                    if let AcpStreamEvent::ToolStep(step) = ev {
+                        saw_step = step.title.contains("config.json");
+                    }
+                },
+                |perm| {
+                    saw_perm_title = perm.title;
+                    let _ = perm.decision.send(true);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(saw_step);
+        assert_eq!(saw_perm_title, "编辑 config.json");
+        assert_eq!(result.reasoning, "thinking:high");
+        assert!(result.output.contains("model=mock-pro;img=true;approved=true;sess=mock-sess-2"));
+
+        // 2. 同 key 第二轮复用同一 session，但 NoTools 自动拒绝权限
+        let result2 = runtime
+            .run_prompt(
+                &profile,
+                AcpPromptInput {
+                    system_prompt: "sys".into(),
+                    user_prompt: "polish".into(),
+                    images: vec![],
+                    history_prefix: String::new(),
+                    model: "mock-fast".into(),
+                    reasoning_effort: "zero".into(),
+                    permission_mode: AcpPermissionMode::NoTools,
+                    workspace_dir: None,
+                    reuse_session_key: None,
+                },
+                CancellationToken::new(),
+                |_| {},
+                |_| panic!("NoTools 模式不应触发交互审批回调"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result2.reasoning, "thinking:none");
+        assert!(result2.output.contains("approved=false"));
+
+        runtime.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn probe_preserves_auth_required_snapshot_on_32000() {
+        let Some(node) = resolve_executable("node") else {
+            return;
+        };
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: 'auth-mock', title: 'Auth Mock', version: '0.1.0' },
+      agentCapabilities: { promptCapabilities: { image: true } },
+      authMethods: [{ id: 'chat-gpt' }]
+    }});
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Please login' } });
+  }
+});
+"#;
+        let profile = ProviderProfile {
+            keep_loaded: false,
+            id: "acp-auth-test".into(),
+            kind: "acp:codex".into(),
+            display_name: "Codex".into(),
+            auth_kind: "external".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            config: json!({
+                "command": node.to_string_lossy().to_string(),
+                "args": ["-e", script],
+            }),
+            config_fields: vec![],
+            actions: vec![],
+        };
+        let runtime = AcpRuntime::default();
+        let probe = runtime.probe_profile(&profile).await.unwrap();
+        assert!(!probe.snapshot.ready);
+        assert!(probe.snapshot.auth_required);
+        assert_eq!(probe.snapshot.agent_name, "auth-mock");
+        assert!(probe.snapshot.supports_image);
+        assert!(probe.models.is_empty());
+
+        assert!(should_auto_allow(AcpPermissionMode::Conservative, "read"));
+        assert!(!should_auto_allow(AcpPermissionMode::Conservative, "edit"));
+        assert!(should_auto_allow(AcpPermissionMode::Auto, "edit"));
+        assert!(!should_auto_allow(AcpPermissionMode::Auto, "execute"));
+        runtime.shutdown_all();
+    }
+}

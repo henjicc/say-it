@@ -103,7 +103,10 @@ pub(crate) fn provider_profile_for_execution(
     let mut profile = find_profile(&settings, provider_id)
         .cloned()
         .ok_or_else(|| format!("供应商 {provider_id} 不存在"))?;
-    if profile.kind.starts_with("plugin:") || profile.kind.starts_with("model-pack:") {
+    if profile.kind.starts_with("plugin:")
+        || profile.kind.starts_with("model-pack:")
+        || crate::providers::acp::is_acp_provider(&profile)
+    {
         return Ok(profile);
     }
     for field in config_fields_for(&profile)
@@ -166,6 +169,8 @@ pub(crate) fn provider_settings_response(
             let has_key = !configured_secrets.is_empty();
             let configured = if profile.kind == crate::providers::apple_speech::PROVIDER_KIND {
                 crate::providers::apple_speech::status().available
+            } else if crate::providers::acp::is_acp_provider(profile) {
+                crate::providers::acp::acp_profile_ready(profile)
             } else {
                 has_key
             };

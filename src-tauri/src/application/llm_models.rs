@@ -188,6 +188,58 @@ pub(crate) async fn refresh_llm_models(
 ) -> Result<ProviderSettingsResponse, String> {
     let attempted_at = now_millis();
     let requested_profile = provider_profile_for_execution(&state, &provider_id)?;
+    if crate::providers::acp::is_acp_provider(&requested_profile) {
+        state.acp_runtime.invalidate_provider(&provider_id);
+        let probe_res = state.acp_runtime.probe_profile(&requested_profile).await;
+        let (settings, status_err) = {
+            let mut guard = state
+                .providers
+                .lock()
+                .map_err(|_| "大语言模型配置锁失败".to_string())?;
+            let mut settings = normalize_settings(guard.clone());
+            let profile = settings
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == provider_id)
+                .ok_or_else(|| format!("供应商 {provider_id} 已被删除"))?;
+            if let Some(target) = profile.config.as_object_mut() {
+                target.insert("modelListAttemptedAt".to_string(), attempted_at.into());
+            }
+            let status_err = match &probe_res {
+                Ok(probe) => {
+                    crate::providers::acp::apply_probe_to_profile(profile, probe)?;
+                    if !probe.snapshot.ready {
+                        let msg = if !probe.snapshot.last_error.trim().is_empty() {
+                            probe.snapshot.last_error.clone()
+                        } else if !probe.snapshot.auth_hint.trim().is_empty() {
+                            probe.snapshot.auth_hint.clone()
+                        } else {
+                            format!("请先在终端登录 {}", profile.display_name)
+                        };
+                        Some(msg)
+                    } else if probe.models.is_empty() {
+                        Some("Agent 未返回可用模型列表，已保留原有模型".to_string())
+                    } else {
+                        None
+                    }
+                }
+                Err(error) => {
+                    crate::providers::acp::apply_probe_error_to_profile(profile, error);
+                    Some(error.clone())
+                }
+            };
+            *guard = settings.clone();
+            (settings, status_err)
+        };
+        save_persisted_state(&app, &state)?;
+        if let Some(err) = status_err {
+            return Err(err);
+        }
+        return Ok(provider_settings_response(
+            settings,
+            Some(&state.credentials),
+        ));
+    }
     if requested_profile.kind.starts_with("plugin:")
         && requested_profile
             .capabilities

@@ -393,4 +393,20 @@ export const zhAssistant = {
   "assistant.liveInterpret.exportConfirm": "选择位置并导出",
   "assistant.liveInterpret.exporting": "正在导出…",
   "assistant.liveInterpret.exportSuccess": "已导出 {count} 个文件",
+
+  // ACP Agent permissions (Ask)
+  "assistant.acp.permissionLabel": "Agent 执行权限",
+  "assistant.acp.permissionHint": "控制 Agent 在问答中可调用的工具范围；听写润色、选区编辑与翻译输入始终禁用工具。",
+  "assistant.acp.permNoTools": "纯对话（禁用工具）",
+  "assistant.acp.permConservative": "保守（推荐 · 写入前确认）",
+  "assistant.acp.permAuto": "自动批准（工作区内免确认）",
+  "assistant.acp.permBypass": "完全放开（Bypass）",
+  "assistant.acp.workspaceLabel": "Agent 工作目录",
+  "assistant.acp.workspaceHint": "Agent 仅在此目录内读写或执行命令；留空则自动使用内置隔离空沙箱。",
+  "assistant.acp.workspacePlaceholder": "默认使用隔离空沙箱",
+  "assistant.acp.browseWorkspace": "选择",
+  "assistant.acp.clearWorkspace": "清空",
+  "assistant.acp.bypassConfirmTitle": "确认开启完全放开（Bypass）？",
+  "assistant.acp.bypassConfirmMessage": "开启后，Agent 在智能助手问答中执行文件修改、终端命令或其他操作时将跳过所有确认提示。建议仅在受信任的工作目录中使用，或改用「保守」/「自动批准」模式。",
+  "assistant.acp.bypassConfirmAction": "确认开启 Bypass",
 } as const;

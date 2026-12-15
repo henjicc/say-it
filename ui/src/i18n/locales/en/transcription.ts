@@ -330,4 +330,5 @@ export const enTranscription: Record<keyof typeof zhTranscription, string> = {
   "transcription.simple.renameModalTitle": "Rename Speaker",
   "transcription.simple.renameModalDesc": "Updates all segments for this speaker in the current transcript, including exports and AI summaries.",
   "transcription.simple.renamePlaceholder": "Enter name or role",
+  "transcription.aiOptimize.acpUnsupportedIssue": "Subtitle AI Optimization does not support Agent (ACP). Please choose a cloud or local model",
 };

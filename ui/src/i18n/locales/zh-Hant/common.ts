@@ -204,4 +204,5 @@ export const zhHantCommon: Record<keyof typeof zhCommon, string> = {
   "common.updater.checkModelsFailed": "檢查本機模型更新失敗：{error}",
   "common.updater.checkPluginsFailed": "檢查官方外掛更新失敗：{error}",
   "common.updater.sourceCnb": "CNB 鏡像站",
+  "common.translation.acpUnsupportedForSubtitles": "即時字幕翻譯不支援 Agent（ACP），請改選雲端或本機模型。",
 };

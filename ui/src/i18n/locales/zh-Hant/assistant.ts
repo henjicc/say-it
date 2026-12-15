@@ -395,4 +395,20 @@ export const zhHantAssistant: Record<keyof typeof zhAssistant, string> = {
   "assistant.liveInterpret.exportConfirm": "選擇位置並匯出",
   "assistant.liveInterpret.exporting": "正在匯出…",
   "assistant.liveInterpret.exportSuccess": "已匯出 {count} 個檔案",
+
+  // ACP Agent permissions (Ask)
+  "assistant.acp.permissionLabel": "Agent 執行權限",
+  "assistant.acp.permissionHint": "控制 Agent 在問答中可呼叫的工具範圍；聽寫潤飾、選區編輯與翻譯輸入始終停用工具。",
+  "assistant.acp.permNoTools": "純對話（停用工具）",
+  "assistant.acp.permConservative": "保守（推薦 · 寫入前確認）",
+  "assistant.acp.permAuto": "自動核准（工作區內免確認）",
+  "assistant.acp.permBypass": "完全放開（Bypass）",
+  "assistant.acp.workspaceLabel": "Agent 工作目錄",
+  "assistant.acp.workspaceHint": "Agent 僅在此目錄內讀寫或執行命令；留空則自動使用內建隔離空沙箱。",
+  "assistant.acp.workspacePlaceholder": "預設使用隔離空沙箱",
+  "assistant.acp.browseWorkspace": "選擇",
+  "assistant.acp.clearWorkspace": "清空",
+  "assistant.acp.bypassConfirmTitle": "確認開啟完全放開（Bypass）？",
+  "assistant.acp.bypassConfirmMessage": "開啟後，Agent 在智慧助手問答中執行檔案修改、終端機命令或其他操作時將略過所有確認提示。建議僅在受信任的工作目錄中使用，或改用「保守」/「自動核准」模式。",
+  "assistant.acp.bypassConfirmAction": "確認開啟 Bypass",
 };

@@ -47,6 +47,10 @@ export function resolveOnlineLlm(
  * 与后端 `resolve_assistant_capabilities` 同口径判断模型是否支持多模态视觉看屏截图。
  */
 export function isVisionCapableLlm(profile: ProviderProfile, model: string): boolean {
+  if (profile.kind.startsWith("acp:")) {
+    const snapshot = profile.config?.acpSnapshot as { supportsImage?: unknown } | undefined;
+    return typeof snapshot?.supportsImage === "boolean" ? snapshot.supportsImage : true;
+  }
   const lowerModel = (model.trim() || String(profile.config?.model ?? "").trim()).toLowerCase();
   if (!lowerModel) return false;
   if (adapterOf(profile.kind) === "deepseek") {

@@ -3,6 +3,7 @@ import { Row, ROW_CONTROL_W } from "@/components/ui/Group";
 import { useT } from "@/i18n";
 import { ModelPicker, type ModelPickerOption } from "@/features/models/ModelPicker";
 import { llmModelValue, llmPickerOptionsForMode, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
+import { isAcpProvider } from "@/features/models/providerModels";
 import { useOfferedTranslationOptions, useUsageIssue } from "@/features/models/usage";
 import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore } from "@/store/useProviderStore";
@@ -33,8 +34,9 @@ export function TranslationModelRow({ label, hint }: { label?: string; hint?: st
   const prefs = useTranslationStore((state) => state.prefs);
   const save = useTranslationStore((state) => state.save);
   const allProfiles = useProviderStore((state) => state.profiles);
+  const defaultLlmId = useProviderStore((state) => state.defaults.llm);
   const executionMode = useExecutionModeStore((state) => state.mode);
-  const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm"));
+  const profiles = allProfiles.filter((profile) => profile.enabled && profile.capabilities.includes("llm") && !isAcpProvider(profile));
   const [error, setError] = useState("");
   const value = choiceValue(prefs);
   const dedicated = useOfferedTranslationOptions(prefs.engine === "dedicated" ? prefs.model : "");
@@ -51,16 +53,24 @@ export function TranslationModelRow({ label, hint }: { label?: string; hint?: st
     localOptions,
     selected: value,
     prefixOptions: dedicatedOptions,
+    excludeAcp: true,
   });
   const selected = options.find((option) => option.value === value);
+  const resolvedLlmProfile = prefs.engine === "llm"
+    ? allProfiles.find((p) => p.id === (prefs.llmProviderId === "default" ? defaultLlmId : prefs.llmProviderId))
+    : undefined;
+  const acpBlocked = Boolean(resolvedLlmProfile && isAcpProvider(resolvedLlmProfile));
   const fallbackLabel = prefs.engine === "llm"
     ? unavailableLlmLabel(prefs.llmProviderId, prefs.llmModel, allProfiles)
     : undefined;
-  const issue = useUsageIssue(
+  const usageIssue = useUsageIssue(
     prefs.engine === "dedicated" ? selected?.providerId : prefs.llmProviderId === "default" ? undefined : prefs.llmProviderId,
     Boolean(selected),
     prefs.engine === "dedicated" ? "translation" : "llm",
   );
+  const issue = acpBlocked
+    ? <span role="alert" className="text-[var(--color-warn)]">{t("common.translation.acpUnsupportedForSubtitles")}</span>
+    : usageIssue;
   const message = error ? <span role="alert" className="text-[var(--color-err)]">{error}</span> : issue;
   return (
     <Row label={resolvedLabel} hint={hint} message={message}>

@@ -8,7 +8,7 @@ import {
   type BrandIconVariant,
 } from "@henjicc/ai-sdk/icons";
 import { Cloud } from "lucide-react";
-import { LocalModelIcon, TeleAiIcon, XfyunIcon } from "@/components/ui/icons";
+import { AcpAgentIcon, AntigravityIcon, LocalModelIcon, TeleAiIcon, XfyunIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/cn";
 import { resolveThemeTone, useThemeStore } from "@/store/useThemeStore";
 
@@ -69,6 +69,22 @@ function collectProviderIconCandidates(target?: ProviderIconTarget | null): {
       pushCandidate(candidates, value.slice("llm:".length));
       return;
     }
+    if (value.startsWith("acp:")) {
+      const preset = value.slice("acp:".length);
+      if (preset === "codex") pushCandidate(candidates, "openai");
+      else if (preset === "claude") pushCandidate(candidates, "anthropic");
+      else if (preset === "antigravity") pushCandidate(candidates, "antigravity");
+      else pushCandidate(candidates, "acp-agent");
+      return;
+    }
+    if (value.startsWith("acp-")) {
+      const firstSegment = value.slice("acp-".length).split("-")[0];
+      if (firstSegment === "codex") pushCandidate(candidates, "openai");
+      else if (firstSegment === "claude") pushCandidate(candidates, "anthropic");
+      else if (firstSegment === "antigravity") pushCandidate(candidates, "antigravity");
+      else pushCandidate(candidates, "acp-agent");
+      return;
+    }
     if (value.startsWith("plugin:")) {
       const rest = value.slice("plugin:".length);
       pushCandidate(candidates, rest);
@@ -108,12 +124,18 @@ function collectProviderIconCandidates(target?: ProviderIconTarget | null): {
   return { candidates, endpointProfile };
 }
 
-type AppBrandIconId = "teleai" | "xfyun";
+type AppBrandIconId = "teleai" | "xfyun" | "antigravity" | "acp-agent";
 
 /** 识别由应用内置补充的品牌矢量图标（例如官方插件供应商，尚未进入 SDK 图标库）。 */
 function resolveAppBrandIcon(target?: ProviderIconTarget | null): AppBrandIconId | null {
   const { candidates } = collectProviderIconCandidates(target);
   for (const candidate of candidates) {
+    if (candidate === "antigravity" || candidate === "agy") {
+      return "antigravity";
+    }
+    if (candidate === "acp-agent") {
+      return "acp-agent";
+    }
     if (
       candidate === "teleai"
       || candidate.startsWith("teleai-")
@@ -246,6 +268,36 @@ export function ProviderIcon({
         )}
       >
         <XfyunIcon theme={resolvedTheme} variant={variant} idPrefix={idPrefix} />
+      </span>
+    );
+  }
+
+  if (appBrandIcon === "antigravity") {
+    return (
+      <span
+        aria-hidden
+        data-provider-icon="antigravity"
+        className={cn(
+          "inline-flex shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full",
+          className,
+        )}
+      >
+        <AntigravityIcon theme={resolvedTheme} variant={variant} />
+      </span>
+    );
+  }
+
+  if (appBrandIcon === "acp-agent") {
+    return (
+      <span
+        aria-hidden
+        data-provider-icon="acp-agent"
+        className={cn(
+          "inline-flex shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full",
+          className,
+        )}
+      >
+        <AcpAgentIcon theme={resolvedTheme} variant={variant} />
       </span>
     );
   }
