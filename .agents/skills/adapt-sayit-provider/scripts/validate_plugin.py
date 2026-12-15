@@ -173,6 +173,8 @@ def validate(root: Path) -> dict:
             fail(f"{label} ID 不合法（须以小写字母或数字起止，不含连续点号或系统保留名）：{value!r}")
     if not str(data.get("name", "")).strip() or not str(data.get("version", "")).strip():
         fail("name 和 version 不能为空")
+    if "description" in data and not isinstance(data["description"], str):
+        fail("description 如需声明必须为字符串，不能为 null 或其他类型")
     capabilities = set(provider.get("capabilities", []))
     if not capabilities & {"asr", "translation", "speech-translation", "customization", "ocr", "llm"}:
         fail("provider.capabilities 未声明受支持能力")

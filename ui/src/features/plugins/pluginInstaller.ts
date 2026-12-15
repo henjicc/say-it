@@ -7,6 +7,7 @@ import { useProviderStore } from "@/store/useProviderStore";
 export interface PluginSummary {
   id: string;
   name: string;
+  description?: string;
   version: string;
   providerId: string;
   capabilities?: string[];

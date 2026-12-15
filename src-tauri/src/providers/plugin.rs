@@ -21,6 +21,8 @@ pub struct PluginManifest {
     pub api_version: u32,
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub version: String,
     pub provider: PluginProviderManifest,
     pub source: PluginSourceManifest,
@@ -264,6 +266,8 @@ pub struct PluginLoadError {
 pub struct PluginSummary {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub version: String,
     pub provider_id: String,
     pub capabilities: Vec<String>,
@@ -1421,6 +1425,13 @@ impl PluginRegistry {
                 .map(|plugin| PluginSummary {
                     id: plugin.manifest.id.clone(),
                     name: plugin.manifest.name.clone(),
+                    description: plugin
+                        .manifest
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     version: plugin.manifest.version.clone(),
                     provider_id: plugin.manifest.provider.id.clone(),
                     capabilities: plugin.manifest.provider.capabilities.clone(),

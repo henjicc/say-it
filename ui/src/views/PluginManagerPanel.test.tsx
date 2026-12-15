@@ -512,4 +512,26 @@ describe("插件页", () => {
     resolveInstall({ apiVersion: 5, errors: [], plugins: [installedTeleai] });
     await waitFor(() => expect(screen.queryByText("正在下载并校验官方插件包…")).toBeNull());
   });
+
+  it("已安装的本地导入插件直接展示清单简介并按复用品牌渲染图标", async () => {
+    cmd.mockResolvedValue({
+      apiVersion: 5,
+      errors: [],
+      plugins: [
+        plugin({
+          id: "official.bailian-livetranslate",
+          name: "阿里云百炼同声传译",
+          description: "支持声音克隆实时语音翻译与双语字幕同步。",
+          providerId: "bailian-livetranslate",
+          credentialProviderId: "bailian",
+          runtimeKind: "javascript",
+          modelPack: undefined,
+        }),
+      ],
+    });
+    const { container } = render(<PluginsPanel />);
+    expect(await screen.findByText("阿里云百炼同声传译")).toBeInTheDocument();
+    expect(screen.getByText("支持声音克隆实时语音翻译与双语字幕同步。")).toBeInTheDocument();
+    expect(container.querySelector('[data-provider-icon="bailian"]')).not.toBeNull();
+  });
 });

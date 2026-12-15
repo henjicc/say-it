@@ -293,7 +293,7 @@ export const zhHantAssistant: Record<keyof typeof zhAssistant, string> = {
   "assistant.liveInterpret.stopping": "正在停止…",
   "assistant.liveInterpret.openGuide": "使用指南",
   "assistant.liveInterpret.pluginRequiredTitle": "尚未安裝同步口譯外掛",
-  "assistant.liveInterpret.pluginRequiredDesc": "安裝「阿里雲百煉即時同傳」.sayit 外掛後即可啟用聲音複製同步口譯，並自動共用現有百煉 API Key，無須重複設定。",
+  "assistant.liveInterpret.pluginRequiredDesc": "安裝「阿里雲百煉同聲傳譯」.sayit 外掛後即可啟用聲音複製同步口譯，並自動共用現有百煉 API Key，無須重複設定。",
   "assistant.liveInterpret.openPluginManager": "前往外掛管理",
   "assistant.liveInterpret.missingKeyNotice": "請先在模型設定中填寫「{provider}」API Key，此外掛將直接共用該金鑰。",
   "assistant.liveInterpret.configureKey": "前往填寫金鑰",

@@ -291,7 +291,7 @@ export const zhAssistant = {
   "assistant.liveInterpret.stopping": "正在停止…",
   "assistant.liveInterpret.openGuide": "使用指南",
   "assistant.liveInterpret.pluginRequiredTitle": "尚未安装同声传译插件",
-  "assistant.liveInterpret.pluginRequiredDesc": "安装「阿里云百炼实时同传」.sayit 插件后即可启用声音克隆同声传译，并自动复用现有百炼 API Key，无需重复配置。",
+  "assistant.liveInterpret.pluginRequiredDesc": "安装「阿里云百炼同声传译」.sayit 插件后即可启用声音克隆同声传译，并自动复用现有百炼 API Key，无需重复配置。",
   "assistant.liveInterpret.openPluginManager": "前往插件管理",
   "assistant.liveInterpret.missingKeyNotice": "请先在模型设置中填写「{provider}」API Key，本插件将直接复用该密钥。",
   "assistant.liveInterpret.configureKey": "去填写密钥",

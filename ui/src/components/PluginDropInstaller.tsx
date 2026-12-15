@@ -290,6 +290,9 @@ export function PluginDropInstaller() {
                 <p className="text-sm font-medium text-[var(--color-fg)]">{preview.name}</p>
                 <span className="text-xs text-[var(--color-fg-subtle)]">v{preview.version}</span>
               </div>
+              {preview.description && (
+                <p className="mt-2.5 break-words text-xs leading-relaxed text-[var(--color-fg-muted)]">{preview.description}</p>
+              )}
               <dl className="mt-4 grid grid-cols-[76px_1fr] gap-x-3 gap-y-2 text-sm">
                 <dt className="text-[var(--color-fg-subtle)]">{t("models.pluginDrop.capabilities")}</dt>
                 <dd className="text-[var(--color-fg)]">
@@ -329,6 +332,7 @@ interface PackagePreview {
   sourcePath: string;
   packageKind: "provider-plugin" | "model-pack";
   name: string;
+  description?: string;
   version: string;
   capabilities: string[];
   modelLabels: string[];

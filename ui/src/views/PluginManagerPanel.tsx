@@ -413,7 +413,7 @@ function DownloadMeter({ name, progress, totalBytes, busy, onPause, onCancel }: 
 }
 
 function RowDescription({ text }: { text?: string }) {
-  return text ? <p className="mt-1 text-xs leading-relaxed text-[var(--color-fg-subtle)]">{text}</p> : null;
+  return text ? <p className="mt-1 break-words text-xs leading-relaxed text-[var(--color-fg-subtle)]">{text}</p> : null;
 }
 
 function RowError({ text }: { text?: string }) {
@@ -575,7 +575,11 @@ function InstalledRow({ plugin, manager, hardware, update, officialPluginUpdate,
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             {!pack && (
               <ProviderIcon
-                provider={{ id: plugin.providerId || plugin.id, kind: `plugin:${plugin.id}` }}
+                provider={{
+                  id: plugin.providerId || plugin.id,
+                  providerId: plugin.credentialProviderId,
+                  kind: `plugin:${plugin.id}`,
+                }}
                 className="h-4 w-4"
                 fallback={null}
               />
@@ -934,7 +938,7 @@ export function LocalModelsPanel({ simple = false }: { simple?: boolean } = {}) 
     !installed || (installed.modelPack?.downloadable === true && !["ready", "superseded"].includes(installed.modelPack.state));
 
   const renderEntry = ({ id, pack, installed }: ModelEntry, brief = false) => {
-    const description = brief ? undefined : localModelDescription(id) ?? pack?.description;
+    const description = brief ? undefined : localModelDescription(id) ?? installed?.description ?? pack?.description;
     return installed
       ? <InstalledRow key={id} plugin={installed} manager={manager} hardware={hardware} description={description} update={pack && isNewerModelVersion(pack.version, installed.version) ? pack : undefined} />
       : <AvailableRow key={id} pack={pack!} manager={manager} hardware={hardware} description={description} />;
@@ -1116,7 +1120,7 @@ export function PluginsPanel({ onConfigureProvider, canConfigureProvider }: {
                   plugin={plugin}
                   manager={manager}
                   officialPluginUpdate={update}
-                  description={official?.description}
+                  description={plugin.description || official?.description}
                   onConfigure={
                     onConfigureProvider && plugin.providerId && (!canConfigureProvider || canConfigureProvider(plugin.providerId))
                       ? () => onConfigureProvider(plugin.providerId)

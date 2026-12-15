@@ -70,7 +70,14 @@ function collectProviderIconCandidates(target?: ProviderIconTarget | null): {
       return;
     }
     if (value.startsWith("plugin:")) {
-      pushCandidate(candidates, value.slice("plugin:".length));
+      const rest = value.slice("plugin:".length);
+      pushCandidate(candidates, rest);
+      if (rest.startsWith("official.")) {
+        const stripped = rest.slice("official.".length);
+        pushCandidate(candidates, stripped);
+        const firstSegment = stripped.split(/[-.]/)[0];
+        if (firstSegment) pushCandidate(candidates, firstSegment);
+      }
       return;
     }
     pushCandidate(candidates, value);
@@ -80,6 +87,11 @@ function collectProviderIconCandidates(target?: ProviderIconTarget | null): {
       pushCandidate(candidates, rest);
       const firstSegment = rest.split("-")[0];
       if (firstSegment) pushCandidate(candidates, firstSegment);
+    } else if (value.startsWith("official.")) {
+      const rest = value.slice("official.".length);
+      pushCandidate(candidates, rest);
+      const firstSegment = rest.split(/[-.]/)[0];
+      if (firstSegment) pushCandidate(candidates, firstSegment);
     }
   };
 
@@ -87,9 +99,9 @@ function collectProviderIconCandidates(target?: ProviderIconTarget | null): {
     collectFromRaw(target);
   } else {
     endpointProfile = target.endpointProfile;
+    collectFromRaw(target.providerId);
     collectFromRaw(target.adapter);
     collectFromRaw(target.kind);
-    collectFromRaw(target.providerId);
     collectFromRaw(target.id);
   }
 
@@ -145,6 +157,10 @@ export function resolveProviderBrandIcon(target?: ProviderIconTarget | null): Br
     }
     const providerIcon = findProviderIcon(candidate, endpointProfile ? { endpointProfile } : undefined);
     if (providerIcon) return providerIcon;
+  }
+
+  for (const candidate of candidates) {
+    if (NON_BRAND_IDS.has(candidate)) continue;
     const modelIcon = findModelIcon(candidate);
     if (modelIcon) return modelIcon;
   }

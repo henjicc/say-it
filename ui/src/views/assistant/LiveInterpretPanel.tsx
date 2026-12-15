@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { BookOpen, Copy, Download, Radio, Square, Trash2, Volume2 } from "lucide-react";
+import { BookOpen, Copy, Radio, Square, Trash2, Upload, Volume2 } from "lucide-react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Group, Reveal, Row, ROW_CONTROL_W } from "@/components/ui/Group";
@@ -1014,7 +1014,7 @@ export function LiveInterpretStage({ compact = false }: { compact?: boolean } = 
                 disabled={!canExport}
                 onClick={() => setExportOpen(true)}
               >
-                <Download className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                <Upload className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
               </IconButton>
             </Tooltip>
             <Tooltip content={t("assistant.liveInterpret.clearHistoryTooltip")}>

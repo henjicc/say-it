@@ -80,6 +80,8 @@ pub struct PackagePreview {
     pub source_path: String,
     pub package_kind: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub version: String,
     pub capabilities: Vec<String>,
     pub model_labels: Vec<String>,
@@ -608,6 +610,12 @@ pub fn preview_from_path(app: &tauri::AppHandle, source: &Path) -> Result<Packag
             source_path: source.to_string_lossy().into_owned(),
             package_kind: declaration.kind,
             name: manifest.name,
+            description: manifest
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             version: manifest.version,
             capabilities,
             model_labels: manifest
@@ -1404,6 +1412,10 @@ mod tests {
                 "v5 不应序列化旧字段 {deprecated}"
             );
         }
+        assert!(
+            reserialized.get("description").is_none(),
+            "未声明 description 时不得写入签名载荷，避免既有插件签名失效"
+        );
     }
 
     #[test]

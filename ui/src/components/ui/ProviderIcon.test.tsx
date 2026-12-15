@@ -19,6 +19,8 @@ describe("resolveProviderBrandIcon", () => {
     expect(resolveProviderBrandIcon({ id: "llm-gemini", kind: "llm:gemini" })?.id).toBe("gemini");
     expect(resolveProviderBrandIcon({ id: "llm-openai", kind: "llm:openai" })?.id).toBe("openai");
     expect(resolveProviderBrandIcon("google-ai-studio")?.id).toBe("google-ai-studio");
+    expect(resolveProviderBrandIcon({ id: "bailian-livetranslate", providerId: "bailian", kind: "plugin:official.bailian-livetranslate" })?.id).toBe("bailian");
+    expect(resolveProviderBrandIcon({ id: "official.bailian-livetranslate", kind: "plugin:official.bailian-livetranslate" })?.id).toBe("bailian");
   });
 
   it("returns null for local, custom, or uncataloged providers", () => {
