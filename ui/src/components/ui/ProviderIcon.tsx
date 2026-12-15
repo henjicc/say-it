@@ -282,7 +282,7 @@ export function ProviderIcon({
           className,
         )}
       >
-        <AntigravityIcon theme={resolvedTheme} variant={variant} />
+        <AntigravityIcon theme={resolvedTheme} variant={variant} idPrefix={idPrefix} />
       </span>
     );
   }

@@ -220,30 +220,87 @@ export function XfyunIcon({
   );
 }
 
-/** Antigravity Agent 矢量图标（24×24 光学平衡几何飞翼徽标）。 */
+const ANTIGRAVITY_PATH =
+  "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z";
+
+/**
+ * Google Antigravity 品牌矢量图标（24×24 光学平衡）：
+ * 基于官方 Antigravity 拱形徽标曲线与 Google 四色色阶重绘，与站内 Gemini 等品牌图标保持一致的光学留白、
+ * 无滤镜矢量渐变风格及明暗/单色适配，并通过唯一前缀隔离 `<defs>` ID。
+ */
 export function AntigravityIcon({
   theme = "light",
   variant = "color",
+  idPrefix,
   className,
 }: {
   theme?: "light" | "dark";
   variant?: "color" | "mono";
+  idPrefix?: string;
   className?: string;
 }) {
+  const rawId = useId();
+  const prefix = idPrefix ?? `agy_${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const mono = variant === "mono";
-  const fill = mono ? "currentColor" : theme === "dark" ? "#60A5FA" : "#2563EB";
-  const accent = mono ? "var(--color-bg)" : theme === "dark" ? "#93C5FD" : "#1D4ED8";
+  const dark = theme === "dark";
+
+  const blue = dark ? "#4C96FF" : "#3186FF";
+  const green = dark ? "#14C96E" : "#00B95C";
+  const yellowBright = dark ? "#FFE84D" : "#FFE432";
+  const yellowWarm = dark ? "#FFC726" : "#FBBC04";
+  const red = dark ? "#FF5752" : "#FC413D";
+  const periwinkle = dark ? "#88ABFF" : "#749BFF";
+
+  const greenId = `${prefix}_green`;
+  const yellowId = `${prefix}_yellow`;
+  const redId = `${prefix}_red`;
+  const blueId = `${prefix}_blue`;
+  const mistId = `${prefix}_mist`;
+
   return (
     <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
-      <path
-        d="M12 2.8L20.4 19.8c.35.72-.35 1.48-1.08 1.16l-5.75-2.55a3.9 3.9 0 0 0-3.14 0l-5.75 2.55c-.73.32-1.43-.44-1.08-1.16L12 2.8z"
-        fill={fill}
-      />
-      <path
-        d="M12 7.4l3.85 7.9-2.85-1.2a2.6 2.6 0 0 0-2 0l-2.85 1.2L12 7.4z"
-        fill={accent}
-        fillOpacity={mono ? 0.85 : 0.4}
-      />
+      {!mono && (
+        <defs>
+          <radialGradient id={greenId} cx="1.8" cy="11.2" r="11.2" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor={green} />
+            <stop offset="56%" stopColor={green} stopOpacity="0.88" />
+            <stop offset="100%" stopColor={green} stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={yellowId} cx="7.2" cy="2.2" r="9.6" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor={yellowBright} />
+            <stop offset="48%" stopColor={yellowWarm} stopOpacity="0.92" />
+            <stop offset="100%" stopColor={yellowWarm} stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={redId} cx="19.6" cy="5.6" r="11.0" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor={red} />
+            <stop offset="52%" stopColor={red} stopOpacity="0.9" />
+            <stop offset="100%" stopColor={red} stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={blueId} cx="12" cy="22.5" r="14.5" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor={blue} />
+            <stop offset="56%" stopColor={blue} stopOpacity="0.88" />
+            <stop offset="100%" stopColor={blue} stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={mistId} cx="20.2" cy="13.8" r="6.8" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor={periwinkle} stopOpacity="0.68" />
+            <stop offset="100%" stopColor={periwinkle} stopOpacity="0" />
+          </radialGradient>
+        </defs>
+      )}
+      <g transform="translate(1.8 1.8) scale(0.85)">
+        {mono ? (
+          <path d={ANTIGRAVITY_PATH} fill="currentColor" />
+        ) : (
+          <>
+            <path d={ANTIGRAVITY_PATH} fill={blue} />
+            <path d={ANTIGRAVITY_PATH} fill={`url(#${greenId})`} />
+            <path d={ANTIGRAVITY_PATH} fill={`url(#${yellowId})`} />
+            <path d={ANTIGRAVITY_PATH} fill={`url(#${redId})`} />
+            <path d={ANTIGRAVITY_PATH} fill={`url(#${blueId})`} />
+            <path d={ANTIGRAVITY_PATH} fill={`url(#${mistId})`} />
+          </>
+        )}
+      </g>
     </svg>
   );
 }
