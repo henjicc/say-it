@@ -757,8 +757,14 @@ fn normalize_llm_profile_config(profile: &mut ProviderProfile) {
     }
     let mut models = llm_models_from_config(&profile.config);
     models.retain(|model| !is_hidden_llm_model(profile, &model.name));
+    let is_acp = crate::providers::acp::is_acp_provider(profile);
     for model in &mut models {
-        model.reasoning_effort = normalized_reasoning_effort(&model.reasoning_effort).to_string();
+        if is_acp {
+            model.reasoning_effort = model.reasoning_effort.trim().to_string();
+        } else {
+            model.reasoning_effort =
+                normalized_reasoning_effort(&model.reasoning_effort).to_string();
+        }
     }
     let _ = set_llm_models(&mut profile.config, &models);
     seed_recommended_llm_models(profile);

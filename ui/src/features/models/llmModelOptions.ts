@@ -73,16 +73,20 @@ export function manualLlmModel(name: string): LlmModelConfig {
 export function llmModelsFromProfile(profile: ProviderProfile): LlmModelConfig[] {
   const rawModels = Array.isArray(profile.config?.models) ? profile.config.models : [];
   const models: LlmModelConfig[] = [];
+  const isAcp = isAcpProvider(profile);
   for (const value of rawModels) {
     if (!value || typeof value !== "object") continue;
     const raw = value as Record<string, unknown>;
     const name = typeof raw.name === "string" ? raw.name.trim() : "";
     if (!name || models.some((model) => model.name === name)) continue;
+    const reasoningEffort = isAcp
+      ? (typeof raw.reasoningEffort === "string" ? raw.reasoningEffort.trim() : "")
+      : thinkingLevel(raw.reasoningEffort);
     models.push({
       name,
       source: isSource(raw.source) ? raw.source : "manual",
       availability: isAvailability(raw.availability) ? raw.availability : "unknown",
-      reasoningEffort: thinkingLevel(raw.reasoningEffort),
+      reasoningEffort,
       temperature: raw.temperature === null ? null : typeof raw.temperature === "number" ? raw.temperature : 0.1,
       maxTokens: typeof raw.maxTokens === "number" ? raw.maxTokens : null,
     });

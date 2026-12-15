@@ -715,6 +715,8 @@ pub(crate) fn resolve_assistant_capabilities(
     if crate::providers::acp::is_acp_provider(&profile) {
         let ready = crate::providers::acp::acp_profile_ready(&profile);
         let vision = crate::providers::acp::acp_profile_supports_image(&profile);
+        let reasoning =
+            crate::providers::acp::acp_model_supports_reasoning(&profile, &model_name);
         return AssistantCapabilities {
             provider_id: profile.id,
             provider_name: profile.display_name,
@@ -723,7 +725,7 @@ pub(crate) fn resolve_assistant_capabilities(
             is_deepseek: false,
             is_acp: true,
             llm_ready: ready,
-            reasoning: true,
+            reasoning,
             web_search: false,
             vision,
             tts: false,

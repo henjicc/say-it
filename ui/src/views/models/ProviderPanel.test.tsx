@@ -367,30 +367,76 @@ describe("AddProviderModal", () => {
 describe("ProviderPanel (ACP)", () => {
   afterEach(cleanup);
 
-  it("渲染 Agent 连接控制区与模型列表，不展示 API Key 输入框", async () => {
+  it("渲染 Agent 连接控制区与按模型区分的思考档位，不展示 API Key 输入框", async () => {
     const acpProfile: ProviderProfile = {
-      id: "acp-codex-1",
-      kind: "acp:codex",
-      displayName: "Codex",
+      id: "acp-agy-1",
+      kind: "acp:antigravity",
+      displayName: "Antigravity",
       authKind: "external",
       capabilities: ["llm"],
       enabled: true,
       keepLoaded: true,
       status: { configured: true, hasApiKey: false },
       config: {
-        model: "gpt-5.4",
-        models: [llmModel("gpt-5.4", "remote")],
-        acpModelLabels: { "gpt-5.4": "GPT-5.4" },
-        acpSnapshot: { ready: true, agentName: "Codex ACP", agentVersion: "1.0", detectedRuntime: "codex-acp", supportsImage: true },
+        model: "gemini-4-neon",
+        models: [
+          { ...llmModel("gemini-4-neon", "remote"), reasoningEffort: "high" },
+          { ...llmModel("gemini-pro-orchestrator", "remote"), reasoningEffort: "" },
+        ],
+        acpModelLabels: {
+          "gemini-4-neon": "Gemini 4 Neon",
+          "gemini-pro-orchestrator": "Orchestrator (Carbon)",
+        },
+        acpSnapshot: {
+          ready: true,
+          agentName: "Antigravity ACP Server",
+          agentVersion: "1.5.30",
+          detectedRuntime: "agy acp",
+          supportsImage: true,
+          availableReasoningValues: ["low", "medium", "high", "xhigh"],
+          modelReasoning: {
+            "gemini-4-neon": {
+              configId: "thought_level",
+              defaultValue: "high",
+              options: [
+                { value: "low", label: "Low" },
+                { value: "medium", label: "Medium" },
+                { value: "high", label: "High" },
+                { value: "xhigh", label: "Extra" },
+              ],
+            },
+            "gemini-pro-orchestrator": {
+              configId: null,
+              defaultValue: null,
+              options: [],
+            },
+          },
+        },
       },
     };
     profiles = [acpProfile];
     render(<ProviderPanel profile={acpProfile} />);
 
     expect(screen.queryByLabelText("API Key")).not.toBeInTheDocument();
-    expect(screen.getByText(/已就绪 · Codex ACP 1\.0/)).toBeInTheDocument();
-    expect(screen.getByText("GPT-5.4")).toBeInTheDocument();
+    expect(screen.getByText(/已就绪 · Antigravity ACP Server 1\.5\.30/)).toBeInTheDocument();
+    expect(screen.getByText("Gemini 4 Neon")).toBeInTheDocument();
+    expect(screen.getByText("Orchestrator (Carbon)")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "登录" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "检测连接" })).toBeInTheDocument();
+
+    // 支持思考调节的模型展示其真实档位（低/中/高/超高），不支持思考的 Orchestrator 不展示下拉框。
+    updateConfig.mockReset().mockResolvedValue(acpProfile);
+    const neonThinking = screen.getByRole("combobox", { name: "Gemini 4 Neon 思考程度" });
+    expect(neonThinking).toHaveTextContent("思考：高");
+    expect(screen.queryByRole("combobox", { name: "Orchestrator (Carbon) 思考程度" })).not.toBeInTheDocument();
+    fireEvent.click(neonThinking);
+    expect(await screen.findByRole("option", { name: "思考：中" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "不思考" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: "思考：超高" }));
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("acp-agy-1", {
+      models: expect.arrayContaining([
+        expect.objectContaining({ name: "gemini-4-neon", reasoningEffort: "xhigh" }),
+      ]),
+    }));
   });
 });

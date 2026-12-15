@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 use super::presets::AcpPresetId;
 
@@ -43,6 +44,30 @@ impl AcpPermissionMode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConfigOptionChoice {
+    pub value: String,
+    pub label: String,
+}
+
+/// 单个 ACP 模型对应的思考档位元数据（来自 `configOptions[category="thought_level"]`
+/// 或无 `configOptions` 时的 legacy 变体折叠）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AcpModelReasoningMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub options: Vec<AcpConfigOptionChoice>,
+    /// 仅当 Agent 不支持 `configOptions`、仅提供 legacy `models.availableModels` 笛卡尔展开时使用：
+    /// `effort -> wire modelId`（如 `"high" -> "gpt-5.3-codex/high"`）。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub legacy_variant_models: HashMap<String, String>,
+}
+
 /// 握手与探测后持久化的 ACP 能力快照（写入 `profile.config["acpSnapshot"]`）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -65,6 +90,8 @@ pub struct AcpAgentSnapshot {
     pub mode_config_id: Option<String>,
     pub available_reasoning_values: Vec<String>,
     pub available_modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub model_reasoning: HashMap<String, AcpModelReasoningMeta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,13 +166,28 @@ pub struct ParsedInit {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ParsedConfigOptions {
+    pub models: Vec<AcpDiscoveredModel>,
+    pub current_model: Option<String>,
+    pub model_config_id: Option<String>,
+    pub reasoning_config_id: Option<String>,
+    pub current_reasoning: Option<String>,
+    pub reasoning_options: Vec<AcpConfigOptionChoice>,
+    pub mode_config_id: Option<String>,
+    pub available_modes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ParsedSession {
     pub session_id: String,
     pub models: Vec<AcpDiscoveredModel>,
     pub current_model: Option<String>,
     pub model_config_id: Option<String>,
     pub reasoning_config_id: Option<String>,
+    pub current_reasoning: Option<String>,
+    pub reasoning_options: Vec<AcpConfigOptionChoice>,
     pub available_reasoning_values: Vec<String>,
+    pub model_reasoning: HashMap<String, AcpModelReasoningMeta>,
     pub mode_config_id: Option<String>,
     pub available_modes: Vec<String>,
 }
@@ -320,6 +362,258 @@ fn collect_select_options(opt: &Value) -> Vec<(String, Option<String>)> {
     out
 }
 
+/// 解析 `session/new` 或 `session/set_config_option` 返回的 `configOptions` 数组。
+pub fn parse_config_options(options: &[Value]) -> ParsedConfigOptions {
+    let mut parsed = ParsedConfigOptions::default();
+    for opt in options {
+        let id = opt
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let category = opt
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let lower_id = id.to_ascii_lowercase();
+        let lower_cat = category.to_ascii_lowercase();
+
+        if lower_cat == "model" || lower_id == "model" {
+            parsed.model_config_id = Some(id.to_string());
+            if let Some(cur) = opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parsed.current_model = Some(cur.to_string());
+            }
+            for (val, label) in collect_select_options(opt) {
+                if !parsed.models.iter().any(|m| m.id == val) {
+                    parsed.models.push(AcpDiscoveredModel { id: val, label });
+                }
+            }
+        } else if lower_cat == "thought_level"
+            || matches!(
+                lower_id.as_str(),
+                "thought_level" | "reasoning_effort" | "effort" | "thinking" | "thinking_level"
+            )
+        {
+            parsed.reasoning_config_id = Some(id.to_string());
+            parsed.current_reasoning = opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            parsed.reasoning_options = collect_select_options(opt)
+                .into_iter()
+                .map(|(value, label)| AcpConfigOptionChoice {
+                    label: label.unwrap_or_else(|| value.clone()),
+                    value,
+                })
+                .collect();
+        } else if lower_cat == "mode" || lower_id == "mode" {
+            parsed.mode_config_id = Some(id.to_string());
+            parsed.available_modes = collect_select_options(opt)
+                .into_iter()
+                .map(|(v, _)| v)
+                .collect();
+        }
+    }
+    parsed
+}
+
+fn canonical_effort_rank(raw: &str) -> Option<(&'static str, &'static str, usize)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" => Some(("none", "None", 0)),
+        "minimal" => Some(("minimal", "Minimal", 1)),
+        "low" => Some(("low", "Low", 2)),
+        "medium" | "med" => Some(("medium", "Medium", 3)),
+        "high" => Some(("high", "High", 4)),
+        "xhigh" | "extra" | "extra_high" | "extra-high" => Some(("xhigh", "Extra", 5)),
+        "max" => Some(("max", "Max", 6)),
+        _ => None,
+    }
+}
+
+fn strip_parenthesized_effort(label: &str) -> Option<(String, &'static str, &'static str, usize)> {
+    let trimmed = label.trim();
+    let open = trimmed.rfind('(')?;
+    let close = trimmed.rfind(')')?;
+    if close <= open + 1 || close + 1 != trimmed.len() {
+        return None;
+    }
+    let inside = &trimmed[open + 1..close];
+    let (effort_val, effort_label, rank) = canonical_effort_rank(inside)?;
+    let base_label = trimmed[..open].trim();
+    if base_label.is_empty() {
+        return None;
+    }
+    Some((base_label.to_string(), effort_val, effort_label, rank))
+}
+
+fn parse_legacy_effort_variant(
+    id: &str,
+    label: Option<&str>,
+) -> Option<(String, Option<String>, &'static str, &'static str, usize, bool)> {
+    // 1. `model/effort`（如 codex-acp / claude-agent-acp legacy `gpt-5.3-codex/high`）
+    if let Some((base_id, suffix)) = id.rsplit_once('/') {
+        let base_id = base_id.trim();
+        if !base_id.is_empty() {
+            if let Some((effort_val, effort_label, rank)) = canonical_effort_rank(suffix) {
+                let base_label = label.map(|l| {
+                    strip_parenthesized_effort(l)
+                        .map(|(b, _, _, _)| b)
+                        .unwrap_or_else(|| l.to_string())
+                });
+                return Some((
+                    base_id.to_string(),
+                    base_label,
+                    effort_val,
+                    effort_label,
+                    rank,
+                    true,
+                ));
+            }
+        }
+    }
+    // 2. `model-effort` + `Model Name (Effort)`（如 agy legacy `gemini-4-neon-high`）
+    if let Some((base_id, suffix)) = id.rsplit_once('-') {
+        let base_id = base_id.trim();
+        if !base_id.is_empty() {
+            if let Some((id_effort, id_label, rank)) = canonical_effort_rank(suffix) {
+                if let Some(raw_label) = label {
+                    if let Some((base_label, label_effort, _, _)) =
+                        strip_parenthesized_effort(raw_label)
+                    {
+                        if label_effort == id_effort {
+                            return Some((
+                                base_id.to_string(),
+                                Some(base_label),
+                                id_effort,
+                                id_label,
+                                rank,
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 仅用于无 `configOptions`、仅提供 legacy `models.availableModels` 的旧版 ACP Agent：
+/// 把按思考档位笛卡尔展开的 `model/effort` 或 `model-effort` 条目归并回单个模型 + 思考档位映射。
+fn collapse_legacy_effort_variants(
+    raw_models: Vec<AcpDiscoveredModel>,
+    raw_current: Option<String>,
+) -> (
+    Vec<AcpDiscoveredModel>,
+    Option<String>,
+    HashMap<String, AcpModelReasoningMeta>,
+) {
+    struct VariantEntry {
+        wire_id: String,
+        effort_val: &'static str,
+        effort_label: &'static str,
+        rank: usize,
+        is_slash: bool,
+    }
+    let mut grouped: HashMap<String, (Option<String>, Vec<VariantEntry>)> = HashMap::new();
+    let mut parsed_rows = Vec::with_capacity(raw_models.len());
+
+    for item in raw_models {
+        let variant = parse_legacy_effort_variant(&item.id, item.label.as_deref());
+        if let Some((base_id, base_label, effort_val, effort_label, rank, is_slash)) = &variant {
+            let entry = grouped
+                .entry(base_id.clone())
+                .or_insert_with(|| (base_label.clone(), Vec::new()));
+            if entry.0.is_none() {
+                entry.0 = base_label.clone();
+            }
+            entry.1.push(VariantEntry {
+                wire_id: item.id.clone(),
+                effort_val,
+                effort_label,
+                rank: *rank,
+                is_slash: *is_slash,
+            });
+        }
+        parsed_rows.push((item, variant));
+    }
+
+    let mut collapsed_models: Vec<AcpDiscoveredModel> = Vec::new();
+    let mut model_reasoning: HashMap<String, AcpModelReasoningMeta> = HashMap::new();
+    let mut wire_to_base: HashMap<String, (String, String)> = HashMap::new();
+
+    for (item, variant) in parsed_rows {
+        if let Some((base_id, _, _, _, _, _)) = variant {
+            let already_collapsed = model_reasoning.contains_key(&base_id);
+            let should_collapse = already_collapsed
+                || grouped
+                    .get(&base_id)
+                    .is_some_and(|(_, list)| list.len() >= 2 || list.iter().any(|v| v.is_slash));
+            if should_collapse {
+                if !already_collapsed {
+                    if let Some((base_label, mut variants)) = grouped.remove(&base_id) {
+                        variants.sort_by_key(|v| v.rank);
+                        let mut options = Vec::with_capacity(variants.len());
+                        let mut variant_map = HashMap::with_capacity(variants.len());
+                        for v in &variants {
+                            if !variant_map.contains_key(v.effort_val) {
+                                options.push(AcpConfigOptionChoice {
+                                    value: v.effort_val.to_string(),
+                                    label: v.effort_label.to_string(),
+                                });
+                                variant_map.insert(v.effort_val.to_string(), v.wire_id.clone());
+                            }
+                            wire_to_base.insert(
+                                v.wire_id.clone(),
+                                (base_id.clone(), v.effort_val.to_string()),
+                            );
+                        }
+                        let default_value = options.first().map(|o| o.value.clone());
+                        collapsed_models.push(AcpDiscoveredModel {
+                            id: base_id.clone(),
+                            label: base_label,
+                        });
+                        model_reasoning.insert(
+                            base_id,
+                            AcpModelReasoningMeta {
+                                config_id: None,
+                                default_value,
+                                options,
+                                legacy_variant_models: variant_map,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+        }
+        if !collapsed_models.iter().any(|m| m.id == item.id) {
+            collapsed_models.push(item);
+        }
+    }
+
+    let resolved_current = raw_current.map(|cur| {
+        if let Some((base_id, effort)) = wire_to_base.get(&cur) {
+            if let Some(meta) = model_reasoning.get_mut(base_id) {
+                meta.default_value = Some(effort.clone());
+            }
+            base_id.clone()
+        } else {
+            cur
+        }
+    });
+
+    (collapsed_models, resolved_current, model_reasoning)
+}
+
 pub fn parse_new_session_result(value: &Value) -> Result<ParsedSession, String> {
     let session_id = value
         .get("sessionId")
@@ -334,92 +628,78 @@ pub fn parse_new_session_result(value: &Value) -> Result<ParsedSession, String> 
         ..Default::default()
     };
 
-    // 1. 解析 configOptions（ACP 推荐标准字段，覆盖 Codex / Antigravity / Claude Code）。
+    // 1. 优先解析 ACP v1 标准 `configOptions`（将模型与 `thought_level` 正交分离）。
     if let Some(options) = value.get("configOptions").and_then(Value::as_array) {
-        for opt in options {
-            let id = opt
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
-            let category = opt
-                .get("category")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
-            let lower_id = id.to_ascii_lowercase();
-            let lower_cat = category.to_ascii_lowercase();
-
-            if lower_cat == "model" || lower_id == "model" {
-                parsed.model_config_id = Some(id.to_string());
-                if let Some(cur) = opt
-                    .get("currentValue")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    parsed.current_model = Some(cur.to_string());
-                }
-                for (val, label) in collect_select_options(opt) {
-                    if !parsed.models.iter().any(|m| m.id == val) {
-                        parsed.models.push(AcpDiscoveredModel { id: val, label });
-                    }
-                }
-            } else if lower_cat == "thought_level"
-                || matches!(
-                    lower_id.as_str(),
-                    "thought_level" | "reasoning_effort" | "effort" | "thinking" | "thinking_level"
-                )
-            {
-                parsed.reasoning_config_id = Some(id.to_string());
-                parsed.available_reasoning_values = collect_select_options(opt)
-                    .into_iter()
-                    .map(|(v, _)| v)
-                    .collect();
-            } else if lower_cat == "mode" || lower_id == "mode" {
-                parsed.mode_config_id = Some(id.to_string());
-                parsed.available_modes = collect_select_options(opt)
-                    .into_iter()
-                    .map(|(v, _)| v)
-                    .collect();
-            }
-        }
+        let cfg = parse_config_options(options);
+        parsed.models = cfg.models;
+        parsed.current_model = cfg.current_model;
+        parsed.model_config_id = cfg.model_config_id;
+        parsed.reasoning_config_id = cfg.reasoning_config_id;
+        parsed.current_reasoning = cfg.current_reasoning;
+        parsed.available_reasoning_values = cfg
+            .reasoning_options
+            .iter()
+            .map(|item| item.value.clone())
+            .collect();
+        parsed.reasoning_options = cfg.reasoning_options;
+        parsed.mode_config_id = cfg.mode_config_id;
+        parsed.available_modes = cfg.available_modes;
     }
 
-    // 2. 兼容传统 `models` 字段（部分 ACP v1 Agent 未迁移到 configOptions 时提供）。
-    if let Some(models_obj) = value.get("models").and_then(Value::as_object) {
-        if parsed.current_model.is_none() {
-            parsed.current_model = models_obj
-                .get("currentModelId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        }
-        if let Some(list) = models_obj.get("availableModels").and_then(Value::as_array) {
-            for item in list {
-                let Some(id) = item
-                    .get("modelId")
-                    .or_else(|| item.get("id"))
+    // 2. 仅当 `configOptions` 未提供模型列表时，才回退读取 legacy `models.availableModels`，
+    // 避免把旧协议为兼容性展开的 `model (High)/(Low)` 笛卡尔组合重复并入模型列表。
+    if parsed.models.is_empty() {
+        if let Some(models_obj) = value.get("models").and_then(Value::as_object) {
+            let legacy_current = parsed.current_model.take().or_else(|| {
+                models_obj
+                    .get("currentModelId")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                if !parsed.models.iter().any(|m| m.id == id) {
-                    let label = item
-                        .get("name")
+                    .map(str::to_string)
+            });
+            let mut raw_models = Vec::new();
+            if let Some(list) = models_obj.get("availableModels").and_then(Value::as_array) {
+                for item in list {
+                    let Some(id) = item
+                        .get("modelId")
+                        .or_else(|| item.get("id"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    parsed.models.push(AcpDiscoveredModel {
-                        id: id.to_string(),
-                        label,
-                    });
+                    else {
+                        continue;
+                    };
+                    if !raw_models.iter().any(|m: &AcpDiscoveredModel| m.id == id) {
+                        let label = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        raw_models.push(AcpDiscoveredModel {
+                            id: id.to_string(),
+                            label,
+                        });
+                    }
                 }
             }
+            let (collapsed, resolved_current, collapsed_reasoning) =
+                collapse_legacy_effort_variants(raw_models, legacy_current);
+            parsed.models = collapsed;
+            parsed.current_model = resolved_current;
+            if parsed.available_reasoning_values.is_empty() {
+                let mut union = Vec::new();
+                for meta in collapsed_reasoning.values() {
+                    for opt in &meta.options {
+                        if !union.iter().any(|v| v == &opt.value) {
+                            union.push(opt.value.clone());
+                        }
+                    }
+                }
+                parsed.available_reasoning_values = union;
+            }
+            parsed.model_reasoning = collapsed_reasoning;
         }
     }
 
@@ -445,10 +725,16 @@ pub fn parse_new_session_result(value: &Value) -> Result<ParsedSession, String> 
     Ok(parsed)
 }
 
-/// 将说吧统一的思考档位（zero/low/medium/high/xhigh/max）映射到目标 Agent 实际支持的枚举值。
+/// 将思考档位（如 Agent 原生枚举值或说吧的 zero/low/medium/high/xhigh/max）映射到目标 Agent 实际支持的枚举值。
 pub fn match_reasoning_option(requested: &str, available: &[String]) -> Option<String> {
     if available.is_empty() {
         return None;
+    }
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() {
+        if let Some(exact) = available.iter().find(|v| v.eq_ignore_ascii_case(trimmed)) {
+            return Some(exact.clone());
+        }
     }
     let find_any = |candidates: &[&str]| -> Option<String> {
         for cand in candidates {
@@ -459,19 +745,15 @@ pub fn match_reasoning_option(requested: &str, available: &[String]) -> Option<S
         None
     };
 
-    let order: &[&str] = match requested.trim().to_ascii_lowercase().as_str() {
+    let order: &[&str] = match trimmed.to_ascii_lowercase().as_str() {
         "zero" | "off" | "none" => &["none", "off", "zero", "minimal", "disabled", "low"],
+        "minimal" => &["minimal", "low", "none"],
         "low" => &["low", "minimal", "medium", "none"],
         "medium" => &["medium", "med", "default", "low", "high"],
         "high" => &["high", "medium", "extra", "xhigh", "max"],
         "xhigh" | "extra" => &["xhigh", "extra", "extra_high", "max", "high"],
         "max" => &["max", "xhigh", "extra", "high"],
-        other => {
-            if let Some(exact) = available.iter().find(|v| v.eq_ignore_ascii_case(other)) {
-                return Some(exact.clone());
-            }
-            &["low", "medium", "default"]
-        }
+        _ => &["low", "medium", "default"],
     };
     find_any(order)
 }
@@ -854,5 +1136,83 @@ mod tests {
             build_permission_response(&opts, false, true),
             json!({ "outcome": { "outcome": "cancelled" } })
         );
+    }
+
+    #[test]
+    fn config_options_supersedes_legacy_cartesian_available_models() {
+        let session = parse_new_session_result(&json!({
+            "sessionId": "sess-agy",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                    { "modelId": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let ids: Vec<&str> = session.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini-4-neon", "gemini-pro-orchestrator"]);
+        assert_eq!(session.current_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(session.current_reasoning.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn legacy_only_available_models_collapses_effort_variants_and_preserves_non_effort_parens() {
+        let session = parse_new_session_result(&json!({
+            "sessionId": "sess-legacy",
+            "models": {
+                "currentModelId": "gpt-5.3-codex/high",
+                "availableModels": [
+                    { "modelId": "gpt-5.3-codex/high", "name": "GPT-5.3 Codex (High)" },
+                    { "modelId": "gpt-5.3-codex/low", "name": "GPT-5.3 Codex (Low)" },
+                    { "modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)" },
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                    { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                ]
+            }
+        }))
+        .unwrap();
+        let ids: Vec<&str> = session.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["gpt-5.3-codex", "gemini-4-neon", "gemini-pro-orchestrator-neon"]
+        );
+        assert_eq!(session.current_model.as_deref(), Some("gpt-5.3-codex"));
+        let codex = session.model_reasoning.get("gpt-5.3-codex").unwrap();
+        assert_eq!(codex.default_value.as_deref(), Some("high"));
+        assert_eq!(
+            codex.options.iter().map(|o| o.value.as_str()).collect::<Vec<_>>(),
+            vec!["low", "high"]
+        );
+        assert_eq!(
+            codex.legacy_variant_models.get("high").map(String::as_str),
+            Some("gpt-5.3-codex/high")
+        );
+        assert!(!session.model_reasoning.contains_key("gemini-pro-orchestrator-neon"));
     }
 }

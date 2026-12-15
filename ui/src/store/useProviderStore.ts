@@ -50,7 +50,7 @@ export interface ProviderResponse {
   defaults?: ProviderDefaults;
 }
 
-export type LlmReasoningEffort = "zero" | "low" | "high";
+export type LlmReasoningEffort = "zero" | "low" | "high" | (string & {});
 export type LlmModelSource = "remote" | "manual";
 export type LlmModelAvailability = "available" | "missing" | "unknown";
 
@@ -63,6 +63,17 @@ export interface AcpPresetStatus {
   needsNode: boolean;
   complianceWarning: boolean;
   complianceNote: string;
+}
+
+export interface AcpConfigOptionChoice {
+  value: string;
+  label: string;
+}
+
+export interface AcpModelReasoningMeta {
+  configId?: string | null;
+  defaultValue?: string | null;
+  options: AcpConfigOptionChoice[];
 }
 
 export interface AcpAgentSnapshot {
@@ -84,6 +95,7 @@ export interface AcpAgentSnapshot {
   modeConfigId?: string | null;
   availableReasoningValues: string[];
   availableModes: string[];
+  modelReasoning: Record<string, AcpModelReasoningMeta>;
 }
 
 export interface LlmModelConfig {

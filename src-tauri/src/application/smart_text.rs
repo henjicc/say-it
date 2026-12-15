@@ -611,7 +611,10 @@ fn acp_reasoning_for_profile(profile: &ProviderProfile) -> String {
         .into_iter()
         .find(|model| model.name == model_name)
         .map(|model| model.reasoning_effort)
-        .unwrap_or_else(|| "zero".to_string())
+        .filter(|effort| !effort.trim().is_empty())
+        .unwrap_or_else(|| {
+            crate::providers::acp::acp_default_reasoning_for_model(profile, model_name)
+        })
 }
 
 fn build_acp_history_prefix(history: &[PromptConversationTurn]) -> String {

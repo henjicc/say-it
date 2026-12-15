@@ -1,4 +1,10 @@
-import type { AcpAgentSnapshot, ProviderCapability, ProviderProfile } from "@/store/useProviderStore";
+import type {
+  AcpAgentSnapshot,
+  AcpConfigOptionChoice,
+  AcpModelReasoningMeta,
+  ProviderCapability,
+  ProviderProfile,
+} from "@/store/useProviderStore";
 
 /** 按 shell 习惯拆分命令行参数，保留单/双引号内含空格的参数。 */
 export function parseCliArgs(raw: string): string[] {
@@ -43,6 +49,30 @@ export function acpSnapshotOf(profile: ProviderProfile | undefined | null): AcpA
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   const strList = (val: unknown) => (Array.isArray(val) ? val.filter((v): v is string => typeof v === "string") : []);
+  const modelReasoning: Record<string, AcpModelReasoningMeta> = {};
+  if (obj.modelReasoning && typeof obj.modelReasoning === "object") {
+    for (const [modelId, rawMeta] of Object.entries(obj.modelReasoning as Record<string, unknown>)) {
+      if (!rawMeta || typeof rawMeta !== "object") continue;
+      const meta = rawMeta as Record<string, unknown>;
+      const options: AcpConfigOptionChoice[] = Array.isArray(meta.options)
+        ? meta.options
+            .map((opt) => {
+              if (!opt || typeof opt !== "object") return null;
+              const rec = opt as Record<string, unknown>;
+              const value = typeof rec.value === "string" ? rec.value.trim() : "";
+              if (!value) return null;
+              const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : value;
+              return { value, label };
+            })
+            .filter((item): item is AcpConfigOptionChoice => item !== null)
+        : [];
+      modelReasoning[modelId] = {
+        configId: typeof meta.configId === "string" ? meta.configId : null,
+        defaultValue: typeof meta.defaultValue === "string" ? meta.defaultValue : null,
+        options,
+      };
+    }
+  }
   return {
     agentName: typeof obj.agentName === "string" ? obj.agentName : "",
     agentTitle: typeof obj.agentTitle === "string" ? obj.agentTitle : "",
@@ -62,6 +92,25 @@ export function acpSnapshotOf(profile: ProviderProfile | undefined | null): AcpA
     modeConfigId: typeof obj.modeConfigId === "string" ? obj.modeConfigId : null,
     availableReasoningValues: strList(obj.availableReasoningValues),
     availableModes: strList(obj.availableModes),
+    modelReasoning,
+  };
+}
+
+/** 读取某个 ACP 模型实际支持的思考档位选项；若已探测每模型元数据则严格以单模型为准，不支持思考时返回空列表。 */
+export function acpReasoningMetaForModel(
+  profile: ProviderProfile | undefined | null,
+  modelName: string,
+): AcpModelReasoningMeta {
+  const snapshot = acpSnapshotOf(profile);
+  if (!snapshot) return { options: [] };
+  const hasPerModel = Object.keys(snapshot.modelReasoning).length > 0;
+  if (hasPerModel) {
+    return snapshot.modelReasoning[modelName.trim()] ?? { options: [] };
+  }
+  return {
+    configId: snapshot.reasoningConfigId ?? null,
+    defaultValue: snapshot.availableReasoningValues[0] ?? null,
+    options: snapshot.availableReasoningValues.map((value) => ({ value, label: value })),
   };
 }
 

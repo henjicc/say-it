@@ -36,6 +36,7 @@ import {
   manualLlmModel,
 } from "@/features/models/llmModelOptions";
 import {
+  acpReasoningMetaForModel,
   acpSnapshotOf,
   formatCliArgs,
   isAcpProvider,
@@ -52,7 +53,9 @@ import { localizeModelLabel, localizeProviderFieldLabel, localizeProviderName } 
 import { CMD, cmd } from "@/lib/tauri";
 import {
   useProviderStore,
+  type AcpConfigOptionChoice,
   type LlmModelConfig,
+  type LlmReasoningEffort,
   type ProviderProfile,
 } from "@/store/useProviderStore";
 
@@ -399,6 +402,27 @@ const THINKING_CHOICE_KEYS: { key: ThinkingLevel; labelKey: MessageKey }[] = [
   { key: "high", labelKey: "models.provider.thinkingHigh" },
 ];
 
+const ACP_THINKING_LABEL_KEYS: Record<string, MessageKey> = {
+  none: "models.provider.thinkingNone",
+  off: "models.provider.thinkingNone",
+  zero: "models.provider.thinkingNone",
+  disabled: "models.provider.thinkingNone",
+  minimal: "models.provider.thinkingMinimal",
+  low: "models.provider.thinkingLow",
+  medium: "models.provider.thinkingMedium",
+  med: "models.provider.thinkingMedium",
+  high: "models.provider.thinkingHigh",
+  xhigh: "models.provider.thinkingXHigh",
+  extra: "models.provider.thinkingXHigh",
+  extra_high: "models.provider.thinkingXHigh",
+  max: "models.provider.thinkingMax",
+};
+
+function acpThinkingOptionLabel(option: AcpConfigOptionChoice, t: ReturnType<typeof useT>): string {
+  const key = ACP_THINKING_LABEL_KEYS[option.value.trim().toLowerCase()];
+  return key ? t(key) : option.label;
+}
+
 /** 模型名称或 ID 包含搜索词；搜索词为空时都算匹配。 */
 function matchesQuery(query: string, ...texts: string[]): boolean {
   const normalized = query.trim().toLocaleLowerCase();
@@ -709,12 +733,9 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
     void saveModels((current) => current.filter((model) => model.name !== name));
   };
 
-  // 思考程度存在模型上，所有用这个模型的功能共用，所以只在这里设。派欧云以及未声明思考档位的 ACP Agent 不可配置。
-  const acpSnapshot = isAcp ? acpSnapshotOf(profile) : null;
-  const thinkingConfigurable = isAcp
-    ? Boolean(acpSnapshot?.availableReasoningValues.length)
-    : adapterOf(profile.kind) !== "ppio";
-  const setThinking = (name: string, reasoningEffort: ThinkingLevel) =>
+  // 思考程度存在模型上，所有用这个模型的功能共用，所以只在这里设。派欧云不可配置；ACP 精确按各模型自身声明的思考档位渲染。
+  const cloudThinkingConfigurable = !isAcp && adapterOf(profile.kind) !== "ppio";
+  const setThinking = (name: string, reasoningEffort: LlmReasoningEffort) =>
     void saveModels((current) => current.map((item) => item.name === name ? { ...item, reasoningEffort } : item));
 
   const openPicker = () => {
@@ -739,6 +760,12 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
     const label = llmModelLabel(profile, model.name);
     // 预设目录里的模型不提供删除：用显示开关隐藏即可，随时可从「添加模型」加回。
     const userAdded = model.source === "manual" && !isPresetLlmModel(profile, model.name);
+    const acpReasoning = isAcp ? acpReasoningMetaForModel(profile, model.name) : null;
+    const acpOptions = acpReasoning?.options ?? [];
+    const acpValue = acpOptions.find((opt) => opt.value.toLowerCase() === String(model.reasoningEffort || "").toLowerCase())?.value
+      ?? acpOptions.find((opt) => opt.value === acpReasoning?.defaultValue)?.value
+      ?? acpOptions[0]?.value
+      ?? "";
     return (
       <Row
         key={model.name}
@@ -757,7 +784,22 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
         message={shown && model.availability === "missing" && <span className="text-[var(--color-warn)]">{t("models.provider.missingFromRemote")}</span>}
       >
         <ModelMeta price={isAcp ? undefined : llmPrice(adapterOf(profile.kind), model.name)} />
-        {shown && thinkingConfigurable && (
+        {shown && isAcp && acpOptions.length > 0 && (
+          <Select
+            className="w-28"
+            aria-label={t("models.provider.thinkingAria", { label })}
+            disabled={!ready}
+            value={acpValue}
+            onChange={(event) => setThinking(model.name, event.target.value)}
+          >
+            {acpOptions.map((choice) => (
+              <option key={choice.value} value={choice.value}>
+                {acpThinkingOptionLabel(choice, t)}
+              </option>
+            ))}
+          </Select>
+        )}
+        {shown && cloudThinkingConfigurable && (
           <Select
             className="w-28"
             aria-label={t("models.provider.thinkingAria", { label })}

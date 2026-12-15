@@ -17,7 +17,10 @@ pub use protocol::{
 };
 pub use supervisor::{AcpPermissionPrompt, AcpPromptInput, AcpRuntime};
 
-use crate::providers::{llm_models_from_config, set_llm_models, ProviderProfile};
+use crate::providers::{
+    llm_models_from_config, set_llm_models, LlmModelAvailability, LlmModelConfig, LlmModelSource,
+    ProviderProfile,
+};
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -43,6 +46,62 @@ pub fn acp_profile_supports_image(profile: &ProviderProfile) -> bool {
         .unwrap_or(true)
 }
 
+/// 判断某个 ACP 模型是否支持调节思考程度（精确到单模型；旧快照无 `modelReasoning` 时回退到全局列表）。
+pub fn acp_model_supports_reasoning(profile: &ProviderProfile, model_name: &str) -> bool {
+    if !is_acp_provider(profile) {
+        return false;
+    }
+    if let Some(map) = profile
+        .config
+        .pointer("/acpSnapshot/modelReasoning")
+        .and_then(Value::as_object)
+    {
+        if !map.is_empty() {
+            return map
+                .get(model_name.trim())
+                .and_then(|entry| entry.get("options"))
+                .and_then(Value::as_array)
+                .is_some_and(|opts| !opts.is_empty());
+        }
+    }
+    profile
+        .config
+        .pointer("/acpSnapshot/availableReasoningValues")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+/// 读取某个 ACP 模型的默认思考档位（来自 `modelReasoning[model].defaultValue`）。
+pub fn acp_default_reasoning_for_model(profile: &ProviderProfile, model_name: &str) -> String {
+    if let Some(entry) = profile
+        .config
+        .pointer("/acpSnapshot/modelReasoning")
+        .and_then(Value::as_object)
+        .and_then(|map| map.get(model_name.trim()))
+    {
+        if let Some(def) = entry
+            .get("defaultValue")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return def.to_string();
+        }
+        if let Some(first) = entry
+            .get("options")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|opt| opt.get("value"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return first.to_string();
+        }
+    }
+    String::new()
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -52,7 +111,7 @@ fn now_millis() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// 将 ACP 探测结果回写到供应商配置：更新快照、模型显示名映射、模型列表与默认当前模型。
+/// 将 ACP 探测结果回写到供应商配置：更新快照、模型显示名映射、模型列表与每模型思考档位。
 pub fn apply_probe_to_profile(
     profile: &mut ProviderProfile,
     probe: &AcpProbeResult,
@@ -71,33 +130,87 @@ pub fn apply_probe_to_profile(
         .to_string();
 
     if !probe.models.is_empty() {
+        let existing = llm_models_from_config(&profile.config);
         let mut labels = Map::new();
-        let mut ids = Vec::with_capacity(probe.models.len());
+        let mut merged = Vec::with_capacity(probe.models.len() + 2);
         for item in &probe.models {
             let id = item.id.trim();
-            if id.is_empty() {
+            if id.is_empty() || merged.iter().any(|m: &LlmModelConfig| m.name == id) {
                 continue;
             }
-            ids.push(id.to_string());
-            if let Some(label) = item.label.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != id) {
+            if let Some(label) = item
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != id)
+            {
                 labels.insert(id.to_string(), Value::String(label.to_string()));
             }
+            let meta = probe.snapshot.model_reasoning.get(id);
+            let allowed_values: Vec<&str> = meta
+                .map(|m| m.options.iter().map(|o| o.value.as_str()).collect())
+                .unwrap_or_default();
+            let default_effort = meta
+                .and_then(|m| {
+                    m.default_value
+                        .as_deref()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| m.options.first().map(|o| o.value.as_str()))
+                })
+                .unwrap_or("")
+                .to_string();
+            let mut model = existing
+                .iter()
+                .find(|m| m.name == id)
+                .cloned()
+                .unwrap_or_else(|| LlmModelConfig::remote(id.to_string()));
+            model.name = id.to_string();
+            model.source = LlmModelSource::Remote;
+            model.availability = LlmModelAvailability::Available;
+            if allowed_values.is_empty() {
+                if !probe.snapshot.model_reasoning.is_empty() {
+                    model.reasoning_effort.clear();
+                }
+            } else if !allowed_values
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(model.reasoning_effort.trim()))
+            {
+                model.reasoning_effort = default_effort;
+            }
+            merged.push(model);
         }
-        let merged = crate::application::llm_models::merge_remote_models(
-            llm_models_from_config(&profile.config),
-            ids,
-            &current_model,
-        );
+        // 保留用户手动添加的条目；旧版远程残余条目（如迁移前的 legacy 笛卡尔组合项）随探测自然清理。
+        for manual in existing
+            .into_iter()
+            .filter(|m| m.source == LlmModelSource::Manual)
+        {
+            if !merged.iter().any(|m| m.name == manual.name) {
+                merged.push(manual);
+            }
+        }
+        merged.sort_by_key(|m| m.name.to_lowercase());
+
+        let current_valid = !current_model.is_empty()
+            && merged.iter().any(|m| m.name == current_model);
         if let Some(target) = profile.config.as_object_mut() {
             target.insert("acpModelLabels".to_string(), Value::Object(labels));
             target.insert("modelsFetchedAt".to_string(), now_millis().into());
-            if current_model.is_empty() {
-                let preferred = probe
-                    .current_model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+            if !current_valid {
+                let preferred = merged
+                    .iter()
+                    .find(|m| {
+                        current_model.starts_with(&format!("{}-", m.name))
+                            || current_model.starts_with(&format!("{}/", m.name))
+                    })
+                    .map(|m| m.name.clone())
+                    .or_else(|| {
+                        probe
+                            .current_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && merged.iter().any(|m| m.name == *s))
+                            .map(str::to_string)
+                    })
                     .unwrap_or_else(|| merged.first().map(|m| m.name.clone()).unwrap_or_default());
                 if !preferred.is_empty() {
                     target.insert("model".to_string(), Value::String(preferred));

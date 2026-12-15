@@ -15,8 +15,9 @@ use super::client::{AcpConnection, IncomingTurnEvent};
 use super::presets::{acp_preset_from_kind, resolve_launch_for_profile, AcpPresetId, ResolvedLaunch};
 use super::protocol::{
     build_new_session_params, build_permission_response, build_prompt_blocks, match_mode_option,
-    match_reasoning_option, parse_new_session_result, AcpAgentSnapshot, AcpImageInput,
-    AcpPermissionMode, AcpProbeResult, AcpPromptResult, AcpStreamEvent, ParsedSession,
+    match_reasoning_option, parse_config_options, parse_new_session_result, AcpAgentSnapshot,
+    AcpImageInput, AcpModelReasoningMeta, AcpPermissionMode, AcpProbeResult, AcpPromptResult,
+    AcpStreamEvent, ParsedSession,
 };
 
 const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
@@ -251,6 +252,54 @@ impl AcpRuntime {
         {
             Ok(session_val) => {
                 let parsed = parse_new_session_result(&session_val)?;
+                let mut model_reasoning = parsed.model_reasoning.clone();
+                if let Some(model_cfg_id) = parsed.model_config_id.as_deref() {
+                    let initial_model = parsed.current_model.as_deref().unwrap_or_default();
+                    let fallback_meta = AcpModelReasoningMeta {
+                        config_id: parsed.reasoning_config_id.clone(),
+                        default_value: parsed.current_reasoning.clone(),
+                        options: parsed.reasoning_options.clone(),
+                        legacy_variant_models: HashMap::new(),
+                    };
+                    if !initial_model.is_empty() {
+                        model_reasoning.insert(initial_model.to_string(), fallback_meta.clone());
+                    }
+                    // 依据 ACP v1 标准：切换 `model` 配置项会同步返回该模型实际支持的 `thought_level` 档位
+                    //（不支持思考调节的模型会省略 `thought_level`）。
+                    for model in parsed.models.iter().take(20) {
+                        if model.id == initial_model {
+                            continue;
+                        }
+                        let resp = worker
+                            .conn
+                            .request(
+                                "session/set_config_option",
+                                json!({
+                                    "sessionId": parsed.session_id,
+                                    "configId": model_cfg_id,
+                                    "value": model.id,
+                                }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                        if let Ok(val) = resp {
+                            if let Some(opts) = val.get("configOptions").and_then(|v| v.as_array()) {
+                                let cfg = parse_config_options(opts);
+                                model_reasoning.insert(
+                                    model.id.clone(),
+                                    AcpModelReasoningMeta {
+                                        config_id: cfg.reasoning_config_id,
+                                        default_value: cfg.current_reasoning,
+                                        options: cfg.reasoning_options,
+                                        legacy_variant_models: HashMap::new(),
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                        model_reasoning.insert(model.id.clone(), fallback_meta.clone());
+                    }
+                }
                 if init.supports_close {
                     let _ = worker
                         .conn
@@ -261,13 +310,22 @@ impl AcpRuntime {
                         )
                         .await;
                 }
+                let mut union_reasoning = parsed.available_reasoning_values.clone();
+                for meta in model_reasoning.values() {
+                    for opt in &meta.options {
+                        if !union_reasoning.iter().any(|v| v == &opt.value) {
+                            union_reasoning.push(opt.value.clone());
+                        }
+                    }
+                }
                 snapshot.ready = true;
                 snapshot.auth_required = false;
                 snapshot.model_config_id = parsed.model_config_id.clone();
                 snapshot.reasoning_config_id = parsed.reasoning_config_id.clone();
                 snapshot.mode_config_id = parsed.mode_config_id.clone();
-                snapshot.available_reasoning_values = parsed.available_reasoning_values.clone();
+                snapshot.available_reasoning_values = union_reasoning;
                 snapshot.available_modes = parsed.available_modes.clone();
+                snapshot.model_reasoning = model_reasoning;
                 snapshot.auth_hint = describe_auth_methods(preset, &init.auth_methods);
                 Ok(AcpProbeResult {
                     snapshot,
@@ -722,9 +780,13 @@ async fn apply_session_options(
     permission_mode: AcpPermissionMode,
 ) {
     let model = model.trim();
+    let mut live_reasoning_config_id = meta.reasoning_config_id.clone();
+    let mut live_reasoning_values = meta.available_reasoning_values.clone();
+    let mut resolved_via_legacy_variant = false;
+
     if !model.is_empty() {
         if let Some(config_id) = meta.model_config_id.as_deref() {
-            let _ = conn
+            if let Ok(resp) = conn
                 .request(
                     "session/set_config_option",
                     json!({
@@ -734,14 +796,43 @@ async fn apply_session_options(
                     }),
                     CONFIG_TIMEOUT,
                 )
-                .await;
+                .await
+            {
+                if let Some(opts) = resp.get("configOptions").and_then(|v| v.as_array()) {
+                    let cfg = parse_config_options(opts);
+                    live_reasoning_config_id = cfg.reasoning_config_id;
+                    live_reasoning_values = cfg
+                        .reasoning_options
+                        .into_iter()
+                        .map(|o| o.value)
+                        .collect();
+                }
+            }
         } else {
+            // 无 `configOptions` 的 legacy Agent：若有按思考档位折叠出的 variant 映射，还原回对应 wire modelId。
+            let wire_model = meta
+                .model_reasoning
+                .get(model)
+                .filter(|m| !m.legacy_variant_models.is_empty())
+                .and_then(|m| {
+                    let available: Vec<String> =
+                        m.options.iter().map(|o| o.value.clone()).collect();
+                    let eff = match_reasoning_option(reasoning_effort, &available)
+                        .or_else(|| m.default_value.clone())?;
+                    m.legacy_variant_models.get(&eff).cloned()
+                });
+            let target_model = if let Some(mapped) = wire_model {
+                resolved_via_legacy_variant = true;
+                mapped
+            } else {
+                model.to_string()
+            };
             let _ = conn
                 .request(
                     "session/set_model",
                     json!({
                         "sessionId": session_id,
-                        "modelId": model,
+                        "modelId": target_model,
                     }),
                     CONFIG_TIMEOUT,
                 )
@@ -749,21 +840,23 @@ async fn apply_session_options(
         }
     }
 
-    if let (Some(config_id), Some(value)) = (
-        meta.reasoning_config_id.as_deref(),
-        match_reasoning_option(reasoning_effort, &meta.available_reasoning_values),
-    ) {
-        let _ = conn
-            .request(
-                "session/set_config_option",
-                json!({
-                    "sessionId": session_id,
-                    "configId": config_id,
-                    "value": value,
-                }),
-                CONFIG_TIMEOUT,
-            )
-            .await;
+    if !resolved_via_legacy_variant {
+        if let (Some(config_id), Some(value)) = (
+            live_reasoning_config_id.as_deref(),
+            match_reasoning_option(reasoning_effort, &live_reasoning_values),
+        ) {
+            let _ = conn
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": value,
+                    }),
+                    CONFIG_TIMEOUT,
+                )
+                .await;
+        }
     }
 
     if let Some(mode_id) = match_mode_option(permission_mode, &meta.available_modes) {
@@ -1113,6 +1206,118 @@ rl.on('line', (line) => {
         assert!(!should_auto_allow(AcpPermissionMode::Conservative, "edit"));
         assert!(should_auto_allow(AcpPermissionMode::Auto, "edit"));
         assert!(!should_auto_allow(AcpPermissionMode::Auto, "execute"));
+        runtime.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn probe_discovers_per_model_thought_levels_and_cleans_legacy_duplicates() {
+        let Some(node) = resolve_executable("node") else {
+            return;
+        };
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+function optionsFor(model) {
+  const base = [{
+    id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model,
+    options: [
+      { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+      { value: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' }
+    ]
+  }];
+  if (model === 'gemini-4-neon') {
+    base.push({
+      id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: 'high',
+      options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }, { value: 'xhigh', name: 'Extra' }]
+    });
+  }
+  return base;
+}
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: 'agy-mock', version: '1.5.30' },
+      agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { close: {} } }
+    }});
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {
+      sessionId: 's-1',
+      models: {
+        currentModelId: 'gemini-4-neon-high',
+        availableModels: [
+          { modelId: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+          { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+          { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' }
+        ]
+      },
+      configOptions: optionsFor('gemini-4-neon')
+    }});
+  } else if (msg.method === 'session/set_config_option') {
+    const model = msg.params.configId === 'model' ? msg.params.value : 'gemini-4-neon';
+    send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: optionsFor(model) } });
+  } else if (msg.id !== undefined) {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+"#;
+        let mut profile = ProviderProfile {
+            keep_loaded: false,
+            id: "acp-agy-test".into(),
+            kind: "acp:antigravity".into(),
+            display_name: "Antigravity".into(),
+            auth_kind: "external".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            config: json!({
+                "command": node.to_string_lossy().to_string(),
+                "args": ["-e", script],
+                "model": "gemini-4-neon-high",
+                "models": [
+                    { "name": "gemini-4-neon-high", "source": "remote", "availability": "available", "reasoningEffort": "zero" },
+                    { "name": "gemini-4-neon-low", "source": "remote", "availability": "available", "reasoningEffort": "zero" }
+                ]
+            }),
+            config_fields: vec![],
+            actions: vec![],
+        };
+        let runtime = AcpRuntime::default();
+        let probe = runtime.probe_profile(&profile).await.unwrap();
+        assert_eq!(probe.models.len(), 2);
+        assert_eq!(
+            probe
+                .snapshot
+                .model_reasoning
+                .get("gemini-4-neon")
+                .map(|m| m.options.len()),
+            Some(4)
+        );
+        assert_eq!(
+            probe
+                .snapshot
+                .model_reasoning
+                .get("gemini-pro-orchestrator")
+                .map(|m| m.options.len()),
+            Some(0)
+        );
+
+        crate::providers::acp::apply_probe_to_profile(&mut profile, &probe).unwrap();
+        assert_eq!(profile.config["model"], "gemini-4-neon");
+        let models = crate::providers::llm_models_from_config(&profile.config);
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["gemini-4-neon", "gemini-pro-orchestrator"]);
+        assert_eq!(models[0].reasoning_effort, "high");
+        assert_eq!(models[1].reasoning_effort, "");
+        assert!(crate::providers::acp::acp_model_supports_reasoning(
+            &profile,
+            "gemini-4-neon"
+        ));
+        assert!(!crate::providers::acp::acp_model_supports_reasoning(
+            &profile,
+            "gemini-pro-orchestrator"
+        ));
         runtime.shutdown_all();
     }
 }
