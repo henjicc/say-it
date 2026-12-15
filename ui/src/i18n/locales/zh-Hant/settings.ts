@@ -287,7 +287,7 @@ export const zhHantSettings: Record<keyof typeof zhSettings, string> = {
   "settings.mcp.promptCopied": "已複製分析提示詞，貼給外部 AI 即可產生個人化設定建議",
   "settings.mcp.groupTitle": "外部 AI 連線（MCP）",
   "settings.mcp.enableLabel": "啟用本機 MCP 服務",
-  "settings.mcp.enableHint": "允許 Claude Code、Cursor、Antigravity 等外部 AI 透過本機 stdio 讀取近期聽寫習慣並提交「個人化設定」最佳化建議，不會直接覆蓋你的組態。",
+  "settings.mcp.enableHint": "允許 Claude Code、Cursor、Antigravity 等外部 AI 透過本機 stdio 讀取近期聽寫習慣、提交「個人化設定」最佳化建議，以及讀寫即時字幕的「詞語過濾」詞庫（不會直接覆寫個人化設定）。",
   "settings.mcp.binaryMissing": "尚未偵測到 sayit-mcp 執行檔，開發環境下請先執行 cargo build --bin sayit-mcp 後即可使用。",
   "settings.mcp.pendingProposalNotice": "收到一則外部 AI 的個人化設定建議，請開啟「個人化設定」或「詞庫」查看並套用。",
   "settings.mcp.clientConfig": "用戶端組態",

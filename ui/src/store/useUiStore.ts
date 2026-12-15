@@ -4,7 +4,7 @@ export type ViewKey = "dictation" | "assistant" | "subtitles" | "transcription" 
 /** 窗口宽度决定的界面形态：窄窗口为简单模式，宽窗口为专业模式。 */
 export type LayoutMode = "simple" | "pro";
 export type DictationNodeKey = "basics" | "smart" | "rules" | "snippets" | "profiles" | "orb" | "gesture" | "ime";
-export type SubtitleNodeKey = "basics" | "translation" | "style" | "output" | "fromRecording" | "align";
+export type SubtitleNodeKey = "basics" | "translation" | "filter" | "style" | "output" | "fromRecording" | "align";
 export type SimpleSubtitleTabKey = "generate" | "live" | "edit";
 export type AssistantActionKey = "translateSpeech" | "editSelection" | "ask" | "liveInterpret";
 export type VoiceAssistantActionKey = Exclude<AssistantActionKey, "liveInterpret">;

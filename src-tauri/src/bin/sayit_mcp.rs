@@ -1,7 +1,8 @@
 //! 说吧！本地 MCP Server（stdio / JSON-RPC 2.0）。
 //!
 //! 零常驻进程、零网络端口：由外部 AI 客户端（Claude Desktop / Cursor / Antigravity / Claude Code）按需拉起，
-//! 只读访问本地听写历史与当前个性设定，并通过提案文件提交个性化更新建议，由用户在主程序内确认应用。
+//! 支持读取本地听写历史与当前个性设定、通过提案文件提交个性化更新建议（由用户在主程序内确认应用），
+//! 以及直接读写实时字幕过滤词库（`subtitle-filter.json`，主程序自动热重载生效）。
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -181,6 +182,66 @@ fn tool_definitions() -> Value {
                                 }
                             },
                             "description": "可选：建议新增的自动替换规则，最多 30 条。"
+                        }
+                    }
+                }
+            },
+            {
+                "name": "get_subtitle_filter",
+                "description": "读取「说吧!」实时字幕的本地词语过滤配置、过滤词与别名列表（用于直播/录屏防敏感词与隐私遮挡）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "update_subtitle_filter",
+                "description": "管理「说吧!」实时字幕的本地屏蔽词与别名（支持增改单条词与别名、删除词条、整表切换场景词库及调整开关），保存后运行中的实时字幕会自动热重载生效。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": { "type": "boolean", "description": "可选：是否开启实时字幕词语过滤。" },
+                        "filter_original": { "type": "boolean", "description": "可选：是否过滤识别原文。" },
+                        "filter_translation": { "type": "boolean", "description": "可选：是否过滤实时译文。" },
+                        "mask_mode": {
+                            "type": "string",
+                            "enum": ["stars", "custom"],
+                            "description": "可选：默认遮罩方式，stars 为等长星号，custom 为自定义替代词。"
+                        },
+                        "custom_mask": { "type": "string", "description": "可选：默认自定义替代文字（不超过 64 字符）。" },
+                        "holdback_enabled": { "type": "boolean", "description": "可选：是否启用流式出字防闪烁（暂留句尾可能命中的词组前缀）。" },
+                        "replace_all_rules": {
+                            "type": "array",
+                            "description": "可选：整体替换为一套新的屏蔽词列表（适合一键切换不同直播场景词库）。",
+                            "items": {
+                                "type": "object",
+                                "required": ["term"],
+                                "properties": {
+                                    "term": { "type": "string", "description": "主屏蔽词" },
+                                    "aliases": { "type": "array", "items": { "type": "string" }, "description": "可选别名或变体写法" },
+                                    "replacement": { "type": "string", "description": "可选单条自定义替换文字，留空使用默认遮罩" },
+                                    "enabled": { "type": "boolean", "description": "是否启用该词条，默认 true" }
+                                }
+                            }
+                        },
+                        "upsert_rules": {
+                            "type": "array",
+                            "description": "可选：新增或按主词更新屏蔽词（已存在同主词时合并别名并更新传入字段）。",
+                            "items": {
+                                "type": "object",
+                                "required": ["term"],
+                                "properties": {
+                                    "term": { "type": "string", "description": "主屏蔽词" },
+                                    "aliases": { "type": "array", "items": { "type": "string" }, "description": "要追加/合并的别名列表" },
+                                    "replacement": { "type": "string", "description": "可选替换文字" },
+                                    "enabled": { "type": "boolean", "description": "可选启用状态" }
+                                }
+                            }
+                        },
+                        "remove_terms": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "可选：按主屏蔽词删除对应词条。"
                         }
                     }
                 }
@@ -453,6 +514,159 @@ fn run_propose_persona_update(data_dir: &Path, args: &Value) -> Result<Value, St
     }))
 }
 
+fn read_subtitle_filter(data_dir: &Path) -> Result<shared_word_filter::SubtitleFilterConfig, String> {
+    let path = data_dir.join(shared_word_filter::SUBTITLE_FILTER_FILE);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Ok(shared_word_filter::SubtitleFilterConfig::default());
+    };
+    if !meta.is_file() || meta.len() > shared_word_filter::MAX_FILTER_FILE_BYTES {
+        return Err("实时字幕过滤配置文件无效或体积超出上限".into());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取字幕过滤配置失败：{e}"))?;
+    let parsed = serde_json::from_str::<shared_word_filter::SubtitleFilterConfig>(&text)
+        .map_err(|e| format!("解析字幕过滤配置失败：{e}"))?;
+    Ok(shared_word_filter::sanitize_config(parsed))
+}
+
+fn parse_rule_input(item: &Value) -> Option<(String, Option<Vec<String>>, Option<String>, Option<bool>)> {
+    let term = item.get("term").and_then(Value::as_str)?.trim();
+    if term.is_empty() || shared_word_filter::normalize_key(term).is_empty() {
+        return None;
+    }
+    let aliases = item.get("aliases").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    let replacement = item
+        .get("replacement")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string());
+    let enabled = item.get("enabled").and_then(Value::as_bool);
+    Some((term.to_string(), aliases, replacement, enabled))
+}
+
+fn run_get_subtitle_filter(data_dir: &Path) -> Result<Value, String> {
+    let config = read_subtitle_filter(data_dir)?;
+    serde_json::to_value(&config).map_err(|e| e.to_string())
+}
+
+fn run_update_subtitle_filter(data_dir: &Path, args: &Value) -> Result<Value, String> {
+    let mut config = read_subtitle_filter(data_dir)?;
+    let mut touched = false;
+
+    if let Some(v) = args.get("enabled").and_then(Value::as_bool) {
+        config.enabled = v;
+        touched = true;
+    }
+    if let Some(v) = args.get("filter_original").and_then(Value::as_bool) {
+        config.filter_original = v;
+        touched = true;
+    }
+    if let Some(v) = args.get("filter_translation").and_then(Value::as_bool) {
+        config.filter_translation = v;
+        touched = true;
+    }
+    if let Some(v) = args.get("mask_mode").and_then(Value::as_str) {
+        if v != "stars" && v != "custom" {
+            return Err("mask_mode 仅支持 \"stars\" 或 \"custom\"".into());
+        }
+        config.mask_mode = v.to_string();
+        touched = true;
+    }
+    if let Some(v) = args.get("custom_mask").and_then(Value::as_str) {
+        config.custom_mask = v.to_string();
+        touched = true;
+    }
+    if let Some(v) = args.get("holdback_enabled").and_then(Value::as_bool) {
+        config.holdback_enabled = v;
+        touched = true;
+    }
+
+    if let Some(replace_arr) = args.get("replace_all_rules").and_then(Value::as_array) {
+        config.rules = replace_arr
+            .iter()
+            .filter_map(parse_rule_input)
+            .map(
+                |(term, aliases, replacement, enabled)| shared_word_filter::SubtitleFilterRule {
+                    id: String::new(),
+                    term,
+                    aliases: aliases.unwrap_or_default(),
+                    replacement: replacement.unwrap_or_default(),
+                    enabled: enabled.unwrap_or(true),
+                },
+            )
+            .collect();
+        touched = true;
+    }
+
+    if let Some(upsert_arr) = args.get("upsert_rules").and_then(Value::as_array) {
+        for item in upsert_arr {
+            let Some((term, aliases, replacement, enabled)) = parse_rule_input(item) else {
+                continue;
+            };
+            let key = shared_word_filter::normalize_key(&term);
+            if let Some(existing) = config
+                .rules
+                .iter_mut()
+                .find(|r| shared_word_filter::normalize_key(&r.term) == key)
+            {
+                if let Some(extra_aliases) = aliases {
+                    existing.aliases.extend(extra_aliases);
+                }
+                if let Some(rep) = replacement {
+                    existing.replacement = rep;
+                }
+                if let Some(en) = enabled {
+                    existing.enabled = en;
+                }
+            } else {
+                config.rules.push(shared_word_filter::SubtitleFilterRule {
+                    id: String::new(),
+                    term,
+                    aliases: aliases.unwrap_or_default(),
+                    replacement: replacement.unwrap_or_default(),
+                    enabled: enabled.unwrap_or(true),
+                });
+            }
+        }
+        touched = true;
+    }
+
+    if let Some(remove_arr) = args.get("remove_terms").and_then(Value::as_array) {
+        let remove_keys: std::collections::HashSet<String> = remove_arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(shared_word_filter::normalize_key)
+            .filter(|k| !k.is_empty())
+            .collect();
+        if !remove_keys.is_empty() {
+            config
+                .rules
+                .retain(|r| !remove_keys.contains(&shared_word_filter::normalize_key(&r.term)));
+            touched = true;
+        }
+    }
+
+    if !touched {
+        return Err("至少需要提供一个可更新的字段或词条操作参数".into());
+    }
+
+    let sanitized = shared_word_filter::sanitize_config(config);
+    let target = data_dir.join(shared_word_filter::SUBTITLE_FILTER_FILE);
+    shared_word_filter::write_filter_config_atomically(&target, &sanitized)?;
+
+    Ok(json!({
+        "ok": true,
+        "ruleCount": sanitized.rules.len(),
+        "config": sanitized,
+        "message": "已保存实时字幕屏蔽词配置，运行中的实时字幕将自动热重载生效。",
+    }))
+}
+
 fn handle_request(data_dir: &Path, req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or_default();
@@ -488,6 +702,8 @@ fn handle_request(data_dir: &Path, req: &Value) -> Option<Value> {
                     "get_recent_dictations" => run_get_recent_dictations(data_dir, args),
                     "get_persona_settings" => run_get_persona_settings(data_dir),
                     "propose_persona_update" => run_propose_persona_update(data_dir, args),
+                    "get_subtitle_filter" => run_get_subtitle_filter(data_dir),
+                    "update_subtitle_filter" => run_update_subtitle_filter(data_dir, args),
                     other => Err(format!("未知工具：{other}")),
                 };
                 match tool_res {
@@ -532,6 +748,9 @@ fn parse_data_dir_arg() -> Option<PathBuf> {
 
 #[path = "../active_app_context/redact.rs"]
 mod shared_redact;
+
+#[path = "../application/subtitles/word_filter_shared.rs"]
+mod shared_word_filter;
 
 /// 外发给外部 AI 客户端前的统一敏感信息脱敏（与主程序 `active_app_context/redact.rs` 共用实现）。
 fn redact_mcp_text(text: &str) -> String {
@@ -723,6 +942,74 @@ mod tests {
         assert!(text.contains("[已脱敏密钥]"), "{text}");
         assert!(!text.contains("sk-1234567890"), "{text}");
         assert!(!text.contains("eyJhbGciOiJI"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_manages_subtitle_filter_rules_and_aliases() {
+        let dir = temp_dir("subtitle-filter");
+        std::fs::write(dir.join(MCP_CONFIG_FILE), r#"{"enabled":true}"#).unwrap();
+
+        // 新增规则并启用过滤
+        let upsert = handle_request(
+            &dir,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_subtitle_filter",
+                    "arguments": {
+                        "enabled": true,
+                        "upsert_rules": [
+                            { "term": "President Xi", "aliases": ["Xi"] },
+                            { "term": "CCP", "replacement": "[MASK]" }
+                        ]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(upsert["result"]["isError"].is_null());
+
+        // 同主词再次 upsert 时合并别名，且支持删除词条
+        let merged = handle_request(
+            &dir,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_subtitle_filter",
+                    "arguments": {
+                        "upsert_rules": [
+                            { "term": "president   xi", "aliases": ["XJP", "xi"] }
+                        ],
+                        "remove_terms": ["C.C.P."]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(merged["result"]["isError"].is_null());
+
+        let got = handle_request(
+            &dir,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "get_subtitle_filter", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        let parsed: shared_word_filter::SubtitleFilterConfig =
+            serde_json::from_str(got["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.rules.len(), 1);
+        assert_eq!(parsed.rules[0].term, "President Xi");
+        assert_eq!(parsed.rules[0].aliases, vec!["Xi", "XJP"]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

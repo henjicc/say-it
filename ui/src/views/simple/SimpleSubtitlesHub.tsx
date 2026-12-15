@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useT } from "@/i18n";
 import {
@@ -64,6 +64,7 @@ import {
 import { TranslationModelRow } from "@/features/translation/TranslationModelRow";
 import { useTranslationLanguageOptions } from "@/features/translation/languages";
 import { useDictPrefs } from "@/store/useDictPrefs";
+import { useSubtitleFilterStore } from "@/store/useSubtitleFilterStore";
 import { useSubtitleStore, type SubtitleAnchor } from "@/store/useSubtitleStore";
 import { notify, notifyError } from "@/store/useToastStore";
 import {
@@ -73,6 +74,7 @@ import {
 } from "@/store/useTranscriptionStore";
 import { useUiStore, type SimpleSubtitleTabKey } from "@/store/useUiStore";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
+import { SubtitleFilterModal } from "@/views/SubtitleFilterPanel";
 import { SubtitleAsrRow, SubtitleModeRow, SubtitleSourceRow } from "@/views/subtitles/SubtitleSections";
 import { useSubtitlePreviewLifecycle } from "@/views/subtitles/SubtitlesPage";
 import { TranscriptionModelRow, useTranscriptionSettings } from "@/views/TranscriptionView";
@@ -142,6 +144,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
   const setAudioPauses = useTranscriptionStore((s) => s.setAudioPauses);
 
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const [filterModalOpen, setFilterModalOpen] = useState(false);
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
   const [scriptError, setScriptError] = useState("");
   const { pickState, message: genFileMessage, loadFileInfo, pickFile } = useFilePick(setSelectedFile);
@@ -216,6 +219,12 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
   const previewActive = useSubtitleStore((s) => s.previewActive);
   const shortcutLabel = useSubtitleStore((s) => s.shortcutLabel);
   const patchSubPrefs = useSubtitleStore((s) => s.patch);
+  const filterConfig = useSubtitleFilterStore((s) => s.config);
+  const loadFilter = useSubtitleFilterStore((s) => s.load);
+  const patchFilter = useSubtitleFilterStore((s) => s.patch);
+  useEffect(() => {
+    void loadFilter().catch(() => {});
+  }, [loadFilter]);
   const { targetOptions } = useTranslationLanguageOptions(subPrefs.translationSourceLang, subPrefs.translationTargetLang);
   const switchToQuick = () => {
     if (previewActive) void hideSubtitlePreview();
@@ -555,6 +564,22 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                         </Row>
                       </SubRows>
                     </Reveal>
+                    <Row label={t("subtitles.filter.simpleRowLabel")} hint={t("subtitles.filter.enableHint")}>
+                      <Button size="sm" variant="text" onClick={() => setFilterModalOpen(true)}>
+                        {filterConfig.rules.length > 0
+                          ? t("subtitles.filter.manageWithCount", { count: filterConfig.rules.length })
+                          : t("subtitles.hub.manage")}
+                      </Button>
+                      <Switch
+                        checked={filterConfig.enabled}
+                        onChange={(enabled) => {
+                          void patchFilter({ enabled }).catch((error) => {
+                            notifyError(t("subtitles.filter.saveFailed", { error: String(error) }));
+                          });
+                        }}
+                        label={t("subtitles.filter.simpleRowLabel")}
+                      />
+                    </Row>
                   </Group>
 
                   <Group title={t("subtitles.page.node.style")}>
@@ -987,6 +1012,7 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
       </Modal>
 
       <LocalRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
+      <SubtitleFilterModal open={filterModalOpen} onClose={() => setFilterModalOpen(false)} />
     </>
   );
 }

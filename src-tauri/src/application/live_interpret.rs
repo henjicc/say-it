@@ -868,7 +868,7 @@ fn run_live_interpret_worker(
                           last_turn_finalized_at: &mut Option<Instant>| {
         let state = app.state::<RuntimeState>();
         let mut ui_dirty = false;
-        let mut latest_caption: Option<(String, String)> = None;
+        let mut latest_caption: Option<(String, String, bool, bool)> = None;
 
         for event in events {
             let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
@@ -907,6 +907,8 @@ fn run_live_interpret_worker(
                                 latest_caption = Some((
                                     session.original_text.clone(),
                                     session.translation_text.clone(),
+                                    true,
+                                    true,
                                 ));
                                 ui_dirty = true;
                             }
@@ -925,6 +927,8 @@ fn run_live_interpret_worker(
                                 latest_caption = Some((
                                     session.original_text.clone(),
                                     session.translation_text.clone(),
+                                    false,
+                                    true,
                                 ));
                                 ui_dirty = true;
                             }
@@ -949,6 +953,8 @@ fn run_live_interpret_worker(
                                 latest_caption = Some((
                                     session.original_text.clone(),
                                     session.translation_text.clone(),
+                                    false,
+                                    true,
                                 ));
                                 ui_dirty = true;
                             }
@@ -995,7 +1001,7 @@ fn run_live_interpret_worker(
                                         pcm_len_bytes: *active_pcm_len_bytes,
                                     });
                                 }
-                                latest_caption = Some((final_original, final_translation));
+                                latest_caption = Some((final_original, final_translation, false, false));
                                 *last_turn_accepting_audio = true;
                                 *last_turn_finalized_at = Some(Instant::now());
                             }
@@ -1135,11 +1141,13 @@ fn run_live_interpret_worker(
         }
 
         if prefs.subtitle_sync_enabled {
-            if let Some((original, translation)) = latest_caption {
+            if let Some((original, translation, orig_partial, trans_partial)) = latest_caption {
                 crate::application::subtitles::push_external_bilingual_caption(
                     &app,
                     &original,
                     &translation,
+                    orig_partial,
+                    trans_partial,
                 );
             }
         }

@@ -287,7 +287,7 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.mcp.promptCopied": "Copied analysis prompt — paste it into your external AI to generate personalization suggestions",
   "settings.mcp.groupTitle": "External AI (MCP)",
   "settings.mcp.enableLabel": "Enable Local MCP Server",
-  "settings.mcp.enableHint": "Allow external AI tools (Claude Code, Cursor, Antigravity, etc.) to read recent dictation patterns over local stdio and propose personalization updates without overwriting your settings directly.",
+  "settings.mcp.enableHint": "Allow external AI tools (Claude Code, Cursor, Antigravity, etc.) to read recent dictation patterns, propose personalization updates (without overwriting them directly), and manage Live Subtitles word-filter rules over local stdio.",
   "settings.mcp.binaryMissing": "sayit-mcp executable not found. In development, run cargo build --bin sayit-mcp first.",
   "settings.mcp.pendingProposalNotice": "You have a personalization suggestion from an external AI. Open Personalization or Vocabulary to review and apply it.",
   "settings.mcp.clientConfig": "Client Configuration",

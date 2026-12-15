@@ -285,7 +285,7 @@ export const zhSettings = {
   "settings.mcp.promptCopied": "已复制分析提示词，粘贴给外部 AI 即可生成个性设定建议",
   "settings.mcp.groupTitle": "外部 AI 连接（MCP）",
   "settings.mcp.enableLabel": "启用本地 MCP 服务",
-  "settings.mcp.enableHint": "允许 Claude Code、Cursor、Antigravity 等外部 AI 通过本地 stdio 读取近期听写习惯并提交「个性设定」优化建议，不会直接覆盖你的配置。",
+  "settings.mcp.enableHint": "允许 Claude Code、Cursor、Antigravity 等外部 AI 通过本地 stdio 读取近期听写习惯、提交「个性设定」优化建议，以及读写实时字幕的「词语过滤」词库（不会直接覆写个性设定）。",
   "settings.mcp.binaryMissing": "尚未检测到 sayit-mcp 可执行文件，开发环境下运行 cargo build --bin sayit-mcp 后即可使用。",
   "settings.mcp.pendingProposalNotice": "收到一条外部 AI 的个性设定建议，请打开「个性设定」或「词库」查看并应用。",
   "settings.mcp.clientConfig": "客户端配置",

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { AlignLeft, FileAudio, Languages, RadioTower, SlidersHorizontal, Type } from "lucide-react";
+import { AlignLeft, FileAudio, Languages, RadioTower, ShieldBan, SlidersHorizontal, Type } from "lucide-react";
 import { useT } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { Group } from "@/components/ui/Group";
@@ -7,7 +7,9 @@ import { InspectorBody, InspectorHeader, MasterDetail, NodeList, type NodeItem }
 import { cn } from "@/lib/cn";
 import { hideSubtitlePreview, showSubtitlePreview, syncSubtitleIndicator, toggleSubtitles } from "@/features/subtitles/controller";
 import { useSubtitleStore } from "@/store/useSubtitleStore";
+import { useSubtitleFilterStore } from "@/store/useSubtitleFilterStore";
 import { useUiStore, type SubtitleNodeKey } from "@/store/useUiStore";
+import { SubtitleFilterPanel } from "@/views/SubtitleFilterPanel";
 import { SubtitleStylePanel } from "@/views/SubtitleStylePanel";
 import { SubtitleTranslationPanel } from "@/views/SubtitleTranslationPanel";
 import { ObsOverlayPanel, SpoutOutputPanel } from "@/views/ObsOverlayPanel";
@@ -61,10 +63,17 @@ export function SubtitlesPage() {
   const prefs = useSubtitleStore((s) => s.prefs);
   const running = useSubtitleStore((s) => s.running);
   const previewActive = useSubtitleStore((s) => s.previewActive);
+  const filterEnabled = useSubtitleFilterStore((s) => s.config.enabled);
+  const loadFilter = useSubtitleFilterStore((s) => s.load);
+
+  useEffect(() => {
+    void loadFilter().catch(() => {});
+  }, [loadFilter]);
 
   const titles: Record<SubtitleNodeKey, string> = {
     basics: t("subtitles.page.node.basics"),
     translation: t("subtitles.page.node.translation"),
+    filter: t("subtitles.page.node.filter"),
     style: t("subtitles.page.node.style"),
     output: t("subtitles.page.node.output"),
     fromRecording: t("subtitles.page.node.fromRecording"),
@@ -83,6 +92,7 @@ export function SubtitlesPage() {
       },
     },
     { key: "translation", label: titles.translation, icon: <Languages {...iconProps} />, off: !prefs.translationEnabled },
+    { key: "filter", label: titles.filter, icon: <ShieldBan {...iconProps} />, off: !filterEnabled },
     { key: "style", label: titles.style, icon: <Type {...iconProps} /> },
     { key: "output", label: titles.output, icon: <RadioTower {...iconProps} /> },
     { key: "fromRecording", label: titles.fromRecording, icon: <FileAudio {...iconProps} />, headingBefore: { label: t("subtitles.page.groupGenerate") } },
@@ -118,6 +128,7 @@ export function SubtitlesPage() {
         </InspectorBody>
       )}
       {node === "translation" && <SubtitleTranslationPanel />}
+      {node === "filter" && <SubtitleFilterPanel />}
       {node === "style" && <InspectorBody><Group><SubtitleModeRow /></Group><SubtitleStylePanel /></InspectorBody>}
       {node === "output" && (
         <InspectorBody>

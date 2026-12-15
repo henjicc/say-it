@@ -97,9 +97,9 @@ use application::setup::{
 };
 use application::smart_text::preview_smart_text;
 use application::subtitles::{
-    apply_subtitle_obs_routing, get_spout_subtitle_status, get_subtitle_runtime,
-    hide_subtitle_preview, show_subtitle_preview, subtitle_stop, subtitle_toggle,
-    sync_subtitle_presentation,
+    apply_subtitle_obs_routing, get_spout_subtitle_status, get_subtitle_filter_config,
+    get_subtitle_runtime, hide_subtitle_preview, save_subtitle_filter_config,
+    show_subtitle_preview, subtitle_stop, subtitle_toggle, sync_subtitle_presentation,
 };
 use application::live_interpret::{
     clear_live_interpret_history, export_live_interpret_recording, get_live_interpret_state,
@@ -825,6 +825,8 @@ fn main() {
             hide_subtitle_preview,
             apply_subtitle_obs_routing,
             get_spout_subtitle_status,
+            get_subtitle_filter_config,
+            save_subtitle_filter_config,
             set_debug_log,
             set_hotkey_capturing,
             debug_model_call_state,

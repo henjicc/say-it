@@ -5,6 +5,7 @@ import { useI18n, type Locale } from "@/i18n";
 import { CrossSlide } from "@/components/ui/CrossSlide";
 import { cn } from "@/lib/cn";
 import { subtitleFontStack } from "@/lib/platform";
+import { applySubtitleFilterPreview, useSubtitleFilterStore } from "@/store/useSubtitleFilterStore";
 import type { SubtitlePrefs } from "@/store/useSubtitleStore";
 import {
   SUBTITLE_BACKDROP_SRC,
@@ -364,6 +365,7 @@ export function SubtitleLivePreview({
   onSwitchReal: () => void;
 }) {
   const { t, locale } = useI18n();
+  const filterConfig = useSubtitleFilterStore((s) => s.config);
   const monitor = useActualMonitorSize();
   const stageRef = useRef<HTMLDivElement>(null);
   const [stageWidth, setStageWidth] = useState(640);
@@ -408,7 +410,10 @@ export function SubtitleLivePreview({
     return () => window.clearInterval(timer);
   }, [active, realPreviewActive, prefs.mode, prefs.lineCount, prefs.translationEnabled, prefs.translationLayout, locale]);
 
-  const [streamMain, streamTranslation] = frame;
+  const [rawMain, rawTranslation] = frame;
+  const isTranslationOnly = prefs.translationEnabled && prefs.translationLayout === "translationOnly";
+  const streamMain = applySubtitleFilterPreview(rawMain, filterConfig, isTranslationOnly ? "translation" : "original");
+  const streamTranslation = applySubtitleFilterPreview(rawTranslation, filterConfig, "translation");
   const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
 
   // 与 src-tauri/src/application/subtitles/mod.rs::sync_presentation_with_prefs 逐行同源

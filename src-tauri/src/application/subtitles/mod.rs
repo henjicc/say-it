@@ -27,6 +27,8 @@ mod reconnect;
 mod retention;
 mod translation_queue;
 mod translation_work;
+pub(crate) mod word_filter;
+pub(crate) mod word_filter_shared;
 #[cfg(test)]
 mod delivery_tests;
 pub(crate) use preview::{hide_subtitle_preview, show_subtitle_preview};
@@ -368,6 +370,26 @@ impl TranslationDocument {
         self.render_tail(prefs)
     }
 
+    fn tail_is_in_flight(&self, prefs: &SubtitlePrefs) -> bool {
+        let groups = if prefs.mode == "replace" {
+            &self.replace_groups
+        } else {
+            &self.committed_groups
+        };
+        for group in groups
+            .iter()
+            .chain(std::iter::once(&self.current_group))
+            .rev()
+        {
+            for seq in group.iter().rev() {
+                if self.values.get(seq).is_some_and(|text| !text.is_empty()) {
+                    return !self.completed.contains(seq);
+                }
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     fn display_legacy(&self, prefs: &SubtitlePrefs) -> String {
         let join = |group: &Vec<u64>| {
@@ -605,9 +627,10 @@ pub(crate) async fn subtitle_stop(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) fn get_subtitle_runtime(
+    app: AppHandle,
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<SubtitleSnapshot, String> {
-    snapshot(&state)
+    filtered_snapshot(&app, &state)
 }
 
 #[tauri::command]
@@ -654,6 +677,36 @@ pub(crate) async fn apply_subtitle_obs_routing(app: AppHandle) -> Result<(), Str
 #[tauri::command]
 pub(crate) fn get_spout_subtitle_status() -> crate::desktop::spout_subtitle::SpoutSubtitleStatus {
     crate::desktop::spout_subtitle::status()
+}
+
+#[tauri::command]
+pub(crate) fn get_subtitle_filter_config(
+    app: AppHandle,
+) -> Result<word_filter::SubtitleFilterConfig, String> {
+    word_filter::load_config(&app)
+}
+
+#[tauri::command]
+pub(crate) async fn save_subtitle_filter_config(
+    app: AppHandle,
+    config: word_filter::SubtitleFilterConfig,
+) -> Result<word_filter::SubtitleFilterConfig, String> {
+    let saved = word_filter::save_config(&app, config)?;
+    let state = app.state::<RuntimeState>();
+    let _guard = state.subtitle_runtime.operation.lock().await;
+    if preview::is_active(&state) {
+        let _ = preview::refresh(&app, None);
+    }
+    let active = state
+        .subtitle_runtime
+        .session
+        .lock()
+        .map(|s| !matches!(s.phase, SubtitlePhase::Idle))
+        .unwrap_or(false);
+    if active {
+        render(&app);
+    }
+    Ok(saved)
 }
 
 /// 应用启动时按持久化配置预拉起 Spout2 发送端，让 OBS 在未开启字幕前就能发现固定发送端。
@@ -703,10 +756,19 @@ pub(crate) fn begin_external_bilingual_caption(app: &AppHandle) {
     }
 }
 
-pub(crate) fn push_external_bilingual_caption(app: &AppHandle, original: &str, translation: &str) {
+pub(crate) fn push_external_bilingual_caption(
+    app: &AppHandle,
+    original: &str,
+    translation: &str,
+    original_is_partial: bool,
+    translation_is_partial: bool,
+) {
     let state = app.state::<RuntimeState>();
     let mut prefs = read_subtitle_prefs(&state).unwrap_or_default();
     prefs.translation_enabled = true;
+    let filter = word_filter::current_filter(app);
+    let original = filter.filter_original(original, original_is_partial);
+    let translation = filter.filter_translation(translation, translation_is_partial);
     let translation_only = prefs.translation_layout == "translationOnly";
     let layout_changed =
         EXTERNAL_TRANSLATION_ONLY.swap(translation_only, Ordering::AcqRel) != translation_only;
@@ -719,16 +781,16 @@ pub(crate) fn push_external_bilingual_caption(app: &AppHandle, original: &str, t
         publish_overlay_snapshot(
             &state,
             ObsOverlaySnapshot {
-                original_text: original.to_string(),
-                translation_text: translation.to_string(),
+                original_text: original.clone(),
+                translation_text: translation.clone(),
                 style: overlay_style(&prefs),
             },
         );
     }
     let (main, secondary) = if translation_only {
-        (translation.to_string(), String::new())
+        (translation, String::new())
     } else {
-        (original.to_string(), translation.to_string())
+        (original, translation)
     };
     if mode == SubtitleOutputMode::Spout2 {
         if EXTERNAL_DESKTOP_OVERLAY_ACTIVE.swap(false, Ordering::AcqRel) {
@@ -1406,7 +1468,7 @@ fn render(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let status = overlay_status(&state).ok();
     let raw_obs_active = status.is_some_and(|v| v.ready && v.connected);
-    let (original, translation, prefs, active_before, obs_active) = {
+    let (raw_original, original_is_partial, raw_translation, translation_is_partial, prefs, active_before, obs_active) = {
         let Ok(mut session) = state.subtitle_runtime.session.lock() else {
             return;
         };
@@ -1437,12 +1499,17 @@ fn render(app: &AppHandle) {
         session.obs_active = obs_active;
         (
             session.document.display(&session.prefs),
+            matches!(session.phase, SubtitlePhase::Running) && !session.document.current.is_empty(),
             session.translation.display(&session.prefs),
+            session.translation.tail_is_in_flight(&session.prefs),
             session.prefs.clone(),
             active_before,
             obs_active,
         )
     };
+    let filter = word_filter::current_filter(app);
+    let original = filter.filter_original(&raw_original, original_is_partial);
+    let translation = filter.filter_translation(&raw_translation, translation_is_partial);
     let mode = prefs.effective_output_mode();
     let obs_browser_enabled = mode == SubtitleOutputMode::Obs;
     let obs_has_text = {
@@ -1728,29 +1795,40 @@ fn spawn_obs_monitor(app: AppHandle, epoch: u64) {
     });
 }
 
-fn snapshot(state: &RuntimeState) -> Result<SubtitleSnapshot, String> {
-    let session = state
-        .subtitle_runtime
-        .session
-        .lock()
-        .map_err(|_| "字幕状态锁失败")?;
-    Ok(SubtitleSnapshot {
-        phase: session.phase,
-        preview_active: preview::is_active(state),
-        session_id: session.public_id.clone(),
-        original_text: session.document.display(&session.prefs),
-        translation_text: session.translation.display(&session.prefs),
-        obs_output_active: session.obs_active,
-        error: session.error.clone(),
-        translation_error: session.translation_error.clone(),
-    })
+fn filtered_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<SubtitleSnapshot, String> {
+    let (mut snap, orig_partial, trans_partial) = {
+        let session = state
+            .subtitle_runtime
+            .session
+            .lock()
+            .map_err(|_| "字幕状态锁失败")?;
+        let orig_partial =
+            matches!(session.phase, SubtitlePhase::Running) && !session.document.current.is_empty();
+        let trans_partial = session.translation.tail_is_in_flight(&session.prefs);
+        let snap = SubtitleSnapshot {
+            phase: session.phase,
+            preview_active: preview::is_active(state),
+            session_id: session.public_id.clone(),
+            original_text: session.document.display(&session.prefs),
+            translation_text: session.translation.display(&session.prefs),
+            obs_output_active: session.obs_active,
+            error: session.error.clone(),
+            translation_error: session.translation_error.clone(),
+        };
+        (snap, orig_partial, trans_partial)
+    };
+    let filter = word_filter::current_filter(app);
+    snap.original_text = filter.filter_original(&snap.original_text, orig_partial);
+    snap.translation_text = filter.filter_translation(&snap.translation_text, trans_partial);
+    Ok(snap)
 }
 
 fn publish_state(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
-    let Ok(payload) =
-        snapshot(&state).and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
-    else {
+    let Ok(snap) = filtered_snapshot(app, &state) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_value(snap) else {
         return;
     };
     let session_id = state
@@ -2101,5 +2179,50 @@ mod tests {
         assert_eq!(spout.effective_output_mode(), SubtitleOutputMode::Spout2);
         #[cfg(not(windows))]
         assert_eq!(spout.effective_output_mode(), SubtitleOutputMode::Desktop);
+    }
+
+    #[test]
+    fn committed_final_translation_stream_stays_in_flight_for_word_filter_holdback() {
+        let mut doc = TranslationDocument::default();
+        let prefs = SubtitlePrefs::default();
+        let filter = word_filter::CompiledWordFilter::from_config(
+            word_filter::SubtitleFilterConfig {
+                enabled: true,
+                filter_original: true,
+                filter_translation: true,
+                holdback_enabled: true,
+                rules: vec![word_filter::SubtitleFilterRule {
+                    id: "r1".into(),
+                    term: "President Xi".into(),
+                    aliases: vec![],
+                    replacement: String::new(),
+                    enabled: true,
+                }],
+                ..word_filter::SubtitleFilterConfig::default()
+            },
+        );
+
+        // 模拟 ASR 定稿后立即 commit，将待翻译 seq 移入 committed_groups / replace_groups。
+        let dispatched = doc.dispatch("请问主席", true);
+        let seq = dispatched[0].0;
+        doc.commit(&prefs.mode, false);
+        assert!(doc.current_group.is_empty());
+
+        // 流式译文刚吐出前半段 "Please ask President" 时，仍应处于 in-flight 并暂留前缀。
+        doc.update(seq, "Please ask President");
+        assert!(doc.tail_is_in_flight(&prefs));
+        assert_eq!(
+            filter.filter_translation(&doc.display(&prefs), doc.tail_is_in_flight(&prefs)),
+            "Please ask"
+        );
+
+        // 完整译文命中敏感词后直接输出遮罩，finish 后退出 in-flight。
+        doc.update(seq, "Please ask President Xi");
+        doc.finish(seq);
+        assert!(!doc.tail_is_in_flight(&prefs));
+        assert_eq!(
+            filter.filter_translation(&doc.display(&prefs), doc.tail_is_in_flight(&prefs)),
+            "Please ask ******"
+        );
     }
 }

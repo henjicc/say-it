@@ -69,6 +69,8 @@ export const CMD = {
   hideSubtitlePreview: "hide_subtitle_preview",
   applySubtitleObsRouting: "apply_subtitle_obs_routing",
   getSpoutSubtitleStatus: "get_spout_subtitle_status",
+  getSubtitleFilterConfig: "get_subtitle_filter_config",
+  saveSubtitleFilterConfig: "save_subtitle_filter_config",
   listProviders: "list_providers",
   setDefaultProvider: "set_default_provider",
   updateProviderConfig: "update_provider_config",

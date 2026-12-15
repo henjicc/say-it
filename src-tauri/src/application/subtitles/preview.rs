@@ -179,7 +179,18 @@ fn render_frame(app: &AppHandle) -> Result<(), String> {
             preview.last_frame = None;
             return Ok(());
         }
-        let frame = frame_at(preview.started.elapsed(), &preview.prefs);
+        let raw_frame = frame_at(preview.started.elapsed(), &preview.prefs);
+        let filter = super::word_filter::current_filter(app);
+        let translation_only = preview.prefs.translation_enabled()
+            && preview.prefs.translation_layout == "translationOnly";
+        let frame = (
+            if translation_only {
+                filter.filter_translation(&raw_frame.0, false)
+            } else {
+                filter.filter_original(&raw_frame.0, false)
+            },
+            filter.filter_translation(&raw_frame.1, false),
+        );
         if preview.presented && preview.last_frame.as_ref() == Some(&frame) {
             return Ok(());
         }

@@ -32,6 +32,7 @@ const MIGRATABLE_FILES: &[&str] = &[
     "history-recovery.json",
     "mcp-config.json",
     "persona-proposal.json",
+    "subtitle-filter.json",
 ];
 const MIGRATABLE_DIRS: &[&str] = &[
     "plugins",
