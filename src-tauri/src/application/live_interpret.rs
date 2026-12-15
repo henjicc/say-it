@@ -860,8 +860,14 @@ fn run_live_interpret_worker(
 
     // 握手期间最多缓存 2 秒 16kHz 16-bit PCM（64000 字节），防止慢握手后一次性冲刷超大积压音频。
     const MAX_PRE_READY_BYTES: usize = 64_000;
+    let mut last_keepalive = Instant::now();
 
     while !stop_flag.load(Ordering::Acquire) && !finished {
+        // 持续推进运行时 deadline，避免长静默或慢握手期间 WebSocket 后台任务因过期被误断。
+        if last_keepalive.elapsed() >= Duration::from_secs(1) {
+            let _ = runtime.refresh_deadline(Duration::from_secs(15));
+            last_keepalive = Instant::now();
+        }
         if let Err(error) = runtime.dispatch_host_events() {
             session_error = Some(error);
             break;

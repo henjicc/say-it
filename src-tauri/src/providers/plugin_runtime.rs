@@ -1936,7 +1936,12 @@ impl JsProviderRuntime {
             ctx.globals()
                 .set("__sayitProvider", provider)
                 .map_err(js_error)?;
-            if !spec.capabilities.is_empty() {
+            let sdk_capabilities: Vec<_> = spec
+                .capabilities
+                .iter()
+                .filter(|cap| cap.kind != super::plugin_capability::SPEECH_TRANSLATION_KIND)
+                .collect();
+            if !sdk_capabilities.is_empty() {
                 if !load_ai_sdk {
                     return Err("Plugin API v5 capability 必须通过 SDK RuntimeContext 加载".into());
                 }
@@ -1947,7 +1952,7 @@ impl JsProviderRuntime {
                 register
                     .call::<_, ()>((
                         spec.source_namespace.as_str(),
-                        serde_json::to_string(&spec.capabilities)
+                        serde_json::to_string(&sdk_capabilities)
                             .map_err(|error| error.to_string())?,
                     ))
                     .map_err(|error| js_error_with_context(&ctx, error))?;
@@ -2217,6 +2222,10 @@ impl JsProviderRuntime {
 
     pub(crate) fn host_events_ready(&self) -> &tokio::sync::Notify {
         &self.host_wake
+    }
+
+    pub fn refresh_deadline(&self, timeout: Duration) -> Result<(), String> {
+        self.deadline.set(Instant::now() + timeout)
     }
 
     pub fn dispatch_host_events(&self) -> Result<(), String> {
@@ -4266,6 +4275,48 @@ export default function createProvider(host) {
 
         drop(untrusted);
         drop(official);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn speech_translation_plugin_loads_without_sdk_runtime_context() {
+        let source = r#"
+export default function createProvider(host) {
+  return {
+    realtimeStart(req) {
+      host.emit({ type: "ready", model: req.model });
+      return { ok: true };
+    },
+    realtimeAudio(bytes) {
+      host.emit({ type: "chunk", len: bytes.length });
+    },
+  };
+}
+"#;
+        let (root, mut spec, profile) = fixture(source, None);
+        let mut st = capability("official.demo.st.live", "speech-translation", "demo-live", "realtime");
+        st.accepted_input_kinds = vec!["audio".into()];
+        spec.capabilities = vec![st];
+
+        let runtime = JsProviderRuntime::create(
+            spec,
+            &profile,
+            Duration::from_secs(5),
+            Arc::new(CancellationFlag::new(false)),
+            HashMap::new(),
+        )
+        .unwrap();
+        let res = runtime
+            .call("realtimeStart", &json!({"model": "demo-live"}), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        runtime.call_audio(vec![1, 2, 3, 4]).unwrap();
+        let events = runtime.take_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "ready");
+        assert_eq!(events[1]["len"], 4);
+
+        drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
