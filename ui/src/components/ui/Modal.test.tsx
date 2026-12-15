@@ -114,4 +114,12 @@ describe("Modal Escape", () => {
     expect(inner).toHaveBeenCalledTimes(1);
     expect(outer).not.toHaveBeenCalled();
   });
+
+  it("ignores Escape while IME composition is active", () => {
+    const onClose = vi.fn();
+    render(<Modal open onClose={onClose}>弹窗</Modal>);
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });

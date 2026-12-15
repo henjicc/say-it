@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import { Input } from "@/components/ui/Input";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { t as defaultT, useT } from "@/i18n";
 import { isMacOS } from "@/lib/platform";
 import { useUiStore, type DictationNodeKey, type ModelsSectionKey, type SettingsSectionKey } from "@/store/useUiStore";
@@ -354,6 +355,7 @@ export function SettingsSearch({ onSelect }: { onSelect: (item: SettingsSearchIt
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposing(event)) return;
     if (event.key === "Escape") {
       setOpen(false);
       return;

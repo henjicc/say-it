@@ -70,4 +70,17 @@ describe("QuickSnippetsPanel", () => {
       expect(useDictPrefs.getState().prefs.snippets).toHaveLength(0);
     });
   });
+
+  it("preserves raw shortcut code input during IME composition and normalizes on compositionEnd", () => {
+    render(<QuickSnippetsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: /新建短语/ }));
+
+    const codeInput = screen.getByPlaceholderText(/yx/) as HTMLInputElement;
+    fireEvent.compositionStart(codeInput);
+    fireEvent.change(codeInput, { target: { value: "ni'hao" } });
+    expect(codeInput.value).toBe("ni'hao");
+
+    fireEvent.compositionEnd(codeInput, { currentTarget: { value: "ni'hao" } });
+    expect(codeInput.value).toBe("nihao");
+  });
 });

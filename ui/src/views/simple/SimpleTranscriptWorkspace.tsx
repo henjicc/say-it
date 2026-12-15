@@ -25,6 +25,7 @@ import { Modal } from "@/components/ui/Modal";
 import { ScrollFade } from "@/components/ui/ScrollFade";
 import { Switch } from "@/components/ui/Switch";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { CMD, cmd, type MeetingRecordingFile, type MeetingStatus } from "@/lib/tauri";
 import { useModelCatalogRevision } from "@/features/asr/modelRegistry";
 import {
@@ -1218,7 +1219,7 @@ export function SimpleTranscriptWorkspace({ active = true }: { active?: boolean 
             value={renameDraft}
             onChange={(event) => setRenameDraft(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && renamingSpeaker) {
+              if (event.key === "Enter" && !isImeComposing(event) && renamingSpeaker) {
                 const trimmed = renameDraft.trim();
                 setSpeakerNames((prev) => ({
                   ...prev,

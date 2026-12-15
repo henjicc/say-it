@@ -13,6 +13,7 @@ import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import {
   displayLocalRuleName,
@@ -52,6 +53,62 @@ function newFindRule(): LocalRule {
     mode: "find",
     find: "",
   };
+}
+
+/**
+ * 规则行内草稿输入框：聚焦编辑期间始终由本地同步状态驱动，失焦、非组合态回车或卸载时再提交。
+ * 避免别名/黑名单的 `splitRuleTerms().join(", ")` 与后端 trim/去重合并在打字或中文输入法组合期间
+ * 改写 DOM 值，从而打断输入法或吞掉逗号与空格。
+ */
+function DraftRuleInput({
+  value,
+  onCommit,
+  onBlur,
+  onKeyDown,
+  ...props
+}: Omit<React.ComponentProps<typeof Input>, "value" | "onChange"> & {
+  value: string;
+  onCommit: (next: string) => void;
+}) {
+  const [editingValue, setEditingValue] = useState<string | null>(null);
+  const editingRef = useRef<string | null>(null);
+  const externalValueRef = useRef(value);
+  const onCommitRef = useRef(onCommit);
+  externalValueRef.current = value;
+  onCommitRef.current = onCommit;
+
+  const commitIfDirty = () => {
+    const pending = editingRef.current;
+    editingRef.current = null;
+    if (pending !== null && pending !== externalValueRef.current) {
+      onCommitRef.current(pending);
+    }
+  };
+
+  useEffect(() => () => commitIfDirty(), []);
+
+  return (
+    <Input
+      {...props}
+      value={editingValue ?? value}
+      onChange={(event) => {
+        const next = event.target.value;
+        editingRef.current = next;
+        setEditingValue(next);
+      }}
+      onBlur={(event) => {
+        commitIfDirty();
+        setEditingValue(null);
+        onBlur?.(event);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && !isImeComposing(event)) {
+          event.currentTarget.blur();
+        }
+        onKeyDown?.(event);
+      }}
+    />
+  );
 }
 
 export interface LocalRulesEditorProps {
@@ -269,19 +326,19 @@ export function LocalRulesEditor({
                   onChange={(e) => updateRule(rule.id, { enabled: e.target.checked })}
                   title={rule.enabled ? t("dictation.common.enabled") : t("dictation.common.disabled")}
                 />
-                <Input
+                <DraftRuleInput
                   value={rule.find ?? ""}
                   placeholder={t("dictation.localRules.findInputPlaceholder")}
                   spellCheck={false}
-                  onChange={(e) => updateRule(rule.id, { find: e.target.value })}
+                  onCommit={(find) => updateRule(rule.id, { find })}
                   size="sm" className="flex-1"
                 />
                 <span className="shrink-0 text-[var(--color-fg-faint)]">→</span>
-                <Input
+                <DraftRuleInput
                   value={rule.replacement}
                   placeholder={findReplacePlaceholder ?? t("dictation.localRules.replaceInputPlaceholder")}
                   spellCheck={false}
-                  onChange={(e) => updateRule(rule.id, { replacement: e.target.value })}
+                  onCommit={(replacement) => updateRule(rule.id, { replacement })}
                   size="sm" className="flex-1"
                 />
                 <label
@@ -328,23 +385,23 @@ export function LocalRulesEditor({
               )}
               {expanded && (
                 <div className="grid grid-cols-1 gap-2 pb-1.5 pl-7 sm:grid-cols-2">
-                  <Input
+                  <DraftRuleInput
                     size="sm"
                     spellCheck={false}
                     value={(rule.aliases ?? []).join(", ")}
                     placeholder={t("dictation.localRules.aliasesPlaceholder")}
-                    onChange={(e) => {
-                      const aliases = splitRuleTerms(e.target.value);
+                    onCommit={(raw) => {
+                      const aliases = splitRuleTerms(raw);
                       updateRule(rule.id, { aliases: aliases.length > 0 ? aliases : undefined });
                     }}
                   />
-                  <Input
+                  <DraftRuleInput
                     size="sm"
                     spellCheck={false}
                     value={(rule.blacklist ?? []).join(", ")}
                     placeholder={t("dictation.localRules.blacklistPlaceholder")}
-                    onChange={(e) => {
-                      const blacklist = splitRuleTerms(e.target.value);
+                    onCommit={(raw) => {
+                      const blacklist = splitRuleTerms(raw);
                       updateRule(rule.id, { blacklist: blacklist.length > 0 ? blacklist : undefined });
                     }}
                   />
@@ -421,37 +478,37 @@ export function LocalRulesEditor({
 
               {open && (
                 <div className="flex flex-col gap-2 pr-3.5 pb-3.5 pl-[42px]">
-                  <Input
+                  <DraftRuleInput
                     value={displayName}
                     placeholder={t("dictation.localRules.ruleNamePlaceholder")}
-                    onChange={(e) => updateRule(rule.id, { name: e.target.value })}
+                    onCommit={(name) => updateRule(rule.id, { name })}
                     size="sm"
                   />
                   <div className="flex items-center gap-2">
-                    <Input
+                    <DraftRuleInput
                       value={rule.pattern}
                       placeholder={t("dictation.localRules.patternPlaceholder")}
                       spellCheck={false}
-                      onChange={(e) => updateRule(rule.id, { pattern: e.target.value })}
+                      onCommit={(pattern) => updateRule(rule.id, { pattern })}
                       size="sm"
                       className={cn("flex-1 font-mono", err && "border-[var(--color-err)]")}
                     />
                     <span className="shrink-0 text-xs text-[var(--color-fg-subtle)]">{t("dictation.localRules.replaceWith")}</span>
-                    <Input
+                    <DraftRuleInput
                       value={rule.replacement}
                       placeholder={t("dictation.localRules.emptyDeletes")}
                       spellCheck={false}
-                      onChange={(e) => updateRule(rule.id, { replacement: e.target.value })}
+                      onCommit={(replacement) => updateRule(rule.id, { replacement })}
                       size="sm" className="flex-1 font-mono"
                     />
                   </div>
                   {err && <p className="text-[11px] text-[var(--color-err)]">{t("dictation.localRules.regexErrorDetail", { error: err })}</p>}
-                  <Input
+                  <DraftRuleInput
                     value={(rule.blacklist ?? []).join(", ")}
                     placeholder={t("dictation.localRules.regexBlacklistPlaceholder")}
                     spellCheck={false}
-                    onChange={(e) => {
-                      const blacklist = splitRuleTerms(e.target.value);
+                    onCommit={(raw) => {
+                      const blacklist = splitRuleTerms(raw);
                       updateRule(rule.id, { blacklist: blacklist.length > 0 ? blacklist : undefined });
                     }}
                     size="sm"

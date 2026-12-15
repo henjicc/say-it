@@ -80,6 +80,7 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
   const [draftTrigger, setDraftTrigger] = useState("");
   const [draftAliases, setDraftAliases] = useState("");
   const [draftCode, setDraftCode] = useState("");
+  const codeComposingRef = useRef(false);
   const [draftContent, setDraftContent] = useState("");
   const [editorError, setEditorError] = useState("");
   const [editorSaving, setEditorSaving] = useState(false);
@@ -460,7 +461,20 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
                 <Input
                   placeholder={t("dictation.snippets.codePlaceholder")}
                   value={draftCode}
-                  onChange={(e) => setDraftCode(normalizeShortcutCodeInput(e.target.value))}
+                  onCompositionStart={() => {
+                    codeComposingRef.current = true;
+                  }}
+                  onCompositionEnd={(e) => {
+                    codeComposingRef.current = false;
+                    setDraftCode(normalizeShortcutCodeInput(e.currentTarget.value));
+                  }}
+                  onChange={(e) => {
+                    setDraftCode(
+                      codeComposingRef.current
+                        ? e.target.value
+                        : normalizeShortcutCodeInput(e.target.value),
+                    );
+                  }}
                 />
               </label>
             )}

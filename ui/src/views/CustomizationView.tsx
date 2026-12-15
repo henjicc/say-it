@@ -1,5 +1,5 @@
 import { HelpLabel, Tooltip } from "@/components/ui/Tooltip";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useI18n, useT } from "@/i18n";
 import { localizeProviderName } from "@/i18n/catalog";
 import { notify } from "@/store/useToastStore";
@@ -13,6 +13,7 @@ import { Tabs } from "@/components/ui/Tabs";
 import { PersonaProposalBanner } from "@/views/McpIntegrationSection";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { useProviderStore } from "@/store/useProviderStore";
 import {
   DEFAULT_HOTWORD_WEIGHT,
@@ -30,6 +31,85 @@ import {
 } from "@/store/useCustomizationStore";
 
 const TABLE_GRID = "grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] items-center gap-3";
+
+/**
+ * 输入法组合态安全的受控文本草稿：组合期间仅更新本地状态，不触发异步持久化或回写，
+ * 避免未上屏的拼音被写盘或被外部状态覆盖而打断输入法；非组合态与组合结束时立即提交。
+ */
+function useImeSafeDraft(externalValue: string, onCommit: (next: string) => void) {
+  const [draft, setDraft] = useState(externalValue);
+  const composingRef = useRef(false);
+  const lastCommittedRef = useRef(externalValue);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+
+  useEffect(() => {
+    if (!composingRef.current && externalValue !== lastCommittedRef.current) {
+      setDraft(externalValue);
+      lastCommittedRef.current = externalValue;
+    }
+  }, [externalValue]);
+
+  const commit = (next: string) => {
+    lastCommittedRef.current = next;
+    onCommitRef.current(next);
+  };
+
+  return {
+    value: draft,
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      const next = event.target.value;
+      setDraft(next);
+      if (!composingRef.current) commit(next);
+    },
+    onCompositionStart: () => {
+      composingRef.current = true;
+    },
+    onCompositionEnd: (event: React.CompositionEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      composingRef.current = false;
+      const next = event.currentTarget.value;
+      setDraft(next);
+      commit(next);
+    },
+    onBlur: () => {
+      if (composingRef.current) {
+        composingRef.current = false;
+      }
+      if (draft !== lastCommittedRef.current) {
+        commit(draft);
+      }
+    },
+  };
+}
+
+function HotwordTextInput({
+  value,
+  placeholder,
+  ariaLabel,
+  onCommit,
+}: {
+  value: string;
+  placeholder: string;
+  ariaLabel: string;
+  onCommit: (next: string) => void;
+}) {
+  const field = useImeSafeDraft(value, onCommit);
+  return (
+    <input
+      type="text"
+      value={field.value}
+      maxLength={64}
+      placeholder={placeholder}
+      spellCheck={false}
+      aria-label={ariaLabel}
+      onChange={field.onChange}
+      onCompositionStart={field.onCompositionStart}
+      onCompositionEnd={field.onCompositionEnd}
+      onBlur={field.onBlur}
+      className="h-7 w-full min-w-0 border-b border-transparent bg-transparent px-0 text-[13px] text-[var(--color-fg)] outline-none transition-colors focus:border-[var(--accent-ring)]"
+    />
+  );
+}
 
 function useHotwordsController() {
   const t = useT();
@@ -145,8 +225,7 @@ function HotwordsAddBar({ ctrl, className }: { ctrl: HotwordsController; classNa
         disabled={full}
         onChange={(event) => ctrl.setNewWord(event.target.value)}
         onKeyDown={(event) => {
-          // macOS 的 WebView 用回车确认输入法候选时 isComposing 已为 false，只能靠 keyCode 229 认出来。
-          if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+          if (event.key === "Enter" && !isImeComposing(event)) {
             ctrl.addHotword();
           }
         }}
@@ -207,14 +286,11 @@ function HotwordsTable({
               rowPaddingClass,
             )}
           >
-            <input
-              type="text"
+            <HotwordTextInput
               value={hotword.text}
               placeholder={t("dictation.customization.hotwordPlaceholder")}
-              spellCheck={false}
-              aria-label={t("dictation.customization.hotwordAria", { index: index + 1 })}
-              onChange={(event) => ctrl.updateHotword(index, { text: event.target.value })}
-              className="h-7 w-full min-w-0 border-b border-transparent bg-transparent px-0 text-[13px] text-[var(--color-fg)] outline-none transition-colors focus:border-[var(--accent-ring)]"
+              ariaLabel={t("dictation.customization.hotwordAria", { index: index + 1 })}
+              onCommit={(text) => ctrl.updateHotword(index, { text })}
             />
             <div className="flex justify-end">
               <NumberInput
@@ -495,6 +571,11 @@ export function PersonaModal({
   useEffect(() => {
     if (open) setTab(initialTab);
   }, [initialTab, open]);
+  const backgroundField = useImeSafeDraft(ctrl.prefs.contextTemplate, (contextTemplate) => {
+    void patch({ contextTemplate }).catch((error) =>
+      notify(t("dictation.customization.saveBackgroundFailed", { error: String(error) }), "err"),
+    );
+  });
 
   return (
     <Modal
@@ -567,17 +648,16 @@ export function PersonaModal({
             aria-label={t("dictation.customization.personaTabBackground")}
             maxLength={MAX_CONTEXT_CHARS}
             placeholder={t("dictation.customization.personaBackgroundPlaceholder")}
-            value={ctrl.prefs.contextTemplate}
-            onChange={(event) => {
-              void patch({ contextTemplate: event.target.value }).catch((error) =>
-                notify(t("dictation.customization.saveBackgroundFailed", { error: String(error) }), "err"),
-              );
-            }}
+            value={backgroundField.value}
+            onChange={backgroundField.onChange}
+            onCompositionStart={backgroundField.onCompositionStart}
+            onCompositionEnd={backgroundField.onCompositionEnd}
+            onBlur={backgroundField.onBlur}
           />
           <div className="flex items-center justify-between text-xs text-[var(--color-fg-subtle)]">
             <span>{t("dictation.customization.personaBackgroundEmptyHint")}</span>
             <span className="tabular-nums">
-              {ctrl.prefs.contextTemplate.length} / {MAX_CONTEXT_CHARS}
+              {backgroundField.value.length} / {MAX_CONTEXT_CHARS}
             </span>
           </div>
         </div>
@@ -608,6 +688,11 @@ export function ContextTab() {
   const prefs = useCustomizationStore((state) => state.prefs);
   const patch = useCustomizationStore((state) => state.patch);
   const preview = renderContextPreview(prefs);
+  const templateField = useImeSafeDraft(prefs.contextTemplate, (contextTemplate) => {
+    void patch({ contextTemplate }).catch((error) =>
+      notify(t("dictation.customization.saveBackgroundFailed", { error: String(error) }), "err"),
+    );
+  });
 
   const insertHotwordsVariable = () => {
     const template = prefs.contextTemplate;
@@ -631,8 +716,11 @@ export function ContextTab() {
             spellCheck={false}
             aria-label={t("dictation.customization.contextTemplateAria")}
             placeholder={t("dictation.customization.contextTemplatePlaceholder", { placeholder: HOTWORDS_PLACEHOLDER })}
-            value={prefs.contextTemplate}
-            onChange={(event) => void patch({ contextTemplate: event.target.value })}
+            value={templateField.value}
+            onChange={templateField.onChange}
+            onCompositionStart={templateField.onCompositionStart}
+            onCompositionEnd={templateField.onCompositionEnd}
+            onBlur={templateField.onBlur}
           />
         </div>
       </Group>

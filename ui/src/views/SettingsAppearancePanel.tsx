@@ -9,6 +9,7 @@ import { RangeInput } from "@/components/ui/RangeInput";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs } from "@/components/ui/Tabs";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { useT } from "@/i18n";
 import {
   backgroundSupportsText,
@@ -73,7 +74,7 @@ function ThemeColorRow({
         onChange={(event) => setDraft(event.target.value)}
         onBlur={() => commit(draft)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") commit(draft);
+          if (event.key === "Enter" && !isImeComposing(event)) commit(draft);
         }}
         size="sm"
         aria-label={t("settings.appearance.colorCodeAria", { label })}

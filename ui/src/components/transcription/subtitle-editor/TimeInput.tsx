@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { formatClock, parseClock } from "@/features/transcription/subtitles";
 
 export function TimeInput({
@@ -27,6 +28,7 @@ export function TimeInput({
         }
       }}
       onKeyDown={(event) => {
+        if (isImeComposing(event)) return;
         if (event.key === "Enter") event.currentTarget.blur();
         if (event.key === "Escape") {
           setDraft(null);

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 
 /**
  * 输入框尺寸。sm 供高密列表使用——必须走这里，不要在页面里用 `h-8`/`h-9` 之类自造高度：
@@ -340,7 +341,7 @@ export function Select({
   };
 
   const handleListKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
-    if (disabled) return;
+    if (disabled || isImeComposing(event)) return;
 
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();

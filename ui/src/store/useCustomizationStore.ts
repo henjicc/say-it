@@ -132,6 +132,9 @@ let autoSyncTimer: number | undefined;
 let syncedFingerprint: string | undefined;
 /** 串行化写入队列：热词的增删改必须按调用顺序落盘，否则彼此覆盖。 */
 let writeChain: Promise<void> = Promise.resolve();
+/** 最近一次成功落盘或从后端水合的配置快照，写入失败时回滚到这里。 */
+let confirmedPrefs: CustomizationPrefs = defaults();
+let latestPatchSeq = 0;
 
 function cancelAutoSync() {
   if (autoSyncTimer !== undefined) window.clearTimeout(autoSyncTimer);
@@ -212,16 +215,28 @@ export const useCustomizationStore = create<CustomizationState>((set, get) => ({
   syncResults: [],
 
   patch: (partial) => {
+    if (!get().hydrated) {
+      return Promise.reject(new Error(t("dictation.customization.notHydrated")));
+    }
+    const current = get().prefs;
+    const changes = typeof partial === "function" ? partial(current) : partial;
+    const next = { ...current, ...changes };
+    const hotwordsChanged = "hotwords" in changes;
+    const seq = ++latestPatchSeq;
+    // 同步更新界面状态，避免受控输入框在等待异步落盘期间收到滞后旧值而打断中文输入法组合态。
+    set({ prefs: next });
+
     const run = writeChain.then(async () => {
-      if (!get().hydrated) {
-        throw new Error(t("dictation.customization.notHydrated"));
+      try {
+        await cmd(CMD.updateAppSettings, { domain: "customization", value: next });
+        confirmedPrefs = next;
+        if (hotwordsChanged) scheduleAutoSync();
+      } catch (error) {
+        if (seq === latestPatchSeq) {
+          set({ prefs: confirmedPrefs });
+        }
+        throw error;
       }
-      const current = get().prefs;
-      const changes = typeof partial === "function" ? partial(current) : partial;
-      const next = { ...current, ...changes };
-      await cmd(CMD.updateAppSettings, { domain: "customization", value: next });
-      set({ prefs: next });
-      if ("hotwords" in changes) scheduleAutoSync();
     });
     // 链条不能因为一次失败就断掉，但错误仍要交给调用方。
     writeChain = run.catch(() => {});
@@ -234,6 +249,8 @@ export const useCustomizationStore = create<CustomizationState>((set, get) => ({
     const next = normalize(prefs);
     // 拉下来的就是云端现状，不需要再推回去。
     syncedFingerprint = hotwordsFingerprint(next);
+    confirmedPrefs = next;
+    latestPatchSeq += 1;
     set({ prefs: next, syncResults: [], syncState: "idle", syncMessage: "" });
   },
 
@@ -251,5 +268,7 @@ export function hydrateCustomizationPrefs(value: Record<string, unknown> | undef
   const prefs = normalize(value);
   // 启动时的已存配置视为与云端一致，不因为打开应用就触发一次同步。
   syncedFingerprint = hotwordsFingerprint(prefs);
+  confirmedPrefs = prefs;
+  latestPatchSeq += 1;
   useCustomizationStore.setState({ prefs, hydrated: true });
 }

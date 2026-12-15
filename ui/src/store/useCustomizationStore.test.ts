@@ -167,6 +167,22 @@ describe("热词写入的串行与新鲜度", () => {
     expect(useCustomizationStore.getState().prefs.hotwords[0].text).toBe("原词");
   });
 
+  it("patch 会同步更新本地 prefs，避免异步落盘返回前滞后旧值打断受控输入框的 IME 组合态", async () => {
+    let resolveSave!: () => void;
+    cmd.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveSave = resolve;
+    }));
+    hydrateCustomizationPrefs({ hotwords: [], contextTemplate: "" });
+
+    const pending = useCustomizationStore.getState().patch({ contextTemplate: "你好" });
+    expect(useCustomizationStore.getState().prefs.contextTemplate).toBe("你好");
+
+    await tick();
+    resolveSave();
+    await pending;
+    expect(useCustomizationStore.getState().prefs.contextTemplate).toBe("你好");
+  });
+
   it("一次失败不会堵死后续写入", async () => {
     hydrateCustomizationPrefs({ hotwords: [], contextTemplate: "" });
     cmd.mockRejectedValueOnce(new Error("磁盘满了"));

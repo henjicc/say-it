@@ -7,6 +7,7 @@ import { IconButton } from "@/components/ui/IconButton";
 import { Input } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
+import { isImeComposing } from "@/lib/ime";
 import { RunningAppPicker } from "@/features/dictation/RunningAppPicker";
 import { useDictPrefs, type AutoIntentAction } from "@/store/useDictPrefs";
 
@@ -149,7 +150,7 @@ export function AutoIntentConfigModal({
                   value={draftApp}
                   onChange={(event) => setDraftApp(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" && draftApp.trim()) {
+                    if (event.key === "Enter" && !isImeComposing(event) && draftApp.trim()) {
                       event.preventDefault();
                       addBlockedApp(draftApp);
                       setDraftApp("");

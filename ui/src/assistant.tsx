@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import { Button } from "@/components/ui/Button";
 import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
 import { CMD, cmd, on } from "@/lib/tauri";
+import { isImeComposing } from "@/lib/ime";
 import { useEntryTheme } from "@/hooks/useEntryTheme";
 import { useEntryLocale } from "@/hooks/useEntryLocale";
 import { tFor, useT, type Locale } from "@/i18n";
@@ -344,7 +345,7 @@ export function AssistantAnswerApp() {
               disabled={answer.streaming || busy}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
+                if (event.key === "Enter" && !event.shiftKey && !isImeComposing(event)) {
                   event.preventDefault();
                   void sendFollowUp();
                 }

@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { formatLocaleDateTime, useI18n, type Locale, type MessageKey } from "@/i18n";
+import { isImeComposing } from "@/lib/ime";
 import {
   closestCenter,
   defaultDropAnimationSideEffects,
@@ -798,7 +799,7 @@ export function SmartTemplateManager({
                     onChange={(event) => setDraftName(event.target.value)}
                     onBlur={() => void commitDraft()}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter") event.currentTarget.blur();
+                      if (event.key === "Enter" && !isImeComposing(event)) event.currentTarget.blur();
                     }}
                   />
                   {selectedTemplate.id !== prefs.smartTemplateId && (

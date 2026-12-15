@@ -8,6 +8,7 @@ import { IconButton } from "@/components/ui/IconButton";
 import { Input } from "@/components/ui/Input";
 import { Modal } from "@/components/ui/Modal";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { isMacOS, isWindows } from "@/lib/platform";
 import { CMD, cmd } from "@/lib/tauri";
 import {
@@ -452,7 +453,7 @@ export function SceneAppsModal({
                   aria-label={t("dictation.sceneApps.addToGroupAria", { group: col.label })}
                   onChange={(event) => setDraftByCol((current) => ({ ...current, [col.key]: event.target.value }))}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") {
+                    if (event.key === "Enter" && !isImeComposing(event)) {
                       event.preventDefault();
                       addManual(col.key);
                     }

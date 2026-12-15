@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { IconButton } from "./IconButton";
 import { ScrollFade } from "./ScrollFade";
 
@@ -94,6 +95,7 @@ export function Modal({
   useEffect(() => {
     if (!open || !onClose) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === "Escape" && openModals.at(-1) === stackToken.current) onClose();
     };
     window.addEventListener("keydown", onKey);

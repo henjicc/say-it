@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { notify } from "@/store/useToastStore";
+import { isImeComposing } from "@/lib/ime";
 import { InspectorBody, InspectorHeader } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Collapse } from "@/components/ui/Collapse";
@@ -886,7 +887,7 @@ function LlmModelsGroup({ profile, query }: { profile: ProviderProfile; query: s
                   placeholder={t("models.provider.searchOrEnterModelIdPlaceholder")}
                   onChange={(event) => setModalQuery(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" && trimmedModalQuery && !exactExists) {
+                    if (event.key === "Enter" && !isImeComposing(event) && trimmedModalQuery && !exactExists) {
                       event.preventDefault();
                       void addManual(trimmedModalQuery);
                     }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
+import { isImeComposing } from "@/lib/ime";
 import { useT } from "@/i18n";
 import { RangeInput } from "./RangeInput";
 import { SectionHeader } from "./SectionHeader";
@@ -226,6 +227,7 @@ export function SliderRow({
             onChange={(event) => setDraft(event.target.value)}
             onBlur={commit}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) return;
               if (event.key === "Enter") {
                 event.preventDefault();
                 commit();
