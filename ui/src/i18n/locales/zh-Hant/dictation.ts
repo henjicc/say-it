@@ -70,6 +70,10 @@ export const zhHantDictation: Record<keyof typeof zhDictation, string> = {
   // hotkeys.ts
   "dictation.hotkeys.key.mouseX1": "滑鼠側鍵 1 (X1)",
   "dictation.hotkeys.key.mouseX2": "滑鼠側鍵 2 (X2)",
+  "dictation.hotkeys.key.mediaPlayPause": "播放/暫停",
+  "dictation.hotkeys.key.mediaStop": "停止播放",
+  "dictation.hotkeys.key.mediaTrackNext": "下一曲",
+  "dictation.hotkeys.key.mediaTrackPrevious": "上一曲",
   "dictation.hotkeys.key.altRightMac": "右 Option",
   "dictation.hotkeys.key.altRightWin": "右 Alt",
   "dictation.hotkeys.key.controlRight": "右 Ctrl",

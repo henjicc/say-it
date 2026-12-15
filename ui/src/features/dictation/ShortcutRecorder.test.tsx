@@ -75,6 +75,24 @@ describe("快捷键设置组件", () => {
     expect(shortcutLabel({ ...empty, keyCode: "NumpadAdd" })).toBe("Num +");
     expect(shortcutLabel({ ...empty, keyCode: "MouseX1" })).toBe("鼠标侧键 1 (X1)");
     expect(shortcutLabel({ ...empty, keyCode: "MouseX2", ctrl: true })).toBe("Ctrl + 鼠标侧键 2 (X2)");
+    expect(shortcutLabel({ ...empty, keyCode: "MediaPlayPause" })).toBe("播放/暂停");
+    expect(shortcutLabel({ ...empty, keyCode: "MediaTrackNext", ctrl: true })).toBe("Ctrl + 下一曲");
+  });
+
+  it("支持通过原生钩子回传录制媒体键（如耳机播放/暂停键）", () => {
+    const onChange = vi.fn();
+    render(<ShortcutRecorder value={empty} onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    act(() => handleCaptureLockKey(0xb3, true));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "MediaPlayPause" });
+    expect(isCapturing()).toBe(false);
+
+    onChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：点击设置" }));
+    fireEvent.keyDown(window, { code: "ControlLeft", ctrlKey: true });
+    act(() => handleCaptureLockKey(0xb2, true));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...empty, keyCode: "MediaStop", ctrl: true });
+    expect(isCapturing()).toBe(false);
   });
 
   it("支持录制鼠标侧键 X1 与 X2（含原生钩子回传和修饰键组合）", () => {

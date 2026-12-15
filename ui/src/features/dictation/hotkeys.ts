@@ -136,6 +136,10 @@ export function prettyKeyName(code: string): string {
   if (!code) return "";
   if (code === "MouseX1") return t("dictation.hotkeys.key.mouseX1");
   if (code === "MouseX2") return t("dictation.hotkeys.key.mouseX2");
+  if (code === "MediaPlayPause") return t("dictation.hotkeys.key.mediaPlayPause");
+  if (code === "MediaStop") return t("dictation.hotkeys.key.mediaStop");
+  if (code === "MediaTrackNext") return t("dictation.hotkeys.key.mediaTrackNext");
+  if (code === "MediaTrackPrevious") return t("dictation.hotkeys.key.mediaTrackPrevious");
   if (code === "AltRight") return isMacOS ? t("dictation.hotkeys.key.altRightMac") : t("dictation.hotkeys.key.altRightWin");
   if (code === "ControlRight") return t("dictation.hotkeys.key.controlRight");
   if (code === "ShiftRight") return t("dictation.hotkeys.key.shiftRight");
@@ -452,6 +456,10 @@ const LOCK_KEY_VK_TO_CODE: Record<number, string> = {
   0x14: "CapsLock",
   0x90: "NumLock",
   0x91: "ScrollLock",
+  0xb0: "MediaTrackNext",
+  0xb1: "MediaTrackPrevious",
+  0xb2: "MediaStop",
+  0xb3: "MediaPlayPause",
   0x100: "Fn",
 };
 

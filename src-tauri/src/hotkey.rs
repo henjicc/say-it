@@ -41,6 +41,10 @@ const VK_XBUTTON2: u16 = 0x06;
 const VK_CAPITAL: u16 = 0x14;
 const VK_NUMLOCK: u16 = 0x90;
 const VK_SCROLL: u16 = 0x91;
+const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
+const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
+const VK_MEDIA_STOP: u16 = 0xB2;
+const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
 const CONTEXT_DEBUG_VK: u16 = 0x77; // F8
 const CONTEXT_DEBUG_MODS: u8 = MOD_CTRL | MOD_SHIFT;
 const MAX_DICTATION_BINDINGS: usize =
@@ -652,6 +656,27 @@ fn clear_swallowed_key(vk: u16) -> bool {
 
 fn is_lock_key(vk: u16) -> bool {
     vk == VK_CAPITAL || vk == VK_NUMLOCK || vk == VK_SCROLL
+}
+
+fn is_media_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_MEDIA_NEXT_TRACK | VK_MEDIA_PREV_TRACK | VK_MEDIA_STOP | VK_MEDIA_PLAY_PAUSE
+    )
+}
+
+/// 蓝牙/USB 耳机媒体键（AVRCP / HID Consumer Control）常在 0~5ms 内成对上报按下与抬起，
+/// 不能套用 15ms 防抖，否则单击播放/暂停键会被误判为模拟点击并丢弃。
+fn toggle_trigger_delay_ms(vk: u16) -> u32 {
+    if is_media_key(vk) {
+        0
+    } else {
+        MIN_HUMAN_PRESS_MS
+    }
+}
+
+fn is_rejected_synthetic_tap(vk: u16, down_time: u32, up_time: u32) -> bool {
+    !is_media_key(vk) && is_synthetic_tap(down_time, up_time)
 }
 
 /// 当前锁定键是否已被非长按快捷键（或 CapsLock 修饰模式、快捷键录入）接管，需要禁止其切出锁定状态。
@@ -1350,7 +1375,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
-        // 正在设置快捷键：锁定键一律吞掉并上报按下/松开（支持 CapsLock 组合录制），
+        // 正在设置快捷键：锁定键与媒体键一律吞掉并上报，避免切换锁定状态或误触系统媒体播放，
         // 其余按键直接透传给前端录制器，避免录制过程中误触已绑定的全局热键。
         if CAPTURING.load(Ordering::SeqCst) {
             if is_lock_key(vk) {
@@ -1368,6 +1393,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     signal_capture_lock_key(vk, true);
                 } else if is_up {
                     signal_lock_key(LockKeyCommand::ForceOff(vk));
+                }
+                return LRESULT(1);
+            }
+            if is_media_key(vk) {
+                if is_down {
+                    set_swallowed_key(vk);
+                    signal_capture_lock_key(vk, true);
+                } else if is_up {
+                    clear_swallowed_key(vk);
                 }
                 return LRESULT(1);
             }
@@ -1521,7 +1555,7 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                             generation,
                             sequence,
                         },
-                        MIN_HUMAN_PRESS_MS,
+                        toggle_trigger_delay_ms(vk),
                         needs_modifier_mask(mods),
                     );
                 }
@@ -1549,7 +1583,7 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                     handled_toggle_slots[toggle_slot] = true;
                 }
                 let stops_active = PRESS_STOPS_ACTIVE[slot].swap(false, Ordering::SeqCst);
-                if is_synthetic_tap(PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
+                if is_rejected_synthetic_tap(vk, PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
                     PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
                     PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
                     saw_synthetic_lock |= is_lock_key(vk);
@@ -1587,7 +1621,11 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                     && TRIGGERED[slot].swap(false, Ordering::SeqCst)
                 {
                     swallowed_current = true;
-                    if is_synthetic_tap(PRESS_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms) {
+                    if is_rejected_synthetic_tap(
+                        vk,
+                        PRESS_DOWN_TIME[slot].load(Ordering::SeqCst),
+                        now_ms,
+                    ) {
                         PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
                         saw_synthetic_lock |= is_lock_key(vk);
                     }
@@ -1628,7 +1666,7 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                         let sequence = SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
                         signal_subtitle_toggle(
                             sequence,
-                            MIN_HUMAN_PRESS_MS,
+                            toggle_trigger_delay_ms(vk),
                             needs_modifier_mask(sub_mods),
                         );
                     }
@@ -1638,7 +1676,7 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                     return true;
                 }
             } else if is_up && SUB_TRIGGERED.swap(false, Ordering::SeqCst) {
-                if is_synthetic_tap(SUB_DOWN_TIME.load(Ordering::SeqCst), now_ms) {
+                if is_rejected_synthetic_tap(vk, SUB_DOWN_TIME.load(Ordering::SeqCst), now_ms) {
                     SUB_SEQUENCE.fetch_add(1, Ordering::SeqCst);
                     if lock {
                         signal_lock_key(LockKeyCommand::LogBlocked("subtitle-synthetic", vk));
@@ -1684,8 +1722,10 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                                 sequence,
                                 if press_hold && lock {
                                     PRESS_HOLD_START_MS.load(Ordering::SeqCst)
-                                } else {
+                                } else if press_hold {
                                     MIN_HUMAN_PRESS_MS
+                                } else {
+                                    toggle_trigger_delay_ms(vk)
                                 },
                                 press_hold,
                                 needs_modifier_mask(mods),
@@ -1698,8 +1738,11 @@ fn handle_binding_event(vk: u16, is_down: bool, is_up: bool, now_ms: u32, genera
                     return true;
                 }
             } else if is_up && ASSISTANT_TRIGGERED[slot].swap(false, Ordering::SeqCst) {
-                let synthetic =
-                    is_synthetic_tap(ASSISTANT_DOWN_TIME[slot].load(Ordering::SeqCst), now_ms);
+                let synthetic = is_rejected_synthetic_tap(
+                    vk,
+                    ASSISTANT_DOWN_TIME[slot].load(Ordering::SeqCst),
+                    now_ms,
+                );
                 if synthetic {
                     ASSISTANT_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
                     ASSISTANT_PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
@@ -1823,6 +1866,10 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         "NumpadSubtract" => 0x6D,
         "NumpadDecimal" => 0x6E,
         "NumpadDivide" => 0x6F,
+        "MediaTrackNext" => VK_MEDIA_NEXT_TRACK,
+        "MediaTrackPrevious" => VK_MEDIA_PREV_TRACK,
+        "MediaStop" => VK_MEDIA_STOP,
+        "MediaPlayPause" => VK_MEDIA_PLAY_PAUSE,
         _ => return None,
     };
     Some(vk)
@@ -1848,6 +1895,18 @@ mod tests {
         assert_eq!(code_to_vk("NumpadAdd"), Some(0x6B));
         assert_eq!(code_to_vk("NumpadDecimal"), Some(0x6E));
         assert_eq!(code_to_vk("NumpadDivide"), Some(0x6F));
+        assert_eq!(code_to_vk("MediaPlayPause"), Some(VK_MEDIA_PLAY_PAUSE));
+        assert_eq!(code_to_vk("MediaStop"), Some(VK_MEDIA_STOP));
+        assert_eq!(code_to_vk("MediaTrackNext"), Some(VK_MEDIA_NEXT_TRACK));
+        assert_eq!(code_to_vk("MediaTrackPrevious"), Some(VK_MEDIA_PREV_TRACK));
+    }
+
+    #[test]
+    fn media_keys_trigger_without_synthetic_tap_rejection() {
+        assert_eq!(toggle_trigger_delay_ms(VK_MEDIA_PLAY_PAUSE), 0);
+        assert_eq!(toggle_trigger_delay_ms(VK_CAPITAL), MIN_HUMAN_PRESS_MS);
+        assert!(!is_rejected_synthetic_tap(VK_MEDIA_PLAY_PAUSE, 1000, 1001));
+        assert!(is_rejected_synthetic_tap(VK_CAPITAL, 1000, 1001));
     }
 
     #[test]

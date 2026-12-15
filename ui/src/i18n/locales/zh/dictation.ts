@@ -68,6 +68,10 @@ export const zhDictation = {
   // hotkeys.ts
   "dictation.hotkeys.key.mouseX1": "鼠标侧键 1 (X1)",
   "dictation.hotkeys.key.mouseX2": "鼠标侧键 2 (X2)",
+  "dictation.hotkeys.key.mediaPlayPause": "播放/暂停",
+  "dictation.hotkeys.key.mediaStop": "停止播放",
+  "dictation.hotkeys.key.mediaTrackNext": "下一曲",
+  "dictation.hotkeys.key.mediaTrackPrevious": "上一曲",
   "dictation.hotkeys.key.altRightMac": "右 Option",
   "dictation.hotkeys.key.altRightWin": "右 Alt",
   "dictation.hotkeys.key.controlRight": "右 Ctrl",

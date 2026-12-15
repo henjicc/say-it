@@ -70,6 +70,10 @@ export const enDictation: Record<keyof typeof zhDictation, string> = {
   // hotkeys.ts
   "dictation.hotkeys.key.mouseX1": "Mouse Side 1 (X1)",
   "dictation.hotkeys.key.mouseX2": "Mouse Side 2 (X2)",
+  "dictation.hotkeys.key.mediaPlayPause": "Play/Pause",
+  "dictation.hotkeys.key.mediaStop": "Media Stop",
+  "dictation.hotkeys.key.mediaTrackNext": "Next Track",
+  "dictation.hotkeys.key.mediaTrackPrevious": "Previous Track",
   "dictation.hotkeys.key.altRightMac": "Right Option",
   "dictation.hotkeys.key.altRightWin": "Right Alt",
   "dictation.hotkeys.key.controlRight": "Right Ctrl",
