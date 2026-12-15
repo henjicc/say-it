@@ -297,6 +297,7 @@ export const zhAssistant = {
   "assistant.liveInterpret.configureKey": "去填写密钥",
   "assistant.liveInterpret.groupBasic": "声音与翻译",
   "assistant.liveInterpret.modelLabel": "同传模型",
+  "assistant.liveInterpret.selectModelPanel": "选择同声传译模型",
   "assistant.liveInterpret.sharedKeyHint": "自动复用「{provider}」API Key",
   "assistant.liveInterpret.inputSourceLabel": "输入音源",
   "assistant.liveInterpret.source.defaultMic": "默认麦克风",

@@ -203,6 +203,9 @@ export const zhModels = {
   "models.usage.action.ask": "智能助手",
   "models.usage.translation": "翻译",
   "models.usage.translationHint": "字幕翻译和助手的翻译输入共用。可以选专用翻译模型，也可以选大模型。",
+  "models.usage.groupLiveInterpret": "同声传译",
+  "models.usage.liveInterpretLabel": "同声传译",
+  "models.usage.liveInterpretHint": "声音克隆实时语音翻译模型；由已安装的同声传译插件提供。",
 
   // ModelsPage
   "models.page.title": "模型与服务",
@@ -299,6 +302,7 @@ export const zhModels = {
   "models.provider.noiseThresholdHint": "范围 -1.0 ~ 1.0，留空使用默认",
   "models.provider.categoryAsr": "识别",
   "models.provider.categoryTranslation": "翻译",
+  "models.provider.categoryLiveInterpret": "同声传译",
   "models.provider.categoryLlm": "大模型",
   "models.provider.removeTitle": "确认删除供应商",
   "models.provider.removeMessage": "确定删除“{name}”吗？已保存的配置会一并移除。",
@@ -308,6 +312,7 @@ export const zhModels = {
   "models.provider.searchModels": "搜索模型",
   "models.provider.asrModelsTitle": "识别模型",
   "models.provider.translationModelsTitle": "翻译模型",
+  "models.provider.liveInterpretModelsTitle": "同声传译模型",
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} 已安装",

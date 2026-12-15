@@ -298,6 +298,8 @@ def validate(root: Path) -> dict:
             value = descriptor.get(field, [])
             if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
                 fail(f"capability {module_id} 的 {field} 必须是非空字符串数组")
+        if "pricing" in descriptor and not isinstance(descriptor["pricing"], dict):
+            fail(f"capability {module_id} 的 pricing 如需声明必须为 JSON 对象")
         descriptor_models[module_id] = (kind, model_id)
 
     models = data.get("models")

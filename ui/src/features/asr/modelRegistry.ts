@@ -11,6 +11,7 @@ export interface ModelInfo {
   isDefaultRealtime: boolean; isDefaultFile: boolean; isQwenRealtime: boolean;
   isQwenFile: boolean; isQwenShortAudioFile: boolean; isFunasrFlashFile: boolean;
   capabilityId?: string;
+  credentialProviderId?: string;
   translationLanguages?: readonly string[];
   fileRecognitionLimits?: { maxBytes: number; extensions: string[] };
 }
@@ -71,6 +72,10 @@ export function useModelCatalogRevision() {
 export function currentCatalog(): ModelCatalogResponse {
   if (!catalog) throw new Error(t("models.registry.notLoaded"));
   return catalog;
+}
+/** 安全读取已加载目录的模型列表；未加载（如部分单元测试）时返回空数组。 */
+export function catalogModels(): readonly ModelInfo[] {
+  return catalog?.models ?? [];
 }
 /** 目录尚未加载（如单元测试）时没有价格。 */
 export function sdkPricing(): SdkPricing | undefined { return catalog?.pricing; }

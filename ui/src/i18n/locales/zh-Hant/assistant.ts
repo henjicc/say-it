@@ -299,6 +299,7 @@ export const zhHantAssistant: Record<keyof typeof zhAssistant, string> = {
   "assistant.liveInterpret.configureKey": "前往填寫金鑰",
   "assistant.liveInterpret.groupBasic": "聲音與翻譯",
   "assistant.liveInterpret.modelLabel": "口譯模型",
+  "assistant.liveInterpret.selectModelPanel": "選擇同步口譯模型",
   "assistant.liveInterpret.sharedKeyHint": "自動共用「{provider}」API Key",
   "assistant.liveInterpret.inputSourceLabel": "輸入音源",
   "assistant.liveInterpret.source.defaultMic": "預設麥克風",

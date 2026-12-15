@@ -250,14 +250,14 @@ function ModelMeta({ price, mode }: { price?: ModelPrice; mode?: AsrModelMode })
   );
 }
 
-type ModelCategory = "all" | "asr" | "translation" | "llm";
+type ModelCategory = "all" | "asr" | "translation" | "liveInterpret" | "llm";
 type CatalogModalFilter = "hidden" | "all" | AsrModelMode;
 type LlmModalFilter = "hidden" | "all";
 
-/** 识别、翻译模型：主列表展示已启用项，未显示的识别模型收进分组标题栏右侧的「添加模型」弹窗。 */
+/** 识别、翻译、同声传译模型：主列表展示模型及开关，识别类未显示项收进分组标题栏右侧「添加模型」弹窗。 */
 function ModelSwitchGroup({ title, capability, profile, models, query }: {
   title: string;
-  capability: "asr" | "translation";
+  capability: "asr" | "translation" | "liveInterpret";
   profile: ProviderProfile;
   models: CatalogModelRow[];
   query: string;
@@ -268,15 +268,16 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [modalQuery, setModalQuery] = useState("");
   const [modalFilter, setModalFilter] = useState<CatalogModalFilter>("hidden");
-  const ready = providerReady(profile, capability);
+  const ready = providerReady(profile, capability === "liveInterpret" ? undefined : capability);
   const providerName = localizeProviderName(profile.id, profile.displayName);
   const isShown = (model: CatalogModelRow) => isModelVisible(profile, model.id, model.shownByDefault);
   const allShown = models.filter(isShown);
   const allHidden = models.filter((model) => !isShown(model));
   const searching = Boolean(query.trim());
+  const canManageMore = capability === "asr" && (allHidden.length > 0 || models.length > 1);
   const rows = searching
     ? models.filter((model) => matchesQuery(query, model.label, model.id))
-    : allShown;
+    : (canManageMore ? allShown : models);
 
   if (searching && !rows.length) return null;
 
@@ -317,8 +318,6 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
     if ((modalFilter === "realtime" || modalFilter === "nonRealtime") && model.mode !== modalFilter) return false;
     return matchesQuery(modalQuery, model.label, model.id);
   });
-
-  const canManageMore = capability === "asr" && (allHidden.length > 0 || models.length > 1);
 
   return (
     <Group
@@ -860,7 +859,9 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
   const removeLlmProvider = useProviderStore((state) => state.removeLlmProvider);
   const [error, setError] = useState("");
   const providerName = localizeProviderName(profile.id, profile.displayName);
-  const catalog = currentCatalog().models.filter((model) => model.providerId === profile.id);
+  const catalog = currentCatalog().models.filter(
+    (model) => model.providerId === profile.id || model.credentialProviderId === profile.id,
+  );
   const asrModels = catalog
     .filter((model) => asrModelMode(model))
     .map((model) => ({
@@ -888,6 +889,14 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
         price: catalogModelPrice(model),
       })),
   ];
+  const liveInterpretModels = catalog
+    .filter((model) => model.category === "liveInterpret")
+    .map((model) => ({
+      id: model.id,
+      label: localizeModelLabel(model.id, model.label),
+      shownByDefault: model.shownByDefault ?? true,
+      price: catalogModelPrice(model),
+    }));
   const removable = profile.kind.startsWith("llm:") && profile.id !== "llm-groq";
   const hasLlm = profile.capabilities.includes("llm");
   const llmModels = hasLlm ? llmModelsFromProfile(profile) : [];
@@ -905,6 +914,12 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
       label: t("models.provider.categoryTranslation"),
       total: translationModels.length,
       shown: translationModels.filter((model) => isModelVisible(profile, model.id, model.shownByDefault)).length,
+    },
+    {
+      key: "liveInterpret" as const,
+      label: t("models.provider.categoryLiveInterpret"),
+      total: liveInterpretModels.length,
+      shown: liveInterpretModels.filter((model) => isModelVisible(profile, model.id, model.shownByDefault)).length,
     },
     {
       key: "llm" as const,
@@ -979,6 +994,9 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
         )}
         {showCategory("asr") && <ModelSwitchGroup title={t("models.provider.asrModelsTitle")} capability="asr" profile={profile} models={asrModels} query={query} />}
         {showCategory("translation") && <ModelSwitchGroup title={t("models.provider.translationModelsTitle")} capability="translation" profile={profile} models={translationModels} query={query} />}
+        {showCategory("liveInterpret") && liveInterpretModels.length > 0 && (
+          <ModelSwitchGroup title={t("models.provider.liveInterpretModelsTitle")} capability="liveInterpret" profile={profile} models={liveInterpretModels} query={query} />
+        )}
         {hasLlm && showCategory("llm") && <LlmModelsGroup profile={profile} query={query} />}
         {profile.kind === "sdk:bailian" && <BailianAdvancedSettings profile={profile} />}
       </InspectorBody>

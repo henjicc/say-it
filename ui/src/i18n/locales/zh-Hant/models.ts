@@ -205,6 +205,9 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
   "models.usage.action.ask": "智慧助手",
   "models.usage.translation": "翻譯",
   "models.usage.translationHint": "字幕翻譯與助手的翻譯輸入共用。可選擇專用翻譯模型，也可選擇大模型。",
+  "models.usage.groupLiveInterpret": "同步口譯",
+  "models.usage.liveInterpretLabel": "同步口譯",
+  "models.usage.liveInterpretHint": "聲音複製即時語音翻譯模型；由已安裝的同步口譯外掛提供。",
 
   // ModelsPage
   "models.page.title": "模型與服務",
@@ -301,6 +304,7 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
   "models.provider.noiseThresholdHint": "範圍 -1.0 ~ 1.0，留空則使用預設值",
   "models.provider.categoryAsr": "辨識",
   "models.provider.categoryTranslation": "翻譯",
+  "models.provider.categoryLiveInterpret": "同步口譯",
   "models.provider.categoryLlm": "大模型",
   "models.provider.removeTitle": "確認刪除供應商",
   "models.provider.removeMessage": "確定要刪除「{name}」嗎？已儲存的設定將會一併移除。",
@@ -310,6 +314,7 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
   "models.provider.searchModels": "搜尋模型",
   "models.provider.asrModelsTitle": "辨識模型",
   "models.provider.translationModelsTitle": "翻譯模型",
+  "models.provider.liveInterpretModelsTitle": "同步口譯模型",
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} 已安裝",

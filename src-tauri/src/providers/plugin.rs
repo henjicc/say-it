@@ -1551,6 +1551,22 @@ impl PluginRegistry {
             .and_then(|plugin| plugin.manifest.provider.credential_provider_id.as_deref())
     }
 
+    /// 汇总已加载插件在 capability 上声明的可选参考价（moduleId -> CapabilityPricing JSON）。
+    pub fn capability_pricing(&self) -> Vec<(String, Value)> {
+        self.plugins
+            .iter()
+            .filter(|plugin| !is_superseded_ppocr(&plugin.manifest))
+            .flat_map(|plugin| plugin.manifest.capabilities.iter())
+            .filter_map(|capability| {
+                capability
+                    .pricing
+                    .as_ref()
+                    .filter(|value| value.is_object())
+                    .map(|pricing| (capability.module_id.clone(), pricing.clone()))
+            })
+            .collect()
+    }
+
     pub fn live_interpret_models(&self, settings: &ProviderSettings) -> Vec<ModelInfo> {
         self.plugins
             .iter()

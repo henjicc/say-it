@@ -17,13 +17,22 @@ vi.mock("@/lib/tauri", () => ({
   cmd: (...args: unknown[]) => invoke(...args),
 }));
 
+let extraCatalogModels: Array<Record<string, unknown>> = [];
+let extraCapabilityPricing: Record<string, unknown> = {};
+
 vi.mock("@/features/asr/modelRegistry", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/features/asr/modelRegistry")>(),
   useModelCatalogRevision: () => 0,
+  sdkPricing: () => ({ capabilities: extraCapabilityPricing, llm: {} }),
+  catalogModelPrice: (item: { capabilityId?: string }) => {
+    const pricing = item.capabilityId ? extraCapabilityPricing[item.capabilityId] : undefined;
+    return pricing ? { text: "约 ¥9/小时" } : undefined;
+  },
   currentCatalog: () => ({
     models: [
       { id: "qwen-audio-3.1-asr-flash-streaming", label: "Qwen-Audio-3.1-ASR-Flash-Streaming", providerId: "bailian", category: "realtime", protocol: "dashscope-duplex", scenes: [], shownByDefault: true },
       { id: "fun-asr-realtime-2026-02-28", label: "Fun-ASR-Realtime", providerId: "bailian", category: "realtime", protocol: "dashscope-duplex", scenes: [], shownByDefault: false },
+      ...extraCatalogModels,
     ],
   }),
 }));
@@ -60,6 +69,8 @@ function bailian(config: Record<string, unknown> = {}, hasApiKey = true): Provid
 describe("ProviderPanel", () => {
   afterEach(cleanup);
   beforeEach(() => {
+    extraCatalogModels = [];
+    extraCapabilityPricing = {};
     invoke.mockReset().mockResolvedValue(undefined);
     refreshLlmModels.mockReset().mockResolvedValue(undefined);
     updateConfig.mockReset().mockImplementation(async (id: string) => profiles.find((profile) => profile.id === id));
@@ -161,6 +172,50 @@ describe("ProviderPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: /识别高级设置/ }));
     fireEvent.click(screen.getByLabelText(/心跳包/));
     await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", expect.objectContaining({ heartbeat: true })));
+  });
+
+  it("归并复用密钥插件的新增同声传译分类、展示参考价并支持开关管理", async () => {
+    extraCatalogModels = [
+      {
+        id: "qwen3.8-livetranslate-flash-realtime",
+        label: "Qwen3.8-LiveTranslate-Flash-Realtime",
+        providerId: "bailian-livetranslate",
+        credentialProviderId: "bailian",
+        capabilityId: "official.bailian-livetranslate.st.qwen3.8-flash-rt",
+        category: "liveInterpret",
+        protocol: "sdk-capability",
+        scenes: ["liveInterpret"],
+        shownByDefault: true,
+      },
+    ];
+    extraCapabilityPricing = {
+      "official.bailian-livetranslate.st.qwen3.8-flash-rt": {
+        billing: "tokens",
+        currency: "CNY",
+        inputPerMillionTokens: 40,
+        outputPerMillionTokens: 160,
+      },
+    };
+    profiles = [bailian({ model: "qwen4-max", models: [llmModel("qwen4-max", "remote")] })];
+    render(<ProviderPanel profile={profiles[0]} />);
+
+    const filter = screen.getByRole("radiogroup", { name: "按模型类型筛选" });
+    expect(within(filter).getAllByRole("radio").map((radio) => radio.textContent)).toEqual([
+      "全部",
+      "识别 1",
+      "翻译 3",
+      "同声传译 1",
+      "大模型 1",
+    ]);
+
+    fireEvent.click(within(filter).getByRole("radio", { name: "同声传译 1" }));
+    expect(screen.getByText("Qwen3.8-LiveTranslate-Flash-Realtime")).toBeInTheDocument();
+    expect(screen.getByText("约 ¥9/小时")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("switch", { name: "在用途中显示 Qwen3.8-LiveTranslate-Flash-Realtime" }));
+    await waitFor(() => expect(updateConfig).toHaveBeenCalledWith("bailian", {
+      modelVisibility: { "qwen3.8-livetranslate-flash-realtime": false },
+    }));
   });
 });
 

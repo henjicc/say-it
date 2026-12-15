@@ -9,13 +9,14 @@ import { ModelPicker } from "@/features/models/ModelPicker";
 import { llmModelPickerOptions, llmModelValue, localPolishModelOptions, unavailableLlmLabel } from "@/features/models/llmModelOptions";
 import { isVisionCapableLlm, OnlineScreenNoticeModal, resolveOnlineLlm, type OnlineScreenNoticeRequest } from "@/features/models/OnlineScreenNoticeModal";
 import { isManagedProvider, providerReady } from "@/features/models/providerModels";
-import { UsageEditScope, useUsageIssue } from "@/features/models/usage";
+import { hasLiveInterpretCatalogModels, UsageEditScope, useUsageIssue } from "@/features/models/usage";
 import { useT } from "@/i18n";
 import type { ExecutionMode } from "@/lib/tauri";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore } from "@/store/useProviderStore";
 import { useUiStore, type VoiceAssistantActionKey } from "@/store/useUiStore";
+import { LiveInterpretModelRow } from "@/views/assistant/LiveInterpretPanel";
 import { AsrModelRow } from "@/views/dictation/DictationSections";
 import { OcrModelRow, SmartLlmRow } from "@/views/smart-text/ModelRows";
 import { SubtitleAsrRow } from "@/views/subtitles/SubtitleSections";
@@ -284,6 +285,8 @@ function ExecutionModeGroup() {
  */
 export function UsagePanel({ simple = false }: { simple?: boolean } = {}) {
   const t = useT();
+  useModelCatalogRevision();
+  const hasLiveInterpret = hasLiveInterpretCatalogModels();
   const assistant = useUsageAssistantPrefs();
   const actionLabels: Record<VoiceAssistantActionKey, string> = {
     translateSpeech: t("models.usage.translation"),
@@ -312,6 +315,14 @@ export function UsagePanel({ simple = false }: { simple?: boolean } = {}) {
           <TranslationModelRow label={t("models.usage.translation")} hint={t("models.usage.translationHint")} />
           {!simple && assistant.message && <p role="alert" className="py-3 text-xs text-[var(--color-err)]">{assistant.message}</p>}
         </Group>
+        {hasLiveInterpret && (
+          <Group title={t("models.usage.groupLiveInterpret")}>
+            <LiveInterpretModelRow
+              label={t("models.usage.liveInterpretLabel")}
+              hint={t("models.usage.liveInterpretHint")}
+            />
+          </Group>
+        )}
       </InspectorBody>
     </UsageEditScope>
   );

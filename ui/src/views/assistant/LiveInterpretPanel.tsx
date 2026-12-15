@@ -11,11 +11,15 @@ import { Modal } from "@/components/ui/Modal";
 import { SecretInput } from "@/components/ui/SecretInput";
 import { Switch } from "@/components/ui/Switch";
 import { Tooltip } from "@/components/ui/Tooltip";
+import { catalogModels } from "@/features/asr/modelRegistry";
+import { ModelPicker } from "@/features/models/ModelPicker";
+import { useInUsagePage, useOfferedLiveInterpretOptions, useUsageIssue } from "@/features/models/usage";
 import { useT } from "@/i18n";
-import { localizeProviderName } from "@/i18n/catalog";
+import { localizeModelLabel, localizeProviderName } from "@/i18n/catalog";
 import { isWindows } from "@/lib/platform";
 import { CMD, EVT, cmd, on } from "@/lib/tauri";
 import { cn } from "@/lib/cn";
+import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useLiveInterpretStore,
   type LiveInterpretAudioOutputMode,
   type LiveInterpretStateSnapshot,
@@ -349,6 +353,67 @@ function ObsInterpretAudioModal({
   );
 }
 
+/** 同声传译模型选择行：复用全站统一的 ModelPicker、价格与供应商显示开关，供「用途」页与同传页共用。 */
+export function LiveInterpretModelRow({
+  disabled = false,
+  label,
+  hint,
+}: {
+  disabled?: boolean;
+  label?: string;
+  hint?: string;
+} = {}) {
+  const t = useT();
+  const inUsagePage = useInUsagePage();
+  const prefs = useLiveInterpretStore((s) => s.prefs);
+  const models = useLiveInterpretStore((s) => s.models);
+  const patch = useLiveInterpretStore((s) => s.patch);
+  const executionMode = useExecutionModeStore((s) => s.mode);
+  const catalogEntries = catalogModels().filter((model) => model.category === "liveInterpret");
+  const activeValue = prefs.model || catalogEntries[0]?.id || models[0]?.id || "";
+  const offeredOptions = useOfferedLiveInterpretOptions(activeValue);
+  const selectedCatalog = catalogEntries.find((model) => model.id === activeValue);
+  const selectedPluginModel = models.find((model) => model.id === activeValue);
+  const hostProviderId =
+    selectedCatalog?.credentialProviderId
+    || selectedCatalog?.providerId
+    || selectedPluginModel?.credentialProviderId
+    || selectedPluginModel?.providerId;
+  const fallbackLabel = selectedCatalog
+    ? localizeModelLabel(selectedCatalog.id, selectedCatalog.label)
+    : selectedPluginModel?.label;
+  const issue = useUsageIssue(hostProviderId, Boolean(selectedCatalog || selectedPluginModel));
+  const controlId = inUsagePage ? "usage-live-interpret-model" : "live-interpret-model";
+  const resolvedHint = hint ?? (
+    hostProviderId && (selectedCatalog?.credentialProviderId || selectedPluginModel?.credentialProviderId)
+      ? t("assistant.liveInterpret.sharedKeyHint", {
+          provider: localizeProviderName(hostProviderId, hostProviderId),
+        })
+      : undefined
+  );
+
+  return (
+    <Row
+      label={label ?? t("assistant.liveInterpret.modelLabel")}
+      controlId={controlId}
+      hint={resolvedHint}
+      message={issue}
+    >
+      <div className={ROW_CONTROL_W}>
+        <ModelPicker
+          id={controlId}
+          value={activeValue}
+          options={offeredOptions}
+          fallbackLabel={fallbackLabel}
+          panelLabel={t("assistant.liveInterpret.selectModelPanel")}
+          disabled={disabled || executionMode === "local"}
+          onChange={(next) => void patch({ model: next })}
+        />
+      </div>
+    </Row>
+  );
+}
+
 export function LiveInterpretControls({ simple = false }: { simple?: boolean } = {}) {
   const t = useT();
   useLiveInterpretSync();
@@ -377,7 +442,6 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
   const [obsModalOpen, setObsModalOpen] = useState(false);
 
   const running = runtime.phase === "running" || runtime.phase === "starting" || runtime.phase === "stopping";
-  const activeModel = models.find((m) => m.id === prefs.model) ?? models[0];
   const needsObsAudio = prefs.audioOutputMode === "obsAudio" || prefs.audioOutputMode === "both";
   const needsDeviceAudio = prefs.audioOutputMode === "device" || prefs.audioOutputMode === "both";
 
@@ -498,26 +562,6 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
             </div>
           )}
 
-          {activeModel && !activeModel.hasCredentials && (
-            <div className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)] px-3.5 py-2.5 text-xs">
-              <span className="text-[var(--color-fg-muted)]">
-                {t("assistant.liveInterpret.missingKeyNotice", {
-                  provider: localizeProviderName(
-                    activeModel.credentialProviderId || activeModel.providerId,
-                    activeModel.credentialProviderId || activeModel.providerId,
-                  ),
-                })}
-              </span>
-              <Button
-                size="sm"
-                variant="text"
-                onClick={() => openModels(`provider:${activeModel.credentialProviderId || activeModel.providerId}`)}
-              >
-                {t("assistant.liveInterpret.configureKey")}
-              </Button>
-            </div>
-          )}
-
           {runtime.error && (
             <p role="alert" className="rounded-[var(--radius-md)] bg-[color-mix(in_srgb,var(--color-err)_10%,transparent)] px-3 py-2 text-xs text-[var(--color-err)]">
               {runtime.error}
@@ -525,27 +569,7 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
           )}
 
           <Group title={t("assistant.liveInterpret.groupBasic")}>
-            <Row
-              label={t("assistant.liveInterpret.modelLabel")}
-              hint={
-                activeModel?.credentialProviderId
-                  ? t("assistant.liveInterpret.sharedKeyHint", {
-                      provider: localizeProviderName(activeModel.credentialProviderId, activeModel.credentialProviderId),
-                    })
-                  : undefined
-              }
-            >
-              <Select
-                className={ROW_CONTROL_W}
-                disabled={running}
-                value={activeModel?.id || ""}
-                onChange={(e) => void patch({ model: e.target.value })}
-              >
-                {models.map((item) => (
-                  <option key={item.id} value={item.id}>{item.label}</option>
-                ))}
-              </Select>
-            </Row>
+            <LiveInterpretModelRow disabled={running} />
             <Row label={t("assistant.liveInterpret.inputSourceLabel")}>
               <Select
                 className={ROW_CONTROL_W}

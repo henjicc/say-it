@@ -36,6 +36,9 @@ pub struct PluginCapabilityManifest {
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+    /// 可选的 SDK CapabilityPricing 兼容参考价（如 audio-duration / tokens + audioTokenRate）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -119,6 +122,14 @@ pub fn validate_registry_with_sdk(
                     "speech-translation module {} 的 executionModes 必须包含 realtime",
                     capability.module_id
                 ));
+            }
+            if let Some(pricing) = &capability.pricing {
+                if !pricing.is_object() {
+                    return Err(format!(
+                        "speech-translation module {} 的 pricing 必须为 JSON 对象",
+                        capability.module_id
+                    ));
+                }
             }
         }
     }
@@ -483,6 +494,7 @@ mod tests {
             model_discovery: false,
             context_window: None,
             max_output_tokens: None,
+            pricing: None,
         }
     }
 
@@ -504,6 +516,7 @@ mod tests {
             model_discovery: true,
             context_window: Some(32_768),
             max_output_tokens: Some(4_096),
+            pricing: None,
         }
     }
 
@@ -609,6 +622,17 @@ mod tests {
             model_discovery: false,
             context_window: None,
             max_output_tokens: None,
+            pricing: Some(serde_json::json!({
+                "billing": "tokens",
+                "currency": "CNY",
+                "inputPerMillionTokens": 40,
+                "outputPerMillionTokens": 160,
+                "audioTokenRate": {
+                    "inputTokensPerSecond": 12.5,
+                    "outputTokensPerSecond": 12.5,
+                    "source": "test"
+                }
+            })),
         };
         validate_registry_with_sdk(&[("official.demo", "official.demo", std::slice::from_ref(&cap))])
             .unwrap();

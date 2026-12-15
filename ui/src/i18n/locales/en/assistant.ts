@@ -299,6 +299,7 @@ export const enAssistant: Record<keyof typeof zhAssistant, string> = {
   "assistant.liveInterpret.configureKey": "Configure Key",
   "assistant.liveInterpret.groupBasic": "Voice & Translation",
   "assistant.liveInterpret.modelLabel": "Model",
+  "assistant.liveInterpret.selectModelPanel": "Select Live Interpretation Model",
   "assistant.liveInterpret.sharedKeyHint": "Shares your {provider} API Key",
   "assistant.liveInterpret.inputSourceLabel": "Input Source",
   "assistant.liveInterpret.source.defaultMic": "Default Microphone",

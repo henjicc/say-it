@@ -1,9 +1,16 @@
 import { createContext, useContext } from "react";
 import { isLocalProviderTarget } from "@/components/ui/ProviderIcon";
-import { optionsForScene, sdkPricing, useModelCatalogRevision, type AsrModelOption } from "@/features/asr/modelRegistry";
+import {
+  catalogModelPrice,
+  catalogModels,
+  optionsForScene,
+  sdkPricing,
+  useModelCatalogRevision,
+  type AsrModelOption,
+} from "@/features/asr/modelRegistry";
 import { TRANSLATION_MODEL_OPTIONS, TRANSLATION_PROVIDER_ID } from "@/features/translation/models";
 import { useT } from "@/i18n";
-import { localizeProviderFieldLabel, localizeProviderName } from "@/i18n/catalog";
+import { localizeModelLabel, localizeProviderFieldLabel, localizeProviderName } from "@/i18n/catalog";
 import { useExecutionModeStore } from "@/store/useExecutionModeStore";
 import { useProviderStore, type ProviderCapability } from "@/store/useProviderStore";
 import { useUiStore } from "@/store/useUiStore";
@@ -71,6 +78,44 @@ export function useOfferedTranslationOptions(selected: string): Array<ModelPicke
     ...optionsForScene("subtitleTranslation"),
   ].filter((option) => option.value === selected
     || isModelOffered(profiles.find((profile) => profile.id === option.providerId), option.value, true, "translation"));
+}
+
+/** 当前是否已安装并启用了提供同声传译能力的插件模型。 */
+export function hasLiveInterpretCatalogModels(): boolean {
+  return catalogModels().some((model) => model.category === "liveInterpret");
+}
+
+/** 同声传译模型选项：按运行模式、复用供应商密钥与显示开关过滤，当前选中的始终保留。 */
+export function useOfferedLiveInterpretOptions(
+  selected: string,
+): Array<ModelPickerOption & { providerId: string; pluginProviderId: string }> {
+  useT();
+  useModelCatalogRevision();
+  const profiles = useProviderStore((state) => state.profiles);
+  const mode = useExecutionModeStore((state) => state.mode);
+  if (mode === "local") return [];
+  return catalogModels()
+    .filter((model) => model.category === "liveInterpret")
+    .map((model) => {
+      const hostProviderId = model.credentialProviderId || model.providerId;
+      const hostProfile = profiles.find((profile) => profile.id === hostProviderId);
+      const providerLabel = hostProfile
+        ? localizeProviderName(hostProfile.id, hostProfile.displayName)
+        : localizeProviderName(hostProviderId, hostProviderId);
+      return {
+        value: model.id,
+        label: localizeModelLabel(model.id, model.label),
+        providerId: hostProviderId,
+        pluginProviderId: model.providerId,
+        providerLabel,
+        price: catalogModelPrice(model),
+        shownByDefault: model.shownByDefault ?? true,
+        hostProfile,
+      };
+    })
+    .filter((option) => option.value === selected
+      || isModelOffered(option.hostProfile, option.value, option.shownByDefault))
+    .map(({ hostProfile: _hostProfile, shownByDefault: _shown, ...option }) => option);
 }
 
 /** 当前选择不能用时，返回写在用途行下方的原因和处理入口；能用时返回 null。 */

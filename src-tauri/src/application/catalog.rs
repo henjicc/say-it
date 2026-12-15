@@ -35,6 +35,9 @@ pub struct ModelCatalogItem {
     /// SDK 能力模块 ID，界面按它查 `ModelCatalog::pricing`。本地模型没有。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capability_id: Option<String>,
+    /// 官方扩展插件复用的内置供应商 ID（如 `bailian`），用于归并到该供应商的模型管理页与品牌图标。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_provider_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub translation_languages: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +114,9 @@ pub fn build_catalog(
                 is_qwen_short_audio_file: route == FileTranscriptionRoute::SyncQwen,
                 is_funasr_flash_file: route == FileTranscriptionRoute::SyncFunAsrFlash,
                 capability_id: model.capability_id.clone(),
+                credential_provider_id: plugins
+                    .credential_provider_id_for_provider(&model.provider_id)
+                    .map(str::to_string),
                 translation_languages: sdk_module
                     .and_then(|id| crate::providers::sdk_runtime::SDK_TRANSLATION_LANGUAGES.get(id))
                     .cloned(),
@@ -120,13 +126,23 @@ pub fn build_catalog(
             }
         })
         .collect();
+    let mut pricing = crate::providers::sdk_runtime::SDK_PRICING.clone();
+    if let Some(capabilities) = pricing
+        .as_object_mut()
+        .and_then(|root| root.get_mut("capabilities"))
+        .and_then(|value| value.as_object_mut())
+    {
+        for (module_id, cap_pricing) in plugins.capability_pricing() {
+            capabilities.entry(module_id).or_insert(cap_pricing);
+        }
+    }
     ModelCatalog {
         version: CATALOG_VERSION,
         default_realtime_model: registry::default_realtime_model().into(),
         default_file_model: registry::default_file_model().into(),
         models,
         providers,
-        pricing: crate::providers::sdk_runtime::SDK_PRICING.clone(),
+        pricing,
     }
 }
 
@@ -245,5 +261,99 @@ mod tests {
             .iter()
             .find(|p| p.effective_capabilities.iter().any(|c| c == "asr"));
         assert_eq!(effective.map(|p| p.id.as_str()), Some("bailian"));
+    }
+
+    #[test]
+    fn merges_plugin_speech_translation_model_and_capability_pricing_into_catalog() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-catalog-plugin-pricing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let plugin_dir = dir.join("demo-livetranslate");
+        std::fs::create_dir_all(plugin_dir.join("connector")).unwrap();
+        std::fs::write(plugin_dir.join("connector/index.js"), b"export default () => ({})").unwrap();
+        std::fs::write(
+            plugin_dir.join("sayit-package.json"),
+            br#"{"formatVersion":1,"kind":"provider-plugin","entry":"manifest.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion": 5,
+                "id": "demo-livetranslate",
+                "name": "Demo LiveTranslate",
+                "version": "1.0.0",
+                "provider": {
+                    "id": "demo-livetranslate",
+                    "displayName": "Demo LiveTranslate",
+                    "authKind": "api-key",
+                    "capabilities": ["speech-translation"],
+                    "config": {},
+                    "configFields": [],
+                    "actions": []
+                },
+                "source": { "namespace": "demo-livetranslate" },
+                "capabilities": [{
+                    "moduleId": "demo-livetranslate.st.qwen3.8-flash-rt",
+                    "kind": "speech-translation",
+                    "providerIds": ["demo-livetranslate"],
+                    "modelId": "qwen3.8-livetranslate-flash-realtime",
+                    "operations": ["speech-translation"],
+                    "features": ["voice-clone"],
+                    "tags": ["cloud"],
+                    "executionModes": ["realtime"],
+                    "pricing": {
+                        "billing": "tokens",
+                        "currency": "CNY",
+                        "inputPerMillionTokens": 40,
+                        "outputPerMillionTokens": 160,
+                        "audioTokenRate": {
+                            "inputTokensPerSecond": 12.5,
+                            "outputTokensPerSecond": 12.5,
+                            "source": "test"
+                        }
+                    }
+                }],
+                "models": [{
+                    "id": "qwen3.8-livetranslate-flash-realtime",
+                    "label": "Qwen3.8-LiveTranslate-Flash-Realtime",
+                    "providerId": "demo-livetranslate",
+                    "capabilityId": "demo-livetranslate.st.qwen3.8-flash-rt",
+                    "isDefaultRealtime": true,
+                    "isDefaultFile": false
+                }],
+                "runtime": {
+                    "kind": "javascript",
+                    "entrypoint": "connector/index.js",
+                    "hostApiVersion": 1,
+                    "permissions": ["network"],
+                    "network": { "allowedHosts": ["dashscope.aliyuncs.com"] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let plugins = crate::providers::plugin::load_registry_from(&dir).unwrap();
+        assert!(
+            !plugins.has_errors(),
+            "{:?}",
+            plugins.snapshot_with_provider_settings(None).errors
+        );
+        let mut settings = normalize_settings(ProviderSettings::default());
+        plugins.merge_provider_profiles(&mut settings);
+        let catalog = build_catalog(provider_settings_response(settings, None), &plugins);
+        let model = catalog
+            .models
+            .iter()
+            .find(|item| item.id == "qwen3.8-livetranslate-flash-realtime")
+            .expect("live interpret model should appear in unified catalog");
+        assert_eq!(model.category, "liveInterpret");
+        assert_eq!(
+            catalog.pricing["capabilities"]["demo-livetranslate.st.qwen3.8-flash-rt"]["currency"],
+            "CNY"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

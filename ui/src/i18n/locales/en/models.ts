@@ -205,6 +205,9 @@ export const enModels: Record<keyof typeof zhModels, string> = {
   "models.usage.action.ask": "AI Assistant",
   "models.usage.translation": "Translation",
   "models.usage.translationHint": "Shared by subtitle translation and assistant translate input. Supports dedicated translation models or LLMs.",
+  "models.usage.groupLiveInterpret": "Live Interpretation",
+  "models.usage.liveInterpretLabel": "Live Interpretation",
+  "models.usage.liveInterpretHint": "Voice-cloned real-time speech-to-speech translation model provided by installed plugins.",
 
   // ModelsPage
   "models.page.title": "Models & Keys",
@@ -301,6 +304,7 @@ export const enModels: Record<keyof typeof zhModels, string> = {
   "models.provider.noiseThresholdHint": "Range -1.0 to 1.0; leave blank for default",
   "models.provider.categoryAsr": "Speech",
   "models.provider.categoryTranslation": "Translation",
+  "models.provider.categoryLiveInterpret": "Live Interpret",
   "models.provider.categoryLlm": "LLMs",
   "models.provider.removeTitle": "Remove Provider",
   "models.provider.removeMessage": "Remove \"{name}\"? All saved configuration will be deleted.",
@@ -310,6 +314,7 @@ export const enModels: Record<keyof typeof zhModels, string> = {
   "models.provider.searchModels": "Search models",
   "models.provider.asrModelsTitle": "Speech Models",
   "models.provider.translationModelsTitle": "Translation Models",
+  "models.provider.liveInterpretModelsTitle": "Live Interpretation Models",
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} installed",
