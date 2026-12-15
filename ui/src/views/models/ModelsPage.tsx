@@ -117,7 +117,7 @@ export function ModelsPage({ simple = false }: { simple?: boolean } = {}) {
     >
       <div id={PANEL_ID}>
         {active === "usage" && <><InspectorHeader title={t("models.page.usage")} /><UsagePanel simple={simple} /></>}
-        {provider && <ProviderPanel key={provider.id} profile={provider} />}
+        {provider && <ProviderPanel key={provider.id} profile={provider} simple={simple} />}
         {active === "local" && <LocalModelsPanel simple={simple} />}
         {active === "plugins" && (
           <PluginsPanel

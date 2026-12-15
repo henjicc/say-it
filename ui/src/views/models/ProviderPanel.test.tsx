@@ -418,7 +418,11 @@ describe("ProviderPanel (ACP)", () => {
     render(<ProviderPanel profile={acpProfile} />);
 
     expect(screen.queryByLabelText("API Key")).not.toBeInTheDocument();
+    expect(screen.queryByText("识别模型")).not.toBeInTheDocument();
+    expect(screen.queryByText("翻译模型")).not.toBeInTheDocument();
     expect(screen.getByText(/已就绪 · Antigravity ACP Server 1\.5\.30/)).toBeInTheDocument();
+    expect(screen.getByText("运行环境与能力")).toBeInTheDocument();
+    expect(screen.getByText("高级启动配置")).toBeInTheDocument();
     expect(screen.getByText("Gemini 4 Neon")).toBeInTheDocument();
     expect(screen.getByText("Orchestrator (Carbon)")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "登录" })).toBeInTheDocument();
@@ -438,5 +442,15 @@ describe("ProviderPanel (ACP)", () => {
         expect.objectContaining({ name: "gemini-4-neon", reasoningEffort: "xhigh" }),
       ]),
     }));
+
+    // 简易模式下隐藏运行环境与高级启动配置，仅保留连接状态、后台常驻与大模型列表。
+    cleanup();
+    render(<ProviderPanel profile={acpProfile} simple />);
+    expect(screen.getByText("连接状态")).toBeInTheDocument();
+    expect(screen.getByText("后台常驻")).toBeInTheDocument();
+    expect(screen.queryByText("运行环境与能力")).not.toBeInTheDocument();
+    expect(screen.queryByText("高级启动配置")).not.toBeInTheDocument();
+    expect(screen.queryByText("识别模型")).not.toBeInTheDocument();
+    expect(screen.queryByText("翻译模型")).not.toBeInTheDocument();
   });
 });

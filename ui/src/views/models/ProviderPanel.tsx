@@ -73,7 +73,7 @@ function ErrorLine({ text }: { text: string }) {
 }
 
 /** ACP 本地 Agent 连接状态、登录入口、后台常驻与高级启动命令配置。 */
-function AcpConnectionGroup({ profile }: { profile: ProviderProfile }) {
+function AcpConnectionGroup({ profile, simple = false }: { profile: ProviderProfile; simple?: boolean }) {
   const t = useT();
   const probeAcp = useProviderStore((state) => state.probeAcpProvider);
   const launchLogin = useProviderStore((state) => state.launchAcpLogin);
@@ -180,23 +180,25 @@ function AcpConnectionGroup({ profile }: { profile: ProviderProfile }) {
           {probing ? t("models.acp.probing") : t("models.acp.probeButton")}
         </Button>
       </Row>
-      <Row label={t("models.acp.runtimeLabel")}>
-        <div className="flex flex-wrap items-center justify-end gap-1.5">
-          <Tooltip content={runtimeSummary}>
-            <span className="max-w-[260px] truncate text-xs text-[var(--color-fg-muted)]">
-              {runtimeSummary}
-            </span>
-          </Tooltip>
-          {snapshot?.supportsImage && (
+      {!simple && (
+        <Row label={t("models.acp.runtimeLabel")}>
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <Tooltip content={runtimeSummary}>
+              <span className="max-w-[260px] truncate text-xs text-[var(--color-fg-muted)]">
+                {runtimeSummary}
+              </span>
+            </Tooltip>
+            {snapshot?.supportsImage && (
+              <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
+                {t("models.acp.capVision")}
+              </span>
+            )}
             <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
-              {t("models.acp.capVision")}
+              {t("models.acp.capAcp")}
             </span>
-          )}
-          <span className="rounded-[var(--radius-xs)] border border-[var(--color-line)] px-1.5 py-0.5 text-[11px] text-[var(--color-fg-subtle)]">
-            {t("models.acp.capAcp")}
-          </span>
-        </div>
-      </Row>
+          </div>
+        </Row>
+      )}
       <Row label={t("models.acp.keepLoadedLabel")} hint={t("models.acp.keepLoadedHint")}>
         <Switch
           checked={Boolean(profile.keepLoaded)}
@@ -209,35 +211,37 @@ function AcpConnectionGroup({ profile }: { profile: ProviderProfile }) {
           label={t("models.acp.keepLoadedLabel")}
         />
       </Row>
-      <Collapse
-        title={t("models.acp.advancedTitle")}
-        className="rounded-none border-x-0 bg-transparent"
-        headerClassName="min-h-[var(--row-h)] px-0 py-2.5 text-[13px]"
-        bodyClassName="px-0 py-0"
-      >
-        <Row label={t("models.acp.commandLabel")} hint={t("models.acp.commandOverrideHint")} controlId={`acp-cmd-${profile.id}`}>
-          <div className={ROW_CONTROL_W}>
-            <Input
-              id={`acp-cmd-${profile.id}`}
-              value={command}
-              placeholder={t("models.acp.commandDefaultPlaceholder")}
-              onChange={(event) => setCommand(event.target.value)}
-              onBlur={() => void persistAdvanced(command, argsText)}
-            />
-          </div>
-        </Row>
-        <Row label={t("models.acp.argsLabel")} controlId={`acp-args-${profile.id}`}>
-          <div className={ROW_CONTROL_W}>
-            <Input
-              id={`acp-args-${profile.id}`}
-              value={argsText}
-              placeholder={t("models.acp.argsDefaultPlaceholder")}
-              onChange={(event) => setArgsText(event.target.value)}
-              onBlur={() => void persistAdvanced(command, argsText)}
-            />
-          </div>
-        </Row>
-      </Collapse>
+      {!simple && (
+        <Collapse
+          title={t("models.acp.advancedTitle")}
+          className="rounded-none border-x-0 bg-transparent"
+          headerClassName="min-h-[var(--row-h)] px-0 py-2.5 text-[13px]"
+          bodyClassName="px-0 py-0"
+        >
+          <Row label={t("models.acp.commandLabel")} hint={t("models.acp.commandOverrideHint")} controlId={`acp-cmd-${profile.id}`}>
+            <div className={ROW_CONTROL_W}>
+              <Input
+                id={`acp-cmd-${profile.id}`}
+                value={command}
+                placeholder={t("models.acp.commandDefaultPlaceholder")}
+                onChange={(event) => setCommand(event.target.value)}
+                onBlur={() => void persistAdvanced(command, argsText)}
+              />
+            </div>
+          </Row>
+          <Row label={t("models.acp.argsLabel")} controlId={`acp-args-${profile.id}`}>
+            <div className={ROW_CONTROL_W}>
+              <Input
+                id={`acp-args-${profile.id}`}
+                value={argsText}
+                placeholder={t("models.acp.argsDefaultPlaceholder")}
+                onChange={(event) => setArgsText(event.target.value)}
+                onBlur={() => void persistAdvanced(command, argsText)}
+              />
+            </div>
+          </Row>
+        </Collapse>
+      )}
       {isClaude && (
         <p className="py-2 text-xs leading-relaxed text-[var(--color-warn)]">
           {t("models.acp.complianceClaude")}
@@ -488,7 +492,7 @@ function ModelSwitchGroup({ title, capability, profile, models, query }: {
     ? models.filter((model) => matchesQuery(query, model.label, model.id))
     : (canManageMore ? allShown : models);
 
-  if (searching && !rows.length) return null;
+  if (!models.length || (searching && !rows.length)) return null;
 
   const toggle = (model: CatalogModelRow, visible: boolean, allowUndo = false) => {
     setError("");
@@ -1092,7 +1096,7 @@ function BailianAdvancedSettings({ profile }: { profile: ProviderProfile }) {
 }
 
 /** 一个供应商的全部配置：密钥与设置，以及它提供的识别、翻译、大模型及其显示开关。 */
-export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
+export function ProviderPanel({ profile, simple = false }: { profile: ProviderProfile; simple?: boolean }) {
   const t = useT();
   useModelCatalogRevision();
   const { confirm, dialog } = useConfirm();
@@ -1209,7 +1213,7 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
       />
       <InspectorBody>
         {error && <p role="alert" className="text-xs text-[var(--color-err)]">{error}</p>}
-        {isAcp ? <AcpConnectionGroup profile={profile} /> : <CredentialsGroup profile={profile} />}
+        {isAcp ? <AcpConnectionGroup profile={profile} simple={simple} /> : <CredentialsGroup profile={profile} />}
         {categories.length > 0 && (
           <div className="flex items-center gap-2">
             {categories.length > 1 && (
@@ -1233,8 +1237,12 @@ export function ProviderPanel({ profile }: { profile: ProviderProfile }) {
             </div>
           </div>
         )}
-        {showCategory("asr") && <ModelSwitchGroup title={t("models.provider.asrModelsTitle")} capability="asr" profile={profile} models={asrModels} query={query} />}
-        {showCategory("translation") && <ModelSwitchGroup title={t("models.provider.translationModelsTitle")} capability="translation" profile={profile} models={translationModels} query={query} />}
+        {showCategory("asr") && asrModels.length > 0 && (
+          <ModelSwitchGroup title={t("models.provider.asrModelsTitle")} capability="asr" profile={profile} models={asrModels} query={query} />
+        )}
+        {showCategory("translation") && translationModels.length > 0 && (
+          <ModelSwitchGroup title={t("models.provider.translationModelsTitle")} capability="translation" profile={profile} models={translationModels} query={query} />
+        )}
         {showCategory("liveInterpret") && liveInterpretModels.length > 0 && (
           <ModelSwitchGroup title={t("models.provider.liveInterpretModelsTitle")} capability="liveInterpret" profile={profile} models={liveInterpretModels} query={query} />
         )}
