@@ -77,11 +77,12 @@ const LIVE_INTERPRET_TARGET_LANGUAGES: Array<{ value: string; zh: string; en: st
 ];
 
 const PRESET_VOICES = [
+  { value: "Tina", label: "Tina" },
   { value: "Cherry", label: "Cherry" },
-  { value: "Ethan", label: "Ethan" },
   { value: "Nofish", label: "Nofish" },
-  { value: "Jennifer", label: "Jennifer" },
-  { value: "Ryan", label: "Ryan" },
+  { value: "Jada", label: "Jada" },
+  { value: "Dylan", label: "Dylan" },
+  { value: "Sunny", label: "Sunny" },
 ];
 
 /** 订阅后端实时同传状态、插件模型列表与 OBS 译音源状态。 */

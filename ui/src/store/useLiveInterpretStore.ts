@@ -51,7 +51,7 @@ export const DEFAULT_LIVE_INTERPRET_PREFS: LiveInterpretPrefs = {
   source: "mic:default",
   targetLanguage: "en",
   voiceMode: "once",
-  presetVoice: "Cherry",
+  presetVoice: "Tina",
   audioOutputMode: "obsAudio",
   outputDevice: "default",
   monitorEnabled: false,

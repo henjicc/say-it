@@ -77,7 +77,7 @@ impl Default for LiveInterpretPrefs {
             source: "mic:default".into(),
             target_language: "en".into(),
             voice_mode: "once".into(),
-            preset_voice: "Cherry".into(),
+            preset_voice: "Tina".into(),
             audio_output_mode: "obsAudio".into(),
             output_device: "default".into(),
             monitor_enabled: false,
@@ -697,18 +697,44 @@ fn run_live_interpret_worker(
     let output_mode = prefs.normalized_audio_output_mode();
     let send_to_obs_audio = output_mode == "obsAudio" || output_mode == "both";
 
+    crate::application::diagnostics::event(
+        "info",
+        "liveInterpret.sessionStarted",
+        json!({
+            "model": model_info.id,
+            "targetLanguage": prefs.target_language,
+            "voiceMode": prefs.normalized_voice_mode(),
+            "audioOutputMode": output_mode,
+            "inputSampleRate": input_sample_rate,
+            "mainDevice": main_player.as_ref().map(|p| json!({
+                "name": p.device_name(),
+                "rate": p.output_sample_rate(),
+                "channels": p.channels(),
+                "format": p.sample_format_label(),
+            })),
+            "monitorDevice": monitor_player.as_ref().map(|p| p.device_name()),
+            "sendToObsAudio": send_to_obs_audio,
+        }),
+    );
+
     let mut session_error: Option<String> = None;
     let mut ready = false;
     let mut finished = false;
     let mut pcm_pending: Vec<u8> = Vec::with_capacity(6400);
     let mut last_send = Instant::now();
+    let mut audio_chunks: u64 = 0;
+    let mut audio_bytes: u64 = 0;
+    let mut last_event_counts: Value = Value::Null;
     // 每约 100ms 发送一帧 16kHz 16-bit PCM（3200 字节），保持低延迟与稳定分包。
     const FRAME_BYTES: usize = 3200;
 
     let process_events = |events: Vec<Value>,
                               ready: &mut bool,
                               finished: &mut bool,
-                              session_error: &mut Option<String>| {
+                              session_error: &mut Option<String>,
+                              audio_chunks: &mut u64,
+                              audio_bytes: &mut u64,
+                              last_event_counts: &mut Value| {
         let state = app.state::<RuntimeState>();
         let mut ui_dirty = false;
         let mut latest_caption: Option<(String, String)> = None;
@@ -718,6 +744,13 @@ fn run_live_interpret_worker(
             match kind {
                 "ready" => {
                     *ready = true;
+                    crate::application::diagnostics::event(
+                        "info",
+                        "liveInterpret.sessionReady",
+                        json!({
+                            "sessionInfo": event.get("sessionInfo").cloned().unwrap_or(Value::Null),
+                        }),
+                    );
                     if let Ok(mut session) = state.live_interpret_runtime.session.lock() {
                         if session.generation == generation
                             && session.phase == LiveInterpretPhase::Starting
@@ -810,6 +843,26 @@ fn run_live_interpret_worker(
                                 .and_then(Value::as_u64)
                                 .map(|r| r as u32)
                                 .unwrap_or(DEFAULT_OUTPUT_SAMPLE_RATE);
+                            *audio_chunks += 1;
+                            *audio_bytes += pcm.len() as u64;
+                            if *audio_chunks == 1 {
+                                let peak = pcm
+                                    .chunks_exact(2)
+                                    .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                                    .max()
+                                    .unwrap_or(0);
+                                crate::application::diagnostics::event(
+                                    "info",
+                                    "liveInterpret.firstAudioChunk",
+                                    json!({
+                                        "sampleRate": rate,
+                                        "pcmBytes": pcm.len(),
+                                        "peakI16": peak,
+                                        "hasMainPlayer": main_player.is_some(),
+                                        "sendToObsAudio": send_to_obs_audio,
+                                    }),
+                                );
+                            }
                             if let Some(player) = main_player.as_ref() {
                                 player.push_pcm16_mono(&pcm, rate);
                             }
@@ -820,6 +873,11 @@ fn run_live_interpret_worker(
                                 publish_interpret_audio_pcm16(&state, rate, &pcm);
                             }
                         }
+                    }
+                }
+                "diagnostics" => {
+                    if let Some(counts) = event.get("eventCounts") {
+                        *last_event_counts = counts.clone();
                     }
                 }
                 "finished" => {
@@ -856,6 +914,9 @@ fn run_live_interpret_worker(
         &mut ready,
         &mut finished,
         &mut session_error,
+        &mut audio_chunks,
+        &mut audio_bytes,
+        &mut last_event_counts,
     );
 
     // 握手期间最多缓存 2 秒 16kHz 16-bit PCM（64000 字节），防止慢握手后一次性冲刷超大积压音频。
@@ -877,6 +938,9 @@ fn run_live_interpret_worker(
             &mut ready,
             &mut finished,
             &mut session_error,
+            &mut audio_chunks,
+            &mut audio_bytes,
+            &mut last_event_counts,
         );
         if finished {
             break;
@@ -942,6 +1006,9 @@ fn run_live_interpret_worker(
                 &mut ready,
                 &mut finished,
                 &mut session_error,
+                &mut audio_chunks,
+                &mut audio_bytes,
+                &mut last_event_counts,
             );
             if finished {
                 break;
@@ -950,8 +1017,26 @@ fn run_live_interpret_worker(
         }
     }
     let _ = runtime.call("realtimeStop", &json!({}), Duration::from_secs(2));
+    for event in runtime.take_events() {
+        if event.get("type").and_then(Value::as_str) == Some("diagnostics") {
+            if let Some(counts) = event.get("eventCounts") {
+                last_event_counts = counts.clone();
+            }
+        }
+    }
     js_cancel.store(true, Ordering::Release);
     drop(runtime);
+
+    crate::application::diagnostics::event(
+        "info",
+        "liveInterpret.sessionEnded",
+        json!({
+            "audioChunks": audio_chunks,
+            "audioBytes": audio_bytes,
+            "serverEvents": last_event_counts,
+            "hasError": session_error.is_some(),
+        }),
+    );
 
     if let Some(player) = main_player.as_ref() {
         player.clear();

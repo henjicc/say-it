@@ -87,6 +87,8 @@ pub(crate) struct StreamingAudioPlayer {
     _stream: Stream,
     ring: Arc<Mutex<ResampleRing>>,
     output_sample_rate: u32,
+    channels: usize,
+    sample_format_label: &'static str,
     device_name: String,
 }
 
@@ -140,10 +142,11 @@ impl StreamingAudioPlayer {
         let channels = usize::from(config.channels.max(1));
         let ring = Arc::new(Mutex::new(ResampleRing::new(output_sample_rate)));
 
-        let stream = match sample_format {
-            SampleFormat::F32 => build_output_stream::<f32>(&device, &config, channels, ring.clone())?,
-            SampleFormat::I16 => build_output_stream::<i16>(&device, &config, channels, ring.clone())?,
-            SampleFormat::U16 => build_output_stream::<u16>(&device, &config, channels, ring.clone())?,
+        let (stream, sample_format_label) = match sample_format {
+            SampleFormat::F32 => (build_output_stream::<f32>(&device, &config, channels, ring.clone())?, "f32"),
+            SampleFormat::I16 => (build_output_stream::<i16>(&device, &config, channels, ring.clone())?, "i16"),
+            SampleFormat::U16 => (build_output_stream::<u16>(&device, &config, channels, ring.clone())?, "u16"),
+            SampleFormat::I32 => (build_output_stream::<i32>(&device, &config, channels, ring.clone())?, "i32"),
             other => {
                 return Err(format!(
                     "播放设备「{resolved_name}」使用暂不支持的采样格式：{other:?}"
@@ -158,6 +161,8 @@ impl StreamingAudioPlayer {
             _stream: stream,
             ring,
             output_sample_rate,
+            channels,
+            sample_format_label,
             device_name: resolved_name,
         })
     }
@@ -190,6 +195,18 @@ impl StreamingAudioPlayer {
 
     pub(crate) fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    pub(crate) fn output_sample_rate(&self) -> u32 {
+        self.output_sample_rate
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub(crate) fn sample_format_label(&self) -> &'static str {
+        self.sample_format_label
     }
 }
 
