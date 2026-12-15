@@ -15,10 +15,10 @@ pub const ACP_PROTOCOL_VERSION: u64 = 1;
 pub enum AcpPermissionMode {
     /// 禁用所有工具与文件/终端访问，仅纯文本与图片对话。
     NoTools,
-    /// 默认保守模式：允许只读操作，写入或执行命令前在回答窗弹行内审批。
-    #[default]
+    /// 保守模式：允许只读与联网操作，写入文件或执行命令前在回答窗弹行内审批。
     Conservative,
-    /// 自动批准工作区安全编辑与常规命令，高危/越界操作仍询问。
+    /// 默认自动批准模式：放行常规非破坏性操作（读取、编辑、常规命令等），仅在删除、系统目录写入或高危命令前询问。
+    #[default]
     Auto,
     /// 完全放开（Bypass Permissions），跳过全部权限确认。
     Bypass,
@@ -28,9 +28,9 @@ impl AcpPermissionMode {
     pub fn from_str_lossy(raw: &str) -> Self {
         match raw.trim() {
             "noTools" | "no_tools" => Self::NoTools,
-            "auto" => Self::Auto,
+            "conservative" => Self::Conservative,
             "bypass" => Self::Bypass,
-            _ => Self::Conservative,
+            _ => Self::Auto,
         }
     }
 

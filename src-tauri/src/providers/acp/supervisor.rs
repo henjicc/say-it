@@ -17,7 +17,7 @@ use super::protocol::{
     build_new_session_params, build_permission_response, build_prompt_blocks, match_mode_option,
     match_reasoning_option, parse_config_options, parse_new_session_result, AcpAgentSnapshot,
     AcpImageInput, AcpModelReasoningMeta, AcpPermissionMode, AcpProbeResult, AcpPromptResult,
-    AcpStreamEvent, ParsedSession,
+    AcpStreamEvent, ParsedPermissionRequest, ParsedSession,
 };
 
 const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
@@ -518,7 +518,11 @@ impl AcpRuntime {
                                     let _ = reply.send(build_permission_response(&request.options, true, false));
                                 }
                                 AcpPermissionMode::Conservative | AcpPermissionMode::Auto => {
-                                    if should_auto_allow(input.permission_mode, &request.tool_kind) {
+                                    if should_auto_allow(
+                                        input.permission_mode,
+                                        &request,
+                                        input.allow_web,
+                                    ) {
                                         let _ = reply.send(build_permission_response(&request.options, true, false));
                                     } else {
                                         let (decision_tx, decision_rx) = oneshot::channel();
@@ -923,12 +927,139 @@ fn build_effective_user_prompt(
     parts.join("\n\n")
 }
 
-fn should_auto_allow(mode: AcpPermissionMode, tool_kind: &str) -> bool {
+fn is_sensitive_system_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    const WIN_SENSITIVE: &[&str] = &[
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata\\microsoft",
+    ];
+    if WIN_SENSITIVE.iter().any(|prefix| norm.starts_with(prefix)) {
+        return true;
+    }
+    let posix = raw.trim().to_ascii_lowercase();
+    const POSIX_SENSITIVE: &[&str] = &[
+        "/system/",
+        "/usr/",
+        "/etc/",
+        "/bin/",
+        "/sbin/",
+        "/private/etc/",
+        "/library/launchdaemons/",
+    ];
+    POSIX_SENSITIVE.iter().any(|prefix| posix.starts_with(prefix))
+}
+
+fn is_destructive_command(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    // 统一空白，便于可靠识别带参数的高危命令。
+    let compact = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // 1. 删除文件/目录、格式化与磁盘破坏
+    const DESTRUCTIVE_PATTERNS: &[&str] = &[
+        "rm -rf",
+        "rm -fr",
+        "rm -r ",
+        "rm --recursive",
+        "rmdir /s",
+        "rd /s",
+        "del /f",
+        "del /s",
+        "del /q",
+        "erase /",
+        "remove-item",
+        "format ",
+        "diskpart",
+        "mkfs",
+        "dd if=",
+        "shred ",
+        "truncate ",
+        // 2. 系统电源、注册表、权限篡改、进程强杀
+        "shutdown",
+        "reboot",
+        "reg delete",
+        "reg add",
+        "bcdedit",
+        "icacls ",
+        "takeown ",
+        "chmod -r 777",
+        "chown -r ",
+        "sudo ",
+        "runas ",
+        "net user",
+        "sc delete",
+        "taskkill",
+        "stop-process",
+        "kill -9",
+        "killall ",
+        // 3. 不可逆 Git / 发布 / 删库操作
+        "git push --force",
+        "git push -f",
+        "git reset --hard",
+        "git clean -f",
+        "git clean -fd",
+        "git clean -fx",
+        "git checkout -- .",
+        "git branch -d",
+        "npm publish",
+        "cargo publish",
+        "drop table",
+        "drop database",
+        "truncate table",
+        // 4. 远程管道执行
+        "| sh",
+        "| bash",
+        "| zsh",
+        "| pwsh",
+        "| powershell",
+        "invoke-expression",
+        "iex ",
+        "iex(",
+    ];
+    if DESTRUCTIVE_PATTERNS.iter().any(|pat| compact.contains(pat)) {
+        return true;
+    }
+    // 独立的 `rm <path>`（不含 `rmdir` 等已覆盖项）
+    compact.starts_with("rm ") || compact.contains("&& rm ") || compact.contains("; rm ")
+}
+
+fn should_auto_allow(
+    mode: AcpPermissionMode,
+    request: &ParsedPermissionRequest,
+    allow_web: bool,
+) -> bool {
+    let kind = request.tool_kind.as_str();
     match mode {
         AcpPermissionMode::NoTools => false,
         AcpPermissionMode::Bypass => true,
-        AcpPermissionMode::Conservative => matches!(tool_kind, "read" | "search" | "think"),
-        AcpPermissionMode::Auto => matches!(tool_kind, "read" | "search" | "think" | "edit"),
+        AcpPermissionMode::Conservative => {
+            matches!(kind, "read" | "search" | "think") || (allow_web && kind == "fetch")
+        }
+        AcpPermissionMode::Auto => {
+            if kind == "delete" {
+                return false;
+            }
+            if matches!(kind, "read" | "search" | "think") || (allow_web && kind == "fetch") {
+                return true;
+            }
+            if matches!(kind, "edit" | "move") {
+                return !is_sensitive_system_path(&request.detail);
+            }
+            // 常规非破坏性命令（含脚本、查询、构建、测试等）自动放行，仅拦截破坏性或高危命令。
+            let probe_text = if request.detail.trim().is_empty() {
+                request.title.as_str()
+            } else {
+                request.detail.as_str()
+            };
+            !is_destructive_command(probe_text) && !is_destructive_command(&request.title)
+        }
     }
 }
 
@@ -1213,10 +1344,57 @@ rl.on('line', (line) => {
         assert!(probe.snapshot.supports_image);
         assert!(probe.models.is_empty());
 
-        assert!(should_auto_allow(AcpPermissionMode::Conservative, "read"));
-        assert!(!should_auto_allow(AcpPermissionMode::Conservative, "edit"));
-        assert!(should_auto_allow(AcpPermissionMode::Auto, "edit"));
-        assert!(!should_auto_allow(AcpPermissionMode::Auto, "execute"));
+        let req = |kind: &str, title: &str, detail: &str| ParsedPermissionRequest {
+            session_id: "s".into(),
+            tool_kind: kind.into(),
+            title: title.into(),
+            detail: detail.into(),
+            options: vec![],
+        };
+        assert!(should_auto_allow(
+            AcpPermissionMode::Conservative,
+            &req("read", "Read", "a.txt"),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Conservative,
+            &req("edit", "Edit", "a.txt"),
+            true
+        ));
+        assert!(should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("edit", "Edit", r"C:\Users\example\project\a.txt"),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("edit", "Edit", r"C:\Windows\System32\drivers\etc\hosts"),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("delete", "Delete", "a.txt"),
+            true
+        ));
+        assert!(should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req(
+                "execute",
+                "Run script",
+                r#"pwsh -NoProfile -File "C:\Users\example\script.ps1" "主题""#
+            ),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("execute", "Remove dir", "rm -rf ./dist"),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("execute", "Force push", "git push --force origin main"),
+            true
+        ));
         runtime.shutdown_all();
     }
 

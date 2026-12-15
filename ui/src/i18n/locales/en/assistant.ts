@@ -401,7 +401,7 @@ export const enAssistant: Record<keyof typeof zhAssistant, string> = {
   "assistant.acp.permissionHint": "Controls which tools the Agent may use during Ask. Dictation polish, selection edits, and speech translation always disable tools.",
   "assistant.acp.permNoTools": "Chat only",
   "assistant.acp.permConservative": "Conservative",
-  "assistant.acp.permAuto": "Auto-approve",
+  "assistant.acp.permAuto": "Auto (Default)",
   "assistant.acp.permBypass": "Bypass",
   "assistant.acp.workspaceLabel": "Workspace",
   "assistant.acp.workspaceHint": "Directory the Agent can operate in; leave blank to use an isolated empty sandbox.",

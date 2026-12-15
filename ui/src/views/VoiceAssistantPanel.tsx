@@ -177,7 +177,7 @@ export function normalizeAssistantPrefs(value: Record<string, unknown>): Assista
   const acpPermissionMode: AcpPermissionMode =
     typeof value.acpPermissionMode === "string" && ACP_PERMISSION_MODE_SET.has(value.acpPermissionMode)
       ? (value.acpPermissionMode as AcpPermissionMode)
-      : "conservative";
+      : "auto";
   return {
     templateCatalogVersion: typeof value.templateCatalogVersion === "number" ? value.templateCatalogVersion : 3,
     sourceLanguage: typeof value.sourceLanguage === "string" ? value.sourceLanguage : "auto",

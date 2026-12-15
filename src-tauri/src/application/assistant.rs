@@ -606,7 +606,7 @@ fn default_reasoning_effort() -> String {
 }
 
 fn default_acp_permission_mode() -> String {
-    "conservative".into()
+    "auto".into()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -5526,9 +5526,9 @@ fn main() {}
     }
 
     #[test]
-    fn acp_permission_mode_defaults_to_conservative_and_validates_allowed_levels() {
+    fn acp_permission_mode_defaults_to_auto_and_validates_allowed_levels() {
         let legacy = preferences_from_value(&serde_json::json!({})).unwrap();
-        assert_eq!(legacy.acp_permission_mode, "conservative");
+        assert_eq!(legacy.acp_permission_mode, "auto");
         assert!(legacy.acp_workspace_dir.is_empty());
 
         for mode in ["noTools", "conservative", "auto", "bypass"] {
