@@ -355,7 +355,8 @@ describe("AddProviderModal", () => {
     expect(within(dialog).queryByText("本地代理")).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("radio", { name: "Agent" }));
     await waitFor(() => expect(detectAcpPresets).toHaveBeenCalled());
-    expect(await within(dialog).findByText("已检测到：codex-acp")).toBeInTheDocument();
+    expect(await within(dialog).findByText("已安装")).toBeInTheDocument();
+    expect(within(dialog).queryByText(/codex-acp/)).not.toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "添加并连接" }));
     await waitFor(() => expect(addAcpProvider).toHaveBeenCalledWith(expect.objectContaining({ preset: "codex", keepLoaded: true })));

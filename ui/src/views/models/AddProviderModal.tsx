@@ -180,6 +180,13 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
               {acpPresets.map((item) => {
                 const active = item.id === acpPresetId;
                 const displayName = item.id === "custom" ? t("models.acp.customName") : item.name;
+                const subtitle = item.id === "custom"
+                  ? t("models.acp.customHint")
+                  : detectingAcp
+                    ? t("models.acp.detecting")
+                    : !item.detected
+                      ? (item.missingHint || t("models.acp.notDetected"))
+                      : "";
                 return (
                   <button
                     key={item.id}
@@ -198,15 +205,11 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
                       <ProviderIcon provider={{ kind: `acp:${item.id}` }} className="h-5 w-5" />
                       <span className="min-w-0">
                         <span className="block truncate text-[13px] font-medium text-[var(--color-fg)]">{displayName}</span>
-                        <span className="block truncate text-[11px] text-[var(--color-fg-subtle)]">
-                          {item.id === "custom"
-                            ? t("models.acp.customHint")
-                            : detectingAcp
-                              ? t("models.acp.detecting")
-                              : item.detected
-                                ? t("models.acp.detectedRuntime", { runtime: item.runtimeLabel || "CLI" })
-                                : (item.missingHint || t("models.acp.notDetected"))}
-                        </span>
+                        {subtitle && (
+                          <span className="block truncate text-[11px] text-[var(--color-fg-subtle)]">
+                            {subtitle}
+                          </span>
+                        )}
                       </span>
                     </span>
                     {item.id !== "custom" && !detectingAcp && (

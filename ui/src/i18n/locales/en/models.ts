@@ -501,7 +501,6 @@ export const enModels: Record<keyof typeof zhModels, string> = {
   "models.acp.customName": "Custom Agent",
   "models.acp.customHint": "Any ACP-compatible stdio executable command",
   "models.acp.detecting": "Detecting local environment…",
-  "models.acp.detectedRuntime": "Detected: {runtime}",
   "models.acp.notDetected": "CLI not detected yet; you can install or sign in after adding",
   "models.acp.statusDetected": "Installed",
   "models.acp.statusMissing": "Not found",

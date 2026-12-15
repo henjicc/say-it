@@ -501,7 +501,6 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
   "models.acp.customName": "自訂 Agent",
   "models.acp.customHint": "任意支援 ACP 協定的 stdio 可執行命令",
   "models.acp.detecting": "正在偵測本機環境…",
-  "models.acp.detectedRuntime": "已偵測到：{runtime}",
   "models.acp.notDetected": "未偵測到對應 CLI，新增後可依引導安裝或登入",
   "models.acp.statusDetected": "已安裝",
   "models.acp.statusMissing": "未偵測到",
