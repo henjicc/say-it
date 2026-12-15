@@ -498,7 +498,6 @@ export const zhModels = {
   "models.addProvider.selectAgentAria": "选择 Agent",
   "models.acp.customName": "自定义 Agent",
   "models.acp.customHint": "任意支持 ACP 协议的 stdio 可执行命令",
-  "models.acp.detecting": "正在检测本机环境…",
   "models.acp.notDetected": "未检测到对应 CLI，添加后可按引导安装或登录",
   "models.acp.statusDetected": "已安装",
   "models.acp.statusMissing": "未检测到",

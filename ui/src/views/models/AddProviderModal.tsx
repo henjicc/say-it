@@ -38,7 +38,7 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
   const [apiKey, setApiKey] = useState("");
   const [endpoint, setEndpoint] = useState("");
   const [acpPresets, setAcpPresets] = useState<AcpPresetStatus[]>(FALLBACK_ACP_PRESETS);
-  const [detectingAcp, setDetectingAcp] = useState(false);
+  const [acpLoaded, setAcpLoaded] = useState(false);
   const [acpPresetId, setAcpPresetId] = useState<string>("codex");
   const [customName, setCustomName] = useState("");
   const [customCommand, setCustomCommand] = useState("");
@@ -53,19 +53,18 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
   const canSubmit = tab === "cloud" ? Boolean(apiKey.trim()) && endpointValid : acpValid;
 
   useEffect(() => {
-    if (!open || tab !== "agent") return;
+    if (!open) return;
     let alive = true;
-    setDetectingAcp(true);
     void detectAcpPresets()
       .then((list) => {
         if (alive && Array.isArray(list) && list.length > 0) setAcpPresets(list);
       })
       .catch(() => { /* 检测失败保留预设列表 */ })
       .finally(() => {
-        if (alive) setDetectingAcp(false);
+        if (alive) setAcpLoaded(true);
       });
     return () => { alive = false; };
-  }, [open, tab, detectAcpPresets]);
+  }, [open, detectAcpPresets]);
 
   const close = () => {
     setApiKey("");
@@ -182,11 +181,9 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
                 const displayName = item.id === "custom" ? t("models.acp.customName") : item.name;
                 const subtitle = item.id === "custom"
                   ? t("models.acp.customHint")
-                  : detectingAcp
-                    ? t("models.acp.detecting")
-                    : !item.detected
-                      ? (item.missingHint || t("models.acp.notDetected"))
-                      : "";
+                  : acpLoaded && !item.detected
+                    ? (item.missingHint || t("models.acp.notDetected"))
+                    : "";
                 return (
                   <button
                     key={item.id}
@@ -212,7 +209,7 @@ export function AddProviderModal({ open, onClose, onAdded, onOpenPlugins }: {
                         )}
                       </span>
                     </span>
-                    {item.id !== "custom" && !detectingAcp && (
+                    {item.id !== "custom" && acpLoaded && (
                       <span
                         className={cn(
                           "shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[11px]",

@@ -500,7 +500,6 @@ export const enModels: Record<keyof typeof zhModels, string> = {
   "models.addProvider.selectAgentAria": "Select Agent",
   "models.acp.customName": "Custom Agent",
   "models.acp.customHint": "Any ACP-compatible stdio executable command",
-  "models.acp.detecting": "Detecting local environment…",
   "models.acp.notDetected": "CLI not detected yet; you can install or sign in after adding",
   "models.acp.statusDetected": "Installed",
   "models.acp.statusMissing": "Not found",
