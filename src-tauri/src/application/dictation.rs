@@ -3080,7 +3080,9 @@ async fn finalize(app: AppHandle, epoch: u64) {
         }),
     );
     // 原文必须先落盘，再释放 ASR / 等待上下文 / 调用智能处理 / 向目标软件输入。
-    let initial_history = if history_allowed && !text.is_empty() {
+    // 智能助手多轮语音追问由原会话归并更新同一条历史记录，此处跳过写入独立 recognized 记录。
+    let is_assistant_follow_up = assistant_request.as_ref().is_some_and(|r| r.follow_up);
+    let initial_history = if history_allowed && !text.is_empty() && !is_assistant_follow_up {
         let identity = assistant_request
             .as_ref()
             .and_then(|request| request.identity.clone())
@@ -3397,7 +3399,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
                     }
                     remove_temp(temp_path.clone());
                     let identity = request.identity.clone().unwrap_or_default();
-                    if history_allowed {
+                    if history_allowed && !is_assistant_follow_up {
                         if let Err(error) = crate::application::history::record_or_update(
                             &app,
                             history_id.as_deref(),

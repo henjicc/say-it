@@ -45,6 +45,23 @@ impl Screens {
             .map(|s| screen::rect_pts_to_px(&self.list, s.visible, Some(s.id)))
             .unwrap_or_default()
     }
+
+    /// 矩形中心所在屏幕的 visibleFrame（用于多显示器拖拽松手后的贴边吸附）；找不到时回退焦点屏。
+    pub fn area_for_rect(&self, bounds: PxRect) -> PxRect {
+        let cx = bounds.x + bounds.width / 2;
+        let cy = bounds.y + bounds.height / 2;
+        let target = self
+            .list
+            .iter()
+            .find(|s| {
+                let r = screen::screen_px_rect(s);
+                cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
+            })
+            .or_else(|| self.area_screen());
+        target
+            .map(|s| screen::rect_pts_to_px(&self.list, s.visible, Some(s.id)))
+            .unwrap_or_default()
+    }
 }
 
 /// 指针的 DesktopPx 坐标；屏幕快照尚未采集时为 None。

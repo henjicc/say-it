@@ -10,7 +10,7 @@ use crate::canvas::{
 };
 use crate::geom::{Color, Point, PxRect, Rect, Shape, Stroke, Transform};
 use crate::indicator::wave_scale;
-use crate::look::{Look, Profile, Tone};
+use crate::look::{Look, Tone};
 use crate::orb;
 use crate::ui::gesture::ClickCounter;
 use crate::ui::rich_text::{RichText, RichTheme};
@@ -674,7 +674,7 @@ const SMALL_LINE: f32 = 20.0;
 const CAPTION_SIZE: f32 = 12.0;
 const CAPTION_LINE: f32 = 18.0;
 
-/// 随主窗口色调切换的轻盈半透明回答窗配色。
+/// 随主窗口色调切换的实底不透明回答窗配色。
 struct Palette {
     panel: (f32, f32, f32),
     panel_alpha: f32,
@@ -711,7 +711,7 @@ impl Palette {
         if look.theme.tone == Tone::Light {
             Self {
                 panel: (1.0, 1.0, 1.0),
-                panel_alpha: 0.96,
+                panel_alpha: 1.0,
                 border: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
                 border_alpha: 0.10,
                 line: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
@@ -736,7 +736,7 @@ impl Palette {
         } else {
             Self {
                 panel: (28.0 / 255.0, 28.0 / 255.0, 31.0 / 255.0),
-                panel_alpha: 0.94,
+                panel_alpha: 1.0,
                 border: (1.0, 1.0, 1.0),
                 border_alpha: 0.11,
                 line: (1.0, 1.0, 1.0),
@@ -836,7 +836,7 @@ impl<L: Clone> Answer<L> {
             x: 0,
             y: 0,
             work: PxRect::default(),
-            earlier_open: false,
+            earlier_open: true,
             steps_open: false,
             reasoning_open: false,
             voice: None,
@@ -1886,7 +1886,18 @@ impl<L: Clone> Answer<L> {
                 canvas,
                 Point::new(origin.x, origin.y + answer_top),
                 (visible.0 - answer_top, visible.1 - answer_top),
-                &self.rich_theme(0.72 * dim),
+                &self.rich_theme(0.92 * dim),
+            );
+            let divider_y = origin.y + answer_top + rich.height() + GAP * 0.65;
+            canvas.fill_rounded_rect(
+                Rect::new(
+                    origin.x,
+                    divider_y,
+                    origin.x + (WIDTH - PAD_X * 2.0),
+                    divider_y + 1.0,
+                ),
+                0.0,
+                self.color(palette.line, palette.line_alpha * dim),
             );
         }
         if let Some((rect, layout)) = &content.question {
@@ -2626,8 +2637,7 @@ impl<L: Clone> Answer<L> {
             0.0
         };
         let fill_color = if light {
-            let a = palette.panel_alpha + (0.97 - palette.panel_alpha) * orb_factor;
-            Color::new(1.0, 1.0, 1.0, a)
+            Color::new(1.0, 1.0, 1.0, 1.0)
         } else {
             let orb_dark = (24.0 / 255.0, 27.0 / 255.0, 34.0 / 255.0);
             let mix = |a: f32, b: f32| a + (b - a) * orb_factor;
@@ -2635,7 +2645,7 @@ impl<L: Clone> Answer<L> {
                 mix(palette.panel.0, orb_dark.0),
                 mix(palette.panel.1, orb_dark.1),
                 mix(palette.panel.2, orb_dark.2),
-                mix(palette.panel_alpha, 0.96),
+                1.0,
             )
         };
         let base_border_alpha = if hovered {
@@ -2921,9 +2931,9 @@ impl<L: Clone> Answer<L> {
         };
         let light = self.look.theme.tone == Tone::Light;
         let pill_bg = if light {
-            Color::new(1.0, 1.0, 1.0, 0.985 * opacity)
+            Color::new(1.0, 1.0, 1.0, opacity)
         } else {
-            Color::new(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, 0.97 * opacity)
+            Color::new(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, opacity)
         };
         paint::label_feathered(
             canvas,
@@ -3140,7 +3150,7 @@ where
                     self.history_scroll = Scroll::default();
                 }
                 if first || switched || from_capsule {
-                    self.earlier_open = false;
+                    self.earlier_open = true;
                     self.steps_open = false;
                     self.reasoning_open = false;
                     self.voice = None;
@@ -3368,13 +3378,15 @@ where
                     self.copied_at = None;
                 }
                 if switched {
-                    self.earlier_open = false;
+                    self.earlier_open = true;
                     self.steps_open = false;
                     self.reasoning_open = false;
                     self.voice = None;
                     self.field.set_text("");
                     self.rich.clear_selection();
                     self.scroll = Scroll::default();
+                    self.follow_bottom = true;
+                } else if !was_streaming && view.streaming {
                     self.follow_bottom = true;
                 }
                 let fade_now = (!switched && text_grew && (view.streaming || was_streaming))
@@ -4098,21 +4110,8 @@ where
         map
     }
     fn glass(&self) -> Vec<Shape> {
-        if self.look.profile != Profile::Css || self.look.glass.is_none() || !self.visible {
-            return Vec::new();
-        }
-        if let Some(flight) = &self.flight {
-            let (rect, radius) = flight.current_rect();
-            return vec![Shape::RoundedRect { rect, radius }];
-        }
-        if self.capsule.is_some() {
-            let (rect, radius) = self.capsule_rect();
-            return vec![Shape::RoundedRect { rect, radius }];
-        }
-        vec![Shape::RoundedRect {
-            rect: Rect::new(0.0, 0.0, WIDTH, self.display_height),
-            radius: RADIUS,
-        }]
+        // 回答窗与胶囊为实底不透明表面，无需窗后模糊玻璃。
+        Vec::new()
     }
 }
 
@@ -4765,5 +4764,37 @@ mod tests {
             request_id: "perm-1".into(),
             allow: false,
         })));
+    }
+
+    #[test]
+    fn answer_window_uses_opaque_surface_and_expands_earlier_turns_by_default() {
+        let light = Palette::for_look(&Look::WINDOWS_LEGACY);
+        assert_eq!(light.panel_alpha, 1.0);
+        let mut dark_look = Look::WINDOWS_LEGACY;
+        dark_look.theme.tone = Tone::Dark;
+        let dark = Palette::for_look(&dark_look);
+        assert_eq!(dark.panel_alpha, 1.0);
+
+        let mut v = view("最新追问回答");
+        v.earlier = vec![Turn {
+            question: "这是个啥呢？".into(),
+            answer: "这是第一轮完整回答".into(),
+        }];
+        let mut model = Answer::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(
+            Command::Show {
+                view: v,
+                pointer: (0, 0),
+                work: WORK,
+                focus: true,
+                motion: MotionKind::Appear,
+                dock_rect: None,
+                open_history: false,
+            },
+            &cx(&FakeText),
+        );
+        assert!(model.earlier_open);
+        assert_eq!(model.content.earlier.len(), 1);
+        assert!(<Answer<Rc<FakeLayout>> as OverlayModel<FakeText>>::glass(&model).is_empty());
     }
 }

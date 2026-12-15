@@ -25,7 +25,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, ScreenToClient, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -107,6 +108,11 @@ struct Host<W: OverlaySpec> {
     clock: FrameClock,
     pacer: Option<PacerHandle>,
     cursor_polling: bool,
+    /// 系统拖拽（`WM_NCLBUTTONDOWN(HTCAPTION)` 嵌套消息循环）进行中。
+    /// 期间位置由操作系统实时掌控，普通动画重绘或 `SetBounds`/`MoveTo` 不得把窗口拉回拖前旧坐标。
+    dragging: bool,
+    /// 处理 `WM_DPICHANGED` 期间临时放行 `SetBounds` 移动，确保混屏 DPI 拖拽时能应用系统建议矩形。
+    allow_drag_reposition: bool,
 }
 
 impl<W: OverlaySpec> Host<W> {
@@ -843,6 +849,52 @@ pub(crate) fn set_window_look<W: OverlaySpec>(hwnd: HWND, look: Look) {
 fn window_event<W: OverlaySpec>(hwnd: HWND, event: WindowEvent, now: Instant) {
     update::<W>(hwnd, now, |model, cx| model.window_event(event, cx));
 }
+fn window_event_with_area<W: OverlaySpec>(
+    hwnd: HWND,
+    event: WindowEvent,
+    now: Instant,
+    area_override: PxRect,
+) {
+    let result = with_state::<W, _>(hwnd, |state| {
+        let (dpi, fallback_area) = state.layout_context(false);
+        let area = if area_override.width > 0 && area_override.height > 0 {
+            area_override
+        } else {
+            fallback_area
+        };
+        state.surface_dirty = true;
+        state.cached_hit = None;
+        let ops = state.model.window_event(
+            event,
+            &Cx {
+                now,
+                dpi,
+                area,
+                text: &state.graphics.text,
+            },
+        );
+        (ops, dpi, area)
+    });
+    if let Some((ops, dpi, area)) = result {
+        execute::<W>(hwnd, ops, now, Some((dpi, area)));
+        finish::<W>(hwnd, now);
+        sync_cursor_if_hovered::<W>(hwnd);
+    }
+}
+fn monitor_work_area_for_rect(rect: RECT) -> PxRect {
+    let mut area = RECT::default();
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            area = info.rcWork;
+        }
+    }
+    px_rect(area)
+}
 fn sync_timer<W: OverlaySpec>(hwnd: HWND, now: Instant) {
     let (transition, wakeup_change, cursor_poll_change) = with_state::<W, _>(hwnd, |state| {
         let want_frames = state.model.wants_frames(now);
@@ -921,11 +973,21 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant, cached_layout: Option<(u32, 
         };
         state.cached_hit = None;
         let frame = state.model.prepare_frame(&cx)?;
+        let (draw_x, draw_y) = if state.dragging && !state.allow_drag_reposition {
+            let mut live = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut live) }.is_ok() {
+                (live.left, live.top)
+            } else {
+                (frame.bounds.x, frame.bounds.y)
+            }
+        } else {
+            (frame.bounds.x, frame.bounds.y)
+        };
         let alpha = (frame.alpha * 255.0).round() as u8;
         if !state.surface_dirty && state.model.is_static_transition() {
             if let Some(cached) = state.surface.present_cached(
-                frame.bounds.x,
-                frame.bounds.y,
+                draw_x,
+                draw_y,
                 frame.bounds.width,
                 frame.bounds.height,
                 alpha,
@@ -941,8 +1003,8 @@ fn redraw<W: OverlaySpec>(hwnd: HWND, now: Instant, cached_layout: Option<(u32, 
             &state.graphics.d2d,
             &mut software,
             frame.dpi,
-            frame.bounds.x,
-            frame.bounds.y,
+            draw_x,
+            draw_y,
             frame.bounds.width,
             frame.bounds.height,
             alpha,
@@ -1021,13 +1083,22 @@ fn execute<W: OverlaySpec>(
                 );
             },
             WindowOp::SetBounds(bounds) => {
-                with_state::<W, _>(hwnd, |state| state.surface.invalidate_bounds());
+                let lock_drag_pos = with_state::<W, _>(hwnd, |state| {
+                    state.surface.invalidate_bounds();
+                    state.dragging && !state.allow_drag_reposition
+                })
+                .unwrap_or(false);
                 // GPU 合成窗口随后紧跟 Redraw 时，由 GpuPresentation::present 在新帧提交后
                 // 原子执行 SetWindowPos + dcomp.Commit，避免旧交换链提前挪位导致 1 帧闪烁。
                 let defer_to_gpu_present =
                     W::GPU_COMPOSITION && last_redraw.is_some_and(|r| r > idx);
                 if !defer_to_gpu_present {
                     unsafe {
+                        let flags = if lock_drag_pos {
+                            SWP_NOMOVE | SWP_NOACTIVATE
+                        } else {
+                            SWP_NOACTIVATE
+                        };
                         let _ = SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
@@ -1035,15 +1106,29 @@ fn execute<W: OverlaySpec>(
                             bounds.y,
                             bounds.width,
                             bounds.height,
-                            SWP_NOACTIVATE,
+                            flags,
                         );
                     }
                 }
             }
             WindowOp::MoveTo { x, y } => {
-                with_state::<W, _>(hwnd, |state| state.surface.invalidate_bounds());
-                unsafe {
-                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                let lock_drag_pos = with_state::<W, _>(hwnd, |state| {
+                    state.surface.invalidate_bounds();
+                    state.dragging && !state.allow_drag_reposition
+                })
+                .unwrap_or(false);
+                if !lock_drag_pos {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                 }
             }
             WindowOp::SetInteractive(interactive) => unsafe {
@@ -1077,6 +1162,14 @@ fn execute<W: OverlaySpec>(
             },
             WindowOp::BeginSystemDrag => {
                 sync_timer::<W>(hwnd, now);
+                struct DragGuard<W: OverlaySpec>(HWND, std::marker::PhantomData<W>);
+                impl<W: OverlaySpec> Drop for DragGuard<W> {
+                    fn drop(&mut self) {
+                        with_state::<W, _>(self.0, |state| state.dragging = false);
+                    }
+                }
+                with_state::<W, _>(hwnd, |state| state.dragging = true);
+                let drag_guard = DragGuard::<W>(hwnd, std::marker::PhantomData);
                 unsafe {
                     let _ = ReleaseCapture();
                     SendMessageW(
@@ -1085,14 +1178,19 @@ fn execute<W: OverlaySpec>(
                         WPARAM(HTCAPTION as usize),
                         LPARAM(0),
                     );
+                }
+                drop(drag_guard);
+                unsafe {
                     let mut rect = RECT::default();
                     if GetWindowRect(hwnd, &mut rect).is_ok() {
-                        window_event::<W>(
+                        let work = monitor_work_area_for_rect(rect);
+                        window_event_with_area::<W>(
                             hwnd,
                             WindowEvent::SystemDragEnded {
                                 bounds: px_rect(rect),
                             },
                             overlay_now(),
+                            work,
                         );
                     }
                 }
@@ -1517,6 +1615,12 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             } else {
                 PxRect::default()
             };
+            struct DpiRepositionGuard<W: OverlaySpec>(HWND, std::marker::PhantomData<W>);
+            impl<W: OverlaySpec> Drop for DpiRepositionGuard<W> {
+                fn drop(&mut self) {
+                    with_state::<W, _>(self.0, |state| state.allow_drag_reposition = false);
+                }
+            }
             with_state::<W, _>(hwnd, |state| {
                 if dpi != 0 {
                     state.cached_dpi = dpi;
@@ -1525,7 +1629,9 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
                 state.cached_hit = None;
                 state.surface.discard_dib();
                 state.surface_dirty = true;
+                state.allow_drag_reposition = true;
             });
+            let _dpi_guard = DpiRepositionGuard::<W>(hwnd, std::marker::PhantomData);
             window_event::<W>(hwnd, WindowEvent::DpiChanged { dpi, suggested }, now);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
@@ -1663,6 +1769,8 @@ pub(crate) fn create_window<W: OverlaySpec>() -> Option<HWND> {
                 clock: FrameClock::new(),
                 pacer: None,
                 cursor_polling: false,
+                dragging: false,
+                allow_drag_reposition: false,
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             Some(hwnd).ok_or_else(|| "创建窗口失败".to_string())

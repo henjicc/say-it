@@ -151,6 +151,8 @@ pub struct AcpPromptResult {
     pub output: String,
     pub reasoning: String,
     pub stop_reason: String,
+    pub session_id: String,
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -159,6 +161,7 @@ pub struct ParsedInit {
     pub agent_title: String,
     pub agent_version: String,
     pub supports_image: bool,
+    pub supports_load_session: bool,
     pub supports_system_prompt_append: bool,
     pub supports_system_prompt_override: bool,
     pub supports_close: bool,
@@ -245,6 +248,10 @@ pub fn parse_initialize_result(value: &Value) -> ParsedInit {
         .to_string();
 
     let caps = value.get("agentCapabilities").unwrap_or(&Value::Null);
+    let supports_load_session = caps
+        .get("loadSession")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let prompt_caps = caps.get("promptCapabilities").unwrap_or(&Value::Null);
     let supports_image = prompt_caps
         .get("image")
@@ -275,6 +282,7 @@ pub fn parse_initialize_result(value: &Value) -> ParsedInit {
         agent_title,
         agent_version,
         supports_image,
+        supports_load_session,
         supports_system_prompt_append,
         supports_system_prompt_override,
         supports_close,
@@ -622,7 +630,16 @@ pub fn parse_new_session_result(value: &Value) -> Result<ParsedSession, String> 
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "ACP session/new 响应缺少 sessionId".to_string())?
         .to_string();
+    Ok(parse_session_payload(session_id, value))
+}
 
+/// 解析 `session/load` 响应：ACP 规范允许响应省略 `sessionId` 或仅返回空对象，
+/// 复用传入的 `session_id` 并尽可能提取返回的配置项与模式。
+pub fn parse_load_session_result(session_id: String, value: &Value) -> ParsedSession {
+    parse_session_payload(session_id, value)
+}
+
+fn parse_session_payload(session_id: String, value: &Value) -> ParsedSession {
     let mut parsed = ParsedSession {
         session_id,
         ..Default::default()
@@ -722,7 +739,7 @@ pub fn parse_new_session_result(value: &Value) -> Result<ParsedSession, String> 
         }
     }
 
-    Ok(parsed)
+    parsed
 }
 
 /// 将思考档位（如 Agent 原生枚举值或说吧的 zero/low/medium/high/xhigh/max）映射到目标 Agent 实际支持的枚举值。
@@ -1214,5 +1231,37 @@ mod tests {
             Some("gpt-5.3-codex/high")
         );
         assert!(!session.model_reasoning.contains_key("gemini-pro-orchestrator-neon"));
+    }
+
+    #[test]
+    fn parse_initialize_detects_load_session_and_parse_load_session_handles_empty_payload() {
+        let init = parse_initialize_result(&json!({
+            "agentInfo": { "name": "codex", "version": "1.0.0" },
+            "agentCapabilities": {
+                "loadSession": true,
+                "promptCapabilities": { "image": true }
+            }
+        }));
+        assert!(init.supports_load_session);
+        assert!(init.supports_image);
+
+        let loaded_empty = parse_load_session_result("sess-hist-1".into(), &json!({}));
+        assert_eq!(loaded_empty.session_id, "sess-hist-1");
+
+        let loaded_opts = parse_load_session_result(
+            "sess-hist-2".into(),
+            &json!({
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "gpt-5",
+                        "options": [{ "value": "gpt-5", "name": "GPT-5" }]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(loaded_opts.session_id, "sess-hist-2");
+        assert_eq!(loaded_opts.model_config_id.as_deref(), Some("model"));
     }
 }

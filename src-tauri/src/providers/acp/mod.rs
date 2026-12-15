@@ -15,7 +15,7 @@ pub use presets::{
 pub use protocol::{
     AcpAgentSnapshot, AcpImageInput, AcpPermissionMode, AcpProbeResult, AcpStreamEvent, AcpToolStep,
 };
-pub use supervisor::{AcpPermissionPrompt, AcpPromptInput, AcpRuntime};
+pub use supervisor::{AcpPermissionPrompt, AcpPromptInput, AcpResumeSession, AcpRuntime};
 
 use crate::providers::{
     llm_models_from_config, set_llm_models, LlmModelAvailability, LlmModelConfig, LlmModelSource,

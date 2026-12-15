@@ -1103,6 +1103,14 @@ struct AssistantSession {
     waiting_in_capsule: bool,
     history_id: Option<String>,
     history_allowed: bool,
+    /// ACP Agent 会话元信息（落盘于历史记录，从历史恢复后若目录/权限/联网一致则优先 `session/load` 原生续聊）。
+    acp_session_id: Option<String>,
+    acp_provider_id: Option<String>,
+    acp_cwd: Option<String>,
+    acp_permission_mode: Option<String>,
+    acp_allow_web: Option<bool>,
+    /// 仅由历史记录恢复的会话首次发问前为 true，防止活跃会话因参数变更关闭旧会话后又误用 `session/load` 复活。
+    acp_resumable: bool,
     generation_seq: u64,
     tts_seq: u64,
     generation: Option<CancellationToken>,
@@ -2808,6 +2816,12 @@ fn launch_new_ask_session(
         waiting_in_capsule: from_capsule,
         history_id,
         history_allowed,
+        acp_session_id: None,
+        acp_provider_id: None,
+        acp_cwd: None,
+        acp_permission_mode: None,
+        acp_allow_web: None,
+        acp_resumable: false,
         generation_seq: 1,
         tts_seq: 0,
         generation: Some(cancellation.clone()),
@@ -2932,6 +2946,8 @@ fn launch_continue_or_steer(
                 old.cancel();
             }
             state.acp_runtime.close_session_by_key(&session_id);
+            session.acp_session_id = None;
+            session.acp_resumable = false;
             session.steers.push(prompt.clone());
             for step in &mut session.steps {
                 if step.state == StepState::Active {
@@ -2962,7 +2978,7 @@ fn launch_continue_or_steer(
             let prior = session.last_prior_turns.clone();
             (seq, merged, prior, next_cancel, want_capture)
         } else {
-            // 正常多轮追问。
+            // 正常多轮追问：保留同一条 history_id 持续归并整段对话。
             if let Some(old) = session.generation.replace(next_cancel.clone()) {
                 old.cancel();
             }
@@ -2977,7 +2993,6 @@ fn launch_continue_or_steer(
             session.citations.clear();
             session.error = None;
             session.can_insert = false;
-            session.history_id = None;
             session.steps = vec![AnswerStep {
                 label: if session.has_web && session.capabilities.web_search {
                     crate::i18n::tr3("联网检索与追问分析", "連網檢索與追問分析", "Searching web & analyzing follow-up").into()
@@ -3043,24 +3058,58 @@ async fn run_ask_session_task(
             return;
         }
     };
-    let (request, caps, has_screen, has_web, mut screenshot_data_url, history_id, history_allowed) = {
-        let Ok(sessions) = state.assistant_runtime.sessions.lock() else {
+    let (
+        request,
+        caps,
+        has_screen,
+        has_web,
+        mut screenshot_data_url,
+        history_allowed,
+        acp_resume_candidate,
+    ) = {
+        let Ok(mut sessions) = state.assistant_runtime.sessions.lock() else {
             return;
         };
-        let Some(s) = sessions.iter().find(|s| s.id == session_id) else {
+        let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) else {
             return;
         };
         if s.generation_seq != generation_seq || cancellation.is_cancelled() {
             return;
         }
+        let resumable = std::mem::replace(&mut s.acp_resumable, false);
+        let resume_candidate = if resumable
+            && s.capabilities.is_acp
+            && s.acp_provider_id.as_deref() == Some(s.capabilities.provider_id.as_str())
+        {
+            match (
+                s.acp_session_id.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                s.acp_cwd.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                s.acp_permission_mode.as_deref(),
+                s.acp_allow_web,
+            ) {
+                (Some(sid), Some(cwd), Some(mode), Some(allow_web)) => {
+                    Some(crate::providers::acp::AcpResumeSession {
+                        session_id: sid.to_string(),
+                        cwd: cwd.to_string(),
+                        permission_mode: crate::providers::acp::AcpPermissionMode::from_str_lossy(
+                            mode,
+                        ),
+                        allow_web,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         (
             s.request.clone(),
             s.capabilities.clone(),
             s.has_screen,
             s.has_web,
             s.screenshot_data_url.clone(),
-            s.history_id.clone(),
             s.history_allowed,
+            resume_candidate,
         )
     };
     let feature = feature_preferences(&prefs, AssistantAction::Ask);
@@ -3211,6 +3260,7 @@ async fn run_ask_session_task(
         acp_permission_mode,
         acp_workspace_dir,
         Some(session_id.clone()),
+        acp_resume_candidate,
         cancellation.clone(),
         |partial, reasoning| {
             if cancellation.is_cancelled()
@@ -3408,6 +3458,8 @@ async fn run_ask_session_task(
         Ok(response) => {
             let raw = response.output;
             let reasoning = response.reasoning;
+            let response_acp_session_id = response.acp_session_id;
+            let response_acp_cwd = response.acp_cwd;
             let output = match parse_assistant_answer_output(&raw) {
                 Ok(text) => text,
                 Err(error) => {
@@ -3441,6 +3493,78 @@ async fn run_ask_session_task(
                 .and_then(|g| g.clone())
                 .as_deref()
                 == Some(session_id.as_str());
+            let mut next_turns = VecDeque::from(prior_turns.clone());
+            push_conversation_turn(
+                &mut next_turns,
+                crate::application::smart_text::PromptConversationTurn {
+                    user: user_payload.clone(),
+                    assistant: output.clone(),
+                },
+            );
+            let (next_acp_sid, next_acp_provider, next_acp_cwd, next_acp_mode, next_acp_web) =
+                if let Some(sid) = response_acp_session_id {
+                    (
+                        Some(sid),
+                        Some(caps.provider_id.clone()),
+                        response_acp_cwd,
+                        Some(prefs.acp_permission_mode.clone()),
+                        Some(web_search_active),
+                    )
+                } else {
+                    (None, None, None, None, None)
+                };
+            // 先在会话仍处于 Running 态时读取最新 history_id 并落盘，再原位提交 Done + history_id，
+            // 避免空白会话首轮落盘与紧随追问之间的重复建行竞态。
+            let current_history_id = {
+                let Ok(sessions) = state.assistant_runtime.sessions.lock() else {
+                    return;
+                };
+                let Some(s) = sessions.iter().find(|s| s.id == session_id) else {
+                    return;
+                };
+                if s.generation_seq != generation_seq || cancellation.is_cancelled() {
+                    return;
+                }
+                s.history_id.clone()
+            };
+            let persisted_history_id = if history_allowed {
+                let meta = build_assistant_history_meta(
+                    &next_turns,
+                    next_acp_sid.clone(),
+                    next_acp_provider.clone(),
+                    next_acp_cwd.clone(),
+                    next_acp_mode.clone(),
+                    next_acp_web,
+                );
+                let identity = request.identity.clone().unwrap_or_default();
+                crate::application::history::upsert_assistant_conversation(
+                    &app,
+                    current_history_id.as_deref(),
+                    crate::application::history::NewHistoryEntry {
+                        task_kind: AssistantAction::Ask.task_kind().into(),
+                        source_text: if selected_text.is_empty() {
+                            spoken_text.clone()
+                        } else {
+                            selected_text.to_string()
+                        },
+                        output_text: output.clone(),
+                        smart_processing_applied: true,
+                        instruction: spoken_text.clone(),
+                        app_name: identity.app_name,
+                        process_name: identity.process_name,
+                        provider_id: feature.llm_provider_id.clone(),
+                        model_id: feature.llm_model.clone(),
+                        status: "succeeded".into(),
+                        error: None,
+                        duration_ms: request.started_at.elapsed().as_millis() as u64,
+                    },
+                    &meta,
+                )
+                .ok()
+                .filter(|id| !id.is_empty())
+            } else {
+                None
+            };
             let (committed, was_capsule) = {
                 let Ok(mut sessions) = state.assistant_runtime.sessions.lock() else {
                     return;
@@ -3465,14 +3589,23 @@ async fn run_ask_session_task(
                 s.can_insert = true;
                 s.unread = !is_expanded;
                 s.generation = None;
-                let mut next_turns = VecDeque::from(prior_turns.clone());
-                push_conversation_turn(
-                    &mut next_turns,
-                    crate::application::smart_text::PromptConversationTurn {
-                        user: user_payload.clone(),
-                        assistant: output.clone(),
-                    },
-                );
+                if next_acp_sid.is_some() {
+                    s.acp_session_id = next_acp_sid;
+                    s.acp_provider_id = next_acp_provider;
+                    s.acp_cwd = next_acp_cwd;
+                    s.acp_permission_mode = next_acp_mode;
+                    s.acp_allow_web = next_acp_web;
+                } else if !caps.is_acp {
+                    s.acp_session_id = None;
+                    s.acp_provider_id = None;
+                    s.acp_cwd = None;
+                    s.acp_permission_mode = None;
+                    s.acp_allow_web = None;
+                }
+                s.acp_resumable = false;
+                if s.history_id.is_none() {
+                    s.history_id = persisted_history_id;
+                }
                 s.turns = next_turns;
                 (true, was_capsule)
             };
@@ -3480,32 +3613,6 @@ async fn run_ask_session_task(
                 return;
             }
             state.assistant_runtime.clear_session_permissions(&session_id);
-            // 仅在允许入历史（非敏感输入框）时原位更新听写阶段落盘的 history_id，避免重复或泄露敏感内容。
-            if history_allowed {
-                let identity = request.identity.clone().unwrap_or_default();
-                let _ = crate::application::history::record_or_update(
-                    &app,
-                    history_id.as_deref(),
-                    crate::application::history::NewHistoryEntry {
-                        task_kind: AssistantAction::Ask.task_kind().into(),
-                        source_text: if selected_text.is_empty() {
-                            spoken_text.clone()
-                        } else {
-                            selected_text.to_string()
-                        },
-                        output_text: output.clone(),
-                        smart_processing_applied: true,
-                        instruction: spoken_text.clone(),
-                        app_name: identity.app_name,
-                        process_name: identity.process_name,
-                        provider_id: feature.llm_provider_id.clone(),
-                        model_id: feature.llm_model.clone(),
-                        status: "succeeded".into(),
-                        error: None,
-                        duration_ms: request.started_at.elapsed().as_millis() as u64,
-                    },
-                );
-            }
             sync_expanded_session_view(&app, was_capsule, was_capsule, true);
             if prefs.auto_speak_answer && caps.tts {
                 start_session_tts(&app, &session_id);
@@ -3862,6 +3969,12 @@ pub(crate) fn open_blank_session(app: &AppHandle) {
         waiting_in_capsule: false,
         history_id: None,
         history_allowed: true,
+        acp_session_id: None,
+        acp_provider_id: None,
+        acp_cwd: None,
+        acp_permission_mode: None,
+        acp_allow_web: None,
+        acp_resumable: false,
         generation_seq: 0,
         tts_seq: 0,
         generation: None,
@@ -3983,25 +4096,57 @@ pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
         Some(&prefs.ask.llm_provider_id),
         Some(&prefs.ask.llm_model),
     );
-    let question = if !entry.instruction.trim().is_empty() {
+    let fallback_question = if !entry.instruction.trim().is_empty() {
         entry.instruction.trim().to_string()
     } else if !entry.source_text.trim().is_empty() {
         entry.source_text.trim().to_string()
     } else {
         "历史对话".to_string()
     };
-    let title: String = question
+    let meta = crate::application::history::get_assistant_meta(app, history_id)
+        .ok()
+        .flatten();
+    let legacy_succeeded = entry.status == "succeeded" && entry.error.is_none();
+    let restored = restore_history_turns(&fallback_question, &entry.output_text, legacy_succeeded, meta);
+    let restored_turns = restored.turns;
+    let acp_session_id = restored.acp_session_id;
+    let acp_provider_id = restored.acp_provider_id;
+    let acp_cwd = restored.acp_cwd;
+    let acp_permission_mode = restored.acp_permission_mode;
+    let acp_allow_web = restored.acp_allow_web;
+    let first_question = restored_turns
+        .front()
+        .map(|turn| spoken_instruction(&turn.user))
+        .filter(|q| !q.trim().is_empty())
+        .unwrap_or_else(|| fallback_question.clone());
+    let title: String = first_question
         .lines()
         .next()
-        .unwrap_or(&question)
+        .unwrap_or(&first_question)
         .trim()
         .chars()
         .take(24)
         .collect();
-    let citations = extract_citations(&entry.output_text);
+    let (question, answer_text, last_prior_turns) = if let Some(last) = restored_turns.back() {
+        let prior: Vec<_> = restored_turns
+            .iter()
+            .take(restored_turns.len().saturating_sub(1))
+            .cloned()
+            .collect();
+        (
+            spoken_instruction(&last.user),
+            last.assistant.clone(),
+            prior,
+        )
+    } else if legacy_succeeded {
+        (fallback_question.clone(), entry.output_text.clone(), Vec::new())
+    } else {
+        (fallback_question.clone(), String::new(), Vec::new())
+    };
+    let citations = extract_citations(&answer_text);
     let session_id = format!("ask-{}", uuid::Uuid::new_v4().simple());
     let selection = (!entry.source_text.trim().is_empty()
-        && entry.source_text.trim() != question.trim())
+        && entry.source_text.trim() != first_question.trim())
         .then(|| SelectionSnapshot {
             text: entry.source_text.clone(),
             app_name: entry.app_name.clone(),
@@ -4014,6 +4159,13 @@ pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
             elapsed_ms: 0,
             truncated: false,
         });
+    let identity = (!entry.app_name.trim().is_empty() || !entry.process_name.trim().is_empty())
+        .then(|| crate::active_app_context::AppIdentity {
+            app_name: entry.app_name.clone(),
+            process_name: entry.process_name.clone(),
+            window_title: None,
+        });
+    let acp_resumable = acp_session_id.is_some();
     let session = AssistantSession {
         id: session_id.clone(),
         title,
@@ -4021,7 +4173,7 @@ pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
             action: AssistantAction::Ask,
             selection,
             target: None,
-            identity: None,
+            identity,
             started_at: Instant::now(),
             follow_up: false,
             intent: None,
@@ -4032,7 +4184,9 @@ pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
             pending_selection: None,
         },
         capabilities: caps,
-        status: if entry.error.is_some() && entry.output_text.trim().is_empty() {
+        status: if entry.status == "failed"
+            || (entry.error.is_some() && answer_text.trim().is_empty())
+        {
             SessionStatus::Error
         } else {
             SessionStatus::Done
@@ -4045,12 +4199,12 @@ pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
         has_screen: prefs.screen_vision_enabled,
         has_web: prefs.web_search_enabled,
         screenshot_data_url: None,
-        turns: VecDeque::new(),
+        turns: restored_turns,
         original_question: question.clone(),
-        last_prior_turns: Vec::new(),
+        last_prior_turns,
         question: Some(question),
         reasoning: String::new(),
-        text: entry.output_text,
+        text: answer_text,
         citations,
         error: entry.error,
         unread: false,
@@ -4061,6 +4215,12 @@ pub(crate) fn open_history_entry_in_popup(app: &AppHandle, history_id: &str) {
         waiting_in_capsule: false,
         history_id: Some(entry.id),
         history_allowed: true,
+        acp_session_id,
+        acp_provider_id,
+        acp_cwd,
+        acp_permission_mode,
+        acp_allow_web,
+        acp_resumable,
         generation_seq: 0,
         tts_seq: 0,
         generation: None,
@@ -4628,9 +4788,97 @@ fn set_question(state: &RuntimeState, question: &str) {
     }
 }
 
-/// 对话记录里存的是送给模型的 JSON；问题气泡只显示其中用户说的那句。
+struct RestoredHistorySession {
+    turns: VecDeque<crate::application::smart_text::PromptConversationTurn>,
+    acp_session_id: Option<String>,
+    acp_provider_id: Option<String>,
+    acp_cwd: Option<String>,
+    acp_permission_mode: Option<String>,
+    acp_allow_web: Option<bool>,
+}
+
+fn build_assistant_history_meta(
+    turns: &VecDeque<crate::application::smart_text::PromptConversationTurn>,
+    acp_session_id: Option<String>,
+    acp_provider_id: Option<String>,
+    acp_cwd: Option<String>,
+    acp_permission_mode: Option<String>,
+    acp_allow_web: Option<bool>,
+) -> crate::application::history::AssistantConversationMeta {
+    crate::application::history::AssistantConversationMeta {
+        turns: turns
+            .iter()
+            .map(|turn| crate::application::history::AssistantConversationTurn {
+                question: spoken_instruction(&turn.user),
+                user_payload: turn.user.clone(),
+                assistant: turn.assistant.clone(),
+            })
+            .collect(),
+        acp_session_id,
+        acp_provider_id,
+        acp_cwd,
+        acp_permission_mode,
+        acp_allow_web,
+    }
+}
+
+fn restore_history_turns(
+    fallback_question: &str,
+    fallback_output: &str,
+    legacy_succeeded: bool,
+    meta: Option<crate::application::history::AssistantConversationMeta>,
+) -> RestoredHistorySession {
+    let mut restored = RestoredHistorySession {
+        turns: VecDeque::new(),
+        acp_session_id: None,
+        acp_provider_id: None,
+        acp_cwd: None,
+        acp_permission_mode: None,
+        acp_allow_web: None,
+    };
+    if let Some(meta) = meta {
+        restored.acp_session_id = meta.acp_session_id.filter(|s| !s.trim().is_empty());
+        restored.acp_provider_id = meta.acp_provider_id.filter(|s| !s.trim().is_empty());
+        restored.acp_cwd = meta.acp_cwd.filter(|s| !s.trim().is_empty());
+        restored.acp_permission_mode = meta.acp_permission_mode.filter(|s| !s.trim().is_empty());
+        restored.acp_allow_web = meta.acp_allow_web;
+        for item in meta.turns {
+            if item.question.trim().is_empty() && item.assistant.trim().is_empty() {
+                continue;
+            }
+            let user = if !item.user_payload.trim().is_empty() {
+                item.user_payload
+            } else {
+                item.question
+            };
+            push_conversation_turn(
+                &mut restored.turns,
+                crate::application::smart_text::PromptConversationTurn {
+                    user,
+                    assistant: item.assistant,
+                },
+            );
+        }
+    }
+    if restored.turns.is_empty() && legacy_succeeded && !fallback_output.trim().is_empty() {
+        push_conversation_turn(
+            &mut restored.turns,
+            crate::application::smart_text::PromptConversationTurn {
+                user: fallback_question.to_string(),
+                assistant: fallback_output.to_string(),
+            },
+        );
+    }
+    restored
+}
+
+/// 对话记录里存的是送给模型的 JSON（含 URL 时末尾可能附带相关链接段）；问题气泡只显示其中用户说的那句。
 fn spoken_instruction(user_payload: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(user_payload)
+    let json_part = user_payload
+        .split_once("\n\n相关链接：\n")
+        .map(|(head, _)| head)
+        .unwrap_or(user_payload);
+    serde_json::from_str::<serde_json::Value>(json_part)
         .ok()
         .and_then(|value| value.get("spokenInstruction")?.as_str().map(str::to_owned))
         .unwrap_or_else(|| user_payload.to_owned())
@@ -5007,6 +5255,8 @@ pub(crate) async fn regenerate_assistant_answer(app: AppHandle) -> Result<(), St
             s.tool_step_indices.clear();
             state.assistant_runtime.clear_session_permissions(&session_id);
             state.acp_runtime.close_session_by_key(&session_id);
+            s.acp_session_id = None;
+            s.acp_resumable = false;
             if let Some(tts) = s.tts_cancellation.take() {
                 tts.cancel();
                 s.tts_seq = s.tts_seq.wrapping_add(1);
@@ -5551,5 +5801,50 @@ fn main() {}
         let mut invalid = AssistantPreferences::default();
         invalid.acp_permission_mode = "root".into();
         assert!(validate_preferences(&invalid).is_err());
+    }
+
+    #[test]
+    fn restore_history_turns_preserves_multi_turn_and_legacy_single_turn_context() {
+        // 旧版成功单轮记录（无 assistant_meta）打开后应保留第一轮，追问时不丢上下文。
+        let legacy = restore_history_turns("这是个啥呢？", "这是一个协议。", true, None);
+        assert_eq!(legacy.turns.len(), 1);
+        assert_eq!(legacy.turns[0].user, "这是个啥呢？");
+        assert_eq!(legacy.turns[0].assistant, "这是一个协议。");
+        assert!(legacy.acp_session_id.is_none());
+
+        // 旧版失败记录（听写阶段把原文填进 output_text）不得伪造为助手回复。
+        let legacy_failed = restore_history_turns("这是个啥呢？", "这是个啥呢？", false, None);
+        assert!(legacy_failed.turns.is_empty());
+
+        // 带多轮与 ACP 会话信息的记录应完整恢复轮次与会话参数，且含 URL 负载可准确提取问题。
+        let meta = crate::application::history::AssistantConversationMeta {
+            turns: vec![
+                crate::application::history::AssistantConversationTurn {
+                    question: "Q1".into(),
+                    user_payload: "{\"action\":\"ask\",\"spokenInstruction\":\"Q1\"}\n\n相关链接：\nhttps://example.com".into(),
+                    assistant: "A1".into(),
+                },
+                crate::application::history::AssistantConversationTurn {
+                    question: "Q2".into(),
+                    user_payload: String::new(),
+                    assistant: "A2".into(),
+                },
+            ],
+            acp_session_id: Some("acp-s1".into()),
+            acp_provider_id: Some("acp-codex".into()),
+            acp_cwd: Some("C:\\Users\\example\\work".into()),
+            acp_permission_mode: Some("auto".into()),
+            acp_allow_web: Some(true),
+        };
+        let multi = restore_history_turns("Q1", "A2", true, Some(meta));
+        assert_eq!(multi.turns.len(), 2);
+        assert_eq!(spoken_instruction(&multi.turns[0].user), "Q1");
+        assert_eq!(multi.turns[1].user, "Q2");
+        assert_eq!(multi.turns[1].assistant, "A2");
+        assert_eq!(multi.acp_session_id.as_deref(), Some("acp-s1"));
+        assert_eq!(multi.acp_provider_id.as_deref(), Some("acp-codex"));
+        assert_eq!(multi.acp_cwd.as_deref(), Some("C:\\Users\\example\\work"));
+        assert_eq!(multi.acp_permission_mode.as_deref(), Some("auto"));
+        assert_eq!(multi.acp_allow_web, Some(true));
     }
 }

@@ -49,6 +49,25 @@ impl RenderCx {
             text: &self.text,
         }
     }
+
+    fn model_for_drag_end(
+        &self,
+        placement: Placement,
+        dpi: u32,
+        fallback: Option<u32>,
+        bounds: PxRect,
+    ) -> Cx<'_, CtText> {
+        if placement == Placement::Free {
+            Cx {
+                now: self.now,
+                dpi,
+                area: self.screens.area_for_rect(bounds),
+                text: &self.text,
+            }
+        } else {
+            self.model(placement, dpi, fallback)
+        }
+    }
 }
 
 pub(crate) trait AnyHost {
@@ -554,10 +573,17 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
             self.dpi = dpi.clamp(24, 768);
         }
         self.surface_dirty = true;
-        let ops = self.model.window_event(
-            event,
-            &cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen),
-        );
+        let model_cx = if let WindowEvent::SystemDragEnded { bounds } = event {
+            cx.model_for_drag_end(
+                self.slot.placement,
+                self.dpi,
+                self.slot.snapshot().screen,
+                bounds,
+            )
+        } else {
+            cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen)
+        };
+        let ops = self.model.window_event(event, &model_cx);
         self.execute(ops, cx);
     }
 }

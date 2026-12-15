@@ -76,6 +76,32 @@ pub(crate) struct HistoryPage {
     pub(crate) recovery_notice: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AssistantConversationTurn {
+    pub(crate) question: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) user_payload: String,
+    pub(crate) assistant: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AssistantConversationMeta {
+    #[serde(default)]
+    pub(crate) turns: Vec<AssistantConversationTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acp_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acp_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acp_permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acp_allow_web: Option<bool>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NewHistoryEntry {
     pub(crate) task_kind: String,
@@ -211,7 +237,8 @@ fn open_path_detailed(path: &Path) -> Result<Connection, OpenHistoryError> {
                status TEXT NOT NULL,
                error TEXT,
                duration_ms INTEGER NOT NULL DEFAULT 0,
-               audio_path TEXT
+               audio_path TEXT,
+               assistant_meta TEXT
              );
              CREATE INDEX IF NOT EXISTS history_created_at_idx ON history_entries(created_at DESC);
              CREATE INDEX IF NOT EXISTS history_status_idx ON history_entries(status);
@@ -325,6 +352,7 @@ fn migrate_history_schema(connection: &Connection) -> Result<(), OpenHistoryErro
         ("applied_rule_ids", "TEXT NOT NULL DEFAULT '[]'"),
         ("smart_input", "TEXT"),
         ("audio_path", "TEXT"),
+        ("assistant_meta", "TEXT"),
     ] {
         if !history.contains(column) {
             connection
@@ -893,6 +921,152 @@ pub(crate) fn record_or_update(
     };
     let _ = app.emit(HISTORY_EVENT, serde_json::json!({"kind":kind,"id":id}));
     Ok(id)
+}
+
+/// 读取智能助手历史条目的完整多轮对话与 ACP 会话元数据（旧记录无此列时返回 `Ok(None)`）。
+pub(crate) fn get_assistant_meta(
+    app: &AppHandle,
+    id: &str,
+) -> Result<Option<AssistantConversationMeta>, String> {
+    if id.trim().is_empty() {
+        return Ok(None);
+    }
+    let connection = open(app)?;
+    get_assistant_meta_with_connection(&connection, id)
+}
+
+fn get_assistant_meta_with_connection(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<AssistantConversationMeta>, String> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT assistant_meta FROM history_entries WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("读取智能助手对话历史元数据失败：{error}"))?
+        .flatten();
+    Ok(raw
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<AssistantConversationMeta>(json).ok()))
+}
+
+/// 写入或更新智能助手多轮对话历史：同一段会话的所有追问归并到同一条历史记录中，
+/// 保留首轮标题 `instruction`，更新最新回答预览、`created_at` 与 `assistant_meta`（多轮与 ACP 会话 ID）。
+/// 已删除的记录不会被复活。
+pub(crate) fn upsert_assistant_conversation(
+    app: &AppHandle,
+    id: Option<&str>,
+    entry: NewHistoryEntry,
+    meta: &AssistantConversationMeta,
+) -> Result<String, String> {
+    validate_entry_content(&entry)?;
+    let prefs = app
+        .state::<crate::state::RuntimeState>()
+        .app_settings
+        .lock()
+        .map_err(|_| "应用配置锁失败".to_string())?
+        .history_prefs
+        .clone();
+    if !history_recording_allowed(&prefs, &entry.app_name, &entry.process_name) {
+        return Ok(String::new());
+    }
+    if id == Some("") {
+        return Ok(String::new());
+    }
+    let connection = open_for_write(app)?;
+    // 更新已有历史记录时，须同时校验该记录原所属应用是否已被用户加入排除列表。
+    if let Some(existing_id) = id {
+        let identity = connection
+            .query_row(
+                "SELECT app_name, process_name FROM history_entries WHERE id = ?1",
+                [existing_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|error| format!("读取历史所属应用失败：{error}"))?;
+        let Some((row_app, row_proc)) = identity else {
+            return Ok(String::new());
+        };
+        if !history_recording_allowed(&prefs, &row_app, &row_proc) {
+            return Ok(String::new());
+        }
+    }
+    let saved_id = upsert_assistant_conversation_with_connection(&connection, id, &entry, meta)?;
+    if !saved_id.is_empty() {
+        if entry.status == "succeeded" {
+            crate::application::final_draft::consume_pending(app, &saved_id);
+        } else if matches!(entry.status.as_str(), "failed" | "cancelled") {
+            crate::application::final_draft::cancel_history(app, &saved_id);
+        }
+        let kind = if id.is_some() { "updated" } else { "created" };
+        let _ = app.emit(
+            HISTORY_EVENT,
+            serde_json::json!({"kind": kind, "id": saved_id}),
+        );
+    }
+    Ok(saved_id)
+}
+
+fn upsert_assistant_conversation_with_connection(
+    connection: &Connection,
+    id: Option<&str>,
+    entry: &NewHistoryEntry,
+    meta: &AssistantConversationMeta,
+) -> Result<String, String> {
+    let meta_json = serde_json::to_string(meta)
+        .map_err(|error| format!("序列化智能助手对话元数据失败：{error}"))?;
+    let target_id = id
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| format!("开始智能助手历史写入事务失败：{error}"))?;
+    if id.is_some() {
+        let changed = transaction
+            .execute(
+                "UPDATE history_entries
+                 SET output_text = ?2,
+                     provider_id = ?3,
+                     model_id = ?4,
+                     status = ?5,
+                     error = ?6,
+                     duration_ms = ?7,
+                     created_at = ?8,
+                     smart_processing_applied = 1,
+                     assistant_meta = ?9
+                 WHERE id = ?1 AND task_kind = 'ask'",
+                params![
+                    &target_id,
+                    &entry.output_text,
+                    &entry.provider_id,
+                    &entry.model_id,
+                    &entry.status,
+                    &entry.error,
+                    entry.duration_ms as i64,
+                    now_seconds(),
+                    &meta_json,
+                ],
+            )
+            .map_err(|error| format!("更新智能助手多轮历史失败：{error}"))?;
+        if changed == 0 {
+            return Ok(String::new());
+        }
+    } else {
+        insert_entry(&transaction, &target_id, entry)?;
+        transaction
+            .execute(
+                "UPDATE history_entries SET assistant_meta = ?2 WHERE id = ?1",
+                params![&target_id, &meta_json],
+            )
+            .map_err(|error| format!("写入智能助手多轮元数据失败：{error}"))?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("提交智能助手历史写入失败：{error}"))?;
+    Ok(target_id)
 }
 
 fn insert_entry(connection: &Connection, id: &str, entry: &NewHistoryEntry) -> Result<(), String> {
@@ -1997,5 +2171,86 @@ mod tests {
             .flatten()
             .any(|entry| entry.file_name().to_string_lossy().contains("corrupt-")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upsert_assistant_conversation_persists_multi_turn_and_acp_meta_without_resurrecting_deleted() {
+        let path = std::env::temp_dir().join(format!(
+            "sayit-history-assistant-meta-{}.sqlite3",
+            Uuid::new_v4()
+        ));
+        let connection = open_path(&path).unwrap();
+        let mut turn1_entry = entry("这是第一轮回答");
+        turn1_entry.task_kind = "ask".into();
+        turn1_entry.instruction = "这是个啥呢？".into();
+        let meta1 = AssistantConversationMeta {
+            turns: vec![AssistantConversationTurn {
+                question: "这是个啥呢？".into(),
+                user_payload: r#"{"action":"ask","spokenInstruction":"这是个啥呢？"}"#.into(),
+                assistant: "这是第一轮回答".into(),
+            }],
+            acp_session_id: Some("acp-sess-1".into()),
+            acp_provider_id: Some("acp-agy".into()),
+            acp_cwd: Some("C:\\Users\\example\\sandbox".into()),
+            acp_permission_mode: Some("auto".into()),
+            acp_allow_web: Some(true),
+        };
+        let saved_id =
+            upsert_assistant_conversation_with_connection(&connection, None, &turn1_entry, &meta1)
+                .unwrap();
+        assert!(!saved_id.is_empty());
+
+        let mut turn2_entry = entry("这是第二轮回答");
+        turn2_entry.task_kind = "ask".into();
+        turn2_entry.instruction = "有哪些好用的客户端？".into();
+        let meta2 = AssistantConversationMeta {
+            turns: vec![
+                meta1.turns[0].clone(),
+                AssistantConversationTurn {
+                    question: "有哪些好用的客户端？".into(),
+                    user_payload: r#"{"action":"ask","spokenInstruction":"有哪些好用的客户端？"}"#
+                        .into(),
+                    assistant: "这是第二轮回答".into(),
+                },
+            ],
+            acp_session_id: Some("acp-sess-1".into()),
+            acp_provider_id: Some("acp-agy".into()),
+            acp_cwd: Some("C:\\Users\\example\\sandbox".into()),
+            acp_permission_mode: Some("auto".into()),
+            acp_allow_web: Some(true),
+        };
+        let updated_id = upsert_assistant_conversation_with_connection(
+            &connection,
+            Some(&saved_id),
+            &turn2_entry,
+            &meta2,
+        )
+        .unwrap();
+        assert_eq!(updated_id, saved_id);
+
+        let loaded = get_entry(&connection, &saved_id).unwrap();
+        assert_eq!(loaded.instruction, "这是个啥呢？");
+        assert_eq!(loaded.output_text, "这是第二轮回答");
+        let loaded_meta = get_assistant_meta_with_connection(&connection, &saved_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_meta.turns.len(), 2);
+        assert_eq!(loaded_meta.acp_session_id.as_deref(), Some("acp-sess-1"));
+
+        // 删除该记录后再次更新不得复活。
+        connection
+            .execute("DELETE FROM history_entries WHERE id = ?1", [&saved_id])
+            .unwrap();
+        let resurrected = upsert_assistant_conversation_with_connection(
+            &connection,
+            Some(&saved_id),
+            &turn2_entry,
+            &meta2,
+        )
+        .unwrap();
+        assert!(resurrected.is_empty());
+
+        drop(connection);
+        let _ = std::fs::remove_file(path);
     }
 }

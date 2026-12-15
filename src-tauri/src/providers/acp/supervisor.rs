@@ -15,9 +15,10 @@ use super::client::{AcpConnection, IncomingTurnEvent};
 use super::presets::{acp_preset_from_kind, resolve_launch_for_profile, AcpPresetId, ResolvedLaunch};
 use super::protocol::{
     build_new_session_params, build_permission_response, build_prompt_blocks, match_mode_option,
-    match_reasoning_option, parse_config_options, parse_new_session_result, AcpAgentSnapshot,
-    AcpImageInput, AcpModelReasoningMeta, AcpPermissionMode, AcpProbeResult, AcpPromptResult,
-    AcpStreamEvent, ParsedPermissionRequest, ParsedSession,
+    match_reasoning_option, parse_config_options, parse_load_session_result,
+    parse_new_session_result, AcpAgentSnapshot, AcpImageInput, AcpModelReasoningMeta,
+    AcpPermissionMode, AcpProbeResult, AcpPromptResult, AcpStreamEvent, ParsedPermissionRequest,
+    ParsedSession,
 };
 
 const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(25);
@@ -134,6 +135,14 @@ pub struct AcpPermissionPrompt {
     pub decision: oneshot::Sender<bool>,
 }
 
+#[derive(Clone, Debug)]
+pub struct AcpResumeSession {
+    pub session_id: String,
+    pub cwd: String,
+    pub permission_mode: AcpPermissionMode,
+    pub allow_web: bool,
+}
+
 pub struct AcpPromptInput {
     pub system_prompt: String,
     pub user_prompt: String,
@@ -149,6 +158,9 @@ pub struct AcpPromptInput {
     pub workspace_dir: Option<PathBuf>,
     /// 传入时复用同一个 ACP Session（用于智能助手多轮对话）。
     pub reuse_session_key: Option<String>,
+    /// 从历史记录恢复时传入落盘的 ACP 会话凭据；仅在 `cwd`、`permission_mode` 与 `allow_web` 全部一致且
+    /// Agent 声明支持 `loadSession` 时通过 `session/load` 原生续聊，否则回退 `session/new` + 历史上下文。
+    pub resume_session: Option<AcpResumeSession>,
 }
 
 #[derive(Default)]
@@ -387,38 +399,91 @@ impl AcpRuntime {
 
         let init = worker.conn.init_info().clone();
 
-        // 判断是否可复用已绑定的多轮会话。
-        let reused = input.reuse_session_key.as_ref().and_then(|key| {
-            self.sessions.lock().ok().and_then(|map| {
-                map.get(key).cloned().filter(|s| {
-                    s.worker_key == worker_key
+        // 判断是否可复用已绑定的多轮会话；若活跃会话存在但参数变更，必须重建而不得复活旧会话。
+        let (reused, had_mismatched_active) = match input.reuse_session_key.as_ref() {
+            Some(key) => self
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|map| map.get(key).cloned())
+                .map(|s| {
+                    let matches = s.worker_key == worker_key
                         && s.cwd == cwd_str
                         && s.permission_mode == input.permission_mode
-                        && s.allow_web == input.allow_web
+                        && s.allow_web == input.allow_web;
+                    if matches {
+                        (Some(s), false)
+                    } else {
+                        (None, true)
+                    }
                 })
-            })
-        });
+                .unwrap_or((None, false)),
+            None => (None, false),
+        };
 
         let (session_id, session_meta, is_fresh_session) = if let Some(existing) = reused {
             (existing.session_id, existing.meta, false)
         } else {
-            // 如果存在旧的但参数变更的绑定会话，先尝试关闭旧会话。
-            if let Some(key) = input.reuse_session_key.as_deref() {
-                self.close_session_by_key_inner(key).await;
+            if had_mismatched_active {
+                if let Some(key) = input.reuse_session_key.as_deref() {
+                    self.close_session_by_key_inner(key).await;
+                }
             }
-            let new_params = build_new_session_params(
-                &cwd_str,
-                Some(&input.system_prompt),
-                &init,
-                preset,
-                input.permission_mode,
-            );
-            let session_val = worker
-                .conn
-                .request("session/new", new_params, SESSION_NEW_TIMEOUT)
-                .await?;
-            let parsed = parse_new_session_result(&session_val)?;
-            (parsed.session_id.clone(), parsed, true)
+            // 从历史记录恢复时：仅当未因活跃参数变更触发重建、Agent 声明支持 `loadSession`、
+            // 且落盘的 `cwd` / `permission_mode` / `allow_web` 与当前配置完全一致时，才调用 `session/load` 原生续聊。
+            // 此时尚未挂载 `attach_turn_sink`，Agent 回放的旧消息通知会被丢弃，不会污染本轮输出。
+            // 若条件不满足或加载失败，自动回退 `session/new` 并携带 `<conversation_history>` 多轮上下文。
+            let loaded = if !had_mismatched_active && init.supports_load_session {
+                if let Some(resume) = input.resume_session.as_ref().filter(|r| {
+                    !r.session_id.trim().is_empty()
+                        && r.cwd == cwd_str
+                        && r.permission_mode == input.permission_mode
+                        && r.allow_web == input.allow_web
+                }) {
+                    let saved_sid = resume.session_id.trim();
+                    match worker
+                        .conn
+                        .request(
+                            "session/load",
+                            json!({
+                                "sessionId": saved_sid,
+                                "cwd": cwd_str,
+                                "mcpServers": [],
+                            }),
+                            SESSION_NEW_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(val) => {
+                            let mut meta = parse_load_session_result(saved_sid.to_string(), &val);
+                            hydrate_session_meta_from_snapshot(&mut meta, profile);
+                            Some((saved_sid.to_string(), meta))
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((sid, meta)) = loaded {
+                (sid, meta, false)
+            } else {
+                let new_params = build_new_session_params(
+                    &cwd_str,
+                    Some(&input.system_prompt),
+                    &init,
+                    preset,
+                    input.permission_mode,
+                );
+                let session_val = worker
+                    .conn
+                    .request("session/new", new_params, SESSION_NEW_TIMEOUT)
+                    .await?;
+                let parsed = parse_new_session_result(&session_val)?;
+                (parsed.session_id.clone(), parsed, true)
+            }
         };
 
         // 同步模型、思考档位与权限模式。
@@ -599,7 +664,7 @@ impl AcpRuntime {
                             session_id: session_id.clone(),
                             permission_mode: input.permission_mode,
                             allow_web: input.allow_web,
-                            cwd: cwd_str,
+                            cwd: cwd_str.clone(),
                             meta: session_meta,
                         },
                     );
@@ -645,6 +710,8 @@ impl AcpRuntime {
             output,
             reasoning,
             stop_reason,
+            session_id,
+            cwd: cwd_str,
         })
     }
 
@@ -684,15 +751,19 @@ impl AcpRuntime {
             .and_then(|map| map.get(&entry.worker_key).cloned());
         if let Some(worker) = worker {
             if worker.conn.is_alive() && worker.conn.init_info().supports_close {
+                // 在 worker 轮次锁内串行发送 `session/close`，避免与紧随其后的 `session/load` 乱序竞态。
                 tauri::async_runtime::spawn(async move {
-                    let _ = worker
-                        .conn
-                        .request(
-                            "session/close",
-                            json!({ "sessionId": entry.session_id }),
-                            Duration::from_secs(5),
-                        )
-                        .await;
+                    let _guard = worker.turn_lock.lock().await;
+                    if worker.conn.is_alive() {
+                        let _ = worker
+                            .conn
+                            .request(
+                                "session/close",
+                                json!({ "sessionId": entry.session_id }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
                 });
             }
         }
@@ -781,6 +852,35 @@ impl AcpRuntime {
         for worker in victims {
             worker.conn.kill_immediately();
         }
+    }
+}
+
+/// `session/load` 返回空对象 `{}` 时，从已探测落盘的 `acpSnapshot` 补齐配置 ID、思考档位与权限模式列表，
+/// 避免 `apply_session_options` 跳过思考/模式同步或误走 legacy `session/set_model`。
+fn hydrate_session_meta_from_snapshot(meta: &mut ParsedSession, profile: &ProviderProfile) {
+    let Some(snapshot_val) = profile.config.get("acpSnapshot") else {
+        return;
+    };
+    let Ok(snapshot) = serde_json::from_value::<AcpAgentSnapshot>(snapshot_val.clone()) else {
+        return;
+    };
+    if meta.model_config_id.is_none() {
+        meta.model_config_id = snapshot.model_config_id;
+    }
+    if meta.reasoning_config_id.is_none() {
+        meta.reasoning_config_id = snapshot.reasoning_config_id;
+    }
+    if meta.mode_config_id.is_none() {
+        meta.mode_config_id = snapshot.mode_config_id;
+    }
+    if meta.available_reasoning_values.is_empty() {
+        meta.available_reasoning_values = snapshot.available_reasoning_values;
+    }
+    if meta.available_modes.is_empty() {
+        meta.available_modes = snapshot.available_modes;
+    }
+    if meta.model_reasoning.is_empty() {
+        meta.model_reasoning = snapshot.model_reasoning;
     }
 }
 
@@ -921,7 +1021,9 @@ fn build_effective_user_prompt(
     }
     let hist = history_prefix.trim();
     if is_fresh_session && !hist.is_empty() {
-        parts.push(hist.to_string());
+        parts.push(format!(
+            "以下是本次对话此前已完成的问答记录，请基于这些上下文继续回答用户的最新问题：\n{hist}"
+        ));
     }
     parts.push(user_prompt.to_string());
     parts.join("\n\n")
@@ -1251,6 +1353,7 @@ rl.on('line', (line) => {
                     allow_web: true,
                     workspace_dir: None,
                     reuse_session_key: Some("ask-1".into()),
+                    resume_session: None,
                 },
                 CancellationToken::new(),
                 |ev| {
@@ -1268,6 +1371,8 @@ rl.on('line', (line) => {
         assert!(saw_step);
         assert_eq!(saw_perm_title, "编辑 config.json");
         assert_eq!(result.reasoning, "thinking:high");
+        assert_eq!(result.session_id, "mock-sess-2");
+        assert!(!result.cwd.is_empty());
         assert!(result.output.contains("model=mock-pro;img=true;approved=true;sess=mock-sess-2"));
 
         // 2. 同 key 第二轮复用同一 session，但 NoTools 自动拒绝权限
@@ -1285,6 +1390,7 @@ rl.on('line', (line) => {
                     allow_web: false,
                     workspace_dir: None,
                     reuse_session_key: None,
+                    resume_session: None,
                 },
                 CancellationToken::new(),
                 |_| {},
@@ -1294,6 +1400,187 @@ rl.on('line', (line) => {
             .unwrap();
         assert_eq!(result2.reasoning, "thinking:none");
         assert!(result2.output.contains("approved=false"));
+
+        runtime.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn session_load_resumes_without_replay_pollution_and_falls_back_on_mismatch_or_error() {
+        let Some(node) = resolve_executable("node") else {
+            return;
+        };
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let sessSeq = 0;
+let currentModel = 'mock-fast';
+let currentEffort = 'low';
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({ jsonrpc: '2.0', id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: 'mock-load', version: '1.0.0' },
+      agentCapabilities: { loadSession: true, promptCapabilities: { image: false } }
+    }});
+  } else if (method === 'session/load') {
+    if (params.sessionId === 'saved-ok') {
+      // 模拟规范：session/load 期间回放历史消息，不应污染后续新轮次输出。
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REPLAY_OLD_TURN' } }
+      }});
+      send({ jsonrpc: '2.0', id, result: {} });
+    } else {
+      send({ jsonrpc: '2.0', id, error: { code: -32004, message: 'session expired' } });
+    }
+  } else if (method === 'session/new') {
+    sessSeq += 1;
+    send({ jsonrpc: '2.0', id, result: {
+      sessionId: 'fresh-' + sessSeq,
+      configOptions: [
+        { id: 'model', category: 'model', type: 'select', currentValue: currentModel,
+          options: [{ value: 'mock-fast', name: 'Fast' }, { value: 'mock-pro', name: 'Pro' }] },
+        { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: currentEffort,
+          options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] }
+      ]
+    }});
+  } else if (method === 'session/set_config_option') {
+    if (params.configId === 'model') currentModel = params.value;
+    if (params.configId === 'thought_level') currentEffort = params.value;
+    send({ jsonrpc: '2.0', id, result: {} });
+  } else if (method === 'session/prompt') {
+    const text = (params.prompt || []).map(b => b.text || '').join('');
+    send({ jsonrpc: '2.0', method: 'session/update', params: {
+      sessionId: params.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: {
+        type: 'text',
+        text: `sid=${params.sessionId};model=${currentModel};effort=${currentEffort};hasHist=${text.includes('<conversation_history>')}`
+      }}
+    }});
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  } else if (id !== undefined) {
+    send({ jsonrpc: '2.0', id, result: {} });
+  }
+});
+"#;
+        let mut profile = ProviderProfile {
+            keep_loaded: true,
+            id: "acp-load-test".into(),
+            kind: "acp:custom".into(),
+            display_name: "Mock Load ACP".into(),
+            auth_kind: "external".into(),
+            capabilities: vec!["llm".into()],
+            enabled: true,
+            config: json!({
+                "command": node.to_string_lossy().to_string(),
+                "args": ["-e", script],
+            }),
+            config_fields: vec![],
+            actions: vec![],
+        };
+        let runtime = AcpRuntime::default();
+        let probe = runtime.probe_profile(&profile).await.unwrap();
+        crate::providers::acp::apply_probe_to_profile(&mut profile, &probe).unwrap();
+        let sandbox_cwd = AcpRuntime::sandbox_dir()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        // 1. 条件完全匹配时通过 session/load 原生续聊：忽略回放、沿用 snapshot 补齐的 model/effort、不重复注历史。
+        let loaded = runtime
+            .run_prompt(
+                &profile,
+                AcpPromptInput {
+                    system_prompt: "sys".into(),
+                    user_prompt: "追问 1".into(),
+                    images: vec![],
+                    history_prefix: "<conversation_history>old</conversation_history>".into(),
+                    model: "mock-pro".into(),
+                    reasoning_effort: "high".into(),
+                    permission_mode: AcpPermissionMode::Auto,
+                    allow_web: true,
+                    workspace_dir: None,
+                    reuse_session_key: Some("hist-1".into()),
+                    resume_session: Some(AcpResumeSession {
+                        session_id: "saved-ok".into(),
+                        cwd: sandbox_cwd.clone(),
+                        permission_mode: AcpPermissionMode::Auto,
+                        allow_web: true,
+                    }),
+                },
+                CancellationToken::new(),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(loaded.session_id, "saved-ok");
+        assert!(!loaded.output.contains("REPLAY_OLD_TURN"));
+        assert!(loaded.output.contains("sid=saved-ok;model=mock-pro;effort=high;hasHist=false"));
+
+        // 2. 权限模式不匹配时禁止 session/load，直接新建会话并携带 <conversation_history>。
+        let mismatch = runtime
+            .run_prompt(
+                &profile,
+                AcpPromptInput {
+                    system_prompt: "sys".into(),
+                    user_prompt: "追问 2".into(),
+                    images: vec![],
+                    history_prefix: "<conversation_history>old</conversation_history>".into(),
+                    model: "mock-fast".into(),
+                    reasoning_effort: "low".into(),
+                    permission_mode: AcpPermissionMode::NoTools,
+                    allow_web: false,
+                    workspace_dir: None,
+                    reuse_session_key: Some("hist-2".into()),
+                    resume_session: Some(AcpResumeSession {
+                        session_id: "saved-ok".into(),
+                        cwd: sandbox_cwd.clone(),
+                        permission_mode: AcpPermissionMode::Auto,
+                        allow_web: true,
+                    }),
+                },
+                CancellationToken::new(),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(mismatch.session_id.starts_with("fresh-"));
+        assert!(mismatch.output.contains("hasHist=true"));
+
+        // 3. session/load 报错（如过期）时优雅降级到 session/new 并携带 <conversation_history>。
+        let fallback = runtime
+            .run_prompt(
+                &profile,
+                AcpPromptInput {
+                    system_prompt: "sys".into(),
+                    user_prompt: "追问 3".into(),
+                    images: vec![],
+                    history_prefix: "<conversation_history>old</conversation_history>".into(),
+                    model: "mock-fast".into(),
+                    reasoning_effort: "low".into(),
+                    permission_mode: AcpPermissionMode::Auto,
+                    allow_web: true,
+                    workspace_dir: None,
+                    reuse_session_key: Some("hist-3".into()),
+                    resume_session: Some(AcpResumeSession {
+                        session_id: "expired-id".into(),
+                        cwd: sandbox_cwd,
+                        permission_mode: AcpPermissionMode::Auto,
+                        allow_web: true,
+                    }),
+                },
+                CancellationToken::new(),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(fallback.session_id.starts_with("fresh-"));
+        assert!(fallback.output.contains("hasHist=true"));
 
         runtime.shutdown_all();
     }

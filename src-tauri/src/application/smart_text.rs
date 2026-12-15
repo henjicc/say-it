@@ -335,6 +335,9 @@ pub(crate) struct LlmOutput {
     pub(crate) output: String,
     pub(crate) reasoning: String,
     pub(crate) usage: Option<Value>,
+    /// ACP Agent 实际使用的会话 ID 与工作目录，供历史记录落盘并在下次打开时优先通过 `session/load` 续聊。
+    pub(crate) acp_session_id: Option<String>,
+    pub(crate) acp_cwd: Option<String>,
 }
 
 impl LlmOutput {
@@ -344,6 +347,8 @@ impl LlmOutput {
             output: text("output"),
             reasoning: text("reasoningOutput"),
             usage: value.get("usage").filter(|usage| !usage.is_null()).cloned(),
+            acp_session_id: None,
+            acp_cwd: None,
         }
     }
 }
@@ -617,6 +622,38 @@ fn acp_reasoning_for_profile(profile: &ProviderProfile) -> String {
         })
 }
 
+fn format_history_user_turn(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (json_part, links_part) = match trimmed.split_once("\n\n相关链接：\n") {
+        Some((head, tail)) => (head.trim(), Some(tail.trim())),
+        None => (trimmed, None),
+    };
+    if let Ok(val) = serde_json::from_str::<Value>(json_part) {
+        if let Some(spoken) = val
+            .get("spokenInstruction")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let selected = val
+                .get("selectedText")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut formatted = match selected {
+                Some(sel) => format!("{spoken}\n（选中内容：{sel}）"),
+                None => spoken.to_string(),
+            };
+            if let Some(links) = links_part.filter(|l| !l.is_empty()) {
+                formatted.push_str("\n相关链接：\n");
+                formatted.push_str(links);
+            }
+            return formatted;
+        }
+    }
+    trimmed.to_string()
+}
+
 fn build_acp_history_prefix(history: &[PromptConversationTurn]) -> String {
     if history.is_empty() {
         return String::new();
@@ -624,7 +661,7 @@ fn build_acp_history_prefix(history: &[PromptConversationTurn]) -> String {
     let mut out = String::from("<conversation_history>\n");
     for turn in history {
         out.push_str("User: ");
-        out.push_str(turn.user.trim());
+        out.push_str(&format_history_user_turn(&turn.user));
         out.push_str("\nAssistant: ");
         out.push_str(turn.assistant.trim());
         out.push_str("\n\n");
@@ -652,6 +689,7 @@ async fn run_acp_llm(
         allow_web: false,
         workspace_dir: None,
         reuse_session_key: None,
+        resume_session: None,
     };
     let result = state
         .acp_runtime
@@ -661,6 +699,8 @@ async fn run_acp_llm(
         output: result.output,
         reasoning: result.reasoning,
         usage: None,
+        acp_session_id: (!result.session_id.is_empty()).then_some(result.session_id),
+        acp_cwd: (!result.cwd.is_empty()).then_some(result.cwd),
     })
 }
 
@@ -676,6 +716,7 @@ async fn run_acp_llm_stream<F, FT, FP>(
     permission_mode: crate::providers::acp::AcpPermissionMode,
     workspace_dir: Option<std::path::PathBuf>,
     reuse_session_key: Option<String>,
+    resume_session: Option<crate::providers::acp::AcpResumeSession>,
     cancellation: CancellationToken,
     mut on_update: F,
     mut on_tool_step: FT,
@@ -703,6 +744,7 @@ where
         allow_web,
         workspace_dir,
         reuse_session_key,
+        resume_session,
     };
     let mut output = String::new();
     let mut reasoning = String::new();
@@ -732,6 +774,8 @@ where
         output: result.output,
         reasoning: result.reasoning,
         usage: None,
+        acp_session_id: (!result.session_id.is_empty()).then_some(result.session_id),
+        acp_cwd: (!result.cwd.is_empty()).then_some(result.cwd),
     })
 }
 
@@ -923,7 +967,13 @@ where
                 if output.is_empty() { output = last.output; }
                 if reasoning.is_empty() { reasoning = last.reasoning; }
                 on_update(&output, &reasoning);
-                return Ok(LlmOutput { output, reasoning, usage: last.usage });
+                return Ok(LlmOutput {
+                    output,
+                    reasoning,
+                    usage: last.usage,
+                    acp_session_id: None,
+                    acp_cwd: None,
+                });
             }
         }
     }
@@ -1079,7 +1129,13 @@ where
                     reasoning = last.reasoning;
                 }
                 on_update(&output, &reasoning);
-                return Ok(LlmOutput { output, reasoning, usage: last.usage });
+                return Ok(LlmOutput {
+                    output,
+                    reasoning,
+                    usage: last.usage,
+                    acp_session_id: None,
+                    acp_cwd: None,
+                });
             }
         }
     }
@@ -2513,6 +2569,7 @@ where
         crate::providers::acp::AcpPermissionMode::NoTools,
         None,
         None,
+        None,
         cancellation,
         on_update,
         |_| {},
@@ -2536,6 +2593,7 @@ pub(crate) async fn stream_prompt_with_acp<F, FT, FP>(
     acp_permission_mode: crate::providers::acp::AcpPermissionMode,
     acp_workspace_dir: Option<std::path::PathBuf>,
     acp_reuse_session_key: Option<String>,
+    acp_resume_session: Option<crate::providers::acp::AcpResumeSession>,
     cancellation: CancellationToken,
     on_update: F,
     on_tool_step: FT,
@@ -2562,6 +2620,7 @@ where
             acp_permission_mode,
             acp_workspace_dir,
             acp_reuse_session_key,
+            acp_resume_session,
             cancellation,
             on_update,
             on_tool_step,
@@ -2572,6 +2631,8 @@ where
             output: final_text_from_output(&response.output)?,
             reasoning: response.reasoning.trim().to_string(),
             usage: response.usage,
+            acp_session_id: response.acp_session_id,
+            acp_cwd: response.acp_cwd,
         });
     }
     let request_id = format!("{log_scope}-{}", uuid::Uuid::new_v4());
@@ -2616,6 +2677,8 @@ where
         output: final_text_from_output(&response.output)?,
         reasoning: response.reasoning.trim().to_string(),
         usage: response.usage,
+        acp_session_id: None,
+        acp_cwd: None,
     })
 }
 
@@ -3192,5 +3255,23 @@ mod tests {
             "demo",
             "context-aware-polish"
         ));
+    }
+
+    #[test]
+    fn acp_history_prefix_formats_json_ask_payloads_cleanly() {
+        let prefix = build_acp_history_prefix(&[
+            PromptConversationTurn {
+                user: r#"{"action":"ask","selectedText":"JEPA","spokenInstruction":"这是什么？","sourceLanguage":"auto"}"#.into(),
+                assistant: "联合嵌入预测架构。".into(),
+            },
+            PromptConversationTurn {
+                user: "{\"action\":\"ask\",\"selectedText\":\"\",\"spokenInstruction\":\"帮我看下这个链接\"}\n\n相关链接：\nhttps://example.com".into(),
+                assistant: "这是示例网页。".into(),
+            },
+        ]);
+        assert!(prefix.contains("User: 这是什么？\n（选中内容：JEPA）"));
+        assert!(prefix.contains("Assistant: 联合嵌入预测架构。"));
+        assert!(prefix.contains("User: 帮我看下这个链接\n相关链接：\nhttps://example.com"));
+        assert!(!prefix.contains("sourceLanguage"));
     }
 }

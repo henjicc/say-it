@@ -9,7 +9,7 @@ use sayit_overlay_core::answer::{
 };
 use sayit_overlay_core::assistant_dock::{
     dock_pill_screen_rect, predict_dock_pill_screen_rect, AssistantDock, DockAction, DockBubble,
-    DockCommand,
+    DockCommand, DockEdge,
 };
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::geom::PxRect;
@@ -30,6 +30,8 @@ static DOCK_WORK: Mutex<Option<PxRect>> = Mutex::new(None);
 static DOCK_BOUNDS: Mutex<Option<PxRect>> = Mutex::new(None);
 /// 用户手动拖动停靠栏后的坐标（DesktopPx）；停靠栏临时隐藏时也不清空，与 `AssistantDock::custom_pos` 保持一致。
 static DOCK_CUSTOM_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+/// 停靠栏当前吸附的工作区边（左/右/上/下），用于新增/折叠气泡时的精确位置预测。
+static DOCK_EDGE: Mutex<DockEdge> = Mutex::new(DockEdge::Right);
 /// 当前回答能否继续追问（问答类回答才有对话上下文）。
 static CAN_FOLLOW_UP: AtomicBool = AtomicBool::new(false);
 /// 当前语音追问是不是按住听写快捷键开始的（决定语音条提示「松开发送」还是「点这里发送」）。
@@ -124,6 +126,11 @@ fn monitor_work_and_scale(app: &AppHandle, point: (i32, i32)) -> (PxRect, f64) {
 }
 
 fn dock_motion_for_work(work: PxRect, scale: f64) -> MotionKind {
+    match DOCK_EDGE.lock().ok().map(|g| *g).unwrap_or(DockEdge::Right) {
+        DockEdge::Left => return MotionKind::LeftDock,
+        DockEdge::Right => return MotionKind::RightDock,
+        DockEdge::Top | DockEdge::Bottom => {}
+    }
     let half_dock_w = (122.0 * scale.max(1.0)).round() as i32;
     let center_x = DOCK_CUSTOM_POS
         .lock()
@@ -415,6 +422,7 @@ pub(crate) fn current_dock_slot_screen_rect(
     }
     let dock_bounds = DOCK_BOUNDS.lock().ok().and_then(|g| *g);
     let custom_pos = DOCK_CUSTOM_POS.lock().ok().and_then(|g| *g);
+    let dock_edge = DOCK_EDGE.lock().ok().map(|g| *g).unwrap_or(DockEdge::Right);
     let anchor = dock_bounds
         .map(|r| (r.x + r.width / 2, r.y + r.height / 2))
         .or(custom_pos)
@@ -427,7 +435,7 @@ pub(crate) fn current_dock_slot_screen_rect(
     let rect = if let Some(bounds) = dock_bounds {
         dock_pill_screen_rect(bounds, slot, scale)
     } else {
-        predict_dock_pill_screen_rect(custom_pos, work, bubble_count, slot, scale)
+        predict_dock_pill_screen_rect(custom_pos, dock_edge, work, bubble_count, slot, scale)
     };
     Some(rect)
 }
@@ -440,6 +448,7 @@ pub(crate) fn predict_fold_target_rect(
     slot: usize,
 ) -> (PxRect, MotionKind) {
     let custom_pos = DOCK_CUSTOM_POS.lock().ok().and_then(|g| *g);
+    let dock_edge = DOCK_EDGE.lock().ok().map(|g| *g).unwrap_or(DockEdge::Right);
     let prev_bounds = DOCK_BOUNDS.lock().ok().and_then(|g| *g);
     let anchor = custom_pos
         .or_else(|| prev_bounds.map(|r| (r.x + r.width / 2, r.y + r.height / 2)))
@@ -456,7 +465,7 @@ pub(crate) fn predict_fold_target_rect(
         .filter(|w| w.width > 0 && w.height > 0)
         .unwrap_or(detected_work);
     let motion = dock_motion_for_work(work, scale);
-    let rect = predict_dock_pill_screen_rect(custom_pos, work, new_count, slot, scale);
+    let rect = predict_dock_pill_screen_rect(custom_pos, dock_edge, work, new_count, slot, scale);
     (rect, motion)
 }
 
@@ -782,12 +791,25 @@ fn run_dock(action: DockAction) {
         } => {
             assistant::start_voice_from_dock_add(&app, add_rect, anchored_left);
         }
-        DockAction::BoundsChanged { bounds, custom_pos } => {
+        DockAction::BoundsChanged {
+            bounds,
+            custom_pos,
+            edge,
+            work,
+        } => {
             if let Ok(mut slot) = DOCK_BOUNDS.lock() {
                 *slot = Some(bounds);
             }
             if let Ok(mut slot) = DOCK_CUSTOM_POS.lock() {
                 *slot = custom_pos;
+            }
+            if let Ok(mut slot) = DOCK_EDGE.lock() {
+                *slot = edge;
+            }
+            if work.width > 0 && work.height > 0 {
+                if let Ok(mut slot) = DOCK_WORK.lock() {
+                    *slot = Some(work);
+                }
             }
         }
     }
