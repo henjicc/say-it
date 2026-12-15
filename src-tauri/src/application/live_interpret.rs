@@ -5,6 +5,9 @@
 //! 可选本地监听耳机以及 OBS 独立译音浏览器源，并按需把原文与译文同步推入字幕管线。
 
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 
 use crate::application::audio_session::{AudioLease, AudioOwner};
+use crate::application::subtitle_document::{to_srt, SubtitleCue};
 use crate::cancellation::CancellationFlag;
 use crate::desktop::audio_player::StreamingAudioPlayer;
 use crate::desktop::{
@@ -35,8 +39,11 @@ use crate::{AsrPreroll, AsrStreamInput};
 pub(crate) const LIVE_INTERPRET_STATE_EVENT: &str = "live-interpret-state";
 const RUNTIME_INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(6);
-const MAX_HISTORY_ENTRIES: usize = 30;
+const MAX_HISTORY_ENTRIES: usize = 60;
+const MAX_RECORDED_TURNS: usize = 5_000;
 const DEFAULT_OUTPUT_SAMPLE_RATE: u32 = 24_000;
+const COMPACT_TURN_GAP_MS: u64 = 250;
+const TRAILING_AUDIO_WINDOW: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +127,19 @@ pub(crate) struct LiveInterpretEntry {
     pub(crate) translation: String,
 }
 
+#[derive(Clone, Debug)]
+struct RecordedTurn {
+    id: u64,
+    original: String,
+    translation: String,
+    /// 相对本次会话就绪时刻的墙钟起止毫秒，用于「全程录制时间轴」对齐外部录屏/会议录音。
+    wall_begin_ms: u64,
+    wall_end_ms: u64,
+    /// 在本次会话临时 PCM 文件中的字节偏移与长度（16-bit LE 单声道）。
+    pcm_offset_bytes: u64,
+    pcm_len_bytes: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LiveInterpretStateSnapshot {
@@ -134,6 +154,49 @@ pub(crate) struct LiveInterpretStateSnapshot {
     pub(crate) audio_output_mode: String,
     pub(crate) obs_audio_connected: bool,
     pub(crate) subtitle_sync_enabled: bool,
+    pub(crate) recorded_turn_count: usize,
+    pub(crate) has_audio: bool,
+    pub(crate) recorded_audio_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LiveInterpretExportKind {
+    Bundle,
+    Srt,
+    Audio,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LiveInterpretTimelineMode {
+    Compact,
+    Realtime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LiveInterpretTextMode {
+    Bilingual,
+    TranslationOnly,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveInterpretExportRequest {
+    pub(crate) kind: LiveInterpretExportKind,
+    pub(crate) timeline_mode: LiveInterpretTimelineMode,
+    pub(crate) text_mode: LiveInterpretTextMode,
+    pub(crate) target_path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveInterpretExportResult {
+    pub(crate) files: Vec<String>,
+    pub(crate) turn_count: usize,
+    pub(crate) duration_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -153,6 +216,10 @@ struct LiveInterpretSession {
     original_text: String,
     translation_text: String,
     history: Vec<LiveInterpretEntry>,
+    recorded_turns: Vec<RecordedTurn>,
+    recording_pcm_path: Option<PathBuf>,
+    recording_sample_rate: u32,
+    recorded_audio_ms: u64,
     next_entry_id: u64,
     error: Option<String>,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -168,12 +235,42 @@ impl Default for LiveInterpretSession {
             original_text: String::new(),
             translation_text: String::new(),
             history: Vec::new(),
+            recorded_turns: Vec::new(),
+            recording_pcm_path: None,
+            recording_sample_rate: DEFAULT_OUTPUT_SAMPLE_RATE,
+            recorded_audio_ms: 0,
             next_entry_id: 1,
             error: None,
             stop_flag: None,
             done_notify: None,
         }
     }
+}
+
+fn remove_temp_pcm(path: &mut Option<PathBuf>) {
+    if let Some(old_path) = path.take() {
+        let _ = fs::remove_file(old_path);
+    }
+}
+
+fn create_recording_pcm_path(generation: u64) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "sayit-live-interpret-{}-{generation}.pcm",
+        std::process::id()
+    ))
+}
+
+fn pcm_bytes_to_ms(bytes: u64, sample_rate: u32) -> u64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let samples = bytes / 2;
+    samples.saturating_mul(1000) / (sample_rate as u64)
+}
+
+fn ms_to_pcm_bytes(ms: u64, sample_rate: u32) -> u64 {
+    let samples = ms.saturating_mul(sample_rate as u64) / 1000;
+    samples.saturating_mul(2)
 }
 
 fn profile_has_api_key(state: &RuntimeState, profile: &ProviderProfile) -> bool {
@@ -211,6 +308,14 @@ pub(crate) struct LiveInterpretRuntime {
     generation: AtomicU64,
 }
 
+impl Drop for LiveInterpretRuntime {
+    fn drop(&mut self) {
+        if let Ok(mut session) = self.session.lock() {
+            remove_temp_pcm(&mut session.recording_pcm_path);
+        }
+    }
+}
+
 fn read_prefs_from_state(state: &RuntimeState, override_prefs: Option<LiveInterpretPrefs>) -> LiveInterpretPrefs {
     if let Some(prefs) = override_prefs {
         return prefs;
@@ -240,6 +345,9 @@ fn build_snapshot(state: &RuntimeState) -> LiveInterpretStateSnapshot {
         audio_output_mode: session.prefs.audio_output_mode.clone(),
         obs_audio_connected,
         subtitle_sync_enabled: session.prefs.subtitle_sync_enabled,
+        recorded_turn_count: session.recorded_turns.len(),
+        has_audio: session.recording_pcm_path.is_some() && session.recorded_audio_ms > 0,
+        recorded_audio_ms: session.recorded_audio_ms,
     }
 }
 
@@ -485,6 +593,11 @@ pub(crate) async fn start_live_interpret(
         session.prefs = prefs.clone();
         session.original_text.clear();
         session.translation_text.clear();
+        session.history.clear();
+        session.recorded_turns.clear();
+        session.recorded_audio_ms = 0;
+        session.recording_sample_rate = DEFAULT_OUTPUT_SAMPLE_RATE;
+        remove_temp_pcm(&mut session.recording_pcm_path);
         session.error = None;
         session.stop_flag = Some(stop_flag.clone());
         session.done_notify = Some(done_notify.clone());
@@ -725,24 +838,46 @@ fn run_live_interpret_worker(
     let mut audio_chunks: u64 = 0;
     let mut audio_bytes: u64 = 0;
     let mut last_event_counts: Value = Value::Null;
+    let mut session_started_at = Instant::now();
+    let mut pcm_writer: Option<BufWriter<File>> = None;
+    let mut pcm_written_bytes: u64 = 0;
+    let mut recording_sample_rate: u32 = DEFAULT_OUTPUT_SAMPLE_RATE;
+    let mut active_wall_begin_ms: Option<u64> = None;
+    let mut active_pcm_offset_bytes: u64 = 0;
+    let mut active_pcm_len_bytes: u64 = 0;
+    let mut last_turn_accepting_audio = false;
+    let mut last_turn_finalized_at: Option<Instant> = None;
     // 每约 100ms 发送一帧 16kHz 16-bit PCM（3200 字节），保持低延迟与稳定分包。
     const FRAME_BYTES: usize = 3200;
 
     let process_events = |events: Vec<Value>,
-                              ready: &mut bool,
-                              finished: &mut bool,
-                              session_error: &mut Option<String>,
-                              audio_chunks: &mut u64,
-                              audio_bytes: &mut u64,
-                              last_event_counts: &mut Value| {
+                          ready: &mut bool,
+                          finished: &mut bool,
+                          session_error: &mut Option<String>,
+                          audio_chunks: &mut u64,
+                          audio_bytes: &mut u64,
+                          last_event_counts: &mut Value,
+                          session_started_at: &mut Instant,
+                          pcm_writer: &mut Option<BufWriter<File>>,
+                          pcm_written_bytes: &mut u64,
+                          recording_sample_rate: &mut u32,
+                          active_wall_begin_ms: &mut Option<u64>,
+                          active_pcm_offset_bytes: &mut u64,
+                          active_pcm_len_bytes: &mut u64,
+                          last_turn_accepting_audio: &mut bool,
+                          last_turn_finalized_at: &mut Option<Instant>| {
         let state = app.state::<RuntimeState>();
         let mut ui_dirty = false;
         let mut latest_caption: Option<(String, String)> = None;
 
         for event in events {
             let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+            let elapsed_ms = session_started_at.elapsed().as_millis() as u64;
             match kind {
                 "ready" => {
+                    if !*ready {
+                        *session_started_at = Instant::now();
+                    }
                     *ready = true;
                     crate::application::diagnostics::event(
                         "info",
@@ -763,6 +898,9 @@ fn run_live_interpret_worker(
                 "sourceDelta" => {
                     let delta = event.get("text").and_then(Value::as_str).unwrap_or("");
                     if !delta.is_empty() {
+                        if active_wall_begin_ms.is_none() {
+                            *active_wall_begin_ms = Some(elapsed_ms);
+                        }
                         if let Ok(mut session) = state.live_interpret_runtime.session.lock() {
                             if session.generation == generation {
                                 session.original_text.push_str(delta);
@@ -778,6 +916,9 @@ fn run_live_interpret_worker(
                 "sourceFinal" => {
                     let text = event.get("text").and_then(Value::as_str).unwrap_or("").trim();
                     if !text.is_empty() {
+                        if active_wall_begin_ms.is_none() {
+                            *active_wall_begin_ms = Some(elapsed_ms);
+                        }
                         if let Ok(mut session) = state.live_interpret_runtime.session.lock() {
                             if session.generation == generation {
                                 session.original_text = text.to_string();
@@ -793,6 +934,15 @@ fn run_live_interpret_worker(
                 "translationDelta" => {
                     let delta = event.get("text").and_then(Value::as_str).unwrap_or("");
                     if !delta.is_empty() {
+                        if *last_turn_accepting_audio {
+                            *last_turn_accepting_audio = false;
+                            *last_turn_finalized_at = None;
+                            *active_pcm_offset_bytes = *pcm_written_bytes;
+                            *active_pcm_len_bytes = 0;
+                        }
+                        if active_wall_begin_ms.is_none() {
+                            *active_wall_begin_ms = Some(elapsed_ms);
+                        }
                         if let Ok(mut session) = state.live_interpret_runtime.session.lock() {
                             if session.generation == generation {
                                 session.translation_text.push_str(delta);
@@ -807,6 +957,9 @@ fn run_live_interpret_worker(
                 }
                 "translationFinal" => {
                     let text = event.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if let Some(writer) = pcm_writer.as_mut() {
+                        let _ = writer.flush();
+                    }
                     if let Ok(mut session) = state.live_interpret_runtime.session.lock() {
                         if session.generation == generation {
                             let final_translation = if !text.is_empty() {
@@ -827,10 +980,30 @@ fn run_live_interpret_worker(
                                     let drop_count = session.history.len() - MAX_HISTORY_ENTRIES;
                                     session.history.drain(..drop_count);
                                 }
+                                let audio_dur_ms =
+                                    pcm_bytes_to_ms(*active_pcm_len_bytes, *recording_sample_rate);
+                                let wall_begin = active_wall_begin_ms
+                                    .unwrap_or_else(|| elapsed_ms.saturating_sub(audio_dur_ms.max(800)));
+                                if session.recorded_turns.len() < MAX_RECORDED_TURNS {
+                                    session.recorded_turns.push(RecordedTurn {
+                                        id: entry_id,
+                                        original: final_original.clone(),
+                                        translation: final_translation.clone(),
+                                        wall_begin_ms: wall_begin,
+                                        wall_end_ms: elapsed_ms.max(wall_begin),
+                                        pcm_offset_bytes: *active_pcm_offset_bytes,
+                                        pcm_len_bytes: *active_pcm_len_bytes,
+                                    });
+                                }
                                 latest_caption = Some((final_original, final_translation));
+                                *last_turn_accepting_audio = true;
+                                *last_turn_finalized_at = Some(Instant::now());
                             }
                             session.original_text.clear();
                             session.translation_text.clear();
+                            *active_wall_begin_ms = None;
+                            *active_pcm_offset_bytes = *pcm_written_bytes;
+                            *active_pcm_len_bytes = 0;
                             ui_dirty = true;
                         }
                     }
@@ -838,6 +1011,9 @@ fn run_live_interpret_worker(
                 "audio" => {
                     if let Some(b64) = event.get("dataBase64").and_then(Value::as_str) {
                         if let Ok(pcm) = STANDARD.decode(b64) {
+                            if pcm.is_empty() {
+                                continue;
+                            }
                             let rate = event
                                 .get("sampleRate")
                                 .and_then(Value::as_u64)
@@ -871,6 +1047,69 @@ fn run_live_interpret_worker(
                             }
                             if send_to_obs_audio {
                                 publish_interpret_audio_pcm16(&state, rate, &pcm);
+                            }
+
+                            // 录制译后 16-bit 单声道 PCM 到临时文件，供会话结束后零额外调用导出 WAV + 对齐 SRT。
+                            let prev_written = *pcm_written_bytes;
+                            if pcm_writer.is_none() {
+                                let path = create_recording_pcm_path(generation);
+                                if let Ok(file) = File::create(&path) {
+                                    *pcm_writer = Some(BufWriter::new(file));
+                                    *recording_sample_rate = rate.max(8_000);
+                                    if let Ok(mut session) = state.live_interpret_runtime.session.lock() {
+                                        if session.generation == generation {
+                                            session.recording_pcm_path = Some(path);
+                                            session.recording_sample_rate = *recording_sample_rate;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(writer) = pcm_writer.as_mut() {
+                                if writer.write_all(&pcm).is_ok() {
+                                    let chunk_len = pcm.len() as u64;
+                                    *pcm_written_bytes += chunk_len;
+                                    let attach_to_prev = *last_turn_accepting_audio
+                                        && last_turn_finalized_at
+                                            .is_some_and(|t| t.elapsed() <= TRAILING_AUDIO_WINDOW);
+                                    if !attach_to_prev && *last_turn_accepting_audio {
+                                        *last_turn_accepting_audio = false;
+                                        *last_turn_finalized_at = None;
+                                        *active_pcm_offset_bytes = prev_written;
+                                        *active_pcm_len_bytes = 0;
+                                    }
+                                    if let Ok(mut session) = state.live_interpret_runtime.session.lock() {
+                                        if session.generation == generation {
+                                            let prev_has_audio = session.recorded_audio_ms > 0;
+                                            session.recorded_audio_ms =
+                                                pcm_bytes_to_ms(*pcm_written_bytes, *recording_sample_rate);
+                                            if !prev_has_audio && session.recorded_audio_ms > 0 {
+                                                ui_dirty = true;
+                                            }
+                                            if attach_to_prev {
+                                                if let Some(last) = session.recorded_turns.last_mut() {
+                                                    if last.pcm_offset_bytes + last.pcm_len_bytes == prev_written {
+                                                        last.pcm_len_bytes += chunk_len;
+                                                        last.wall_end_ms = elapsed_ms.max(last.wall_end_ms);
+                                                        *active_pcm_offset_bytes = *pcm_written_bytes;
+                                                    } else {
+                                                        *last_turn_accepting_audio = false;
+                                                        *last_turn_finalized_at = None;
+                                                        *active_pcm_offset_bytes = prev_written;
+                                                        *active_pcm_len_bytes = chunk_len;
+                                                    }
+                                                }
+                                            } else {
+                                                if *active_pcm_len_bytes == 0 {
+                                                    *active_pcm_offset_bytes = prev_written;
+                                                }
+                                                *active_pcm_len_bytes += chunk_len;
+                                                if active_wall_begin_ms.is_none() {
+                                                    *active_wall_begin_ms = Some(elapsed_ms);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -917,6 +1156,15 @@ fn run_live_interpret_worker(
         &mut audio_chunks,
         &mut audio_bytes,
         &mut last_event_counts,
+        &mut session_started_at,
+        &mut pcm_writer,
+        &mut pcm_written_bytes,
+        &mut recording_sample_rate,
+        &mut active_wall_begin_ms,
+        &mut active_pcm_offset_bytes,
+        &mut active_pcm_len_bytes,
+        &mut last_turn_accepting_audio,
+        &mut last_turn_finalized_at,
     );
 
     // 握手期间最多缓存 2 秒 16kHz 16-bit PCM（64000 字节），防止慢握手后一次性冲刷超大积压音频。
@@ -941,6 +1189,15 @@ fn run_live_interpret_worker(
             &mut audio_chunks,
             &mut audio_bytes,
             &mut last_event_counts,
+            &mut session_started_at,
+            &mut pcm_writer,
+            &mut pcm_written_bytes,
+            &mut recording_sample_rate,
+            &mut active_wall_begin_ms,
+            &mut active_pcm_offset_bytes,
+            &mut active_pcm_len_bytes,
+            &mut last_turn_accepting_audio,
+            &mut last_turn_finalized_at,
         );
         if finished {
             break;
@@ -1009,6 +1266,15 @@ fn run_live_interpret_worker(
                 &mut audio_chunks,
                 &mut audio_bytes,
                 &mut last_event_counts,
+                &mut session_started_at,
+                &mut pcm_writer,
+                &mut pcm_written_bytes,
+                &mut recording_sample_rate,
+                &mut active_wall_begin_ms,
+                &mut active_pcm_offset_bytes,
+                &mut active_pcm_len_bytes,
+                &mut last_turn_accepting_audio,
+                &mut last_turn_finalized_at,
             );
             if finished {
                 break;
@@ -1026,6 +1292,52 @@ fn run_live_interpret_worker(
     }
     js_cancel.store(true, Ordering::Release);
     drop(runtime);
+
+    // 结束前把尚未收到 `translationFinal` 的尾部半句也落入录制列表，避免手动停止丢最后一句。
+    if let Some(mut writer) = pcm_writer.take() {
+        let _ = writer.flush();
+    }
+    {
+        let state = app.state::<RuntimeState>();
+        let elapsed_ms = session_started_at.elapsed().as_millis() as u64;
+        if let Ok(mut session) = state.live_interpret_runtime.session.lock() {
+            if session.generation == generation {
+                let pending_original = session.original_text.trim().to_string();
+                let pending_translation = session.translation_text.trim().to_string();
+                if !pending_original.is_empty() || !pending_translation.is_empty() {
+                    let entry_id = session.next_entry_id;
+                    session.next_entry_id += 1;
+                    session.history.push(LiveInterpretEntry {
+                        id: entry_id,
+                        original: pending_original.clone(),
+                        translation: pending_translation.clone(),
+                    });
+                    if session.history.len() > MAX_HISTORY_ENTRIES {
+                        let drop_count = session.history.len() - MAX_HISTORY_ENTRIES;
+                        session.history.drain(..drop_count);
+                    }
+                    let audio_dur_ms = pcm_bytes_to_ms(active_pcm_len_bytes, recording_sample_rate);
+                    let wall_begin = active_wall_begin_ms
+                        .unwrap_or_else(|| elapsed_ms.saturating_sub(audio_dur_ms.max(800)));
+                    if session.recorded_turns.len() < MAX_RECORDED_TURNS {
+                        session.recorded_turns.push(RecordedTurn {
+                            id: entry_id,
+                            original: pending_original,
+                            translation: pending_translation,
+                            wall_begin_ms: wall_begin,
+                            wall_end_ms: elapsed_ms.max(wall_begin),
+                            pcm_offset_bytes: active_pcm_offset_bytes,
+                            pcm_len_bytes: active_pcm_len_bytes,
+                        });
+                    }
+                    session.original_text.clear();
+                    session.translation_text.clear();
+                }
+                session.recorded_audio_ms =
+                    pcm_bytes_to_ms(pcm_written_bytes, recording_sample_rate);
+            }
+        };
+    }
 
     crate::application::diagnostics::event(
         "info",
@@ -1096,4 +1408,503 @@ fn cleanup_worker_resources(
     }
     done_notify.notify_waiters();
     emit_state(app);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlannedAudioSegment {
+    leading_silence_bytes: u64,
+    pcm_offset_bytes: u64,
+    pcm_len_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExportPlan {
+    cues: Vec<SubtitleCue>,
+    audio_segments: Vec<PlannedAudioSegment>,
+    total_audio_bytes: u64,
+    total_duration_ms: u64,
+}
+
+fn format_turn_text(turn: &RecordedTurn, text_mode: LiveInterpretTextMode) -> String {
+    let original = turn.original.trim();
+    let translation = turn.translation.trim();
+    match text_mode {
+        LiveInterpretTextMode::TranslationOnly => {
+            if !translation.is_empty() {
+                translation.to_string()
+            } else {
+                original.to_string()
+            }
+        }
+        LiveInterpretTextMode::Bilingual => match (original.is_empty(), translation.is_empty()) {
+            (false, false) => format!("{original}\n{translation}"),
+            (false, true) => original.to_string(),
+            (true, false) => translation.to_string(),
+            (true, true) => String::new(),
+        },
+    }
+}
+
+fn build_export_plan(
+    turns: &[RecordedTurn],
+    timeline_mode: LiveInterpretTimelineMode,
+    text_mode: LiveInterpretTextMode,
+    sample_rate: u32,
+) -> ExportPlan {
+    let effective_rate = sample_rate.max(8_000);
+    let mut cues = Vec::with_capacity(turns.len());
+    let mut audio_segments = Vec::with_capacity(turns.len());
+    let mut audio_cursor_bytes: u64 = 0;
+    let mut cursor_ms: u64 = 0;
+
+    for turn in turns {
+        let text = format_turn_text(turn, text_mode);
+        let aligned_len = turn.pcm_len_bytes & !1;
+        if text.is_empty() && aligned_len == 0 {
+            continue;
+        }
+
+        let desired_begin_ms = match timeline_mode {
+            LiveInterpretTimelineMode::Compact => {
+                if cues.is_empty() && audio_segments.is_empty() {
+                    0
+                } else {
+                    cursor_ms.saturating_add(COMPACT_TURN_GAP_MS)
+                }
+            }
+            LiveInterpretTimelineMode::Realtime => turn.wall_begin_ms.max(cursor_ms),
+        };
+
+        if aligned_len > 0 {
+            let target_offset_bytes = ms_to_pcm_bytes(desired_begin_ms, effective_rate);
+            let leading_silence_bytes = target_offset_bytes.saturating_sub(audio_cursor_bytes);
+            let actual_begin_bytes = audio_cursor_bytes.saturating_add(leading_silence_bytes);
+            let actual_end_bytes = actual_begin_bytes.saturating_add(aligned_len);
+            let actual_begin_ms = pcm_bytes_to_ms(actual_begin_bytes, effective_rate);
+            let actual_end_ms =
+                pcm_bytes_to_ms(actual_end_bytes, effective_rate).max(actual_begin_ms + 300);
+
+            audio_segments.push(PlannedAudioSegment {
+                leading_silence_bytes,
+                pcm_offset_bytes: turn.pcm_offset_bytes,
+                pcm_len_bytes: aligned_len,
+            });
+            audio_cursor_bytes = actual_end_bytes;
+            cursor_ms = actual_end_ms;
+
+            if !text.is_empty() {
+                cues.push(SubtitleCue {
+                    id: format!("turn-{}", turn.id),
+                    begin_ms: actual_begin_ms as i64,
+                    end_ms: actual_end_ms as i64,
+                    text,
+                    speaker_id: None,
+                });
+            }
+        } else {
+            let fallback_dur = match timeline_mode {
+                LiveInterpretTimelineMode::Compact => turn
+                    .wall_end_ms
+                    .saturating_sub(turn.wall_begin_ms)
+                    .clamp(800, 5_000),
+                LiveInterpretTimelineMode::Realtime => {
+                    turn.wall_end_ms.saturating_sub(turn.wall_begin_ms).max(800)
+                }
+            };
+            let end_ms = desired_begin_ms.saturating_add(fallback_dur);
+            cursor_ms = end_ms;
+            cues.push(SubtitleCue {
+                id: format!("turn-{}", turn.id),
+                begin_ms: desired_begin_ms as i64,
+                end_ms: end_ms as i64,
+                text,
+                speaker_id: None,
+            });
+        }
+    }
+
+    ExportPlan {
+        cues,
+        audio_segments,
+        total_audio_bytes: audio_cursor_bytes,
+        total_duration_ms: cursor_ms,
+    }
+}
+
+fn format_plain_transcript(turns: &[RecordedTurn], text_mode: LiveInterpretTextMode) -> String {
+    let blocks: Vec<String> = turns
+        .iter()
+        .map(|turn| format_turn_text(turn, text_mode))
+        .filter(|text| !text.is_empty())
+        .collect();
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        blocks.join("\r\n\r\n") + "\r\n"
+    }
+}
+
+fn write_wav_from_plan(
+    pcm_source: &Path,
+    dest: &Path,
+    plan: &ExportPlan,
+    sample_rate: u32,
+) -> Result<(), String> {
+    if plan.total_audio_bytes == 0 {
+        return Err("当前会话没有可导出的译音数据。".into());
+    }
+    if plan.total_audio_bytes > (u32::MAX as u64 - 44) {
+        return Err("导出音频超过标准 WAV 4GB 上限。".into());
+    }
+    let mut source = File::open(pcm_source).map_err(|e| format!("读取临时音频失败：{e}"))?;
+    let source_len = source
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("读取临时音频信息失败：{e}"))?;
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    }
+    let file = File::create(dest).map_err(|e| format!("创建 WAV 文件失败：{e}"))?;
+    let mut writer = BufWriter::new(file);
+
+    let data_size = plan.total_audio_bytes as u32;
+    let riff_size = 36u32.saturating_add(data_size);
+    let byte_rate = sample_rate.saturating_mul(2);
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // Mono
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes()); // BlockAlign
+    header[34..36].copy_from_slice(&16u16.to_le_bytes()); // BitsPerSample
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_size.to_le_bytes());
+    writer
+        .write_all(&header)
+        .map_err(|e| format!("写入 WAV 文件头失败：{e}"))?;
+
+    let zeros = [0u8; 32 * 1024];
+    for seg in &plan.audio_segments {
+        let mut silence_left = seg.leading_silence_bytes;
+        while silence_left > 0 {
+            let chunk = (silence_left as usize).min(zeros.len());
+            writer
+                .write_all(&zeros[..chunk])
+                .map_err(|e| format!("写入静音片段失败：{e}"))?;
+            silence_left -= chunk as u64;
+        }
+        let available = source_len.saturating_sub(seg.pcm_offset_bytes);
+        let to_copy = seg.pcm_len_bytes.min(available);
+        if to_copy > 0 {
+            source
+                .seek(SeekFrom::Start(seg.pcm_offset_bytes))
+                .map_err(|e| format!("定位临时音频失败：{e}"))?;
+            let mut reader = (&mut source).take(to_copy);
+            std::io::copy(&mut reader, &mut writer)
+                .map_err(|e| format!("写入译音片段失败：{e}"))?;
+        }
+        let missing = seg.pcm_len_bytes.saturating_sub(to_copy);
+        if missing > 0 {
+            let mut pad_left = missing;
+            while pad_left > 0 {
+                let chunk = (pad_left as usize).min(zeros.len());
+                writer
+                    .write_all(&zeros[..chunk])
+                    .map_err(|e| format!("补齐译音尾部失败：{e}"))?;
+                pad_left -= chunk as u64;
+            }
+        }
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("保存 WAV 文件失败：{e}"))?;
+    Ok(())
+}
+
+fn strip_known_export_ext(path: &Path) -> PathBuf {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return path.to_path_buf();
+    };
+    if matches!(ext.to_ascii_lowercase().as_str(), "wav" | "srt" | "txt") {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn append_extension(base: &Path, ext: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(".");
+    os.push(ext);
+    PathBuf::from(os)
+}
+
+#[tauri::command]
+pub(crate) fn export_live_interpret_recording(
+    app: AppHandle,
+    state: State<'_, RuntimeState>,
+    request: LiveInterpretExportRequest,
+) -> Result<LiveInterpretExportResult, String> {
+    let target = request.target_path.trim();
+    if target.is_empty() {
+        return Err("请先选择保存路径。".into());
+    }
+
+    let (turns, pcm_path, sample_rate) = {
+        let session = state
+            .live_interpret_runtime
+            .session
+            .lock()
+            .map_err(|_| "同声传译状态锁失败".to_string())?;
+        (
+            session.recorded_turns.clone(),
+            session.recording_pcm_path.clone(),
+            session.recording_sample_rate.max(8_000),
+        )
+    };
+
+    if turns.is_empty() {
+        return Err("当前没有可导出的同声传译记录。".into());
+    }
+
+    let plan = build_export_plan(&turns, request.timeline_mode, request.text_mode, sample_rate);
+    let has_pcm_file = pcm_path.as_ref().is_some_and(|p| p.exists()) && plan.total_audio_bytes > 0;
+    let target_path = PathBuf::from(target);
+
+    let mut planned_outputs: Vec<PathBuf> = Vec::new();
+    match request.kind {
+        LiveInterpretExportKind::Bundle => {
+            let base = strip_known_export_ext(&target_path);
+            if has_pcm_file {
+                planned_outputs.push(append_extension(&base, "wav"));
+            }
+            if !plan.cues.is_empty() {
+                planned_outputs.push(append_extension(&base, "srt"));
+                planned_outputs.push(append_extension(&base, "txt"));
+            }
+        }
+        LiveInterpretExportKind::Audio => {
+            if !has_pcm_file {
+                return Err("当前会话尚未录到译后音频，请先开始说话并完成同声传译。".into());
+            }
+            planned_outputs.push(target_path.clone());
+        }
+        LiveInterpretExportKind::Srt | LiveInterpretExportKind::Text => {
+            if plan.cues.is_empty() {
+                return Err("当前会话没有可导出的字幕文本。".into());
+            }
+            planned_outputs.push(target_path.clone());
+        }
+    }
+
+    for path in &planned_outputs {
+        if crate::commands::transcription::is_restricted_app_data_path(&app, path) {
+            return Err("不能保存到应用内部数据目录，请选择其他位置。".into());
+        }
+    }
+
+    let mut written_files: Vec<String> = Vec::new();
+    match request.kind {
+        LiveInterpretExportKind::Bundle => {
+            let base = strip_known_export_ext(&target_path);
+            if let Some(source_pcm) = pcm_path.as_ref().filter(|_| has_pcm_file) {
+                let wav_path = append_extension(&base, "wav");
+                write_wav_from_plan(source_pcm, &wav_path, &plan, sample_rate)?;
+                written_files.push(wav_path.to_string_lossy().into_owned());
+            }
+            if !plan.cues.is_empty() {
+                let srt_path = append_extension(&base, "srt");
+                if let Some(parent) = srt_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+                }
+                fs::write(&srt_path, to_srt(plan.cues.clone()))
+                    .map_err(|e| format!("保存 SRT 字幕失败：{e}"))?;
+                written_files.push(srt_path.to_string_lossy().into_owned());
+
+                let txt_path = append_extension(&base, "txt");
+                fs::write(&txt_path, format_plain_transcript(&turns, request.text_mode))
+                    .map_err(|e| format!("保存文本记录失败：{e}"))?;
+                written_files.push(txt_path.to_string_lossy().into_owned());
+            }
+        }
+        LiveInterpretExportKind::Audio => {
+            let source_pcm = pcm_path
+                .as_ref()
+                .ok_or_else(|| "临时译音文件不存在。".to_string())?;
+            write_wav_from_plan(source_pcm, &target_path, &plan, sample_rate)?;
+            written_files.push(target_path.to_string_lossy().into_owned());
+        }
+        LiveInterpretExportKind::Srt => {
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+            }
+            fs::write(&target_path, to_srt(plan.cues.clone()))
+                .map_err(|e| format!("保存 SRT 字幕失败：{e}"))?;
+            written_files.push(target_path.to_string_lossy().into_owned());
+        }
+        LiveInterpretExportKind::Text => {
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+            }
+            fs::write(
+                &target_path,
+                format_plain_transcript(&turns, request.text_mode),
+            )
+            .map_err(|e| format!("保存文本记录失败：{e}"))?;
+            written_files.push(target_path.to_string_lossy().into_owned());
+        }
+    }
+
+    Ok(LiveInterpretExportResult {
+        files: written_files,
+        turn_count: turns.len(),
+        duration_ms: plan.total_duration_ms,
+    })
+}
+
+#[tauri::command]
+pub(crate) fn clear_live_interpret_history(
+    app: AppHandle,
+    state: State<'_, RuntimeState>,
+) -> Result<LiveInterpretStateSnapshot, String> {
+    {
+        let mut session = state
+            .live_interpret_runtime
+            .session
+            .lock()
+            .map_err(|_| "同声传译状态锁失败".to_string())?;
+        if !matches!(
+            session.phase,
+            LiveInterpretPhase::Idle | LiveInterpretPhase::Failed
+        ) {
+            return Err("请先停止同声传译，再清空当前记录。".into());
+        }
+        session.original_text.clear();
+        session.translation_text.clear();
+        session.history.clear();
+        session.recorded_turns.clear();
+        session.recorded_audio_ms = 0;
+        session.error = None;
+        remove_temp_pcm(&mut session.recording_pcm_path);
+    }
+    emit_state(&app);
+    Ok(build_snapshot(&state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_turns() -> Vec<RecordedTurn> {
+        // 24kHz 16-bit mono = 48,000 bytes/sec
+        vec![
+            RecordedTurn {
+                id: 1,
+                original: "大家好".into(),
+                translation: "Hello everyone.".into(),
+                wall_begin_ms: 1_500,
+                wall_end_ms: 2_600,
+                pcm_offset_bytes: 0,
+                pcm_len_bytes: 48_000, // 1000ms
+            },
+            RecordedTurn {
+                id: 2,
+                original: "欢迎来到直播间".into(),
+                translation: "Welcome to the stream.".into(),
+                wall_begin_ms: 6_000,
+                wall_end_ms: 7_500,
+                pcm_offset_bytes: 48_000,
+                pcm_len_bytes: 72_000, // 1500ms
+            },
+        ]
+    }
+
+    #[test]
+    fn compact_timeline_packs_turns_with_fixed_gap_and_exact_audio_offsets() {
+        let turns = sample_turns();
+        let plan = build_export_plan(
+            &turns,
+            LiveInterpretTimelineMode::Compact,
+            LiveInterpretTextMode::Bilingual,
+            24_000,
+        );
+
+        assert_eq!(plan.cues.len(), 2);
+        assert_eq!(plan.cues[0].begin_ms, 0);
+        assert_eq!(plan.cues[0].end_ms, 1_000);
+        assert_eq!(plan.cues[0].text, "大家好\nHello everyone.");
+
+        // 250ms inter-turn gap
+        assert_eq!(plan.cues[1].begin_ms, 1_250);
+        assert_eq!(plan.cues[1].end_ms, 2_750);
+        assert_eq!(plan.total_duration_ms, 2_750);
+        assert_eq!(plan.audio_segments[0].leading_silence_bytes, 0);
+        assert_eq!(plan.audio_segments[1].leading_silence_bytes, 12_000); // 250ms @ 24kHz * 2B
+        assert_eq!(plan.total_audio_bytes, 48_000 + 12_000 + 72_000);
+    }
+
+    #[test]
+    fn realtime_timeline_preserves_wall_clock_pauses_and_translation_only_text() {
+        let turns = sample_turns();
+        let plan = build_export_plan(
+            &turns,
+            LiveInterpretTimelineMode::Realtime,
+            LiveInterpretTextMode::TranslationOnly,
+            24_000,
+        );
+
+        assert_eq!(plan.cues[0].begin_ms, 1_500);
+        assert_eq!(plan.cues[0].end_ms, 2_500);
+        assert_eq!(plan.cues[0].text, "Hello everyone.");
+
+        assert_eq!(plan.cues[1].begin_ms, 6_000);
+        assert_eq!(plan.cues[1].end_ms, 7_500);
+        assert_eq!(plan.cues[1].text, "Welcome to the stream.");
+
+        // 1500ms leading silence + 1000ms audio + 3500ms silence + 1500ms audio = 7500ms
+        assert_eq!(plan.audio_segments[0].leading_silence_bytes, 72_000);
+        assert_eq!(plan.audio_segments[1].leading_silence_bytes, 168_000);
+        assert_eq!(plan.total_audio_bytes, 360_000);
+    }
+
+    #[test]
+    fn wav_writer_outputs_valid_header_and_exact_payload_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-live-interpret-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let pcm_path = dir.join("source.pcm");
+        let wav_path = dir.join("out.wav");
+
+        let mut raw_pcm = vec![0u8; 48_000 + 72_000];
+        raw_pcm[0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        fs::write(&pcm_path, &raw_pcm).unwrap();
+
+        let plan = build_export_plan(
+            &sample_turns(),
+            LiveInterpretTimelineMode::Compact,
+            LiveInterpretTextMode::Bilingual,
+            24_000,
+        );
+        write_wav_from_plan(&pcm_path, &wav_path, &plan, 24_000).unwrap();
+
+        let wav = fs::read(&wav_path).unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len() as u64, 44 + plan.total_audio_bytes);
+        assert_eq!(&wav[44..48], &[0x12, 0x34, 0x56, 0x78]);
+
+        let srt = to_srt(plan.cues);
+        assert!(srt.contains("00:00:00,000 --> 00:00:01,000"));
+        assert!(srt.contains("00:00:01,250 --> 00:00:02,750"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

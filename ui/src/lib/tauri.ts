@@ -148,6 +148,8 @@ export const CMD = {
   startLiveInterpret: "start_live_interpret",
   stopLiveInterpret: "stop_live_interpret",
   toggleLiveInterpret: "toggle_live_interpret",
+  exportLiveInterpretRecording: "export_live_interpret_recording",
+  clearLiveInterpretHistory: "clear_live_interpret_history",
   getImeStatus: "get_ime_status",
   enableIme: "enable_ime",
   disableIme: "disable_ime",

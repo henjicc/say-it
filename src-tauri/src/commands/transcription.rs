@@ -52,7 +52,7 @@ fn canonicalize_path_for_prefix_check(path: &Path) -> PathBuf {
     })
 }
 
-fn is_restricted_app_data_path(app: &tauri::AppHandle, path: &Path) -> bool {
+pub(crate) fn is_restricted_app_data_path(app: &tauri::AppHandle, path: &Path) -> bool {
     let candidate = canonicalize_path_for_prefix_check(path);
 
     // 默认应用私有目录（包含不随自定义目录迁移的 credentials/vault.json、master.key、data-root.json）与日志目录一律禁止读写。

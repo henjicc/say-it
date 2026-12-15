@@ -36,6 +36,9 @@ export interface LiveInterpretStateSnapshot {
   audioOutputMode: string;
   obsAudioConnected: boolean;
   subtitleSyncEnabled: boolean;
+  recordedTurnCount: number;
+  hasAudio: boolean;
+  recordedAudioMs: number;
 }
 
 export interface LiveInterpretModelInfo {
@@ -71,6 +74,9 @@ export const DEFAULT_LIVE_INTERPRET_RUNTIME: LiveInterpretStateSnapshot = {
   audioOutputMode: "obsAudio",
   obsAudioConnected: false,
   subtitleSyncEnabled: true,
+  recordedTurnCount: 0,
+  hasAudio: false,
+  recordedAudioMs: 0,
 };
 
 function sanitizePrefs(raw?: Record<string, unknown>): LiveInterpretPrefs {

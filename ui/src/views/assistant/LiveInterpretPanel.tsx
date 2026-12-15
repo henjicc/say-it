@@ -1,15 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
-import { BookOpen, Copy, Radio, Square, Volume2 } from "lucide-react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { BookOpen, Copy, Download, Radio, Square, Trash2, Volume2 } from "lucide-react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
 import { Group, Reveal, Row, ROW_CONTROL_W } from "@/components/ui/Group";
+import { IconButton } from "@/components/ui/IconButton";
 import { Input, Select } from "@/components/ui/Input";
 import { InputAffixButton } from "@/components/ui/InputAffixButton";
 import { Modal } from "@/components/ui/Modal";
 import { SecretInput } from "@/components/ui/SecretInput";
 import { Switch } from "@/components/ui/Switch";
+import { Tooltip } from "@/components/ui/Tooltip";
 import { useT } from "@/i18n";
 import { localizeProviderName } from "@/i18n/catalog";
+import { isWindows } from "@/lib/platform";
 import { CMD, EVT, cmd, on } from "@/lib/tauri";
 import { cn } from "@/lib/cn";
 import { useLiveInterpretStore,
@@ -18,10 +22,37 @@ import { useLiveInterpretStore,
   type LiveInterpretVoiceMode,
 } from "@/store/useLiveInterpretStore";
 import { useLocaleStore } from "@/store/useLocaleStore";
-import { useSubtitleStore } from "@/store/useSubtitleStore";
+import {
+  useSubtitleStore,
+  type SubtitleOutputMode,
+  type SubtitleTranslationLayout,
+} from "@/store/useSubtitleStore";
 import { notify, notifyError } from "@/store/useToastStore";
 import { useUiStore } from "@/store/useUiStore";
 import { LiveInterpretGuideModal } from "./LiveInterpretGuideModal";
+
+type LiveInterpretExportKind = "bundle" | "srt" | "audio" | "text";
+type LiveInterpretTimelineMode = "compact" | "realtime";
+type LiveInterpretTextMode = "bilingual" | "translationOnly";
+
+interface LiveInterpretExportResult {
+  files: string[];
+  turnCount: number;
+  durationMs: number;
+}
+
+function formatDurationMs(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function buildDefaultExportStem(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `live-interpret-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+}
 
 interface AudioDeviceList {
   inputs: Array<{ name: string; isDefault: boolean }>;
@@ -332,7 +363,9 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
   const openModels = useUiStore((s) => s.openModels);
   const setView = useUiStore((s) => s.setView);
   const setSubtitleNode = useUiStore((s) => s.setSubtitleNode);
-  const subtitleOutputMode = useSubtitleStore((s) => s.prefs.outputMode);
+  const setSimpleSubtitleTab = useUiStore((s) => s.setSimpleSubtitleTab);
+  const subtitlePrefs = useSubtitleStore((s) => s.prefs);
+  const patchSubtitle = useSubtitleStore((s) => s.patch);
 
   const [devices, setDevices] = useState<AudioDeviceList>({ inputs: [], outputs: [] });
   const [obsAudio, setObsAudio] = useState<ObsInterpretAudioStatus>({
@@ -404,14 +437,31 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
   };
 
   const openSubtitleOutput = () => {
-    setSubtitleNode("output");
+    if (simple) {
+      setSimpleSubtitleTab("live");
+    } else {
+      setSubtitleNode("output");
+    }
     setView("subtitles");
   };
 
-  const subtitleModeLabel = subtitleOutputMode === "spout2"
-    ? "Spout2"
-    : subtitleOutputMode === "obs"
-      ? "OBS"
+  const subtitleOutputOptions: Array<{ value: SubtitleOutputMode; label: string }> = [
+    { value: "desktop", label: t("assistant.liveInterpret.subtitleModeDesktop") },
+    { value: "obs", label: t("assistant.liveInterpret.subtitleModeObs") },
+    ...(isWindows
+      ? [{ value: "spout2" as const, label: t("assistant.liveInterpret.subtitleModeSpout2") }]
+      : []),
+  ];
+
+  const subtitleLayoutOptions: Array<{ value: SubtitleTranslationLayout; label: string }> = [
+    { value: "bilingual", label: t("assistant.liveInterpret.subtitleLayoutBilingual") },
+    { value: "translationOnly", label: t("assistant.liveInterpret.subtitleLayoutTranslationOnly") },
+  ];
+
+  const subtitleModeLabel = subtitlePrefs.outputMode === "spout2"
+    ? t("assistant.liveInterpret.subtitleModeSpout2")
+    : subtitlePrefs.outputMode === "obs"
+      ? t("assistant.liveInterpret.subtitleModeObs")
       : t("assistant.liveInterpret.subtitleModeDesktop");
 
   return (
@@ -653,19 +703,49 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
               label={t("assistant.liveInterpret.subtitleSyncLabel")}
               hint={t("assistant.liveInterpret.subtitleSyncHint", { mode: subtitleModeLabel })}
             >
-              <div className="flex items-center gap-2.5">
-                {!simple && (
-                  <Button size="sm" variant="text" onClick={openSubtitleOutput}>
-                    {t("assistant.liveInterpret.subtitleOutputSettings", { mode: subtitleModeLabel })}
-                  </Button>
-                )}
-                <Switch
-                  disabled={running}
-                  checked={prefs.subtitleSyncEnabled}
-                  onChange={(checked) => void patch({ subtitleSyncEnabled: checked })}
-                />
-              </div>
+              <Switch
+                disabled={running}
+                checked={prefs.subtitleSyncEnabled}
+                onChange={(checked) => void patch({ subtitleSyncEnabled: checked })}
+              />
             </Row>
+            <Reveal open={prefs.subtitleSyncEnabled}>
+              <Row
+                label={t("assistant.liveInterpret.subtitleOutputModeLabel")}
+                hint={t("assistant.liveInterpret.subtitleOutputModeHint")}
+              >
+                <Select
+                  className={ROW_CONTROL_W}
+                  value={subtitlePrefs.outputMode}
+                  onChange={(e) => patchSubtitle({ outputMode: e.target.value as SubtitleOutputMode })}
+                >
+                  {subtitleOutputOptions.map((item) => (
+                    <option key={item.value} value={item.value}>{item.label}</option>
+                  ))}
+                </Select>
+              </Row>
+              <Row label={t("assistant.liveInterpret.subtitleLayoutLabel")}>
+                <Select
+                  className={ROW_CONTROL_W}
+                  value={subtitlePrefs.translationLayout}
+                  onChange={(e) =>
+                    patchSubtitle({ translationLayout: e.target.value as SubtitleTranslationLayout })
+                  }
+                >
+                  {subtitleLayoutOptions.map((item) => (
+                    <option key={item.value} value={item.value}>{item.label}</option>
+                  ))}
+                </Select>
+              </Row>
+              <Row
+                label={t("assistant.liveInterpret.subtitleStyleRowLabel")}
+                hint={t("assistant.liveInterpret.subtitleStyleRowHint")}
+              >
+                <Button size="sm" variant="text" onClick={openSubtitleOutput}>
+                  {t("assistant.liveInterpret.openSubtitleSettings")}
+                </Button>
+              </Row>
+            </Reveal>
           </Group>
         </div>
       )}
@@ -681,78 +761,314 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
   );
 }
 
+function LiveInterpretExportModal({
+  open,
+  onClose,
+  turnCount,
+  hasAudio,
+  audioMs,
+}: {
+  open: boolean;
+  onClose: () => void;
+  turnCount: number;
+  hasAudio: boolean;
+  audioMs: number;
+}) {
+  const t = useT();
+  const [kind, setKind] = useState<LiveInterpretExportKind>("bundle");
+  const [timelineMode, setTimelineMode] = useState<LiveInterpretTimelineMode>("compact");
+  const [textMode, setTextMode] = useState<LiveInterpretTextMode>("bilingual");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open && !hasAudio && kind === "audio") {
+      setKind("bundle");
+    }
+  }, [open, hasAudio, kind]);
+
+  const handleExport = async () => {
+    setBusy(true);
+    try {
+      const stem = buildDefaultExportStem();
+      const dialogConfig =
+        kind === "srt" || (kind === "bundle" && !hasAudio)
+          ? {
+              defaultPath: `${stem}.srt`,
+              filters: [{ name: "SRT", extensions: ["srt"] }],
+            }
+          : kind === "text"
+            ? {
+                defaultPath: `${stem}.txt`,
+                filters: [{ name: "Text", extensions: ["txt"] }],
+              }
+            : {
+                defaultPath: `${stem}.wav`,
+                filters: [{ name: "WAV", extensions: ["wav"] }],
+              };
+
+      const targetPath = await save({
+        title: t("assistant.liveInterpret.exportModalTitle"),
+        defaultPath: dialogConfig.defaultPath,
+        filters: dialogConfig.filters,
+      });
+      if (!targetPath) return;
+
+      const result = await cmd<LiveInterpretExportResult>(CMD.exportLiveInterpretRecording, {
+        request: {
+          kind,
+          timelineMode,
+          textMode,
+          targetPath,
+        },
+      });
+      notify(t("assistant.liveInterpret.exportSuccess", { count: result.files.length }));
+      onClose();
+    } catch (reason) {
+      notifyError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={t("assistant.liveInterpret.exportModalTitle")}
+      className="max-w-[460px]"
+      footer={
+        <>
+          <Button size="sm" onClick={onClose} disabled={busy}>
+            {t("models.common.close")}
+          </Button>
+          <Button size="sm" variant="primary" disabled={busy || turnCount === 0} onClick={() => void handleExport()}>
+            {busy ? t("assistant.liveInterpret.exporting") : t("assistant.liveInterpret.exportConfirm")}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <p className="text-[12.5px] leading-relaxed text-[var(--color-fg-muted)]">
+          {hasAudio
+            ? t("assistant.liveInterpret.exportSummaryWithAudio", {
+                count: turnCount,
+                duration: formatDurationMs(audioMs),
+              })
+            : t("assistant.liveInterpret.exportSummaryTextOnly", { count: turnCount })}
+        </p>
+        <Group>
+          <Row
+            label={t("assistant.liveInterpret.exportKindLabel")}
+            hint={kind === "bundle" ? t("assistant.liveInterpret.exportKindBundleHint") : undefined}
+          >
+            <Select
+              className={ROW_CONTROL_W}
+              value={kind}
+              onChange={(e) => setKind(e.target.value as LiveInterpretExportKind)}
+            >
+              <option value="bundle">{t("assistant.liveInterpret.exportKind.bundle")}</option>
+              <option value="srt">{t("assistant.liveInterpret.exportKind.srt")}</option>
+              <option value="audio" disabled={!hasAudio}>
+                {t("assistant.liveInterpret.exportKind.audio")}
+              </option>
+              <option value="text">{t("assistant.liveInterpret.exportKind.text")}</option>
+            </Select>
+          </Row>
+          <Reveal open={kind !== "text"}>
+            <Row
+              label={t("assistant.liveInterpret.exportTimelineLabel")}
+              hint={
+                timelineMode === "compact"
+                  ? t("assistant.liveInterpret.exportTimelineCompactHint")
+                  : t("assistant.liveInterpret.exportTimelineRealtimeHint")
+              }
+            >
+              <Select
+                className={ROW_CONTROL_W}
+                value={timelineMode}
+                onChange={(e) => setTimelineMode(e.target.value as LiveInterpretTimelineMode)}
+              >
+                <option value="compact">{t("assistant.liveInterpret.exportTimeline.compact")}</option>
+                <option value="realtime">{t("assistant.liveInterpret.exportTimeline.realtime")}</option>
+              </Select>
+            </Row>
+          </Reveal>
+          <Reveal open={kind !== "audio"}>
+            <Row label={t("assistant.liveInterpret.exportTextModeLabel")}>
+              <Select
+                className={ROW_CONTROL_W}
+                value={textMode}
+                onChange={(e) => setTextMode(e.target.value as LiveInterpretTextMode)}
+              >
+                <option value="bilingual">{t("assistant.liveInterpret.subtitleLayoutBilingual")}</option>
+                <option value="translationOnly">{t("assistant.liveInterpret.subtitleLayoutTranslationOnly")}</option>
+              </Select>
+            </Row>
+          </Reveal>
+        </Group>
+      </div>
+    </Modal>
+  );
+}
+
 export function LiveInterpretStage({ compact = false }: { compact?: boolean } = {}) {
   const t = useT();
   const runtime = useLiveInterpretStore((s) => s.runtime);
   const prefs = useLiveInterpretStore((s) => s.prefs);
+  const setRuntime = useLiveInterpretStore((s) => s.setRuntime);
+  const [exportOpen, setExportOpen] = useState(false);
 
-  const running = runtime.phase === "running" || runtime.phase === "starting";
+  const running = runtime.phase === "running" || runtime.phase === "starting" || runtime.phase === "stopping";
   const hasContent = Boolean(runtime.originalText || runtime.translationText || runtime.history.length > 0);
+  const recordedCount = runtime.recordedTurnCount || runtime.history.length;
+  const canExport = !running && recordedCount > 0;
+  const canClear = !running && hasContent;
+
+  const handleCopyAll = async () => {
+    const blocks: string[] = [];
+    for (const item of runtime.history) {
+      const lines = [item.original.trim(), item.translation.trim()].filter(Boolean);
+      if (lines.length > 0) blocks.push(lines.join("\n"));
+    }
+    const liveLines = [runtime.originalText.trim(), runtime.translationText.trim()].filter(Boolean);
+    if (liveLines.length > 0) blocks.push(liveLines.join("\n"));
+    if (blocks.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(blocks.join("\n\n"));
+      notify(t("assistant.liveInterpret.copiedTranscript"));
+    } catch {
+      notifyError(t("assistant.liveInterpret.copyTranscriptFailed"));
+    }
+  };
+
+  const handleClear = async () => {
+    try {
+      const next = await cmd<LiveInterpretStateSnapshot>(CMD.clearLiveInterpretHistory);
+      setRuntime(next);
+      notify(t("assistant.liveInterpret.clearedHistory"));
+    } catch (reason) {
+      notifyError(String(reason));
+    }
+  };
 
   return (
-    <div
-      className={cn(
-        "flex w-full flex-col rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)]",
-        compact ? "p-4" : "max-w-[620px] p-5",
-      )}
-    >
-      <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--color-line)]">
-        <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--color-fg)]">
-          <span
-            className={cn(
-              "h-2 w-2 rounded-full",
-              running ? "bg-[var(--color-ok)]" : runtime.phase === "failed" ? "bg-[var(--color-err)]" : "bg-[var(--color-fg-faint)]",
+    <>
+      <div
+        className={cn(
+          "flex w-full flex-col rounded-[var(--radius-md)] border border-[var(--color-line)] bg-[var(--color-surface)]",
+          compact ? "p-4" : "max-w-[620px] p-5",
+        )}
+      >
+        <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--color-line)]">
+          <div className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-[var(--color-fg)]">
+            <span
+              className={cn(
+                "h-2 w-2 shrink-0 rounded-full",
+                running ? "bg-[var(--color-ok)]" : runtime.phase === "failed" ? "bg-[var(--color-err)]" : "bg-[var(--color-fg-faint)]",
+              )}
+              aria-hidden
+            />
+            <span className="truncate">
+              {running
+                ? t("assistant.liveInterpret.stageRunning")
+                : t("assistant.liveInterpret.stageIdle")}
+            </span>
+            {recordedCount > 0 && (
+              <span className="shrink-0 text-xs font-normal text-[var(--color-fg-subtle)]">
+                · {t("assistant.liveInterpret.stageMetaCount", { count: recordedCount })}
+                {runtime.hasAudio ? ` · ${formatDurationMs(runtime.recordedAudioMs)}` : ""}
+              </span>
             )}
-            aria-hidden
-          />
-          <span>
-            {running
-              ? t("assistant.liveInterpret.stageRunning")
-              : t("assistant.liveInterpret.stageIdle")}
-          </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <div className="mr-1 flex items-center gap-1.5 text-xs text-[var(--color-fg-subtle)]">
+              <Volume2 className="h-3.5 w-3.5" aria-hidden />
+              <span>
+                {prefs.audioOutputMode === "obsAudio"
+                  ? t("assistant.liveInterpret.audioOutput.obsAudioShort")
+                  : prefs.audioOutputMode === "both"
+                    ? t("assistant.liveInterpret.audioOutput.bothShort")
+                    : t("assistant.liveInterpret.audioOutput.deviceShort")}
+              </span>
+            </div>
+            <Tooltip content={t("assistant.liveInterpret.copyTranscriptTooltip")}>
+              <IconButton
+                size="sm"
+                label={t("assistant.liveInterpret.copyTranscriptTooltip")}
+                disabled={!hasContent}
+                onClick={() => void handleCopyAll()}
+              >
+                <Copy className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+              </IconButton>
+            </Tooltip>
+            <Tooltip
+              content={
+                running
+                  ? t("assistant.liveInterpret.exportStopFirstTooltip")
+                  : t("assistant.liveInterpret.exportTooltip")
+              }
+            >
+              <IconButton
+                size="sm"
+                label={t("assistant.liveInterpret.exportTooltip")}
+                disabled={!canExport}
+                onClick={() => setExportOpen(true)}
+              >
+                <Download className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+              </IconButton>
+            </Tooltip>
+            <Tooltip content={t("assistant.liveInterpret.clearHistoryTooltip")}>
+              <IconButton
+                size="sm"
+                label={t("assistant.liveInterpret.clearHistoryTooltip")}
+                disabled={!canClear}
+                onClick={() => void handleClear()}
+              >
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+              </IconButton>
+            </Tooltip>
+          </div>
         </div>
-        <div className="flex items-center gap-2 text-xs text-[var(--color-fg-subtle)]">
-          <Volume2 className="h-3.5 w-3.5" aria-hidden />
-          <span>
-            {prefs.audioOutputMode === "obsAudio"
-              ? t("assistant.liveInterpret.audioOutput.obsAudioShort")
-              : prefs.audioOutputMode === "both"
-                ? t("assistant.liveInterpret.audioOutput.bothShort")
-                : t("assistant.liveInterpret.audioOutput.deviceShort")}
-          </span>
+
+        <div className={cn("mt-3.5 select-text space-y-3 overflow-y-auto", compact ? "max-h-[220px]" : "min-h-[220px] max-h-[340px]")}>
+          {hasContent ? (
+            <>
+              {runtime.history.map((item) => (
+                <div key={item.id} className="space-y-0.5 text-[13px]">
+                  {item.original && <p className="text-[var(--color-fg-subtle)]">{item.original}</p>}
+                  {item.translation && <p className="font-medium text-[var(--color-fg)]">{item.translation}</p>}
+                </div>
+              ))}
+              {(runtime.originalText || runtime.translationText) && (
+                <div className="space-y-1 rounded-[var(--radius-md)] bg-[var(--accent-soft)] px-3 py-2.5 text-[13.5px]">
+                  {runtime.originalText && <p className="text-[var(--color-fg-muted)]">{runtime.originalText}</p>}
+                  {runtime.translationText && (
+                    <p className="font-semibold text-[var(--color-accent-text)]">{runtime.translationText}</p>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex flex-col items-center justify-center py-8 text-center select-none">
+              <p className="text-[13px] text-[var(--color-fg-muted)]">
+                {t("assistant.liveInterpret.stageEmptyTitle")}
+              </p>
+              <p className="mt-1 max-w-[360px] text-xs leading-relaxed text-[var(--color-fg-subtle)]">
+                {t("assistant.liveInterpret.stageEmptyDesc")}
+              </p>
+            </div>
+          )}
         </div>
       </div>
 
-      <div className={cn("mt-3.5 select-text space-y-3 overflow-y-auto", compact ? "max-h-[220px]" : "min-h-[220px] max-h-[340px]")}>
-        {hasContent ? (
-          <>
-            {runtime.history.slice(-6).map((item) => (
-              <div key={item.id} className="space-y-0.5 text-[13px]">
-                {item.original && <p className="text-[var(--color-fg-subtle)]">{item.original}</p>}
-                {item.translation && <p className="font-medium text-[var(--color-fg)]">{item.translation}</p>}
-              </div>
-            ))}
-            {(runtime.originalText || runtime.translationText) && (
-              <div className="space-y-1 rounded-[var(--radius-md)] bg-[var(--accent-soft)] px-3 py-2.5 text-[13.5px]">
-                {runtime.originalText && <p className="text-[var(--color-fg-muted)]">{runtime.originalText}</p>}
-                {runtime.translationText && (
-                  <p className="font-semibold text-[var(--color-accent-text)]">{runtime.translationText}</p>
-                )}
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="flex flex-col items-center justify-center py-8 text-center select-none">
-            <p className="text-[13px] text-[var(--color-fg-muted)]">
-              {t("assistant.liveInterpret.stageEmptyTitle")}
-            </p>
-            <p className="mt-1 max-w-[360px] text-xs leading-relaxed text-[var(--color-fg-subtle)]">
-              {t("assistant.liveInterpret.stageEmptyDesc")}
-            </p>
-          </div>
-        )}
-      </div>
-    </div>
+      <LiveInterpretExportModal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        turnCount={recordedCount}
+        hasAudio={runtime.hasAudio}
+        audioMs={runtime.recordedAudioMs}
+      />
+    </>
   );
 }
 

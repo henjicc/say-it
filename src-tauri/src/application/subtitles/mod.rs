@@ -666,12 +666,17 @@ pub(crate) fn init_spout_from_settings(app: &AppHandle) {
 
 static EXTERNAL_DESKTOP_OVERLAY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static EXTERNAL_SPOUT_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EXTERNAL_TRANSLATION_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 供同声传译等外部实时语音翻译会话复用当前字幕输出管线（桌面悬浮窗 / OBS 浏览器源 / Windows Spout2）。
 pub(crate) fn begin_external_bilingual_caption(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let mut prefs = read_subtitle_prefs(&state).unwrap_or_default();
     prefs.translation_enabled = true;
+    EXTERNAL_TRANSLATION_ONLY.store(prefs.translation_layout == "translationOnly", Ordering::Release);
     let mode = prefs.effective_output_mode();
     let obs_active = mode == SubtitleOutputMode::Obs
         && overlay_status(&state)
@@ -680,17 +685,20 @@ pub(crate) fn begin_external_bilingual_caption(app: &AppHandle) {
     let _ = sync_presentation_with_prefs(app, &prefs, obs_active);
     if mode == SubtitleOutputMode::Spout2 {
         EXTERNAL_DESKTOP_OVERLAY_ACTIVE.store(false, Ordering::Release);
+        EXTERNAL_SPOUT_ACTIVE.store(true, Ordering::Release);
         crate::desktop::spout_subtitle::ensure_started();
         crate::desktop::spout_subtitle::set_text(String::new(), false);
         crate::desktop::spout_subtitle::set_translation(String::new());
         crate::desktop::spout_subtitle::show();
         hide_desktop_subtitle_if_safe(app);
     } else if !obs_active {
+        EXTERNAL_SPOUT_ACTIVE.store(false, Ordering::Release);
         EXTERNAL_DESKTOP_OVERLAY_ACTIVE.store(true, Ordering::Release);
         let _ = crate::desktop::set_indicator_text(app.clone(), String::new(), None);
         let _ = crate::desktop::set_indicator_translation(app.clone(), String::new());
         let _ = crate::desktop::set_indicator_state(app.clone(), "subtitle".into());
     } else {
+        EXTERNAL_SPOUT_ACTIVE.store(false, Ordering::Release);
         EXTERNAL_DESKTOP_OVERLAY_ACTIVE.store(false, Ordering::Release);
     }
 }
@@ -699,6 +707,9 @@ pub(crate) fn push_external_bilingual_caption(app: &AppHandle, original: &str, t
     let state = app.state::<RuntimeState>();
     let mut prefs = read_subtitle_prefs(&state).unwrap_or_default();
     prefs.translation_enabled = true;
+    let translation_only = prefs.translation_layout == "translationOnly";
+    let layout_changed =
+        EXTERNAL_TRANSLATION_ONLY.swap(translation_only, Ordering::AcqRel) != translation_only;
     let mode = prefs.effective_output_mode();
     let obs_active = mode == SubtitleOutputMode::Obs
         && overlay_status(&state)
@@ -714,17 +725,41 @@ pub(crate) fn push_external_bilingual_caption(app: &AppHandle, original: &str, t
             },
         );
     }
-    let (main, secondary) = if prefs.translation_layout == "translationOnly" {
+    let (main, secondary) = if translation_only {
         (translation.to_string(), String::new())
     } else {
         (original.to_string(), translation.to_string())
     };
     if mode == SubtitleOutputMode::Spout2 {
+        if EXTERNAL_DESKTOP_OVERLAY_ACTIVE.swap(false, Ordering::AcqRel) {
+            let _ = crate::desktop::set_indicator_text(app.clone(), String::new(), None);
+            let _ = crate::desktop::set_indicator_translation(app.clone(), String::new());
+            let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+        }
+        if !EXTERNAL_SPOUT_ACTIVE.swap(true, Ordering::AcqRel) || layout_changed {
+            let _ = sync_presentation_with_prefs(app, &prefs, false);
+        }
         crate::desktop::spout_subtitle::ensure_started();
         crate::desktop::spout_subtitle::set_text(main, false);
         crate::desktop::spout_subtitle::set_translation(secondary);
         crate::desktop::spout_subtitle::show();
-    } else if !obs_active && EXTERNAL_DESKTOP_OVERLAY_ACTIVE.load(Ordering::Acquire) {
+    } else if obs_active {
+        if EXTERNAL_SPOUT_ACTIVE.swap(false, Ordering::AcqRel) {
+            crate::desktop::spout_subtitle::clear();
+        }
+        if EXTERNAL_DESKTOP_OVERLAY_ACTIVE.swap(false, Ordering::AcqRel) {
+            let _ = crate::desktop::set_indicator_text(app.clone(), String::new(), None);
+            let _ = crate::desktop::set_indicator_translation(app.clone(), String::new());
+            let _ = crate::desktop::set_indicator_state(app.clone(), "hidden".into());
+        }
+    } else {
+        if EXTERNAL_SPOUT_ACTIVE.swap(false, Ordering::AcqRel) {
+            crate::desktop::spout_subtitle::clear();
+        }
+        if !EXTERNAL_DESKTOP_OVERLAY_ACTIVE.swap(true, Ordering::AcqRel) || layout_changed {
+            let _ = sync_presentation_with_prefs(app, &prefs, false);
+            let _ = crate::desktop::set_indicator_state(app.clone(), "subtitle".into());
+        }
         let _ = crate::desktop::set_indicator_text(app.clone(), main, None);
         let _ = crate::desktop::set_indicator_translation(app.clone(), secondary);
     }
@@ -744,7 +779,7 @@ pub(crate) fn end_external_bilingual_caption(app: &AppHandle) {
             },
         );
     }
-    if mode == SubtitleOutputMode::Spout2 {
+    if mode == SubtitleOutputMode::Spout2 || EXTERNAL_SPOUT_ACTIVE.swap(false, Ordering::AcqRel) {
         crate::desktop::spout_subtitle::clear();
     }
     if EXTERNAL_DESKTOP_OVERLAY_ACTIVE.swap(false, Ordering::AcqRel) {

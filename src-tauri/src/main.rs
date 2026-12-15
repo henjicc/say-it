@@ -102,8 +102,8 @@ use application::subtitles::{
     sync_subtitle_presentation,
 };
 use application::live_interpret::{
-    get_live_interpret_state, list_live_interpret_models, start_live_interpret,
-    stop_live_interpret, toggle_live_interpret,
+    clear_live_interpret_history, export_live_interpret_recording, get_live_interpret_state,
+    list_live_interpret_models, start_live_interpret, stop_live_interpret, toggle_live_interpret,
 };
 use application::transcription::{
     get_transcript_summary, get_transcription_runtime, summarize_transcript,
@@ -853,6 +853,8 @@ fn main() {
             start_live_interpret,
             stop_live_interpret,
             toggle_live_interpret,
+            export_live_interpret_recording,
+            clear_live_interpret_history,
             get_ime_status,
             enable_ime,
             disable_ime,
