@@ -7,9 +7,9 @@ use crate::geom::{Color, Rect};
 const BAR_WIDTH: f32 = 4.0;
 const BAR_INSET: f32 = 3.0;
 const MIN_THUMB: f32 = 24.0;
-/// 平滑滚动指数逼近速度：既跟手又带细腻惯性收尾。
-const SMOOTH_SPEED: f32 = 18.0;
-const SMOOTH_EPSILON: f32 = 0.2;
+/// 平滑滚动指数逼近速度：既跟手又利落收尾，避免末段亚像素拖尾微抖。
+const SMOOTH_SPEED: f32 = 22.0;
+const SMOOTH_EPSILON: f32 = 0.35;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Scroll {

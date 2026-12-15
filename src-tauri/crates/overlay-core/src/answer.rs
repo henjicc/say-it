@@ -381,6 +381,8 @@ pub enum AnswerAction {
     NewSession,
     /// 点击思考中的智能助手胶囊，提前展开为完整回答卡片。
     ExpandCapsule,
+    /// 用户手动拖动了回答卡片或思考胶囊，上报视觉屏幕矩形与所在屏工作区，供首次折叠贴边吸附对齐。
+    Dragged { bounds: PxRect, work: PxRect },
     /// 用户在行内审批条点击「允许」或「拒绝」。
     RespondPermission {
         request_id: String,
@@ -982,6 +984,22 @@ impl<L: Clone> Answer<L> {
             self.bounds_for_capsule()
         } else {
             self.bounds_for_height(self.height)
+        }
+    }
+    /// 当前可见卡片或胶囊的精确屏幕矩形（DesktopPx，扣除胶囊舞台四周透明留白）。
+    fn visual_screen_bounds(&self) -> PxRect {
+        if self.capsule.is_some() {
+            let stage = self.bounds_for_capsule();
+            let (vis, _) = self.capsule_rect();
+            let scale = self.scale();
+            PxRect::new(
+                stage.x + (vis.left * scale).round() as i32,
+                stage.y + (vis.top * scale).round() as i32,
+                (vis.width() * scale).round().max(1.0) as i32,
+                (vis.height() * scale).round().max(1.0) as i32,
+            )
+        } else {
+            self.bounds_for_height(self.display_height)
         }
     }
     fn bounds_for_capsule(&self) -> PxRect {
@@ -1655,16 +1673,21 @@ impl<L: Clone> Answer<L> {
         before != self.bounds()
     }
 
+    /// 将滚动偏移对齐到整物理像素，确保滚动时段落、列表符号、行内代码底块与正文以严格一致的整像素步长同步移动，消除亚像素四舍五入抖动。
+    fn snapped_scroll_y(&self, scroll: &Scroll) -> f32 {
+        let scale = self.scale().max(1.0);
+        (scroll.display_offset() * scale).round() / scale
+    }
     fn on_screen(&self, rect: ContentRect) -> Option<Rect> {
         if !rect.shown {
             return None;
         }
-        let r = moved(rect.rect, PAD_X, self.body.top - self.scroll.display_offset());
+        let r = moved(rect.rect, PAD_X, self.body.top - self.snapped_scroll_y(&self.scroll));
         intersect(r, self.body)
     }
     fn rich_target_at(&self, point: Point) -> (Option<usize>, Point) {
         let content_x = point.x - PAD_X;
-        let content_y = point.y - self.body.top + self.scroll.display_offset();
+        let content_y = point.y - self.body.top + self.snapped_scroll_y(&self.scroll);
         if self.earlier_open {
             for (idx, ((_, _, answer_top), rich)) in
                 self.content.earlier.iter().zip(&self.earlier_rich).enumerate()
@@ -1679,7 +1702,7 @@ impl<L: Clone> Answer<L> {
     }
     fn point_for_rich_turn(&self, turn: Option<usize>, point: Point) -> Point {
         let content_x = point.x - PAD_X;
-        let content_y = point.y - self.body.top + self.scroll.display_offset();
+        let content_y = point.y - self.body.top + self.snapped_scroll_y(&self.scroll);
         let top = turn
             .and_then(|idx| self.content.earlier.get(idx).map(|(_, _, y)| *y))
             .unwrap_or(self.content.answer_top);
@@ -1895,7 +1918,7 @@ impl<L: Clone> Answer<L> {
         let palette = self.palette();
         let dim = (if self.voice.is_some() { 0.45 } else { 1.0 }) * opacity;
         let theme = self.rich_theme(dim);
-        let scroll_y = self.scroll.display_offset();
+        let scroll_y = self.snapped_scroll_y(&self.scroll);
         let origin = Point::new(PAD_X, self.body.top - scroll_y);
         let at = |r: Rect| moved(r, origin.x, origin.y);
         let visible = (scroll_y, scroll_y + self.body.height());
@@ -2230,7 +2253,7 @@ impl<L: Clone> Answer<L> {
         C::Text: TextEngine<Layout = L>,
     {
         let palette = self.palette();
-        let origin = Point::new(PAD_X, self.body.top - self.history_scroll.display_offset());
+        let origin = Point::new(PAD_X, self.body.top - self.snapped_scroll_y(&self.history_scroll));
         canvas.save();
         canvas.clip_rect(self.body);
 
@@ -3799,15 +3822,23 @@ where
                     self.work = cx.area;
                 }
                 self.adopt_window_origin(bounds);
+                let dragged = WindowOp::Action(AnswerAction::Dragged {
+                    bounds: self.visual_screen_bounds(),
+                    work: self.work,
+                });
                 if dpi_changed {
                     if self.capsule.is_none() {
                         self.relayout(cx.text, None);
                         self.display_height = self.height;
                         self.sync_rects_for_height(self.height);
                     }
-                    return vec![WindowOp::SetBounds(self.animated_bounds()), WindowOp::Redraw];
+                    return vec![
+                        WindowOp::SetBounds(self.animated_bounds()),
+                        WindowOp::Redraw,
+                        dragged,
+                    ];
                 }
-                Vec::new()
+                vec![dragged]
             }
             WindowEvent::DpiChanged { dpi, suggested } => {
                 if dpi == 0 || dpi == self.dpi {
@@ -4174,7 +4205,7 @@ where
             map.push(ID_HISTORY_NEW, new_btn, HitKind::Button);
             map.push(ID_PIN, pin, HitKind::Button);
             map.push(ID_CLOSE, close, HitKind::Button);
-            let origin_y = self.body.top - self.history_scroll.display_offset();
+            let origin_y = self.body.top - self.snapped_scroll_y(&self.history_scroll);
             let mut added = 0usize;
             for idx in 0..self.history_items.len() {
                 if added >= MAX_HISTORY_VISIBLE_HITS {
@@ -4203,7 +4234,7 @@ where
         map.push(ID_BODY, self.body, HitKind::Text);
         // 为可视区内的正文与前序轮次链接登记 TextLink 命中区（预留至少 24 槽给操作按钮与输入区），
         // 让悬停时展示手型光标同时不阻断跨区文字拖选。
-        let scroll_y = self.scroll.display_offset();
+        let scroll_y = self.snapped_scroll_y(&self.scroll);
         let origin_y = self.body.top - scroll_y;
         let visible = (scroll_y, scroll_y + self.body.height());
         let mut push_rich_links = |rich: &RichText<T::Layout>, top: f32| {
@@ -4968,9 +4999,16 @@ mod tests {
         let stage_w = CAPSULE_STAGE_WIDTH as i32;
         let stage_h = CAPSULE_STAGE_HEIGHT as i32;
         let dropped = PxRect::new(640, 410, stage_w, stage_h);
-        model.window_event(WindowEvent::SystemDragEnded { bounds: dropped }, &cx(&FakeText));
+        let drag_ops =
+            model.window_event(WindowEvent::SystemDragEnded { bounds: dropped }, &cx(&FakeText));
         // 松手后保持精确落位，不重复扣除 CAPSULE_PAD_X/Y 导致向左上偏移。
         assert_eq!(model.bounds_for_capsule(), dropped);
+        // 同时上报视觉胶囊矩形，供首次折叠就近吸附。
+        assert!(drag_ops.iter().any(|op| matches!(
+            op,
+            WindowOp::Action(AnswerAction::Dragged { bounds, .. })
+                if bounds.x == 640 + CAPSULE_PAD_X as i32 && bounds.y == 410 + CAPSULE_PAD_Y as i32
+        )));
 
         // 右缘锚定（从右侧 `+` 变身）拖放同样零位移。
         model.capsule_grow_left = true;

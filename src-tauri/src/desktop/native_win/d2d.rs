@@ -529,7 +529,9 @@ fn rect_f(r: Rect) -> D2D_RECT_F {
 /// Canvas 的变换只有统一缩放与平移。
 fn align_baseline_to_device(origin: Point, transform: &Matrix3x2, dpi: u32) -> Point {
     let px = dpi as f32 / 96.0;
-    let device_y = ((origin.y * transform.M22 + transform.M32) * px).round();
+    // 在 150% 等缩放下 1/px 为二进制循环小数，恰逢 .5 半像素边界时浮点尾差会导致相邻帧跳变；
+    // 施加 1e-3 确定性偏置打破 .5±1e-6 对称边界，保证滚屏逐帧等距无抖动。
+    let device_y = ((origin.y * transform.M22 + transform.M32) * px + 1e-3).round();
     Point::new(origin.x, (device_y / px - transform.M32) / transform.M22)
 }
 
@@ -1136,5 +1138,24 @@ mod tests {
         assert!(dib.pixels().chunks_exact(4).any(|p| p[3] != 0));
         let center_alpha = dib.pixels()[(80 * 100 + 80) * 4 + 3];
         assert_eq!(center_alpha, 255, "restore 必须移除裁剪和缩放");
+    }
+
+    #[test]
+    fn baseline_alignment_steps_uniformly_at_150_percent_dpi() {
+        // 150% 缩放下 23 DIP 行高对应 34.5px 半整数，连续整像素滚屏时每步增量必须严格为 -1px。
+        let id = Matrix3x2::identity();
+        let dpi = 144u32;
+        let scale = dpi as f32 / 96.0;
+        let mut prev_px: Option<i32> = None;
+        for step in 0..12 {
+            let scroll_y = step as f32 / scale;
+            let origin = Point::new(16.0, 44.0 + 23.0 - scroll_y);
+            let aligned = align_baseline_to_device(origin, &id, dpi);
+            let aligned_px = (aligned.y * scale).round() as i32;
+            if let Some(prev) = prev_px {
+                assert_eq!(aligned_px, prev - 1, "step {step} 不得出现 0px 或 2px 抖动");
+            }
+            prev_px = Some(aligned_px);
+        }
     }
 }

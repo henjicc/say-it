@@ -217,6 +217,12 @@ pub enum DockCommand {
         bubbles: Vec<DockBubble>,
         work: PxRect,
     },
+    /// 在首次挂起或空栏重显前同步停靠锚点与吸附边，保证与回答窗折叠落点 1:1 对齐。
+    SetAnchor {
+        custom_pos: (i32, i32),
+        edge: DockEdge,
+        work: PxRect,
+    },
     /// 临时隐藏或恢复底部 `+` 按钮（点 `+` 原地变身为语音悬浮球期间隐藏占位）。
     SetAddHidden(bool),
     Hide,
@@ -599,6 +605,33 @@ where
                         work: self.work,
                     }),
                 ]
+            }
+            DockCommand::SetAnchor {
+                custom_pos,
+                edge,
+                work,
+            } => {
+                self.custom_pos = Some(custom_pos);
+                self.dock_edge = edge;
+                if work.width > 0 && work.height > 0 {
+                    self.work = work;
+                }
+                self.snap_anim = None;
+                if self.visible && !self.bubbles.is_empty() {
+                    let current = self.current_bounds();
+                    vec![
+                        WindowOp::SetBounds(self.animated_bounds()),
+                        WindowOp::Redraw,
+                        WindowOp::Action(DockAction::BoundsChanged {
+                            bounds: current,
+                            custom_pos: self.custom_pos,
+                            edge: self.dock_edge,
+                            work: self.work,
+                        }),
+                    ]
+                } else {
+                    Vec::new()
+                }
             }
             DockCommand::SetAddHidden(hidden) => {
                 self.add_hidden = hidden;
@@ -1200,6 +1233,32 @@ mod tests {
             .unwrap();
         assert_eq!(reported.x + reported.width, 1920 - EDGE as i32);
         assert!(OverlayModel::<FakeText>::wants_frames(&dock, Instant::now()));
+
+        // 通过 SetAnchor 预设左边缘锚点后，首次显示与后续 Sync 均严格贴左而不回弹右边。
+        let mut left_dock = AssistantDock::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        left_dock.apply(
+            DockCommand::SetAnchor {
+                custom_pos: (EDGE as i32, 300),
+                edge: DockEdge::Left,
+                work: WORK,
+            },
+            &cx(&FakeText),
+        );
+        let left_ops = left_dock.apply(
+            DockCommand::Sync {
+                bubbles: vec![bubble("l1", DockStatus::Running)],
+                work: WORK,
+            },
+            &cx(&FakeText),
+        );
+        let left_bounds = left_ops
+            .iter()
+            .find_map(|op| match op {
+                WindowOp::Action(DockAction::BoundsChanged { bounds, edge: DockEdge::Left, .. }) => Some(*bounds),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((left_bounds.x, left_bounds.y), (EDGE as i32, 300));
 
         dock.apply(
             DockCommand::Sync {

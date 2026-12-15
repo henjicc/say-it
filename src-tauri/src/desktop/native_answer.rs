@@ -8,8 +8,8 @@ use sayit_overlay_core::answer::{
     Answer, AnswerAction, AnswerView, CapsuleAnchor, CapsulePhase, Command, HistoryItem, MotionKind,
 };
 use sayit_overlay_core::assistant_dock::{
-    dock_pill_screen_rect, predict_dock_pill_screen_rect, AssistantDock, DockAction, DockBubble,
-    DockCommand, DockEdge,
+    compute_dock_bounds, dock_pill_screen_rect, predict_dock_pill_screen_rect,
+    snap_dock_to_nearest_edge, AssistantDock, DockAction, DockBubble, DockCommand, DockEdge,
 };
 use sayit_overlay_core::canvas::TextEngine;
 use sayit_overlay_core::geom::PxRect;
@@ -32,6 +32,11 @@ static DOCK_BOUNDS: Mutex<Option<PxRect>> = Mutex::new(None);
 static DOCK_CUSTOM_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 停靠栏当前吸附的工作区边（左/右/上/下），用于新增/折叠气泡时的精确位置预测。
 static DOCK_EDGE: Mutex<DockEdge> = Mutex::new(DockEdge::Right);
+/// 最近一次展开卡片或思考胶囊的视觉屏幕位置、所在屏工作区及是否由用户手动拖动，
+/// 用于停靠栏首次折叠时就近吸附到用户当前放置的屏幕边而非固定跑向右边。
+static LAST_ANSWER_ANCHOR: Mutex<Option<(PxRect, PxRect, bool)>> = Mutex::new(None);
+/// 首次折叠按回答窗/胶囊位置计算出的初始停靠锚点，随下一次 `native_assistant_dock_sync` 下发给停靠栏。
+static DOCK_PENDING_ANCHOR: Mutex<Option<((i32, i32), DockEdge, PxRect)>> = Mutex::new(None);
 /// 当前回答能否继续追问（问答类回答才有对话上下文）。
 static CAN_FOLLOW_UP: AtomicBool = AtomicBool::new(false);
 /// 当前语音追问是不是按住听写快捷键开始的（决定语音条提示「松开发送」还是「点这里发送」）。
@@ -230,6 +235,16 @@ fn show_answer_inner(
     CAPSULE_FROM_DOCK_ADD.store(false, Ordering::Release);
     native_assistant_dock_set_add_hidden(false);
     CAN_FOLLOW_UP.store(view.can_follow_up, Ordering::Release);
+    if from_dock {
+        if let Ok(mut anchor) = LAST_ANSWER_ANCHOR.lock() {
+            *anchor = None;
+        }
+    } else {
+        let initial_rect = PxRect::new(pointer.0, pointer.1, card_w, (240.0 * scale).round() as i32);
+        if let Ok(mut anchor) = LAST_ANSWER_ANCHOR.lock() {
+            *anchor = Some((initial_rect, work, false));
+        }
+    }
     post::<AnswerWindow>(Command::Show {
         view,
         pointer,
@@ -255,7 +270,7 @@ pub(crate) fn native_answer_show_capsule(app: &AppHandle, phase: CapsulePhase, t
         .cursor_position()
         .map(|point| (point.x.round() as i32, point.y.round() as i32))
         .unwrap_or_default();
-    let (work, _) = monitor_work_and_scale(app, cursor);
+    let (work, scale) = monitor_work_and_scale(app, cursor);
     let _ = APP.set(app.clone());
     super::native_common::native_overlay_start();
     super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
@@ -263,6 +278,11 @@ pub(crate) fn native_answer_show_capsule(app: &AppHandle, phase: CapsulePhase, t
     CAPSULE_ACTIVE.store(true, Ordering::Release);
     FOCUSED.store(false, Ordering::Release);
     CAN_FOLLOW_UP.store(false, Ordering::Release);
+    if let Ok(mut anchor) = LAST_ANSWER_ANCHOR.lock() {
+        let pill_w = (f64::from(sayit_overlay_core::assistant_dock::PILL_WIDTH) * scale).round() as i32;
+        let pill_h = (44.0 * scale).round() as i32;
+        *anchor = Some((PxRect::new(cursor.0, cursor.1, pill_w, pill_h), work, false));
+    }
     post::<AnswerWindow>(Command::ShowCapsule {
         phase,
         text: text.to_owned(),
@@ -297,6 +317,9 @@ pub(crate) fn native_answer_show_capsule_from_dock_add(
     CAPSULE_FROM_DOCK_ADD.store(true, Ordering::Release);
     FOCUSED.store(false, Ordering::Release);
     CAN_FOLLOW_UP.store(false, Ordering::Release);
+    if let Ok(mut anchor) = LAST_ANSWER_ANCHOR.lock() {
+        *anchor = None;
+    }
     post::<AnswerWindow>(Command::ShowCapsule {
         phase: CapsulePhase::Listening,
         text: String::new(),
@@ -442,13 +465,64 @@ pub(crate) fn current_dock_slot_screen_rect(
     Some(rect)
 }
 
+/// 在停靠栏即将由隐藏态显现时，若尚未建立停靠位置或用户刚手动拖走过胶囊/回答窗，
+/// 按最近一次胶囊/回答窗的视觉位置就近吸附到工作区四边之一，并排入 `SetAnchor` 下发给停靠栏。
+fn seed_dock_anchor_from_last_answer(app: &AppHandle, bubble_count: usize) {
+    let custom_pos = DOCK_CUSTOM_POS.lock().ok().and_then(|g| *g);
+    let last_answer = LAST_ANSWER_ANCHOR.lock().ok().and_then(|g| *g);
+    let Some((visual_rect, answer_work, user_dragged)) = last_answer else {
+        return;
+    };
+    if custom_pos.is_some() && !user_dragged {
+        return;
+    }
+    let center = (
+        visual_rect.x + visual_rect.width / 2,
+        visual_rect.y + visual_rect.height / 2,
+    );
+    let (detected_work, scale) = monitor_work_and_scale(app, center);
+    let work = if answer_work.width > 0 && answer_work.height > 0 {
+        answer_work
+    } else {
+        detected_work
+    };
+    let template = compute_dock_bounds(None, DockEdge::Right, work, bubble_count.max(1), scale);
+    let candidate = PxRect::new(
+        visual_rect.x + (visual_rect.width - template.width) / 2,
+        visual_rect.y + (visual_rect.height - template.height) / 2,
+        template.width,
+        template.height,
+    );
+    let (snapped, edge) = snap_dock_to_nearest_edge(candidate, work, scale);
+    let pos = (snapped.x, snapped.y);
+    if let Ok(mut slot_pos) = DOCK_CUSTOM_POS.lock() {
+        *slot_pos = Some(pos);
+    }
+    if let Ok(mut slot_edge) = DOCK_EDGE.lock() {
+        *slot_edge = edge;
+    }
+    if let Ok(mut slot_work) = DOCK_WORK.lock() {
+        *slot_work = Some(work);
+    }
+    if let Ok(mut pending) = DOCK_PENDING_ANCHOR.lock() {
+        *pending = Some((pos, edge, work));
+    }
+    if let Ok(mut anchor) = LAST_ANSWER_ANCHOR.lock() {
+        *anchor = Some((visual_rect, work, false));
+    }
+}
+
 /// 预测挂起新会话后停靠栏中第 `slot` 条气泡的精确落点（DesktopPx）：
-/// 始终遵循用户拖动过的真实气泡位置 `DOCK_CUSTOM_POS`，绝不回跳默认位置。
+/// - 若停靠栏当前已有气泡在屏，遵循现有停靠位置；
+/// - 若停靠栏为空且尚未固定过位置（或用户刚把胶囊/卡片拖到了别处），按当前胶囊/卡片所在位置就近吸附到四边之一。
 pub(crate) fn predict_fold_target_rect(
     app: &AppHandle,
     new_count: usize,
     slot: usize,
 ) -> (PxRect, MotionKind) {
+    if !DOCK_VISIBLE.load(Ordering::Acquire) {
+        seed_dock_anchor_from_last_answer(app, new_count);
+    }
     let custom_pos = DOCK_CUSTOM_POS.lock().ok().and_then(|g| *g);
     let dock_edge = DOCK_EDGE.lock().ok().map(|g| *g).unwrap_or(DockEdge::Right);
     let prev_bounds = DOCK_BOUNDS.lock().ok().and_then(|g| *g);
@@ -518,6 +592,7 @@ pub(crate) fn native_assistant_dock_sync(
     let _ = APP.set(app.clone());
     let was_visible = DOCK_VISIBLE.swap(true, Ordering::AcqRel);
     if !was_visible {
+        seed_dock_anchor_from_last_answer(app, bubbles.len());
         super::native_common::native_overlay_start();
         super::native_common::native_overlay_set_look(super::floating_orb::native_look(app));
     }
@@ -532,6 +607,15 @@ pub(crate) fn native_assistant_dock_sync(
             current_work_area(app)
         }
     };
+    if let Some((custom_pos, edge, seed_work)) =
+        DOCK_PENDING_ANCHOR.lock().ok().and_then(|mut g| g.take())
+    {
+        post::<AssistantDockWindow>(DockCommand::SetAnchor {
+            custom_pos,
+            edge,
+            work: seed_work,
+        });
+    }
     post::<AssistantDockWindow>(DockCommand::Sync { bubbles, work });
 }
 
@@ -748,6 +832,11 @@ fn run(action: AnswerAction) {
         AnswerAction::CancelVoice => spawn(app, assistant::cancel_follow_up_voice),
         AnswerAction::ExpandCapsule => {
             assistant::expand_capsule_session(&app);
+        }
+        AnswerAction::Dragged { bounds, work } => {
+            if let Ok(mut anchor) = LAST_ANSWER_ANCHOR.lock() {
+                *anchor = Some((bounds, work, true));
+            }
         }
         AnswerAction::RespondPermission { request_id, allow } => {
             if let Err(error) = assistant::respond_assistant_permission_inner(&app, &request_id, allow) {

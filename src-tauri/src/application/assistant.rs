@@ -3797,7 +3797,8 @@ pub(crate) fn expand_capsule_session(app: &AppHandle) {
     sync_expanded_session_view(app, true, true, true);
 }
 
-/// 开启新一轮智能助手提问前，若已有正在后台运行的展开/胶囊会话，将其挂起到气泡栏继续运行。
+/// 开启新一轮智能助手提问前，若已有展开/胶囊会话：
+/// 运行中或有效对话会话（开启自动折叠时）挂起到气泡栏保留，仅空白会话直接清理。
 pub(crate) fn park_capsule_session_if_running(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let expanded_id = state
@@ -3809,10 +3810,15 @@ pub(crate) fn park_capsule_session_if_running(app: &AppHandle) {
     let Some(id) = expanded_id else {
         return;
     };
+    let auto_fold = current_assistant_prefs(&state)
+        .map(|p| p.auto_fold_bubble)
+        .unwrap_or(true);
     let mut changed = false;
     if let Ok(mut sessions) = state.assistant_runtime.sessions.lock() {
         if let Some(pos) = sessions.iter().position(|s| s.id == id) {
-            if sessions[pos].status == SessionStatus::Running {
+            let keep = sessions[pos].status == SessionStatus::Running
+                || (auto_fold && session_should_stay_as_bubble(&sessions[pos]));
+            if keep {
                 sessions[pos].waiting_in_capsule = false;
                 changed = true;
             } else {
@@ -4998,11 +5004,20 @@ fn publish_native_answer(app: &AppHandle, request: &AssistantRequest, answer: &A
     native::native_answer_show(app, view, focus);
 }
 
+/// 判断会话是否包含有效对话内容（运行中、已有回答、多轮历史或错误提示），
+/// 满足时失焦或新提问均折叠回桌面气泡保留，仅空白新建会话自动销毁。
+fn session_should_stay_as_bubble(session: &AssistantSession) -> bool {
+    session.status == SessionStatus::Running
+        || !session.text.trim().is_empty()
+        || !session.turns.is_empty()
+        || session.error.is_some()
+}
+
 /// 原生回答窗失去焦点：
 /// - 若已置顶，或当前前景已切到系统/第三方截图工具：保持展开；
-/// - 若当前展开的会话仍在后台运行中（`Running`）且开启了「自动折叠为桌面挂起气泡」：
-///   自动收起到右侧气泡栏，不中断后台回答；
-/// - 若回答已完成或为空白会话：直接关闭并移除该会话，不残留右侧悬浮球。
+/// - 若当前展开的是有效对话会话（运行中或已有回答/历史轮次/报错）且开启了「自动折叠为桌面挂起气泡」：
+///   一律折叠回桌面气泡保留，气泡仅由用户手动点击关闭 `×` 移除；
+/// - 若是尚未提问的空白新建会话（或关闭了自动折叠）：直接关闭，不残留空气泡。
 pub(crate) fn answer_window_blurred(app: &AppHandle) {
     let state = app.state::<RuntimeState>();
     let pinned = state.assistant_runtime.pinned.load(Ordering::Acquire);
@@ -5012,7 +5027,7 @@ pub(crate) fn answer_window_blurred(app: &AppHandle) {
     {
         return;
     }
-    let expanded_running = state
+    let should_keep_as_bubble = state
         .assistant_runtime
         .expanded_session_id
         .lock()
@@ -5027,14 +5042,14 @@ pub(crate) fn answer_window_blurred(app: &AppHandle) {
                 .and_then(|list| {
                     list.iter()
                         .find(|s| s.id == id)
-                        .map(|s| s.status == SessionStatus::Running)
+                        .map(session_should_stay_as_bubble)
                 })
         })
         .unwrap_or(false);
     let auto_fold = current_assistant_prefs(&state)
         .map(|p| p.auto_fold_bubble)
         .unwrap_or(true);
-    if expanded_running && auto_fold {
+    if should_keep_as_bubble && auto_fold {
         fold_active_session(app);
         return;
     }
