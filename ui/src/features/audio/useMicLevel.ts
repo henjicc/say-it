@@ -20,6 +20,29 @@ let lastStartError = "";
 let lastStartAttempt = 0;
 let pollTimer = 0;
 let polling = false;
+let visibilityBound = false;
+
+function isPageHidden(): boolean {
+  return typeof document !== "undefined" && document.hidden;
+}
+
+function handleVisibilityChange() {
+  if (subscribers.size === 0) return;
+  if (isPageHidden()) {
+    stopPolling();
+    for (const sub of subscribers) sub.onLevel(0);
+    scheduleSync();
+  } else {
+    scheduleSync();
+    ensurePolling();
+  }
+}
+
+function ensureVisibilityListener() {
+  if (visibilityBound || typeof document === "undefined") return;
+  visibilityBound = true;
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+}
 
 function notifyError(error: string) {
   lastStartError = error;
@@ -41,13 +64,13 @@ function stopPolling() {
 }
 
 function ensurePolling() {
-  if (polling || subscribers.size === 0) return;
+  if (polling || subscribers.size === 0 || isPageHidden()) return;
   polling = true;
   void pollTick();
 }
 
 async function pollTick() {
-  if (subscribers.size === 0) {
+  if (subscribers.size === 0 || isPageHidden()) {
     stopPolling();
     return;
   }
@@ -69,7 +92,7 @@ async function pollTick() {
     needProcessed ? cmd<number>(CMD.getBackendMicLevel, { processed: true }).catch(() => 0) : Promise.resolve(0),
   ]);
 
-  if (subscribers.size === 0) {
+  if (subscribers.size === 0 || isPageHidden()) {
     stopPolling();
     return;
   }
@@ -93,7 +116,7 @@ function scheduleSync() {
   queueMicrotask(() => {
     syncScheduled = false;
     syncChain = syncChain.then(async () => {
-      if (subscribers.size === 0) {
+      if (subscribers.size === 0 || isPageHidden()) {
         if (micOwned) {
           micOwned = false;
           activeDevice = null;
@@ -110,7 +133,7 @@ function scheduleSync() {
       lastStartAttempt = performance.now();
       try {
         await cmd(CMD.startBackendMic, { deviceName: desired || undefined });
-        if (subscribers.size === 0) {
+        if (subscribers.size === 0 || isPageHidden()) {
           micOwned = false;
           activeDevice = null;
           await cmd(CMD.releaseBackendMic).catch(() => undefined);
@@ -147,6 +170,7 @@ export function useMicLevel(deviceName: string, options?: { processed?: boolean 
       onError: setStartError,
     };
     subscribers.add(sub);
+    ensureVisibilityListener();
     setStartError(lastStartError);
     scheduleSync();
     ensurePolling();

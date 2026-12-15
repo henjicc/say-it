@@ -332,6 +332,7 @@ pub(crate) fn destroy_main_window(app: &tauri::AppHandle) -> Result<(), String> 
         return Ok(());
     };
     remember_main_window_placement(app);
+    crate::desktop::backend_mic::release_legacy_backend_mic_async(app);
     if let Ok(mut lifecycle) = app.state::<RuntimeState>().main_window_lifecycle.lock() {
         lifecycle.begin_close();
     }

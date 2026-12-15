@@ -60,4 +60,27 @@ describe("useMicLevel", () => {
     unmount();
     await waitFor(() => expect(cmdMock).toHaveBeenCalledWith("release_backend_mic"));
   });
+
+  it("releases the mic when the window becomes hidden and re-acquires when visible again", async () => {
+    let hidden = false;
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    try {
+      const { unmount } = render(<Probe deviceName="Mic A" processed />);
+      await waitFor(() => expect(cmdMock).toHaveBeenCalledWith("start_backend_mic", { deviceName: "Mic A" }));
+
+      hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await waitFor(() => expect(cmdMock).toHaveBeenCalledWith("release_backend_mic"));
+
+      cmdMock.mockClear();
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await waitFor(() => expect(cmdMock).toHaveBeenCalledWith("start_backend_mic", { deviceName: "Mic A" }));
+
+      unmount();
+      await waitFor(() => expect(cmdMock).toHaveBeenCalledWith("release_backend_mic"));
+    } finally {
+      hiddenSpy.mockRestore();
+    }
+  });
 });

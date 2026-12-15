@@ -760,6 +760,10 @@ pub(crate) fn pause_backend_mic_inner(
 
 #[tauri::command(async)]
 pub(crate) fn release_backend_mic(state: tauri::State<'_, RuntimeState>) -> Result<(), String> {
+    release_legacy_backend_mic(&state)
+}
+
+pub(crate) fn release_legacy_backend_mic(state: &RuntimeState) -> Result<(), String> {
     let lease = state
         .legacy_audio_lease
         .lock()
@@ -769,9 +773,32 @@ pub(crate) fn release_backend_mic(state: tauri::State<'_, RuntimeState>) -> Resu
     let Some(lease) = lease.filter(|lease| state.audio_session.holds(lease)) else {
         return Ok(());
     };
-    release_backend_mic_inner(&state, &lease)?;
+    release_backend_mic_inner(state, &lease)?;
     let _ = state.audio_session.release(&lease);
     Ok(())
+}
+
+/// 主窗口销毁时不会执行 React 清理回调；同步摘除旧的预览租约并在后台停掉采集流，
+/// 避免在设置页关闭主窗口后麦克风一直被电平预览占用。
+pub(crate) fn release_legacy_backend_mic_async(app: &tauri::AppHandle) {
+    let lease = {
+        let state = app.state::<RuntimeState>();
+        let taken = state
+            .legacy_audio_lease
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        taken.filter(|lease| state.audio_session.holds(lease))
+    };
+    let Some(lease) = lease else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<RuntimeState>();
+        let _ = release_backend_mic_inner(&state, &lease);
+        let _ = state.audio_session.release(&lease);
+    });
 }
 
 pub(crate) fn release_backend_mic_inner(
@@ -1237,6 +1264,41 @@ mod tests {
         release_backend_mic_if_idle(&state, newer.generation).unwrap();
         responder.join().unwrap();
         assert!(state.backend_mic.lock().unwrap().worker.is_none());
+    }
+
+    #[test]
+    fn release_legacy_backend_mic_releases_owned_preview_without_touching_dictation() {
+        let state = RuntimeState::default();
+        let legacy = state.audio_session.acquire(AudioOwner::Legacy).unwrap();
+        *state.legacy_audio_lease.lock().unwrap() = Some(legacy);
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        state.backend_mic.lock().unwrap().worker = Some(worker_tx);
+
+        let responder = std::thread::spawn(move || {
+            if let Ok(BackendMicCommand::Stop { reply }) = worker_rx.recv() {
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
+            }
+        });
+        release_legacy_backend_mic(&state).unwrap();
+        responder.join().unwrap();
+        assert!(state.backend_mic.lock().unwrap().worker.is_none());
+        assert!(state.legacy_audio_lease.lock().unwrap().is_none());
+
+        // 租约已被听写接管时，释放 legacy 不得影响听写采集流。
+        let stale = state.audio_session.acquire(AudioOwner::Legacy).unwrap();
+        *state.legacy_audio_lease.lock().unwrap() = Some(stale);
+        let _dictation = state.audio_session.acquire(AudioOwner::Dictation).unwrap();
+        let (active_tx, active_rx) = std::sync::mpsc::channel();
+        state.backend_mic.lock().unwrap().worker = Some(active_tx);
+
+        release_legacy_backend_mic(&state).unwrap();
+        assert!(matches!(
+            active_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(state.backend_mic.lock().unwrap().worker.is_some());
     }
 }
 
