@@ -10,14 +10,17 @@ use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-    COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetObjectW,
+    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, CAPTUREBLT, COLORONCOLOR, DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, HGDIOBJ,
+    SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
-    IsIconic, IsWindowVisible, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, SW_HIDE, SW_SHOWNOACTIVATE,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    DrawIconEx, GetCursorInfo, GetIconInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, LoadCursorW, ShowWindow,
+    CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GWL_EXSTYLE, GW_HWNDPREV, HICON, ICONINFO, IDC_IBEAM,
+    SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 use super::model::DEFAULT_MAX_CAPTURE_SIDE;
@@ -33,6 +36,7 @@ extern "system" {
 
 pub(crate) struct CapturedWindowImage {
     pub(crate) image: DynamicImage,
+    pub(crate) bounds: RECT,
     pub(crate) elapsed_ms: u64,
 }
 
@@ -152,8 +156,202 @@ pub(crate) fn capture_window(
 
     Ok(CapturedWindowImage {
         image,
+        bounds,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+/// 将当前系统鼠标光标合入已绘制高亮底的截图中（尖端/热点对齐 `(hx, hy)`）。
+/// 返回 `true` 表示已完成绘制；若系统光标隐藏或 GDI 读取失败则返回 `false`，由调用方回退矢量光标。
+pub(crate) fn composite_live_cursor(
+    img: &mut RgbaImage,
+    hx: f32,
+    hy: f32,
+    source_to_image_scale: f64,
+) -> bool {
+    let mut ci = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err()
+        || (ci.flags.0 & CURSOR_SHOWING.0) == 0
+        || ci.hCursor.is_invalid()
+    {
+        return false;
+    }
+
+    // Windows 默认文本工字光标是 1px 纯反色单色图标，在缩放后的静态截图里对比度弱；
+    // 遇到标准 I-Beam 时直接绘制高对比度白边工字光标，既还原形态又清晰易辨。
+    if unsafe { LoadCursorW(None, IDC_IBEAM) }
+        .ok()
+        .is_some_and(|ibeam| ibeam == ci.hCursor)
+    {
+        super::cursor_overlay::draw_ibeam_cursor(img, hx, hy);
+        return true;
+    }
+
+    let mut icon_info = ICONINFO::default();
+    if unsafe { GetIconInfo(HICON(ci.hCursor.0), &mut icon_info) }.is_err() {
+        return false;
+    }
+    let _mask_guard = (!icon_info.hbmMask.is_invalid()).then_some(BitmapGuard(icon_info.hbmMask));
+    let _color_guard =
+        (!icon_info.hbmColor.is_invalid()).then_some(BitmapGuard(icon_info.hbmColor));
+
+    let has_color = !icon_info.hbmColor.is_invalid();
+    let measure_bitmap = if has_color {
+        icon_info.hbmColor
+    } else {
+        icon_info.hbmMask
+    };
+    if measure_bitmap.is_invalid() {
+        return false;
+    }
+    let mut bmp = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            HGDIOBJ(measure_bitmap.0),
+            size_of::<BITMAP>() as i32,
+            Some((&mut bmp as *mut BITMAP).cast()),
+        )
+    };
+    if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight == 0 {
+        return false;
+    }
+    let native_w = bmp.bmWidth;
+    let native_h = if has_color {
+        bmp.bmHeight.abs()
+    } else {
+        // 单色光标没有 hbmColor，hbmMask 垂直拼接了 AND 与 XOR 两张掩码，高度为光标实际高度的 2 倍。
+        (bmp.bmHeight.abs() / 2).max(1)
+    };
+
+    let max_native = native_w.max(native_h) as f64;
+    let draw_scale = if !has_color && max_native <= 48.0 {
+        // 单色细线光标（如十字准星）保持 1:1，避免 GDI 最近邻缩放丢失 1px 笔画。
+        1.0
+    } else {
+        // Windows 光标图标画布周围通常含约 40% 透明留白，34–48px 画布对应的可见指针约 20–28px，与高亮圆底比例协调。
+        let natural = max_native * source_to_image_scale.clamp(0.25, 2.0);
+        natural.clamp(34.0, 48.0) / max_native
+    };
+    let draw_w = (native_w as f64 * draw_scale).round().clamp(1.0, 64.0) as i32;
+    let draw_h = (native_h as f64 * draw_scale).round().clamp(1.0, 64.0) as i32;
+    let hot_x = (icon_info.xHotspot as f64 * draw_scale).round() as i32;
+    let hot_y = (icon_info.yHotspot as f64 * draw_scale).round() as i32;
+    let dst_x = hx.round() as i32 - hot_x;
+    let dst_y = hy.round() as i32 - hot_y;
+
+    let screen_dc = unsafe { GetDC(HWND::default()) };
+    if screen_dc.is_invalid() {
+        return false;
+    }
+    let _screen_dc_guard = ScreenDcGuard(screen_dc);
+
+    let memory_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if memory_dc.is_invalid() {
+        return false;
+    }
+    let _memory_dc_guard = MemoryDcGuard(memory_dc);
+
+    let mut bitmap_info = BITMAPINFO::default();
+    bitmap_info.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: draw_w,
+        biHeight: -draw_h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let mut bits = ptr::null_mut::<c_void>();
+    let Ok(bitmap) = (unsafe {
+        CreateDIBSection(
+            screen_dc,
+            &bitmap_info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            HANDLE::default(),
+            0,
+        )
+    }) else {
+        return false;
+    };
+    let _bitmap_guard = BitmapGuard(bitmap);
+    if bits.is_null() {
+        return false;
+    }
+
+    let old_object = unsafe { SelectObject(memory_dc, HGDIOBJ(bitmap.0)) };
+    if old_object.is_invalid() {
+        return false;
+    }
+    let _selected_guard = SelectedObjectGuard {
+        dc: memory_dc,
+        old: old_object,
+    };
+
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
+    let patch_bytes =
+        unsafe { slice::from_raw_parts_mut(bits.cast::<u8>(), (draw_w * draw_h * 4) as usize) };
+    for ly in 0..draw_h {
+        let sy = dst_y + ly;
+        for lx in 0..draw_w {
+            let sx = dst_x + lx;
+            let idx = ((ly * draw_w + lx) * 4) as usize;
+            if sx >= 0 && sx < img_w && sy >= 0 && sy < img_h {
+                let p = img.get_pixel(sx as u32, sy as u32).0;
+                patch_bytes[idx] = p[2];
+                patch_bytes[idx + 1] = p[1];
+                patch_bytes[idx + 2] = p[0];
+                patch_bytes[idx + 3] = 255;
+            } else {
+                patch_bytes[idx] = 0;
+                patch_bytes[idx + 1] = 0;
+                patch_bytes[idx + 2] = 0;
+                patch_bytes[idx + 3] = 255;
+            }
+        }
+    }
+
+    if unsafe {
+        DrawIconEx(
+            memory_dc,
+            0,
+            0,
+            HICON(ci.hCursor.0),
+            draw_w,
+            draw_h,
+            0,
+            HBRUSH::default(),
+            DI_NORMAL,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+
+    for ly in 0..draw_h {
+        let sy = dst_y + ly;
+        if sy < 0 || sy >= img_h {
+            continue;
+        }
+        for lx in 0..draw_w {
+            let sx = dst_x + lx;
+            if sx < 0 || sx >= img_w {
+                continue;
+            }
+            let idx = ((ly * draw_w + lx) * 4) as usize;
+            let pixel = img.get_pixel_mut(sx as u32, sy as u32);
+            pixel.0[0] = patch_bytes[idx + 2];
+            pixel.0[1] = patch_bytes[idx + 1];
+            pixel.0[2] = patch_bytes[idx];
+            pixel.0[3] = 255;
+        }
+    }
+    true
 }
 
 /// 窗口的灰度缩略图，长边这么多像素，只用来判断窗口内容有没有明显变化。

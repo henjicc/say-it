@@ -1,4 +1,6 @@
 #[cfg(any(windows, target_os = "macos"))]
+mod cursor_overlay;
+#[cfg(any(windows, target_os = "macos"))]
 mod debug;
 mod dynamic;
 mod redact;

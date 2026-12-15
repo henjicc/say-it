@@ -34,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, SetForegroundWindow,
-    GUITHREADINFO, GUI_CARETBLINKING, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WindowFromPoint, GUITHREADINFO, GUI_CARETBLINKING, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use super::model::{
@@ -872,8 +872,30 @@ pub(crate) fn prepare_ocr_capture(
     }
 }
 
+/// 读取截图时应标注的光标屏幕坐标：
+/// 优先取当前实时光标（覆盖“先按快捷键、说话过程中再把鼠标移到目标上”的场景）；
+/// 若实时光标正落在本应用自家浮窗/回答窗上（如点击停止或手动点亮看屏开关），则回退到发起时冻结的 `target.cursor_position`。
+fn screenshot_cursor_point(target: ActivationTarget) -> Option<((i32, i32), bool)> {
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+        let under = unsafe { WindowFromPoint(cursor) };
+        let over_own_window = if !under.0.is_null() {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(under, Some(&mut pid)) };
+            pid == std::process::id()
+        } else {
+            false
+        };
+        if !over_own_window {
+            return Some(((cursor.x, cursor.y), true));
+        }
+    }
+    target.cursor_position.map(|pos| (pos, false))
+}
+
 /// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的智能助手看屏使用。
 /// 严格复用黑名单应用与受保护密码框拦截规则；被拦截时返回 `Ok(None)`，由调用方降级为纯文本。
+/// 当光标位于目标窗口内时，会在截图上合成高亮圆底与鼠标光标，帮助多模态模型定位用户指向内容。
 pub(crate) fn capture_window_screenshot_data_url(
     target: ActivationTarget,
     blocked_apps: &[String],
@@ -889,15 +911,35 @@ pub(crate) fn capture_window_screenshot_data_url(
     if focused_target_is_password(target)? {
         return Ok(None);
     }
+    let cursor = screenshot_cursor_point(target);
     let captured = screen_capture::capture_window(target.window_handle, None, Some(max_side))?;
+    let mut rgba = captured.image.into_rgba8();
+    if let Some(((cx, cy), is_live)) = cursor {
+        let bounds_w = (captured.bounds.right - captured.bounds.left) as f64;
+        let bounds_h = (captured.bounds.bottom - captured.bounds.top) as f64;
+        if let Some((img_x, img_y)) = super::cursor_overlay::map_cursor_to_image(
+            (cx as f64, cy as f64),
+            captured.bounds.left as f64,
+            captured.bounds.top as f64,
+            bounds_w,
+            bounds_h,
+            rgba.width(),
+            rgba.height(),
+        ) {
+            super::cursor_overlay::draw_cursor_highlight_backdrop(&mut rgba, img_x, img_y);
+            let scale = rgba.width() as f64 / bounds_w.max(1.0);
+            if !is_live || !screen_capture::composite_live_cursor(&mut rgba, img_x, img_y, scale) {
+                super::cursor_overlay::draw_arrow_cursor(&mut rgba, img_x, img_y);
+            }
+        }
+    }
     let mut png = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new_with_quality(
         &mut png,
         image::codecs::png::CompressionType::Fast,
         image::codecs::png::FilterType::Adaptive,
     );
-    captured
-        .image
+    image::DynamicImage::ImageRgba8(rgba)
         .write_with_encoder(encoder)
         .map_err(|error| format!("编码窗口截图失败：{error}"))?;
     use base64::Engine;

@@ -49,10 +49,12 @@ impl PreparedOcrCapture {
 
 pub(crate) fn activation_target() -> Option<ActivationTarget> {
     let info = crate::macos_native::frontmost_window().ok()?;
+    let cursor_position = crate::macos_native::input_state()
+        .map(|state| (state.x.round() as i32, state.y.round() as i32));
     Some(ActivationTarget {
         window_handle: info.window_id as isize,
         process_id: info.process_id,
-        cursor_position: None,
+        cursor_position,
     })
 }
 
@@ -136,8 +138,22 @@ pub(super) fn is_blocked_target(target: ActivationTarget, blocked_apps: &[String
         == CaptureStatus::Blocked
 }
 
+fn screenshot_cursor_point(target: ActivationTarget) -> Option<((f64, f64), bool)> {
+    if let Some(state) = crate::macos_native::input_state() {
+        let over_own_window = crate::macos_native::window_at_point(state.x, state.y)
+            .ok()
+            .is_some_and(|info| info.process_id == std::process::id());
+        if !over_own_window {
+            return Some(((state.x, state.y), true));
+        }
+    }
+    target
+        .cursor_position
+        .map(|(x, y)| ((x as f64, y as f64), false))
+}
+
 /// 捕获目标窗口截图并编码为 `data:image/png;base64,...`，供支持多模态视觉的智能助手看屏使用。
-/// 严格遵守黑名单与受保护输入框拦截规则。
+/// 严格遵守黑名单与受保护输入框拦截规则；当光标位于目标窗口内时，合成高亮圆底与鼠标光标。
 pub(crate) fn capture_window_screenshot_data_url(
     target: ActivationTarget,
     blocked_apps: &[String],
@@ -153,11 +169,48 @@ pub(crate) fn capture_window_screenshot_data_url(
     if crate::macos_native::focused_input_is_secure(target.process_id)? {
         return Ok(None);
     }
+    let cursor = screenshot_cursor_point(target);
+    let bounds = crate::macos_native::window_bounds(target.window_handle as u32);
     let capture = crate::macos_native::capture_window(target.window_handle as u32, max_side)?;
-    use base64::Engine;
+    let mut png = capture.png;
+    if let (Some((cursor_pt, is_live)), Some(bounds)) = (cursor, bounds) {
+        if let Some((img_x, img_y)) = super::cursor_overlay::map_cursor_to_image(
+            cursor_pt,
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            capture.width,
+            capture.height,
+        ) {
+            if let Ok(decoded) =
+                image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            {
+                let mut rgba = decoded.into_rgba8();
+                super::cursor_overlay::draw_cursor_highlight_backdrop(&mut rgba, img_x, img_y);
+                if is_live && crate::macos_native::cursor_is_ibeam() {
+                    super::cursor_overlay::draw_ibeam_cursor(&mut rgba, img_x, img_y);
+                } else {
+                    super::cursor_overlay::draw_arrow_cursor(&mut rgba, img_x, img_y);
+                }
+                let mut encoded = Vec::new();
+                let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                    &mut encoded,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::Adaptive,
+                );
+                if image::DynamicImage::ImageRgba8(rgba)
+                    .write_with_encoder(encoder)
+                    .is_ok()
+                {
+                    png = encoded;
+                }
+            }
+        }
+    }
     Ok(Some(format!(
         "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(&capture.png)
+        base64::engine::general_purpose::STANDARD.encode(&png)
     )))
 }
 

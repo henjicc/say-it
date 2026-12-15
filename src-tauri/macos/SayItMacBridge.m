@@ -2744,6 +2744,21 @@ static bool SayItWindowVisibleBounds(CGWindowID windowId, CGRect *outBounds) {
     return true;
 }
 
+bool sayit_macos_window_bounds(uint32_t windowId, SayItRect *outRect) {
+    if (outRect == NULL || windowId == 0) return false;
+    @autoreleasepool {
+        CGRect bounds = CGRectZero;
+        if (!SayItWindowVisibleBounds((CGWindowID)windowId, &bounds)) {
+            return false;
+        }
+        outRect->x = bounds.origin.x;
+        outRect->y = bounds.origin.y;
+        outRect->width = bounds.size.width;
+        outRect->height = bounds.size.height;
+        return true;
+    }
+}
+
 static CGImageRef SayItCaptureWindowImageInternal(
     CGWindowID windowId,
     const CGRect *globalCropRect,
