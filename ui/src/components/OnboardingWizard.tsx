@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { AssistantStep, defaultAskShortcut } from "@/components/onboarding/AssistantStep";
 import { DataDirModal } from "@/components/onboarding/DataDirModal";
 import { ModeStep } from "@/components/onboarding/ModeStep";
 import { PermissionStep } from "@/components/onboarding/PermissionStep";
@@ -8,15 +9,23 @@ import { TriggerStep } from "@/components/onboarding/TriggerStep";
 import { WelcomeStep } from "@/components/onboarding/WelcomeStep";
 import "@/components/onboarding/Onboarding.css";
 import { Button } from "@/components/ui/Button";
+import type { ShortcutCombo } from "@/features/dictation/hotkeys";
+import { shortcutBindingsQuery, type ShortcutBindingItem } from "@/features/hotkeys/catalog";
 import { useHardware } from "@/features/models/localModelNeeds";
 import { useLocalModelProgress } from "@/features/models/localModels";
-import { providerReady } from "@/features/models/providerModels";
+import { acpSnapshotOf, providerReady } from "@/features/models/providerModels";
 import {
+  applyAssistantAgentSetup,
+  applyAssistantCloudSetup,
   applyHybridLocalAsrPlan,
   applyHybridOnlineAsrPlan,
   applyLocalPlan,
   applyOnlineBundle,
+  ASSISTANT_AGENT_OPTIONS,
+  ASSISTANT_CLOUD_OPTIONS,
+  assistantCloudAlreadyConfigured,
   bundleAlreadyConfigured,
+  findAcpProfileForPreset,
   findProviderForSpec,
   HYBRID_ASR_OPTIONS,
   HYBRID_LLM_OPTIONS,
@@ -28,6 +37,10 @@ import {
   localPolishDisallowed,
   localPolishFits,
   ONLINE_BUNDLES,
+  resolveAssistantAgentState,
+  type AssistantAgentPresetId,
+  type AssistantCloudId,
+  type AssistantModelSource,
   type HybridDirection,
   type HybridLlmId,
   type LocalAsrTier,
@@ -35,14 +48,14 @@ import {
   type OnlineBundleId,
   type UsageMode,
 } from "@/features/onboarding/setup";
-import { setQueryData, useCachedQuery } from "@/hooks/useCachedQuery";
+import { setQueryData, useCachedQuery, useQueryData } from "@/hooks/useCachedQuery";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
 import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/useDictPrefs";
-import { useProviderStore } from "@/store/useProviderStore";
+import { useProviderStore, type AcpPresetStatus } from "@/store/useProviderStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
 
 const STEP_KEYS = [
@@ -52,6 +65,7 @@ const STEP_KEYS = [
   "onboarding.step.plan",
   "onboarding.step.preferences",
   "onboarding.step.shortcut",
+  "onboarding.step.assistant",
 ] as const;
 const STEP_TRANSITION_MS = 380;
 
@@ -63,7 +77,7 @@ interface StepTransition {
 }
 
 /**
- * 覆盖主窗口的一体式 6 步用户引导。
+ * 覆盖主窗口的一体式 7 步用户引导。
  * 首次启动（`required`）时走完才可进入主界面；从设置页重新运行时可随时按 Esc 或点「关闭」退出。
  */
 export function OnboardingWizard({
@@ -82,6 +96,7 @@ export function OnboardingWizard({
   const [stepTransition, setStepTransition] = useState<StepTransition | null>(null);
   const hardware = useHardware();
   const { data: dataRoot } = useCachedQuery(dataRootQuery);
+  const shortcutBindings = useQueryData<ShortcutBindingItem[]>(shortcutBindingsQuery);
   const [dirModalOpen, setDirModalOpen] = useState(false);
 
   const [pickedMode, setPickedMode] = useState<UsageMode>();
@@ -109,11 +124,22 @@ export function OnboardingWizard({
   const [polishLevel, setPolishLevel] = useState<PolishLevel>("medium");
   const [background, setBackground] = useState("");
 
+  const [acpPresets, setAcpPresets] = useState<AcpPresetStatus[]>([]);
+  const [assistantSource, setAssistantSource] = useState<AssistantModelSource>("agent");
+  const [assistantAgentId, setAssistantAgentId] = useState<AssistantAgentPresetId>("antigravity");
+  const [assistantCloudId, setAssistantCloudId] = useState<AssistantCloudId>("bailian");
+  const [assistantCloudKeys, setAssistantCloudKeys] = useState<Record<string, string>>({});
+  const [assistantShortcut, setAssistantShortcut] = useState<ShortcutCombo>(() => defaultAskShortcut());
+  const [assistantBusyAction, setAssistantBusyAction] = useState<"login" | "probe" | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   const profiles = useProviderStore((state) => state.profiles);
   const loadProviders = useProviderStore((state) => state.load);
+  const detectAcpPresets = useProviderStore((state) => state.detectAcpPresets);
+  const probeAcpProvider = useProviderStore((state) => state.probeAcpProvider);
+  const launchAcpLogin = useProviderStore((state) => state.launchAcpLogin);
 
   const activeLocalPackIds = (
     mode === "local"
@@ -126,13 +152,25 @@ export function OnboardingWizard({
 
   useEffect(() => {
     if (!open) return;
+    let alive = true;
     setStep(0);
     setStepTransition(null);
     setError("");
     setSaving(false);
     setDirModalOpen(false);
+    setAssistantCloudKeys({});
+    setAssistantBusyAction(null);
+    setAssistantShortcut(defaultAskShortcut());
     void loadProviders();
-  }, [loadProviders, open]);
+    if (typeof detectAcpPresets === "function") {
+      void detectAcpPresets()
+        .then((list) => {
+          if (alive && Array.isArray(list)) setAcpPresets(list);
+        })
+        .catch(() => { /* 探测失败保持空列表，不影响引导流程 */ });
+    }
+    return () => { alive = false; };
+  }, [detectAcpPresets, loadProviders, open]);
 
   useEffect(() => {
     if (!stepTransition) return;
@@ -175,6 +213,17 @@ export function OnboardingWizard({
     ? (hybridAsrAlreadyConfigured(currentHybridAsr, profiles) || Boolean((hybridAsrKeys[currentHybridAsr.id] ?? "").trim()))
     : (hybridLlmAlreadyConfigured(currentHybridLlm, profiles) || Boolean((hybridLlmKeys[currentHybridLlm.id] ?? "").trim()));
 
+  const activeAssistantAgent = ASSISTANT_AGENT_OPTIONS.find((item) => item.id === assistantAgentId)
+    ?? ASSISTANT_AGENT_OPTIONS[0];
+  const activeAssistantAgentState = resolveAssistantAgentState(assistantAgentId, acpPresets, profiles);
+  const activeAssistantCloud = ASSISTANT_CLOUD_OPTIONS.find((item) => item.id === assistantCloudId)
+    ?? ASSISTANT_CLOUD_OPTIONS[0];
+  const assistantCloudReady = assistantCloudAlreadyConfigured(activeAssistantCloud, profiles)
+    || Boolean((assistantCloudKeys[activeAssistantCloud.id] ?? "").trim());
+  const assistantModelReady = assistantSource === "agent"
+    ? activeAssistantAgentState.status === "ready" || activeAssistantAgentState.status === "detected"
+    : assistantCloudReady;
+
   let canNext = !saving;
   let footerHint = "";
   let nextLabel = t("onboarding.wizard.next");
@@ -207,8 +256,9 @@ export function OnboardingWizard({
       canNext = !saving && onlineKeysReady;
       footerHint = t("onboarding.wizard.hint.enterKeys");
     }
-  } else if (step === 5) {
-    nextLabel = saving ? t("onboarding.wizard.saving") : t("onboarding.wizard.finish");
+  } else if (step === 6) {
+    canNext = !saving && assistantBusyAction === null && assistantModelReady;
+    nextLabel = saving ? t("onboarding.wizard.saving") : t("onboarding.assistant.finishEnable");
   }
 
   const goToStep = (nextStep: number) => {
@@ -220,6 +270,109 @@ export function OnboardingWizard({
       seq: (current?.seq ?? 0) + 1,
     }));
     setStep(nextStep);
+  };
+
+  const finishOnboarding = async () => {
+    // 必须落盘后再关闭，避免重启后又弹出引导。
+    await cmd(CMD.completeOnboarding);
+    setAssistantCloudKeys({});
+    onComplete?.();
+    onClose();
+  };
+
+  const prepareAssistantStepDefaults = () => {
+    const latestProfiles = useProviderStore.getState().profiles;
+    const readyAgent = ASSISTANT_AGENT_OPTIONS.find(
+      (item) => resolveAssistantAgentState(item.id, acpPresets, latestProfiles).status === "ready",
+    );
+    const detectedAgent = ASSISTANT_AGENT_OPTIONS.find(
+      (item) => resolveAssistantAgentState(item.id, acpPresets, latestProfiles).status === "detected",
+    );
+    const configuredCloud = ASSISTANT_CLOUD_OPTIONS.find((item) =>
+      assistantCloudAlreadyConfigured(item, latestProfiles),
+    );
+    if (readyAgent) {
+      setAssistantSource("agent");
+      setAssistantAgentId(readyAgent.id);
+    } else if (detectedAgent) {
+      setAssistantSource("agent");
+      setAssistantAgentId(detectedAgent.id);
+    } else if (configuredCloud) {
+      setAssistantSource("cloud");
+      setAssistantCloudId(configuredCloud.id);
+    } else {
+      setAssistantSource("agent");
+      setAssistantAgentId("antigravity");
+    }
+    const existingAsk = shortcutBindings?.find(
+      (entry) => entry.target.kind === "assistant" && entry.target.action === "ask" && entry.keyCode,
+    );
+    setAssistantShortcut(
+      existingAsk
+        ? {
+            keyCode: existingAsk.keyCode,
+            ctrl: existingAsk.ctrl,
+            shift: existingAsk.shift,
+            alt: existingAsk.alt,
+            meta: existingAsk.meta,
+            capsLock: Boolean(existingAsk.capsLock),
+          }
+        : defaultAskShortcut(),
+    );
+  };
+
+  const handleLaunchAgentLogin = async () => {
+    setError("");
+    setAssistantBusyAction("login");
+    try {
+      const store = useProviderStore.getState();
+      let profile = findAcpProfileForPreset(assistantAgentId, store.profiles);
+      if (!profile) {
+        profile = await store.addAcpProvider({
+          preset: assistantAgentId,
+          displayName: activeAssistantAgent.name,
+          keepLoaded: true,
+        });
+      }
+      await launchAcpLogin(profile.id);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setAssistantBusyAction(null);
+    }
+  };
+
+  const handleRecheckAgent = async () => {
+    setError("");
+    setAssistantBusyAction("probe");
+    try {
+      const list = typeof detectAcpPresets === "function" ? await detectAcpPresets() : [];
+      if (Array.isArray(list)) setAcpPresets(list);
+      const profile = findAcpProfileForPreset(assistantAgentId, useProviderStore.getState().profiles);
+      if (profile && typeof probeAcpProvider === "function") {
+        const updated = await probeAcpProvider(profile.id);
+        const snap = acpSnapshotOf(updated);
+        if (!snap?.ready && !snap?.authRequired && snap?.lastError) {
+          setError(snap.lastError);
+        }
+      }
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setAssistantBusyAction(null);
+    }
+  };
+
+  const handleSkipAssistant = async () => {
+    setError("");
+    setSaving(true);
+    try {
+      await finishOnboarding();
+    } catch (reason) {
+      setError(t("onboarding.wizard.error.saveStatus", { reason: String(reason) }));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleNext = async () => {
@@ -286,14 +439,33 @@ export function OnboardingWizard({
       return;
     }
     if (step === 5) {
+      prepareAssistantStepDefaults();
+      goToStep(6);
+      return;
+    }
+    if (step === 6) {
       setSaving(true);
       try {
-        // 必须落盘后再关闭，避免重启后又弹出引导。
-        await cmd(CMD.completeOnboarding);
-        onComplete?.();
-        onClose();
+        if (assistantSource === "agent") {
+          const result = await applyAssistantAgentSetup(
+            assistantAgentId,
+            activeAssistantAgent.name,
+            assistantShortcut,
+          );
+          if (result.ok === false) {
+            if (result.reason === "error") setError(result.message);
+            return;
+          }
+        } else {
+          await applyAssistantCloudSetup(
+            activeAssistantCloud,
+            assistantCloudKeys[activeAssistantCloud.id] ?? "",
+            assistantShortcut,
+          );
+        }
+        await finishOnboarding();
       } catch (reason) {
-        setError(t("onboarding.wizard.error.saveStatus", { reason: String(reason) }));
+        setError(t("onboarding.assistant.saveFailed", { reason: String(reason) }));
       } finally {
         setSaving(false);
       }
@@ -408,7 +580,43 @@ export function OnboardingWizard({
         />
       );
     }
-    return <TriggerStep error={error} />;
+    if (targetStep === 5) {
+      return <TriggerStep error={error} />;
+    }
+    return (
+      <AssistantStep
+        source={assistantSource}
+        agentId={assistantAgentId}
+        cloudId={assistantCloudId}
+        cloudKeys={assistantCloudKeys}
+        shortcut={assistantShortcut}
+        acpPresets={acpPresets}
+        busyAction={assistantBusyAction}
+        error={error}
+        onSourceChange={(next) => {
+          setError("");
+          setAssistantSource(next);
+        }}
+        onAgentChange={(id) => {
+          setError("");
+          setAssistantAgentId(id);
+        }}
+        onCloudChange={(id) => {
+          setError("");
+          setAssistantCloudId(id);
+        }}
+        onCloudKeyChange={(id, value) => {
+          setError("");
+          setAssistantCloudKeys((prev) => ({ ...prev, [id]: value }));
+        }}
+        onShortcutChange={(combo) => {
+          setError("");
+          setAssistantShortcut(combo);
+        }}
+        onLaunchAgentLogin={() => void handleLaunchAgentLogin()}
+        onRecheckAgent={() => void handleRecheckAgent()}
+      />
+    );
   };
 
   const visibleSteps = stepTransition && stepTransition.from !== step
@@ -525,9 +733,20 @@ export function OnboardingWizard({
               })}
             </nav>
 
-            <div className="flex items-center justify-end gap-3">
-              {!canNext && footerHint && (
-                <span className="truncate text-xs text-[var(--color-fg-faint)]">{footerHint}</span>
+            <div className="flex items-center justify-end gap-2.5">
+              {step === 6 ? (
+                <Button
+                  variant="text"
+                  disabled={saving || assistantBusyAction !== null}
+                  onClick={() => void handleSkipAssistant()}
+                  className="shrink-0"
+                >
+                  {t("onboarding.assistant.skip")}
+                </Button>
+              ) : (
+                !canNext && footerHint && (
+                  <span className="truncate text-xs text-[var(--color-fg-faint)]">{footerHint}</span>
+                )
               )}
               <Button
                 variant="primary"

@@ -199,6 +199,93 @@
   transition: height 90ms ease-out;
 }
 
+/* 智能助手引导实景动效（纯扁平星芒核变 + 光标蓝晕 + 截屏微光 + 网页轻滚） */
+@keyframes ob-spark-spin {
+  0% {
+    transform: rotate(0deg) scale(0.92);
+  }
+  50% {
+    transform: rotate(90deg) scale(1.06);
+  }
+  100% {
+    transform: rotate(180deg) scale(0.92);
+  }
+}
+
+.ob-spark-spin {
+  animation: ob-spark-spin 2.2s linear infinite;
+  transform-origin: center;
+}
+
+@keyframes ob-title-breathe {
+  0%, 100% {
+    opacity: 0.94;
+  }
+  50% {
+    opacity: 0.56;
+  }
+}
+
+.ob-title-breathe {
+  animation: ob-title-breathe 2s ease-in-out infinite;
+}
+
+@keyframes ob-capture-ring {
+  0% {
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--color-accent) 55%, transparent);
+  }
+  100% {
+    box-shadow: inset 0 0 0 1.5px transparent;
+  }
+}
+
+.ob-capture-flash {
+  animation: ob-capture-ring 1.1s ease-out forwards;
+}
+
+@keyframes ob-gentle-scroll {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-16px);
+  }
+}
+
+.ob-gentle-scroll {
+  animation: ob-gentle-scroll 3.2s ease-in-out infinite;
+}
+
+@keyframes ob-cursor-halo {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.28;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 0.44;
+  }
+}
+
+.ob-cursor-halo {
+  animation: ob-cursor-halo 1.8s ease-in-out infinite;
+}
+
+@keyframes ob-card-pop {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ob-card-pop {
+  animation: ob-card-pop 220ms var(--ease-out) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ob-shell .ob-step-pane.simple-view-enter-right,
   .ob-shell .ob-step-pane.simple-view-exit-left,
@@ -207,7 +294,13 @@
     animation-duration: 1ms !important;
   }
   .ob-demo-wave i,
-  .ob-demo-caret {
+  .ob-demo-caret,
+  .ob-spark-spin,
+  .ob-title-breathe,
+  .ob-capture-flash,
+  .ob-gentle-scroll,
+  .ob-cursor-halo,
+  .ob-card-pop {
     animation: none !important;
   }
   .ob-keycap,

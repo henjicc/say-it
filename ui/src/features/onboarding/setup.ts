@@ -1,15 +1,22 @@
 import { LLM_PROVIDER_PRESETS } from "@/features/models/llmPresets";
 import { gpuEnough, LOCAL_MODEL_NEEDS, type HardwareSummary } from "@/features/models/localModelNeeds";
-import { providerReady, providerSecretFields } from "@/features/models/providerModels";
+import { acpSnapshotOf, providerReady, providerSecretFields } from "@/features/models/providerModels";
 import { recommendedLlmModels } from "@/features/models/recommendedLlmModels";
 import { ASR_API_KEY_URLS, providerApiKeyUrl } from "@/features/settings/apiKeyLinks";
+import { shortcutBindingsQuery, type ShortcutBindingItem } from "@/features/hotkeys/catalog";
+import type { ShortcutCombo } from "@/features/dictation/hotkeys";
+import { setQueryData } from "@/hooks/useCachedQuery";
 import { t } from "@/i18n";
+import { CMD, cmd } from "@/lib/tauri";
+import { saveAppSettings, useAppSettings } from "@/store/useAppSettingsStore";
 import { useDictPrefs } from "@/store/useDictPrefs";
 import {
   useProviderStore,
+  type AcpPresetStatus,
   type ProviderCapability,
   type ProviderProfile,
 } from "@/store/useProviderStore";
+import { normalizeAssistantPrefs } from "@/views/VoiceAssistantPanel";
 
 /** 引导使用方式：离线模式（本地）、在线服务（第三方云端 API）或自由组合（双向搭配）。 */
 export type UsageMode = "local" | "online" | "hybrid";
@@ -18,6 +25,10 @@ export type LocalAsrTier = "0.6b" | "1.7b";
 export type OnlineBundleId = "bailian" | "volcengine" | "deepseek" | "llm-groq";
 export type HybridDirection = "onlineAsrLocalPolish" | "localAsrOnlinePolish";
 export type HybridLlmId = "deepseek" | "bailian" | "volcengine" | "kimi";
+export type AssistantModelSource = "agent" | "cloud";
+export type AssistantAgentPresetId = "antigravity" | "codex" | "claude";
+export type AssistantCloudId = "bailian" | "deepseek" | "bigmodel" | "gemini";
+export type AssistantAgentStateKind = "ready" | "detected" | "need_login" | "not_installed";
 
 /** 本地润色模型包（单一常量，后续 1.7B 润色包上线时只需改此处与对应 provider ID）。 */
 export const LOCAL_POLISH_PACK_ID = "official.llama-polish-4b";
@@ -512,4 +523,194 @@ export async function applyHybridLocalAsrPlan(option: HybridLlmOption, draftKey:
     smartLlmProviderId: "default",
     smartLlmModel: "",
   });
+}
+
+export interface AssistantAgentOption {
+  id: AssistantAgentPresetId;
+  name: string;
+}
+
+export const ASSISTANT_AGENT_OPTIONS: readonly AssistantAgentOption[] = [
+  { id: "antigravity", name: "Antigravity" },
+  { id: "codex", name: "Codex" },
+  { id: "claude", name: "Claude Code" },
+];
+
+export interface AssistantCloudOption {
+  id: AssistantCloudId;
+  providerId: string;
+  kind: string;
+  name: string;
+  model: string;
+  modelLabel: string;
+  key: OnlineBundleKeySpec;
+}
+
+/** 智能助手引导精选的云端大模型（均原生支持联网搜索与看屏视觉）。 */
+export const ASSISTANT_CLOUD_OPTIONS: readonly AssistantCloudOption[] = [
+  {
+    id: "bailian",
+    providerId: "bailian",
+    kind: "sdk:bailian",
+    get name() { return t("onboarding.setup.provider.bailian"); },
+    model: "qwen4-max",
+    modelLabel: "Qwen4-Max",
+    key: {
+      capability: "llm",
+      field: "apiKey",
+      get label() { return t("onboarding.setup.key.bailian"); },
+      placeholder: "sk-...",
+    },
+  },
+  {
+    id: "deepseek",
+    providerId: "llm-deepseek",
+    kind: "llm:deepseek",
+    name: "DeepSeek",
+    model: "deepseek-flash",
+    modelLabel: "V4.1 Flash",
+    key: { capability: "llm", field: "apiKey", label: "DeepSeek API Key", placeholder: "sk-..." },
+  },
+  {
+    id: "bigmodel",
+    providerId: "llm-bigmodel",
+    kind: "llm:bigmodel",
+    get name() { return t("onboarding.setup.provider.bigmodel"); },
+    model: "glm-5.4",
+    modelLabel: "GLM-5.4",
+    key: { capability: "llm", field: "apiKey", label: "BigModel API Key", placeholder: "sk-..." },
+  },
+  {
+    id: "gemini",
+    providerId: "llm-gemini",
+    kind: "llm:gemini",
+    name: "Gemini",
+    model: "gemini-3.8-flash",
+    modelLabel: "3.8 Flash",
+    key: { capability: "llm", field: "apiKey", label: "Gemini API Key", placeholder: "AIza..." },
+  },
+];
+
+export function findAcpProfileForPreset(
+  presetId: AssistantAgentPresetId,
+  profiles: ProviderProfile[],
+): ProviderProfile | undefined {
+  const targetKind = `acp:${presetId}`;
+  const matches = profiles.filter((item) => item.kind === targetKind);
+  return matches.find((item) => acpSnapshotOf(item)?.ready) ?? matches[0];
+}
+
+export function resolveAssistantAgentState(
+  presetId: AssistantAgentPresetId,
+  acpPresets: readonly AcpPresetStatus[],
+  profiles: ProviderProfile[],
+): {
+  status: AssistantAgentStateKind;
+  profile?: ProviderProfile;
+  preset?: AcpPresetStatus;
+} {
+  const preset = acpPresets.find((item) => item.id === presetId);
+  const profile = findAcpProfileForPreset(presetId, profiles);
+  const snapshot = profile ? acpSnapshotOf(profile) : null;
+  if (snapshot?.ready) {
+    return { status: "ready", profile, preset };
+  }
+  if (snapshot?.authRequired) {
+    return { status: "need_login", profile, preset };
+  }
+  if (preset?.detected) {
+    return { status: "detected", profile, preset };
+  }
+  return { status: "not_installed", profile, preset };
+}
+
+export function assistantCloudAlreadyConfigured(
+  option: AssistantCloudOption,
+  profiles: ProviderProfile[],
+): boolean {
+  const profile = findProviderForSpec(option, profiles);
+  return Boolean(profile && providerReady(profile, option.key.capability));
+}
+
+async function saveAssistantAskConfig(providerId: string, model: string) {
+  const current = normalizeAssistantPrefs(useAppSettings.getState().settings?.assistantPrefs ?? {});
+  await saveAppSettings("assistant", {
+    ...current,
+    ask: {
+      ...current.ask,
+      llmProviderId: providerId,
+      llmModel: model,
+    },
+    autoFoldBubble: true,
+    webSearchEnabled: true,
+    screenVisionEnabled: true,
+    screenVisionOnlineNoticeDismissed: true,
+  } as unknown as Record<string, unknown>);
+}
+
+export async function applyAssistantAskShortcut(combo: ShortcutCombo) {
+  if (!combo.keyCode) return;
+  const items = await cmd<ShortcutBindingItem[]>(CMD.updateShortcutBinding, {
+    target: { kind: "assistant", action: "ask" },
+    binding: {
+      keyCode: combo.keyCode,
+      ctrl: combo.ctrl,
+      shift: combo.shift,
+      alt: combo.alt,
+      meta: combo.meta,
+      capsLock: Boolean(combo.capsLock),
+      triggerMode: "toggle",
+    },
+  });
+  if (Array.isArray(items)) {
+    setQueryData(shortcutBindingsQuery, items);
+  }
+}
+
+export async function applyAssistantCloudSetup(
+  option: AssistantCloudOption,
+  draftKey: string,
+  shortcut: ShortcutCombo,
+) {
+  const profile = await ensureProviderSaved(option, [option.key], { [option.key.field]: draftKey });
+  await saveAssistantAskConfig(profile.id, option.model);
+  await applyAssistantAskShortcut(shortcut);
+}
+
+export type AssistantAgentApplyResult =
+  | { ok: true; profile: ProviderProfile }
+  | { ok: false; reason: "need_login"; profile: ProviderProfile }
+  | { ok: false; reason: "error"; message: string; profile: ProviderProfile };
+
+export async function applyAssistantAgentSetup(
+  presetId: AssistantAgentPresetId,
+  displayName: string,
+  shortcut: ShortcutCombo,
+): Promise<AssistantAgentApplyResult> {
+  const store = useProviderStore.getState();
+  let profile = findAcpProfileForPreset(presetId, store.profiles);
+  if (!profile) {
+    profile = await store.addAcpProvider({
+      preset: presetId,
+      displayName,
+      keepLoaded: true,
+    });
+  } else if (!acpSnapshotOf(profile)?.ready) {
+    profile = await store.probeAcpProvider(profile.id);
+  }
+  const snapshot = acpSnapshotOf(profile);
+  if (snapshot?.authRequired) {
+    return { ok: false, reason: "need_login", profile };
+  }
+  if (!snapshot?.ready) {
+    return {
+      ok: false,
+      reason: "error",
+      message: snapshot?.lastError || t("onboarding.assistant.agentConnectFailed", { name: displayName }),
+      profile,
+    };
+  }
+  await saveAssistantAskConfig(profile.id, "");
+  await applyAssistantAskShortcut(shortcut);
+  return { ok: true, profile };
 }

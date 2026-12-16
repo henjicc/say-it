@@ -12,8 +12,13 @@ const patchDictPrefs = vi.fn();
 const updateConfig = vi.fn();
 const setDefault = vi.fn();
 const addLlmProvider = vi.fn();
+const detectAcpPresets = vi.fn();
+const addAcpProvider = vi.fn();
+const probeAcpProvider = vi.fn();
+const launchAcpLogin = vi.fn();
 const setMainShortcut = vi.fn();
 const setPressHoldMode = vi.fn();
+const saveAppSettings = vi.fn();
 
 const makeProfile = (id: string, kind: string, displayName: string, extraFields: Array<{ key: string; label: string; secret?: boolean; capabilities?: string[] }> = []) => ({
   id,
@@ -42,6 +47,10 @@ const providerState = {
   updateConfig,
   setDefault,
   addLlmProvider,
+  detectAcpPresets,
+  addAcpProvider,
+  probeAcpProvider,
+  launchAcpLogin,
 };
 
 const dictationState = {
@@ -74,6 +83,9 @@ vi.mock("@/lib/tauri", () => ({
     enableIme: "enable_ime",
     disableIme: "disable_ime",
     updateImeSettings: "update_ime_settings",
+    updateShortcutBinding: "update_shortcut_binding",
+    getShortcutBindings: "get_shortcut_bindings",
+    updateAppSettings: "update_app_settings",
   },
   IME_STATUS_CHANGED_EVENT: "ime-status-changed",
   EVT: { modelPackProgress: "model-pack-progress" },
@@ -83,7 +95,15 @@ vi.mock("@/lib/tauri", () => ({
 }));
 
 const platform = vi.hoisted(() => ({ isMacOS: false }));
-vi.mock("@/lib/platform", () => platform);
+vi.mock("@/lib/platform", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/platform")>();
+  return {
+    ...actual,
+    get isMacOS() {
+      return platform.isMacOS;
+    },
+  };
+});
 
 const mic = { level: 0.2, startError: "" };
 const useMicLevelSpy = vi.fn((..._args: unknown[]) => mic);
@@ -92,12 +112,17 @@ vi.mock("@/features/audio/useMicLevel", () => ({
   micLevelFraction: (value: number) => value,
 }));
 
-vi.mock("@/features/dictation/hotkeys", () => ({
-  shortcutLabel: (combo: { keyCode: string }) => combo.keyCode === "CapsLock" ? "Caps Lock" : combo.keyCode,
-  beginShortcutCapture: vi.fn(() => () => undefined),
-  setMainShortcut: (...args: unknown[]) => setMainShortcut(...args),
-  setPressHoldMode: (...args: unknown[]) => setPressHoldMode(...args),
-}));
+vi.mock("@/features/dictation/hotkeys", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/features/dictation/hotkeys")>();
+  return {
+    ...actual,
+    configureHotkeys: vi.fn(),
+    shortcutLabel: (combo: { keyCode: string }) => combo.keyCode === "CapsLock" ? "Caps Lock" : combo.keyCode,
+    beginShortcutCapture: vi.fn(() => () => undefined),
+    setMainShortcut: (...args: unknown[]) => setMainShortcut(...args),
+    setPressHoldMode: (...args: unknown[]) => setPressHoldMode(...args),
+  };
+});
 
 vi.mock("@/store/useDictationStore", () => ({
   useDictationStore: (selector: (state: unknown) => unknown) => selector(dictationState),
@@ -121,6 +146,13 @@ vi.mock("@/store/useDictPrefs", () => {
 vi.mock("@/store/useProviderStore", () => ({
   useProviderStore: Object.assign((selector: (s: unknown) => unknown) => selector(providerState), { getState: () => providerState }),
 }));
+vi.mock("@/store/useAppSettingsStore", () => {
+  const settingsState = { settings: { assistantPrefs: {} } };
+  return {
+    useAppSettings: Object.assign((selector: (s: unknown) => unknown) => selector(settingsState), { getState: () => settingsState }),
+    saveAppSettings: (...args: unknown[]) => saveAppSettings(...args),
+  };
+});
 
 function next() {
   fireEvent.click(screen.getByRole("button", { name: /下一步/ }));
@@ -190,6 +222,15 @@ describe("OnboardingWizard", () => {
     setDefault.mockReset().mockResolvedValue(undefined);
     setMainShortcut.mockReset().mockResolvedValue(undefined);
     setPressHoldMode.mockReset().mockResolvedValue(undefined);
+    saveAppSettings.mockReset().mockResolvedValue(undefined);
+    detectAcpPresets.mockReset().mockResolvedValue([
+      { id: "antigravity", name: "Antigravity", detected: false, runtimeLabel: "", missingHint: "未检测到 Antigravity", needsNode: false, complianceWarning: false, complianceNote: "" },
+      { id: "codex", name: "Codex", detected: false, runtimeLabel: "", missingHint: "未检测到 Codex CLI", needsNode: true, complianceWarning: false, complianceNote: "" },
+      { id: "claude", name: "Claude Code", detected: false, runtimeLabel: "", missingHint: "未检测到 Claude Code", needsNode: true, complianceWarning: true, complianceNote: "" },
+    ]);
+    addAcpProvider.mockReset();
+    probeAcpProvider.mockReset();
+    launchAcpLogin.mockReset().mockResolvedValue("");
     updateConfig.mockReset().mockImplementation(async (id: string) => {
       const target = providerState.profiles.find((p) => p.id === id);
       if (target) target.status = { configured: true, hasApiKey: true, asrConfigured: true, llmConfigured: true };
@@ -207,16 +248,16 @@ describe("OnboardingWizard", () => {
 
   it("splits welcome intro and permission/dir setup into Step 1 and Step 2, hiding macOS permissions on Windows", async () => {
     const { container, unmount } = render(<OnboardingWizard open required onClose={vi.fn()} />);
-    expect(screen.getByText("独家本地模型")).toBeTruthy();
-    expect(screen.getByText("功能一站配齐")).toBeTruthy();
-    expect(screen.getByText("本地云端自由组合")).toBeTruthy();
+    expect(screen.getByText("独家本地润色")).toBeTruthy();
+    expect(screen.getByText("看屏随手问")).toBeTruthy();
+    expect(screen.getByText("本机 Agent 与云端混搭")).toBeTruthy();
     expect(screen.queryByText("macOS 系统权限")).toBeNull();
     expect(screen.queryByText("数据存放位置")).toBeNull();
     expect(useMicLevelSpy).not.toHaveBeenCalled();
     const footer = container.querySelector("footer");
     const stepNav = footer?.querySelector('nav[aria-label="设置步骤"]');
     expect(stepNav).toBeTruthy();
-    expect(stepNav?.querySelectorAll("button")).toHaveLength(6);
+    expect(stepNav?.querySelectorAll("button")).toHaveLength(7);
 
     // 切页采用与简易模式一致的左右滑动过渡，切到第 2 步才挂载麦克风测音与目录配置。
     next();
@@ -601,11 +642,99 @@ describe("OnboardingWizard", () => {
     expect(setPressHoldMode).toHaveBeenCalledWith(true);
 
     expect(screen.queryByText(/说吧输入法/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "开始使用" }));
+    next();
+    expect(await screen.findByText("随时看屏提问")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "暂不启用" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("complete_onboarding"));
+    expect(saveAppSettings).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalledWith("get_ime_status");
     expect(invoke).not.toHaveBeenCalledWith("enable_ime");
     expect(invoke).not.toHaveBeenCalledWith("enable_ime", undefined);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("supports Agent vs Cloud model choice on Step 7 with login/missing hints and direct enable", async () => {
+    const codexNeedLogin = {
+      ...makeProfile("acp-codex-1", "acp:codex", "Codex"),
+      authKind: "external",
+      capabilities: ["llm"],
+      config: { acpSnapshot: { ready: false, authRequired: true, lastError: "" } },
+    };
+    providerState.profiles.push(codexNeedLogin);
+    bailian.status = { configured: true, hasApiKey: true, asrConfigured: true, llmConfigured: true };
+    detectAcpPresets.mockResolvedValue([
+      { id: "antigravity", name: "Antigravity", detected: true, runtimeLabel: "agy acp", missingHint: "", needsNode: false, complianceWarning: false, complianceNote: "" },
+      { id: "codex", name: "Codex", detected: true, runtimeLabel: "codex", missingHint: "", needsNode: true, complianceWarning: false, complianceNote: "" },
+      { id: "claude", name: "Claude Code", detected: false, runtimeLabel: "", missingHint: "请先安装 Claude Code CLI", needsNode: true, complianceWarning: true, complianceNote: "" },
+    ]);
+    addAcpProvider.mockImplementation(async (req: { preset: string; displayName?: string }) => {
+      const added = {
+        ...makeProfile(`acp-${req.preset}-new`, `acp:${req.preset}`, req.displayName ?? req.preset),
+        authKind: "external",
+        capabilities: ["llm"],
+        config: { acpSnapshot: { ready: true, authRequired: false, lastError: "" } },
+      };
+      providerState.profiles.push(added);
+      return added;
+    });
+
+    const onClose = vi.fn();
+    render(<OnboardingWizard open required onClose={onClose} />);
+    next(); // -> prepare
+    next(); // -> mode
+    next(); // -> plan (online bailian already configured)
+    next(); // -> preferences (async save)
+    expect(await screen.findByText("偏好与隐私")).toBeTruthy();
+    next(); // -> trigger (async save)
+    expect(await screen.findByRole("radio", { name: "按一下" })).toBeTruthy();
+    next(); // -> assistant
+
+    expect(await screen.findByText("随时看屏提问")).toBeTruthy();
+    // 分段标签简洁为 Agent / 云端模型
+    expect(screen.getByRole("radio", { name: "Agent" })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "云端模型" })).toBeTruthy();
+
+    // 选未登录的 Codex → 展示终端登录提示并禁用主按钮
+    fireEvent.click(screen.getByRole("radio", { name: /Codex/ }));
+    expect(screen.getByText(/Codex 已安装，需先完成登录/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "启用并开始使用" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "终端登录" }));
+    await waitFor(() => expect(launchAcpLogin).toHaveBeenCalledWith("acp-codex-1"));
+
+    // 选未安装的 Claude Code → 展示缺失提示
+    fireEvent.click(screen.getByRole("radio", { name: /Claude Code/ }));
+    expect(screen.getByText("请先安装 Claude Code CLI")).toBeTruthy();
+
+    // 切到云端模型：已配置的百炼直接可用且无 Key 输入框，未配置的 DeepSeek 展开 Key 输入框
+    fireEvent.click(screen.getByRole("radio", { name: "云端模型" }));
+    expect(screen.queryByPlaceholderText(/API Key/)).toBeNull();
+    expect((screen.getByRole("button", { name: "启用并开始使用" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("radio", { name: /DeepSeek/ }));
+    expect(screen.getByLabelText("DeepSeek DeepSeek API Key")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "启用并开始使用" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 切回已安装的 Antigravity 并启用
+    fireEvent.click(screen.getByRole("radio", { name: "Agent" }));
+    fireEvent.click(screen.getByRole("radio", { name: /Antigravity/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Alt + Q" }));
+    fireEvent.click(screen.getByRole("button", { name: "启用并开始使用" }));
+
+    await waitFor(() => expect(addAcpProvider).toHaveBeenCalledWith({
+      preset: "antigravity",
+      displayName: "Antigravity",
+      keepLoaded: true,
+    }));
+    await waitFor(() => expect(saveAppSettings).toHaveBeenCalledWith("assistant", expect.objectContaining({
+      ask: expect.objectContaining({ llmProviderId: "acp-antigravity-new", llmModel: "" }),
+      autoFoldBubble: true,
+      webSearchEnabled: true,
+      screenVisionEnabled: true,
+    })));
+    expect(invoke).toHaveBeenCalledWith("update_shortcut_binding", {
+      target: { kind: "assistant", action: "ask" },
+      binding: expect.objectContaining({ keyCode: "KeyQ", alt: true, triggerMode: "toggle" }),
+    });
+    expect(invoke).toHaveBeenCalledWith("complete_onboarding");
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 });
