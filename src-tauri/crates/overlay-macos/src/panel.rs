@@ -12,10 +12,10 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
-    NSPanel, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags, NSPanel, NSResponder,
+    NSStatusWindowLevel, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSViewLayerContentsRedrawPolicy, NSWindow, NSWindowAnimationBehavior,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowLevel, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNotification,
@@ -31,9 +31,14 @@ use std::ffi::{c_char, c_void};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-const COLLECTION: NSWindowCollectionBehavior = NSWindowCollectionBehavior(
+/// 设为状态栏层级，确保原生浮层覆盖 macOS 全屏与分屏（Split View）空间，
+/// 同时低于系统弹出菜单与输入法候选窗层级（NSPopUpMenuWindowLevel）。
+pub(crate) const OVERLAY_WINDOW_LEVEL: NSWindowLevel = NSStatusWindowLevel;
+
+pub(crate) const COLLECTION: NSWindowCollectionBehavior = NSWindowCollectionBehavior(
     NSWindowCollectionBehavior::CanJoinAllSpaces.0
         | NSWindowCollectionBehavior::FullScreenAuxiliary.0
+        | NSWindowCollectionBehavior::Stationary.0
         | NSWindowCollectionBehavior::IgnoresCycle.0,
 );
 
@@ -617,7 +622,7 @@ pub(crate) fn create(
     panel.setMovableByWindowBackground(false);
     panel.setIgnoresMouseEvents(slot.click_through);
     panel.setAcceptsMouseMovedEvents(true);
-    panel.setLevel(NSFloatingWindowLevel);
+    panel.setLevel(OVERLAY_WINDOW_LEVEL);
     panel.setCollectionBehavior(COLLECTION);
     let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
     let view = OverlayView::new(mtm, slot, input);

@@ -944,9 +944,12 @@ bool sayit_macos_configure_floating_orb_window(void *nsWindow, bool nonactivatin
             panel.floatingPanel = YES;
             panel.becomesKeyOnlyIfNeeded = YES;
         }
+        window.level = NSStatusWindowLevel;
         window.collectionBehavior = window.collectionBehavior
             | NSWindowCollectionBehaviorCanJoinAllSpaces
-            | NSWindowCollectionBehaviorFullScreenAuxiliary;
+            | NSWindowCollectionBehaviorFullScreenAuxiliary
+            | NSWindowCollectionBehaviorStationary
+            | NSWindowCollectionBehaviorIgnoresCycle;
         window.hidesOnDeactivate = NO;
         // 非激活面板默认不会收到 mouseMoved:，WKWebView 里的 CSS :hover 因此
         // 只能靠"按下拖动"时顺带的 mouseDragged 事件才会短暂触发，松开后又

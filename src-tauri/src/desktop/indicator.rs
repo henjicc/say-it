@@ -133,12 +133,21 @@ pub(crate) fn ensure_indicator_window(
     .visible(false)
     .shadow(false)
     .transparent(true)
+    .visible_on_all_workspaces(true)
     .theme(crate::desktop::floating_orb::current_window_theme(app));
     #[cfg(windows)]
     let builder = builder.scroll_bar_style(tauri::webview::ScrollBarStyle::FluentOverlay);
     let window = builder
         .build()
         .map_err(|e| format!("创建指示器窗口失败: {e}"))?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = window
+        .ns_window()
+        .map_err(|error| format!("读取 macOS 指示器窗口失败：{error}"))
+        .and_then(|ns_window| crate::macos_native::configure_floating_orb_window(ns_window, true))
+    {
+        dlog!("[indicator] 配置 macOS 指示器浮层失败: {error}");
+    }
     if let Ok(mut created) = INDICATOR_CREATED_AT.lock() {
         *created = Some(Instant::now());
     }
@@ -158,7 +167,12 @@ pub(crate) fn ensure_indicator_window(
 }
 
 pub(crate) fn raise_indicator_window(window: &tauri::WebviewWindow) {
+    #[cfg(not(target_os = "macos"))]
     let _ = window.set_always_on_top(true);
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_window) = window.ns_window() {
+        let _ = crate::macos_native::configure_floating_orb_window(ns_window, true);
+    }
     let _ = window.show();
     #[cfg(windows)]
     {

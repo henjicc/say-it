@@ -195,6 +195,17 @@ pub(crate) fn refresh_accessibility() {
     }
 }
 
+/// 切入新的 Space（含 macOS 全屏与分屏视图）后，重新将当前可见的悬浮面板置顶到当前空间，
+/// 不激活应用自身，避免触发系统切回普通桌面。
+pub(crate) fn raise_visible_panels() {
+    let hosts = HOSTS.with(|hosts| hosts.borrow().values().cloned().collect::<Vec<_>>());
+    for host in hosts {
+        if host.panel.isVisible() {
+            host.order_front_overlay();
+        }
+    }
+}
+
 pub(crate) fn apply_immediate(id: WindowId, op: MainOp<Frame>) {
     assert!(
         MainThreadMarker::new().is_some(),
@@ -207,6 +218,13 @@ pub(crate) fn apply_immediate(id: WindowId, op: MainOp<Frame>) {
 }
 
 impl MainHost {
+    /// 每次显示或跨 Space 置顶前重新确认层级与空间归属，避免 Dock 显隐或系统切空间后属性失效。
+    fn order_front_overlay(&self) {
+        self.panel.setLevel(crate::panel::OVERLAY_WINDOW_LEVEL);
+        self.panel.setCollectionBehavior(crate::panel::COLLECTION);
+        self.panel.orderFrontRegardless();
+    }
+
     fn set_bounds(&self, bounds: PxRect, screen_hint: Option<u32>) {
         if bounds.width <= 0 || bounds.height <= 0 {
             return;
@@ -326,7 +344,7 @@ impl MainHost {
                     .setAlphaValue((frame.alpha as f64).clamp(0.0, 1.0));
                 let was_visible = self.panel.isVisible();
                 if !was_visible {
-                    self.panel.orderFrontRegardless();
+                    self.order_front_overlay();
                 }
                 self.slot
                     .mirror
@@ -355,7 +373,7 @@ impl MainHost {
             }
             MainOp::RaiseTopmost => {
                 if self.panel.isVisible() {
-                    self.panel.orderFrontRegardless();
+                    self.order_front_overlay();
                 }
                 CursorUpdate::SyncIfHovered { just_shown: false }
             }

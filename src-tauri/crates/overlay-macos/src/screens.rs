@@ -8,7 +8,7 @@ use objc2::{msg_send, rc::Retained, runtime::ProtocolObject, MainThreadMarker};
 use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification, NSScreen, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
-    NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{
     ns_string, NSNotification, NSNotificationCenter, NSNumber, NSObjectProtocol, NSRect,
@@ -204,6 +204,14 @@ pub(crate) fn observe(mtm: MainThreadMarker) {
             crate::render::area_changed();
         });
     });
+    let active_space = RcBlock::new(|_: std::ptr::NonNull<NSNotification>| {
+        DispatchQueue::main().exec_async(|| {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            refresh(mtm);
+            crate::render::area_changed();
+            crate::commit::raise_visible_panels();
+        });
+    });
     let accessibility = RcBlock::new(|_: std::ptr::NonNull<NSNotification>| {
         DispatchQueue::main().exec_async(crate::commit::refresh_accessibility);
     });
@@ -223,6 +231,14 @@ pub(crate) fn observe(mtm: MainThreadMarker) {
                 None,
                 &callback,
             );
+        let space = NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                None,
+                None,
+                &active_space,
+            );
         let display_options = NSWorkspace::sharedWorkspace()
             .notificationCenter()
             .addObserverForName_object_queue_usingBlock(
@@ -234,7 +250,7 @@ pub(crate) fn observe(mtm: MainThreadMarker) {
         OBSERVERS.with(|tokens| {
             tokens
                 .borrow_mut()
-                .extend([app, workspace, display_options])
+                .extend([app, workspace, space, display_options])
         });
     }
 }

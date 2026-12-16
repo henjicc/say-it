@@ -1291,7 +1291,12 @@ pub(crate) fn restore_native_orb_rect(app: &tauri::AppHandle) {
 pub(crate) fn present_floating_orb(app: &tauri::AppHandle) -> Result<(), String> {
     let ui = OrbUi::ensure(app)?;
     if let OrbUi::Webview(window) = &ui {
+        #[cfg(not(target_os = "macos"))]
         let _ = window.set_always_on_top(true);
+        #[cfg(target_os = "macos")]
+        if let Ok(ns_window) = window.ns_window() {
+            let _ = crate::macos_native::configure_floating_orb_window(ns_window, true);
+        }
     }
     apply_floating_orb_config(app, &ui)?;
     ui.set_interactive(true)
