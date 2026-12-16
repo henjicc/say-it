@@ -228,6 +228,9 @@ fn set_shortcuts_inner(
         Vec::new();
     #[cfg(target_os = "macos")]
     let mut fn_bindings: Vec<(u8, AssistantAction, crate::state::ShortcutTriggerMode)> = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut tap_bindings: Vec<(u16, u8, AssistantAction, crate::state::ShortcutTriggerMode)> =
+        Vec::new();
     for action in [
         AssistantAction::TranslateSpeech,
         AssistantAction::EditSelection,
@@ -260,11 +263,27 @@ fn set_shortcuts_inner(
             );
         }
         #[cfg(target_os = "macos")]
-        if matches!(
-            binding.key_code.trim(),
-            "MouseMiddle" | "MouseX1" | "MouseX2" | "MouseX3" | "MouseX4"
-        ) {
-            return Err("macOS 端鼠标按键目前仅支持语音输入快捷键，智能助手请改用键盘快捷键".into());
+        if let Some(vk) = crate::hotkey::code_to_vk(binding.key_code.trim())
+            .filter(|vk| crate::hotkey::is_native_tap_vk(*vk))
+        {
+            if binding.caps_lock {
+                return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
+            }
+            let mods = crate::state::hotkey_mods(
+                binding.ctrl,
+                binding.shift,
+                binding.alt,
+                binding.meta,
+                false,
+            );
+            if tap_bindings
+                .iter()
+                .any(|(existing_vk, existing_mods, _, _)| *existing_vk == vk && *existing_mods == mods)
+            {
+                return Err("智能助手特殊按键快捷键重复".into());
+            }
+            tap_bindings.push((vk, mods, action, binding.trigger_mode));
+            continue;
         }
         let Some(shortcut) = accelerator(binding)? else {
             continue;
@@ -279,6 +298,8 @@ fn set_shortcuts_inner(
     }
     #[cfg(target_os = "macos")]
     crate::hotkey::set_assistant_fn_bindings(Vec::new())?;
+    #[cfg(target_os = "macos")]
+    crate::hotkey::set_assistant_tap_bindings(Vec::new())?;
 
     let mut guard = RegistrationGuard::new(app);
     for (action, shortcut, trigger_mode) in planned {
@@ -314,6 +335,11 @@ fn set_shortcuts_inner(
     }
     #[cfg(target_os = "macos")]
     crate::hotkey::set_assistant_fn_bindings(fn_bindings)?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::hotkey::set_assistant_tap_bindings(tap_bindings) {
+        let _ = crate::hotkey::set_assistant_fn_bindings(Vec::new());
+        return Err(error);
+    }
 
     let next = guard.commit();
     *registered = next;

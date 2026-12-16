@@ -46,21 +46,14 @@ impl Screens {
             .unwrap_or_default()
     }
 
-    /// 矩形中心所在屏幕的 visibleFrame（用于多显示器拖拽松手后的贴边吸附）；找不到时回退焦点屏。
-    pub fn area_for_rect(&self, bounds: PxRect) -> PxRect {
-        let cx = bounds.x + bounds.width / 2;
-        let cy = bounds.y + bounds.height / 2;
-        let target = self
-            .list
+    /// 矩形中心所在屏幕（用于多显示器拖拽松手后的贴边吸附与实时 DPI 同步）。
+    /// 混合缩放下不同屏幕的 DesktopPx 矩形可能重叠，必须透传窗口当前 NSScreen ID 作为 hint 消歧。
+    pub fn screen_for_rect(&self, bounds: PxRect, hint: Option<u32>) -> Option<&ScreenInfo> {
+        let (_, id) = screen::rect_px_to_pts(&self.list, bounds, hint);
+        self.list
             .iter()
-            .find(|s| {
-                let r = screen::screen_px_rect(s);
-                cx >= r.x && cx < r.right() && cy >= r.y && cy < r.bottom()
-            })
-            .or_else(|| self.area_screen());
-        target
-            .map(|s| screen::rect_pts_to_px(&self.list, s.visible, Some(s.id)))
-            .unwrap_or_default()
+            .find(|s| s.id == id)
+            .or_else(|| self.area_screen())
     }
 }
 

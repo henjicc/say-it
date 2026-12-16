@@ -11,6 +11,7 @@
 #import <IOKit/hidsystem/IOHIDLib.h>
 #import <IOKit/hidsystem/IOHIDParameter.h>
 #import <IOKit/hidsystem/IOHIDShared.h>
+#import <IOKit/hidsystem/ev_keymap.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -3400,6 +3401,7 @@ void sayit_macos_final_draft_observer_stop(void *handle) {
 @property(nonatomic) bool monitorFnKey;
 @property(nonatomic) bool monitorEscape;
 @property(nonatomic) bool monitorMouseSide;
+@property(nonatomic) bool monitorMediaKey;
 @property(nonatomic) io_connect_t hidConnection;
 @property(nonatomic) IOHIDManagerRef hidManager;
 @property(nonatomic) CFAbsoluteTime lastCapsLockEventAt;
@@ -3453,6 +3455,42 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
             return swallow ? NULL : event;
         }
         return event;
+    }
+    if (owner.monitorMediaKey && type == NX_SYSDEFINED) {
+        bool swallow = false;
+        @autoreleasepool {
+            NSEvent *nsEvent = [NSEvent eventWithCGEvent:event];
+            if (nsEvent != nil && nsEvent.type == NSEventTypeSystemDefined && nsEvent.subtype == 8) {
+                NSInteger data1 = nsEvent.data1;
+                int keyCode = (int)((data1 & 0xFFFF0000) >> 16);
+                int keyFlags = (int)(data1 & 0x0000FFFF);
+                int keyState = (keyFlags & 0xFF00) >> 8;
+                if (keyState == 0x0A || keyState == 0x0B) {
+                    uint16_t vk = 0;
+                    switch (keyCode) {
+                        case NX_KEYTYPE_SOUND_UP: vk = 0xAF; break;
+                        case NX_KEYTYPE_SOUND_DOWN: vk = 0xAE; break;
+                        case NX_KEYTYPE_MUTE: vk = 0xAD; break;
+                        case NX_KEYTYPE_PLAY: vk = 0xB3; break;
+                        case NX_KEYTYPE_NEXT:
+                        case NX_KEYTYPE_FAST: vk = 0xB0; break;
+                        case NX_KEYTYPE_PREVIOUS:
+                        case NX_KEYTYPE_REWIND: vk = 0xB1; break;
+                        default: break;
+                    }
+                    if (vk != 0 && owner.mouseSideCallback != NULL) {
+                        bool pressed = (keyState == 0x0A);
+                        swallow = owner.mouseSideCallback(
+                            owner.context,
+                            vk,
+                            pressed,
+                            (uint64_t)CGEventGetFlags(event)
+                        );
+                    }
+                }
+            }
+        }
+        return swallow ? NULL : event;
     }
     int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
     if (owner.monitorFnKey && type == kCGEventFlagsChanged && keyCode == 63) {
@@ -3547,6 +3585,9 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
         if (self.monitorMouseSide) {
             mask |= CGEventMaskBit(kCGEventOtherMouseDown);
             mask |= CGEventMaskBit(kCGEventOtherMouseUp);
+        }
+        if (self.monitorMediaKey) {
+            mask |= CGEventMaskBit(NX_SYSDEFINED);
         }
         self.tap = CGEventTapCreate(
             kCGSessionEventTap,
@@ -3663,14 +3704,15 @@ void *sayit_macos_keyboard_tap_start(
     bool monitorFnKey,
     bool monitorEscape,
     bool monitorMouseSide,
+    bool monitorMediaKey,
     char **error
 ) {
-    if (!monitorCapsLock && !monitorFnKey && !monitorEscape && !monitorMouseSide) {
+    if (!monitorCapsLock && !monitorFnKey && !monitorEscape && !monitorMouseSide && !monitorMediaKey) {
         SayItSetError(error, @"macOS 键盘监听没有指定目标按键");
         return NULL;
     }
     if (!AXIsProcessTrusted()) {
-        SayItSetError(error, @"监听 Caps Lock、Fn、鼠标侧键或 Esc 需要辅助功能权限；授权后请重启说吧!");
+        SayItSetError(error, @"监听 Caps Lock、Fn、鼠标按键、媒体键或 Esc 需要辅助功能权限；授权后请重启说吧!");
         return NULL;
     }
     SayItKeyboardTap *owner = [[SayItKeyboardTap alloc] init];
@@ -3683,6 +3725,7 @@ void *sayit_macos_keyboard_tap_start(
     owner.monitorFnKey = monitorFnKey;
     owner.monitorEscape = monitorEscape;
     owner.monitorMouseSide = monitorMouseSide;
+    owner.monitorMediaKey = monitorMediaKey;
     owner.ready = dispatch_semaphore_create(0);
     owner.hidConnection = IO_OBJECT_NULL;
     if (monitorCapsLock) {

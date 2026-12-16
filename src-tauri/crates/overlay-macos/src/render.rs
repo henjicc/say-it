@@ -56,16 +56,28 @@ impl RenderCx {
         dpi: u32,
         fallback: Option<u32>,
         bounds: PxRect,
-    ) -> Cx<'_, CtText> {
+    ) -> (Cx<'_, CtText>, u32) {
         if placement == Placement::Free {
-            Cx {
-                now: self.now,
-                dpi,
-                area: self.screens.area_for_rect(bounds),
-                text: &self.text,
-            }
+            let target = self.screens.screen_for_rect(bounds, fallback);
+            let next_dpi = target
+                .map(|s| sayit_overlay_core::screen::dpi_for_scale(s.scale).clamp(24, 768))
+                .unwrap_or(dpi);
+            let area = target
+                .map(|s| sayit_overlay_core::screen::rect_pts_to_px(&self.screens.list, s.visible, Some(s.id)))
+                .unwrap_or_default();
+            (
+                Cx {
+                    now: self.now,
+                    dpi: next_dpi,
+                    area,
+                    text: &self.text,
+                },
+                next_dpi,
+            )
         } else {
-            self.model(placement, dpi, fallback)
+            let cx = self.model(placement, dpi, fallback);
+            let next_dpi = cx.dpi;
+            (cx, next_dpi)
         }
     }
 }
@@ -80,6 +92,10 @@ pub(crate) trait AnyHost {
     fn adopt_dpi(&mut self, dpi: u32, cx: &RenderCx);
     fn look(&mut self, cx: &RenderCx);
     fn window_event(&mut self, event: WindowEvent, cx: &RenderCx);
+    fn drag_ended(&mut self, bounds: PxRect, epoch: u64, cx: &RenderCx) {
+        let _ = epoch;
+        self.window_event(WindowEvent::SystemDragEnded { bounds }, cx);
+    }
 }
 
 pub(crate) type HostJob = Box<dyn FnOnce(&mut dyn AnyHost, &RenderCx) + Send>;
@@ -141,6 +157,12 @@ pub(crate) fn area_changed() {
 }
 pub(crate) fn window_event(id: WindowId, event: WindowEvent) {
     run_on_host(id, Box::new(move |host, cx| host.window_event(event, cx)));
+}
+pub(crate) fn drag_ended(id: WindowId, bounds: PxRect, epoch: u64) {
+    run_on_host(
+        id,
+        Box::new(move |host, cx| host.drag_ended(bounds, epoch, cx)),
+    );
 }
 
 pub(crate) fn start() {
@@ -277,6 +299,7 @@ pub(crate) struct Host<M: OverlayModel<CtText>> {
     /// 最近一次绘制产出的位图与玻璃遮罩，供静态出入场过渡帧零重绘复用。
     last_frame: Option<(PxRect, u32, Image, Option<Image>)>,
     surface_dirty: bool,
+    drag_epoch: u64,
     action: fn(M::Action),
 }
 
@@ -299,6 +322,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             canvas: None,
             last_frame: None,
             surface_dirty: true,
+            drag_epoch: 0,
             action,
         }
     }
@@ -373,8 +397,12 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
                     self.slot.push(MainOp::Hide);
                 }
                 WindowOp::RaiseTopmost => self.slot.push(MainOp::RaiseTopmost),
-                WindowOp::SetBounds(r) => self.slot.push(MainOp::SetBounds(r)),
-                WindowOp::MoveTo { x, y } => self.slot.push(MainOp::MoveTo { x, y }),
+                WindowOp::SetBounds(r) => self
+                    .slot
+                    .push_with_epoch(MainOp::SetBounds(r), self.drag_epoch),
+                WindowOp::MoveTo { x, y } => self
+                    .slot
+                    .push_with_epoch(MainOp::MoveTo { x, y }, self.drag_epoch),
                 WindowOp::SetInteractive(value) => self.slot.push(MainOp::SetInteractive(value)),
                 WindowOp::Action(action) => (self.action)(action),
                 WindowOp::Focus => self.slot.push(MainOp::Focus),
@@ -441,6 +469,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
                         alpha,
                         look: cx.look,
                         screen,
+                        drag_epoch: self.drag_epoch,
                     }));
                     return;
                 }
@@ -483,6 +512,7 @@ impl<M: OverlayModel<CtText> + 'static> Host<M> {
             alpha,
             look: cx.look,
             screen,
+            drag_epoch: self.drag_epoch,
         }));
     }
 }
@@ -573,18 +603,24 @@ impl<M: OverlayModel<CtText> + 'static> AnyHost for Host<M> {
             self.dpi = dpi.clamp(24, 768);
         }
         self.surface_dirty = true;
-        let model_cx = if let WindowEvent::SystemDragEnded { bounds } = event {
-            cx.model_for_drag_end(
+        let ops = if let WindowEvent::SystemDragEnded { bounds } = event {
+            let (model_cx, next_dpi) = cx.model_for_drag_end(
                 self.slot.placement,
                 self.dpi,
                 self.slot.snapshot().screen,
                 bounds,
-            )
+            );
+            self.dpi = next_dpi;
+            self.model.window_event(event, &model_cx)
         } else {
-            cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen)
+            let model_cx = cx.model(self.slot.placement, self.dpi, self.slot.snapshot().screen);
+            self.model.window_event(event, &model_cx)
         };
-        let ops = self.model.window_event(event, &model_cx);
         self.execute(ops, cx);
+    }
+    fn drag_ended(&mut self, bounds: PxRect, epoch: u64, cx: &RenderCx) {
+        self.drag_epoch = self.drag_epoch.max(epoch);
+        self.window_event(WindowEvent::SystemDragEnded { bounds }, cx);
     }
 }
 
@@ -902,5 +938,131 @@ mod tests {
             192
         )
         .is_none());
+    }
+
+    #[test]
+    fn cross_display_drag_ended_updates_dpi_and_frame_drag_epoch() {
+        let _guard = crate::cg::cg_test_lock();
+        struct ProbeModel {
+            seen_dpi: Arc<Mutex<Vec<u32>>>,
+            seen_area: Arc<Mutex<Vec<PxRect>>>,
+        }
+        impl OverlayModel<CtText> for ProbeModel {
+            type Command = ();
+            type Action = Infallible;
+            type Pointer = TestPointer;
+            fn apply(&mut self, _: (), _: &Cx<'_, CtText>) -> Ops<Infallible> {
+                Vec::new()
+            }
+            fn input(&mut self, _: (), _: &Cx<'_, CtText>) -> Ops<Infallible> {
+                Vec::new()
+            }
+            fn set_look(&mut self, _: &Look) -> Ops<Infallible> {
+                Vec::new()
+            }
+            fn on_frame(&mut self, _: f32, _: &Cx<'_, CtText>) -> Ops<Infallible> {
+                Vec::new()
+            }
+            fn wants_frames(&self, _: Instant) -> bool {
+                false
+            }
+            fn hit(&self) -> u32 {
+                0
+            }
+            fn window_event(
+                &mut self,
+                event: WindowEvent,
+                cx: &Cx<'_, CtText>,
+            ) -> Ops<Infallible> {
+                if matches!(event, WindowEvent::SystemDragEnded { .. }) {
+                    self.seen_dpi.lock().unwrap().push(cx.dpi);
+                    self.seen_area.lock().unwrap().push(cx.area);
+                    return vec![WindowOp::Redraw];
+                }
+                Vec::new()
+            }
+            fn prepare_frame(&mut self, cx: &Cx<'_, CtText>) -> Option<FrameSpec> {
+                Some(FrameSpec {
+                    bounds: PxRect::new(cx.area.x, cx.area.y, 120, 40),
+                    dpi: cx.dpi,
+                    alpha: 1.0,
+                })
+            }
+            fn draw<C: Canvas<Text = CtText>>(&self, _: &mut C, _: Instant) {}
+        }
+        let seen_dpi = Arc::new(Mutex::new(Vec::new()));
+        let seen_area = Arc::new(Mutex::new(Vec::new()));
+        let mut host = Host::new(
+            WindowId(7),
+            Placement::Free,
+            ProbeModel {
+                seen_dpi: seen_dpi.clone(),
+                seen_area: seen_area.clone(),
+            },
+            192,
+            |_| {},
+        );
+        let screens = Arc::new(screens::Screens {
+            list: vec![
+                sayit_overlay_core::screen::ScreenInfo {
+                    id: 1,
+                    frame: sayit_overlay_core::screen::QRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1512.0,
+                        height: 982.0,
+                    },
+                    visible: sayit_overlay_core::screen::QRect {
+                        x: 0.0,
+                        y: 25.0,
+                        width: 1512.0,
+                        height: 957.0,
+                    },
+                    scale: 2.0,
+                },
+                sayit_overlay_core::screen::ScreenInfo {
+                    id: 2,
+                    frame: sayit_overlay_core::screen::QRect {
+                        x: 1512.0,
+                        y: 0.0,
+                        width: 1920.0,
+                        height: 1080.0,
+                    },
+                    visible: sayit_overlay_core::screen::QRect {
+                        x: 1512.0,
+                        y: 25.0,
+                        width: 1920.0,
+                        height: 1055.0,
+                    },
+                    scale: 1.0,
+                },
+            ],
+            primary_height: 982.0,
+            main: Some(1),
+        });
+        let cx = RenderCx {
+            now: Instant::now(),
+            text: CtText::default(),
+            look: Look::MACOS_DEFAULT,
+            screens,
+        };
+        let epoch = host.slot.begin_drag();
+        // 模拟 `publish_geometry()` 已把窗口松手时所在的外接屏 id=2 写入 mirror.screen，
+        // 即使落点坐标位于主屏(2x)与外接屏(1x)的 DesktopPx 重叠区，也能精确消歧到外接屏。
+        host.slot.mirror.lock().unwrap().screen = Some(2);
+        let ext_rect = sayit_overlay_core::screen::screen_px_rect(&cx.screens.list[1]);
+        let dropped = PxRect::new(ext_rect.x + 100, ext_rect.y + 100, 120, 40);
+        host.drag_ended(dropped, epoch, &cx);
+        assert_eq!(&*seen_dpi.lock().unwrap(), &[96]);
+        assert_eq!(host.dpi, 96);
+        assert_eq!(
+            seen_area.lock().unwrap().as_slice(),
+            &[PxRect::new(1512, 25, 1920, 1055)]
+        );
+        let ops = host.slot.take_for_test();
+        assert!(matches!(
+            ops.as_slice(),
+            [MainOp::Present(frame)] if frame.dpi == 96 && frame.drag_epoch == epoch
+        ));
     }
 }

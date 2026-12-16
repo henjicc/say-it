@@ -512,6 +512,7 @@ impl OverlayView {
         }
         let down = self.ivars().down.borrow_mut().take();
         if let (Some(window), Some(down)) = (self.window(), down) {
+            self.ivars().slot.begin_drag();
             self.ivars().dragging.set(true);
             window.performWindowDragWithEvent(&down);
             self.dispatch(PointerEvent::CaptureLost);
@@ -524,11 +525,9 @@ impl OverlayView {
         }
         if NSEvent::pressedMouseButtons() == 0 {
             self.ivars().dragging.set(false);
+            let epoch = self.ivars().slot.drag_epoch();
             if let Some(bounds) = self.publish_geometry() {
-                render::window_event(
-                    self.ivars().slot.id,
-                    WindowEvent::SystemDragEnded { bounds },
-                );
+                render::drag_ended(self.ivars().slot.id, bounds, epoch);
             }
         } else {
             let id = self.ivars().slot.id;

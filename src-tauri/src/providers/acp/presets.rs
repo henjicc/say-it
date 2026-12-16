@@ -95,14 +95,26 @@ pub fn augmented_path_entries() -> Vec<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        for extra in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Applications/Antigravity.app/Contents/Resources/app/bin",
+        ] {
             dirs.push(PathBuf::from(extra));
         }
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             dirs.push(home.join(".local/bin"));
             dirs.push(home.join(".npm-global/bin"));
             dirs.push(home.join(".volta/bin"));
+            dirs.push(home.join(".antigravity/antigravity/bin"));
             dirs.push(home.join(".antigravity/bin"));
+            dirs.push(home.join(".bun/bin"));
+            dirs.push(home.join(".cargo/bin"));
+            dirs.push(home.join("Library/pnpm"));
+            dirs.push(home.join(".asdf/shims"));
+            dirs.push(home.join(".local/share/mise/shims"));
+            dirs.push(home.join(".local/share/fnm/aliases/default/bin"));
+            dirs.push(home.join("Library/Application Support/fnm/aliases/default/bin"));
             let nvm = home.join(".nvm/versions/node");
             if let Ok(entries) = std::fs::read_dir(nvm) {
                 let mut versions: Vec<PathBuf> = entries
@@ -685,5 +697,19 @@ mod tests {
             "export PATH='/usr/local/bin:/tmp/it'\\''s $PATH'; '/Applications/My Agent/agy' 'acp' '--login'"
         );
         assert!(build_posix_login_command(None, "agy\rcmd", &[]).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_augmented_path_includes_antigravity_and_common_tool_dirs() {
+        let entries = augmented_path_entries();
+        assert!(entries
+            .iter()
+            .any(|p| p == Path::new("/Applications/Antigravity.app/Contents/Resources/app/bin")));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert!(entries.contains(&home.join(".antigravity/antigravity/bin")));
+            assert!(entries.contains(&home.join(".local/bin")));
+            assert!(entries.contains(&home.join(".bun/bin")));
+        }
     }
 }

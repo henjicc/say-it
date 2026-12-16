@@ -295,6 +295,7 @@ unsafe extern "C" {
         monitor_fn_key: bool,
         monitor_escape: bool,
         monitor_mouse_side: bool,
+        monitor_media_key: bool,
         error: *mut *mut c_char,
     ) -> *mut c_void;
     fn sayit_macos_keyboard_tap_stop(handle: *mut c_void);
@@ -935,6 +936,7 @@ pub(crate) fn start_keyboard_tap(
     monitor_fn_key: bool,
     monitor_escape: bool,
     monitor_mouse_side: bool,
+    monitor_media_key: bool,
 ) -> Result<usize, String> {
     let mut error = ptr::null_mut();
     let handle = unsafe {
@@ -948,6 +950,7 @@ pub(crate) fn start_keyboard_tap(
             monitor_fn_key,
             monitor_escape,
             monitor_mouse_side,
+            monitor_media_key,
             &mut error,
         )
     };

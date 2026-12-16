@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
+import { isWindows } from "@/lib/platform";
 import { useLocaleStore } from "@/store/useLocaleStore";
 
 type GuideLang = "zh" | "en";
@@ -55,12 +56,15 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
       "在「模型 → 插件管理」导入官方插件包后，同声传译会自动复用你现有的阿里云百炼 API Key，无需重复配置。如需指定专属业务空间，可在阿里云百炼设置里选填「业务空间 ID（可选）」。",
     step1Tip: "小贴士：单人直播/发言选「声音克隆（首次锁定）」延迟更低；多人同麦轮流发言选「声音克隆（每句跟随）」。",
     step2Title: "2. 接入 OBS 直播（推荐，免装虚拟声卡）",
-    step2Body:
-      "译音和字幕完全独立，无论你的字幕用 Spout2 透明纹理 还是 OBS 字幕浏览器源，都可以零冲突搭配使用：",
+    step2Body: isWindows
+      ? "译音和字幕完全独立，无论你的字幕用 Spout2 透明纹理 还是 OBS 字幕浏览器源，都可以零冲突搭配使用："
+      : "译音和字幕完全独立，可与 OBS 字幕浏览器源零冲突搭配使用：",
     step2Bullets: [
       "将「输出路由」设为「OBS 独立译音源（推荐直播）」，点「一键添加到 OBS」自动添加「说吧!同声传译音频」（1×1 不占画面，已自动开启「通过 OBS 控制音频」）。",
       "也可以直接复制译音源地址，在 OBS 中手动新建「浏览器」源并勾选「通过 OBS 控制音频」，混音器里就会多出一条独立译语音轨。",
-      "开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（Spout2 / OBS 字幕源 / 桌面悬浮窗）。",
+      isWindows
+        ? "开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（Spout2 / OBS 字幕源 / 桌面悬浮窗）。"
+        : "开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（OBS 字幕源 / 桌面悬浮窗）。",
     ],
     step3Title: "3. 接入腾讯会议 / Zoom / Discord（虚拟声卡）",
     step3Body:
@@ -76,10 +80,15 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
         q: "为什么译音不要外放到电脑扬声器？",
         a: "外放会被麦克风重新录进去，导致模型反复翻译自己的译音。需要自己听效果时，请开启「本地耳机监听」并佩戴耳机。",
       },
-      {
-        q: "同时开启 Spout2 字幕和 OBS 译音会冲突吗？",
-        a: "不会。Spout2 只传透明字幕画面，OBS 独立译音浏览器源只传音频，两者互不干扰、天然互补。",
-      },
+      isWindows
+        ? {
+            q: "同时开启 Spout2 字幕和 OBS 译音会冲突吗？",
+            a: "不会。Spout2 只传透明字幕画面，OBS 独立译音浏览器源只传音频，两者互不干扰、天然互补。",
+          }
+        : {
+            q: "同时开启 OBS 字幕源和 OBS 译音会冲突吗？",
+            a: "不会。OBS 字幕浏览器源只展示透明字幕画面，OBS 独立译音浏览器源只传输音频，两者互不干扰。",
+          },
     ],
     svg: {
       mic: "你的麦克风",
@@ -89,7 +98,7 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
       captionOut: "实时双语字幕",
       obsAudio: "OBS 译音浏览器源",
       obsAudioSub: "1×1 · 通过 OBS 控制音频",
-      obsCaption: "Spout2 / OBS 字幕源",
+      obsCaption: isWindows ? "Spout2 / OBS 字幕源" : "OBS 字幕浏览器源",
       obsCaptionSub: "透明双语字幕画面",
       obsMixer: "OBS 直播画面 + 独立译语音轨",
       vCable: "虚拟声卡",
@@ -108,12 +117,15 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
       "Import the official Alibaba DashScope LiveTranslate plugin in Models → Plugins. It automatically reuses your existing DashScope API Key with zero duplicate setup. Optionally enter a Workspace ID in DashScope settings if your account requires a dedicated endpoint.",
     step1Tip: "Tip: Use Voice Clone (Lock Once) for solo streaming/talks, or Voice Clone (Every Turn) when multiple speakers share the mic.",
     step2Title: "2. Connect to OBS Studio (No Virtual Cable Needed)",
-    step2Body:
-      "Translated audio and captions run on separate channels, so they work seamlessly whether your captions use Spout2 transparent textures or an OBS Browser Source:",
+    step2Body: isWindows
+      ? "Translated audio and captions run on separate channels, so they work seamlessly whether your captions use Spout2 transparent textures or an OBS Browser Source:"
+      : "Translated audio and captions run on separate channels, so they work seamlessly alongside an OBS Browser Source for captions:",
     step2Bullets: [
       "Set Output Routing to OBS Dedicated Audio (Recommended) and click Add to OBS. SayIt adds a 1×1 source with “Control audio via OBS” already enabled.",
       "Or copy the Audio Source URL into a manual OBS Browser Source and check “Control audio via OBS” to get a dedicated audio track in the OBS Mixer.",
-      "Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (Spout2, OBS Overlay, or Desktop Overlay).",
+      isWindows
+        ? "Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (Spout2, OBS Overlay, or Desktop Overlay)."
+        : "Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (OBS Overlay or Desktop Overlay).",
     ],
     step3Title: "3. Connect to Zoom / Teams / Discord (Virtual Audio Cable)",
     step3Body:
@@ -129,10 +141,15 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
         q: "Why shouldn't translated speech play through open speakers?",
         a: "Your microphone will pick up the translated playback and feed it back into the translator. If you want to monitor your translated voice, turn on Local Headphone Monitor and wear headphones.",
       },
-      {
-        q: "Does OBS Audio conflict with Spout2 captions?",
-        a: "Not at all. Spout2 carries only transparent video frames while the OBS audio browser source carries only audio—they complement each other cleanly.",
-      },
+      isWindows
+        ? {
+            q: "Does OBS Audio conflict with Spout2 captions?",
+            a: "Not at all. Spout2 carries only transparent video frames while the OBS audio browser source carries only audio—they complement each other cleanly.",
+          }
+        : {
+            q: "Does OBS Audio conflict with OBS caption sources?",
+            a: "Not at all. The caption browser source carries only transparent video overlays while the dedicated OBS audio source carries only audio.",
+          },
     ],
     svg: {
       mic: "Your Mic",
@@ -142,7 +159,7 @@ const GUIDE_COPY: Record<GuideLang, GuideCopy> = {
       captionOut: "Live Captions",
       obsAudio: "OBS Audio Source",
       obsAudioSub: "1×1 · Control Audio via OBS",
-      obsCaption: "Spout2 / OBS Captions",
+      obsCaption: isWindows ? "Spout2 / OBS Captions" : "OBS Captions",
       obsCaptionSub: "Transparent Overlay",
       obsMixer: "OBS Scene + Dedicated Audio Track",
       vCable: "Virtual Cable",

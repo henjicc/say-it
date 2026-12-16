@@ -29,6 +29,18 @@ pub const VK_MOUSE_X2: u16 = 0x06;
 pub const VK_MOUSE_X3: u16 = 0x101;
 #[cfg(target_os = "macos")]
 pub const VK_MOUSE_X4: u16 = 0x102;
+#[cfg(target_os = "macos")]
+pub const VK_VOLUME_MUTE: u16 = 0xAD;
+#[cfg(target_os = "macos")]
+pub const VK_VOLUME_DOWN: u16 = 0xAE;
+#[cfg(target_os = "macos")]
+pub const VK_VOLUME_UP: u16 = 0xAF;
+#[cfg(target_os = "macos")]
+pub const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
+#[cfg(target_os = "macos")]
+pub const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
+#[cfg(target_os = "macos")]
+pub const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
 
 #[cfg(target_os = "macos")]
 fn is_mouse_button_vk(vk: u16) -> bool {
@@ -36,6 +48,24 @@ fn is_mouse_button_vk(vk: u16) -> bool {
         vk,
         VK_MOUSE_MIDDLE | VK_MOUSE_X1 | VK_MOUSE_X2 | VK_MOUSE_X3 | VK_MOUSE_X4
     )
+}
+
+#[cfg(target_os = "macos")]
+fn is_media_key_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_VOLUME_MUTE
+            | VK_VOLUME_DOWN
+            | VK_VOLUME_UP
+            | VK_MEDIA_NEXT_TRACK
+            | VK_MEDIA_PREV_TRACK
+            | VK_MEDIA_PLAY_PAUSE
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_native_tap_vk(vk: u16) -> bool {
+    is_mouse_button_vk(vk) || is_media_key_vk(vk)
 }
 
 pub(crate) const INTERNAL_EXTRA_INFO: usize = 0x5341_5949_544B;
@@ -106,6 +136,15 @@ struct MouseSideDictationGroup {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct NativeTapAssistantBinding {
+    vk: u16,
+    mods: u8,
+    action: crate::application::assistant::AssistantAction,
+    trigger_mode: crate::state::ShortcutTriggerMode,
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct KeyboardTapHandle {
     native: usize,
@@ -113,6 +152,7 @@ struct KeyboardTapHandle {
     monitor_fn_key: bool,
     monitor_escape: bool,
     monitor_mouse_side: bool,
+    monitor_media_key: bool,
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -139,6 +179,23 @@ static MOUSE_SIDE_DICTATION_GROUPS: OnceLock<Mutex<Vec<MouseSideDictationGroup>>
 #[cfg(target_os = "macos")]
 static MOUSE_SIDE_ACTIVE_DICTATION: OnceLock<Mutex<Option<(u16, u8)>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
+static NATIVE_TAP_ASSISTANT_BINDINGS: OnceLock<Mutex<Vec<NativeTapAssistantBinding>>> =
+    OnceLock::new();
+#[cfg(target_os = "macos")]
+static NATIVE_TAP_ACTIVE_ASSISTANT: OnceLock<
+    Mutex<
+        Option<(
+            u16,
+            crate::application::assistant::AssistantAction,
+            crate::state::ShortcutTriggerMode,
+        )>,
+    >,
+> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static NATIVE_TAP_SUBTITLE_BINDING: OnceLock<Mutex<Option<(u16, u8)>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static NATIVE_TAP_ACTIVE_SUBTITLE: OnceLock<Mutex<Option<u16>>> = OnceLock::new();
+#[cfg(target_os = "macos")]
 static MOUSE_CAPTURED_DOWN_VK: AtomicU16 = AtomicU16::new(0);
 #[cfg(target_os = "macos")]
 static KEYBOARD_TAP: OnceLock<Mutex<Option<KeyboardTapHandle>>> = OnceLock::new();
@@ -158,6 +215,10 @@ pub fn init(app: AppHandle) {
         let _ = FN_ACTIVE_ASSISTANT.set(Mutex::new(None));
         let _ = MOUSE_SIDE_DICTATION_GROUPS.set(Mutex::new(Vec::new()));
         let _ = MOUSE_SIDE_ACTIVE_DICTATION.set(Mutex::new(None));
+        let _ = NATIVE_TAP_ASSISTANT_BINDINGS.set(Mutex::new(Vec::new()));
+        let _ = NATIVE_TAP_ACTIVE_ASSISTANT.set(Mutex::new(None));
+        let _ = NATIVE_TAP_SUBTITLE_BINDING.set(Mutex::new(None));
+        let _ = NATIVE_TAP_ACTIVE_SUBTITLE.set(Mutex::new(None));
         let _ = KEYBOARD_TAP.set(Mutex::new(None));
     }
 }
@@ -352,7 +413,7 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
             continue;
         }
         #[cfg(target_os = "macos")]
-        if is_mouse_button_vk(binding.vk) {
+        if is_native_tap_vk(binding.vk) {
             let group = if let Some(group) = mouse_side_groups
                 .iter_mut()
                 .find(|group| group.vk == binding.vk && group.mods == binding.mods)
@@ -374,7 +435,7 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
                 &mut group.toggle_profile_id
             };
             if target.is_some() {
-                return Err("鼠标侧键快捷键的相同触发方式重复".into());
+                return Err("特殊按键快捷键的相同触发方式重复".into());
             }
             *target = Some(binding.profile_id.clone());
             continue;
@@ -518,26 +579,51 @@ pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
     if mods & MOD_CAPSLOCK != 0 {
         return Err("Caps Lock 组合修饰键目前仅支持 Windows".into());
     }
-    #[cfg(target_os = "macos")]
-    if is_mouse_button_vk(vk) {
-        return Err("macOS 端鼠标按键目前仅支持语音输入快捷键，实时字幕请改用键盘快捷键".into());
-    }
     let app = APP
         .get()
         .ok_or_else(|| "全局快捷键尚未初始化".to_string())?;
-    let shortcut =
-        shortcut_string(vk, mods).ok_or_else(|| "当前平台不支持这个字幕快捷键".to_string())?;
     let storage = SUBTITLE_SHORTCUT
         .get()
         .ok_or_else(|| "字幕快捷键状态尚未初始化".to_string())?;
     let mut current = storage
         .lock()
         .map_err(|_| "字幕快捷键状态锁失败".to_string())?;
+    #[cfg(target_os = "macos")]
+    if is_native_tap_vk(vk) {
+        let previous_global = current.take();
+        if let Some(old) = &previous_global {
+            let _ = app.global_shortcut().unregister(old.as_str());
+        }
+        if let Err(error) = configure_native_subtitle_binding(Some((vk, mods))) {
+            if let Some(old) = previous_global {
+                match register_subtitle_shortcut(app, &old) {
+                    Ok(()) => *current = Some(old),
+                    Err(restore_error) => {
+                        return Err(format!("{error}；恢复原字幕快捷键失败：{restore_error}"));
+                    }
+                }
+            }
+            return Err(error);
+        }
+        return Ok(());
+    }
+    let shortcut =
+        shortcut_string(vk, mods).ok_or_else(|| "当前平台不支持这个字幕快捷键".to_string())?;
+    #[cfg(target_os = "macos")]
+    let previous_native = current_native_subtitle_binding();
+    #[cfg(target_os = "macos")]
+    configure_native_subtitle_binding(None)?;
     let previous = current.take();
     if let Some(old) = &previous {
         let _ = app.global_shortcut().unregister(old.as_str());
     }
     if let Err(error) = register_subtitle_shortcut(app, &shortcut) {
+        #[cfg(target_os = "macos")]
+        if let Some(old_native) = previous_native {
+            if let Err(restore_error) = configure_native_subtitle_binding(Some(old_native)) {
+                return Err(format!("{error}；恢复原字幕快捷键失败：{restore_error}"));
+            }
+        }
         if let Some(old) = previous {
             match register_subtitle_shortcut(app, &old) {
                 Ok(()) => *current = Some(old),
@@ -555,6 +641,10 @@ pub fn set_subtitle_hotkey(vk: u16, mods: u8) -> Result<(), String> {
 /// 字幕热键当前是否已成功注册为全局快捷键。
 /// 注册了就不需要前端的焦点兜底，否则同一次按键会 toggle 两次。
 pub fn subtitle_hotkey_registered() -> bool {
+    #[cfg(target_os = "macos")]
+    if current_native_subtitle_binding().is_some() {
+        return true;
+    }
     SUBTITLE_SHORTCUT
         .get()
         .and_then(|storage| storage.lock().ok())
@@ -563,6 +653,10 @@ pub fn subtitle_hotkey_registered() -> bool {
 
 pub fn clear_subtitle_hotkey() {
     unregister(SUBTITLE_SHORTCUT.get());
+    #[cfg(target_os = "macos")]
+    {
+        let _ = configure_native_subtitle_binding(None);
+    }
 }
 
 pub fn set_capturing(active: bool) {
@@ -592,6 +686,19 @@ pub fn code_to_vk(code: &str) -> Option<u16> {
         "MouseX3" => Some(VK_MOUSE_X3),
         #[cfg(target_os = "macos")]
         "MouseX4" => Some(VK_MOUSE_X4),
+        #[cfg(target_os = "macos")]
+        "AudioVolumeMute" => Some(VK_VOLUME_MUTE),
+        #[cfg(target_os = "macos")]
+        "AudioVolumeDown" => Some(VK_VOLUME_DOWN),
+        #[cfg(target_os = "macos")]
+        "AudioVolumeUp" => Some(VK_VOLUME_UP),
+        #[cfg(target_os = "macos")]
+        "MediaTrackNext" => Some(VK_MEDIA_NEXT_TRACK),
+        #[cfg(target_os = "macos")]
+        "MediaTrackPrevious" => Some(VK_MEDIA_PREV_TRACK),
+        #[cfg(target_os = "macos")]
+        "MediaPlayPause" => Some(VK_MEDIA_PLAY_PAUSE),
+        "NumLock" => Some(0x90),
         "Space" => Some(0x20),
         "Enter" => Some(0x0d),
         "NumpadEnter" => Some(0x10d),
@@ -656,6 +763,21 @@ fn clear_active_fn_state() {
         }
     }
     if let Some(slot) = FN_ACTIVE_ASSISTANT.get() {
+        if let Ok(mut active) = slot.lock() {
+            *active = None;
+        }
+    }
+    if let Some(slot) = MOUSE_SIDE_ACTIVE_DICTATION.get() {
+        if let Ok(mut active) = slot.lock() {
+            *active = None;
+        }
+    }
+    if let Some(slot) = NATIVE_TAP_ACTIVE_ASSISTANT.get() {
+        if let Ok(mut active) = slot.lock() {
+            *active = None;
+        }
+    }
+    if let Some(slot) = NATIVE_TAP_ACTIVE_SUBTITLE.get() {
         if let Ok(mut active) = slot.lock() {
             *active = None;
         }
@@ -740,6 +862,80 @@ pub(crate) fn set_assistant_fn_bindings(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn set_assistant_tap_bindings(
+    bindings: Vec<(
+        u16,
+        u8,
+        crate::application::assistant::AssistantAction,
+        crate::state::ShortcutTriggerMode,
+    )>,
+) -> Result<(), String> {
+    if let Some(slot) = NATIVE_TAP_ACTIVE_ASSISTANT.get() {
+        if let Ok(mut active) = slot.lock() {
+            *active = None;
+        }
+    }
+    let storage = NATIVE_TAP_ASSISTANT_BINDINGS
+        .get()
+        .ok_or_else(|| "智能助手原生按键状态尚未初始化".to_string())?;
+    let previous = storage
+        .lock()
+        .map_err(|_| "智能助手原生按键状态锁失败".to_string())?
+        .clone();
+    *storage
+        .lock()
+        .map_err(|_| "智能助手原生按键状态锁失败".to_string())? = bindings
+        .into_iter()
+        .map(|(vk, mods, action, trigger_mode)| NativeTapAssistantBinding {
+            vk,
+            mods,
+            action,
+            trigger_mode,
+        })
+        .collect();
+    if let Err(error) = refresh_keyboard_tap() {
+        if let Ok(mut current) = storage.lock() {
+            *current = previous;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn current_native_subtitle_binding() -> Option<(u16, u8)> {
+    NATIVE_TAP_SUBTITLE_BINDING
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|slot| *slot)
+}
+
+#[cfg(target_os = "macos")]
+fn configure_native_subtitle_binding(binding: Option<(u16, u8)>) -> Result<(), String> {
+    if let Some(slot) = NATIVE_TAP_ACTIVE_SUBTITLE.get() {
+        if let Ok(mut active) = slot.lock() {
+            *active = None;
+        }
+    }
+    let storage = NATIVE_TAP_SUBTITLE_BINDING
+        .get()
+        .ok_or_else(|| "字幕原生按键状态尚未初始化".to_string())?;
+    let previous = *storage
+        .lock()
+        .map_err(|_| "字幕原生按键状态锁失败".to_string())?;
+    *storage
+        .lock()
+        .map_err(|_| "字幕原生按键状态锁失败".to_string())? = binding;
+    if let Err(error) = refresh_keyboard_tap() {
+        if let Ok(mut current) = storage.lock() {
+            *current = previous;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn configure_mouse_side_dictation(groups: Vec<MouseSideDictationGroup>) -> Result<(), String> {
     if let Some(slot) = MOUSE_SIDE_ACTIVE_DICTATION.get() {
         if let Ok(mut active) = slot.lock() {
@@ -768,12 +964,14 @@ fn keyboard_tap_requirements(
     has_fn_binding: bool,
     dictation_active: bool,
     has_mouse_side_binding: bool,
-) -> (bool, bool, bool, bool) {
+    has_media_key_binding: bool,
+) -> (bool, bool, bool, bool, bool) {
     (
         capturing || has_caps_lock_binding,
         capturing || has_fn_binding,
         dictation_active,
         capturing || has_mouse_side_binding,
+        capturing || has_media_key_binding,
     )
 }
 
@@ -799,22 +997,32 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
             .get()
             .and_then(|bindings| bindings.lock().ok())
             .is_some_and(|bindings| !bindings.is_empty());
-    let has_mouse_side_binding = MOUSE_SIDE_DICTATION_GROUPS
-        .get()
-        .and_then(|groups| groups.lock().ok())
-        .is_some_and(|groups| !groups.is_empty());
-    let (want_caps_lock, monitor_fn_key, monitor_escape, monitor_mouse_side) =
+    let has_tap_kind = |pred: fn(u16) -> bool| -> bool {
+        MOUSE_SIDE_DICTATION_GROUPS
+            .get()
+            .and_then(|groups| groups.lock().ok())
+            .is_some_and(|groups| groups.iter().any(|g| pred(g.vk)))
+            || NATIVE_TAP_ASSISTANT_BINDINGS
+                .get()
+                .and_then(|bindings| bindings.lock().ok())
+                .is_some_and(|bindings| bindings.iter().any(|b| pred(b.vk)))
+            || current_native_subtitle_binding().is_some_and(|(vk, _)| pred(vk))
+    };
+    let has_mouse_side_binding = has_tap_kind(is_mouse_button_vk);
+    let has_media_key_binding = has_tap_kind(is_media_key_vk);
+    let (want_caps_lock, monitor_fn_key, monitor_escape, monitor_mouse_side, monitor_media_key) =
         keyboard_tap_requirements(
             CAPTURING.load(Ordering::SeqCst),
             has_caps_lock_binding,
             has_fn_binding,
             DICTATION_ACTIVE.load(Ordering::SeqCst),
             has_mouse_side_binding,
+            has_media_key_binding,
         );
-    // 缺少输入监控权限时若还需要监听 Fn、鼠标侧键或 Esc，先按实际可用能力启动 tap 并如实记录状态，
+    // 缺少输入监控权限时若还需要监听 Fn、鼠标按键、媒体键或 Esc，先按实际可用能力启动 tap 并如实记录状态，
     // 避免连带瘫痪 Fn 录制和 Esc 取消；授予输入监控权限后再次调用即可重建补上 Caps Lock。
     let monitor_caps_lock = if want_caps_lock
-        && (monitor_fn_key || monitor_escape || monitor_mouse_side)
+        && (monitor_fn_key || monitor_escape || monitor_mouse_side || monitor_media_key)
         && !crate::macos_native::input_monitoring_granted()
     {
         false
@@ -832,6 +1040,7 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
         monitor_fn_key,
         monitor_escape,
         monitor_mouse_side,
+        monitor_media_key,
     );
     if current.as_ref().is_some_and(|handle| {
         (
@@ -839,6 +1048,7 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
             handle.monitor_fn_key,
             handle.monitor_escape,
             handle.monitor_mouse_side,
+            handle.monitor_media_key,
         ) == desired
     }) {
         return Ok(());
@@ -846,7 +1056,12 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
     if let Some(handle) = current.take() {
         crate::macos_native::stop_keyboard_tap(handle.native);
     }
-    if monitor_caps_lock || monitor_fn_key || monitor_escape || monitor_mouse_side {
+    if monitor_caps_lock
+        || monitor_fn_key
+        || monitor_escape
+        || monitor_mouse_side
+        || monitor_media_key
+    {
         let native = crate::macos_native::start_keyboard_tap(
             handle_caps_lock_event,
             handle_fn_key_event,
@@ -856,6 +1071,7 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
             monitor_fn_key,
             monitor_escape,
             monitor_mouse_side,
+            monitor_media_key,
         )?;
         *current = Some(KeyboardTapHandle {
             native,
@@ -863,6 +1079,7 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
             monitor_fn_key,
             monitor_escape,
             monitor_mouse_side,
+            monitor_media_key,
         });
     }
     Ok(())
@@ -1070,6 +1287,41 @@ unsafe extern "C" fn handle_mouse_side_event(
             }
             return true;
         }
+        let active_assistant = NATIVE_TAP_ACTIVE_ASSISTANT
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|mut slot| {
+                if slot.is_some_and(|(active_vk, _, _)| active_vk == vk) {
+                    slot.take()
+                } else {
+                    None
+                }
+            });
+        if let Some((_, action, trigger_mode)) = active_assistant {
+            if let Some(app) = APP.get() {
+                crate::application::assistant::handle_native_fn_shortcut(
+                    app.clone(),
+                    action,
+                    trigger_mode,
+                    false,
+                );
+            }
+            return true;
+        }
+        let active_subtitle = NATIVE_TAP_ACTIVE_SUBTITLE
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .is_some_and(|mut slot| {
+                if *slot == Some(vk) {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        if active_subtitle {
+            return true;
+        }
         return false;
     }
     if let Some(group) = MOUSE_SIDE_DICTATION_GROUPS
@@ -1077,19 +1329,79 @@ unsafe extern "C" fn handle_mouse_side_event(
         .and_then(|groups| groups.lock().ok())
         .and_then(|groups| groups.iter().find(|g| g.vk == vk && g.mods == mods).cloned())
     {
-        if let Some(slot) = MOUSE_SIDE_ACTIVE_DICTATION.get() {
-            if let Ok(mut active) = slot.lock() {
-                *active = Some((group.vk, group.mods));
+        let already_down = MOUSE_SIDE_ACTIVE_DICTATION
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .is_some_and(|mut active| {
+                if active.is_some_and(|(active_vk, _)| active_vk == group.vk) {
+                    true
+                } else {
+                    *active = Some((group.vk, group.mods));
+                    false
+                }
+            });
+        if !already_down {
+            if let Some(app) = APP.get() {
+                dispatch_dictation_group_key(
+                    app,
+                    true,
+                    &group.press_state,
+                    &group.toggle_profile_id,
+                    &group.press_hold_profile_id,
+                );
             }
         }
-        if let Some(app) = APP.get() {
-            dispatch_dictation_group_key(
-                app,
-                true,
-                &group.press_state,
-                &group.toggle_profile_id,
-                &group.press_hold_profile_id,
-            );
+        return true;
+    }
+    if let Some(binding) = NATIVE_TAP_ASSISTANT_BINDINGS
+        .get()
+        .and_then(|bindings| bindings.lock().ok())
+        .and_then(|bindings| {
+            bindings
+                .iter()
+                .find(|b| b.vk == vk && b.mods == mods)
+                .copied()
+        })
+    {
+        let already_down = NATIVE_TAP_ACTIVE_ASSISTANT
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .is_some_and(|mut active| {
+                if active.is_some_and(|(active_vk, _, _)| active_vk == binding.vk) {
+                    true
+                } else {
+                    *active = Some((binding.vk, binding.action, binding.trigger_mode));
+                    false
+                }
+            });
+        if !already_down {
+            if let Some(app) = APP.get() {
+                crate::application::assistant::handle_native_fn_shortcut(
+                    app.clone(),
+                    binding.action,
+                    binding.trigger_mode,
+                    true,
+                );
+            }
+        }
+        return true;
+    }
+    if current_native_subtitle_binding() == Some((vk, mods)) {
+        let already_down = NATIVE_TAP_ACTIVE_SUBTITLE
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .is_some_and(|mut active| {
+                if *active == Some(vk) {
+                    true
+                } else {
+                    *active = Some(vk);
+                    false
+                }
+            });
+        if !already_down {
+            if let Some(app) = APP.get() {
+                crate::application::subtitles::request_toggle(app.clone());
+            }
         }
         return true;
     }
@@ -1183,6 +1495,7 @@ pub(crate) fn shortcut_string(vk: u16, mods: u8) -> Option<String> {
         0x22 => "PageDown".to_string(),
         0x13 => "Pause".to_string(),
         0x2c => "PrintScreen".to_string(),
+        0x90 => "NumLock".to_string(),
         0x60..=0x69 => format!("Numpad{}", vk - 0x60),
         0x6a => "NumpadMultiply".to_string(),
         0x6b => "NumpadAdd".to_string(),
@@ -1220,6 +1533,7 @@ mod tests {
             ("PageDown", "PageDown"),
             ("NumpadEnter", "NumpadEnter"),
             ("NumpadEqual", "NumpadEqual"),
+            ("NumLock", "NumLock"),
             ("F20", "F20"),
             ("F24", "F24"),
         ] {
@@ -1253,6 +1567,15 @@ mod tests {
         assert_eq!(code_to_vk("MouseX2"), Some(VK_MOUSE_X2));
         assert_eq!(code_to_vk("MouseX3"), Some(VK_MOUSE_X3));
         assert_eq!(code_to_vk("MouseX4"), Some(VK_MOUSE_X4));
+        assert_eq!(code_to_vk("MediaPlayPause"), Some(VK_MEDIA_PLAY_PAUSE));
+        assert_eq!(code_to_vk("MediaTrackNext"), Some(VK_MEDIA_NEXT_TRACK));
+        assert_eq!(code_to_vk("MediaTrackPrevious"), Some(VK_MEDIA_PREV_TRACK));
+        assert_eq!(code_to_vk("AudioVolumeMute"), Some(VK_VOLUME_MUTE));
+        assert_eq!(code_to_vk("AudioVolumeDown"), Some(VK_VOLUME_DOWN));
+        assert_eq!(code_to_vk("AudioVolumeUp"), Some(VK_VOLUME_UP));
+        assert!(is_native_tap_vk(VK_MOUSE_MIDDLE));
+        assert!(is_native_tap_vk(VK_MEDIA_PLAY_PAUSE));
+        assert!(is_native_tap_vk(VK_VOLUME_UP));
         assert_eq!(macos_modifiers((1 << 17) | (1 << 20)), MOD_SHIFT | MOD_WIN);
     }
 
@@ -1260,28 +1583,32 @@ mod tests {
     #[test]
     fn keyboard_tap_only_monitors_escape_while_dictation_is_active() {
         assert_eq!(
-            keyboard_tap_requirements(false, false, false, false, false),
-            (false, false, false, false)
+            keyboard_tap_requirements(false, false, false, false, false, false),
+            (false, false, false, false, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(false, true, false, false, false),
-            (true, false, false, false)
+            keyboard_tap_requirements(false, true, false, false, false, false),
+            (true, false, false, false, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(false, false, true, false, false),
-            (false, true, false, false)
+            keyboard_tap_requirements(false, false, true, false, false, false),
+            (false, true, false, false, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(false, false, false, true, false),
-            (false, false, true, false)
+            keyboard_tap_requirements(false, false, false, true, false, false),
+            (false, false, true, false, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(false, false, false, false, true),
-            (false, false, false, true)
+            keyboard_tap_requirements(false, false, false, false, true, false),
+            (false, false, false, true, false)
         );
         assert_eq!(
-            keyboard_tap_requirements(true, false, false, true, false),
-            (true, true, true, true)
+            keyboard_tap_requirements(false, false, false, false, false, true),
+            (false, false, false, false, true)
+        );
+        assert_eq!(
+            keyboard_tap_requirements(true, false, false, true, false, false),
+            (true, true, true, true, true)
         );
     }
 }

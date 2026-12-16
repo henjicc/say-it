@@ -20,6 +20,7 @@ use sayit_overlay_core::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct Frame {
@@ -32,6 +33,8 @@ pub(crate) struct Frame {
     pub alpha: f32,
     pub look: Look,
     pub screen: Option<ScreenInfo>,
+    /// 该帧所对应的系统拖拽代际；低于槽位当前代际时保持窗口现有 OS 原点，防止松手瞬间旧帧回跳。
+    pub drag_epoch: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -57,6 +60,8 @@ pub(crate) struct CommitSlot {
     pub focusable: bool,
     /// 对应 `OverlaySpec::CLICK_THROUGH`：建窗时的初始点击穿透状态。
     pub click_through: bool,
+    /// 单调递增的系统拖拽代际；每次 `begin_system_drag` 递增，防止拖拽中及松手瞬间的旧坐标帧/定位指令回跳。
+    drag_epoch: AtomicU64,
     pending: Mutex<Pending>,
     pub mirror: Mutex<Mirror>,
 }
@@ -67,6 +72,7 @@ impl CommitSlot {
             placement,
             focusable: false,
             click_through: true,
+            drag_epoch: AtomicU64::new(0),
             pending: Mutex::new(Pending {
                 queue: CommitQueue::new(),
                 scheduled: false,
@@ -75,7 +81,19 @@ impl CommitSlot {
             mirror: Mutex::new(Mirror::default()),
         }
     }
+    pub fn drag_epoch(&self) -> u64 {
+        self.drag_epoch.load(Ordering::Acquire)
+    }
+    pub fn begin_drag(&self) -> u64 {
+        self.drag_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
     pub fn push(self: &Arc<Self>, op: MainOp<Frame>) {
+        self.push_with_epoch(op, self.drag_epoch());
+    }
+    pub fn push_with_epoch(self: &Arc<Self>, op: MainOp<Frame>, epoch: u64) {
+        if matches!(op, MainOp::MoveTo { .. } | MainOp::SetBounds(_)) && epoch < self.drag_epoch() {
+            return;
+        }
         let schedule = {
             let mut pending = self.pending.lock().expect("overlay commit poisoned");
             pending.queue.push(op);
@@ -225,7 +243,7 @@ impl MainHost {
         self.panel.orderFrontRegardless();
     }
 
-    fn set_bounds(&self, bounds: PxRect, screen_hint: Option<u32>) {
+    fn set_bounds(&self, bounds: PxRect, screen_hint: Option<u32>, lock_origin: bool) {
         if bounds.width <= 0 || bounds.height <= 0 {
             return;
         }
@@ -243,9 +261,9 @@ impl MainHost {
         else {
             return;
         };
-        // 拖拽中位置归系统：渲染线程的帧和定位命令带的都是稍早的位置，照它摆会把窗口
-        // 从指针下拽开。只跟随尺寸，左上角保持在系统拖到的地方。
-        if self.view.is_dragging() {
+        // 拖拽中及松手后渲染线程尚未消化完本次拖拽前，位置归系统：渲染线程的帧和定位命令带的都是
+        // 稍早的位置，照它摆会把窗口从指针下拽开或松手闪跳。只跟随尺寸，左上角保持在当前 OS 位置。
+        if lock_origin {
             let current = self.panel.frame();
             frame.origin.x = current.origin.x;
             frame.origin.y = current.origin.y + current.size.height - frame.size.height;
@@ -294,9 +312,16 @@ impl MainHost {
                         return;
                     }
                 }
+                let lock_origin =
+                    self.view.is_dragging() || frame.drag_epoch < self.slot.drag_epoch();
                 {
                     let mut mirror = self.slot.mirror.lock().expect("overlay mirror poisoned");
-                    mirror.bounds = frame.layout;
+                    if lock_origin {
+                        mirror.bounds.width = frame.layout.width;
+                        mirror.bounds.height = frame.layout.height;
+                    } else {
+                        mirror.bounds = frame.layout;
+                    }
                     mirror.offset = frame.offset;
                     mirror.dpi = frame.dpi;
                     mirror.content_size = (frame.bounds.width != frame.layout.width
@@ -304,7 +329,7 @@ impl MainHost {
                         || frame.offset != (0, 0))
                         .then_some((frame.bounds.width, frame.bounds.height));
                 }
-                self.set_bounds(frame.bounds, frame.screen.map(|s| s.id));
+                self.set_bounds(frame.bounds, frame.screen.map(|s| s.id), lock_origin);
                 // 宿主建立时取的是焦点屏的缩放，窗口可能落在缩放不同的另一块屏上，
                 // 而且不一定触发缩放变化通知：让宿主改用面板的实际缩放重画。
                 let actual = screen::dpi_for_scale(self.panel.backingScaleFactor());
@@ -393,6 +418,7 @@ impl MainHost {
                 CursorUpdate::None
             }
             MainOp::SetBounds(bounds) => {
+                let lock_origin = self.view.is_dragging();
                 let mirror = self.slot.snapshot();
                 if let (Some(x), Some(y)) = (
                     bounds.x.checked_add(mirror.offset.0),
@@ -400,28 +426,32 @@ impl MainHost {
                 ) {
                     let (width, height) =
                         mirror.content_size.unwrap_or((bounds.width, bounds.height));
-                    self.set_bounds(PxRect::new(x, y, width, height), None);
-                    self.slot
-                        .mirror
-                        .lock()
-                        .expect("overlay mirror poisoned")
-                        .bounds = bounds;
+                    self.set_bounds(PxRect::new(x, y, width, height), None, lock_origin);
+                    let mut mirror = self.slot.mirror.lock().expect("overlay mirror poisoned");
+                    if lock_origin {
+                        mirror.bounds.width = bounds.width;
+                        mirror.bounds.height = bounds.height;
+                    } else {
+                        mirror.bounds = bounds;
+                    }
                 }
                 CursorUpdate::SyncIfHovered { just_shown: false }
             }
             MainOp::MoveTo { x, y } => {
-                let mirror = self.slot.snapshot();
-                if let (Some(x_frame), Some(y_frame)) = (
-                    x.checked_add(mirror.offset.0),
-                    y.checked_add(mirror.offset.1),
-                ) {
-                    let (width, height) = mirror
-                        .content_size
-                        .unwrap_or((mirror.bounds.width, mirror.bounds.height));
-                    self.set_bounds(PxRect::new(x_frame, y_frame, width, height), None);
-                    let mut mirror = self.slot.mirror.lock().expect("overlay mirror poisoned");
-                    mirror.bounds.x = x;
-                    mirror.bounds.y = y;
+                if !self.view.is_dragging() {
+                    let mirror = self.slot.snapshot();
+                    if let (Some(x_frame), Some(y_frame)) = (
+                        x.checked_add(mirror.offset.0),
+                        y.checked_add(mirror.offset.1),
+                    ) {
+                        let (width, height) = mirror
+                            .content_size
+                            .unwrap_or((mirror.bounds.width, mirror.bounds.height));
+                        self.set_bounds(PxRect::new(x_frame, y_frame, width, height), None, false);
+                        let mut mirror = self.slot.mirror.lock().expect("overlay mirror poisoned");
+                        mirror.bounds.x = x;
+                        mirror.bounds.y = y;
+                    }
                 }
                 CursorUpdate::SyncIfHovered { just_shown: false }
             }
@@ -468,5 +498,20 @@ mod tests {
         assert!(!CommitSlot::schedule(&mut pending));
         pending.queue.push(MainOp::RaiseTopmost);
         assert!(CommitSlot::schedule(&mut pending));
+    }
+
+    #[test]
+    fn stale_drag_epoch_drops_move_and_set_bounds_ops() {
+        let slot = Arc::new(CommitSlot::new(WindowId(1), Placement::Free));
+        let epoch = slot.begin_drag();
+        assert_eq!(epoch, 1);
+        slot.push_with_epoch(MainOp::MoveTo { x: 10, y: 20 }, 0);
+        slot.push_with_epoch(MainOp::SetBounds(PxRect::new(10, 20, 100, 50)), 0);
+        assert!(slot.take_for_test().is_empty());
+        slot.push_with_epoch(MainOp::MoveTo { x: 30, y: 40 }, epoch);
+        assert!(matches!(
+            slot.take_for_test().as_slice(),
+            [MainOp::MoveTo { x: 30, y: 40 }]
+        ));
     }
 }
