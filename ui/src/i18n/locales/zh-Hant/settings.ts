@@ -532,7 +532,7 @@ export const zhHantSettings: Record<keyof typeof zhSettings, string> = {
   "settings.micCue.micGroup": "麥克風",
   "settings.micCue.inputDevice": "輸入裝置",
   "settings.micCue.keepAlive": "麥克風保活",
-  "settings.micCue.keepAliveHint": "語音輸入結束後保持麥克風待機並保留短暫預錄緩衝，避免下次按下快捷鍵時開頭吃字。",
+  "settings.micCue.keepAliveHint": "語音輸入結束後保持麥克風待機並保留短暫預錄緩衝，避免下次按下快捷鍵時開頭吃字；使用藍牙耳機時建議選「用完即關」以立即釋放通話通道。",
   "settings.micCue.alwaysOnNotice": "一直保持時，系統會持續顯示麥克風使用狀態；使用藍牙耳機時可能會停留在通話模式並降低播放音質。",
   "settings.micCue.cuesGroup": "提示音",
   "settings.micCue.enableCues": "啟用音訊提示",

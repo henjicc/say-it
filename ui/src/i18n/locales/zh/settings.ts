@@ -530,7 +530,7 @@ export const zhSettings = {
   "settings.micCue.micGroup": "麦克风",
   "settings.micCue.inputDevice": "输入设备",
   "settings.micCue.keepAlive": "麦克风保活",
-  "settings.micCue.keepAliveHint": "语音输入结束后保持麦克风待命并保留短暂预录缓冲，避免下次按下快捷键开头吞字。",
+  "settings.micCue.keepAliveHint": "语音输入结束后保持麦克风待命并保留短暂预录缓冲，避免下次按下快捷键开头吞字；使用蓝牙耳机时建议选「用完即关」以立即释放通话通道。",
   "settings.micCue.alwaysOnNotice": "一直保持时，系统会持续显示麦克风使用状态；使用蓝牙耳机时可能停留在通话模式并降低播放音质。",
   "settings.micCue.cuesGroup": "提示音",
   "settings.micCue.enableCues": "启用音频提示",

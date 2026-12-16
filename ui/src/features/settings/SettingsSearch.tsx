@@ -127,7 +127,7 @@ export function getSettingsSearchItems(translate: typeof defaultT = defaultT): S
       tabLabel: audioTab,
       section: translate("settings.micCue.micGroup"),
       targetText: translate("settings.micCue.keepAlive"),
-      keywords: "麦克风保活 麦克风 设备 关闭 延迟 秒 常开 一直保持 预录 microphone keep alive warm pre-roll always on",
+      keywords: "麦克风保活 麦克风 设备 关闭 延迟 秒 常开 一直保持 预录 蓝牙 蓝牙耳机 无线耳机 耳机 释放 microphone keep alive warm pre-roll always on bluetooth headset release",
     },
     {
       id: "audio-cues",

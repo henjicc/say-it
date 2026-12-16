@@ -193,6 +193,55 @@ function CuePicker({
   );
 }
 
+export function MicKeepAliveRow() {
+  const t = useT();
+  const prefs = useDictPrefs((s) => s.prefs);
+  const patch = useDictPrefs((s) => s.patch);
+  const keepAliveValue = String(Math.max(0, prefs.keepAliveMs || 0));
+
+  return (
+    <Row
+      label={t("settings.micCue.keepAlive")}
+      hint={t("settings.micCue.keepAliveHint")}
+      controlId="mic-keep-alive"
+      message={
+        prefs.micAlwaysOn ? (
+          <span className="text-[var(--color-fg-muted)]">
+            {t("settings.micCue.alwaysOnNotice")}
+          </span>
+        ) : undefined
+      }
+    >
+      <Select
+        id="mic-keep-alive"
+        className="w-40"
+        aria-label={t("settings.micCue.keepAlive")}
+        value={prefs.micAlwaysOn ? "always" : keepAliveValue}
+        onChange={(e) => {
+          const raw = e.target.value;
+          if (raw === "always") {
+            void patch({ micAlwaysOn: true });
+          } else {
+            void patch({ micAlwaysOn: false, keepAliveMs: Math.max(0, Number(raw) || 0) });
+          }
+        }}
+      >
+        {MIC_KEEP_ALIVE_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>
+            {t(option.labelKey)}
+          </option>
+        ))}
+        {!prefs.micAlwaysOn
+          && !MIC_KEEP_ALIVE_OPTIONS.some((option) => option.value === keepAliveValue) && (
+            <option value={keepAliveValue}>
+              {t("settings.micCue.customSeconds", { seconds: Math.round((prefs.keepAliveMs || 0) / 1000) })}
+            </option>
+          )}
+      </Select>
+    </Row>
+  );
+}
+
 export function SettingsMicCuePanel({ showMicControls = true }: { showMicControls?: boolean } = {}) {
   const t = useT();
   const prefs = useDictPrefs((s) => s.prefs);
@@ -247,53 +296,13 @@ export function SettingsMicCuePanel({ showMicControls = true }: { showMicControl
 
   return (
     <InspectorBody>
-      <Group title={t("settings.micCue.micGroup")}>
-        {showMicControls && (
-          <>
-            <MicRow label={t("settings.micCue.inputDevice")} />
-            <MicInputLevelRow />
-          </>
-        )}
-        <Row
-          label={t("settings.micCue.keepAlive")}
-          hint={t("settings.micCue.keepAliveHint")}
-          controlId="mic-keep-alive"
-          message={
-            prefs.micAlwaysOn ? (
-              <span className="text-[var(--color-fg-muted)]">
-                {t("settings.micCue.alwaysOnNotice")}
-              </span>
-            ) : undefined
-          }
-        >
-          <Select
-            id="mic-keep-alive"
-            className="w-40"
-            aria-label={t("settings.micCue.keepAlive")}
-            value={prefs.micAlwaysOn ? "always" : String(Math.max(0, prefs.keepAliveMs || 0))}
-            onChange={(e) => {
-              const raw = e.target.value;
-              if (raw === "always") {
-                void patch({ micAlwaysOn: true });
-              } else {
-                void patch({ micAlwaysOn: false, keepAliveMs: Math.max(0, Number(raw) || 0) });
-              }
-            }}
-          >
-            {MIC_KEEP_ALIVE_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {t(option.labelKey)}
-              </option>
-            ))}
-            {!prefs.micAlwaysOn
-              && !MIC_KEEP_ALIVE_OPTIONS.some((option) => option.value === String(Math.max(0, prefs.keepAliveMs || 0))) && (
-                <option value={String(Math.max(0, prefs.keepAliveMs || 0))}>
-                  {t("settings.micCue.customSeconds", { seconds: Math.round((prefs.keepAliveMs || 0) / 1000) })}
-                </option>
-              )}
-          </Select>
-        </Row>
-      </Group>
+      {showMicControls && (
+        <Group title={t("settings.micCue.micGroup")}>
+          <MicRow label={t("settings.micCue.inputDevice")} />
+          <MicInputLevelRow />
+          <MicKeepAliveRow />
+        </Group>
+      )}
 
       <Group title={t("settings.micCue.cuesGroup")}>
         <Row label={t("settings.micCue.enableCues")} hint={t("settings.micCue.enableCuesHint")}>

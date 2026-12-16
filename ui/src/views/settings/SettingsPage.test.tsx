@@ -55,6 +55,7 @@ describe("SettingsPage", () => {
   it("matches aliases as well as visible labels", () => {
     expect(filterSettings("api key").map((item) => item.id)).toContain("bailian-provider");
     expect(filterSettings("翻译模型").map((item) => item.id)).toContain("model-usage");
+    expect(filterSettings("蓝牙耳机").map((item) => item.id)).toContain("microphone-keepalive");
     expect(filterSettings("开机启动")[0]?.id).toBe("autostart");
   });
 });

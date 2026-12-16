@@ -532,7 +532,7 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.micCue.micGroup": "Microphone",
   "settings.micCue.inputDevice": "Input Device",
   "settings.micCue.keepAlive": "Microphone Keep-Alive",
-  "settings.micCue.keepAliveHint": "Keeps the microphone warm with a short pre-roll buffer after dictation so the first word isn't clipped next time.",
+  "settings.micCue.keepAliveHint": "Keeps the microphone warm with a short pre-roll buffer after dictation so the first word isn't clipped next time. Choose \"Close immediately\" to release Bluetooth headsets right after dictation.",
   "settings.micCue.alwaysOnNotice": "When always on, your OS shows the microphone as active; Bluetooth headsets may stay in call mode with lower playback quality.",
   "settings.micCue.cuesGroup": "Audio Cues",
   "settings.micCue.enableCues": "Enable Audio Cues",
