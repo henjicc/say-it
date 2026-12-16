@@ -464,7 +464,17 @@ pub(crate) fn request_setup_permissions(
 ) -> Result<SetupCheckResult, String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = crate::macos_native::prepare_accessibility_permission(true);
+        if crate::macos_native::prepare_accessibility_permission(false).is_err() {
+            // 先触发系统辅助功能注册，再打开辅助功能列表页并在旁侧显示可拖拽小窗。
+            if let Err(error) = crate::commands::common::open_privacy_settings(
+                app.clone(),
+                "accessibility".to_string(),
+            ) {
+                eprintln!("[setup] 打开辅助功能系统设置失败：{error}");
+            }
+        } else {
+            crate::macos_native::hide_permission_drag_helper();
+        }
     }
     let result = permission_check(&app);
     persist_result(&app, &state, &result)?;

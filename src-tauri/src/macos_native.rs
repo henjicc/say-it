@@ -212,6 +212,17 @@ unsafe extern "C" {
     fn sayit_macos_input_monitoring_granted() -> bool;
     fn sayit_macos_request_input_monitoring();
     fn sayit_macos_request_screen_capture();
+    fn sayit_macos_show_permission_helper(
+        kind: u32,
+        title: *const c_char,
+        subtitle: *const c_char,
+        drag_left_hint: *const c_char,
+        drag_right_hint: *const c_char,
+        reveal_label: *const c_char,
+        waiting_label: *const c_char,
+        granted_label: *const c_char,
+    );
+    fn sayit_macos_hide_permission_helper();
     fn sayit_macos_system_is_dark() -> bool;
     fn sayit_macos_observe_theme_changes(callback: ThemeChangedCallback, context: *mut c_void);
     fn sayit_macos_hardware(
@@ -717,6 +728,105 @@ pub(crate) fn request_screen_capture() {
     unsafe { sayit_macos_request_screen_capture() }
 }
 
+/// 支持在系统设置隐私列表里直接拖入 `.app` 的三项 macOS 权限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum MacPermissionHelperKind {
+    Accessibility = 1,
+    InputMonitoring = 2,
+    ScreenRecording = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PermissionHelperCopy {
+    title: &'static str,
+    subtitle: &'static str,
+    drag_left_hint: &'static str,
+    drag_right_hint: &'static str,
+    reveal_label: &'static str,
+    waiting_label: &'static str,
+    granted_label: &'static str,
+}
+
+fn permission_helper_copy(kind: MacPermissionHelperKind) -> PermissionHelperCopy {
+    use crate::i18n::tr3;
+    let (title, subtitle) = match kind {
+        MacPermissionHelperKind::Accessibility => (
+            tr3(
+                "开启「辅助功能」权限",
+                "開啟「輔助使用」權限",
+                "Enable Accessibility",
+            ),
+            tr3(
+                "列表里已有说吧!时直接打开开关；若找不到，把下方图标拖进系统设置列表。",
+                "清單中已有說吧!時直接開啟開關；若找不到，將下方圖示拖進系統設定清單。",
+                "Toggle SayIt on if listed; otherwise drag the app icon below into the list.",
+            ),
+        ),
+        MacPermissionHelperKind::InputMonitoring => (
+            tr3(
+                "开启「输入监控」权限",
+                "開啟「輸入監控」權限",
+                "Enable Input Monitoring",
+            ),
+            tr3(
+                "列表里已有说吧!时直接打开开关；若找不到，把下方图标拖进系统设置列表。",
+                "清單中已有說吧!時直接開啟開關；若找不到，將下方圖示拖進系統設定清單。",
+                "Toggle SayIt on if listed; otherwise drag the app icon below into the list.",
+            ),
+        ),
+        MacPermissionHelperKind::ScreenRecording => (
+            tr3(
+                "开启「屏幕录制」权限",
+                "開啟「螢幕錄製」權限",
+                "Enable Screen Recording",
+            ),
+            tr3(
+                "列表里已有说吧!时打开开关并重启；若找不到，把下方图标拖进系统设置列表。",
+                "清單中已有說吧!時開啟開關並重啟；若找不到，將下方圖示拖進系統設定清單。",
+                "Toggle SayIt on and restart; if missing, drag the app icon below into the list.",
+            ),
+        ),
+    };
+    PermissionHelperCopy {
+        title,
+        subtitle,
+        drag_left_hint: tr3("← 按住拖进左侧列表", "← 按住拖進左側清單", "← Drag into list on left"),
+        drag_right_hint: tr3("按住拖进右侧列表 →", "按住拖進右側清單 →", "Drag into list on right →"),
+        reveal_label: tr3("在访达中显示", "在 Finder 中顯示", "Reveal in Finder"),
+        waiting_label: tr3("等待授权…", "等待授權…", "Waiting…"),
+        granted_label: tr3("✓ 已授权", "✓ 已授權", "✓ Granted"),
+    }
+}
+
+/// 在系统设置窗口旁显示非激活悬浮拖拽小窗，方便用户直接把应用拖进权限列表。
+pub(crate) fn show_permission_drag_helper(kind: MacPermissionHelperKind) {
+    let copy = permission_helper_copy(kind);
+    let Ok(title) = CString::new(copy.title) else { return };
+    let Ok(subtitle) = CString::new(copy.subtitle) else { return };
+    let Ok(drag_left) = CString::new(copy.drag_left_hint) else { return };
+    let Ok(drag_right) = CString::new(copy.drag_right_hint) else { return };
+    let Ok(reveal) = CString::new(copy.reveal_label) else { return };
+    let Ok(waiting) = CString::new(copy.waiting_label) else { return };
+    let Ok(granted) = CString::new(copy.granted_label) else { return };
+    unsafe {
+        sayit_macos_show_permission_helper(
+            kind as u32,
+            title.as_ptr(),
+            subtitle.as_ptr(),
+            drag_left.as_ptr(),
+            drag_right.as_ptr(),
+            reveal.as_ptr(),
+            waiting.as_ptr(),
+            granted.as_ptr(),
+        );
+    }
+}
+
+pub(crate) fn hide_permission_drag_helper() {
+    unsafe { sayit_macos_hide_permission_helper() }
+}
+
 pub(crate) fn system_is_dark() -> bool {
     unsafe { sayit_macos_system_is_dark() }
 }
@@ -1171,5 +1281,23 @@ mod tests {
     fn text_injection_rejects_embedded_null_before_native_call() {
         assert_eq!(type_text("前\0后").unwrap_err(), "待输入文本包含空字符");
         assert_eq!(paste_text("前\0后").unwrap_err(), "待粘贴文本包含空字符");
+    }
+
+    #[test]
+    fn permission_helper_copy_covers_all_drag_supported_kinds() {
+        for kind in [
+            MacPermissionHelperKind::Accessibility,
+            MacPermissionHelperKind::InputMonitoring,
+            MacPermissionHelperKind::ScreenRecording,
+        ] {
+            let copy = permission_helper_copy(kind);
+            assert!(!copy.title.is_empty());
+            assert!(!copy.subtitle.is_empty());
+            assert!(!copy.drag_left_hint.is_empty());
+            assert!(!copy.drag_right_hint.is_empty());
+            assert!(!copy.reveal_label.is_empty());
+            assert!(!copy.waiting_label.is_empty());
+            assert!(!copy.granted_label.is_empty());
+        }
     }
 }

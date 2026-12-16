@@ -4075,3 +4075,676 @@ void sayit_macos_system_audio_stop(void *handle) {
         dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     }
 }
+
+// ============================================================================
+// macOS 系统设置贴边拖拽授权小窗
+// 当用户点击「授予权限 / 打开系统设置」处理辅助功能、输入监控或屏幕录制时：
+// 1. 先调用系统 API 尽量把当前进程注册进权限列表；
+// 2. 同时在「系统设置」窗口旁贴边浮出此非激活面板，若系统列表里没出现应用，
+//    用户可直接把卡片里的 .app 图标拖入列表（底层走原生 NSDraggingSource 文件 URL）。
+// ============================================================================
+
+enum {
+    SayItPermissionHelperKindAccessibility = 1,
+    SayItPermissionHelperKindInputMonitoring = 2,
+    SayItPermissionHelperKindScreenRecording = 3,
+};
+
+static NSString *SayItResolveAppBundlePath(void) {
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+    if (bundlePath.length > 0 && [bundlePath.lowercaseString hasSuffix:@".app"]) {
+        return bundlePath;
+    }
+    NSString *execPath = NSProcessInfo.processInfo.arguments.firstObject;
+    NSString *cursor = execPath;
+    for (int i = 0; i < 6 && cursor.length > 1; i++) {
+        if ([cursor.lowercaseString hasSuffix:@".app"]) {
+            return cursor;
+        }
+        cursor = cursor.stringByDeletingLastPathComponent;
+    }
+    return execPath ?: bundlePath ?: @"";
+}
+
+static NSString *SayItResolveAppDisplayName(NSString *bundlePath) {
+    NSDictionary *info = NSBundle.mainBundle.localizedInfoDictionary ?: NSBundle.mainBundle.infoDictionary;
+    NSString *displayName = info[@"CFBundleDisplayName"];
+    if (displayName.length == 0) displayName = info[@"CFBundleName"];
+    if (displayName.length == 0 && bundlePath.length > 0) {
+        displayName = bundlePath.lastPathComponent.stringByDeletingPathExtension;
+    }
+    return displayName.length > 0 ? displayName : @"说吧!";
+}
+
+static bool SayItPermissionKindGranted(uint32_t kind) {
+    switch (kind) {
+        case SayItPermissionHelperKindAccessibility:
+            return AXIsProcessTrusted();
+        case SayItPermissionHelperKindInputMonitoring:
+            return IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted;
+        case SayItPermissionHelperKindScreenRecording:
+            return CGPreflightScreenCaptureAccess();
+        default:
+            return false;
+    }
+}
+
+static BOOL SayItFindSystemSettingsFrame(NSRect *outAppKitFrame) {
+    NSArray<NSRunningApplication *> *apps =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.systempreferences"];
+    if (apps.count == 0) return NO;
+    NSMutableSet<NSNumber *> *pids = [NSMutableSet setWithCapacity:apps.count];
+    for (NSRunningApplication *app in apps) {
+        [pids addObject:@(app.processIdentifier)];
+    }
+
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (windowList == NULL) return NO;
+
+    NSArray *windows = CFBridgingRelease(windowList);
+    CGFloat primaryHeight = NSScreen.screens.firstObject.frame.size.height;
+    if (primaryHeight <= 0) primaryHeight = NSScreen.mainScreen.frame.size.height;
+
+    BOOL found = NO;
+    CGRect bestQuartz = CGRectZero;
+    CGFloat bestArea = 0;
+    for (NSDictionary *info in windows) {
+        NSNumber *ownerPid = info[(id)kCGWindowOwnerPID];
+        if (ownerPid == nil || ![pids containsObject:ownerPid]) continue;
+        NSNumber *layer = info[(id)kCGWindowLayer];
+        if (layer != nil && layer.integerValue != 0) continue;
+        NSDictionary *boundsDict = info[(id)kCGWindowBounds];
+        CGRect quartzRect = CGRectZero;
+        if (boundsDict == nil || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &quartzRect)) {
+            continue;
+        }
+        if (quartzRect.size.width < 420.0 || quartzRect.size.height < 320.0) continue;
+        CGFloat area = quartzRect.size.width * quartzRect.size.height;
+        if (!found || area > bestArea) {
+            found = YES;
+            bestArea = area;
+            bestQuartz = quartzRect;
+        }
+    }
+    if (!found) return NO;
+
+    if (outAppKitFrame != NULL) {
+        *outAppKitFrame = NSMakeRect(
+            bestQuartz.origin.x,
+            primaryHeight - (bestQuartz.origin.y + bestQuartz.size.height),
+            bestQuartz.size.width,
+            bestQuartz.size.height
+        );
+    }
+    return YES;
+}
+
+@interface SayItPermissionDragView : NSView <NSDraggingSource>
+@property(nonatomic, copy) NSString *bundlePath;
+@property(nonatomic, strong) NSImage *appIcon;
+@property(nonatomic, strong) NSImageView *iconView;
+@property(nonatomic, strong) NSTextField *nameLabel;
+@property(nonatomic, strong) NSTextField *hintLabel;
+@property(nonatomic, strong) NSTextField *fileLabel;
+@property(nonatomic, assign) BOOL hovered;
+@property(nonatomic, assign) BOOL pressing;
+@property(nonatomic, assign) BOOL dragging;
+@property(nonatomic, assign) NSPoint mouseDownPoint;
+@property(nonatomic, strong) NSTrackingArea *hoverTrackingArea;
+@end
+
+@implementation SayItPermissionDragView
+
+- (instancetype)initWithFrame:(NSRect)frameRect bundlePath:(NSString *)bundlePath displayName:(NSString *)displayName {
+    self = [super initWithFrame:frameRect];
+    if (self == nil) return nil;
+    _bundlePath = [bundlePath copy];
+    _appIcon = bundlePath.length > 0
+        ? [[NSWorkspace sharedWorkspace] iconForFile:bundlePath]
+        : [NSImage imageNamed:NSImageNameApplicationIcon];
+    _appIcon.size = NSMakeSize(52, 52);
+
+    _iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(14, 18, 52, 52)];
+    _iconView.image = _appIcon;
+    _iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+    [_iconView unregisterDraggedTypes];
+    [self addSubview:_iconView];
+
+    CGFloat textX = 76;
+    CGFloat textW = frameRect.size.width - textX - 14;
+
+    _nameLabel = [NSTextField labelWithString:displayName];
+    _nameLabel.frame = NSMakeRect(textX, 16, textW, 19);
+    _nameLabel.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
+    _nameLabel.textColor = NSColor.labelColor;
+    _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self addSubview:_nameLabel];
+
+    _hintLabel = [NSTextField labelWithString:@""];
+    _hintLabel.frame = NSMakeRect(textX, 38, textW, 17);
+    _hintLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _hintLabel.textColor = NSColor.controlAccentColor;
+    _hintLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self addSubview:_hintLabel];
+
+    NSString *fileName = bundlePath.lastPathComponent ?: @"";
+    _fileLabel = [NSTextField labelWithString:fileName];
+    _fileLabel.frame = NSMakeRect(textX, 57, textW, 15);
+    _fileLabel.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    _fileLabel.textColor = NSColor.tertiaryLabelColor;
+    _fileLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [self addSubview:_fileLabel];
+
+    return self;
+}
+
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+
+// 让点击卡片内的图标或文字也一律落到拖拽视图本身，避免 NSImageView 吞掉按下/拖拽事件。
+- (NSView *)hitTest:(NSPoint)point {
+    if (self.hidden || self.superview == nil) return nil;
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    return NSPointInRect(local, self.bounds) ? self : nil;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverTrackingArea != nil) {
+        [self removeTrackingArea:self.hoverTrackingArea];
+    }
+    self.hoverTrackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                          options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                            owner:self
+                                                         userInfo:nil];
+    [self addTrackingArea:self.hoverTrackingArea];
+}
+
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    [self addCursorRect:self.bounds cursor:(self.pressing ? NSCursor.closedHandCursor : NSCursor.openHandCursor)];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect inset = NSInsetRect(self.bounds, 1.0, 1.0);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:inset xRadius:10.0 yRadius:10.0];
+
+    BOOL active = self.hovered || self.pressing || self.dragging;
+    NSColor *fillColor = active
+        ? [NSColor.controlAccentColor colorWithAlphaComponent:0.09]
+        : [NSColor.labelColor colorWithAlphaComponent:0.04];
+    [fillColor setFill];
+    [path fill];
+
+    NSColor *strokeColor = active
+        ? [NSColor.controlAccentColor colorWithAlphaComponent:0.75]
+        : [NSColor.tertiaryLabelColor colorWithAlphaComponent:0.8];
+    [strokeColor setStroke];
+    path.lineWidth = 1.25;
+    CGFloat dash[2] = {4.5, 3.5};
+    [path setLineDash:dash count:2 phase:0.0];
+    [path stroke];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    self.hovered = YES;
+    [self setNeedsDisplay:YES];
+    [NSCursor.openHandCursor set];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovered = NO;
+    if (!self.pressing && !self.dragging) {
+        [NSCursor.arrowCursor set];
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    self.pressing = YES;
+    self.dragging = NO;
+    self.mouseDownPoint = [self convertPoint:event.locationInWindow fromView:nil];
+    [self setNeedsDisplay:YES];
+    [NSCursor.closedHandCursor set];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (self.dragging || self.bundlePath.length == 0) return;
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    if (hypot(point.x - self.mouseDownPoint.x, point.y - self.mouseDownPoint.y) < 3.0) return;
+
+    NSURL *fileURL = [NSURL fileURLWithPath:self.bundlePath];
+    if (fileURL == nil) return;
+
+    NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:fileURL];
+    NSImage *dragImage = [self.appIcon copy];
+    dragImage.size = NSMakeSize(56, 56);
+    [item setDraggingFrame:NSMakeRect(point.x - 28, point.y - 28, 56, 56) contents:dragImage];
+
+    self.dragging = YES;
+    [self setNeedsDisplay:YES];
+    [self beginDraggingSessionWithItems:@[item] event:event source:self];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    self.pressing = NO;
+    self.dragging = NO;
+    [self setNeedsDisplay:YES];
+    if (self.hovered) {
+        [NSCursor.openHandCursor set];
+    } else {
+        [NSCursor.arrowCursor set];
+    }
+}
+
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    (void)context;
+    return NSDragOperationCopy | NSDragOperationLink | NSDragOperationGeneric;
+}
+
+- (BOOL)ignoreModifierKeysForDraggingSession:(NSDraggingSession *)session {
+    (void)session;
+    return YES;
+}
+
+- (void)draggingSession:(NSDraggingSession *)session
+           endedAtPoint:(NSPoint)screenPoint
+              operation:(NSDragOperation)operation {
+    (void)session;
+    (void)screenPoint;
+    (void)operation;
+    self.pressing = NO;
+    self.dragging = NO;
+    [self setNeedsDisplay:YES];
+}
+
+@end
+
+@interface SayItPermissionHelperHostView : NSView
+@end
+
+@implementation SayItPermissionHelperHostView
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect inset = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *border = [NSBezierPath bezierPathWithRoundedRect:inset xRadius:13.5 yRadius:13.5];
+    [[NSColor.separatorColor colorWithAlphaComponent:0.8] setStroke];
+    border.lineWidth = 1.0;
+    [border stroke];
+}
+@end
+
+@interface SayItPermissionHelperPanel : NSPanel
+@end
+
+@implementation SayItPermissionHelperPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+@interface SayItPermissionHelperController : NSObject <NSWindowDelegate>
+@property(nonatomic, strong) SayItPermissionHelperPanel *panel;
+@property(nonatomic, strong) NSTextField *titleLabel;
+@property(nonatomic, strong) NSTextField *subtitleLabel;
+@property(nonatomic, strong) SayItPermissionDragView *dragView;
+@property(nonatomic, strong) NSButton *revealButton;
+@property(nonatomic, strong) NSTextField *statusLabel;
+@property(nonatomic, strong) NSTimer *pollTimer;
+@property(nonatomic, assign) uint32_t kind;
+@property(nonatomic, copy) NSString *bundlePath;
+@property(nonatomic, copy) NSString *dragLeftHint;
+@property(nonatomic, copy) NSString *dragRightHint;
+@property(nonatomic, copy) NSString *waitingLabel;
+@property(nonatomic, copy) NSString *grantedLabel;
+@property(nonatomic, assign) BOOL userMoved;
+@property(nonatomic, assign) BOOL repositioning;
+@property(nonatomic, assign) BOOL grantedShown;
+@property(nonatomic, assign) BOOL sawSettingsWindow;
+@property(nonatomic, assign) CFAbsoluteTime shownAt;
+@property(nonatomic, assign) BOOL observersInstalled;
+@end
+
+@implementation SayItPermissionHelperController
+
++ (instancetype)shared {
+    static SayItPermissionHelperController *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[SayItPermissionHelperController alloc] init];
+    });
+    return instance;
+}
+
+- (void)ensurePanel {
+    if (self.panel != nil) return;
+
+    const CGFloat width = 288.0;
+    const CGFloat height = 242.0;
+    NSRect frame = NSMakeRect(0, 0, width, height);
+
+    SayItPermissionHelperPanel *panel = [[SayItPermissionHelperPanel alloc]
+        initWithContentRect:frame
+                  styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    panel.floatingPanel = YES;
+    panel.becomesKeyOnlyIfNeeded = YES;
+    panel.level = NSFloatingWindowLevel;
+    panel.opaque = NO;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.hasShadow = YES;
+    panel.movableByWindowBackground = YES;
+    panel.hidesOnDeactivate = NO;
+    panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    panel.delegate = self;
+
+    NSVisualEffectView *effect = [[NSVisualEffectView alloc] initWithFrame:frame];
+    effect.material = NSVisualEffectMaterialPopover;
+    effect.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    effect.state = NSVisualEffectStateActive;
+    effect.wantsLayer = YES;
+    effect.layer.cornerRadius = 14.0;
+    effect.layer.masksToBounds = YES;
+
+    SayItPermissionHelperHostView *host = [[SayItPermissionHelperHostView alloc] initWithFrame:frame];
+    [effect addSubview:host];
+
+    NSTextField *titleLabel = [NSTextField labelWithString:@""];
+    titleLabel.frame = NSMakeRect(16, 14, width - 54, 21);
+    titleLabel.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
+    titleLabel.textColor = NSColor.labelColor;
+    titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [host addSubview:titleLabel];
+
+    NSButton *closeButton = [[NSButton alloc] initWithFrame:NSMakeRect(width - 34, 12, 22, 22)];
+    closeButton.bordered = NO;
+    closeButton.bezelStyle = NSBezelStyleInline;
+    closeButton.target = self;
+    closeButton.action = @selector(handleClose:);
+    if (@available(macOS 11.0, *)) {
+        NSImage *xmark = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"Close"];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11.0 weight:NSFontWeightMedium];
+        closeButton.image = [xmark imageWithSymbolConfiguration:cfg];
+        closeButton.contentTintColor = NSColor.secondaryLabelColor;
+    } else {
+        closeButton.title = @"×";
+    }
+    [host addSubview:closeButton];
+
+    NSTextField *subtitleLabel = [NSTextField wrappingLabelWithString:@""];
+    subtitleLabel.frame = NSMakeRect(16, 41, width - 32, 40);
+    subtitleLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    subtitleLabel.textColor = NSColor.secondaryLabelColor;
+    subtitleLabel.maximumNumberOfLines = 3;
+    [host addSubview:subtitleLabel];
+
+    self.bundlePath = SayItResolveAppBundlePath();
+    NSString *displayName = SayItResolveAppDisplayName(self.bundlePath);
+    SayItPermissionDragView *dragView = [[SayItPermissionDragView alloc]
+        initWithFrame:NSMakeRect(16, 92, width - 32, 88)
+           bundlePath:self.bundlePath
+          displayName:displayName];
+    [host addSubview:dragView];
+
+    NSButton *revealButton = [[NSButton alloc] initWithFrame:NSMakeRect(14, 196, 136, 26)];
+    revealButton.bordered = NO;
+    revealButton.alignment = NSTextAlignmentLeft;
+    revealButton.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    revealButton.contentTintColor = NSColor.secondaryLabelColor;
+    revealButton.target = self;
+    revealButton.action = @selector(handleRevealInFinder:);
+    if (@available(macOS 11.0, *)) {
+        NSImage *folder = [NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11.0 weight:NSFontWeightRegular];
+        revealButton.image = [folder imageWithSymbolConfiguration:cfg];
+        revealButton.imagePosition = NSImageLeft;
+    }
+    [host addSubview:revealButton];
+
+    NSTextField *statusLabel = [NSTextField labelWithString:@""];
+    statusLabel.frame = NSMakeRect(width - 134, 200, 118, 18);
+    statusLabel.alignment = NSTextAlignmentRight;
+    statusLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    statusLabel.textColor = NSColor.tertiaryLabelColor;
+    [host addSubview:statusLabel];
+
+    panel.contentView = effect;
+
+    self.panel = panel;
+    self.titleLabel = titleLabel;
+    self.subtitleLabel = subtitleLabel;
+    self.dragView = dragView;
+    self.revealButton = revealButton;
+    self.statusLabel = statusLabel;
+
+    if (!self.observersInstalled) {
+        self.observersInstalled = YES;
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(handleAppDidBecomeActive:)
+                                                   name:NSApplicationDidBecomeActiveNotification
+                                                 object:nil];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+                                                           selector:@selector(handleWorkspaceAppTerminated:)
+                                                               name:NSWorkspaceDidTerminateApplicationNotification
+                                                             object:nil];
+    }
+}
+
+- (void)dockNextToSystemSettingsFallback:(BOOL)allowFallback {
+    if (self.panel == nil || self.userMoved) return;
+    NSSize panelSize = self.panel.frame.size;
+    NSRect settingsFrame = NSZeroRect;
+    BOOL dockedRight = YES;
+    NSPoint origin = NSZeroPoint;
+
+    if (SayItFindSystemSettingsFrame(&settingsFrame)) {
+        self.sawSettingsWindow = YES;
+        NSPoint center = NSMakePoint(NSMidX(settingsFrame), NSMidY(settingsFrame));
+        NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        for (NSScreen *candidate in NSScreen.screens) {
+            if (NSPointInRect(center, candidate.frame)) {
+                screen = candidate;
+                break;
+            }
+        }
+        NSRect vis = screen.visibleFrame;
+        const CGFloat gap = 12.0;
+        CGFloat rightX = NSMaxX(settingsFrame) + gap;
+        CGFloat leftX = NSMinX(settingsFrame) - gap - panelSize.width;
+        if (rightX + panelSize.width <= NSMaxX(vis)) {
+            origin.x = rightX;
+            dockedRight = YES;
+        } else if (leftX >= NSMinX(vis)) {
+            origin.x = leftX;
+            dockedRight = NO;
+        } else {
+            origin.x = NSMaxX(vis) - panelSize.width - 16.0;
+            dockedRight = YES;
+        }
+        CGFloat preferredY = NSMaxY(settingsFrame) - panelSize.height - 56.0;
+        CGFloat minY = NSMinY(vis) + 16.0;
+        CGFloat maxY = NSMaxY(vis) - panelSize.height - 16.0;
+        origin.y = MIN(MAX(preferredY, minY), maxY);
+    } else if (allowFallback) {
+        NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        NSRect vis = screen.visibleFrame;
+        origin.x = NSMaxX(vis) - panelSize.width - 36.0;
+        origin.y = NSMidY(vis) - panelSize.height * 0.5;
+        dockedRight = YES;
+    } else {
+        return;
+    }
+
+    self.dragView.hintLabel.stringValue = dockedRight
+        ? (self.dragLeftHint ?: @"")
+        : (self.dragRightHint ?: @"");
+
+    NSRect target = NSMakeRect(round(origin.x), round(origin.y), panelSize.width, panelSize.height);
+    if (!NSEqualRects(self.panel.frame, target)) {
+        self.repositioning = YES;
+        [self.panel setFrame:target display:YES];
+        self.repositioning = NO;
+    }
+}
+
+- (void)showWithKind:(uint32_t)kind
+               title:(NSString *)title
+            subtitle:(NSString *)subtitle
+        dragLeftHint:(NSString *)dragLeftHint
+       dragRightHint:(NSString *)dragRightHint
+         revealLabel:(NSString *)revealLabel
+        waitingLabel:(NSString *)waitingLabel
+        grantedLabel:(NSString *)grantedLabel {
+    [self ensurePanel];
+    [self.pollTimer invalidate];
+    self.pollTimer = nil;
+
+    self.kind = kind;
+    self.dragLeftHint = dragLeftHint;
+    self.dragRightHint = dragRightHint;
+    self.waitingLabel = waitingLabel;
+    self.grantedLabel = grantedLabel;
+    self.userMoved = NO;
+    self.grantedShown = NO;
+    self.sawSettingsWindow = NO;
+    self.shownAt = CFAbsoluteTimeGetCurrent();
+
+    self.titleLabel.stringValue = title ?: @"";
+    self.subtitleLabel.stringValue = subtitle ?: @"";
+    self.revealButton.title = revealLabel ?: @"";
+    self.statusLabel.stringValue = waitingLabel ?: @"";
+    self.statusLabel.textColor = NSColor.tertiaryLabelColor;
+    self.dragView.hintLabel.stringValue = dragLeftHint ?: @"";
+
+    [self dockNextToSystemSettingsFallback:YES];
+    [self.panel orderFrontRegardless];
+
+    // 系统设置刚通过 URL 拉起时窗口可能需要 ~300ms 才出现，补一次快速贴边并启动低频轮询。
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil || !strongSelf.panel.isVisible) return;
+        [strongSelf dockNextToSystemSettingsFallback:NO];
+    });
+
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                     repeats:YES
+                                                       block:^(NSTimer *timer) {
+        (void)timer;
+        __strong typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil || !strongSelf.panel.isVisible) return;
+        if (!strongSelf.grantedShown && SayItPermissionKindGranted(strongSelf.kind)) {
+            strongSelf.grantedShown = YES;
+            strongSelf.statusLabel.stringValue = strongSelf.grantedLabel ?: @"✓";
+            strongSelf.statusLabel.textColor = NSColor.systemGreenColor;
+            [strongSelf.pollTimer invalidate];
+            strongSelf.pollTimer = nil;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(850 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                [strongSelf hide];
+            });
+            return;
+        }
+        if (!strongSelf.dragView.dragging) {
+            if (strongSelf.sawSettingsWindow && !SayItFindSystemSettingsFrame(NULL)) {
+                [strongSelf hide];
+                return;
+            }
+            [strongSelf dockNextToSystemSettingsFallback:NO];
+        }
+    }];
+}
+
+- (void)hide {
+    [self.pollTimer invalidate];
+    self.pollTimer = nil;
+    if (self.panel != nil) {
+        [self.panel orderOut:nil];
+    }
+}
+
+- (void)handleClose:(id)sender {
+    (void)sender;
+    [self hide];
+}
+
+- (void)handleRevealInFinder:(id)sender {
+    (void)sender;
+    if (self.bundlePath.length == 0) return;
+    NSURL *url = [NSURL fileURLWithPath:self.bundlePath];
+    if (url != nil) {
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
+    }
+}
+
+- (void)handleAppDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    if (!self.panel.isVisible || self.dragView.dragging) return;
+    // 刚点击按钮后系统设置切到前台前，主应用仍短暂处于激活态，留出切换缓冲。
+    if (CFAbsoluteTimeGetCurrent() - self.shownAt < 1.8) return;
+    [self hide];
+}
+
+- (void)handleWorkspaceAppTerminated:(NSNotification *)note {
+    if (!self.panel.isVisible) return;
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    if ([app.bundleIdentifier isEqualToString:@"com.apple.systempreferences"]) {
+        [self hide];
+    }
+}
+
+- (void)windowDidMove:(NSNotification *)notification {
+    (void)notification;
+    if (!self.repositioning && self.panel.isVisible) {
+        self.userMoved = YES;
+    }
+}
+
+@end
+
+void sayit_macos_show_permission_helper(
+    uint32_t kind,
+    const char *title,
+    const char *subtitle,
+    const char *drag_left_hint,
+    const char *drag_right_hint,
+    const char *reveal_label,
+    const char *waiting_label,
+    const char *granted_label
+) {
+    @autoreleasepool {
+        NSString *nsTitle = title ? @(title) : @"";
+        NSString *nsSubtitle = subtitle ? @(subtitle) : @"";
+        NSString *nsDragLeft = drag_left_hint ? @(drag_left_hint) : @"";
+        NSString *nsDragRight = drag_right_hint ? @(drag_right_hint) : @"";
+        NSString *nsReveal = reveal_label ? @(reveal_label) : @"";
+        NSString *nsWaiting = waiting_label ? @(waiting_label) : @"";
+        NSString *nsGranted = granted_label ? @(granted_label) : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[SayItPermissionHelperController shared] showWithKind:kind
+                                                             title:nsTitle
+                                                          subtitle:nsSubtitle
+                                                      dragLeftHint:nsDragLeft
+                                                     dragRightHint:nsDragRight
+                                                       revealLabel:nsReveal
+                                                      waitingLabel:nsWaiting
+                                                      grantedLabel:nsGranted];
+        });
+    }
+}
+
+void sayit_macos_hide_permission_helper(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[SayItPermissionHelperController shared] hide];
+    });
+}

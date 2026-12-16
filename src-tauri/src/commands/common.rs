@@ -370,20 +370,35 @@ pub(crate) fn microphone_permission_denied() -> bool {
     }
 }
 
-/// 打开系统设置里对应的隐私授权页：microphone、screen-recording、input-monitoring。
+/// 打开系统设置里对应的隐私授权页：accessibility、microphone、screen-recording、input-monitoring。
 #[tauri::command]
 pub(crate) fn open_privacy_settings(app: tauri::AppHandle, kind: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let pane = match kind.as_str() {
-            "microphone" => "Privacy_Microphone",
+        let (pane, helper_kind) = match kind.as_str() {
+            "microphone" => ("Privacy_Microphone", None),
+            "accessibility" => {
+                let granted = crate::macos_native::prepare_accessibility_permission(true).is_ok();
+                (
+                    "Privacy_Accessibility",
+                    (!granted).then_some(crate::macos_native::MacPermissionHelperKind::Accessibility),
+                )
+            }
             "screen-recording" => {
                 crate::macos_native::request_screen_capture();
-                "Privacy_ScreenCapture"
+                let granted = crate::macos_native::context_ocr_permissions(false).screen_recording;
+                (
+                    "Privacy_ScreenCapture",
+                    (!granted).then_some(crate::macos_native::MacPermissionHelperKind::ScreenRecording),
+                )
             }
             "input-monitoring" => {
                 crate::macos_native::request_input_monitoring();
-                "Privacy_ListenEvent"
+                let granted = crate::macos_native::input_monitoring_granted();
+                (
+                    "Privacy_ListenEvent",
+                    (!granted).then_some(crate::macos_native::MacPermissionHelperKind::InputMonitoring),
+                )
             }
             _ => return Err(format!("未知的隐私设置：{kind}")),
         };
@@ -392,7 +407,13 @@ pub(crate) fn open_privacy_settings(app: tauri::AppHandle, kind: String) -> Resu
                 format!("x-apple.systempreferences:com.apple.preference.security?{pane}"),
                 None::<&str>,
             )
-            .map_err(|err| format!("打开系统设置失败：{err}"))
+            .map_err(|err| format!("打开系统设置失败：{err}"))?;
+        if let Some(helper) = helper_kind {
+            crate::macos_native::show_permission_drag_helper(helper);
+        } else {
+            crate::macos_native::hide_permission_drag_helper();
+        }
+        Ok(())
     }
     #[cfg(windows)]
     {
