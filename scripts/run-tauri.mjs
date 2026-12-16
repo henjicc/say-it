@@ -13,6 +13,11 @@ const [command, ...args] = process.argv.slice(2);
 if (!command) throw new Error("缺少 Tauri 子命令");
 
 const env = withMacBuildEnv(process.env);
+if (command === "dev" && env.SAYIT_DEV_SILENT === undefined) {
+  // 开发模式默认静默驻留托盘，避免 Rust 重编重启时反复把主窗口弹到前台抢焦点；
+  // 需要启动即弹窗时可显式传入 SAYIT_DEV_SILENT=0。
+  env.SAYIT_DEV_SILENT = "1";
+}
 if (process.platform === "darwin" && process.arch !== "arm64") {
   throw new Error(`macOS 仅支持 Apple Silicon (arm64)，当前架构为 ${process.arch}。`);
 }

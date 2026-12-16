@@ -89,7 +89,7 @@ impl MainWindowLifecycle {
             self.phase,
             MainWindowPhase::Creating | MainWindowPhase::Ready
         ) {
-            return self.phase == MainWindowPhase::Visible;
+            return false;
         }
         let should_show = self.open_requested;
         self.phase = if should_show {
@@ -205,5 +205,23 @@ mod tests {
         );
         assert!(lifecycle.close_completed());
         assert_eq!(lifecycle.phase(), MainWindowPhase::Absent);
+    }
+
+    #[test]
+    fn reload_while_visible_does_not_re_reveal_window() {
+        let mut lifecycle = MainWindowLifecycle::default();
+        assert!(!lifecycle.register_initial_window(true));
+        assert!(lifecycle.mark_ready());
+        assert_eq!(lifecycle.phase(), MainWindowPhase::Visible);
+
+        // 前端热重载 / F5 重新触发 ready 握手时，不应再次抢焦点拉起主窗口。
+        assert!(!lifecycle.mark_ready());
+        assert_eq!(lifecycle.phase(), MainWindowPhase::Visible);
+
+        // 用户显式点击托盘仍可正常唤起。
+        assert_eq!(
+            lifecycle.request_open(true),
+            EnsureMainWindowAction::ShowExisting
+        );
     }
 }

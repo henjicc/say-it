@@ -125,8 +125,19 @@ static ASYNC_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::
 #[cfg(target_os = "macos")]
 const MACOS_AUTOSTART_LABEL: &str = "com.henjicc.sayit.autostart";
 
+#[cfg(debug_assertions)]
+const DEV_SILENT_ENV: &str = "SAYIT_DEV_SILENT";
+
 fn should_start_hidden(launched_via_autostart: bool, silent_start: bool) -> bool {
     launched_via_autostart && silent_start
+}
+
+#[cfg(debug_assertions)]
+fn dev_silent_flag_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -640,8 +651,18 @@ fn main() {
                     .map_err(|_| std::io::Error::other("验收配置锁失败"))?
                     .onboarding_version = 1;
             }
+            #[cfg(debug_assertions)]
+            let dev_silent =
+                dev_silent_flag_enabled(std::env::var(DEV_SILENT_ENV).ok().as_deref());
+            #[cfg(not(debug_assertions))]
+            let dev_silent = false;
             let start_hidden = cfg!(feature = "performance-acceptance")
+                || dev_silent
                 || should_start_hidden(launched_via_autostart, silent_start);
+            #[cfg(debug_assertions)]
+            if dev_silent {
+                eprintln!("[dev] 静默启动到托盘（设置 {DEV_SILENT_ENV}=0 可恢复启动弹窗）");
+            }
 
             // macOS 的普通应用即使没有窗口仍会留在 Dock。静默自启的产品语义是只驻留
             // 状态栏，因此必须在事件循环启动前隐藏 Dock 图标；用户从状态栏重新打开时，
@@ -1017,6 +1038,9 @@ fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
 mod tests {
     use super::should_start_hidden;
 
+    #[cfg(debug_assertions)]
+    use super::dev_silent_flag_enabled;
+
     #[cfg(target_os = "macos")]
     use super::is_macos_app_executable;
 
@@ -1026,6 +1050,16 @@ mod tests {
         assert!(!should_start_hidden(true, false));
         assert!(!should_start_hidden(false, true));
         assert!(!should_start_hidden(false, false));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn dev_silent_flag_parses_truthy_values_only() {
+        assert!(dev_silent_flag_enabled(Some("1")));
+        assert!(dev_silent_flag_enabled(Some(" true ")));
+        assert!(!dev_silent_flag_enabled(Some("0")));
+        assert!(!dev_silent_flag_enabled(Some("false")));
+        assert!(!dev_silent_flag_enabled(None));
     }
 
     #[test]
