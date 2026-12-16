@@ -1,9 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/Button";
+import { Modal } from "@/components/ui/Modal";
+import { setupStatusQuery } from "@/features/app/pageQueries";
+import { PermissionCallout } from "@/features/onboarding/PermissionCallout";
+import { setQueryData } from "@/hooks/useCachedQuery";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
+import { isMacOS } from "@/lib/platform";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
-import { CMD, EVT, cmd } from "@/lib/tauri";
-import type { DictationPhase } from "@/store/useDictationStore";
+import { CMD, EVT, cmd, type SetupStatus } from "@/lib/tauri";
+import { useDictationStore, type DictationPhase } from "@/store/useDictationStore";
 import "./FeatureDemo.css";
 
 export type FeatureDemoKind = "dictate" | "translate" | "edit" | "ask" | "polish" | "orb" | "shake" | "shakeDirect";
@@ -109,6 +115,37 @@ function livePlaceholderOf(t: TranslateFn, kind: FeatureDemoKind, keyLabel: stri
   }
 }
 
+interface MissingTryPermissions {
+  accessibility: boolean;
+  microphone: boolean;
+}
+
+async function checkTryPermissions(): Promise<MissingTryPermissions> {
+  if (isMacOS) {
+    try {
+      const status = await cmd<SetupStatus>(CMD.getSetupStatus);
+      if (status && Array.isArray(status.checks)) {
+        setQueryData(setupStatusQuery, status);
+        return {
+          accessibility: status.checks.some((item) => item.id === "permissions" && item.status === "blocked"),
+          microphone: status.checks.some(
+            (item) => item.id === "microphone" && item.status === "blocked" && item.action === "privacy:microphone",
+          ),
+        };
+      }
+    } catch {
+      // 查询失败时不阻断基础交互，由后续听写链路继续报错。
+    }
+    return { accessibility: false, microphone: false };
+  }
+  try {
+    const denied = await cmd<boolean>(CMD.microphonePermissionDenied);
+    return { accessibility: false, microphone: denied === true };
+  } catch {
+    return { accessibility: false, microphone: false };
+  }
+}
+
 /**
  * 功能示意：用一小段循环动画说明「怎么触发 → 说什么 → 结果出现在哪」。
  * 系统要求减少动态效果时停在代表帧；开启 interactive 时可点击气泡原地试说，步骤条实时跟随。
@@ -134,12 +171,43 @@ export function FeatureDemo({
   const resolvedKeyLabel = keyLabel ?? t("onboarding.demo.defaultKey");
   const [trying, setTrying] = useState(false);
   const [tryText, setTryText] = useState("");
+  const [missingPerm, setMissingPerm] = useState<MissingTryPermissions | null>(null);
+  const [permBusy, setPermBusy] = useState<"accessibility" | "microphone" | null>(null);
+  const [permError, setPermError] = useState("");
+  const [liveError, setLiveError] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  // 每次切换示意、关闭权限弹窗或重新点击试说都递增，用于丢弃在途过期异步结果。
+  const permCheckSeqRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      permCheckSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    permCheckSeqRef.current += 1;
     setTrying(false);
     setTryText("");
+    setMissingPerm(null);
+    setPermError("");
+    setLiveError("");
   }, [kind]);
+
+  // 仅消费本次试说期间新产生的听写错误，避免把进入试说前的历史错误带入空白输入框。
+  useEffect(() => {
+    if (!trying) {
+      setLiveError("");
+      return;
+    }
+    setLiveError("");
+    return useDictationStore.subscribe((next) => {
+      setLiveError(next.statusTone === "err" ? next.statusText : "");
+    });
+  }, [trying]);
 
   useEffect(() => {
     if (!trying) return;
@@ -155,17 +223,84 @@ export function FeatureDemo({
     };
   }, [interactive, trying]);
 
+  const closePermModal = useCallback(() => {
+    permCheckSeqRef.current += 1;
+    setMissingPerm(null);
+    setPermError("");
+  }, []);
+
+  const recheckPermissions = useCallback(async (expectedSeq?: number) => {
+    const seq = expectedSeq ?? permCheckSeqRef.current;
+    const missing = await checkTryPermissions();
+    if (!mountedRef.current || permCheckSeqRef.current !== seq) return;
+    if (!missing.accessibility && !missing.microphone) {
+      setMissingPerm(null);
+      setPermError("");
+      setTrying(true);
+    } else {
+      setMissingPerm(missing);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!missingPerm) return;
+    const onFocus = () => void recheckPermissions();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [missingPerm, recheckPermissions]);
+
   const isRecording = phase === "waitingForVoice" || phase === "recording";
   const isProcessing = phase === "finishing" || phase === "processingFile" || phase === "injecting";
   const isDictating = isRecording || isProcessing;
 
   const enterTry = () => {
     if (!interactive) return;
-    setTrying(true);
+    const seq = ++permCheckSeqRef.current;
+    setPermError("");
+    void checkTryPermissions().then((missing) => {
+      if (!mountedRef.current || permCheckSeqRef.current !== seq) return;
+      if (missing.accessibility || missing.microphone) {
+        setMissingPerm(missing);
+        return;
+      }
+      setTrying(true);
+    });
   };
   const exitTry = () => {
+    permCheckSeqRef.current += 1;
     setTrying(false);
     setTryText("");
+  };
+
+  const grantAccessibility = async () => {
+    const seq = permCheckSeqRef.current;
+    setPermBusy("accessibility");
+    setPermError("");
+    try {
+      await cmd(CMD.requestSetupPermissions);
+      await recheckPermissions(seq);
+    } catch (reason) {
+      if (mountedRef.current && permCheckSeqRef.current === seq) {
+        setPermError(String(reason));
+      }
+    } finally {
+      if (mountedRef.current) setPermBusy(null);
+    }
+  };
+
+  const openMicSettings = async () => {
+    const seq = permCheckSeqRef.current;
+    setPermBusy("microphone");
+    setPermError("");
+    try {
+      await cmd(CMD.openPrivacySettings, { kind: "microphone" });
+    } catch (reason) {
+      if (mountedRef.current && permCheckSeqRef.current === seq) {
+        setPermError(String(reason));
+      }
+    } finally {
+      if (mountedRef.current) setPermBusy(null);
+    }
   };
 
   const steps = trying
@@ -208,6 +343,11 @@ export function FeatureDemo({
           <Scene kind={kind} keyLabel={resolvedKeyLabel} interactive={interactive} onTry={enterTry} />
         )}
       </div>
+      {liveError && (
+        <p role="alert" className="mt-2 max-w-[360px] text-center text-xs leading-relaxed text-[var(--color-err)]">
+          {liveError}
+        </p>
+      )}
       <div className="fd-steps" aria-hidden={!trying}>
         {steps.map((step, index) => {
           const stepNum = index + 1;
@@ -224,6 +364,55 @@ export function FeatureDemo({
           );
         })}
       </div>
+
+      <Modal
+        open={Boolean(missingPerm)}
+        onClose={closePermModal}
+        title={t("onboarding.demo.permModal.title")}
+        className="max-w-[440px]"
+        footer={
+          <Button size="sm" variant="ghost" onClick={closePermModal}>
+            {t("common.action.close")}
+          </Button>
+        }
+      >
+        <div className="space-y-3">
+          <p className="text-[13px] leading-relaxed text-[var(--color-fg-muted)]">
+            {t("onboarding.demo.permModal.desc")}
+          </p>
+          {missingPerm?.accessibility && (
+            <PermissionCallout
+              tone="warn"
+              title={t("onboarding.permission.accessibility.title")}
+              description={t("onboarding.demo.permModal.accessibilityDesc")}
+              actionLabel={
+                permBusy === "accessibility"
+                  ? t("onboarding.permission.requesting")
+                  : t("onboarding.permission.grant")
+              }
+              actionVariant="primary"
+              disabled={permBusy !== null}
+              onAction={() => void grantAccessibility()}
+              className="border-0"
+            />
+          )}
+          {missingPerm?.microphone && (
+            <PermissionCallout
+              tone="error"
+              title={t("onboarding.permission.mic.title")}
+              description={t("onboarding.demo.permModal.microphoneDesc")}
+              actionLabel={t("onboarding.permission.openSettings")}
+              actionVariant="primary"
+              disabled={permBusy !== null}
+              onAction={() => void openMicSettings()}
+              className="border-0"
+            />
+          )}
+          {permError && (
+            <p role="alert" className="text-xs text-[var(--color-err)]">{permError}</p>
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

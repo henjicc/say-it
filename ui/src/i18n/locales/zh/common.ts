@@ -118,6 +118,8 @@ export const zhCommon = {
   "common.mic.inputLevel": "输入电平",
   "common.mic.inputLevelHint": "对着麦克风说句话，观察电平条是否有变化以确认当前设备能正常收音。",
   "common.mic.permissionDenied": "麦克风权限已被拒绝",
+  "common.permissionBanner.accessibility": "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）",
+  "common.permissionBanner.microphone": "麦克风权限已被拒绝，语音输入暂时无法收音",
   "common.mic.permissionDeniedWithError": "麦克风权限已被拒绝：{error}",
   "common.mic.openSystemSettings": "打开系统设置",
   "common.mic.unavailable": "无法使用麦克风：{error}",

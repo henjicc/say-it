@@ -14,6 +14,7 @@ import { shortcutBindingsQuery, type ShortcutBindingItem } from "@/features/hotk
 import { useHardware } from "@/features/models/localModelNeeds";
 import { useLocalModelProgress } from "@/features/models/localModels";
 import { acpSnapshotOf, providerReady } from "@/features/models/providerModels";
+import { useSetupPermissions } from "@/features/onboarding/permissions";
 import {
   applyAssistantAgentSetup,
   applyAssistantCloudSetup,
@@ -54,6 +55,7 @@ import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
 import { CMD, cmd, type DataRootStatus } from "@/lib/tauri";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
+import { useDictationStore } from "@/store/useDictationStore";
 import { POLISH_SCENE_GROUPS, useDictPrefs, type PolishLevel } from "@/store/useDictPrefs";
 import { useProviderStore, type AcpPresetStatus } from "@/store/useProviderStore";
 import { dataRootQuery } from "@/views/SettingsStartupPanel";
@@ -97,6 +99,10 @@ export function OnboardingWizard({
   const hardware = useHardware();
   const { data: dataRoot } = useCachedQuery(dataRootQuery);
   const shortcutBindings = useQueryData<ShortcutBindingItem[]>(shortcutBindingsQuery);
+  const dictationKeyCode = useDictationStore((state) => state.shortcut.keyCode);
+  const permissions = useSetupPermissions(open);
+  const [micBlocked, setMicBlocked] = useState(false);
+  const [pendingCapsLock, setPendingCapsLock] = useState(false);
   const [dirModalOpen, setDirModalOpen] = useState(false);
 
   const [pickedMode, setPickedMode] = useState<UsageMode>();
@@ -157,6 +163,8 @@ export function OnboardingWizard({
     setStepTransition(null);
     setError("");
     setSaving(false);
+    setMicBlocked(false);
+    setPendingCapsLock(false);
     setDirModalOpen(false);
     setAssistantCloudKeys({});
     setAssistantBusyAction(null);
@@ -228,7 +236,15 @@ export function OnboardingWizard({
   let footerHint = "";
   let nextLabel = t("onboarding.wizard.next");
 
-  if (step === 3) {
+  if (step === 1) {
+    if (micBlocked || permissions.microphoneDenied) {
+      canNext = false;
+      footerHint = t("onboarding.wizard.hint.grantMic");
+    } else if (permissions.needed && (!permissions.loaded || !permissions.textInputReady)) {
+      canNext = false;
+      footerHint = t("onboarding.wizard.hint.grantAccessibility");
+    }
+  } else if (step === 3) {
     if (mode === "local") {
       canNext = !saving && packProgress.ready;
       footerHint = packProgress.downloading
@@ -255,6 +271,11 @@ export function OnboardingWizard({
     } else {
       canNext = !saving && onlineKeysReady;
       footerHint = t("onboarding.wizard.hint.enterKeys");
+    }
+  } else if (step === 5) {
+    if (permissions.needed && (pendingCapsLock || dictationKeyCode === "CapsLock") && !permissions.inputMonitoringReady) {
+      canNext = false;
+      footerHint = t("onboarding.wizard.hint.grantInputMonitoring");
     }
   } else if (step === 6) {
     canNext = !saving && assistantBusyAction === null && assistantModelReady;
@@ -487,7 +508,9 @@ export function OnboardingWizard({
       return (
         <PermissionStep
           dataRoot={dataRoot}
+          permissions={permissions}
           onOpenDirPicker={() => setDirModalOpen(true)}
+          onMicBlockedChange={setMicBlocked}
         />
       );
     }
@@ -572,6 +595,7 @@ export function OnboardingWizard({
           redactionEnabled={redactionEnabled}
           polishLevel={polishLevel}
           background={background}
+          permissions={permissions}
           error={error}
           onScreenContextChange={setScreenContextEnabled}
           onRedactionChange={setRedactionEnabled}
@@ -581,7 +605,14 @@ export function OnboardingWizard({
       );
     }
     if (targetStep === 5) {
-      return <TriggerStep error={error} />;
+      return (
+        <TriggerStep
+          permissions={permissions}
+          pendingCapsLock={pendingCapsLock}
+          onPendingCapsLockChange={setPendingCapsLock}
+          error={error}
+        />
+      );
     }
     return (
       <AssistantStep
@@ -591,6 +622,7 @@ export function OnboardingWizard({
         cloudKeys={assistantCloudKeys}
         shortcut={assistantShortcut}
         acpPresets={acpPresets}
+        permissions={permissions}
         busyAction={assistantBusyAction}
         error={error}
         onSourceChange={(next) => {

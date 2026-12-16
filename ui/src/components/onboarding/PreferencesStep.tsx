@@ -2,6 +2,8 @@ import { Textarea } from "@/components/ui/Input";
 import { Reveal } from "@/components/ui/Group";
 import { Switch } from "@/components/ui/Switch";
 import { Tabs, type TabItem } from "@/components/ui/Tabs";
+import { PermissionCallout } from "@/features/onboarding/PermissionCallout";
+import type { SetupPermissionsState } from "@/features/onboarding/permissions";
 import { useT } from "@/i18n";
 import { MAX_CONTEXT_CHARS } from "@/store/useCustomizationStore";
 import type { PolishLevel } from "@/store/useDictPrefs";
@@ -18,6 +20,7 @@ export function PreferencesStep({
   redactionEnabled,
   polishLevel,
   background,
+  permissions,
   error,
   onScreenContextChange,
   onRedactionChange,
@@ -30,6 +33,7 @@ export function PreferencesStep({
   redactionEnabled: boolean;
   polishLevel: PolishLevel;
   background: string;
+  permissions: SetupPermissionsState;
   error: string;
   onScreenContextChange: (enabled: boolean) => void;
   onRedactionChange: (enabled: boolean) => void;
@@ -165,6 +169,16 @@ export function PreferencesStep({
                       : t("onboarding.prefs.redaction.rawPhone")}
                   </span>
                 </div>
+                {permissions.needed && !permissions.screenRecordingReady && (
+                  <PermissionCallout
+                    tone="warn"
+                    title={t("onboarding.prefs.screenRecording.title")}
+                    description={t("onboarding.prefs.screenRecording.desc")}
+                    error={permissions.errors.screenRecording}
+                    actionLabel={t("onboarding.permission.openSettings")}
+                    onAction={() => permissions.openSettings("screenRecording", "screen-recording")}
+                  />
+                )}
               </div>
             </Reveal>
           </div>

@@ -118,6 +118,8 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
   "common.mic.searchPlaceholder": "Search microphones...",
   "common.mic.systemDefault": "System Default",
   "common.mic.inputLevel": "Input Level",
+  "common.permissionBanner.accessibility": "Accessibility permission is missing — dictated text can't auto-insert and will only copy to clipboard.",
+  "common.permissionBanner.microphone": "Microphone permission is denied — voice input cannot capture audio.",
   "common.mic.inputLevelHint": "Speak into your microphone and watch the level meter to confirm audio is being captured.",
   "common.mic.permissionDenied": "Microphone permission denied",
   "common.mic.permissionDeniedWithError": "Microphone permission denied: {error}",

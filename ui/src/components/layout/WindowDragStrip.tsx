@@ -5,5 +5,5 @@ import { isMacOS } from "@/lib/platform";
  * 系统红绿灯落在导航顶部，其余部分用来拖动窗口。放在滚动容器外，内容滚动时它不动。
  */
 export function WindowDragStrip() {
-  return isMacOS ? <div data-tauri-drag-region aria-hidden className="h-[var(--titlebar-h)] flex-none self-stretch" /> : null;
+  return isMacOS ? <div data-tauri-drag-region aria-hidden className="window-drag-strip h-[var(--titlebar-h)] flex-none self-stretch" /> : null;
 }

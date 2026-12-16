@@ -453,7 +453,14 @@ pub(crate) struct MainWindowPlacement {
 }
 
 pub(crate) fn default_key_code() -> String {
-    "CapsLock".to_string()
+    #[cfg(target_os = "macos")]
+    {
+        "Fn".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "CapsLock".to_string()
+    }
 }
 
 pub(crate) fn default_inject_method() -> String {
@@ -773,9 +780,12 @@ mod dictation_settings_tests {
     use serde_json::json;
 
     #[test]
-    fn default_dictation_shortcut_is_caps_lock_without_modifiers() {
+    fn default_dictation_shortcut_matches_platform_without_modifiers() {
         let settings = DictationSettings::default();
-        assert_eq!(settings.key_code, "CapsLock");
+        assert_eq!(
+            settings.key_code,
+            if cfg!(target_os = "macos") { "Fn" } else { "CapsLock" }
+        );
         assert!(!settings.ctrl && !settings.shift && !settings.alt && !settings.meta);
     }
 

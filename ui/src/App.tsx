@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useLayoutEffect, useState } from "react";
 import { Titlebar } from "@/components/shell/Titlebar";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { PageErrorBoundary } from "@/components/shell/PageErrorBoundary";
+import { MacPermissionBanner } from "@/components/shell/MacPermissionBanner";
 import { useUiStore, type ViewKey } from "@/store/useUiStore";
 import { applyExternalDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
 import { applyExternalSubtitlePrefs, type SubtitlePrefs } from "@/store/useSubtitleStore";
@@ -115,6 +116,7 @@ export default function App() {
   // 首次启动必须走完引导；从设置页重新运行的可以随时关闭。
   const [setup, setSetup] = useState<"closed" | "required" | "optional">("closed");
   const [initError, setInitError] = useState("");
+  const [macBannerVisible, setMacBannerVisible] = useState(false);
 
   const bridgeReady = useTauriBridge();
   const layoutMode = useUiStore((s) => s.layoutMode);
@@ -280,60 +282,68 @@ export default function App() {
       )}
       <div className="relative flex min-h-0 flex-1">
         {layoutMode === "pro" && <Sidebar />}
-        <div className={cn(
-          "relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--color-bg)]",
-          layoutMode === "simple" && "flex-col",
-        )}>
-          {layoutMode === "pro" ? (
-            <CrossSlide
-              activeKey={view}
-              direction={proViewDir}
-              axis="y"
-              layout="fill"
-              surfaceClassName="bg-[var(--color-bg)]"
-            >
-              <PageErrorBoundary key={`pro:${view}`}>
-                {renderProView(view)}
-              </PageErrorBoundary>
-            </CrossSlide>
-          ) : (
-            mountedSimpleViews.map((simpleKey) => {
-              const isActive = simpleKey === activeSimpleView;
-              const isEntering = isActive && simpleTransition?.to === simpleKey;
-              const isExiting = !isActive && simpleTransition?.from === simpleKey;
-              const transitionSeq = simpleTransition?.seq;
-              const motionClass = isEntering
-                ? (simpleTransition.dir === 1 ? "simple-view-enter-right" : "simple-view-enter-left")
-                : isExiting
-                  ? (simpleTransition.dir === 1 ? "simple-view-exit-left" : "simple-view-exit-right")
-                  : "";
-              return (
-                <div
-                  key={simpleKey}
-                  aria-hidden={isExiting ? true : undefined}
-                  onAnimationEnd={isEntering ? (event) => {
-                    if (event.target !== event.currentTarget) return;
-                    setSimpleTransition((current) => (current?.seq === transitionSeq ? null : current));
-                  } : undefined}
-                  className={cn(
-                    "min-h-0 min-w-0 flex-col overflow-hidden",
-                    isEntering && `absolute inset-0 z-[2] flex bg-[var(--color-bg)] ${motionClass}`,
-                    isExiting && `pointer-events-none absolute inset-0 z-[1] flex bg-[var(--color-bg)] ${motionClass}`,
-                    isActive && !isEntering && "flex flex-1",
-                    !isActive && !isExiting && "hidden",
-                  )}
-                >
-                  <PageErrorBoundary key={`simple:${simpleKey}`}>
-                    {simpleKey === "dictation" && <SimpleDictation />}
-                    {simpleKey === "subtitles" && <SimpleSubtitles active={isActive} />}
-                    {simpleKey === "transcription" && <SimpleTranscription active={isActive} />}
-                    {simpleKey === "assistant" && <SimpleMore />}
-                    {simpleKey === "settings" && <SimpleSettings />}
-                  </PageErrorBoundary>
-                </div>
-              );
-            })
-          )}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--color-bg)]">
+          <MacPermissionBanner
+            suppressed={setup !== "closed"}
+            macPro={macPro}
+            onVisibleChange={setMacBannerVisible}
+          />
+          <div className={cn(
+            "relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--color-bg)]",
+            layoutMode === "simple" && "flex-col",
+            macPro && macBannerVisible && "[&_.window-drag-strip]:hidden",
+          )}>
+            {layoutMode === "pro" ? (
+              <CrossSlide
+                activeKey={view}
+                direction={proViewDir}
+                axis="y"
+                layout="fill"
+                surfaceClassName="bg-[var(--color-bg)]"
+              >
+                <PageErrorBoundary key={`pro:${view}`}>
+                  {renderProView(view)}
+                </PageErrorBoundary>
+              </CrossSlide>
+            ) : (
+              mountedSimpleViews.map((simpleKey) => {
+                const isActive = simpleKey === activeSimpleView;
+                const isEntering = isActive && simpleTransition?.to === simpleKey;
+                const isExiting = !isActive && simpleTransition?.from === simpleKey;
+                const transitionSeq = simpleTransition?.seq;
+                const motionClass = isEntering
+                  ? (simpleTransition.dir === 1 ? "simple-view-enter-right" : "simple-view-enter-left")
+                  : isExiting
+                    ? (simpleTransition.dir === 1 ? "simple-view-exit-left" : "simple-view-exit-right")
+                    : "";
+                return (
+                  <div
+                    key={simpleKey}
+                    aria-hidden={isExiting ? true : undefined}
+                    onAnimationEnd={isEntering ? (event) => {
+                      if (event.target !== event.currentTarget) return;
+                      setSimpleTransition((current) => (current?.seq === transitionSeq ? null : current));
+                    } : undefined}
+                    className={cn(
+                      "min-h-0 min-w-0 flex-col overflow-hidden",
+                      isEntering && `absolute inset-0 z-[2] flex bg-[var(--color-bg)] ${motionClass}`,
+                      isExiting && `pointer-events-none absolute inset-0 z-[1] flex bg-[var(--color-bg)] ${motionClass}`,
+                      isActive && !isEntering && "flex flex-1",
+                      !isActive && !isExiting && "hidden",
+                    )}
+                  >
+                    <PageErrorBoundary key={`simple:${simpleKey}`}>
+                      {simpleKey === "dictation" && <SimpleDictation />}
+                      {simpleKey === "subtitles" && <SimpleSubtitles active={isActive} />}
+                      {simpleKey === "transcription" && <SimpleTranscription active={isActive} />}
+                      {simpleKey === "assistant" && <SimpleMore />}
+                      {simpleKey === "settings" && <SimpleSettings />}
+                    </PageErrorBoundary>
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
         <Suspense fallback={null}>
           {aboutOpen && <AboutDialog open={aboutOpen} onClose={closeAbout} />}

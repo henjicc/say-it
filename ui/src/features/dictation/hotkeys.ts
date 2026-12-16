@@ -70,7 +70,7 @@ export const MAX_PROFILE_CONTEXT_NOTE_CHARS = 500;
 
 let hooks: HotkeyHooks = { setStatus: () => {} };
 let mainShortcut: ShortcutCombo = {
-  keyCode: "CapsLock",
+  keyCode: isMacOS ? "Fn" : "CapsLock",
   ctrl: false,
   shift: false,
   alt: false,

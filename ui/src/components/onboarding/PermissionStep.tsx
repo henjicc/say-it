@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { Folder } from "lucide-react";
+import { CheckCircle2, Folder, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { MicDeviceSelect, useMicPermissionDenied } from "@/features/audio/MicControls";
 import { useMicLevel } from "@/features/audio/useMicLevel";
-import { useSetupPermissions } from "@/features/onboarding/permissions";
+import type { SetupPermissionsState } from "@/features/onboarding/permissions";
 import { floatingOrbWaveScale } from "@/floating-orb/interaction";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
@@ -13,24 +13,35 @@ import { useDictPrefs } from "@/store/useDictPrefs";
 const WAVE_WEIGHTS = [0.42, 0.72, 0.56, 1, 0.78, 0.52, 0.64];
 
 /**
- * 第 2 步 · 权限与目录准备（严格区分 Windows 与 macOS）：
- * - Windows：仅展示「麦克风选择与实时测音」与「数据存放位置」两张严格等高三段式卡片；
- * - macOS：额外展示 3 张等高独立的真实系统权限卡（辅助功能、输入监控、屏幕录制）。
+ * 第 2 步 · 基础准备（严格区分 Windows 与 macOS）：
+ * - Windows：展示「麦克风选择与实时测音」与「数据存放位置」两张严格等高三段式卡片；
+ * - macOS：仅在此处强制完成基础语音输入必需的「辅助功能」授权；
+ *   「输入监控」与「屏幕录制」按需拆至对应功能步骤（快捷键 / 看屏识词 / 看屏提问）。
  */
 export function PermissionStep({
   dataRoot,
+  permissions,
   onOpenDirPicker,
+  onMicBlockedChange,
 }: {
   dataRoot: DataRootStatus | undefined;
+  permissions: SetupPermissionsState;
   onOpenDirPicker: () => void;
+  onMicBlockedChange?: (blocked: boolean) => void;
 }) {
   const t = useT();
   const micDeviceId = useDictPrefs((state) => state.prefs.micDeviceId);
   const { level, startError } = useMicLevel(micDeviceId, { processed: true });
-  const permissions = useSetupPermissions();
   const mic = useMicPermissionDenied(startError);
   // 记录已确认收到声音的设备名：切换麦克风后自动回到「等待收音」，重新验证新设备。
   const [heardDevice, setHeardDevice] = useState<string | null>(null);
+
+  // 仅当系统明确拒绝麦克风权限时阻断继续；无物理麦设备或临时占用只提示不卡死（如仅使用转写/字幕的桌面主机）。
+  const micBlocked = mic.denied;
+  useEffect(() => {
+    onMicBlockedChange?.(micBlocked);
+  }, [micBlocked, onMicBlockedChange]);
+  useEffect(() => () => onMicBlockedChange?.(false), [onMicBlockedChange]);
 
   const fraction = floatingOrbWaveScale(level);
   useEffect(() => {
@@ -41,58 +52,6 @@ export function PermissionStep({
 
   const micReady = !mic.denied && !startError && heardDevice === micDeviceId;
   const activeDir = dataRoot?.configuredRoot ?? t("onboarding.permission.loadingDir");
-  const inputMonitoringCheck = permissions.check("inputMonitoring");
-  const screenRecordingCheck = permissions.check("screenRecording");
-
-  const macPermCards = [
-    {
-      id: "permissions",
-      title: t("onboarding.permission.accessibility.title"),
-      tag: t("onboarding.permission.tag.required"),
-      desc: t("onboarding.permission.accessibility.desc"),
-      ready: permissions.textInputReady,
-      required: true,
-      pending: "",
-      error: permissions.errors.permissions,
-      actionLabel: permissions.requesting
-        ? t("onboarding.permission.requesting")
-        : t("onboarding.permission.grant"),
-      disabled: permissions.requesting,
-      onAction: () => void permissions.requestTextInput(),
-    },
-    {
-      id: "inputMonitoring",
-      title: t("onboarding.permission.inputMonitoring.title"),
-      tag: inputMonitoringCheck
-        ? t("onboarding.permission.tag.recommended")
-        : t("onboarding.permission.tag.optional"),
-      desc: t("onboarding.permission.inputMonitoring.desc"),
-      ready: inputMonitoringCheck?.status === "ready",
-      required: false,
-      pending: inputMonitoringCheck && inputMonitoringCheck.status !== "ready"
-        ? t("onboarding.permission.inputMonitoring.pending")
-        : "",
-      error: permissions.errors.inputMonitoring,
-      actionLabel: t("onboarding.permission.openSettings"),
-      disabled: false,
-      onAction: () => permissions.openSettings("inputMonitoring", "input-monitoring"),
-    },
-    {
-      id: "screenRecording",
-      title: t("onboarding.permission.screenRecording.title"),
-      tag: t("onboarding.permission.tag.optional"),
-      desc: t("onboarding.permission.screenRecording.desc"),
-      ready: screenRecordingCheck?.status === "ready",
-      required: false,
-      pending: screenRecordingCheck && screenRecordingCheck.status !== "ready"
-        ? t("onboarding.permission.screenRecording.pending")
-        : "",
-      error: permissions.errors.screenRecording,
-      actionLabel: t("onboarding.permission.openSettings"),
-      disabled: false,
-      onAction: () => permissions.openSettings("screenRecording", "screen-recording"),
-    },
-  ];
 
   const micDeniedText = mic.error
     ? t("onboarding.permission.mic.deniedMsgWithError", { error: mic.error })
@@ -252,7 +211,7 @@ export function PermissionStep({
           </div>
         </div>
 
-        {/* macOS 系统权限：3 张独立等高卡片，标题与必选/可选标签齐平，底部操作行严格对齐 */}
+        {/* macOS 必选系统权限：此处仅要求基础语音输入上屏必需的「辅助功能」权限，未授权将拦截下一步 */}
         {permissions.needed && (
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2 px-0.5">
@@ -263,55 +222,65 @@ export function PermissionStep({
                 {t("onboarding.permission.macAutoRefresh")}
               </span>
             </div>
-            <div className="grid grid-cols-1 items-stretch gap-3.5 md:grid-cols-3">
-              {macPermCards.map((item) => (
-                <div
-                  key={item.id}
-                  className="ob-card flex flex-col justify-between gap-4 p-4"
-                >
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[13.5px] font-semibold text-[var(--color-fg)]">{item.title}</span>
-                      <span
-                        className={cn(
-                          "shrink-0 text-[11px]",
-                          item.required ? "font-medium text-[var(--color-accent-text)]" : "text-[var(--color-fg-faint)]",
-                        )}
-                      >
-                        {item.tag}
-                      </span>
-                    </div>
-                    <p className="text-xs leading-[1.5] text-[var(--color-fg-muted)]">{item.desc}</p>
-                    {item.error ? (
-                      <p role="alert" className="pt-0.5 text-[11px] leading-snug text-[var(--color-err)]">
-                        {item.error}
-                      </p>
-                    ) : (
-                      !item.ready && item.pending && (
-                        <p className="pt-0.5 text-[11px] leading-snug text-[var(--color-warn)]">{item.pending}</p>
-                      )
-                    )}
+            <div
+              className={cn(
+                "ob-card flex flex-col justify-between gap-4 p-4 sm:flex-row sm:items-center",
+                !permissions.textInputReady
+                  && "border-[color-mix(in_srgb,var(--color-accent)_40%,transparent)]",
+              )}
+            >
+              <div className="flex min-w-0 items-start gap-3">
+                {permissions.textInputReady ? (
+                  <CheckCircle2
+                    aria-hidden
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-ok)]"
+                    strokeWidth={1.8}
+                  />
+                ) : (
+                  <ShieldAlert
+                    aria-hidden
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-accent-text)]"
+                    strokeWidth={1.8}
+                  />
+                )}
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[14px] font-semibold text-[var(--color-fg)]">
+                      {t("onboarding.permission.accessibility.title")}
+                    </span>
+                    <span className="rounded-[var(--radius-xs)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-accent-text)]">
+                      {t("onboarding.permission.tag.required")}
+                    </span>
                   </div>
-
-                  <div className="flex min-h-[28px] items-center justify-between">
-                    {item.ready ? (
-                      <span className="text-xs font-medium text-[var(--color-ok)]">
-                        {t("onboarding.permission.granted")}
-                      </span>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant={item.required ? "primary" : "ghost"}
-                        disabled={item.disabled}
-                        onClick={item.onAction}
-                        className="h-7 px-3 text-xs"
-                      >
-                        {item.actionLabel}
-                      </Button>
-                    )}
-                  </div>
+                  <p className="text-xs leading-[1.55] text-[var(--color-fg-muted)]">
+                    {t("onboarding.permission.accessibility.descRequired")}
+                  </p>
+                  {permissions.errors.permissions && (
+                    <p role="alert" className="pt-0.5 text-[11px] leading-snug text-[var(--color-err)]">
+                      {permissions.errors.permissions}
+                    </p>
+                  )}
                 </div>
-              ))}
+              </div>
+
+              <div className="flex shrink-0 items-center">
+                {permissions.textInputReady ? (
+                  <span className="text-xs font-medium text-[var(--color-ok)]">
+                    {t("onboarding.permission.granted")}
+                  </span>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={permissions.requesting}
+                    onClick={() => void permissions.requestTextInput()}
+                  >
+                    {permissions.requesting
+                      ? t("onboarding.permission.requesting")
+                      : t("onboarding.permission.grant")}
+                  </Button>
+                )}
+              </div>
             </div>
           </div>
         )}

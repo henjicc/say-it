@@ -119,6 +119,12 @@ enum DeliveryOutcome {
     Failed(String),
 }
 
+fn is_accessibility_permission_error(error: &str) -> bool {
+    error.contains("辅助功能权限")
+        || error.contains("輔助使用權限")
+        || error.to_ascii_lowercase().contains("accessibility")
+}
+
 fn clipboard_delivery_outcome(
     delivery_error: String,
     clipboard_result: Result<(), String>,
@@ -4020,6 +4026,11 @@ async fn finalize(app: AppHandle, epoch: u64) {
     };
     let used_clipboard_fallback =
         matches!(&delivery_outcome, DeliveryOutcome::ClipboardFallback { .. });
+    let missing_accessibility_fallback = matches!(
+        &delivery_outcome,
+        DeliveryOutcome::ClipboardFallback { delivery_error }
+            if is_accessibility_permission_error(delivery_error)
+    );
     if let Some(lease) = lease {
         let _ = state.audio_session.release(&lease);
     }
@@ -4248,10 +4259,19 @@ async fn finalize(app: AppHandle, epoch: u64) {
         if let Some(target) = auto_enter_target {
             crate::desktop::auto_submit_floating_orb_enter(app.clone(), target);
         } else if used_clipboard_fallback {
+            let fallback_notice = if missing_accessibility_fallback {
+                crate::i18n::tr3(
+                    "缺少辅助功能权限，已复制请粘贴",
+                    "缺少輔助使用權限，已複製請貼上",
+                    "Accessibility needed — copied, paste manually",
+                )
+            } else {
+                crate::i18n::tr3("已复制，请粘贴", "已複製，請貼上", "Copied — paste to insert")
+            };
             crate::desktop::complete_floating_orb(
                 app.clone(),
                 "fallback",
-                crate::i18n::tr3("已复制，请粘贴", "已複製，請貼上", "Copied — paste to insert").to_string(),
+                fallback_notice.to_string(),
                 CLIPBOARD_FALLBACK_NOTICE_MS,
             );
         } else {
@@ -4276,7 +4296,17 @@ async fn finalize(app: AppHandle, epoch: u64) {
             play_cue_async(app.clone(), "end", &prefs);
         }
         if !inline_demo {
-            if used_clipboard_fallback {
+            if missing_accessibility_fallback {
+                let _ = crate::desktop::show_dictation_indicator_notice(
+                    &app,
+                    crate::i18n::tr3(
+                        "缺少辅助功能权限，已复制请粘贴",
+                        "缺少輔助使用權限，已複製請貼上",
+                        "Accessibility needed — copied, paste manually",
+                    )
+                    .to_string(),
+                );
+            } else if used_clipboard_fallback {
                 let _ = crate::desktop::show_dictation_indicator_clipboard_fallback(&app);
                 schedule_clipboard_fallback_hide(app.clone(), epoch);
             } else {
@@ -4284,9 +4314,28 @@ async fn finalize(app: AppHandle, epoch: u64) {
             }
         }
     }
+    let state_error = if inline_demo && used_clipboard_fallback {
+        Some(if missing_accessibility_fallback {
+            crate::i18n::tr3(
+                "缺少辅助功能权限，无法自动填入输入框，结果已复制到剪贴板",
+                "缺少輔助使用權限，無法自動填入輸入框，結果已複製到剪貼簿",
+                "Accessibility permission is required to insert text automatically; result copied to clipboard",
+            )
+            .to_string()
+        } else {
+            crate::i18n::tr3(
+                "未能自动填入输入框，结果已复制到剪贴板",
+                "未能自動填入輸入框，結果已複製到剪貼簿",
+                "Could not insert text automatically; result copied to clipboard",
+            )
+            .to_string()
+        })
+    } else {
+        None
+    };
     publish_state_with_text(
         &app,
-        None,
+        state_error,
         processed,
         None,
         !trigger.is_floating_orb()
@@ -6279,5 +6328,13 @@ mod tests {
         assert!(should_prewarm_smart_at_start(DictationMode::Realtime, true, true));
         assert!(!should_prewarm_smart_at_start(DictationMode::Realtime, false, true));
         assert!(!should_prewarm_smart_at_start(DictationMode::Realtime, true, false));
+    }
+
+    #[test]
+    fn accessibility_permission_error_is_detected() {
+        assert!(is_accessibility_permission_error("缺少辅助功能权限，无法自动上屏"));
+        assert!(is_accessibility_permission_error("缺少輔助使用權限"));
+        assert!(is_accessibility_permission_error("Missing Accessibility permission"));
+        assert!(!is_accessibility_permission_error("焦点窗口不支持输入"));
     }
 }

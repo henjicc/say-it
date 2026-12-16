@@ -276,11 +276,12 @@ describe("OnboardingWizard", () => {
     unmount();
 
     platform.isMacOS = true;
+    let accessibilityStatus: "blocked" | "ready" = "blocked";
     invoke.mockImplementation(async (name: string) => {
       if (name === "get_setup_status") {
         return {
           checks: [
-            { id: "permissions", title: "辅助功能", message: "", status: "blocked", action: "permissions" },
+            { id: "permissions", title: "辅助功能", message: "", status: accessibilityStatus, action: "permissions" },
             { id: "inputMonitoring", title: "输入监控", message: "", status: "blocked", action: "privacy:input-monitoring" },
             { id: "screenRecording", title: "屏幕录制权限", message: "", status: "blocked", action: "privacy:screen-recording" },
           ],
@@ -302,11 +303,89 @@ describe("OnboardingWizard", () => {
     next();
     expect(await screen.findByText("macOS 系统权限")).toBeTruthy();
     expect(screen.getByText("辅助功能")).toBeTruthy();
-    expect(screen.getByText("输入监控")).toBeTruthy();
-    expect(await screen.findByText("允许后要重启说吧!才生效")).toBeTruthy();
-    const openBtns = screen.getAllByRole("button", { name: "打开系统设置" });
-    fireEvent.click(openBtns[1]);
+    // 输入监控与屏幕录制已移至对应功能步骤，不在第 2 步展示
+    expect(screen.queryByText("输入监控")).toBeNull();
+    expect(screen.queryByText("屏幕录制权限")).toBeNull();
+    // 未授予辅助功能时阻断「下一步」
+    expect((screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "授予权限" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("request_setup_permissions"));
+    accessibilityStatus = "ready";
+    fireEvent.focus(window);
+    await waitFor(() => expect((screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("shows contextual permissions on macOS Steps 5/6/7 and blocks Step 6 CapsLock without Input Monitoring", async () => {
+    platform.isMacOS = true;
+    bailian.status = { configured: true, hasApiKey: true, asrConfigured: true, llmConfigured: true };
+    dictationState.shortcut = { keyCode: "Fn", ctrl: false, shift: false, alt: false, meta: false };
+    dictationState.shortcutLabel = "Fn";
+    let inputMonitoringGranted = false;
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "get_setup_status") {
+        return {
+          checks: [
+            { id: "permissions", title: "辅助功能", message: "", status: "ready", action: "permissions" },
+            ...(inputMonitoringGranted
+              ? [{ id: "inputMonitoring", title: "输入监控", message: "", status: "ready", action: "privacy:input-monitoring" }]
+              : []),
+            { id: "screenRecording", title: "屏幕录制权限", message: "", status: "blocked", action: "privacy:screen-recording" },
+          ],
+        };
+      }
+      if (name === "get_data_root_status") {
+        return {
+          activeRoot: "/Users/example/Library/Application Support/say-it",
+          configuredRoot: "/Users/example/Library/Application Support/say-it",
+          defaultRoot: "/Users/example/Library/Application Support/say-it",
+          isCustom: false,
+          restartRequired: false,
+        };
+      }
+      return undefined;
+    });
+
+    const onClose = vi.fn();
+    render(<OnboardingWizard open required onClose={onClose} />);
+    setMainShortcut.mockImplementation(async (combo: { keyCode: string }) => {
+      if (combo.keyCode === "CapsLock" && !inputMonitoringGranted) {
+        throw new Error("需要输入监控权限");
+      }
+    });
+
+    next(); // -> prepare (Accessibility ready)
+    await waitFor(() => expect((screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(false));
+    next(); // -> mode
+    next(); // -> plan
+    next(); // -> preferences
+
+    // 第 5 步开启看屏识词后展示屏幕录制提示（不阻断继续）
+    expect(await screen.findByText("偏好与隐私")).toBeTruthy();
+    fireEvent.click(screen.getByRole("switch", { name: "看屏识词" }));
+    expect(screen.getByText(/需要「屏幕录制」权限/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "打开系统设置" }));
     expect(invoke).toHaveBeenCalledWith("open_privacy_settings", { kind: "screen-recording" });
+    expect((screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(false);
+
+    next(); // -> trigger
+    expect(await screen.findByText(/即可开始说话/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(false);
+
+    // 切到 CapsLock 且缺少输入监控时：不触发后端失败回滚，原地展示授权提示并阻断「下一步」
+    fireEvent.click(screen.getByRole("button", { name: "CapsLock" }));
+    expect(setMainShortcut).not.toHaveBeenCalled();
+    expect(await screen.findByText(/需要「输入监控」权限/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 授权回到窗口后自动写入 CapsLock 并解除阻断
+    inputMonitoringGranted = true;
+    fireEvent.focus(window);
+    await waitFor(() => expect(setMainShortcut).toHaveBeenCalledWith(expect.objectContaining({ keyCode: "CapsLock" })));
+    await waitFor(() => expect((screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(false));
+    next(); // -> assistant
+
+    expect(await screen.findByText("随时看屏提问")).toBeTruthy();
+    expect(screen.getByText(/需要「屏幕录制」权限/)).toBeTruthy();
   });
 
   it("points to system settings when microphone permission was denied", async () => {

@@ -2,14 +2,25 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
-const { invoke, initializeSettings, state } = vi.hoisted(() => ({
+const { invoke, initializeSettings, state, platform } = vi.hoisted(() => ({
   invoke: vi.fn(),
   initializeSettings: vi.fn(),
+  platform: { isMacOS: false },
   state: {
     view: "dictation", layoutMode: "pro", setLayoutMode: vi.fn(), aboutOpen: false, closeAbout: vi.fn(), setSession: vi.fn(), setView: vi.fn(),
     theme: {}, settings: { glassEnabled: false, glassTint: "" },
   },
 }));
+
+vi.mock("@/lib/platform", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/platform")>();
+  return {
+    ...actual,
+    get isMacOS() {
+      return platform.isMacOS;
+    },
+  };
+});
 
 vi.mock("@/lib/tauri", () => ({
   CMD: {
@@ -18,6 +29,8 @@ vi.mock("@/lib/tauri", () => ({
     mainWindowReady: "main_window_ready",
     takePendingMainView: "take_pending_main_view",
     getImeStatus: "get_ime_status",
+    requestSetupPermissions: "request_setup_permissions",
+    openPrivacySettings: "open_privacy_settings",
   },
   EVT: {
     openMainView: "open-main-view",
@@ -154,5 +167,59 @@ describe("简单模式顶部 tab 切页过渡", () => {
     expect(dictationEl).toHaveClass("hidden");
     expect(subtitlesEl).not.toHaveClass("simple-view-enter-right");
     expect(subtitlesEl).not.toHaveClass("hidden");
+  });
+});
+
+describe("macOS 权限缺失常驻横幅", () => {
+  afterEach(() => {
+    cleanup();
+    platform.isMacOS = false;
+  });
+
+  it("macOS 缺少辅助功能权限时展示顶部提醒并支持一键授权", async () => {
+    platform.isMacOS = true;
+    initializeSettings.mockReset().mockResolvedValue(undefined);
+    invoke.mockReset().mockImplementation(async (name: string) => {
+      if (name === "get_setup_status") {
+        return {
+          onboardingVersion: 1,
+          requiredVersion: 1,
+          complete: false,
+          checks: [
+            { id: "permissions", title: "辅助功能", message: "", status: "blocked", action: "permissions" },
+          ],
+        };
+      }
+      return {};
+    });
+
+    render(<App />);
+    expect(await screen.findByText(/缺少「辅助功能」权限/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "授予权限" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("request_setup_permissions"));
+  });
+
+  it("macOS 无物理麦克风设备（action=audio）不误报麦克风权限被拒绝横幅", async () => {
+    platform.isMacOS = true;
+    initializeSettings.mockReset().mockResolvedValue(undefined);
+    invoke.mockReset().mockImplementation(async (name: string) => {
+      if (name === "get_setup_status") {
+        return {
+          onboardingVersion: 1,
+          requiredVersion: 1,
+          complete: false,
+          checks: [
+            { id: "permissions", title: "辅助功能", message: "", status: "ready", action: "permissions" },
+            { id: "microphone", title: "麦克风", message: "没有检测到输入设备", status: "blocked", action: "audio" },
+          ],
+        };
+      }
+      return {};
+    });
+
+    render(<App />);
+    await screen.findByText("应用主页");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_setup_status"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

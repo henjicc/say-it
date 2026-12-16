@@ -118,6 +118,8 @@ export const zhHantCommon: Record<keyof typeof zhCommon, string> = {
   "common.mic.searchPlaceholder": "搜尋麥克風…",
   "common.mic.systemDefault": "系統預設",
   "common.mic.inputLevel": "輸入電平",
+  "common.permissionBanner.accessibility": "缺少「輔助使用」權限，語音辨識後將無法自動輸入至輸入框（僅複製到剪貼簿）",
+  "common.permissionBanner.microphone": "麥克風權限已被拒絕，語音輸入暫時無法收音",
   "common.mic.inputLevelHint": "對著麥克風說句話，觀察電平條是否有變化，以確認目前裝置能正常收音。",
   "common.mic.permissionDenied": "麥克風權限已被拒絕",
   "common.mic.permissionDeniedWithError": "麥克風權限已被拒絕：{error}",

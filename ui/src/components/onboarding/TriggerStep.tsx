@@ -7,6 +7,8 @@ import {
   shortcutLabel,
   type ShortcutCombo,
 } from "@/features/dictation/hotkeys";
+import { PermissionCallout } from "@/features/onboarding/PermissionCallout";
+import type { SetupPermissionsState } from "@/features/onboarding/permissions";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { isMacOS } from "@/lib/platform";
@@ -22,9 +24,9 @@ interface KeyPreset {
 const EMPTY_MODS = { ctrl: false, shift: false, alt: false, meta: false, capsLock: false };
 
 const MAC_KEY_PRESETS: readonly KeyPreset[] = [
-  { id: "caps", combo: { keyCode: "CapsLock", ...EMPTY_MODS }, cap: "CapsLock", isCaps: true },
   { id: "fn", combo: { keyCode: "Fn", ...EMPTY_MODS }, cap: "Fn" },
   { id: "opt-space", combo: { ...EMPTY_MODS, keyCode: "Space", alt: true }, cap: "⌥ + Space" },
+  { id: "caps", combo: { keyCode: "CapsLock", ...EMPTY_MODS }, cap: "CapsLock", isCaps: true },
 ];
 
 const WIN_KEY_PRESETS: readonly KeyPreset[] = [
@@ -47,10 +49,20 @@ function matchesShortcut(shortcut: ShortcutCombo, target: ShortcutCombo) {
 }
 
 /**
- * 第 4 步 · 快捷键设置 + 逼真键帽与清亮听写胶囊动态演示。
- * 默认 CapsLock 单击（pressHoldMode = false）；切换预设、录制自定义按键或切换触发方式时舞台实时联动。
+ * 第 6 步 · 快捷键设置 + 逼真键帽与清亮听写胶囊动态演示。
+ * macOS 默认 Fn、Windows 默认 CapsLock 单击（pressHoldMode = false）；切换预设、录制自定义按键或切换触发方式时舞台实时联动。
  */
-export function TriggerStep({ error }: { error: string }) {
+export function TriggerStep({
+  permissions,
+  pendingCapsLock = false,
+  onPendingCapsLockChange,
+  error,
+}: {
+  permissions: SetupPermissionsState;
+  pendingCapsLock?: boolean;
+  onPendingCapsLockChange?: (pending: boolean) => void;
+  error: string;
+}) {
   const t = useT();
   const shortcut = useDictationStore((state) => state.shortcut);
   const pressHoldMode = useDictationStore((state) => state.pressHoldMode);
@@ -76,17 +88,48 @@ export function TriggerStep({ error }: { error: string }) {
   }, []);
 
   const presets = isMacOS ? MAC_KEY_PRESETS : WIN_KEY_PRESETS;
-  const activePreset = presets.find((preset) => matchesShortcut(shortcut, preset.combo));
-  const capText = activePreset?.cap || shortcutLabel(shortcut) || "CapsLock";
-  const isCaps = activePreset?.isCaps || matchesShortcut(shortcut, { keyCode: "CapsLock", ...EMPTY_MODS });
-  const capsHoldUnsupported = isMacOS && shortcut.keyCode === "CapsLock";
+  const effectiveShortcut: ShortcutCombo = pendingCapsLock
+    ? { keyCode: "CapsLock", ...EMPTY_MODS }
+    : shortcut;
+  const activePreset = presets.find((preset) => matchesShortcut(effectiveShortcut, preset.combo));
+  const defaultCap = isMacOS ? "Fn" : "CapsLock";
+  const capText = activePreset?.cap || shortcutLabel(effectiveShortcut) || defaultCap;
+  const isCaps = activePreset?.isCaps || matchesShortcut(effectiveShortcut, { keyCode: "CapsLock", ...EMPTY_MODS });
+  const capsHoldUnsupported = isMacOS && effectiveShortcut.keyCode === "CapsLock";
+  const needsInputMonitoring = permissions.needed
+    && effectiveShortcut.keyCode === "CapsLock"
+    && !permissions.inputMonitoringReady;
+
+  // 授予输入监控权限并回到窗口后，自动把待生效的 CapsLock 写入后端。
+  useEffect(() => {
+    if (!pendingCapsLock || !permissions.inputMonitoringReady) return;
+    let active = true;
+    void setMainShortcut({ keyCode: "CapsLock", ...EMPTY_MODS })
+      .then(() => {
+        if (active) onPendingCapsLockChange?.(false);
+      })
+      .catch((reason) => {
+        if (active) setSaveError(String(reason));
+      });
+    return () => { active = false; };
+  }, [onPendingCapsLockChange, pendingCapsLock, permissions.inputMonitoringReady]);
+
+  const selectShortcut = async (combo: ShortcutCombo) => {
+    if (permissions.needed && combo.keyCode === "CapsLock" && !permissions.inputMonitoringReady) {
+      // 后端在无输入监控时会拒绝保存并回滚快捷键；先挂起选中态以展示就地授权卡片。
+      onPendingCapsLockChange?.(true);
+      return;
+    }
+    onPendingCapsLockChange?.(false);
+    await setMainShortcut(combo);
+  };
 
   const applyPreset = async (preset: KeyPreset) => {
     cancelRef.current?.();
     setSaveError("");
     setDemoPhase(1);
     try {
-      await setMainShortcut(preset.combo);
+      await selectShortcut(preset.combo);
     } catch (reason) {
       setSaveError(String(reason));
     }
@@ -107,7 +150,7 @@ export function TriggerStep({ error }: { error: string }) {
         setCapturePreview("");
         setDemoPhase(1);
         try {
-          await setMainShortcut(recorded);
+          await selectShortcut(recorded);
         } catch (reason) {
           setSaveError(String(reason));
         }
@@ -151,7 +194,7 @@ export function TriggerStep({ error }: { error: string }) {
         </h1>
         <p className="flex min-h-[24px] items-center justify-center gap-1 text-[13.5px] leading-[1.55] text-[var(--color-fg-muted)]">
           <span>{t("onboarding.trigger.subtitleBefore")}</span>
-          <span className="font-medium text-[var(--color-fg)]">CapsLock</span>
+          <span className="font-medium text-[var(--color-fg)]">{defaultCap}</span>
           <span>{t("onboarding.trigger.subtitleAfter")}</span>
         </p>
       </div>
@@ -293,8 +336,8 @@ export function TriggerStep({ error }: { error: string }) {
             >
               {capturing
                 ? capturePreview || t("onboarding.trigger.capturePrompt")
-                : !activePreset && shortcutLabel(shortcut)
-                  ? t("onboarding.trigger.rerecord", { label: shortcutLabel(shortcut) })
+                : !activePreset && shortcutLabel(effectiveShortcut)
+                  ? t("onboarding.trigger.rerecord", { label: shortcutLabel(effectiveShortcut) })
                   : t("onboarding.trigger.customRecord")}
             </button>
           </div>
@@ -340,6 +383,17 @@ export function TriggerStep({ error }: { error: string }) {
           </div>
         </div>
       </div>
+
+      {needsInputMonitoring && (
+        <PermissionCallout
+          tone="error"
+          title={t("onboarding.trigger.inputMonitoring.title")}
+          description={t("onboarding.trigger.inputMonitoring.desc")}
+          error={permissions.errors.inputMonitoring}
+          actionLabel={t("onboarding.permission.openSettings")}
+          onAction={() => permissions.openSettings("inputMonitoring", "input-monitoring")}
+        />
+      )}
 
       {(saveError || error) && (
         <p role="alert" className="text-center text-xs text-[var(--color-err)]">

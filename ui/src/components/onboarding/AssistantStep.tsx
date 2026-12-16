@@ -9,6 +9,8 @@ import {
   shortcutLabel,
   type ShortcutCombo,
 } from "@/features/dictation/hotkeys";
+import { PermissionCallout } from "@/features/onboarding/PermissionCallout";
+import type { SetupPermissionsState } from "@/features/onboarding/permissions";
 import {
   apiKeyUrlForBundle,
   ASSISTANT_AGENT_OPTIONS,
@@ -73,6 +75,7 @@ export function AssistantStep({
   cloudKeys,
   shortcut,
   acpPresets,
+  permissions,
   busyAction,
   error,
   onSourceChange,
@@ -89,6 +92,7 @@ export function AssistantStep({
   cloudKeys: Record<string, string>;
   shortcut: ShortcutCombo;
   acpPresets: readonly AcpPresetStatus[];
+  permissions: SetupPermissionsState;
   busyAction: "login" | "probe" | null;
   error: string;
   onSourceChange: (next: AssistantModelSource) => void;
@@ -565,6 +569,17 @@ export function AssistantStep({
           </div>
         </div>
       </div>
+
+      {permissions.needed && !permissions.screenRecordingReady && (
+        <PermissionCallout
+          tone="warn"
+          title={t("onboarding.assistant.screenRecording.title")}
+          description={t("onboarding.assistant.screenRecording.desc")}
+          error={permissions.errors.screenRecording}
+          actionLabel={t("onboarding.permission.openSettings")}
+          onAction={() => permissions.openSettings("screenRecording", "screen-recording")}
+        />
+      )}
 
       {(error || linkError) && (
         <p role="alert" className="text-center text-xs text-[var(--color-err)]">
