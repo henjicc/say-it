@@ -445,11 +445,57 @@ pub fn detect_acp_presets() -> Vec<AcpPresetStatus> {
     ]
 }
 
-fn quote_shell_arg(raw: &str) -> String {
-    if raw.contains(' ') || raw.contains('\t') {
-        format!("\"{}\"", raw.replace('"', "\\\""))
+fn validate_login_token(raw: &str) -> Result<(), String> {
+    if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+        return Err("启动命令包含非法换行或控制字符".into());
+    }
+    Ok(())
+}
+
+fn quote_cmd_token(raw: &str) -> Result<String, String> {
+    validate_login_token(raw)?;
+    if raw.contains('"') {
+        return Err("启动命令路径不得包含双引号".into());
+    }
+    let needs_quote = raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(c, '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%' | '!' | ';' | ',' | '=')
+        });
+    if needs_quote {
+        Ok(format!("\"{raw}\""))
     } else {
-        raw.to_string()
+        Ok(raw.to_string())
+    }
+}
+
+fn build_windows_cmd_k_arg(bin: &str, args: &[&str]) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(quote_cmd_token(bin)?);
+    for &arg in args {
+        parts.push(quote_cmd_token(arg)?);
+    }
+    // `cmd.exe /K` 在参数首尾有引号且内部含引号时剥离最外层一对引号，直接执行内层命令行，
+    // 兼容 `C:\Program Files\nodejs\npx.cmd` 等含空格路径而不受 Rust argv `\"` 转义破坏。
+    Ok(format!("\"{}\"", parts.join(" ")))
+}
+
+fn quote_posix_single(raw: &str) -> Result<String, String> {
+    validate_login_token(raw)?;
+    Ok(format!("'{}'", raw.replace('\'', "'\\''")))
+}
+
+fn build_posix_login_command(path_value: Option<&str>, bin: &str, args: &[&str]) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(quote_posix_single(bin)?);
+    for &arg in args {
+        parts.push(quote_posix_single(arg)?);
+    }
+    let cmd = parts.join(" ");
+    if let Some(joined) = path_value.filter(|v| !v.is_empty()) {
+        Ok(format!("export PATH={}; {cmd}", quote_posix_single(joined)?))
+    } else {
+        Ok(cmd)
     }
 }
 
@@ -463,36 +509,36 @@ pub fn launch_acp_login(profile: &ProviderProfile) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let cmd_line = match preset {
+    let (bin, args): (String, Vec<&'static str>) = match preset {
         AcpPresetId::Antigravity => {
             let bin = if !custom_cmd.is_empty() {
                 resolve_executable(custom_cmd)
-                    .map(|p| quote_shell_arg(&p.to_string_lossy()))
-                    .unwrap_or_else(|| quote_shell_arg(custom_cmd))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| custom_cmd.to_string())
             } else {
                 resolve_executable("agy")
-                    .map(|p| quote_shell_arg(&p.to_string_lossy()))
+                    .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "agy".to_string())
             };
-            format!("{bin} acp --login")
+            (bin, vec!["acp", "--login"])
         }
         AcpPresetId::Codex => {
             if let Some(codex) = resolve_executable("codex") {
-                format!("{} login", quote_shell_arg(&codex.to_string_lossy()))
+                (codex.to_string_lossy().into_owned(), vec!["login"])
             } else if let Some(npx) = resolve_executable("npx") {
-                format!(
-                    "{} -y @openai/codex login",
-                    quote_shell_arg(&npx.to_string_lossy())
+                (
+                    npx.to_string_lossy().into_owned(),
+                    vec!["-y", "@openai/codex", "login"],
                 )
             } else {
-                "codex login".to_string()
+                ("codex".to_string(), vec!["login"])
             }
         }
         AcpPresetId::Claude => {
             let bin = resolve_executable("claude")
-                .map(|p| quote_shell_arg(&p.to_string_lossy()))
+                .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "claude".to_string());
-            format!("{bin} auth login")
+            (bin, vec!["auth", "login"])
         }
         AcpPresetId::Custom => {
             return Err(crate::i18n::tr3(
@@ -506,8 +552,14 @@ pub fn launch_acp_login(profile: &ProviderProfile) -> Result<String, String> {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let cmd_k_arg = build_windows_cmd_k_arg(&bin, &args)?;
         let mut command = std::process::Command::new("cmd.exe");
-        command.args(["/C", "start", "", "cmd.exe", "/K", &cmd_line]);
+        command
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .raw_arg("/K")
+            .raw_arg(&cmd_k_arg);
         if let Ok(joined) = std::env::join_paths(augmented_path_entries()) {
             command.env("PATH", joined);
         }
@@ -524,18 +576,27 @@ pub fn launch_acp_login(profile: &ProviderProfile) -> Result<String, String> {
 
     #[cfg(target_os = "macos")]
     {
-        let path_export = std::env::join_paths(augmented_path_entries())
+        let joined_path = std::env::join_paths(augmented_path_entries())
             .ok()
-            .and_then(|raw| raw.into_string().ok())
-            .map(|joined| format!("export PATH=\"{}\"; ", joined.replace('"', "\\\"")))
-            .unwrap_or_default();
-        let full_cmd = format!("{path_export}{cmd_line}");
-        let escaped = full_cmd.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "tell application \"Terminal\"\nactivate\ndo script \"{escaped}\"\nend tell"
-        );
+            .and_then(|raw| raw.into_string().ok());
+        let full_cmd = build_posix_login_command(joined_path.as_deref(), &bin, &args)?;
         std::process::Command::new("osascript")
-            .args(["-e", &script])
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application \"Terminal\"",
+                "-e",
+                "activate",
+                "-e",
+                "do script (item 1 of argv)",
+                "-e",
+                "end tell",
+                "-e",
+                "end run",
+                "--",
+                &full_cmd,
+            ])
             .spawn()
             .map_err(|error| format!("打开终端登录窗口失败：{error}"))?;
         Ok(crate::i18n::tr3(
@@ -548,7 +609,8 @@ pub fn launch_acp_login(profile: &ProviderProfile) -> Result<String, String> {
 
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        Err(format!("请在终端运行 `{cmd_line}` 完成登录"))
+        let fallback = build_posix_login_command(None, &bin, &args)?;
+        Err(format!("请在终端运行 `{fallback}` 完成登录"))
     }
 }
 
@@ -597,5 +659,31 @@ mod tests {
             bypass.args,
             vec!["acp", "--process-per-session", "--dangerously-skip-permissions"]
         );
+    }
+
+    #[test]
+    fn login_command_builders_quote_spaces_and_reject_newlines() {
+        let win = build_windows_cmd_k_arg(
+            r"C:\Program Files\nodejs\npx.cmd",
+            &["-y", "@openai/codex", "login"],
+        )
+        .unwrap();
+        assert_eq!(
+            win,
+            r#"""C:\Program Files\nodejs\npx.cmd" -y @openai/codex login""#
+        );
+        assert!(build_windows_cmd_k_arg("agy\nwhoami", &["acp"]).is_err());
+
+        let mac = build_posix_login_command(
+            Some("/usr/local/bin:/tmp/it's $PATH"),
+            "/Applications/My Agent/agy",
+            &["acp", "--login"],
+        )
+        .unwrap();
+        assert_eq!(
+            mac,
+            "export PATH='/usr/local/bin:/tmp/it'\\''s $PATH'; '/Applications/My Agent/agy' 'acp' '--login'"
+        );
+        assert!(build_posix_login_command(None, "agy\rcmd", &[]).is_err());
     }
 }

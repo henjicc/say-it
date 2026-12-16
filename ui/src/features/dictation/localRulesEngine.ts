@@ -934,7 +934,7 @@ export function applyRulesPure(
         continue;
       }
       try {
-        const re = new RegExp(r.pattern, r.flags || "g");
+        const re = new RegExp(r.pattern, r.flags ?? "g");
         out = out.replace(re, r.replacement ?? "");
       } catch {
         continue;

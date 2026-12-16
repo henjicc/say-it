@@ -262,6 +262,7 @@ unsafe extern "C" {
         process_id: u32,
         error: *mut *mut c_char,
     ) -> *mut c_char;
+    fn sayit_macos_point_over_own_window(x: f64, y: f64) -> bool;
     fn sayit_macos_window_bounds(window_id: u32, out_rect: *mut NativeRect) -> bool;
     fn sayit_macos_capture_window_png(
         window_id: u32,
@@ -792,6 +793,10 @@ pub(crate) fn decode_audio_file(path: &Path) -> Result<Vec<f32>, String> {
         let _ = unsafe { take_string(error) };
     }
     Ok(output)
+}
+
+pub(crate) fn point_over_own_window(x: f64, y: f64) -> bool {
+    unsafe { sayit_macos_point_over_own_window(x, y) }
 }
 
 pub(crate) fn window_bounds(window_id: u32) -> Option<MacAccessibilityBounds> {

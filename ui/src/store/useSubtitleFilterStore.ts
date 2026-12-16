@@ -61,7 +61,9 @@ function normalizeRule(raw: unknown, idx: number): LocalRule | null {
     mode: isFind ? "find" : "regex",
     find: isFind ? findVal : "",
     pattern: isFind ? "" : patternVal,
-    flags: typeof item.flags === "string" && item.flags.trim() ? item.flags : (isFind ? "gi" : "g"),
+    flags: typeof item.flags === "string"
+      ? (isFind && !item.flags.trim() ? "gi" : item.flags)
+      : (isFind ? "gi" : "g"),
     replacement: typeof item.replacement === "string" ? item.replacement : "",
     ...(aliases.length > 0 ? { aliases } : {}),
     ...(blacklist.length > 0 ? { blacklist } : {}),

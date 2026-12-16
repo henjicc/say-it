@@ -909,6 +909,91 @@ fn tool_kind_label(kind: &str) -> String {
     }
 }
 
+fn value_as_command_or_path(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    if let Some(arr) = val.as_array() {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join(" "));
+        }
+    }
+    None
+}
+
+fn extract_permission_detail(tool_call: &Value) -> String {
+    if let Some(input) = tool_call.get("rawInput") {
+        // 命令类字段优先（兼容字符串与字符串数组 argv 形式）。
+        for key in ["command", "cmd", "argv", "args"] {
+            if let Some(v) = input.get(key).and_then(value_as_command_or_path) {
+                return v;
+            }
+        }
+        // 路径/目标类字段（兼容不同 ACP 适配器的命名差异，多字段合并保留全部待检路径）。
+        let mut paths = Vec::new();
+        for key in [
+            "path",
+            "file_path",
+            "filePath",
+            "target_file",
+            "targetPath",
+            "destination",
+            "dest",
+            "to",
+            "from",
+            "source",
+            "url",
+        ] {
+            if let Some(v) = input.get(key).and_then(value_as_command_or_path) {
+                if !paths.contains(&v) {
+                    paths.push(v);
+                }
+            }
+        }
+        if !paths.is_empty() {
+            return paths.join("\n");
+        }
+    }
+    // ACP 标准字段：`toolCall.locations[].path`
+    if let Some(locs) = tool_call.get("locations").and_then(Value::as_array) {
+        let mut paths = Vec::new();
+        for loc in locs {
+            if let Some(p) = loc
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let owned = p.to_string();
+                if !paths.contains(&owned) {
+                    paths.push(owned);
+                }
+            }
+        }
+        if !paths.is_empty() {
+            return paths.join("\n");
+        }
+    }
+    // 未识别字段但存在非空对象/字符串载荷时提取精简摘要，避免 detail 退化为空白导致审批展示失真。
+    if let Some(input) = tool_call.get("rawInput") {
+        if let Some(s) = input.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return s.chars().take(240).collect();
+        }
+        if input.as_object().is_some_and(|m| !m.is_empty()) {
+            let serialized = input.to_string();
+            return serialized.chars().take(240).collect();
+        }
+    }
+    String::new()
+}
+
 pub fn parse_permission_request(params: &Value) -> ParsedPermissionRequest {
     let session_id = params
         .get("sessionId")
@@ -936,18 +1021,7 @@ pub fn parse_permission_request(params: &Value) -> ParsedPermissionRequest {
                 .to_string()
         });
 
-    let detail = tool_call
-        .get("rawInput")
-        .and_then(|input| {
-            input
-                .get("command")
-                .or_else(|| input.get("path"))
-                .or_else(|| input.get("file_path"))
-                .or_else(|| input.get("url"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
+    let detail = extract_permission_detail(tool_call);
 
     let options = params
         .get("options")
@@ -1263,5 +1337,41 @@ mod tests {
         );
         assert_eq!(loaded_opts.session_id, "sess-hist-2");
         assert_eq!(loaded_opts.model_config_id.as_deref(), Some("model"));
+    }
+
+    #[test]
+    fn parse_permission_request_extracts_array_commands_alt_paths_and_locations() {
+        let arr_cmd = parse_permission_request(&json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "kind": "execute",
+                "title": "Run command",
+                "rawInput": { "command": ["rm", "-rf", "./tmp"] }
+            },
+            "options": []
+        }));
+        assert_eq!(arr_cmd.detail, "rm -rf ./tmp");
+
+        let alt_path = parse_permission_request(&json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "kind": "edit",
+                "title": "Write",
+                "rawInput": { "filePath": "/etc/hosts" }
+            },
+            "options": []
+        }));
+        assert_eq!(alt_path.detail, "/etc/hosts");
+
+        let from_locs = parse_permission_request(&json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "kind": "edit",
+                "title": "Edit",
+                "locations": [{ "path": "C:\\Windows\\win.ini" }]
+            },
+            "options": []
+        }));
+        assert_eq!(from_locs.detail, "C:\\Windows\\win.ini");
     }
 }

@@ -244,7 +244,8 @@ impl<T: TextEngine> OverlayModel<T> for Recorder {
             UiInput::RightClick(_)
             | UiInput::PointPress { .. }
             | UiInput::PointDrag { .. }
-            | UiInput::PointRelease { .. } => return Vec::new(),
+            | UiInput::PointRelease { .. }
+            | UiInput::PointCancel { .. } => return Vec::new(),
             UiInput::Click(_) => {
                 self.stopping = true;
                 self.hover = false;

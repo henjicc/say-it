@@ -107,7 +107,7 @@ impl PromptTurnDropGuard {
         if !self.disarmed {
             self.disarmed = true;
             self.abort_handle.abort();
-            self.conn.kill_immediately();
+            self.conn.kill_nonblocking();
         }
     }
 }
@@ -540,6 +540,7 @@ impl AcpRuntime {
         let mut reasoning = String::new();
         let mut cancelled = false;
         let mut force_killed = false;
+        let mut event_rx_open = true;
         let mut prompt_result: Option<Result<serde_json::Value, String>> = None;
 
         while prompt_result.is_none() {
@@ -556,8 +557,9 @@ impl AcpRuntime {
                     drop_guard.abort_and_kill();
                     prompt_result = Some(Err("大语言模型请求已取消".into()));
                 }
-                maybe_ev = event_rx.recv() => {
+                maybe_ev = event_rx.recv(), if event_rx_open => {
                     let Some(ev) = maybe_ev else {
+                        event_rx_open = false;
                         continue;
                     };
                     worker.touch();
@@ -788,7 +790,7 @@ impl AcpRuntime {
             })
             .unwrap_or_default();
         for worker in victims {
-            worker.conn.kill_immediately();
+            worker.conn.kill_nonblocking();
         }
     }
 
@@ -850,7 +852,7 @@ impl AcpRuntime {
             .map(|mut map| map.drain().map(|(_, w)| w).collect())
             .unwrap_or_default();
         for worker in victims {
-            worker.conn.kill_immediately();
+            worker.conn.kill_nonblocking();
         }
     }
 }
@@ -1029,31 +1031,82 @@ fn build_effective_user_prompt(
     parts.join("\n\n")
 }
 
+/// 对路径做前缀剥离（`\\?\` / `\\.\`）与词法 `..` / `.` 归约，避免通过相对段绕过敏感系统目录拦截。
+fn normalize_lexical_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let mut s = trimmed.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/").or_else(|| s.strip_prefix("//?/unc/")) {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/").or_else(|| s.strip_prefix("//./")) {
+        s = rest.to_string();
+    }
+    let lower = s.to_ascii_lowercase();
+    let (prefix, rest) = if lower.len() >= 2 && lower.as_bytes()[0].is_ascii_alphabetic() && lower.as_bytes()[1] == b':' {
+        let rest = lower[2..].trim_start_matches('/');
+        (format!("{}:/", &lower[..1]), rest)
+    } else if lower.starts_with('/') {
+        ("/".to_string(), lower.trim_start_matches('/'))
+    } else {
+        (String::new(), lower.as_str())
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    format!("{prefix}{}", stack.join("/"))
+}
+
+fn path_matches_sensitive_root(normalized: &str, root: &str) -> bool {
+    normalized == root
+        || normalized
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn is_sensitive_system_path(raw: &str) -> bool {
-    let norm = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    let norm = normalize_lexical_path(raw);
     if norm.is_empty() {
         return false;
     }
     const WIN_SENSITIVE: &[&str] = &[
-        "c:\\windows",
-        "c:\\program files",
-        "c:\\program files (x86)",
-        "c:\\programdata\\microsoft",
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata/microsoft",
     ];
-    if WIN_SENSITIVE.iter().any(|prefix| norm.starts_with(prefix)) {
+    if WIN_SENSITIVE
+        .iter()
+        .any(|root| path_matches_sensitive_root(&norm, root))
+    {
         return true;
     }
-    let posix = raw.trim().to_ascii_lowercase();
     const POSIX_SENSITIVE: &[&str] = &[
-        "/system/",
-        "/usr/",
-        "/etc/",
-        "/bin/",
-        "/sbin/",
-        "/private/etc/",
-        "/library/launchdaemons/",
+        "/system",
+        "/usr",
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/private/etc",
+        "/library/launchdaemons",
     ];
-    POSIX_SENSITIVE.iter().any(|prefix| posix.starts_with(prefix))
+    POSIX_SENSITIVE
+        .iter()
+        .any(|root| path_matches_sensitive_root(&norm, root))
+}
+
+fn has_command_verb(compact: &str, verb: &str) -> bool {
+    let needle = format!("{verb} ");
+    compact.starts_with(&needle)
+        || compact.contains(&format!("&& {needle}"))
+        || compact.contains(&format!("|| {needle}"))
+        || compact.contains(&format!("; {needle}"))
+        || compact.contains(&format!("| {needle}"))
 }
 
 fn is_destructive_command(raw: &str) -> bool {
@@ -1070,6 +1123,7 @@ fn is_destructive_command(raw: &str) -> bool {
         "rm -fr",
         "rm -r ",
         "rm --recursive",
+        "rm -recurse",
         "rmdir /s",
         "rd /s",
         "del /f",
@@ -1128,8 +1182,15 @@ fn is_destructive_command(raw: &str) -> bool {
     if DESTRUCTIVE_PATTERNS.iter().any(|pat| compact.contains(pat)) {
         return true;
     }
-    // 独立的 `rm <path>`（不含 `rmdir` 等已覆盖项）
-    compact.starts_with("rm ") || compact.contains("&& rm ") || compact.contains("; rm ")
+    if (compact.contains("find ") && compact.contains(" -delete"))
+        || (compact.contains("xargs ") && (compact.contains(" rm ") || compact.ends_with(" rm")))
+    {
+        return true;
+    }
+    // 独立的删除命令（含完整路径、PowerShell `ri` 别名、Windows `del` / `erase`）。
+    ["rm", "/bin/rm", "/usr/bin/rm", "del", "erase", "ri"]
+        .iter()
+        .any(|verb| has_command_verb(&compact, verb))
 }
 
 fn should_auto_allow(
@@ -1152,15 +1213,25 @@ fn should_auto_allow(
                 return true;
             }
             if matches!(kind, "edit" | "move") {
-                return !is_sensitive_system_path(&request.detail);
+                // 未解析出具体目标路径时绝不盲目放行，交由用户审批。
+                let detail = request.detail.trim();
+                if detail.is_empty() {
+                    return false;
+                }
+                return !detail
+                    .split('\n')
+                    .any(|part| is_sensitive_system_path(part));
             }
-            // 常规非破坏性命令（含脚本、查询、构建、测试等）自动放行，仅拦截破坏性或高危命令。
-            let probe_text = if request.detail.trim().is_empty() {
-                request.title.as_str()
-            } else {
-                request.detail.as_str()
-            };
-            !is_destructive_command(probe_text) && !is_destructive_command(&request.title)
+            if kind == "execute" {
+                // 未解析出具体命令行时绝不盲目放行；有明确命令行时放行常规非破坏性操作。
+                let detail = request.detail.trim();
+                if detail.is_empty() {
+                    return false;
+                }
+                return !is_destructive_command(detail) && !is_destructive_command(&request.title);
+            }
+            // 未知 tool_kind 保守交由用户审批。
+            false
         }
     }
 }
@@ -1795,5 +1866,77 @@ rl.on('line', (line) => {
             "gemini-pro-orchestrator"
         ));
         runtime.shutdown_all();
+    }
+
+    #[test]
+    fn auto_permission_blocks_empty_unknown_traversal_and_destructive_variants() {
+        let req = |kind: &str, title: &str, detail: &str| ParsedPermissionRequest {
+            session_id: "s1".into(),
+            tool_kind: kind.into(),
+            title: title.into(),
+            detail: detail.into(),
+            options: vec![],
+        };
+        // 正常非破坏性操作仍自动放行
+        assert!(should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("edit", "Edit file", r"C:\Users\example\project\notes.md"),
+            true
+        ));
+        assert!(should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("execute", "Run cargo test", "cargo test --lib"),
+            true
+        ));
+        // 空 detail 或未知 tool_kind 必须交由用户审批
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("edit", "Edit file", ""),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("execute", "Run command", ""),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("custom_priv", "Do something", "anything"),
+            true
+        ));
+        // `..` 归约绕过、`\\?\` 前缀与无尾斜杠 `/etc` 均被拦截
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("edit", "Edit", r"C:\Users\example\..\..\Windows\System32\drivers\etc\hosts"),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("edit", "Edit", r"\\?\C:\Windows\win.ini"),
+            true
+        ));
+        assert!(!should_auto_allow(
+            AcpPermissionMode::Auto,
+            &req("move", "Move", "/etc"),
+            true
+        ));
+        // 补齐的破坏性命令变体均被拦截
+        for cmd in [
+            "del notes.txt",
+            "rm -Recurse ./build",
+            "ri ./temp",
+            "/bin/rm foo.txt",
+            "find . -name '*.tmp' -delete",
+            "ls | xargs rm",
+        ] {
+            assert!(
+                !should_auto_allow(
+                    AcpPermissionMode::Auto,
+                    &req("execute", "Run command", cmd),
+                    true
+                ),
+                "应拦截高危命令：{cmd}"
+            );
+        }
     }
 }

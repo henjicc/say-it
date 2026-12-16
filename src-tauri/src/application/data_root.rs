@@ -289,8 +289,22 @@ pub(crate) fn get_data_root_status(app: AppHandle) -> Result<DataRootStatus, Str
     status(&app)
 }
 
+/// 主线程直接调用 `app.restart()` 会立即 `exit(0)` 而跳过 `RunEvent::Exit`，
+/// 因此重启与重置数据前必须显式释放常驻子进程与资源，避免孤儿进程或目录句柄占用。
+fn shutdown_runtimes_before_restart(app: &AppHandle, shutdown_ime: bool) {
+    crate::desktop::spout_subtitle::shutdown();
+    if shutdown_ime {
+        crate::ime::shutdown(app);
+    }
+    crate::providers::local_llm::release(None);
+    app.state::<crate::state::RuntimeState>()
+        .acp_runtime
+        .shutdown_all();
+}
+
 #[tauri::command]
 pub(crate) fn restart_app(app: AppHandle) {
+    shutdown_runtimes_before_restart(&app, true);
     app.restart();
 }
 
@@ -305,6 +319,7 @@ pub(crate) fn request_data_reset(app: AppHandle) -> Result<(), String> {
     let _ = crate::ime::suspend_for_migration(&app);
     let marker = default_root(&app)?.join(RESET_MARKER_FILE);
     std::fs::write(&marker, b"").map_err(|error| format!("创建重置标记失败：{error}"))?;
+    shutdown_runtimes_before_restart(&app, false);
     app.restart();
 }
 

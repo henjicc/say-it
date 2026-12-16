@@ -803,7 +803,8 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
             UiInput::RightClick(_)
             | UiInput::PointPress { .. }
             | UiInput::PointDrag { .. }
-            | UiInput::PointRelease { .. } => {}
+            | UiInput::PointRelease { .. }
+            | UiInput::PointCancel { .. } => {}
         }
         ops
     }

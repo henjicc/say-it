@@ -737,7 +737,8 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
             UiInput::Press(_)
             | UiInput::PointPress { .. }
             | UiInput::PointDrag { .. }
-            | UiInput::PointRelease { .. } => return Vec::new(),
+            | UiInput::PointRelease { .. }
+            | UiInput::PointCancel { .. } => return Vec::new(),
             // 点击后立刻切到处理中给出反馈，不等应用回传。
             UiInput::Click(_) => {
                 let action = match self.state {

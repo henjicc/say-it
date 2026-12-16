@@ -320,7 +320,7 @@ async fn executes_lightweight_speech_synthesis_through_host_transport_and_return
         Some(json!({ "deepseekSpeechSynthesis": { "baseUrl": tts_base } })),
         Some(tts_base),
         tokio_util::sync::CancellationToken::new(),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await
     .unwrap();

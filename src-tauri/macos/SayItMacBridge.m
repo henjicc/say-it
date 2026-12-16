@@ -1080,6 +1080,32 @@ bool sayit_macos_input_state(SayItInputState *output) {
     return true;
 }
 
+bool sayit_macos_point_over_own_window(double x, double y) {
+    @autoreleasepool {
+        CFArrayRef rawWindows = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        NSArray *windows = CFBridgingRelease(rawWindows);
+        pid_t ownPid = NSProcessInfo.processInfo.processIdentifier;
+        CGPoint point = CGPointMake(x, y);
+        for (NSDictionary *window in windows) {
+            NSNumber *ownerPid = window[(id)kCGWindowOwnerPID];
+            NSNumber *alpha = window[(id)kCGWindowAlpha];
+            NSDictionary *boundsDict = window[(id)kCGWindowBounds];
+            if (ownerPid == nil || alpha.doubleValue <= 0) continue;
+            CGRect bounds = CGRectZero;
+            if (boundsDict == nil || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                continue;
+            }
+            if (bounds.size.width < 2.0 || bounds.size.height < 2.0) continue;
+            if (!CGRectContainsPoint(bounds, point)) continue;
+            return (pid_t)ownerPid.intValue == ownPid;
+        }
+        return false;
+    }
+}
+
 char *sayit_macos_window_at_point_json(double x, double y, char **error) {
     @autoreleasepool {
         CFArrayRef rawWindows = CGWindowListCopyWindowInfo(

@@ -140,10 +140,7 @@ pub(super) fn is_blocked_target(target: ActivationTarget, blocked_apps: &[String
 
 fn screenshot_cursor_point(target: ActivationTarget) -> Option<((f64, f64), bool)> {
     if let Some(state) = crate::macos_native::input_state() {
-        let over_own_window = crate::macos_native::window_at_point(state.x, state.y)
-            .ok()
-            .is_some_and(|info| info.process_id == std::process::id());
-        if !over_own_window {
+        if !crate::macos_native::point_over_own_window(state.x, state.y) {
             return Some(((state.x, state.y), true));
         }
     }

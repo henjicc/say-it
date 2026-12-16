@@ -5,7 +5,12 @@ import { useI18n, type Locale } from "@/i18n";
 import { CrossSlide } from "@/components/ui/CrossSlide";
 import { cn } from "@/lib/cn";
 import { subtitleFontStack } from "@/lib/platform";
-import { applySubtitleFilterPreview, useSubtitleFilterStore } from "@/store/useSubtitleFilterStore";
+import {
+  applySubtitleFilterPreview,
+  buildSubtitleFilterPreviewOptions,
+  useSubtitleFilterStore,
+} from "@/store/useSubtitleFilterStore";
+import { runLocalRules } from "@/features/dictation/localRules";
 import type { SubtitlePrefs } from "@/store/useSubtitleStore";
 import {
   SUBTITLE_BACKDROP_SRC,
@@ -412,8 +417,37 @@ export function SubtitleLivePreview({
 
   const [rawMain, rawTranslation] = frame;
   const isTranslationOnly = prefs.translationEnabled && prefs.translationLayout === "translationOnly";
-  const streamMain = applySubtitleFilterPreview(rawMain, filterConfig, isTranslationOnly ? "translation" : "original");
-  const streamTranslation = applySubtitleFilterPreview(rawTranslation, filterConfig, "translation");
+  const mainKind = isTranslationOnly ? "translation" : "original";
+  const hasEnabledRegex = filterConfig.enabled
+    && filterConfig.rules.some((r) => r.enabled && r.mode !== "find" && Boolean(r.pattern));
+  const [asyncFiltered, setAsyncFiltered] = useState<[string, string]>(() => [rawMain, rawTranslation]);
+
+  useEffect(() => {
+    if (!hasEnabledRegex) return;
+    let cancelled = false;
+    const opts = buildSubtitleFilterPreviewOptions(filterConfig);
+    const shouldMain = mainKind === "original" ? filterConfig.filterOriginal : filterConfig.filterTranslation;
+    const shouldTrans = filterConfig.filterTranslation;
+    const runTrack = (text: string, enabled: boolean) => (
+      enabled && text
+        ? runLocalRules(text, filterConfig.rules, 200, opts).then((res) => res.text)
+        : Promise.resolve(text)
+    );
+    void Promise.all([
+      runTrack(rawMain, shouldMain),
+      runTrack(rawTranslation, shouldTrans),
+    ]).then(([nextMain, nextTrans]) => {
+      if (!cancelled) setAsyncFiltered([nextMain, nextTrans]);
+    });
+    return () => { cancelled = true; };
+  }, [hasEnabledRegex, rawMain, rawTranslation, mainKind, filterConfig]);
+
+  const streamMain = hasEnabledRegex
+    ? asyncFiltered[0]
+    : applySubtitleFilterPreview(rawMain, filterConfig, mainKind);
+  const streamTranslation = hasEnabledRegex
+    ? asyncFiltered[1]
+    : applySubtitleFilterPreview(rawTranslation, filterConfig, "translation");
   const translationFirst = prefs.translationEnabled && prefs.translationOrder === "translationFirst";
 
   // 与 src-tauri/src/application/subtitles/mod.rs::sync_presentation_with_prefs 逐行同源

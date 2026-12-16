@@ -173,8 +173,10 @@ def validate(root: Path) -> dict:
             fail(f"{label} ID 不合法（须以小写字母或数字起止，不含连续点号或系统保留名）：{value!r}")
     if not str(data.get("name", "")).strip() or not str(data.get("version", "")).strip():
         fail("name 和 version 不能为空")
+    if "description" in data and not isinstance(data["description"], str):
+        fail("description 如需声明必须为字符串，不能为 null 或其他类型")
     capabilities = set(provider.get("capabilities", []))
-    if not capabilities & {"asr", "translation", "customization", "ocr", "llm"}:
+    if not capabilities & {"asr", "translation", "speech-translation", "customization", "ocr", "llm"}:
         fail("provider.capabilities 未声明受支持能力")
     if not isinstance(provider.get("config", {}), dict):
         fail("provider.config 必须是 JSON 对象")
@@ -265,7 +267,7 @@ def validate(root: Path) -> dict:
             fail(f"capability moduleId 不合法或重复：{module_id!r}")
         descriptor_ids.add(module_id)
         kind = descriptor.get("kind")
-        if kind not in {"speech-recognition", "translation", "llm"}:
+        if kind not in {"speech-recognition", "translation", "speech-translation", "llm"}:
             fail(f"capability {module_id} 的 kind 不受支持")
         provider_ids = descriptor.get("providerIds")
         if provider_ids != [provider.get("id")]:
@@ -278,8 +280,8 @@ def validate(root: Path) -> dict:
             fail(f"capability {module_id} 缺少 executionModes")
         if set(execution_modes) - {"request-response", "event-stream", "realtime"}:
             fail(f"capability {module_id} 含未知 executionMode")
-        if "realtime" in execution_modes and kind != "speech-recognition":
-            fail(f"capability {module_id} 只有语音识别可声明 realtime")
+        if "realtime" in execution_modes and kind not in {"speech-recognition", "speech-translation"}:
+            fail(f"capability {module_id} 只有语音识别或同声传译可声明 realtime")
         if kind == "llm":
             if not module_id.startswith(f"{data['id']}."):
                 fail(f"LLM module {module_id} 必须以插件 namespace 开头")
@@ -296,6 +298,8 @@ def validate(root: Path) -> dict:
             value = descriptor.get(field, [])
             if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
                 fail(f"capability {module_id} 的 {field} 必须是非空字符串数组")
+        if "pricing" in descriptor and not isinstance(descriptor["pricing"], dict):
+            fail(f"capability {module_id} 的 pricing 如需声明必须为 JSON 对象")
         descriptor_models[module_id] = (kind, model_id)
 
     models = data.get("models")

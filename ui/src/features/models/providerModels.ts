@@ -6,14 +6,28 @@ import type {
   ProviderProfile,
 } from "@/store/useProviderStore";
 
-/** 按 shell 习惯拆分命令行参数，保留单/双引号内含空格的参数。 */
+/** 按 shell 习惯拆分命令行参数，保留单/双引号内含空格的参数并还原 `\"`、`\\` 转义。 */
 export function parseCliArgs(raw: string): string[] {
   const args: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
+  let escaping = false;
   for (const ch of raw) {
-    if (quote) {
-      if (ch === quote) quote = null;
+    if (escaping) {
+      current += ch;
+      escaping = false;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        escaping = true;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
       else current += ch;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
@@ -26,6 +40,7 @@ export function parseCliArgs(raw: string): string[] {
       current += ch;
     }
   }
+  if (escaping) current += "\\";
   if (current) args.push(current);
   return args;
 }
@@ -35,7 +50,11 @@ export function formatCliArgs(args: unknown): string {
   return args
     .map((item) => String(item))
     .filter(Boolean)
-    .map((item) => (/\s/.test(item) ? `"${item.replace(/"/g, '\\"')}"` : item))
+    .map((item) => (
+      /[\s"\\]/.test(item)
+        ? `"${item.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+        : item
+    ))
     .join(" ");
 }
 

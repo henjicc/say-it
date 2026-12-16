@@ -20,8 +20,10 @@ pub enum UiInput {
     PointPress { id: u16, point: Point },
     /// 按下后移动；指针可能已离开该区域（选中时拖到外面要继续滚动，滑块拖到外面停在端点）。
     PointDrag { id: u16, point: Point },
-    /// 按下后抬起，或捕获丢失。
+    /// 按下后抬起。
     PointRelease { id: u16, point: Point },
+    /// 捕获被其他窗口抢走，放弃本次按下（不触发链接打开或点击）。
+    PointCancel { id: u16 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -169,8 +171,7 @@ impl<A: Send + 'static> PointerModel for UiPointer<A> {
             // 系统拖拽接管指针后不会再收到抬起；被其他窗口抢走捕获时同样放弃这次按下。
             PointerEvent::CaptureLost => {
                 if let Some(id) = self.pressed_point() {
-                    let point = client_to_dip(self.last.unwrap_or_default(), hit.dpi());
-                    steps.push(PointerStep::Model(UiInput::PointRelease { id, point }));
+                    steps.push(PointerStep::Model(UiInput::PointCancel { id }));
                 }
                 self.cancel_press(&mut steps);
             }

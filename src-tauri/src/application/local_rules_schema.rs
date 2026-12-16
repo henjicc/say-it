@@ -209,13 +209,6 @@ fn sanitize_flags(raw: &str, default_ignore_case: bool) -> String {
             _ => {}
         }
     }
-    if raw.trim().is_empty() {
-        return if default_ignore_case {
-            "gi".into()
-        } else {
-            "g".into()
-        };
-    }
     let mut out = String::new();
     if has_g {
         out.push('g');
@@ -229,12 +222,9 @@ fn sanitize_flags(raw: &str, default_ignore_case: bool) -> String {
     if has_s {
         out.push('s');
     }
-    if out.is_empty() {
-        if default_ignore_case {
-            "gi".into()
-        } else {
-            "g".into()
-        }
+    // 查找替换模式允许空标志退回默认 `gi`；正则模式保留显式空标志 `""`，允许用户关闭全部标志。
+    if out.is_empty() && default_ignore_case {
+        "gi".into()
     } else {
         out
     }

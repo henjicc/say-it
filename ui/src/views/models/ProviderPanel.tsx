@@ -98,7 +98,7 @@ function AcpConnectionGroup({ profile, simple = false }: { profile: ProviderProf
     setProbing(true);
     setError("");
     try {
-      const updated = await probeAcp(profile.id);
+      const updated = await enqueueProviderTask(profile.id, () => probeAcp(profile.id));
       const next = acpSnapshotOf(updated);
       if (next?.ready) {
         notify(t("models.acp.probeSuccess"));
@@ -118,7 +118,7 @@ function AcpConnectionGroup({ profile, simple = false }: { profile: ProviderProf
     setLoggingIn(true);
     setError("");
     try {
-      const message = await launchLogin(profile.id);
+      const message = await enqueueProviderTask(profile.id, () => launchLogin(profile.id));
       notify(message || t("models.acp.loginLaunched"));
     } catch (reason) {
       setError(t("models.acp.loginFailed", { reason: String(reason) }));
@@ -128,11 +128,23 @@ function AcpConnectionGroup({ profile, simple = false }: { profile: ProviderProf
   };
 
   const persistAdvanced = async (nextCommand: string, nextArgsText: string) => {
+    const trimmedCommand = nextCommand.trim();
+    const args = parseCliArgs(nextArgsText);
+    const prevCommand = String(profile.config?.command ?? "").trim();
+    const prevArgs = Array.isArray(profile.config?.args)
+      ? profile.config.args.map((item) => String(item)).filter(Boolean)
+      : [];
+    if (
+      trimmedCommand === prevCommand
+      && args.length === prevArgs.length
+      && args.every((item, idx) => item === prevArgs[idx])
+    ) {
+      return;
+    }
     setError("");
     try {
-      const args = parseCliArgs(nextArgsText);
       await queue(() => ({
-        command: nextCommand.trim(),
+        command: trimmedCommand,
         args,
       }));
     } catch (reason) {

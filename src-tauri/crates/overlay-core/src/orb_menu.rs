@@ -712,7 +712,7 @@ impl<T: TextEngine> OverlayModel<T> for OrbMenu {
                 }
                 return ops;
             }
-            UiInput::PointRelease { .. } => self.dragging = None,
+            UiInput::PointRelease { .. } | UiInput::PointCancel { .. } => self.dragging = None,
         }
         ops.push(WindowOp::Redraw);
         ops

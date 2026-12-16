@@ -412,7 +412,7 @@ impl AcpConnection {
         let _ = child.wait().await;
     }
 
-    pub fn kill_immediately(&self) {
+    fn kill_inner(&self, wait_tree: bool) {
         let was_alive = self.alive.swap(false, Ordering::AcqRel);
         mark_closed(
             &self.alive,
@@ -424,20 +424,36 @@ impl AcpConnection {
             *stdin_guard = None;
         }
         self.abort_readers();
-        if was_alive {
-            if let Some(pid) = self.child_pid {
-                kill_process_tree(pid);
-            }
-        }
         if let Ok(mut child) = self.child.try_lock() {
             let _ = child.start_kill();
         }
+        if was_alive {
+            if let Some(pid) = self.child_pid {
+                if wait_tree {
+                    kill_process_tree(pid);
+                } else {
+                    let _ = std::thread::Builder::new()
+                        .name("acp-kill-tree".into())
+                        .spawn(move || kill_process_tree(pid));
+                }
+            }
+        }
+    }
+
+    /// 同步终止整棵子进程树，用于退出/重启/数据目录迁移前确保释放目录句柄。
+    pub fn kill_immediately(&self) {
+        self.kill_inner(true);
+    }
+
+    /// 非阻塞终止子进程树，用于配置更新或取消轮次时避免在 UI/Tokio 线程同步等待 `taskkill`。
+    pub fn kill_nonblocking(&self) {
+        self.kill_inner(false);
     }
 }
 
 impl Drop for AcpConnection {
     fn drop(&mut self) {
-        self.kill_immediately();
+        self.kill_nonblocking();
     }
 }
 

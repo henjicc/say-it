@@ -788,6 +788,10 @@ impl<L: Clone> RichText<L> {
             })
     }
     /// 抬起；没拖动、没选中文字，且按下与抬起均落在同一链接上时返回链接地址。
+    pub fn cancel_press(&mut self) {
+        self.press_point = None;
+        self.pressed_link = None;
+    }
     pub fn release(&mut self, point: Point) -> Option<String> {
         self.press_point = None;
         let pressed = self.pressed_link.take()?;

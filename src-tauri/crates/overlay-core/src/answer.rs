@@ -3721,6 +3721,18 @@ where
                     }
                 }
             }
+            UiInput::PointCancel { id } => {
+                if id == ID_BODY {
+                    match self.active_rich_turn {
+                        Some(idx) => {
+                            if let Some(rich) = self.earlier_rich.get_mut(idx) {
+                                rich.cancel_press();
+                            }
+                        }
+                        None => self.rich.cancel_press(),
+                    }
+                }
+            }
         }
         self.refresh(cx.text, None, &mut ops);
         ops
