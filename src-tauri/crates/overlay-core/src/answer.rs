@@ -26,8 +26,8 @@ const CAPSULE_ORB_SIZE: f32 = 52.0;
 const CAPSULE_ORB_RADIUS: f32 = 26.0;
 const CAPSULE_MAX_WIDTH: f32 = 326.0;
 const CAPSULE_MAX_HEIGHT: f32 = 116.0;
-const CAPSULE_THINK_HEIGHT: f32 = 44.0;
-const CAPSULE_THINK_RADIUS: f32 = 22.0;
+const CAPSULE_THINK_HEIGHT: f32 = DOCK_PILL_HEIGHT;
+const CAPSULE_THINK_RADIUS: f32 = DOCK_PILL_RADIUS;
 const CAPSULE_WRAP_RADIUS: f32 = 18.0;
 const CAPSULE_PAD_X: f32 = 16.0;
 const CAPSULE_PAD_Y: f32 = 14.0;
@@ -945,18 +945,9 @@ impl<L: Clone> Answer<L> {
                 }
             }
             CapsulePhase::Thinking => {
-                let display = if trimmed.is_empty() {
-                    locale.tr(CAPSULE_THINK_LABEL, "深度思考中…", "Thinking…")
-                } else {
-                    trimmed
-                };
-                let st = paint::label_style(13.0, 500);
-                let text_w = engine
-                    .layout(display, &st, 400.0, CAPSULE_THINK_HEIGHT)
-                    .map(|l| engine.metrics(&l).width)
-                    .unwrap_or(68.0);
+                let _ = (engine, locale);
                 CapsuleGeom {
-                    w: (text_w + 68.0).clamp(DOCK_PILL_WIDTH, 248.0),
+                    w: DOCK_PILL_WIDTH,
                     h: CAPSULE_THINK_HEIGHT,
                     r: CAPSULE_THINK_RADIUS,
                 }
@@ -2962,30 +2953,49 @@ impl<L: Clone> Answer<L> {
                 }
             }
             CapsulePhase::Thinking => {
-                // 单一克制状态「深度思考中…」+ 方案 2 流体三点波浪律动，切入时轻柔上浮淡入。
+                // 与桌面停靠气泡 1:1 对齐的纯扁平星芒核变 + 用户提问标题柔和呼吸与右缘羽化。
                 let status_ease = ease_in_out_cubic(self.capsule_status_t.clamp(0.0, 1.0));
                 let dy = (1.0 - status_ease) * 5.0;
                 let a = opacity * status_ease;
                 let cy = (rect.top + rect.bottom) * 0.5 + dy;
-                self.draw_fluid_dots(
+                let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
+                paint::morph_spark_running(
                     canvas,
-                    Point::new(rect.left + 26.0, cy),
-                    2.65,
-                    3.8,
+                    Point::new(rect.left + paint::BUBBLE_INDICATOR_X, cy),
+                    16.0,
                     self.color(palette.accent_text, 0.95 * a),
-                    now,
+                    elapsed,
                 );
                 let display = if trimmed.is_empty() {
                     self.capsule_think_label()
                 } else {
                     trimmed
                 };
-                paint::label(
+                let pill_bg = if light {
+                    Color::new(1.0, 1.0, 1.0, a)
+                } else {
+                    Color::new(palette.panel.0, palette.panel.1, palette.panel.2, a)
+                };
+                let fg = self.color(palette.fg, 0.92);
+                let text_color = paint::loading_text_color(pill_bg, fg, a, elapsed);
+                let text_left = rect.left + paint::BUBBLE_TEXT_LEFT;
+                paint::label_feathered(
                     canvas,
                     display,
-                    &paint::label_style(13.0, 500),
-                    Rect::new(rect.left + 48.0, rect.top + dy, rect.right - 16.0, rect.bottom + dy),
-                    self.color(palette.fg, 0.94 * a),
+                    &paint::label_style(12.5, 400),
+                    Rect::new(
+                        text_left,
+                        rect.top + dy,
+                        (rect.right - 12.0).max(text_left + 8.0),
+                        rect.bottom + dy,
+                    ),
+                    text_color,
+                    pill_bg,
+                    28.0,
+                    0.0,
+                    rect.top + 7.5 + dy,
+                    rect.bottom - 7.5 + dy,
+                    rect.right - 7.5,
                 );
             }
         }
@@ -3008,45 +3018,47 @@ impl<L: Clone> Answer<L> {
         }
         let palette = self.palette();
         let cy = (rect.top + rect.bottom) * 0.5 + dy;
-        let indicator = Point::new(rect.left + 17.5, cy);
+        let elapsed = now.saturating_duration_since(self.epoch).as_secs_f32();
+        let indicator = Point::new(rect.left + paint::BUBBLE_INDICATOR_X, cy);
         if streaming {
-            self.draw_fluid_dots(
+            paint::morph_spark_running(
                 canvas,
-                Point::new(rect.left + 21.0, cy),
-                2.1,
-                2.6,
+                indicator,
+                16.0,
                 self.color(palette.accent_text, opacity),
-                now,
+                elapsed,
             );
         } else if error {
-            canvas.fill_circle(indicator, 3.5, self.color(palette.err, opacity));
+            paint::morph_spark_error(canvas, indicator, self.color(palette.err, 1.0), opacity);
         } else {
-            canvas.fill_circle(indicator, 3.0, self.color(palette.subtle, 0.55 * opacity));
+            paint::morph_spark_done_read(canvas, indicator, self.color(palette.subtle, 1.0), opacity);
         }
-        let label = if streaming {
-            self.capsule_think_label()
-        } else if !title.trim().is_empty() {
+        let label = if !title.trim().is_empty() {
             title.trim()
+        } else if streaming {
+            self.capsule_think_label()
         } else {
             self.look.locale.tr("新对话", "新對話", "New Chat")
         };
-        let text_left = if streaming {
-            rect.left + 36.0
-        } else {
-            rect.left + 32.0
-        };
+        let text_left = rect.left + paint::BUBBLE_TEXT_LEFT;
         let light = self.look.theme.tone == Tone::Light;
         let pill_bg = if light {
             Color::new(1.0, 1.0, 1.0, opacity)
         } else {
             Color::new(28.0 / 255.0, 29.0 / 255.0, 34.0 / 255.0, opacity)
         };
+        let fg = self.color(palette.fg, 0.92);
+        let text_color = if streaming {
+            paint::loading_text_color(pill_bg, fg, opacity, elapsed)
+        } else {
+            paint::mix_color(pill_bg, fg, 0.72, opacity)
+        };
         paint::label_feathered(
             canvas,
             label,
             &paint::label_style(12.5, 400),
             Rect::new(text_left, rect.top + dy, (rect.right - 12.0).max(text_left + 8.0), rect.bottom + dy),
-            self.color(palette.fg, 0.92 * opacity),
+            text_color,
             pill_bg,
             28.0,
             0.0,

@@ -280,7 +280,7 @@ pub(crate) fn native_answer_show_capsule(app: &AppHandle, phase: CapsulePhase, t
     CAN_FOLLOW_UP.store(false, Ordering::Release);
     if let Ok(mut anchor) = LAST_ANSWER_ANCHOR.lock() {
         let pill_w = (f64::from(sayit_overlay_core::assistant_dock::PILL_WIDTH) * scale).round() as i32;
-        let pill_h = (44.0 * scale).round() as i32;
+        let pill_h = (38.0 * scale).round() as i32;
         *anchor = Some((PxRect::new(cursor.0, cursor.1, pill_w, pill_h), work, false));
     }
     post::<AnswerWindow>(Command::ShowCapsule {

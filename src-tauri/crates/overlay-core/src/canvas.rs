@@ -153,6 +153,8 @@ pub trait Canvas {
     fn fill_icon(&mut self, icon: &SvgIcon, color: Color);
     /// 描边：子路径开放；Z 也只结束子路径（与现有 D2D 构建一致）。
     fn stroke_icon(&mut self, icon: &SvgIcon, color: Color, stroke: Stroke);
+    /// 每帧变化、不缓存的填充路径（如扁平星芒/菱形指示器），子路径闭合，nonzero 规则。
+    fn fill_path(&mut self, path: &[SvgSeg], color: Color);
     /// 每帧变化、不缓存的描边路径（spinner 弧），语义同 stroke_icon。
     fn stroke_path(&mut self, path: &[SvgSeg], color: Color, stroke: Stroke);
 

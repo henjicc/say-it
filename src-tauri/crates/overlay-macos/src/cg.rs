@@ -532,6 +532,11 @@ impl Canvas for CgDraw<'_> {
     fn stroke_icon(&mut self, icon: &SvgIcon, color: Color, stroke: Stroke) {
         self.draw_path(&icon_path(icon, false), color, Some(stroke));
     }
+    fn fill_path(&mut self, segments: &[SvgSeg], color: Color) {
+        if let Some(path) = path(segments, true) {
+            self.draw_path(&path, color, None);
+        }
+    }
     fn stroke_path(&mut self, segments: &[SvgSeg], color: Color, stroke: Stroke) {
         if let Some(path) = path(segments, false) {
             self.draw_path(&path, color, Some(stroke));
@@ -660,6 +665,9 @@ impl Canvas for CgCanvas {
         self.backing
             .draw(&self.text)
             .stroke_icon(icon, color, stroke);
+    }
+    fn fill_path(&mut self, segments: &[SvgSeg], color: Color) {
+        self.backing.draw(&self.text).fill_path(segments, color);
     }
     fn stroke_path(&mut self, segments: &[SvgSeg], color: Color, stroke: Stroke) {
         self.backing

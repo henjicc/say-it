@@ -3183,9 +3183,15 @@ async fn finalize(app: AppHandle, epoch: u64) {
         // 后续都统一投影为“处理中”，避免模型调用期间仍误显示“识别中”。
         // 只有听写智能处理能跳过，胶囊用 smartProcessing 表示可点击；助手任务用 processing。
         if uses_cursor_capsule(assistant_request.as_ref()) {
+            let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = if preview.is_empty() {
+                "深度思考中…"
+            } else {
+                preview.as_str()
+            };
             crate::desktop::native_answer::native_answer_update_capsule(
                 sayit_overlay_core::answer::CapsulePhase::Thinking,
-                "深度思考中…",
+                label,
             );
         } else if (assistant_request.is_some() || should_process_smart_text)
             && !assistant_request

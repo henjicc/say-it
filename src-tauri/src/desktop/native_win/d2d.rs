@@ -682,6 +682,15 @@ impl Canvas for D2dCanvas<'_> {
             }
         }
     }
+    fn fill_path(&mut self, path: &[SvgSeg], color: Color) {
+        self.color(color);
+        match path_geometry(self.factory, path, true) {
+            Ok(path) => unsafe {
+                self.target.FillGeometry(&path, self.brush, None);
+            },
+            Err(error) => eprintln!("[native-overlay] {error}"),
+        }
+    }
     fn stroke_path(&mut self, path: &[SvgSeg], color: Color, stroke: Stroke) {
         self.color(color);
         let style = self.stroke(stroke);

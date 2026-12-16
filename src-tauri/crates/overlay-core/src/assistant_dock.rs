@@ -318,12 +318,20 @@ impl<L> AssistantDock<L> {
     }
 
     fn bubble_label<'a>(&self, bubble: &'a DockBubble) -> &'a str {
-        if bubble.status == DockStatus::Running && !bubble.step.trim().is_empty() {
-            bubble.step.as_str()
-        } else if !bubble.title.trim().is_empty() {
+        if !bubble.title.trim().is_empty() {
             bubble.title.as_str()
+        } else if bubble.status == DockStatus::Running && !bubble.step.trim().is_empty() {
+            bubble.step.as_str()
         } else {
             self.look.locale.tr("新对话", "新對話", "New Chat")
+        }
+    }
+
+    fn bubble_font_weight(bubble: &DockBubble) -> u16 {
+        if bubble.status == DockStatus::Done && bubble.unread {
+            600
+        } else {
+            400
         }
     }
 
@@ -333,7 +341,7 @@ impl<L> AssistantDock<L> {
             .iter()
             .map(|bubble| {
                 let label = self.bubble_label(bubble);
-                let style = paint::label_style(12.5, if bubble.unread { 600 } else { 400 });
+                let style = paint::label_style(12.5, Self::bubble_font_weight(bubble));
                 text.layout(label, &style, 10000.0, PILL_HEIGHT).map(|layout| {
                     let width = text.metrics(&layout).width;
                     (layout, width)
@@ -995,37 +1003,30 @@ where
                 Stroke::plain(1.0),
             );
 
-            // 左侧状态指示：运行中为流体三点波浪律动，未读完成为呼吸绿点，已读为柔和灰点，出错为红点。
-            let indicator = Point::new(rect.left + 17.5, (rect.top + rect.bottom) * 0.5);
+            // 左侧同心状态指示（16×16 与左圆角 R=19 严格同心）：
+            // 运行中为纯扁平旋转四芒星 + 闪烁微尘，未读完成为纯扁平呼吸绿点，已读为柔和灰点，出错为扁平珊瑚红菱形。
+            let indicator = Point::new(
+                rect.left + paint::BUBBLE_INDICATOR_X,
+                (rect.top + rect.bottom) * 0.5,
+            );
             match bubble.status {
                 DockStatus::Running => {
-                    paint::fluid_dots(
+                    paint::morph_spark_running(
                         canvas,
-                        Point::new(rect.left + 21.0, indicator.y),
-                        2.1,
-                        2.6,
+                        indicator,
+                        16.0,
                         Color::new(accent_soft.r, accent_soft.g, accent_soft.b, alpha),
                         elapsed,
                     );
                 }
                 DockStatus::Done if bubble.unread => {
-                    let pulse = 0.5 + 0.5 * (elapsed * 2.6).sin();
-                    canvas.fill_circle(
-                        indicator,
-                        5.2 + pulse * 1.4,
-                        Color::new(green.r, green.g, green.b, (0.14 + 0.10 * (1.0 - pulse)) * alpha),
-                    );
-                    canvas.fill_circle(indicator, 3.5, Color::new(green.r, green.g, green.b, alpha));
+                    paint::morph_spark_done_unread(canvas, indicator, green, alpha, elapsed);
                 }
                 DockStatus::Done => {
-                    canvas.fill_circle(
-                        indicator,
-                        3.0,
-                        Color::new(subtle.r, subtle.g, subtle.b, 0.55 * alpha),
-                    );
+                    paint::morph_spark_done_read(canvas, indicator, subtle, alpha);
                 }
                 DockStatus::Error => {
-                    canvas.fill_circle(indicator, 3.5, Color::new(red.r, red.g, red.b, alpha));
+                    paint::morph_spark_error(canvas, indicator, red, alpha);
                 }
                 DockStatus::Idle => {
                     canvas.stroke_circle(
@@ -1037,15 +1038,15 @@ where
                 }
             }
 
-            // 单行标题 / 当前步骤：不画省略号、悬停文字纹丝不动，右侧由柔和羽化遮罩自然隐去，
+            // 单行提问标题：所有状态严格锁定左边界 0px 对齐、不画省略号，右侧由柔和羽化遮罩自然隐去，
             // 悬停时羽化区轻柔延伸覆盖右侧，直接把关闭 × 叠放在羽化区上方。
-            let text_left = if bubble.status == DockStatus::Running {
-                rect.left + 36.0
-            } else {
-                rect.left + 32.0
-            };
+            let text_left = rect.left + paint::BUBBLE_TEXT_LEFT;
             let text_rect = Rect::new(text_left, rect.top, rect.right - 12.0, rect.bottom);
-            let text_color = Color::new(fg.r, fg.g, fg.b, fg.a * alpha);
+            let text_color = match bubble.status {
+                DockStatus::Running => paint::loading_text_color(bg, fg, alpha, elapsed),
+                DockStatus::Done if !bubble.unread => paint::mix_color(bg, fg, 0.72, alpha),
+                _ => Color::new(fg.r, fg.g, fg.b, fg.a * alpha),
+            };
             if let Some(Some((layout, text_w))) = self.label_layouts.get(index) {
                 paint::label_feathered_layout(
                     canvas,
@@ -1064,7 +1065,7 @@ where
                 paint::label_feathered(
                     canvas,
                     self.bubble_label(bubble),
-                    &paint::label_style(12.5, if bubble.unread { 600 } else { 400 }),
+                    &paint::label_style(12.5, Self::bubble_font_weight(bubble)),
                     text_rect,
                     text_color,
                     bg,
@@ -1429,5 +1430,59 @@ mod tests {
             WindowOp::Action(DockAction::NewSession { add_rect, anchored_left: false })
                 if add_rect.width == ADD_SIZE as i32 && add_rect.height == ADD_SIZE as i32
         )));
+    }
+
+    #[test]
+    fn running_done_and_error_bubbles_align_text_strictly_and_show_question_title() {
+        use crate::testing::{Draw, RecordingCanvas};
+
+        let mut dock = AssistantDock::<Rc<FakeLayout>>::new(96, &Look::WINDOWS_LEGACY);
+        let mut running = bubble("q1", DockStatus::Running);
+        running.title = "这个新模型有啥突破？".into();
+        let mut unread = bubble("q2", DockStatus::Done);
+        unread.title = "总结刚才会议纪要".into();
+        unread.unread = true;
+        let mut read = bubble("q3", DockStatus::Done);
+        read.title = "异步任务怎么取消".into();
+        read.unread = false;
+        let mut err = bubble("q4", DockStatus::Error);
+        err.title = "连接超时重试".into();
+
+        dock.apply(
+            DockCommand::Sync {
+                bubbles: vec![running, unread, read, err],
+                work: WORK,
+            },
+            &cx(&FakeText),
+        );
+        dock.transition.advance(1.0);
+
+        let mut canvas = RecordingCanvas::new(96);
+        OverlayModel::<FakeText>::draw(&dock, &mut canvas, Instant::now());
+
+        let drawn_texts: Vec<(&str, f32)> = canvas
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                Draw::Text(text, origin, _, _) => Some((text.as_str(), origin.x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            drawn_texts.len(),
+            4,
+            "四条不同状态气泡都应绘制出各自的提问标题"
+        );
+        assert_eq!(drawn_texts[0].0, "这个新模型有啥突破？");
+        assert_eq!(drawn_texts[1].0, "总结刚才会议纪要");
+        assert_eq!(drawn_texts[2].0, "异步任务怎么取消");
+        assert_eq!(drawn_texts[3].0, "连接超时重试");
+        let expected_x = PAD_X + paint::BUBBLE_TEXT_LEFT;
+        for (title, x) in drawn_texts {
+            assert!(
+                (x - expected_x).abs() < 1e-4,
+                "气泡「{title}」文字左缘 {x} 未对齐统一基准 {expected_x}"
+            );
+        }
     }
 }

@@ -185,6 +185,7 @@ pub(crate) enum Draw {
     StrokeCircle(Point, f32, Color, Stroke),
     Line(Point, Point, Color, Stroke),
     Icon(&'static str, Color, Option<Stroke>),
+    FillPath(Vec<SvgSeg>, Color),
     Path(Vec<SvgSeg>, Color, Stroke),
     Text(String, Point, Color, Option<TextTint>),
     Tinted(String, Point, Color, Vec<TextTint>),
@@ -244,6 +245,9 @@ impl Canvas for RecordingCanvas {
     }
     fn stroke_icon(&mut self, icon: &SvgIcon, c: Color, s: Stroke) {
         self.calls.push(Draw::Icon(icon.key, c, Some(s)));
+    }
+    fn fill_path(&mut self, path: &[SvgSeg], c: Color) {
+        self.calls.push(Draw::FillPath(path.into(), c));
     }
     fn stroke_path(&mut self, path: &[SvgSeg], c: Color, s: Stroke) {
         self.calls.push(Draw::Path(path.into(), c, s));

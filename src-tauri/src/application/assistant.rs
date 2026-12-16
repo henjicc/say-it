@@ -2786,9 +2786,10 @@ fn launch_new_ask_session(
     let from_capsule = crate::desktop::native_answer::native_answer_capsule_active();
     let history_id = request.history_id.clone();
     let history_allowed = request.history_allowed && !selection_secure;
+    let session_title = short_session_title(&spoken_text);
     let session = AssistantSession {
         id: session_id.clone(),
-        title: short_session_title(&spoken_text),
+        title: session_title.clone(),
         request,
         capabilities: caps,
         status: SessionStatus::Running,
@@ -2843,9 +2844,14 @@ fn launch_new_ask_session(
         *folding = None;
     }
     if from_capsule {
+        let capsule_text = if session_title.trim().is_empty() {
+            crate::i18n::tr3("深度思考中…", "深度思考中…", "Thinking…")
+        } else {
+            session_title.as_str()
+        };
         crate::desktop::native_answer::native_answer_update_capsule(
             sayit_overlay_core::answer::CapsulePhase::Thinking,
-            crate::i18n::tr3("深度思考中…", "深度思考中…", "Thinking…"),
+            capsule_text,
         );
         sync_dock(&app);
     } else {
@@ -3277,7 +3283,7 @@ async fn run_ask_session_task(
             let mut should_sync = false;
             let mut step_changed = false;
             let mut morph_now = false;
-            let mut thinking_capsule = false;
+            let mut thinking_capsule_title: Option<String> = None;
             let now = Instant::now();
             let scan_from = last_citation_scan_len.min(partial.len());
             let should_scan_citations = partial.is_char_boundary(scan_from) && {
@@ -3307,7 +3313,7 @@ async fn run_ask_session_task(
                             s.waiting_in_capsule = false;
                             morph_now = true;
                         } else if !reasoning.trim().is_empty() {
-                            thinking_capsule = true;
+                            thinking_capsule_title = Some(s.title.clone());
                         }
                     }
                     s.text.clear();
@@ -3324,14 +3330,19 @@ async fn run_ask_session_task(
             if morph_now {
                 last_stream_sync = Some(now);
                 sync_expanded_session_view(&app, true, true, true);
-            } else if thinking_capsule {
+            } else if let Some(title) = thinking_capsule_title {
                 if last_stream_sync
                     .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(80))
                 {
                     last_stream_sync = Some(now);
+                    let capsule_text = if title.trim().is_empty() {
+                        crate::i18n::tr3("深度思考中…", "深度思考中…", "Thinking…")
+                    } else {
+                        title.as_str()
+                    };
                     crate::desktop::native_answer::native_answer_update_capsule(
                         sayit_overlay_core::answer::CapsulePhase::Thinking,
-                        crate::i18n::tr3("深度思考中…", "深度思考中…", "Thinking…"),
+                        capsule_text,
                     );
                 }
             } else if should_sync

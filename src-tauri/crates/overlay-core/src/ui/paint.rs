@@ -1,7 +1,14 @@
 //! 共用的绘制组件：面板底、按钮底、文字标签、音量柱和计时文本。
+use crate::anim::ease_in_out_cubic;
 use crate::canvas::{Canvas, FontFamily, ParagraphAlign, TextAlign, TextEngine, TextStyle};
 use crate::geom::{Color, Point, Rect, Stroke};
 use crate::look::{Look, Tone};
+use crate::svg::SvgSeg;
+
+/// 桌面气泡 / 思考胶囊统一的左侧同心指示器中心偏移（与左圆角 R=19 DIP 严格同心）。
+pub const BUBBLE_INDICATOR_X: f32 = 19.0;
+/// 桌面气泡 / 思考胶囊统一的标题文字左边界（所有状态锁死 0px 对齐）。
+pub const BUBBLE_TEXT_LEFT: f32 = 36.0;
 
 const LIGHT_FG_RGB: [f32; 3] = [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0];
 const DARK_FG_RGB: [f32; 3] = [241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0];
@@ -404,6 +411,151 @@ pub fn soft_circle_shadow<C: Canvas>(
     }
 }
 
+/// 将前景色按 `weight` 混合到实色背景上，避免跨渲染后端对半透明文字出现预乘差异。
+pub fn mix_color(bg: Color, fg: Color, weight: f32, alpha: f32) -> Color {
+    let w = weight.clamp(0.0, 1.0);
+    Color::new(
+        bg.r + (fg.r - bg.r) * w,
+        bg.g + (fg.g - bg.g) * w,
+        bg.b + (fg.b - bg.b) * w,
+        alpha,
+    )
+}
+
+/// 气泡/思考胶囊运行中标题的柔和呼吸文字色（2.0s 周期，0.58..0.95 亮度温和起伏，保持清晰可读）。
+pub fn loading_text_color(bg: Color, fg: Color, alpha: f32, elapsed: f32) -> Color {
+    let wave = 0.5 + 0.5 * (elapsed * std::f32::consts::PI).sin();
+    mix_color(bg, fg, 0.58 + 0.37 * wave, alpha)
+}
+
+/// 扁平星芒核变（进行中）：在固定 16×16 同心微舞台内绘制纯扁平四芒星轻旋缩放与两粒闪烁微尘。
+pub fn morph_spark_running<C: Canvas>(
+    canvas: &mut C,
+    center: Point,
+    size: f32,
+    color: Color,
+    elapsed: f32,
+) {
+    if color.a <= 0.005 || size <= 0.5 {
+        return;
+    }
+    let s = size / 16.0;
+    // 底层极淡纯扁平圆晕，稳住 16×16 视觉锚点。
+    canvas.fill_circle(
+        center,
+        6.4 * s,
+        Color::new(color.r, color.g, color.b, 0.10 * color.a),
+    );
+
+    // 2.8s 周期：每 1.4s 缓动旋转 90° 并配合 0.92 ↔ 1.08 柔和呼吸缩放，四芒对称零接缝循环。
+    let half = elapsed.rem_euclid(2.8) / 1.4;
+    let (angle, scale) = if half < 1.0 {
+        let e = ease_in_out_cubic(half);
+        (e * std::f32::consts::FRAC_PI_2, 0.92 + 0.16 * e)
+    } else {
+        let e = ease_in_out_cubic(half - 1.0);
+        (
+            std::f32::consts::FRAC_PI_2 + e * std::f32::consts::FRAC_PI_2,
+            1.08 - 0.16 * e,
+        )
+    };
+    let (sin_a, cos_a) = angle.sin_cos();
+    let k = s * scale;
+    let pt = |lx: f32, ly: f32| -> (f32, f32) {
+        (
+            center.x + (lx * cos_a - ly * sin_a) * k,
+            center.y + (lx * sin_a + ly * cos_a) * k,
+        )
+    };
+
+    let p0 = pt(0.0, -5.8);
+    let c01a = pt(0.5, -2.4);
+    let c01b = pt(2.4, -0.5);
+    let p1 = pt(5.8, 0.0);
+    let c12a = pt(2.4, 0.5);
+    let c12b = pt(0.5, 2.4);
+    let p2 = pt(0.0, 5.8);
+    let c23a = pt(-0.5, 2.4);
+    let c23b = pt(-2.4, 0.5);
+    let p3 = pt(-5.8, 0.0);
+    let c30a = pt(-2.4, -0.5);
+    let c30b = pt(-0.5, -2.4);
+
+    let star = [
+        SvgSeg::Move(p0.0, p0.1),
+        SvgSeg::Bezier(c01a.0, c01a.1, c01b.0, c01b.1, p1.0, p1.1),
+        SvgSeg::Bezier(c12a.0, c12a.1, c12b.0, c12b.1, p2.0, p2.1),
+        SvgSeg::Bezier(c23a.0, c23a.1, c23b.0, c23b.1, p3.0, p3.1),
+        SvgSeg::Bezier(c30a.0, c30a.1, c30b.0, c30b.1, p0.0, p0.1),
+        SvgSeg::Close,
+    ];
+    canvas.fill_path(&star, color);
+
+    // 对角两粒纯扁平轨道微尘交替明灭（1.6s 周期）。
+    let twinkle = (elapsed * std::f32::consts::TAU / 1.6).sin();
+    let w1 = 0.5 + 0.5 * twinkle;
+    let w2 = 1.0 - w1;
+    canvas.fill_circle(
+        Point::new(center.x + 5.4 * s, center.y - 4.8 * s),
+        (0.69 + 0.57 * w1) * s,
+        Color::new(color.r, color.g, color.b, (0.15 + 0.80 * w1) * color.a),
+    );
+    canvas.fill_circle(
+        Point::new(center.x - 5.0 * s, center.y + 5.0 * s),
+        (0.57 + 0.38 * w2) * s,
+        Color::new(color.r, color.g, color.b, (0.15 + 0.70 * w2) * color.a),
+    );
+}
+
+/// 扁平星芒核变（完成·未读）：纯扁平翡翠绿实心圆点 + 柔和同心呼吸外环，无立体高光。
+pub fn morph_spark_done_unread<C: Canvas>(
+    canvas: &mut C,
+    center: Point,
+    green: Color,
+    alpha: f32,
+    elapsed: f32,
+) {
+    if alpha <= 0.005 {
+        return;
+    }
+    let pulse = 0.5 + 0.5 * (elapsed * 2.6).sin();
+    canvas.fill_circle(
+        center,
+        5.4 + pulse * 1.4,
+        Color::new(green.r, green.g, green.b, (0.14 + 0.10 * (1.0 - pulse)) * alpha),
+    );
+    canvas.fill_circle(center, 3.8, Color::new(green.r, green.g, green.b, alpha));
+}
+
+/// 扁平星芒核变（完成·已读）：纯扁平低饱和静灰微点。
+pub fn morph_spark_done_read<C: Canvas>(canvas: &mut C, center: Point, subtle: Color, alpha: f32) {
+    if alpha <= 0.005 {
+        return;
+    }
+    canvas.fill_circle(center, 2.8, Color::new(subtle.r, subtle.g, subtle.b, 0.55 * alpha));
+}
+
+/// 扁平星芒核变（出错）：与星芒同源的纯扁平珊瑚红菱形警示。
+pub fn morph_spark_error<C: Canvas>(canvas: &mut C, center: Point, red: Color, alpha: f32) {
+    if alpha <= 0.005 {
+        return;
+    }
+    let diamond = |r: f32| {
+        [
+            SvgSeg::Move(center.x, center.y - r),
+            SvgSeg::Line(center.x + r, center.y),
+            SvgSeg::Line(center.x, center.y + r),
+            SvgSeg::Line(center.x - r, center.y),
+            SvgSeg::Close,
+        ]
+    };
+    canvas.fill_path(
+        &diamond(5.2),
+        Color::new(red.r, red.g, red.b, 0.22 * alpha),
+    );
+    canvas.fill_path(&diamond(3.6), Color::new(red.r, red.g, red.b, alpha));
+}
+
 /// 流体三点波浪律动（智能助手等待态共用指示器）：
 /// 三枚圆点按 0.16s 相位差做柔和起伏与微缩放呼吸，周期 1.35s，从容承接语音提问后的思考与检索阶段。
 pub fn fluid_dots<C: Canvas>(
@@ -563,5 +715,42 @@ mod tests {
             .expect("label should draw text");
         assert!(drawn.ends_with('…'), "expected ellipsis truncation, got: {drawn:?}");
         assert!(drawn.chars().count() <= 8, "truncated text exceeded rect width: {drawn:?}");
+    }
+
+    #[test]
+    fn morph_spark_draws_flat_bezier_star_and_flat_done_dot_without_specular_highlight() {
+        let mut running = RecordingCanvas::new(144);
+        let blue = Color::new(0.18, 0.42, 1.0, 1.0);
+        morph_spark_running(&mut running, Point::new(19.0, 19.0), 16.0, blue, 0.7);
+        let fill_paths = running
+            .calls
+            .iter()
+            .filter(|call| matches!(call, Draw::FillPath(segs, _) if segs.len() == 6))
+            .count();
+        let circles = running
+            .calls
+            .iter()
+            .filter(|call| matches!(call, Draw::FillCircle(_, _, _)))
+            .count();
+        assert_eq!(fill_paths, 1, "运行态应绘制 1 条闭合四芒星贝塞尔填充路径");
+        assert_eq!(circles, 3, "运行态应绘制 1 个底层淡圆晕 + 2 粒微尘");
+
+        let mut done = RecordingCanvas::new(144);
+        let green = Color::new(0.13, 0.77, 0.37, 1.0);
+        morph_spark_done_unread(&mut done, Point::new(19.0, 19.0), green, 1.0, 0.5);
+        assert_eq!(
+            done.calls.len(),
+            2,
+            "完成未读态必须保持纯扁平（仅 1 个外环 + 1 个实心绿点，无立体高光）"
+        );
+        for call in &done.calls {
+            match call {
+                Draw::FillCircle(center, _, col) => {
+                    assert_eq!(*center, Point::new(19.0, 19.0));
+                    assert!((col.g - green.g).abs() < 1e-4, "不得叠加白色高光点");
+                }
+                other => panic!("unexpected draw call: {other:?}"),
+            }
+        }
     }
 }
