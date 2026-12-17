@@ -75,6 +75,8 @@ pub struct Preferences {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CaptionStyle {
+    pub translate: bool,
+    pub translation_layout: usize,
     pub scroll: usize,
     pub lines: i32,
     pub size: i32,
@@ -94,8 +96,10 @@ pub struct CaptionStyle {
 impl Default for CaptionStyle {
     fn default() -> Self {
         Self {
+            translate: false,
+            translation_layout: 0,
             scroll: 0,
-            lines: 2,
+            lines: 1,
             size: 26,
             width: 46,
             opacity: 72,

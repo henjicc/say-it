@@ -49,6 +49,7 @@ pub fn popup(kind: picker::Picker) -> bool {
         Microphone => "microphone",
         Language => "language",
         Font => "font",
+        Anchor => "anchor",
         HistoryType => "type",
         HistoryStatus => "status",
         Asr | Polish | Usage(_) => "model",
@@ -136,6 +137,7 @@ fn Preview() -> impl IntoElement {
         s.more.set(tab != 0)
     }
     match std::env::args().nth(11).as_deref() {
+        Some("bilingual")=>s.prefs.update(|p|p.style.translate=true),
         Some("records")=>s.history.set(["语音输入","翻译输入","选区编辑"].map(|kind|state::Record{id:uuid::Uuid::new_v4(),kind,status:"已完成",text:"这是一段测试文字。".into()}).to_vec()),
         Some("cloud")=>s.prefs.update(|p|p.services.push(application::Service{id:"preview".into(),endpoint:"https://example.com/v1/chat/completions".into(),model:"示例模型".into()})),
         Some("snippet")=>s.modal.set(Some((Page::Dictation,0))),

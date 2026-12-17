@@ -803,6 +803,7 @@ fn nodes(s: Studio, page: Page) -> View {
                                         (Dictation, 1) => !p.polish,
                                         (Dictation, 3) => !p.rules,
                                         (Dictation, 4) => !p.snippets_enabled,
+                                        (Captions, 3) => !p.style.translate,
                                         (Captions, 4) => !p.filter_captions,
                                         _ => false,
                                     }),
@@ -855,7 +856,7 @@ fn settings_nav(s: Studio, page: Page) -> View {
 
 pub fn caption(s: Studio) -> View {
     let display = computed(move || desk::window_state().and_then(|w| w.display));
-    let style = computed(move || s.prefs.with(|p| p.style.clone()));
+    let style = computed(move || demo::caption_style(s));
     effect(move || {
         let Some(area) = display.get().and_then(desk::display).map(|d| d.bounds) else {
             return;
@@ -877,7 +878,7 @@ pub fn caption(s: Studio) -> View {
             .unwrap_or_else(|| nsh_core::geometry::size(px(1920.), px(1080.)));
         let frame = demo::CaptionFrame::new(&style.get(), monitor.width.0, monitor.height.0);
         let phrase = if s.busy.get() == Some((Captions, Activity::Mic)) {
-            s.live_caption
+            [s.live_caption, s.translated]
         } else {
             demo::subtitle_sample(s)
         };

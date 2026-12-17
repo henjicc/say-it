@@ -31,6 +31,7 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
         prefs.style.size = [26, 34, 42][old.min(2)]
     }
     let style = &mut prefs.style;
+    style.translation_layout = style.translation_layout.min(2);
     style.scroll = style.scroll.min(1);
     style.lines = style.lines.clamp(1, 4);
     style.size = style.size.clamp(15, 60);

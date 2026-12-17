@@ -481,10 +481,50 @@ fn history(s: Studio) -> View {
         }))
 }
 
+fn translation(s: Studio) -> View {
+    let t = theme();
+    let active = move || s.busy.get() == Some((Page::Captions, Activity::Mic));
+    view()
+        .child(row(
+            "双语翻译",
+            switch(
+                "双语翻译",
+                move || s.prefs.with(|p| p.style.translate),
+                move || s.prefs.update(|p| p.style.translate = !p.style.translate),
+            )
+            .disabled(active),
+        ))
+        .child(when(
+            move || s.prefs.with(|p| p.style.translate),
+            move || {
+                view()
+                    .child(dropdown(s, Picker::Language))
+                    .child(select(
+                        s,
+                        "显示方式",
+                        &["译文在上", "原文在上", "仅译文"],
+                        |p| &mut p.style.translation_layout,
+                    ))
+                    .child(when(
+                        move || s.available.get().1 != Model::Current,
+                        move || {
+                            row(
+                                "需要本地 Polish v2.2",
+                                value("管理模型", NEXT, move || s.go(Page::Models)),
+                            )
+                        },
+                    ))
+                    .child(when(active, move || {
+                        line("下次开始字幕时应用新语言。", 12., t.muted)
+                    }))
+            },
+        ))
+}
+
 fn filters(s: Studio) -> View {
     let t = theme();
     view()
-        .child(pref(s, "遮蔽敏感词", |p| &mut p.filter_captions))
+        .child(pref(s, "词语过滤", |p| &mut p.filter_captions))
         .child(when(
             move || s.prefs.with(|p| p.filter_captions),
             move || {
@@ -648,10 +688,18 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             .child(dropdown(s, Picker::Microphone))
             .child(dropdown(s, Picker::Asr))
             .when(!pro, |v| {
-                v.child(filters(s)).child(group("样式")).child(style(s))
+                v.child(translation(s))
+                    .child(filters(s))
+                    .child(group("样式"))
+                    .child(style(s))
             }),
         (Page::Captions, 3) => body
-            .child(dropdown(s, Picker::Language))
+            .child(translation(s))
+            .child(group("已有字幕"))
+            .child(when(
+                move || !s.prefs.with(|p| p.style.translate),
+                move || dropdown(s, Picker::Language),
+            ))
             .child(pref(s, "双语字幕", |p| &mut p.caption_bilingual))
             .child(
                 button("翻译字幕", true, move || s.translate_track()).disabled(move || {
@@ -1204,11 +1252,37 @@ pub fn summary_style(s: Studio) -> View {
 }
 fn style(s: Studio) -> View {
     let pro = s.layout.get_untracked() == Layout::Pro;
+    let line_count = move || {
+        when(
+            move || s.prefs.with(|p| p.style.scroll == 1),
+            move || {
+                range(
+                    s,
+                    "显示行数",
+                    (1, 4, 1),
+                    |p| &mut p.lines,
+                    |v| format!("{v} 行"),
+                )
+            },
+        )
+    };
     let placement = move || {
         view()
-            .child(select(s, "位置", &["底部", "居中", "顶部"], |p| {
-                &mut p.style.position
-            }))
+            .child(
+                if pro || s.prefs.with_untracked(|p| p.style.position == 1) {
+                    dropdown(s, Picker::Anchor)
+                } else {
+                    row(
+                        "位置",
+                        segments(
+                            &["底部", "顶部"],
+                            move || s.prefs.with(|p| usize::from(p.style.position == 2)),
+                            move |i| s.prefs.update(|p| p.style.position = i * 2),
+                        )
+                        .w(px(110.)),
+                    )
+                },
+            )
             .child(range(
                 s,
                 "位置偏移",
@@ -1224,19 +1298,7 @@ fn style(s: Studio) -> View {
             &["单句替换", "滚动累积"],
             |p| &mut p.style.scroll,
         ))
-        .child(when(
-            move || s.prefs.with(|p| p.style.scroll == 1),
-            move || {
-                range(
-                    s,
-                    "显示行数",
-                    (1, 4, 1),
-                    |p| &mut p.lines,
-                    |v| format!("{v} 行"),
-                )
-            },
-        ))
-        .when(!pro, |v| v.child(placement()))
+        .when(!pro, |v| v.child(line_count()).child(placement()))
         .when(pro, |v| {
             v.child(group("文字")).child(dropdown(s, Picker::Font))
         })
@@ -1256,6 +1318,7 @@ fn style(s: Studio) -> View {
             |p| &mut p.width,
             |v| format!("{v}%"),
         ))
+        .when(pro, |v| v.child(line_count()))
         .child(color_row(s, "背景颜色", |p| &mut p.back))
         .child(range(
             s,
@@ -1283,7 +1346,7 @@ fn style(s: Studio) -> View {
                 |v| format!("{v}ms"),
             ))
         })
-        .child(pref(s, "淡入淡出", |p| &mut p.style.fade))
+        .child(pref(s, "淡入动画", |p| &mut p.style.fade))
         .when(pro, |v| {
             v.child(range(
                 s,
@@ -1399,12 +1462,21 @@ fn color_row(
             .gap(px(8.))
             .child(
                 view()
-                    .rounded(px(4.))
-                    .w(px(28.))
-                    .h(px(28.))
+                    .rounded(px(6.))
+                    .w(px(32.))
+                    .h(px(32.))
+                    .p(px(4.))
                     .border_1()
-                    .border_color(rgb(theme().line))
-                    .bg(move || -> AdaptiveColor { rgb(value()).into() }),
+                    .border_color(rgb(theme().edge))
+                    .bg(rgb(theme().surface))
+                    .child(
+                        view()
+                            .flex_1()
+                            .rounded(px(2.))
+                            .border_1()
+                            .border_color(rgb(theme().edge))
+                            .bg(move || -> AdaptiveColor { rgb(value()).into() }),
+                    ),
             )
             .child(
                 editor(

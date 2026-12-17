@@ -64,6 +64,7 @@ pub enum Picker {
     Microphone,
     Language,
     Font,
+    Anchor,
     HistoryType,
     HistoryStatus,
     Asr,
@@ -82,6 +83,7 @@ pub const HISTORY_TYPES: [&str; 9] = [
     "会议纪要",
 ];
 pub const HISTORY_STATUS: [&str; 4] = ["全部状态", "已完成", "失败", "已取消"];
+const ANCHORS: [&str; 3] = ["屏幕底部", "屏幕中部", "屏幕顶部"];
 pub const FONTS: [&str; 4] = if cfg!(windows) {
     ["Microsoft YaHei", "SimHei", "KaiTi", "Segoe UI"]
 } else {
@@ -102,6 +104,7 @@ impl Picker {
             Self::Microphone => "麦克风",
             Self::Language => "翻译成",
             Self::Font => "字体",
+            Self::Anchor => "位置",
             Self::HistoryType => "任务类型",
             Self::HistoryStatus => "结果状态",
             Self::Asr => "识别模型",
@@ -114,6 +117,7 @@ impl Picker {
             Self::Microphone => s.prefs.with(|p| p.mic.clone()),
             Self::HistoryType => HISTORY_TYPES[s.history_kind.get()].into(),
             Self::HistoryStatus => HISTORY_STATUS[s.history_status.get()].into(),
+            Self::Anchor => s.prefs.with(|p| ANCHORS[p.style.position].into()),
             Self::Font => s.prefs.with(|p| FONTS[p.style.font].into()),
             Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
             Self::Asr if s.available.get().0 => "Paraformer Online".into(),
@@ -146,6 +150,7 @@ impl Picker {
             }
             Self::HistoryType => Ok(HISTORY_TYPES.map(str::to_owned).to_vec()),
             Self::HistoryStatus => Ok(HISTORY_STATUS.map(str::to_owned).to_vec()),
+            Self::Anchor => Ok(ANCHORS.map(String::from).to_vec()),
             Self::Font => Ok(FONTS.map(String::from).to_vec()),
             Self::Language => Ok(application::LANGUAGES.map(String::from).to_vec()),
             Self::Usage(task) => {
@@ -176,6 +181,7 @@ impl Picker {
                 .update(|p| p.mic = entries.with_untracked(|items| items[index].clone())),
             Self::HistoryType => s.history_kind.set(index),
             Self::HistoryStatus => s.history_status.set(index),
+            Self::Anchor => s.prefs.update(|p| p.style.position = index),
             Self::Font => s.prefs.update(|p| p.style.font = index),
             Self::Language => s.prefs.update(|p| p.language = index),
             Self::Usage(task) => s.prefs.update(|p| {

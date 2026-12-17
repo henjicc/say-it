@@ -869,24 +869,52 @@ fn activity(s: Studio, kind: Activity) -> View {
         )
 }
 
-const SCRIPT: [&str; 4] = [
-    "嗨，很高兴认识你，这是实时字幕的预览效果。",
-    "你可以在这里调整字体、颜色、位置和动画，所见即所得。",
-    "开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。",
-    "调整满意后，点击开始字幕就可以正式使用啦。",
+const SCRIPT: [(&str, &str); 4] = [
+    (
+        "嗨，很高兴认识你，这是实时字幕的预览效果。",
+        "Hi, nice to meet you — this is a preview of the live captions.",
+    ),
+    (
+        "你可以在这里调整字体、颜色、位置和动画，所见即所得。",
+        "You can adjust the font, color, position and animation here, and see the result instantly.",
+    ),
+    (
+        "开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。",
+        "Once translation is turned on, recognized speech is translated into your chosen language in real time.",
+    ),
+    (
+        "调整满意后，点击开始字幕就可以正式使用啦。",
+        "Once you're happy with the look, just click Start Captions to begin using it.",
+    ),
 ];
 
-pub fn subtitle_sample(s: Studio) -> Signal<String> {
-    let sample = signal(String::new());
+pub fn caption_style(s: Studio) -> application::CaptionStyle {
+    let mut style = s.prefs.with(|p| p.style.clone());
+    if s.translation_error.get() {
+        style.translate = false
+    }
+    style
+}
+
+pub fn subtitle_sample(s: Studio) -> [Signal<String>; 2] {
+    let source = signal(String::new());
+    let translation = signal(String::new());
     let rules = s.prefs.with(|p| p.subtitle_rules());
-    let lines = s.prefs.with(|p| {
-        if p.style.scroll == 1 {
-            p.style.lines as usize
+    let style = caption_style(s);
+    let lines = if style.scroll == 1 {
+        style.lines as usize
+    } else {
+        1
+    };
+    let spans = SCRIPT.map(|(zh, en)| {
+        let original = zh.chars().count() as u64 * 60;
+        let translated = if style.translate {
+            en.chars().count() as u64 * 26 + 260
         } else {
-            1
-        }
+            0
+        };
+        original.max(translated) + 900
     });
-    let spans = SCRIPT.map(|line| line.chars().count() as u64 * 60 + 900);
     let cycle = spans.iter().sum::<u64>() + 2100;
     let update = move |elapsed: u64| {
         let mut ms = elapsed % cycle;
@@ -895,21 +923,33 @@ pub fn subtitle_sample(s: Studio) -> Signal<String> {
             ms -= spans[index];
             index += 1
         }
-        let sentence = SCRIPT[index];
-        let current = sentence
-            .chars()
-            .take(1 + (ms / 60) as usize)
-            .collect::<String>();
-        let partial = current != sentence;
-        let current = SCRIPT[index.saturating_sub(lines - 1)..index]
-            .iter()
-            .copied()
-            .chain(std::iter::once(current.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        match application::caption_text(&current, &rules, partial) {
-            Ok(text) => sample.set(text),
-            Err(message) => s.message.set(message),
+        for (i, signal) in [source, translation].into_iter().enumerate() {
+            if i == 1 && !style.translate {
+                continue;
+            }
+            let part = |(zh, en): (&'static str, &'static str)| if i == 0 { zh } else { en };
+            let sentence = part(SCRIPT[index]);
+            let count = if i == 0 {
+                ms / 60
+            } else {
+                ms.saturating_sub(260) / 26
+            };
+            let current = sentence
+                .chars()
+                .take(count as usize + 1)
+                .collect::<String>();
+            let partial = current != sentence;
+            let current = SCRIPT[index.saturating_sub(lines - 1)..index]
+                .iter()
+                .copied()
+                .map(part)
+                .chain(std::iter::once(current.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            match application::caption_text(&current, &rules, partial) {
+                Ok(text) => signal.set(text),
+                Err(message) => s.message.set(message),
+            }
         }
     };
     #[cfg(windows)]
@@ -917,7 +957,7 @@ pub fn subtitle_sample(s: Studio) -> Signal<String> {
         && let Some(frame) = screenshot::frame()
     {
         update((cycle as f32 * frame / 100.) as u64);
-        return sample;
+        return [source, translation];
     }
     effect(move || {
         if reduce_motion() {
@@ -933,11 +973,64 @@ pub fn subtitle_sample(s: Studio) -> Signal<String> {
         let start = std::time::Instant::now();
         let tick = update.clone();
         tick(0);
-        set_interval(std::time::Duration::from_millis(60), move || {
-            tick(start.elapsed().as_millis() as u64)
-        });
+        set_interval(
+            std::time::Duration::from_millis(if style.translate { 26 } else { 60 }),
+            move || tick(start.elapsed().as_millis() as u64),
+        );
     });
-    sample
+    [source, translation]
+}
+
+// 整句译文与逐字预览都按实际字体宽度分屏，避免长句只显示末尾。
+fn caption_pages(mut line: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut pages = Vec::new();
+    while !line.is_empty() {
+        if fits(line) {
+            pages.push(line.into());
+            break;
+        }
+        let ends = line
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .collect::<Vec<_>>();
+        let count = ends.partition_point(|&end| fits(&line[..end])).max(1);
+        let end = ends[count - 1];
+        let split = if line[end..].starts_with(char::is_whitespace) {
+            end
+        } else {
+            line[..end]
+                .rfind(char::is_whitespace)
+                .filter(|&i| i > 0 && i >= end / 2)
+                .unwrap_or(end)
+        };
+        pages.push(line[..split].to_owned());
+        line = line[split..].trim_start();
+    }
+    pages
+}
+
+fn translation_page(phrase: Signal<String>, font: String, width: f32) -> Signal<String> {
+    let page = signal(String::new());
+    let previous = stored(String::new());
+    effect(move || {
+        let line = phrase.get();
+        let old = previous.replace(line.clone());
+        let pages = caption_pages(&line, |v| measure_text(&font, v).0.ceil() + 2. <= width);
+        if !old.is_empty() && line.starts_with(&old) {
+            page.set(pages.last().cloned().unwrap_or_default());
+        } else {
+            page.set(pages.first().cloned().unwrap_or_default());
+            if pages.len() > 1 {
+                spawn(async move {
+                    for text in pages.into_iter().skip(1) {
+                        timer(std::time::Duration::from_millis(1450)).await;
+                        page.set(text)
+                    }
+                });
+            }
+        }
+    });
+    page
 }
 
 pub struct CaptionFrame {
@@ -953,7 +1046,14 @@ impl CaptionFrame {
         let font_size = (screen_height * style.size as f32 / 1000.).round();
         let lines = if style.scroll == 1 { style.lines } else { 1 };
         let width = (screen_width * style.width as f32 / 100.).round();
-        let height = (font_size * 1.38 * lines as f32 + 28.).ceil();
+        let flow = (font_size * 1.38).round() * lines as f32;
+        let height = flow
+            + 28.
+            + if style.translate && style.translation_layout != 2 {
+                flow + 30.
+            } else {
+                0.
+            };
         let room = (screen_height - height).max(0.);
         let offset = screen_height * style.offset as f32 / 200.;
         let top = match style.position {
@@ -972,18 +1072,75 @@ impl CaptionFrame {
         }
     }
 
-    pub fn surface(&self, s: Studio, phrase: Signal<String>) -> View {
-        let style = s.prefs.with(|p| p.style.clone());
+    pub fn surface(&self, s: Studio, [source, translation]: [Signal<String>; 2]) -> View {
+        let style = caption_style(s);
+        if !style.translate {
+            return self.block(s, source, false);
+        }
+        if style.translation_layout == 2 {
+            return self.block(s, translation, false);
+        }
+        let original = self.block(s, source, false);
+        let translated = self.block(s, translation, true);
+        view()
+            .w(px(self.width))
+            .h(px(self.height))
+            .gap(px(10.))
+            .children(if style.translation_layout == 0 {
+                [translated, original]
+            } else {
+                [original, translated]
+            })
+    }
+
+    fn block(&self, s: Studio, phrase: Signal<String>, translated: bool) -> View {
+        let style = caption_style(s);
         let family = picker::FONTS[style.font];
         let size = self.font_size;
         let font = format!("600 {size}px {family}");
+        let width = self.width;
+        let phrase = if self.lines == 1
+            && (translated || style.translate && style.translation_layout == 2)
+        {
+            translation_page(phrase, font.clone(), width - 46.)
+        } else {
+            phrase
+        };
+        let measured = computed(move || measure_text(&font, &phrase.get()).0);
+        let offset = animated_value(0.);
+        let initialized = stored(false);
+        if self.lines == 1 {
+            effect(move || {
+                let gap = width - 46. - measured.get();
+                let x = if gap < 0. { gap } else { gap * 0.5 };
+                if initialized.replace(true) && style.motion && !reduce_motion() {
+                    let _ =
+                        offset.timing(x, style.motion_ms as f32, Easing::Bezier(0., 0., 0.58, 1.));
+                } else {
+                    offset.set(x)
+                }
+            });
+        }
         let ink = style.ink;
         let back = (style.back << 8) | ((style.opacity * 255 + 50) / 100) as u32;
-        let width = self.width;
         let count = self.lines as f32;
         view()
             .w(px(width))
-            .h(px(self.height))
+            .h(px(
+                (size * 1.38).round() * count + if translated { 20. } else { 28. }
+            ))
+            .flex_none()
+            .opacity(move || {
+                if phrase.with(|v| v.is_empty()) {
+                    0f32
+                } else if translated {
+                    0.92
+                } else {
+                    1.
+                }
+            })
+            .border_1()
+            .border_color(rgba(if translated { 0xffffff1a } else { 0xffffff14 }))
             .bg(rgba(back))
             .rounded(px(style.radius as f32))
             .justify_center()
@@ -997,31 +1154,14 @@ impl CaptionFrame {
                         .flex_none()
                         .when(count > 1., |v| v.w_full().text_center())
                         .when(count == 1., |v| {
-                            v.w(move || {
-                                Length::from(px(measure_text(
-                                    &format!("600 {size}px {family}"),
-                                    &phrase.get(),
-                                )
-                                .0
-                                .ceil()
-                                    + 2.))
-                            })
+                            v.w(move || Length::from(px(measured.get().ceil() + 2.)))
                         })
                         .font_family(family)
                         .text_size(px(size))
                         .line_height(nsh_core::LineHeight::Multiple(1.38))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(ink))
-                        .translate_x(move || {
-                            let gap = width - 44. - measure_text(&font, &phrase.get()).0;
-                            px(if count > 1. {
-                                0.
-                            } else if gap < 0. {
-                                gap
-                            } else {
-                                gap * 0.5
-                            })
-                        }),
+                        .bind_translate_x(&offset),
                 ),
             ))
     }
@@ -1064,9 +1204,7 @@ pub fn subtitles(s: Studio) -> View {
         .map(|monitor| monitor.bounds.size)
         .unwrap_or_else(|| nsh_core::geometry::size(px(1920.), px(1080.)));
     let ratio = monitor.width.0 / monitor.height.0;
-    let frame = s
-        .prefs
-        .with(|p| CaptionFrame::new(&p.style, monitor.width.0, monitor.height.0));
+    let frame = CaptionFrame::new(&caption_style(s), monitor.width.0, monitor.height.0);
     let scale = signal(0.35);
     let running = s.busy.get() == Some((Page::Captions, Activity::Mic));
     let floating = s.floating.get();
@@ -1146,7 +1284,7 @@ pub fn subtitles(s: Studio) -> View {
         })
         .when(!floating, |v| {
             let phrase = if running {
-                s.live_caption
+                [s.live_caption, s.translated]
             } else {
                 subtitle_sample(s)
             };
@@ -1454,4 +1592,37 @@ pub fn weave(s: Studio, label: &'static str) -> View {
                 ),
         )
         .child(line(label, 13., t.muted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_pages_preserve_the_start_and_end_of_long_translations() {
+        assert_eq!(
+            caption_pages("one two three", |v| v.len() <= 7),
+            ["one two", "three"]
+        );
+        assert_eq!(
+            caption_pages("这是测试字幕", |v| v.chars().count() <= 3),
+            ["这是测", "试字幕"]
+        );
+    }
+
+    #[test]
+    fn bilingual_preview_reserves_both_tracks_and_keeps_the_anchor() {
+        let mut style: application::CaptionStyle =
+            serde_json::from_str(r#"{"offset":12,"size":26}"#).unwrap();
+        assert!(!style.translate);
+        let source = CaptionFrame::new(&style, 1920., 1080.);
+        style.translate = true;
+        let both = CaptionFrame::new(&style, 1920., 1080.);
+        assert_eq!(both.top + both.height, source.top + source.height);
+        assert_eq!(both.height, 2. * source.height + 2.);
+        style.translation_layout = 2;
+        let translation = CaptionFrame::new(&style, 1920., 1080.);
+        assert_eq!(translation.height, source.height);
+        assert_eq!(translation.top, source.top)
+    }
 }

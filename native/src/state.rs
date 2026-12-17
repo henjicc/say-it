@@ -132,7 +132,10 @@ pub struct Studio {
     pub preview: bool,
     pub can_save: bool,
     pub live_caption: Signal<String>,
-    recent: Stored<Vec<String>>,
+    pub translated: Signal<String>,
+    pub translation_error: Signal<bool>,
+    preview_before_mic: Stored<bool>,
+    recent: Stored<CaptionBuffer>,
     pub partial: Signal<String>,
     pub status: Signal<String>,
     pub message: Signal<String>,
@@ -162,6 +165,49 @@ pub struct Studio {
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
     stop: Stored<Arc<AtomicBool>>,
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
+}
+
+#[derive(Default)]
+struct CaptionBuffer {
+    // 同一识别会话的分段起点严格递增，译文按该起点与原文配对。
+    completed: Vec<(u64, String)>,
+    translations: Vec<(u64, String)>,
+    partial: String,
+}
+
+impl CaptionBuffer {
+    fn push(lines: &mut Vec<(u64, String)>, at: u64, text: String) {
+        if lines.len() == 4 {
+            lines.remove(0);
+        }
+        lines.push((at, text))
+    }
+    fn visible(&self, lines: usize, translation_only: bool) -> (String, String) {
+        let pending = !self.partial.is_empty();
+        let first = self
+            .completed
+            .len()
+            .saturating_sub(lines - usize::from(pending));
+        let visible = &self.completed[first..];
+        let original = visible
+            .iter()
+            .map(|(_, v)| v.as_str())
+            .chain(pending.then_some(self.partial.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let translations = if translation_only {
+            &self.translations[self.translations.len().saturating_sub(lines)..]
+        } else {
+            &self.translations[..]
+        };
+        let translated = translations
+            .iter()
+            .filter(|(at, _)| translation_only || visible.iter().any(|(start, _)| start == at))
+            .map(|(_, v)| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (original, translated)
+    }
 }
 
 impl Studio {
@@ -194,7 +240,10 @@ impl Studio {
             preview: !persist,
             can_save,
             live_caption: signal(String::new()),
-            recent: stored(Vec::new()),
+            translated: signal(String::new()),
+            translation_error: signal(false),
+            preview_before_mic: stored(false),
+            recent: stored(CaptionBuffer::default()),
             partial: signal(String::new()),
             status: signal(String::new()),
             message,
@@ -352,7 +401,7 @@ impl Studio {
                 None
             });
         self.waveform.replace(Vec::new());
-        self.recent.replace(Vec::new());
+        self.recent.replace(CaptionBuffer::default());
         self.task_name.replace(match &source {
             Source::Text(task, _) if page != Page::Captions => task.usage(),
             _ => page.name(),
@@ -360,6 +409,13 @@ impl Studio {
         self.live_caption.set(String::new());
         if page == Page::Dictation {
             self.trying.set(true)
+        }
+        if page == Page::Captions && activity == Activity::Mic {
+            self.translation_error.set(false);
+            self.translated.set(String::new());
+            self.preview_before_mic
+                .replace(self.floating.get_untracked());
+            self.floating.set(true);
         }
         self.busy.set(Some((page, activity)));
         self.message.set(String::new());
@@ -451,31 +507,22 @@ impl Studio {
         self.status.set("正在结束".into());
     }
 
-    fn show_caption(self, text: String, complete: bool) {
-        let count = self.prefs.with_untracked(|p| {
-            if p.style.scroll == 1 {
-                p.style.lines as usize
-            } else {
-                1
-            }
+    fn show_caption(self, update: impl FnOnce(&mut CaptionBuffer)) {
+        let (source, translation) = self.recent.with(|buffer| {
+            update(buffer);
+            self.prefs.with_untracked(|p| {
+                buffer.visible(
+                    if p.style.scroll == 1 {
+                        p.style.lines as usize
+                    } else {
+                        1
+                    },
+                    p.style.translation_layout == 2,
+                )
+            })
         });
-        let value = self.recent.with(|lines| {
-            let start = lines.len().saturating_sub(count - 1);
-            let current = lines[start..]
-                .iter()
-                .chain(std::iter::once(&text))
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            if complete {
-                if lines.len() == 3 {
-                    lines.remove(0);
-                }
-                lines.push(text)
-            }
-            current
-        });
-        self.live_caption.set(value)
+        self.live_caption.set(source);
+        self.translated.set(translation)
     }
     fn receive(self, event: Update) {
         let Some((page, activity)) = self.busy.get_untracked() else {
@@ -502,9 +549,21 @@ impl Studio {
                     a[31] = peak;
                 });
             }
+            Update::Translation(at, text) => {
+                if !self.translation_error.get_untracked() {
+                    self.show_caption(|buffer| {
+                        CaptionBuffer::push(&mut buffer.translations, at, text)
+                    })
+                }
+            }
+            Update::TranslationError(error) => {
+                self.translation_error.set(true);
+                self.translated.set(String::new());
+                self.message.set(error);
+            }
             Update::Partial(text) => {
                 if page == Page::Captions {
-                    self.show_caption(text.clone(), false);
+                    self.show_caption(|buffer| buffer.partial = text.clone());
                 }
                 self.partial.set(text)
             }
@@ -516,7 +575,10 @@ impl Studio {
                     doc.recording.update(|r| r.file = self.source_file.get());
                 }
                 if page == Page::Captions {
-                    self.show_caption(cue.text.clone(), true);
+                    self.show_caption(|buffer| {
+                        buffer.partial.clear();
+                        CaptionBuffer::push(&mut buffer.completed, cue.start, cue.text.clone())
+                    });
                 }
                 doc.text.update(|text| {
                     if !text.is_empty() {
@@ -528,6 +590,11 @@ impl Studio {
             }
             Update::Complete(_) if self.exiting.get() => nsh_core::element::desktop::quit(),
             Update::Complete(result) => {
+                if page == Page::Captions && activity == Activity::Mic {
+                    self.floating.set(self.preview_before_mic.get());
+                    self.translated.set(String::new());
+                    self.translation_error.set(false);
+                }
                 self.live_caption.set(String::new());
                 self.busy.set(None);
                 #[cfg(windows)]
@@ -824,6 +891,22 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_translation_only_pairs_with_visible_originals() {
+        let mut b = CaptionBuffer::default();
+        CaptionBuffer::push(&mut b.completed, 0, "第一句".into());
+        b.partial = "第二".into();
+        CaptionBuffer::push(&mut b.translations, 0, "First".into());
+        assert_eq!(b.visible(1, false), ("第二".into(), String::new()));
+        assert_eq!(b.visible(1, true).1, "First");
+        assert_eq!(b.visible(2, false), ("第一句\n第二".into(), "First".into()));
+        b.partial.clear();
+        CaptionBuffer::push(&mut b.completed, 900, "第二句".into());
+        assert!(b.visible(1, false).1.is_empty());
+        CaptionBuffer::push(&mut b.translations, 900, "Second".into());
+        assert_eq!(b.visible(1, false).1, "Second");
+    }
+
     #[test]
     fn switching_drafts_keeps_edits_and_the_matching_timeline() {
         let runtime = nsh_core::element::Runtime::default();

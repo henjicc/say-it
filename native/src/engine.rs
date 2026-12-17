@@ -68,6 +68,8 @@ pub enum Event {
     Level(f32, u64),
     Partial(String),
     Sentence(Cue),
+    Translation(u64, String),
+    TranslationError(String),
     Complete(Result<String, String>),
 }
 
@@ -197,6 +199,39 @@ impl Job {
         if let Source::Text(task, text) = &self.source {
             return self.transform(*task, text);
         }
+        if self.page == Page::Captions
+            && self.settings.style.translate
+            && matches!(self.source, Source::Microphone)
+        {
+            if polish_available(&self.settings) != Model::Current {
+                return Err(
+                    "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译".into(),
+                );
+            }
+            return std::thread::scope(|scope| {
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+                let worker = cancel.clone();
+                let translator = std::thread::Builder::new()
+                    .name("sayit-caption-translation".into())
+                    .spawn_scoped(scope, move || self.translate_live(rx, &worker))
+                    .map_err(|e| e.to_string())?;
+                let result = self.recognize(Some((tx, &cancel)));
+                cancel.store(true, Ordering::Release);
+                translator.join().map_err(|_| "字幕翻译线程异常退出")?;
+                result
+            });
+        }
+        self.recognize(None)
+    }
+
+    fn recognize(
+        &self,
+        mut translate: Option<(
+            tokio::sync::mpsc::Sender<(u64, String)>,
+            &crate::cancellation::CancellationFlag,
+        )>,
+    ) -> Result<String, String> {
         self.send(Event::Status("载入本地识别模型"))?;
         let recognizer = sherpa_onnx::OnlineRecognizer::create(&config(&self.settings)?)
             .ok_or("无法启动 Paraformer")?;
@@ -234,6 +269,17 @@ impl Job {
                     end,
                     text: text.clone(),
                 }))?;
+                if let Some((tx, cancel)) = &translate
+                    && let Err(e) = tx.try_send((start, text.clone()))
+                {
+                    if matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_)) {
+                        cancel.store(true, Ordering::Release);
+                        self.send(Event::TranslationError(
+                            "翻译速度跟不上语音，已暂停翻译，原文字幕继续运行".into(),
+                        ))?;
+                    }
+                    translate = None;
+                }
                 lines.push(text);
                 start = end;
             }
@@ -374,7 +420,6 @@ impl Job {
 
     fn local_text(&self, task: Task, text: &str) -> Result<String, String> {
         use prompt::*;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let p = &self.settings;
         let hotwords: Vec<_> = p
             .vocabulary
@@ -432,48 +477,150 @@ impl Job {
         if kind == Model::Legacy && task != Task::Polish {
             return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
         }
+        self.send(Event::Processing)?;
+        let runtime = local_runtime()?;
+        runtime.block_on(async {
+            let mut client = LocalModel::open(model, &self.cancel).await?;
+            if self.page != Page::Captions || task != Task::Translate {
+                return client.generate(text, &head, &body, &tail).await;
+            }
+            let mut output = Vec::new();
+            for part in text.lines() {
+                let translated = client.generate(part, &head, &plain(part), &tail).await?;
+                let translated = translated.lines().collect::<Vec<_>>().join(" ");
+                output.push(if p.caption_bilingual {
+                    format!("{part}\u{2028}{translated}")
+                } else {
+                    translated
+                })
+            }
+            Ok(output.join("\n"))
+        })
+    }
+
+    // 实时识别不能等待翻译。整个字幕会话共享一个已加载的模型，停止时取消正在生成的句子。
+    fn translate_live(
+        &self,
+        mut rx: tokio::sync::mpsc::Receiver<(u64, String)>,
+        cancel: &crate::cancellation::CancellationFlag,
+    ) {
+        let run = || -> Result<(), String> {
+            let (model, _) = llm_model(&self.settings)?;
+            let runtime = local_runtime()?;
+            let lang = LANGUAGES[self.settings.language];
+            let rules = self.settings.subtitle_rules();
+            runtime.block_on(async move {
+                let mut client = LocalModel::open(model, cancel).await?;
+                while let Some((start, source)) = rx.recv().await {
+                    let (head, body, tail) =
+                        prompt::subtitle_translate_prompt(&source, "auto", lang);
+                    let value = client.generate(&source, &head, &body, &tail).await?;
+                    let line = value.lines().collect::<Vec<_>>().join(" ");
+                    self.send(Event::Translation(
+                        start,
+                        crate::application::caption_text(&line, &rules, false)?,
+                    ))?;
+                }
+                Ok(())
+            })
+        };
+        if let Err(error) = run()
+            && !cancel.load(Ordering::Acquire)
+        {
+            let _ = self.send(Event::TranslationError(format!(
+                "实时翻译失败，原文字幕继续运行。{error}"
+            )));
+        }
+    }
+}
+
+fn local_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+struct LocalModel<'a> {
+    _process: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    cancel: &'a crate::cancellation::CancellationFlag,
+    id: u64,
+}
+
+impl<'a> LocalModel<'a> {
+    async fn open(
+        model: PathBuf,
+        cancel: &'a crate::cancellation::CancellationFlag,
+    ) -> Result<Self, String> {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let mut command = tokio::process::Command::new(engine_path()?);
         #[cfg(windows)]
         command.creation_flags(0x08000000);
-        self.send(Event::Processing)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+        let mut child = command
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| e.to_string())?;
-        runtime.block_on(async {
-            use std::process::Stdio;
-            let mut child=command.kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
-            let mut stdin=child.stdin.take().ok_or("整理引擎未启动")?;
-            let mut lines=BufReader::new(child.stdout.take().ok_or("整理引擎没有输出")?).lines();
-            let track=self.page==Page::Captions && task==Task::Translate;
-            let mut output=Vec::new();
-            let parts=if track{text.lines().collect::<Vec<_>>()}else{vec![text]};
-            let load=
-                json!({"op":"load","id":1,"model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7});
-            let run=parts.iter().enumerate().map(|(index,part)|{
-                let body=if track{plain(part)}else{body.clone()};
-                json!({"op":"run","id":index+2,"head":head,"body":body,"tail":tail,"source":part,"previous":"","maxTokens":2048,"speculative":false})
-            });
-            for req in std::iter::once(load).chain(run) {
-                stdin.write_all(format!("{req}\n").as_bytes()).await.map_err(|e|e.to_string())?;
-                let line=tokio::select!{
-                    _=self.cancel.cancelled()=>return Err("已取消本地处理".into()),
-                    response=tokio::time::timeout(Duration::from_secs(90),lines.next_line())=>response,
-                }.map_err(|_|"本地模型响应超时")?.map_err(|e|e.to_string())?.ok_or("本地模型进程已退出")?;
-                let reply:Value=serde_json::from_str(&line).map_err(|e|e.to_string())?;
-                if let Some(error)=reply["error"].as_str(){return Err(error.to_owned())}
-                if req["op"]=="run" {
-                    let value=reply["text"].as_str().map(str::trim).filter(|v|!v.is_empty()).ok_or("本地模型未返回文本")?;
-                    output.push(if track {
-                        let translated=value.lines().collect::<Vec<_>>().join(" ");
-                        if p.caption_bilingual{format!("{}\u{2028}{translated}",parts[output.len()])}else{translated}
-                    }else{value.to_string()})
-                }
-            }
-            let output=output.join("\n");
-            if output.is_empty() {return Err("本地模型返回空文本".into())}
-            Ok(output)
-        })
+        let stdin = child.stdin.take().ok_or("整理引擎未启动")?;
+        let lines = BufReader::new(child.stdout.take().ok_or("整理引擎没有输出")?).lines();
+        let mut client = Self {
+            _process: child,
+            stdin,
+            lines,
+            cancel,
+            id: 0,
+        };
+        client.exchange(json!({"op":"load","model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7})).await?;
+        Ok(client)
+    }
+
+    async fn exchange(&mut self, mut request: Value) -> Result<Value, String> {
+        use tokio::io::AsyncWriteExt;
+        self.id += 1;
+        request["id"] = json!(self.id);
+        let reply = async {
+            self.stdin
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            self.lines
+                .next_line()
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "本地模型进程已退出".to_owned())
+        };
+        let line = tokio::select! {
+            biased;
+            _=self.cancel.cancelled()=>return Err("已取消本地处理".into()),
+            response=tokio::time::timeout(Duration::from_secs(90),reply)=>response,
+        }
+        .map_err(|_| "本地模型响应超时")??;
+        let reply: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if let Some(error) = reply["error"].as_str() {
+            return Err(error.to_owned());
+        }
+        Ok(reply)
+    }
+
+    async fn generate(
+        &mut self,
+        source: &str,
+        head: &str,
+        body: &str,
+        tail: &str,
+    ) -> Result<String, String> {
+        let reply=self.exchange(json!({"op":"run","head":head,"body":body,"tail":tail,"source":source,"previous":"","maxTokens":2048,"speculative":false})).await?;
+        reply["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "本地模型未返回文本".to_owned())
     }
 }
 
@@ -513,6 +660,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsupported_live_translation_stops_before_audio_capture() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut settings = Preferences::default();
+        settings.models = std::env::temp_dir()
+            .join(uuid::Uuid::new_v4().to_string())
+            .to_string_lossy()
+            .into_owned();
+        settings.style.translate = true;
+        let job = Job {
+            page: Page::Captions,
+            command: String::new(),
+            credentials: None,
+            source: Source::Microphone,
+            settings,
+            stop: Arc::new(AtomicBool::new(true)),
+            cancel: Arc::default(),
+            tx,
+        };
+        assert!(job.run().unwrap_err().contains("v2.2"));
+        assert!(rx.try_recv().is_err());
+    }
     #[test]
     #[ignore = "需要本机 Paraformer 文件和运行库"]
     fn silent_wave_goes_through_local_decoder_and_recognizer() {
