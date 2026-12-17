@@ -43,12 +43,14 @@ fn sample_time() -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
-pub fn popup(name: &str) -> bool {
-    std::env::args_os().nth(11).is_some_and(|v| match name {
-        "麦克风" => v == "microphone",
-        "翻译成" => v == "language",
-        _ => false,
-    })
+pub fn popup(kind: picker::Picker) -> bool {
+    use picker::Picker::*;
+    let key = match kind {
+        Microphone => "microphone",
+        Language => "language",
+        Asr | Polish => "model",
+    };
+    std::env::args_os().nth(11).is_some_and(|v| v == key)
 }
 pub fn devices() -> Vec<String> {
     [
@@ -121,6 +123,7 @@ fn Preview() -> impl IntoElement {
         s.more.set(tab != 0)
     }
     match std::env::args().nth(11).as_deref() {
+        Some("model") if page == Page::Assistant => s.more.set(true),
         Some("history") => s.modal.set(Some((Page::History, 0))),
         Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
         Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),

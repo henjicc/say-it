@@ -13,10 +13,16 @@ struct Position {
     up: bool,
 }
 
-fn position(top: f32, bottom: f32, height: f32, search: bool) -> (bool, f32) {
+fn position(top: f32, bottom: f32, height: f32, search: bool, model: bool) -> (bool, f32) {
     let below = (height - bottom - 14.).max(0.);
     let above = (top - 14.).max(0.);
-    let (preferred, min) = if search { (366., 154.) } else { (312., 110.) };
+    let (preferred, min) = if model {
+        (440., 440.)
+    } else if search {
+        (366., 154.)
+    } else {
+        (312., 110.)
+    };
     let up = below < min && above > below;
     (up, if up { above } else { below }.min(preferred))
 }
@@ -38,25 +44,94 @@ fn matches(entries: &[String], query: &str) -> Vec<usize> {
         .collect()
 }
 
-pub fn dropdown(
-    s: Studio,
-    name: &'static str,
-    read: impl Fn() -> String + 'static,
-    load: impl Fn() -> Result<Vec<String>, String> + Copy + 'static,
-    choose: impl Fn(String) + Copy + 'static,
-) -> View {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Picker {
+    Microphone,
+    Language,
+    Asr,
+    Polish,
+}
+impl Picker {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Microphone => "麦克风",
+            Self::Language => "翻译成",
+            Self::Asr => "识别模型",
+            Self::Polish => "润色模型",
+        }
+    }
+    fn current(self, s: Studio) -> String {
+        match self {
+            Self::Microphone => s.prefs.with(|p| p.mic.clone()),
+            Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
+            Self::Asr if s.available.get().0 => "Paraformer Online".into(),
+            Self::Polish if s.available.get().1 != engine::Model::Missing => {
+                "SayIt Polish 4B".into()
+            }
+            _ => String::new(),
+        }
+    }
+    fn options(self, s: Studio) -> Result<Vec<String>, String> {
+        match self {
+            Self::Microphone => {
+                #[cfg(windows)]
+                if s.preview {
+                    return Ok(screenshot::devices());
+                }
+                let mut items = engine::microphones()?;
+                items.insert(0, String::new());
+                Ok(items)
+            }
+            Self::Language => Ok(application::LANGUAGES.map(String::from).to_vec()),
+            Self::Asr | Self::Polish => {
+                // 本地引擎按目录识别每类唯一可用的模型。
+                let name = self.current(s);
+                Ok(if name.is_empty() { vec![] } else { vec![name] })
+            }
+        }
+    }
+    fn choose(self, s: Studio, index: usize, entries: Signal<Vec<String>>) {
+        match self {
+            Self::Microphone => s
+                .prefs
+                .update(|p| p.mic = entries.with_untracked(|items| items[index].clone())),
+            Self::Language => s.prefs.update(|p| p.language = index),
+            Self::Asr | Self::Polish => {}
+        }
+    }
+}
+
+pub fn dropdown(s: Studio, kind: Picker) -> View {
+    let name = kind.title();
+    let model = matches!(kind, Picker::Asr | Picker::Polish);
+    let (enter_ms, leave_ms) = if model { (220., 170.) } else { (150., 115.) };
     let t = theme();
     let anchor = element_ref();
-    let selected = computed(read);
+    let selected = computed(move || kind.current(s));
     let entries = signal(Vec::<String>::new());
     let opened = signal(false);
     let place = signal(None::<Position>);
     let query = signal(String::new());
-    let visible = computed(move || entries.with(|items| matches(items, &query.get())));
+    let filter = signal(0usize);
+    let provider = signal(0usize);
+    let visible = computed(move || {
+        if model && filter.get() == 2 {
+            return vec![];
+        }
+        let query = query.get();
+        let needle = if model && "本地模型".contains(query.trim()) {
+            ""
+        } else {
+            &query
+        };
+        entries.with(|items| matches(items, needle))
+    });
     let searchable =
         computed(move || entries.with(|items| items.iter().filter(|v| !v.is_empty()).count() > 5));
-    let open = move || match load() {
+    let open = move || match kind.options(s) {
         Ok(items) => {
+            filter.set(0);
+            provider.set(0);
             entries.set(items);
             query.set(String::new());
             opened.set(true);
@@ -72,7 +147,7 @@ pub fn dropdown(
         }
     };
     let commit = move |i: usize| {
-        choose(entries.with_untracked(|items| items[i].clone()));
+        kind.choose(s, i, entries);
         close();
         anchor.focus();
     };
@@ -97,10 +172,11 @@ pub fn dropdown(
             Some(i) if forward => (i + 1) % ids.len(),
             Some(i) => (i + ids.len() - 1) % ids.len(),
         };
-        choose(entries.with_untracked(|items| items[ids[next]].clone()));
+        kind.choose(s, ids[next], entries);
     };
     let size_menu = move || {
-        let height = window().height.0;
+        let viewport = window();
+        let height = viewport.height.0;
         let search = searchable.get();
         let font = format!("13px {FONT}");
         let natural = entries.with(|items| {
@@ -119,10 +195,15 @@ pub fn dropdown(
                     m.page.y.0 + m.frame.size.height.0,
                     height,
                     search,
+                    model,
                 );
-                let width = natural
-                    .min(m.page.x.0 + m.frame.size.width.0 - 8.)
-                    .max(m.frame.size.width.0);
+                let width = if model {
+                    640f32.min(viewport.width.0 - 16.)
+                } else {
+                    natural
+                        .min(m.page.x.0 + m.frame.size.width.0 - 8.)
+                        .max(m.frame.size.width.0)
+                };
                 place.set(Some(Position { width, limit, up }));
             }
         });
@@ -131,7 +212,7 @@ pub fn dropdown(
         if opened.get() {
             size_menu()
         } else if place.get_untracked().is_some() {
-            let ms = duration(115.);
+            let ms = duration(leave_ms);
             spawn(async move {
                 timer(std::time::Duration::from_millis(ms as u64)).await;
                 if !opened.get_untracked() {
@@ -178,13 +259,22 @@ pub fn dropdown(
             }
         })
         .hover(move |v| v.bg(rgb(t.well)).border_color(rgb(t.line)))
+        .when(model, |v| v.child(icon(Page::Models, t.subtle, 15.)))
         .child(
-            text(move || selected.with(|v| label(v).to_owned()))
-                .font_family(FONT)
-                .text_size(px(13.))
-                .text_color(rgb(t.fg))
-                .min_w(px(0.))
-                .truncate(),
+            text(move || {
+                selected.with(|v| {
+                    if model && v.is_empty() {
+                        "请选择模型".into()
+                    } else {
+                        label(v).to_owned()
+                    }
+                })
+            })
+            .font_family(FONT)
+            .text_size(px(13.))
+            .text_color(rgb(t.fg))
+            .min_w(px(0.))
+            .truncate(),
         )
         .child(
             view()
@@ -195,7 +285,7 @@ pub fn dropdown(
                 .child(glyph(DOWN, t.muted, 16.)),
         );
     #[cfg(windows)]
-    if s.preview && screenshot::popup(name) {
+    if s.preview && screenshot::popup(kind) {
         open();
     }
     view()
@@ -208,65 +298,98 @@ pub fn dropdown(
             let phase = animated_value(if s.preview || reduce_motion() { 1. } else { 0. });
             effect(move || {
                 if opened.get() {
-                    let _ = phase.timing(1., duration(150.), Easing::Bezier(0.22, 1., 0.36, 1.));
+                    let _ =
+                        phase.timing(1., duration(enter_ms), Easing::Bezier(0.22, 1., 0.36, 1.));
                 } else {
-                    let _ = phase.timing(0., duration(115.), Easing::Bezier(0.4, 0., 1., 1.));
+                    let _ = phase.timing(0., duration(leave_ms), Easing::Bezier(0.4, 0., 1., 1.));
                 }
             });
             let search = searchable.get();
-            let list = view().flex_col().p(px(4.)).child(dynamic(move || {
-                let ids = visible.get();
-                let items = entries.get();
-                let current = selected.get();
-                view()
-                    .flex_col()
-                    .when(ids.is_empty(), |v| {
-                        v.child(view().px(px(12.)).py(px(8.)).child(line(
-                            "无匹配结果",
-                            13.,
-                            t.muted,
-                        )))
-                    })
-                    .children(ids.into_iter().map(|i| {
-                        let active = items[i] == current;
-                        let title = label(&items[i]);
-                        let option = element_ref();
-                        action(title, move || commit(i))
-                            .role(AccessibilityRole::Option)
-                            .accessibility_state(AccessibilityState {
-                                selected: active,
-                                ..Default::default()
-                            })
-                            .element_ref(&option)
-                            .when(active, |v| {
-                                v.on_layout(move |_: &Bounds<Points>| {
-                                    option.reveal(
-                                        nsh_core::RevealOptions::default()
-                                            .vertical(nsh_core::ScrollAlignment::Nearest)
-                                            .animated(false),
+            let list = view()
+                .flex_col()
+                .p(px(if model { 8. } else { 4. }))
+                .child(dynamic(move || {
+                    let ids = visible.get();
+                    let items = entries.get();
+                    let current = selected.get();
+                    view()
+                        .flex_col()
+                        .when(model && !ids.is_empty(), |v| {
+                            v.child(
+                                view()
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .flex_row()
+                                    .child(icon(Page::Models, t.subtle, 14.))
+                                    .child(line("本地模型", 12., t.subtle)),
+                            )
+                        })
+                        .when(ids.is_empty(), |v| {
+                            v.child(view().px(px(12.)).py(px(8.)).child(line(
+                                if model {
+                                    "没有符合条件的模型"
+                                } else {
+                                    "无匹配结果"
+                                },
+                                13.,
+                                t.muted,
+                            )))
+                        })
+                        .children(ids.into_iter().map(|i| {
+                            let active = items[i] == current;
+                            let title = label(&items[i]);
+                            let option = element_ref();
+                            action(title, move || commit(i))
+                                .role(AccessibilityRole::Option)
+                                .accessibility_state(AccessibilityState {
+                                    selected: active,
+                                    ..Default::default()
+                                })
+                                .element_ref(&option)
+                                .when(active, |v| {
+                                    v.on_layout(move |_: &Bounds<Points>| {
+                                        option.reveal(
+                                            nsh_core::RevealOptions::default()
+                                                .vertical(nsh_core::ScrollAlignment::Nearest)
+                                                .animated(false),
+                                        )
+                                    })
+                                })
+                                .h(px(if model { 36. } else { 32. }))
+                                .rounded(px(if model { 6. } else { 4. }))
+                                .gap(px(12.))
+                                .justify_start()
+                                .when(active, |v| v.bg(rgb(BLUE)).hover(|v| v.bg(rgb(BLUE))))
+                                .when(!active, |v| v.hover(move |v| v.bg(rgb(t.soft))))
+                                .child(
+                                    line(title, 13., if active { 0xffffff } else { t.muted })
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .flex_1(),
+                                )
+                                .when(kind == Picker::Asr, |v| {
+                                    v.child(
+                                        view()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(rgb(0xffffff))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .child(line("实时", 11., 0xffffff)),
                                     )
                                 })
-                            })
-                            .h(px(32.))
-                            .rounded(px(4.))
-                            .gap(px(12.))
-                            .justify_start()
-                            .when(active, |v| v.bg(rgb(BLUE)).hover(|v| v.bg(rgb(BLUE))))
-                            .when(!active, |v| v.hover(move |v| v.bg(rgb(t.soft))))
-                            .child(
-                                line(title, 13., if active { 0xffffff } else { t.muted })
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .flex_1(),
-                            )
-                            .when(active, |v| {
-                                v.child(view().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(0xffffff)))
-                            })
-                    }))
-            }));
+                                .when(active && !model, |v| {
+                                    v.child(
+                                        view().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(0xffffff)),
+                                    )
+                                })
+                        }))
+                }));
             let panel = view()
                 .flex_col()
-                .when(pos.up, |v| v.flex_col_reverse())
+                .when(!model && pos.up, |v| v.flex_col_reverse())
                 .role(AccessibilityRole::Listbox)
                 .label(name)
                 .w_full()
@@ -274,15 +397,32 @@ pub fn dropdown(
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(if dark() { 0x1f1f1f } else { t.surface }))
+                .bg(rgb(if model {
+                    t.overlay
+                } else if dark() {
+                    0x1f1f1f
+                } else {
+                    t.surface
+                }))
                 .shadow(menu_shadow())
                 .transform_origin(TransformOrigin {
                     y: relative(if pos.up { 1. } else { 0. }).into(),
                     ..Default::default()
                 })
                 .bind_opacity(&phase)
-                .bind_translate_y(&phase.mul(4.).add(-4.))
-                .bind_scale(&phase.mul(0.02).add(0.98))
+                .when(!model, |v| {
+                    v.bind_translate_y(&phase.mul(4.).add(-4.))
+                        .bind_scale(&phase.mul(0.02).add(0.98))
+                })
+                .when(model, |v| {
+                    let shift = if pos.up { 10. } else { -10. };
+                    v.bind_translate_y(&phase.mul(-shift).add(shift))
+                        .bind_transform(
+                            nsh_core::TransformKind::ScaleX,
+                            &phase.mul(0.015).add(0.985),
+                        )
+                        .bind_transform(nsh_core::TransformKind::ScaleY, &phase.mul(0.06).add(0.94))
+                })
                 .when(search, |v| {
                     v.child(
                         view()
@@ -324,8 +464,148 @@ pub fn dropdown(
                                     .focus(move |v| v.border_color(rgb(t.accent))),
                             ),
                     )
-                })
-                .child(scroll().flex_1().min_h(px(0.)).child(list));
+                });
+            let list = scroll().flex_1().min_h(px(0.)).child(list);
+            let panel =
+                if !model {
+                    panel.child(list)
+                } else {
+                    let compact = pos.width < 500.;
+                    let sources = scroll()
+                        .flex_none()
+                        .w(px(if compact { 116. } else { 160. }))
+                        .border_r_1()
+                        .border_color(rgb(t.line))
+                        .child(
+                            view().p(px(8.)).children(
+                                ["全部", "本地模型"]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, title)| {
+                                        dynamic(move || {
+                                            let active = i == provider.get();
+                                            action(title, move || provider.set(i))
+                                                .gap(px(8.))
+                                                .h(px(32.))
+                                                .when(active, |v| v.bg(rgb(t.hover)))
+                                                .when(!compact, |v| {
+                                                    v.child(glyph(
+                                                        if i == 0 {
+                                                            GRID
+                                                        } else {
+                                                            icon_path(Page::Models)
+                                                        },
+                                                        t.subtle,
+                                                        14.,
+                                                    ))
+                                                })
+                                                .child(
+                                                    line(
+                                                        title,
+                                                        13.,
+                                                        if active { t.fg } else { t.muted },
+                                                    )
+                                                    .flex_1(),
+                                                )
+                                                .child(
+                                                    text(move || visible.get().len().to_string())
+                                                        .font_family(FONT)
+                                                        .text_size(px(12.))
+                                                        .text_color(rgb(t.subtle)),
+                                                )
+                                        })
+                                    }),
+                            ),
+                        );
+                    panel
+                        .child(
+                            view()
+                                .p(px(12.))
+                                .flex_row()
+                                .gap(px(8.))
+                                .items_center()
+                                .border_b_1()
+                                .border_color(rgb(t.line))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .relative()
+                                        .justify_center()
+                                        .child(
+                                            input()
+                                                .label("搜索模型")
+                                                .placeholder(if compact {
+                                                    "搜索模型…"
+                                                } else {
+                                                    "搜索模型名称或供应商…"
+                                                })
+                                                .auto_focus(!s.preview)
+                                                .value(move || query.get())
+                                                .on_change(move |v: &str| query.set(v.into()))
+                                                .on_submit(move |_: &str| {
+                                                    if let Some(&id) =
+                                                        visible.get_untracked().first()
+                                                    {
+                                                        commit(id)
+                                                    }
+                                                })
+                                                .font_family(FONT)
+                                                .text_size(px(13.))
+                                                .text_color(rgb(t.fg))
+                                                .h(px(32.))
+                                                .pl(px(36.))
+                                                .pr(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(rgb(t.surface))
+                                                .border_1()
+                                                .border_color(rgb(t.edge))
+                                                .focus(move |v| v.border_color(rgb(t.accent))),
+                                        )
+                                        .child(
+                                            view()
+                                                .absolute()
+                                                .left(px(12.))
+                                                .pointer_events(PointerEvents::None)
+                                                .child(glyph(
+                                                    "M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 6 6",
+                                                    t.faint,
+                                                    16.,
+                                                )),
+                                        ),
+                                )
+                                .when(kind == Picker::Asr, |v| {
+                                    v.child(
+                                        segments(
+                                            &["全部", "实时", "非实时"],
+                                            move || filter.get(),
+                                            move |i| filter.set(i),
+                                        )
+                                        .w(px(if compact { 160. } else { 184. })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .flex_row()
+                                .child(sources)
+                                .child(list),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .child(button("管理模型", false, move || {
+                                    close();
+                                    s.go(Page::Models)
+                                })),
+                        )
+                };
             overlay()
                 .anchor(&anchor)
                 .align(Align::End)
@@ -338,10 +618,14 @@ pub fn dropdown(
                 .margin(px(8.))
                 .w(px(pos.width))
                 .h(move || {
-                    Length::from(px((visible.get().len().max(1) as f32 * 32.
-                        + 10.
-                        + if search { 39. } else { 0. })
-                    .min(pos.limit)))
+                    Length::from(px(if model {
+                        pos.limit
+                    } else {
+                        (visible.get().len().max(1) as f32 * 32.
+                            + 10.
+                            + if search { 39. } else { 0. })
+                        .min(pos.limit)
+                    }))
                 })
                 .closing(move || !opened.get())
                 .pointer_events(move || {
@@ -366,9 +650,14 @@ mod tests {
     use super::*;
     #[test]
     fn short_menu_prefers_below_until_search_and_results_no_longer_fit() {
-        assert_eq!(position(300., 330., 500., true), (false, 156.));
-        assert_eq!(position(300., 330., 480., true), (true, 286.));
-        assert_eq!(position(300., 330., 480., false), (false, 136.));
+        assert_eq!(position(300., 330., 500., true, false), (false, 156.));
+        assert_eq!(position(300., 330., 480., true, false), (true, 286.));
+        assert_eq!(position(300., 330., 480., false, false), (false, 136.));
+    }
+    #[test]
+    fn tall_model_picker_uses_the_larger_side_when_space_is_limited() {
+        assert_eq!(position(340., 370., 600., true, true), (true, 326.));
+        assert_eq!(position(120., 150., 720., true, true), (false, 440.));
     }
     #[test]
     fn filtered_options_keep_their_original_indices() {

@@ -1,6 +1,7 @@
 use crate::{
-    application::{LANGUAGES, Layout, Page, Preferences},
+    application::{Layout, Page, Preferences},
     engine::{self, Model, Source, Task},
+    picker::{Picker, dropdown},
     state::{Activity, Studio},
     widgets::*,
 };
@@ -66,24 +67,6 @@ fn setting(
     )
 }
 
-fn microphone(s: Studio) -> View {
-    crate::picker::dropdown(
-        s,
-        "麦克风",
-        move || s.prefs.with(|p| p.mic.clone()),
-        move || {
-            #[cfg(windows)]
-            if s.preview {
-                return Ok(crate::screenshot::devices());
-            }
-            let mut items = engine::microphones()?;
-            items.insert(0, String::new());
-            Ok(items)
-        },
-        move |name| s.prefs.update(|p| p.mic = name),
-    )
-}
-
 fn rules(s: Studio) -> View {
     view()
         .flex_col()
@@ -134,7 +117,7 @@ fn ai(s: Studio) -> View {
             move || {
                 view()
                     .flex_col()
-                    .child(model_row(s, true))
+                    .child(dropdown(s, Picker::Polish))
                     .child(intensity(s))
             },
         ))
@@ -160,21 +143,6 @@ fn ai(s: Studio) -> View {
                 )
             }),
         ))
-}
-
-fn model_row(s: Studio, llm: bool) -> View {
-    row(
-        if llm { "润色模型" } else { "识别模型" },
-        dynamic(move || {
-            let (asr, polish) = s.available.get();
-            let name = match (llm, asr, polish) {
-                (true, _, Model::Legacy | Model::Current) => "SayIt Polish 4B",
-                (false, true, _) => "Paraformer Online",
-                _ => "选择模型目录",
-            };
-            value(name, NEXT, move || s.go(Page::Models))
-        }),
-    )
 }
 
 fn intensity(s: Studio) -> View {
@@ -404,11 +372,11 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 )
                 .tooltip(line("仅本次运行有效，结果保留在试说区", 12., t.fg)),
             )
-            .child(model_row(s, false))
-            .child(microphone(s)),
+            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Microphone)),
         (Page::Dictation, 0) => body
-            .child(model_row(s, false))
-            .child(microphone(s))
+            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Microphone))
             .child(group("语音处理"))
             .child(pref(s, "智能润色", |p| &mut p.polish))
             .child(pref(s, "本地规则", |p| &mut p.rules))
@@ -440,11 +408,11 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             } else {
                 "转写设置"
             }))
-            .child(model_row(s, false))
+            .child(dropdown(s, Picker::Asr))
             .when(page == Page::Captions, |v| v.child(filters(s))),
         (Page::Captions, 1) => body
-            .child(model_row(s, false))
-            .child(microphone(s))
+            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Microphone))
             .child(toggle(
                 "独立字幕窗",
                 move || s.floating.get(),
@@ -478,24 +446,12 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             ),
         (Page::Transcript, _) => body
             .child(group("实时会议录音"))
-            .child(model_row(s, false))
-            .child(microphone(s)),
+            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Microphone)),
         (Page::Assistant, _) => body
-            .child(model_row(s, true))
+            .child(dropdown(s, Picker::Polish))
             .when(tab == 0, |v| v.child(intensity(s)))
-            .when(tab == 1, |v| {
-                v.child(crate::picker::dropdown(
-                    s,
-                    "翻译成",
-                    move || s.prefs.with(|p| LANGUAGES[p.language].into()),
-                    || Ok(LANGUAGES.map(String::from).to_vec()),
-                    move |value| {
-                        if let Some(i) = LANGUAGES.iter().position(|&lang| lang == value) {
-                            s.prefs.update(|p| p.language = i)
-                        }
-                    },
-                ))
-            })
+            .when(tab == 1, |v| v.child(dropdown(s, Picker::Language)))
             .when(tab == 2, |v| {
                 v.child(select(
                     s,
@@ -557,7 +513,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                     value("管理", NEXT, move || s.go(Page::Models)),
                 ))
             }),
-        (Page::Settings, 1) => microphone(s),
+        (Page::Settings, 1) => dropdown(s, Picker::Microphone),
         (Page::Settings, _) => body
             .gap(px(12.))
             .pt(px(18.))
