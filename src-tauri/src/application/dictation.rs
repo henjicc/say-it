@@ -1476,7 +1476,11 @@ async fn start_session(
             return Err(error);
         }
     };
-    let mute_guard = if prefs.mute_system_audio {
+    let defer_system_mute = prefs.mute_system_audio
+        && crate::desktop::system_mute_affects_own_cues()
+        && prefs.cue_enabled
+        && prefs.cue_start != "none";
+    let mute_guard = if prefs.mute_system_audio && !defer_system_mute {
         crate::desktop::acquire_system_mute()
     } else {
         None
@@ -1638,6 +1642,55 @@ async fn start_session(
         play_floating_orb_cue(&app, "start", &prefs);
     } else {
         play_cue_async(app.clone(), "start", &prefs);
+    }
+    if defer_system_mute {
+        let cue_delay = crate::desktop::native_cue_duration(&app, &prefs.cue_start, "start")
+            .unwrap_or(Duration::from_millis(280))
+            .min(Duration::from_millis(450))
+            + Duration::from_millis(30);
+        let app_for_mute = app.clone();
+        tauri::async_runtime::spawn(async move {
+            sleep(cue_delay).await;
+            let still_recording = app_for_mute
+                .state::<RuntimeState>()
+                .dictation_runtime
+                .session
+                .lock()
+                .map(|s| {
+                    s.epoch == epoch
+                        && matches!(
+                            s.phase,
+                            DictationPhase::Recording | DictationPhase::WaitingForVoice
+                        )
+                })
+                .unwrap_or(false);
+            if !still_recording {
+                return;
+            }
+            let Some(guard) = crate::desktop::acquire_system_mute() else {
+                return;
+            };
+            // 重新校验会话状态：若静音期间已停止/取消，锁外丢弃守卫立即恢复。
+            let leftover = match app_for_mute
+                .state::<RuntimeState>()
+                .dictation_runtime
+                .session
+                .lock()
+            {
+                Ok(mut s)
+                    if s.epoch == epoch
+                        && matches!(
+                            s.phase,
+                            DictationPhase::Recording | DictationPhase::WaitingForVoice
+                        ) =>
+                {
+                    let prev = s.mute_guard.replace(guard);
+                    prev
+                }
+                _ => Some(guard),
+            };
+            drop(leftover);
+        });
     }
     // 截图和 OCR 很吃 CPU，和麦克风、本地识别模型一起启动会把按下到开始录音拖慢一两百毫秒，
     // 所以等录音、提示音都起来了再开始；截的仍是听写目标窗口。

@@ -1,10 +1,15 @@
-//! 语音输入录音期间临时静音系统输出，避免背景音乐、视频或提示音串入麦克风。
+//! 语音输入录音期间临时静音其他音频输出，避免背景音乐、视频或系统通知串入麦克风。
 //!
-//! 跨平台均作用于默认播放设备（Windows 用 WASAPI `IAudioEndpointVolume`，macOS 用 CoreAudio
-//! 输出设备静音/音量回退）。若录音前电脑本就处于静音状态，不做改动也不在结束时取消静音。
+//! - **Windows**：通过 WASAPI `IAudioSessionManager2` 逐会话静音默认播放设备上的其他进程会话
+//!   （跳过当前进程 PID），既在 0ms 静音音乐/视频/浏览器/系统提示音，又让本应用的开始/结束提示音
+//!   保持完全正常播放、且不触发硬件主静音开关的爆音或淡入延迟。
+//! - **macOS**：CoreAudio 无公开按进程静音接口，作用于默认输出设备静音/音量回退；
+//!   开启开始提示音时在听写层等开始提示音播完后再静音，避免吞掉起始音。
+//!
+//! 若录音前目标会话或系统本就处于静音状态，不做改动也不在结束时取消静音。
 //! 静音状态通过带令牌的全局槽位与 RAII `SystemMuteGuard` 共同维护：
 //! - 正常结束、取消、失败、会话覆盖时随守卫 Drop 立即恢复；
-//! - 应用异常退出路径在 `RunEvent::Exit` 调用 `restore_if_active()` 兜底恢复。
+//! - 应用退出路径在 `RunEvent::Exit` 调用 `restore_system_mute_if_active()` 兜底恢复。
 
 use crate::dlog;
 use std::sync::{Mutex, OnceLock};
@@ -13,6 +18,8 @@ use std::sync::{Mutex, OnceLock};
 struct SavedMuteState {
     #[cfg(windows)]
     device_id: Option<String>,
+    #[cfg(windows)]
+    muted_session_ids: Vec<String>,
     #[cfg(target_os = "macos")]
     mac: crate::macos_native::MacSavedMute,
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -22,9 +29,9 @@ struct SavedMuteState {
 trait MuteBackend {
     type Saved: Clone;
 
-    /// 尝试静音系统默认输出。
+    /// 尝试静音录音期间需要隔离的输出音频。
     /// - `Ok(Some(saved))`：本次由我们静音，结束时需按 `saved` 恢复；
-    /// - `Ok(None)`：原本已静音或无需改动，结束时不恢复；
+    /// - `Ok(None)`：原本已静音或当前无其他音频会话需要改动，结束时不恢复；
     /// - `Err(err)`：系统音频接口不可用，记录日志但不阻断录音。
     fn mute(&self) -> Result<Option<Self::Saved>, String>;
     fn restore(&self, saved: Self::Saved) -> Result<(), String>;
@@ -83,7 +90,7 @@ impl<B: MuteBackend> MuteController<B> {
             }
             Ok(None) => None,
             Err(error) => {
-                dlog!("[system-mute] 静音默认输出设备失败：{error}");
+                dlog!("[system-mute] 静音输出音频失败：{error}");
                 None
             }
         }
@@ -138,7 +145,7 @@ fn controller() -> &'static MuteController<PlatformBackend> {
     CONTROLLER.get_or_init(|| MuteController::new(PlatformBackend))
 }
 
-/// 持有期间保持系统默认输出静音，Drop 时自动恢复。
+/// 持有期间保持其他音频输出静音，Drop 时自动恢复。
 #[derive(Debug)]
 pub(crate) struct SystemMuteGuard {
     token: u64,
@@ -150,7 +157,14 @@ impl Drop for SystemMuteGuard {
     }
 }
 
-/// 尝试在录音期间静音系统默认输出；若原本已静音或系统接口不可用，返回 `None`。
+/// 当前平台静音是否会影响本应用自己的提示音输出。
+/// Windows 走按进程会话静音（已跳过本进程），可 0ms 立即静音；
+/// macOS 走设备级静音，开启开始提示音时需等起始音播完再静音，避免吞掉开始音。
+pub(crate) fn system_mute_affects_own_cues() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// 尝试在录音期间静音其他音频输出；若原本已静音或无需改动，返回 `None`。
 pub(crate) fn acquire_system_mute() -> Option<SystemMuteGuard> {
     controller()
         .acquire()
@@ -167,10 +181,12 @@ pub(crate) fn restore_system_mute_if_active() {
 #[cfg(windows)]
 mod platform {
     use super::SavedMuteState;
-    use windows::core::PCWSTR;
-    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use std::collections::HashSet;
+    use windows::core::{Interface, PCWSTR, PWSTR};
     use windows::Win32::Media::Audio::{
-        eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+        eConsole, eRender, AudioSessionStateExpired, IAudioSessionControl2,
+        IAudioSessionEnumerator, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+        ISimpleAudioVolume, MMDeviceEnumerator,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -193,23 +209,26 @@ mod platform {
         }
     }
 
+    fn take_co_string(raw: PWSTR) -> Option<String> {
+        let text = unsafe { raw.to_string().ok() };
+        unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+        text
+    }
+
     fn enumerator() -> Result<IMMDeviceEnumerator, String> {
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|error| format!("初始化 WASAPI 设备枚举器失败：{error}"))
     }
 
     fn device_id(device: &IMMDevice) -> Option<String> {
-        unsafe {
-            let raw = device.GetId().ok()?;
-            let text = raw.to_string().ok();
-            CoTaskMemFree(Some(raw.0.cast()));
-            text
-        }
+        unsafe { device.GetId().ok() }.and_then(take_co_string)
     }
 
-    fn endpoint_volume(device: &IMMDevice) -> Result<IAudioEndpointVolume, String> {
-        unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
-            .map_err(|error| format!("获取输出设备音量控制接口失败：{error}"))
+    fn session_enumerator(device: &IMMDevice) -> Result<IAudioSessionEnumerator, String> {
+        let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }
+            .map_err(|error| format!("获取音频会话管理器失败：{error}"))?;
+        unsafe { manager.GetSessionEnumerator() }
+            .map_err(|error| format!("枚举音频会话失败：{error}"))
     }
 
     pub(super) fn mute() -> Result<Option<SavedMuteState>, String> {
@@ -217,22 +236,58 @@ mod platform {
         let enumerator = enumerator()?;
         let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
             .map_err(|error| format!("获取默认播放设备失败：{error}"))?;
-        let volume = endpoint_volume(&device)?;
-        let already_muted = unsafe { volume.GetMute() }
-            .map_err(|error| format!("读取当前静音状态失败：{error}"))?
-            .as_bool();
-        if already_muted {
+        let sessions = session_enumerator(&device)?;
+        let count = unsafe { sessions.GetCount() }
+            .map_err(|error| format!("读取音频会话数量失败：{error}"))?;
+        let own_pid = std::process::id();
+        let mut muted_session_ids = Vec::new();
+
+        for idx in 0..count {
+            let Ok(control) = (unsafe { sessions.GetSession(idx) }) else {
+                continue;
+            };
+            if unsafe { control.GetState() }.ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            // 保留说吧！自身进程音频，让开始/结束提示音保持清晰可听。
+            if unsafe { control2.GetProcessId() }.ok() == Some(own_pid) {
+                continue;
+            }
+            let Ok(volume) = control.cast::<ISimpleAudioVolume>() else {
+                continue;
+            };
+            let already_muted = unsafe { volume.GetMute() }
+                .map(|v| v.as_bool())
+                .unwrap_or(true);
+            if already_muted {
+                continue;
+            }
+            let Some(instance_id) = unsafe { control2.GetSessionInstanceIdentifier().ok() }
+                .and_then(take_co_string)
+            else {
+                continue;
+            };
+            if unsafe { volume.SetMute(true, std::ptr::null()) }.is_ok() {
+                muted_session_ids.push(instance_id);
+            }
+        }
+
+        if muted_session_ids.is_empty() {
             return Ok(None);
         }
-        let saved_id = device_id(&device);
-        unsafe { volume.SetMute(true, std::ptr::null()) }
-            .map_err(|error| format!("设置系统静音失败：{error}"))?;
         Ok(Some(SavedMuteState {
-            device_id: saved_id,
+            device_id: device_id(&device),
+            muted_session_ids,
         }))
     }
 
     pub(super) fn restore(saved: SavedMuteState) -> Result<(), String> {
+        if saved.muted_session_ids.is_empty() {
+            return Ok(());
+        }
         let _com = ComScope::enter();
         let enumerator = enumerator()?;
         let device = saved
@@ -244,9 +299,30 @@ mod platform {
             })
             .or_else(|| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok() })
             .ok_or_else(|| "未找到可恢复静音状态的播放设备".to_string())?;
-        let volume = endpoint_volume(&device)?;
-        unsafe { volume.SetMute(false, std::ptr::null()) }
-            .map_err(|error| format!("取消系统静音失败：{error}"))?;
+        let sessions = session_enumerator(&device)?;
+        let count = unsafe { sessions.GetCount() }
+            .map_err(|error| format!("读取音频会话数量失败：{error}"))?;
+        let targets: HashSet<&str> = saved.muted_session_ids.iter().map(String::as_str).collect();
+
+        for idx in 0..count {
+            let Ok(control) = (unsafe { sessions.GetSession(idx) }) else {
+                continue;
+            };
+            let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Some(instance_id) = unsafe { control2.GetSessionInstanceIdentifier().ok() }
+                .and_then(take_co_string)
+            else {
+                continue;
+            };
+            if !targets.contains(instance_id.as_str()) {
+                continue;
+            }
+            if let Ok(volume) = control.cast::<ISimpleAudioVolume>() {
+                let _ = unsafe { volume.SetMute(false, std::ptr::null()) };
+            }
+        }
         Ok(())
     }
 }

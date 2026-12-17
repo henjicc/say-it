@@ -32,10 +32,24 @@ const BUILTIN_CUES: &[(&str, &[u8])] = builtin![
     "marimba-low-up", "marimba-low-down",
 ];
 
-/// 已交给常驻输出流播放返回 true；返回 false 时调用方应改由 WebView 播放。
+/// 查询内置或自定义 WAV 提示音的播放时长；无法解析时返回 `None`。
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -> bool {
-    let sound = if let Some((_, wav)) = BUILTIN_CUES.iter().find(|(id, _)| *id == kind) {
+pub(crate) fn native_cue_duration(app: &tauri::AppHandle, kind: &str, which: &str) -> Option<Duration> {
+    let (samples, rate) = load_cue_pcm(app, kind, which)?;
+    if rate == 0 || samples.is_empty() {
+        return None;
+    }
+    Some(Duration::from_secs_f64(samples.len() as f64 / rate as f64))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn native_cue_duration(_app: &tauri::AppHandle, _kind: &str, _which: &str) -> Option<Duration> {
+    None
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn load_cue_pcm(app: &tauri::AppHandle, kind: &str, which: &str) -> Option<(Vec<f32>, u32)> {
+    if let Some((_, wav)) = BUILTIN_CUES.iter().find(|(id, _)| *id == kind) {
         pcm16_wav_to_mono(wav)
     } else if kind == "custom" {
         custom_cue_path(app, which)
@@ -43,8 +57,13 @@ pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -
             .and_then(|bytes| pcm16_wav_to_mono(&bytes))
     } else {
         None
-    };
-    match sound {
+    }
+}
+
+/// 已交给常驻输出流播放返回 true；返回 false 时调用方应改由 WebView 播放。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -> bool {
+    match load_cue_pcm(app, kind, which) {
         Some((samples, rate)) => output::play(samples, rate),
         None => false,
     }
