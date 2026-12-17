@@ -118,6 +118,8 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         36.
     } else if compact {
         18.
+    } else if page == History {
+        32.
     } else if dual {
         PAD
     } else {
@@ -129,7 +131,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         .w_full()
         .when(!dual, |v| {
             v.max_w(px(if page == History {
-                920.
+                920. + 2. * pad
             } else if directory {
                 632.
             } else {
@@ -1468,6 +1470,16 @@ fn dialog(s: Studio) -> AnyElement {
                             .border_b_1()
                             .border_color(rgb(t.line))
                             .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                            .when(page == History, |v| {
+                                v.child(view().flex_1()).child(secondary(
+                                    "历史设置",
+                                    move || {
+                                        if s.try_go(Settings) {
+                                            s.tab.set(0)
+                                        }
+                                    },
+                                ))
+                            })
                             .child(tool("关闭", CLOSE, close)),
                     )
                     .child(scroll_fade(

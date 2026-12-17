@@ -2758,6 +2758,7 @@ dependencies = [
  "aes-gcm",
  "audiopus",
  "base64 0.22.1",
+ "chrono",
  "cpal",
  "fancy-regex",
  "fontdb",
@@ -2772,6 +2773,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sherpa-onnx",
+ "similar",
  "symphonia",
  "tokio",
  "uuid",
@@ -2933,6 +2935,12 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simplecss"
@@ -3739,6 +3747,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

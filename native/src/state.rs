@@ -153,14 +153,6 @@ impl Document {
     }
 }
 
-#[derive(Clone, PartialEq)]
-pub struct Record {
-    pub id: uuid::Uuid,
-    pub kind: &'static str,
-    pub status: &'static str,
-    pub text: String,
-}
-
 #[derive(Clone, Copy)]
 pub struct Studio {
     pub page: Signal<Page>,
@@ -195,7 +187,8 @@ pub struct Studio {
     pub peaks: Signal<[f32; 32]>,
     pub meters: Signal<[Option<[f32; 4]>; 2]>,
     pub cues: Stored<Vec<Cue>>,
-    pub history: Signal<Vec<Record>>,
+    pub history: crate::history::History,
+    save_record: Stored<bool>,
     pub history_kind: Signal<usize>,
     pub history_status: Signal<usize>,
     task_name: Stored<&'static str>,
@@ -304,7 +297,8 @@ impl Studio {
             peaks: signal([0.; 32]),
             meters: signal([Some([0.; 4]); 2]),
             cues: stored(Vec::new()),
-            history: signal(Vec::new()),
+            history: crate::history::History::new(persist, message),
+            save_record: stored(false),
             history_kind: signal(0),
             history_status: signal(0),
             task_name: stored(""),
@@ -493,6 +487,9 @@ impl Studio {
             });
         self.waveform.replace(Vec::new());
         self.recent.replace(CaptionBuffer::default());
+        self.save_record.replace(
+            page == Page::Dictation && self.prefs.with_untracked(|p| p.history && p.save_history),
+        );
         self.task_name.replace(match &source {
             Source::Text(task, _) if page != Page::Captions => task.usage(),
             _ => page.name(),
@@ -519,6 +516,11 @@ impl Studio {
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
         self.cancel.replace(cancel.clone());
         let job = Job {
+            corrections: if page == Page::Dictation && self.prefs.with_untracked(|p| p.history) {
+                self.history.active()
+            } else {
+                Vec::new()
+            },
             page,
             command: self.command.get_untracked(),
             credentials: crate::services::directory(),
@@ -804,16 +806,18 @@ impl Studio {
 
     fn remember(self, status: &'static str, text: String) {
         if self.prefs.with_untracked(|p| p.history) {
-            let record = Record {
-                id: uuid::Uuid::new_v4(),
-                kind: self.task_name.get(),
-                status,
-                text,
-            };
-            self.history.update(|items| {
-                items.insert(0, record);
-                items.truncate(100)
-            })
+            let kind = self.task_name.get();
+            let dictation = kind == Page::Dictation.name();
+            let persisted = self.save_record.get() && self.prefs.with_untracked(|p| p.save_history);
+            let mut record = crate::history::Record::new(kind, status, text);
+            if dictation && status == "已完成" {
+                record.spoken_ms = self.elapsed.get_untracked();
+                let raw = self.draft.original.get_untracked();
+                if raw != record.text {
+                    record.source = raw
+                }
+            }
+            self.history.insert(record, persisted, self.message)
         }
     }
 

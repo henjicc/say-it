@@ -106,6 +106,7 @@ pub enum Event {
 }
 
 pub struct Job {
+    pub(crate) corrections: Vec<(String, String)>,
     pub page: Page,
     pub command: String,
     pub credentials: Option<PathBuf>,
@@ -457,7 +458,7 @@ impl Job {
         if let Some(snippet) = self.settings.snippet(&raw) {
             return Ok(snippet);
         }
-        if self.settings.polish {
+        let result = if self.settings.polish {
             self.transform(Task::Polish, &raw)
         } else {
             let raw = if !self.settings.disable_punctuation && model == SpeechModel::Paraformer {
@@ -472,7 +473,8 @@ impl Job {
                 raw
             };
             self.settings.process(&raw)
-        }
+        }?;
+        Ok(correct(&self.corrections, result))
     }
 
     fn record(&self, feed: &mut impl FnMut(&[f32]) -> Result<(), String>) -> Result<(), String> {
@@ -788,6 +790,23 @@ impl<'a> LocalModel<'a> {
     }
 }
 
+pub(crate) fn correct(rules: &[(String, String)], text: String) -> String {
+    if rules.is_empty() {
+        return text;
+    }
+    let mut result = text.clone();
+    let mut seen = std::collections::HashSet::from([text.clone()]);
+    for (before, after) in rules {
+        if text.contains(before)
+            && let Some(next) = crate::correction::replace_once_safe(&result, before, after)
+            && seen.insert(next.clone())
+        {
+            result = next;
+        }
+    }
+    result
+}
+
 fn capture<T: SizedSample>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -883,6 +902,7 @@ mod tests {
             .into_owned();
         settings.style.translate = true;
         let job = Job {
+            corrections: Vec::new(),
             page: Page::Captions,
             command: String::new(),
             credentials: None,
@@ -910,6 +930,7 @@ mod tests {
         std::fs::write(&path, data).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let job = Job {
+            corrections: Vec::new(),
             page: Page::Transcript,
             command: String::new(),
             credentials: None,

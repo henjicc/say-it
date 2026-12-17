@@ -68,6 +68,7 @@ pub struct Preferences {
     pub filtered_words: String,
     pub summary_style: usize,
     pub history: bool,
+    pub save_history: bool,
     pub mic: String,
     pub caption_output: Option<String>,
     pub models: String,

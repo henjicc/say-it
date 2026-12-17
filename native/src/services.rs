@@ -376,6 +376,7 @@ mod tests {
         settings.services.push(service);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let job = engine::Job {
+            corrections: Vec::new(),
             page: Page::Assistant,
             source: engine::Source::Text(Task::Polish, "测试输入".into()),
             settings,

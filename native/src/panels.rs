@@ -348,165 +348,6 @@ fn models(s: Studio) -> View {
         ))
 }
 
-fn history(s: Studio) -> View {
-    use crate::picker::{HISTORY_STATUS, HISTORY_TYPES};
-    let t = theme();
-    let search = signal(String::new());
-    let offset = signal(0usize);
-    effect(move || {
-        let _ = (search.get(), s.history_kind.get(), s.history_status.get());
-        offset.set(0)
-    });
-    let matches = computed(move || {
-        let query = search.get().trim().to_lowercase();
-        let kind = s.history_kind.get();
-        let status = s.history_status.get();
-        s.history.with(|items| {
-            items
-                .iter()
-                .filter(|v| {
-                    (kind == 0 || v.kind == HISTORY_TYPES[kind])
-                        && (status == 0 || v.status == HISTORY_STATUS[status])
-                        && (query.is_empty() || v.text.to_lowercase().contains(&query))
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-    view()
-        .gap(px(12.))
-        .child(
-            view()
-                .flex_row()
-                .gap(px(8.))
-                .flex_wrap()
-                .child(
-                    editor(
-                        "搜索历史",
-                        "搜索历史",
-                        30.,
-                        move || search.get(),
-                        move |v| search.set(v.into()),
-                    )
-                    .flex_1()
-                    .min_w(px(144.)),
-                )
-                .child(dropdown(s, Picker::HistoryStatus))
-                .child(dropdown(s, Picker::HistoryType)),
-        )
-        .child(dynamic(move || {
-            let records = matches.get();
-            let len = records.len();
-            let start = offset.get().min(len.saturating_sub(1) / 30 * 30);
-            view()
-                .gap(px(6.))
-                .when(len == 0, |v| {
-                    v.child(view().items_center().py(px(42.)).child(line(
-                        if !s.prefs.with(|p| p.history) {
-                            "已关闭历史记录"
-                        } else if s.history.with(Vec::is_empty) {
-                            "本次运行暂无记录"
-                        } else {
-                            "没有匹配的记录"
-                        },
-                        13.,
-                        t.muted,
-                    )))
-                })
-                .children(records.into_iter().skip(start).take(30).map(move |record| {
-                    let id = record.id;
-                    let value = signal(record.text);
-                    let editing = signal(false);
-                    let original = value.get_untracked();
-                    view()
-                        .gap(px(4.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(rgb(t.line))
-                        .child(row(
-                            record.kind,
-                            view()
-                                .flex_row()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(line(record.status, 12., t.muted))
-                                .when(!original.is_empty(), |v| {
-                                    v.child(tool("编辑", EDIT, move || editing.set(true)))
-                                        .child(button("交给助手", false, move || {
-                                            s.assistant_input(value.get_untracked());
-                                        }))
-                                        .child(copy_button(
-                                            move || value.get_untracked(),
-                                            s.message,
-                                        ))
-                                }),
-                        ))
-                        .child(dynamic(move || {
-                            if !editing.get() {
-                                return view().child(line(value.get(), 14., t.fg));
-                            }
-                            let old = original.clone();
-                            view()
-                                .gap(px(6.))
-                                .child(editor(
-                                    "编辑记录",
-                                    "输入文本",
-                                    100.,
-                                    move || value.get(),
-                                    move |v| value.set(v.into()),
-                                ))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .justify_end()
-                                        .gap(px(8.))
-                                        .child(button("取消", false, move || {
-                                            value.set(old.clone());
-                                            editing.set(false)
-                                        }))
-                                        .child(
-                                            button("保存", true, move || {
-                                                s.history.update(|items| {
-                                                    if let Some(entry) =
-                                                        items.iter_mut().find(|v| v.id == id)
-                                                    {
-                                                        entry.text = value.get_untracked()
-                                                    }
-                                                    editing.set(false)
-                                                })
-                                            })
-                                            .disabled(move || value.with(|v| v.trim().is_empty())),
-                                        ),
-                                )
-                        }))
-                }))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.))
-                        .when(len > 0, |v| {
-                            v.child(line(
-                                format!("{} – {} / {len}", start + 1, (start + 30).min(len)),
-                                12.,
-                                t.muted,
-                            ))
-                        })
-                        .child(
-                            button("上一页", false, move || {
-                                offset.set(start.saturating_sub(30))
-                            })
-                            .disabled(start == 0),
-                        )
-                        .child(
-                            button("下一页", false, move || offset.set(start + 30))
-                                .disabled(start + 30 >= len),
-                        ),
-                )
-        }))
-}
-
 fn translation(s: Studio, pro: bool) -> View {
     let t = theme();
     let active = move || s.busy.get() == Some((Page::Captions, Activity::Mic));
@@ -1261,7 +1102,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                     |p| &mut p.context,
                 ))
             }),
-        (Page::History, _) => history(s),
+        (Page::History, _) => crate::history::page(s),
         (Page::Settings, 0) => body
             .child(
                 view()
@@ -1306,10 +1147,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                             })
                     })),
             ))
-            .when(!pro, |v| {
-                v.child(group("本机"))
-                    .child(pref(s, "本次运行保留历史", |p| &mut p.history))
-            })
+            .when(!pro, |v| v.child(crate::history::settings(s, false)))
             .when(s.layout.get_untracked() == Layout::Single, |v| {
                 v.child(row(
                     "模型与服务",
@@ -1328,12 +1166,10 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 (0..3)
                     .map(move |i| crate::shortcuts::assistant_row(s, i, tabs(Page::Assistant)[i])),
             ),
-        (Page::Settings, 4) => body
-            .child(pref(s, "本次运行保留历史", |p| &mut p.history))
-            .child(row(
-                "听写历史",
-                value("查看", NEXT, move || s.go(Page::History)),
-            )),
+        (Page::Settings, 4) => body.child(crate::history::settings(s, true)).child(row(
+            "听写历史",
+            value("查看", NEXT, move || s.go(Page::History)),
+        )),
         (Page::Settings, _) => body
             .gap(px(12.))
             .pt(px(18.))
@@ -1350,11 +1186,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                         t.muted,
                     )),
             )
-            .child(line(
-                "偏好独立保存，退出测试版后清空本次历史。",
-                13.,
-                t.muted,
-            )),
+            .child(line("偏好和听写历史独立于正式版。", 13., t.muted)),
     }
 }
 

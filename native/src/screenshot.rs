@@ -177,16 +177,20 @@ fn Preview() -> impl IntoElement {
         }),
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some("bilingual") => s.prefs.update(|p| p.style.translate = true),
-        Some("records") => s.history.set(
-            ["语音输入", "翻译输入", "选区编辑"]
-                .map(|kind| state::Record {
-                    id: uuid::Uuid::new_v4(),
-                    kind,
-                    status: "已完成",
-                    text: "这是一段测试文字。".into(),
-                })
-                .to_vec(),
-        ),
+        Some("records") => {
+            for kind in ["选区编辑", "翻译输入", "语音输入"] {
+                let mut entry =
+                    crate::history::Record::new(kind, "已完成", "这是一段测试文字。".into());
+                entry.created_at = 1735689600;
+                if kind == "语音输入" {
+                    entry.source = "这是一段测试文字".into();
+                    entry.spoken_ms = 3200;
+                    entry.text = "这是一段侧试文字。".into();
+                    entry.edit("这是一段测试文字。".into())
+                }
+                s.history.insert(entry, false, s.message)
+            }
+        }
         Some("cloud") => s.prefs.update(|p| {
             p.services.push(application::Service {
                 id: "preview".into(),

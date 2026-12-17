@@ -576,12 +576,14 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
         .bg(move || -> AdaptiveColor {
             if opened.get() {
                 rgb(t.well).into()
+            } else if standalone {
+                rgb(t.surface).into()
             } else {
                 rgba(0).into()
             }
         })
         .border_color(move || -> AdaptiveColor {
-            if opened.get() {
+            if opened.get() || standalone {
                 rgb(t.line).into()
             } else {
                 rgba(0).into()
@@ -623,11 +625,10 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
         .flex_col()
         .child(if standalone {
             trigger
-                .w(px(142.))
-                .max_w(px(142.))
+                .w(px(160.))
+                .max_w(px(160.))
+                .h(px(28.))
                 .justify_between()
-                .bg(rgb(t.surface))
-                .border_color(rgb(t.line))
         } else {
             row(name, trigger)
         })
