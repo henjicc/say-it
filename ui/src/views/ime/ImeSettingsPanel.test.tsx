@@ -197,7 +197,7 @@ describe("ImeSettingsPanel", () => {
 
   it("expands settings when enabled and saves scheme, fuzzy pinyin and AI toggles with Rust defaults", async () => {
     let current = makeStatus(
-      { enabled: true, registered: true, ipcRunning: true, phase: "ready" },
+      { enabled: true, registered: true, ipcRunning: true, phase: "ready", neuralModel: "8x448" },
       { enabled: true },
     );
 
@@ -221,14 +221,14 @@ describe("ImeSettingsPanel", () => {
 
     const master = await screen.findByRole("switch", { name: "启用说吧输入法" });
     await waitFor(() => expect(master.getAttribute("aria-checked")).toBe("true"));
-    expect(screen.getByText(/仅在本地 GPU 模型已驻留时自动生效/)).toBeTruthy();
+    expect(screen.getByText(/水杉第二代 ONNX（8×448）已加载/)).toBeTruthy();
     expect(screen.getByText(/强内核反作弊游戏/)).toBeTruthy();
 
     expect(screen.getByText(/水杉引擎已就绪/)).toBeTruthy();
     expect(screen.getByRole("switch", { name: "选词学习" })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("switch", { name: "拼音自动纠错" })).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByRole("switch", { name: "离线语法语言模型" })).toBeNull();
-    expect(screen.getByRole("switch", { name: "候选语义重排" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("combobox", { name: "候选排序" })).toHaveTextContent("水杉神经重排");
     expect(screen.getByRole("switch", { name: "错拼整句纠错（Ctrl + Enter）" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.queryByRole("switch", { name: "停顿灰字续写（Tab 补全）" })).toBeNull();
 
@@ -264,13 +264,16 @@ describe("ImeSettingsPanel", () => {
       { settings: expect.objectContaining({ learningEnabled: false, autocorrectEnabled: true }) },
     ));
 
-    // 关闭 AI 候选语义重排
-    fireEvent.click(screen.getByRole("switch", { name: "候选语义重排" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "候选排序" }));
+    for (const name of ["基础排序", "水杉神经重排", "说吧 AI 语义重排", "混合增强"]) {
+      expect(await screen.findByRole("option", { name })).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("option", { name: "混合增强" }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
         "update_ime_settings",
         expect.objectContaining({
-          settings: expect.objectContaining({ aiRerankEnabled: false }),
+          settings: expect.objectContaining({ rankingMode: "hybrid" }),
         }),
       ),
     );
@@ -300,7 +303,7 @@ describe("ImeSettingsPanel", () => {
           phase: "ready",
           dedicatedModel: "SayIt-IME-v1.1-0.6B-Q5_K_M",
         },
-        { enabled: true, aiRerankEnabled: true },
+        { enabled: true, rankingMode: "sayit" },
       ),
     );
     render(<ImeSettingsPanel />);

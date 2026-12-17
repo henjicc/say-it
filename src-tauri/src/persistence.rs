@@ -1581,6 +1581,24 @@ mod tests {
     }
 
     #[test]
+    fn ime_ranking_preserves_legacy_switch_and_saves_only_mode() {
+        use crate::state::{ImeRankingMode, ImeSettings};
+        for (enabled, mode) in [
+            (true, ImeRankingMode::Sayit),
+            (false, ImeRankingMode::Basic),
+        ] {
+            let settings: ImeSettings = serde_json::from_value(serde_json::json!({
+                "aiRerankEnabled": enabled
+            }))
+            .unwrap();
+            assert_eq!(settings.ranking_mode, mode);
+            let saved = serde_json::to_value(settings).unwrap();
+            assert!(saved.get("aiRerankEnabled").is_none());
+            assert_eq!(saved["rankingMode"], serde_json::to_value(mode).unwrap());
+        }
+    }
+
+    #[test]
     fn legacy_state_without_ime_defaults_to_disabled() {
         let raw = serde_json::json!({
             "schema_version": CURRENT_STATE_SCHEMA_VERSION,
@@ -1596,7 +1614,7 @@ mod tests {
         assert!(loaded.ime.screen_hotwords_enabled);
         assert!(loaded.ime.learning_enabled);
         assert!(loaded.ime.autocorrect_enabled);
-        assert!(loaded.ime.ai_rerank_enabled);
+        assert_eq!(loaded.ime.ranking_mode, crate::state::ImeRankingMode::Msime);
         assert!(!loaded.ime.ai_completion_enabled);
         assert!(loaded.ime.ai_correction_enabled);
     }

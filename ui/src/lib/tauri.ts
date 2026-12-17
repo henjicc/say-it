@@ -660,7 +660,7 @@ export interface ImeSettings {
   shiftToggleEn: boolean;
   pageSize: number;
   screenHotwordsEnabled: boolean;
-  aiRerankEnabled: boolean;
+  rankingMode: "basic" | "msime" | "sayit" | "hybrid";
   aiCompletionEnabled: boolean;
   aiCorrectionEnabled: boolean;
   grammarModelEnabled: boolean;
@@ -686,5 +686,7 @@ export interface ImeStatus {
   downloadProgress: ImeDownloadProgress | null;
   lastError: string | null;
   dedicatedModel?: string | null;
+  neuralModel?: string | null;
+  neuralError?: string | null;
   settings: ImeSettings;
 }

@@ -10,7 +10,7 @@ const COMMIT_SHA_RE = /^[a-f0-9]{40}$/;
 const HTTPS_URL_RE = /^https:\/\/[^\s]+$/;
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
-const REQUIRED_COMPONENTS = ["tsfShell", "dictionary"];
+const REQUIRED_COMPONENTS = ["tsfShell", "dictionary", "rerank"];
 
 export const DEFAULT_MANIFEST_REL = "ime-packs/windows-ime.json";
 export const DEFAULT_CACHE_REL = path.join(".local", "ime-assets");
@@ -165,7 +165,7 @@ export function verifyImeLicenses(repoRoot, manifest) {
   );
 
   const notices = fs.readFileSync(path.join(licensesDir, "WEASEL_AND_IME_NOTICES.txt"), "utf8");
-  const { tsfShell, dictionary } = manifest.components;
+  const { tsfShell, dictionary, rerank } = manifest.components;
   const requiredTokens = [
     ["tsfShell.upstreamRepo", tsfShell.upstreamRepo],
     ["tsfShell.upstreamCommit", tsfShell.upstreamCommit],
@@ -173,6 +173,8 @@ export function verifyImeLicenses(repoRoot, manifest) {
     ["tsfShell.sourceCommit", tsfShell.sourceCommit],
     ["dictionary.repo", componentRepoUrl(dictionary)],
     ["dictionary.sourceCommit", dictionary.sourceCommit],
+    ["rerank.repo", componentRepoUrl(rerank)],
+    ["rerank.sourceCommit", rerank.sourceCommit],
   ];
   for (const [label, token] of requiredTokens) {
     assert(

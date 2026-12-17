@@ -93,6 +93,9 @@ window-vibrancy = "0.6"
 sayit-overlay-core = { path = "crates/overlay-core" }
 
 [target.'cfg(windows)'.dependencies]
+# 水杉与语音识别共用随应用发布的 ONNX Runtime，动态加载避免另链一套运行库。
+msime-onnx-rerank = { git = "https://github.com/metasequoiaime/msime.git", rev = "50c81f42c339d28bc2f47d1926c8e85ee04f6f06", features = ["runtime"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ocr-rs = { version = "=2.3.2", default-features = false, features = ["mnn-static"] }
 windows = { version = "0.58", features = [
@@ -199,3 +202,6 @@ opt-level = 3
 
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2
+
+[profile.dev.package.msime-onnx-rerank]
+opt-level = 3

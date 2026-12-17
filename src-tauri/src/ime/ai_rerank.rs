@@ -524,8 +524,9 @@ pub(crate) fn should_trigger_rerank(
     settings: &ImeSettings,
     session: &ImeSessionState,
     response: &KeyResponseData,
+    has_context: bool,
 ) -> bool {
-    if !settings.enabled || !settings.ai_rerank_enabled {
+    if !settings.enabled || !settings.ranking_mode.uses_sayit() {
         return false;
     }
     if session.is_protected() || session.ascii_mode {
@@ -543,6 +544,14 @@ pub(crate) fn should_trigger_rerank(
         return false;
     }
     if pinyin_letter_count(&response.preedit) < MIN_PINYIN_LETTERS {
+        return false;
+    }
+    // 混合模式只让有上下文的长句进入异步复判，短词保留逐键首选。
+    if settings.ranking_mode == crate::state::ImeRankingMode::Hybrid
+        && (!has_context
+            || pinyin_letter_count(&response.preedit) < LONG_SENTENCE_LETTERS
+            || response.candidates[0].text.chars().count() < LONG_SENTENCE_MIN_CHARS)
+    {
         return false;
     }
     eligible_rerank_indices(response).len() >= 2 || can_expand_long_sentence(response)
@@ -1152,30 +1161,45 @@ mod tests {
     fn trigger_gate_respects_password_field_settings_and_screen_hotword_priority() {
         let mut settings = ImeSettings::default();
         settings.enabled = true;
-        settings.ai_rerank_enabled = true;
+        settings.ranking_mode = crate::state::ImeRankingMode::Sayit;
 
         let mut sess = ImeSessionState::default();
-        let normal = sample_response("ceshiyuju", &["测试语句", "侧室语句"], CandidateSource::Normal);
-        assert!(should_trigger_rerank(&settings, &sess, &normal));
+        let normal = sample_response(
+            "ceshiyuju",
+            &["测试语句", "侧室语句"],
+            CandidateSource::Normal,
+        );
+        assert!(should_trigger_rerank(&settings, &sess, &normal, false));
         assert_eq!(rerank_debounce_delay(&normal.preedit), SHORT_DEBOUNCE);
+        let mut hybrid = settings.clone();
+        hybrid.ranking_mode = crate::state::ImeRankingMode::Hybrid;
+        assert!(!should_trigger_rerank(&hybrid, &sess, &normal, false));
+        assert!(should_trigger_rerank(&hybrid, &sess, &normal, true));
+        for mode in [
+            crate::state::ImeRankingMode::Msime,
+            crate::state::ImeRankingMode::Basic,
+        ] {
+            hybrid.ranking_mode = mode;
+            assert!(!should_trigger_rerank(&hybrid, &sess, &normal, true));
+        }
 
         // 密码框绝不触发重排
         sess.is_password = true;
-        assert!(!should_trigger_rerank(&settings, &sess, &normal));
+        assert!(!should_trigger_rerank(&settings, &sess, &normal, false));
         sess.is_password = false;
 
         // 用户移动候选高亮后不再触发重排，避免把高亮闪回首位
         let mut moved = normal.clone();
         moved.highlighted = 1;
-        assert!(!should_trigger_rerank(&settings, &sess, &moved));
+        assert!(!should_trigger_rerank(&settings, &sess, &moved, false));
 
         // 首位已是屏幕热词时不覆盖
         let hw_first = sample_response("shuoba", &["说吧", "说话"], CandidateSource::ScreenHotword);
-        assert!(!should_trigger_rerank(&settings, &sess, &hw_first));
+        assert!(!should_trigger_rerank(&settings, &sess, &hw_first, false));
 
         // 拼音太短不触发
         let short = sample_response("ni", &["你", "拟"], CandidateSource::Normal);
-        assert!(!should_trigger_rerank(&settings, &sess, &short));
+        assert!(!should_trigger_rerank(&settings, &sess, &short, false));
     }
 
     #[test]

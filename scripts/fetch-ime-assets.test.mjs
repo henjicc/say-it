@@ -55,6 +55,21 @@ function makeSampleManifest(fileOverrides = {}) {
           },
         ],
       },
+      rerank: {
+        id: "msime-onnx-rerank",
+        status: "ready",
+        license: "Apache-2.0",
+        sourceRepo: "https://example.com/rerank",
+        sourceCommit: "a".repeat(40),
+        version: "rerank-v2",
+        files: [{
+          arch: "any",
+          filename: "sample.ort",
+          url: "https://example.com/sample.ort",
+          sha256: sha256Of("sample"),
+          size: 6,
+        }],
+      },
       dictionary: {
         id: "msime-quanpin",
         status: "ready",
@@ -97,7 +112,7 @@ function setupTempRepo(manifest) {
     path.join(dir, "src-tauri", "resources", "licenses", "MSIME_LICENSES.txt"),
     "Mozilla Public License Version 2.0\n",
   );
-  const { tsfShell, dictionary } = manifest.components;
+  const { tsfShell, dictionary, rerank } = manifest.components;
   fs.writeFileSync(
     path.join(dir, "src-tauri", "resources", "licenses", "WEASEL_AND_IME_NOTICES.txt"),
     [
@@ -107,6 +122,8 @@ function setupTempRepo(manifest) {
       tsfShell.sourceCommit,
       dictionary.sourceRepo || dictionary.upstreamRepo,
       dictionary.sourceCommit,
+      rerank.sourceRepo,
+      rerank.sourceCommit,
     ].join("\n"),
   );
   return dir;
@@ -114,7 +131,7 @@ function setupTempRepo(manifest) {
 
 test("仓库真实 IME 清单与许可文件离线核验通过", () => {
   const { entries } = verifyImeManifestAndLicenses(REPO_ROOT);
-  assert.equal(entries.length, 7);
+  assert.equal(entries.length, 13);
 });
 
 test("拒绝非法 SHA256、短 Commit、. / .. / 路径穿越文件名与 version、以及缺失 x86 架构", () => {
@@ -165,6 +182,7 @@ test("WEASEL_AND_IME_NOTICES.txt 缺失精确 Commit 溯源时报错，且统一
 
 test("拉取资产校验 SHA256、复用本地缓存、拦截超限流与超时并清理临时文件", async () => {
   const payloads = {
+    "https://example.com/sample.ort": "sample",
     "https://example.com/sayit-tsf-x64.dll": "x64-dll-sample",
     "https://example.com/sayit-tsf-x86.dll": "x86-dll-sample",
     "https://example.com/english.db": "english-db-sample",
@@ -181,16 +199,16 @@ test("拉取资产校验 SHA256、复用本地缓存、拦截超限流与超时�
     };
 
     const first = await fetchImeAssets({ repoRoot: dir, fetchImpl: mockFetch });
-    assert.equal(first.downloaded.length, 4);
+    assert.equal(first.downloaded.length, 5);
     assert.equal(first.reused.length, 0);
-    assert.equal(fetchCalls, 4);
+    assert.equal(fetchCalls, 5);
     assert.ok(first.downloaded.every((file) => file.includes(path.join(".local", "ime-assets"))));
 
     // 二次拉取命中 SHA256 校验，不再发起网络请求
     const second = await fetchImeAssets({ repoRoot: dir, fetchImpl: mockFetch });
     assert.equal(second.downloaded.length, 0);
-    assert.equal(second.reused.length, 4);
-    assert.equal(fetchCalls, 4);
+    assert.equal(second.reused.length, 5);
+    assert.equal(fetchCalls, 5);
 
     // 超限流式下载立即截断中止，且不遗留 .part 文件
     fs.rmSync(path.join(dir, ".local"), { recursive: true, force: true });

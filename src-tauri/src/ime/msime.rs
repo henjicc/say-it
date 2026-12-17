@@ -3,11 +3,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 
 use super::dictionary::{resolve_effective_schema_id, schema_display_name, ImeDirs};
+#[cfg(windows)]
+use super::neural;
 use super::protocol::{
     CandidatePayload, CandidateSource, ImeStatusPayload, KeyEventPayload, KeyResponseData,
 };
 use super::session::*;
-use crate::state::ImeSettings;
+use crate::state::{ImeRankingMode, ImeSettings};
 use msime_engine::{
     fuzzy_rule, prepare_runtime_paths, request_autocorrect_mask, Command, DictionaryAccess,
     KeyResult, SchemeSet, SchemeType, Session, SessionOptions, ShuangpinProfileKind,
@@ -163,18 +165,21 @@ impl SessionHotwordStore {
 /// 先合并热词再分页，保护首选，保留被挤到下一页的候选和原始选词索引。
 fn merge_hotwords_into_candidates(
     base: Vec<CandidatePayload>,
+    indices: Vec<usize>,
     hotwords: &[MatchedHotword],
     page_size: usize,
 ) -> (Vec<CandidatePayload>, Vec<PageEntrySource>) {
     if hotwords.is_empty() {
-        let sources = (0..base.len()).map(PageEntrySource::Engine).collect();
-        return (base, sources);
+        return (
+            base,
+            indices.into_iter().map(PageEntrySource::Engine).collect(),
+        );
     }
     let cap = base.len() + hotwords.len();
     let mut merged = Vec::with_capacity(cap);
     let mut sources = Vec::with_capacity(cap);
     let mut seen = HashSet::new();
-    let mut base_iter = base.into_iter().enumerate();
+    let mut base_iter = indices.into_iter().zip(base);
 
     // 即使有屏幕热词也保留水杉首选，避免改变空格选词。
     if let Some((engine_index, first_base)) = base_iter.next() {
@@ -261,6 +266,8 @@ fn options_for(
 
 struct Composer {
     engine: Session,
+    #[cfg(windows)]
+    ranking: Option<neural::Ranking>,
     shift: Option<u32>,
     preedit: String,
     spelling_symbols: String,
@@ -278,6 +285,8 @@ impl Composer {
             Session::new(options.clone()).map_err(|e| format!("打开水杉拼音会话失败：{e}"))?;
         Ok(Self {
             engine,
+            #[cfg(windows)]
+            ranking: None,
             shift: None,
             preedit: String::new(),
             spelling_symbols: String::new(),
@@ -291,6 +300,11 @@ impl Composer {
 
     fn refresh(&mut self, store: &SessionHotwordStore) {
         let snapshot = self.engine.display_snapshot();
+        let mut indices: Vec<_> = (0..snapshot.candidates.len()).collect();
+        #[cfg(windows)]
+        if let Some(ranking) = &mut self.ranking {
+            ranking.order(&snapshot, &mut indices);
+        }
         self.preedit = snapshot.preedit;
         self.spelling_symbols = snapshot.spelling_symbols;
         self.semicolon_final = snapshot.scheme == SchemeType::Shuangpin
@@ -311,17 +325,17 @@ impl Composer {
         } else {
             Vec::new()
         };
-        let base = snapshot
-            .candidates
-            .into_iter()
-            .map(|row| CandidatePayload {
-                text: row.word.to_string(),
+        let base = indices
+            .iter()
+            .map(|&i| CandidatePayload {
+                text: snapshot.candidates[i].word.to_string(),
                 comment: String::new(),
                 label: String::new(),
                 source: CandidateSource::Normal,
             })
             .collect();
-        (self.rows, self.sources) = merge_hotwords_into_candidates(base, &hotwords, self.size);
+        (self.rows, self.sources) =
+            merge_hotwords_into_candidates(base, indices, &hotwords, self.size);
     }
 
     fn page_start(&self) -> usize {
@@ -429,8 +443,13 @@ impl Composer {
             }
         }
         if ch.is_ascii_punctuation() {
-            // 水杉的标点入口默认提交第 0 项。翻页或移动高亮后先按真实索引完成组字。
-            if composing && self.focus != 0 {
+            // 水杉的标点入口默认提交第 0 项。重排或移动高亮后先按真实索引完成组字。
+            if composing
+                && !matches!(
+                    self.sources.get(self.focus),
+                    Some(PageEntrySource::Engine(0)) | None
+                )
+            {
                 let mut selected = self.select(self.focus, true);
                 let mark = self.engine.punctuation(ch);
                 let text = selected.commit.get_or_insert_with(String::new);
@@ -463,6 +482,9 @@ impl Composer {
 struct EngineState {
     dirs: ImeDirs,
     options: SessionOptions,
+    mode: ImeRankingMode,
+    #[cfg(windows)]
+    model: Option<Result<neural::Model, String>>,
     schema: String,
     // 首次打开 SQLite 和创建会话在启用时完成，避免首次击键超时。
     warm: Option<Composer>,
@@ -470,13 +492,40 @@ struct EngineState {
     _lease: DictionaryAccess,
 }
 
+impl EngineState {
+    fn set_options(&mut self, options: SessionOptions) -> Result<(), String> {
+        if self.options == options {
+            return Ok(());
+        }
+        let warm = Composer::new(&options)?;
+        self.warm = Some(warm);
+        // 仅切换整句池时，保留正在组字的候选和选词索引直至上屏或取消。
+        self.options.sentence_alternatives = options.sentence_alternatives;
+        if self.options == options {
+            self.sessions.retain(|_, c| !c.preedit.is_empty());
+        } else {
+            self.sessions.clear();
+            if !options.sentence_association.collocation_rerank {
+                msime_engine::octagram::GramDb::evict_shared(&self.dirs.grammar);
+            }
+            self.options = options;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct MsimeEngine {
     inner: Mutex<Option<EngineState>>,
     hotwords: RwLock<SessionHotwordStore>,
+    context_blocked: Box<dyn Fn(&str) -> bool + Send + Sync>,
 }
 
 impl MsimeEngine {
-    pub(crate) fn open(dirs: ImeDirs, settings: ImeSettings) -> Result<Self, String> {
+    pub(crate) fn open(
+        dirs: ImeDirs,
+        settings: ImeSettings,
+        context_blocked: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let paths = prepare_runtime_paths(
             &dirs.resources,
             &dirs.user_dir,
@@ -493,13 +542,54 @@ impl MsimeEngine {
             inner: Mutex::new(Some(EngineState {
                 dirs,
                 options,
+                mode: settings.ranking_mode,
+                #[cfg(windows)]
+                model: None,
                 schema: resolve_effective_schema_id(&settings),
                 warm,
                 sessions: HashMap::new(),
                 _lease: lease,
             })),
             hotwords: RwLock::default(),
+            context_blocked: Box::new(context_blocked),
         })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set_model(&self, model: Result<neural::Model, String>) {
+        if let Some(inner) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            if !inner.mode.uses_msime() {
+                return;
+            }
+            inner.model = Some(model.and_then(|model| {
+                let mut options = inner.options.clone();
+                options.sentence_alternatives = true;
+                inner.set_options(options)?;
+                Ok(model)
+            }));
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn model_status(&self) -> Option<Result<&'static str, String>> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = guard.as_ref()?;
+        if !inner.mode.uses_msime() {
+            return None;
+        }
+        Some(
+            inner
+                .model
+                .as_ref()?
+                .as_ref()
+                .map(|m| m.tier)
+                .map_err(Clone::clone),
+        )
     }
 
     pub(crate) fn release(&self) {
@@ -531,17 +621,19 @@ impl MsimeEngine {
     pub(crate) fn reconfigure(&self, next: ImeSettings) -> Result<(), String> {
         let mut guard = self.inner.lock().map_err(|_| "水杉引擎锁不可用")?;
         let inner = guard.as_mut().ok_or("水杉引擎已关闭")?;
-        let options = options_for(&inner.dirs, inner.options.paths.clone(), &next);
-        if options != inner.options {
-            let warm = Composer::new(&options)?;
-            inner.warm = Some(warm);
-            inner.sessions.clear();
-            if !options.sentence_association.collocation_rerank {
-                msime_engine::octagram::GramDb::evict_shared(&inner.dirs.grammar);
-            }
-            inner.options = options;
-            inner.schema = resolve_effective_schema_id(&next);
+        let mut options = options_for(&inner.dirs, inner.options.paths.clone(), &next);
+        #[cfg(windows)]
+        {
+            options.sentence_alternatives =
+                next.ranking_mode.uses_msime() && matches!(inner.model, Some(Ok(_)));
         }
+        inner.set_options(options)?;
+        #[cfg(windows)]
+        if !next.ranking_mode.uses_msime() {
+            inner.model = None;
+        }
+        inner.mode = next.ranking_mode;
+        inner.schema = resolve_effective_schema_id(&next);
         Ok(())
     }
 
@@ -557,7 +649,7 @@ impl MsimeEngine {
         let composer = match inner.sessions.entry(state.session_id) {
             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
-                let next = match inner.warm.take() {
+                let mut next = match inner.warm.take() {
                     Some(c) => c,
                     None => match Composer::new(&inner.options) {
                         Ok(c) => c,
@@ -571,6 +663,12 @@ impl MsimeEngine {
                         }
                     },
                 };
+                #[cfg(windows)]
+                if inner.options.sentence_alternatives {
+                    if let Some(Ok(model)) = &inner.model {
+                        next.ranking = Some(model.attach(&mut next.engine));
+                    }
+                }
                 v.insert(next)
             }
         };
@@ -594,7 +692,7 @@ impl MsimeEngine {
         for (i, row) in candidates.iter_mut().enumerate() {
             row.label = (i + 1).to_string();
         }
-        KeyResponseData {
+        let response = KeyResponseData {
             eaten: result.handled,
             commit: result.commit.unwrap_or_default(),
             preedit: state.preedit.clone(),
@@ -613,7 +711,12 @@ impl MsimeEngine {
             page: start / composer.size,
             is_last_page: end == composer.rows.len(),
             ..Default::default()
+        };
+        #[cfg(windows)]
+        if !state.composing && composer.ranking.is_some() != inner.options.sentence_alternatives {
+            inner.sessions.remove(&state.session_id);
         }
+        response
     }
 }
 
@@ -634,8 +737,22 @@ impl ImeEngine for MsimeEngine {
         state: &mut ImeSessionState,
         key: KeyEventPayload,
         shift_toggle_en: bool,
+        context: &str,
     ) -> KeyResponseData {
-        self.apply(state, |c, s| c.key(s, key, shift_toggle_en))
+        let context = if !context.is_empty() && (self.context_blocked)(&state.app_name) {
+            ""
+        } else {
+            context
+        };
+        self.apply(state, |c, s| {
+            #[cfg(windows)]
+            if !key.is_key_up && key.mask & (IBUS_RELEASE_MASK | RIME_RELEASE_MASK) == 0 {
+                if let Some(ranking) = &mut c.ranking {
+                    ranking.set_context(&mut c.engine, context);
+                }
+            }
+            c.key(s, key, shift_toggle_en)
+        })
     }
     fn commit_composition(&self, state: &mut ImeSessionState) -> KeyResponseData {
         self.apply(state, |c, _| c.select(c.focus, true))
@@ -698,11 +815,12 @@ mod tests {
                 .unwrap();
         assert_eq!(readings.encode_term("龘").as_deref(), Some("da"));
         let mut settings = ImeSettings {
+            ranking_mode: ImeRankingMode::Basic,
             page_size: 7,
             fuzzy_pinyin: true,
             ..Default::default()
         };
-        let engine = MsimeEngine::open(dirs, settings.clone()).unwrap();
+        let engine = MsimeEngine::open(dirs, settings.clone(), |_| false).unwrap();
         let mut state = ImeSessionState {
             session_id: 1,
             ..Default::default()
@@ -715,6 +833,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                "",
             )
         };
         let type_text = |s: &mut ImeSessionState, text: &str| {
@@ -787,6 +906,7 @@ mod tests {
                 ..Default::default()
             },
             true,
+            "",
         );
         assert!(shift.status.ascii_mode);
         assert!(!send(&mut state, b'n' as u32).eaten);
@@ -801,6 +921,51 @@ mod tests {
         let reply = type_text(&mut state, "nihc");
         assert_eq!(reply.candidates[1].text, "拟好示例");
         assert_eq!(send(&mut state, IBUS_SPACE).commit, "你好");
+        #[cfg(windows)]
+        if let Some(dir) = std::env::var_os("SAYIT_TEST_MSIME_RERANK") {
+            engine.clear_session_hotwords();
+            let mut options = ImeSettings::default();
+            options.learning_enabled = false;
+            engine.reconfigure(options.clone()).unwrap();
+            for tier in ["8x448", "6x256"] {
+                let model = neural::Model::load(std::path::Path::new(&dir), tier, 1000.0).unwrap();
+                engine.set_model(Ok(model));
+                engine.on_session_removed(state.session_id);
+                assert_eq!(engine.model_status().unwrap().unwrap(), tier);
+                for key in [IBUS_SPACE, b'1' as u32, b',' as u32] {
+                    let mut response = KeyResponseData::default();
+                    for ch in b"niheba" {
+                        response = engine.process_key(
+                            &mut state,
+                            KeyEventPayload {
+                                keycode: (*ch).into(),
+                                ..Default::default()
+                            },
+                            true,
+                            "妈",
+                        );
+                    }
+                    // 两档模型都应结合“妈”将“你和爸”从整句池提升到首位。
+                    assert_eq!(response.candidates[0].text, "你和爸", "{tier}");
+                    let expected = if key == b',' as u32 {
+                        "你和爸，"
+                    } else {
+                        "你和爸"
+                    };
+                    assert_eq!(send(&mut state, key).commit, expected, "{tier}");
+                }
+            }
+            let pending = type_text(&mut state, "womendefangan");
+            assert_eq!(pending.candidates[0].text, "我们的方案");
+            options.ranking_mode = ImeRankingMode::Sayit;
+            engine.reconfigure(options).unwrap();
+            assert!(engine.model_status().is_none());
+            assert_eq!(
+                send(&mut state, IBUS_SPACE).commit,
+                pending.candidates[0].text
+            );
+            assert_eq!(type_text(&mut state, "niheba").candidates[0].text, "你和吧");
+        }
         engine.release();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -902,7 +1067,8 @@ mod tests {
             },
         ];
 
-        let (merged, sources) = merge_hotwords_into_candidates(base, &hw, 4);
+        let indices = (0..base.len()).collect();
+        let (merged, sources) = merge_hotwords_into_candidates(base, indices, &hw, 4);
         assert_eq!(
             sources,
             vec![
@@ -946,7 +1112,8 @@ mod tests {
             },
             exact: false,
         }];
-        let (merged, sources) = merge_hotwords_into_candidates(base, &hw, 5);
+        let indices = (0..base.len()).collect();
+        let (merged, sources) = merge_hotwords_into_candidates(base, indices, &hw, 5);
         assert_eq!(merged[0].text, "AI");
         assert_eq!(merged[0].source, CandidateSource::Normal);
         assert_eq!(merged[1].text, "ai_completion");

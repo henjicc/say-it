@@ -8,6 +8,8 @@ pub(crate) mod ai_rerank;
 pub(crate) mod dictionary;
 pub(crate) mod hotword_extractor;
 pub(crate) mod msime;
+#[cfg(windows)]
+mod neural;
 pub(crate) mod protocol;
 pub(crate) mod screen_context;
 pub(crate) mod session;
@@ -61,6 +63,8 @@ pub(crate) struct ImeStatusSnapshot {
     pub(crate) download_progress: Option<ImeDownloadProgress>,
     pub(crate) last_error: Option<String>,
     pub(crate) dedicated_model: Option<String>,
+    pub(crate) neural_model: Option<String>,
+    pub(crate) neural_error: Option<String>,
     pub(crate) settings: ImeSettings,
 }
 
@@ -75,6 +79,10 @@ pub(crate) struct ImeRuntime {
     server: Mutex<Option<ipc_windows::IpcServerHandle>>,
     /// 串行化启停与提权注册/注销操作，防止并发写 `.part` 与重复弹出 UAC。
     lifecycle_op: tokio::sync::Mutex<()>,
+    #[cfg(windows)]
+    neural_io: tokio::sync::Mutex<()>,
+    #[cfg(windows)]
+    neural_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
     phase: Mutex<String>,
     download_progress: Mutex<Option<ImeDownloadProgress>>,
     last_error: Mutex<Option<String>>,
@@ -92,6 +100,10 @@ impl Default for ImeRuntime {
             #[cfg(windows)]
             server: Mutex::new(None),
             lifecycle_op: tokio::sync::Mutex::new(()),
+            #[cfg(windows)]
+            neural_io: tokio::sync::Mutex::new(()),
+            #[cfg(windows)]
+            neural_cancel: Mutex::new(None),
             phase: Mutex::new("disabled".to_string()),
             download_progress: Mutex::new(None),
             last_error: Mutex::new(None),
@@ -137,7 +149,26 @@ impl ImeRuntime {
 
     /// 数据目录迁移期间独占 IME 生命周期锁，防止并发启停/重载改写 `<data_root>/ime/`。
     pub(crate) async fn hold_for_data_root_migration(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.lifecycle_op.lock().await
+        let guard = self.lifecycle_op.lock().await;
+        #[cfg(windows)]
+        {
+            self.cancel_neural_load();
+            // 持有生命周期锁时不能发起新下载，等当前文件操作和校准退出即可迁移。
+            drop(self.neural_io.lock().await);
+        }
+        guard
+    }
+
+    #[cfg(windows)]
+    fn cancel_neural_load(&self) {
+        if let Some(cancel) = self
+            .neural_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            cancel.cancel();
+        }
     }
 }
 
@@ -293,7 +324,11 @@ fn attach_candidate_bar(app: &tauri::AppHandle, runtime: &ImeRuntime) {
             }
             let settings = sessions_ref.current_settings();
             let cached_screen = screen_ctx.cached_context();
-            if ai_rerank::should_trigger_rerank(&settings, &session, &response) {
+            let has_context = !recent_committed.trim().is_empty()
+                || cached_screen
+                    .as_ref()
+                    .is_some_and(|c| !c.summary.trim().is_empty());
+            if ai_rerank::should_trigger_rerank(&settings, &session, &response, has_context) {
                 let sessions_cb = Arc::clone(&sessions_ref);
                 reranker.schedule(
                     session.session_id,
@@ -409,6 +444,7 @@ fn restore_registered_ime(app: &tauri::AppHandle) {
                     state.ime_runtime.set_phase("ready");
                     state.ime_runtime.set_error(None);
                     sync_dedicated_ime_model(app, &settings);
+                    prepare_neural_model(app, &settings);
                 }
             }
             Ok(false) => {
@@ -433,6 +469,8 @@ fn restore_registered_ime(app: &tauri::AppHandle) {
 }
 
 fn release_engine_on_runtime(runtime: &ImeRuntime) {
+    #[cfg(windows)]
+    runtime.cancel_neural_load();
     detach_candidate_bar(runtime);
     runtime
         .sessions
@@ -450,7 +488,7 @@ fn release_engine_on_runtime(runtime: &ImeRuntime) {
 #[cfg(windows)]
 fn sync_dedicated_ime_model(app: &tauri::AppHandle, settings: &ImeSettings) {
     let should_run =
-        settings.enabled && (settings.ai_rerank_enabled || settings.ai_correction_enabled);
+        settings.enabled && (settings.ranking_mode.uses_sayit() || settings.ai_correction_enabled);
     if !should_run {
         tauri::async_runtime::spawn_blocking(crate::providers::local_llm::release_ime_model);
         return;
@@ -501,6 +539,49 @@ fn sync_dedicated_ime_model(app: &tauri::AppHandle, settings: &ImeSettings) {
     });
 }
 
+// 模型准备只串行化同一目录下的文件操作，不占用启停和设置锁。
+#[cfg(windows)]
+fn prepare_neural_model(app: &tauri::AppHandle, settings: &ImeSettings) {
+    let state = app.state::<RuntimeState>();
+    let runtime = &state.ime_runtime;
+    runtime.cancel_neural_load();
+    if !settings.enabled || !settings.ranking_mode.uses_msime() {
+        return;
+    }
+    let Some(engine) = runtime.active_msime_engine() else {
+        return;
+    };
+    if matches!(engine.model_status(), Some(Ok(_))) {
+        return;
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    *runtime
+        .neural_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<RuntimeState>();
+        let _guard = state.ime_runtime.neural_io.lock().await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let result = neural::Model::prepare(&app, &cancel).await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        if let Err(error) = &result {
+            crate::application::diagnostics::event(
+                "warn",
+                "ime.msime.neuralFailed",
+                serde_json::json!({"error":error}),
+            );
+        }
+        engine.set_model(result);
+        emit_status(&app, &state);
+    });
+}
+
 #[cfg(windows)]
 fn try_load_cached_msime_engine(
     app: &tauri::AppHandle,
@@ -522,7 +603,13 @@ fn try_load_cached_msime_engine(
     replace_engine_slot(
         &runtime.msime_engine,
         |old| old.release(),
-        || MsimeEngine::open(dirs, settings.clone()).map(Arc::new),
+        || {
+            let handle = app.clone();
+            MsimeEngine::open(dirs, settings.clone(), move |name| {
+                screen_context::is_session_blocked(&handle.state::<RuntimeState>(), name)
+            })
+            .map(Arc::new)
+        },
     )?;
     runtime.screen_context.reload_pinyin_table(readings);
     runtime.ai_reranker.reload_lexicon(&resources);
@@ -591,6 +678,10 @@ fn build_status_snapshot_with_registered(
             .ok()
             .and_then(|g| g.clone());
         let focused = state.ime_runtime.sessions.focused_session_snapshot();
+        let neural = state
+            .ime_runtime
+            .active_msime_engine()
+            .and_then(|e| e.model_status());
         ImeStatusSnapshot {
             supported: true,
             enabled: settings.enabled,
@@ -604,8 +695,13 @@ fn build_status_snapshot_with_registered(
             protected_field: focused.as_ref().is_some_and(|s| s.is_protected()),
             download_progress,
             last_error,
+            neural_model: neural
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|s| s.to_string()),
+            neural_error: neural.and_then(Result::err),
             dedicated_model: crate::providers::local_llm::active_ime_model_name()
-                .map(|(name, _)| name),
+                .and_then(|(name, gpu)| gpu.then_some(name)),
             settings,
         }
     }
@@ -877,6 +973,7 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
         state.ime_runtime.set_error(None);
         if let Ok(guard) = state.ime.lock() {
             sync_dedicated_ime_model(app, &guard);
+            prepare_neural_model(app, &guard);
         }
         let snapshot = build_status_snapshot(&state);
         emit_status(app, &state);
@@ -968,20 +1065,22 @@ pub(crate) fn update_settings(
         .map_err(|_| "输入法正在启停或数据目录迁移中，请稍后再试".to_string())?;
 
     let normalized = next.normalized();
-    let (keep_enabled, merged_settings) = {
+    let (keep_enabled, ranking_changed, merged_settings) = {
         let mut guard = state
             .ime
             .lock()
             .map_err(|_| "IME 设置锁不可用".to_string())?;
         // 启停系统注册与离线语法模型下载必须走专用异步命令，避免普通设置同步覆盖。
         let current_enabled = guard.enabled;
+        let ranking_changed =
+            guard.ranking_mode.uses_msime() != normalized.ranking_mode.uses_msime();
         let current_grammar = guard.grammar_model_enabled;
         let mut merged = normalized;
         merged.enabled = current_enabled;
         merged.grammar_model_enabled = current_grammar;
         state.ime_runtime.sessions.set_settings(merged.clone());
         *guard = merged.clone();
-        (current_enabled, merged)
+        (current_enabled, ranking_changed, merged)
     };
     save_persisted_state(app, state)?;
 
@@ -1017,9 +1116,12 @@ pub(crate) fn update_settings(
         state.ime_runtime.set_phase("ready");
         state.ime_runtime.set_error(None);
         sync_dedicated_ime_model(app, &merged_settings);
+        if ranking_changed {
+            prepare_neural_model(app, &merged_settings);
+        }
     }
     #[cfg(not(windows))]
-    let _ = (keep_enabled, merged_settings);
+    let _ = (keep_enabled, ranking_changed, merged_settings);
 
     let snapshot = build_status_snapshot(state);
     emit_status(app, state);

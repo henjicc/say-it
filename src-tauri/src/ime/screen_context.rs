@@ -317,7 +317,7 @@ impl ImeScreenContextService {
         }
 
         let needs_context = settings.screen_hotwords_enabled
-            || settings.ai_rerank_enabled
+            || settings.ranking_mode.uses_sayit()
             || settings.ai_completion_enabled
             || settings.ai_correction_enabled;
         if !needs_context {
@@ -586,7 +586,7 @@ impl ImeScreenContextService {
                     *guard = Some(snapshot);
                 }
                 if prev_key.as_deref() != Some(context_key.as_str())
-                    && (settings.ai_rerank_enabled || settings.ai_completion_enabled)
+                    && (settings.ranking_mode.uses_sayit() || settings.ai_completion_enabled)
                     && crate::providers::local_llm::is_ime_gpu_ready()
                 {
                     warm = Some((context_key, format_llm_screen_prefix(&summary)));

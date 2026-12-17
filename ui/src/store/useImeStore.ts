@@ -23,7 +23,7 @@ export const DEFAULT_IME_SETTINGS: ImeSettings = {
   shiftToggleEn: true,
   pageSize: 7,
   screenHotwordsEnabled: true,
-  aiRerankEnabled: true,
+  rankingMode: "msime",
   aiCompletionEnabled: false,
   aiCorrectionEnabled: true,
   grammarModelEnabled: false,

@@ -16,6 +16,8 @@ pub(crate) fn unsupported_status(settings: ImeSettings) -> ImeStatusSnapshot {
         download_progress: None,
         last_error: Some("当前平台暂未提供系统级内置输入法外壳".to_string()),
         dedicated_model: None,
+        neural_model: None,
+        neural_error: None,
         settings,
     }
 }

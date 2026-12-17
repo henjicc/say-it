@@ -91,6 +91,7 @@ pub(crate) trait ImeEngine: Send + Sync {
         session: &mut ImeSessionState,
         key: KeyEventPayload,
         shift_toggle_en: bool,
+        _context: &str,
     ) -> KeyResponseData;
 
     fn commit_composition(&self, session: &mut ImeSessionState) -> KeyResponseData;
@@ -249,6 +250,7 @@ impl ImeEngine for LoopbackEngine {
         session: &mut ImeSessionState,
         key: KeyEventPayload,
         shift_toggle_en: bool,
+        _context: &str,
     ) -> KeyResponseData {
         let is_release = key.is_key_up || (key.mask & IBUS_RELEASE_MASK) != 0;
         let is_shift_key = key.keycode == IBUS_SHIFT_L || key.keycode == IBUS_SHIFT_R;
@@ -763,7 +765,20 @@ impl SessionManager {
         self.shift_toggle_en
             .store(normalized.shift_toggle_en, Ordering::Release);
         if let Ok(mut guard) = self.settings.write() {
+            let changed = guard.ranking_mode != normalized.ranking_mode;
             *guard = normalized;
+            drop(guard);
+            if changed {
+                if let Ok(mut table) = self.table.lock() {
+                    for active in table.sessions.values_mut() {
+                        active.bump_revision();
+                        // 已展示的选词映射仍对应当前组字，下一次编辑时再清除。
+                        if !active.state.composing {
+                            active.clear_ai_transient();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1563,6 +1578,13 @@ impl SessionManager {
                                     active.bump_revision();
                                     KeyOutcome::Protected
                                 } else {
+                                    let context = if settings_snapshot.ranking_mode.uses_msime()
+                                        && !is_release
+                                    {
+                                        active.fresh_recent_committed(now)
+                                    } else {
+                                        String::new()
+                                    };
                                     // 1. 句末灰字续写仲裁：仅当有续写可见且无任何修饰键（含 Shift）按 Tab 才采纳；
                                     //    无续写时或 Shift+Tab 时 100% 放行不误上屏。
                                     let no_mods =
@@ -1636,6 +1658,7 @@ impl SessionManager {
                                                 &mut active.state,
                                                 payload,
                                                 shift_toggle,
+                                                &context,
                                             );
                                             let snippet_top = self
                                                 .maybe_inject_snippet_candidates(active, &mut data);
@@ -1719,6 +1742,7 @@ impl SessionManager {
                                                 &mut active.state,
                                                 payload,
                                                 shift_toggle,
+                                                &context,
                                             );
                                             let snippet_top = self
                                                 .maybe_inject_snippet_candidates(active, &mut data);
@@ -1886,6 +1910,7 @@ impl SessionManager {
                                                     &mut active.state,
                                                     payload,
                                                     shift_toggle,
+                                                    &context,
                                                 );
                                                 if !data.commit.is_empty() {
                                                     active.record_commit(&data.commit, now);
@@ -1935,6 +1960,7 @@ impl SessionManager {
                                             &mut active.state,
                                             payload,
                                             shift_toggle,
+                                            &context,
                                         );
                                         let snippet_top = if !is_release {
                                             self.maybe_inject_snippet_candidates(active, &mut data)
@@ -2854,6 +2880,7 @@ mod tests {
                 session: &mut ImeSessionState,
                 key: KeyEventPayload,
                 _: bool,
+                _: &str,
             ) -> KeyResponseData {
                 if (0x61..=0x7A).contains(&key.keycode) {
                     session.preedit.push(key.keycode as u8 as char);

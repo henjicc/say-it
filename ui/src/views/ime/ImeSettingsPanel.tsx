@@ -33,6 +33,13 @@ interface PinyinSchemeOption {
   shuangpinScheme: string | null;
 }
 
+const RANKING_MODES = [
+  { value: "basic", label: "dictation.ime.ranking.basic" },
+  { value: "msime", label: "dictation.ime.ranking.msime" },
+  { value: "sayit", label: "dictation.ime.ranking.sayit" },
+  { value: "hybrid", label: "dictation.ime.ranking.hybrid" },
+] as const;
+
 const PINYIN_SCHEMES: readonly PinyinSchemeOption[] = [
   { value: "full", labelKey: "dictation.ime.scheme.full", schemaId: "rime_ice", shuangpinScheme: null },
   { value: "double_pinyin_flypy", labelKey: "dictation.ime.scheme.flypy", schemaId: "rime_ice", shuangpinScheme: "double_pinyin_flypy" },
@@ -186,6 +193,25 @@ export function ImeSettingsPanel() {
 
   const showDetails = supported && enabled;
   const schemeKey = resolveSchemeKey(settings);
+  const neural = settings.rankingMode === "msime" || settings.rankingMode === "hybrid";
+  const semantic = settings.rankingMode === "sayit" || settings.rankingMode === "hybrid";
+  const rankingStatus = [];
+  if (neural && status?.phase === "ready") {
+    if (status.neuralModel) {
+      rankingStatus.push(t("dictation.ime.neuralReady", { model: status.neuralModel.replace("x", "×") }));
+    } else if (status.neuralError) {
+      rankingStatus.push(t("dictation.ime.neuralError", { error: status.neuralError }));
+    } else {
+      rankingStatus.push(t("dictation.ime.neuralLoading"));
+    }
+  }
+  if (semantic) {
+    rankingStatus.push(
+      status?.dedicatedModel
+        ? t("dictation.ime.aiRerankDedicated", { model: status.dedicatedModel })
+        : t("dictation.ime.aiRerankGpuHint"),
+    );
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -344,20 +370,28 @@ export function ImeSettingsPanel() {
             </Row>
 
             <Row
-              label={t("dictation.ime.aiRerank")}
-              hint={t("dictation.ime.aiRerankHint")}
-              message={
-                status?.dedicatedModel
-                  ? t("dictation.ime.aiRerankDedicated", { model: status.dedicatedModel })
-                  : t("dictation.ime.aiRerankGpuHint")
-              }
+              label={t("dictation.ime.ranking")}
+              controlId="ime-ranking"
+              hint={t("dictation.ime.rankingHint")}
+              message={rankingStatus.join(" ") || undefined}
             >
-              <Switch
-                checked={settings.aiRerankEnabled}
+              <Select
+                id="ime-ranking"
+                aria-label={t("dictation.ime.ranking")}
+                className={ROW_CONTROL_W}
                 disabled={busy}
-                label={t("dictation.ime.aiRerank")}
-                onChange={(aiRerankEnabled) => handleSettingChange({ aiRerankEnabled })}
-              />
+                value={settings.rankingMode}
+                onChange={(event) => {
+                  const mode = RANKING_MODES.find((item) => item.value === event.target.value);
+                  if (mode) handleSettingChange({ rankingMode: mode.value });
+                }}
+              >
+                {RANKING_MODES.map((mode) => (
+                  <option key={mode.value} value={mode.value}>
+                    {t(mode.label)}
+                  </option>
+                ))}
+              </Select>
             </Row>
 
             <Row

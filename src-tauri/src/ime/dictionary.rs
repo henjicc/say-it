@@ -37,6 +37,7 @@ const PREFERRED_DEDICATED_IME_MODELS: &[&str] = &[
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImePackComponents {
     pub(crate) dictionary: ComponentManifest,
+    pub(crate) rerank: ComponentManifest,
     #[serde(default)]
     pub(crate) grammar_model: Option<ComponentManifest>,
 }
@@ -359,7 +360,7 @@ where
 #[cfg(windows)]
 pub(crate) async fn ensure_dictionary_ready<F>(
     app: &tauri::AppHandle,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<ImeDirs, String>
 where
     F: FnMut(ImeDownloadProgress),
@@ -373,7 +374,17 @@ where
         return Err("水杉词库清单尚未就绪".into());
     }
     let dirs = default_ime_dirs(&data_root)?;
-    let total_bytes = dict.files.iter().map(|file| file.size).sum();
+    ensure_component_files(&dirs.resources, &dict.files, on_progress).await?;
+    Ok(dirs)
+}
+
+#[cfg(windows)]
+pub(super) async fn ensure_component_files(
+    dest: &Path,
+    files: &[ComponentFile],
+    mut on_progress: impl FnMut(ImeDownloadProgress),
+) -> Result<(), String> {
+    let total_bytes = files.iter().map(|file| file.size).sum();
     let mut completed = 0;
     let https_only = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
@@ -393,11 +404,11 @@ where
         .build()
         .map_err(|e| format!("创建输入法资源下载客户端失败：{e}"))?;
 
-    for file in &dict.files {
+    for file in files {
         download_verified_file(
             &client,
             file,
-            &dirs.resources.join(&file.filename),
+            &dest.join(&file.filename),
             completed,
             total_bytes,
             &mut on_progress,
@@ -405,7 +416,7 @@ where
         .await?;
         completed += file.size;
     }
-    Ok(dirs)
+    Ok(())
 }
 
 /// 按需下载并 SHA256 校验万象离线语法语言模型到 `<data_root>/ime/shared/wanxiang-lts-zh-hans.gram`。

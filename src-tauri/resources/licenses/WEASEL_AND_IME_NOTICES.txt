@@ -19,3 +19,10 @@ rime-wanxiang-data (万象离线语法语言模型，可选按需下载)
 Upstream: https://github.com/amzxyz/rime-wanxiang-data (LTS, commit c78463a521aee2681db6cd6424a75a9b413237a3)
 Release: https://github.com/amzxyz/rime-wanxiang-data/releases/tag/LTS
 Licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
+
+Metasequoia IME neural reranking
+msime-onnx-rerank (GPL-3.0-only): https://github.com/metasequoiaime/msime/tree/50c81f42c339d28bc2f47d1926c8e85ee04f6f06/crates/onnx-rerank
+ort (MIT OR Apache-2.0): https://github.com/pykeio/ort
+Models (Apache-2.0): https://github.com/metasequoiaime/chinese-ime-lm (commit 5b82758eaf3419dff9555f41bbda2744a56e45c4)
+https://github.com/metasequoiaime/chinese-ime-lm/releases/tag/rerank-v2 (8x448 and 6x256, unmodified, metadata included)
+The Apache License 2.0 text is included in MSIME_LICENSES.txt.

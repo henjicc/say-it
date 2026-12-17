@@ -272,6 +272,43 @@ pub(crate) const DEFAULT_IME_PAGE_SIZE: u8 = 7;
 pub(crate) const MIN_IME_PAGE_SIZE: u8 = 3;
 pub(crate) const MAX_IME_PAGE_SIZE: u8 = 9;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ImeRankingMode {
+    Basic,
+    #[default]
+    Msime,
+    Sayit,
+    Hybrid,
+}
+
+impl ImeRankingMode {
+    pub(crate) fn uses_msime(self) -> bool {
+        matches!(self, Self::Msime | Self::Hybrid)
+    }
+
+    pub(crate) fn uses_sayit(self) -> bool {
+        matches!(self, Self::Sayit | Self::Hybrid)
+    }
+}
+
+// 旧版显式开关保留对应行为，缺省设置交给 ImeSettings::default。
+fn deserialize_ime_ranking<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<ImeRankingMode, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Ranking {
+        Mode(ImeRankingMode),
+        Legacy(bool),
+    }
+    Ok(match Ranking::deserialize(d)? {
+        Ranking::Mode(mode) => mode,
+        Ranking::Legacy(true) => ImeRankingMode::Sayit,
+        Ranking::Legacy(false) => ImeRankingMode::Basic,
+    })
+}
+
 /// 内置 AI 输入法持久化设置；默认关闭，不启用时不注册 TSF 也不启动 IPC。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -285,7 +322,11 @@ pub(crate) struct ImeSettings {
     pub(crate) shift_toggle_en: bool,
     pub(crate) page_size: u8,
     pub(crate) screen_hotwords_enabled: bool,
-    pub(crate) ai_rerank_enabled: bool,
+    #[serde(
+        alias = "aiRerankEnabled",
+        deserialize_with = "deserialize_ime_ranking"
+    )]
+    pub(crate) ranking_mode: ImeRankingMode,
     pub(crate) ai_completion_enabled: bool,
     pub(crate) ai_correction_enabled: bool,
     /// 是否启用离线万象语法语言模型（`wanxiang-lts-zh-hans.gram`，按需下载，同步 1~2ms 提升上下文首选）。
@@ -304,7 +345,7 @@ impl Default for ImeSettings {
             shift_toggle_en: true,
             page_size: DEFAULT_IME_PAGE_SIZE,
             screen_hotwords_enabled: true,
-            ai_rerank_enabled: true,
+            ranking_mode: ImeRankingMode::default(),
             ai_completion_enabled: false,
             ai_correction_enabled: true,
             grammar_model_enabled: false,
