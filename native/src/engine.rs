@@ -1,0 +1,448 @@
+use crate::application::{Cue, LANGUAGES, Page, Preferences};
+use cpal::{
+    FromSample, Sample, SampleFormat, SizedSample,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[path = "../../src-tauri/src/audio_prep/decode.rs"]
+mod decode;
+#[path = "../../src-tauri/src/providers/local_asr/online.rs"]
+mod online;
+#[path = "../../src-tauri/src/providers/local_llm/prompt.rs"]
+mod prompt;
+#[path = "../../src-tauri/src/audio_prep/resampler.rs"]
+mod resampler;
+use resampler::MonoResampler;
+const TARGET_SAMPLE_RATE: u32 = online::SAMPLE_RATE as u32;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Task {
+    Polish,
+    Translate,
+    Summary,
+}
+
+pub enum Source {
+    Microphone,
+    File(PathBuf),
+    Text(Task, String),
+}
+
+pub enum Event {
+    Status(&'static str),
+    Processing,
+    Level(f32, u64),
+    Partial(String),
+    Sentence(Cue),
+    Complete(Result<String, String>),
+}
+
+pub struct Job {
+    pub page: Page,
+    pub source: Source,
+    pub settings: Preferences,
+    pub stop: Arc<AtomicBool>,
+    pub(crate) cancel: Arc<crate::cancellation::CancellationFlag>,
+    pub tx: UnboundedSender<Event>,
+}
+
+fn model_root(p: &Preferences) -> PathBuf {
+    if !p.models.is_empty() {
+        return PathBuf::from(&p.models);
+    }
+    std::env::var_os("SAYIT_NSH_MODELS")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("SAYIT_DEV_MODELS").map(PathBuf::from))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../model-packs/files"))
+}
+
+pub fn asr_dir(p: &Preferences) -> PathBuf {
+    model_root(p).join("paraformer-online")
+}
+
+fn config(p: &Preferences) -> Result<sherpa_onnx::OnlineRecognizerConfig, String> {
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../model-packs/paraformer-online-int8.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let pack = &manifest["manifest"]["modelPack"];
+    let params = &pack["params"];
+    let dir = asr_dir(p);
+    let part = |name: &str| -> Result<String, String> {
+        let file = params[name].as_str().ok_or("模型缺少参数")?;
+        let path = dir.join(file);
+        let found = std::fs::metadata(&path)
+            .map_err(|_| format!("缺少 {file}，请在模型页选择本地模型目录"))?;
+        let expected = pack["files"]
+            .as_array()
+            .and_then(|files| files.iter().find(|f| f["path"] == file))
+            .and_then(|f| f["sizeBytes"].as_u64());
+        if Some(found.len()) != expected {
+            return Err(format!("{file} 大小与模型清单不一致"));
+        }
+        Ok(path.to_string_lossy().into_owned())
+    };
+    Ok(online::paraformer_config(
+        part("encoder")?,
+        part("decoder")?,
+        part("tokens")?,
+        params,
+    ))
+}
+
+pub fn asr_available(p: &Preferences) -> bool {
+    config(p).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Model {
+    Missing,
+    Legacy,
+    Current,
+}
+
+fn llm_model(p: &Preferences) -> Result<(PathBuf, Model), String> {
+    let dir = model_root(p).join("polish-4b");
+    let manifest: Value = serde_json::from_str(include_str!("../../model-packs/polish-4b-q4.json"))
+        .map_err(|e| e.to_string())?;
+    let current = manifest["manifest"]["modelPack"]["params"]["model"]
+        .as_str()
+        .ok_or("缺少整理模型参数")?;
+    let file = dir.join(current);
+    let expected = manifest["manifest"]["modelPack"]["files"]
+        .as_array()
+        .and_then(|files| files.iter().find(|f| f["path"] == current))
+        .and_then(|f| f["sizeBytes"].as_u64());
+    if file.exists() {
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        if Some(size) != expected {
+            return Err("整理模型大小与清单不一致".into());
+        }
+        return Ok((file, Model::Current));
+    }
+    let legacy = dir.join("sayit-polish-4b-intent-Q4_K_M.gguf");
+    if legacy.metadata().is_ok_and(|m| m.len() == 2_708_804_000) {
+        return Ok((legacy, Model::Legacy));
+    }
+    Err("未找到本地整理模型，请检查模型目录中的 polish-4b".into())
+}
+
+fn engine_path() -> Result<PathBuf, String> {
+    let engine = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name(format!("sayit-llm{}", std::env::consts::EXE_SUFFIX));
+    if engine.is_file() {
+        Ok(engine)
+    } else {
+        Err("测试版缺少本地整理引擎".into())
+    }
+}
+pub fn polish_available(p: &Preferences) -> Model {
+    if engine_path().is_err() {
+        return Model::Missing;
+    }
+    llm_model(p).map_or(Model::Missing, |(_, kind)| kind)
+}
+
+pub fn microphones() -> Result<Vec<String>, String> {
+    cpal::default_host()
+        .input_devices()
+        .map_err(|e| e.to_string())?
+        .map(|dev| dev.name().map_err(|e| e.to_string()))
+        .collect()
+}
+
+impl Job {
+    fn send(&self, event: Event) -> Result<(), String> {
+        self.tx.send(event).map_err(|_| "窗口已退出".into())
+    }
+
+    pub fn run(&self) -> Result<String, String> {
+        if let Source::Text(task, text) = &self.source {
+            return self.transform(*task, text);
+        }
+        self.send(Event::Status("载入本地识别模型"))?;
+        let recognizer = sherpa_onnx::OnlineRecognizer::create(&config(&self.settings)?)
+            .ok_or("无法启动 Paraformer")?;
+        let mut session =
+            online::OnlineSession::from_recognizer(Arc::new(Mutex::new(recognizer)), None)?;
+        let mut samples = 0u64;
+        let mut start = 0;
+        let mut lines = Vec::new();
+        let filter = self.settings.subtitle_rules();
+        let render = |text: String, partial| {
+            if self.page == Page::Captions && !filter.is_empty() {
+                crate::application::caption_text(&text, &filter, partial)
+            } else {
+                Ok(text)
+            }
+        };
+        let mut receive = |out: online::LocalAsrOutput, end: u64| -> Result<(), String> {
+            for text in out.finals {
+                let text = render(text, false)?;
+                let end = end.max(start + 1);
+                self.send(Event::Sentence(Cue {
+                    start,
+                    end,
+                    text: text.clone(),
+                }))?;
+                lines.push(text);
+                start = end;
+            }
+            if let Some(s) = out.partial {
+                self.send(Event::Partial(render(s, true)?))?;
+            }
+            Ok(())
+        };
+        let mut last_level = 0;
+        let mut feed = |pcm: &[f32]| {
+            samples += pcm.len() as u64;
+            let elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
+            if elapsed - last_level >= 80 {
+                let peak = pcm.iter().fold(0.0f32, |v, s| v.max(s.abs()));
+                self.send(Event::Level(peak, elapsed))?;
+                last_level = elapsed;
+            }
+            receive(session.accept(pcm, None)?, elapsed)
+        };
+        match &self.source {
+            Source::File(path) => {
+                self.send(Event::Status("正在转写"))?;
+                decode::decode_with_symphonia(
+                    path.to_str().ok_or("文件路径不是有效的 Unicode")?,
+                    &mut || {
+                        if self.stop.load(Ordering::Acquire) {
+                            Err("已取消转写".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    &mut feed,
+                )?;
+            }
+            Source::Microphone => self.record(&mut feed)?,
+            Source::Text(..) => unreachable!(),
+        }
+        receive(
+            session.finish(None)?,
+            samples * 1000 / TARGET_SAMPLE_RATE as u64,
+        )?;
+        if lines.is_empty() {
+            return Err("没有识别到语音".into());
+        }
+        if self.page != Page::Dictation {
+            return Ok(lines.join("\n"));
+        }
+        let raw = lines.join(" ");
+        if self.settings.polish {
+            self.transform(Task::Polish, &raw)
+        } else {
+            self.settings.process(&raw)
+        }
+    }
+
+    fn record(&self, feed: &mut impl FnMut(&[f32]) -> Result<(), String>) -> Result<(), String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("已取消录音".into());
+        }
+        let host = cpal::default_host();
+        let mic = &self.settings.mic;
+        let device = if mic.is_empty() {
+            host.default_input_device()
+        } else {
+            host.input_devices()
+                .map_err(|e| e.to_string())?
+                .find(|d| d.name().is_ok_and(|name| name == *mic))
+        }
+        .ok_or("找不到麦克风，请检查输入设备")?;
+        let fmt = device.default_input_config().map_err(|e| e.to_string())?;
+        let mut converter = MonoResampler::new(fmt.sample_rate().0)?;
+        let settings = fmt.config();
+        let (tx, rx) = mpsc::sync_channel(100);
+        let overrun = Arc::new(AtomicBool::new(false));
+        let stream = match fmt.sample_format() {
+            SampleFormat::F32 => capture::<f32>,
+            SampleFormat::I16 => capture::<i16>,
+            SampleFormat::U16 => capture::<u16>,
+            SampleFormat::I32 => capture::<i32>,
+            _ => return Err("麦克风采样格式不受支持".into()),
+        }(&device, &settings, tx, overrun.clone())?;
+        if self.stop.load(Ordering::Acquire) {
+            return Err("已取消录音".into());
+        }
+        stream.play().map_err(|e| e.to_string())?;
+        self.send(Event::Status("正在录音"))?;
+        while !self.stop.load(Ordering::Acquire) {
+            if overrun.load(Ordering::Acquire) {
+                return Err("识别速度跟不上录音，已中止以避免丢字".into());
+            }
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(chunk) => converter.push(&chunk?, feed)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err("麦克风连接已断开".into()),
+            }
+        }
+        drop(stream);
+        self.send(Event::Status("正在收尾"))?;
+        for chunk in rx.try_iter() {
+            converter.push(&chunk?, feed)?;
+        }
+        converter.finish(feed)?;
+        Ok(())
+    }
+
+    fn transform(&self, task: Task, text: &str) -> Result<String, String> {
+        use prompt::*;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let p = &self.settings;
+        if text.trim().is_empty() {
+            return Err("请先输入文本".into());
+        }
+        let hotwords: Vec<_> = p
+            .vocabulary
+            .split(['\n', '，', ',', '、'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(MAX_HOTWORDS)
+            .map(str::to_owned)
+            .collect();
+        let (head, body, tail) = match task {
+            Task::Summary => summarize_prompt(
+                text,
+                &hotwords,
+                ["meeting_notes", "brief", "action_items"][p.summary_style],
+            ),
+            Task::Translate => subtitle_translate_prompt(text, "auto", LANGUAGES[p.language]),
+            Task::Polish => {
+                let (head, body) = PolishInput {
+                    scene: "general",
+                    level: ["", "light", "high"][p.level],
+                    hotwords,
+                    note: p.context.clone(),
+                    screen: String::new(),
+                    intent: None,
+                    text: text.to_owned(),
+                }
+                .prompt();
+                (
+                    head,
+                    body,
+                    format!("{V12_FORCED_TAIL}{}", Intent::Dictate.tag()),
+                )
+            }
+        };
+        let (model, kind) = llm_model(p)?;
+        if kind == Model::Legacy && task != Task::Polish {
+            return Err("翻译和纪要需要 SayIt Polish v2.2 模型".into());
+        }
+        let mut command = tokio::process::Command::new(engine_path()?);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        self.send(Event::Processing)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(async {
+            use std::process::Stdio;
+            let mut child=command.kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+            let mut stdin=child.stdin.take().ok_or("整理引擎未启动")?;
+            let mut lines=BufReader::new(child.stdout.take().ok_or("整理引擎没有输出")?).lines();
+            let mut output=String::new();
+            for req in [
+                json!({"op":"load","id":1,"model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7}),
+                json!({"op":"run","id":2,"head":head,"body":body,"tail":tail,"source":text,"previous":"","maxTokens":2048,"speculative":false})
+            ] {
+                stdin.write_all(format!("{req}\n").as_bytes()).await.map_err(|e|e.to_string())?;
+                let line=tokio::select!{
+                    _=self.cancel.cancelled()=>return Err("已取消本地处理".into()),
+                    response=tokio::time::timeout(Duration::from_secs(90),lines.next_line())=>response,
+                }.map_err(|_|"本地模型响应超时")?.map_err(|e|e.to_string())?.ok_or("本地模型进程已退出")?;
+                let reply:Value=serde_json::from_str(&line).map_err(|e|e.to_string())?;
+                if let Some(error)=reply["error"].as_str(){return Err(error.to_owned())}
+                if req["op"]=="run" {output=reply["text"].as_str().ok_or("本地模型未返回文本")?.trim().to_string()}
+            }
+            if output.is_empty() {return Err("本地模型返回空文本".into())}
+            if task==Task::Polish {p.process(&output)}else{Ok(output)}
+        })
+    }
+}
+
+fn capture<T: SizedSample>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    tx: mpsc::SyncSender<Result<Vec<f32>, String>>,
+    overflow: Arc<AtomicBool>,
+) -> Result<cpal::Stream, String>
+where
+    f32: FromSample<T>,
+{
+    let errors = tx.clone();
+    let channels = config.channels as usize;
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _| {
+                let mono = data
+                    .chunks_exact(channels)
+                    .map(|frame| {
+                        frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32
+                    })
+                    .collect();
+                if tx.try_send(Ok(mono)).is_err() {
+                    overflow.store(true, Ordering::Release)
+                }
+            },
+            move |err| {
+                let _ = errors.try_send(Err(err.to_string()));
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "需要本机 Paraformer 文件和运行库"]
+    fn silent_wave_goes_through_local_decoder_and_recognizer() {
+        let path = std::env::temp_dir().join(format!("sayit-{}.wav", uuid::Uuid::new_v4()));
+        let mut data = b"RIFF".to_vec();
+        data.extend(32036u32.to_le_bytes());
+        data.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        data.extend(16000u32.to_le_bytes());
+        data.extend(32000u32.to_le_bytes());
+        data.extend(b"\x02\0\x10\0data");
+        data.extend(32000u32.to_le_bytes());
+        data.resize(32044, 0);
+        std::fs::write(&path, data).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = Job {
+            page: Page::Transcript,
+            source: Source::File(path.clone()),
+            settings: Preferences::default(),
+            stop: Arc::default(),
+            cancel: Arc::default(),
+            tx,
+        };
+        let result = job.run();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap_err(), "没有识别到语音");
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|event| matches!(event,Event::Level(_,ms) if ms>0))
+        );
+    }
+}

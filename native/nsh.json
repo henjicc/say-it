@@ -1,0 +1,11 @@
+{
+  "name": "说吧！测试版",
+  "id": "com.henjicc.sayit.nshbeta",
+  "rust": ".",
+  "root": "SayIt",
+  "window": {
+    "defaultSize": { "width": 1060, "height": 720 },
+    "minSize": { "width": 360, "height": 360 },
+    "restoreBounds": true
+  }
+}

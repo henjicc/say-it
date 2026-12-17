@@ -1,0 +1,56 @@
+# Windows development launcher. Use -Screenshot <new.png> for a hidden preview.
+param(
+    [switch]$Tray,
+    [string]$Screenshot,
+    [ValidateSet('simple','pro','compact','narrow','phone')][string]$Mode = 'simple',
+    [ValidateSet('dictation','captions','assistant','transcript','settings','models','history','lexicon')][string]$Page = 'dictation',
+    [switch]$Dark
+)
+$ErrorActionPreference = 'Stop'
+if ($Screenshot -and $Mode -eq 'phone' -and $Page -ne 'dictation') { throw 'Phone preview only supports the dictation page.' }
+$common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
+if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the main checkout.' }
+$root = Split-Path $common
+$env:CARGO_TARGET_DIR = Join-Path $root 'src-tauri/target'
+$env:SAYIT_DEV_MODELS = Join-Path $root 'model-packs/files'
+$target = Join-Path $env:CARGO_TARGET_DIR 'nsh'
+$localTarget = Join-Path $PSScriptRoot 'target'
+# On installations which ignore CARGO_TARGET_DIR, keep artifacts on the same volume.
+if (!(Test-Path -LiteralPath $localTarget)) {
+    [IO.Directory]::CreateDirectory($target) | Out-Null
+    New-Item -ItemType Junction -Path $localTarget -Target $target | Out-Null
+}
+$manifest = Join-Path $PSScriptRoot 'Cargo.toml'
+cargo build --locked --manifest-path $manifest --target-dir $target --message-format=json |
+    ForEach-Object {
+        $item = $_ | ConvertFrom-Json
+        if ($item.reason -eq 'compiler-message' -and $item.message.level -eq 'error') { Write-Host $item.message.rendered }
+        if ($item.reason -eq 'compiler-artifact' -and $item.target.name -eq 'sayit-nsh' -and $item.executable) { $exe = $item.executable }
+    }
+if ($LASTEXITCODE -ne 0 -or !$exe) { throw 'NSH build failed.' }
+$dir = Split-Path $exe
+$runtime = Join-Path $env:CARGO_TARGET_DIR 'debug'
+foreach ($name in 'sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll','sayit-llm.exe') {
+    $source = Join-Path $runtime $name
+    $dest = Join-Path $dir $name
+    if (Test-Path -LiteralPath $source) {
+        if (!(Test-Path -LiteralPath $dest) -or (Get-Item -LiteralPath $source).LastWriteTimeUtc -ne (Get-Item -LiteralPath $dest).LastWriteTimeUtc) {
+            Copy-Item -LiteralPath $source -Destination $dest
+        }
+    } elseif ($name -ne 'sayit-llm.exe' -and !(Test-Path -LiteralPath $dest)) {
+        throw "Missing $name in src-tauri/target/debug. Prepare the Windows speech runtime first."
+    }
+}
+if ($Screenshot) {
+    $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Screenshot)
+    if (Test-Path -LiteralPath $out) { throw 'Choose a new output file.' }
+    $theme = if ($Dark) { 'dark' } else { 'light' }
+    $process = Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList "--screenshot ""$out"" $Mode $Page $theme" -PassThru -Wait
+    if ($process.ExitCode -ne 0) { throw 'Preview failed.' }
+    Write-Output $out
+} elseif ($Tray) {
+    Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList '--tray'
+} else {
+    # Explicitly requested interactive application.
+    Start-Process -FilePath $exe
+}
