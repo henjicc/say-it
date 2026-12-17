@@ -1594,8 +1594,10 @@ mod tests {
         assert!(loaded.ime.shift_toggle_en);
         assert_eq!(loaded.ime.page_size, DEFAULT_IME_PAGE_SIZE);
         assert!(loaded.ime.screen_hotwords_enabled);
-        assert!(!loaded.ime.ai_rerank_enabled);
+        assert!(loaded.ime.learning_enabled);
+        assert!(loaded.ime.autocorrect_enabled);
+        assert!(loaded.ime.ai_rerank_enabled);
         assert!(!loaded.ime.ai_completion_enabled);
-        assert!(!loaded.ime.ai_correction_enabled);
+        assert!(loaded.ime.ai_correction_enabled);
     }
 }

@@ -234,7 +234,17 @@ fn options_for(
     options.enabled_schemes = SchemeSet::of(&[options.scheme]);
     options.shuangpin_preedit_separated = true;
     options.first_page_rows = settings.page_size.into();
-    options.autocorrect_types = request_autocorrect_mask(true, true);
+    options.learning = settings.learning_enabled;
+    options.personal_context = settings.learning_enabled;
+    if settings.learning_enabled {
+        // 同一候选重复选中后再缩短与首位的距离，避免一次误选改变排序。
+        options.frequency.mode = msime_engine::FrequencyAdjustmentMode::Halve;
+        options.frequency.trigger_count = 2;
+    }
+    options.autocorrect_types = request_autocorrect_mask(
+        settings.autocorrect_enabled,
+        settings.autocorrect_enabled,
+    );
     if settings.fuzzy_pinyin {
         options.fuzzy_pinyin.rules = fuzzy_rule::AN_ANG
             | fuzzy_rule::EN_ENG
@@ -715,6 +725,17 @@ mod tests {
             }
             last
         };
+        // 用临时词库验证真实排名变化，排除 AI 和屏幕热词影响。
+        let original = type_text(&mut state, "shi");
+        let chosen = &original.candidates[6].text;
+        assert_eq!(send(&mut state, b'7' as u32).commit, *chosen);
+        let once = type_text(&mut state, "shi");
+        assert_eq!(once.candidates[6].text, *chosen);
+        assert_eq!(send(&mut state, b'7' as u32).commit, *chosen);
+        let learned = type_text(&mut state, "shi");
+        assert!(learned.candidates[..6].iter().any(|item| item.text == *chosen));
+        send(&mut state, IBUS_ESCAPE);
+
         let reply = type_text(&mut state, "nihao");
         assert_eq!(reply.candidates[0].text, "你好");
         assert_eq!(send(&mut state, IBUS_SPACE).commit, "你好");

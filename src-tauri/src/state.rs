@@ -268,52 +268,27 @@ pub(crate) struct MouseGestureRuntime {
 }
 
 pub(crate) const DEFAULT_IME_SCHEMA_ID: &str = "rime_ice";
-pub(crate) const DEFAULT_IME_PAGE_SIZE: u8 = 5;
+pub(crate) const DEFAULT_IME_PAGE_SIZE: u8 = 7;
 pub(crate) const MIN_IME_PAGE_SIZE: u8 = 3;
 pub(crate) const MAX_IME_PAGE_SIZE: u8 = 9;
 
-fn default_ime_schema_id() -> String {
-    DEFAULT_IME_SCHEMA_ID.to_string()
-}
-
-fn default_ime_shift_toggle_en() -> bool {
-    true
-}
-
-fn default_ime_page_size() -> u8 {
-    DEFAULT_IME_PAGE_SIZE
-}
-
-fn default_ime_screen_hotwords_enabled() -> bool {
-    true
-}
-
 /// 内置 AI 输入法持久化设置；默认关闭，不启用时不注册 TSF 也不启动 IPC。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct ImeSettings {
-    #[serde(default)]
     pub(crate) enabled: bool,
-    #[serde(default = "default_ime_schema_id")]
     pub(crate) schema_id: String,
-    #[serde(default)]
     pub(crate) shuangpin_scheme: Option<String>,
-    #[serde(default)]
+    pub(crate) learning_enabled: bool,
+    pub(crate) autocorrect_enabled: bool,
     pub(crate) fuzzy_pinyin: bool,
-    #[serde(default = "default_ime_shift_toggle_en")]
     pub(crate) shift_toggle_en: bool,
-    #[serde(default = "default_ime_page_size")]
     pub(crate) page_size: u8,
-    #[serde(default = "default_ime_screen_hotwords_enabled")]
     pub(crate) screen_hotwords_enabled: bool,
-    #[serde(default)]
     pub(crate) ai_rerank_enabled: bool,
-    #[serde(default)]
     pub(crate) ai_completion_enabled: bool,
-    #[serde(default)]
     pub(crate) ai_correction_enabled: bool,
     /// 是否启用离线万象语法语言模型（`wanxiang-lts-zh-hans.gram`，按需下载，同步 1~2ms 提升上下文首选）。
-    #[serde(default)]
     pub(crate) grammar_model_enabled: bool,
 }
 
@@ -321,15 +296,17 @@ impl Default for ImeSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            schema_id: default_ime_schema_id(),
+            schema_id: DEFAULT_IME_SCHEMA_ID.to_string(),
             shuangpin_scheme: None,
+            learning_enabled: true,
+            autocorrect_enabled: true,
             fuzzy_pinyin: false,
             shift_toggle_en: true,
             page_size: DEFAULT_IME_PAGE_SIZE,
             screen_hotwords_enabled: true,
-            ai_rerank_enabled: false,
+            ai_rerank_enabled: true,
             ai_completion_enabled: false,
-            ai_correction_enabled: false,
+            ai_correction_enabled: true,
             grammar_model_enabled: false,
         }
     }
@@ -348,7 +325,7 @@ impl ImeSettings {
         self.schema_id = if is_safe_schema(trimmed_schema) {
             trimmed_schema.to_string()
         } else {
-            default_ime_schema_id()
+            DEFAULT_IME_SCHEMA_ID.to_string()
         };
         self.shuangpin_scheme = self
             .shuangpin_scheme

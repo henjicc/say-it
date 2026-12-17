@@ -224,10 +224,12 @@ describe("ImeSettingsPanel", () => {
     expect(screen.getByText(/仅在本地 GPU 模型已驻留时自动生效/)).toBeTruthy();
     expect(screen.getByText(/强内核反作弊游戏/)).toBeTruthy();
 
-    // 默认增强项与 Rust ImeSettings::default() 一致，均为 false；已隐藏万象与灰字续写入口
+    expect(screen.getByText(/水杉引擎已就绪/)).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "选词学习" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("switch", { name: "拼音自动纠错" })).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByRole("switch", { name: "离线语法语言模型" })).toBeNull();
-    expect(screen.getByRole("switch", { name: "候选语义重排" }).getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByRole("switch", { name: "错拼整句纠错（Ctrl + Enter）" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("switch", { name: "候选语义重排" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("switch", { name: "错拼整句纠错（Ctrl + Enter）" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.queryByRole("switch", { name: "停顿灰字续写（Tab 补全）" })).toBeNull();
 
     // 切换拼音方案为小鹤双拼
@@ -256,13 +258,19 @@ describe("ImeSettingsPanel", () => {
       ),
     );
 
-    // 开启 AI 候选语义重排
+    fireEvent.click(screen.getByRole("switch", { name: "选词学习" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "update_ime_settings",
+      { settings: expect.objectContaining({ learningEnabled: false, autocorrectEnabled: true }) },
+    ));
+
+    // 关闭 AI 候选语义重排
     fireEvent.click(screen.getByRole("switch", { name: "候选语义重排" }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
         "update_ime_settings",
         expect.objectContaining({
-          settings: expect.objectContaining({ aiRerankEnabled: true }),
+          settings: expect.objectContaining({ aiRerankEnabled: false }),
         }),
       ),
     );

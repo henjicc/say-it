@@ -654,6 +654,8 @@ export interface ImeSettings {
   enabled: boolean;
   schemaId: string;
   shuangpinScheme: string | null;
+  learningEnabled: boolean;
+  autocorrectEnabled: boolean;
   fuzzyPinyin: boolean;
   shiftToggleEn: boolean;
   pageSize: number;

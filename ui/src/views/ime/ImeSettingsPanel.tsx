@@ -258,6 +258,30 @@ export function ImeSettingsPanel() {
             </Row>
 
             <Row
+              label={t("dictation.ime.learningEnabled")}
+              hint={t("dictation.ime.learningEnabledHint")}
+            >
+              <Switch
+                checked={settings.learningEnabled}
+                disabled={busy}
+                label={t("dictation.ime.learningEnabled")}
+                onChange={(learningEnabled) => handleSettingChange({ learningEnabled })}
+              />
+            </Row>
+
+            <Row
+              label={t("dictation.ime.autocorrectEnabled")}
+              hint={t("dictation.ime.autocorrectEnabledHint")}
+            >
+              <Switch
+                checked={settings.autocorrectEnabled}
+                disabled={busy}
+                label={t("dictation.ime.autocorrectEnabled")}
+                onChange={(autocorrectEnabled) => handleSettingChange({ autocorrectEnabled })}
+              />
+            </Row>
+
+            <Row
               label={t("dictation.ime.fuzzyPinyin")}
               hint={t("dictation.ime.fuzzyPinyinHint")}
             >

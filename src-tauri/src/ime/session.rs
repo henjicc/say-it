@@ -474,8 +474,11 @@ fn apply_snippet_candidates_to_response(
     }
 
     let orig_candidates = std::mem::take(&mut response.candidates);
-    let snippet_slots = (exact_code_hits.len() + secondary_hits.len()).min(MAX_IME_SNIPPET_CANDIDATES);
-    let cap = (orig_candidates.len() + snippet_slots).max(5).min(9);
+    // 水杉已按页切好候选，不能在这里丢弃页尾。额外短语只用剩余数字键，第十项用 0。
+    let snippet_slots = (exact_code_hits.len() + secondary_hits.len())
+        .min(MAX_IME_SNIPPET_CANDIDATES)
+        .min(10usize.saturating_sub(orig_candidates.len()));
+    let cap = orig_candidates.len() + snippet_slots;
     let mut merged: Vec<CandidatePayload> = Vec::with_capacity(cap);
     let mut targets: Vec<CandidateOverrideTarget> = Vec::with_capacity(cap);
     let mut inserted = 0usize;
@@ -494,7 +497,7 @@ fn apply_snippet_candidates_to_response(
     // 1. 精确短码命中放首位（高亮第 1 项）
     let has_exact_top = !exact_code_hits.is_empty();
     for entry in exact_code_hits {
-        if merged.len() >= cap || inserted >= MAX_IME_SNIPPET_CANDIDATES {
+        if inserted >= snippet_slots {
             break;
         }
         merged.push(make_candidate(entry));
@@ -513,7 +516,7 @@ fn apply_snippet_candidates_to_response(
 
     // 3. 次级命中（短码前缀 / 触发词全拼与简拼）紧随第 1 位之后
     for entry in secondary_hits {
-        if merged.len() >= cap || inserted >= MAX_IME_SNIPPET_CANDIDATES {
+        if inserted >= snippet_slots {
             break;
         }
         merged.push(make_candidate(entry));
@@ -523,15 +526,12 @@ fn apply_snippet_candidates_to_response(
 
     // 4. 补齐剩余原有候选
     for (orig_idx, cand) in orig_iter {
-        if merged.len() >= cap {
-            break;
-        }
         merged.push(cand);
         targets.push(CandidateOverrideTarget::EngineIndex(orig_idx));
     }
 
     for (idx, cand) in merged.iter_mut().enumerate() {
-        cand.label = (idx + 1).to_string();
+        cand.label = ((idx + 1) % 10).to_string();
     }
     response.candidates = merged;
     response.highlighted = 0;
@@ -690,6 +690,7 @@ pub(crate) struct SessionManager {
     engine: Mutex<Arc<dyn ImeEngine>>,
     ui_observer: Mutex<Option<CandidateUiObserver>>,
     event_observer: Mutex<Option<SessionEventObserver>>,
+    correction_ready: fn() -> bool,
 }
 
 impl Default for SessionManager {
@@ -704,6 +705,7 @@ impl Default for SessionManager {
             engine: Mutex::new(Arc::new(LoopbackEngine::default())),
             ui_observer: Mutex::new(None),
             event_observer: Mutex::new(None),
+            correction_ready: crate::providers::local_llm::is_ime_model_ready,
         }
     }
 }
@@ -1660,6 +1662,7 @@ impl SessionManager {
                                         // 2. Ctrl+Enter 仅在组合态触发错拼音/同音专词整句纠错，
                                         //    非组合态 100% 放行不劫持聊天发送快捷键。
                                         if can_trigger_correction(&settings_snapshot, &active.state)
+                                            && (self.correction_ready)()
                                         {
                                             let recent = active.fresh_recent_committed(now);
                                             let key_rev = active.bump_revision();
@@ -1770,6 +1773,8 @@ impl SessionManager {
                                         && active.ai_candidates_override.is_some()
                                         && (payload.keycode == IBUS_SPACE
                                             || (0x31..=0x39).contains(&payload.keycode)
+                                            || (payload.keycode == 0x30
+                                                && active.ai_candidates_override.as_ref().is_some_and(|v| v.len() == 10))
                                             || matches!(
                                                 payload.keycode,
                                                 IBUS_LEFT | IBUS_UP | IBUS_RIGHT | IBUS_DOWN
@@ -1808,6 +1813,8 @@ impl SessionManager {
                                         } else {
                                             let pick_idx = if payload.keycode == IBUS_SPACE {
                                                 active.ai_highlighted
+                                            } else if payload.keycode == 0x30 {
+                                                9
                                             } else {
                                                 (payload.keycode - 0x31) as usize
                                             };
@@ -3066,7 +3073,7 @@ mod tests {
 
     #[test]
     fn ctrl_enter_triggers_correction_pending_and_ready_commit_but_skips_password() {
-        let mgr = SessionManager::default();
+        let mut mgr = SessionManager { correction_ready: || false, ..Default::default() };
         let mut settings = ImeSettings::default();
         settings.enabled = true;
         settings.ai_correction_enabled = true;
@@ -3114,6 +3121,15 @@ mod tests {
                 &mut conn_sid,
             );
         }
+
+        let unavailable = mgr.handle_request(
+            req(19, sid, "key_event", serde_json::json!({ "keycode": IBUS_RETURN, "mask": IBUS_CONTROL_MASK })),
+            &tx,
+            &mut conn_sid,
+        );
+        assert_eq!(unavailable.data["eaten"], false);
+        assert!(triggered.lock().unwrap().is_none());
+        mgr.correction_ready = || true;
 
         // Ctrl+Enter 触发纠错：立即返回且 UI 收到 CorrectionPending。
         let ctrl_enter = mgr.handle_request(
@@ -3274,6 +3290,31 @@ mod tests {
         );
         assert_eq!(bs.data["eaten"], false);
         assert_eq!(bs.data["composing"], false);
+    }
+
+    #[test]
+    fn ime_snippets_preserve_the_last_candidate_on_a_full_page() {
+        let snippets = (1..=3).map(|i| ImeSnippetEntry {
+            trigger: String::new(),
+            shortcut_code: format!("cs{i}"),
+            trigger_pinyins: vec![],
+            trigger_initials: vec![],
+            content: format!("示例短语{i}"),
+        }).collect::<Vec<_>>();
+        for count in [7, 9] {
+            let mut response = KeyResponseData {
+                composing: true,
+                preedit: "cs".into(),
+                candidates: (0..count).map(|i| CandidatePayload {
+                    text: format!("候选{i}"), ..Default::default()
+                }).collect(),
+                ..Default::default()
+            };
+            let targets = apply_snippet_candidates_to_response(&mut response, &snippets).unwrap();
+            assert_eq!(targets.len(), 10);
+            assert!(matches!(targets[9], CandidateOverrideTarget::EngineIndex(i) if i == count - 1));
+            assert_eq!(response.candidates[9].label, "0");
+        }
     }
 
     #[test]

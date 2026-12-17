@@ -17,13 +17,15 @@ export const DEFAULT_IME_SETTINGS: ImeSettings = {
   enabled: false,
   schemaId: "rime_ice",
   shuangpinScheme: null,
+  learningEnabled: true,
+  autocorrectEnabled: true,
   fuzzyPinyin: false,
   shiftToggleEn: true,
-  pageSize: 5,
+  pageSize: 7,
   screenHotwordsEnabled: true,
-  aiRerankEnabled: false,
+  aiRerankEnabled: true,
   aiCompletionEnabled: false,
-  aiCorrectionEnabled: false,
+  aiCorrectionEnabled: true,
   grammarModelEnabled: false,
 };
 
