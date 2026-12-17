@@ -67,6 +67,7 @@ export const zhOnboarding = {
   "onboarding.wizard.close": "关闭",
   "onboarding.wizard.back": "← 上一步",
   "onboarding.wizard.next": "下一步 →",
+  "onboarding.wizard.skipDownload": "跳过下载",
   "onboarding.wizard.saving": "正在保存…",
   "onboarding.wizard.finish": "开始使用",
   "onboarding.wizard.stepsLabel": "设置步骤",
@@ -154,6 +155,7 @@ export const zhOnboarding = {
   "onboarding.pack.start": "开始下载",
   "onboarding.pack.done": "完成",
   "onboarding.pack.pausedPct": "已暂停 {pct}%",
+  "onboarding.pack.offlineDropHint": "离线环境可直接将 .sayit 模型包拖入窗口安装，或点击下方「跳过下载」稍后导入。",
   "onboarding.pack.unavailable": "官方模型列表里暂时没有所选模型包，请切换其他方案或改用在线服务。",
 
   // PermissionStep & permissions.ts

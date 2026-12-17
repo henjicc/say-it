@@ -167,6 +167,11 @@ export function PackDownloadPanel({
         })}
       </div>
 
+      {!ready && (
+        <p className="text-xs text-[var(--color-fg-faint)]">
+          {t("onboarding.pack.offlineDropHint")}
+        </p>
+      )}
       {unavailable && (
         <p role="alert" className="text-xs text-[var(--color-err)]">
           {t("onboarding.pack.unavailable")}

@@ -191,7 +191,7 @@ export function PluginDropInstaller() {
   return (
     <>
       {dragActive && (
-        <div className="pointer-events-none fixed inset-0 z-[calc(var(--z-modal)-1)] grid place-items-center bg-[var(--accent-soft)] p-8">
+        <div className="pointer-events-none fixed inset-0 z-[calc(var(--z-modal)+1)] grid place-items-center bg-[var(--accent-soft)] p-8">
           <div className="rounded-[var(--radius-xl)] border border-dashed border-[var(--color-accent)] bg-[var(--color-overlay)] px-7 py-5 text-center shadow-[var(--shadow-popover)]">
             <p className="text-base font-medium text-[var(--color-fg)]">{t("models.pluginDrop.dropTitle")}</p>
             <p className="mt-1 text-sm text-[var(--color-fg-subtle)]">{t("models.pluginDrop.dropSubtitle")}</p>

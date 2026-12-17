@@ -816,4 +816,40 @@ describe("OnboardingWizard", () => {
     expect(invoke).toHaveBeenCalledWith("complete_onboarding");
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
+
+  it("allows skipping local model download in offline environments", async () => {
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "detect_hardware") return { gpuName: null, gpuMemoryMb: 0, memoryMb: 16384, unifiedMemory: false };
+      if (name === "list_provider_plugins") return { apiVersion: 5, plugins: [], errors: [] };
+      if (name === "list_official_model_packs") throw new Error("network offline");
+      if (name === "get_data_root_status") {
+        return {
+          activeRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          configuredRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          defaultRoot: "C:\\Users\\example\\AppData\\Local\\say-it",
+          isCustom: false,
+          restartRequired: false,
+        };
+      }
+      return undefined;
+    });
+
+    render(<OnboardingWizard open required onClose={vi.fn()} />);
+    next(); // -> prepare
+    next(); // -> mode
+    fireEvent.click(screen.getByRole("radio", { name: /离线模式/ }));
+    next(); // -> plan
+
+    await waitFor(() => expect((screen.getByRole("button", { name: /下一步/ }) as HTMLButtonElement).disabled).toBe(true));
+    const skipBtn = await screen.findByRole("button", { name: "跳过下载" });
+    expect((skipBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(skipBtn);
+
+    await waitFor(() => expect(patchDictPrefs).toHaveBeenCalledWith({
+      asrModel: "local-funasr-nano-sentence-int8",
+      smartProcessingEnabled: false,
+      localRulesEnabled: true,
+    }));
+    expect(await screen.findByText("偏好与隐私")).toBeTruthy();
+  });
 });

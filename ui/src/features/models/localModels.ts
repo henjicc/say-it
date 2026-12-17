@@ -184,6 +184,11 @@ export const useLocalModels = create<LocalModelsState>((set, get) => {
     }).catch(() => {
       subscribed = false;
     });
+    if (EVT.pluginRegistryChanged) {
+      void on(EVT.pluginRegistryChanged, () => {
+        void refresh().catch(() => undefined);
+      }).catch(() => undefined);
+    }
   };
   const refresh = async () => {
     const snapshot = await cmd<PluginSnapshot>(CMD.listProviderPlugins);

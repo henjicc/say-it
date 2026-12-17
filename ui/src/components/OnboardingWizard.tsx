@@ -384,6 +384,23 @@ export function OnboardingWizard({
     }
   };
 
+  const handleSkipLocalDownload = async () => {
+    setError("");
+    setSaving(true);
+    try {
+      await applyLocalPlan(localPlan, asrTier);
+      setScreenContextEnabled(polishIsLocal);
+      setRedactionEnabled(true);
+      setPolishLevel("medium");
+      setBackground(useCustomizationStore.getState().prefs.contextTemplate ?? "");
+      goToStep(4);
+    } catch (reason) {
+      setError(t("onboarding.wizard.error.savePlan", { reason: String(reason) }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSkipAssistant = async () => {
     setError("");
     setSaving(true);
@@ -774,6 +791,15 @@ export function OnboardingWizard({
                   className="shrink-0"
                 >
                   {t("onboarding.assistant.skip")}
+                </Button>
+              ) : step === 3 && mode === "local" && !packProgress.ready ? (
+                <Button
+                  variant="text"
+                  disabled={saving || packProgress.downloading}
+                  onClick={() => void handleSkipLocalDownload()}
+                  className="shrink-0"
+                >
+                  {t("onboarding.wizard.skipDownload")}
                 </Button>
               ) : (
                 !canNext && footerHint && (

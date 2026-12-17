@@ -69,6 +69,7 @@ export const zhHantOnboarding: Record<keyof typeof zhOnboarding, string> = {
   "onboarding.wizard.close": "關閉",
   "onboarding.wizard.back": "← 上一步",
   "onboarding.wizard.next": "下一步 →",
+  "onboarding.wizard.skipDownload": "略過下載",
   "onboarding.wizard.saving": "正在儲存…",
   "onboarding.wizard.finish": "開始使用",
   "onboarding.wizard.stepsLabel": "設定步驟",
@@ -156,6 +157,7 @@ export const zhHantOnboarding: Record<keyof typeof zhOnboarding, string> = {
   "onboarding.pack.start": "開始下載",
   "onboarding.pack.done": "完成",
   "onboarding.pack.pausedPct": "已暫停 {pct}%",
+  "onboarding.pack.offlineDropHint": "離線環境可直接將 .sayit 模型包拖入視窗安裝，或點擊下方「略過下載」稍後匯入。",
   "onboarding.pack.unavailable": "官方模型清單中暫時沒有所選模型包，請切換其他方案或改用線上服務。",
 
   // PermissionStep & permissions.ts

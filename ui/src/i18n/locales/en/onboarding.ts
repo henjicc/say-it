@@ -69,6 +69,7 @@ export const enOnboarding: Record<keyof typeof zhOnboarding, string> = {
   "onboarding.wizard.close": "Close",
   "onboarding.wizard.back": "← Back",
   "onboarding.wizard.next": "Next →",
+  "onboarding.wizard.skipDownload": "Skip Download",
   "onboarding.wizard.saving": "Saving…",
   "onboarding.wizard.finish": "Get Started",
   "onboarding.wizard.stepsLabel": "Setup steps",
@@ -156,6 +157,7 @@ export const enOnboarding: Record<keyof typeof zhOnboarding, string> = {
   "onboarding.pack.start": "Download",
   "onboarding.pack.done": "Done",
   "onboarding.pack.pausedPct": "Paused {pct}%",
+  "onboarding.pack.offlineDropHint": "Offline? Drag a .sayit model pack onto this window to install, or click \"Skip Download\" to import later.",
   "onboarding.pack.unavailable": "Selected model pack is currently unavailable in the official catalog. Try another plan or switch to Cloud.",
 
   // PermissionStep & permissions.ts
