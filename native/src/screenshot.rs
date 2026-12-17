@@ -117,6 +117,16 @@ fn Preview() -> impl IntoElement {
             }
         }
     }
+    if page == Page::Assistant {
+        s.more.set(tab != 0)
+    }
+    match std::env::args().nth(11).as_deref() {
+        Some("history") => s.modal.set(Some((Page::History, 0))),
+        Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
+        Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),
+        Some("try") => s.trying.set(true),
+        _ => {}
+    }
     workspace::workspace(s).into_element()
 }
 

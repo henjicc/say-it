@@ -1,5 +1,6 @@
 use super::*;
 use Page::*;
+use application::Export;
 use panels::{controls, primary, tabs};
 
 pub fn workspace(s: Studio) -> View {
@@ -9,7 +10,7 @@ pub fn workspace(s: Studio) -> View {
             toggle_dictation(s)
         }
     });
-    on_key("mod+shift+h", move |_| s.go(History));
+    on_key("mod+shift+h", move |_| show_history(s));
     for (key, page) in [
         ("mod+1", Dictation),
         ("mod+2", Captions),
@@ -21,7 +22,7 @@ pub fn workspace(s: Studio) -> View {
     }
     let split = signal(420.);
     let previous = stored((s.layout.get_untracked(), s.page.get_untracked()));
-    let short = computed(move || s.width.get() < 964.);
+    let short = computed(move || s.width.get() < 820.);
     view()
         .flex_1()
         .flex_col()
@@ -42,13 +43,18 @@ pub fn workspace(s: Studio) -> View {
             } else {
                 -12.
             };
-            let body = workspace_body(s, page, mode, split);
+            let body = if page == Assistant && mode != Layout::Pro && !s.more.get() {
+                panels::more(s)
+            } else {
+                workspace_body(s, page, mode, split)
+            };
             view()
                 .flex_1()
                 .flex_col()
                 .bg(rgb(t.bg))
                 .child(dynamic(move || toolbar(s, page, mode, short.get())))
                 .child(notice(s))
+                .child(dialog(s))
                 .child(if slide == 0. {
                     body
                 } else {
@@ -58,6 +64,9 @@ pub fn workspace(s: Studio) -> View {
 }
 
 fn select_tab(s: Studio, tab: usize) {
+    if s.busy.get_untracked().is_none() {
+        s.trying.set(false)
+    }
     s.tab.set(tab);
 }
 fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> View {
@@ -68,7 +77,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
     let dual = mode == Layout::Split && work;
     let directory = mode == Layout::Split && !work;
     let tab = computed(move || s.tab.get().min(tabs(page).len() - 1));
-    let pad = if compact {
+    let pad = if directory {
+        36.
+    } else if compact {
         18.
     } else if dual {
         PAD
@@ -79,12 +90,29 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
     let available = signal(640.);
     let form = view()
         .w_full()
-        .max_w(px(720.))
+        .when(!dual, |v| v.max_w(px(if directory { 632. } else { 740. })))
         .flex_col()
         .px(px(pad))
-        .pt(px(if pro { 14. } else { 20. }))
+        .pt(px(if pro {
+            14.
+        } else if directory {
+            24.
+        } else {
+            20.
+        }))
         .pb(px(24.))
-        .when(!pro && !directory, |v| {
+        .when(directory, |v| {
+            v.child(dynamic(move || {
+                heading(if page == Settings {
+                    ["通用与外观", "麦克风与提示音", "引导与关于"][tab.get()]
+                } else if page == Models {
+                    "模型与服务"
+                } else {
+                    page.name()
+                })
+            }))
+        })
+        .when(compact && !work, |v| {
             v.child(
                 view()
                     .flex_row()
@@ -98,13 +126,38 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
             )
         })
         .when(
-            !pro && tabs(page).len() > 1 && !(directory && page == Settings),
+            !pro && page != Assistant && tabs(page).len() > 1 && !(directory && page == Settings),
             |v| {
                 v.child(
-                    segments(tabs(page), move || tab.get(), move |i| select_tab(s, i)).mb(px(16.)),
+                    segmented(
+                        tabs(page),
+                        &tab_icons(page),
+                        move || tab.get(),
+                        move |i| select_tab(s, i),
+                    )
+                    .mb(px(22.)),
                 )
             },
         )
+        .when(!pro && page == Assistant, |v| {
+            v.child(
+                view()
+                    .mb(px(22.))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        action("更多功能", move || s.more.set(false))
+                            .px(px(6.))
+                            .ml(px(-6.))
+                            .child(glyph("m15 6-6 6 6 6", t.muted, 16.))
+                            .child(line("更多功能", 12.5, t.muted)),
+                    )
+                    .child(dynamic(move || {
+                        line(tabs(page)[tab.get()], 13., t.fg).font_weight(FontWeight::SEMIBOLD)
+                    })),
+            )
+        })
         .child(dynamic(move || {
             let selected = tab.get();
             let last = prev.replace(selected);
@@ -136,7 +189,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 .w(move || Length::from(px(clamp_width(split.get(), s.width.get()))))
         })
         .when(!dual, |v| v.flex_1())
-        .when(pro || directory, |v| {
+        .when(pro, |v| {
             v.child(
                 view()
                     .h(px(62.))
@@ -147,18 +200,12 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                     .child(
                         view()
                             .w_full()
-                            .max_w(px(720.))
+                            .max_w(px(740.))
                             .px(px(pad))
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(dynamic(move || {
-                                heading(if directory && page != Settings {
-                                    page.name()
-                                } else {
-                                    tabs(page)[tab.get()]
-                                })
-                            }))
+                            .child(dynamic(move || heading(tabs(page)[tab.get()])))
                             .when(work, |v| {
                                 v.child(dynamic(move || primary(s, page, tab.get())))
                             }),
@@ -171,9 +218,15 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 view()
                     .flex_none()
                     .px(px(PAD))
-                    .pt(px(12.))
+                    .pt(px(14.))
                     .pb(px(18.))
-                    .child(dynamic(move || primary(s, page, tab.get()))),
+                    .child(dynamic(move || {
+                        if page == Dictation && s.busy.get().is_none() {
+                            panels::readiness(s).into_element()
+                        } else {
+                            primary(s, page, tab.get())
+                        }
+                    })),
             )
         });
     view()
@@ -181,17 +234,21 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         .flex_row()
         .min_h(px(0.))
         .overflow_hidden()
-        .when(pro, |v| {
-            v.child(rail(s, page)).child(if tabs(page).len() == 1 {
-                settings_nav(s, page)
-            } else {
-                nodes(s, page)
-            })
-        })
+        .when(pro, |v| v.child(rail(s, page)).child(nodes(s, page)))
         .when(directory, |v| v.child(settings_nav(s, page)))
         .child(inspector)
         .when(dual, |v| {
-            v.child(divider(s, split)).child(
+            v.child(divider(s, split)).child(if page == Dictation {
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .bg(rgb(t.stage))
+                    .px(px(32.))
+                    .py(px(28.))
+                    .justify_center()
+                    .items_center()
+                    .child(view().w_full().max_w(px(620.)).child(demo::scene(s)))
+            } else {
                 view()
                     .flex_1()
                     .min_w(px(0.))
@@ -204,8 +261,8 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .p(px(28.))
                                 .child(stage(s, page, false)),
                         ),
-                    ),
-            )
+                    )
+            })
         })
 }
 
@@ -331,21 +388,54 @@ fn notice(s: Studio) -> AnyElement {
     })
 }
 
+fn show_history(s: Studio) {
+    if s.layout.get_untracked() == Layout::Pro {
+        s.go(History)
+    } else {
+        s.modal.set(Some((History, 0)))
+    }
+}
+fn tab_icons(page: Page) -> Vec<&'static str> {
+    match page {
+        Dictation => vec![icon_path(Dictation), icon_path(Assistant), ORB],
+        Transcript => vec![icon_path(Transcript), icon_path(Dictation)],
+        Captions => vec![icon_path(Captions), icon_path(Settings), icon_path(Lexicon)],
+        _ => vec![],
+    }
+}
+
 fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: bool) -> View {
     let t = theme();
     let color = if active { t.accent } else { t.muted };
     action(p.name(), move || s.go(p))
         .hover(move |v| v.bg(rgb(if active { t.soft } else { t.well })))
         .border_1()
-        .px(px(if small || vertical { 5. } else { 10. }))
-        .gap(px(if vertical { 3. } else { 5. }))
+        .px(px(if small || vertical { 5. } else { 12. }))
+        .gap(px(if vertical { 2. } else { 6. }))
+        .h(px(28.))
         .when(vertical, |v| v.flex_col().w(px(48.)).h(px(46.)))
         .bg(rgb(if active { t.soft } else { t.bg }))
         .border_color(rgb(if active { t.soft_border } else { t.bg }))
         .when(!small, |v| {
-            v.child(icon(p, color, if vertical { 18. } else { 15. }))
+            v.child(glyph(
+                if p == Assistant && !vertical {
+                    GRID
+                } else {
+                    icon_path(p)
+                },
+                color,
+                if vertical { 17. } else { 13.5 },
+            ))
         })
-        .child(line(label, if vertical { 11. } else { 12.5 }, color))
+        .child(
+            line(label, if vertical { 11. } else { 12.5 }, color).when(active, |v| {
+                v.font_weight(if vertical {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+            }),
+        )
 }
 
 fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
@@ -362,15 +452,15 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
     let navigation = || {
         view()
             .flex_row()
-            .gap(px(3.))
+            .gap(px(4.))
             .items_center()
             .justify_center()
             .children(
                 [
                     (Dictation, "语音输入", "听写"),
-                    (Captions, "实时字幕", "字幕"),
+                    (Captions, "字幕工具", "字幕"),
                     (Transcript, "录音转写", "转写"),
-                    (Assistant, "智能助手", "助手"),
+                    (Assistant, "更多功能", "更多"),
                     (Settings, "设置", "设置"),
                 ]
                 .map(|(p, long, short)| {
@@ -384,29 +474,14 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
                     )
                 }),
             )
-            .child(
-                action("历史记录", move || s.go(History))
-                    .tooltip(line(
-                        if cfg!(target_os = "macos") {
-                            "历史记录 · ⌘ ⇧ H"
-                        } else {
-                            "历史记录 · Ctrl + Shift + H"
-                        },
-                        12.,
-                        t.fg,
-                    ))
-                    .when(page == History, |v| {
-                        v.bg(rgb(t.soft))
-                            .border_1()
-                            .border_color(rgb(t.soft_border))
-                    })
-                    .px(px(5.))
-                    .child(icon(
-                        History,
-                        if page == History { t.accent } else { t.muted },
-                        16.,
-                    )),
-            )
+    };
+    let history = || {
+        action("听写历史", move || show_history(s))
+            .tooltip(line("听写历史", 12., t.fg))
+            .w(px(26.))
+            .h(px(26.))
+            .px(px(0.))
+            .child(icon(History, t.muted, 15.))
     };
     view()
         .flex_col()
@@ -416,51 +491,28 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
         .when(is_desktop(), |v| {
             v.child(
                 view()
-                    .h(px(40.))
+                    .h(px(41.))
                     .pl(px(bar.left.0 + 16.))
-                    .pr(px(right + 10.))
+                    .pr(px(right + 6.))
                     .flex_row()
                     .items_center()
-                    .gap(px(6.))
                     .window_drag(true)
-                    .child(icon(Dictation, t.accent, 18.))
-                    .child(line("说吧！", 14., t.fg).font_weight(FontWeight::SEMIBOLD))
-                    .child(line("测试版", 11., t.muted))
+                    .when(cfg!(windows), |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w(px(104.))
+                                .child(icon(Dictation, t.accent, 18.))
+                                .child(line("说吧!", 13., t.fg).font_weight(FontWeight::SEMIBOLD))
+                                .child(line("测试版", 11., t.subtle)),
+                        )
+                    })
                     .child(view().flex_1())
                     .when(!pro && !narrow, |v| v.child(navigation()))
                     .child(view().flex_1())
-                    .when(!narrow, |v| {
-                        v.child(dynamic(move || {
-                            let preferred = s.prefs.with(|p| p.pro);
-                            let name = if pro {
-                                "简易模式"
-                            } else if preferred {
-                                "已选专业"
-                            } else {
-                                "专业模式"
-                            };
-                            let hint = if preferred && !pro {
-                                "加宽至 800 后恢复专业模式"
-                            } else if cfg!(target_os = "macos") {
-                                "切换模式 · ⌘ ⇧ M"
-                            } else {
-                                "切换模式 · Ctrl + Shift + M"
-                            };
-                            action(name, move || s.prefs.update(|p| p.pro = !preferred))
-                                .tooltip(line(hint, 12., t.fg))
-                                .px(px(7.))
-                                .child(glyph(
-                                    if pro {
-                                        "M3 4h18v16H3zM3 9h18"
-                                    } else {
-                                        "M3 4h18v16H3zM8 4v16M13 4v16"
-                                    },
-                                    t.muted,
-                                    16.,
-                                ))
-                                .child(line(name, 12., t.muted))
-                        }))
-                    }),
+                    .when(!pro, |v| v.child(history())),
             )
         })
         .when(narrow, |v| v.child(navigation().h(px(40.))))
@@ -484,7 +536,7 @@ fn rail(s: Studio, page: Page) -> View {
                     .gap(px(4.))
                     .children(
                         [
-                            (Dictation, "听写"),
+                            (Dictation, "输入"),
                             (Assistant, "助手"),
                             (Captions, "字幕"),
                             (Transcript, "转写"),
@@ -509,8 +561,8 @@ fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 's
     action(label, go)
         .justify_start()
         .gap(px(10.))
-        .h(px(36.))
-        .mb(px(3.))
+        .h(px(34.))
+        .mb(px(2.))
         .border_1()
         .border_color(rgb(if active { t.soft_border } else { t.bg }))
         .bg(rgb(if active { t.soft } else { t.bg }))
@@ -559,34 +611,39 @@ fn nodes(s: Studio, page: Page) -> View {
 }
 fn settings_nav(s: Studio, page: Page) -> View {
     let t = theme();
-    catalog("设置").child(
-        scroll().flex_1().child(
-            view().flex_col().children(
-                [
-                    (Settings, 0, "基础", Settings),
-                    (Settings, 1, "麦克风", Dictation),
-                    (Models, 0, "本地模型", Models),
-                    (Lexicon, 0, "个人词库", Lexicon),
-                    (History, 0, "历史记录", History),
-                    (Settings, 2, "关于", Assistant),
-                ]
-                .map(|(to, i, name, art)| {
-                    dynamic(move || {
-                        let active = page == to && (page != Settings || s.tab.get() == i);
-                        node(
-                            name,
-                            active,
-                            icon(art, if active { t.accent } else { t.muted }, 16.),
-                            move || {
-                                s.go(to);
-                                select_tab(s, i)
-                            },
-                        )
-                    })
-                }),
+    view()
+        .w(px(196.))
+        .flex_none()
+        .border_r_1()
+        .border_color(rgb(t.line))
+        .px(px(12.))
+        .py(px(16.))
+        .child(
+            scroll().flex_1().child(
+                view().flex_col().children(
+                    [
+                        (Settings, 0, "通用与外观", GRID),
+                        (Models, 0, "模型与服务", icon_path(Models)),
+                        (Settings, 1, "麦克风与提示音", VOLUME),
+                        (Settings, 2, "引导与关于", INFO),
+                    ]
+                    .map(|(to, i, name, art)| {
+                        dynamic(move || {
+                            let active = page == to && (page != Settings || s.tab.get() == i);
+                            node(
+                                name,
+                                active,
+                                glyph(art, if active { t.accent } else { t.muted }, 16.),
+                                move || {
+                                    s.go(to);
+                                    select_tab(s, i)
+                                },
+                            )
+                        })
+                    }),
+                ),
             ),
-        ),
-    )
+        )
 }
 
 fn caption_size(s: Studio) -> f32 {
@@ -612,7 +669,73 @@ pub fn caption(s: Studio) -> View {
         .child(line(phrase, caption_size(s), t.fg).font_weight(FontWeight::SEMIBOLD))
 }
 
+fn empty_media(s: Studio, page: Page, tab: usize) -> View {
+    let t = theme();
+    let edit = page == Captions && tab == 2;
+    let hint = match (page, tab) {
+        (Captions, 2) => "导入已有 SRT / VTT 字幕直接精修",
+        (Captions, _) => "选择音视频后即可生成带时间轴的 SRT / VTT 字幕",
+        _ => "上传会议/电话录音或开始实时录制，转写完成后可生成 AI 纪要",
+    };
+    view()
+        .flex_1()
+        .min_h(px(160.))
+        .items_center()
+        .justify_center()
+        .gap(px(if edit { 12. } else { 10. }))
+        .child(if edit {
+            glyph("M14 2H5v20h14V7l-5-5v5h5M8 12h8M8 16h8", t.faint, 24.).into_element()
+        } else {
+            icon(page, t.faint, 24.).into_element()
+        })
+        .child(line(hint, 13., if edit { t.muted } else { t.subtle }).text_center())
+        .when(edit, |v| {
+            v.child(button("导入字幕文件", true, move || {
+                s.import_captions()
+            }))
+        })
+}
+
 fn stage(s: Studio, page: Page, inline: bool) -> View {
+    if !matches!(page, Transcript | Captions) {
+        return document_editor(s, page, inline);
+    }
+    let doc = s.document(page);
+    let empty = computed(move || {
+        doc.text.with(String::is_empty)
+            && doc.original.with(String::is_empty)
+            && !doc.has_previous()
+            && !s.busy.get().is_some_and(|v| v.0 == page)
+    });
+    view().flex_1().child(dynamic(move || {
+        let tab = s.tab.get();
+        let live = page == Captions && tab == 1;
+        if empty.get() && !live {
+            return empty_media(s, page, tab);
+        }
+        view()
+            .flex_col()
+            .flex_1()
+            .when(live, |v| {
+                v.child(
+                    view()
+                        .flex_1()
+                        .min_h(px(145.))
+                        .justify_center()
+                        .child(dynamic(move || {
+                            if s.busy.get() == Some((Captions, Activity::Mic)) {
+                                caption(s)
+                            } else {
+                                demo::subtitles(s, caption_size(s))
+                            }
+                        })),
+                )
+            })
+            .when(!empty.get(), |v| v.child(document_editor(s, page, inline)))
+    }))
+}
+
+fn document_editor(s: Studio, page: Page, inline: bool) -> View {
     let t = theme();
     let document = s.document(page);
     let doc = document.text;
@@ -627,12 +750,14 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(32.))
+        .flex_wrap()
+        .min_h(px(32.))
         .child(line(label, 13.5, t.fg).font_weight(FontWeight::SEMIBOLD))
         .child(
             view()
                 .flex_row()
                 .items_center()
+                .flex_wrap()
                 .gap(px(2.))
                 .child(when(
                     move || busy() && s.layout.get() != Layout::Single,
@@ -685,6 +810,33 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
                         .disabled(move || doc.with(|v| v.trim().is_empty()))
                     },
                 ))
+                .when(matches!(page, Transcript | Captions), |v| {
+                    v.when(page == Transcript, |v| {
+                        v.child(
+                            tool("生成 AI 纪要", icon_path(Assistant), move || {
+                                s.transform(engine::Task::Summary, doc)
+                            })
+                            .disabled(move || busy() || doc.with(String::is_empty)),
+                        )
+                    })
+                    .child(
+                        tool(
+                            "导出纯文本",
+                            "M12 15V3m-5 5 5-5 5 5M4 15v5h16v-5",
+                            move || s.export(page, Export::Text),
+                        )
+                        .disabled(move || busy() || doc.with(String::is_empty)),
+                    )
+                    .child(
+                        button("SRT", false, move || s.export(page, Export::Srt))
+                            .disabled(move || busy() || doc.with(String::is_empty))
+                            .tooltip(line("导出字幕，识别时间按分段估算", 12., t.fg)),
+                    )
+                    .child(
+                        button("VTT", false, move || s.export(page, Export::Vtt))
+                            .disabled(move || busy() || doc.with(String::is_empty)),
+                    )
+                })
                 .child(
                     copy_button(move || doc.get_untracked(), s.message)
                         .disabled(move || doc.with(String::is_empty)),
@@ -699,8 +851,6 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
     };
     let box_height = if inline {
         148.
-    } else if page == Dictation {
-        156.
     } else if page == Captions {
         258.
     } else {
@@ -709,32 +859,7 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
     view()
         .flex_col()
         .when(!inline, |v| v.flex_1())
-        .when(page == Dictation && !inline, |v| {
-            v.child(
-                view()
-                    .flex_1()
-                    .justify_center()
-                    .items_center()
-                    .min_h(px(250.))
-                    .child(view().max_w(px(570.)).w_full().child(demo::scene(s))),
-            )
-        })
-        .when(page == Captions, |v| {
-            v.child(
-                view()
-                    .justify_center()
-                    .min_h(px(145.))
-                    .when(!inline, |v| v.flex_1())
-                    .child(dynamic(move || {
-                        if busy() {
-                            caption(s)
-                        } else {
-                            demo::subtitles(s, caption_size(s))
-                        }
-                    })),
-            )
-        })
-        .when(!inline && matches!(page, Transcript | Assistant), |v| {
+        .when(!inline && page == Assistant, |v| {
             v.child(
                 view()
                     .flex_1()
@@ -752,7 +877,10 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
                 .child(header)
                 .child(when(
                     move || {
-                        inline && page != Captions && busy() && s.partial.with(|v| !v.is_empty())
+                        (inline || page == Transcript)
+                            && page != Captions
+                            && busy()
+                            && s.partial.with(|v| !v.is_empty())
                     },
                     move || {
                         text(move || s.partial.get())
@@ -789,4 +917,90 @@ mod tests {
         assert_eq!(clamp_width(780., 1060.), 679.);
         assert_eq!(clamp_width(215., 1060.), 340.);
     }
+}
+
+fn dialog(s: Studio) -> AnyElement {
+    let shown = signal(s.modal.get_untracked());
+    effect(move || {
+        if let Some(target) = s.modal.get() {
+            shown.set(Some(target))
+        } else if shown.get_untracked().is_some() {
+            let ms = duration(140.);
+            spawn(async move {
+                timer(std::time::Duration::from_millis(ms as u64)).await;
+                if s.modal.get_untracked().is_none() {
+                    shown.set(None)
+                }
+            });
+        }
+    });
+    dynamic(move || {
+        let Some((page, tab)) = shown.get() else {
+            return view().h(px(0.)).into_element();
+        };
+        let t = theme();
+        let close = move || s.modal.set(None);
+        let title = match (page, tab) {
+            (History, _) => "听写历史",
+            (Lexicon, 0) => "个性设定",
+            _ => "本地规则",
+        };
+        let phase = animated_value(if s.preview { 1. } else { 0. });
+        effect(move || {
+            if s.modal.get().is_some() {
+                let _ = phase.timing(1., duration(180.), Easing::Bezier(0.22, 1., 0.36, 1.));
+            } else {
+                let _ = phase.timing(0., duration(140.), Easing::Bezier(0.42, 0., 1., 1.));
+            }
+        });
+        overlay()
+            .absolute()
+            .inset(px(0.))
+            .on_cancel(close)
+            .closing(move || s.modal.get().is_none())
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .child(
+                view()
+                    .absolute()
+                    .inset(px(0.))
+                    .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .bind_opacity(&phase)
+                    .on_press(close),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(if page == History { 920. } else { 768. }))
+                    .h(relative(0.8))
+                    .max_h(px(720.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(t.edge))
+                    .bg(rgb(t.overlay))
+                    .shadow(menu_shadow())
+                    .bind_opacity(&phase)
+                    .bind_scale(&phase.mul(0.025).add(0.975))
+                    .bind_translate_y(&phase.mul(-8.).add(8.))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(20.))
+                            .py(px(14.))
+                            .border_b_1()
+                            .border_color(rgb(t.line))
+                            .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                            .child(tool("关闭", CLOSE, close)),
+                    )
+                    .child(
+                        scroll()
+                            .flex_1()
+                            .child(view().p(px(20.)).child(controls(s, page, tab))),
+                    ),
+            )
+            .into_element()
+    })
 }

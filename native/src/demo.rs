@@ -81,8 +81,8 @@ fn capsule(clock: AnimatedValue) -> View {
         .relative()
         .items_center()
         .justify_center()
-        .w(px(98.))
-        .h(px(34.))
+        .w(px(96.))
+        .h(px(32.))
         .bind_opacity(&envelope(clock, 14., 67.))
         .bind_translate_y(
             &clock.interpolate(&[0., 14., 18., 63., 67., 100.], &[8., 8., 0., 0., 8., 8.]),
@@ -136,16 +136,21 @@ fn words(clock: AnimatedValue, phrase: &str, from: f32, to: f32, color: u32, siz
                 )
         }))
 }
-fn steps(clock: AnimatedValue, labels: [&str; 3]) -> View {
+fn steps(clock: AnimatedValue, labels: [&str; 3], tab: usize, compact: bool) -> View {
     let t = theme();
+    let (first, second) = match tab {
+        1 => (12., 53.),
+        2 => (20., 53.),
+        _ => (16., 64.),
+    };
     view()
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(15.))
+        .gap(px(if compact { 16. } else { 24. }))
         .children(labels.into_iter().enumerate().map(|(i, label)| {
             let step = clock.interpolate(
-                &[0., 16., 18., 63., 66., 99., 100.],
+                &[0., first, first + 1., second, second + 1., 99., 100.],
                 &match i {
                     0 => [1., 1., 0., 0., 0., 0., 1.],
                     1 => [0., 0., 1., 1., 0., 0., 0.],
@@ -167,17 +172,20 @@ fn steps(clock: AnimatedValue, labels: [&str; 3]) -> View {
                         .bind_background(&color(t.line, BLUE))
                         .child(
                             line((i + 1).to_string(), 11., t.muted)
-                                .bind_color(&color(t.muted, 0xffffff)),
+                                .bind_color(&color(t.faint, 0xffffff)),
                         ),
                 )
-                .child(line(label, 12., t.muted).bind_color(&color(t.muted, t.fg)))
+                .child(
+                    line(label, if compact { 12. } else { 13. }, t.muted)
+                        .bind_color(&color(t.faint, t.fg)),
+                )
         }))
 }
 
 fn orb(clock: AnimatedValue) -> View {
-    let speaking = envelope(clock, 16., 56.);
+    let speaking = envelope(clock, 20., 50.);
     let tap = clock.interpolate(
-        &[0., 11., 15., 19., 51., 55., 59., 100.],
+        &[0., 17., 20., 23., 45., 48., 51., 100.],
         &[1., 1., 0.88, 1., 1., 0.88, 1., 1.],
     );
     view()
@@ -185,13 +193,13 @@ fn orb(clock: AnimatedValue) -> View {
         .w(px(40.))
         .h(px(40.))
         .rounded_full()
-        .bg(rgb(BLUE))
+        .bind_background(&speaking.interpolate_colors(&[0., 1.], &[rgb(theme().strong), rgb(BLUE)]))
         .items_center()
         .justify_center()
         .bind_scale(&tap)
         .child(view().bind_opacity(&speaking.mul(-1.).add(1.)).child(icon(
             Page::Dictation,
-            0xffffff,
+            theme().fg,
             20.,
         )))
         .child(
@@ -217,214 +225,468 @@ fn orb(clock: AnimatedValue) -> View {
                 .child(glyph("M4 3l16 9-7 1 4 7-3 2-4-7-5 5z", theme().fg, 22.)),
         )
 }
-fn spoken(clock: AnimatedValue, ball: bool) -> View {
+
+fn shortcut(clock: AnimatedValue, live: bool) -> View {
     let t = theme();
-    let push = clock.interpolate(
-        &[0., 10., 14., 18., 50., 54., 58., 100.],
-        &[0., 0., 2., 0., 0., 2., 0., 0.],
-    );
-    let delivered = envelope(clock, 64., 99.);
-    let blink = clock
-        .modulo(12.)
-        .interpolate(&[0., 5., 6., 11., 12.], &[1., 1., 0.08, 0.08, 1.]);
-    let key = view()
-        .bind_translate_x(&envelope(clock, 13., 68.).mul(-61.).add(61.))
-        .bind_translate_y(&push)
-        .bind_scale(&push.mul(-0.025).add(1.))
-        .child(keycaps());
-    let bubble = envelope(clock, 18., 63.);
+    let pressed = if live {
+        clock.interpolate(&[0., 49., 50., 51., 100.], &[0., 0., 1., 0., 0.])
+    } else {
+        clock.interpolate(
+            &[0., 8., 10., 12., 13., 52., 54., 56., 57., 100.],
+            &[0., 0., 1., 1., 0., 0., 1., 1., 0., 0.],
+        )
+    };
     view()
-        .flex_col()
-        .gap(px(18.))
-        .max_w(px(438.))
-        .w_full()
+        .absolute()
+        .top(px(121.))
+        .left(px(20.))
+        .h(px(28.))
+        .px(px(10.))
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_b(px(2.5))
+        .border_color(rgb(t.edge))
+        .bind_translate_y(&pressed.mul(2.))
+        .bind_background(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.strong), rgb(BLUE)]))
+        .child(
+            line(SHORTCUT, 12., t.fg)
+                .bind_color(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.fg), rgb(0xffffff)])),
+        )
+}
+
+fn bubble(s: Studio) -> View {
+    let t = theme();
+    action("点这里试说一句", move || s.trying.set(true))
+        .absolute()
+        .left(px(14.))
+        .top(px(-32.))
+        .h(px(24.))
+        .px(px(11.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(t.soft_border))
+        .bg(rgb(t.overlay))
+        .shadow_2xs()
+        .hover(move |v| {
+            v.border_color(rgb(t.accent))
+                .translate_y(px(-1.))
+                .bg(rgb(t.overlay))
+        })
+        .child(line("点这里试说一句", 11.5, t.accent).font_weight(FontWeight::MEDIUM))
         .child(
             view()
-                .h(px(50.))
-                .px(px(6.))
-                .pl(px(15.))
-                .flex_row()
+                .absolute()
+                .bottom(px(-4.))
+                .left(px(22.))
+                .w(px(7.))
+                .h(px(7.))
+                .rotate(deg(45.))
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(t.soft_border))
+                .bg(rgb(t.overlay)),
+        )
+}
+
+fn demo_field(s: Studio, tab: usize, live: bool) -> View {
+    let t = theme();
+    let polish = tab == 1;
+    view()
+        .absolute()
+        .left(px(if polish { 10. } else { 20. }))
+        .top(px([14., 54., 58.][tab]))
+        .w(px(if polish { 420. } else { 400. }))
+        .h(px(if polish { 52. } else { 42. }))
+        .px(px(if polish { 16. } else { 3. }))
+        .pl(px(if polish { 16. } else { 14. }))
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .bg(rgb(t.surface))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(rgb(t.edge))
+        .transition_colors()
+        .duration(duration(150.))
+        .when(!live, |v| {
+            v.cursor_pointer()
+                .label("现场试说")
+                .on_press(move || s.trying.set(true))
+                .hover(move |v| {
+                    v.border_color(rgb(t.accent))
+                        .outline(px(2.))
+                        .outline_color(rgb(t.soft))
+                })
+                .child(bubble(s))
+        })
+        .when(live, |v| {
+            v.border_color(rgb(t.accent))
+                .outline(px(3.))
+                .outline_color(rgb(t.soft))
+        })
+}
+
+fn send(ready: AnimatedNode) -> View {
+    let t = theme();
+    view()
+        .relative()
+        .w(px(34.))
+        .h(px(34.))
+        .rounded(px(4.))
+        .items_center()
+        .justify_center()
+        .bind_background(&ready.interpolate_colors(&[0., 1.], &[rgb(t.strong), rgb(BLUE)]))
+        .child(
+            view()
+                .bind_opacity(&ready.mul(-1.).add(1.))
+                .child(glyph(SEND, t.faint, 15.)),
+        )
+        .child(
+            view()
+                .absolute()
+                .inset(px(0.))
                 .items_center()
-                .rounded(px(8.))
-                .bg(rgb(t.surface))
-                .border_1()
-                .border_color(rgb(t.edge))
+                .justify_center()
+                .bind_opacity(&ready)
+                .child(glyph(SEND, 0xffffff, 15.)),
+        )
+}
+
+fn spoken(s: Studio, clock: AnimatedValue, tab: usize) -> View {
+    let t = theme();
+    let ball = tab == 2;
+    let end = if ball { 54. } else { 66. };
+    let delivered = clock.interpolate(&[0., end - 0.1, end, 100.], &[0., 0., 1., 1.]);
+    let blink = clock
+        .modulo(if ball { 20. } else { 12.5 })
+        .interpolate(&[0., 5., 6., 11., 12.5], &[1., 1., 0., 0., 1.]);
+    let show = envelope(clock, 19., 59.);
+    view()
+        .w_full()
+        .h_full()
+        .child(
+            demo_field(s, tab, false)
                 .child(
                     view()
                         .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .bind_opacity(&delivered)
-                                .child(line(PHRASE, 14., t.fg))
-                                .child(view().w(px(1.5)).h(px(17.)).ml(px(2.)).bg(rgb(t.accent))),
-                        )
+                        .relative()
+                        .justify_center()
+                        .child(line(PHRASE, 13., t.fg).bind_opacity(&delivered))
                         .child(
                             view()
                                 .absolute()
-                                .left(px(0.))
-                                .top(px(2.))
-                                .w(px(1.5))
-                                .h(px(17.))
-                                .bg(rgb(t.accent))
-                                .bind_opacity(&delivered.mul(-1.).add(1.).mul(&blink)),
+                                .left(px(1.))
+                                .w(px(2.))
+                                .h(px(15.))
+                                .bg(rgb(BLUE))
+                                .bind_opacity(&blink)
+                                .bind_translate_x(&delivered.mul(156.)),
+                        ),
+                )
+                .child(send(delivered)),
+        )
+        .when(!ball, |v| {
+            v.child(shortcut(clock, false))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(72.))
+                        .w_full()
+                        .items_center()
+                        .child(
+                            view()
+                                .h(px(32.))
+                                .px(px(12.))
+                                .justify_center()
+                                .bg(rgb(t.overlay))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(t.edge))
+                                .bind_opacity(&show)
+                                .bind_translate_y(&show.mul(-10.).add(10.))
+                                .child(words(clock, PHRASE, 22., 46., t.fg, 13.5)),
                         ),
                 )
                 .child(
                     view()
-                        .w(px(36.))
-                        .h(px(36.))
-                        .rounded(px(5.))
-                        .bg(rgb(BLUE))
+                        .absolute()
+                        .top(px(118.))
+                        .w_full()
                         .items_center()
-                        .justify_center()
-                        .child(glyph(SEND, 0xffffff, 18.)),
-                ),
-        )
-        .child(
-            view().flex_row().justify_center().h(px(36.)).child(
-                view()
-                    .px(px(14.))
-                    .justify_center()
-                    .bg(rgb(t.surface))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(t.edge))
-                    .bind_opacity(&bubble)
-                    .bind_translate_y(&bubble.mul(-8.).add(8.))
-                    .child(words(clock, PHRASE, 21., 48., t.fg, 14.)),
-            ),
-        )
-        .child(
-            view()
-                .relative()
-                .flex_row()
-                .justify_center()
-                .gap(px(24.))
-                .items_center()
-                .h(px(44.))
-                .when(!ball, |v| v.child(key).child(capsule(clock)))
-                .when(ball, |v| v.child(orb(clock))),
-        )
-        .child(view().mt(px(16.)).child(steps(
-            clock,
-            [
-                if ball { "点悬浮球" } else { "按快捷键" },
-                "说话",
-                "文字上屏",
-            ],
-        )))
+                        .child(capsule(clock)),
+                )
+        })
+        .when(ball, |v| {
+            v.child(
+                orb(clock)
+                    .absolute()
+                    .left(px(230.))
+                    .top(px(60.))
+                    .pointer_events(PointerEvents::None),
+            )
+        })
 }
-fn polished(clock: AnimatedValue) -> View {
+
+// 每段文字的位置只由前面已删去或替换的字宽决定，动画期间不触发布局重排。
+fn polished(s: Studio, clock: AnimatedValue) -> View {
     let t = theme();
-    let cleaned = envelope(clock, 56., 99.);
-    let highlight = envelope(clock, 18., 60.);
+    let mut x = 0.;
+    let mut shift = clock.mul(0.);
+    let mut spans = Vec::new();
+    for (old, new, start) in [
+        ("嗯那个，", "", 13.),
+        ("我们明天下午", "", 0.),
+        ("呃大概", "", 22.),
+        ("三点", "", 0.),
+        ("左右开个会吧", "开会", 31.),
+        ("，你看", "", 0.),
+        ("行不行啊", "可以吗？", 41.),
+    ] {
+        let width = old.chars().count() as f32 * 13.;
+        let mut block = view()
+            .absolute()
+            .left(px(x))
+            .bind_translate_x(&shift)
+            .child(line(old, 13., t.fg));
+        if start > 0. {
+            let strike = clock.interpolate(&[0., start, start + 4., 100.], &[0., 0., 1., 1.]);
+            let gone = clock.interpolate(&[0., start + 4., start + 9., 100.], &[0., 0., 1., 1.]);
+            block = block.bind_opacity(&gone.mul(-1.).add(1.)).child(
+                view()
+                    .absolute()
+                    .top(relative(0.5))
+                    .h(px(1.))
+                    .w_full()
+                    .bg(rgb(t.faint))
+                    .bind_opacity(&strike),
+            );
+            let show = clock.interpolate(&[0., start + 8., start + 13., 100.], &[0., 0., 1., 1.]);
+            if !new.is_empty() {
+                spans.push(
+                    view()
+                        .absolute()
+                        .left(px(x))
+                        .bind_translate_x(&shift)
+                        .bind_opacity(&show)
+                        .child(line(new, 13., t.fg).bind_color(&clock.interpolate_colors(
+                            &[0., start + 13., start + 27., 100.],
+                            &[rgb(t.accent), rgb(t.accent), rgb(t.fg), rgb(t.fg)],
+                        ))),
+                );
+            }
+            shift = shift
+                .add(&gone.mul(-width))
+                .add(&show.mul(new.chars().count() as f32 * 13.));
+        }
+        x += width;
+        spans.push(block);
+    }
+    demo_field(s, 1, false).child(
+        view()
+            .relative()
+            .flex_1()
+            .h(px(20.))
+            .overflow_hidden()
+            .bind_opacity(&clock.interpolate(&[0., 4., 91., 97., 100.], &[0., 1., 1., 0., 0.]))
+            .children(spans),
+    )
+}
+
+fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
+    let t = theme();
+    let busy = move || s.busy.get().is_some_and(|v| v.0 == Page::Dictation);
+    let text = s.draft.text;
+    let hint = match tab {
+        1 => format!("按一下 {SHORTCUT}，带口头语随口说一句试试润色…"),
+        2 => "点桌面悬浮球开始说话…".to_owned(),
+        _ => format!("按一下 {SHORTCUT}，直接开始说话…"),
+    };
+    let exit = move || {
+        if !busy() {
+            s.trying.set(false)
+        }
+    };
     view()
-        .max_w(px(438.))
         .w_full()
-        .flex_col()
-        .gap(px(16.))
+        .h_full()
         .child(
-            view()
-                .flex_col()
-                .gap(px(8.))
-                .child(line("口述", 12., t.muted))
+            demo_field(s, tab, true)
                 .child(
-                    view().flex_row().items_center().flex_wrap().children(
-                        [
-                            ("嗯那个，", true),
-                            ("我们明天下午", false),
-                            ("呃大概", true),
-                            ("三点", false),
-                            ("左右", true),
-                            ("开", false),
-                            ("个", true),
-                            ("会", false),
-                            ("吧", true),
-                        ]
-                        .map(|(word, edit)| {
-                            let part = view().relative().child(line(word, 14., t.fg));
-                            if !edit {
-                                return part;
+                    nsh_core::element::input()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .font_family(FONT)
+                        .text_size(px(13.))
+                        .text_color(rgb(t.fg))
+                        .label("现场试说")
+                        .placeholder(hint)
+                        .auto_focus(!s.preview)
+                        .value(move || text.get())
+                        .on_change(move |value: &str| text.set(value.into()))
+                        .readonly(busy)
+                        .on_blur(exit)
+                        .on_key_down(move |e: &KeyEvent| {
+                            if e.key.as_ref() == "Escape" {
+                                exit()
                             }
-                            part.bind_opacity(&highlight.mul(-0.42).add(1.)).child(
-                                view()
-                                    .absolute()
-                                    .left(px(0.))
-                                    .right(px(0.))
-                                    .top(relative(0.5))
-                                    .h(px(1.5))
-                                    .bg(rgb(t.accent))
-                                    .bind_transform(TransformKind::ScaleX, &highlight),
-                            )
                         }),
-                    ),
-                ),
+                )
+                .when(tab != 1, |v| {
+                    v.child(dynamic(move || {
+                        let ready = !text.with(String::is_empty);
+                        view()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded(px(4.))
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(if ready { BLUE } else { t.strong }))
+                            .child(glyph(SEND, if ready { 0xffffff } else { t.faint }, 15.))
+                    }))
+                }),
         )
-        .child(
+        .when(tab != 2, |v| v.child(shortcut(clock, true)))
+        .child(when(busy, move || {
             view()
-                .h(px(24.))
+                .absolute()
+                .top(px(118.))
                 .items_center()
-                .justify_center()
-                .bind_translate_y(&highlight.mul(4.))
-                .child(glyph("M12 3v17m-6-6 6 6 6-6", t.muted, 18.)),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .px(px(14.))
-                .h(px(54.))
-                .rounded(px(8.))
-                .bg(rgb(t.surface))
-                .border_1()
-                .border_color(rgb(t.edge))
-                .child(icon(Page::Assistant, t.accent, 18.))
-                .child(words(clock, "我们明天下午三点开会。", 58., 78., t.fg, 14.))
-                .child(view().flex_1())
+                .w_full()
                 .child(
                     view()
-                        .bind_opacity(&cleaned)
-                        .child(glyph(CHECK, t.success, 15.)),
-                ),
-        )
-        .child(
-            view()
-                .mt(px(16.))
-                .child(steps(clock, ["口语原话", "删去口头语", "整理完成"])),
-        )
+                        .flex_row()
+                        .gap(px(2.))
+                        .items_center()
+                        .justify_center()
+                        .w(px(96.))
+                        .h(px(32.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .bg(rgb(t.surface))
+                        .children((0..19).map(|i| {
+                            view().w(px(2.)).rounded_full().bg(rgb(t.fg)).h(move || {
+                                Length::from(px(
+                                    3. + 19. * s.peaks.with(|p| p[i + 13]).sqrt().min(1.)
+                                ))
+                            })
+                        })),
+                )
+        }))
+        .child(when(
+            move || tab == 0 && busy() && s.partial.with(|v| !v.is_empty()),
+            move || {
+                view()
+                    .absolute()
+                    .top(px(72.))
+                    .items_center()
+                    .w_full()
+                    .child(
+                        nsh_core::element::text(move || s.partial.get())
+                            .font_family(FONT)
+                            .text_size(px(13.5))
+                            .text_color(rgb(t.fg))
+                            .truncate(),
+                    )
+            },
+        ))
 }
 
 pub fn scene(s: Studio) -> AnyElement {
+    let layout = signal((1., 44.));
     let last = stored(s.tab.get_untracked());
-    dynamic(move || {
-        let tab = s.tab.get();
-        if let Some((Page::Dictation, kind)) = s.busy.get() {
-            return activity(s, kind);
-        }
-        let phase = timeline(
-            s,
-            if tab == 1 { 6500. } else { 8000. },
-            if tab == 1 { 86. } else { 51. },
-        );
-        let demo = if tab == 1 {
-            polished(phase)
-        } else {
-            spoken(phase, tab == 2)
-        };
-        let content = view().items_center().justify_center().child(demo);
-        match tab.cmp(&last.replace(tab)) {
-            std::cmp::Ordering::Equal => content,
-            std::cmp::Ordering::Greater => entrance(content, 10.),
-            std::cmp::Ordering::Less => entrance(content, -10.),
-        }
-    })
+    let filled = computed(move || s.draft.text.with(|v| !v.is_empty()));
+    view()
+        .w_full()
+        .h(px(292.))
+        .items_center()
+        .relative()
+        .on_layout(move |b: &Bounds<Points>| {
+            let w = b.size.width.0;
+            layout.set(if w > 580. {
+                (1.25, 32.)
+            } else if w > 510. {
+                (1.12, 38.)
+            } else if w > 450. {
+                (1., 44.)
+            } else if w > 390. {
+                (0.86, 50.)
+            } else {
+                (0.74, 56.)
+            });
+        })
+        .child(dynamic(move || {
+            let tab = s.tab.get().min(2);
+            let live = s.trying.get() || matches!(s.busy.get(), Some((Page::Dictation, _)));
+            let clock = if live {
+                let clock = animated_value(0.);
+                effect(move || {
+                    clock.set(if matches!(s.busy.get(), Some((Page::Dictation, _))) {
+                        50.
+                    } else if filled.get() {
+                        80.
+                    } else {
+                        0.
+                    })
+                });
+                clock
+            } else {
+                timeline(s, [8000., 6500., 5000.][tab], [50., 82., 37.][tab])
+            };
+            let field = if live {
+                live_scene(s, tab, clock)
+            } else if tab == 1 {
+                polished(s, clock)
+            } else {
+                spoken(s, clock, tab)
+            };
+            let first = format!("按一下 {SHORTCUT}");
+            let labels = match tab {
+                1 if live => [
+                    first.as_str(),
+                    "随口说一句，再按一下结束",
+                    "润色后的文字出现在框内",
+                ],
+                1 => ["口语原话", "删掉口头语、改写措辞", "整理好的文字"],
+                2 => ["点悬浮球", "说话，再点一下", "文字出现在输入框"],
+                _ => [first.as_str(), "说话，再按一下结束", "文字出现在输入框"],
+            };
+            let (scale, y) = layout.get();
+            let content = view()
+                .w_full()
+                .h_full()
+                .items_center()
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(y))
+                        .w(px(440.))
+                        .h(px(160.))
+                        .scale(scale)
+                        .transform_origin(nsh_core::TransformOrigin {
+                            y: px(0.).into(),
+                            ..Default::default()
+                        })
+                        .child(field),
+                )
+                .child(
+                    steps(clock, labels, tab, scale <= 1.)
+                        .absolute()
+                        .bottom(px(12.))
+                        .flex_none()
+                        .scale(if scale < 1. { scale } else { 1. }),
+                );
+            let previous = last.replace(tab);
+            if tab == previous {
+                content
+            } else {
+                entrance(content, if tab > previous { 16. } else { -16. })
+            }
+        }))
+        .into_element()
 }
-
 fn activity(s: Studio, kind: Activity) -> View {
     let t = theme();
     view()
@@ -581,53 +843,6 @@ pub fn overview(s: Studio, page: Page) -> AnyElement {
                 .child(icon(page, t.accent, 24.))
                 .child(line(panels::tabs(page)[tab], 13., t.muted));
         }
-        if page == Page::Assistant {
-            return example(s, tab);
-        }
-        let clock = timeline(s, 6800., 48.);
-        let file = tab == 0;
-        view()
-            .flex_col()
-            .items_center()
-            .gap(px(16.))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(20.))
-                    .child(icon(
-                        if file {
-                            Page::Transcript
-                        } else {
-                            Page::Dictation
-                        },
-                        t.accent,
-                        24.,
-                    ))
-                    .child(wave(clock, false))
-                    .child(view().flex_col().gap(px(5.)).children(
-                        [46., 36., 42.].into_iter().enumerate().map(|(i, w)| {
-                            let start = 4. + i as f32 * 16.;
-                            view()
-                                .w(px(w))
-                                .h(px(3.))
-                                .rounded_full()
-                                .bg(rgb(t.track))
-                                .bind_opacity(&clock.interpolate(
-                                    &[0., start, start + 10., 90., 100.],
-                                    &[0.24, 0.24, 1., 1., 0.24],
-                                ))
-                        }),
-                    )),
-            )
-            .child(line(
-                if file {
-                    "选择音视频文件，转写成文字"
-                } else {
-                    "录制会议，同步生成文字"
-                },
-                13.,
-                t.muted,
-            ))
+        example(s, tab)
     })
 }

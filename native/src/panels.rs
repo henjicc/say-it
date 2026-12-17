@@ -9,8 +9,8 @@ use nsh_core::{file_dialog::OpenDialog, prelude::*};
 pub fn tabs(page: Page) -> &'static [&'static str] {
     match page {
         Page::Dictation => &["按键听写", "智能润色", "悬浮球"],
-        Page::Captions => &["基础", "字幕样式", "过滤词"],
-        Page::Transcript => &["音视频文件", "会议录音"],
+        Page::Captions => &["生成字幕", "实时字幕", "字幕编辑"],
+        Page::Transcript => &["上传文件", "实时录音"],
         Page::Assistant => &["智能润色", "翻译输入", "会议纪要"],
         Page::Models => &["模型与目录"],
         Page::Lexicon => &["热词与上下文", "本地规则"],
@@ -110,8 +110,9 @@ fn rules(s: Studio) -> View {
                                 .process(&s.draft.text.get_untracked())
                             {
                                 Ok(text) => {
-                                    s.draft.replace(text);
-                                    s.go(Page::Dictation)
+                                    s.draft.text.set(text);
+                                    s.go(Page::Dictation);
+                                    s.trying.set(true)
                                 }
                                 Err(e) => s.message.set(e),
                             }
@@ -127,7 +128,7 @@ fn rules(s: Studio) -> View {
 fn ai(s: Studio) -> View {
     view()
         .flex_col()
-        .child(pref(s, "听写后智能润色", |p| &mut p.polish))
+        .child(pref(s, "启用智能润色", |p| &mut p.polish))
         .child(when(
             move || s.prefs.with(|p| p.polish),
             move || {
@@ -138,13 +139,32 @@ fn ai(s: Studio) -> View {
             },
         ))
         .child(pref(s, "中文数字转写", |p| &mut p.digits))
-        .child(group("文本处理"))
-        .child(rules(s))
+        .child(group("个性化与规则"))
+        .child(row(
+            "个性设定",
+            value("常用词与背景", NEXT, move || {
+                s.modal.set(Some((Page::Lexicon, 0)))
+            }),
+        ))
+        .child(row(
+            "本地规则",
+            dynamic(move || {
+                value(
+                    if s.prefs.with(|p| p.rules) {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    },
+                    NEXT,
+                    move || s.modal.set(Some((Page::Lexicon, 1))),
+                )
+            }),
+        ))
 }
 
 fn model_row(s: Studio, llm: bool) -> View {
     row(
-        if llm { "整理模型" } else { "识别模型" },
+        if llm { "润色模型" } else { "识别模型" },
         dynamic(move || {
             let (asr, polish) = s.available.get();
             let name = match (llm, asr, polish) {
@@ -158,7 +178,7 @@ fn model_row(s: Studio, llm: bool) -> View {
 }
 
 fn intensity(s: Studio) -> View {
-    select(s, "润色程度", &["标准", "轻度", "深度"], |p| {
+    select(s, "整理程度", &["标准", "轻度", "深度"], |p| {
         &mut p.level
     })
 }
@@ -297,27 +317,95 @@ fn history(s: Studio) -> View {
         }))
 }
 
-fn export(s: Studio, page: Page) -> View {
-    let disabled = move || {
-        s.busy.get().is_some_and(|(owner, _)| owner == page)
-            || s.document(page).text.with(String::is_empty)
-    };
+fn filters(s: Studio) -> View {
+    let t = theme();
     view()
-        .flex_col()
-        .child(group("导出"))
-        .child(
-            view()
-                .flex_row()
-                .child(button("纯文本", false, move || s.export(page, false)).disabled(disabled))
-                .child(button("字幕 SRT", false, move || s.export(page, true)).disabled(disabled)),
-        )
-        .child(line("字幕时间按识别分段估算。", 12., theme().muted))
+        .child(pref(s, "遮蔽敏感词", |p| &mut p.filter_captions))
+        .child(when(
+            move || s.prefs.with(|p| p.filter_captions),
+            move || {
+                view()
+                    .gap(px(8.))
+                    .pt(px(6.))
+                    .child(setting(
+                        s,
+                        "过滤词",
+                        "每行一个词，匹配后显示为星号",
+                        145.,
+                        |p| &mut p.filtered_words,
+                    ))
+                    .child(line("下次开始字幕时生效。", 12., t.muted))
+            },
+        ))
+}
+
+fn dropzone(s: Studio, page: Page) -> View {
+    let t = theme();
+    let path = s.media(page);
+    let hover = signal(false);
+    let pick = move || s.file(page);
+    view()
+        .on_file_drag_enter(move |_: &FileDragEvent| hover.set(true))
+        .on_file_drag_leave(move || hover.set(false))
+        .on_file_drop(move |e: &FileDropEvent| {
+            hover.set(false);
+            if let Some(file) = e
+                .uris
+                .first()
+                .and_then(|url| nsh_core::access::file_url_path(url))
+            {
+                path.set(Some(file))
+            } else {
+                s.message.set("无法读取拖入的文件".into())
+            }
+        })
+        .child(dynamic(move || {
+            if let Some(file) = path.get() {
+                return row(
+                    &file.file_name().unwrap_or_default().to_string_lossy(),
+                    button("更换", false, pick),
+                );
+            }
+            let title = if page == Page::Transcript {
+                "选择或拖入录音文件"
+            } else {
+                "选择或拖入音视频文件"
+            };
+            action(title, pick)
+                .h(px(120.))
+                .rounded(px(8.))
+                .border_1()
+                .border_dashed()
+                .border_color(move || -> AdaptiveColor {
+                    rgb(if hover.get() { t.accent } else { t.edge }).into()
+                })
+                .flex_col()
+                .gap(px(6.))
+                .hover(move |v| v.bg(rgb(t.soft)).border_color(rgb(t.accent)))
+                .child(glyph("M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5", t.subtle, 22.))
+                .child(line(title, 13., t.fg).font_weight(FontWeight::MEDIUM))
+                .when(page == Page::Transcript, |v| {
+                    v.child(line("会议 · 电话 · 访谈 · MP3 / M4A / WAV", 12., t.subtle))
+                })
+        }))
 }
 
 pub fn controls(s: Studio, page: Page, tab: usize) -> View {
     let t = theme();
     let body = view().flex_col();
     match (page, tab) {
+        (Page::Dictation, 0) if s.layout.get_untracked() != Layout::Pro => body
+            .child(row("快捷键", keycaps()))
+            .child(
+                toggle(
+                    "全局听写",
+                    move || s.global_key.get(),
+                    move || s.global_key.update(|v| *v = !*v),
+                )
+                .tooltip(line("仅本次运行有效，结果保留在试说区", 12., t.fg)),
+            )
+            .child(model_row(s, false))
+            .child(microphone(s)),
         (Page::Dictation, 0) => body
             .child(model_row(s, false))
             .child(microphone(s))
@@ -344,7 +432,17 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             move || s.orb.get(),
             move || s.orb.update(|x| *x = !*x),
         )),
-        (Page::Captions, 0) => body
+
+        (Page::Captions, 0) | (Page::Transcript, 0) => body
+            .child(dropzone(s, page))
+            .child(group(if page == Page::Captions {
+                "生成设置"
+            } else {
+                "转写设置"
+            }))
+            .child(model_row(s, false))
+            .when(page == Page::Captions, |v| v.child(filters(s))),
+        (Page::Captions, 1) => body
             .child(model_row(s, false))
             .child(microphone(s))
             .child(toggle(
@@ -352,53 +450,36 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 move || s.floating.get(),
                 move || s.floating.update(|x| *x = !*x),
             ))
-            .child(export(s, page)),
-        (Page::Captions, 2) => body
-            .child(pref(s, "遮蔽敏感词", |p| &mut p.filter_captions))
-            .child(when(
-                move || s.prefs.with(|p| p.filter_captions),
-                move || {
-                    view()
-                        .gap(px(8.))
-                        .pt(px(6.))
-                        .child(setting(
-                            s,
-                            "过滤词",
-                            "每行一个词，匹配后显示为星号",
-                            145.,
-                            |p| &mut p.filtered_words,
-                        ))
-                        .child(line("下次开始字幕时生效。", 12., t.muted))
-                },
-            )),
-        (Page::Captions, _) => body
+            .child(group("字幕样式"))
             .child(select(
                 s,
                 "字幕大小",
                 &["标准", "大", "特大"],
                 |p| &mut p.caption_size,
             ))
-            .child(toggle(
-                "独立字幕窗",
-                move || s.floating.get(),
-                move || s.floating.update(|x| *x = !*x),
-            )),
+            .child(filters(s)),
+        (Page::Captions, _) => body
+            .child(button("导入已有字幕文件", false, move || {
+                s.import_captions()
+            }))
+            .child(group("批量调整"))
+            .child(row(
+                "本地规则",
+                button("配置", false, move || {
+                    s.modal.set(Some((Page::Lexicon, 1)))
+                }),
+            ))
+            .child(
+                button("应用本地规则", false, move || s.clean_captions()).disabled(move || {
+                    s.busy.get().is_some()
+                        || !s.prefs.with(|p| p.rules)
+                        || s.captions.text.with(String::is_empty)
+                }),
+            ),
         (Page::Transcript, _) => body
+            .child(group("实时会议录音"))
             .child(model_row(s, false))
-            .when(tab == 1, |v| v.child(microphone(s)))
-            .child(export(s, page))
-            .child(group("整理"))
-            .child(dynamic(move || {
-                if s.available.get().1 == Model::Current {
-                    button("生成会议纪要", false, move || {
-                        s.transform(Task::Summary, s.transcript.text)
-                    })
-                } else {
-                    button("纪要需要 v2.2 模型", false, move || {
-                        s.go(Page::Models)
-                    })
-                }
-            })),
+            .child(microphone(s)),
         (Page::Assistant, _) => body
             .child(model_row(s, true))
             .when(tab == 0, |v| v.child(intensity(s)))
@@ -463,21 +544,19 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
         (Page::Lexicon, _) => rules(s),
         (Page::History, _) => history(s),
         (Page::Settings, 0) => body
-            .child(group("窗口"))
+            .child(group("界面"))
             .child(mode_switch(s))
             .child(select(s, "外观", &["系统", "浅色", "深色"], |p| {
                 &mut p.theme
             }))
             .child(group("本机"))
             .child(pref(s, "本次运行保留历史", |p| &mut p.history))
-            .child(row(
-                "模型与设备",
-                value("本地模型", NEXT, move || s.go(Page::Models)),
-            ))
-            .child(row(
-                "个人词库",
-                value("管理", NEXT, move || s.go(Page::Lexicon)),
-            )),
+            .when(s.layout.get_untracked() == Layout::Single, |v| {
+                v.child(row(
+                    "模型与服务",
+                    value("管理", NEXT, move || s.go(Page::Models)),
+                ))
+            }),
         (Page::Settings, 1) => microphone(s),
         (Page::Settings, _) => body
             .gap(px(12.))
@@ -506,13 +585,13 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
 pub fn mode_switch(s: Studio) -> View {
     view()
         .child(row(
-            "窗口模式",
+            "界面模式",
             segments(
-                &["简易", "专业"],
+                &["简易模式", "专业模式"],
                 move || s.prefs.with(|p| p.pro as usize),
                 move |i| s.prefs.update(|p| p.pro = i == 1),
             )
-            .w(px(112.)),
+            .w(px(152.)),
         ))
         .child(when(
             move || s.prefs.with(|p| p.pro) && s.layout.get() != Layout::Pro,
@@ -556,15 +635,24 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             .child(icon(Page::Models, 0xffffff, 16.))
             .child(line("选择 v2.2 模型以继续", 13., 0xffffff));
         }
+        if page == Page::Captions && tab == 2 {
+            return view();
+        }
+        let file = tab == 0 && matches!(page, Page::Captions | Page::Transcript);
         let label = match page {
-            Page::Transcript if tab == 0 => "选择音视频文件",
+            Page::Transcript if file => "开始转写",
+            Page::Captions if file => "生成字幕",
             Page::Assistant => ["开始润色", "开始翻译", "生成纪要"][tab],
             Page::Dictation => "开始听写",
             Page::Captions => "开始字幕",
-            _ => "开始录音",
+            _ => "开始录制会议",
         };
         let start = move || match page {
-            Page::Transcript if tab == 0 => s.file(),
+            _ if file => {
+                if let Some(path) = s.media(page).get_untracked() {
+                    s.start(page, Source::File(path))
+                }
+            }
             Page::Assistant => s.transform(
                 [Task::Polish, Task::Translate, Task::Summary][tab],
                 s.assistant.text,
@@ -574,7 +662,8 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
         primary_face(action(label, start))
             .h(px(height))
             .disabled(move || {
-                page == Page::Assistant && s.assistant.text.with(|v| v.trim().is_empty())
+                (file && s.media(page).with(Option::is_none))
+                    || (page == Page::Assistant && s.assistant.text.with(|v| v.trim().is_empty()))
             })
             .gap(px(7.))
             .child(icon(
@@ -588,4 +677,132 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             ))
             .child(line(label, 13.5, 0xffffff).font_weight(FontWeight::MEDIUM))
     })
+}
+
+pub fn readiness(s: Studio) -> View {
+    let t = theme();
+    let (asr, llm) = s.available.get();
+    let ok = asr && (!s.prefs.with(|p| p.polish) || llm != Model::Missing);
+    view()
+        .h(px(24.))
+        .flex_row()
+        .gap(px(8.))
+        .items_center()
+        .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(if ok {
+            t.success
+        } else {
+            0xd97706
+        })))
+        .child(line(
+            if ok {
+                "已就绪"
+            } else {
+                "缺少本地模型"
+            },
+            12.,
+            t.subtle,
+        ))
+        .when(!ok, |v| {
+            v.child(button("查看", false, move || s.go(Page::Models)))
+        })
+}
+
+pub fn more(s: Studio) -> View {
+    let t = theme();
+    let card = move |i: usize, label: &str, description: &str, path: &str| {
+        action(label, move || {
+            s.tab.set(i);
+            s.more.set(true)
+        })
+        .flex_1()
+        .min_h(px(152.))
+        .p(px(20.))
+        .gap(px(0.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(t.line))
+        .bg(rgb(t.surface))
+        .flex_col()
+        .items_start()
+        .justify_start()
+        .hover(move |v| v.border_color(rgb(t.edge)))
+        .child(
+            view()
+                .w_full()
+                .items_center()
+                .flex_row()
+                .justify_between()
+                .child(
+                    view()
+                        .w(px(36.))
+                        .h(px(36.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(t.soft_border))
+                        .bg(rgb(t.soft))
+                        .items_center()
+                        .justify_center()
+                        .child(glyph(path, t.accent, 18.)),
+                )
+                .child(glyph(NEXT, t.faint, 16.)),
+        )
+        .child(
+            line(label, 14.5, t.fg)
+                .font_weight(FontWeight::SEMIBOLD)
+                .mt(px(16.)),
+        )
+        .child(line(description, 12.5, t.muted).mt(px(4.)))
+    };
+    view().flex_1().child(
+        scroll().flex_1().child(
+            view().items_center().p(px(32.)).child(
+                view()
+                    .w_full()
+                    .max_w(px(820.))
+                    .child(heading("更多功能"))
+                    .child(
+                        line(
+                            "按场景选择功能，点进卡片查看配置与实时预览。",
+                            12.5,
+                            t.subtle,
+                        )
+                        .mt(px(4.)),
+                    )
+                    .child(
+                        view()
+                            .mt(px(24.))
+                            .flex_row()
+                            .when(s.layout.get() == Layout::Single, |v| v.flex_col())
+                            .gap(px(14.))
+                            .child(card(
+                                1,
+                                "翻译输入",
+                                "将输入的文字翻译为指定语言。",
+                                "M3 5h12M9 3v2M6 9l6 6M13 5Q11 13 3 17M13 21l4-10 4 10m-6-4h4",
+                            ))
+                            .child(card(
+                                0,
+                                "智能润色",
+                                "去掉口头语、纠正改口并补全标点。",
+                                icon_path(Page::Assistant),
+                            )),
+                    )
+                    .child(
+                        view()
+                            .mt(px(14.))
+                            .flex_row()
+                            .gap(px(14.))
+                            .child(card(
+                                2,
+                                "会议纪要",
+                                "整理会议摘要、核心观点与待办事项。",
+                                icon_path(Page::Transcript),
+                            ))
+                            .when(s.layout.get() != Layout::Single, |v| {
+                                v.child(view().flex_1())
+                            }),
+                    ),
+            ),
+        ),
+    )
 }

@@ -1,4 +1,4 @@
-use crate::application::{Cue, Layout, Page, Preferences};
+use crate::application::{Cue, Export, Layout, Page, Preferences};
 use crate::engine::{Event as Update, Job, Source, Task};
 use nsh_core::prelude::*;
 use std::sync::{
@@ -91,6 +91,11 @@ pub struct Studio {
     pub history: Signal<Vec<(Page, String)>>,
     pub floating: Signal<bool>,
     pub orb: Signal<bool>,
+    caption_media: Signal<Option<std::path::PathBuf>>,
+    transcript_media: Signal<Option<std::path::PathBuf>>,
+    pub modal: Signal<Option<(Page, usize)>>,
+    pub trying: Signal<bool>,
+    pub more: Signal<bool>,
 
     pub available: Signal<(bool, crate::engine::Model)>,
     pub exiting: Stored<bool>,
@@ -133,6 +138,11 @@ impl Studio {
             history: signal(Vec::new()),
             floating: signal(false),
             orb: signal(false),
+            caption_media: signal(None),
+            transcript_media: signal(None),
+            modal: signal(None),
+            trying: signal(false),
+            more: signal(false),
 
             exiting: stored(false),
             global_key: signal(false),
@@ -182,8 +192,11 @@ impl Studio {
     }
 
     pub fn go(self, page: Page) {
+        self.modal.set(None);
+        self.more.set(false);
         if self.page.get_untracked() != page {
             self.tab.set(0);
+            self.trying.set(false);
         }
         self.page.set(page);
     }
@@ -202,6 +215,7 @@ impl Studio {
             self.assistant.replace(text)
         }
         self.go(Page::Assistant);
+        self.more.set(true);
     }
 
     pub fn start(self, page: Page, source: Source) {
@@ -219,6 +233,9 @@ impl Studio {
             Source::File(_) => Activity::File,
         };
         self.live_caption.set(String::new());
+        if page == Page::Dictation {
+            self.trying.set(true)
+        }
         self.busy.set(Some((page, activity)));
         self.message.set(String::new());
         self.partial.set(String::new());
@@ -364,12 +381,89 @@ impl Studio {
         self.start(Page::Assistant, Source::Text(task, text));
     }
 
-    pub fn file(self) {
+    pub fn media(self, page: Page) -> Signal<Option<std::path::PathBuf>> {
+        if page == Page::Captions {
+            self.caption_media
+        } else {
+            self.transcript_media
+        }
+    }
+
+    pub fn clean_captions(self) {
+        let prefs = self.prefs.get_untracked();
+        let result = self.captions.text.with_untracked(|value| {
+            value
+                .lines()
+                .map(|line| {
+                    let text = prefs.process(line)?;
+                    if text.trim().is_empty() || text.contains('\n') {
+                        return Err("清理后有空行或多行，无法保留时间轴，请调整本地规则".to_owned());
+                    }
+                    Ok(text)
+                })
+                .collect::<Result<Vec<_>, String>>()
+        });
+        match result {
+            Ok(lines) => self.captions.text.set(lines.join("\n")),
+            Err(e) => self.message.set(e),
+        }
+    }
+
+    pub fn import_captions(self) {
+        use nsh_core::file_dialog::{FileFilter, OpenDialog};
+        spawn(async move {
+            let dialog = OpenDialog::files().filter(FileFilter::new("字幕文件", ["srt", "vtt"]));
+            let files = match pick_paths(dialog).await {
+                Ok(Some(files)) => files,
+                Ok(None) => return,
+                Err(e) => {
+                    self.message.set(e);
+                    return;
+                }
+            };
+            let Some(file) = files.into_iter().next() else {
+                return;
+            };
+            if self.busy.get_untracked().is_some() {
+                self.message.set("请先结束当前任务".into());
+                return;
+            }
+            let before = self.captions.text.get_untracked();
+            let result = nsh_core::element::blocking(move || {
+                std::fs::read_to_string(file)
+                    .map_err(|e| format!("读取字幕失败：{e}"))
+                    .and_then(|text| crate::application::parse_subtitles(&text))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|v| v);
+            if self.busy.get_untracked().is_some()
+                || self.captions.text.with_untracked(|text| *text != before)
+            {
+                self.message.set("字幕正在处理或已更改，请重新导入".into());
+                return;
+            }
+            match result {
+                Ok(cues) => {
+                    self.captions.replace(
+                        cues.iter()
+                            .map(|v| v.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                    self.captions.track.replace(cues);
+                }
+                Err(e) => self.message.set(e),
+            }
+        });
+    }
+
+    pub fn file(self, page: Page) {
         spawn(async move {
             match pick_paths(nsh_core::file_dialog::OpenDialog::files()).await {
                 Ok(Some(paths)) => {
                     if let Some(path) = paths.into_iter().next() {
-                        self.start(Page::Transcript, Source::File(path))
+                        self.media(page).set(Some(path))
                     }
                 }
                 Ok(None) => {}
@@ -378,7 +472,7 @@ impl Studio {
         });
     }
 
-    pub fn export(self, page: Page, subtitle: bool) {
+    pub fn export(self, page: Page, format: Export) {
         if self.busy.get_untracked().is_some_and(|v| v.0 == page) {
             self.message.set("请在任务结束后导出".into());
             return;
@@ -386,26 +480,24 @@ impl Studio {
         let doc = self.document(page);
         let text = doc.text.get_untracked();
         let track = doc.track;
-        let data = if subtitle {
-            match track.with(|cues| crate::application::srt(cues, &text)) {
+        let data = {
+            match track.with(|cues| crate::application::export_text(cues, &text, format)) {
                 Ok(v) => v,
                 Err(e) => {
                     self.message.set(e);
                     return;
                 }
             }
-        } else {
-            text
         };
         if data.is_empty() {
             self.message.set("请先转写音频".into());
             return;
         }
         spawn(async move {
-            let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(if subtitle {
-                "字幕.srt"
-            } else {
-                "转写.txt"
+            let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(match format {
+                Export::Srt => "字幕.srt",
+                Export::Vtt => "字幕.vtt",
+                Export::Text => "转写.txt",
             });
             match pick_save_path(dialog).await {
                 Ok(Some(path)) => {

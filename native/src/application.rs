@@ -119,7 +119,7 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Self::Dictation => "语音输入",
-            Self::Captions => "实时字幕",
+            Self::Captions => "字幕工具",
             Self::Transcript => "录音转写",
             Self::Assistant => "智能助手",
             Self::Models => "本地模型",
@@ -157,34 +157,97 @@ pub struct Cue {
     pub text: String,
 }
 
-pub fn srt(cues: &[Cue], edited: &str) -> Result<String, String> {
+pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
+    fn stamp(value: &str) -> Option<u64> {
+        let (clock, frac) = value.split_once([',', '.'])?;
+        if !(1..=3).contains(&frac.len()) {
+            return None;
+        }
+        let mut fields = clock.rsplit(':');
+        let sec = fields.next()?.parse::<u64>().ok()?;
+        let min = fields.next()?.parse::<u64>().ok()?;
+        let hour = fields.next().unwrap_or("0").parse::<u64>().ok()?;
+        if sec >= 60 || min >= 60 || hour > 99 || fields.next().is_some() {
+            return None;
+        }
+        Some(
+            ((hour * 60 + min) * 60 + sec) * 1000
+                + frac.parse::<u64>().ok()? * 10u64.pow(3 - frac.len() as u32),
+        )
+    }
+    let normalized = input
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let cues = normalized
+        .split("\n\n")
+        .filter_map(|block| {
+            let mut lines = block.trim().lines().map(str::trim);
+            let first = lines.next()?;
+            if first.starts_with("NOTE") || first.starts_with("WEBVTT") {
+                return None;
+            }
+            let time = if first.contains("-->") {
+                first
+            } else {
+                lines.next()?
+            };
+            let (start, end) = time.split_once("-->")?;
+            let start = stamp(start.trim())?;
+            let end = stamp(end.split_whitespace().next()?)?;
+            if end <= start {
+                return None;
+            }
+            // 编辑器用换行分隔条目，条目内换行保留为 Unicode 行分隔符。
+            let text = lines.collect::<Vec<_>>().join("\u{2028}");
+            (!text.is_empty()).then_some(Cue { start, end, text })
+        })
+        .collect::<Vec<_>>();
+    if cues.is_empty() {
+        return Err("未在该文件中解析出有效字幕条目，请确认是标准 SRT 或 VTT 格式".into());
+    }
+    Ok(cues)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Export {
+    Text,
+    Srt,
+    Vtt,
+}
+
+pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String, String> {
+    if format == Export::Text {
+        return Ok(edited.replace('\u{2028}', "\n"));
+    }
     let lines: Vec<_> = edited.lines().collect();
     if lines.len() != cues.len() || cues.is_empty() || lines.iter().any(|s| s.trim().is_empty()) {
         return Err("请保留每个识别片段一行，或导出纯文本".into());
     }
+    let sep = if format == Export::Vtt { '.' } else { ',' };
     let stamp = |ms: u64| {
         format!(
-            "{:02}:{:02}:{:02},{:03}",
+            "{:02}:{:02}:{:02}{sep}{:03}",
             ms / 3600000,
             ms / 60000 % 60,
             ms / 1000 % 60,
             ms % 1000
         )
     };
-    Ok(cues
-        .iter()
-        .zip(lines)
-        .enumerate()
-        .map(|(i, (cue, line))| {
-            format!(
-                "{}\r\n{} --> {}\r\n{}\r\n\r\n",
-                i + 1,
-                stamp(cue.start),
-                stamp(cue.end),
-                line
-            )
-        })
-        .collect())
+    let mut out = String::new();
+    if format == Export::Vtt {
+        out.push_str("WEBVTT\r\n\r\n")
+    }
+    out.extend(cues.iter().zip(lines).enumerate().map(|(i, (cue, line))| {
+        format!(
+            "{}\r\n{} --> {}\r\n{}\r\n\r\n",
+            i + 1,
+            stamp(cue.start),
+            stamp(cue.end),
+            line.replace('\u{2028}', "\r\n")
+        )
+    }));
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -202,6 +265,17 @@ mod tests {
         assert_eq!(mode.resolve(1024., true, false), Single);
     }
     #[test]
+    fn imported_cues_preserve_multiline_text_and_short_vtt_timestamps() {
+        let cues = parse_subtitles("WEBVTT\n\n00:01.500 --> 00:01.620\n示例甲\n示例乙\n").unwrap();
+        let out = export_text(&cues, &cues[0].text, Export::Srt).unwrap();
+        assert!(out.contains("00:00:01,500 --> 00:00:01,620\r\n示例甲\r\n示例乙"));
+        assert_eq!(parse_subtitles(&out).unwrap(), cues);
+        let vtt = export_text(&cues, &cues[0].text, Export::Vtt).unwrap();
+        assert!(vtt.starts_with("WEBVTT\r\n\r\n1\r\n00:00:01.500"));
+        assert_eq!(parse_subtitles(&vtt).unwrap(), cues);
+        assert!(parse_subtitles("无时间码").is_err());
+    }
+    #[test]
     fn edited_cues_keep_timing() {
         let cues = [Cue {
             start: 3723004,
@@ -209,11 +283,11 @@ mod tests {
             text: "示例".into(),
         }];
         assert!(
-            srt(&cues, "改稿")
+            export_text(&cues, "改稿", Export::Srt)
                 .unwrap()
                 .contains("01:02:03,004 --> 01:02:03,999\r\n改稿")
         );
-        assert!(srt(&cues, "甲\n乙").is_err());
+        assert!(export_text(&cues, "甲\n乙", Export::Srt).is_err());
     }
     #[test]
     fn captions_mask_final_and_in_progress_text() {

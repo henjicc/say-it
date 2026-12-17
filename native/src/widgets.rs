@@ -8,6 +8,10 @@ use nsh_core::{
 pub struct Theme {
     pub bg: u32,
     pub stage: u32,
+    pub overlay: u32,
+    pub strong: u32,
+    pub subtle: u32,
+    pub faint: u32,
     pub surface: u32,
     pub hover: u32,
     pub fg: u32,
@@ -29,38 +33,46 @@ pub fn theme() -> Theme {
     if dark() {
         Theme {
             bg: 0x121212,
-            stage: 0x0e0e0e,
+            stage: 0x0f0f0f,
+            overlay: 0x1f1f1f,
+            strong: 0x2e2e2e,
+            subtle: 0x8c8c8c,
+            faint: 0x5e5e5e,
             surface: 0x1b1b1b,
-            hover: 0x262626,
+            hover: 0x1b1b1b,
             fg: 0xf0f0f0,
             muted: 0xb8b8b8,
             line: 0x292929,
             accent: 0x88b5ff,
             soft: 0x18253c,
-            track: 0x737373,
-            well: 0x232323,
+            track: 0x383838,
+            well: 0x1a1a1a,
             edge: 0x424242,
-            selected: 0x383838,
+            selected: 0x272727,
             soft_border: 0x284263,
-            success: 0x50cda0,
+            success: 0x34d399,
         }
     } else {
         Theme {
             bg: 0xf8f9fb,
-            stage: 0xf0f2f6,
+            stage: 0xf3f4f5,
+            overlay: 0xffffff,
+            strong: 0xe2e7ef,
+            subtle: 0x526175,
+            faint: 0x8b98ab,
             surface: 0xffffff,
-            hover: 0xe9edf3,
-            fg: 0x111827,
-            muted: 0x526074,
-            line: 0xe4e7ec,
+            hover: 0xf0f1f3,
+            fg: 0x0f172a,
+            muted: 0x3b495e,
+            line: 0xe3e5e8,
             accent: 0x1d52c5,
             soft: 0xe2ecff,
-            track: 0x93a1b5,
-            well: 0xeceff3,
-            edge: 0xd1d7e0,
+            track: 0xc2cbd6,
+            well: 0xebeff5,
+            edge: 0xcdd1d9,
             selected: 0xffffff,
             soft_border: 0xc9dbfb,
-            success: 0x087d60,
+            success: 0x059669,
         }
     }
 }
@@ -95,8 +107,8 @@ pub fn entrance(v: View, dx: f32) -> View {
         return v;
     }
     let phase = animated_value(0.);
-    let _ = phase.timing(1., 190., Easing::Bezier(0.2, 0.75, 0.2, 1.));
-    v.bind_opacity(&phase)
+    let _ = phase.timing(1., 280., Easing::Bezier(0.22, 1., 0.36, 1.));
+    v.bind_opacity(&phase.interpolate(&[0., 0.55, 1.], &[0., 1., 1.]))
         .bind_translate_x(&phase.interpolate(&[0., 1.], &[dx, 0.]))
 }
 
@@ -291,7 +303,16 @@ pub fn segments(
     read: impl Fn() -> usize + 'static,
     set: impl Fn(usize) + 'static,
 ) -> View {
+    segmented(names, &[], read, set)
+}
+pub fn segmented(
+    names: &[&str],
+    paths: &[&'static str],
+    read: impl Fn() -> usize + 'static,
+    set: impl Fn(usize) + 'static,
+) -> View {
     let t = theme();
+    let active_color = if dark() { t.fg } else { t.accent };
     let selected = computed(read);
     let count = names.len();
     let set = std::rc::Rc::new(set);
@@ -305,16 +326,19 @@ pub fn segments(
         .rounded(px(5.))
         .bg(rgb(t.selected))
         .border_1()
-        .border_color(rgb(t.line))
+        .shadow_2xs()
+        .border_color(rgb(t.edge))
         .transition_transform()
         .duration(duration(180.))
         .ease_out()
         .translate_x(move || relative(selected.get() as f32));
     view()
         .bg(rgb(t.well))
+        .border_1()
+        .border_color(rgb(t.line))
         .rounded(px(7.))
         .p(px(2.))
-        .h(px(30.))
+        .h(px(if paths.is_empty() { 30. } else { 32. }))
         .flex_none()
         .role(AccessibilityRole::Radiogroup)
         .child(view().relative().flex_row().flex_1().child(thumb).children(
@@ -350,14 +374,27 @@ pub fn segments(
                     .px(px(6.))
                     .rounded(px(5.))
                     .hover(|v| v.bg(rgba(0x8080800c)))
+                    .when_some(paths.get(i).copied(), |v, path| {
+                        v.child(dynamic(move || {
+                            glyph(
+                                path,
+                                if selected.get() == i {
+                                    active_color
+                                } else {
+                                    t.muted
+                                },
+                                14.,
+                            )
+                        }))
+                    })
                     .child(
-                        line(*name, 12.5, t.fg)
+                        line(*name, 12., t.fg)
                             .font_weight(FontWeight::MEDIUM)
                             .transition_colors()
                             .duration(duration(FAST))
                             .text_color(move || -> AdaptiveColor {
                                 rgb(if selected.get() == i {
-                                    t.accent
+                                    active_color
                                 } else {
                                     t.muted
                                 })
@@ -470,3 +507,12 @@ pub fn menu_shadow() -> Vec<nsh_core::BoxShadow> {
         ]
     }
 }
+
+pub const GRID: &str = "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z";
+pub const VOLUME: &str = "M3 9v6h4l5 5V4L7 9zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14";
+pub const INFO: &str = "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.1";
+pub const SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘ ⇧ D"
+} else {
+    "Ctrl + Shift + D"
+};
