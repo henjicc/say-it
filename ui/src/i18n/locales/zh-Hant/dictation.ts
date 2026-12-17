@@ -639,6 +639,8 @@ export const zhHantDictation: Record<keyof typeof zhDictation, string> = {
   "dictation.sections.deleteExtraAria": "刪除備用快捷鍵 {index}",
   "dictation.sections.mic": "麥克風",
   "dictation.sections.micHint": "語音輸入與即時字幕的麥克風共用此設定。",
+  "dictation.sections.muteSystemAudio": "辨識時靜音電腦",
+  "dictation.sections.muteSystemAudioHint": "開始語音輸入時暫時靜音系統輸出，避免音樂或影片串音；停止或取消錄音後自動恢復。若開始前原本就處於靜音狀態，則不會取消靜音。",
   "dictation.sections.asrModel": "辨識模型",
   "dictation.sections.pickAsrModel": "選擇語音辨識模型",
   "dictation.sections.autoPunct": "自動加標點",

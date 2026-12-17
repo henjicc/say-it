@@ -150,4 +150,16 @@ describe("内置模板升级", () => {
       weixin: "general",
     });
   });
+
+  it("识别时静音电脑默认关闭，水合仅接受布尔真值", async () => {
+    const { hydrateDictPrefs } = await import("./useDictPrefs");
+    hydrateDictPrefs({});
+    expect(useDictPrefs.getState().prefs.muteSystemAudio).toBe(false);
+
+    hydrateDictPrefs({ muteSystemAudio: true });
+    expect(useDictPrefs.getState().prefs.muteSystemAudio).toBe(true);
+
+    hydrateDictPrefs({ muteSystemAudio: "yes" });
+    expect(useDictPrefs.getState().prefs.muteSystemAudio).toBe(false);
+  });
 });

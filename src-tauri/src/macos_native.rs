@@ -160,6 +160,16 @@ struct NativeInputState {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MacSavedMute {
+    pub(crate) device_id: u32,
+    pub(crate) mode: u8,
+    pub(crate) channel_mask: u8,
+    pub(crate) reserved: u16,
+    pub(crate) saved_volume: f32,
+}
+
+#[repr(C)]
 struct NativeRect {
     x: f64,
     y: f64,
@@ -324,6 +334,11 @@ unsafe extern "C" {
         error: *mut *mut c_char,
     ) -> *mut c_void;
     fn sayit_macos_system_audio_stop(handle: *mut c_void);
+    fn sayit_macos_system_mute_acquire(
+        out_saved: *mut MacSavedMute,
+        error: *mut *mut c_char,
+    ) -> bool;
+    fn sayit_macos_system_mute_restore(saved: MacSavedMute, error: *mut *mut c_char) -> bool;
     fn sayit_macos_place_indicator_window(
         ns_window: *mut c_void,
         width: f64,
@@ -1237,6 +1252,31 @@ pub(crate) fn press_return(process_id: u32) -> Result<(), String> {
         Ok(())
     } else {
         Err(unsafe { take_string(error) }.unwrap_or_else(|| "macOS 模拟回车失败".into()))
+    }
+}
+
+pub(crate) fn acquire_system_mute() -> Result<Option<MacSavedMute>, String> {
+    let mut saved = MacSavedMute::default();
+    let mut error = std::ptr::null_mut();
+    if unsafe { sayit_macos_system_mute_acquire(&mut saved, &mut error) } {
+        if !error.is_null() {
+            let _ = unsafe { take_string(error) };
+        }
+        Ok((saved.mode != 0).then_some(saved))
+    } else {
+        Err(unsafe { take_string(error) }.unwrap_or_else(|| "macOS 静音默认音频输出失败".into()))
+    }
+}
+
+pub(crate) fn restore_system_mute(saved: MacSavedMute) -> Result<(), String> {
+    let mut error = std::ptr::null_mut();
+    if unsafe { sayit_macos_system_mute_restore(saved, &mut error) } {
+        if !error.is_null() {
+            let _ = unsafe { take_string(error) };
+        }
+        Ok(())
+    } else {
+        Err(unsafe { take_string(error) }.unwrap_or_else(|| "macOS 恢复默认音频输出失败".into()))
     }
 }
 

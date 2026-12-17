@@ -190,6 +190,27 @@ export function MicRow({ label }: { label?: string }) {
   );
 }
 
+/** 语音输入录音期间临时静音系统默认输出，两种模式共用。 */
+export function MuteSystemAudioRow() {
+  const t = useT();
+  const enabled = useDictPrefs((s) => s.prefs.muteSystemAudio);
+  const patch = useDictPrefs((s) => s.patch);
+  return (
+    <Row
+      label={t("dictation.sections.muteSystemAudio")}
+      hint={t("dictation.sections.muteSystemAudioHint")}
+      controlId="dictation-mute-system-audio"
+    >
+      <Switch
+        id="dictation-mute-system-audio"
+        checked={enabled}
+        onChange={(checked) => void patch({ muteSystemAudio: checked })}
+        label={t("dictation.sections.muteSystemAudio")}
+      />
+    </Row>
+  );
+}
+
 /** label 是「用途」页里按功能名显示的行名，功能页里用默认名。 */
 export function AsrModelRow({ label, hint }: { label?: string; hint?: string } = {}) {
   const t = useT();
@@ -305,6 +326,7 @@ export function BasicsSection() {
       </Group>
       <Group title={t("dictation.sections.groupRecognition")}>
         <MicRow />
+        <MuteSystemAudioRow />
         <AsrModelRow />
         <LocalPunctuationRow />
         <LocalItnRow />

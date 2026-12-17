@@ -1023,6 +1023,7 @@ fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
     match event {
         tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         tauri::RunEvent::Exit => {
+            desktop::restore_system_mute_if_active();
             desktop::spout_subtitle::shutdown();
             ime::shutdown(app);
             providers::local_llm::release(None);

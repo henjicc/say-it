@@ -637,6 +637,8 @@ export const zhDictation = {
   "dictation.sections.deleteExtraAria": "删除备用快捷键 {index}",
   "dictation.sections.mic": "麦克风",
   "dictation.sections.micHint": "语音输入和实时字幕的麦克风共用这一设置。",
+  "dictation.sections.muteSystemAudio": "识别时静音电脑",
+  "dictation.sections.muteSystemAudioHint": "开始语音输入时临时静音系统输出，避免音乐或视频串音；停止或取消录音后自动恢复。若开始前本就静音，则不会取消静音。",
   "dictation.sections.asrModel": "识别模型",
   "dictation.sections.pickAsrModel": "选择语音识别模型",
   "dictation.sections.autoPunct": "自动加标点",

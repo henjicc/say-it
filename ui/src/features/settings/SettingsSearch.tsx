@@ -83,6 +83,15 @@ export function getSettingsSearchItems(translate: typeof defaultT = defaultT): S
       keywords: "麦克风 输入设备 录音设备 音频输入 microphone input device audio recording",
     },
     {
+      id: "mute-system-audio",
+      label: translate("settings.search.item.muteSystemAudio.label"),
+      target: { view: "dictation", section: "basics" },
+      tabLabel: dictationTab,
+      section: translate("settings.search.item.muteSystemAudio.section"),
+      targetText: translate("settings.search.item.muteSystemAudio.target"),
+      keywords: "识别时静音电脑 静音 电脑 音乐 串音 系统音频 录音 语音输入 mute system audio music ducking silence",
+    },
+    {
       id: "local-itn",
       label: translate("settings.search.item.localItn.label"),
       target: { view: "dictation", section: "basics" },

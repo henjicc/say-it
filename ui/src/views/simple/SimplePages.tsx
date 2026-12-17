@@ -27,7 +27,7 @@ import { useFloatingOrbStore } from "@/store/useFloatingOrbStore";
 import { useLiveInterpretStore } from "@/store/useLiveInterpretStore";
 import { useMouseGestureStore } from "@/store/useMouseGestureStore";
 import { useUiStore, type AssistantActionKey } from "@/store/useUiStore";
-import { AsrModelRow, MicRow, RapidClickRow, ShortcutRows } from "@/views/dictation/DictationSections";
+import { AsrModelRow, MicRow, MuteSystemAudioRow, RapidClickRow, ShortcutRows } from "@/views/dictation/DictationSections";
 import { PersonaModal } from "@/views/CustomizationView";
 import { LocalRulesModal } from "@/views/LocalRulesPanel";
 import { QuickSnippetsModal } from "@/views/QuickSnippetsPanel";
@@ -276,6 +276,7 @@ export function SimpleDictation() {
                 <AutoIntentRow simple onOpenPolish={() => selectFeature("polish")} />
                 <AsrModelRow />
                 <MicRow />
+                <MuteSystemAudioRow />
               </Group>
             )}
 

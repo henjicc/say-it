@@ -639,6 +639,8 @@ export const enDictation: Record<keyof typeof zhDictation, string> = {
   "dictation.sections.deleteExtraAria": "Delete backup shortcut {index}",
   "dictation.sections.mic": "Microphone",
   "dictation.sections.micHint": "Shared between Voice Input and Live Subtitles.",
+  "dictation.sections.muteSystemAudio": "Mute Computer While Listening",
+  "dictation.sections.muteSystemAudioHint": "Temporarily mutes system audio output while recording voice input to prevent music or video bleed, and restores it when recording stops or is cancelled. Stays muted if it was already muted beforehand.",
   "dictation.sections.asrModel": "Recognition Model",
   "dictation.sections.pickAsrModel": "Select speech recognition model",
   "dictation.sections.autoPunct": "Auto Punctuation",

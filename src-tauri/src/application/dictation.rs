@@ -327,6 +327,8 @@ struct DictationPrefs {
     keep_alive_ms: u64,
     /// 麦克风常开：应用启动后即保持打开，听写结束不自动释放，消除冷启延迟。
     mic_always_on: bool,
+    /// 语音输入录音期间临时静音系统默认输出，避免背景音频串入麦克风。
+    mute_system_audio: bool,
     cue_enabled: bool,
     cue_start: String,
     cue_end: String,
@@ -380,6 +382,7 @@ impl Default for DictationPrefs {
             asr_model: crate::providers::registry::default_realtime_model().into(),
             keep_alive_ms: 600_000,
             mic_always_on: false,
+            mute_system_audio: false,
             cue_enabled: true,
             cue_start: "beep-up".into(),
             cue_end: "beep-down".into(),
@@ -570,6 +573,8 @@ struct Session {
     recorded_ms: Option<u64>,
     injected_epoch: Option<u64>,
     lease: Option<AudioLease>,
+    /// 录音期间持有的系统输出临时静音守卫；停止、取消、失败或覆盖会话时 Drop 自动恢复。
+    mute_guard: Option<crate::desktop::SystemMuteGuard>,
     prefs: DictationPrefs,
     /// 本次听写按前台软件解析出的后处理配置；`None` 表示尚未开始，回落全局。
     effective: Option<EffectivePostProcessing>,
@@ -1471,6 +1476,11 @@ async fn start_session(
             return Err(error);
         }
     };
+    let mute_guard = if prefs.mute_system_audio {
+        crate::desktop::acquire_system_mute()
+    } else {
+        None
+    };
     let public_id = Uuid::new_v4().to_string();
     let inline_demo = !inline_follow_up
         && state.dictation_runtime.inline_demo.load(Ordering::Acquire)
@@ -1496,12 +1506,13 @@ async fn start_session(
                 .map(|identity| identity.process_name.as_str())
                 .unwrap_or(""),
         );
-    {
+    let prev_mute_guard = {
         let mut s = state
             .dictation_runtime
             .session
             .lock()
             .map_err(|_| "听写状态锁失败")?;
+        let prev_mute_guard = s.mute_guard.take();
         s.processing_cancellation.cancel();
         s.ime_bridge = None;
         *s = Session {
@@ -1516,6 +1527,7 @@ async fn start_session(
             public_id: Some(public_id),
             sample_rate: mic.sample_rate,
             lease: Some(lease),
+            mute_guard,
             prefs: prefs.clone(),
             effective: Some(effective),
             inject_method,
@@ -1532,7 +1544,9 @@ async fn start_session(
             ime_bridge: Some(ime_controller),
             ..Session::default()
         };
-    }
+        prev_mute_guard
+    };
+    drop(prev_mute_guard);
     let preroll = if mode == DictationMode::Realtime {
         crate::state::AsrPreroll::Enabled
     } else {
@@ -1661,7 +1675,7 @@ async fn start_session(
 }
 
 fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
-    let lease = state
+    let (lease, mute_guard) = state
         .dictation_runtime
         .session
         .lock()
@@ -1682,8 +1696,10 @@ fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
             s.save_history_audio = false;
             s.history_audio_wav = None;
             s.ime_bridge = None;
-            s.lease.take()
-        });
+            Some((s.lease.take(), s.mute_guard.take()))
+        })
+        .unwrap_or((None, None));
+    drop(mute_guard);
     crate::desktop::native_candidate::end_voice_dictation_suppression(epoch);
     if let Some(lease) = lease {
         let _ = release_backend_mic_inner(state, &lease);
@@ -2229,7 +2245,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
-    let (epoch, mode, session_id, prefs, raw_done, lease, inline_follow_up, cursor_capsule, trigger, inline_demo, save_history_audio, mid_speech) = {
+    let (epoch, mode, session_id, prefs, raw_done, lease, mute_guard, inline_follow_up, cursor_capsule, trigger, inline_demo, save_history_audio, mid_speech) = {
         let mut s = state
             .dictation_runtime
             .session
@@ -2271,6 +2287,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
             s.prefs.clone(),
             s.raw_done.take(),
             s.lease.clone(),
+            s.mute_guard.take(),
             s.assistant_request
                 .as_ref()
                 .is_some_and(|request| request.follow_up),
@@ -2293,6 +2310,8 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     if let Some(lease) = lease.as_ref() {
         pause_backend_mic_inner(&state, lease)?;
     }
+    // 麦克风已停采，立即恢复系统输出（早于后处理与结束提示音）。
+    drop(mute_guard);
     let recording = if mode == Some(DictationMode::File) {
         let result = drain_file_recording(raw_done).await;
         match result {
@@ -2464,6 +2483,7 @@ async fn cancel_session(
         asr,
         file_job,
         lease,
+        mute_guard,
         temp_path,
         active_app_context,
         active_app_context_cancellation,
@@ -2501,6 +2521,7 @@ async fn cancel_session(
             s.asr_session_id.take(),
             s.file_job_id.take(),
             s.lease.take(),
+            s.mute_guard.take(),
             s.temp_audio_path.take(),
             s.active_app_context.take(),
             s.active_app_context_cancellation.take(),
@@ -2570,6 +2591,7 @@ async fn cancel_session(
         let _ = release_backend_mic_inner(&state, &lease);
         let _ = state.audio_session.release(&lease);
     }
+    drop(mute_guard);
     if let Some(id) = asr {
         let _ = stop_asr_stream_inner(&id, &state);
     }
@@ -2940,6 +2962,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
         method,
         mode,
         lease,
+        mute_guard,
         asr,
         mut temp_path,
         history_audio_wav,
@@ -2988,6 +3011,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             method,
             s.mode,
             s.lease.take(),
+            s.mute_guard.take(),
             s.asr_session_id.take(),
             s.temp_audio_path.take(),
             s.history_audio_wav.take(),
@@ -3010,6 +3034,7 @@ async fn finalize(app: AppHandle, epoch: u64) {
             s.ime_bridge.take(),
         )
     };
+    drop(mute_guard);
     struct FinalizeImeGuard {
         epoch: u64,
         ctrl: Option<ime_bridge::VoiceImeController>,
@@ -4540,6 +4565,7 @@ async fn fail_internal(
     let _guard = operation.lock().await;
     let (
         lease,
+        mute_guard,
         mut temp_path,
         history_audio_wav,
         save_history_audio,
@@ -4579,6 +4605,7 @@ async fn fail_internal(
         );
         (
             s.lease.take(),
+            s.mute_guard.take(),
             s.temp_audio_path.take(),
             s.history_audio_wav.take(),
             save_history_audio,
@@ -4602,6 +4629,7 @@ async fn fail_internal(
         let _ = release_backend_mic_inner(&state, &lease);
         let _ = state.audio_session.release(&lease);
     }
+    drop(mute_guard);
     if let Some(id) = asr {
         let _ = stop_asr_stream_inner(&id, &state);
     }
@@ -6336,5 +6364,15 @@ mod tests {
         assert!(is_accessibility_permission_error("缺少輔助使用權限"));
         assert!(is_accessibility_permission_error("Missing Accessibility permission"));
         assert!(!is_accessibility_permission_error("焦点窗口不支持输入"));
+    }
+
+    #[test]
+    fn mute_system_audio_defaults_off_and_deserializes_from_camel_case() {
+        let legacy: DictationPrefs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!legacy.mute_system_audio);
+
+        let enabled: DictationPrefs =
+            serde_json::from_value(serde_json::json!({ "muteSystemAudio": true })).unwrap();
+        assert!(enabled.mute_system_audio);
     }
 }

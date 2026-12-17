@@ -846,6 +846,8 @@ export interface DictPrefs extends DspParams {
   keepAliveMs: number;
   /** 麦克风常开：软件启动后保持麦克风待命，消除冷启延迟。 */
   micAlwaysOn: boolean;
+  /** 语音输入录音期间临时静音系统默认输出，避免背景音乐或视频串音。 */
+  muteSystemAudio: boolean;
   cueEnabled: boolean;
   cueStart: CueKind;
   cueEnd: CueKind;
@@ -910,6 +912,7 @@ function defaults(): DictPrefs {
     asrModel: DEFAULT_REALTIME_ASR_MODEL,
     keepAliveMs: 600000,
     micAlwaysOn: false,
+    muteSystemAudio: false,
     cueEnabled: true,
     cueHoldEnabled: true,
     cueHoldMinutes: 10,
@@ -1003,6 +1006,7 @@ function readStored(): DictPrefs {
   }
   base.localRules = mergeLocalRules(base.localRules);
   base.snippetsEnabled = base.snippetsEnabled !== false;
+  base.muteSystemAudio = base.muteSystemAudio === true;
   base.snippetsHomophoneMatch = base.snippetsHomophoneMatch !== false;
   base.snippets = normalizeQuickSnippets(base.snippets);
   base.smartPolishLevels = normalizePolishLevels(base.smartPolishLevels);
@@ -1171,6 +1175,7 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     : 0;
   next.localRules = mergeLocalRules(next.localRules);
   next.snippetsEnabled = typeof storedSnippetsEnabled === "boolean" ? storedSnippetsEnabled : true;
+  next.muteSystemAudio = next.muteSystemAudio === true;
   next.snippetsHomophoneMatch = typeof storedSnippetsHomophoneMatch === "boolean"
     ? storedSnippetsHomophoneMatch
     : true;

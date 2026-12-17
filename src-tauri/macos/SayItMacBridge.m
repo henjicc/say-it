@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Carbon/Carbon.h>
 #import <CoreMedia/CoreMedia.h>
@@ -4747,4 +4748,258 @@ void sayit_macos_hide_permission_helper(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [[SayItPermissionHelperController shared] hide];
     });
+}
+
+// ============================================================================
+// macOS 系统默认输出临时静音与恢复（语音输入防串音）
+// ============================================================================
+
+typedef struct {
+    uint32_t device_id;
+    uint8_t mode;
+    uint8_t channel_mask;
+    uint16_t reserved;
+    float saved_volume;
+} SayItMacSavedMute;
+
+enum {
+    SayItMacMuteModeNone = 0,
+    SayItMacMuteModeMainMute = 1,
+    SayItMacMuteModeChannelMute = 2,
+    SayItMacMuteModeVirtualVolume = 3,
+};
+
+static AudioDeviceID SayItDefaultOutputDevice(void) {
+    AudioDeviceID deviceId = kAudioObjectUnknown;
+    UInt32 size = sizeof(deviceId);
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    OSStatus status = AudioObjectGetPropertyData(
+        kAudioObjectSystemObject,
+        &addr,
+        0,
+        NULL,
+        &size,
+        &deviceId
+    );
+    if (status != noErr) {
+        return kAudioObjectUnknown;
+    }
+    return deviceId;
+}
+
+static bool SayItOutputDeviceIsAlive(AudioDeviceID deviceId) {
+    if (deviceId == kAudioObjectUnknown) {
+        return false;
+    }
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (!AudioObjectHasProperty(deviceId, &addr)) {
+        return false;
+    }
+    UInt32 alive = 0;
+    UInt32 size = sizeof(alive);
+    OSStatus status = AudioObjectGetPropertyData(deviceId, &addr, 0, NULL, &size, &alive);
+    return status == noErr && alive != 0;
+}
+
+static bool SayItHasSettableOutputProperty(
+    AudioDeviceID deviceId,
+    AudioObjectPropertySelector selector,
+    AudioObjectPropertyElement element
+) {
+    AudioObjectPropertyAddress addr = {
+        selector,
+        kAudioDevicePropertyScopeOutput,
+        element
+    };
+    if (!AudioObjectHasProperty(deviceId, &addr)) {
+        return false;
+    }
+    Boolean settable = false;
+    OSStatus status = AudioObjectIsPropertySettable(deviceId, &addr, &settable);
+    return status == noErr && settable;
+}
+
+bool sayit_macos_system_mute_acquire(SayItMacSavedMute *out_saved, char **error) {
+    @autoreleasepool {
+        if (out_saved == NULL) {
+            SayItSetError(error, @"缺少静音状态输出参数");
+            return false;
+        }
+        memset(out_saved, 0, sizeof(*out_saved));
+        AudioDeviceID deviceId = SayItDefaultOutputDevice();
+        if (deviceId == kAudioObjectUnknown) {
+            SayItSetError(error, @"未找到默认音频输出设备");
+            return false;
+        }
+
+        if (SayItHasSettableOutputProperty(deviceId, kAudioDevicePropertyMute, kAudioObjectPropertyElementMain)) {
+            AudioObjectPropertyAddress addr = {
+                kAudioDevicePropertyMute,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            UInt32 muted = 0;
+            UInt32 size = sizeof(muted);
+            OSStatus status = AudioObjectGetPropertyData(deviceId, &addr, 0, NULL, &size, &muted);
+            if (status != noErr) {
+                SayItSetError(error, [NSString stringWithFormat:@"读取主声道静音状态失败（OSStatus=%d）", (int)status]);
+                return false;
+            }
+            if (muted != 0) {
+                return true;
+            }
+            UInt32 muteOn = 1;
+            status = AudioObjectSetPropertyData(deviceId, &addr, 0, NULL, sizeof(muteOn), &muteOn);
+            if (status != noErr) {
+                SayItSetError(error, [NSString stringWithFormat:@"设置主声道静音失败（OSStatus=%d）", (int)status]);
+                return false;
+            }
+            out_saved->device_id = (uint32_t)deviceId;
+            out_saved->mode = SayItMacMuteModeMainMute;
+            return true;
+        }
+
+        bool ch1Supported = SayItHasSettableOutputProperty(deviceId, kAudioDevicePropertyMute, 1);
+        bool ch2Supported = SayItHasSettableOutputProperty(deviceId, kAudioDevicePropertyMute, 2);
+        if (ch1Supported || ch2Supported) {
+            uint8_t mask = 0;
+            AudioObjectPropertyElement channels[2] = { 1, 2 };
+            bool supported[2] = { ch1Supported, ch2Supported };
+            for (int i = 0; i < 2; i++) {
+                if (!supported[i]) continue;
+                AudioObjectPropertyAddress addr = {
+                    kAudioDevicePropertyMute,
+                    kAudioDevicePropertyScopeOutput,
+                    channels[i]
+                };
+                UInt32 muted = 0;
+                UInt32 size = sizeof(muted);
+                if (AudioObjectGetPropertyData(deviceId, &addr, 0, NULL, &size, &muted) == noErr && muted == 0) {
+                    UInt32 muteOn = 1;
+                    if (AudioObjectSetPropertyData(deviceId, &addr, 0, NULL, sizeof(muteOn), &muteOn) == noErr) {
+                        mask |= (uint8_t)(1u << i);
+                    }
+                }
+            }
+            if (mask != 0) {
+                out_saved->device_id = (uint32_t)deviceId;
+                out_saved->mode = SayItMacMuteModeChannelMute;
+                out_saved->channel_mask = mask;
+            }
+            return true;
+        }
+
+        if (SayItHasSettableOutputProperty(
+                deviceId,
+                kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                kAudioObjectPropertyElementMain)) {
+            AudioObjectPropertyAddress addr = {
+                kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            Float32 volume = 0.0f;
+            UInt32 size = sizeof(volume);
+            OSStatus status = AudioObjectGetPropertyData(deviceId, &addr, 0, NULL, &size, &volume);
+            if (status != noErr) {
+                SayItSetError(error, [NSString stringWithFormat:@"读取输出设备音量失败（OSStatus=%d）", (int)status]);
+                return false;
+            }
+            if (volume <= 0.0001f) {
+                return true;
+            }
+            Float32 zero = 0.0f;
+            status = AudioObjectSetPropertyData(deviceId, &addr, 0, NULL, sizeof(zero), &zero);
+            if (status != noErr) {
+                SayItSetError(error, [NSString stringWithFormat:@"临时调低输出音量失败（OSStatus=%d）", (int)status]);
+                return false;
+            }
+            out_saved->device_id = (uint32_t)deviceId;
+            out_saved->mode = SayItMacMuteModeVirtualVolume;
+            out_saved->saved_volume = volume;
+            return true;
+        }
+
+        SayItSetError(error, @"当前默认音频输出设备不支持静音或音量控制");
+        return false;
+    }
+}
+
+bool sayit_macos_system_mute_restore(SayItMacSavedMute saved, char **error) {
+    @autoreleasepool {
+        if (saved.mode == SayItMacMuteModeNone) {
+            return true;
+        }
+        AudioDeviceID deviceId = (AudioDeviceID)saved.device_id;
+        if (!SayItOutputDeviceIsAlive(deviceId)) {
+            deviceId = SayItDefaultOutputDevice();
+        }
+        if (deviceId == kAudioObjectUnknown) {
+            SayItSetError(error, @"未找到可恢复静音状态的音频输出设备");
+            return false;
+        }
+
+        if (saved.mode == SayItMacMuteModeMainMute) {
+            AudioObjectPropertyAddress addr = {
+                kAudioDevicePropertyMute,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            UInt32 muteOff = 0;
+            OSStatus status = AudioObjectSetPropertyData(deviceId, &addr, 0, NULL, sizeof(muteOff), &muteOff);
+            if (status != noErr) {
+                SayItSetError(error, [NSString stringWithFormat:@"恢复主声道静音失败（OSStatus=%d）", (int)status]);
+                return false;
+            }
+            return true;
+        }
+
+        if (saved.mode == SayItMacMuteModeChannelMute) {
+            AudioObjectPropertyElement channels[2] = { 1, 2 };
+            OSStatus lastErr = noErr;
+            for (int i = 0; i < 2; i++) {
+                if ((saved.channel_mask & (uint8_t)(1u << i)) == 0) continue;
+                AudioObjectPropertyAddress addr = {
+                    kAudioDevicePropertyMute,
+                    kAudioDevicePropertyScopeOutput,
+                    channels[i]
+                };
+                UInt32 muteOff = 0;
+                OSStatus status = AudioObjectSetPropertyData(deviceId, &addr, 0, NULL, sizeof(muteOff), &muteOff);
+                if (status != noErr) {
+                    lastErr = status;
+                }
+            }
+            if (lastErr != noErr) {
+                SayItSetError(error, [NSString stringWithFormat:@"恢复声道静音失败（OSStatus=%d）", (int)lastErr]);
+                return false;
+            }
+            return true;
+        }
+
+        if (saved.mode == SayItMacMuteModeVirtualVolume) {
+            AudioObjectPropertyAddress addr = {
+                kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            Float32 volume = saved.saved_volume;
+            OSStatus status = AudioObjectSetPropertyData(deviceId, &addr, 0, NULL, sizeof(volume), &volume);
+            if (status != noErr) {
+                SayItSetError(error, [NSString stringWithFormat:@"恢复输出设备音量失败（OSStatus=%d）", (int)status]);
+                return false;
+            }
+            return true;
+        }
+
+        return true;
+    }
 }
