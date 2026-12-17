@@ -2754,6 +2754,7 @@ dependencies = [
  "base64 0.22.1",
  "cpal",
  "fancy-regex",
+ "fontdb",
  "fs2",
  "nsh-core",
  "nsh-macos-app",

@@ -685,7 +685,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             )),
         (Page::Captions, 1) => body
             .child(group("识别"))
-            .child(dropdown(s, Picker::Microphone))
+            .child(dropdown(s, Picker::CaptionSource))
             .child(dropdown(s, Picker::Asr))
             .when(!pro, |v| {
                 v.child(translation(s))
@@ -1067,7 +1067,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 page,
                 Source::Text(task.expect("助手操作"), s.assistant.text.get_untracked()),
             ),
-            _ => s.start(page, Source::Microphone),
+            _ => s.start(page, Source::Live),
         };
         let disabled = (file && s.media(page).with(Option::is_none))
             || (page == Page::Assistant && tab == 1 && s.command.with(|v| v.trim().is_empty()))
@@ -1345,6 +1345,7 @@ fn style(s: Studio) -> View {
                 |v| format!("{v}ms"),
             ))
         })
+        .when(pro, |v| v.child(dropdown(s, Picker::Motion)))
         .child(pref(s, "淡入动画", |p| &mut p.style.fade))
         .when(pro, |v| {
             v.child(range(
@@ -1355,6 +1356,7 @@ fn style(s: Studio) -> View {
                 |v| format!("{v}ms"),
             ))
         })
+        .when(pro, |v| v.child(dropdown(s, Picker::Fade)))
 }
 
 fn range(

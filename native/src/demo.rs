@@ -1033,6 +1033,15 @@ fn translation_page(phrase: Signal<String>, font: String, width: f32) -> Signal<
     page
 }
 
+fn curve(index: usize) -> Easing {
+    match index {
+        1 => Easing::Bezier(0.42, 0., 0.58, 1.),
+        2 => Easing::Linear,
+        3 => Easing::Bezier(0.42, 0., 1., 1.),
+        _ => Easing::Bezier(0., 0., 0.58, 1.),
+    }
+}
+
 pub struct CaptionFrame {
     pub width: f32,
     pub height: f32,
@@ -1095,7 +1104,7 @@ impl CaptionFrame {
 
     fn block(&self, s: Studio, phrase: Signal<String>, translated: bool) -> View {
         let style = caption_style(s);
-        let family = picker::FONTS[style.font];
+        let family = style.font;
         let size = self.font_size;
         let font = format!("600 {size}px {family}");
         let width = self.width;
@@ -1114,8 +1123,7 @@ impl CaptionFrame {
                 let gap = width - 46. - measured.get();
                 let x = if gap < 0. { gap } else { gap * 0.5 };
                 if initialized.replace(true) && style.motion && !reduce_motion() {
-                    let _ =
-                        offset.timing(x, style.motion_ms as f32, Easing::Bezier(0., 0., 0.58, 1.));
+                    let _ = offset.timing(x, style.motion_ms as f32, curve(style.motion_curve));
                 } else {
                     offset.set(x)
                 }
@@ -1183,15 +1191,11 @@ pub fn caption_motion(s: Studio, phrase: Signal<String>, v: View) -> View {
         }
         if style.motion {
             shift.set(8.);
-            let _ = shift.timing(
-                0.,
-                style.motion_ms as f32,
-                Easing::Bezier(0.22, 1., 0.36, 1.),
-            );
+            let _ = shift.timing(0., style.motion_ms as f32, curve(style.motion_curve));
         }
         if style.fade {
             alpha.set(0.);
-            let _ = alpha.timing(1., style.fade_ms as f32, Easing::Linear);
+            let _ = alpha.timing(1., style.fade_ms as f32, curve(style.fade_curve));
         }
     });
     v.bind_translate_y(&shift).bind_opacity(&alpha)

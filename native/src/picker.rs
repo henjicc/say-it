@@ -62,6 +62,9 @@ fn matches(entries: &[String], query: &str) -> Vec<usize> {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Picker {
     Microphone,
+    CaptionSource,
+    Motion,
+    Fade,
     Language,
     Font,
     Anchor,
@@ -84,16 +87,32 @@ pub const HISTORY_TYPES: [&str; 9] = [
 ];
 pub const HISTORY_STATUS: [&str; 4] = ["全部状态", "已完成", "失败", "已取消"];
 const ANCHORS: [&str; 3] = ["屏幕底部", "屏幕中部", "屏幕顶部"];
-pub const FONTS: [&str; 4] = if cfg!(windows) {
-    ["Microsoft YaHei", "SimHei", "KaiTi", "Segoe UI"]
-} else {
-    [
-        "PingFang SC",
-        "Hiragino Sans GB",
-        "Heiti SC",
-        "Helvetica Neue",
-    ]
-};
+const CURVES: [&str; 4] = ["缓出（先快后慢）", "缓入缓出", "匀速", "缓入（先慢后快）"];
+
+fn device_label(device: &engine::Device, captions: bool) -> String {
+    match device {
+        engine::Device::Input(v) if captions && v.is_empty() => "麦克风（系统默认）".into(),
+        engine::Device::Input(v) => v.clone(),
+        engine::Device::Output(v) if v.is_empty() => "系统音频（默认）".into(),
+        engine::Device::Output(v) => format!("系统音频 · {v}"),
+    }
+}
+
+fn system_fonts() -> Vec<String> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let mut families: Vec<String> = db
+        .faces()
+        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .collect();
+    families.sort();
+    families.dedup();
+    if families.is_empty() {
+        return application::COMMON_FONTS.map(String::from).to_vec();
+    }
+    families
+}
+
 fn local_supported(s: Studio, task: engine::Task) -> bool {
     task != engine::Task::Ask
         && (task == engine::Task::Polish || s.available.get().1 == engine::Model::Current)
@@ -102,6 +121,9 @@ impl Picker {
     fn title(self) -> &'static str {
         match self {
             Self::Microphone => "麦克风",
+            Self::CaptionSource => "声音来源",
+            Self::Motion => "位移曲线",
+            Self::Fade => "淡入曲线",
             Self::Language => "翻译成",
             Self::Font => "字体",
             Self::Anchor => "位置",
@@ -115,10 +137,15 @@ impl Picker {
     fn current(self, s: Studio) -> String {
         match self {
             Self::Microphone => s.prefs.with(|p| p.mic.clone()),
+            Self::CaptionSource => s
+                .prefs
+                .with(|p| device_label(&engine::Device::selected(p, Page::Captions), true)),
+            Self::Motion => s.prefs.with(|p| CURVES[p.style.motion_curve].into()),
+            Self::Fade => s.prefs.with(|p| CURVES[p.style.fade_curve].into()),
             Self::HistoryType => HISTORY_TYPES[s.history_kind.get()].into(),
             Self::HistoryStatus => HISTORY_STATUS[s.history_status.get()].into(),
             Self::Anchor => s.prefs.with(|p| ANCHORS[p.style.position].into()),
-            Self::Font => s.prefs.with(|p| FONTS[p.style.font].into()),
+            Self::Font => s.prefs.with(|p| p.style.font.clone()),
             Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
             Self::Asr if s.available.get().0 => "Paraformer Online".into(),
             Self::Usage(task) => s
@@ -139,19 +166,13 @@ impl Picker {
     }
     fn options(self, s: Studio) -> Result<Vec<String>, String> {
         match self {
-            Self::Microphone => {
-                #[cfg(windows)]
-                if s.preview {
-                    return Ok(screenshot::devices());
-                }
-                let mut items = engine::microphones()?;
-                items.insert(0, String::new());
-                Ok(items)
+            Self::Microphone | Self::CaptionSource | Self::Font => {
+                unreachable!("系统设备和字体由后台加载")
             }
             Self::HistoryType => Ok(HISTORY_TYPES.map(str::to_owned).to_vec()),
             Self::HistoryStatus => Ok(HISTORY_STATUS.map(str::to_owned).to_vec()),
             Self::Anchor => Ok(ANCHORS.map(String::from).to_vec()),
-            Self::Font => Ok(FONTS.map(String::from).to_vec()),
+            Self::Motion | Self::Fade => Ok(CURVES.map(String::from).to_vec()),
             Self::Language => Ok(application::LANGUAGES.map(String::from).to_vec()),
             Self::Usage(task) => {
                 let mut list = if !local_supported(s, task) {
@@ -174,15 +195,31 @@ impl Picker {
             }
         }
     }
-    fn choose(self, s: Studio, index: usize, entries: Signal<Vec<String>>) {
+    fn choose(
+        self,
+        s: Studio,
+        index: usize,
+        entries: Signal<Vec<String>>,
+        devices: Stored<Vec<engine::Device>>,
+    ) {
         match self {
-            Self::Microphone => s
-                .prefs
-                .update(|p| p.mic = entries.with_untracked(|items| items[index].clone())),
+            Self::Microphone | Self::CaptionSource => devices.with(|items| {
+                let choice = &items[index];
+                match choice.check_choice(items) {
+                    Ok(()) => s
+                        .prefs
+                        .update(|p| choice.apply(p, self == Self::CaptionSource)),
+                    Err(e) => s.message.set(e),
+                }
+            }),
+            Self::Motion => s.prefs.update(|p| p.style.motion_curve = index),
+            Self::Fade => s.prefs.update(|p| p.style.fade_curve = index),
             Self::HistoryType => s.history_kind.set(index),
             Self::HistoryStatus => s.history_status.set(index),
             Self::Anchor => s.prefs.update(|p| p.style.position = index),
-            Self::Font => s.prefs.update(|p| p.style.font = index),
+            Self::Font => s
+                .prefs
+                .update(|p| p.style.font = entries.with_untracked(|items| items[index].clone())),
             Self::Language => s.prefs.update(|p| p.language = index),
             Self::Usage(task) => s.prefs.update(|p| {
                 if let Some(service) = p
@@ -210,6 +247,13 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     let selected = computed(move || kind.current(s));
     let entries = signal(Vec::<String>::new());
     let opened = signal(false);
+    let devices = stored(Vec::<engine::Device>::new());
+    let loading = signal(false);
+    let disabled = move || {
+        loading.get()
+            || matches!(kind, Picker::CaptionSource | Picker::Asr)
+                && s.busy.get() == Some((Page::Captions, Activity::Mic))
+    };
     let place = signal(None::<Position>);
     let query = signal(String::new());
     let filter = signal(0usize);
@@ -255,8 +299,16 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     };
     let visible = computed(move || count(provider.get()));
     let searchable = computed(move || {
-        kind == Picker::Microphone
-            && entries.with(|items| items.iter().filter(|v| !v.is_empty()).count() > 5)
+        kind == Picker::Font
+            || matches!(kind, Picker::Microphone | Picker::CaptionSource)
+                && entries.with(|items| {
+                    items.len()
+                        > 5 + if kind == Picker::CaptionSource && cfg!(windows) {
+                            2
+                        } else {
+                            1
+                        }
+                })
     });
     let pending = signal(None::<usize>);
     let cursor = computed(move || {
@@ -267,20 +319,112 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             .filter(|i| ids.contains(i))
             .or_else(|| entries.with(|items| ids.iter().find(|&&i| items[i] == current).copied()))
     });
-    let open = move || match kind.options(s) {
-        Ok(items) => {
-            pending.set(None);
-            filter.set(0);
-            provider.set(0);
-            entries.set(items);
-            query.set(String::new());
-            opened.set(true);
+    let show = move |items: Vec<String>| {
+        pending.set(None);
+        filter.set(0);
+        provider.set(0);
+        entries.set(items);
+        query.set(String::new());
+        opened.set(true);
+    };
+    let show_devices = move |items: Vec<engine::Device>| {
+        let labels = items
+            .iter()
+            .map(|d| device_label(d, kind == Picker::CaptionSource))
+            .collect();
+        devices.replace(items);
+        show(labels)
+    };
+    let open = move || {
+        if disabled() || opened.get_untracked() {
+            return;
         }
-        Err(e) => s.message.set(e),
+        match kind {
+            Picker::CaptionSource | Picker::Microphone => {
+                #[cfg(windows)]
+                if s.preview {
+                    let mut list = screenshot::devices()
+                        .into_iter()
+                        .map(engine::Device::Input)
+                        .collect::<Vec<_>>();
+                    if kind == Picker::CaptionSource {
+                        list.insert(1, engine::Device::Output(String::new()));
+                        list.push(engine::Device::Output("测试扬声器".into()));
+                    }
+                    show_devices(list);
+                    return;
+                }
+                loading.set(true);
+                show(Vec::new());
+                spawn(async move {
+                    let result = nsh_core::element::blocking(move || {
+                        engine::devices(kind == Picker::CaptionSource)
+                    })
+                    .await;
+                    loading.set(false);
+                    if !opened.get_untracked() {
+                        return;
+                    }
+                    match result {
+                        Ok(Ok(items)) => {
+                            if !disabled() {
+                                show_devices(items)
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            opened.set(false);
+                            s.message.set(e)
+                        }
+                        Err(e) => {
+                            opened.set(false);
+                            s.message.set(e.to_string())
+                        }
+                    }
+                });
+            }
+            Picker::Font => {
+                if s.preview {
+                    show(application::COMMON_FONTS.map(String::from).to_vec());
+                    return;
+                }
+                if entries.with_untracked(|items| !items.is_empty()) {
+                    show(entries.get_untracked());
+                    return;
+                }
+                loading.set(true);
+                show(Vec::new());
+                spawn(async move {
+                    let result = nsh_core::element::blocking(system_fonts).await;
+                    loading.set(false);
+                    if !opened.get_untracked() {
+                        return;
+                    }
+                    match result {
+                        Ok(mut items) => {
+                            let current = selected.get_untracked();
+                            if !items.contains(&current) {
+                                items.insert(0, current)
+                            }
+                            show(items)
+                        }
+                        Err(e) => {
+                            opened.set(false);
+                            s.message.set(e.to_string())
+                        }
+                    }
+                });
+            }
+            _ => match kind.options(s) {
+                Ok(items) => show(items),
+                Err(e) => s.message.set(e),
+            },
+        }
     };
     let close = move || opened.set(false);
     let commit = move |i: usize| {
-        kind.choose(s, i, entries);
+        if !disabled() {
+            kind.choose(s, i, entries, devices);
+        }
         close();
         anchor.focus();
     };
@@ -362,11 +506,15 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
         }
     });
     effect(move || {
-        if !s.preview && opened.get() && desk::window_state().is_some_and(|w| !w.focused) {
+        if opened.get()
+            && ((!s.preview && desk::window_state().is_some_and(|w| !w.focused))
+                || (!loading.get() && disabled()))
+        {
             close()
         }
     });
     let trigger = action(name, toggle)
+        .disabled(disabled)
         .element_ref(&anchor)
         .role(AccessibilityRole::Combobox)
         .accessibility_state(move || AccessibilityState {
@@ -407,7 +555,9 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
         .child(
             text(move || {
                 selected.with(|v| {
-                    if model && v.is_empty() {
+                    if loading.get() {
+                        "加载中…".into()
+                    } else if model && v.is_empty() {
                         "请选择模型".into()
                     } else {
                         label(v).to_owned()
@@ -498,7 +648,9 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                         })
                         .when(ids.is_empty(), |v| {
                             v.child(view().px(px(12.)).py(px(8.)).child(line(
-                                if model {
+                                if loading.get() {
+                                    "加载中…"
+                                } else if model {
                                     "没有符合条件的模型"
                                 } else {
                                     "无匹配结果"
@@ -605,8 +757,16 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                             .when(!pos.up, |v| v.border_b_1())
                             .child(
                                 input()
-                                    .label("搜索麦克风")
-                                    .placeholder("搜索麦克风…")
+                                    .label(if kind == Picker::Font {
+                                        "搜索字体"
+                                    } else {
+                                        "搜索设备"
+                                    })
+                                    .placeholder(match kind {
+                                        Picker::Font => "搜索字体…",
+                                        Picker::CaptionSource => "搜索设备…",
+                                        _ => "搜索麦克风…",
+                                    })
                                     .auto_focus(!s.preview)
                                     .value(move || query.get())
                                     .on_change(move |v: &str| {

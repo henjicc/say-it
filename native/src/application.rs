@@ -63,6 +63,7 @@ pub struct Preferences {
     pub summary_style: usize,
     pub history: bool,
     pub mic: String,
+    pub caption_output: Option<String>,
     pub models: String,
     pub services: Vec<Service>,
     pub routes: std::collections::BTreeMap<String, String>,
@@ -85,7 +86,10 @@ pub struct CaptionStyle {
     pub radius: i32,
     pub offset: i32,
     pub position: usize,
-    pub font: usize,
+    #[serde(deserialize_with = "read_font")]
+    pub font: String,
+    pub motion_curve: usize,
+    pub fade_curve: usize,
     pub ink: u32,
     pub back: u32,
     pub motion: bool,
@@ -93,6 +97,32 @@ pub struct CaptionStyle {
     pub motion_ms: i32,
     pub fade_ms: i32,
 }
+pub const COMMON_FONTS: [&str; 4] = if cfg!(windows) {
+    ["Microsoft YaHei", "SimHei", "KaiTi", "Segoe UI"]
+} else {
+    [
+        "PingFang SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "Helvetica Neue",
+    ]
+};
+
+fn read_font<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum SavedFont {
+        Index(usize),
+        Family(String),
+    }
+    Ok(
+        match <SavedFont as serde::Deserialize>::deserialize(input)? {
+            SavedFont::Index(i) => COMMON_FONTS[i.min(COMMON_FONTS.len() - 1)].into(),
+            SavedFont::Family(v) => v,
+        },
+    )
+}
+
 impl Default for CaptionStyle {
     fn default() -> Self {
         Self {
@@ -106,7 +136,9 @@ impl Default for CaptionStyle {
             radius: 18,
             offset: 12,
             position: 0,
-            font: 0,
+            font: COMMON_FONTS[0].into(),
+            motion_curve: 0,
+            fade_curve: 0,
             ink: 0xffffff,
             back: 0x05070a,
             motion: false,
@@ -552,6 +584,19 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caption_font_names_survive_reordering_the_system_list() {
+        let old: CaptionStyle = serde_json::from_str(r#"{"font":1}"#).unwrap();
+        assert_eq!(old.font, COMMON_FONTS[1]);
+        let new = CaptionStyle {
+            font: "示例字体".into(),
+            ..old
+        };
+        assert_eq!(
+            serde_json::from_str::<CaptionStyle>(&serde_json::to_string(&new).unwrap()).unwrap(),
+            new
+        );
+    }
     #[test]
     fn split_and_join_keep_edited_time_and_word_boundaries() {
         let before =

@@ -373,7 +373,7 @@ impl Studio {
                 self.tab.set(tab);
                 self.more.set(true);
                 self.voice.replace(Some(tab));
-                self.start(Page::Assistant, Source::Microphone)
+                self.start(Page::Assistant, Source::Live)
             }
         }
     }
@@ -388,7 +388,7 @@ impl Studio {
                 return;
             }
             Source::Text(..) => Activity::Processing,
-            Source::Microphone => Activity::Mic,
+            Source::Live => Activity::Mic,
             Source::File(_) => Activity::File,
         };
         if page == Page::Assistant {

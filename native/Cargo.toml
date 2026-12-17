@@ -13,6 +13,7 @@ uuid = { version = "1", features = ["v4"] }
 fancy-regex = "0.14"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+fontdb = "0.24"
 aes-gcm = "0.10"
 fs2 = "0.4"
 rand = "0.9"

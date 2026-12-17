@@ -46,7 +46,9 @@ fn sample_time() -> Option<Duration> {
 pub fn popup(kind: picker::Picker) -> bool {
     use picker::Picker::*;
     let key = match kind {
-        Microphone => "microphone",
+        Microphone | CaptionSource => "microphone",
+        Motion => "motion",
+        Fade => "fade",
         Language => "language",
         Font => "font",
         Anchor => "anchor",
@@ -130,6 +132,9 @@ fn Preview() -> impl IntoElement {
             s.partial.set("这是一段测试文字".into());
             if page == Page::Captions {
                 s.live_caption.set(s.partial.get_untracked());
+                if activity == Activity::Mic {
+                    s.floating.set(true)
+                }
             }
         }
     }

@@ -42,7 +42,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     style.motion_ms = style.motion_ms.clamp(60, 400);
     style.fade_ms = style.fade_ms.clamp(60, 500);
     style.position = style.position.min(2);
-    style.font = style.font.min(3);
+    style.motion_curve = style.motion_curve.min(3);
+    style.fade_curve = style.fade_curve.min(3);
     prefs.summary_style = prefs.summary_style.min(2);
     let signal = signal(prefs);
     let writable = persist && loaded.is_ok();

@@ -71,7 +71,7 @@ fn toggle_dictation(s: Studio) {
         None => {
             s.go(Page::Dictation);
             studio_window(s);
-            s.start(Page::Dictation, engine::Source::Microphone)
+            s.start(Page::Dictation, engine::Source::Live)
         }
     }
 }

@@ -57,7 +57,7 @@ impl Task {
 }
 
 pub enum Source {
-    Microphone,
+    Live,
     File(PathBuf),
     Text(Task, String),
 }
@@ -182,12 +182,100 @@ pub fn polish_available(p: &Preferences) -> Model {
     llm_model(p).map_or(Model::Missing, |(_, kind)| kind)
 }
 
-pub fn microphones() -> Result<Vec<String>, String> {
-    cpal::default_host()
-        .input_devices()
-        .map_err(|e| e.to_string())?
-        .map(|dev| dev.name().map_err(|e| e.to_string()))
-        .collect()
+#[derive(Clone, PartialEq, Debug)]
+pub enum Device {
+    Input(String),
+    Output(String),
+}
+
+const DUPLICATE_DEVICE: &str = "有多个同名音频设备，请在系统中区分设备名称，或使用系统默认设备";
+
+fn unique_device<T>(mut found: impl Iterator<Item = T>) -> Result<Option<T>, String> {
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(DUPLICATE_DEVICE.into());
+    }
+    Ok(first)
+}
+
+impl Device {
+    pub fn check_choice(&self, choices: &[Self]) -> Result<(), String> {
+        unique_device(choices.iter().filter(|v| *v == self)).map(|_| ())
+    }
+    pub fn selected(p: &Preferences, page: Page) -> Self {
+        if page == Page::Captions
+            && let Some(name) = &p.caption_output
+        {
+            return Self::Output(name.clone());
+        }
+        Self::Input(p.mic.clone())
+    }
+    pub fn apply(&self, p: &mut Preferences, captions: bool) {
+        match self {
+            Self::Input(name) => {
+                p.mic = name.clone();
+                if captions {
+                    p.caption_output = None
+                }
+            }
+            Self::Output(name) => p.caption_output = Some(name.clone()),
+        }
+    }
+    fn config(&self) -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
+        let host = cpal::default_host();
+        let (device, format) = match self {
+            Self::Input(name) => {
+                let dev = if name.is_empty() {
+                    host.default_input_device()
+                } else {
+                    unique_device(
+                        host.input_devices()
+                            .map_err(|e| e.to_string())?
+                            .filter(|d| d.name().is_ok_and(|v| v == *name)),
+                    )?
+                }
+                .ok_or("找不到麦克风，请检查输入设备")?;
+                let format = dev.default_input_config();
+                (dev, format)
+            }
+            Self::Output(name) => {
+                if !cfg!(windows) {
+                    return Err("当前平台暂不支持系统音频，请重新选择声音来源".into());
+                }
+                let dev = if name.is_empty() {
+                    host.default_output_device()
+                } else {
+                    unique_device(
+                        host.output_devices()
+                            .map_err(|e| e.to_string())?
+                            .filter(|d| d.name().is_ok_and(|v| v == *name)),
+                    )?
+                }
+                .ok_or("找不到播放设备，请重新选择声音来源")?;
+                // WASAPI 在播放设备上建立输入流时使用回环采集，格式须取自输出端。
+                let format = dev.default_output_config();
+                (dev, format)
+            }
+        };
+        Ok((device, format.map_err(|e| e.to_string())?))
+    }
+}
+
+pub fn devices(captions: bool) -> Result<Vec<Device>, String> {
+    let host = cpal::default_host();
+    let mut devices = vec![Device::Input(String::new())];
+    if captions && cfg!(windows) {
+        devices.push(Device::Output(String::new()));
+    }
+    for input in host.input_devices().map_err(|e| e.to_string())? {
+        devices.push(Device::Input(input.name().map_err(|e| e.to_string())?))
+    }
+    if captions && cfg!(windows) {
+        for output in host.output_devices().map_err(|e| e.to_string())? {
+            devices.push(Device::Output(output.name().map_err(|e| e.to_string())?))
+        }
+    }
+    Ok(devices)
 }
 
 impl Job {
@@ -201,7 +289,7 @@ impl Job {
         }
         if self.page == Page::Captions
             && self.settings.style.translate
-            && matches!(self.source, Source::Microphone)
+            && matches!(self.source, Source::Live)
         {
             if polish_available(&self.settings) != Model::Current {
                 return Err(
@@ -314,7 +402,7 @@ impl Job {
                     &mut feed,
                 )?;
             }
-            Source::Microphone => self.record(&mut feed)?,
+            Source::Live => self.record(&mut feed)?,
             Source::Text(..) => unreachable!(),
         }
         receive(
@@ -342,17 +430,7 @@ impl Job {
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
         }
-        let host = cpal::default_host();
-        let mic = &self.settings.mic;
-        let device = if mic.is_empty() {
-            host.default_input_device()
-        } else {
-            host.input_devices()
-                .map_err(|e| e.to_string())?
-                .find(|d| d.name().is_ok_and(|name| name == *mic))
-        }
-        .ok_or("找不到麦克风，请检查输入设备")?;
-        let fmt = device.default_input_config().map_err(|e| e.to_string())?;
+        let (device, fmt) = Device::selected(&self.settings, self.page).config()?;
         let mut converter = MonoResampler::new(fmt.sample_rate().0)?;
         let settings = fmt.config();
         let (tx, rx) = mpsc::sync_channel(100);
@@ -362,7 +440,7 @@ impl Job {
             SampleFormat::I16 => capture::<i16>,
             SampleFormat::U16 => capture::<u16>,
             SampleFormat::I32 => capture::<i32>,
-            _ => return Err("麦克风采样格式不受支持".into()),
+            _ => return Err("声音来源的采样格式不受支持".into()),
         }(&device, &settings, tx, overrun.clone())?;
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
@@ -376,7 +454,7 @@ impl Job {
             match rx.recv_timeout(Duration::from_millis(80)) {
                 Ok(chunk) => converter.push(&chunk?, feed)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => return Err("麦克风连接已断开".into()),
+                Err(_) => return Err("声音来源已断开".into()),
             }
         }
         drop(stream);
@@ -661,6 +739,34 @@ where
 mod tests {
     use super::*;
     #[test]
+    fn ambiguous_devices_are_not_routed_to_the_first_match() {
+        let input = Device::Input("同名设备".into());
+        let output = Device::Output("同名设备".into());
+        let list = vec![input.clone(), output.clone(), output.clone()];
+        assert!(input.check_choice(&list).is_ok());
+        assert!(output.check_choice(&list).is_err());
+    }
+    #[test]
+    fn caption_output_is_independent_of_the_shared_microphone() {
+        let mut prefs = Preferences::default();
+        Device::Input("设备甲".into()).apply(&mut prefs, true);
+        Device::Output("设备甲".into()).apply(&mut prefs, true);
+        Device::Input("设备乙".into()).apply(&mut prefs, false);
+        assert_eq!(
+            Device::selected(&prefs, Page::Dictation),
+            Device::Input("设备乙".into())
+        );
+        assert_eq!(
+            Device::selected(&prefs, Page::Captions),
+            Device::Output("设备甲".into())
+        );
+        Device::Input(String::new()).apply(&mut prefs, true);
+        assert_eq!(
+            Device::selected(&prefs, Page::Captions),
+            Device::Input(String::new())
+        );
+    }
+    #[test]
     fn unsupported_live_translation_stops_before_audio_capture() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut settings = Preferences::default();
@@ -673,7 +779,7 @@ mod tests {
             page: Page::Captions,
             command: String::new(),
             credentials: None,
-            source: Source::Microphone,
+            source: Source::Live,
             settings,
             stop: Arc::new(AtomicBool::new(true)),
             cancel: Arc::default(),
