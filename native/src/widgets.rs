@@ -534,3 +534,130 @@ pub fn menu_shadow() -> Vec<nsh_core::BoxShadow> {
 pub const GRID: &str = "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z";
 pub const VOLUME: &str = "M3 9v6h4l5 5V4L7 9zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14";
 pub const INFO: &str = "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.1";
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn scroll_fade(_preview: bool, content: impl IntoElement + 'static) -> View {
+    let t = theme();
+    let reference = element_ref();
+    let offset = signal(0f32);
+    let height = signal(0f32);
+    let extent = signal(0f32);
+    let above = computed(move || offset.get() > 4. && extent.get() > height.get() + 4.);
+    let below =
+        computed(move || height.get() > 0. && offset.get() + height.get() < extent.get() - 4.);
+    let hover = signal(false);
+    let bob = animated_value(0.);
+    effect(move || {
+        if !below.get() || reduce_motion() || hover.get() {
+            return;
+        }
+        #[cfg(windows)]
+        if _preview && let Some(frame) = crate::screenshot::frame() {
+            bob.set(frame);
+            return;
+        }
+        let cycle = Animation::timing(
+            &bob,
+            100.,
+            Timing::new(2400., Easing::Linear).frame_rate(30.),
+        )
+        .looped(None);
+        let _ = cycle.start();
+        cleanup(move || cycle.stop())
+    });
+    let more = move || {
+        let viewport = height.get_untracked();
+        let y = (offset.get_untracked() + (viewport * 0.55).round().max(160.))
+            .min(extent.get_untracked() - viewport);
+        reference.scroll_to(point(px(0.), px(y.max(0.))), !reduce_motion());
+    };
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .relative()
+        .child(
+            scroll()
+                .flex_1()
+                .element_ref(&reference)
+                .min_h(px(0.))
+                .on_layout(move |b: &Bounds<Points>| height.set(b.size.height.0))
+                .on_scroll(move |e: &ScrollEvent| offset.set(e.offset.y.0))
+                .mask_linear(deg(180.), move || {
+                    let h = height.get();
+                    let mut stops = Vec::<ColorStop>::new();
+                    if above.get() {
+                        let top = 24f32.min(h / 3.);
+                        stops.extend(
+                            [
+                                (rgba(0), px(0.)),
+                                (rgba(140), px(top * 0.5)),
+                                (rgb(0), px(top)),
+                            ]
+                            .map(|(c, y)| ColorStop::from((nsh_core::Hsla::from(c), y))),
+                        );
+                    }
+                    if below.get() {
+                        let bottom = 48f32.min(h / 2.);
+                        stops.extend(
+                            [
+                                (rgb(0), px(h - bottom)),
+                                (rgba(173), px(h - bottom * 0.72)),
+                                (rgba(36), px(h - bottom * 0.36)),
+                                (rgba(0), px(h)),
+                            ]
+                            .map(|(c, y)| ColorStop::from((nsh_core::Hsla::from(c), y))),
+                        );
+                    }
+                    stops
+                })
+                .child(
+                    view()
+                        .w_full()
+                        .on_layout(move |b: &Bounds<Points>| extent.set(b.size.height.0))
+                        .child(content),
+                ),
+        )
+        .child(
+            view()
+                .absolute()
+                .bottom(px(4.))
+                .left(relative(0.5))
+                .ml(px(-16.))
+                .w(px(32.))
+                .h(px(20.))
+                .items_center()
+                .justify_center()
+                .pointer_events(move || {
+                    if below.get() {
+                        nsh_core::PointerEvents::BoxOnly
+                    } else {
+                        nsh_core::PointerEvents::None
+                    }
+                })
+                .label("向下滚动")
+                .cursor_pointer()
+                .on_press(more)
+                .on_mouse_enter(move |_: &MouseEvent| hover.set(true))
+                .on_mouse_leave(move |_: &MouseEvent| hover.set(false))
+                .transition()
+                .duration(duration(280.))
+                .ease_out()
+                .opacity(move || {
+                    if !below.get() {
+                        0f32
+                    } else if hover.get() {
+                        1.
+                    } else {
+                        0.72
+                    }
+                })
+                .child(
+                    view()
+                        .bind_translate_y(&bob.interpolate(
+                            &[0., 12.5, 25., 37.5, 50., 62.5, 75., 87.5, 100.],
+                            &[0., 0.32, 1.25, 2.18, 2.5, 2.18, 1.25, 0.32, 0.],
+                        ))
+                        .child(glyph(DOWN, t.subtle, 15.)),
+                ),
+        )
+}

@@ -640,7 +640,7 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
         .child(if inline {
             view().child(body).into_element()
         } else {
-            scroll().flex_1().min_h(px(0.)).child(body).into_element()
+            scroll_fade(s.preview, body).into_element()
         })
         .when_some(player, |v, p| v.child(p.bar(doc)))
 }

@@ -350,12 +350,10 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 .w(move || Length::from(px(clamp_width(split.get(), s.width.get()))))
         })
         .when(!dual, |v| v.flex_1())
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.))
-                .child(view().w_full().when(pro, |v| v.items_center()).child(form)),
-        )
+        .child(scroll_fade(
+            s.preview,
+            view().w_full().when(pro, |v| v.items_center()).child(form),
+        ))
         .when(dual, |v| {
             v.child(
                 view()
@@ -1274,8 +1272,9 @@ fn dialog(s: Studio) -> AnyElement {
                             .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
                             .child(tool("关闭", CLOSE, close)),
                     )
-                    .child(scroll().flex_1().child(view().p(px(20.)).child(
-                        if page == Lexicon && tab == 3 {
+                    .child(scroll_fade(
+                        s.preview,
+                        view().p(px(20.)).child(if page == Lexicon && tab == 3 {
                             panels::snippets(s)
                         } else if page == Models {
                             services::form(s)
@@ -1283,8 +1282,8 @@ fn dialog(s: Studio) -> AnyElement {
                             panels::snippet_form(s, tab)
                         } else {
                             controls(s, page, tab)
-                        },
-                    ))),
+                        }),
+                    )),
             )
             .into_element()
     })

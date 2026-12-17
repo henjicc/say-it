@@ -1187,62 +1187,61 @@ pub fn more(s: Studio) -> View {
         )
         .child(line(description, 12.5, t.muted).mt(px(4.)))
     };
-    view().flex_1().child(
-        scroll().flex_1().child(
-            view().items_center().px(px(28.)).py(px(36.)).child(
-                view()
-                    .w_full()
-                    .max_w(px(820.))
-                    .child(heading("更多功能"))
-                    .child(
-                        line(
-                            "按场景选择功能，点进卡片查看配置与实时预览。",
-                            12.5,
-                            t.subtle,
-                        )
-                        .mt(px(4.)),
+    view().flex_1().child(scroll_fade(
+        s.preview,
+        view().items_center().px(px(28.)).py(px(36.)).child(
+            view()
+                .w_full()
+                .max_w(px(820.))
+                .child(heading("更多功能"))
+                .child(
+                    line(
+                        "按场景选择功能，点进卡片查看配置与实时预览。",
+                        12.5,
+                        t.subtle,
                     )
-                    .child(
-                        view()
-                            .mt(px(24.))
-                            .flex_row()
-                            .when(s.width.get() < 640., |v| v.flex_col())
-                            .gap(px(14.))
-                            .child(card(
-                                0,
-                                "翻译输入",
-                                "录音或输入文字，确认后翻译为目标语言。",
-                                TRANSLATE,
-                            ))
-                            .child(card(
-                                1,
-                                "选区编辑",
-                                "粘贴原文，说出修改要求，确认后查看改写结果。",
-                                EDIT,
-                            )),
-                    )
-                    .child(
-                        view()
-                            .mt(px(14.))
-                            .flex_row()
-                            .gap(px(14.))
-                            .when(s.width.get() < 640., |v| v.flex_col())
-                            .child(card(
-                                2,
-                                "智能助手",
-                                "用语音或文字提问，提交给所选模型。",
-                                QUESTION,
-                            ))
-                            .child(card(
-                                3,
-                                "同声传译",
-                                "实时翻译语音和字幕，测试版暂未接入插件。",
-                                AUDIO,
-                            )),
-                    ),
-            ),
+                    .mt(px(4.)),
+                )
+                .child(
+                    view()
+                        .mt(px(24.))
+                        .flex_row()
+                        .when(s.width.get() < 640., |v| v.flex_col())
+                        .gap(px(14.))
+                        .child(card(
+                            0,
+                            "翻译输入",
+                            "录音或输入文字，确认后翻译为目标语言。",
+                            TRANSLATE,
+                        ))
+                        .child(card(
+                            1,
+                            "选区编辑",
+                            "粘贴原文，说出修改要求，确认后查看改写结果。",
+                            EDIT,
+                        )),
+                )
+                .child(
+                    view()
+                        .mt(px(14.))
+                        .flex_row()
+                        .gap(px(14.))
+                        .when(s.width.get() < 640., |v| v.flex_col())
+                        .child(card(
+                            2,
+                            "智能助手",
+                            "用语音或文字提问，提交给所选模型。",
+                            QUESTION,
+                        ))
+                        .child(card(
+                            3,
+                            "同声传译",
+                            "实时翻译语音和字幕，测试版暂未接入插件。",
+                            AUDIO,
+                        )),
+                ),
         ),
-    )
+    ))
 }
 
 pub fn summary_style(s: Studio) -> View {
