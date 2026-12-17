@@ -16,10 +16,15 @@ pub struct Theme {
     pub accent: u32,
     pub soft: u32,
     pub track: u32,
+    pub well: u32,
+    pub edge: u32,
+    pub selected: u32,
+    pub soft_border: u32,
+    pub success: u32,
 }
 pub const BLUE: u32 = 0x2563eb;
 pub const RED: u32 = 0xd03e48;
-pub const PAD: f32 = 24.;
+pub const PAD: f32 = 22.;
 pub fn theme() -> Theme {
     if dark() {
         Theme {
@@ -28,30 +33,78 @@ pub fn theme() -> Theme {
             surface: 0x1b1b1b,
             hover: 0x262626,
             fg: 0xf0f0f0,
-            muted: 0xaaaaaa,
+            muted: 0xb8b8b8,
             line: 0x292929,
             accent: 0x88b5ff,
             soft: 0x18253c,
-            track: 0x585858,
+            track: 0x737373,
+            well: 0x232323,
+            edge: 0x424242,
+            selected: 0x383838,
+            soft_border: 0x284263,
+            success: 0x50cda0,
         }
     } else {
         Theme {
             bg: 0xf8f9fb,
-            stage: 0xeff1f5,
+            stage: 0xf0f2f6,
             surface: 0xffffff,
-            hover: 0xe9ecf1,
+            hover: 0xe9edf3,
             fg: 0x111827,
             muted: 0x526074,
-            line: 0xdfe3ea,
-            accent: 0x1f57c4,
+            line: 0xe4e7ec,
+            accent: 0x1d52c5,
             soft: 0xe2ecff,
-            track: 0x9da7b7,
+            track: 0x93a1b5,
+            well: 0xeceff3,
+            edge: 0xd1d7e0,
+            selected: 0xffffff,
+            soft_border: 0xc9dbfb,
+            success: 0x087d60,
         }
     }
 }
+use nsh_core::{Checked, LayoutAnimation, LayoutCurve, LayoutTransition, LineHeight};
+pub const FONT: &str = "HarmonyOS Sans SC, MiSans, Source Han Sans SC, Noto Sans SC, system-ui, Segoe UI, Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif";
+pub const FAST: f32 = 120.;
+pub const COPY: &str = "M9 9h12v12H9z M5 15H3V3h12v2";
+pub const NEXT: &str = "m9 6 6 6-6 6";
+pub const DOWN: &str = "m6 9 6 6 6-6";
+pub const CLOSE: &str = "M6 6l12 12M6 18 18 6";
+pub const CHECK: &str = "M4 12l5 5L20 6";
+pub const UNDO: &str = "M3 10h12a6 6 0 0 1 0 12h-4 M9 4l-6 6 6 6";
+pub const SWAP: &str = "M3 8h18l-5-5M21 16H3l5 5";
+pub const ORB: &str = "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M10 8a2 2 0 0 1 4 0v4a2 2 0 0 1-4 0zM7.5 11v1a4.5 4.5 0 0 0 9 0v-1M12 17v1.5";
+
+pub fn duration(ms: f32) -> f32 {
+    if reduce_motion() { 0. } else { ms }
+}
+
+pub fn reveal() {
+    if !reduce_motion() {
+        animate_layout(LayoutAnimation::all(LayoutTransition::new(
+            LayoutCurve::EaseOut,
+            180.,
+        )));
+    }
+}
+
+// 入场只在换页时创建，输入、波形和状态刷新沿用原来的视图。
+pub fn entrance(v: View, dx: f32) -> View {
+    if reduce_motion() {
+        return v;
+    }
+    let phase = animated_value(0.);
+    let _ = phase.timing(1., 190., Easing::Bezier(0.2, 0.75, 0.2, 1.));
+    v.bind_opacity(&phase)
+        .bind_translate_x(&phase.interpolate(&[0., 1.], &[dx, 0.]))
+}
+
 pub fn line(label: impl Into<String>, font: f32, color: u32) -> Text {
     text(label.into())
+        .font_family(FONT)
         .text_size(px(font))
+        .line_height(LineHeight::Multiple(1.45))
         .text_color(rgb(color))
 }
 pub fn heading(label: &str) -> Text {
@@ -59,10 +112,11 @@ pub fn heading(label: &str) -> Text {
 }
 pub fn group(label: &str) -> View {
     view()
-        .pt(px(12.))
-        .pb(px(4.))
-        .child(line(label, 12., theme().muted).font_weight(FontWeight::SEMIBOLD))
+        .pt(px(22.))
+        .pb(px(5.))
+        .child(line(label, 12., theme().muted).font_weight(FontWeight::MEDIUM))
 }
+
 pub fn action(label: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
     view()
@@ -70,7 +124,7 @@ pub fn action(label: &str, f: impl Fn() + 'static) -> View {
         .items_center()
         .justify_center()
         .gap(px(6.))
-        .px(px(11.))
+        .px(px(10.))
         .h(px(30.))
         .rounded(px(6.))
         .window_drag(false)
@@ -78,35 +132,98 @@ pub fn action(label: &str, f: impl Fn() + 'static) -> View {
         .role(AccessibilityRole::Button)
         .label(label.to_owned())
         .cursor_pointer()
+        .transition()
+        .duration(duration(FAST))
+        .ease_out()
         .hover(move |v| v.bg(rgb(t.hover)))
-        .focus_visible(move |v| v.bg(rgb(t.soft)))
+        .active(|v| v.opacity(0.76))
+        .focus_visible(move |v| {
+            v.outline(px(1.5))
+                .outline_color(rgb(t.accent))
+                .outline_offset(px(1.))
+        })
+        .disabled_style(|v| v.opacity(0.45))
         .on_press(move || f())
+}
+pub fn primary_face(v: View) -> View {
+    v.bg(rgb(BLUE))
+        .hover(|v| v.bg(rgb(0x1d54d6)))
+        .active(|v| v.bg(rgb(0x1945b6)))
 }
 pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
     let t = theme();
-    action(label, f)
-        .when(primary, |v| {
-            v.bg(rgb(BLUE))
-                .hover(|v| v.bg(rgb(0x1c51c9)))
-                .focus_visible(|v| v.bg(rgb(0x1745b6)))
-        })
-        .child(
-            line(label, 13., if primary { 0xffffff } else { t.accent })
-                .font_weight(FontWeight::MEDIUM),
-        )
+    action(label, f).when(primary, primary_face).child(
+        line(label, 13., if primary { 0xffffff } else { t.accent }).font_weight(FontWeight::MEDIUM),
+    )
 }
+pub fn tool(label: &str, path: &str, f: impl Fn() + 'static) -> View {
+    action(label, f)
+        .tooltip(line(label, 12., theme().fg))
+        .px(px(0.))
+        .w(px(30.))
+        .child(glyph(path, theme().muted, 16.))
+}
+
+pub fn copy_button(read: impl Fn() -> String + 'static, message: Signal<String>) -> View {
+    let t = theme();
+    let copied = signal(false);
+    action("复制", move || {
+        let value = read();
+        if value.is_empty() {
+            return;
+        }
+        spawn(async move {
+            match set_clipboard_text(value).await {
+                ClipboardWrite::Failed => message.set("无法复制到系统剪贴板".into()),
+                ClipboardWrite::Written | ClipboardWrite::Requested => {
+                    copied.set(true);
+                    timer(std::time::Duration::from_millis(1300)).await;
+                    copied.set(false);
+                }
+            }
+        });
+    })
+    .tooltip(line("复制", 12., t.fg))
+    .px(px(0.))
+    .w(px(if is_desktop() { 30. } else { 44. }))
+    .child(dynamic(move || {
+        if copied.get() {
+            glyph(CHECK, t.success, 16.)
+        } else {
+            glyph(COPY, t.muted, 16.)
+        }
+    }))
+}
+
 pub fn row(label: &str, control: impl IntoElement) -> View {
     let t = theme();
     view()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(8.))
-        .min_h(px(46.))
+        .gap(px(12.))
+        .min_h(px(42.))
+        .py(px(4.))
+        .mx(px(-8.))
+        .px(px(8.))
         .rounded(px(6.))
+        .transition_colors()
+        .duration(duration(FAST))
         .hover(move |v| v.bg(rgb(t.hover)))
-        .child(line(label, 13.5, t.fg))
+        .child(line(label, 13.5, t.fg).min_w(px(0.)))
         .child(control)
+}
+pub fn value(label: &str, chevron: &str, f: impl Fn() + 'static) -> View {
+    let t = theme();
+    action(label, f)
+        .px(px(6.))
+        .mr(px(-6.))
+        .gap(px(6.))
+        .max_w(relative(0.68))
+        .tooltip(line(label, 12., t.fg))
+        .hover(move |v| v.bg(rgb(t.surface)))
+        .child(line(label, 13., t.muted).min_w(px(0.)).truncate())
+        .child(glyph(chevron, t.muted, 14.))
 }
 pub fn toggle(
     label: &'static str,
@@ -114,54 +231,146 @@ pub fn toggle(
     flip: impl Fn() + 'static,
 ) -> View {
     let t = theme();
+    let active = computed(checked);
+    let dpi = pixel_ratio();
+    // 先对齐物理像素，再从轨道两边各缩进同一距离，避免分数缩放下圆心漂移。
+    let snap = |n: f32| (n * dpi).round() / dpi;
+    let (w, h, inset) = (snap(34.), snap(19.), snap(2.));
+    let dot = h - 2. * inset;
+    let knob = view()
+        .absolute()
+        .top(px(inset))
+        .left(px(inset))
+        .w(px(dot))
+        .h(px(dot))
+        .bg(rgb(0xffffff))
+        .rounded_full()
+        .transition_transform()
+        .duration(duration(FAST))
+        .ease_out()
+        .translate_x(move || DefiniteLength::from(px(if active.get() { w - h } else { 0. })));
+    let track = view()
+        .relative()
+        .flex_none()
+        .w(px(w))
+        .h(px(h))
+        .rounded_full()
+        .transition_colors()
+        .duration(duration(FAST))
+        .bg(move || -> AdaptiveColor { rgb(if active.get() { BLUE } else { t.track }).into() })
+        .child(knob);
     row(
         label,
-        action(label, flip).px(px(0.)).child(dynamic(move || {
-            let active = checked();
-            view()
-                .w(px(34.))
-                .h(px(20.))
-                .rounded_full()
-                .p(px(3.))
-                .flex_row()
-                .when(active, |v| v.justify_end())
-                .bg(rgb(if active { BLUE } else { t.track }))
-                .child(
-                    view()
-                        .w(px(14.))
-                        .h(px(14.))
-                        .bg(rgb(0xffffff))
-                        .rounded_full(),
-                )
-        })),
+        action(label, move || {
+            reveal();
+            flip()
+        })
+        .role(AccessibilityRole::Switch)
+        .accessibility_state(move || {
+            let mut state = AccessibilityState::default();
+            state.checked = Some(if active.get() {
+                Checked::True
+            } else {
+                Checked::False
+            });
+            state
+        })
+        .px(px(0.))
+        .flex_none()
+        .w(px(w.max(44.)))
+        .h(px(if is_desktop() { 32. } else { 44. }))
+        .justify_end()
+        .hover(|v| v.bg(rgba(0)))
+        .child(track),
     )
 }
-pub fn segments(names: &[&str], index: usize, set: impl Fn(usize) + 'static) -> View {
+
+// 选择值单独绑定，切换面板不会销毁滑块或键盘焦点。
+pub fn segments(
+    names: &[&str],
+    read: impl Fn() -> usize + 'static,
+    set: impl Fn(usize) + 'static,
+) -> View {
     let t = theme();
+    let selected = computed(read);
+    let count = names.len();
     let set = std::rc::Rc::new(set);
+    let refs = std::rc::Rc::new((0..count).map(|_| element_ref()).collect::<Vec<_>>());
+    let thumb = view()
+        .absolute()
+        .left(px(0.))
+        .top(px(0.))
+        .w(relative(1. / count as f32))
+        .h_full()
+        .rounded(px(5.))
+        .bg(rgb(t.selected))
+        .border_1()
+        .border_color(rgb(t.line))
+        .transition_transform()
+        .duration(duration(180.))
+        .ease_out()
+        .translate_x(move || relative(selected.get() as f32));
     view()
-        .flex_row()
-        .bg(rgb(t.line))
+        .bg(rgb(t.well))
         .rounded(px(7.))
         .p(px(2.))
-        .children(names.iter().enumerate().map(|(i, name)| {
-            let set = set.clone();
-            action(name, move || set(i))
-                .flex_1()
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(5.))
-                .when(i == index, |v| v.bg(rgb(t.surface)))
-                .child(
-                    line(*name, 12.5, if i == index { t.fg } else { t.muted })
-                        .font_weight(FontWeight::MEDIUM),
-                )
-        }))
+        .h(px(30.))
+        .flex_none()
+        .role(AccessibilityRole::Radiogroup)
+        .child(view().relative().flex_row().flex_1().child(thumb).children(
+            names.iter().enumerate().map(|(i, name)| {
+                let refs = refs.clone();
+                let change = set.clone();
+                let keyboard = set.clone();
+                action(name, move || change(i))
+                    .element_ref(&refs[i])
+                    .role(AccessibilityRole::Radio)
+                    .accessibility_state(move || {
+                        let mut state = AccessibilityState::default();
+                        state.checked = Some(if selected.get() == i {
+                            Checked::True
+                        } else {
+                            Checked::False
+                        });
+                        state
+                    })
+                    .on_key_down(move |event: &KeyEvent| {
+                        let to = match event.key.as_ref() {
+                            "ArrowLeft" => (i + count - 1) % count,
+                            "ArrowRight" => (i + 1) % count,
+                            "Home" => 0,
+                            "End" => count - 1,
+                            _ => return,
+                        };
+                        keyboard(to);
+                        refs[to].focus();
+                    })
+                    .flex_1()
+                    .h_full()
+                    .px(px(6.))
+                    .rounded(px(5.))
+                    .hover(|v| v.bg(rgba(0x8080800c)))
+                    .child(
+                        line(*name, 12.5, t.fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .transition_colors()
+                            .duration(duration(FAST))
+                            .text_color(move || -> AdaptiveColor {
+                                rgb(if selected.get() == i {
+                                    t.accent
+                                } else {
+                                    t.muted
+                                })
+                                .into()
+                            }),
+                    )
+            }),
+        ))
 }
 
 pub fn editor(
     label: &str,
-    placeholder: &str,
+    placeholder: impl IntoReactive<String>,
     height: f32,
     read: impl Fn() -> String + 'static,
     write: impl Fn(&str) + 'static,
@@ -172,20 +381,28 @@ pub fn editor(
         .value(read)
         .on_change(move |value: &str| write(value))
         .multiline(height > 40.)
-        .placeholder(placeholder.to_owned())
+        .placeholder(placeholder)
+        .font_family(FONT)
         .text_size(px(14.))
+        .line_height(LineHeight::Multiple(1.55))
         .text_color(rgb(t.fg))
         .h(px(height))
         .bg(rgb(t.surface))
         .rounded(px(8.))
         .border_1()
         .border_color(rgb(t.line))
-        .p(px(10.))
-        .focus_visible(move |v| v.border_color(rgb(t.accent)))
+        .px(px(12.))
+        .py(px(if height > 40. { 12. } else { 5. }))
+        .transition_colors()
+        .duration(duration(FAST))
+        .hover(move |v| v.border_color(rgb(t.edge)))
+        .focus(move |v| v.border_color(rgb(t.accent)))
 }
-
 pub fn icon(page: Page, color: u32, size: f32) -> impl IntoElement {
-    let path = match page {
+    glyph(icon_path(page), color, size)
+}
+pub fn icon_path(page: Page) -> &'static str {
+    match page {
         Page::Dictation => "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3",
         Page::Captions => {
             "M5 4h14q3 0 3 3v10q0 3-3 3H5q-3 0-3-3V7q0-3 3-3 M6 12h1m4 0h7M6 16h7m4 0h1"
@@ -200,9 +417,37 @@ pub fn icon(page: Page, color: u32, size: f32) -> impl IntoElement {
         Page::Settings => {
             "M3 6h4m4 0h10M3 12h11m4 0h3M3 18h6m4 0h8M7 4h4v4H7zM14 10h4v4h-4zM9 16h4v4H9z"
         }
-    };
+    }
+}
+pub fn glyph(path: &str, color: u32, size: f32) -> impl IntoElement {
     let src = ImageSrc::svg_markup(&format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#{color:06x}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>"##
     ));
     svg(src).w(px(size)).h(px(size))
+}
+pub fn keycaps() -> View {
+    let t = theme();
+    let keys = if cfg!(target_os = "macos") {
+        ["⌘", "⇧", "D"]
+    } else {
+        ["Ctrl", "Shift", "D"]
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .children(keys.map(|name| {
+            view()
+                .items_center()
+                .justify_center()
+                .min_w(px(23.))
+                .h(px(23.))
+                .px(px(6.))
+                .rounded(px(4.))
+                .bg(rgb(t.surface))
+                .border_1()
+                .border_b(px(2.))
+                .border_color(rgb(t.edge))
+                .child(line(name, 12., t.muted))
+        }))
 }

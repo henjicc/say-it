@@ -4,6 +4,11 @@ param(
     [string]$Screenshot,
     [ValidateSet('simple','pro','compact','narrow','phone')][string]$Mode = 'simple',
     [ValidateSet('dictation','captions','assistant','transcript','settings','models','history','lexicon')][string]$Page = 'dictation',
+    [ValidateRange(0,2)][int]$Tab = 0,
+    [ValidateRange(0,100)][int]$Frame = 45,
+    [ValidateRange(0,10000)][int]$SampleMs = 0,
+    [switch]$Expanded,
+    [switch]$Busy,
     [switch]$Dark
 )
 $ErrorActionPreference = 'Stop'
@@ -45,7 +50,9 @@ if ($Screenshot) {
     $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Screenshot)
     if (Test-Path -LiteralPath $out) { throw 'Choose a new output file.' }
     $theme = if ($Dark) { 'dark' } else { 'light' }
-    $process = Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList "--screenshot ""$out"" $Mode $Page $theme" -PassThru -Wait
+    $state = if ($Expanded) { 'expanded' } else { 'default' }
+    $activity = if ($Busy) { 'busy' } else { 'idle' }
+    $process = Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList "--screenshot ""$out"" $Mode $Page $theme $Tab $SampleMs $state $Frame $activity" -PassThru -Wait
     if ($process.ExitCode -ne 0) { throw 'Preview failed.' }
     Write-Output $out
 } elseif ($Tray) {

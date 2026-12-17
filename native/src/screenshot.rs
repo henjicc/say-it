@@ -1,4 +1,4 @@
-//! --screenshot <文件.png> [simple|pro|phone] [页面] [dark]
+//! --screenshot <文件.png> [模式] [页面] [主题] [页签] [采样毫秒] [展开状态] [进度百分比] [工作状态]
 //! 独立预览进程，只渲染空白工作区，不加载用户配置和历史。
 use super::*;
 use nsh_platform_windows::{AppOptions, AppView, Root};
@@ -19,10 +19,34 @@ use windows::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
+fn expanded() -> bool {
+    std::env::args_os().nth(8).is_some_and(|v| v == "expanded")
+}
+
+pub fn frame() -> Option<f32> {
+    if sample_time().is_some() {
+        return None;
+    }
+    Some(
+        std::env::args()
+            .nth(9)
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(45.)
+            .clamp(0., 100.),
+    )
+}
+fn sample_time() -> Option<Duration> {
+    std::env::args()
+        .nth(7)
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+}
+
 #[component]
 fn Preview() -> impl IntoElement {
     if std::env::args_os().nth(3).is_some_and(|arg| arg == "phone") {
-        return mobile::home(false);
+        return mobile::home(false, expanded());
     }
     let s = Studio::new(false);
     let mut args = std::env::args().skip(3);
@@ -39,10 +63,38 @@ fn Preview() -> impl IntoElement {
     };
     s.go(page);
     let dark = args.next().as_deref() == Some("dark");
+    let tab = args
+        .next()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    s.tab.set(tab.min(panels::tabs(page).len() - 1));
+    let expanded = expanded();
     s.prefs.update(|p| {
+        p.polish = expanded;
+        p.filter_captions = expanded;
+        p.rules = expanded;
         p.pro = pro;
         p.theme = if dark { 2 } else { 1 }
     });
+    if std::env::args_os().nth(10).is_some_and(|v| v == "busy") {
+        let (activity, status) = match page {
+            Page::Assistant => (Activity::Processing, "正在本地处理"),
+            Page::Transcript if tab == 0 => (Activity::File, "正在转写"),
+            _ => (Activity::Mic, "正在录音"),
+        };
+        // 只给预览视图提供数据，不启动采音、文件解码或模型。
+        s.busy.set(Some((page, activity)));
+        s.status.set(status.into());
+        if activity != Activity::Processing {
+            s.elapsed.set(23000);
+            s.peaks
+                .set(std::array::from_fn(|i| ((i * 7) % 13) as f32 / 20.));
+            s.partial.set("这是一段测试文字".into());
+            if page == Page::Captions {
+                s.live_caption.set(s.partial.get_untracked());
+            }
+        }
+    }
     workspace::workspace(s).into_element()
 }
 
@@ -114,7 +166,9 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
         )?;
     }
     app.load(Root::new::<Preview>(|| ()).app_id(id).into());
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let start = Instant::now();
+    let sample = sample_time();
+    let deadline = start + sample.unwrap_or_default() + Duration::from_secs(6);
     let mut previous = None;
     let result = loop {
         let mut msg = MSG::default();
@@ -127,10 +181,13 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
         if Instant::now() > deadline {
             break Err("预览窗口未产生稳定画面".into());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(12));
+        if start.elapsed() < sample.unwrap_or(Duration::from_millis(600)) {
+            continue;
+        }
         let frame = capture(hwnd)?;
         if frame.0.chunks_exact(4).any(|p| p != &frame.0[..4]) {
-            if previous.as_ref() == Some(&frame) {
+            if sample.is_some() || previous.as_ref() == Some(&frame) {
                 break Ok(frame);
             }
             previous = Some(frame);

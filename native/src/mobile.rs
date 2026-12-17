@@ -1,35 +1,27 @@
 //! 触屏入口不引用桌面窗口、全局按键、子进程或桌面音频运行库。
 use super::*;
 
-pub fn home(persist: bool) -> AnyElement {
+pub fn home(persist: bool, expanded: bool) -> AnyElement {
     let message = signal(String::new());
     let prefs = settings::preferences(persist, message);
     let input = signal(String::new());
     let output = signal(String::new());
-    let rules = signal(false);
+    let rules = signal(expanded);
     let t = theme();
-    let copy = move || {
-        let text = output.get_untracked();
-        if text.is_empty() {
-            return;
-        }
-        spawn(async move {
-            if set_clipboard_text(text).await == ClipboardWrite::Failed {
-                message.set("无法复制结果".into())
-            }
-        });
-    };
     view()
         .flex_col()
         .flex_1()
         .bg(rgb(t.bg))
         .p_safe_area()
+        .font_family(FONT)
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .px(px(18.))
                 .h(px(56.))
+                .border_b_1()
+                .border_color(rgb(t.line))
                 .gap(px(8.))
                 .child(icon(Page::Dictation, t.accent, 20.))
                 .child(heading("说吧！"))
@@ -42,7 +34,10 @@ pub fn home(persist: bool) -> AnyElement {
                             "本地规则"
                         },
                         false,
-                        move || rules.update(|v| *v = !*v),
+                        move || {
+                            reveal();
+                            rules.update(|v| *v = !*v)
+                        },
                     )
                     .h(px(44.))
                 })),
@@ -51,7 +46,7 @@ pub fn home(persist: bool) -> AnyElement {
             scroll().flex_1().child(
                 view()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(12.))
                     .p(px(18.))
                     .child(when(
                         move || rules.get(),
@@ -69,12 +64,17 @@ pub fn home(persist: bool) -> AnyElement {
                                     move || prefs.with(|p| p.rules),
                                     move || prefs.update(|p| p.rules = !p.rules),
                                 ))
-                                .child(editor(
-                                    "本地规则",
-                                    "每行一条　查找 → 替换",
-                                    138.,
-                                    move || prefs.with(|p| p.substitutions.clone()),
-                                    move |v| prefs.update(|p| p.substitutions = v.into()),
+                                .child(when(
+                                    move || prefs.with(|p| p.rules),
+                                    move || {
+                                        editor(
+                                            "本地规则",
+                                            "每行一条　查找 → 替换",
+                                            138.,
+                                            move || prefs.with(|p| p.substitutions.clone()),
+                                            move |v| prefs.update(|p| p.substitutions = v.into()),
+                                        )
+                                    },
                                 ))
                         },
                     ))
@@ -96,16 +96,28 @@ pub fn home(persist: bool) -> AnyElement {
                                 Err(e) => message.set(e),
                             }
                         })
-                        .h(px(46.)),
+                        .h(px(46.))
+                        .disabled(move || input.with(|v| v.trim().is_empty())),
                     )
                     .child(when(
                         move || !message.get().is_empty(),
-                        move || text(move || message.get()).text_color(rgb(RED)),
+                        move || {
+                            text(move || message.get())
+                                .font_family(FONT)
+                                .text_size(px(14.))
+                                .text_color(rgb(RED))
+                        },
                     ))
-                    .child(row("处理结果", button("复制", false, copy).h(px(44.))))
+                    .child(row(
+                        "处理结果",
+                        copy_button(move || output.get_untracked(), message)
+                            .w(px(44.))
+                            .h(px(44.))
+                            .disabled(move || output.with(String::is_empty)),
+                    ))
                     .child(editor(
                         "结果",
-                        "",
+                        "处理后的文本会显示在这里",
                         180.,
                         move || output.get(),
                         move |v| output.set(v.into()),

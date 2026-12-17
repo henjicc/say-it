@@ -365,18 +365,6 @@ impl Studio {
         self.start(Page::Assistant, Source::Text(task, text));
     }
 
-    pub fn copy(self, value: String) {
-        if value.is_empty() {
-            self.message.set("没有可复制的文本".into());
-            return;
-        }
-        spawn(async move {
-            if set_clipboard_text(value).await == ClipboardWrite::Failed {
-                self.message.set("系统剪贴板不可用".into());
-            }
-        });
-    }
-
     pub fn file(self) {
         spawn(async move {
             match pick_paths(nsh_core::file_dialog::OpenDialog::files()).await {

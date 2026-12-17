@@ -8,6 +8,8 @@ pub mod cancellation;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod engine;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod demo;
 #[cfg(any(windows, target_os = "ios", target_os = "android"))]
 mod mobile;
 #[cfg(any(windows, target_os = "macos"))]
@@ -33,7 +35,7 @@ fn studio_window(s: Studio) {
     let mut attrs = WindowAttributes::default();
     let mut title = nsh_core::desktop::TitleBarOptions::default();
     title.style = nsh_core::desktop::TitleBarStyle::Hidden;
-    title.height = Some(px(44.));
+    title.height = Some(px(40.));
     attrs.title_bar = Some(title);
     attrs.min_size = Some(Some(size(px(360.), px(360.))));
     let window = desk::window()
@@ -75,7 +77,7 @@ pub use screenshot::render_snapshot;
 pub fn SayIt() -> impl IntoElement {
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        mobile::home(true)
+        mobile::home(true, false)
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
