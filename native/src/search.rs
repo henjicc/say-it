@@ -145,6 +145,14 @@ const ITEMS: &[Hit] = &[
     ),
     hit(
         Settings,
+        0,
+        "背景色",
+        "外观",
+        "背景色",
+        "背景基色 自定义 柔和背景 颜色 background color",
+    ),
+    hit(
+        Settings,
         4,
         "本地历史",
         "本地历史",
@@ -445,8 +453,8 @@ pub fn field(s: Studio, target: Target) -> View {
                             .on_mouse_enter(move |_: &MouseEvent| index.set(i))
                             .child(dynamic(move || {
                                 let active = index.get() == i;
-                                let fg = if active { 0xffffff } else { t.muted };
-                                let sub = if active { 0xffffff } else { t.subtle };
+                                let fg = if active { on_accent() } else { t.muted };
+                                let sub = if active { on_accent() } else { t.subtle };
                                 view()
                                     .flex_1()
                                     .flex_row()

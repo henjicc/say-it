@@ -23,7 +23,6 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
             history: true,
             ..Default::default()
         });
-    prefs.accent = prefs.accent.min(crate::widgets::ACCENTS.len() - 1);
     prefs.theme = prefs.theme.min(2);
     prefs.language = prefs.language.min(crate::application::LANGUAGES.len() - 1);
     prefs.level = prefs.level.min(2);

@@ -1,5 +1,5 @@
 use crate::{
-    application::{Layout, Page, Preferences, Recognition, SpeechModel},
+    application::{ACCENTS, Layout, Page, Preferences, Recognition, SpeechModel},
     engine::{self, Model, Source, Task},
     picker::{Picker, dropdown},
     state::{Activity, Studio},
@@ -1112,7 +1112,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     .child(line(if pro { "外观" } else { "界面" }, 12., t.muted))
                     .child(button("恢复默认", false, move || {
                         s.prefs.update(|p| {
-                            p.accent = 0;
+                            p.colors = Default::default();
                             p.theme = 0
                         })
                     })),
@@ -1121,31 +1121,94 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(select(
                 s,
                 if pro { "整体色调" } else { "外观色调" },
-                &["跟随系统", "浅色", "深色"],
+                if pro {
+                    &["跟随系统", "亮色调", "暗色调"]
+                } else {
+                    &["跟随系统", "浅色", "深色"]
+                },
                 |p| &mut p.theme,
             ))
-            .child(row(
-                if pro { "强调色" } else { "主题色" },
-                view()
-                    .flex_row()
-                    .gap(px(8.))
-                    .children(ACCENTS.into_iter().enumerate().map(move |(i, c)| {
-                        let name = ["蓝色", "紫色", "绿色", "橙色", "玫红色"][i];
-                        action(name, move || s.prefs.update(|p| p.accent = i))
-                            .rounded_full()
-                            .w(px(18.))
-                            .h(px(18.))
-                            .px(px(0.))
-                            .bg(rgb(c))
-                            .hover(move |v| v.bg(rgb(c)))
-                            .tooltip(line(name, 12., t.fg))
-                            .when(s.prefs.with_untracked(|p| p.accent == i), |v| {
-                                v.outline(px(1.5))
-                                    .outline_offset(px(3.))
-                                    .outline_color(rgb(t.fg))
-                            })
-                    })),
-            ))
+            .when(!pro, |v| {
+                v.child(row(
+                    "主题色",
+                    view()
+                        .flex_row()
+                        .gap(px(8.))
+                        .children(ACCENTS.into_iter().enumerate().map(move |(i, c)| {
+                            let name = ["品牌蓝", "紫罗兰", "翡翠绿", "暖橙", "玫瑰红"][i];
+                            action(name, move || s.prefs.update(|p| p.colors.accent = c))
+                                .rounded_full()
+                                .w(px(18.))
+                                .h(px(18.))
+                                .px(px(0.))
+                                .bg(rgb(c))
+                                .hover(move |v| v.bg(rgb(c)).scale(1.1))
+                                .tooltip(line(name, 12., t.fg))
+                                .when(s.prefs.with_untracked(|p| p.colors.accent == c), |v| {
+                                    v.outline(px(1.5))
+                                        .outline_offset(px(3.))
+                                        .outline_color(rgb(t.fg))
+                                })
+                        }))
+                        .items_center()
+                        .child(
+                            color_picker(s, "自定义主题色", ColorSetting::Accent, true).ml(px(4.)),
+                        ),
+                ))
+            })
+            .when(pro, |v| {
+                v.child(row(
+                    "强调色",
+                    color_picker(s, "强调色", ColorSetting::Accent, false),
+                ))
+                .child(row(
+                    "背景色",
+                    segments(
+                        &["柔和背景", "自定义"],
+                        move || s.prefs.with(|p| (!p.colors.soft) as usize),
+                        move |i| s.prefs.update(|p| p.colors.soft = i == 0),
+                    )
+                    .w(px(152.)),
+                ))
+                .when(!s.prefs.with_untracked(|p| p.colors.soft), |v| {
+                    v.child(row(
+                        "背景基色",
+                        color_picker(s, "背景基色", ColorSetting::Background, false),
+                    ))
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .items_center()
+                        .py(px(12.))
+                        .child(button("主要操作", true, || {}).h(px(28.)))
+                        .child(secondary("次要操作", || {}))
+                        .child(
+                            view()
+                                .rounded_full()
+                                .h(px(6.))
+                                .w(px(96.))
+                                .bg(rgb(t.strong))
+                                .child(
+                                    view()
+                                        .rounded_full()
+                                        .h_full()
+                                        .w(relative(0.667))
+                                        .bg(rgb(s.prefs.with_untracked(|p| p.colors.accent))),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .rounded(px(6.))
+                                .bg(rgb(accent()))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .child(line("当前选中状态", 12., on_accent())),
+                        ),
+                )
+            })
             .when(pro, |v| v.child(crate::about::guide(s, true)))
             .when(!pro, |v| v.child(crate::history::settings(s, false)))
             .when(s.layout.get_untracked() == Layout::Single, |v| {
@@ -1239,8 +1302,8 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
         {
             return primary_face(action("配置模型", move || s.go(Page::Models)))
                 .h(px(height))
-                .child(icon(Page::Models, 0xffffff, 16.))
-                .child(line("配置模型", 13., 0xffffff));
+                .child(icon(Page::Models, on_accent(), 16.))
+                .child(line("配置模型", 13., on_accent()));
         }
         let editing = page == Page::Captions && tab == 2;
         let file = tab == 0 && matches!(page, Page::Captions | Page::Transcript);
@@ -1287,13 +1350,13 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 |v| {
                     v.child(icon(
                         Page::Dictation,
-                        0xffffff,
+                        if disabled { t.faint } else { on_accent() },
                         if page == Page::Transcript { 14. } else { 16. },
                     ))
                 },
             )
             .child(
-                line(label, 13.5, if disabled { t.faint } else { 0xffffff })
+                line(label, 13.5, if disabled { t.faint } else { on_accent() })
                     .font_weight(FontWeight::MEDIUM),
             )
     })
@@ -1752,72 +1815,180 @@ fn color_row(s: Studio, name: &'static str, key: ColorKey) -> View {
 }
 
 fn color_control(s: Studio, name: &'static str, key: ColorKey, small: bool) -> View {
+    color_picker(s, name, ColorSetting::Caption(key), small)
+}
+#[derive(Clone, Copy)]
+enum ColorSetting {
+    Caption(ColorKey),
+    Accent,
+    Background,
+}
+impl ColorSetting {
+    fn read(self, p: &Preferences) -> u32 {
+        match self {
+            Self::Caption(key) => *key(&mut p.style.clone()),
+            Self::Accent => p.colors.accent,
+            Self::Background => Theme::resolve(p.colors, dark()).bg,
+        }
+    }
+    fn write(self, p: &mut Preferences, value: u32) {
+        match self {
+            Self::Caption(key) => *key(&mut p.style) = value,
+            Self::Accent => p.colors.accent = value,
+            Self::Background => p.colors.background = Some(value),
+        }
+    }
+    fn valid(self, value: u32) -> bool {
+        !matches!(self, Self::Background) || readable(value, dark())
+    }
+}
+fn parse_color(s: &str) -> Option<u32> {
+    let raw = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let n = u32::from_str_radix(raw, 16).ok()?;
+    match raw.len() {
+        3 => Some(((n & 0xf00) << 8 | (n & 0xf0) << 4 | (n & 0xf)) * 17),
+        6 => Some(n),
+        _ => None,
+    }
+}
+fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -> View {
     use nsh_core::overlay::{Align, Placement};
     let t = theme();
     let anchor = element_ref();
     let opened = signal(
-        s.preview && name == "字体颜色" && std::env::args().nth(11).as_deref() == Some("color"),
+        s.preview
+            && matches!(
+                (name, std::env::args().nth(11).as_deref()),
+                ("字体颜色", Some("color")) | ("强调色", Some("accent"))
+            ),
     );
-    let value = computed(move || s.prefs.with(|p| *key(&mut p.style.clone())));
-    let hex = move || {
-        let field = signal(format!("#{:06x}", value.get_untracked()));
+    let current = computed(move || s.prefs.with(|p| key.read(p)));
+    let reset = key.read(&Default::default());
+    let changing_theme = !matches!(key, ColorSetting::Caption(_));
+    let field = move |color: Signal<u32>, code: Signal<String>, in_popup: bool| {
         effect(move || {
-            let current = value.get();
-            if u32::from_str_radix(field.get_untracked().trim_start_matches('#'), 16) != Ok(current)
-            {
-                field.set(format!("#{current:06x}"))
+            let c = color.get();
+            if parse_color(&code.get_untracked()) != Some(c) {
+                code.set(format!("#{c:06X}"))
             }
         });
+        let commit = move || {
+            let Some(n) = parse_color(&code.get_untracked()) else {
+                if !in_popup || !changing_theme {
+                    code.set(format!("#{:06X}", color.get_untracked()));
+                }
+                return;
+            };
+            if in_popup || key.valid(n) {
+                color.set(n);
+                code.set(format!("#{n:06X}"));
+                if (!in_popup || !changing_theme) && current.get_untracked() != n {
+                    s.prefs.update(|p| key.write(p, n))
+                }
+            }
+        };
+        let bad = move || parse_color(&code.get()).is_none_or(|c| !key.valid(c));
         editor(
             name,
-            "#ffffff",
-            32.,
-            move || field.get(),
+            "#FFFFFF",
+            28.,
+            move || code.get(),
             move |v| {
-                field.set(v.into());
-                let raw = v.trim().strip_prefix('#').unwrap_or(v.trim());
-                if raw.len() == 6
-                    && raw.bytes().all(|b| b.is_ascii_hexdigit())
-                    && let Ok(color) = u32::from_str_radix(raw, 16)
+                code.set(v.into());
+                if let Some(c) = parse_color(v)
+                    && v.trim().trim_start_matches('#').len() == 6
+                    && (in_popup || !changing_theme)
                 {
-                    s.prefs.update(|p| *key(&mut p.style) = color)
+                    color.set(c);
+                    if !changing_theme {
+                        s.prefs.update(|p| key.write(p, c))
+                    }
                 }
             },
         )
-        .w(px(112.))
-        .on_blur(move || field.set(format!("#{:06x}", value.get_untracked())))
+        .w(px(if changing_theme { 128. } else { 112. }))
+        .py(px(2.))
+        .text_size(px(13.))
+        .border_color(move || -> AdaptiveColor { rgb(if bad() { RED } else { t.edge }).into() })
+        .on_blur(commit)
+        .on_submit(move |_: &str| commit())
+        .tooltip(line(
+            if matches!(key, ColorSetting::Background) {
+                if dark() {
+                    "暗色调需要足够深的背景"
+                } else {
+                    "亮色调需要足够浅的背景"
+                }
+            } else {
+                "请输入 3 位或 6 位颜色代码，例如 #369 或 #336699。"
+            },
+            12.,
+            t.fg,
+        ))
     };
-    let size = if small { 24. } else { 32. };
+    let size = if small {
+        24.
+    } else if changing_theme {
+        28.
+    } else {
+        32.
+    };
+    let face = action(name, move || opened.update(|v| *v = !*v))
+        .element_ref(&anchor)
+        .tooltip(line(name, 12., t.fg))
+        .w(px(size))
+        .h(px(size))
+        .p(px(if small { 2. } else { 4. }))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(t.edge))
+        .bg(rgb(t.surface))
+        .child(
+            view()
+                .flex_1()
+                .h_full()
+                .rounded(px(2.))
+                .border_1()
+                .border_color(rgb(t.edge))
+                .bg(move || -> AdaptiveColor { rgb(current.get()).into() }),
+        );
     view()
         .flex_row()
         .items_center()
         .gap(px(8.))
-        .child(
-            action(name, move || opened.update(|v| *v = !*v))
-                .element_ref(&anchor)
-                .tooltip(line(name, 12., t.fg))
-                .w(px(size))
-                .h(px(size))
-                .p(px(if small { 2. } else { 4. }))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(t.edge))
-                .bg(rgb(t.surface))
-                .child(
-                    view()
-                        .flex_1()
-                        .h_full()
-                        .rounded(px(2.))
-                        .border_1()
-                        .border_color(rgb(t.edge))
-                        .bg(move || -> AdaptiveColor { rgb(value.get()).into() }),
-                ),
-        )
-        .when(!small, |v| v.child(hex()))
+        .when(!small, |v| {
+            let saved = signal(current.get_untracked());
+            effect(move || saved.set(current.get()));
+            v.child(field(
+                saved,
+                signal(format!("#{:06X}", saved.get_untracked())),
+                false,
+            ))
+        })
+        .child(face)
         .child(dynamic(move || {
             if !opened.get() {
                 return view().into_element();
             }
+            let draft = signal(current.get_untracked());
+            let code = signal(format!("#{:06X}", draft.get_untracked()));
+            let candidate = computed(move || parse_color(&code.get()));
+            if !changing_theme {
+                effect(move || draft.set(current.get()));
+            }
+            let set = move |c| {
+                draft.set(c);
+                if !changing_theme {
+                    s.prefs.update(|p| key.write(p, c))
+                }
+            };
+            let close = move || {
+                opened.set(false);
+                anchor.focus()
+            };
             let panel = view()
                 .rounded(px(9.))
                 .border_1()
@@ -1831,25 +2002,71 @@ fn color_control(s: Studio, name: &'static str, key: ColorKey, small: bool) -> V
                         .items_center()
                         .justify_between()
                         .child(line(name, 13., t.fg))
-                        .child(hex()),
+                        .child(field(draft, code, true)),
                 )
-                .children(
-                    [("红", 16), ("绿", 8), ("蓝", 0)].map(move |(channel, shift)| {
+                .children([("红", 16), ("绿", 8), ("蓝", 0)].map(
+                    move |(channel, shift): (&'static str, u32)| {
                         slider(
                             channel,
                             (0, 255, 1),
-                            ((*key(&mut Default::default()) >> shift) & 255) as i32,
-                            move || ((value.get() >> shift) & 255) as i32,
+                            ((reset >> shift) & 255) as i32,
+                            move || ((draft.get() >> shift) & 255) as i32,
                             move |v| {
-                                s.prefs.update(|p| {
-                                    let color = key(&mut p.style);
-                                    *color = (*color & !(255u32 << shift)) | ((v as u32) << shift);
-                                })
+                                set((draft.get_untracked() & !(255 << shift))
+                                    | ((v as u32) << shift))
                             },
                             |v| v.to_string(),
                         )
-                    }),
-                );
+                    },
+                ))
+                .when(changing_theme, |v| {
+                    v.child(when(
+                        move || candidate.get().is_none_or(|c| !key.valid(c)),
+                        move || {
+                            line(
+                                if candidate.get().is_none() {
+                                    "请输入 3 位或 6 位颜色代码，例如 #369 或 #336699。"
+                                } else if dark() {
+                                    "暗色调需要足够深的背景，这个颜色下文字会看不清。"
+                                } else {
+                                    "亮色调需要足够浅的背景，这个颜色下文字会看不清。"
+                                },
+                                12.,
+                                RED,
+                            )
+                        },
+                    ))
+                    .child(
+                        view()
+                            .mt(px(8.))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(t.edge))
+                                    .h(px(28.))
+                                    .bg(move || -> AdaptiveColor { rgb(draft.get()).into() }),
+                            )
+                            .child(secondary("取消", close))
+                            .child(
+                                button("确定", true, move || {
+                                    if let Some(c) =
+                                        candidate.get_untracked().filter(|&c| key.valid(c))
+                                    {
+                                        close();
+                                        if current.get_untracked() != c {
+                                            s.prefs.update(|p| key.write(p, c))
+                                        }
+                                    }
+                                })
+                                .disabled(move || candidate.get().is_none_or(|c| !key.valid(c))),
+                            ),
+                    )
+                });
             overlay()
                 .anchor(&anchor)
                 .placement(Placement::Bottom)
@@ -1858,10 +2075,7 @@ fn color_control(s: Studio, name: &'static str, key: ColorKey, small: bool) -> V
                 .margin(px(8.))
                 .w(px(282.))
                 .on_press_outside(move |_: &Point<Points>| opened.set(false))
-                .on_cancel(move || {
-                    opened.set(false);
-                    anchor.focus()
-                })
+                .on_cancel(close)
                 .child(slide(panel, -4., true, 150.))
                 .into_element()
         }))

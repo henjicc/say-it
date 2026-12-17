@@ -258,7 +258,7 @@ impl Transport {
                     } else {
                         "M6 4v16l14-8z"
                     },
-                    0xffffff,
+                    on_accent(),
                     15.,
                 ))
             }))

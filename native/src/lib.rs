@@ -220,11 +220,8 @@ fn desktop_app() -> AnyElement {
             dynamic(move || {
                 let side = extent.get();
                 let active = matches!(s.busy.get(), Some((Page::Dictation, Activity::Mic)));
-                let face = if active {
-                    RED
-                } else {
-                    s.prefs.with(|p| ACCENTS[p.accent])
-                };
+                let control = Control::new(s.prefs.with(|p| p.colors.accent));
+                let face = if active { RED } else { control.bg };
                 action("开始或结束听写", move || toggle_dictation(s))
                     .px(px(0.))
                     .w(px(side))
@@ -234,7 +231,11 @@ fn desktop_app() -> AnyElement {
                     .bg(rgb(face))
                     .hover(move |v| v.bg(rgb(face)))
                     .opacity(s.prefs.with(|p| p.orb.opacity) as f32 / 100.)
-                    .child(icon(Page::Dictation, 0xffffff, side * 0.48))
+                    .child(icon(
+                        Page::Dictation,
+                        if active { 0xffffff } else { control.fg },
+                        side * 0.48,
+                    ))
             })
         });
     view()

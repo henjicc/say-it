@@ -175,6 +175,10 @@ fn Preview() -> impl IntoElement {
             p.recognition
                 .insert(usage, application::SpeechModel::SenseVoice);
         }),
+        Some("theme") => s.prefs.update(|p| {
+            p.colors.accent = 0xffe560;
+            p.colors.background = Some(if dark { 0x161323 } else { 0xfff8ef })
+        }),
         Some("about") => s.modal.set(Some((Page::Settings, 0))),
         Some("environment") => s.modal.set(Some((Page::Settings, 1))),
         Some("developer") => s.developer.set(true),

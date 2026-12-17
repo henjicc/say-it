@@ -727,7 +727,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                 })
                                 .when(!active, |v| v.hover(move |v| v.bg(rgb(t.soft))))
                                 .child(
-                                    line(title, 13., if active { 0xffffff } else { t.muted })
+                                    line(title, 13., if active { on_accent() } else { t.muted })
                                         .min_w(px(0.))
                                         .truncate()
                                         .flex_1(),
@@ -738,7 +738,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                             .rounded(px(4.))
                                             .border_1()
                                             .border_color(rgb(if active {
-                                                0xffffff
+                                                on_accent()
                                             } else {
                                                 t.edge
                                             }))
@@ -751,13 +751,17 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                                     "实时"
                                                 },
                                                 11.,
-                                                if active { 0xffffff } else { t.muted },
+                                                if active { on_accent() } else { t.muted },
                                             )),
                                     )
                                 })
                                 .when(active && !model, |v| {
                                     v.child(
-                                        view().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(0xffffff)),
+                                        view()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(on_accent())),
                                     )
                                 })
                         }))
@@ -772,13 +776,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(if model {
-                    t.overlay
-                } else if dark() {
-                    0x1f1f1f
-                } else {
-                    t.surface
-                }))
+                .bg(rgb(t.overlay))
                 .shadow(menu_shadow())
                 .transform_origin(TransformOrigin {
                     y: relative(if pos.up { 1. } else { 0. }).into(),

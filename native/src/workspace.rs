@@ -15,7 +15,7 @@ pub fn workspace(s: Studio) -> View {
             on_key(key, move |_| s.go(page))
         }
     });
-    let palette = computed(move || s.prefs.with(|p| p.accent));
+    let palette = computed(move || s.prefs.with(|p| p.colors));
     let split = signal(420.);
     let target = search::Target::new();
     let previous = stored((
@@ -31,7 +31,7 @@ pub fn workspace(s: Studio) -> View {
         .font_family(FONT)
         .on_layout(move |b: &Bounds<Points>| s.width.set(b.size.width.0))
         .child(dynamic(move || {
-            nsh_core::element::provide_context(Accent(palette.get()));
+            nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
             let t = theme();
             let mode = s.layout.get();
             let page = s.page.get();

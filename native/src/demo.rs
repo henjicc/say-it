@@ -72,7 +72,7 @@ fn wave(clock: AnimatedValue, small: bool) -> View {
                 .w(px(2.))
                 .h(px(*h))
                 .rounded_full()
-                .bg(rgb(if small { 0xffffff } else { t.fg }))
+                .bg(rgb(if small { on_accent() } else { t.fg }))
                 .opacity(if small {
                     1.
                 } else {
@@ -196,7 +196,7 @@ fn steps(
                             v.bind_background(&color(t.line, accent())).child(
                                 line((i + 1).to_string(), 11., t.muted)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .bind_color(&color(t.faint, 0xffffff)),
+                                    .bind_color(&color(t.faint, on_accent())),
                             )
                         }),
                 )
@@ -291,7 +291,7 @@ fn shortcut(s: Studio, clock: AnimatedValue, live: bool) -> View {
             )
             .max_w(px(130.))
             .truncate()
-            .bind_color(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.fg), rgb(0xffffff)])),
+            .bind_color(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.fg), rgb(on_accent())])),
         )
 }
 
@@ -392,7 +392,7 @@ fn send(ready: AnimatedNode) -> View {
                 .items_center()
                 .justify_center()
                 .bind_opacity(&ready)
-                .child(glyph(SEND, 0xffffff, 15.)),
+                .child(glyph(SEND, on_accent(), 15.)),
         )
 }
 
@@ -662,7 +662,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
                             .items_center()
                             .justify_center()
                             .bg(rgb(if ready { accent() } else { t.strong }))
-                            .child(glyph(SEND, if ready { 0xffffff } else { t.faint }, 15.))
+                            .child(glyph(SEND, if ready { on_accent() } else { t.faint }, 15.))
                     }))
                 }),
         )

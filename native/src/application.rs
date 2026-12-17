@@ -45,7 +45,8 @@ pub struct Preferences {
     pub shortcuts: Shortcuts,
     pub assistant_keys: [String; 3],
     pub theme: usize,
-    pub accent: usize,
+    #[serde(alias = "accent", deserialize_with = "read_colors")]
+    pub colors: Colors,
     pub digits: bool,
     pub media_rules: bool,
     pub recognition: std::collections::BTreeMap<Recognition, SpeechModel>,
@@ -78,6 +79,58 @@ pub struct Preferences {
     pub snippets_enabled: bool,
     pub profiles: Vec<Profile>,
     pub caption_bilingual: bool,
+}
+
+pub const ACCENTS: [u32; 5] = [0x2563eb, 0x7c3aed, 0x059669, 0xea580c, 0xe11d48];
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Colors {
+    pub accent: u32,
+    pub background: Option<u32>,
+    pub soft: bool,
+}
+fn read_colors<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Colors, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Preset(usize),
+        Palette(Colors),
+    }
+    Ok(match <Saved as serde::Deserialize>::deserialize(input)? {
+        Saved::Preset(i) => Colors {
+            accent: ACCENTS[i.min(ACCENTS.len() - 1)],
+            ..Default::default()
+        },
+        Saved::Palette(mut colors) => {
+            if colors.accent > 0xffffff {
+                colors.accent = ACCENTS[0]
+            }
+            colors.background = colors.background.filter(|&v| v <= 0xffffff);
+            colors
+        }
+    })
+}
+#[cfg(test)]
+#[test]
+fn palette_migrates_a_saved_preset() {
+    let mut prefs: Preferences = serde_json::from_str(r#"{"accent":2,"pro":true}"#).unwrap();
+    assert_eq!(prefs.colors.accent, ACCENTS[2]);
+    prefs.colors.background = Some(0x111017);
+    let encoded = serde_json::to_string(&prefs).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Preferences>(&encoded).unwrap(),
+        prefs
+    );
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Self {
+            accent: ACCENTS[0],
+            background: None,
+            soft: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

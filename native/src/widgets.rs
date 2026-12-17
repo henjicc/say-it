@@ -6,6 +6,7 @@ use nsh_core::{
 
 #[derive(Clone, Copy)]
 pub struct Theme {
+    pub control: Control,
     pub bg: u32,
     pub stage: u32,
     pub overlay: u32,
@@ -26,15 +27,75 @@ pub struct Theme {
     pub soft_border: u32,
     pub success: u32,
 }
-pub const ACCENTS: [u32; 5] = [0x2563eb, 0x7c3aed, 0x059669, 0xea580c, 0xe11d48];
 
+const WHITE: u32 = 0xffffff;
 #[derive(Clone, Copy)]
-pub struct Accent(pub usize);
-fn tone_index() -> usize {
-    nsh_core::element::use_context::<Accent>().map_or(0, |v| v.0)
+pub struct Control {
+    pub bg: u32,
+    pub fg: u32,
+    hover: u32,
+    pressed: u32,
 }
 pub fn accent() -> u32 {
-    [0x2563eb, 0x7c3aed, 0x047854, 0xc2410c, 0xd11d48][tone_index()]
+    theme().control.bg
+}
+pub fn on_accent() -> u32 {
+    theme().control.fg
+}
+fn mix(a: u32, b: u32, amount: f64) -> u32 {
+    let channel = |shift: u32| {
+        let x = ((a >> shift) & 255) as f64;
+        let y = ((b >> shift) & 255) as f64;
+        ((x + (y - x) * amount).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+fn luminance(c: u32) -> f64 {
+    let channel = |shift: u32| {
+        let v = ((c >> shift) & 255) as f64 / 255.;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    channel(16) * 0.2126 + channel(8) * 0.7152 + channel(0) * 0.0722
+}
+fn contrast(a: u32, b: u32) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+pub fn readable(bg: u32, dark: bool) -> bool {
+    let light = contrast(bg, 0) >= contrast(bg, WHITE);
+    light != dark && contrast(bg, if dark { 0x8c8c8c } else { 0x526175 }) >= 4.5
+}
+fn ensure(mut color: u32, against: u32, towards: u32) -> u32 {
+    if contrast(color, against) < 4.5 {
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..18 {
+            let mid = (lo + hi) / 2.;
+            if contrast(mix(color, towards, mid), against) >= 4.5 {
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        color = mix(color, towards, hi)
+    }
+    color
+}
+impl Control {
+    pub fn new(color: u32) -> Self {
+        let fg = if luminance(color) >= 0.48 { 0 } else { WHITE };
+        let cont = |c| ensure(c, fg, WHITE - fg);
+        let bg = cont(color);
+        Self {
+            bg,
+            fg,
+            hover: cont(mix(bg, WHITE, 0.06)),
+            pressed: cont(mix(bg, 0, 0.1)),
+        }
+    }
 }
 fn blend(a: u32, b: u32, mix: u32) -> u32 {
     let channel =
@@ -45,61 +106,93 @@ pub const REC: u32 = 0xef4444;
 pub const RED: u32 = 0xd03e48;
 pub const PAD: f32 = 22.;
 pub fn theme() -> Theme {
-    let mut t = if dark() {
-        Theme {
-            bg: 0x121212,
-            stage: 0x0f0f0f,
-            overlay: 0x1f1f1f,
-            strong: 0x2e2e2e,
-            subtle: 0x8c8c8c,
-            faint: 0x5e5e5e,
-            surface: 0x1b1b1b,
-            hover: 0x1b1b1b,
-            fg: 0xf0f0f0,
-            muted: 0xb8b8b8,
-            line: 0x292929,
-            accent: 0x88b5ff,
-            soft: 0x18253c,
-            track: 0x383838,
-            well: 0x1a1a1a,
-            edge: 0x424242,
-            selected: 0x272727,
-            soft_border: 0x284263,
-            success: 0x34d399,
+    nsh_core::element::use_context::<Theme>()
+        .unwrap_or_else(|| Theme::resolve(Default::default(), dark()))
+}
+impl Theme {
+    pub fn resolve(colors: crate::application::Colors, dark: bool) -> Self {
+        let a = colors.accent;
+        let base = if dark { 0x121212 } else { 0xf8f9fb };
+        let bg = if colors.soft {
+            mix(a, base, 0.98)
+        } else {
+            colors
+                .background
+                .filter(|&c| readable(c, dark))
+                .unwrap_or(base)
+        };
+        let surface = if dark { mix(bg, WHITE, 0.038) } else { WHITE };
+        let overlay = if dark { mix(bg, WHITE, 0.056) } else { WHITE };
+        let toward = if dark { WHITE } else { 0 };
+        let mut accent = a;
+        for tint in [0., 0.18] {
+            for layer in [bg, surface, overlay] {
+                accent = ensure(accent, mix(layer, a, tint), toward);
+            }
         }
-    } else {
+        let edge = if dark { WHITE } else { 0x0f172a };
+        let soft = blend(bg, a, 12);
         Theme {
-            bg: 0xf8f9fb,
-            stage: 0xf3f4f5,
-            overlay: 0xffffff,
-            strong: 0xe2e7ef,
-            subtle: 0x526175,
-            faint: 0x8b98ab,
-            surface: 0xffffff,
-            hover: 0xf0f1f3,
-            fg: 0x0f172a,
-            muted: 0x3b495e,
-            line: 0xe3e5e8,
-            accent: 0x1d52c5,
-            soft: 0xe2ecff,
-            track: 0xc2cbd6,
-            well: 0xebeff5,
-            edge: 0xcdd1d9,
-            selected: 0xffffff,
-            soft_border: 0xc9dbfb,
-            success: 0x059669,
+            control: Control::new(a),
+            bg,
+            surface,
+            overlay,
+            accent,
+            soft,
+            stage: mix(bg, 0, if dark { 0.16 } else { 0.022 }),
+            strong: mix(bg, edge, if dark { 0.12 } else { 0.085 }),
+            hover: mix(bg, edge, if dark { 0.078 } else { 0.045 }),
+            line: mix(bg, edge, if dark { 0.085 } else { 0.09 }),
+            edge: mix(bg, edge, if dark { 0.16 } else { 0.17 }),
+            soft_border: blend(soft, accent, if dark { 34 } else { 28 }),
+            fg: if dark { 0xf0f0f0 } else { 0x0f172a },
+            muted: if dark { 0xb8b8b8 } else { 0x3b495e },
+            subtle: ensure(
+                if dark { 0x8c8c8c } else { 0x526175 },
+                if dark { overlay } else { bg },
+                toward,
+            ),
+            faint: if dark { 0x5e5e5e } else { 0x8b98ab },
+            track: if dark { 0x383838 } else { 0xc2cbd6 },
+            well: if dark { 0x1a1a1a } else { 0xebeff5 },
+            selected: if dark { 0x272727 } else { WHITE },
+            success: if dark { 0x34d399 } else { 0x059669 },
         }
-    };
-    let i = tone_index();
-    let colors = if dark() {
-        [0x88b5ff, 0xb69afc, 0x56deba, 0xffb07f, 0xff8faa]
-    } else {
-        [0x1d52c5, 0x6529cb, 0x006347, 0xa03808, 0xae1035]
-    };
-    t.accent = colors[i];
-    t.soft = blend(t.bg, ACCENTS[i], 12);
-    t.soft_border = blend(t.soft, t.accent, if dark() { 34 } else { 28 });
-    t
+    }
+}
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    #[test]
+    fn dark_custom_background_keeps_secondary_text_legible_in_menus() {
+        let t = Theme::resolve(
+            crate::application::Colors {
+                background: Some(0x242424),
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(t.bg, 0x242424);
+        assert!(contrast(t.subtle, t.overlay) >= 4.5);
+    }
+    #[test]
+    fn custom_colors_keep_controls_and_accent_text_readable() {
+        for dark in [false, true] {
+            let t = Theme::resolve(
+                crate::application::Colors {
+                    accent: if dark { 0 } else { 0xffee77 },
+                    background: Some(if dark { WHITE } else { 0 }),
+                    soft: false,
+                },
+                dark,
+            );
+            assert!(readable(t.bg, dark));
+            for fill in [t.control.bg, t.control.hover, t.control.pressed] {
+                assert!(contrast(fill, t.control.fg) >= 4.5)
+            }
+            assert!(contrast(t.accent, t.soft) >= 4.5)
+        }
+    }
 }
 use nsh_core::{Checked, LayoutAnimation, LayoutCurve, LayoutTransition, LineHeight};
 pub const FONT: &str = "HarmonyOS Sans SC, MiSans, Source Han Sans SC, Noto Sans SC, system-ui, Segoe UI, Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif";
@@ -208,10 +301,10 @@ pub fn stop_button(label: &str, height: f32, f: impl Fn() + 'static) -> View {
 }
 
 pub fn primary_face(v: View) -> View {
-    let base = accent();
-    v.bg(rgb(base))
-        .hover(move |v| v.bg(rgb(blend(base, 0, 8))))
-        .active(move |v| v.bg(rgb(blend(base, 0, 18))))
+    let c = theme().control;
+    v.bg(rgb(c.bg))
+        .hover(move |v| v.bg(rgb(c.hover)))
+        .active(move |v| v.bg(rgb(c.pressed)))
 }
 pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
     let t = theme();
@@ -219,7 +312,7 @@ pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
         .h(px(if primary { 32. } else { 28. }))
         .when(primary, primary_face)
         .child(if primary {
-            line(label, 13., 0xffffff).font_weight(FontWeight::MEDIUM)
+            line(label, 13., on_accent()).font_weight(FontWeight::MEDIUM)
         } else {
             line(label, 12., t.muted)
         })
@@ -332,7 +425,9 @@ pub fn switch(
         .left(px(inset))
         .w(px(dot))
         .h(px(dot))
-        .bg(rgb(0xffffff))
+        .bg(move || -> AdaptiveColor {
+            rgb(if active.get() { t.control.fg } else { WHITE }).into()
+        })
         .rounded_full()
         .transition_transform()
         .duration(duration(FAST))
@@ -540,7 +635,7 @@ pub fn app_mark() -> View {
         .w(px(16.))
         .h(px(16.))
         .rounded(px(4.))
-        .bg(rgb(accent()))
+        .bg(rgb(0x2563eb))
         .child(svg(src).w_full().h_full())
 }
 
