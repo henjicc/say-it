@@ -206,6 +206,8 @@ export const zhHantDictation: Record<keyof typeof zhDictation, string> = {
   "dictation.ime.toastEnabled": "已啟用說吧輸入法，可在系統語言列切換使用",
   "dictation.ime.toastDisabled": "已關閉並從系統語言列移除說吧輸入法",
   "dictation.ime.groupTitle": "說吧輸入法（選用 · Beta）",
+  "dictation.ime.engineCredit": "拼音引擎基於開源專案",
+  "dictation.ime.engineProject": "水杉輸入法",
   "dictation.ime.enableLabel": "啟用說吧輸入法",
   "dictation.ime.unsupportedMessage": "目前平台暫未開放系統級內建輸入法，語音聽寫與螢幕感知功能不受影響。",
   "dictation.ime.enableHint": "預設關閉的選用功能。開啟後將下載拼音詞庫並要求一次 Windows 系統管理員授權，無需重新啟動即可在語言列切換；關閉後會自動移除語言列項目。",

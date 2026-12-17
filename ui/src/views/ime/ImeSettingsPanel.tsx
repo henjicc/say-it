@@ -7,7 +7,7 @@ import { Select } from "@/components/ui/Input";
 import { Pill } from "@/components/ui/Pill";
 import { Switch } from "@/components/ui/Switch";
 import { cn } from "@/lib/cn";
-import type { ImeSettings, ImeStatus } from "@/lib/tauri";
+import { CMD, cmd, type ImeSettings, type ImeStatus } from "@/lib/tauri";
 import {
   DEFAULT_IME_SETTINGS,
   formatImeBytes,
@@ -16,7 +16,9 @@ import {
   retainImeEventSubscription,
   useImeStore,
 } from "@/store/useImeStore";
-import { notify } from "@/store/useToastStore";
+import { notify, notifyError } from "@/store/useToastStore";
+
+const MSIME_REPO = "https://github.com/metasequoiaime/msime";
 
 interface PinyinSchemeOption {
   value: string;
@@ -426,6 +428,22 @@ export function ImeSettingsPanel() {
           </Group>
         </div>
       </Reveal>
+
+      {supported && (
+        <p className="text-xs text-[var(--color-fg-muted)]">
+          {t("dictation.ime.engineCredit")}{" "}
+          <a
+            href={MSIME_REPO}
+            className="text-[var(--color-accent-text)] underline-offset-4 hover:underline"
+            onClick={(event) => {
+              event.preventDefault();
+              void cmd(CMD.openExternalLink, { url: MSIME_REPO }).catch(notifyError);
+            }}
+          >
+            {t("dictation.ime.engineProject")}
+          </a>
+        </p>
+      )}
     </div>
   );
 }

@@ -206,6 +206,8 @@ export const enDictation: Record<keyof typeof zhDictation, string> = {
   "dictation.ime.toastEnabled": "SayIt IME enabled — switch to it from the system language bar",
   "dictation.ime.toastDisabled": "SayIt IME disabled and removed from the system language bar",
   "dictation.ime.groupTitle": "SayIt Input Method (Optional · Beta)",
+  "dictation.ime.engineCredit": "The Pinyin engine is based on the open-source project",
+  "dictation.ime.engineProject": "Metasequoia IME",
   "dictation.ime.enableLabel": "Enable SayIt IME",
   "dictation.ime.unsupportedMessage": "Built-in system IME is not available on this platform. Voice dictation and screen context work normally.",
   "dictation.ime.enableHint": "Optional and off by default. Enabling downloads the Pinyin dictionary and requests one-time Windows administrator approval — ready in the language bar without rebooting. Disabling removes it automatically.",

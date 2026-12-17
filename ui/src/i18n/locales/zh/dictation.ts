@@ -204,6 +204,8 @@ export const zhDictation = {
   "dictation.ime.toastEnabled": "已启用说吧输入法，可在系统语言栏切换使用",
   "dictation.ime.toastDisabled": "已关闭并从系统语言栏移除说吧输入法",
   "dictation.ime.groupTitle": "说吧输入法（可选 · Beta）",
+  "dictation.ime.engineCredit": "拼音引擎基于开源项目",
+  "dictation.ime.engineProject": "水杉输入法",
   "dictation.ime.enableLabel": "启用说吧输入法",
   "dictation.ime.unsupportedMessage": "当前平台暂未开放系统级内置输入法，语音听写与屏幕感知功能不受影响。",
   "dictation.ime.enableHint": "默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。",

@@ -10,6 +10,7 @@ let statusListener: ((payload: ImeStatus) => void) | null = null;
 vi.mock("@/lib/tauri", () => ({
   CMD: {
     getImeStatus: "get_ime_status",
+    openExternalLink: "open_external_link",
     enableIme: "enable_ime",
     disableIme: "disable_ime",
     updateImeSettings: "update_ime_settings",
@@ -78,6 +79,16 @@ describe("ImeSettingsPanel", () => {
     const reveal = schemeLabel.closest("[aria-hidden]");
     expect(reveal?.getAttribute("aria-hidden")).toBe("true");
     expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0);
+  });
+
+  it("opens the credited Pinyin engine project in the system browser", async () => {
+    invoke.mockResolvedValueOnce(makeStatus()).mockResolvedValueOnce(undefined);
+    render(<ImeSettingsPanel />);
+    const link = await screen.findByRole("link", { name: "水杉输入法" });
+    const url = "https://github.com/metasequoiaime/msime";
+    expect(link).toHaveAttribute("href", url);
+    fireEvent.click(link);
+    expect(invoke).toHaveBeenCalledWith("open_external_link", { url });
   });
 
   it("shows download progress, UAC prompt and handles UAC cancel gracefully", async () => {
