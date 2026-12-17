@@ -1,0 +1,491 @@
+use super::*;
+use Page::{Dictation, Models, Settings};
+use nsh_core::overlay::{Align, Placement};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Hit {
+    page: Page,
+    tab: usize,
+    label: &'static str,
+    section: &'static str,
+    target: &'static str,
+    words: &'static str,
+}
+const fn hit(
+    page: Page,
+    tab: usize,
+    label: &'static str,
+    section: &'static str,
+    target: &'static str,
+    words: &'static str,
+) -> Hit {
+    Hit {
+        page,
+        tab,
+        label,
+        section,
+        target,
+        words,
+    }
+}
+
+const ITEMS: &[Hit] = &[
+    hit(
+        Models,
+        0,
+        "用途",
+        "各功能使用的模型",
+        "语音输入",
+        "识别模型 智能模型 大模型 llm 翻译模型 字幕 转写 助手 语音输入 默认模型 usage model asr translation transcription",
+    ),
+    hit(
+        Models,
+        1,
+        "本地模型",
+        "模型目录",
+        "本地模型",
+        "离线 模型包 识别 local models offline pack Paraformer SenseVoice",
+    ),
+    hit(
+        Models,
+        2,
+        "大模型服务",
+        "添加大模型服务",
+        "大模型服务",
+        "供应商 api key 密钥 openai provider",
+    ),
+    hit(
+        Dictation,
+        0,
+        "麦克风",
+        "基础",
+        "麦克风",
+        "输入设备 录音设备 音频输入 microphone input device audio recording",
+    ),
+    #[cfg(windows)]
+    hit(
+        Dictation,
+        0,
+        "识别时静音电脑",
+        "基础",
+        "识别时静音电脑",
+        "静音 系统音频 音乐 串音 录音 mute system audio",
+    ),
+    hit(
+        Dictation,
+        0,
+        "数字规范化（ITN）",
+        "基础",
+        "数字规范化（ITN）",
+        "中文数字 阿拉伯数字 小数 百分比 sensevoice number formatting",
+    ),
+    hit(
+        Dictation,
+        4,
+        "快捷短语",
+        "快捷短语",
+        "快捷短语",
+        "常用语 模板 缩写 地址 quick snippets phrase template",
+    ),
+    hit(
+        Dictation,
+        5,
+        "听写方案",
+        "听写方案",
+        "听写方案",
+        "场景 预设 dictation profiles presets",
+    ),
+    hit(
+        Settings,
+        1,
+        "输入设备",
+        "麦克风",
+        "麦克风",
+        "麦克风 输入音频 audio input",
+    ),
+    hit(
+        Settings,
+        0,
+        "界面模式",
+        "外观",
+        "界面模式",
+        "简易模式 专业模式 布局 layout mode",
+    ),
+    hit(
+        Settings,
+        0,
+        "整体色调",
+        "外观",
+        "整体色调",
+        "跟随系统 深色 浅色 明暗 主题 颜色 theme tone light dark system appearance",
+    ),
+    hit(
+        Settings,
+        0,
+        "强调色",
+        "外观",
+        "强调色",
+        "主题色 按钮 选中项 焦点 滑块 颜色 accent color primary highlight",
+    ),
+    hit(
+        Settings,
+        4,
+        "本地历史",
+        "本地历史",
+        "保存历史",
+        "保存历史 个性化纠错 学习记忆 清理数据 记录 history learning memory",
+    ),
+    hit(
+        Settings,
+        3,
+        "全部快捷键",
+        "总览",
+        "快捷键",
+        "按键 热键 绑定 单击 长按 全局听写 shortcuts hotkeys key bindings",
+    ),
+];
+fn matches(query: &str) -> Vec<Hit> {
+    let needle = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if needle.is_empty() {
+        return vec![];
+    }
+    let mut rows = ITEMS
+        .iter()
+        .copied()
+        .filter(|item| {
+            let all = format!(
+                "{} {} {} {} {}",
+                item.label,
+                item.section,
+                item.page.name(),
+                panels::title(item.page, item.tab, true),
+                item.words
+            )
+            .to_lowercase();
+            needle.split_whitespace().all(|term| all.contains(term))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|item| {
+        let label = item.label.to_lowercase();
+        if label == needle {
+            0
+        } else if label.starts_with(&needle) {
+            1
+        } else if label.contains(&needle) {
+            2
+        } else {
+            3
+        }
+    });
+    rows
+}
+
+#[derive(Clone, Copy)]
+pub struct Target {
+    hit: Signal<Option<Hit>>,
+    pub scroll: ElementRef,
+    pub offset: Signal<f32>,
+}
+impl Target {
+    pub fn new() -> Self {
+        Self {
+            hit: signal(None),
+            scroll: element_ref(),
+            offset: signal(0.),
+        }
+    }
+    fn select(self, s: Studio, item: Hit) {
+        if !s.try_go(item.page) {
+            return;
+        }
+        s.tab.set(item.tab);
+        self.hit.set(Some(item));
+    }
+    pub fn section(self, page: Page, tab: usize) {
+        nsh_core::element::provide_context(Section {
+            target: self,
+            page,
+            tab,
+        });
+    }
+}
+#[derive(Clone, Copy)]
+struct Section {
+    target: Target,
+    page: Page,
+    tab: usize,
+}
+
+pub fn mark(v: View, label: &str) -> View {
+    let Some(Section { target, page, tab }) = nsh_core::element::use_context::<Section>() else {
+        return v;
+    };
+    let Some(item) = ITEMS
+        .iter()
+        .find(|it| it.page == page && it.tab == tab && it.target == label)
+        .copied()
+    else {
+        return v;
+    };
+    let anchor = element_ref();
+    let active = computed(move || target.hit.get() == Some(item));
+    effect(move || {
+        if !active.get() {
+            return;
+        }
+        spawn(async move {
+            timer(std::time::Duration::from_millis(32)).await;
+            if let (Some(row), Some(panel)) =
+                (anchor.measure().await, target.scroll.measure().await)
+                && active.get_untracked()
+            {
+                let y = target.offset.get_untracked() + row.page.y.0
+                    - panel.page.y.0
+                    - (panel.frame.size.height.0 - row.frame.size.height.0) / 2.;
+                target
+                    .scroll
+                    .scroll_to(point(px(0.), px(y.max(0.))), !reduce_motion());
+                anchor.focus();
+            }
+            timer(std::time::Duration::from_millis(1400)).await;
+            if active.get_untracked() {
+                target.hit.set(None)
+            }
+        });
+    });
+    let t = theme();
+    v.element_ref(&anchor)
+        .focusable(move || active.get())
+        .bg(move || -> AdaptiveColor {
+            if active.get() {
+                rgb(t.soft).into()
+            } else {
+                rgba(0).into()
+            }
+        })
+}
+
+const HEIGHT: f32 = 58.;
+pub fn field(s: Studio, target: Target) -> View {
+    let t = theme();
+    let anchor = element_ref();
+    let input = element_ref();
+    let list = element_ref();
+    let query = signal(String::new());
+    let open = signal(false);
+    let index = signal(0usize);
+    let shown = signal(false);
+    let results = signal(Vec::<Hit>::new());
+    let current = computed(move || matches(&query.get()));
+    let height = computed(move || {
+        results.with(|v| {
+            (v.len().max(1) as f32 * HEIGHT + 14.).min((window().height.0 * 0.52).min(420.))
+        })
+    });
+    let choose = move |hit: Hit| {
+        open.set(false);
+        query.set(hit.label.to_owned());
+        index.set(0);
+        target.select(s, hit);
+    };
+    effect(move || {
+        if open.get() && !query.with(|v| v.trim().is_empty()) {
+            results.set(current.get());
+            shown.set(true)
+        } else if shown.get_untracked() {
+            spawn(async move {
+                timer(std::time::Duration::from_millis(duration(125.) as u64)).await;
+                if !open.get_untracked() {
+                    shown.set(false)
+                }
+            });
+        }
+    });
+    let close = move || open.set(false);
+    #[cfg(windows)]
+    if s.preview && std::env::args_os().nth(11).is_some_and(|v| v == "search") {
+        query.set("模型".into());
+        open.set(true);
+    }
+    view()
+        .relative()
+        .justify_center()
+        .mb(px(12.))
+        .element_ref(&anchor)
+        .child(
+            editor(
+                "搜索设置",
+                "搜索设置项，例如“开机自启”“提示音”“强调色”",
+                32.,
+                move || query.get(),
+                move |v| {
+                    query.set(v.to_owned());
+                    index.set(0);
+                    open.set(!v.trim().is_empty());
+                },
+            )
+            .element_ref(&input)
+            .px(px(44.))
+            .text_size(px(13.))
+            .on_focus(move || open.set(!query.with_untracked(|q| q.trim().is_empty())))
+            .on_key_down(move |e: &KeyEvent| {
+                let len = current.with_untracked(Vec::len);
+                match e.key.as_ref() {
+                    "Escape" => close(),
+                    "ArrowDown" | "ArrowUp" if len > 0 => {
+                        open.set(true);
+                        let step = if e.key.as_ref() == "ArrowDown" {
+                            1
+                        } else {
+                            len - 1
+                        };
+                        let next = (index.get_untracked() + step) % len;
+                        index.set(next);
+                        list.scroll_to(
+                            point(
+                                px(0.),
+                                px(((next as f32 + 0.5) * HEIGHT - height.get_untracked() / 2.)
+                                    .max(0.)),
+                            ),
+                            false,
+                        );
+                    }
+                    _ => {}
+                }
+            })
+            .on_submit(move |_: &str| {
+                if let Some(hit) =
+                    current.with_untracked(|rows| rows.get(index.get_untracked()).copied())
+                {
+                    choose(hit)
+                }
+            }),
+        )
+        .child(view().absolute().left(px(16.)).child(glyph(
+            "M17 17l5 5M18 10a8 8 0 1 0-16 0 8 8 0 1 0 16 0",
+            t.faint,
+            16.,
+        )))
+        .child(when(
+            move || !query.with(String::is_empty),
+            move || {
+                tool("清空搜索", CLOSE, move || {
+                    close();
+                    query.set(String::new());
+                    index.set(0);
+                    input.focus()
+                })
+                .absolute()
+                .right(px(8.))
+            },
+        ))
+        .child(dynamic(move || {
+            if !shown.get() {
+                return view().into_element();
+            }
+            let phase = animated_value(if s.preview { 1. } else { 0. });
+            effect(move || {
+                let visible = open.get();
+                let _ = phase.timing(
+                    if visible { 1. } else { 0. },
+                    duration(if visible { 150. } else { 125. }),
+                    Easing::Bezier(0.22, 1., 0.36, 1.),
+                );
+            });
+            let body = view()
+                .flex_1()
+                .border_1()
+                .border_color(rgb(t.edge))
+                .bg(rgb(t.overlay))
+                .shadow(menu_shadow())
+                .rounded(px(8.))
+                .p(px(6.))
+                .role(AccessibilityRole::Listbox)
+                .label("搜索结果")
+                .bind_opacity(&phase)
+                .bind_scale(&phase.mul(0.02).add(0.98))
+                .bind_translate_y(&phase.mul(4.).add(-4.))
+                .child(scroll().flex_1().element_ref(&list).child(dynamic(move || {
+                    let hits = results.get();
+                    if hits.is_empty() {
+                        return view()
+                            .p(px(12.))
+                            .child(line("没有匹配的设置项", 13., t.subtle));
+                    }
+                    view().children(hits.into_iter().enumerate().map(move |(i, h)| {
+                        let group = match h.page {
+                            Settings => panels::title(h.page, h.tab, true),
+                            Models => "模型与密钥",
+                            _ => h.page.name(),
+                        };
+                        action(h.label, move || choose(h))
+                            .h(px(HEIGHT))
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .on_mouse_enter(move |_: &MouseEvent| index.set(i))
+                            .child(dynamic(move || {
+                                let active = index.get() == i;
+                                let fg = if active { 0xffffff } else { t.muted };
+                                let sub = if active { 0xffffff } else { t.subtle };
+                                view()
+                                    .flex_1()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(line(h.label, 14., fg).truncate())
+                                            .child(line(h.section, 12., sub).truncate()),
+                                    )
+                                    .child(
+                                        view()
+                                            .rounded_full()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .border_1()
+                                            .border_color(rgb(if active { sub } else { t.line }))
+                                            .child(line(group, 11., sub)),
+                                    )
+                            }))
+                            .bg(move || -> AdaptiveColor {
+                                if index.get() == i {
+                                    rgb(accent()).into()
+                                } else {
+                                    rgba(0).into()
+                                }
+                            })
+                            .hover(|v| v.bg(rgb(accent())))
+                    }))
+                })));
+            overlay()
+                .anchor(&anchor)
+                .align(Align::Start)
+                .placement(Placement::Bottom)
+                .margin(px(8.))
+                .offset(px(8.))
+                .w(px(192.))
+                .h(move || Length::from(px(height.get())))
+                .closing(move || !open.get())
+                .on_press_outside(move |_: &Point<Points>| close())
+                .on_cancel(close)
+                .child(body)
+                .into_element()
+        }))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rank_and_link_results_across_inspectors() {
+        assert_eq!(matches("麦克风")[0].page, Dictation);
+        assert_eq!(matches("模型")[0].label, "本地模型");
+        assert_eq!(matches("  ASR   模型 ")[0].page, Models);
+        assert!(matches("   ").is_empty());
+    }
+}

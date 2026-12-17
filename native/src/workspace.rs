@@ -17,6 +17,7 @@ pub fn workspace(s: Studio) -> View {
     });
     let palette = computed(move || s.prefs.with(|p| p.accent));
     let split = signal(420.);
+    let target = search::Target::new();
     let previous = stored((
         s.layout.get_untracked(),
         s.page.get_untracked(),
@@ -64,7 +65,7 @@ pub fn workspace(s: Studio) -> View {
             let body = if page == Assistant && mode != Layout::Pro && !s.more.get() {
                 panels::more(s)
             } else {
-                workspace_body(s, page, mode, split)
+                workspace_body(s, page, mode, split, target)
             };
             view()
                 .flex_1()
@@ -99,7 +100,13 @@ fn select_tab(s: Studio, tab: usize) {
     }
     s.tab.set(tab);
 }
-fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> View {
+fn workspace_body(
+    s: Studio,
+    page: Page,
+    mode: Layout,
+    split: Signal<f32>,
+    target: search::Target,
+) -> View {
     let t = theme();
     let compact = mode == Layout::Single;
     let pro = mode == Layout::Pro;
@@ -228,6 +235,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
             let selected = tab.get();
             let last = prev.replace(selected);
             let content = if pro {
+                target.section(page, selected);
                 view()
                     .child(
                         view()
@@ -236,7 +244,10 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                             .items_center()
                             .justify_between()
                             .mb(px(20.))
-                            .child(heading(panels::title(page, selected, true)))
+                            .child(search::mark(
+                                view().child(heading(panels::title(page, selected, true))),
+                                panels::title(page, selected, true),
+                            ))
                             .when(page == History, |v| {
                                 v.child(secondary("历史设置", move || {
                                     if s.try_go(Settings) {
@@ -368,7 +379,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 .w(move || Length::from(px(clamp_width(split.get(), s.width.get()))))
         })
         .when(!dual, |v| v.flex_1())
-        .child(scroll_fade(
+        .child(scroll_fade_at(
+            target.scroll,
+            target.offset,
             s.preview,
             view().w_full().when(pro, |v| v.items_center()).child(form),
         ))
@@ -395,7 +408,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         .overflow_hidden()
         .when(pro, |v| {
             v.child(rail(s, page))
-                .when(page != History, |v| v.child(nodes(s, page)))
+                .when(page != History, |v| v.child(nodes(s, page, target)))
         })
         .when(directory, |v| v.child(settings_nav(s, page)))
         .child(inspector)
@@ -763,9 +776,8 @@ fn catalog(title: &str) -> View {
                 .child(line(title, 14.5, t.fg).font_weight(FontWeight::SEMIBOLD)),
         )
 }
-fn nodes(s: Studio, page: Page) -> View {
+fn nodes(s: Studio, page: Page, target: search::Target) -> View {
     let t = theme();
-    let search = signal(String::new());
     catalog(match page {
         Captions => "字幕",
         Transcript => "转写",
@@ -773,77 +785,61 @@ fn nodes(s: Studio, page: Page) -> View {
         Assistant => "助手",
         _ => page.name(),
     })
-    .when(page == Settings, |v| {
-        v.child(
-            editor(
-                "搜索设置",
-                "搜索设置",
-                32.,
-                move || search.get(),
-                move |v| search.set(v.into()),
-            )
-            .mb(px(10.)),
-        )
-    })
-    .child(scroll().flex_1().child(dynamic(move || {
-        let needle = search.get().trim().to_owned();
-        view().children(
-            panels::sections(page)
-                .into_iter()
-                .filter(|&(id, name, _)| {
-                    name.contains(&needle)
-                        || page == Settings
-                            && [
-                                "主题 外观 简易模式 专业模式",
-                                "麦克风 设备",
-                                "版本 关于 数据",
-                                "快捷键 听写",
-                                "历史 记录",
-                            ][id]
-                                .contains(&needle)
-                })
-                .map(move |(id, name, art)| {
-                    dynamic(move || {
-                        let active = s.tab.get() == id;
-                        let color = if active { t.accent } else { t.muted };
-                        view()
-                            .when(
-                                page == Dictation && (id == 1 || id == 5)
-                                    || page == Assistant && id == 3,
-                                |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
-                            )
-                            .when(page == Captions && matches!(id, 0 | 1), |v| {
-                                v.child(
-                                    group(if id == 1 {
-                                        "实时字幕"
-                                    } else {
-                                        "生成字幕"
+    .when(page == Settings, |v| v.child(search::field(s, target)))
+    .child(
+        scroll()
+            .flex_1()
+            .child(
+                view().children(
+                    panels::sections(page)
+                        .into_iter()
+                        .map(move |(id, name, art)| {
+                            dynamic(move || {
+                                let active = s.tab.get() == id;
+                                let color = if active { t.accent } else { t.muted };
+                                view()
+                                    .when(
+                                        page == Dictation && (id == 1 || id == 5)
+                                            || page == Assistant && id == 3,
+                                        |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
+                                    )
+                                    .when(page == Captions && matches!(id, 0 | 1), |v| {
+                                        v.child(
+                                            group(if id == 1 {
+                                                "实时字幕"
+                                            } else {
+                                                "生成字幕"
+                                            })
+                                            .mb(px(6.)),
+                                        )
                                     })
-                                    .mb(px(6.)),
-                                )
+                                    .child(
+                                        node(name, active, glyph(art, color, 15.), move || {
+                                            select_tab(s, id)
+                                        })
+                                        .when(
+                                            s.prefs.with(|p| match (page, id) {
+                                                (Dictation, 1) => !p.polish,
+                                                (Dictation, 3) => !p.rules,
+                                                (Dictation, 4) => !p.snippets_enabled,
+                                                (Captions, 3) => !p.style.translate,
+                                                (Captions, 4) => !p.filter_captions,
+                                                _ => false,
+                                            }),
+                                            |v| {
+                                                v.child(view().flex_1()).child(line(
+                                                    "已关闭",
+                                                    11.,
+                                                    t.faint,
+                                                ))
+                                            },
+                                        ),
+                                    )
                             })
-                            .child(
-                                node(name, active, glyph(art, color, 15.), move || {
-                                    select_tab(s, id)
-                                })
-                                .when(
-                                    s.prefs.with(|p| match (page, id) {
-                                        (Dictation, 1) => !p.polish,
-                                        (Dictation, 3) => !p.rules,
-                                        (Dictation, 4) => !p.snippets_enabled,
-                                        (Captions, 3) => !p.style.translate,
-                                        (Captions, 4) => !p.filter_captions,
-                                        _ => false,
-                                    }),
-                                    |v| {
-                                        v.child(view().flex_1()).child(line("已关闭", 11., t.faint))
-                                    },
-                                ),
-                            )
-                    })
-                }),
-        )
-    })))
+                        }),
+                ),
+            ),
+    )
 }
 fn settings_nav(s: Studio, page: Page) -> View {
     let t = theme();

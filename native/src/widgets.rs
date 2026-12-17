@@ -276,7 +276,7 @@ pub fn copy_button(read: impl Fn() -> String + 'static, message: Signal<String>)
 
 pub fn row(label: &str, control: impl IntoElement) -> View {
     let t = theme();
-    view()
+    let row = view()
         .flex_row()
         .items_center()
         .justify_between()
@@ -290,7 +290,10 @@ pub fn row(label: &str, control: impl IntoElement) -> View {
         .duration(duration(FAST))
         .hover(move |v| v.bg(rgb(t.hover)))
         .child(line(label, 13.5, t.fg).min_w(px(0.)))
-        .child(control)
+        .child(control);
+    #[cfg(any(windows, target_os = "macos"))]
+    let row = crate::search::mark(row, label);
+    row
 }
 pub fn value(label: &str, chevron: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
@@ -573,9 +576,15 @@ pub const INFO: &str = "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.1"
 
 #[cfg(any(windows, target_os = "macos"))]
 pub fn scroll_fade(_preview: bool, content: impl IntoElement + 'static) -> View {
+    scroll_fade_at(element_ref(), signal(0.), _preview, content)
+}
+pub fn scroll_fade_at(
+    reference: ElementRef,
+    offset: Signal<f32>,
+    _preview: bool,
+    content: impl IntoElement + 'static,
+) -> View {
     let t = theme();
-    let reference = element_ref();
-    let offset = signal(0f32);
     let height = signal(0f32);
     let extent = signal(0f32);
     #[cfg(windows)]
