@@ -730,30 +730,212 @@ fn activity(s: Studio, kind: Activity) -> View {
         )
 }
 
-pub fn subtitles(s: Studio, size: f32) -> View {
-    let t = theme();
-    let clock = timeline(s, 5600., 75.);
+const SCRIPT: [&str; 4] = [
+    "嗨，很高兴认识你，这是实时字幕的预览效果。",
+    "你可以在这里调整字体、颜色、位置和动画，所见即所得。",
+    "开启字幕翻译后，识别到的内容会实时翻译成你选择的语言。",
+    "调整满意后，点击开始字幕就可以正式使用啦。",
+];
+
+pub fn subtitle_sample(s: Studio) -> Signal<String> {
+    let sample = signal(String::new());
+    let rules = s.prefs.with(|p| p.subtitle_rules());
+    let spans = SCRIPT.map(|line| line.chars().count() as u64 * 60 + 900);
+    let cycle = spans.iter().sum::<u64>() + 2100;
+    let update = move |elapsed: u64| {
+        let mut ms = elapsed % cycle;
+        let mut index = 0;
+        while index + 1 < SCRIPT.len() && ms >= spans[index] {
+            ms -= spans[index];
+            index += 1
+        }
+        let sentence = SCRIPT[index];
+        let current = sentence
+            .chars()
+            .take(1 + (ms / 60) as usize)
+            .collect::<String>();
+        match application::caption_text(&current, &rules, current != sentence) {
+            Ok(text) => sample.set(text),
+            Err(message) => s.message.set(message),
+        }
+    };
+    #[cfg(windows)]
+    if s.preview
+        && let Some(frame) = screenshot::frame()
+    {
+        update((cycle as f32 * frame / 100.) as u64);
+        return sample;
+    }
+    effect(move || {
+        if reduce_motion() {
+            update(spans[0] - 1);
+            return;
+        }
+        if !s.preview
+            && (lifecycle() == Lifecycle::Background
+                || desk::window_state().is_some_and(|w| !w.visible))
+        {
+            return;
+        }
+        let start = std::time::Instant::now();
+        let tick = update.clone();
+        tick(0);
+        set_interval(std::time::Duration::from_millis(60), move || {
+            tick(start.elapsed().as_millis() as u64)
+        });
+    });
+    sample
+}
+
+pub fn caption_font(s: Studio, height: f32) -> f32 {
+    let percent = [0.026, 0.034, 0.042][s.prefs.with(|p| p.caption_size)];
+    (height * percent).round()
+}
+pub fn subtitles(s: Studio) -> View {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let monitor = desk::window_state()
+        .and_then(|w| w.display)
+        .and_then(desk::display)
+        .map(|monitor| monitor.bounds.size)
+        .unwrap_or_else(|| nsh_core::geometry::size(px(1920.), px(1080.)));
+    let ratio = monitor.width.0 / monitor.height.0;
+    let size = caption_font(s, monitor.height.0);
+    let scale = signal(0.35);
+    let running = s.busy.get() == Some((Page::Captions, Activity::Mic));
+    let floating = s.floating.get();
+    let backdrop = include_bytes!("../../ui/public/subtitle-preview-backdrop.webp");
+    let src = format!("data:image/webp;base64,{}", STANDARD.encode(backdrop));
+    let stage = view()
+        .relative()
+        .w_full()
+        .max_w(px(640f32.min((window().height.0 * 0.68).min(420.) * ratio)))
+        .aspect_ratio(ratio)
+        .rounded(px(10.))
+        .bg(rgb(0x0f172a))
+        .overflow_hidden()
+        .shadow_sm()
+        .on_layout(move |b: &Bounds<Points>| scale.set(b.size.width.0 / monitor.width.0))
+        .child(image(src).absolute().inset(px(0.)).w_full().h_full())
+        .when(running, |v| {
+            v.child(
+                view()
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(14.))
+                    .bg(rgba(0x00000099))
+                    .rounded_full()
+                    .px(px(10.))
+                    .py(px(2.))
+                    .flex_row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(RED)))
+                    .child(line("字幕运行中", 11., 0xffffff)),
+            )
+        })
+        .when(floating, |v| {
+            v.child(
+                view()
+                    .absolute()
+                    .inset(px(0.))
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x00000052))
+                    .px(px(24.))
+                    .child(
+                        view()
+                            .max_w(px(340.))
+                            .bg(rgba(0x000000ad))
+                            .border_1()
+                            .border_color(rgba(0xffffff26))
+                            .rounded(px(8.))
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(20.))
+                            .py(px(16.))
+                            .child(glyph("M2 3H22V17H2ZM12 17V21M8 21H16", 0xffffff, 20.))
+                            .child(
+                                line(
+                                    if running {
+                                        "实时字幕已在桌面窗口运行"
+                                    } else {
+                                        "真实字幕窗口已在桌面打开"
+                                    },
+                                    13.5,
+                                    0xffffff,
+                                )
+                                .text_center(),
+                            )
+                            .child(
+                                line(
+                                    "请直接查看你的桌面窗口，左侧调整样式会实时同步。",
+                                    12.,
+                                    0xdddddd,
+                                )
+                                .text_center(),
+                            ),
+                    ),
+            )
+        })
+        .when(!floating, |v| {
+            let phrase = if running {
+                s.live_caption
+            } else {
+                subtitle_sample(s)
+            };
+            let width = monitor.width.0 * 0.46;
+            let font = format!("600 {size}px {FONT}");
+            v.child(
+                view()
+                    .absolute()
+                    .inset(px(0.))
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        view()
+                            .w(px(width))
+                            .h(px(size * 1.38 + 28.))
+                            .bg(rgba(0x05070ab8))
+                            .rounded(px(18.))
+                            .mb(move || Length::from(px(monitor.height.0 * scale.get() * 0.06)))
+                            .scale(move || scale.get())
+                            .transform_origin(nsh_core::TransformOrigin {
+                                y: relative(1.).into(),
+                                ..Default::default()
+                            })
+                            .justify_center()
+                            .px(px(22.))
+                            .child(
+                                view().overflow_hidden().child(
+                                    text(move || phrase.get())
+                                        .flex_none()
+                                        .w(px(width * 2.))
+                                        .font_family(FONT)
+                                        .text_size(px(size))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .translate_x(move || {
+                                            let gap =
+                                                width - 44. - measure_text(&font, &phrase.get()).0;
+                                            px(if gap < 0. { gap } else { gap * 0.5 })
+                                        }),
+                                ),
+                            ),
+                    ),
+            )
+        });
     view()
         .items_center()
         .justify_center()
         .gap(px(14.))
+        .child(stage)
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .child(icon(Page::Captions, t.muted, 16.))
-                .child(line("字幕预览", 12., t.muted)),
-        )
-        .child(
-            view()
-                .px(px(20.))
-                .py(px(12.))
-                .rounded(px(8.))
-                .bg(rgb(t.surface))
-                .border_1()
-                .border_color(rgb(t.line))
-                .child(words(clock, "每天进步一点点", 3., 58., t.fg, size)),
+            segments(
+                &["快速预览", "真实预览"],
+                move || s.floating.get() as usize,
+                move |i| s.floating.set(i == 1),
+            )
+            .w(px(164.)),
         )
 }
 

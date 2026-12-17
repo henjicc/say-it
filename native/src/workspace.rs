@@ -646,17 +646,16 @@ fn settings_nav(s: Studio, page: Page) -> View {
         )
 }
 
-fn caption_size(s: Studio) -> f32 {
-    [20., 25., 30.][s.prefs.with(|p| p.caption_size)]
-}
-
 pub fn caption(s: Studio) -> View {
     let t = theme();
-    let text = s.live_caption.get();
-    let phrase = if text.is_empty() {
-        "实时字幕".to_owned()
+    let height = desk::window_state()
+        .and_then(|w| w.display)
+        .and_then(desk::display)
+        .map_or(1080., |d| d.bounds.size.height.0);
+    let phrase = if s.busy.get() == Some((Captions, Activity::Mic)) {
+        s.live_caption
     } else {
-        text
+        demo::subtitle_sample(s)
     };
     view()
         .flex_1()
@@ -666,7 +665,14 @@ pub fn caption(s: Studio) -> View {
         .p(px(14.))
         .justify_center()
         .items_center()
-        .child(line(phrase, caption_size(s), t.fg).font_weight(FontWeight::SEMIBOLD))
+        .child(
+            text(move || phrase.get())
+                .font_family(FONT)
+                .text_size(px(demo::caption_font(s, height)))
+                .text_color(rgb(t.fg))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_center(),
+        )
 }
 
 fn empty_media(s: Studio, page: Page, tab: usize) -> View {
@@ -722,16 +728,12 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
                         .flex_1()
                         .min_h(px(145.))
                         .justify_center()
-                        .child(dynamic(move || {
-                            if s.busy.get() == Some((Captions, Activity::Mic)) {
-                                caption(s)
-                            } else {
-                                demo::subtitles(s, caption_size(s))
-                            }
-                        })),
+                        .child(dynamic(move || demo::subtitles(s))),
                 )
             })
-            .when(!empty.get(), |v| v.child(document_editor(s, page, inline)))
+            .when(!empty.get() && (!live || inline), |v| {
+                v.child(document_editor(s, page, inline))
+            })
     }))
 }
 

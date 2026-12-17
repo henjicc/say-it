@@ -103,7 +103,7 @@ fn Preview() -> impl IntoElement {
     if std::env::args_os().nth(10).is_some_and(|v| v == "busy") {
         let (activity, status) = match page {
             Page::Assistant => (Activity::Processing, "正在本地处理"),
-            Page::Transcript if tab == 0 => (Activity::File, "正在转写"),
+            Page::Transcript | Page::Captions if tab == 0 => (Activity::File, "正在转写"),
             _ => (Activity::Mic, "正在录音"),
         };
         // 只给预览视图提供数据，不启动采音、文件解码或模型。
@@ -124,6 +124,7 @@ fn Preview() -> impl IntoElement {
     }
     match std::env::args().nth(11).as_deref() {
         Some("model") if page == Page::Assistant => s.more.set(true),
+        Some("real") if page == Page::Captions => s.floating.set(true),
         Some("history") => s.modal.set(Some((Page::History, 0))),
         Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
         Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),

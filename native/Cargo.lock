@@ -2292,6 +2292,7 @@ name = "sayit-nsh"
 version = "0.1.0"
 dependencies = [
  "audiopus",
+ "base64 0.22.1",
  "cpal",
  "fancy-regex",
  "nsh-core",

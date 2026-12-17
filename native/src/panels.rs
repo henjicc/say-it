@@ -413,11 +413,6 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
         (Page::Captions, 1) => body
             .child(dropdown(s, Picker::Asr))
             .child(dropdown(s, Picker::Microphone))
-            .child(toggle(
-                "独立字幕窗",
-                move || s.floating.get(),
-                move || s.floating.update(|x| *x = !*x),
-            ))
             .child(group("字幕样式"))
             .child(select(
                 s,
