@@ -622,22 +622,25 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                     )
                 });
             let list = scroll().flex_1().min_h(px(0.)).child(list);
-            let panel = if !model {
-                panel.child(list)
-            } else {
-                let compact = pos.width < 500.;
-                let sources = scroll()
-                    .flex_none()
-                    .w(px(if compact { 116. } else { 160. }))
-                    .border_r_1()
-                    .border_color(rgb(t.line))
-                    .child(
-                        view()
-                            .p(px(8.))
-                            .children(sources.iter().copied().enumerate().map(|(i, title)| {
-                                dynamic(move || {
-                                    let active = i == provider.get();
-                                    action(title, move || provider.set(i))
+            let panel =
+                if !model {
+                    panel.child(list)
+                } else {
+                    let compact = pos.width < 500.;
+                    let sources =
+                        scroll()
+                            .flex_none()
+                            .w(px(if compact { 116. } else { 160. }))
+                            .border_r_1()
+                            .border_color(rgb(t.line))
+                            .child(view().p(px(8.)).children(
+                                sources.iter().copied().enumerate().map(|(i, title)| {
+                                    dynamic(move || {
+                                        let active = i == provider.get();
+                                        action(title, move || {
+                                            pending.set(None);
+                                            provider.set(i)
+                                        })
                                         .gap(px(8.))
                                         .h(px(32.))
                                         .when(active, |v| v.bg(rgb(t.hover)))
@@ -662,99 +665,98 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                                 .text_size(px(12.))
                                                 .text_color(rgb(t.subtle)),
                                         )
-                                })
-                            })),
-                    );
-                panel
-                    .child(
-                        view()
-                            .p(px(12.))
-                            .flex_row()
-                            .gap(px(8.))
-                            .items_center()
-                            .border_b_1()
-                            .border_color(rgb(t.line))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .relative()
-                                    .justify_center()
-                                    .child(
-                                        input()
-                                            .label("搜索模型")
-                                            .placeholder(if compact {
-                                                "搜索模型…"
-                                            } else {
-                                                "搜索模型名称或供应商…"
-                                            })
-                                            .auto_focus(!s.preview)
-                                            .value(move || query.get())
-                                            .on_change(move |v: &str| {
-                                                pending.set(None);
-                                                query.set(v.into())
-                                            })
-                                            .on_submit(move |_: &str| submit())
-                                            .font_family(FONT)
-                                            .text_size(px(13.))
-                                            .text_color(rgb(t.fg))
-                                            .h(px(32.))
-                                            .pl(px(36.))
-                                            .pr(px(8.))
-                                            .rounded(px(6.))
-                                            .bg(rgb(t.surface))
-                                            .border_1()
-                                            .border_color(rgb(t.edge))
-                                            .focus(move |v| v.border_color(rgb(t.accent))),
-                                    )
-                                    .child(
-                                        view()
-                                            .absolute()
-                                            .left(px(12.))
-                                            .pointer_events(PointerEvents::None)
-                                            .child(glyph(
-                                                "M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 6 6",
-                                                t.faint,
-                                                16.,
-                                            )),
-                                    ),
-                            )
-                            .when(kind == Picker::Asr, |v| {
-                                v.child(
-                                    segments(
-                                        &["全部", "实时", "非实时"],
-                                        move || filter.get(),
-                                        move |i| filter.set(i),
-                                    )
-                                    .w(px(if compact {
-                                        160.
-                                    } else {
-                                        184.
-                                    })),
+                                    })
+                                }),
+                            ));
+                    panel
+                        .child(
+                            view()
+                                .p(px(12.))
+                                .flex_row()
+                                .gap(px(8.))
+                                .items_center()
+                                .border_b_1()
+                                .border_color(rgb(t.line))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .relative()
+                                        .justify_center()
+                                        .child(
+                                            input()
+                                                .label("搜索模型")
+                                                .placeholder(if compact {
+                                                    "搜索模型…"
+                                                } else {
+                                                    "搜索模型名称或供应商…"
+                                                })
+                                                .auto_focus(!s.preview)
+                                                .value(move || query.get())
+                                                .on_change(move |v: &str| {
+                                                    pending.set(None);
+                                                    query.set(v.into())
+                                                })
+                                                .on_submit(move |_: &str| submit())
+                                                .font_family(FONT)
+                                                .text_size(px(13.))
+                                                .text_color(rgb(t.fg))
+                                                .h(px(32.))
+                                                .pl(px(36.))
+                                                .pr(px(8.))
+                                                .rounded(px(6.))
+                                                .bg(rgb(t.surface))
+                                                .border_1()
+                                                .border_color(rgb(t.edge))
+                                                .focus(move |v| v.border_color(rgb(t.accent))),
+                                        )
+                                        .child(
+                                            view()
+                                                .absolute()
+                                                .left(px(12.))
+                                                .pointer_events(PointerEvents::None)
+                                                .child(glyph(
+                                                    "M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 6 6",
+                                                    t.faint,
+                                                    16.,
+                                                )),
+                                        ),
                                 )
-                            }),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .flex_row()
-                            .child(sources)
-                            .child(list),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .px(px(10.))
-                            .py(px(8.))
-                            .border_t_1()
-                            .border_color(rgb(t.line))
-                            .child(button("管理模型", false, move || {
-                                close();
-                                s.go(Page::Models)
-                            })),
-                    )
-            };
+                                .when(kind == Picker::Asr, |v| {
+                                    v.child(
+                                        segments(
+                                            &["全部", "实时", "非实时"],
+                                            move || filter.get(),
+                                            move |i| {
+                                                pending.set(None);
+                                                filter.set(i)
+                                            },
+                                        )
+                                        .w(px(if compact { 160. } else { 184. })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .flex_row()
+                                .child(sources)
+                                .child(list),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .child(button("管理模型", false, move || {
+                                    close();
+                                    s.go(Page::Models)
+                                })),
+                        )
+                };
             overlay()
                 .anchor(&anchor)
                 .align(Align::End)

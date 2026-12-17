@@ -398,14 +398,14 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 view()
                     .flex_1()
                     .min_w(px(0.))
-                    .bg(rgb(t.stage))
+                    .bg(rgb(if page == Transcript { t.bg } else { t.stage }))
                     .on_layout(move |b: &Bounds<Points>| available.set(b.size.height.0))
                     .child(
                         scroll().flex_1().child(
                             view()
                                 .min_h(move || Length::from(px(available.get().max(490.))))
-                                .px(px(32.))
-                                .py(px(28.))
+                                .px(px(if page == Transcript { 0. } else { 32. }))
+                                .py(px(if page == Transcript { 0. } else { 28. }))
                                 .child(stage(s, page, false)),
                         ),
                     )
@@ -915,7 +915,7 @@ fn empty_media(s: Studio, page: Page, tab: usize) -> View {
 fn stage(s: Studio, page: Page, inline: bool) -> View {
     if page == Assistant {
         let has = computed(move || {
-            !s.response.text.with(String::is_empty)
+            !s.document(page).text.with(String::is_empty)
                 || s.busy.get().is_some_and(|(p, _)| p == Assistant)
         });
         return view().flex_1().justify_center().child(dynamic(move || {
@@ -952,6 +952,19 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
     view().flex_1().child(dynamic(move || {
         let tab = s.tab.get();
         let live = page == Captions && matches!(tab, 1 | 5 | 6);
+        if s.busy.get() == Some((page, Activity::File)) && tab == 0 {
+            return demo::weave(s, "正在转写录音…");
+        }
+        if page == Transcript
+            && !empty.get()
+            && !s
+                .busy
+                .get()
+                .is_some_and(|(p, a)| p == page && a != Activity::Processing)
+            && !doc.track().is_empty()
+        {
+            return transcript::dialogue(s, inline);
+        }
         if page == Captions && !empty.get() && matches!(tab, 2 | 7) && s.busy.get().is_none() {
             return timeline_editor(s);
         }
@@ -974,7 +987,14 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
                 )
             })
             .when(!empty.get() && (!live || inline), |v| {
-                v.child(document_editor(s, page, inline))
+                v.child(document_editor(s, page, inline)).when(
+                    page == Captions && tab == 0 && s.busy.get().is_none(),
+                    |v| {
+                        v.when_some(transcript::Transport::new(s, doc), |v, p| {
+                            v.child(p.bar(doc))
+                        })
+                    },
+                )
             })
     }))
 }
@@ -1274,6 +1294,57 @@ fn timeline_editor(s: Studio) -> View {
     let index = signal(0usize);
     let doc = s.captions;
     let raw = signal(false);
+    let player = transcript::Transport::new(s, doc);
+    use application::Change;
+    let value = signal(String::new());
+    let start = signal(String::new());
+    let end = signal(String::new());
+    let current = computed(move || application::edited_track(&doc.track(), &doc.text.get()));
+    let position = computed(move || {
+        index
+            .get()
+            .min(current.with(|v| v.as_ref().map_or(0, |v| v.len() - 1)))
+    });
+    effect(move || {
+        if let Ok(cues) = current.get() {
+            let cue = &cues[position.get().min(cues.len() - 1)];
+            value.set(cue.text.replace('\u{2028}', "\n"));
+            start.set(cue.start.to_string());
+            end.set(cue.end.to_string());
+        }
+    });
+    let commit = move |change| {
+        if raw.get_untracked() {
+            return true;
+        }
+        let Ok(cues) = current.get_untracked() else {
+            return true;
+        };
+        let i = position.get_untracked();
+        let cue = &cues[i];
+        let (a, b, text) = (
+            start.get_untracked(),
+            end.get_untracked(),
+            value.get_untracked(),
+        );
+        if change == Change::Save
+            && a == cue.start.to_string()
+            && b == cue.end.to_string()
+            && text == cue.text.replace('\u{2028}', "\n")
+        {
+            return true;
+        }
+        match application::change_cue(cues, i, &a, &b, &text, change) {
+            Ok(track) => {
+                doc.edit_track(track);
+                true
+            }
+            Err(e) => {
+                s.message.set(e);
+                false
+            }
+        }
+    };
     view()
         .gap(px(12.))
         .child(
@@ -1281,11 +1352,16 @@ fn timeline_editor(s: Studio) -> View {
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
                 .child(
                     segments(
                         &["时间轴", "全文"],
                         move || raw.get() as usize,
-                        move |i| raw.set(i == 1),
+                        move |i| {
+                            if commit(Change::Save) {
+                                raw.set(i == 1)
+                            }
+                        },
                     )
                     .w(px(140.)),
                 )
@@ -1297,19 +1373,32 @@ fn timeline_editor(s: Studio) -> View {
                             move || tool("切换至上一份草稿", UNDO, move || doc.swap()),
                         ))
                         .child(button("SRT", false, move || {
-                            s.export(Captions, Export::Srt)
+                            if commit(Change::Save) {
+                                s.export(Captions, Export::Srt)
+                            }
                         }))
                         .child(button("VTT", false, move || {
-                            s.export(Captions, Export::Vtt)
+                            if commit(Change::Save) {
+                                s.export(Captions, Export::Vtt)
+                            }
                         }))
-                        .child(copy_button(move || doc.text.get_untracked(), s.message)),
+                        .child(copy_button(
+                            move || {
+                                if commit(Change::Save) {
+                                    doc.text.get_untracked().replace('\u{2028}', "\n")
+                                } else {
+                                    String::new()
+                                }
+                            },
+                            s.message,
+                        )),
                 ),
         )
         .child(dynamic(move || {
             if raw.get() {
                 return document_editor(s, Captions, true);
             }
-            let Ok(cues) = application::edited_track(&doc.track(), &doc.text.get()) else {
+            let Ok(cues) = current.get() else {
                 return view().child(line(
                     "当前稿件与时间轴行数不同，请在全文模式校正。",
                     13.,
@@ -1317,11 +1406,7 @@ fn timeline_editor(s: Studio) -> View {
                 ));
             };
             let n = cues.len();
-            let i = index.get().min(n - 1);
-            let cue = &cues[i];
-            let value = signal(cue.text.replace('\u{2028}', "\n"));
-            let start = signal(cue.start.to_string());
-            let end = signal(cue.end.to_string());
+            let i = position.get();
             let field = |label: &str, number: Signal<String>| {
                 view()
                     .flex_1()
@@ -1336,63 +1421,6 @@ fn timeline_editor(s: Studio) -> View {
                         move |v| number.set(v.into()),
                     ))
             };
-            let cues = stored(cues);
-            let commit = move |op: usize| {
-                let mut track = cues.get();
-                let mut edit = || -> Result<(), String> {
-                    let (Ok(a), Ok(b)) = (
-                        start.get_untracked().parse::<u64>(),
-                        end.get_untracked().parse::<u64>(),
-                    ) else {
-                        return Err("时间应为整数毫秒".into());
-                    };
-                    if a >= b
-                        || b >= 360000000
-                        || (i > 0 && a < track[i - 1].end)
-                        || (i + 1 < n && b > track[i + 1].start)
-                    {
-                        return Err("请检查起止时间及相邻字幕是否重叠".into());
-                    }
-                    let text = value.get_untracked().trim().replace("\r\n", "\n");
-                    if text.is_empty() {
-                        return Err("字幕不能为空".into());
-                    }
-                    track[i] = application::Cue {
-                        start: a,
-                        end: b,
-                        text: text.replace('\n', "\u{2028}"),
-                    };
-                    if op == 1 {
-                        let (first, last) = text.split_once('\n').ok_or("请在要拆分的位置换行")?;
-                        if b - a < 2 {
-                            return Err("时间过短，无法拆分".into());
-                        }
-                        let mid = a
-                            + ((b - a) * first.chars().count() as u64
-                                / text.chars().count() as u64)
-                                .clamp(1, b - a - 1);
-                        track[i].end = mid;
-                        track[i].text = first.into();
-                        track.insert(
-                            i + 1,
-                            application::Cue {
-                                start: mid,
-                                end: b,
-                                text: last.trim().replace('\n', "\u{2028}"),
-                            },
-                        );
-                    } else if op == 2 {
-                        let next = track.remove(i + 1);
-                        track[i].end = next.end;
-                        track[i].text.push_str(&next.text)
-                    }
-                    Ok(())
-                };
-                match edit() {
-                    Ok(()) => doc.replace_track(track),
-                    Err(e) => s.message.set(e),
-                }
-            };
             view()
                 .gap(px(12.))
                 .child(
@@ -1401,12 +1429,30 @@ fn timeline_editor(s: Studio) -> View {
                         .items_center()
                         .justify_between()
                         .child(
-                            button("上一条", false, move || index.set(i.saturating_sub(1)))
-                                .disabled(i == 0),
+                            button("上一条", false, move || {
+                                if commit(Change::Save) {
+                                    index.set(i.saturating_sub(1))
+                                }
+                            })
+                            .disabled(i == 0),
                         )
                         .child(line(format!("{} / {n}", i + 1), 13., t.muted))
+                        .when_some(player, |v, p| {
+                            v.child(button("回听", false, move || {
+                                if commit(Change::Save)
+                                    && let Ok(ms) = start.get_untracked().parse()
+                                {
+                                    p.play_from(ms)
+                                }
+                            }))
+                        })
                         .child(
-                            button("下一条", false, move || index.set(i + 1)).disabled(i + 1 >= n),
+                            button("下一条", false, move || {
+                                if commit(Change::Save) {
+                                    index.set(i + 1)
+                                }
+                            })
+                            .disabled(i + 1 >= n),
                         ),
                 )
                 .child(
@@ -1428,9 +1474,19 @@ fn timeline_editor(s: Studio) -> View {
                         .flex_row()
                         .flex_wrap()
                         .gap(px(8.))
-                        .child(button("保存", true, move || commit(0)))
-                        .child(button("按换行拆分", false, move || commit(1)))
-                        .child(button("合并下一条", false, move || commit(2)).disabled(i + 1 >= n)),
+                        .child(button("保存", true, move || {
+                            commit(Change::Save);
+                        }))
+                        .child(button("按换行拆分", false, move || {
+                            commit(Change::Split);
+                        }))
+                        .child(
+                            button("合并下一条", false, move || {
+                                commit(Change::Join);
+                            })
+                            .disabled(i + 1 >= n),
+                        ),
                 )
         }))
+        .when_some(player, |v, p| v.child(p.bar(doc)))
 }

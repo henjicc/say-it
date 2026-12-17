@@ -1197,7 +1197,7 @@ pub fn more(s: Studio) -> View {
     )
 }
 
-fn summary_style(s: Studio) -> View {
+pub fn summary_style(s: Studio) -> View {
     select(s, "输出格式", &["纪要", "简报", "待办"], |p| {
         &mut p.summary_style
     })

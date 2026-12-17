@@ -18,6 +18,16 @@ struct Draft {
     text: String,
     original: String,
     track: Vec<Cue>,
+    recording: Recording,
+}
+
+#[derive(Clone, PartialEq, Default)]
+pub struct Recording {
+    pub file: Option<std::path::PathBuf>,
+    pub peaks: Vec<f32>,
+    pub duration: u64,
+    pub stars: std::collections::BTreeSet<u64>,
+    pub summary: String,
 }
 
 #[derive(Clone, Copy)]
@@ -25,6 +35,7 @@ pub struct Document {
     pub text: Signal<String>,
     pub original: Signal<String>,
     track: Signal<Vec<Cue>>,
+    pub recording: Signal<Recording>,
     previous: Signal<Option<Draft>>,
 }
 
@@ -34,6 +45,7 @@ impl Document {
             text: signal(String::new()),
             original: signal(String::new()),
             track: signal(Vec::new()),
+            recording: signal(Recording::default()),
             previous: signal(None),
         }
     }
@@ -44,11 +56,17 @@ impl Document {
             text: self.text.get_untracked(),
             original: self.original.get_untracked(),
             track: self.track.get_untracked(),
+            recording: self.recording.get_untracked(),
         }
     }
 
     pub fn track(self) -> Vec<Cue> {
         self.track.get()
+    }
+    pub fn edit_track(self, track: Vec<Cue>) {
+        let recording = self.recording.get_untracked();
+        self.replace_track(track);
+        self.recording.set(recording)
     }
     pub fn replace_track(self, track: Vec<Cue>) {
         self.replace(
@@ -65,6 +83,7 @@ impl Document {
         if !old.text.is_empty() || !old.original.is_empty() {
             self.previous.set(Some(old))
         }
+        self.recording.set(Recording::default());
         self.track.set(Vec::new());
         self.original.set(text.clone());
         self.text.set(text);
@@ -78,6 +97,7 @@ impl Document {
             self.text.set(draft.text);
             self.original.set(draft.original);
             self.track.set(draft.track);
+            self.recording.set(draft.recording);
         }
     }
 }
@@ -97,6 +117,7 @@ pub struct Studio {
     pub width: Signal<f32>,
     pub prefs: Signal<Preferences>,
     pub tab: Signal<usize>,
+    last_tab: Stored<std::collections::HashMap<(Page, bool), usize>>,
     pub draft: Document,
     pub captions: Document,
     pub transcript: Document,
@@ -104,7 +125,10 @@ pub struct Studio {
     voice: Stored<Option<usize>>,
     pub script: Signal<String>,
     pub assistant: Document,
-    pub response: Document,
+    responses: [Document; 6],
+    job_tab: Stored<usize>,
+    source_file: Stored<Option<std::path::PathBuf>>,
+    waveform: Stored<Vec<f32>>,
     pub preview: bool,
     pub can_save: bool,
     pub live_caption: Signal<String>,
@@ -155,6 +179,7 @@ impl Studio {
             page: signal(Page::Dictation),
             prefs,
             tab: signal(0),
+            last_tab: stored(Default::default()),
             draft: Document::new(),
             captions: Document::new(),
             transcript: Document::new(),
@@ -162,7 +187,10 @@ impl Studio {
             voice: stored(None),
             command: signal(String::new()),
             assistant: Document::new(),
-            response: Document::new(),
+            responses: std::array::from_fn(|_| Document::new()),
+            job_tab: stored(0),
+            source_file: stored(None),
+            waveform: stored(Vec::new()),
             preview: !persist,
             can_save,
             live_caption: signal(String::new()),
@@ -253,11 +281,13 @@ impl Studio {
         self.modal.set(None);
         self.more.set(false);
         if self.page.get_untracked() != page {
-            self.tab.set(if self.layout.get_untracked() == Layout::Pro {
-                crate::panels::sections(page)[0].0
-            } else {
-                0
+            let pro = self.layout.get_untracked() == Layout::Pro;
+            let tab = self.last_tab.with(|memory| {
+                memory.insert((self.page.get_untracked(), pro), self.tab.get_untracked());
+                memory.get(&(page, pro)).copied()
             });
+            self.tab
+                .set(tab.unwrap_or_else(|| if pro && page == Page::Captions { 1 } else { 0 }));
             self.trying.set(false);
         }
         self.page.set(page);
@@ -267,7 +297,11 @@ impl Studio {
         match page {
             Page::Captions => self.captions,
             Page::Transcript => self.transcript,
-            Page::Assistant => self.response,
+            Page::Assistant => self
+                .responses
+                .get(self.tab.get())
+                .copied()
+                .unwrap_or(self.responses[0]),
             _ => self.draft,
         }
     }
@@ -277,6 +311,7 @@ impl Studio {
             self.assistant.replace(text)
         }
         self.go(Page::Assistant);
+        self.tab.set(0);
         self.more.set(true);
     }
 
@@ -307,9 +342,19 @@ impl Studio {
             Source::Microphone => Activity::Mic,
             Source::File(_) => Activity::File,
         };
+        if page == Page::Assistant {
+            self.job_tab.replace(self.tab.get_untracked());
+        }
+        self.source_file
+            .replace(if let Source::File(path) = &source {
+                Some(path.clone())
+            } else {
+                None
+            });
+        self.waveform.replace(Vec::new());
         self.recent.replace(Vec::new());
         self.task_name.replace(match &source {
-            Source::Text(task, _) if page == Page::Assistant => task.usage(),
+            Source::Text(task, _) if page != Page::Captions => task.usage(),
             _ => page.name(),
         });
         self.live_caption.set(String::new());
@@ -436,7 +481,11 @@ impl Studio {
         let Some((page, activity)) = self.busy.get_untracked() else {
             return;
         };
-        let doc = self.document(page);
+        let doc = if page == Page::Assistant {
+            self.responses[self.job_tab.get()]
+        } else {
+            self.document(page)
+        };
         match event {
             Update::Status(label) => self.status.set(label.into()),
             Update::Processing => {
@@ -444,6 +493,9 @@ impl Studio {
                 self.status.set("正在本地处理".into())
             }
             Update::Level(peak, time) => {
+                if activity == Activity::File {
+                    self.waveform.with(|v| v.push(peak));
+                }
                 self.elapsed.set(time);
                 self.peaks.update(|a| {
                     a.rotate_left(1);
@@ -461,6 +513,7 @@ impl Studio {
                 self.partial.set(String::new());
                 if self.cues.with(|v| v.is_empty()) {
                     doc.replace(String::new());
+                    doc.recording.update(|r| r.file = self.source_file.get());
                 }
                 if page == Page::Captions {
                     self.show_caption(cue.text.clone(), true);
@@ -491,7 +544,9 @@ impl Studio {
                 }
                 match result {
                     Ok(text) => {
-                        if page == Page::Assistant {
+                        if page == Page::Transcript && activity == Activity::Processing {
+                            doc.recording.update(|r| r.summary = text.clone());
+                        } else if page == Page::Assistant {
                             doc.replace(text.clone())
                         } else {
                             if page == Page::Captions && activity == Activity::Processing {
@@ -524,7 +579,15 @@ impl Studio {
                     && matches!(page, Page::Transcript | Page::Captions)
                     && self.cues.with(|v| !v.is_empty())
                 {
-                    doc.track.set(self.cues.replace(Vec::new()));
+                    let cues = self.cues.replace(Vec::new());
+                    doc.recording.update(|r| {
+                        r.duration = self
+                            .elapsed
+                            .get_untracked()
+                            .max(cues.last().map_or(0, |c| c.end));
+                        r.peaks = self.waveform.replace(Vec::new());
+                    });
+                    doc.track.set(cues);
                 } else {
                     self.cues.with(|v| v.clear());
                 }
@@ -597,7 +660,7 @@ impl Studio {
                     cue.start = a;
                     cue.end = b;
                 }
-                doc.replace_track(cues)
+                doc.edit_track(cues)
             }
             Err(e) => self.message.set(e),
         }
@@ -631,7 +694,7 @@ impl Studio {
                 return;
             }
             match result {
-                Ok(track) => doc.replace_track(track),
+                Ok(track) => doc.edit_track(track),
                 Err(e) => self.message.set(e),
             }
         });
@@ -675,7 +738,7 @@ impl Studio {
                 self.message.set("请先结束当前任务".into());
                 return;
             }
-            let before = self.captions.text.get_untracked();
+            let before = self.captions.snapshot();
             let result = nsh_core::element::blocking(move || {
                 std::fs::read_to_string(file)
                     .map_err(|e| format!("读取字幕失败：{e}"))
@@ -684,9 +747,7 @@ impl Studio {
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);
-            if self.busy.get_untracked().is_some()
-                || self.captions.text.with_untracked(|text| *text != before)
-            {
+            if self.busy.get_untracked().is_some() || self.captions.snapshot() != before {
                 self.message.set("字幕正在处理或已更改，请重新导入".into());
                 return;
             }
@@ -735,16 +796,22 @@ impl Studio {
             self.message.set("请先转写音频".into());
             return;
         }
+        let name = match format {
+            Export::Srt => "字幕.srt",
+            Export::Vtt => "字幕.vtt",
+            Export::Text => "转写.txt",
+        };
+        self.save_text(name.to_owned(), data);
+    }
+    pub fn save_text(self, name: String, data: String) {
         spawn(async move {
-            let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(match format {
-                Export::Srt => "字幕.srt",
-                Export::Vtt => "字幕.vtt",
-                Export::Text => "转写.txt",
-            });
+            let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(name);
             match pick_save_path(dialog).await {
                 Ok(Some(path)) => {
-                    if let Err(e) = std::fs::write(path, data) {
-                        self.message.set(format!("导出失败：{e}"))
+                    match nsh_core::element::blocking(move || std::fs::write(path, data)).await {
+                        Ok(Ok(())) => self.message.set("已导出".into()),
+                        Ok(Err(e)) => self.message.set(format!("导出失败：{e}")),
+                        Err(e) => self.message.set(format!("导出失败：{e}")),
                     }
                 }
                 Ok(None) => {}
@@ -770,14 +837,24 @@ mod tests {
                 text: "原句".into(),
             }]);
             doc.text.set("手改稿".into());
+            doc.recording.update(|r| {
+                r.file = Some("sample.wav".into());
+                r.stars.insert(1000);
+                r.summary = "纪要".into();
+            });
             doc.replace("下一段".into());
             assert!(doc.track.with(|v| v.is_empty()));
             doc.swap();
             assert_eq!(doc.text.get(), "手改稿");
+            assert!(doc.recording.with(|r| r.file.as_deref()
+                == Some(std::path::Path::new("sample.wav"))
+                && r.stars.contains(&1000)
+                && r.summary == "纪要"));
             assert_eq!(doc.original.get(), "原句");
             assert_eq!(doc.track.with(|v| v[0].start), 1000);
             doc.swap();
             assert_eq!(doc.text.get(), "下一段");
+            assert!(doc.recording.with(|r| *r == Recording::default()));
         });
         owner.dispose();
     }

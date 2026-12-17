@@ -220,7 +220,7 @@ pub fn caption_text(text: &str, rules: &[LocalRule], partial: bool) -> Result<St
     )
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Page {
     #[default]
     Dictation,
@@ -345,6 +345,139 @@ pub fn edited_track(track: &[Cue], edited: &str) -> Result<Vec<Cue>, String> {
         })
         .collect())
 }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Change {
+    Save,
+    Split,
+    Join,
+}
+
+pub fn change_cue(
+    mut track: Vec<Cue>,
+    i: usize,
+    start: &str,
+    end: &str,
+    value: &str,
+    change: Change,
+) -> Result<Vec<Cue>, String> {
+    let (Ok(a), Ok(b)) = (start.trim().parse::<u64>(), end.trim().parse::<u64>()) else {
+        return Err("时间应为整数毫秒".into());
+    };
+    let text = value
+        .trim()
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}'], "\n");
+    if text.is_empty() {
+        return Err("字幕不能为空".into());
+    }
+    if a >= b
+        || b >= 360000000
+        || (i > 0 && a < track[i - 1].end)
+        || track.get(i + 1).is_some_and(|c| b > c.start)
+    {
+        return Err("请检查起止时间及相邻字幕是否重叠".into());
+    }
+    track[i] = Cue {
+        start: a,
+        end: b,
+        text: text.replace('\n', "\u{2028}"),
+    };
+    match change {
+        Change::Save => {}
+        Change::Split => {
+            let (first, rest) = text.split_once('\n').ok_or("请在要拆分的位置换行")?;
+            if b - a < 2 {
+                return Err("时间过短，无法拆分".into());
+            }
+            let first = first.trim();
+            let rest = rest.trim();
+            let n = first.chars().count() as u64;
+            let mid = a + ((b - a) * n / (n + rest.chars().count() as u64)).clamp(1, b - a - 1);
+            track[i].end = mid;
+            track[i].text = first.into();
+            track.insert(
+                i + 1,
+                Cue {
+                    start: mid,
+                    end: b,
+                    text: rest.replace('\n', "\u{2028}"),
+                },
+            );
+        }
+        Change::Join => {
+            if i + 1 == track.len() {
+                return Err("没有下一条可合并".into());
+            }
+            let next = track.remove(i + 1);
+            let cue = &mut track[i];
+            cue.end = next.end;
+            if cue
+                .text
+                .ends_with(|c: char| c.is_ascii_alphanumeric() || ",.!?;:".contains(c))
+                && next.text.starts_with(|c: char| c.is_ascii_alphanumeric())
+            {
+                cue.text.push(' ')
+            }
+            cue.text.push_str(&next.text);
+        }
+    }
+    Ok(track)
+}
+
+pub fn short_clock(ms: u64) -> String {
+    let sec = ms / 1000;
+    let mmss = format!("{:02}:{:02}", (sec / 60) % 60, sec % 60);
+    if sec >= 3600 {
+        format!("{}:{mmss}", sec / 3600)
+    } else {
+        mmss
+    }
+}
+
+pub fn transcript_text(
+    title: &str,
+    cues: &[Cue],
+    edited: &str,
+    markdown: bool,
+    timestamps: bool,
+) -> Result<String, String> {
+    if edited.trim().is_empty() {
+        return Err("请先转写音频".into());
+    }
+    let mut out = if markdown {
+        format!("# {title}\n\n")
+    } else {
+        String::new()
+    };
+    if timestamps {
+        let track =
+            edited_track(cues, edited).map_err(|_| "请保留每个识别片段一行，或取消包含时间戳")?;
+        for (i, cue) in track.iter().enumerate() {
+            if i > 0 {
+                out.push_str("\n\n")
+            }
+            let at = short_clock(cue.start);
+            if markdown {
+                out.push_str(&format!("**[{at}]** "))
+            } else {
+                out.push_str(&format!("[{at}]："))
+            }
+            out.push_str(&cue.text.replace('\u{2028}', "\n"))
+        }
+    } else {
+        out.push_str(
+            &edited
+                .lines()
+                .collect::<Vec<_>>()
+                .join("\n\n")
+                .replace('\u{2028}', "\n"),
+        );
+    }
+    out.push('\n');
+    Ok(out)
+}
+
 pub fn align(track: &[Cue], text: &str, script: &str) -> Result<Vec<Cue>, String> {
     let words = edited_track(track, text)?
         .into_iter()
@@ -415,6 +548,43 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_and_join_keep_edited_time_and_word_boundaries() {
+        let before =
+            parse_subtitles("00:01.000 --> 00:03.000\nhello world\n\n00:04.000 --> 00:05.000\nend")
+                .unwrap();
+        assert!(change_cue(before.clone(), 0, "1000", "4300", "bad", Change::Save).is_err());
+        let split = change_cue(before, 0, "1200", "3200", "hello\r\nworld", Change::Split).unwrap();
+        assert_eq!(split[0].end, 2200);
+        assert_eq!(split[1].start, 2200);
+        let joined = change_cue(split, 0, "1200", "2200", "hello", Change::Join).unwrap();
+        assert_eq!(
+            joined[0],
+            Cue {
+                start: 1200,
+                end: 3200,
+                text: "hello world".into()
+            }
+        );
+    }
+
+    #[test]
+    fn transcript_export_uses_the_edited_dialogue_and_optional_clock() {
+        let track = parse_subtitles("01:02:03.400 --> 01:02:05.000\n初稿").unwrap();
+        assert_eq!(
+            transcript_text("会议", &track, "校对", true, true).unwrap(),
+            "# 会议\n\n**[1:02:03]** 校对\n"
+        );
+        assert_eq!(
+            transcript_text("会议", &track, "校对", false, true).unwrap(),
+            "[1:02:03]：校对\n"
+        );
+        assert!(transcript_text("会议", &track, "校\n对", false, true).is_err());
+        assert_eq!(
+            transcript_text("会议", &track, "校\n对", false, false).unwrap(),
+            "校\n\n对\n"
+        );
+    }
     #[test]
     fn resizing_preserves_preference_without_chatter() {
         use Layout::*;

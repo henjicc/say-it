@@ -1377,3 +1377,81 @@ pub fn overview(s: Studio, page: Page) -> AnyElement {
         view()
     })
 }
+
+pub fn weave(s: Studio, label: &'static str) -> View {
+    let t = theme();
+    let clock = timeline(s, 2500., 55.);
+    let bars = [
+        8., 18., 12., 24., 15., 28., 12., 20., 26., 14., 22., 10., 16., 24., 12., 19., 14., 9.,
+    ];
+    let waveform = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(4.))
+        .h(px(32.))
+        .children(bars.into_iter().enumerate().map(|(i, height)| {
+            view()
+                .rounded_full()
+                .w(px(2.5))
+                .h(px(height))
+                .bg(rgb(if i % 4 == 1 || i % 5 == 3 {
+                    t.accent
+                } else {
+                    t.edge
+                }))
+                .opacity(if i % 4 == 1 || i % 5 == 3 { 0.7 } else { 1. })
+        }));
+    let blocks = view().flex_row().gap(px(6.)).px(px(2.)).children(
+        [4., 5., 3.].into_iter().enumerate().map(|(i, n)| {
+            let progress = clock.add(100. - i as f32 * 16.8).modulo(100.);
+            let times = [0., 6., 12., 20., 78., 85., 100.];
+            view()
+                .w(px(n * 266. / 12. - 6.))
+                .h(px(18.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(t.soft_border))
+                .bg(rgb(t.soft))
+                .transform_origin(nsh_core::TransformOrigin {
+                    x: px(0.).into(),
+                    ..Default::default()
+                })
+                .bind_opacity(&progress.interpolate(&times, &[0., 0.68, 0.94, 1., 1., 0.29, 0.]))
+                .bind_translate_x(
+                    &progress.interpolate(&times, &[-10., -3.2, -0.6, 0., 0., 4.3, 6.]),
+                )
+                .bind_transform(
+                    TransformKind::ScaleX,
+                    &progress.interpolate(&times, &[0.75, 0.92, 0.985, 1., 1., 0.965, 0.95]),
+                )
+        }),
+    );
+    view()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap(px(20.))
+        .min_h(px(154.))
+        .child(
+            view()
+                .relative()
+                .w(px(264.))
+                .gap(px(10.))
+                .py(px(8.))
+                .child(waveform)
+                .child(blocks)
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(1.5))
+                        .rounded_full()
+                        .bg(rgb(accent()))
+                        .opacity(0.7)
+                        .bind_translate_x(&clock.interpolate(&[0., 100.], &[10.56, 253.44])),
+                ),
+        )
+        .child(line(label, 13., t.muted))
+}

@@ -1,0 +1,646 @@
+use super::*;
+use crate::application::short_clock;
+use nsh_core::{
+    audio::AudioEvent,
+    overlay::{Align, Placement},
+};
+use std::time::Duration;
+
+enum Command {
+    Toggle,
+    Seek(u64, bool),
+    Mute,
+    Rate,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Transport {
+    tx: Stored<tokio::sync::mpsc::UnboundedSender<Command>>,
+    position: Signal<u64>,
+    duration: Signal<u64>,
+    playing: Signal<bool>,
+    muted: Signal<bool>,
+    rate: Signal<usize>,
+    message: Signal<String>,
+}
+const RATES: [f32; 5] = [0.75, 1., 1.25, 1.5, 2.];
+
+impl Transport {
+    pub(super) fn new(s: Studio, doc: state::Document) -> Option<Self> {
+        let file = computed(move || doc.recording.with(|r| r.file.clone()));
+        let path = file.get();
+        if path.is_none() && (!s.preview || doc.recording.with_untracked(|r| r.peaks.is_empty())) {
+            return None;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctl = Self {
+            tx: stored(tx),
+            position: signal(0),
+            duration: signal(doc.recording.with_untracked(|r| r.duration)),
+            playing: signal(false),
+            muted: signal(false),
+            rate: signal(1),
+            message: s.message,
+        };
+        if s.preview {
+            return Some(ctl);
+        }
+        let Ok(src) = reqwest::Url::from_file_path(path?) else {
+            s.message.set("无法定位回听文件".into());
+            return None;
+        };
+        spawn(async move {
+            let mut player = audio_player(src.as_str(), Default::default());
+            player.preload();
+            let mut pending = None;
+            let mut loaded = false;
+            loop {
+                tokio::select! {
+                    command=rx.recv()=>match command{
+                        None=>break,
+                        Some(Command::Toggle)=>{
+                            if ctl.playing.get_untracked(){player.pause()}else{
+                                if ctl.position.get_untracked()>=ctl.duration.get_untracked(){player.seek(Duration::ZERO)}
+                                player.play()
+                            }
+                        },
+                        Some(Command::Seek(ms,play))=>{
+                            if loaded{player.seek(Duration::from_millis(ms))}else{pending=Some(ms)}
+                            ctl.position.set(ms);
+                            if play{player.play()}
+                        },
+                        Some(Command::Mute)=>{
+                            let mut options=player.settings();
+                            let muted=!ctl.muted.get_untracked();
+                            options.volume=if muted{0.}else{1.};
+                            player.set_settings(options);
+                            ctl.muted.set(muted)
+                        },
+                        Some(Command::Rate)=>{
+                            let mut options=player.settings();
+                            let i=(ctl.rate.get_untracked()+1)%RATES.len();
+                            options.rate=RATES[i];
+                            player.set_settings(options);
+                            ctl.rate.set(i)
+                        }
+                    },
+                    event=player.next()=>match event{
+                        None=>break,
+                        Some(AudioEvent::Playing)=>ctl.playing.set(true),
+                        Some(AudioEvent::Paused)=>ctl.playing.set(false),
+                        Some(AudioEvent::Ended)=>{ctl.playing.set(false);ctl.position.set(ctl.duration.get_untracked())},
+                        Some(AudioEvent::Load{duration})=>{loaded=true;if let Some(d)=duration{ctl.duration.set(d.as_millis() as u64)} if let Some(ms)=pending.take(){player.seek(Duration::from_millis(ms))}},
+                        Some(AudioEvent::Progress{position,duration})=>{
+                            ctl.position.set(position.as_millis() as u64);
+                            if let Some(d)=duration{ctl.duration.set(d.as_millis() as u64)}
+                        },
+                        Some(AudioEvent::Failed{message,..})=>{loaded=false;ctl.playing.set(false);s.message.set(format!("无法播放音频：{message}"))},
+                        _=>{}
+                    }
+                }
+            }
+        });
+        Some(ctl)
+    }
+
+    pub(super) fn play_from(self, ms: u64) {
+        self.send(Command::Seek(ms, true))
+    }
+    fn send(self, cmd: Command) {
+        if self.tx.with(|tx| tx.send(cmd)).is_err() {
+            self.message.set("播放器已关闭".into())
+        }
+    }
+    fn jump(self, delta: i64) {
+        self.send(Command::Seek(
+            self.position
+                .get_untracked()
+                .saturating_add_signed(delta)
+                .min(self.duration.get_untracked()),
+            false,
+        ))
+    }
+    pub(super) fn bar(self, doc: state::Document) -> View {
+        let t = theme();
+        let width = signal(1f32);
+        let ratio =
+            move || (self.position.get() as f32 / self.duration.get().max(1) as f32).min(1.);
+        let seek = move |x: f32| {
+            self.send(Command::Seek(
+                ((x / width.get_untracked().max(1.)).clamp(0., 1.)
+                    * self.duration.get_untracked() as f32)
+                    .round() as u64,
+                false,
+            ))
+        };
+        let bars = doc.recording.with_untracked(|rec| {
+            let n = rec.peaks.len();
+            (0..76)
+                .map(|i| {
+                    let a = i * n / 76;
+                    let b = ((i + 1) * n / 76).max(a + 1).min(n);
+                    let peak = rec.peaks[a..b].iter().copied().fold(0f32, f32::max);
+                    24. * (0.12 + 0.84 * peak.min(1.).powf(0.72))
+                })
+                .collect::<Vec<_>>()
+        });
+        let scrubber =
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .relative()
+                .flex_row()
+                .h(px(34.))
+                .items_center()
+                .focusable(true)
+                .label("播放进度")
+                .cursor_pointer()
+                .pointer_events(nsh_core::PointerEvents::BoxOnly)
+                .focus_visible(move |v| v.outline(px(1.)).outline_color(rgb(t.accent)))
+                .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+                .claim_touches(TouchClaim::on_move())
+                .on_responder_move(move |e: &ResponderEvent| seek(e.location.x.0))
+                .on_press(move |e: &PressEvent| seek(e.position.x.0))
+                .on_key_down(move |e: &KeyEvent| match e.key.as_ref() {
+                    "ArrowLeft" => self.jump(-2000),
+                    "ArrowRight" => self.jump(2000),
+                    "Home" => seek(0.),
+                    "End" => seek(width.get_untracked()),
+                    _ => {}
+                })
+                .child(dynamic(move || {
+                    let count = (width.get() / 3.).floor().clamp(1., 76.) as usize;
+                    view()
+                        .flex_row()
+                        .flex_1()
+                        .gap(px(2.))
+                        .items_center()
+                        .children((0..count).map(|i| {
+                            let h = bars[i * 76 / count..(i + 1) * 76 / count]
+                                .iter()
+                                .copied()
+                                .fold(0f32, f32::max);
+                            view()
+                                .flex_1()
+                                .rounded_full()
+                                .h(px(h))
+                                .transition_colors()
+                                .duration(duration(100.))
+                                .bg(move || {
+                                    if i as f32 <= ratio() * count as f32 {
+                                        rgb(t.accent)
+                                    } else {
+                                        rgb(t.edge)
+                                    }
+                                })
+                        }))
+                }))
+                .child(
+                    view()
+                        .absolute()
+                        .w(px(2.))
+                        .h(px(30.))
+                        .rounded_full()
+                        .bg(rgb(t.accent))
+                        .left(move || Length::from(relative(ratio()))),
+                )
+                .child(dynamic(move || {
+                    view()
+                        .absolute()
+                        .bottom(px(-2.))
+                        .w_full()
+                        .h(px(6.))
+                        .children(doc.recording.with(|r| r.stars.clone()).into_iter().map(
+                            move |ms| {
+                                view()
+                                    .absolute()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(rgb(0xd97706))
+                                    .left(move || {
+                                        Length::from(relative(
+                                            (ms as f32 / self.duration.get().max(1) as f32).min(1.),
+                                        ))
+                                    })
+                            },
+                        ))
+                }));
+        let time = move |ms: Signal<u64>| {
+            text(move || short_clock(ms.get()))
+                .font_family(FONT)
+                .text_size(px(11.5))
+                .text_color(rgb(t.muted))
+        };
+        view()
+            .flex_none()
+            .border_t_1()
+            .border_color(rgb(t.line))
+            .h(px(64.))
+            .px(px(10.))
+            .flex_row()
+            .gap(px(5.))
+            .items_center()
+            .child(tool("后退 5 秒", UNDO, move || self.jump(-5000)))
+            .child(dynamic(move || {
+                let playing = self.playing.get();
+                primary_face(action(
+                    if playing { "暂停" } else { "播放" },
+                    move || self.send(Command::Toggle),
+                ))
+                .w(px(34.))
+                .h(px(34.))
+                .px(px(0.))
+                .rounded_full()
+                .child(glyph(
+                    if playing {
+                        "M8 5v14M16 5v14"
+                    } else {
+                        "M6 4v16l14-8z"
+                    },
+                    0xffffff,
+                    15.,
+                ))
+            }))
+            .child(tool(
+                "前进 5 秒",
+                "M21 4v6h-6M21 10a9 9 0 1 0-2 8",
+                move || self.jump(5000),
+            ))
+            .child(time(self.position))
+            .child(scrubber)
+            .child(time(self.duration))
+            .child(
+                action("倍速", move || self.send(Command::Rate))
+                    .px(px(3.))
+                    .child(
+                        text(move || format!("{}×", RATES[self.rate.get()]))
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted)),
+                    ),
+            )
+            .child(dynamic(move || {
+                let muted = self.muted.get();
+                tool(
+                    if muted { "取消静音" } else { "静音" },
+                    if muted {
+                        "M3 9v6h4l5 5V4L7 9zm13 0 6 6m0-6-6 6"
+                    } else {
+                        VOLUME
+                    },
+                    move || self.send(Command::Mute),
+                )
+            }))
+    }
+}
+fn export_menu(s: Studio, summary: Signal<bool>, editing: Signal<bool>) -> View {
+    let t = theme();
+    let anchor = element_ref();
+    let doc = s.transcript;
+    let opened = signal(s.preview && std::env::args().nth(11).as_deref() == Some("export"));
+    let timestamp = signal(true);
+    let close = move || opened.set(false);
+    let export = move |md: bool| {
+        close();
+        let title = doc.recording.with_untracked(|r| {
+            r.file
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|v| v.to_str())
+                .unwrap_or("录音转写")
+                .to_owned()
+        });
+        let (filename, data) = if summary.get_untracked() {
+            (
+                format!("{title}_纪要"),
+                doc.recording.with_untracked(|r| r.summary.clone()),
+            )
+        } else {
+            match application::transcript_text(
+                &title,
+                &doc.track(),
+                &doc.text.get_untracked(),
+                md,
+                timestamp.get_untracked(),
+            ) {
+                Ok(data) => (title, data),
+                Err(e) => {
+                    s.message.set(e);
+                    return;
+                }
+            }
+        };
+        s.save_text(
+            format!("{filename}.{}", if md { "md" } else { "txt" }),
+            data,
+        )
+    };
+    let disabled = move || summary.get() && doc.recording.with(|r| r.summary.is_empty());
+    view()
+        .child(
+            action("导出", move || opened.update(|v| *v = !*v))
+                .disabled(disabled)
+                .element_ref(&anchor)
+                .px(px(6.))
+                .child(glyph(panels::UPLOAD, t.muted, 14.))
+                .child(line("导出", 12., t.fg)),
+        )
+        .child(dynamic(move || {
+            if !opened.get() {
+                return view().into_element();
+            }
+            let item = move |name: &'static str, extension: &'static str, md| {
+                action(name, move || export(md))
+                    .px(px(8.))
+                    .child(icon(Page::Transcript, t.subtle, 14.))
+                    .child(line(name, 12., t.fg).flex_1())
+                    .child(line(extension, 11., t.faint))
+            };
+            let panel = view()
+                .bg(rgb(t.overlay))
+                .border_1()
+                .border_color(rgb(t.edge))
+                .shadow_lg()
+                .rounded(px(8.))
+                .p(px(6.))
+                .child(line("导出格式", 11., t.subtle).ml(px(8.)).my(px(4.)))
+                .child(item("Markdown", ".md", true))
+                .child(item("纯文本", ".txt", false))
+                .when(!summary.get(), |v| {
+                    v.child(view().h(px(1.)).my(px(6.)).bg(rgb(t.line)))
+                        .child(line("导出选项", 11., t.subtle).ml(px(8.)).my(px(4.)))
+                        .child(
+                            action("包含时间戳", move || timestamp.update(|v| *v = !*v))
+                                .px(px(8.))
+                                .justify_between()
+                                .child(line("包含时间戳", 12., t.fg))
+                                .child(when(
+                                    move || timestamp.get(),
+                                    move || glyph(CHECK, t.accent, 14.),
+                                )),
+                        )
+                })
+                .when(editing.get(), |v| {
+                    v.child(button("SRT", false, move || {
+                        close();
+                        s.export(Page::Transcript, application::Export::Srt)
+                    }))
+                    .child(button("VTT", false, move || {
+                        close();
+                        s.export(Page::Transcript, application::Export::Vtt)
+                    }))
+                });
+            overlay()
+                .anchor(&anchor)
+                .placement(Placement::Bottom)
+                .align(Align::End)
+                .offset(px(6.))
+                .margin(px(8.))
+                .w(px(192.))
+                .on_press_outside(move |_: &Point<Points>| close())
+                .on_cancel(move || {
+                    close();
+                    anchor.focus()
+                })
+                .child(slide(panel, -4., true, 150.))
+                .into_element()
+        }))
+}
+
+fn summary_panel(s: Studio) -> View {
+    let t = theme();
+    let doc = s.transcript;
+    view()
+        .flex_1()
+        .p(px(24.))
+        .gap(px(16.))
+        .child(dynamic(move || {
+            if s.busy.get() == Some((Page::Transcript, Activity::Processing)) {
+                return demo::weave(s, "正在整理会议纪要…");
+            }
+            view()
+                .gap(px(12.))
+                .child(picker::dropdown(
+                    s,
+                    picker::Picker::Usage(engine::Task::Summary),
+                ))
+                .child(panels::summary_style(s))
+                .child(
+                    button("生成 AI 纪要", true, move || {
+                        if s.prefs.with_untracked(|p| {
+                            p.routes.contains_key(engine::Task::Summary.usage())
+                        }) {
+                            s.transform(engine::Task::Summary, doc.text)
+                        } else {
+                            s.start(
+                                Page::Transcript,
+                                engine::Source::Text(
+                                    engine::Task::Summary,
+                                    doc.text.get_untracked(),
+                                ),
+                            )
+                        }
+                    })
+                    .disabled(move || {
+                        s.busy.get().is_some() || doc.text.with(|text| text.trim().is_empty())
+                    }),
+                )
+                .child(dynamic(move || {
+                    let summary = doc.recording.with(|r| r.summary.clone());
+                    if summary.is_empty() {
+                        view().py(px(32.)).child(
+                            line(
+                                "点击上方「生成 AI 纪要」，自动提炼会议摘要、核心观点与待办行动项",
+                                12.,
+                                t.muted,
+                            )
+                            .text_center(),
+                        )
+                    } else {
+                        view().child(line(summary, 14., t.fg))
+                    }
+                }))
+        }))
+}
+
+fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) -> View {
+    let doc = s.transcript;
+    let t = theme();
+    let only = signal(false);
+    let stars = computed(move || doc.recording.with(|r| r.stars.clone()));
+    let rows = computed(move || {
+        application::edited_track(&doc.track(), &doc.text.get()).unwrap_or_default()
+    });
+    let visible = computed(move || {
+        let filter = query.get().trim().to_lowercase();
+        let mut cues = rows.get();
+        cues.retain(|cue| {
+            (!only.get() || stars.with(|set| set.contains(&cue.start)))
+                && cue.text.to_lowercase().contains(&filter)
+        });
+        cues
+    });
+    view().px(px(24.)).py(px(16.)).gap(px(10.))
+    .child(dynamic(move||{
+        let count=stars.with(|set|set.len());
+        view().items_start().when(count>0,|v|v.child(button(&format!("只看重点 ({count})"),false,move||only.update(|v|*v=!*v)).when(only.get(),|v|v.bg(rgb(t.soft)))))
+    }))
+    .child(dynamic(move||{
+        let cues=visible.get();
+        view().gap(px(10.)).when(cues.is_empty(),|v|v.child(line("没有匹配的发言段落",12.,t.muted).text_center().mt(px(48.))))
+        .children(cues.into_iter().map(move|cue|{
+            let at=cue.start;
+            let playing=move||player.is_some_and(|p|p.playing.get() && p.position.get()>=at && p.position.get()<cue.end);
+            let play=move||if let Some(p)=player{p.play_from(at)};
+            let hovered=signal(false);
+            let starred=move||stars.with(|set|set.contains(&at));
+            view().rounded(px(8.)).border_1().px(px(16.)).py(px(12.)).gap(px(6.)).transition_colors().duration(duration(150.))
+            .bg(move||if playing(){rgb(t.soft)}else{rgb(t.bg)})
+            .border_color(move||if playing(){rgb(t.soft_border)}else{rgb(t.bg)})
+            .hover(move|v|v.bg(rgb(t.hover)))
+            .on_mouse_enter(move|_:&MouseEvent|hovered.set(true)).on_mouse_leave(move|_:&MouseEvent|hovered.set(false))
+            .child(view().flex_row().items_center().justify_between()
+                .child(action("点击从此句回放原声",play).bg(rgb(t.well)).h(px(21.)).px(px(6.)).disabled(player.is_none()).child(line(short_clock(at),11.,t.subtle)))
+                .child(dynamic(move||{
+                    let marked=starred();
+                    action(if marked{"取消重点"}else{"标记重点"},move||{
+                        doc.recording.update(|r|{
+                            if !r.stars.remove(&at){r.stars.insert(at);}
+                            if r.stars.is_empty(){only.set(false)}
+                        })
+                    }).w(px(24.)).h(px(24.)).px(px(0.)).opacity(move||if marked||hovered.get(){1f32}else{0f32})
+                    .focus_visible(|v|v.opacity(1.))
+                    .child(glyph("M12 2l3.1 6.4 6.9 1-5 4.9 1.2 6.9L12 18l-6.2 3.2L7 14.3 2 9.4l6.9-1z",if marked{0xd97706}else{t.subtle},14.))
+                })))
+            .child(view().when(player.is_some(),|v|v.cursor_pointer().on_press(play)).child(line(cue.text,13.5,t.fg).line_height(nsh_core::LineHeight::Multiple(1.7))))
+        }))
+    }))
+}
+
+pub fn dialogue(s: Studio, inline: bool) -> View {
+    let t = theme();
+    let doc = s.transcript;
+    let player = Transport::new(s, doc);
+    let query = signal(String::new());
+    let summary = signal(
+        s.busy.get_untracked() == Some((Page::Transcript, Activity::Processing))
+            || doc.recording.with_untracked(|r| !r.summary.is_empty()),
+    );
+    let editing =
+        signal(application::edited_track(&doc.track(), &doc.text.get_untracked()).is_err());
+    let normal = move || !summary.get() && !editing.get();
+    let header = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .min_h(px(46.))
+        .px(px(16.))
+        .py(px(6.))
+        .gap(px(4.))
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(
+            segments(
+                &["对话原文", "AI 纪要"],
+                move || summary.get() as usize,
+                move |i| {
+                    if editing.get_untracked()
+                        && let Err(e) =
+                            application::edited_track(&doc.track(), &doc.text.get_untracked())
+                    {
+                        s.message.set(e);
+                        return;
+                    }
+                    summary.set(i == 1);
+                    editing.set(false)
+                },
+            )
+            .w(px(168.)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(4.))
+                .child(when(normal, move || {
+                    editor(
+                        "搜索原话",
+                        "搜索原话",
+                        28.,
+                        move || query.get(),
+                        move |v| query.set(v.into()),
+                    )
+                    .w(px(130.))
+                    .text_size(px(12.))
+                }))
+                .child(when(
+                    move || !summary.get(),
+                    move || {
+                        dynamic(move || {
+                            let edit = editing.get();
+                            tool(
+                                if edit { "保存" } else { "编辑" },
+                                if edit { CHECK } else { panels::EDIT },
+                                move || {
+                                    if edit
+                                        && let Err(err) = application::edited_track(
+                                            &doc.track(),
+                                            &doc.text.get_untracked(),
+                                        )
+                                    {
+                                        s.message.set(err);
+                                        return;
+                                    }
+                                    editing.set(!edit)
+                                },
+                            )
+                        })
+                    },
+                ))
+                .child(when(
+                    move || doc.has_previous() && s.busy.get().is_none(),
+                    move || tool("切换至上一份草稿", SWAP, move || doc.swap()),
+                ))
+                .child(copy_button(
+                    move || {
+                        if summary.get_untracked() {
+                            doc.recording.with_untracked(|r| r.summary.clone())
+                        } else {
+                            doc.text.get_untracked()
+                        }
+                    },
+                    s.message,
+                ))
+                .child(export_menu(s, summary, editing)),
+        );
+    let body = dynamic(move || {
+        if summary.get() {
+            return entrance(summary_panel(s), 16.);
+        }
+        if editing.get() {
+            return view().p(px(20.)).child(editor(
+                "编辑对话",
+                "每个识别片段一行",
+                300.,
+                move || doc.text.get(),
+                move |v| {
+                    doc.text.set(v.to_owned());
+                    doc.recording.update(|r| r.summary.clear());
+                },
+            ));
+        }
+        entrance(dialogue_rows(s, query, player), -16.)
+    });
+    view()
+        .flex_1()
+        .min_h(px(350.))
+        .child(header)
+        .child(if inline {
+            view().child(body).into_element()
+        } else {
+            scroll().flex_1().min_h(px(0.)).child(body).into_element()
+        })
+        .when_some(player, |v, p| v.child(p.bar(doc)))
+}

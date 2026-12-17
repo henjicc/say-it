@@ -140,6 +140,16 @@ fn Preview() -> impl IntoElement {
         Some("cloud")=>s.prefs.update(|p|p.services.push(application::Service{id:"preview".into(),endpoint:"https://example.com/v1/chat/completions".into(),model:"示例模型".into()})),
         Some("snippet")=>s.modal.set(Some((Page::Dictation,0))),
         Some("provider")=>s.modal.set(Some((Page::Models,0))),
+        Some("dialogue"|"export"|"summary")=>{
+            s.media(Page::Transcript).set(Some("测试会议.wav".into()));
+            s.transcript.replace_track(application::parse_subtitles("1\n00:00:01,000 --> 00:00:04,000\n今天讨论新版本的测试计划。\n\n2\n00:00:05,000 --> 00:00:09,000\n先检查窗口缩放，再核对录音导出。\n\n3\n00:00:10,000 --> 00:00:14,500\n明天下午三点汇总反馈。").expect("转写样本"));
+            s.transcript.recording.update(|r|{
+                r.duration=15000;
+                r.stars.insert(5000);
+                r.peaks=(0..150).map(|i| ((i*37%83)as f32)/100.).collect();
+                if std::env::args().nth(11).as_deref()==Some("summary"){r.summary="会议摘要\n\n检查窗口缩放和录音导出。\n\n待办事项\n\n明天下午三点汇总反馈。".into()}
+            });
+        },
         Some("track")=>s.captions.replace_track(application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("字幕预览样本")),
         Some("model"|"detail"|"language") if page == Page::Assistant => s.more.set(true),
         Some("real") if page == Page::Captions => s.floating.set(true),

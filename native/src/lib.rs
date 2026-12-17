@@ -26,6 +26,8 @@ mod state;
 mod widgets;
 
 #[cfg(any(windows, target_os = "macos"))]
+mod transcript;
+#[cfg(any(windows, target_os = "macos"))]
 mod workspace;
 use application::{Layout, Page};
 use nsh_core::{
