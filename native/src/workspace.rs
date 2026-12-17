@@ -58,7 +58,6 @@ pub fn workspace(s: Studio) -> View {
 }
 
 fn select_tab(s: Studio, tab: usize) {
-    s.panel.set(false);
     s.tab.set(tab);
 }
 fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> View {

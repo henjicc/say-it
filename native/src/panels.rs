@@ -67,79 +67,21 @@ fn setting(
 }
 
 fn microphone(s: Studio) -> View {
-    let t = theme();
-    view()
-        .flex_col()
-        .child(row(
-            "麦克风",
-            dynamic(move || {
-                let name = s.prefs.with(|p| p.mic.clone());
-                value(
-                    if name.is_empty() {
-                        "系统默认"
-                    } else {
-                        &name
-                    },
-                    DOWN,
-                    move || {
-                        if s.panel.get_untracked() {
-                            reveal();
-                            s.panel.set(false);
-                            return;
-                        }
-                        match engine::microphones() {
-                            Ok(devices) => {
-                                s.devices.set(devices);
-                                reveal();
-                                s.panel.set(true)
-                            }
-                            Err(e) => s.message.set(e),
-                        }
-                    },
-                )
-            }),
-        ))
-        .child(when(
-            move || s.panel.get(),
-            move || {
-                let devices = s.devices.get();
-                let current = s.prefs.with_untracked(|p| p.mic.clone());
-                view()
-                    .flex_col()
-                    .p(px(4.))
-                    .my(px(4.))
-                    .rounded(px(8.))
-                    .bg(rgb(t.surface))
-                    .border_1()
-                    .border_color(rgb(t.line))
-                    .children(
-                        std::iter::once(String::new())
-                            .chain(devices)
-                            .map(move |name| {
-                                let on = name == current;
-                                let label = if name.is_empty() {
-                                    "系统默认".to_owned()
-                                } else {
-                                    name.clone()
-                                };
-                                action(&label, move || {
-                                    s.prefs.update(|p| p.mic = name.clone());
-                                    reveal();
-                                    s.panel.set(false)
-                                })
-                                .justify_start()
-                                .h(px(34.))
-                                .tooltip(line(&label, 12., t.fg))
-                                .child(
-                                    line(label, 13., if on { t.accent } else { t.fg })
-                                        .truncate()
-                                        .flex_1(),
-                                )
-                                .when(on, |v| v.child(glyph(CHECK, t.accent, 15.)))
-                            }),
-                    )
-            },
-        ))
+    crate::picker::dropdown(
+        s,
+        "麦克风",
+        move || s.prefs.with(|p| p.mic.clone()),
+        move || {
+            #[cfg(windows)]
+            if s.preview {
+                return Ok(crate::screenshot::devices());
+            }
+            let mut items = engine::microphones()?;
+            items.insert(0, String::new());
+            Ok(items)
+        },
+        move |name| s.prefs.update(|p| p.mic = name),
+    )
 }
 
 fn rules(s: Studio) -> View {
@@ -461,7 +403,17 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             .child(model_row(s, true))
             .when(tab == 0, |v| v.child(intensity(s)))
             .when(tab == 1, |v| {
-                v.child(select(s, "翻译成", &LANGUAGES, |p| &mut p.language))
+                v.child(crate::picker::dropdown(
+                    s,
+                    "翻译成",
+                    move || s.prefs.with(|p| LANGUAGES[p.language].into()),
+                    || Ok(LANGUAGES.map(String::from).to_vec()),
+                    move |value| {
+                        if let Some(i) = LANGUAGES.iter().position(|&lang| lang == value) {
+                            s.prefs.update(|p| p.language = i)
+                        }
+                    },
+                ))
             })
             .when(tab == 2, |v| {
                 v.child(select(

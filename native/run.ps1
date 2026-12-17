@@ -7,6 +7,7 @@ param(
     [ValidateRange(0,2)][int]$Tab = 0,
     [ValidateRange(0,100)][int]$Frame = 45,
     [ValidateRange(0,10000)][int]$SampleMs = 0,
+    [ValidateSet('none','microphone','language')][string]$Popup = 'none',
     [switch]$Expanded,
     [switch]$Busy,
     [switch]$Dark
@@ -52,7 +53,7 @@ if ($Screenshot) {
     $theme = if ($Dark) { 'dark' } else { 'light' }
     $state = if ($Expanded) { 'expanded' } else { 'default' }
     $activity = if ($Busy) { 'busy' } else { 'idle' }
-    $process = Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList "--screenshot ""$out"" $Mode $Page $theme $Tab $SampleMs $state $Frame $activity" -PassThru -Wait
+    $process = Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList "--screenshot ""$out"" $Mode $Page $theme $Tab $SampleMs $state $Frame $activity $Popup" -PassThru -Wait
     if ($process.ExitCode -ne 0) { throw 'Preview failed.' }
     Write-Output $out
 } elseif ($Tray) {

@@ -14,6 +14,8 @@ mod demo;
 mod mobile;
 #[cfg(any(windows, target_os = "macos"))]
 mod panels;
+#[cfg(any(windows, target_os = "macos"))]
+mod picker;
 mod settings;
 #[cfg(any(windows, target_os = "macos"))]
 mod state;

@@ -43,6 +43,28 @@ fn sample_time() -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
+pub fn popup(name: &str) -> bool {
+    std::env::args_os().nth(11).is_some_and(|v| match name {
+        "麦克风" => v == "microphone",
+        "翻译成" => v == "language",
+        _ => false,
+    })
+}
+pub fn devices() -> Vec<String> {
+    [
+        "",
+        "USB Audio Device",
+        "麦克风阵列（测试输入设备）",
+        "Virtual Recording Device (Audio System)",
+        "外接麦克风",
+        "桌面音频接口",
+        "USB Headset",
+        "会议室麦克风",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 #[component]
 fn Preview() -> impl IntoElement {
     if std::env::args_os().nth(3).is_some_and(|arg| arg == "phone") {

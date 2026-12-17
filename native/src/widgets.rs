@@ -451,3 +451,22 @@ pub fn keycaps() -> View {
                 .child(line(name, 12., t.muted))
         }))
 }
+
+pub fn menu_shadow() -> Vec<nsh_core::BoxShadow> {
+    let layer = |y, blur, spread, color| nsh_core::BoxShadow {
+        offset_x: px(0.),
+        offset_y: px(y),
+        blur: px(blur),
+        spread: px(spread),
+        color: rgba(color).into(),
+        inset: false,
+    };
+    if dark() {
+        vec![layer(18., 44., -8., 0x000000cc)]
+    } else {
+        vec![
+            layer(12., 32., -6., 0x0f172a29),
+            layer(2., 6., 0., 0x0f172a0f),
+        ]
+    }
+}

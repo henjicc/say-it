@@ -91,11 +91,11 @@ pub struct Studio {
     pub history: Signal<Vec<(Page, String)>>,
     pub floating: Signal<bool>,
     pub orb: Signal<bool>,
-    pub panel: Signal<bool>,
+
     pub available: Signal<(bool, crate::engine::Model)>,
     pub exiting: Stored<bool>,
     pub global_key: Signal<bool>,
-    pub devices: Signal<Vec<String>>,
+
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
     stop: Stored<Arc<AtomicBool>>,
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
@@ -133,11 +133,11 @@ impl Studio {
             history: signal(Vec::new()),
             floating: signal(false),
             orb: signal(false),
-            panel: signal(false),
+
             exiting: stored(false),
             global_key: signal(false),
             available: signal((false, crate::engine::Model::Missing)),
-            devices: signal(Vec::new()),
+
             tx: stored(tx),
             cancel: stored(Arc::default()),
             stop: stored(Arc::new(AtomicBool::new(false))),
@@ -185,7 +185,6 @@ impl Studio {
         if self.page.get_untracked() != page {
             self.tab.set(0);
         }
-        self.panel.set(false);
         self.page.set(page);
     }
 
