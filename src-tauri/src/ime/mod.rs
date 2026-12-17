@@ -7,9 +7,8 @@ pub(crate) mod ai_correction;
 pub(crate) mod ai_rerank;
 pub(crate) mod dictionary;
 pub(crate) mod hotword_extractor;
+pub(crate) mod msime;
 pub(crate) mod protocol;
-pub(crate) mod rime;
-pub(crate) mod rime_ffi;
 pub(crate) mod screen_context;
 pub(crate) mod session;
 
@@ -28,7 +27,7 @@ use tauri::{Emitter, Manager};
 use crate::ime::ai_completion::ImeAiCompleter;
 use crate::ime::ai_correction::ImeAiCorrector;
 use crate::ime::ai_rerank::ImeAiReranker;
-use crate::ime::rime::RimeEngine;
+use crate::ime::msime::MsimeEngine;
 use crate::ime::screen_context::ImeScreenContextService;
 use crate::ime::session::{
     CandidateUiUpdate, ImeCommitBridge, LoopbackEngine, SessionEvent, SessionManager,
@@ -71,7 +70,7 @@ pub(crate) struct ImeRuntime {
     pub(crate) ai_reranker: Arc<ImeAiReranker>,
     pub(crate) ai_completer: Arc<ImeAiCompleter>,
     pub(crate) ai_corrector: Arc<ImeAiCorrector>,
-    rime_engine: Mutex<Option<Arc<RimeEngine>>>,
+    msime_engine: Mutex<Option<Arc<MsimeEngine>>>,
     #[cfg(windows)]
     server: Mutex<Option<ipc_windows::IpcServerHandle>>,
     /// 串行化启停与提权注册/注销操作，防止并发写 `.part` 与重复弹出 UAC。
@@ -89,7 +88,7 @@ impl Default for ImeRuntime {
             ai_reranker: Arc::new(ImeAiReranker::default()),
             ai_completer: Arc::new(ImeAiCompleter::default()),
             ai_corrector: Arc::new(ImeAiCorrector::default()),
-            rime_engine: Mutex::new(None),
+            msime_engine: Mutex::new(None),
             #[cfg(windows)]
             server: Mutex::new(None),
             lifecycle_op: tokio::sync::Mutex::new(()),
@@ -132,8 +131,8 @@ impl ImeRuntime {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn active_rime_engine(&self) -> Option<Arc<RimeEngine>> {
-        self.rime_engine.lock().ok().and_then(|g| g.clone())
+    pub(crate) fn active_msime_engine(&self) -> Option<Arc<MsimeEngine>> {
+        self.msime_engine.lock().ok().and_then(|g| g.clone())
     }
 
     /// 数据目录迁移期间独占 IME 生命周期锁，防止并发启停/重载改写 `<data_root>/ime/`。
@@ -149,7 +148,9 @@ pub(crate) fn sync_snippets(state: &RuntimeState) {
         .app_settings
         .lock()
         .ok()
-        .map(|s| crate::application::snippets::parse_snippets_from_dictation_prefs(&s.dictation_prefs))
+        .map(|s| {
+            crate::application::snippets::parse_snippets_from_dictation_prefs(&s.dictation_prefs)
+        })
         .unwrap_or_default();
     if !settings.snippets_enabled || settings.snippets.is_empty() {
         state.ime_runtime.sessions.set_snippets(Vec::new());
@@ -167,8 +168,8 @@ pub(crate) fn sync_snippets(state: &RuntimeState) {
             let mut trigger_pinyins = Vec::new();
             let mut trigger_initials = Vec::new();
             if let Some(table) = guard.as_deref() {
-                for raw in std::iter::once(s.trigger.as_str())
-                    .chain(s.aliases.iter().map(String::as_str))
+                for raw in
+                    std::iter::once(s.trigger.as_str()).chain(s.aliases.iter().map(String::as_str))
                 {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
@@ -198,8 +199,7 @@ pub(crate) fn sync_snippets(state: &RuntimeState) {
     state.ime_runtime.sessions.set_snippets(entries);
 }
 
-/// 进程内 `librime` 单例安全替换：严格保证先彻底释放旧实例，再打开新实例，
-/// 避免同进程共享的 `rime.dll` 全局态被延迟释放的旧实例 `finalize()` 销毁。
+/// 释放旧会话和学习库租约后才可以准备新词库代次。
 fn replace_engine_slot<E, R, O>(
     slot: &Mutex<Option<E>>,
     release_old: R,
@@ -211,15 +211,13 @@ where
 {
     let old = slot
         .lock()
-        .map_err(|_| "Rime 引擎槽锁不可用".to_string())?
+        .map_err(|_| "水杉引擎槽锁不可用".to_string())?
         .take();
     if let Some(prev) = old {
         release_old(prev);
     }
     let next = open_new()?;
-    let mut guard = slot
-        .lock()
-        .map_err(|_| "Rime 引擎槽锁不可用".to_string())?;
+    let mut guard = slot.lock().map_err(|_| "水杉引擎槽锁不可用".to_string())?;
     *guard = Some(next);
     Ok(())
 }
@@ -289,8 +287,8 @@ fn attach_candidate_bar(app: &tauri::AppHandle, runtime: &ImeRuntime) {
             if session.is_protected()
                 || screen_context::is_session_blocked(&state, &session.app_name)
             {
-                let rime = state.ime_runtime.active_rime_engine();
-                screen_ctx.clear_all(rime.as_deref());
+                let msime = state.ime_runtime.active_msime_engine();
+                screen_ctx.clear_all(msime.as_deref());
                 return;
             }
             let settings = sessions_ref.current_settings();
@@ -320,8 +318,8 @@ fn attach_candidate_bar(app: &tauri::AppHandle, runtime: &ImeRuntime) {
             if session.is_protected()
                 || screen_context::is_session_blocked(&state, &session.app_name)
             {
-                let rime = state.ime_runtime.active_rime_engine();
-                screen_ctx.clear_all(rime.as_deref());
+                let msime = state.ime_runtime.active_msime_engine();
+                screen_ctx.clear_all(msime.as_deref());
                 let _ = sessions_ref.apply_ai_correction(session.session_id, key_revision, None);
                 return;
             }
@@ -348,12 +346,12 @@ fn detach_candidate_bar(runtime: &ImeRuntime) {
     crate::desktop::native_candidate::hide_candidate_bar();
 }
 
-/// 数据目录迁移或重置前暂停 IME 服务并彻底释放 `librime` 文件句柄，
+/// 数据目录迁移或重置前暂停 IME 服务并彻底释放水杉学习库文件句柄，
 /// 返回暂停前是否处于启用且已加载引擎的运行态，供迁移失败时回滚恢复。
 pub(crate) fn suspend_for_migration(app: &tauri::AppHandle) -> bool {
     let state = app.state::<RuntimeState>();
     let was_active = state.ime.lock().map(|g| g.enabled).unwrap_or(false)
-        && (state.ime_runtime.active_rime_engine().is_some()
+        && (state.ime_runtime.active_msime_engine().is_some()
             || state.ime_runtime.sessions.is_enabled());
     #[cfg(windows)]
     {
@@ -374,9 +372,12 @@ pub(crate) fn suspend_for_migration(app: &tauri::AppHandle) -> bool {
 /// 数据目录迁移失败或原地热切后恢复 IME 引擎与 IPC；若恢复失败则显式停服并进入错误态，
 /// 绝不悄然停留在 `LoopbackEngine` 回环调试态。
 pub(crate) fn restore_after_failed_migration(app: &tauri::AppHandle, was_active: bool) {
-    if !was_active {
-        return;
+    if was_active {
+        restore_registered_ime(app);
     }
+}
+
+fn restore_registered_ime(app: &tauri::AppHandle) {
     let state = app.state::<RuntimeState>();
     let settings = state
         .ime
@@ -393,7 +394,7 @@ pub(crate) fn restore_after_failed_migration(app: &tauri::AppHandle, was_active:
             emit_status(app, &state);
             return;
         }
-        match try_load_cached_rime_engine(app, &state.ime_runtime, &settings) {
+        match try_load_cached_msime_engine(app, &state.ime_runtime, &settings) {
             Ok(true) => {
                 sync_snippets(&state);
                 state.ime_runtime.sessions.set_settings(settings.clone());
@@ -414,15 +415,17 @@ pub(crate) fn restore_after_failed_migration(app: &tauri::AppHandle, was_active:
                 release_engine_on_runtime(&state.ime_runtime);
                 state.ime_runtime.sessions.set_enabled(false);
                 state.ime_runtime.set_phase("error");
-                state.ime_runtime.set_error(Some(
-                    "恢复输入法引擎失败：未找到已缓存的词库或运行库".to_string(),
-                ));
+                state
+                    .ime_runtime
+                    .set_error(Some("未找到已缓存的水杉词库".to_string()));
             }
             Err(err) => {
                 release_engine_on_runtime(&state.ime_runtime);
                 state.ime_runtime.sessions.set_enabled(false);
                 state.ime_runtime.set_phase("error");
-                state.ime_runtime.set_error(Some(format!("恢复输入法引擎失败：{err}")));
+                state
+                    .ime_runtime
+                    .set_error(Some(format!("加载水杉输入法失败：{err}")));
             }
         }
         emit_status(app, &state);
@@ -435,25 +438,13 @@ fn release_engine_on_runtime(runtime: &ImeRuntime) {
         .sessions
         .set_engine(Arc::new(LoopbackEngine::default()));
     let existing = runtime
-        .rime_engine
+        .msime_engine
         .lock()
         .ok()
         .and_then(|mut guard| guard.take());
     if let Some(engine) = existing {
         engine.release();
     }
-}
-
-#[cfg(windows)]
-fn take_existing_rime_engine(runtime: &ImeRuntime) -> Option<Arc<RimeEngine>> {
-    runtime
-        .sessions
-        .set_engine(Arc::new(LoopbackEngine::default()));
-    runtime
-        .rime_engine
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take())
 }
 
 #[cfg(windows)]
@@ -495,7 +486,8 @@ fn sync_dedicated_ime_model(app: &tauri::AppHandle, settings: &ImeSettings) {
                                 ai_rerank::DEFAULT_RERANK_HEAD.to_string(),
                             )
                         });
-                    let _ = crate::providers::local_llm::warm_ime_prefix(warm_key, warm_prefix).await;
+                    let _ =
+                        crate::providers::local_llm::warm_ime_prefix(warm_key, warm_prefix).await;
                 }
             }
             Err(err) => {
@@ -510,38 +502,31 @@ fn sync_dedicated_ime_model(app: &tauri::AppHandle, settings: &ImeSettings) {
 }
 
 #[cfg(windows)]
-fn try_load_cached_rime_engine(
+fn try_load_cached_msime_engine(
     app: &tauri::AppHandle,
     runtime: &ImeRuntime,
     settings: &ImeSettings,
 ) -> Result<bool, String> {
     let data_root = crate::application::data_root::data_root(app)?;
     let manifest = dictionary::load_ime_pack_manifest()?;
-    let dict_ver = manifest
-        .components
-        .dictionary
-        .version
-        .as_deref()
-        .unwrap_or_default();
     let dirs = dictionary::default_ime_dirs(&data_root)?;
-    if !dirs.rime_dll_path.is_file() || !dictionary::is_dictionary_extracted(&dirs.shared_dir, dict_ver)
-    {
+    if !dictionary::dictionary_ready(&dirs, &manifest.components.dictionary) {
         return Ok(false);
     }
-    let shared_dir_for_pinyin = dirs.shared_dir.clone();
+    let resources = dirs.resources.clone();
+    let readings = hotword_extractor::PinyinTable::load_from_resources(&resources)
+        .map_err(|e| format!("读取水杉单字拼音失败：{e}"))?;
     runtime
         .sessions
         .set_engine(Arc::new(LoopbackEngine::default()));
     replace_engine_slot(
-        &runtime.rime_engine,
+        &runtime.msime_engine,
         |old| old.release(),
-        || RimeEngine::open(dirs, settings.clone()).map(Arc::new),
+        || MsimeEngine::open(dirs, settings.clone()).map(Arc::new),
     )?;
-    runtime
-        .screen_context
-        .reload_pinyin_table(&shared_dir_for_pinyin);
-    runtime.ai_reranker.reload_lexicon(&shared_dir_for_pinyin);
-    if let Some(engine) = runtime.active_rime_engine() {
+    runtime.screen_context.reload_pinyin_table(readings);
+    runtime.ai_reranker.reload_lexicon(&resources);
+    if let Some(engine) = runtime.active_msime_engine() {
         runtime.sessions.set_engine(engine);
     }
     Ok(true)
@@ -582,8 +567,7 @@ fn build_status_snapshot_with_registered(
 
     #[cfg(windows)]
     {
-        let registered =
-            registered_override.unwrap_or_else(installer_windows::is_tsf_registered);
+        let registered = registered_override.unwrap_or_else(installer_windows::is_tsf_registered);
         let (ipc_running, pipe_name) = state
             .ime_runtime
             .server
@@ -641,10 +625,7 @@ pub(crate) fn initialize_if_enabled(app: &tauri::AppHandle) {
 
     #[cfg(windows)]
     {
-        state
-            .ime_runtime
-            .sessions
-            .set_settings(settings.clone());
+        state.ime_runtime.sessions.set_settings(settings.clone());
         if !installer_windows::is_tsf_registered() {
             state.ime_runtime.set_phase("unregistered");
             state.ime_runtime.set_error(Some(
@@ -652,35 +633,44 @@ pub(crate) fn initialize_if_enabled(app: &tauri::AppHandle) {
             ));
             return;
         }
-        state.ime_runtime.sessions.set_enabled(true);
-        attach_candidate_bar(app, &state.ime_runtime);
-        match try_load_cached_rime_engine(app, &state.ime_runtime, &settings) {
-            Ok(true) => {
-                sync_snippets(&state);
+        // 已注册的旧版安装只补词库，不触发系统重新注册。数据未就绪时不开放回环引擎。
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<RuntimeState>();
+            let _guard = state.ime_runtime.lifecycle_op.lock().await;
+            if !state.ime.lock().is_ok_and(|s| s.enabled)
+                || state.ime_runtime.active_msime_engine().is_some()
+            {
+                return;
             }
-            Ok(false) => {
-                state.ime_runtime.set_error(Some(
-                    "输入法核心词库尚未就绪，请在设置中重新启用以补全词库".to_string(),
-                ));
+            let result = async {
+                let root = crate::application::data_root::data_root(&app)?;
+                let dirs = dictionary::default_ime_dirs(&root)?;
+                let manifest = dictionary::load_ime_pack_manifest()?;
+                if !dictionary::dictionary_ready(&dirs, &manifest.components.dictionary) {
+                    state.ime_runtime.set_phase("downloading");
+                    dictionary::ensure_dictionary_ready(&app, |progress| {
+                        state.ime_runtime.set_progress(Some(progress));
+                        emit_status_with_registered(&app, &state, Some(true));
+                    })
+                    .await?;
+                    state.ime_runtime.set_progress(None);
+                }
+                state.ime_runtime.set_phase("deploying");
+                emit_status_with_registered(&app, &state, Some(true));
+                let handle = app.clone();
+                tokio::task::spawn_blocking(move || restore_registered_ime(&handle))
+                    .await
+                    .map_err(|err| format!("启动水杉输入法失败：{err}"))
             }
-            Err(err) => {
-                crate::application::diagnostics::event(
-                    "warn",
-                    "ime.rime.initFailed",
-                    serde_json::json!({ "error": err }),
-                );
+            .await;
+            if let Err(err) = result {
+                state.ime_runtime.set_progress(None);
                 state.ime_runtime.set_error(Some(err));
+                state.ime_runtime.set_phase("error");
+                emit_status(&app, &state);
             }
-        }
-        if let Err(err) = ensure_ipc_started(&state.ime_runtime) {
-            release_engine_on_runtime(&state.ime_runtime);
-            state.ime_runtime.sessions.set_enabled(false);
-            state.ime_runtime.set_phase("error");
-            state.ime_runtime.set_error(Some(err));
-        } else {
-            state.ime_runtime.set_phase("ready");
-            sync_dedicated_ime_model(app, &settings);
-        }
+        });
     }
 }
 
@@ -689,7 +679,10 @@ fn is_ipc_alive(runtime: &ImeRuntime) -> bool {
     runtime
         .server
         .lock()
-        .map(|g| g.as_ref().is_some_and(ipc_windows::IpcServerHandle::is_alive))
+        .map(|g| {
+            g.as_ref()
+                .is_some_and(ipc_windows::IpcServerHandle::is_alive)
+        })
         .unwrap_or(false)
 }
 
@@ -781,7 +774,7 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
             err
         })?;
 
-        let ime_dirs = dictionary::ensure_runtime_and_dictionary_ready(app, |progress| {
+        dictionary::ensure_dictionary_ready(app, |progress| {
             state.ime_runtime.set_progress(Some(progress));
             emit_status_with_registered(app, &state, Some(initial_registered));
         })
@@ -821,34 +814,21 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
             .lock()
             .map(|g| g.clone().normalized())
             .unwrap_or_default();
-        let shared_dir_for_pinyin = ime_dirs.shared_dir.clone();
-        // 先取出旧实例并在后台线程彻底释放，再打开新实例，避免进程内 librime 单例互相 finalize。
-        let previous_engine = take_existing_rime_engine(&state.ime_runtime);
-        let rime_result = tokio::task::spawn_blocking(move || {
-            if let Some(old) = previous_engine {
-                old.release();
-            }
-            RimeEngine::open(ime_dirs, settings_snapshot).map(Arc::new)
+        let handle = app.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let state = handle.state::<RuntimeState>();
+            try_load_cached_msime_engine(&handle, &state.ime_runtime, &settings_snapshot)
         })
         .await
-        .map_err(|e| format!("等待部署 Rime 引擎失败：{e}"))
-        .and_then(|inner| inner);
-        match rime_result {
-            Ok(engine) => {
-                if let Ok(mut guard) = state.ime_runtime.rime_engine.lock() {
-                    *guard = Some(engine.clone());
-                }
-                state.ime_runtime.sessions.set_engine(engine);
-                state
-                    .ime_runtime
-                    .screen_context
-                    .reload_pinyin_table(&shared_dir_for_pinyin);
-                state
-                    .ime_runtime
-                    .ai_reranker
-                    .reload_lexicon(&shared_dir_for_pinyin);
-                sync_snippets(&state);
-            }
+        .map_err(|e| format!("等待部署水杉引擎失败：{e}"))
+        .and_then(|res| res)
+        .and_then(|loaded| {
+            loaded
+                .then_some(())
+                .ok_or_else(|| "水杉词库不完整".to_owned())
+        });
+        match result {
+            Ok(()) => sync_snippets(&state),
             Err(err) => {
                 stop_ipc_async(&state.ime_runtime).await;
                 release_engine_on_runtime(&state.ime_runtime);
@@ -877,10 +857,7 @@ pub(crate) async fn enable_ime(app: &tauri::AppHandle) -> Result<ImeStatusSnapsh
                 .lock()
                 .map_err(|_| "IME 设置锁不可用".to_string())?;
             guard.enabled = true;
-            state
-                .ime_runtime
-                .sessions
-                .set_settings(guard.clone());
+            state.ime_runtime.sessions.set_settings(guard.clone());
         }
         if let Err(err) = save_persisted_state(app, &state) {
             if let Ok(mut guard) = state.ime.lock() {
@@ -1002,10 +979,7 @@ pub(crate) fn update_settings(
         let mut merged = normalized;
         merged.enabled = current_enabled;
         merged.grammar_model_enabled = current_grammar;
-        state
-            .ime_runtime
-            .sessions
-            .set_settings(merged.clone());
+        state.ime_runtime.sessions.set_settings(merged.clone());
         *guard = merged.clone();
         (current_enabled, merged)
     };
@@ -1013,22 +987,23 @@ pub(crate) fn update_settings(
 
     #[cfg(windows)]
     if keep_enabled && installer_windows::is_tsf_registered() {
-        if let Some(engine) = state.ime_runtime.active_rime_engine() {
-            if let Err(err) = engine.reconfigure(merged_settings.clone()) {
-                state.ime_runtime.set_error(Some(err.clone()));
-                emit_status(app, state);
-                return Err(err);
-            }
-            if !merged_settings.screen_hotwords_enabled {
-                state
-                    .ime_runtime
-                    .screen_context
-                    .clear_all(Some(engine.as_ref()));
-                state
-                    .ime_runtime
-                    .screen_context
-                    .refresh_personal_hotwords_only(state, engine.as_ref());
-            }
+        let Some(engine) = state.ime_runtime.active_msime_engine() else {
+            return Ok(build_status_snapshot(state));
+        };
+        if let Err(err) = engine.reconfigure(merged_settings.clone()) {
+            state.ime_runtime.set_error(Some(err.clone()));
+            emit_status(app, state);
+            return Err(err);
+        }
+        if !merged_settings.screen_hotwords_enabled {
+            state
+                .ime_runtime
+                .screen_context
+                .clear_all(Some(engine.as_ref()));
+            state
+                .ime_runtime
+                .screen_context
+                .refresh_personal_hotwords_only(state, engine.as_ref());
         }
         attach_candidate_bar(app, &state.ime_runtime);
         state.ime_runtime.sessions.set_enabled(true);
@@ -1051,7 +1026,7 @@ pub(crate) fn update_settings(
     Ok(snapshot)
 }
 
-/// 异步启用或停用离线万象语法语言模型（开启时按需下载并 SHA256 校验，随后重载 Rime 方案）。
+/// 异步启用或停用离线万象语法语言模型（开启时按需下载并 SHA256 校验，随后重载水杉会话）。
 pub(crate) async fn set_grammar_model_enabled(
     app: &tauri::AppHandle,
     enabled: bool,
@@ -1105,16 +1080,15 @@ pub(crate) async fn set_grammar_model_enabled(
             cloned
         };
 
-        if let Some(engine) = state.ime_runtime.active_rime_engine() {
+        if let Some(engine) = state.ime_runtime.active_msime_engine() {
             state.ime_runtime.set_phase("deploying");
             emit_status(app, &state);
             let settings_for_reconfig = next_settings.clone();
-            let reconfig_res = tokio::task::spawn_blocking(move || {
-                engine.reconfigure(settings_for_reconfig)
-            })
-            .await
-            .map_err(|e| format!("等待重载语法语言模型失败：{e}"))
-            .and_then(|inner| inner);
+            let reconfig_res =
+                tokio::task::spawn_blocking(move || engine.reconfigure(settings_for_reconfig))
+                    .await
+                    .map_err(|e| format!("等待重载语法语言模型失败：{e}"))
+                    .and_then(|inner| inner);
             if let Err(err) = reconfig_res {
                 if let Ok(mut guard) = state.ime.lock() {
                     guard.grammar_model_enabled = prev_grammar;
@@ -1203,7 +1177,10 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err, "boom");
-        assert_eq!(*log.lock().unwrap(), vec!["release:old-engine", "open:fail"]);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["release:old-engine", "open:fail"]
+        );
         assert_eq!(*slot.lock().unwrap(), None);
     }
 }

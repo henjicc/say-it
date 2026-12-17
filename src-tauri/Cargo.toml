@@ -83,7 +83,8 @@ fancy-regex = "0.14"
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy-system"] }
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 rquickjs = { version = "0.12.1", features = ["loader"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+msime-engine = { git = "https://github.com/metasequoiaime/msime.git", rev = "50c81f42c339d28bc2f47d1926c8e85ee04f6f06" }
 hmac = "0.12"
 rand = "0.9"
 zeroize = "1"
@@ -134,7 +135,6 @@ windows = { version = "0.58", features = [
     "Foundation_Numerics",
 ] }
 winreg = "0.52"
-sevenz-rust = { version = "0.6.1", default-features = false }
 # 后端按运行时可加载模块发布：各档 CPU 指令集与 Vulkan 各一个 DLL，由 transcribe.dll 按本机挑选。
 transcribe-cpp = { version = "0.6.0", default-features = false, features = ["vulkan", "dynamic-backends"] }
 
@@ -192,3 +192,10 @@ opt-level = 3
 
 [profile.dev.package.sayit-overlay-core]
 opt-level = 3
+
+# TSF 的同步击键有严格时限，开发版也需要优化水杉的词格搜索。
+[profile.dev.package.msime-engine]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2

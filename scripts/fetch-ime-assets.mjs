@@ -10,7 +10,7 @@ const COMMIT_SHA_RE = /^[a-f0-9]{40}$/;
 const HTTPS_URL_RE = /^https:\/\/[^\s]+$/;
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
-const REQUIRED_COMPONENTS = ["tsfShell", "librime", "dictionary"];
+const REQUIRED_COMPONENTS = ["tsfShell", "dictionary"];
 
 export const DEFAULT_MANIFEST_REL = "ime-packs/windows-ime.json";
 export const DEFAULT_CACHE_REL = path.join(".local", "ime-assets");
@@ -117,13 +117,10 @@ export function validateImeManifest(manifest) {
       const archs = new Set(comp.files.map((item) => item.arch));
       assert(archs.has("x64") && archs.has("x86"), "tsfShell 必须同时包含 x64 与 x86 两个架构的 DLL");
     }
-    if (key === "librime") {
-      const x64 = comp.files.find((item) => item.arch === "x64");
-      assert(x64, "librime 必须包含 x64 资产");
-      assert(
-        typeof x64.extractTarget === "string" && x64.extractTarget.endsWith("rime.dll"),
-        "librime x64 资产必须指定指向 rime.dll 的 extractTarget",
-      );
+    if (key === "dictionary") {
+      for (const name of ["msime-pinyin.db", "msime-english.db"]) {
+        assert(comp.files.some((item) => item.filename === name), `水杉词库缺少 ${name}`);
+      }
     }
   }
 
@@ -131,7 +128,7 @@ export function validateImeManifest(manifest) {
 }
 
 /**
- * 核验主仓库与发版内置许可目录中 GPL-3.0、Weasel 与 librime 许可文件及 Commit 溯源完整性。
+ * 核验主仓库与发版内置许可目录中 GPL-3.0、Weasel 与水杉 许可文件及 Commit 溯源完整性。
  */
 export function verifyImeLicenses(repoRoot, manifest) {
   const rootLicensePath = path.join(repoRoot, "LICENSE");
@@ -145,7 +142,7 @@ export function verifyImeLicenses(repoRoot, manifest) {
   const licensesDir = path.join(repoRoot, "src-tauri", "resources", "licenses");
   const requiredFiles = [
     "GPL-3.0.txt",
-    "LIBRIME_BSD-3-Clause.txt",
+    "MSIME_LICENSES.txt",
     "WEASEL_AND_IME_NOTICES.txt",
   ];
   for (const filename of requiredFiles) {
@@ -161,21 +158,19 @@ export function verifyImeLicenses(repoRoot, manifest) {
     "src-tauri/resources/licenses/GPL-3.0.txt 内容不符合 GPL-3.0",
   );
 
-  const librimeText = fs.readFileSync(path.join(licensesDir, "LIBRIME_BSD-3-Clause.txt"), "utf8");
+  const msimeText = fs.readFileSync(path.join(licensesDir, "MSIME_LICENSES.txt"), "utf8");
   assert(
-    /Redistribution and use in source and binary forms/i.test(librimeText),
-    "src-tauri/resources/licenses/LIBRIME_BSD-3-Clause.txt 内容不符合 BSD-3-Clause",
+    /Mozilla Public License Version 2.0/i.test(msimeText),
+    "src-tauri/resources/licenses/MSIME_LICENSES.txt 内容不符合 MPL-2.0",
   );
 
   const notices = fs.readFileSync(path.join(licensesDir, "WEASEL_AND_IME_NOTICES.txt"), "utf8");
-  const { tsfShell, librime, dictionary } = manifest.components;
+  const { tsfShell, dictionary } = manifest.components;
   const requiredTokens = [
     ["tsfShell.upstreamRepo", tsfShell.upstreamRepo],
     ["tsfShell.upstreamCommit", tsfShell.upstreamCommit],
     ["tsfShell.sourceRepo", tsfShell.sourceRepo],
     ["tsfShell.sourceCommit", tsfShell.sourceCommit],
-    ["librime.repo", componentRepoUrl(librime)],
-    ["librime.sourceCommit", librime.sourceCommit],
     ["dictionary.repo", componentRepoUrl(dictionary)],
     ["dictionary.sourceCommit", dictionary.sourceCommit],
   ];
@@ -345,7 +340,7 @@ async function main() {
   });
   if (verifyOnly) {
     process.stdout.write(
-      `IME 清单与许可校验通过：${result.entries.length} 个文件（TSF ${result.manifest.components.tsfShell.version} / librime ${result.manifest.components.librime.version} / 词库 ${result.manifest.components.dictionary.version}）\n`,
+      `IME 清单与许可校验通过：${result.entries.length} 个文件（TSF ${result.manifest.components.tsfShell.version} / 水杉词库 ${result.manifest.components.dictionary.version}）\n`,
     );
     return;
   }

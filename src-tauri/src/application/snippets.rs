@@ -101,15 +101,14 @@ impl VoiceMatchKind {
     }
 }
 
-/// 进程级共享拼音表（内置常用字表；有 rime-ice 词典时按需增量补全至 8105 字）。
+/// 进程级共享拼音表（内置常用字表；加载输入法时用水杉单字读音补全）。
 static SHARED_PINYIN_TABLE: OnceLock<RwLock<PinyinTable>> = OnceLock::new();
 
 pub(crate) fn shared_pinyin_table() -> &'static RwLock<PinyinTable> {
     SHARED_PINYIN_TABLE.get_or_init(|| RwLock::new(PinyinTable::default()))
 }
 
-pub(crate) fn refresh_shared_pinyin_from_rime_dir(shared_dir: &std::path::Path) {
-    let loaded = PinyinTable::load_from_rime_shared_dir(shared_dir);
+pub(crate) fn refresh_shared_pinyin(loaded: PinyinTable) {
     if let Ok(mut guard) = shared_pinyin_table().write() {
         *guard = loaded;
     }
@@ -155,7 +154,7 @@ pub(crate) fn validate_snippets(snippets: &[QuickSnippet]) -> Result<(), String>
     Ok(())
 }
 
-/// 校验并清理外部传入的打字短码：Rime 中文拼音态下仅字母会进入组合编码，因此只保留纯 ASCII 小写字母。
+/// 校验并清理外部传入的打字短码：中文拼音态下仅字母会进入组合编码，因此只保留纯 ASCII 小写字母。
 pub(crate) fn normalize_shortcut_code(raw: &str) -> String {
     raw.trim()
         .chars()

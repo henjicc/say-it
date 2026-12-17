@@ -20,29 +20,29 @@ use crate::ime::protocol::{
 };
 use crate::state::ImeSettings;
 
-const IBUS_SPACE: u32 = 0x0020;
-const IBUS_MINUS: u32 = 0x002D;
-const IBUS_EQUAL: u32 = 0x003D;
-const IBUS_BACKSPACE: u32 = 0xFF08;
+pub(super) const IBUS_SPACE: u32 = 0x0020;
+pub(super) const IBUS_MINUS: u32 = 0x002D;
+pub(super) const IBUS_EQUAL: u32 = 0x003D;
+pub(super) const IBUS_BACKSPACE: u32 = 0xFF08;
 const IBUS_TAB: u32 = 0xFF09;
-const IBUS_RETURN: u32 = 0xFF0D;
-const IBUS_KP_ENTER: u32 = 0xFF8D;
-const IBUS_ESCAPE: u32 = 0xFF1B;
-const IBUS_LEFT: u32 = 0xFF51;
-const IBUS_UP: u32 = 0xFF52;
-const IBUS_RIGHT: u32 = 0xFF53;
-const IBUS_DOWN: u32 = 0xFF54;
-const IBUS_PAGE_UP: u32 = 0xFF55;
-const IBUS_PAGE_DOWN: u32 = 0xFF56;
-const IBUS_SHIFT_L: u32 = 0xFFE1;
-const IBUS_SHIFT_R: u32 = 0xFFE2;
+pub(super) const IBUS_RETURN: u32 = 0xFF0D;
+pub(super) const IBUS_KP_ENTER: u32 = 0xFF8D;
+pub(super) const IBUS_ESCAPE: u32 = 0xFF1B;
+pub(super) const IBUS_LEFT: u32 = 0xFF51;
+pub(super) const IBUS_UP: u32 = 0xFF52;
+pub(super) const IBUS_RIGHT: u32 = 0xFF53;
+pub(super) const IBUS_DOWN: u32 = 0xFF54;
+pub(super) const IBUS_PAGE_UP: u32 = 0xFF55;
+pub(super) const IBUS_PAGE_DOWN: u32 = 0xFF56;
+pub(super) const IBUS_SHIFT_L: u32 = 0xFFE1;
+pub(super) const IBUS_SHIFT_R: u32 = 0xFFE2;
 
 const IBUS_SHIFT_MASK: u32 = 1 << 0;
-const IBUS_CONTROL_MASK: u32 = 1 << 2;
-const IBUS_ALT_MASK: u32 = 1 << 3;
-const IBUS_SUPER_MASK: u32 = 1 << 10;
-const IBUS_RELEASE_MASK: u32 = 1 << 14;
-const RIME_RELEASE_MASK: u32 = 1 << 30;
+pub(super) const IBUS_CONTROL_MASK: u32 = 1 << 2;
+pub(super) const IBUS_ALT_MASK: u32 = 1 << 3;
+pub(super) const IBUS_SUPER_MASK: u32 = 1 << 10;
+pub(super) const IBUS_RELEASE_MASK: u32 = 1 << 14;
+pub(super) const RIME_RELEASE_MASK: u32 = 1 << 30;
 
 const DEFAULT_STALE_SESSION_MS: u64 = 30 * 60 * 1000;
 const RECENT_COMMIT_MAX_CHARS: usize = 80;
@@ -384,7 +384,7 @@ impl ImeEngine for LoopbackEngine {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CandidateOverrideTarget {
     /// 指向底层引擎当前页的原始候选索引：选中时委托 `engine.select_candidate(idx)`，
-    /// 保留长句剩余拼音并触发 Rime 用户词频学习。
+    /// 保留长句剩余拼音并触发水杉用户词频学习。
     EngineIndex(usize),
     /// 仅用于 AI 纠错生成的整句替换结果：选中时清空组合串并提交合成文本。
     CommitSynthesized(String),
@@ -1663,7 +1663,7 @@ impl SessionManager {
                                         {
                                             let recent = active.fresh_recent_committed(now);
                                             let key_rev = active.bump_revision();
-                                            let rime_candidates = active
+                                            let engine_candidates = active
                                                 .last_response
                                                 .as_ref()
                                                 .map(|r| {
@@ -1676,7 +1676,7 @@ impl SessionManager {
                                                 .unwrap_or_default();
                                             let input = CorrectionInput {
                                                 preedit: active.state.preedit.clone(),
-                                                rime_candidates,
+                                                engine_candidates,
                                                 recent_committed: recent,
                                             };
                                             let mut data = active

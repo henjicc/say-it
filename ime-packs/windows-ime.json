@@ -29,41 +29,50 @@
         }
       ]
     },
-    "librime": {
-      "id": "rime-librime",
-      "status": "ready",
-      "license": "BSD-3-Clause",
-      "upstreamRepo": "https://github.com/rime/librime",
-      "sourceCommit": "1c0a468e7fff2b2763400abe1e892ed66d08b00e",
-      "version": "1.18.0",
-      "releaseUrl": "https://github.com/rime/librime/releases/tag/1.18.0",
-      "files": [
-        {
-          "arch": "x64",
-          "filename": "rime-1.18.0-Windows-clang-x64.7z",
-          "extractTarget": "dist/lib/rime.dll",
-          "url": "https://github.com/rime/librime/releases/download/1.18.0/rime-1.18.0-Windows-clang-x64.7z",
-          "sha256": "9e4ae245deb58a3e74b54ef340d794e8297063b01332c366a7966702387582ab",
-          "size": 1545708
-        }
-      ]
-    },
     "dictionary": {
-      "id": "rime-ice",
-      "displayName": "雾凇拼音词库",
+      "id": "msime-quanpin",
+      "displayName": "水杉拼音词库",
       "status": "ready",
-      "license": "GPL-3.0",
-      "sourceRepo": "https://github.com/iDvel/rime-ice",
-      "sourceCommit": "6810e8916d160498620a16fef2135956fecbd485",
-      "version": "2026.06.30",
-      "releaseUrl": "https://github.com/iDvel/rime-ice/releases/tag/2026.06.30",
+      "license": "GPL-3.0 AND CC-BY-4.0 AND CC-BY-SA-4.0 AND LicenseRef-SCOWL",
+      "sourceRepo": "https://github.com/metasequoiaime/msime-dictionary",
+      "sourceCommit": "24852caa38e76f316cac69fd3fdba0d428d4d249",
+      "version": "2.1.2",
+      "releaseUrl": "https://github.com/metasequoiaime/msime-dictionary/releases/tag/dict-v2.1.2",
       "files": [
         {
           "arch": "any",
-          "filename": "full.zip",
-          "url": "https://github.com/iDvel/rime-ice/releases/download/2026.06.30/full.zip",
-          "sha256": "675d23b070be00e1b800f9a6db033ef98f4493cd5b568ed8aa3b3541769c46ac",
-          "size": 16050491
+          "filename": "msime-pinyin.db",
+          "url": "https://github.com/metasequoiaime/msime-dictionary/releases/download/dict-v2.1.2/msime-pinyin.db",
+          "sha256": "69a09c58978b402399c241a5553ca2beff1b8cb756e3ec635184178ccb1c140d",
+          "size": 73891840
+        },
+        {
+          "arch": "any",
+          "filename": "msime-english.db",
+          "url": "https://github.com/metasequoiaime/msime-dictionary/releases/download/dict-v2.1.2/msime-english.db",
+          "sha256": "4e9e96e7cc764d05b5b1b434c7065bc9a754b9f8b941cf99e4d9190321cb2210",
+          "size": 4485120
+        },
+        {
+          "arch": "any",
+          "filename": "msime-scowl_Copyright.txt",
+          "url": "https://github.com/metasequoiaime/msime-dictionary/releases/download/dict-v2.1.2/msime-scowl_Copyright.txt",
+          "sha256": "586063cc4345559d5347c6cdb73fbb4d1261118bb009a03530754df004419193",
+          "size": 4028
+        },
+        {
+          "arch": "any",
+          "filename": "msime-bigram.bin",
+          "url": "https://github.com/metasequoiaime/msime-dictionary/releases/download/dict-v2.1.2/msime-bigram.bin",
+          "sha256": "53c1561cead0314a12c37e5ad2656b064b6e87891ce5e180b602b68b5a57f0d5",
+          "size": 12000016
+        },
+        {
+          "arch": "any",
+          "filename": "msime-trigram.bin",
+          "url": "https://github.com/metasequoiaime/msime-dictionary/releases/download/dict-v2.1.2/msime-trigram.bin",
+          "sha256": "8b0a51720e3f836ff7576ea330e9b14e2912218f8edf52dfd80a703991e8b601",
+          "size": 12000016
         }
       ]
     },

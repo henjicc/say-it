@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::active_app_context::redact_sensitive_text;
 use crate::application::learning::LearningRule;
-use crate::ime::rime::SessionHotwordEntry;
+use crate::ime::msime::SessionHotwordEntry;
 use crate::providers::capabilities::HotwordEntry;
 
 /// 单次屏幕文本最多提取的热词条目数，避免稀释主词库。
@@ -41,7 +41,7 @@ const EN_STOPWORDS: &[&str] = &[
     "http", "https", "www", "com", "org", "net", "html", "json", "yaml", "toml", "txt", "log",
 ];
 
-/// 内置高频单字拼音表（无外部依赖兜底；运行时可由 `rime-ice` 的 `8105.dict.yaml` 增量补全至 8105 字）。
+/// 内置高频单字拼音表（无外部依赖兜底；运行时由水杉拼音库增量补全）。
 /// 格式：`(拼音, 同音字集合)`，初始化时展开为 `HashMap<char, String>`。
 const BUILTIN_PINYIN_GROUPS: &[(&str, &str)] = &[
     ("a", "阿啊"),
@@ -435,7 +435,8 @@ const BUILTIN_PINYIN_GROUPS: &[(&str, &str)] = &[
     ("zuo", "作做左座坐昨"),
 ];
 
-/// 单字拼音查找表：内置常用字表 + 可选从 `rime-ice` 词典增量扩展（覆盖 8105 规范汉字）。
+/// 单字拼音查找表：内置常用字表 + 可选从水杉数据扩展。
+#[derive(Clone)]
 pub(crate) struct PinyinTable {
     map: HashMap<char, String>,
 }
@@ -453,60 +454,21 @@ impl Default for PinyinTable {
 }
 
 impl PinyinTable {
-    /// 从 `rime-ice` 已解压的共享目录补全完整单字拼音映射（如 `cn_dicts/8105.dict.yaml`）。
-    /// 文件不存在时静默保留内置常用字表，不报错。
-    pub(crate) fn load_from_rime_shared_dir(shared_dir: &Path) -> Self {
+    pub(crate) fn load_from_resources(resources: &Path) -> rusqlite::Result<Self> {
         let mut table = Self::default();
-        let dict_path = shared_dir.join("cn_dicts").join("8105.dict.yaml");
-        if let Ok(content) = std::fs::read_to_string(&dict_path) {
-            table.ingest_rime_dict(&content);
-        }
-        table
-    }
-
-    pub(crate) fn ingest_rime_dict(&mut self, content: &str) {
-        let mut in_body = false;
-        let mut best_weight: HashMap<char, u64> = HashMap::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed == "..." {
-                in_body = true;
-                continue;
-            }
-            if !in_body || trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut parts = trimmed.split('\t');
-            let Some(word) = parts.next() else { continue };
-            let Some(code_raw) = parts.next() else { continue };
+        let mut weights = HashMap::new();
+        super::dictionary::visit_pinyin(resources, 1..=1, |code, word, weight| {
             let mut chars = word.chars();
-            let (Some(ch), None) = (chars.next(), chars.next()) else {
-                continue;
-            };
-            if !is_cjk(ch) {
-                continue;
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if is_cjk(ch) && weight >= *weights.get(&ch).unwrap_or(&0) {
+                    weights.insert(ch, weight);
+                    table.map.insert(ch, code);
+                }
             }
-            let code: String = code_raw
-                .bytes()
-                .filter(|b| b.is_ascii_lowercase())
-                .map(|b| b as char)
-                .collect();
-            if code.is_empty() {
-                continue;
-            }
-            let weight = parts
-                .next()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(1);
-            let prev = best_weight.get(&ch).copied().unwrap_or(0);
-            if weight >= prev {
-                best_weight.insert(ch, weight);
-                self.map.insert(ch, code);
-            }
-        }
+        })?;
+        Ok(table)
     }
 
-    /// 将中文或中英混合词条转换为规整拼音编码；存在无法映射的生僻汉字时返回 `None`。
     pub(crate) fn encode_term(&self, term: &str) -> Option<String> {
         let mut out = String::new();
         for ch in term.chars() {
@@ -963,13 +925,6 @@ mod tests {
         assert!(merged.iter().any(|e| e.text == "说吧应用" && e.code == "shuobayingyong"));
         assert!(merged.iter().any(|e| e.text == "声码器" && e.code == "shengmaqi"));
         assert!(!merged.iter().any(|e| e.text == "未确认词"));
-    }
-
-    #[test]
-    fn ingests_rime_single_char_dict_for_rare_characters() {
-        let mut pinyin = PinyinTable::default();
-        pinyin.ingest_rime_dict("# header\n...\n龘\tda\t10\n犇\tben\t20\n双字\tshuang zi\t99\n");
-        assert_eq!(pinyin.encode_term("龘犇").as_deref(), Some("daben"));
     }
 
     #[test]

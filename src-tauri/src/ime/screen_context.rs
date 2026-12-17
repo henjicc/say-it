@@ -6,7 +6,6 @@
 //! - 切窗热词进入短时衰减队列（最多保留最近 2 个历史窗口、超时自动清理），绝不污染持久化个人词库。
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -22,7 +21,7 @@ use crate::active_app_context::{
 use crate::ime::hotword_extractor::{
     extract_hotwords_from_text, merge_with_personal_lexicon, PinyinTable, MAX_SCREEN_HOTWORDS,
 };
-use crate::ime::rime::{RimeEngine, SessionHotwordEntry};
+use crate::ime::msime::{MsimeEngine, SessionHotwordEntry};
 use crate::ime::session::ImeSessionState;
 use crate::state::{ImeSettings, RuntimeState};
 
@@ -220,13 +219,9 @@ impl Default for ImeScreenContextService {
 }
 
 impl ImeScreenContextService {
-    /// 当 `rime-ice` 共享词库目录就绪时增量补全 8105 单字拼音表。
-    pub(crate) fn reload_pinyin_table(&self, shared_dir: &Path) {
-        let loaded = Arc::new(PinyinTable::load_from_rime_shared_dir(shared_dir));
-        if let Ok(mut guard) = self.pinyin.write() {
-            *guard = loaded;
-        }
-        crate::application::snippets::refresh_shared_pinyin_from_rime_dir(shared_dir);
+    pub(crate) fn reload_pinyin_table(&self, loaded: PinyinTable) {
+        crate::application::snippets::refresh_shared_pinyin(loaded.clone());
+        *self.pinyin.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(loaded);
     }
 
     pub(crate) fn pinyin_table(&self) -> Arc<PinyinTable> {
@@ -251,8 +246,8 @@ impl ImeScreenContextService {
         next_gen
     }
 
-    /// 立即清空屏幕上下文缓存、衰减队列及 Rime 会话热词（密码框、黑名单或关闭输入法时强制调用）。
-    pub(crate) fn clear_all(&self, rime: Option<&RimeEngine>) {
+    /// 立即清空屏幕上下文缓存、衰减队列及水杉会话热词（密码框、黑名单或关闭输入法时强制调用）。
+    pub(crate) fn clear_all(&self, msime: Option<&MsimeEngine>) {
         let _commit_guard = self.commit_lock.lock();
         self.cancel_inflight();
         if let Ok(mut guard) = self.cached.write() {
@@ -261,7 +256,7 @@ impl ImeScreenContextService {
         if let Ok(mut queue) = self.decay_queue.lock() {
             queue.clear();
         }
-        if let Some(engine) = rime {
+        if let Some(engine) = msime {
             engine.clear_session_hotwords();
         }
     }
@@ -275,7 +270,7 @@ impl ImeScreenContextService {
     pub(crate) fn refresh_personal_hotwords_only(
         &self,
         state: &RuntimeState,
-        rime: &RimeEngine,
+        msime: &MsimeEngine,
     ) {
         let global_hotwords = crate::application::customization::prefs(state).hotwords;
         let learning_rules = state
@@ -285,7 +280,7 @@ impl ImeScreenContextService {
             .unwrap_or_default();
         let pinyin = self.pinyin_table();
         let merged = merge_with_personal_lexicon(Vec::new(), &global_hotwords, &learning_rules, &pinyin);
-        rime.set_session_hotwords(merged);
+        msime.set_session_hotwords(merged);
     }
 
     /// 处理会话焦点变化事件：按需触发低功耗 UIA + 防抖节流本地 OCR 采样与零延迟热词注入。
@@ -300,24 +295,24 @@ impl ImeScreenContextService {
             .lock()
             .map(|g| g.clone().normalized())
             .unwrap_or_default();
-        let rime = state.ime_runtime.active_rime_engine();
+        let msime = state.ime_runtime.active_msime_engine();
 
         // 1. 总开关未启用：完全静默。
         if !settings.enabled {
-            self.clear_all(rime.as_deref());
+            self.clear_all(msime.as_deref());
             return;
         }
 
         // 2. 密码框或只读字段红线：立即清空上下文缓存与会话热词，严禁采集/推理。
         if session.is_protected() {
-            self.clear_all(rime.as_deref());
+            self.clear_all(msime.as_deref());
             return;
         }
 
         // 3. 检查应用黑名单（合并用户配置与内置密码管理器兜底名单）。
         let blocked_apps = effective_blocked_apps(&state);
         if is_app_blocked(&session.app_name, &blocked_apps) {
-            self.clear_all(rime.as_deref());
+            self.clear_all(msime.as_deref());
             return;
         }
 
@@ -330,7 +325,7 @@ impl ImeScreenContextService {
             if let Ok(mut guard) = self.cached.write() {
                 *guard = None;
             }
-            if let Some(engine) = rime.as_deref() {
+            if let Some(engine) = msime.as_deref() {
                 self.refresh_personal_hotwords_only(&state, engine);
             }
             return;
@@ -338,7 +333,7 @@ impl ImeScreenContextService {
 
         // 无有效窗口句柄时仅刷新个人热词，不发起跨进程 UIA 探测。
         if session.hwnd == 0 || session.pid == 0 || session.pid == std::process::id() {
-            if let Some(engine) = rime.as_deref() {
+            if let Some(engine) = msime.as_deref() {
                 self.refresh_personal_hotwords_only(&state, engine);
             }
             return;
@@ -424,8 +419,8 @@ impl ImeScreenContextService {
             || is_app_blocked(&native_ctx.app_name, &blocked_apps)
         {
             let state = app.state::<RuntimeState>();
-            let rime = state.ime_runtime.active_rime_engine();
-            self.clear_all(rime.as_deref());
+            let msime = state.ime_runtime.active_msime_engine();
+            self.clear_all(msime.as_deref());
             return;
         }
 
@@ -493,8 +488,8 @@ impl ImeScreenContextService {
             || is_app_blocked(&ocr_ctx.app_name, &blocked_apps)
         {
             let state = app.state::<RuntimeState>();
-            let rime = state.ime_runtime.active_rime_engine();
-            self.clear_all(rime.as_deref());
+            let msime = state.ime_runtime.active_msime_engine();
+            self.clear_all(msime.as_deref());
             return;
         }
 
@@ -598,8 +593,8 @@ impl ImeScreenContextService {
                 }
             }
 
-            // 2. 抽取屏幕专词、更新衰减队列、融合全局/学习词库并零延迟注入 RimeEngine。
-            if let Some(rime) = state.ime_runtime.active_rime_engine() {
+            // 2. 抽取屏幕专词、更新衰减队列、融合全局/学习词库并零延迟注入 MsimeEngine。
+            if let Some(msime) = state.ime_runtime.active_msime_engine() {
                 let pinyin = self.pinyin_table();
                 let screen_entries = if settings.screen_hotwords_enabled && !formatted.is_empty() {
                     let fresh =
@@ -626,7 +621,7 @@ impl ImeScreenContextService {
                     &learning_rules,
                     &pinyin,
                 );
-                rime.set_session_hotwords(merged);
+                msime.set_session_hotwords(merged);
             }
             warm
         };

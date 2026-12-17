@@ -23,8 +23,8 @@ function sha256Of(text) {
 function makeSampleManifest(fileOverrides = {}) {
   const x64Content = fileOverrides.x64Content ?? "x64-dll-sample";
   const x86Content = fileOverrides.x86Content ?? "x86-dll-sample";
-  const rimeContent = fileOverrides.rimeContent ?? "rime-7z-sample";
-  const dictContent = fileOverrides.dictContent ?? "dict-zip-sample";
+  const englishContent = fileOverrides.englishContent ?? "english-db-sample";
+  const dictContent = fileOverrides.dictContent ?? "pinyin-db-sample";
   return {
     schemaVersion: 1,
     platform: "windows",
@@ -55,36 +55,25 @@ function makeSampleManifest(fileOverrides = {}) {
           },
         ],
       },
-      librime: {
-        id: "rime-librime",
-        status: "ready",
-        license: "BSD-3-Clause",
-        upstreamRepo: "https://github.com/rime/librime",
-        sourceCommit: "1c0a468e7fff2b2763400abe1e892ed66d08b00e",
-        version: "1.18.0",
-        files: [
-          {
-            arch: "x64",
-            filename: "rime-1.18.0-Windows-clang-x64.7z",
-            extractTarget: "dist/lib/rime.dll",
-            url: "https://example.com/rime.7z",
-            sha256: sha256Of(rimeContent),
-            size: Buffer.byteLength(rimeContent),
-          },
-        ],
-      },
       dictionary: {
-        id: "rime-ice",
+        id: "msime-quanpin",
         status: "ready",
         license: "GPL-3.0",
-        sourceRepo: "https://github.com/iDvel/rime-ice",
+        sourceRepo: "https://github.com/metasequoiaime/msime-dictionary",
         sourceCommit: "6810e8916d160498620a16fef2135956fecbd485",
         version: "2026.06.30",
         files: [
           {
             arch: "any",
-            filename: "full.zip",
-            url: "https://example.com/full.zip",
+            filename: "msime-english.db",
+            url: "https://example.com/english.db",
+            sha256: sha256Of(englishContent),
+            size: Buffer.byteLength(englishContent),
+          },
+          {
+            arch: "any",
+            filename: "msime-pinyin.db",
+            url: "https://example.com/pinyin.db",
             sha256: sha256Of(dictContent),
             size: Buffer.byteLength(dictContent),
           },
@@ -105,10 +94,10 @@ function setupTempRepo(manifest) {
     "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
   );
   fs.writeFileSync(
-    path.join(dir, "src-tauri", "resources", "licenses", "LIBRIME_BSD-3-Clause.txt"),
-    "Redistribution and use in source and binary forms, with or without modification, are permitted.\n",
+    path.join(dir, "src-tauri", "resources", "licenses", "MSIME_LICENSES.txt"),
+    "Mozilla Public License Version 2.0\n",
   );
-  const { tsfShell, librime, dictionary } = manifest.components;
+  const { tsfShell, dictionary } = manifest.components;
   fs.writeFileSync(
     path.join(dir, "src-tauri", "resources", "licenses", "WEASEL_AND_IME_NOTICES.txt"),
     [
@@ -116,8 +105,6 @@ function setupTempRepo(manifest) {
       tsfShell.upstreamCommit,
       tsfShell.sourceRepo,
       tsfShell.sourceCommit,
-      librime.sourceRepo || librime.upstreamRepo,
-      librime.sourceCommit,
       dictionary.sourceRepo || dictionary.upstreamRepo,
       dictionary.sourceCommit,
     ].join("\n"),
@@ -127,12 +114,12 @@ function setupTempRepo(manifest) {
 
 test("仓库真实 IME 清单与许可文件离线核验通过", () => {
   const { entries } = verifyImeManifestAndLicenses(REPO_ROOT);
-  assert.equal(entries.length, 4);
+  assert.equal(entries.length, 7);
 });
 
 test("拒绝非法 SHA256、短 Commit、. / .. / 路径穿越文件名与 version、以及缺失 x86 架构", () => {
   const badSha = makeSampleManifest();
-  badSha.components.librime.files[0].sha256 = "not-a-sha";
+  badSha.components.dictionary.files[0].sha256 = "not-a-sha";
   assert.throws(() => validateImeManifest(badSha), /sha256/);
 
   const badCommit = makeSampleManifest();
@@ -147,7 +134,7 @@ test("拒绝非法 SHA256、短 Commit、. / .. / 路径穿越文件名与 versi
 
   for (const evilVersion of ["../escape", ".", "..", "1.0/2.0", "1.0\\2.0"]) {
     const badVersion = makeSampleManifest();
-    badVersion.components.librime.version = evilVersion;
+    badVersion.components.dictionary.version = evilVersion;
     assert.throws(() => validateImeManifest(badVersion), /version 必须是安全单段名称/);
   }
 
@@ -161,8 +148,8 @@ test("拒绝非法 SHA256、短 Commit、. / .. / 路径穿越文件名与 versi
 
 test("WEASEL_AND_IME_NOTICES.txt 缺失精确 Commit 溯源时报错，且统一支持 sourceRepo 或 upstreamRepo", () => {
   const manifest = makeSampleManifest();
-  delete manifest.components.librime.upstreamRepo;
-  manifest.components.librime.sourceRepo = "https://github.com/rime/librime";
+  delete manifest.components.dictionary.sourceRepo;
+  manifest.components.dictionary.upstreamRepo = "https://github.com/metasequoiaime/msime-dictionary";
   const dir = setupTempRepo(manifest);
   try {
     verifyImeLicenses(dir, manifest);
@@ -180,8 +167,8 @@ test("拉取资产校验 SHA256、复用本地缓存、拦截超限流与超时�
   const payloads = {
     "https://example.com/sayit-tsf-x64.dll": "x64-dll-sample",
     "https://example.com/sayit-tsf-x86.dll": "x86-dll-sample",
-    "https://example.com/rime.7z": "rime-7z-sample",
-    "https://example.com/full.zip": "dict-zip-sample",
+    "https://example.com/english.db": "english-db-sample",
+    "https://example.com/pinyin.db": "pinyin-db-sample",
   };
   const manifest = makeSampleManifest();
   const dir = setupTempRepo(manifest);

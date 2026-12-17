@@ -1,6 +1,6 @@
 //! 触发式错拼音与同音专词整句纠错控制器：
 //! - 严格仅在拼音组合态（`composing == true`）按下 `Ctrl+Enter` 主动触发，非组合态 100% 放行不劫持聊天发送键；
-//! - 携带当前拼音串 + Rime 参考候选 + 脱敏屏幕上下文，以 `ImeCorrection` 优先级异步请求 `sayit-llm`；
+//! - 携带当前拼音串 + 水杉参考候选 + 脱敏屏幕上下文，以 `ImeCorrection` 优先级异步请求 `sayit-llm`；
 //! - 立即推送 `AiHintState::CorrectionPending`（绝不阻塞按键 IPC），就绪后回填首位候选与 `CorrectionReady` 提示。
 
 use std::collections::HashMap;
@@ -20,7 +20,7 @@ const CORRECTION_MAX_TOKENS: usize = 64;
 #[derive(Clone, Debug)]
 pub(crate) struct CorrectionInput {
     pub(crate) preedit: String,
-    pub(crate) rime_candidates: Vec<String>,
+    pub(crate) engine_candidates: Vec<String>,
     pub(crate) recent_committed: String,
 }
 
@@ -59,7 +59,7 @@ pub(crate) fn build_correction_prompt(
     let prev = input.recent_committed.trim().replace("<|", "< |");
     let raw_pinyin = input.preedit.trim().replace("<|", "< |");
     let refs = input
-        .rime_candidates
+        .engine_candidates
         .iter()
         .take(3)
         .map(|c| c.replace("<|", "< |"))
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_correction_candidate_places_suggestion_first_and_preserves_rime_indices() {
+    fn inject_correction_candidate_places_suggestion_first_and_preserves_engine_indices() {
         let base = KeyResponseData {
             eaten: true,
             preedit: "woxiangzhao".into(),

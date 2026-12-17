@@ -1,11 +1,9 @@
 //! 本地 AI 候选语义打分重排调度器（L2 异步层）：
-//! - 纯 CPU `librime` 永远 < 5ms 先出候选，本模块仅在后台防抖触发 `sayit-llm` `score`；
+//! - 水杉同步给出候选，本模块仅在后台防抖触发 `sayit-llm` `score`；
 //! - 严格异步延迟预算（400ms 超时即丢弃，绝不阻塞按键）、击键版本号防过期、显著置信度阈值防候选跳动；
 //! - 严禁冷加载大模型：仅在 GPU/Apple Silicon 模型已驻留且无语音抢占时运行。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -17,7 +15,7 @@ use crate::state::ImeSettings;
 
 /// 参与 logprob 打分的最大候选数（Top-K）。
 pub(crate) const MAX_RERANK_CANDIDATES: usize = 5;
-/// 候选打分硬超时预算：后台异步执行不阻塞按键，超时直接丢弃回退纯 Rime。
+/// 候选打分硬超时预算：后台异步执行不阻塞按键，超时直接丢弃保留水杉原始排序。
 pub(crate) const RERANK_TIMEOUT: Duration = Duration::from_millis(400);
 /// 长句 N-best 展开打分总预算（后台异步执行，任意新击键立即取消）。
 const LONG_SENTENCE_TOTAL_BUDGET: Duration = Duration::from_millis(550);
@@ -38,7 +36,7 @@ pub(crate) const DEFAULT_RERANK_HEAD: &str =
 pub(crate) const MIN_TOTAL_SCORE_MARGIN: f32 = 2.0;
 /// 每字平均 logprob 最小增益：确保长短句场景下提升均具备清晰语义优势。
 pub(crate) const MIN_PER_CHAR_SCORE_MARGIN: f32 = 0.65;
-/// Rime 原始排位先验惩罚（每落后 1 位所需额外总 logprob 优势），尊重基础词频与用户习惯。
+/// 水杉原始排位先验惩罚（每落后 1 位所需额外总 logprob 优势），尊重基础词频与用户习惯。
 const RANK_PRIOR_PENALTY_PER_SLOT: f32 = 0.5;
 /// 触发自动重排的最小拼音字母数（约 2 音节以上）。
 const MIN_PINYIN_LETTERS: usize = 4;
@@ -52,7 +50,7 @@ const NORMAL_DEBOUNCE: Duration = Duration::from_millis(140);
 pub(crate) struct RerankResult {
     pub(crate) response: KeyResponseData,
     /// 展示位 `i` 对应的底层动作：
-    /// - 常规短/中词重排保留 `EngineIndex(orig_idx)` 以兼容局部选词与 Rime 词频学习；
+    /// - 常规短/中词重排保留 `EngineIndex(orig_idx)` 以兼容局部选词与水杉词频学习；
     /// - 长句 N-best 展开胜出整句使用 `CommitSynthesized(text)` 精准上屏。
     pub(crate) targets: Vec<CandidateOverrideTarget>,
 }
@@ -74,7 +72,7 @@ fn is_function_char(ch: char) -> bool {
     )
 }
 
-/// 将 Rime 组合拼音切分为与汉字等长的精确全拼单音节数组；
+/// 将水杉组合拼音切分为与汉字等长的精确全拼单音节数组；
 /// 遇到已部分选词的混合串、英文或音节数不匹配时返回 `None`，彻底防止错位替换。
 pub(crate) fn split_exact_pinyin_syllables(preedit: &str, expected_chars: usize) -> Option<Vec<String>> {
     if !(LONG_SENTENCE_MIN_CHARS..=LONG_SENTENCE_MAX_CHARS).contains(&expected_chars) {
@@ -97,7 +95,7 @@ pub(crate) fn split_exact_pinyin_syllables(preedit: &str, expected_chars: usize)
     Some(syls)
 }
 
-/// 内存级反向拼音词典：从 `rime-ice` 的 `8105`/`base`/`ext` 词库构建一次，
+/// 内存级反向拼音词典：从水杉拼音库构建一次，
 /// 用于在 `< 0.1 ms` 内零幻觉展开长句的精确同音 N-best 整句候选，交由 0.6B 模型 `score()` 消歧。
 #[derive(Default)]
 pub(crate) struct ReverseLexicon {
@@ -108,101 +106,17 @@ pub(crate) struct ReverseLexicon {
 }
 
 impl ReverseLexicon {
-    fn ingest_dict_file(
-        path: &Path,
-        max_len: usize,
-        min_weight: u32,
-        add_reverse: bool,
-        rev: &mut HashMap<String, Vec<(u32, String)>>,
-        word_weight: &mut HashMap<String, u32>,
-    ) {
-        let Ok(file) = File::open(path) else {
-            return;
-        };
-        let reader = BufReader::new(file);
-        let mut in_body = false;
-        for line in reader.lines().map_while(Result::ok) {
-            if !in_body {
-                if line.starts_with("...") {
-                    in_body = true;
-                }
-                continue;
-            }
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut parts = line.split('\t');
-            let Some(word) = parts.next() else {
-                continue;
-            };
-            let Some(py_raw) = parts.next() else {
-                continue;
-            };
-            let char_len = word.chars().count();
-            if char_len == 0 || char_len > max_len || !word.chars().all(is_cjk_char) {
-                continue;
-            }
-            let wt = parts
-                .next()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or(100);
-            if wt < min_weight {
-                continue;
-            }
-            word_weight
-                .entry(word.to_string())
-                .and_modify(|cur| {
-                    if wt > *cur {
-                        *cur = wt;
-                    }
-                })
-                .or_insert(wt);
-            if add_reverse {
-                let py = py_raw.trim();
-                if !py.is_empty() {
-                    rev.entry(py.to_string())
-                        .or_default()
-                        .push((wt, word.to_string()));
-                }
-            }
-        }
-    }
-
-    pub(crate) fn load_from_shared_dir(shared_dir: &Path) -> Option<Self> {
-        let cn_dicts = shared_dir.join("cn_dicts");
-        if !cn_dicts.is_dir() {
-            return None;
-        }
+    pub(crate) fn load_from_resources(resources: &Path) -> rusqlite::Result<Self> {
         let mut rev: HashMap<String, Vec<(u32, String)>> = HashMap::new();
         let mut word_weight: HashMap<String, u32> = HashMap::new();
-        Self::ingest_dict_file(
-            &cn_dicts.join("8105.dict.yaml"),
-            1,
-            500,
-            true,
-            &mut rev,
-            &mut word_weight,
-        );
-        Self::ingest_dict_file(
-            &cn_dicts.join("base.dict.yaml"),
-            3,
-            200,
-            true,
-            &mut rev,
-            &mut word_weight,
-        );
-        // `ext.dict.yaml` 仅补充词边界权重（如“网易”“微调”），避免把冷门专词塞入同音展开表。
-        Self::ingest_dict_file(
-            &cn_dicts.join("ext.dict.yaml"),
-            3,
-            500,
-            false,
-            &mut rev,
-            &mut word_weight,
-        );
-        if rev.is_empty() {
-            return None;
-        }
+        super::dictionary::visit_pinyin(resources, 1..=3, |py, word, wt| {
+            if wt < 200 || !word.chars().all(is_cjk_char) || (wt < 500 && word.chars().count() == 1) {
+                return;
+            }
+            let weight = word_weight.entry(word.clone()).or_default();
+            *weight = (*weight).max(wt);
+            rev.entry(py.replace('\'', " ")).or_default().push((wt, word));
+        })?;
 
         let mut by_pinyin = HashMap::with_capacity(rev.len());
         for (py, mut items) in rev {
@@ -221,7 +135,7 @@ impl ReverseLexicon {
             by_pinyin.insert(py, top);
         }
 
-        Some(Self {
+        Ok(Self {
             by_pinyin,
             word_weight,
         })
@@ -486,7 +400,7 @@ impl ReverseLexicon {
     }
 }
 
-/// 判断当前 Rime 响应是否满足长句 N-best 展开条件（纯 Rime 仅给出 1 个整句候选，无同跨度竞品）。
+/// 判断当前水杉响应是否满足长句 N-best 展开条件（只有一个整句时，补充同音候选）。
 pub(crate) fn can_expand_long_sentence(base: &KeyResponseData) -> bool {
     let Some(first) = base.candidates.first() else {
         return false;
@@ -502,7 +416,7 @@ pub(crate) fn can_expand_long_sentence(base: &KeyResponseData) -> bool {
     split_exact_pinyin_syllables(&base.preedit, char_len).is_some()
 }
 
-/// 将长句 N-best 胜出整句注入候选列表首位，保留原有 Rime 候选及精确引擎索引以便随时回选。
+/// 将长句 N-best 胜出整句注入候选列表首位，保留原有水杉候选及精确引擎索引以便随时回选。
 pub(crate) fn build_synthesized_rerank_result(
     base: &KeyResponseData,
     winning_text: String,
@@ -674,7 +588,7 @@ pub(crate) fn build_rerank_prefix(
 }
 
 /// 根据 `score` 返回的完整串 total logprob 与对应候选索引列表决定是否执行克制重排。
-/// 仅当某非首位合法候选在总分与字均分上均显著超越原首位（并计入 Rime 排位先验）时才提升至首位。
+/// 仅当某非首位合法候选在总分与字均分上均显著超越原首位（并计入水杉排位先验）时才提升至首位。
 pub(crate) fn apply_rerank_scores_for_indices(
     base: &KeyResponseData,
     scored_indices: &[usize],
@@ -782,16 +696,23 @@ pub(crate) struct ImeAiReranker {
 }
 
 impl ImeAiReranker {
-    /// 后台加载 `rime-ice` 反向拼音词典，供长句 N-best 零幻觉展开使用（绝不阻塞主线程）。
+    /// 后台加载水杉反向拼音词典，供长句 N-best 零幻觉展开使用（绝不阻塞主线程）。
     pub(crate) fn reload_lexicon(self: &Arc<Self>, shared_dir: &Path) {
         let dir = shared_dir.to_path_buf();
         let reranker = Arc::clone(self);
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            let loaded = ReverseLexicon::load_from_shared_dir(&dir).map(Arc::new);
-            let keys = loaded.as_ref().map(|l| l.by_pinyin.len()).unwrap_or(0);
+            let loaded = match ReverseLexicon::load_from_resources(&dir) {
+                Ok(lexicon) => Arc::new(lexicon),
+                Err(error) => {
+                    crate::application::diagnostics::event("warn", "ime.ai.lexiconFailed",
+                        serde_json::json!({ "error": error.to_string() }));
+                    return;
+                }
+            };
+            let keys = loaded.by_pinyin.len();
             if let Ok(mut guard) = reranker.lexicon.write() {
-                *guard = loaded;
+                *guard = Some(loaded);
             }
             crate::application::diagnostics::event(
                 "info",
@@ -941,7 +862,7 @@ impl ImeAiReranker {
                 return;
             }
 
-            // 长句整句展开路径：纯 Rime 仅给出 1 个整句候选时，通过内存反向词典展开精确同音 N-best，
+            // 长句整句展开路径：纯水杉仅给出 1 个整句候选时，通过内存反向词典展开精确同音 N-best，
             // 交由专用 0.6B 模型打分消歧（零幻觉，最多 2 轮以支持修复一句中的两处独立错词）。
             if !can_expand_long_sentence(&base_response) {
                 return;
