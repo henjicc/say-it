@@ -79,11 +79,16 @@
 
 ### 4. 完成前验证
 
+- **本地最小验证 + CI 兜底全量（硬约束）**：
+  - 全量回归（全套 UI / 1000+ Rust / 全套脚本 / `ui:build` / `llm-engine`）由 `.github/workflows/ci.yml` 在推送后兜底，本地开发只做与本次改动直接相关的最小验证，**严禁过度测试**。
+  - 本地默认验证入口为 `npm run check`（执行 `scripts/check-changed.mjs`，按改动文件自动只跑受影响的检查：文档改动零测试；前端改动只跑 `typecheck` + `vitest --related`；Rust 主包改动只跑对应模块过滤词；各子 crate 与脚本只有改到对应目录才执行）。
+  - **明确禁止**：
+    - 未改动 `llm-engine` / `context-probe` / `overlay-core` / `overlay-macos` / `sdk-runtime` / `scripts` / `site` 时，禁止构建或测试它们；
+    - 常规功能开发或修 Bug（包括同时改 Rust 与前端）禁止自行跑 `npm run check:all`、无过滤词的 `npm run test:rust`（本地脚本默认拦截）、无文件参数的 `npm run test:ui` 或 `npm run ui:build`；
+    - 禁止为了“求安心”反复重跑已通过测试或扩大测试范围。
+  - **仅以下场景允许本地跑 `npm run check:all`**：准备发版（打 `v*.*.*` tag）、改动核心构建/依赖结构（workspace `Cargo.toml` 结构、`vite.config.ts`、`tsconfig*.json`），或用户明确要求跑全量。
 - 开发和回归测试默认使用测试数据、Mock 或本地渲染/领域测试，不得为了验证界面、布局、动画或路由而触发真实 API 请求；只有待验证行为确实依赖真实服务、无法用本地测试替代时，才执行最小必要的真实请求。验证字幕展示时直接注入测试文本，不启动真实识别或翻译会话。
-- 动手前先跑与改动相关的已有检查留作基线，交付时只看新增的失败；原有失败单独说明，不算作本次引入。
-- 使用与改动最相关、成本最低的检查开始，再按风险扩大验证范围；只用项目已有的检查，不为一次验证新写脚本或测试工具。
-- 验证力度按风险定，强制执行：文案、样式、单个页面或叶子函数这类小改动，只跑与改动直接相关的测试和类型检查，不跑 `npm run check` 全量、不派审查；全量检查只在跨层改动（同时改 Rust 与前端、改共享模块）或发布前跑一次，同一改动不反复跑。
-- 常见顺序：目标测试 → 静态检查/类型检查 → 相关测试集 → 构建 → 端到端或运行时验证。
+- 动手前仅在需要区分原有失败时跑与改动直接相关的已有检查留作基线，交付时只看新增的失败；原有失败单独说明，不算作本次引入。
 - 修复 Bug 时，在可行情况下补充能复现问题的回归测试，并确认去掉修复会失败、加上修复会通过。
 - UI 或交互修改不能只依赖编译通过；条件允许时实际运行并检查关键流程或截图。
 - 检查日志、错误处理、边界情况和失败路径，而不仅是正常路径。
@@ -207,7 +212,7 @@
 - 安装命令：`npm install`。
 - 开发命令：前端独立开发用 `npm run ui:dev`；完整桌面应用开发用 `npm run tauri:dev`。
 - 格式化/静态检查命令：类型检查用 `npm run typecheck`；未配置 lint/format 脚本，Rust 侧按需 `cargo check`。
-- 测试命令：前端 `npm run test:ui`（vitest）；Rust `npm run test:rust`（包装 `cargo test`，参数透传，如 `npm run test:rust -- --bin say-it <过滤>`；Windows 上测试程序旁边的运行库由它放置，直接运行 `cargo test` 会因缺 DLL 启动失败）；脚本 `npm run test:scripts`（node --test）；`npm run check` 依次跑类型检查、前端测试、脚本测试、前端构建和 Rust 测试。PATH 上若有不支持中文路径的 NASM（如 Strawberry Perl 自带的），`aws-lc-sys` 构建会失败，处理见 `docs/experience/本机Rust构建NASM不支持中文路径.md`。子 crate 快测：`cargo test --manifest-path src-tauri/Cargo.toml -p sayit-overlay-core`；Mac 后端本机类型检查：`npm run check:mac-overlay`。
+- 测试命令：默认按本次改动精确验证用 `npm run check`（`scripts/check-changed.mjs`）；前端单测 `npx vitest run <测试文件>`（全量 `npm run test:ui`）；Rust 单测 `npm run test:rust -- --bin say-it <模块或关键词>`（包装 `cargo test`，本地无过滤词默认拦截，避免误跑 1000+ 全量；Windows 上测试程序旁边的运行库由它放置，直接运行 `cargo test` 会因缺 DLL 启动失败）；脚本单测 `node --test <脚本测试>`（全量 `npm run test:scripts`）；发版前或显式要求时全量回归用 `npm run check:all`。PATH 上若有不支持中文路径的 NASM（如 Strawberry Perl 自带的），`aws-lc-sys` 构建会失败，处理见 `docs/experience/本机Rust构建NASM不支持中文路径.md`。子 crate 仅在改动对应目录时检查：`cargo test --manifest-path src-tauri/Cargo.toml -p sayit-overlay-core` / `npm run check:mac-overlay`。
 - Rust 构建产物只放在 `src-tauri/target`，不得在仓库外（尤其 C 盘）另建 target 或缓存目录。脚本发起的本地 `build`/`test` 经 `scripts/cargo-exec.mjs` 优先使用 `cargo gc` 分代回收（CI、未装或设 `SAYIT_NO_CARGO_GC=1` 自动回退），并配合 `scripts/rust-cache-guard.mjs` 兜底工具链变更、`sherpa-onnx` 旧库与本地 `release` 清理；详见 `docs/rules/本机目录与Worktree规范.md`。
 - `src-tauri` 是 Cargo workspace：根包 `say-it`，成员 `crates/overlay-core`（`sayit-overlay-core`）与 `crates/overlay-macos`（`sayit-overlay-macos`），`default-members` 含全部成员，所以无参数的 `npm run test:rust` 会顺带测试两个子 crate；`npm run test:rust -- --bin say-it <过滤>` 仍只跑主包。`src-tauri/vendor/ocr-rs` 经 `[patch]` 引入、被排除在 workspace 外，可在其目录单独运行 cargo。
 - 需要长时间停在屏幕上的窗口（听写胶囊、悬浮球、字幕条、录制状态条等）一律用原生界面实现，压低常驻内存；主窗口界面复杂，用前端写，关闭时直接销毁 WebView 退到托盘。因此任何进行中的任务及其结果都不能只存在主窗口页面里，必须由 Rust 后端保存，主窗口重建后从后端恢复。
@@ -242,5 +247,5 @@
 - 听写后处理顺序固定为「智能处理 → 本地规则」：本地规则是对最终文本的确定性兜底，必须作用在大模型输出之上。
 - 内置供应商的模型 ID 只能来自模型目录并由对应场景选择，禁止在供应商配置中暴露自由填写的模型 ID。供应商密钥和设置字段采用静默自动保存：文本/密钥停止输入或失焦后保存，开关立即保存；不显示保存按钮和成功提示，只在失败时显示错误。
 - 本地识别有两套原生运行时：sherpa-onnx（ONNX 权重，纯 CPU）和 transcribe.cpp（GGUF 权重，引擎名 `transcribe-cpp`，显卡可用时走 Vulkan/Metal）。Windows 构建后者需要 Vulkan SDK 并设好 `VULKAN_SDK`（CI 用 `scripts/install-vulkan-sdk.ps1`）；中文系统的编译问题见 `docs/experience/中文系统MSVC编译transcribe-cpp失败.md`。
-- 本地听写整理模型（引擎名 `llama-cpp`，能力 `polish`）跑在独立进程 `sayit-llm` 里：源码在 `src-tauri/llm-engine`（workspace 成员但不在 `default-members`，`cargo test` 不会带上它），由 `npm run llm-engine:build` 构建并放进 `src-tauri/binaries/`，`tauri:dev` 和 `tauri:build` 会自动先跑；同样需要 Vulkan SDK。改它的提示词格式前先读 `docs/experience/本地听写整理模型的选型提速与显存实测.md`。
+- 本地听写整理模型（引擎名 `llama-cpp`，能力 `polish`）跑在独立进程 `sayit-llm` 里：源码在 `src-tauri/llm-engine`（workspace 成员但不在 `default-members`，`cargo test` 不会带上它），由 `npm run llm-engine:build` 构建并放进 `src-tauri/binaries/`，`tauri:dev` 仅在 `src-tauri/llm-engine` 源码变动或二进制缺失时自动重编（`tauri:build` 与 CI 始终强制校验构建）；同样需要 Vulkan SDK。改它的提示词格式前先读 `docs/experience/本地听写整理模型的选型提速与显存实测.md`。
 - sherpa-onnx VAD（`sherpa-onnx-offline` 引擎）必须按 `vadWindowSize` 小块喂入，且不得在语音未确认时 `reset()`；细节见 `docs/experience/sherpa-onnx-VAD喂入块过大与误reset导致无识别结果.md`。

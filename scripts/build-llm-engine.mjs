@@ -7,6 +7,7 @@ import path from "node:path";
 
 import { spawnCargo } from "./cargo-exec.mjs";
 import { withMacBuildEnv } from "./macos-build-env.mjs";
+import { canReuseSidecar, writeSidecarStamp } from "./sidecar-stamp.mjs";
 
 // huacnlee/cargo 强制把外部依赖构建到 <CARGO_HOME>/targets/shared-deps/<profile>/build/<crate>/<hash>/build/script/out/build，
 // 叠加 llama.cpp 内嵌 ExternalProject `vulkan-shaders-gen` 的 130+ 字符子路径后，在较长 CARGO_HOME 下会超过
@@ -37,6 +38,20 @@ if (!target) {
 }
 
 const targetRoot = path.resolve(process.env.CARGO_TARGET_DIR ?? "src-tauri/target");
+const binaries = path.resolve("src-tauri/binaries");
+const outputPath = path.join(binaries, target.sidecar);
+const stampPath = path.join(targetRoot, "sidecar-stamps", `llm-engine-${process.platform}.json`);
+const reuse = canReuseSidecar({
+  name: "llm-engine",
+  outputPath,
+  stampPath,
+  inputs: ["src-tauri/llm-engine", "scripts/build-llm-engine.mjs"],
+});
+if (reuse.skip) {
+  console.log(`llm-engine: 源码未变动，复用已有二进制 ${outputPath}`);
+  process.exit(0);
+}
+
 const buildArgs = ["build", "--release", "--manifest-path", "src-tauri/Cargo.toml", "-p", "sayit-llm-engine"];
 const stockCargo = resolveStockCargoForLongSharedDeps();
 const build = () => {
@@ -52,6 +67,6 @@ for (let retry = 0; retry < 3 && result.status !== 0 && process.platform === "wi
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);
 
-const binaries = path.resolve("src-tauri/binaries");
 mkdirSync(binaries, { recursive: true });
-copyFileSync(path.join(targetRoot, "release", target.built), path.join(binaries, target.sidecar));
+copyFileSync(path.join(targetRoot, "release", target.built), outputPath);
+writeSidecarStamp(stampPath, { name: "llm-engine", fingerprint: reuse.fingerprint });
