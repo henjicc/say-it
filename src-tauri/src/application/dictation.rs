@@ -890,9 +890,12 @@ pub(crate) fn preview_dictation_cue(app: AppHandle, kind: String, which: String)
     if which != "start" && which != "end" {
         return Err("未知提示音位置".into());
     }
+    if kind == "none" {
+        return Ok(());
+    }
     // 输出流常驻时播放不再查默认设备，试听前先检查一次，换了设备也从新设备播出。
     crate::desktop::warm_cue_output();
-    if kind == "none" || crate::desktop::play_native_cue(&app, &kind, &which) {
+    if crate::desktop::play_native_cue(&app, &kind, &which) {
         return Ok(());
     }
     let _ = app.emit_to(
@@ -1320,7 +1323,9 @@ async fn start_session(
         prefs.asr_model = crate::providers::registry::default_realtime_model().into();
         dlog!("[dictation] 检测到空的听写模型配置，已回退到默认实时模型");
     }
-    if prefs.cue_enabled {
+    if prefs.cue_enabled
+        && (prefs.cue_start != "none" || (prefs.cue_end != "none" && prefs.cue_hold_enabled))
+    {
         crate::desktop::warm_cue_output();
     }
     if crate::commands::asr::is_local_asr_model(&state, &prefs.asr_model) {
@@ -1638,19 +1643,26 @@ async fn start_session(
         start_requested_at.elapsed().as_millis() as u64,
     );
     crate::application::dev_trace::mark("trace.recordingReady", serde_json::json!({}));
-    if trigger.is_floating_orb() {
-        play_floating_orb_cue(&app, "start", &prefs);
+    let start_cue_started = if trigger.is_floating_orb() {
+        play_floating_orb_cue_inner(&app, "start", &prefs, defer_system_mute)
     } else {
-        play_cue_async(app.clone(), "start", &prefs);
-    }
+        play_cue_async_inner(app.clone(), "start", &prefs, defer_system_mute)
+    };
     if defer_system_mute {
-        let cue_delay = crate::desktop::native_cue_duration(&app, &prefs.cue_start, "start")
-            .unwrap_or(Duration::from_millis(280))
-            .min(Duration::from_millis(450))
-            + Duration::from_millis(30);
         let app_for_mute = app.clone();
         tauri::async_runtime::spawn(async move {
-            sleep(cue_delay).await;
+            let cue_delay = resolve_deferred_mute_delay(start_cue_started).await;
+            if !cue_delay.is_zero() {
+                sleep(cue_delay).await;
+            }
+            // 与 start/stop/cancel/finalize/fail 串行，避免过期延迟任务在快速停启窗口内
+            // 抢占新会话的静音令牌，随后复查失配又把新会话中途解除静音。
+            let operation = app_for_mute
+                .state::<RuntimeState>()
+                .dictation_runtime
+                .operation
+                .clone();
+            let _op_guard = operation.lock().await;
             let still_recording = app_for_mute
                 .state::<RuntimeState>()
                 .dictation_runtime
@@ -5296,19 +5308,62 @@ pub(crate) fn apply_mic_keep_alive(app: &AppHandle) {
     });
 }
 
+/// 延迟静音等待提示音播完的音频时长上限，避免超长自定义提示音让背景音长时间串入麦克风。
+const DEFER_MUTE_CUE_CAP: Duration = Duration::from_millis(450);
+/// 提示音样本写入输出流后额外等待的缓冲排空余量：
+/// Windows WASAPI 共享模式混音与驱动输出管线延迟略高，留 70ms 避免截断短音色尾音；
+/// macOS CoreAudio 输出延迟较低，30ms 即可完整放出。
+#[cfg(windows)]
+const DEFER_MUTE_DRAIN_MARGIN: Duration = Duration::from_millis(70);
+#[cfg(not(windows))]
+const DEFER_MUTE_DRAIN_MARGIN: Duration = Duration::from_millis(30);
+/// 等待原生音频线程完成冷开并开始播放的超时上限。
+const DEFER_MUTE_START_TIMEOUT: Duration = Duration::from_millis(250);
+/// 走 WebView 回退播放（如非 PCM16 自定义音色）时的默认估计时长。
+const DEFER_MUTE_FALLBACK_CUE: Duration = Duration::from_millis(280);
+
+async fn resolve_deferred_mute_delay(
+    started: Option<tokio::sync::oneshot::Receiver<Duration>>,
+) -> Duration {
+    match started {
+        Some(rx) => match tokio::time::timeout(DEFER_MUTE_START_TIMEOUT, rx).await {
+            Ok(Ok(duration)) => duration.min(DEFER_MUTE_CUE_CAP) + DEFER_MUTE_DRAIN_MARGIN,
+            // 原生设备打开失败（未发出声音）或等待超时：立即静音，不再白白放行背景音。
+            Ok(Err(_)) | Err(_) => Duration::ZERO,
+        },
+        None => DEFER_MUTE_FALLBACK_CUE + DEFER_MUTE_DRAIN_MARGIN,
+    }
+}
+
 /// 听写开始/结束提示音：能原生播放就立即播放，与指示器同时出现；
 /// 否则交给指示器 WebView（不存在时交给主窗口）播放。
 fn play_cue_async(app: AppHandle, which: &'static str, prefs: &DictationPrefs) {
+    let _ = play_cue_async_inner(app, which, prefs, false);
+}
+
+fn play_cue_async_inner(
+    app: AppHandle,
+    which: &'static str,
+    prefs: &DictationPrefs,
+    notify_started: bool,
+) -> Option<tokio::sync::oneshot::Receiver<Duration>> {
     if !prefs.cue_enabled {
-        return;
+        return None;
     }
     let kind = if which == "start" {
         prefs.cue_start.clone()
     } else {
         prefs.cue_end.clone()
     };
-    if kind == "none" || crate::desktop::play_native_cue(&app, &kind, which) {
-        return;
+    if kind == "none" {
+        return None;
+    }
+    if notify_started {
+        if let Some(rx) = crate::desktop::play_native_cue_notifying(&app, &kind, which) {
+            return Some(rx);
+        }
+    } else if crate::desktop::play_native_cue(&app, &kind, which) {
+        return None;
     }
     tauri::async_runtime::spawn(async move {
         if app.get_webview_window("dictation-indicator").is_some() {
@@ -5330,20 +5385,39 @@ fn play_cue_async(app: AppHandle, which: &'static str, prefs: &DictationPrefs) {
             json!({ "which": which, "kind": kind }),
         );
     });
+    None
 }
 
 fn play_floating_orb_cue(app: &AppHandle, which: &'static str, prefs: &DictationPrefs) {
+    let _ = play_floating_orb_cue_inner(app, which, prefs, false);
+}
+
+fn play_floating_orb_cue_inner(
+    app: &AppHandle,
+    which: &'static str,
+    prefs: &DictationPrefs,
+    notify_started: bool,
+) -> Option<tokio::sync::oneshot::Receiver<Duration>> {
     if !prefs.cue_enabled {
-        return;
+        return None;
     }
     let kind = if which == "start" {
         prefs.cue_start.as_str()
     } else {
         prefs.cue_end.as_str()
     };
-    if kind != "none" && !crate::desktop::play_native_cue(app, kind, which) {
-        crate::desktop::emit_floating_orb_cue(app, which, kind);
+    if kind == "none" {
+        return None;
     }
+    if notify_started {
+        if let Some(rx) = crate::desktop::play_native_cue_notifying(app, kind, which) {
+            return Some(rx);
+        }
+    } else if crate::desktop::play_native_cue(app, kind, which) {
+        return None;
+    }
+    crate::desktop::emit_floating_orb_cue(app, which, kind);
+    None
 }
 
 #[cfg(test)]
@@ -6427,5 +6501,33 @@ mod tests {
         let enabled: DictationPrefs =
             serde_json::from_value(serde_json::json!({ "muteSystemAudio": true })).unwrap();
         assert!(enabled.mute_system_audio);
+    }
+
+    #[tokio::test]
+    async fn deferred_mute_delay_tracks_native_start_caps_long_cues_and_skips_failed_output() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Duration::from_millis(180)).unwrap();
+        assert_eq!(
+            resolve_deferred_mute_delay(Some(rx)).await,
+            Duration::from_millis(180) + DEFER_MUTE_DRAIN_MARGIN
+        );
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Duration::from_millis(900)).unwrap();
+        assert_eq!(
+            resolve_deferred_mute_delay(Some(rx)).await,
+            DEFER_MUTE_CUE_CAP + DEFER_MUTE_DRAIN_MARGIN
+        );
+
+        // 原生输出流打开失败丢弃发送端时应立即静音，不再空等。
+        let (tx, rx) = tokio::sync::oneshot::channel::<Duration>();
+        drop(tx);
+        assert_eq!(resolve_deferred_mute_delay(Some(rx)).await, Duration::ZERO);
+
+        // WebView 回退路径保留默认等待。
+        assert_eq!(
+            resolve_deferred_mute_delay(None).await,
+            DEFER_MUTE_FALLBACK_CUE + DEFER_MUTE_DRAIN_MARGIN
+        );
     }
 }

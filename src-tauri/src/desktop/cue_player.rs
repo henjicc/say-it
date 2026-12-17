@@ -32,21 +32,6 @@ const BUILTIN_CUES: &[(&str, &[u8])] = builtin![
     "marimba-low-up", "marimba-low-down",
 ];
 
-/// 查询内置或自定义 WAV 提示音的播放时长；无法解析时返回 `None`。
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn native_cue_duration(app: &tauri::AppHandle, kind: &str, which: &str) -> Option<Duration> {
-    let (samples, rate) = load_cue_pcm(app, kind, which)?;
-    if rate == 0 || samples.is_empty() {
-        return None;
-    }
-    Some(Duration::from_secs_f64(samples.len() as f64 / rate as f64))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn native_cue_duration(_app: &tauri::AppHandle, _kind: &str, _which: &str) -> Option<Duration> {
-    None
-}
-
 #[cfg(any(windows, target_os = "macos"))]
 fn load_cue_pcm(app: &tauri::AppHandle, kind: &str, which: &str) -> Option<(Vec<f32>, u32)> {
     if let Some((_, wav)) = BUILTIN_CUES.iter().find(|(id, _)| *id == kind) {
@@ -64,7 +49,7 @@ fn load_cue_pcm(app: &tauri::AppHandle, kind: &str, which: &str) -> Option<(Vec<
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -> bool {
     match load_cue_pcm(app, kind, which) {
-        Some((samples, rate)) => output::play(samples, rate),
+        Some((samples, rate)) => output::play(samples, rate, None),
         None => false,
     }
 }
@@ -72,6 +57,29 @@ pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn play_native_cue(_app: &tauri::AppHandle, _kind: &str, _which: &str) -> bool {
     false
+}
+
+/// 播放原生提示音并在样本真正写入已就绪输出流后通过 oneshot 返回实际播放时长；
+/// 返回 `None` 表示当前平台或音色不支持原生播放，调用方应改由 WebView 播放。
+/// 若输出设备打开失败，发送端会被直接丢弃，接收方立刻得知无需继续等待。
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn play_native_cue_notifying(
+    app: &tauri::AppHandle,
+    kind: &str,
+    which: &str,
+) -> Option<tokio::sync::oneshot::Receiver<Duration>> {
+    let (samples, rate) = load_cue_pcm(app, kind, which)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    output::play(samples, rate, Some(tx)).then_some(rx)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn play_native_cue_notifying(
+    _app: &tauri::AppHandle,
+    _kind: &str,
+    _which: &str,
+) -> Option<tokio::sync::oneshot::Receiver<Duration>> {
+    None
 }
 
 /// 提示音输出流的保持策略。
@@ -94,7 +102,7 @@ pub(crate) fn configure_cue_output(enabled: bool, hold: CueHold) {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn configure_cue_output(_enabled: bool, _hold: CueHold) {}
 
-/// 听写开始时提前打开（保持模式下），让开始音不必等设备。
+/// 即将播放提示音前提前打开输出流，让提示音不必在播放瞬间等待设备冷开。
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn warm_cue_output() {
     output::warm();
@@ -175,7 +183,11 @@ mod output {
     enum Command {
         Configure(bool, CueHold),
         Warm,
-        Play(Vec<f32>, u32),
+        Play {
+            samples: Vec<f32>,
+            rate: u32,
+            started: Option<tokio::sync::oneshot::Sender<Duration>>,
+        },
     }
 
     struct Output {
@@ -220,8 +232,12 @@ mod output {
         send(Command::Warm);
     }
 
-    pub(super) fn play(samples: Vec<f32>, rate: u32) -> bool {
-        send(Command::Play(samples, rate))
+    pub(super) fn play(
+        samples: Vec<f32>,
+        rate: u32,
+        started: Option<tokio::sync::oneshot::Sender<Duration>>,
+    ) -> bool {
+        send(Command::Play { samples, rate, started })
     }
 
     fn run(rx: Receiver<Command>) {
@@ -260,12 +276,12 @@ mod output {
                     }
                 }
                 Command::Warm => {
-                    if hold != CueHold::Off {
-                        ensure_output(&mut output);
-                        close_at = deadline(hold, Duration::ZERO);
-                    }
+                    // 即将播放提示音前提前打开输出流，避免 Play 阶段现场冷开设备导致起始音滞后
+                    // 或被系统静音截断；`CueHold::Off` 仍会在 MIN_TAIL 后自动关闭，不留常驻流。
+                    ensure_output(&mut output);
+                    close_at = deadline(hold, Duration::ZERO);
                 }
-                Command::Play(samples, rate) => {
+                Command::Play { samples, rate, started } => {
                     // 查默认输出设备每次要三四十毫秒，提示音会比胶囊晚；输出流完好时直接播放，
                     // 换设备的检查留给听写开始时的 Warm。
                     if !output.as_ref().is_some_and(|out| !out.failed.load(Ordering::Relaxed)) {
@@ -277,6 +293,9 @@ mod output {
                     if let Ok(mut playing) = out.playing.lock() {
                         playing.retain(|(s, pos)| *pos < s.len());
                         playing.push((samples, 0));
+                    }
+                    if let Some(tx) = started {
+                        let _ = tx.send(length);
                     }
                     close_at = deadline(hold, length);
                 }

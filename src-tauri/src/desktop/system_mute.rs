@@ -93,13 +93,16 @@ impl<B: MuteBackend> MuteController<B> {
     }
 
     fn release_token(&self, token: u64) {
-        let saved = self.state.lock().ok().and_then(|mut guard| {
-            if guard.active.as_ref().is_some_and(|active| active.token == token) {
-                guard.active.take().map(|active| active.saved)
-            } else {
-                None
-            }
-        });
+        // 持锁完成系统恢复，确保与下一次 acquire 严格串行：
+        // 避免新会话在旧会话尚未取消静音时误判为「原本已静音」随后又被旧会话解除静音。
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        let saved = if guard.active.as_ref().is_some_and(|active| active.token == token) {
+            guard.active.take().map(|active| active.saved)
+        } else {
+            None
+        };
         if let Some(saved) = saved {
             if let Err(error) = self.backend.restore(saved) {
                 dlog!("[system-mute] 恢复系统音频输出失败：{error}");
@@ -108,13 +111,11 @@ impl<B: MuteBackend> MuteController<B> {
     }
 
     fn restore_if_active(&self) {
-        let saved = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.active.take().map(|active| active.saved));
-        if let Some(saved) = saved {
-            if let Err(error) = self.backend.restore(saved) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if let Some(active) = guard.active.take() {
+            if let Err(error) = self.backend.restore(active.saved) {
                 dlog!("[system-mute] 退出时恢复系统音频输出失败：{error}");
             }
         }
@@ -390,5 +391,59 @@ mod tests {
         let ctrl = MuteController::new(backend);
         assert!(ctrl.acquire().is_none());
         assert_eq!(ctrl.backend.restore_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn concurrent_acquire_waits_for_restore_to_finish() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        struct SlowRestoreBackend {
+            muted: AtomicBool,
+            entered_restore: Barrier,
+        }
+
+        impl MuteBackend for SlowRestoreBackend {
+            type Saved = &'static str;
+
+            fn mute(&self) -> Result<Option<Self::Saved>, String> {
+                if self.muted.swap(true, Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                Ok(Some("default-output"))
+            }
+
+            fn restore(&self, _saved: Self::Saved) -> Result<(), String> {
+                self.entered_restore.wait();
+                // 模拟系统音频接口恢复耗时；若未串行化，另一线程会在此时误判已静音。
+                std::thread::sleep(Duration::from_millis(30));
+                self.muted.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let ctrl = Arc::new(MuteController::new(SlowRestoreBackend {
+            muted: AtomicBool::new(false),
+            entered_restore: Barrier::new(2),
+        }));
+        let first = ctrl.acquire().expect("首次应成功静音");
+
+        let ctrl_release = Arc::clone(&ctrl);
+        let release_handle = std::thread::spawn(move || ctrl_release.release_token(first));
+
+        // 等释放线程进入 restore 后再立即发起下一次 acquire。
+        ctrl.backend.entered_restore.wait();
+        let second = ctrl
+            .acquire()
+            .expect("释放完成后再次获取应重新静音，不得误判为原本已静音");
+        release_handle.join().unwrap();
+        assert!(
+            ctrl.backend.muted.load(Ordering::SeqCst),
+            "并发释放在先、重获取在后，最终系统必须保持静音"
+        );
+
+        // 收尾释放需绕过双人 barrier：直接验证 token 确实被记录为活跃态。
+        let active_token = ctrl.state.lock().unwrap().active.as_ref().map(|a| a.token);
+        assert_eq!(active_token, Some(second));
     }
 }
