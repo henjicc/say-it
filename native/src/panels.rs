@@ -1,5 +1,5 @@
 use crate::{
-    application::{Layout, Page, Preferences},
+    application::{Layout, Page, Preferences, Recognition, SpeechModel},
     engine::{self, Model, Source, Task},
     picker::{Picker, dropdown},
     state::{Activity, Studio},
@@ -237,7 +237,15 @@ fn intensity(s: Studio) -> View {
 fn uses(s: Studio) -> View {
     view()
         .child(group("语音识别"))
-        .child(dropdown(s, Picker::Asr))
+        .children(
+            [
+                Recognition::Dictation,
+                Recognition::Captions,
+                Recognition::File,
+                Recognition::Recording,
+            ]
+            .map(|usage| dropdown(s, Picker::Asr(usage))),
+        )
         .child(group("听写"))
         .child(dropdown(s, Picker::Polish))
         .child(group("手动处理"))
@@ -263,7 +271,7 @@ fn models(s: Studio) -> View {
         .flex_col()
         .gap(px(8.))
         .child(dynamic(move || {
-            let (asr, llm) = s.available.get();
+            let models = s.available.get();
             let mark = |ok| {
                 if ok {
                     line("已就绪", 12.5, t.success)
@@ -274,11 +282,13 @@ fn models(s: Studio) -> View {
             view()
                 .flex_col()
                 .child(group("语音识别"))
-                .child(row("Paraformer Online · 中英双语", mark(asr)))
+                .child(row("Paraformer Online · 中英双语", mark(models.paraformer)))
+                .child(row("SenseVoice Small · 多语种",mark(models.sense_voice)))
                 .child(group("文本处理"))
+                .child(row("CT-Transformer · 中英标点",mark(models.punctuation)))
                 .child(row(
                     "SayIt Polish · 4B",
-                    match llm {
+                    match models.polish {
                         Model::Legacy => line("旧版 · 仅润色", 13., t.muted),
                         Model::Current => mark(true),
                         Model::Missing => mark(false),
@@ -290,9 +300,9 @@ fn models(s: Studio) -> View {
             if s.preview {
                 return line("本地模型目录", 12., t.muted);
             }
-            let dir = engine::asr_dir(&s.prefs.get());
+            let dir = engine::model_root(&s.prefs.get());
             line(
-                dir.parent().unwrap_or(&dir).display().to_string(),
+                dir.display().to_string(),
                 12.,
                 t.muted,
             )
@@ -317,10 +327,11 @@ fn models(s: Studio) -> View {
                 }))
                 .child(button("恢复默认", false, move || {
                     s.prefs.update(|p| p.models.clear())
-                })),
+                }))
+                .child(button("重新检测",false,move||s.available.set(engine::Models::detect(&s.prefs.get_untracked())))),
         )
         .child(line(
-            "目录下读取 paraformer-online 与 polish-4b。翻译和纪要需要 SayIt Polish v2.2。",
+            "在目录下识别 paraformer-online、sensevoice-small、ct-punct-zh-en 与 polish-4b。翻译和纪要需要 SayIt Polish v2.2。",
             12.,
             t.muted,
         ))
@@ -506,7 +517,7 @@ fn translation(s: Studio, pro: bool) -> View {
                         row(
                             "翻译模型",
                             value(
-                                if s.available.get().1 == Model::Current {
+                                if s.available.get().polish == Model::Current {
                                     "SayIt Polish · 4B"
                                 } else {
                                     "需要本地 Polish v2.2"
@@ -716,7 +727,7 @@ fn dropzone(s: Studio, page: Page, edit: bool) -> View {
 fn trigger(s: Studio) -> View {
     let t = theme();
     let polish = computed(move || s.prefs.with(|p| p.polish));
-    let usable = computed(move || polish.get() && s.available.get().1 == Model::Current);
+    let usable = computed(move || polish.get() && s.available.get().polish == Model::Current);
     view()
         .child(crate::shortcuts::rows(s))
         .child(row(
@@ -806,7 +817,9 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
         (Page::Dictation, 0) => body
             .child(trigger(s))
             .when(pro, |v| v.child(group("识别")))
-            .when(!pro, |v| v.child(dropdown(s, Picker::Asr)))
+            .when(!pro, |v| {
+                v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
+            })
             .child(dropdown(s, Picker::Microphone))
             .when(cfg!(windows), |v| {
                 v.child(
@@ -818,7 +831,37 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 )
             })
             .when(pro, |v| {
-                v.child(dropdown(s, Picker::Asr))
+                v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
+                    .child(dynamic(move || {
+                        if s.prefs.with(|p| {
+                            p.speech_model(Recognition::Dictation) == SpeechModel::SenseVoice
+                        }) {
+                            return view();
+                        }
+                        if !s.available.get().punctuation {
+                            return row(
+                                "自动加标点",
+                                button("管理标点模型包", false, move || {
+                                    if s.try_go(Page::Models) {
+                                        s.tab.set(1)
+                                    }
+                                }),
+                            );
+                        }
+                        toggle(
+                            "自动加标点",
+                            move || s.prefs.with(|p| !p.disable_punctuation),
+                            move || {
+                                s.prefs
+                                    .update(|p| p.disable_punctuation = !p.disable_punctuation)
+                            },
+                        )
+                        .tooltip(line(
+                            "听写结束后自动补标点。开启智能润色时由大模型处理。",
+                            12.,
+                            theme().fg,
+                        ))
+                    }))
                     .child(pref(s, "数字规范化（ITN）", |p| &mut p.digits))
                     .child(row(
                         "热词与上下文",
@@ -857,7 +900,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             } else {
                 "转写设置"
             }))
-            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Asr(Recognition::File)))
             .when(page == Page::Captions, |v| {
                 v.child(row(
                     "文稿对齐",
@@ -891,7 +934,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
         (Page::Captions, 1) => body
             .child(group("识别"))
             .child(dropdown(s, Picker::CaptionSource))
-            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Asr(Recognition::Captions)))
             .when(!pro, |v| {
                 v.child(translation(s, pro))
                     .child(filter_row(s))
@@ -1037,14 +1080,15 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 ))
         }
         (Page::Transcript, 2) => body
-            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Asr(Recognition::File)))
+            .child(dropdown(s, Picker::Asr(Recognition::Recording)))
             .child(dropdown(s, Picker::Microphone))
             .child(group("AI 纪要"))
             .child(dropdown(s, Picker::Usage(Task::Summary)))
             .child(summary_style(s)),
         (Page::Transcript, _) => body
             .child(group("实时会议录音"))
-            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Asr(Recognition::Recording)))
             .child(dropdown(s, Picker::Microphone)),
         (Page::Assistant, 3) => body
             .gap(px(12.))
@@ -1293,7 +1337,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             && task.is_some_and(|task| {
                 s.prefs.with(|p| p.service(task).is_none())
                     && (task == Task::Ask
-                        || (task != Task::Polish && s.available.get().1 != Model::Current))
+                        || (task != Task::Polish && s.available.get().polish != Model::Current))
             })
         {
             return primary_face(action("配置模型", move || s.go(Page::Models)))
@@ -1353,8 +1397,11 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
 
 pub fn readiness(s: Studio) -> View {
     let t = theme();
-    let (asr, llm) = s.available.get();
-    let ok = asr && (!s.prefs.with(|p| p.polish) || llm != Model::Missing);
+    let models = s.available.get();
+    let ok = s.prefs.with(|p| {
+        models.has(p.speech_model(Recognition::Dictation))
+            && (!p.polish || models.polish != Model::Missing)
+    });
     if ok {
         return view();
     }

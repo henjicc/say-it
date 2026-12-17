@@ -204,7 +204,7 @@ pub struct Studio {
     pub trying: Signal<bool>,
     pub more: Signal<bool>,
 
-    pub available: Signal<(bool, crate::engine::Model)>,
+    pub available: Signal<crate::engine::Models>,
     pub exiting: Stored<bool>,
     pub global_key: Signal<bool>,
     #[cfg(windows)]
@@ -317,7 +317,12 @@ impl Studio {
             #[cfg(windows)]
             held: signal(None),
             recording_key: signal(None),
-            available: signal((false, crate::engine::Model::Missing)),
+            available: signal(crate::engine::Models {
+                paraformer: false,
+                sense_voice: false,
+                punctuation: false,
+                polish: crate::engine::Model::Missing,
+            }),
 
             tx: stored(tx),
             cancel: stored(Arc::default()),
@@ -357,10 +362,7 @@ impl Studio {
                 models: models.get(),
                 ..Default::default()
             };
-            s.available.set((
-                crate::engine::asr_available(&p),
-                crate::engine::polish_available(&p),
-            ));
+            s.available.set(crate::engine::Models::detect(&p));
         });
         #[cfg(windows)]
         effect(move || {
@@ -598,6 +600,7 @@ impl Studio {
             self.document(page)
         };
         match event {
+            Update::Notice(message) => self.message.set(message),
             Update::Status(label) => self.status.set(label.into()),
             Update::Processing => {
                 self.busy.set(Some((page, Activity::Processing)));

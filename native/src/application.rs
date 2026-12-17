@@ -48,6 +48,8 @@ pub struct Preferences {
     pub accent: usize,
     pub digits: bool,
     pub media_rules: bool,
+    pub recognition: std::collections::BTreeMap<Recognition, SpeechModel>,
+    pub disable_punctuation: bool,
     pub disable_caption_format: bool,
     pub rules: bool,
     pub substitutions: String,
@@ -190,7 +192,56 @@ pub struct Profile {
 }
 pub const LANGUAGES: [&str; 7] = ["英文", "中文", "日文", "韩文", "法文", "德文", "西班牙文"];
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum Recognition {
+    Dictation,
+    Captions,
+    Recording,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub enum SpeechModel {
+    #[default]
+    Paraformer,
+    SenseVoice,
+}
+
+impl Recognition {
+    pub fn for_source(page: Page, file: bool) -> Self {
+        if file {
+            return Self::File;
+        }
+        match page {
+            Page::Captions => Self::Captions,
+            Page::Transcript => Self::Recording,
+            _ => Self::Dictation,
+        }
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Dictation => "语音输入",
+            Self::Captions => "实时字幕",
+            Self::Recording => "会议录音",
+            Self::File => "录音转写",
+        }
+    }
+}
+impl SpeechModel {
+    pub fn title(self, usage: Recognition) -> &'static str {
+        match self {
+            Self::Paraformer => "Paraformer Online",
+            Self::SenseVoice if usage == Recognition::File => "SenseVoice Small 文件识别 INT8",
+            Self::SenseVoice => "SenseVoice Small 整句 INT8",
+        }
+    }
+}
 impl Preferences {
+    pub fn speech_model(&self, usage: Recognition) -> SpeechModel {
+        self.recognition.get(&usage).copied().unwrap_or_default()
+    }
     pub fn subtitle_rules(&self) -> Vec<LocalRule> {
         if !self.filter_captions {
             return Vec::new();
@@ -787,6 +838,27 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn speech_models_keep_live_and_file_choices_separate() {
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            prefs.speech_model(Recognition::Dictation),
+            SpeechModel::Paraformer
+        );
+        prefs
+            .recognition
+            .insert(Recognition::File, SpeechModel::SenseVoice);
+        let restored: Preferences =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(
+            restored.speech_model(Recognition::for_source(Page::Captions, true)),
+            SpeechModel::SenseVoice
+        );
+        assert_eq!(
+            restored.speech_model(Recognition::for_source(Page::Captions, false)),
+            SpeechModel::Paraformer
+        );
+    }
     #[test]
     fn caption_typography_respects_terms_and_boundaries() {
         let terms = Typography::new("SayIt\nOpen Studio\nApp");

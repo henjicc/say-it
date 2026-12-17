@@ -1,8 +1,10 @@
-use crate::application::{Cue, LANGUAGES, Page, Preferences};
+use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
+mod recognition;
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+pub use recognition::Models;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -94,6 +96,7 @@ pub enum Event {
     Sentence(Cue),
     Translation(u64, String),
     TranslationError(String),
+    Notice(String),
     Complete(Result<String, String>),
 }
 
@@ -108,7 +111,7 @@ pub struct Job {
     pub tx: UnboundedSender<Event>,
 }
 
-fn model_root(p: &Preferences) -> PathBuf {
+pub fn model_root(p: &Preferences) -> PathBuf {
     if !p.models.is_empty() {
         return PathBuf::from(&p.models);
     }
@@ -116,44 +119,6 @@ fn model_root(p: &Preferences) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| option_env!("SAYIT_DEV_MODELS").map(PathBuf::from))
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../model-packs/files"))
-}
-
-pub fn asr_dir(p: &Preferences) -> PathBuf {
-    model_root(p).join("paraformer-online")
-}
-
-fn config(p: &Preferences) -> Result<sherpa_onnx::OnlineRecognizerConfig, String> {
-    let manifest: Value = serde_json::from_str(include_str!(
-        "../../model-packs/paraformer-online-int8.json"
-    ))
-    .map_err(|e| e.to_string())?;
-    let pack = &manifest["manifest"]["modelPack"];
-    let params = &pack["params"];
-    let dir = asr_dir(p);
-    let part = |name: &str| -> Result<String, String> {
-        let file = params[name].as_str().ok_or("模型缺少参数")?;
-        let path = dir.join(file);
-        let found = std::fs::metadata(&path)
-            .map_err(|_| format!("缺少 {file}，请在模型页选择本地模型目录"))?;
-        let expected = pack["files"]
-            .as_array()
-            .and_then(|files| files.iter().find(|f| f["path"] == file))
-            .and_then(|f| f["sizeBytes"].as_u64());
-        if Some(found.len()) != expected {
-            return Err(format!("{file} 大小与模型清单不一致"));
-        }
-        Ok(path.to_string_lossy().into_owned())
-    };
-    Ok(online::paraformer_config(
-        part("encoder")?,
-        part("decoder")?,
-        part("tokens")?,
-        params,
-    ))
-}
-
-pub fn asr_available(p: &Preferences) -> bool {
-    config(p).is_ok()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -345,12 +310,10 @@ impl Job {
         )>,
     ) -> Result<String, String> {
         self.send(Event::Status("载入本地识别模型"))?;
-        let recognizer = sherpa_onnx::OnlineRecognizer::create(&config(&self.settings)?)
-            .ok_or("无法启动 Paraformer")?;
-        let mut session =
-            online::OnlineSession::from_recognizer(Arc::new(Mutex::new(recognizer)), None)?;
+        let usage = Recognition::for_source(self.page, matches!(self.source, Source::File(_)));
+        let model = self.settings.speech_model(usage);
+        let mut session = recognition::Session::new(&self.settings, usage)?;
         let mut samples = 0u64;
-        let mut start = 0;
         let mut lines = Vec::new();
         let filter = self.settings.subtitle_rules();
         let format = (self.page == Page::Captions
@@ -390,10 +353,9 @@ impl Job {
                 _ => Ok(text),
             }
         };
-        let mut receive = |out: online::LocalAsrOutput, end: u64| -> Result<(), String> {
-            for text in out.finals {
+        let mut receive = |out: recognition::Output| -> Result<(), String> {
+            for Cue { start, end, text } in out.finals {
                 let text = render(text, false)?;
-                let end = end.max(start + 1);
                 self.send(Event::Sentence(Cue {
                     start,
                     end,
@@ -411,7 +373,6 @@ impl Job {
                     translate = None;
                 }
                 lines.push(text);
-                start = end;
             }
             if let Some(s) = out.partial {
                 self.send(Event::Partial(render(s, true)?))?;
@@ -427,7 +388,7 @@ impl Job {
                 self.send(Event::Level(peak, elapsed))?;
                 last_level = elapsed;
             }
-            receive(session.accept(pcm, None)?, elapsed)
+            receive(session.accept(pcm, elapsed, &self.stop)?)
         };
         match &self.source {
             Source::File(path) => {
@@ -447,10 +408,7 @@ impl Job {
             Source::Live => self.record(&mut feed)?,
             Source::Text(..) => unreachable!(),
         }
-        receive(
-            session.finish(None)?,
-            samples * 1000 / TARGET_SAMPLE_RATE as u64,
-        )?;
+        receive(session.finish(samples * 1000 / TARGET_SAMPLE_RATE as u64)?)?;
         if lines.is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -464,6 +422,17 @@ impl Job {
         if self.settings.polish {
             self.transform(Task::Polish, &raw)
         } else {
+            let raw = if !self.settings.disable_punctuation && model == SpeechModel::Paraformer {
+                match recognition::punctuate(&self.settings, &raw) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        self.send(Event::Notice(format!("已保留无标点识别结果：{e}")))?;
+                        raw
+                    }
+                }
+            } else {
+                raw
+            };
             self.settings.process(&raw)
         }
     }

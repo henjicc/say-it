@@ -43,7 +43,7 @@ fn sample_time() -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
-pub fn popup(kind: picker::Picker) -> bool {
+pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     use picker::Picker::*;
     let key = match kind {
         Microphone | CaptionSource => "microphone",
@@ -54,7 +54,11 @@ pub fn popup(kind: picker::Picker) -> bool {
         Anchor => "anchor",
         HistoryType => "type",
         HistoryStatus => "status",
-        Asr | Polish | Usage(_) => "model",
+        Asr(application::Recognition::File) if s.page.get_untracked() == Page::Models => "model",
+        Asr(_) | Polish | Usage(_) if s.page.get_untracked() == Page::Models => "",
+        Asr(application::Recognition::Recording) if s.tab.get_untracked() == 2 => "",
+        Usage(engine::Task::Summary) if s.page.get_untracked() == Page::Transcript => "",
+        Asr(_) | Polish | Usage(_) => "model",
     };
     std::env::args_os()
         .nth(11)
@@ -145,6 +149,14 @@ fn Preview() -> impl IntoElement {
         s.orb.set(true)
     }
     match std::env::args().nth(11).as_deref() {
+        Some("sensevoice") => s.prefs.update(|p| {
+            let usage = application::Recognition::for_source(
+                page,
+                matches!(page, Page::Transcript | Page::Captions) && tab == 0,
+            );
+            p.recognition
+                .insert(usage, application::SpeechModel::SenseVoice);
+        }),
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some("bilingual") => s.prefs.update(|p| p.style.translate = true),
         Some("records") => s.history.set(

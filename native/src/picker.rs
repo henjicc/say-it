@@ -1,5 +1,6 @@
 //! 下拉层跟随触发按钮，所在的滚动区只参与按钮本身的排版。
 use super::*;
+use application::{Recognition, SpeechModel};
 use nsh_core::{
     TransformOrigin,
     element::input,
@@ -70,7 +71,7 @@ pub enum Picker {
     Anchor,
     HistoryType,
     HistoryStatus,
-    Asr,
+    Asr(Recognition),
     Polish,
     Usage(engine::Task),
 }
@@ -115,7 +116,7 @@ fn system_fonts() -> Vec<String> {
 
 fn local_supported(s: Studio, task: engine::Task) -> bool {
     task != engine::Task::Ask
-        && (task == engine::Task::Polish || s.available.get().1 == engine::Model::Current)
+        && (task == engine::Task::Polish || s.available.get().polish == engine::Model::Current)
 }
 impl Picker {
     fn title(self) -> &'static str {
@@ -129,7 +130,7 @@ impl Picker {
             Self::Anchor => "位置",
             Self::HistoryType => "任务类型",
             Self::HistoryStatus => "结果状态",
-            Self::Asr => "识别模型",
+            Self::Asr(_) => "识别模型",
             Self::Polish => "润色模型",
             Self::Usage(task) => task.usage(),
         }
@@ -147,7 +148,14 @@ impl Picker {
             Self::Anchor => s.prefs.with(|p| ANCHORS[p.style.position].into()),
             Self::Font => s.prefs.with(|p| p.style.font.clone()),
             Self::Language => s.prefs.with(|p| application::LANGUAGES[p.language].into()),
-            Self::Asr if s.available.get().0 => "Paraformer Online".into(),
+            Self::Asr(usage) => {
+                let model = s.prefs.with(|p| p.speech_model(usage));
+                if s.available.get().has(model) {
+                    model.title(usage).into()
+                } else {
+                    String::new()
+                }
+            }
             Self::Usage(task) => s
                 .prefs
                 .with(|p| p.service(task).map(application::Service::title))
@@ -158,7 +166,7 @@ impl Picker {
                         Self::Polish.current(s)
                     }
                 }),
-            Self::Polish if s.available.get().1 != engine::Model::Missing => {
+            Self::Polish if s.available.get().polish != engine::Model::Missing => {
                 "SayIt Polish 4B".into()
             }
             _ => String::new(),
@@ -188,8 +196,12 @@ impl Picker {
                 }));
                 Ok(list)
             }
-            Self::Asr | Self::Polish => {
-                // 本地引擎按目录识别每类唯一可用的模型。
+            Self::Asr(usage) => Ok([SpeechModel::Paraformer, SpeechModel::SenseVoice]
+                .into_iter()
+                .filter(|m| s.available.get().has(*m))
+                .map(|m| m.title(usage).to_owned())
+                .collect()),
+            Self::Polish => {
                 let name = self.current(s);
                 Ok(if name.is_empty() { vec![] } else { vec![name] })
             }
@@ -232,15 +244,40 @@ impl Picker {
                     p.routes.remove(task.usage());
                 }
             }),
-            Self::Asr | Self::Polish => {}
+            Self::Asr(usage) => s.prefs.update(|p| {
+                let name = entries.with_untracked(|list| list[index].clone());
+                let selected = if name == SpeechModel::SenseVoice.title(usage) {
+                    SpeechModel::SenseVoice
+                } else {
+                    SpeechModel::Paraformer
+                };
+                p.recognition.insert(usage, selected);
+            }),
+            Self::Polish => {}
         }
     }
 }
 
 pub fn dropdown(s: Studio, kind: Picker) -> View {
-    let name = kind.title();
+    let name = match kind {
+        Picker::Asr(usage) if s.page.get_untracked() == Page::Models => usage.title(),
+        Picker::Asr(Recognition::File)
+            if s.page.get_untracked() == Page::Transcript && s.tab.get_untracked() == 2 =>
+        {
+            "文件识别"
+        }
+        _ => kind.title(),
+    };
+    let category = move |v: &str| match kind {
+        Picker::Asr(usage)
+            if usage == Recognition::File && v == SpeechModel::SenseVoice.title(usage) =>
+        {
+            2
+        }
+        _ => 1,
+    };
     let standalone = matches!(kind, Picker::HistoryType | Picker::HistoryStatus);
-    let model = matches!(kind, Picker::Asr | Picker::Polish | Picker::Usage(_));
+    let model = matches!(kind, Picker::Asr(_) | Picker::Polish | Picker::Usage(_));
     let (enter_ms, leave_ms) = if model { (220., 170.) } else { (150., 115.) };
     let t = theme();
     let anchor = element_ref();
@@ -251,7 +288,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     let loading = signal(false);
     let disabled = move || {
         loading.get()
-            || matches!(kind, Picker::CaptionSource | Picker::Asr)
+            || matches!(kind, Picker::CaptionSource | Picker::Asr(_))
                 && s.busy.get() == Some((Page::Captions, Activity::Mic))
     };
     let place = signal(None::<Position>);
@@ -282,7 +319,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 .enumerate()
                 .filter_map(|(i, v)| {
                     let source = source_of(v);
-                    (filter.get() != 2
+                    ((filter.get() == 0 || filter.get() == category(v))
                         && (sources[source].contains(&needle)
                             || v.to_lowercase().contains(&needle)))
                     .then_some(i)
@@ -579,7 +616,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 .child(glyph(DOWN, t.muted, 16.)),
         );
     #[cfg(windows)]
-    if s.preview && screenshot::popup(kind) {
+    if s.preview && screenshot::popup(s, kind) {
         open();
     }
     view()
@@ -664,6 +701,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                             let title = label(&items[i]);
                             let option = element_ref();
                             action(title, move || commit(i))
+                                .when(model, |v| v.tooltip(line(title, 12., t.fg)))
                                 .role(AccessibilityRole::Option)
                                 .accessibility_state(AccessibilityState {
                                     selected: items[i] == current,
@@ -693,15 +731,27 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                         .truncate()
                                         .flex_1(),
                                 )
-                                .when(kind == Picker::Asr, |v| {
+                                .when(matches!(kind, Picker::Asr(_)), |v| {
                                     v.child(
                                         view()
                                             .rounded(px(4.))
                                             .border_1()
-                                            .border_color(rgb(0xffffff))
+                                            .border_color(rgb(if active {
+                                                0xffffff
+                                            } else {
+                                                t.edge
+                                            }))
                                             .px(px(6.))
                                             .py(px(2.))
-                                            .child(line("实时", 11., 0xffffff)),
+                                            .child(line(
+                                                if category(&items[i]) == 2 {
+                                                    "非实时"
+                                                } else {
+                                                    "实时"
+                                                },
+                                                11.,
+                                                if active { 0xffffff } else { t.muted },
+                                            )),
                                     )
                                 })
                                 .when(active && !model, |v| {
@@ -888,7 +938,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                                 )),
                                         ),
                                 )
-                                .when(kind == Picker::Asr, |v| {
+                                .when(matches!(kind, Picker::Asr(_)), |v| {
                                     v.child(
                                         segments(
                                             &["全部", "实时", "非实时"],
