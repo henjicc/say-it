@@ -24,7 +24,7 @@ struct Draft {
 pub struct Document {
     pub text: Signal<String>,
     pub original: Signal<String>,
-    track: Stored<Vec<Cue>>,
+    track: Signal<Vec<Cue>>,
     previous: Signal<Option<Draft>>,
 }
 
@@ -33,7 +33,7 @@ impl Document {
         Self {
             text: signal(String::new()),
             original: signal(String::new()),
-            track: stored(Vec::new()),
+            track: signal(Vec::new()),
             previous: signal(None),
         }
     }
@@ -43,14 +43,29 @@ impl Document {
         Draft {
             text: self.text.get_untracked(),
             original: self.original.get_untracked(),
-            track: self.track.replace(Vec::new()),
+            track: self.track.get_untracked(),
         }
+    }
+
+    pub fn track(self) -> Vec<Cue> {
+        self.track.get()
+    }
+    pub fn replace_track(self, track: Vec<Cue>) {
+        self.replace(
+            track
+                .iter()
+                .map(|cue| cue.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        self.track.set(track);
     }
     pub fn replace(self, text: String) {
         let old = self.snapshot();
         if !old.text.is_empty() || !old.original.is_empty() {
             self.previous.set(Some(old))
         }
+        self.track.set(Vec::new());
         self.original.set(text.clone());
         self.text.set(text);
     }
@@ -62,9 +77,17 @@ impl Document {
             self.previous.set(Some(self.snapshot()));
             self.text.set(draft.text);
             self.original.set(draft.original);
-            self.track.replace(draft.track);
+            self.track.set(draft.track);
         }
     }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Record {
+    pub id: uuid::Uuid,
+    pub kind: &'static str,
+    pub status: &'static str,
+    pub text: String,
 }
 
 #[derive(Clone, Copy)]
@@ -77,10 +100,15 @@ pub struct Studio {
     pub draft: Document,
     pub captions: Document,
     pub transcript: Document,
+    pub command: Signal<String>,
+    voice: Stored<Option<usize>>,
+    pub script: Signal<String>,
     pub assistant: Document,
     pub response: Document,
     pub preview: bool,
+    pub can_save: bool,
     pub live_caption: Signal<String>,
+    recent: Stored<Vec<String>>,
     pub partial: Signal<String>,
     pub status: Signal<String>,
     pub message: Signal<String>,
@@ -88,7 +116,10 @@ pub struct Studio {
     pub elapsed: Signal<u64>,
     pub peaks: Signal<[f32; 32]>,
     pub cues: Stored<Vec<Cue>>,
-    pub history: Signal<Vec<(Page, String)>>,
+    pub history: Signal<Vec<Record>>,
+    pub history_kind: Signal<usize>,
+    pub history_status: Signal<usize>,
+    task_name: Stored<&'static str>,
     pub floating: Signal<bool>,
     pub orb: Signal<bool>,
     caption_media: Signal<Option<std::path::PathBuf>>,
@@ -112,7 +143,7 @@ pub struct Studio {
 impl Studio {
     pub fn new(persist: bool) -> Self {
         let message = signal(String::new());
-        let prefs = crate::settings::preferences(persist, message);
+        let (prefs, can_save) = crate::settings::preferences(persist, message);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let s = Self {
             width: signal(1060.),
@@ -127,10 +158,15 @@ impl Studio {
             draft: Document::new(),
             captions: Document::new(),
             transcript: Document::new(),
+            script: signal(String::new()),
+            voice: stored(None),
+            command: signal(String::new()),
             assistant: Document::new(),
             response: Document::new(),
             preview: !persist,
+            can_save,
             live_caption: signal(String::new()),
+            recent: stored(Vec::new()),
             partial: signal(String::new()),
             status: signal(String::new()),
             message,
@@ -139,6 +175,9 @@ impl Studio {
             peaks: signal([0.; 32]),
             cues: stored(Vec::new()),
             history: signal(Vec::new()),
+            history_kind: signal(0),
+            history_status: signal(0),
+            task_name: stored(""),
             floating: signal(false),
             orb: signal(false),
             caption_media: signal(None),
@@ -161,11 +200,18 @@ impl Studio {
         effect(move || {
             let width = s.width.get();
             let preferred = s.prefs.with(|p| p.pro);
-            s.layout.set(
-                s.layout
-                    .get_untracked()
-                    .resolve(width, preferred, is_desktop()),
-            );
+            let before = s.layout.get_untracked();
+            let next = before.resolve(width, preferred, is_desktop());
+            if before != next {
+                let page = s.page.get_untracked();
+                if next != Layout::Pro && s.tab.get_untracked() >= crate::panels::tabs(page).len() {
+                    s.tab.set(if page == Page::Captions { 1 } else { 0 })
+                }
+                if page == Page::Assistant && before == Layout::Pro {
+                    s.more.set(true)
+                }
+                s.layout.set(next);
+            }
         });
         effect(move || {
             set_color_scheme(match s.prefs.with(|p| p.theme) {
@@ -207,7 +253,11 @@ impl Studio {
         self.modal.set(None);
         self.more.set(false);
         if self.page.get_untracked() != page {
-            self.tab.set(0);
+            self.tab.set(if self.layout.get_untracked() == Layout::Pro {
+                crate::panels::sections(page)[0].0
+            } else {
+                0
+            });
             self.trying.set(false);
         }
         self.page.set(page);
@@ -230,6 +280,19 @@ impl Studio {
         self.more.set(true);
     }
 
+    pub fn voice_input(self, tab: usize) {
+        match self.busy.get_untracked() {
+            Some((Page::Assistant, Activity::Mic)) => self.stop(),
+            Some(_) => self.message.set("请先结束当前任务".into()),
+            None => {
+                self.go(Page::Assistant);
+                self.tab.set(tab);
+                self.more.set(true);
+                self.voice.replace(Some(tab));
+                self.start(Page::Assistant, Source::Microphone)
+            }
+        }
+    }
     pub fn start(self, page: Page, source: Source) {
         if self.busy.get_untracked().is_some() {
             self.message.set("请先结束当前任务".into());
@@ -244,6 +307,11 @@ impl Studio {
             Source::Microphone => Activity::Mic,
             Source::File(_) => Activity::File,
         };
+        self.recent.replace(Vec::new());
+        self.task_name.replace(match &source {
+            Source::Text(task, _) if page == Page::Assistant => task.usage(),
+            _ => page.name(),
+        });
         self.live_caption.set(String::new());
         if page == Page::Dictation {
             self.trying.set(true)
@@ -260,6 +328,8 @@ impl Studio {
         self.cancel.replace(cancel.clone());
         let job = Job {
             page,
+            command: self.command.get_untracked(),
+            credentials: crate::services::directory(),
             cancel,
             settings: self.prefs.get_untracked(),
             source,
@@ -289,7 +359,7 @@ impl Studio {
 
     #[cfg(windows)]
     fn press(self, key: u16, paired: bool) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_nsh::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         let started = std::time::Instant::now();
         let delay = if paired { 260 } else { 15 };
         // 仅在已绑定的按键触发后确认该键的松开。任务完成时清空 held，结束对应的轮询。
@@ -336,6 +406,32 @@ impl Studio {
         self.status.set("正在结束".into());
     }
 
+    fn show_caption(self, text: String, complete: bool) {
+        let count = self.prefs.with_untracked(|p| {
+            if p.style.scroll == 1 {
+                p.style.lines as usize
+            } else {
+                1
+            }
+        });
+        let value = self.recent.with(|lines| {
+            let start = lines.len().saturating_sub(count - 1);
+            let current = lines[start..]
+                .iter()
+                .chain(std::iter::once(&text))
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if complete {
+                if lines.len() == 3 {
+                    lines.remove(0);
+                }
+                lines.push(text)
+            }
+            current
+        });
+        self.live_caption.set(value)
+    }
     fn receive(self, event: Update) {
         let Some((page, activity)) = self.busy.get_untracked() else {
             return;
@@ -356,17 +452,18 @@ impl Studio {
             }
             Update::Partial(text) => {
                 if page == Page::Captions {
-                    self.live_caption.set(text.clone());
+                    self.show_caption(text.clone(), false);
                 }
                 self.partial.set(text)
             }
+            Update::Sentence(cue) if page == Page::Assistant => self.partial.set(cue.text),
             Update::Sentence(cue) => {
                 self.partial.set(String::new());
                 if self.cues.with(|v| v.is_empty()) {
                     doc.replace(String::new());
                 }
                 if page == Page::Captions {
-                    self.live_caption.set(cue.text.clone());
+                    self.show_caption(cue.text.clone(), true);
                 }
                 doc.text.update(|text| {
                     if !text.is_empty() {
@@ -384,36 +481,69 @@ impl Studio {
                 self.held.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
+                if let Some(tab) = self.voice.replace(None) {
+                    match result {
+                        Ok(text) if tab == 1 => self.command.set(text),
+                        Ok(text) => self.assistant.replace(text),
+                        Err(e) => self.message.set(e),
+                    }
+                    return;
+                }
                 match result {
                     Ok(text) => {
                         if page == Page::Assistant {
                             doc.replace(text.clone())
                         } else {
-                            doc.original.set(if page == Page::Dictation {
-                                doc.text.get_untracked()
+                            if page == Page::Captions && activity == Activity::Processing {
+                                doc.previous.set(Some(doc.snapshot()));
                             } else {
-                                text.clone()
-                            });
+                                doc.original.set(if page == Page::Dictation {
+                                    doc.text.get_untracked()
+                                } else {
+                                    text.clone()
+                                });
+                            }
                             doc.text.set(text.clone());
                         }
-                        if self.prefs.with_untracked(|p| p.history) {
-                            self.history.update(|items| {
-                                items.insert(0, (page, text));
-                                items.truncate(100);
-                            });
-                        }
+                        self.remember("已完成", text)
                     }
-                    Err(e) => self.message.set(e),
+                    Err(e) => {
+                        self.remember(
+                            if self.cancel.get().load(Ordering::Acquire) || e.starts_with("已取消")
+                            {
+                                "已取消"
+                            } else {
+                                "失败"
+                            },
+                            String::new(),
+                        );
+                        self.message.set(e)
+                    }
                 }
                 if activity != Activity::Processing
                     && matches!(page, Page::Transcript | Page::Captions)
                     && self.cues.with(|v| !v.is_empty())
                 {
-                    doc.track.replace(self.cues.replace(Vec::new()));
+                    doc.track.set(self.cues.replace(Vec::new()));
                 } else {
                     self.cues.with(|v| v.clear());
                 }
             }
+        }
+    }
+
+    fn remember(self, status: &'static str, text: String) {
+        if self.prefs.with_untracked(|p| p.history) {
+            let record = Record {
+                id: uuid::Uuid::new_v4(),
+                kind: self.task_name.get(),
+                status,
+                text,
+            };
+            self.history.update(|items| {
+                items.insert(0, record);
+                items.truncate(100)
+            })
         }
     }
 
@@ -428,8 +558,19 @@ impl Studio {
             return;
         }
         self.assistant_input(text.clone());
-        self.tab.set(task as usize);
-        self.start(Page::Assistant, Source::Text(task, text));
+        self.tab.set(match task {
+            Task::Translate => 0,
+            Task::Edit => 1,
+            Task::Ask => 2,
+            Task::Polish => 4,
+            Task::Summary => 5,
+        });
+        if !self
+            .prefs
+            .with_untracked(|p| p.routes.contains_key(task.usage()))
+        {
+            self.start(Page::Assistant, Source::Text(task, text));
+        }
     }
 
     pub fn media(self, page: Page) -> Signal<Option<std::path::PathBuf>> {
@@ -440,6 +581,61 @@ impl Studio {
         }
     }
 
+    pub fn offset(self, ms: i64) {
+        let doc = self.captions;
+        match crate::application::edited_track(&doc.track(), &doc.text.get_untracked()) {
+            Ok(mut cues) => {
+                for cue in &mut cues {
+                    let Some(a) = cue.start.checked_add_signed(ms) else {
+                        self.message.set("偏移后开始时间早于零".into());
+                        return;
+                    };
+                    let Some(b) = cue.end.checked_add_signed(ms).filter(|v| *v < 360000000) else {
+                        self.message.set("偏移后时间超出范围".into());
+                        return;
+                    };
+                    cue.start = a;
+                    cue.end = b;
+                }
+                doc.replace_track(cues)
+            }
+            Err(e) => self.message.set(e),
+        }
+    }
+    pub fn translate_track(self) {
+        let source = self.captions.text.get_untracked();
+        if source.lines().any(|v| v.trim().is_empty()) {
+            self.message.set("请先移除空行".into());
+            return;
+        }
+        self.start(Page::Captions, Source::Text(Task::Translate, source))
+    }
+    pub fn align(self) {
+        let doc = self.captions;
+        let before = doc.snapshot();
+        let script = self.script.get_untracked();
+        spawn(async move {
+            let source = before.clone();
+            let original_script = script.clone();
+            let result = nsh_core::element::blocking(move || {
+                crate::application::align(&source.track, &source.text, &script)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|v| v);
+            if self.busy.get_untracked().is_some()
+                || before != doc.snapshot()
+                || self.script.get_untracked() != original_script
+            {
+                self.message.set("字幕或文稿已更改，请重新对齐".into());
+                return;
+            }
+            match result {
+                Ok(track) => doc.replace_track(track),
+                Err(e) => self.message.set(e),
+            }
+        });
+    }
     pub fn clean_captions(self) {
         let prefs = self.prefs.get_untracked();
         let result = self.captions.text.with_untracked(|value| {
@@ -496,13 +692,7 @@ impl Studio {
             }
             match result {
                 Ok(cues) => {
-                    self.captions.replace(
-                        cues.iter()
-                            .map(|v| v.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
-                    self.captions.track.replace(cues);
+                    self.captions.replace_track(cues);
                 }
                 Err(e) => self.message.set(e),
             }
@@ -532,7 +722,8 @@ impl Studio {
         let text = doc.text.get_untracked();
         let track = doc.track;
         let data = {
-            match track.with(|cues| crate::application::export_text(cues, &text, format)) {
+            match track.with_untracked(|cues| crate::application::export_text(cues, &text, format))
+            {
                 Ok(v) => v,
                 Err(e) => {
                     self.message.set(e);
@@ -573,7 +764,7 @@ mod tests {
         let (owner, ()) = nsh_core::element::create_root(|| {
             let doc = Document::new();
             doc.replace("原句".into());
-            doc.track.replace(vec![Cue {
+            doc.track.set(vec![Cue {
                 start: 1000,
                 end: 2000,
                 text: "原句".into(),

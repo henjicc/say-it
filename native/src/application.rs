@@ -43,8 +43,11 @@ impl Default for Shortcuts {
 pub struct Preferences {
     pub pro: bool,
     pub shortcuts: Shortcuts,
+    pub assistant_keys: [String; 3],
     pub theme: usize,
+    pub accent: usize,
     pub digits: bool,
+    pub media_rules: bool,
     pub rules: bool,
     pub substitutions: String,
     pub vocabulary: String,
@@ -52,16 +55,86 @@ pub struct Preferences {
     pub level: usize,
     pub polish: bool,
     pub language: usize,
-    pub caption_size: usize,
+    #[serde(rename = "caption_size", skip_serializing)]
+    pub legacy_size: Option<usize>,
+    pub style: CaptionStyle,
     pub filter_captions: bool,
     pub filtered_words: String,
     pub summary_style: usize,
     pub history: bool,
     pub mic: String,
     pub models: String,
+    pub services: Vec<Service>,
+    pub routes: std::collections::BTreeMap<String, String>,
+    pub snippets: Vec<Snippet>,
+    pub snippets_enabled: bool,
+    pub profiles: Vec<Profile>,
+    pub caption_bilingual: bool,
 }
 
-pub const LANGUAGES: [&str; 3] = ["英文", "中文", "日文"];
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CaptionStyle {
+    pub scroll: usize,
+    pub lines: i32,
+    pub size: i32,
+    pub width: i32,
+    pub opacity: i32,
+    pub radius: i32,
+    pub offset: i32,
+    pub position: usize,
+    pub font: usize,
+    pub ink: u32,
+    pub back: u32,
+    pub motion: bool,
+    pub fade: bool,
+    pub motion_ms: i32,
+    pub fade_ms: i32,
+}
+impl Default for CaptionStyle {
+    fn default() -> Self {
+        Self {
+            scroll: 0,
+            lines: 2,
+            size: 26,
+            width: 46,
+            opacity: 72,
+            radius: 18,
+            offset: 12,
+            position: 0,
+            font: 0,
+            ink: 0xffffff,
+            back: 0x05070a,
+            motion: false,
+            fade: false,
+            motion_ms: 120,
+            fade_ms: 180,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Service {
+    pub id: String,
+    pub endpoint: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Snippet {
+    pub trigger: String,
+    pub content: String,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub polish: bool,
+    pub level: usize,
+    pub digits: bool,
+    pub rules: bool,
+    pub context: String,
+}
+pub const LANGUAGES: [&str; 7] = ["英文", "中文", "日文", "韩文", "法文", "德文", "西班牙文"];
 
 impl Preferences {
     pub fn subtitle_rules(&self) -> Vec<LocalRule> {
@@ -82,6 +155,18 @@ impl Preferences {
             })
             .collect()
     }
+    pub fn snippet(&self, raw: &str) -> Option<String> {
+        if !self.snippets_enabled {
+            return None;
+        }
+        let key = raw
+            .trim()
+            .trim_end_matches(['。', '！', '？', '.', '!', '?']);
+        self.snippets
+            .iter()
+            .find(|v| v.trigger.trim() == key && !key.is_empty())
+            .map(|v| v.content.clone())
+    }
     pub fn process(&self, raw: &str) -> Result<String, String> {
         let text = if self.digits {
             itn::apply_chinese_itn(raw)
@@ -91,6 +176,9 @@ impl Preferences {
         if !self.rules {
             return Ok(text);
         }
+        self.apply_rules(&text)
+    }
+    pub fn apply_rules(&self, text: &str) -> Result<String, String> {
         let mut rules = Vec::new();
         for (i, line) in self.substitutions.lines().enumerate() {
             if line.trim().is_empty() {
@@ -120,7 +208,7 @@ impl Preferences {
             validate_local_rule(&rule).map_err(|e| format!("第 {} 行　{e}", i + 1))?;
             rules.push(rule);
         }
-        apply_local_rules(&text, &rules, &ApplyOptions::dictation())
+        apply_local_rules(text, &rules, &ApplyOptions::dictation())
     }
 }
 
@@ -152,7 +240,7 @@ impl Page {
             Self::Captions => "字幕工具",
             Self::Transcript => "录音转写",
             Self::Assistant => "智能助手",
-            Self::Models => "本地模型",
+            Self::Models => "模型与服务",
             Self::Lexicon => "个人词库",
             Self::History => "历史记录",
             Self::Settings => "设置",
@@ -239,6 +327,53 @@ pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
     Ok(cues)
 }
 
+#[path = "../../src-tauri/src/text_align/mod.rs"]
+mod text_align;
+
+pub fn edited_track(track: &[Cue], edited: &str) -> Result<Vec<Cue>, String> {
+    let lines: Vec<_> = edited.lines().collect();
+    if lines.len() != track.len() || track.is_empty() || lines.iter().any(|v| v.trim().is_empty()) {
+        return Err("请保留每个识别片段一行，或导出纯文本".into());
+    }
+    Ok(track
+        .iter()
+        .zip(lines)
+        .map(|(cue, line)| Cue {
+            start: cue.start,
+            end: cue.end,
+            text: line.into(),
+        })
+        .collect())
+}
+pub fn align(track: &[Cue], text: &str, script: &str) -> Result<Vec<Cue>, String> {
+    let words = edited_track(track, text)?
+        .into_iter()
+        .map(|cue| text_align::AlignWord {
+            begin_time: cue.start,
+            end_time: cue.end,
+            text: cue.text,
+        })
+        .collect::<Vec<_>>();
+    let lines = script
+        .lines()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return Err("请先填写文稿".into());
+    }
+    Ok(text_align::align_script(&words, &lines)?
+        .lines
+        .into_iter()
+        .map(|v| Cue {
+            start: v.begin_ms,
+            end: v.end_ms,
+            text: v.text,
+        })
+        .collect())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Export {
     Text,
@@ -250,10 +385,7 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
     if format == Export::Text {
         return Ok(edited.replace('\u{2028}', "\n"));
     }
-    let lines: Vec<_> = edited.lines().collect();
-    if lines.len() != cues.len() || cues.is_empty() || lines.iter().any(|s| s.trim().is_empty()) {
-        return Err("请保留每个识别片段一行，或导出纯文本".into());
-    }
+    let track = edited_track(cues, edited)?;
     let sep = if format == Export::Vtt { '.' } else { ',' };
     let stamp = |ms: u64| {
         format!(
@@ -268,13 +400,13 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
     if format == Export::Vtt {
         out.push_str("WEBVTT\r\n\r\n")
     }
-    out.extend(cues.iter().zip(lines).enumerate().map(|(i, (cue, line))| {
+    out.extend(track.iter().enumerate().map(|(i, cue)| {
         format!(
             "{}\r\n{} --> {}\r\n{}\r\n\r\n",
             i + 1,
             stamp(cue.start),
             stamp(cue.end),
-            line.replace('\u{2028}', "\r\n")
+            cue.text.replace('\u{2028}', "\r\n")
         )
     }));
     Ok(out)
@@ -304,6 +436,29 @@ mod tests {
         assert!(vtt.starts_with("WEBVTT\r\n\r\n1\r\n00:00:01.500"));
         assert_eq!(parse_subtitles(&vtt).unwrap(), cues);
         assert!(parse_subtitles("无时间码").is_err());
+    }
+    #[test]
+    fn alignment_uses_corrected_subtitles_and_preserves_script_lines() {
+        let track = parse_subtitles("1\n00:00:01,000 --> 00:00:03,000\n示例字幕").unwrap();
+        let result = align(&track, "示例文稿", "示例\n文稿").unwrap();
+        assert_eq!(
+            result.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["示例", "文稿"]
+        );
+        assert!(result[0].start < result[0].end && result[0].end <= result[1].start);
+        assert!(align(&track, "示例\n文稿", "示例文稿").is_err());
+    }
+    #[test]
+    fn snippets_require_the_full_utterance_and_an_enabled_switch() {
+        let mut p = Preferences::default();
+        p.snippets.push(Snippet {
+            trigger: "演示短语".into(),
+            content: "示例".into(),
+        });
+        assert!(p.snippet("演示短语").is_none());
+        p.snippets_enabled = true;
+        assert_eq!(p.snippet("演示短语。").as_deref(), Some("示例"));
+        assert!(p.snippet("这是演示短语").is_none());
     }
     #[test]
     fn edited_cues_keep_timing() {

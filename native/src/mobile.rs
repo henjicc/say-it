@@ -3,7 +3,7 @@ use super::*;
 
 pub fn home(persist: bool, expanded: bool) -> AnyElement {
     let message = signal(String::new());
-    let prefs = settings::preferences(persist, message);
+    let (prefs, _) = settings::preferences(persist, message);
     let input = signal(String::new());
     let output = signal(String::new());
     let rules = signal(expanded);

@@ -15,8 +15,13 @@ pub fn workspace(s: Studio) -> View {
             on_key(key, move |_| s.go(page))
         }
     });
+    let palette = computed(move || s.prefs.with(|p| p.accent));
     let split = signal(420.);
-    let previous = stored((s.layout.get_untracked(), s.page.get_untracked()));
+    let previous = stored((
+        s.layout.get_untracked(),
+        s.page.get_untracked(),
+        s.more.get_untracked(),
+    ));
     let short = computed(move || s.width.get() < 820.);
     view()
         .flex_1()
@@ -25,18 +30,36 @@ pub fn workspace(s: Studio) -> View {
         .font_family(FONT)
         .on_layout(move |b: &Bounds<Points>| s.width.set(b.size.width.0))
         .child(dynamic(move || {
+            nsh_core::element::provide_context(Accent(palette.get()));
             let t = theme();
             let mode = s.layout.get();
             let page = s.page.get();
-            let (last_mode, last_page) = previous.replace((mode, page));
+            let detail = page == Assistant && mode != Layout::Pro && s.more.get();
+            let (last_mode, last_page, last_detail) = previous.replace((mode, page, detail));
+            let vertical = mode == Layout::Pro;
+            let rank = |p| {
+                [
+                    Dictation, Assistant, Captions, Transcript, Models, Lexicon, History, Settings,
+                ]
+                .iter()
+                .position(|&v| v == p)
+                .unwrap_or_default()
+            };
+            let distance = if vertical { 12. } else { 20. };
             let slide = if last_mode != mode {
                 if mode == Layout::Pro { 16. } else { -16. }
+            } else if page == last_page && detail != last_detail {
+                if detail { 16. } else { -16. }
             } else if page == last_page {
                 0.
-            } else if (page as usize) > (last_page as usize) {
-                12.
+            } else if if vertical {
+                rank(page) > rank(last_page)
             } else {
-                -12.
+                (page as usize) > (last_page as usize)
+            } {
+                distance
+            } else {
+                -distance
             };
             let body = if page == Assistant && mode != Layout::Pro && !s.more.get() {
                 panels::more(s)
@@ -53,7 +76,16 @@ pub fn workspace(s: Studio) -> View {
                 .child(if slide == 0. {
                     body
                 } else {
-                    entrance(body, slide)
+                    widgets::slide(
+                        body,
+                        slide,
+                        vertical,
+                        if vertical || last_page == page {
+                            280.
+                        } else {
+                            320.
+                        },
+                    )
                 })
         }))
 }
@@ -71,7 +103,14 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
     let work = matches!(page, Dictation | Captions | Transcript | Assistant);
     let dual = mode == Layout::Split && work;
     let directory = mode == Layout::Split && !work;
-    let tab = computed(move || s.tab.get().min(tabs(page).len() - 1));
+    let tab = computed(move || {
+        let selected = s.tab.get();
+        if s.page.get() != page || (!pro && selected >= tabs(page).len()) {
+            0
+        } else {
+            selected
+        }
+    });
     let pad = if directory {
         36.
     } else if compact {
@@ -79,17 +118,25 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
     } else if dual {
         PAD
     } else {
-        32.
+        40.
     };
     let prev = stored(tab.get_untracked());
     let available = signal(640.);
     let form = view()
         .w_full()
-        .when(!dual, |v| v.max_w(px(if directory { 632. } else { 740. })))
+        .when(!dual, |v| {
+            v.max_w(px(if page == History {
+                920.
+            } else if directory {
+                632.
+            } else {
+                820.
+            }))
+        })
         .flex_col()
         .px(px(pad))
         .pt(px(if pro {
-            14.
+            20.
         } else if directory {
             24.
         } else {
@@ -149,18 +196,126 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                             .child(line("更多功能", 12.5, t.muted)),
                     )
                     .child(dynamic(move || {
-                        line(tabs(page)[tab.get()], 13., t.fg).font_weight(FontWeight::SEMIBOLD)
+                        let id = tab.get();
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(glyph(
+                                [
+                                    panels::TRANSLATE,
+                                    panels::EDIT,
+                                    icon_path(Assistant),
+                                    panels::AUDIO,
+                                    icon_path(Assistant),
+                                    icon_path(Transcript),
+                                ][id],
+                                t.accent,
+                                14.,
+                            ))
+                            .child(
+                                line(tabs(page)[id], 13., t.fg).font_weight(FontWeight::SEMIBOLD),
+                            )
                     })),
             )
         })
         .child(dynamic(move || {
             let selected = tab.get();
             let last = prev.replace(selected);
-            let content = controls(s, page, selected);
+            let content = if pro {
+                view()
+                    .child(
+                        view()
+                            .flex_row()
+                            .min_h(px(32.))
+                            .items_center()
+                            .justify_between()
+                            .mb(px(20.))
+                            .child(heading(panels::title(page, selected, true)))
+                            .when(page == History, |v| {
+                                v.child(button("历史设置", false, move || {
+                                    s.go(Settings);
+                                    s.tab.set(4)
+                                }))
+                            })
+                            .when(page == Lexicon && selected == 0, |v| {
+                                v.child(
+                                    text(move || {
+                                        s.prefs.with(|p| {
+                                            format!("{} / 500", p.vocabulary.lines().count())
+                                        })
+                                    })
+                                    .text_size(px(12.))
+                                    .text_color(rgb(t.muted)),
+                                )
+                            })
+                            .when(work, |v| {
+                                v.child(dynamic(move || {
+                                    let idle = s.busy.get().is_none();
+                                    if page == Dictation && idle
+                                        || page == Transcript
+                                            && selected == 0
+                                            && idle
+                                            && s.media(page).with(Option::is_none)
+                                    {
+                                        return view().into_element();
+                                    }
+                                    if page == Captions && selected == 5 && idle {
+                                        return view()
+                                            .flex_row()
+                                            .gap(px(8.))
+                                            .child(button(
+                                                if s.floating.get() {
+                                                    "关闭预览"
+                                                } else {
+                                                    "预览"
+                                                },
+                                                false,
+                                                move || s.floating.update(|v| *v = !*v),
+                                            ))
+                                            .child(primary(s, page, selected))
+                                            .into_element();
+                                    }
+                                    primary(s, page, selected)
+                                }))
+                            }),
+                    )
+                    .when(page == Dictation && selected == 0, |v| {
+                        v.child(dynamic(move || panels::readiness(s)))
+                            .child(group("触发"))
+                            .child(demo::scene(s))
+                    })
+                    .when(page == Assistant && selected < 3, |v| {
+                        v.child(demo::assistant(s, selected))
+                    })
+                    .child(controls(s, page, selected))
+            } else {
+                controls(s, page, selected)
+            };
             if last == selected {
                 content
             } else {
-                entrance(content, if selected > last { 10. } else { -10. })
+                let rank = |id| {
+                    if pro {
+                        panels::sections(page)
+                            .iter()
+                            .position(|v| v.0 == id)
+                            .unwrap_or_default()
+                    } else {
+                        id
+                    }
+                };
+                let delta = if pro { 12. } else { 16. };
+                widgets::slide(
+                    content,
+                    if rank(selected) > rank(last) {
+                        delta
+                    } else {
+                        -delta
+                    },
+                    pro,
+                    280.,
+                )
             }
         }))
         .when(compact && work, |v| {
@@ -174,7 +329,18 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
             ))
         })
         .when(work && !dual, |v| {
-            v.child(view().mt(px(22.)).child(stage(s, page, true)))
+            v.child(dynamic(move || {
+                let id = tab.get();
+                if pro
+                    && (page == Dictation
+                        || page == Transcript && id == 2
+                        || page == Assistant && id == 3
+                        || page == Captions && id == 5)
+                {
+                    return view();
+                }
+                view().mt(px(22.)).child(stage(s, page, true))
+            }))
         });
     let inspector = view()
         .flex_col()
@@ -184,30 +350,12 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 .w(move || Length::from(px(clamp_width(split.get(), s.width.get()))))
         })
         .when(!dual, |v| v.flex_1())
-        .when(pro, |v| {
-            v.child(
-                view()
-                    .h(px(62.))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(rgb(t.line))
-                    .justify_center()
-                    .child(
-                        view()
-                            .w_full()
-                            .max_w(px(740.))
-                            .px(px(pad))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(dynamic(move || heading(tabs(page)[tab.get()])))
-                            .when(work, |v| {
-                                v.child(dynamic(move || primary(s, page, tab.get())))
-                            }),
-                    ),
-            )
-        })
-        .child(scroll().flex_1().min_h(px(0.)).child(form))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.))
+                .child(view().w_full().when(pro, |v| v.items_center()).child(form)),
+        )
         .when(dual, |v| {
             v.child(
                 view()
@@ -229,7 +377,10 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
         .flex_row()
         .min_h(px(0.))
         .overflow_hidden()
-        .when(pro, |v| v.child(rail(s, page)).child(nodes(s, page)))
+        .when(pro, |v| {
+            v.child(rail(s, page))
+                .when(page != History, |v| v.child(nodes(s, page)))
+        })
         .when(directory, |v| v.child(settings_nav(s, page)))
         .child(inspector)
         .when(dual, |v| {
@@ -253,7 +404,8 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                         scroll().flex_1().child(
                             view()
                                 .min_h(move || Length::from(px(available.get().max(490.))))
-                                .p(px(28.))
+                                .px(px(32.))
+                                .py(px(28.))
                                 .child(stage(s, page, false)),
                         ),
                     )
@@ -393,8 +545,8 @@ fn show_history(s: Studio) {
 fn tab_icons(page: Page) -> Vec<&'static str> {
     match page {
         Dictation => vec![icon_path(Dictation), icon_path(Assistant), ORB],
-        Transcript => vec![icon_path(Transcript), icon_path(Dictation)],
-        Captions => vec![icon_path(Captions), icon_path(Settings), icon_path(Lexicon)],
+        Transcript => vec![panels::UPLOAD, icon_path(Dictation)],
+        Captions => vec![icon_path(Captions), panels::AUDIO, panels::EDIT],
         _ => vec![],
     }
 }
@@ -499,7 +651,7 @@ fn toolbar(s: Studio, page: Page, mode: Layout, short: bool) -> View {
                                 .items_center()
                                 .gap(px(8.))
                                 .min_w(px(104.))
-                                .child(icon(Dictation, t.accent, 18.))
+                                .child(app_mark())
                                 .child(line("说吧!", 13., t.fg).font_weight(FontWeight::SEMIBOLD))
                                 .child(line("测试版", 11., t.subtle)),
                         )
@@ -576,33 +728,93 @@ fn catalog(title: &str) -> View {
         .px(px(12.))
         .child(
             view()
-                .h(px(62.))
-                .px(px(10.))
+                .h(px(60.))
+                .pt(px(8.))
+                .px(px(8.))
                 .justify_center()
                 .child(line(title, 14.5, t.fg).font_weight(FontWeight::SEMIBOLD)),
         )
 }
 fn nodes(s: Studio, page: Page) -> View {
     let t = theme();
-    catalog(page.name()).children(tabs(page).iter().enumerate().map(|(i, &name)| {
-        dynamic(move || {
-            let active = s.tab.get() == i;
-            let color = if active { t.accent } else { t.muted };
-            let art = match (page, i) {
-                (Dictation, 2) => glyph(ORB, color, 16.).into_element(),
-                (Dictation, 1) | (Assistant, 0) => icon(Assistant, color, 16.).into_element(),
-                (Assistant, 1) | (Lexicon, 0) | (Captions, 2) => {
-                    icon(Lexicon, color, 16.).into_element()
-                }
-                (Assistant, 2) => icon(Transcript, color, 16.).into_element(),
-                (Transcript, 1) | (Settings, 1) => icon(Dictation, color, 16.).into_element(),
-                (Captions, 1) | (Lexicon, 1) => icon(Settings, color, 16.).into_element(),
-                (Settings, 2) => icon(Models, color, 16.).into_element(),
-                _ => icon(page, color, 16.).into_element(),
-            };
-            node(name, active, art, move || select_tab(s, i))
-        })
-    }))
+    let search = signal(String::new());
+    catalog(match page {
+        Captions => "字幕",
+        Transcript => "转写",
+        Lexicon => "词库",
+        Assistant => "助手",
+        _ => page.name(),
+    })
+    .when(page == Settings, |v| {
+        v.child(
+            editor(
+                "搜索设置",
+                "搜索设置",
+                32.,
+                move || search.get(),
+                move |v| search.set(v.into()),
+            )
+            .mb(px(10.)),
+        )
+    })
+    .child(scroll().flex_1().child(dynamic(move || {
+        let needle = search.get().trim().to_owned();
+        view().children(
+            panels::sections(page)
+                .into_iter()
+                .filter(|&(id, name, _)| {
+                    name.contains(&needle)
+                        || page == Settings
+                            && [
+                                "主题 外观 简易模式 专业模式",
+                                "麦克风 设备",
+                                "版本 关于 数据",
+                                "快捷键 听写",
+                                "历史 记录",
+                            ][id]
+                                .contains(&needle)
+                })
+                .map(move |(id, name, art)| {
+                    dynamic(move || {
+                        let active = s.tab.get() == id;
+                        let color = if active { t.accent } else { t.muted };
+                        view()
+                            .when(
+                                page == Dictation && (id == 1 || id == 5)
+                                    || page == Assistant && id == 3,
+                                |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
+                            )
+                            .when(page == Captions && matches!(id, 0 | 1), |v| {
+                                v.child(
+                                    group(if id == 1 {
+                                        "实时字幕"
+                                    } else {
+                                        "生成字幕"
+                                    })
+                                    .mb(px(6.)),
+                                )
+                            })
+                            .child(
+                                node(name, active, glyph(art, color, 15.), move || {
+                                    select_tab(s, id)
+                                })
+                                .when(
+                                    s.prefs.with(|p| match (page, id) {
+                                        (Dictation, 1) => !p.polish,
+                                        (Dictation, 3) => !p.rules,
+                                        (Dictation, 4) => !p.snippets_enabled,
+                                        (Captions, 4) => !p.filter_captions,
+                                        _ => false,
+                                    }),
+                                    |v| {
+                                        v.child(view().flex_1()).child(line("已关闭", 11., t.faint))
+                                    },
+                                ),
+                            )
+                    })
+                }),
+        )
+    })))
 }
 fn settings_nav(s: Studio, page: Page) -> View {
     let t = theme();
@@ -642,32 +854,35 @@ fn settings_nav(s: Studio, page: Page) -> View {
 }
 
 pub fn caption(s: Studio) -> View {
-    let t = theme();
-    let height = desk::window_state()
-        .and_then(|w| w.display)
-        .and_then(desk::display)
-        .map_or(1080., |d| d.bounds.size.height.0);
-    let phrase = if s.busy.get() == Some((Captions, Activity::Mic)) {
-        s.live_caption
-    } else {
-        demo::subtitle_sample(s)
-    };
-    view()
-        .flex_1()
-        .min_h(px(96.))
-        .rounded(px(8.))
-        .bg(rgb(t.surface))
-        .p(px(14.))
-        .justify_center()
-        .items_center()
-        .child(
-            text(move || phrase.get())
-                .font_family(FONT)
-                .text_size(px(demo::caption_font(s, height)))
-                .text_color(rgb(t.fg))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_center(),
-        )
+    let display = computed(move || desk::window_state().and_then(|w| w.display));
+    let style = computed(move || s.prefs.with(|p| p.style.clone()));
+    effect(move || {
+        let Some(area) = display.get().and_then(desk::display).map(|d| d.bounds) else {
+            return;
+        };
+        let frame = demo::CaptionFrame::new(&style.get(), area.size.width.0, area.size.height.0);
+        desk::current_window().set_bounds(nsh_core::desktop::WindowFrame {
+            x: Some(px(area.origin.x.0 + (area.size.width.0 - frame.width) / 2.)),
+            y: Some(px(area.origin.y.0 + frame.top)),
+            width: Some(px(frame.width)),
+            height: Some(px(frame.height)),
+            animated: Some(false),
+        });
+    });
+    view().flex_1().window_drag(true).child(dynamic(move || {
+        let monitor = display
+            .get()
+            .and_then(desk::display)
+            .map(|d| d.bounds.size)
+            .unwrap_or_else(|| nsh_core::geometry::size(px(1920.), px(1080.)));
+        let frame = demo::CaptionFrame::new(&style.get(), monitor.width.0, monitor.height.0);
+        let phrase = if s.busy.get() == Some((Captions, Activity::Mic)) {
+            s.live_caption
+        } else {
+            demo::subtitle_sample(s)
+        };
+        frame.surface(s, phrase)
+    }))
 }
 
 fn empty_media(s: Studio, page: Page, tab: usize) -> View {
@@ -698,6 +913,32 @@ fn empty_media(s: Studio, page: Page, tab: usize) -> View {
 }
 
 fn stage(s: Studio, page: Page, inline: bool) -> View {
+    if page == Assistant {
+        let has = computed(move || {
+            !s.response.text.with(String::is_empty)
+                || s.busy.get().is_some_and(|(p, _)| p == Assistant)
+        });
+        return view().flex_1().justify_center().child(dynamic(move || {
+            let id = s.tab.get();
+            if id == 3 {
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .child(glyph(panels::AUDIO, theme().faint, 30.))
+                    .child(line("尚未安装同声传译插件", 13., theme().muted));
+            }
+            if !has.get() && id < 3 {
+                return if inline && s.layout.get() == Layout::Pro {
+                    view()
+                } else {
+                    demo::assistant(s, id)
+                };
+            }
+            document_editor(s, page, inline)
+        }));
+    }
     if !matches!(page, Transcript | Captions) {
         return document_editor(s, page, inline);
     }
@@ -710,7 +951,13 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
     });
     view().flex_1().child(dynamic(move || {
         let tab = s.tab.get();
-        let live = page == Captions && tab == 1;
+        let live = page == Captions && matches!(tab, 1 | 5 | 6);
+        if page == Captions && !empty.get() && matches!(tab, 2 | 7) && s.busy.get().is_none() {
+            return timeline_editor(s);
+        }
+        if empty.get() && s.layout.get() == Layout::Pro && tab != 2 {
+            return view();
+        }
         if empty.get() && !live {
             return empty_media(s, page, tab);
         }
@@ -941,6 +1188,11 @@ fn dialog(s: Studio) -> AnyElement {
         let t = theme();
         let close = move || s.modal.set(None);
         let title = match (page, tab) {
+            (Captions, _) => "文稿对齐",
+            (Lexicon, 3) => "快捷短语",
+            (Models, _) => "添加大模型服务",
+            (Dictation, 0) => "新增快捷短语",
+            (Dictation, _) => "编辑快捷短语",
             (History, _) => "听写历史",
             (Lexicon, 0) => "个性设定",
             _ => "本地规则",
@@ -972,9 +1224,15 @@ fn dialog(s: Studio) -> AnyElement {
             .child(
                 view()
                     .w_full()
-                    .max_w(px(if page == History { 920. } else { 768. }))
+                    .max_w(px(if page == Models {
+                        576.
+                    } else if page == History {
+                        920.
+                    } else {
+                        768.
+                    }))
                     .h(relative(0.8))
-                    .max_h(px(720.))
+                    .max_h(px(if page == Models { 458. } else { 720. }))
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(t.edge))
@@ -995,12 +1253,184 @@ fn dialog(s: Studio) -> AnyElement {
                             .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
                             .child(tool("关闭", CLOSE, close)),
                     )
-                    .child(
-                        scroll()
-                            .flex_1()
-                            .child(view().p(px(20.)).child(controls(s, page, tab))),
-                    ),
+                    .child(scroll().flex_1().child(view().p(px(20.)).child(
+                        if page == Lexicon && tab == 3 {
+                            panels::snippets(s)
+                        } else if page == Models {
+                            services::form(s)
+                        } else if page == Dictation {
+                            panels::snippet_form(s, tab)
+                        } else {
+                            controls(s, page, tab)
+                        },
+                    ))),
             )
             .into_element()
     })
+}
+
+fn timeline_editor(s: Studio) -> View {
+    let t = theme();
+    let index = signal(0usize);
+    let doc = s.captions;
+    let raw = signal(false);
+    view()
+        .gap(px(12.))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    segments(
+                        &["时间轴", "全文"],
+                        move || raw.get() as usize,
+                        move |i| raw.set(i == 1),
+                    )
+                    .w(px(140.)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .child(when(
+                            move || doc.has_previous(),
+                            move || tool("切换至上一份草稿", UNDO, move || doc.swap()),
+                        ))
+                        .child(button("SRT", false, move || {
+                            s.export(Captions, Export::Srt)
+                        }))
+                        .child(button("VTT", false, move || {
+                            s.export(Captions, Export::Vtt)
+                        }))
+                        .child(copy_button(move || doc.text.get_untracked(), s.message)),
+                ),
+        )
+        .child(dynamic(move || {
+            if raw.get() {
+                return document_editor(s, Captions, true);
+            }
+            let Ok(cues) = application::edited_track(&doc.track(), &doc.text.get()) else {
+                return view().child(line(
+                    "当前稿件与时间轴行数不同，请在全文模式校正。",
+                    13.,
+                    t.muted,
+                ));
+            };
+            let n = cues.len();
+            let i = index.get().min(n - 1);
+            let cue = &cues[i];
+            let value = signal(cue.text.replace('\u{2028}', "\n"));
+            let start = signal(cue.start.to_string());
+            let end = signal(cue.end.to_string());
+            let field = |label: &str, number: Signal<String>| {
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(4.))
+                    .child(line(label, 12., t.muted))
+                    .child(editor(
+                        label,
+                        "毫秒",
+                        32.,
+                        move || number.get(),
+                        move |v| number.set(v.into()),
+                    ))
+            };
+            let cues = stored(cues);
+            let commit = move |op: usize| {
+                let mut track = cues.get();
+                let mut edit = || -> Result<(), String> {
+                    let (Ok(a), Ok(b)) = (
+                        start.get_untracked().parse::<u64>(),
+                        end.get_untracked().parse::<u64>(),
+                    ) else {
+                        return Err("时间应为整数毫秒".into());
+                    };
+                    if a >= b
+                        || b >= 360000000
+                        || (i > 0 && a < track[i - 1].end)
+                        || (i + 1 < n && b > track[i + 1].start)
+                    {
+                        return Err("请检查起止时间及相邻字幕是否重叠".into());
+                    }
+                    let text = value.get_untracked().trim().replace("\r\n", "\n");
+                    if text.is_empty() {
+                        return Err("字幕不能为空".into());
+                    }
+                    track[i] = application::Cue {
+                        start: a,
+                        end: b,
+                        text: text.replace('\n', "\u{2028}"),
+                    };
+                    if op == 1 {
+                        let (first, last) = text.split_once('\n').ok_or("请在要拆分的位置换行")?;
+                        if b - a < 2 {
+                            return Err("时间过短，无法拆分".into());
+                        }
+                        let mid = a
+                            + ((b - a) * first.chars().count() as u64
+                                / text.chars().count() as u64)
+                                .clamp(1, b - a - 1);
+                        track[i].end = mid;
+                        track[i].text = first.into();
+                        track.insert(
+                            i + 1,
+                            application::Cue {
+                                start: mid,
+                                end: b,
+                                text: last.trim().replace('\n', "\u{2028}"),
+                            },
+                        );
+                    } else if op == 2 {
+                        let next = track.remove(i + 1);
+                        track[i].end = next.end;
+                        track[i].text.push_str(&next.text)
+                    }
+                    Ok(())
+                };
+                match edit() {
+                    Ok(()) => doc.replace_track(track),
+                    Err(e) => s.message.set(e),
+                }
+            };
+            view()
+                .gap(px(12.))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            button("上一条", false, move || index.set(i.saturating_sub(1)))
+                                .disabled(i == 0),
+                        )
+                        .child(line(format!("{} / {n}", i + 1), 13., t.muted))
+                        .child(
+                            button("下一条", false, move || index.set(i + 1)).disabled(i + 1 >= n),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(12.))
+                        .child(field("开始时间（毫秒）", start))
+                        .child(field("结束时间（毫秒）", end)),
+                )
+                .child(editor(
+                    "字幕内容",
+                    "字幕内容",
+                    108.,
+                    move || value.get(),
+                    move |v| value.set(v.into()),
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(button("保存", true, move || commit(0)))
+                        .child(button("按换行拆分", false, move || commit(1)))
+                        .child(button("合并下一条", false, move || commit(2)).disabled(i + 1 >= n)),
+                )
+        }))
 }

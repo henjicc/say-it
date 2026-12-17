@@ -64,12 +64,34 @@ fn bindings(entries: &Shortcuts, platform: Os) -> Result<Vec<(Keystroke, Trigger
     Ok(groups)
 }
 
+fn validate_hotkeys(
+    dictation: &Shortcuts,
+    assistant: &[String; 3],
+    platform: Os,
+) -> Result<(), String> {
+    let mut used = bindings(dictation, platform)?
+        .into_iter()
+        .map(|v| v.0)
+        .collect::<Vec<_>>();
+    for entry in assistant.iter().filter(|s| !s.is_empty()) {
+        let key = parse(entry, platform)?;
+        if used.contains(&key) {
+            return Err("这个组合键已分配给其他功能".into());
+        }
+        used.push(key);
+    }
+    Ok(())
+}
+
 fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
     let mut next = s.prefs.with_untracked(|p| p.shortcuts.clone());
     update(&mut next.0[i]);
-    match bindings(&next, os()) {
-        Ok(keys) => {
-            if keys.is_empty() {
+    match s
+        .prefs
+        .with_untracked(|p| validate_hotkeys(&next, &p.assistant_keys, os()))
+    {
+        Ok(()) => {
+            if next.0.iter().all(|v| v.key.is_empty()) {
                 s.global_key.set(false)
             }
             s.prefs.update(|p| p.shortcuts = next);
@@ -120,6 +142,29 @@ pub fn prompt(s: Studio) -> String {
 
 pub fn bind(s: Studio, global: bool) {
     let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
+    if !global {
+        let assistants = computed(move || s.prefs.with(|p| p.assistant_keys.clone()));
+        effect(move || {
+            if s.recording_key.get().is_some() || s.modal.get().is_some() {
+                return;
+            }
+            let entries = assistants.get();
+            if let Err(e) = validate_hotkeys(&keys.get(), &entries, os()) {
+                s.message.set(e);
+                return;
+            }
+            for (i, key) in entries.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    },
+                    move |_| s.voice_input(i),
+                )
+            }
+        })
+    }
     effect(move || {
         if global != s.global_key.get() || s.recording_key.get().is_some() {
             return;
@@ -184,6 +229,17 @@ pub fn bind(s: Studio, global: bool) {
     });
 }
 
+pub fn assistant_label(s: Studio, index: usize) -> Option<String> {
+    s.prefs.with(|p| {
+        p.assistant_keys
+            .get(index)
+            .filter(|v| !v.is_empty())
+            .map(|v| label(v))
+    })
+}
+pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
+    row(title, recorder(s, Shortcuts::LIMIT + index))
+}
 fn recorder(s: Studio, i: usize) -> View {
     let t = theme();
     let anchor = element_ref();
@@ -201,7 +257,21 @@ fn recorder(s: Studio, i: usize) -> View {
         }
     });
     let save = move |key: String| {
-        if set_binding(s, i, |b| b.key = key) {
+        if i >= Shortcuts::LIMIT {
+            let mut keys = s.prefs.with_untracked(|p| p.assistant_keys.clone());
+            keys[i - Shortcuts::LIMIT] = key;
+            match s
+                .prefs
+                .with_untracked(|p| validate_hotkeys(&p.shortcuts, &keys, os()))
+            {
+                Err(e) => s.message.set(e),
+                Ok(()) => {
+                    s.prefs.update(|p| p.assistant_keys = keys);
+                    s.message.set(String::new());
+                    cancel()
+                }
+            }
+        } else if set_binding(s, i, |b| b.key = key) {
             cancel()
         }
     };
@@ -292,6 +362,9 @@ fn recorder(s: Studio, i: usize) -> View {
                         } else {
                             v
                         }
+                    } else if i >= Shortcuts::LIMIT {
+                        assistant_label(s, i - Shortcuts::LIMIT)
+                            .unwrap_or_else(|| "点击设置".into())
                     } else {
                         s.prefs.with(|p| {
                             p.shortcuts
@@ -313,8 +386,12 @@ fn recorder(s: Studio, i: usize) -> View {
         .child(when(
             move || {
                 !active.get()
-                    && s.prefs
-                        .with(|p| p.shortcuts.0.get(i).is_some_and(|b| !b.key.is_empty()))
+                    && if i >= Shortcuts::LIMIT {
+                        assistant_label(s, i - Shortcuts::LIMIT).is_some()
+                    } else {
+                        s.prefs
+                            .with(|p| p.shortcuts.0.get(i).is_some_and(|b| !b.key.is_empty()))
+                    }
             },
             move || tool("清除快捷键", CLOSE, move || save(String::new())).w(px(24.)),
         ))
@@ -347,7 +424,7 @@ pub fn rows(s: Studio) -> View {
         )
         .child(row(
             "备用快捷键",
-            button("＋  新增备用快捷键", false, move || {
+            button("＋  添加备用快捷键", false, move || {
                 reveal();
                 s.prefs.update(|p| {
                     let hold = p.shortcuts.0[0].hold;
@@ -357,6 +434,10 @@ pub fn rows(s: Studio) -> View {
                     })
                 })
             })
+            .border_1()
+            .border_color(rgb(theme().line))
+            .bg(rgb(theme().surface))
+            .shadow_sm()
             .disabled(move || count.get() >= Shortcuts::LIMIT),
         ))
         .child(dynamic(move || {
@@ -435,5 +516,7 @@ mod tests {
         assert!(parse("d", Os::Windows).is_err());
         p.shortcuts.0[1].key = "ctrl+alt+k".into();
         assert!(bindings(&p.shortcuts, Os::Windows).is_ok());
+        p.assistant_keys[1] = "mod+alt+k".into();
+        assert!(validate_hotkeys(&p.shortcuts, &p.assistant_keys, Os::Windows).is_err());
     }
 }

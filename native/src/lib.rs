@@ -16,6 +16,8 @@ mod mobile;
 mod panels;
 #[cfg(any(windows, target_os = "macos"))]
 mod picker;
+#[cfg(any(windows, target_os = "macos"))]
+mod services;
 mod settings;
 #[cfg(any(windows, target_os = "macos"))]
 mod shortcuts;
@@ -117,6 +119,12 @@ fn desktop_app() -> AnyElement {
     }
     let mut panel = WindowAttributes::default();
     panel.level = Some(WindowLevel::Floating);
+    let mut bar = nsh_core::desktop::TitleBarOptions::default();
+    bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
+    panel.title_bar = Some(bar);
+    panel.transparent = Some(true);
+    panel.activate = Some(false);
+    panel.resizable = Some(false);
     let caption = desk::window()
         .id("captions")
         .title("实时字幕 · 测试版")
@@ -124,15 +132,8 @@ fn desktop_app() -> AnyElement {
         .attributes(panel.clone())
         .default_size(size(px(720.), px(118.)))
         .open(s.floating)
-        .restore_bounds(true)
         .on_open_change(move |e| s.floating.set(e.open))
-        .content(move || dynamic(move || workspace::caption(s)));
-    let mut bar = nsh_core::desktop::TitleBarOptions::default();
-    bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
-    panel.title_bar = Some(bar);
-    panel.transparent = Some(true);
-    panel.activate = Some(false);
-    panel.resizable = Some(false);
+        .content(move || workspace::caption(s));
     let orb = desk::window()
         .id("orb")
         .title("说吧！悬浮球 · 测试版")
@@ -150,8 +151,11 @@ fn desktop_app() -> AnyElement {
                     .h(px(48.))
                     .rounded_full()
                     .window_drag(true)
-                    .bg(rgb(if active { RED } else { BLUE }))
-                    .hover(|v| v.bg(rgb(0x194aae)))
+                    .bg(rgb(if active {
+                        RED
+                    } else {
+                        s.prefs.with(|p| ACCENTS[p.accent])
+                    }))
                     .child(icon(Page::Dictation, 0xffffff, 22.))
             })
         });

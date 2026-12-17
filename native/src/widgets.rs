@@ -26,11 +26,25 @@ pub struct Theme {
     pub soft_border: u32,
     pub success: u32,
 }
-pub const BLUE: u32 = 0x2563eb;
+pub const ACCENTS: [u32; 5] = [0x2563eb, 0x7c3aed, 0x059669, 0xea580c, 0xe11d48];
+
+#[derive(Clone, Copy)]
+pub struct Accent(pub usize);
+fn tone_index() -> usize {
+    nsh_core::element::use_context::<Accent>().map_or(0, |v| v.0)
+}
+pub fn accent() -> u32 {
+    [0x2563eb, 0x7c3aed, 0x047854, 0xc2410c, 0xd11d48][tone_index()]
+}
+fn blend(a: u32, b: u32, mix: u32) -> u32 {
+    let channel =
+        |n: u32| ((((a >> n) & 255) * (100 - mix) + ((b >> n) & 255) * mix + 50) / 100) << n;
+    channel(0) | channel(8) | channel(16)
+}
 pub const RED: u32 = 0xd03e48;
 pub const PAD: f32 = 22.;
 pub fn theme() -> Theme {
-    if dark() {
+    let mut t = if dark() {
         Theme {
             bg: 0x121212,
             stage: 0x0f0f0f,
@@ -74,7 +88,17 @@ pub fn theme() -> Theme {
             soft_border: 0xc9dbfb,
             success: 0x059669,
         }
-    }
+    };
+    let i = tone_index();
+    let colors = if dark() {
+        [0x88b5ff, 0xb69afc, 0x56deba, 0xffb07f, 0xff8faa]
+    } else {
+        [0x1d52c5, 0x6529cb, 0x006347, 0xa03808, 0xae1035]
+    };
+    t.accent = colors[i];
+    t.soft = blend(t.bg, ACCENTS[i], 12);
+    t.soft_border = blend(t.soft, t.accent, if dark() { 34 } else { 28 });
+    t
 }
 use nsh_core::{Checked, LayoutAnimation, LayoutCurve, LayoutTransition, LineHeight};
 pub const FONT: &str = "HarmonyOS Sans SC, MiSans, Source Han Sans SC, Noto Sans SC, system-ui, Segoe UI, Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif";
@@ -103,13 +127,21 @@ pub fn reveal() {
 
 // 入场只在换页时创建，输入、波形和状态刷新沿用原来的视图。
 pub fn entrance(v: View, dx: f32) -> View {
+    slide(v, dx, false, 280.)
+}
+pub fn slide(v: View, offset: f32, vertical: bool, ms: f32) -> View {
     if reduce_motion() {
         return v;
     }
     let phase = animated_value(0.);
-    let _ = phase.timing(1., 280., Easing::Bezier(0.22, 1., 0.36, 1.));
-    v.bind_opacity(&phase.interpolate(&[0., 0.55, 1.], &[0., 1., 1.]))
-        .bind_translate_x(&phase.interpolate(&[0., 1.], &[dx, 0.]))
+    let _ = phase.timing(1., ms, Easing::Bezier(0.22, 1., 0.36, 1.));
+    let shift = phase.interpolate(&[0., 1.], &[offset, 0.]);
+    let v = v.bind_opacity(&phase.interpolate(&[0., 0.55, 1.], &[0., 1., 1.]));
+    if vertical {
+        v.bind_translate_y(&shift)
+    } else {
+        v.bind_translate_x(&shift)
+    }
 }
 
 pub fn line(label: impl Into<String>, font: f32, color: u32) -> Text {
@@ -158,9 +190,10 @@ pub fn action(label: &str, f: impl Fn() + 'static) -> View {
         .on_press(move || f())
 }
 pub fn primary_face(v: View) -> View {
-    v.bg(rgb(BLUE))
-        .hover(|v| v.bg(rgb(0x1d54d6)))
-        .active(|v| v.bg(rgb(0x1945b6)))
+    let base = accent();
+    v.bg(rgb(base))
+        .hover(move |v| v.bg(rgb(blend(base, 0, 8))))
+        .active(move |v| v.bg(rgb(blend(base, 0, 18))))
 }
 pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
     let t = theme();
@@ -242,6 +275,13 @@ pub fn toggle(
     checked: impl Fn() -> bool + 'static,
     flip: impl Fn() + 'static,
 ) -> View {
+    row(label, switch(label, checked, flip))
+}
+pub fn switch(
+    label: &'static str,
+    checked: impl Fn() -> bool + 'static,
+    flip: impl Fn() + 'static,
+) -> View {
     let t = theme();
     let active = computed(checked);
     let dpi = pixel_ratio();
@@ -269,32 +309,29 @@ pub fn toggle(
         .rounded_full()
         .transition_colors()
         .duration(duration(FAST))
-        .bg(move || -> AdaptiveColor { rgb(if active.get() { BLUE } else { t.track }).into() })
+        .bg(move || -> AdaptiveColor { rgb(if active.get() { accent() } else { t.track }).into() })
         .child(knob);
-    row(
-        label,
-        action(label, move || {
-            reveal();
-            flip()
-        })
-        .role(AccessibilityRole::Switch)
-        .accessibility_state(move || {
-            let mut state = AccessibilityState::default();
-            state.checked = Some(if active.get() {
-                Checked::True
-            } else {
-                Checked::False
-            });
-            state
-        })
-        .px(px(0.))
-        .flex_none()
-        .w(px(w.max(44.)))
-        .h(px(if is_desktop() { 32. } else { 44. }))
-        .justify_end()
-        .hover(|v| v.bg(rgba(0)))
-        .child(track),
-    )
+    action(label, move || {
+        reveal();
+        flip()
+    })
+    .role(AccessibilityRole::Switch)
+    .accessibility_state(move || {
+        let mut state = AccessibilityState::default();
+        state.checked = Some(if active.get() {
+            Checked::True
+        } else {
+            Checked::False
+        });
+        state
+    })
+    .px(px(0.))
+    .flex_none()
+    .w(px(w.max(44.)))
+    .h(px(if is_desktop() { 32. } else { 44. }))
+    .justify_end()
+    .hover(|v| v.bg(rgba(0)))
+    .child(track)
 }
 
 // 选择值单独绑定，切换面板不会销毁滑块或键盘焦点。
@@ -456,6 +493,18 @@ pub fn icon_path(page: Page) -> &'static str {
         }
     }
 }
+pub fn app_mark() -> View {
+    let src = ImageSrc::svg_markup(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 1024 1024" fill="#ffffff"><path opacity="0.55" d="M189.8 416L189.8 416C209.7 416 224.5 434.3 220.4 453.8L192.9 583.2C189.8 597.7 177 608 162.2 608L162.2 608C142.3 608 127.5 589.7 131.6 570.2L159.1 440.8C162.2 426.3 175 416 189.8 416Z" /><path opacity="0.8" d="M337.2 384L337.2 384C367.1 384 389.4 411.5 383.2 440.7L348.7 602.8C344.1 624.5 324.9 640 302.8 640L302.8 640C272.9 640 250.6 612.5 256.8 583.3L291.3 421.2C295.9 399.5 315.1 384 337.2 384Z" /><path d="M597.2 320L667.1 320C732.1 320 764.5 320 787.1 333.4C807 345.1 821.9 363.6 829.2 385.4C837.6 410.3 830.9 442 817.4 505.5L801 582.3C791.8 625.7 787.2 647.4 775.7 663.6C765.5 677.9 751.7 689.1 735.6 696.1C717.3 704 695.2 704 650.8 704L580.9 704C515.9 704 483.5 704 460.9 690.6C441 678.9 426.1 660.4 418.8 638.6C410.4 613.7 417.1 582 430.6 518.5L447 441.7C456.2 398.3 460.8 376.6 472.3 360.4C482.5 346.1 496.3 334.9 512.4 327.9C530.7 320 552.8 320 597.2 320Z" /></svg>"##,
+    );
+    view()
+        .w(px(16.))
+        .h(px(16.))
+        .rounded(px(4.))
+        .bg(rgb(accent()))
+        .child(svg(src).w_full().h_full())
+}
+
 pub fn glyph(path: &str, color: u32, size: f32) -> impl IntoElement {
     let src = ImageSrc::svg_markup(&format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#{color:06x}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>"##

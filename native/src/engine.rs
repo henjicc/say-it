@@ -31,6 +31,29 @@ pub enum Task {
     Polish,
     Translate,
     Summary,
+    Edit,
+    Ask,
+}
+impl Task {
+    pub fn usage(self) -> &'static str {
+        match self {
+            Self::Translate => "翻译输入",
+            Self::Edit => "选区编辑",
+            Self::Ask => "智能助手",
+            Self::Polish => "智能润色",
+            Self::Summary => "会议纪要",
+        }
+    }
+    pub fn assistant(tab: usize) -> Option<Self> {
+        match tab {
+            0 => Some(Self::Translate),
+            1 => Some(Self::Edit),
+            2 => Some(Self::Ask),
+            4 => Some(Self::Polish),
+            5 => Some(Self::Summary),
+            _ => None,
+        }
+    }
 }
 
 pub enum Source {
@@ -50,6 +73,8 @@ pub enum Event {
 
 pub struct Job {
     pub page: Page,
+    pub command: String,
+    pub credentials: Option<PathBuf>,
     pub source: Source,
     pub settings: Preferences,
     pub stop: Arc<AtomicBool>,
@@ -181,7 +206,19 @@ impl Job {
         let mut start = 0;
         let mut lines = Vec::new();
         let filter = self.settings.subtitle_rules();
-        let render = |text: String, partial| {
+        let render = |text: String, partial: bool| {
+            let text = if self.settings.media_rules
+                && !partial
+                && matches!(self.source, Source::File(_))
+            {
+                let value = self.settings.apply_rules(&text)?;
+                if value.trim().is_empty() || value.contains(['\n', '\r']) {
+                    return Err("本地规则处理后出现空行或多行，请调整规则以保留时间轴".into());
+                }
+                value
+            } else {
+                text
+            };
             if self.page == Page::Captions && !filter.is_empty() {
                 crate::application::caption_text(&text, &filter, partial)
             } else {
@@ -245,6 +282,9 @@ impl Job {
             return Ok(lines.join("\n"));
         }
         let raw = lines.join(" ");
+        if let Some(snippet) = self.settings.snippet(&raw) {
+            return Ok(snippet);
+        }
         if self.settings.polish {
             self.transform(Task::Polish, &raw)
         } else {
@@ -303,12 +343,39 @@ impl Job {
     }
 
     fn transform(&self, task: Task, text: &str) -> Result<String, String> {
-        use prompt::*;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let p = &self.settings;
         if text.trim().is_empty() {
             return Err("请先输入文本".into());
         }
+        // 后台听写和自动字幕只在本机运行。仅助手中明确提交的任务读取云端凭据。
+        let output = if self.page == Page::Assistant && p.routes.contains_key(task.usage()) {
+            let service = p.service(task).ok_or("请重新选择模型")?;
+            self.send(Event::Status("正在请求模型"))?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                    response = crate::services::request(service, self.credentials.clone(), task, text, &self.command,p) => response
+                }
+            })?
+        } else {
+            self.local_text(task, text)?
+        };
+        if task == Task::Polish {
+            p.process(&output)
+        } else {
+            Ok(output)
+        }
+    }
+
+    fn local_text(&self, task: Task, text: &str) -> Result<String, String> {
+        use prompt::*;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let p = &self.settings;
         let hotwords: Vec<_> = p
             .vocabulary
             .split(['\n', '，', ',', '、'])
@@ -324,27 +391,46 @@ impl Job {
                 ["meeting_notes", "brief", "action_items"][p.summary_style],
             ),
             Task::Translate => subtitle_translate_prompt(text, "auto", LANGUAGES[p.language]),
-            Task::Polish => {
+            Task::Ask => return Err("请先选择问答模型".into()),
+            Task::Edit | Task::Polish => {
+                let editing = task == Task::Edit;
                 let (head, body) = PolishInput {
                     scene: "general",
                     level: ["", "light", "high"][p.level],
                     hotwords,
                     note: p.context.clone(),
                     screen: String::new(),
-                    intent: None,
-                    text: text.to_owned(),
+                    intent: editing.then(|| IntentInput {
+                        editable: true,
+                        selection: text.to_owned(),
+                        target_lang: LANGUAGES[p.language],
+                        forced: Some(Intent::Edit),
+                    }),
+                    text: if editing {
+                        self.command.clone()
+                    } else {
+                        text.to_owned()
+                    },
                 }
                 .prompt();
                 (
                     head,
                     body,
-                    format!("{V12_FORCED_TAIL}{}", Intent::Dictate.tag()),
+                    format!(
+                        "{V12_FORCED_TAIL}{}",
+                        (if editing {
+                            Intent::Edit
+                        } else {
+                            Intent::Dictate
+                        })
+                        .tag()
+                    ),
                 )
             }
         };
         let (model, kind) = llm_model(p)?;
         if kind == Model::Legacy && task != Task::Polish {
-            return Err("翻译和纪要需要 SayIt Polish v2.2 模型".into());
+            return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
         }
         let mut command = tokio::process::Command::new(engine_path()?);
         #[cfg(windows)]
@@ -359,11 +445,16 @@ impl Job {
             let mut child=command.kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e|e.to_string())?;
             let mut stdin=child.stdin.take().ok_or("整理引擎未启动")?;
             let mut lines=BufReader::new(child.stdout.take().ok_or("整理引擎没有输出")?).lines();
-            let mut output=String::new();
-            for req in [
-                json!({"op":"load","id":1,"model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7}),
-                json!({"op":"run","id":2,"head":head,"body":body,"tail":tail,"source":text,"previous":"","maxTokens":2048,"speculative":false})
-            ] {
+            let track=self.page==Page::Captions && task==Task::Translate;
+            let mut output=Vec::new();
+            let parts=if track{text.lines().collect::<Vec<_>>()}else{vec![text]};
+            let load=
+                json!({"op":"load","id":1,"model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7});
+            let run=parts.iter().enumerate().map(|(index,part)|{
+                let body=if track{plain(part)}else{body.clone()};
+                json!({"op":"run","id":index+2,"head":head,"body":body,"tail":tail,"source":part,"previous":"","maxTokens":2048,"speculative":false})
+            });
+            for req in std::iter::once(load).chain(run) {
                 stdin.write_all(format!("{req}\n").as_bytes()).await.map_err(|e|e.to_string())?;
                 let line=tokio::select!{
                     _=self.cancel.cancelled()=>return Err("已取消本地处理".into()),
@@ -371,10 +462,17 @@ impl Job {
                 }.map_err(|_|"本地模型响应超时")?.map_err(|e|e.to_string())?.ok_or("本地模型进程已退出")?;
                 let reply:Value=serde_json::from_str(&line).map_err(|e|e.to_string())?;
                 if let Some(error)=reply["error"].as_str(){return Err(error.to_owned())}
-                if req["op"]=="run" {output=reply["text"].as_str().ok_or("本地模型未返回文本")?.trim().to_string()}
+                if req["op"]=="run" {
+                    let value=reply["text"].as_str().map(str::trim).filter(|v|!v.is_empty()).ok_or("本地模型未返回文本")?;
+                    output.push(if track {
+                        let translated=value.lines().collect::<Vec<_>>().join(" ");
+                        if p.caption_bilingual{format!("{}\u{2028}{translated}",parts[output.len()])}else{translated}
+                    }else{value.to_string()})
+                }
             }
+            let output=output.join("\n");
             if output.is_empty() {return Err("本地模型返回空文本".into())}
-            if task==Task::Polish {p.process(&output)}else{Ok(output)}
+            Ok(output)
         })
     }
 }
@@ -431,6 +529,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let job = Job {
             page: Page::Transcript,
+            command: String::new(),
+            credentials: None,
             source: Source::File(path.clone()),
             settings: Preferences::default(),
             stop: Arc::default(),

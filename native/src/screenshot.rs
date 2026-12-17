@@ -8,7 +8,7 @@ use std::{
     io::BufWriter,
     time::{Duration, Instant},
 };
-use windows::Win32::{
+use windows_nsh::Win32::{
     Foundation::{HWND, RECT},
     Graphics::{
         Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
@@ -48,9 +48,14 @@ pub fn popup(kind: picker::Picker) -> bool {
     let key = match kind {
         Microphone => "microphone",
         Language => "language",
-        Asr | Polish => "model",
+        Font => "font",
+        HistoryType => "type",
+        HistoryStatus => "status",
+        Asr | Polish | Usage(_) => "model",
     };
-    std::env::args_os().nth(11).is_some_and(|v| v == key)
+    std::env::args_os()
+        .nth(11)
+        .is_some_and(|v| v == key || (v == "cloud" && kind == Usage(engine::Task::Translate)))
 }
 pub fn devices() -> Vec<String> {
     [
@@ -91,7 +96,15 @@ fn Preview() -> impl IntoElement {
         .next()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    s.tab.set(tab.min(panels::tabs(page).len() - 1));
+    let tab = if pro {
+        panels::sections(page)
+            .get(tab)
+            .map(|v| v.0)
+            .unwrap_or_default()
+    } else {
+        tab.min(panels::tabs(page).len() - 1)
+    };
+    s.tab.set(tab);
     let expanded = expanded();
     s.prefs.update(|p| {
         p.polish = expanded;
@@ -123,7 +136,12 @@ fn Preview() -> impl IntoElement {
         s.more.set(tab != 0)
     }
     match std::env::args().nth(11).as_deref() {
-        Some("model") if page == Page::Assistant => s.more.set(true),
+        Some("records")=>s.history.set(["语音输入","翻译输入","选区编辑"].map(|kind|state::Record{id:uuid::Uuid::new_v4(),kind,status:"已完成",text:"这是一段测试文字。".into()}).to_vec()),
+        Some("cloud")=>s.prefs.update(|p|p.services.push(application::Service{id:"preview".into(),endpoint:"https://example.com/v1/chat/completions".into(),model:"示例模型".into()})),
+        Some("snippet")=>s.modal.set(Some((Page::Dictation,0))),
+        Some("provider")=>s.modal.set(Some((Page::Models,0))),
+        Some("track")=>s.captions.replace_track(application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("字幕预览样本")),
+        Some("model"|"detail"|"language") if page == Page::Assistant => s.more.set(true),
         Some("real") if page == Page::Captions => s.floating.set(true),
         Some("shortcut") => s.recording_key.set(Some(0)),
         Some("backup") => s.prefs.update(|p| {

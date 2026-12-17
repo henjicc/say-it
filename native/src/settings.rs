@@ -1,7 +1,12 @@
 use crate::application::Preferences;
 use nsh_core::{prelude::*, storage::Storage};
 
-pub fn preferences(persist: bool, message: Signal<String>) -> Signal<Preferences> {
+pub fn save(p: &Preferences) -> Result<(), String> {
+    let encoded = serde_json::to_string(p).map_err(|e| format!("偏好编码失败：{e}"))?;
+    Storage::set_item("preferences", encoded).map_err(|e| format!("偏好保存失败：{e}"))
+}
+
+pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {
     let loaded = if persist {
         Storage::get_item("preferences")
     } else {
@@ -18,24 +23,36 @@ pub fn preferences(persist: bool, message: Signal<String>) -> Signal<Preferences
             history: true,
             ..Default::default()
         });
+    prefs.accent = prefs.accent.min(crate::widgets::ACCENTS.len() - 1);
     prefs.theme = prefs.theme.min(2);
-    prefs.language = prefs.language.min(2);
+    prefs.language = prefs.language.min(crate::application::LANGUAGES.len() - 1);
     prefs.level = prefs.level.min(2);
-    prefs.caption_size = prefs.caption_size.min(2);
+    if let Some(old) = prefs.legacy_size.take() {
+        prefs.style.size = [26, 34, 42][old.min(2)]
+    }
+    let style = &mut prefs.style;
+    style.scroll = style.scroll.min(1);
+    style.lines = style.lines.clamp(1, 4);
+    style.size = style.size.clamp(15, 60);
+    style.width = style.width.clamp(20, 70);
+    style.opacity = style.opacity.clamp(0, 100);
+    style.radius = style.radius.clamp(0, 36);
+    style.offset = style.offset.clamp(-34, 40);
+    style.motion_ms = style.motion_ms.clamp(60, 400);
+    style.fade_ms = style.fade_ms.clamp(60, 500);
+    style.position = style.position.min(2);
+    style.font = style.font.min(3);
     prefs.summary_style = prefs.summary_style.min(2);
     let signal = signal(prefs);
+    let writable = persist && loaded.is_ok();
     if let Err(error) = loaded {
         message.set(format!("偏好读取失败，已暂停自动保存：{error}"))
     } else if persist {
         effect(move || {
-            let p = signal.get();
-            if let Err(error) = Storage::set_item(
-                "preferences",
-                serde_json::to_string(&p).expect("普通设置可序列化"),
-            ) {
-                message.set(format!("偏好保存失败：{error}"))
+            if let Err(error) = signal.with(save) {
+                message.set(error)
             }
         });
     }
-    signal
+    (signal, writable)
 }

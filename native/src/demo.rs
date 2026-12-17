@@ -193,7 +193,7 @@ fn steps(
                                 .child(glyph(CHECK, t.success, 12.))
                         })
                         .when(!done, |v| {
-                            v.bind_background(&color(t.line, BLUE)).child(
+                            v.bind_background(&color(t.line, accent())).child(
                                 line((i + 1).to_string(), 11., t.muted)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .bind_color(&color(t.faint, 0xffffff)),
@@ -218,7 +218,9 @@ fn orb(clock: AnimatedValue) -> View {
         .w(px(40.))
         .h(px(40.))
         .rounded_full()
-        .bind_background(&speaking.interpolate_colors(&[0., 1.], &[rgb(theme().strong), rgb(BLUE)]))
+        .bind_background(
+            &speaking.interpolate_colors(&[0., 1.], &[rgb(theme().strong), rgb(accent())]),
+        )
         .items_center()
         .justify_center()
         .bind_scale(&tap)
@@ -253,7 +255,7 @@ fn orb(clock: AnimatedValue) -> View {
 
 fn shortcut(s: Studio, clock: AnimatedValue, live: bool) -> View {
     let t = theme();
-    let pressed = if !live && shortcuts::hold(s) {
+    let pressed = if !live && s.page.get() != Page::Assistant && shortcuts::hold(s) {
         clock.interpolate(&[0., 8., 10., 54., 56., 100.], &[0., 0., 1., 1., 0., 0.])
     } else if live {
         clock.interpolate(&[0., 49., 50., 51., 100.], &[0., 0., 1., 0., 0.])
@@ -275,12 +277,21 @@ fn shortcut(s: Studio, clock: AnimatedValue, live: bool) -> View {
         .border_b(px(2.5))
         .border_color(rgb(t.edge))
         .bind_translate_y(&pressed.mul(2.))
-        .bind_background(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.strong), rgb(BLUE)]))
+        .bind_background(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.strong), rgb(accent())]))
         .child(
-            line(shortcuts::key_label(s), 12., t.fg)
-                .max_w(px(130.))
-                .truncate()
-                .bind_color(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.fg), rgb(0xffffff)])),
+            line(
+                if s.page.get() == Page::Assistant {
+                    shortcuts::assistant_label(s, s.tab.get())
+                        .unwrap_or_else(|| "快捷键".to_owned())
+                } else {
+                    shortcuts::key_label(s)
+                },
+                12.,
+                t.fg,
+            )
+            .max_w(px(130.))
+            .truncate()
+            .bind_color(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.fg), rgb(0xffffff)])),
         )
 }
 
@@ -338,17 +349,20 @@ fn demo_field(s: Studio, tab: usize, live: bool) -> View {
         .border_color(rgb(t.edge))
         .transition_colors()
         .duration(duration(150.))
-        .when(!live, |v| {
-            v.cursor_pointer()
-                .label("现场试说")
-                .on_press(move || s.trying.set(true))
-                .hover(move |v| {
-                    v.border_color(rgb(t.accent))
-                        .outline(px(2.))
-                        .outline_color(rgb(t.soft))
-                })
-                .child(bubble(s))
-        })
+        .when(
+            !live && s.page.get() != Page::Assistant && s.layout.get() != Layout::Pro,
+            |v| {
+                v.cursor_pointer()
+                    .label("现场试说")
+                    .on_press(move || s.trying.set(true))
+                    .hover(move |v| {
+                        v.border_color(rgb(t.accent))
+                            .outline(px(2.))
+                            .outline_color(rgb(t.soft))
+                    })
+                    .child(bubble(s))
+            },
+        )
         .when(live, |v| {
             v.border_color(rgb(t.accent))
                 .outline(px(3.))
@@ -365,7 +379,7 @@ fn send(ready: AnimatedNode) -> View {
         .rounded(px(4.))
         .items_center()
         .justify_center()
-        .bind_background(&ready.interpolate_colors(&[0., 1.], &[rgb(t.strong), rgb(BLUE)]))
+        .bind_background(&ready.interpolate_colors(&[0., 1.], &[rgb(t.strong), rgb(accent())]))
         .child(
             view()
                 .bind_opacity(&ready.mul(-1.).add(1.))
@@ -408,7 +422,7 @@ fn spoken(s: Studio, clock: AnimatedValue, tab: usize) -> View {
                                 .left(px(1.))
                                 .w(px(2.))
                                 .h(px(15.))
-                                .bg(rgb(BLUE))
+                                .bg(rgb(accent()))
                                 .bind_opacity(&blink)
                                 .bind_translate_x(&delivered.mul(156.)),
                         ),
@@ -647,7 +661,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
                             .rounded(px(4.))
                             .items_center()
                             .justify_center()
-                            .bg(rgb(if ready { BLUE } else { t.strong }))
+                            .bg(rgb(if ready { accent() } else { t.strong }))
                             .child(glyph(SEND, if ready { 0xffffff } else { t.faint }, 15.))
                     }))
                 }),
@@ -692,16 +706,19 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
 
 pub fn scene(s: Studio) -> AnyElement {
     let layout = signal((1., 44.));
+    let pro = s.layout.get_untracked() == Layout::Pro;
     let last = stored(s.tab.get_untracked());
     let filled = computed(move || s.draft.text.with(|v| !v.trim().is_empty()));
     view()
         .w_full()
-        .h(px(292.))
+        .h(px(if pro { 214. } else { 292. }))
         .items_center()
         .relative()
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
-            layout.set(if w > 580. {
+            layout.set(if pro {
+                ((w / 440.).min(1.), 16.)
+            } else if w > 580. {
                 (1.25, 32.)
             } else if w > 510. {
                 (1.12, 38.)
@@ -862,6 +879,13 @@ const SCRIPT: [&str; 4] = [
 pub fn subtitle_sample(s: Studio) -> Signal<String> {
     let sample = signal(String::new());
     let rules = s.prefs.with(|p| p.subtitle_rules());
+    let lines = s.prefs.with(|p| {
+        if p.style.scroll == 1 {
+            p.style.lines as usize
+        } else {
+            1
+        }
+    });
     let spans = SCRIPT.map(|line| line.chars().count() as u64 * 60 + 900);
     let cycle = spans.iter().sum::<u64>() + 2100;
     let update = move |elapsed: u64| {
@@ -876,7 +900,14 @@ pub fn subtitle_sample(s: Studio) -> Signal<String> {
             .chars()
             .take(1 + (ms / 60) as usize)
             .collect::<String>();
-        match application::caption_text(&current, &rules, current != sentence) {
+        let partial = current != sentence;
+        let current = SCRIPT[index.saturating_sub(lines - 1)..index]
+            .iter()
+            .copied()
+            .chain(std::iter::once(current.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        match application::caption_text(&current, &rules, partial) {
             Ok(text) => sample.set(text),
             Err(message) => s.message.set(message),
         }
@@ -909,9 +940,121 @@ pub fn subtitle_sample(s: Studio) -> Signal<String> {
     sample
 }
 
-pub fn caption_font(s: Studio, height: f32) -> f32 {
-    let percent = [0.026, 0.034, 0.042][s.prefs.with(|p| p.caption_size)];
-    (height * percent).round()
+pub struct CaptionFrame {
+    pub width: f32,
+    pub height: f32,
+    pub top: f32,
+    font_size: f32,
+    lines: i32,
+}
+
+impl CaptionFrame {
+    pub fn new(style: &application::CaptionStyle, screen_width: f32, screen_height: f32) -> Self {
+        let font_size = (screen_height * style.size as f32 / 1000.).round();
+        let lines = if style.scroll == 1 { style.lines } else { 1 };
+        let width = (screen_width * style.width as f32 / 100.).round();
+        let height = (font_size * 1.38 * lines as f32 + 28.).ceil();
+        let room = (screen_height - height).max(0.);
+        let offset = screen_height * style.offset as f32 / 200.;
+        let top = match style.position {
+            0 => room - offset,
+            1 => room / 2. + offset,
+            _ => offset,
+        }
+        .clamp(0., room)
+        .round();
+        Self {
+            width,
+            height,
+            top,
+            font_size,
+            lines,
+        }
+    }
+
+    pub fn surface(&self, s: Studio, phrase: Signal<String>) -> View {
+        let style = s.prefs.with(|p| p.style.clone());
+        let family = picker::FONTS[style.font];
+        let size = self.font_size;
+        let font = format!("600 {size}px {family}");
+        let ink = style.ink;
+        let back = (style.back << 8) | ((style.opacity * 255 + 50) / 100) as u32;
+        let width = self.width;
+        let count = self.lines as f32;
+        view()
+            .w(px(width))
+            .h(px(self.height))
+            .bg(rgba(back))
+            .rounded(px(style.radius as f32))
+            .justify_center()
+            .px(px(22.))
+            .overflow_hidden()
+            .child(caption_motion(
+                s,
+                phrase,
+                view().overflow_hidden().justify_end().child(
+                    text(move || phrase.get())
+                        .flex_none()
+                        .when(count > 1., |v| v.w_full().text_center())
+                        .when(count == 1., |v| {
+                            v.w(move || {
+                                Length::from(px(measure_text(
+                                    &format!("600 {size}px {family}"),
+                                    &phrase.get(),
+                                )
+                                .0
+                                .ceil()
+                                    + 2.))
+                            })
+                        })
+                        .font_family(family)
+                        .text_size(px(size))
+                        .line_height(nsh_core::LineHeight::Multiple(1.38))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ink))
+                        .translate_x(move || {
+                            let gap = width - 44. - measure_text(&font, &phrase.get()).0;
+                            px(if count > 1. {
+                                0.
+                            } else if gap < 0. {
+                                gap
+                            } else {
+                                gap * 0.5
+                            })
+                        }),
+                ),
+            ))
+    }
+}
+
+pub fn caption_motion(s: Studio, phrase: Signal<String>, v: View) -> View {
+    let style = s.prefs.with(|p| p.style.clone());
+    if reduce_motion() || !(style.motion || style.fade) {
+        return v;
+    }
+    let alpha = animated_value(1.);
+    let shift = animated_value(0.);
+    let prev = stored(String::new());
+    effect(move || {
+        let next = phrase.get();
+        let old = prev.replace(next.clone());
+        if next.starts_with(&old) && !old.is_empty() {
+            return;
+        }
+        if style.motion {
+            shift.set(8.);
+            let _ = shift.timing(
+                0.,
+                style.motion_ms as f32,
+                Easing::Bezier(0.22, 1., 0.36, 1.),
+            );
+        }
+        if style.fade {
+            alpha.set(0.);
+            let _ = alpha.timing(1., style.fade_ms as f32, Easing::Linear);
+        }
+    });
+    v.bind_translate_y(&shift).bind_opacity(&alpha)
 }
 pub fn subtitles(s: Studio) -> View {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -921,7 +1064,9 @@ pub fn subtitles(s: Studio) -> View {
         .map(|monitor| monitor.bounds.size)
         .unwrap_or_else(|| nsh_core::geometry::size(px(1920.), px(1080.)));
     let ratio = monitor.width.0 / monitor.height.0;
-    let size = caption_font(s, monitor.height.0);
+    let frame = s
+        .prefs
+        .with(|p| CaptionFrame::new(&p.style, monitor.width.0, monitor.height.0));
     let scale = signal(0.35);
     let running = s.busy.get() == Some((Page::Captions, Activity::Mic));
     let floating = s.floating.get();
@@ -1005,45 +1150,19 @@ pub fn subtitles(s: Studio) -> View {
             } else {
                 subtitle_sample(s)
             };
-            let width = monitor.width.0 * 0.46;
-            let font = format!("600 {size}px {FONT}");
+            let top = frame.top;
             v.child(
-                view()
-                    .absolute()
-                    .inset(px(0.))
-                    .items_center()
-                    .justify_end()
-                    .child(
-                        view()
-                            .w(px(width))
-                            .h(px(size * 1.38 + 28.))
-                            .bg(rgba(0x05070ab8))
-                            .rounded(px(18.))
-                            .mb(move || Length::from(px(monitor.height.0 * scale.get() * 0.06)))
-                            .scale(move || scale.get())
-                            .transform_origin(nsh_core::TransformOrigin {
-                                y: relative(1.).into(),
-                                ..Default::default()
-                            })
-                            .justify_center()
-                            .px(px(22.))
-                            .child(
-                                view().overflow_hidden().child(
-                                    text(move || phrase.get())
-                                        .flex_none()
-                                        .w(px(width * 2.))
-                                        .font_family(FONT)
-                                        .text_size(px(size))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .translate_x(move || {
-                                            let gap =
-                                                width - 44. - measure_text(&font, &phrase.get()).0;
-                                            px(if gap < 0. { gap } else { gap * 0.5 })
-                                        }),
-                                ),
-                            ),
-                    ),
+                view().absolute().inset(px(0.)).items_center().child(
+                    frame
+                        .surface(s, phrase)
+                        .flex_none()
+                        .mt(move || Length::from(px(top * scale.get())))
+                        .scale(move || scale.get())
+                        .transform_origin(nsh_core::TransformOrigin {
+                            y: px(0.).into(),
+                            ..Default::default()
+                        }),
+                ),
             )
         });
     view()
@@ -1061,56 +1180,164 @@ pub fn subtitles(s: Studio) -> View {
         )
 }
 
-fn example(s: Studio, tab: usize) -> View {
+pub fn assistant(s: Studio, id: usize) -> View {
     let t = theme();
-    let (a, b) = match tab {
-        1 => match s.prefs.with(|p| p.language) {
-            1 => ("Good morning!", "早上好！"),
-            2 => ("早上好！", "おはようございます。"),
-            _ => ("早上好！", "Good morning!"),
-        },
-        2 => (
-            "周五前记得发一下周报",
-            ["周五前发送周报", "本周安排 · 发送周报", "待办 · 发送周报"]
-                [s.prefs.with(|p| p.summary_style)],
-        ),
-        _ => ("嗯那个明天下午见吧", "明天下午见。"),
+    let clock = timeline(s, 8000., 85.);
+    let say = ["明天下午把方案发你", "改得正式一点", "这段代码在做什么？"][id];
+    let labels = match id {
+        1 => ["粘贴原文，开始录音", "说出要求，结束录音", "应用修改"],
+        2 => ["开始录音", "说出问题，结束录音", "提交问题，查看回答"],
+        _ => ["开始录音", "说话，结束录音", "开始翻译，查看译文"],
     };
-    let clock = timeline(s, 6000., 72.);
-    let show = clock.interpolate(&[0., 18., 28., 92., 100.], &[0., 0., 1., 1., 0.]);
+    let done = clock.interpolate(&[0., 65.9, 66., 100.], &[0., 0., 1., 1.]);
+    let sound = envelope(clock, 19., 59.);
+    let answer = clock.interpolate(&[0., 63., 65., 67., 100.], &[0., 0., 0.88, 1., 1.]);
+    let pro = s.layout.get_untracked() == Layout::Pro;
+    let scale = signal(1.);
+    let field = if id == 2 {
+        view()
+            .child(
+                view()
+                    .absolute()
+                    .top(px(6.))
+                    .left(px(20.))
+                    .w(px(240.))
+                    .h(px(62.))
+                    .p(px(12.))
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .bg(rgb(t.surface))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .children([150., 170., 90.].into_iter().enumerate().map(|(i, w)| {
+                        view()
+                            .ml(px(if i > 0 { 16. } else { 0. }))
+                            .w(px(w))
+                            .h(px(6.))
+                            .bg(rgb(t.line))
+                            .rounded_full()
+                    })),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .top(px(10.))
+                    .left(px(244.))
+                    .w(px(176.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap(px(2.))
+                    .rounded(px(8.))
+                    .bg(rgb(t.overlay))
+                    .border_1()
+                    .border_color(rgb(t.edge))
+                    .shadow(menu_shadow())
+                    .bind_opacity(&answer)
+                    .bind_translate_y(&answer.mul(-10.).add(10.))
+                    .child(line("回答", 12., t.subtle))
+                    .child(words(
+                        clock,
+                        "按行读取配置，跳过空行。",
+                        68.,
+                        82.,
+                        t.fg,
+                        12.,
+                    )),
+            )
+    } else {
+        let content = if id == 1 {
+            let selected = clock.interpolate(&[0., 2., 5., 10., 100.], &[0., 0., 0.91, 1., 1.]);
+            view()
+                .flex_1()
+                .justify_center()
+                .relative()
+                .child(
+                    view()
+                        .items_start()
+                        .bind_opacity(&done.mul(-1.).add(1.))
+                        .child(
+                            view()
+                                .absolute()
+                                .w(px(182.))
+                                .h(px(20.))
+                                .rounded(px(3.))
+                                .bg(rgba((t.accent << 8) | 89))
+                                .transform_origin(nsh_core::TransformOrigin {
+                                    x: px(0.).into(),
+                                    ..Default::default()
+                                })
+                                .bind_transform(TransformKind::ScaleX, &selected),
+                        )
+                        .child(line("这个方案我觉得还行吧，你看看", 13., t.fg)),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .child(line("该方案整体可行，请您审阅。", 13., t.fg))
+                        .bind_opacity(&done),
+                )
+        } else {
+            view().flex_1().child(
+                line("I'll send you the proposal tomorrow afternoon.", 13., t.fg)
+                    .bind_opacity(&done),
+            )
+        };
+        demo_field(s, 0, false).child(content).child(send(done))
+    };
     view()
         .w_full()
-        .max_w(px(420.))
-        .flex_col()
-        .gap(px(10.))
+        .h(px(if pro { 206. } else { 292. }))
+        .items_center()
+        .justify_center()
+        .on_layout(move |b: &Bounds<Points>| {
+            scale.set((b.size.width.0 / 460.).min(if pro { 1. } else { 1.25 }))
+        })
         .child(
             view()
-                .flex_row()
-                .gap(px(8.))
-                .items_center()
-                .child(line("示例", 12., t.muted))
-                .child(line(a, 14., t.muted)),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .px(px(14.))
-                .h(px(48.))
-                .rounded(px(8.))
-                .bg(rgb(t.surface))
-                .border_1()
-                .border_color(rgb(t.line))
-                .child(icon(Page::Assistant, t.accent, 17.))
+                .w(px(440.))
+                .h(px(160.))
+                .relative()
+                .scale(move || scale.get())
+                .child(field)
+                .child(shortcut(s, clock, false))
                 .child(
-                    line(b, 14., t.fg)
-                        .bind_opacity(&show)
-                        .bind_translate_y(&show.mul(-5.).add(5.)),
+                    view()
+                        .absolute()
+                        .top(px(72.))
+                        .w_full()
+                        .items_center()
+                        .child(
+                            view()
+                                .h(px(32.))
+                                .justify_center()
+                                .px(px(12.))
+                                .bg(rgb(t.overlay))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(t.edge))
+                                .bind_opacity(&sound)
+                                .bind_translate_y(&sound.mul(-10.).add(10.))
+                                .child(words(clock, say, 22., 46., t.fg, 13.5)),
+                        ),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(118.))
+                        .w_full()
+                        .items_center()
+                        .child(capsule(clock)),
                 ),
         )
+        .child(
+            view()
+                .absolute()
+                .bottom(px(4.))
+                .w(px(540.))
+                .scale(move || scale.get().min(1.) * 0.88)
+                .child(steps(clock, labels, 0, true, None)),
+        )
 }
-
 pub fn overview(s: Studio, page: Page) -> AnyElement {
     let filled = computed(move || s.document(page).text.with(|v| !v.is_empty()));
     let editing =
@@ -1147,6 +1374,6 @@ pub fn overview(s: Studio, page: Page) -> AnyElement {
                 .child(icon(page, t.accent, 24.))
                 .child(line(panels::tabs(page)[tab], 13., t.muted));
         }
-        example(s, tab)
+        view()
     })
 }

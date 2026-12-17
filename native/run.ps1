@@ -4,10 +4,10 @@ param(
     [string]$Screenshot,
     [ValidateSet('simple','pro','compact','narrow','phone')][string]$Mode = 'simple',
     [ValidateSet('dictation','captions','assistant','transcript','settings','models','history','lexicon')][string]$Page = 'dictation',
-    [ValidateRange(0,2)][int]$Tab = 0,
+    [ValidateRange(0,7)][int]$Tab = 0,
     [ValidateRange(0,100)][int]$Frame = 45,
     [ValidateRange(0,10000)][int]$SampleMs = 0,
-    [ValidateSet('none','microphone','language','model','real','shortcut','backup','history','rules','persona','try','processing','result')][string]$Popup = 'none',
+    [ValidateSet('none','microphone','language','model','real','shortcut','backup','history','rules','persona','try','processing','result','detail','provider','track','cloud','type','status','records','font','snippet')][string]$Popup = 'none',
     [switch]$Expanded,
     [switch]$Busy,
     [switch]$Dark

@@ -12,12 +12,85 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
         Page::Dictation => &["按键听写", "智能润色", "悬浮球"],
         Page::Captions => &["生成字幕", "实时字幕", "字幕编辑"],
         Page::Transcript => &["上传文件", "实时录音"],
-        Page::Assistant => &["智能润色", "翻译输入", "会议纪要"],
-        Page::Models => &["模型与目录"],
+        Page::Assistant => &[
+            "翻译输入",
+            "选区编辑",
+            "智能助手",
+            "同声传译",
+            "智能润色",
+            "会议纪要",
+        ],
+        Page::Models => &["用途", "本地模型", "大模型服务"],
         Page::Lexicon => &["热词与上下文", "本地规则"],
         Page::History => &["本次运行"],
         Page::Settings => &["基础", "麦克风", "关于"],
     }
+}
+
+pub const TRANSLATE: &str = "M3 5h12M9 3v2M6 9l6 6M13 5Q11 13 3 17M13 21l4-10 4 10m-6-4h4";
+pub const EDIT: &str = "m15 5 4 4M4 20l1-5L17 3a3 3 0 0 1 4 4L9 19zM13 21h8";
+pub const UPLOAD: &str = "M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5";
+pub const QUESTION: &str =
+    "M21 12a9 9 0 1 0-16.7 4.7L3 21l4.4-1.2A9 9 0 0 0 21 12M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4m0 3v.1";
+pub const AUDIO: &str = "M2 10v4m4-8v12m4-15v18m4-14v10m4-12v14m4-10v6";
+
+// 页签标识沿用功能语义，专业目录独立排序，切换模式不会把同一序号解释为另一个动作。
+pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
+    use Page::*;
+    match page {
+        Dictation => vec![
+            (0, "基础", icon_path(Settings)),
+            (2, "悬浮球", ORB),
+            (1, "智能处理", icon_path(Assistant)),
+            (3, "本地规则", icon_path(Lexicon)),
+            (4, "快捷短语", EDIT),
+            (5, "听写方案", GRID),
+        ],
+        Captions => vec![
+            (1, "基础", icon_path(Settings)),
+            (3, "翻译", TRANSLATE),
+            (4, "过滤", "M12 2 3 6v6q1 6 9 10 8-4 9-10V6zM6 6l12 11"),
+            (5, "样式", "M4 7V4h16v3M12 4v16m-4 0h8"),
+            (6, "输出", VOLUME),
+            (0, "从录音识别", icon_path(Transcript)),
+            (7, "按文稿对齐", "M3 5h18M3 10h11M3 15h18M3 20h9"),
+            (2, "字幕编辑", EDIT),
+        ],
+        Transcript => vec![
+            (1, "会议", icon_path(Dictation)),
+            (0, "文件", icon_path(Transcript)),
+            (2, "识别", icon_path(Settings)),
+        ],
+        Assistant => [TRANSLATE, EDIT, icon_path(Assistant), AUDIO]
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| (i, tabs(page)[i], path))
+            .collect(),
+        Models => vec![
+            (0, "用途", GRID),
+            (1, "本地模型", icon_path(Models)),
+            (2, "大模型服务", icon_path(Assistant)),
+        ],
+        Lexicon => vec![
+            (0, "热词", "M5 9h15M4 15h15M10 3 6 21M18 3l-4 18"),
+            (2, "上下文", icon_path(Lexicon)),
+        ],
+        Settings => vec![
+            (0, "通用", GRID),
+            (1, "音频", AUDIO),
+            (3, "快捷键", "M2 5h20v14H2zM6 9h1m2 0h1m2 0h1m2 0h1m-9 5h10"),
+            (4, "历史与学习", icon_path(History)),
+            (2, "诊断与数据", INFO),
+        ],
+        History => vec![(0, "历史", icon_path(History))],
+    }
+}
+
+pub fn title(page: Page, id: usize, pro: bool) -> &'static str {
+    if pro && let Some((_, name, _)) = sections(page).into_iter().find(|v| v.0 == id) {
+        return name;
+    }
+    tabs(page)[id]
 }
 
 fn pref(s: Studio, name: &'static str, key: fn(&mut Preferences) -> &mut bool) -> View {
@@ -124,6 +197,12 @@ fn ai(s: Studio) -> View {
         .child(pref(s, "中文数字转写", |p| &mut p.digits))
         .child(group("个性化与规则"))
         .child(row(
+            "快捷短语",
+            value("管理", NEXT, move || {
+                s.modal.set(Some((Page::Lexicon, 3)))
+            }),
+        ))
+        .child(row(
             "个性设定",
             value("常用词与背景", NEXT, move || {
                 s.modal.set(Some((Page::Lexicon, 0)))
@@ -151,6 +230,29 @@ fn intensity(s: Studio) -> View {
     })
 }
 
+fn uses(s: Studio) -> View {
+    view()
+        .child(group("语音识别"))
+        .child(dropdown(s, Picker::Asr))
+        .child(group("听写"))
+        .child(dropdown(s, Picker::Polish))
+        .child(group("手动处理"))
+        .children(
+            [
+                Task::Translate,
+                Task::Edit,
+                Task::Ask,
+                Task::Polish,
+                Task::Summary,
+            ]
+            .map(|task| dropdown(s, Picker::Usage(task))),
+        )
+        .child(line(
+            "选择服务后，手动提交的内容将发给该服务，可能收费。后台听写仅在本机处理。",
+            12.,
+            theme().muted,
+        ))
+}
 fn models(s: Studio) -> View {
     let t = theme();
     view()
@@ -221,67 +323,161 @@ fn models(s: Studio) -> View {
 }
 
 fn history(s: Studio) -> View {
+    use crate::picker::{HISTORY_STATUS, HISTORY_TYPES};
     let t = theme();
     let search = signal(String::new());
-    view()
-        .flex_col()
-        .gap(px(8.))
-        .child(editor(
-            "搜索历史",
-            "搜索本次运行的记录",
-            38.,
-            move || search.get(),
-            move |v| search.set(v.to_owned()),
-        ))
-        .child(dynamic(move || {
-            let query = search.get();
-            let records = s.history.with(|items| {
-                items
-                    .iter()
-                    .filter(|(_, v)| v.contains(&query))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            });
-            view()
-                .flex_col()
-                .when(records.is_empty(), |v| {
-                    v.child(
-                        view()
-                            .items_center()
-                            .gap(px(12.))
-                            .py(px(68.))
-                            .child(icon(Page::History, t.track, 34.))
-                            .child(line(
-                                if !query.is_empty() {
-                                    "没有匹配的记录"
-                                } else if s.prefs.with(|p| p.history) {
-                                    "本次运行暂无记录"
-                                } else {
-                                    "已关闭历史记录"
-                                },
-                                13.,
-                                t.muted,
-                            )),
-                    )
+    let offset = signal(0usize);
+    effect(move || {
+        let _ = (search.get(), s.history_kind.get(), s.history_status.get());
+        offset.set(0)
+    });
+    let matches = computed(move || {
+        let query = search.get().trim().to_lowercase();
+        let kind = s.history_kind.get();
+        let status = s.history_status.get();
+        s.history.with(|items| {
+            items
+                .iter()
+                .filter(|v| {
+                    (kind == 0 || v.kind == HISTORY_TYPES[kind])
+                        && (status == 0 || v.status == HISTORY_STATUS[status])
+                        && (query.is_empty() || v.text.to_lowercase().contains(&query))
                 })
-                .children(records.into_iter().map(|(page, value)| {
-                    let data = value.clone();
-                    let original = value.clone();
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    view()
+        .gap(px(12.))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(8.))
+                .flex_wrap()
+                .child(
+                    editor(
+                        "搜索历史",
+                        "搜索历史",
+                        30.,
+                        move || search.get(),
+                        move |v| search.set(v.into()),
+                    )
+                    .flex_1()
+                    .min_w(px(144.)),
+                )
+                .child(dropdown(s, Picker::HistoryStatus))
+                .child(dropdown(s, Picker::HistoryType)),
+        )
+        .child(dynamic(move || {
+            let records = matches.get();
+            let len = records.len();
+            let start = offset.get().min(len.saturating_sub(1) / 30 * 30);
+            view()
+                .gap(px(6.))
+                .when(len == 0, |v| {
+                    v.child(view().items_center().py(px(42.)).child(line(
+                        if !s.prefs.with(|p| p.history) {
+                            "已关闭历史记录"
+                        } else if s.history.with(Vec::is_empty) {
+                            "本次运行暂无记录"
+                        } else {
+                            "没有匹配的记录"
+                        },
+                        13.,
+                        t.muted,
+                    )))
+                })
+                .children(records.into_iter().skip(start).take(30).map(move |record| {
+                    let id = record.id;
+                    let value = signal(record.text);
+                    let editing = signal(false);
+                    let original = value.get_untracked();
                     view()
-                        .flex_col()
                         .gap(px(4.))
                         .py(px(8.))
+                        .border_b_1()
+                        .border_color(rgb(t.line))
                         .child(row(
-                            page.name(),
+                            record.kind,
                             view()
                                 .flex_row()
-                                .child(button("交给助手", false, move || {
-                                    s.assistant_input(original.clone())
-                                }))
-                                .child(copy_button(move || data.clone(), s.message)),
+                                .gap(px(6.))
+                                .items_center()
+                                .child(line(record.status, 12., t.muted))
+                                .when(!original.is_empty(), |v| {
+                                    v.child(tool("编辑", EDIT, move || editing.set(true)))
+                                        .child(button("交给助手", false, move || {
+                                            s.assistant_input(value.get_untracked())
+                                        }))
+                                        .child(copy_button(
+                                            move || value.get_untracked(),
+                                            s.message,
+                                        ))
+                                }),
                         ))
-                        .child(line(value, 14., t.fg).number_of_lines(5u32))
+                        .child(dynamic(move || {
+                            if !editing.get() {
+                                return view().child(line(value.get(), 14., t.fg));
+                            }
+                            let old = original.clone();
+                            view()
+                                .gap(px(6.))
+                                .child(editor(
+                                    "编辑记录",
+                                    "输入文本",
+                                    100.,
+                                    move || value.get(),
+                                    move |v| value.set(v.into()),
+                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap(px(8.))
+                                        .child(button("取消", false, move || {
+                                            value.set(old.clone());
+                                            editing.set(false)
+                                        }))
+                                        .child(
+                                            button("保存", true, move || {
+                                                s.history.update(|items| {
+                                                    if let Some(entry) =
+                                                        items.iter_mut().find(|v| v.id == id)
+                                                    {
+                                                        entry.text = value.get_untracked()
+                                                    }
+                                                    editing.set(false)
+                                                })
+                                            })
+                                            .disabled(move || value.with(|v| v.trim().is_empty())),
+                                        ),
+                                )
+                        }))
                 }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .when(len > 0, |v| {
+                            v.child(line(
+                                format!("{} – {} / {len}", start + 1, (start + 30).min(len)),
+                                12.,
+                                t.muted,
+                            ))
+                        })
+                        .child(
+                            button("上一页", false, move || {
+                                offset.set(start.saturating_sub(30))
+                            })
+                            .disabled(start == 0),
+                        )
+                        .child(
+                            button("下一页", false, move || offset.set(start + 30))
+                                .disabled(start + 30 >= len),
+                        ),
+                )
         }))
 }
 
@@ -334,26 +530,53 @@ fn dropzone(s: Studio, page: Page) -> View {
                     button("更换", false, pick),
                 );
             }
-            let title = if page == Page::Transcript {
+            let title = if s.layout.get_untracked() == Layout::Pro {
+                "选择或拖放音视频文件"
+            } else if page == Page::Transcript {
                 "选择或拖入录音文件"
             } else {
                 "选择或拖入音视频文件"
             };
             action(title, pick)
-                .h(px(120.))
+                .h(px(if s.layout.get_untracked() == Layout::Pro {
+                    176.
+                } else {
+                    106.
+                }))
                 .rounded(px(8.))
                 .border_1()
                 .border_dashed()
+                .bg(rgb(t.surface))
                 .border_color(move || -> AdaptiveColor {
                     rgb(if hover.get() { t.accent } else { t.edge }).into()
                 })
                 .flex_col()
                 .gap(px(6.))
                 .hover(move |v| v.bg(rgb(t.soft)).border_color(rgb(t.accent)))
-                .child(glyph("M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5", t.subtle, 22.))
+                .child(
+                    view()
+                        .items_center()
+                        .justify_center()
+                        .when(s.layout.get_untracked() == Layout::Pro, |v| {
+                            v.rounded_full()
+                                .bg(rgb(t.strong))
+                                .w(px(46.))
+                                .h(px(46.))
+                                .mb(px(6.))
+                        })
+                        .child(glyph("M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5", t.muted, 18.)),
+                )
                 .child(line(title, 13., t.fg).font_weight(FontWeight::MEDIUM))
-                .when(page == Page::Transcript, |v| {
-                    v.child(line("会议 · 电话 · 访谈 · MP3 / M4A / WAV", 12., t.subtle))
+                .when(s.layout.get_untracked() != Layout::Pro, |v| {
+                    v.child(line(
+                        if page == Page::Transcript {
+                            "会议 · 电话 · 访谈 · MP3 / M4A / WAV"
+                        } else {
+                            "MP4 · MOV · MP3 · WAV · M4A"
+                        },
+                        12.,
+                        t.subtle,
+                    ))
                 })
         }))
 }
@@ -361,30 +584,35 @@ fn dropzone(s: Studio, page: Page) -> View {
 pub fn controls(s: Studio, page: Page, tab: usize) -> View {
     let t = theme();
     let body = view().flex_col();
+    let pro = s.layout.get_untracked() == Layout::Pro && s.modal.get_untracked().is_none();
     match (page, tab) {
         (Page::Dictation, 0) if s.layout.get_untracked() != Layout::Pro => body
             .child(crate::shortcuts::rows(s))
             .child(dropdown(s, Picker::Asr))
             .child(dropdown(s, Picker::Microphone)),
         (Page::Dictation, 0) => body
-            .child(dropdown(s, Picker::Asr))
+            .child(crate::shortcuts::rows(s))
+            .child(group("识别"))
             .child(dropdown(s, Picker::Microphone))
+            .child(dropdown(s, Picker::Asr))
             .child(group("语音处理"))
             .child(pref(s, "智能润色", |p| &mut p.polish))
             .child(pref(s, "本地规则", |p| &mut p.rules))
             .child(row(
                 "热词与上下文",
                 value("编辑词库", NEXT, move || s.go(Page::Lexicon)),
-            ))
-            .child(group("快捷键"))
-            .child(crate::shortcuts::rows(s)),
+            )),
         (Page::Dictation, 1) => ai(s),
+        (Page::Dictation, 3) => rules(s),
+        (Page::Dictation, 4) => snippets(s),
+        (Page::Dictation, 5) => profiles(s),
         (Page::Dictation, _) => body.child(toggle(
             "常驻桌面悬浮球",
             move || s.orb.get(),
             move || s.orb.update(|x| *x = !*x),
         )),
 
+        (Page::Transcript, 0) if pro => dropzone(s, page),
         (Page::Captions, 0) | (Page::Transcript, 0) => body
             .child(dropzone(s, page))
             .child(group(if page == Page::Captions {
@@ -393,23 +621,107 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 "转写设置"
             }))
             .child(dropdown(s, Picker::Asr))
-            .when(page == Page::Captions, |v| v.child(filters(s))),
+            .when(page == Page::Captions, |v| {
+                v.child(row(
+                    "文稿对齐",
+                    value("编辑", EDIT, move || {
+                        s.modal.set(Some((Page::Captions, 7)))
+                    }),
+                ))
+            })
+            .child(row(
+                "本地规则",
+                view()
+                    .flex_row()
+                    .items_center()
+                    .child(button("管理", false, move || {
+                        s.modal.set(Some((Page::Lexicon, 1)))
+                    }))
+                    .child(switch(
+                        "本地规则",
+                        move || s.prefs.with(|p| p.media_rules),
+                        move || s.prefs.update(|p| p.media_rules = !p.media_rules),
+                    )),
+            )),
         (Page::Captions, 1) => body
-            .child(dropdown(s, Picker::Asr))
+            .child(group("识别"))
             .child(dropdown(s, Picker::Microphone))
-            .child(group("字幕样式"))
-            .child(select(
-                s,
-                "字幕大小",
-                &["标准", "大", "特大"],
-                |p| &mut p.caption_size,
+            .child(dropdown(s, Picker::Asr))
+            .when(!pro, |v| {
+                v.child(filters(s)).child(group("样式")).child(style(s))
+            }),
+        (Page::Captions, 3) => body
+            .child(dropdown(s, Picker::Language))
+            .child(pref(s, "双语字幕", |p| &mut p.caption_bilingual))
+            .child(
+                button("翻译字幕", true, move || s.translate_track()).disabled(move || {
+                    s.captions.text.with(String::is_empty) || s.busy.get().is_some()
+                }),
+            )
+            .child(line("使用本地模型翻译当前字幕，保留时间轴。", 12., t.muted)),
+        (Page::Captions, 4) => filters(s),
+        (Page::Captions, 5) => style(s),
+        (Page::Captions, 6) => body
+            .child(toggle(
+                "桌面字幕窗口",
+                move || s.floating.get(),
+                move || s.floating.update(|v| *v = !*v),
             ))
-            .child(filters(s)),
+            .child(group("导出字幕"))
+            .children(
+                [
+                    ("SRT", crate::application::Export::Srt),
+                    ("VTT", crate::application::Export::Vtt),
+                    ("纯文本", crate::application::Export::Text),
+                ]
+                .map(|(name, format)| {
+                    row(
+                        name,
+                        button("导出", false, move || s.export(Page::Captions, format))
+                            .disabled(move || s.captions.text.with(String::is_empty)),
+                    )
+                }),
+            ),
+        (Page::Captions, 7) => body
+            .gap(px(10.))
+            .child(group("文稿"))
+            .child(editor(
+                "文稿",
+                "每行一句，按已有字幕时间轴对齐",
+                180.,
+                move || s.script.get(),
+                move |v| s.script.set(v.into()),
+            ))
+            .child(
+                button("按文稿对齐", true, move || s.align()).disabled(move || {
+                    s.captions.text.with(String::is_empty)
+                        || s.script.with(|v| v.trim().is_empty())
+                        || s.busy.get().is_some()
+                }),
+            )
+            .child(line(
+                "先从录音识别或导入字幕。词级时间按字幕分段估算。",
+                12.,
+                t.muted,
+            )),
         (Page::Captions, _) => body
             .child(button("导入已有字幕文件", false, move || {
                 s.import_captions()
             }))
             .child(group("批量调整"))
+            .child(row(
+                "全局偏移",
+                view()
+                    .flex_row()
+                    .gap(px(4.))
+                    .children([-500, -100, 100, 500].map(move |ms| {
+                        button(&format!("{ms:+}"), false, move || s.offset(ms)).disabled(
+                            move || {
+                                s.busy.get().is_some() || s.captions.text.with(String::is_empty)
+                            },
+                        )
+                    })),
+            ))
             .child(row(
                 "本地规则",
                 button("配置", false, move || {
@@ -423,20 +735,49 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                         || s.captions.text.with(String::is_empty)
                 }),
             ),
+        (Page::Transcript, 2) => body
+            .child(dropdown(s, Picker::Asr))
+            .child(dropdown(s, Picker::Microphone))
+            .child(group("AI 纪要"))
+            .child(dropdown(s, Picker::Usage(Task::Summary)))
+            .child(summary_style(s)),
         (Page::Transcript, _) => body
             .child(group("实时会议录音"))
             .child(dropdown(s, Picker::Asr))
             .child(dropdown(s, Picker::Microphone)),
-        (Page::Assistant, _) => body
-            .child(dropdown(s, Picker::Polish))
-            .when(tab == 0, |v| v.child(intensity(s)))
-            .when(tab == 1, |v| v.child(dropdown(s, Picker::Language)))
-            .when(tab == 2, |v| {
-                v.child(select(
-                    s,
-                    "输出格式",
-                    &["纪要", "简报", "待办"],
-                    |p| &mut p.summary_style,
+        (Page::Assistant, 3) => body
+            .gap(px(12.))
+            .child(group("尚未安装同声传译插件"))
+            .child(line("测试版暂未接入同声传译插件。", 13., t.muted)),
+        (Page::Assistant, _) => {
+            let task = Task::assistant(tab).expect("助手操作");
+            body.when(tab < 3, |v| {
+                v.child(crate::shortcuts::assistant_row(s, tab, "快捷键"))
+            })
+            .child(dropdown(s, Picker::Usage(task)))
+            .when(task == Task::Translate, |v| {
+                v.child(dropdown(s, Picker::Language))
+            })
+            .when(task == Task::Polish, |v| v.child(intensity(s)))
+            .when(task == Task::Summary, |v| v.child(summary_style(s)))
+            .when(tab < 3, |v| {
+                v.child(row(
+                    if tab == 1 {
+                        "语音指令"
+                    } else {
+                        "语音输入"
+                    },
+                    button("开始录音", false, move || s.voice_input(tab))
+                        .disabled(move || s.busy.get().is_some()),
+                ))
+            })
+            .when(task == Task::Edit, |v| {
+                v.child(group("修改要求")).child(editor(
+                    "修改要求",
+                    "例如，改得正式一点",
+                    36.,
+                    move || s.command.get(),
+                    move |v| s.command.set(v.into()),
                 ))
             })
             .child(
@@ -444,7 +785,11 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(group("原文"))
+                    .child(group(if task == Task::Ask {
+                        "问题"
+                    } else {
+                        "原文"
+                    }))
                     .child(when(
                         move || s.assistant.has_previous(),
                         move || button("切换草稿", false, move || s.assistant.swap()),
@@ -453,39 +798,96 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             .child(editor(
                 "助手输入",
                 "输入或粘贴文本",
-                170.,
+                144.,
                 move || s.assistant.text.get(),
                 move |v| s.assistant.text.set(v.into()),
-            )),
-        (Page::Models, _) => models(s),
-        (Page::Lexicon, 0) => body
-            .gap(px(8.))
-            .child(group("热词"))
-            .child(setting(
-                s,
-                "热词",
-                "每行一个词，用于本地润色与纪要",
-                166.,
-                |p| &mut p.vocabulary,
             ))
-            .child(group("润色上下文"))
-            .child(setting(
-                s,
-                "上下文",
-                "提供术语、场景或书写习惯",
-                120.,
-                |p| &mut p.context,
-            )),
-        (Page::Lexicon, _) => rules(s),
+            .child(when(
+                move || s.prefs.with(|p| p.service(task).is_some()),
+                move || {
+                    line(
+                        "提交后会将文本和指令发送给所选服务，可能收费。",
+                        12.,
+                        t.muted,
+                    )
+                    .mt(px(8.))
+                },
+            ))
+        }
+        (Page::Models, 0) => uses(s),
+        (Page::Models, 1) => models(s),
+        (Page::Models, _) => crate::services::list(s),
+        (Page::Lexicon, 1) => rules(s),
+        (Page::Lexicon, 0) if pro => vocabulary(s),
+        (Page::Lexicon, _) => body
+            .gap(px(8.))
+            .when(tab == 0, |v| {
+                v.child(group("热词")).child(setting(
+                    s,
+                    "热词",
+                    "每行一个词，用于本地润色与纪要",
+                    166.,
+                    |p| &mut p.vocabulary,
+                ))
+            })
+            .when(!pro || tab == 2, |v| {
+                v.child(group("上下文")).child(setting(
+                    s,
+                    "上下文",
+                    "提供术语、场景或书写习惯",
+                    120.,
+                    |p| &mut p.context,
+                ))
+            }),
         (Page::History, _) => history(s),
         (Page::Settings, 0) => body
-            .child(group("界面"))
+            .child(
+                view()
+                    .mt(px(20.))
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(line(if pro { "外观" } else { "界面" }, 12., t.muted))
+                    .child(button("恢复默认", false, move || {
+                        s.prefs.update(|p| {
+                            p.accent = 0;
+                            p.theme = 0
+                        })
+                    })),
+            )
             .child(mode_switch(s))
-            .child(select(s, "外观", &["系统", "浅色", "深色"], |p| {
-                &mut p.theme
-            }))
-            .child(group("本机"))
-            .child(pref(s, "本次运行保留历史", |p| &mut p.history))
+            .child(select(
+                s,
+                if pro { "整体色调" } else { "外观色调" },
+                &["跟随系统", "浅色", "深色"],
+                |p| &mut p.theme,
+            ))
+            .child(row(
+                if pro { "强调色" } else { "主题色" },
+                view()
+                    .flex_row()
+                    .gap(px(8.))
+                    .children(ACCENTS.into_iter().enumerate().map(move |(i, c)| {
+                        let name = ["蓝色", "紫色", "绿色", "橙色", "玫红色"][i];
+                        action(name, move || s.prefs.update(|p| p.accent = i))
+                            .rounded_full()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .px(px(0.))
+                            .bg(rgb(c))
+                            .hover(move |v| v.bg(rgb(c)))
+                            .tooltip(line(name, 12., t.fg))
+                            .when(s.prefs.with_untracked(|p| p.accent == i), |v| {
+                                v.outline(px(1.5))
+                                    .outline_offset(px(3.))
+                                    .outline_color(rgb(t.fg))
+                            })
+                    })),
+            ))
+            .when(!pro, |v| {
+                v.child(group("本机"))
+                    .child(pref(s, "本次运行保留历史", |p| &mut p.history))
+            })
             .when(s.layout.get_untracked() == Layout::Single, |v| {
                 v.child(row(
                     "模型与服务",
@@ -493,6 +895,20 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 ))
             }),
         (Page::Settings, 1) => dropdown(s, Picker::Microphone),
+        (Page::Settings, 3) => body
+            .child(group("语音输入"))
+            .child(crate::shortcuts::rows(s))
+            .child(group("智能助手"))
+            .children(
+                (0..3)
+                    .map(move |i| crate::shortcuts::assistant_row(s, i, tabs(Page::Assistant)[i])),
+            ),
+        (Page::Settings, 4) => body
+            .child(pref(s, "本次运行保留历史", |p| &mut p.history))
+            .child(row(
+                "听写历史",
+                value("查看", NEXT, move || s.go(Page::History)),
+            )),
         (Page::Settings, _) => body
             .gap(px(12.))
             .pt(px(18.))
@@ -510,7 +926,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                     )),
             )
             .child(line(
-                "仅使用本地模型。偏好独立保存，退出测试版后清空本次历史。",
+                "偏好独立保存，退出测试版后清空本次历史。",
                 13.,
                 t.muted,
             )),
@@ -562,13 +978,24 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 )
                 .child(line(label, 13., 0xffffff));
         }
-        if page == Page::Assistant && tab != 0 && s.available.get().1 != Model::Current {
-            return primary_face(action("选择 v2.2 模型以继续", move || {
-                s.go(Page::Models)
-            }))
-            .h(px(height))
-            .child(icon(Page::Models, 0xffffff, 16.))
-            .child(line("选择 v2.2 模型以继续", 13., 0xffffff));
+        let task = Task::assistant(tab);
+        if page == Page::Assistant && task.is_none()
+            || page == Page::Transcript && tab == 2
+            || page == Page::Captions && tab == 7
+        {
+            return view();
+        }
+        if page == Page::Assistant
+            && task.is_some_and(|task| {
+                s.prefs.with(|p| p.service(task).is_none())
+                    && (task == Task::Ask
+                        || (task != Task::Polish && s.available.get().1 != Model::Current))
+            })
+        {
+            return primary_face(action("配置模型", move || s.go(Page::Models)))
+                .h(px(height))
+                .child(icon(Page::Models, 0xffffff, 16.))
+                .child(line("配置模型", 13., 0xffffff));
         }
         if page == Page::Captions && tab == 2 {
             return view();
@@ -577,7 +1004,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
         let label = match page {
             Page::Transcript if file => "开始转写",
             Page::Captions if file => "生成字幕",
-            Page::Assistant => ["开始润色", "开始翻译", "生成纪要"][tab],
+            Page::Assistant => ["开始翻译", "应用修改", "提问", "", "开始润色", "生成纪要"][tab],
             Page::Dictation => "开始听写",
             Page::Captions => "开始字幕",
             _ => "开始录制会议",
@@ -588,29 +1015,32 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                     s.start(page, Source::File(path))
                 }
             }
-            Page::Assistant => s.transform(
-                [Task::Polish, Task::Translate, Task::Summary][tab],
-                s.assistant.text,
+            Page::Assistant => s.start(
+                page,
+                Source::Text(task.expect("助手操作"), s.assistant.text.get_untracked()),
             ),
             _ => s.start(page, Source::Microphone),
         };
-        primary_face(action(label, start))
-            .h(px(height))
-            .disabled(move || {
-                (file && s.media(page).with(Option::is_none))
-                    || (page == Page::Assistant && s.assistant.text.with(|v| v.trim().is_empty()))
+        let disabled = (file && s.media(page).with(Option::is_none))
+            || (page == Page::Assistant && tab == 1 && s.command.with(|v| v.trim().is_empty()))
+            || (page == Page::Assistant && s.assistant.text.with(|v| v.trim().is_empty()));
+        let t = theme();
+        action(label, start)
+            .when(!disabled, primary_face)
+            .when(disabled, |v| {
+                v.bg(rgb(t.strong))
+                    .disabled_style(move |v| v.opacity(1.).bg(rgb(t.strong)))
             })
+            .h(px(height))
+            .disabled(disabled)
             .gap(px(7.))
-            .child(icon(
-                if page == Page::Transcript && tab == 1 {
-                    Page::Dictation
-                } else {
-                    page
-                },
-                0xffffff,
-                16.,
-            ))
-            .child(line(label, 13.5, 0xffffff).font_weight(FontWeight::MEDIUM))
+            .when(page == Page::Dictation, |v| {
+                v.child(icon(page, 0xffffff, 16.))
+            })
+            .child(
+                line(label, 13.5, if disabled { t.faint } else { 0xffffff })
+                    .font_weight(FontWeight::MEDIUM),
+            )
     })
 }
 
@@ -650,7 +1080,7 @@ pub fn more(s: Studio) -> View {
             s.more.set(true)
         })
         .flex_1()
-        .min_h(px(152.))
+        .min_h(px(138.))
         .p(px(20.))
         .gap(px(0.))
         .rounded(px(8.))
@@ -659,8 +1089,8 @@ pub fn more(s: Studio) -> View {
         .bg(rgb(t.surface))
         .flex_col()
         .items_start()
-        .justify_start()
-        .hover(move |v| v.border_color(rgb(t.edge)))
+        .justify_between()
+        .hover(move |v| v.border_color(rgb(t.edge)).bg(rgb(t.hover)))
         .child(
             view()
                 .w_full()
@@ -679,7 +1109,28 @@ pub fn more(s: Studio) -> View {
                         .justify_center()
                         .child(glyph(path, t.accent, 18.)),
                 )
-                .child(glyph(NEXT, t.faint, 16.)),
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(8.))
+                        .items_center()
+                        .when_some(crate::shortcuts::assistant_label(s, i), |v, key| {
+                            v.child(line(key, 11., t.muted))
+                        })
+                        .when(i == 3, |v| {
+                            v.child(
+                                view()
+                                    .border_1()
+                                    .border_color(rgb(t.line))
+                                    .rounded(px(4.))
+                                    .bg(rgb(t.bg))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .child(line("需插件", 11., t.subtle)),
+                            )
+                        })
+                        .child(glyph(NEXT, t.faint, 16.)),
+                ),
         )
         .child(
             line(label, 14.5, t.fg)
@@ -690,7 +1141,7 @@ pub fn more(s: Studio) -> View {
     };
     view().flex_1().child(
         scroll().flex_1().child(
-            view().items_center().p(px(32.)).child(
+            view().items_center().px(px(28.)).py(px(36.)).child(
                 view()
                     .w_full()
                     .max_w(px(820.))
@@ -707,19 +1158,19 @@ pub fn more(s: Studio) -> View {
                         view()
                             .mt(px(24.))
                             .flex_row()
-                            .when(s.layout.get() == Layout::Single, |v| v.flex_col())
+                            .when(s.width.get() < 640., |v| v.flex_col())
                             .gap(px(14.))
                             .child(card(
-                                1,
+                                0,
                                 "翻译输入",
-                                "将输入的文字翻译为指定语言。",
-                                "M3 5h12M9 3v2M6 9l6 6M13 5Q11 13 3 17M13 21l4-10 4 10m-6-4h4",
+                                "录音或输入文字，确认后翻译为目标语言。",
+                                TRANSLATE,
                             ))
                             .child(card(
-                                0,
-                                "智能润色",
-                                "去掉口头语、纠正改口并补全标点。",
-                                icon_path(Page::Assistant),
+                                1,
+                                "选区编辑",
+                                "粘贴原文，说出修改要求，确认后查看改写结果。",
+                                EDIT,
                             )),
                     )
                     .child(
@@ -727,17 +1178,581 @@ pub fn more(s: Studio) -> View {
                             .mt(px(14.))
                             .flex_row()
                             .gap(px(14.))
+                            .when(s.width.get() < 640., |v| v.flex_col())
                             .child(card(
                                 2,
-                                "会议纪要",
-                                "整理会议摘要、核心观点与待办事项。",
-                                icon_path(Page::Transcript),
+                                "智能助手",
+                                "用语音或文字提问，提交给所选模型。",
+                                QUESTION,
                             ))
-                            .when(s.layout.get() != Layout::Single, |v| {
-                                v.child(view().flex_1())
-                            }),
+                            .child(card(
+                                3,
+                                "同声传译",
+                                "实时翻译语音和字幕，测试版暂未接入插件。",
+                                AUDIO,
+                            )),
                     ),
             ),
         ),
     )
+}
+
+fn summary_style(s: Studio) -> View {
+    select(s, "输出格式", &["纪要", "简报", "待办"], |p| {
+        &mut p.summary_style
+    })
+}
+fn style(s: Studio) -> View {
+    let pro = s.layout.get_untracked() == Layout::Pro;
+    let placement = move || {
+        view()
+            .child(select(s, "位置", &["底部", "居中", "顶部"], |p| {
+                &mut p.style.position
+            }))
+            .child(range(
+                s,
+                "位置偏移",
+                (-34, 40, 1),
+                |p| &mut p.offset,
+                |v| format!("{:.1}%", v as f32 / 2.),
+            ))
+    };
+    view()
+        .child(select(
+            s,
+            "更新方式",
+            &["单句替换", "滚动累积"],
+            |p| &mut p.style.scroll,
+        ))
+        .child(when(
+            move || s.prefs.with(|p| p.style.scroll == 1),
+            move || {
+                range(
+                    s,
+                    "显示行数",
+                    (1, 4, 1),
+                    |p| &mut p.lines,
+                    |v| format!("{v} 行"),
+                )
+            },
+        ))
+        .when(!pro, |v| v.child(placement()))
+        .when(pro, |v| {
+            v.child(group("文字")).child(dropdown(s, Picker::Font))
+        })
+        .child(range(
+            s,
+            "字号",
+            (15, 60, 1),
+            |p| &mut p.size,
+            |v| format!("{:.1}%", v as f32 / 10.),
+        ))
+        .child(color_row(s, "字体颜色", |p| &mut p.ink))
+        .when(pro, |v| v.child(group("字幕框")))
+        .child(range(
+            s,
+            "字幕宽度",
+            (20, 70, 1),
+            |p| &mut p.width,
+            |v| format!("{v}%"),
+        ))
+        .child(color_row(s, "背景颜色", |p| &mut p.back))
+        .child(range(
+            s,
+            "背景不透明",
+            (0, 100, 1),
+            |p| &mut p.opacity,
+            |v| format!("{v}%"),
+        ))
+        .child(range(
+            s,
+            "圆角",
+            (0, 36, 1),
+            |p| &mut p.radius,
+            |v| format!("{v}px"),
+        ))
+        .when(pro, |v| v.child(group("位置")).child(placement()))
+        .child(group("动画"))
+        .child(pref(s, "位移动画", |p| &mut p.style.motion))
+        .when(pro, |v| {
+            v.child(range(
+                s,
+                "位移时长",
+                (60, 400, 10),
+                |p| &mut p.motion_ms,
+                |v| format!("{v}ms"),
+            ))
+        })
+        .child(pref(s, "淡入淡出", |p| &mut p.style.fade))
+        .when(pro, |v| {
+            v.child(range(
+                s,
+                "淡入时长",
+                (60, 500, 10),
+                |p| &mut p.fade_ms,
+                |v| format!("{v}ms"),
+            ))
+        })
+}
+
+fn range(
+    s: Studio,
+    name: &'static str,
+    (min, max, step): (i32, i32, i32),
+    key: fn(&mut crate::application::CaptionStyle) -> &mut i32,
+    format: fn(i32) -> String,
+) -> View {
+    let t = theme();
+    let current = computed(move || s.prefs.with(|p| *key(&mut p.style.clone())));
+    let ratio = move || (current.get() - min) as f32 / (max - min) as f32;
+    let width = signal(164f32);
+    let set = move |n: i32| s.prefs.update(|p| *key(&mut p.style) = n.clamp(min, max));
+    let seek = move |x: f32| {
+        set(min
+            + (((x - 6.) / (width.get_untracked() - 12.).max(1.) * ((max - min) / step) as f32)
+                .round() as i32)
+                * step)
+    };
+    row(
+        name,
+        view()
+            .flex_row()
+            .items_center()
+            .w(px(248.))
+            .max_w(relative(0.68))
+            .gap(px(10.))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .relative()
+                    .h(px(28.))
+                    .px(px(6.))
+                    .justify_center()
+                    .focusable(true)
+                    .label(name)
+                    .cursor_pointer()
+                    .pointer_events(nsh_core::PointerEvents::BoxOnly)
+                    .focus_visible(move |v| v.outline(px(1.)).outline_color(rgb(t.accent)))
+                    .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+                    .claim_touches(TouchClaim::on_move())
+                    .on_responder_move(move |e: &ResponderEvent| seek(e.location.x.0))
+                    .on_press(move |e: &PressEvent| {
+                        if e.clicks == 2 {
+                            set(*key(&mut Default::default()))
+                        } else if e.clicks == 1 {
+                            seek(e.position.x.0)
+                        }
+                    })
+                    .on_key_down(move |e: &KeyEvent| match e.key.as_ref() {
+                        "Home" => set(min),
+                        "End" => set(max),
+                        "ArrowLeft" | "ArrowDown" => set(current.get_untracked() - step),
+                        "ArrowRight" | "ArrowUp" => set(current.get_untracked() + step),
+                        _ => {}
+                    })
+                    .child(
+                        view().rounded_full().h(px(4.)).bg(rgb(t.line)).child(
+                            view()
+                                .h_full()
+                                .rounded_full()
+                                .bg(rgb(accent()))
+                                .w(move || Length::from(relative(ratio()))),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .left(move || Length::from(px(ratio() * (width.get() - 12.))))
+                            .w(px(12.))
+                            .h(px(12.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(t.edge))
+                            .shadow_sm()
+                            .bg(rgb(0xffffff)),
+                    ),
+            )
+            .child(
+                text(move || format(current.get()))
+                    .w(px(58.))
+                    .font_family(FONT)
+                    .text_size(px(12.))
+                    .text_color(rgb(t.muted))
+                    .text_right(),
+            ),
+    )
+}
+
+fn color_row(
+    s: Studio,
+    name: &'static str,
+    key: fn(&mut crate::application::CaptionStyle) -> &mut u32,
+) -> View {
+    let value = move || s.prefs.with(|p| *key(&mut p.style.clone()));
+    let field = signal(format!("#{:06x}", value()));
+    row(
+        name,
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                view()
+                    .rounded(px(4.))
+                    .w(px(28.))
+                    .h(px(28.))
+                    .border_1()
+                    .border_color(rgb(theme().line))
+                    .bg(move || -> AdaptiveColor { rgb(value()).into() }),
+            )
+            .child(
+                editor(
+                    name,
+                    "#ffffff",
+                    32.,
+                    move || field.get(),
+                    move |v| {
+                        field.set(v.into());
+                        let raw = v.trim().trim_start_matches('#');
+                        if raw.len() == 6
+                            && let Ok(color) = u32::from_str_radix(raw, 16)
+                        {
+                            s.prefs.update(|p| *key(&mut p.style) = color)
+                        }
+                    },
+                )
+                .w(px(112.))
+                .on_blur(move || field.set(format!("#{:06x}", value()))),
+            ),
+    )
+}
+fn remove(label: &str, delete: impl Fn() + 'static + Copy) -> View {
+    let asking = signal(false);
+    view()
+        .child(dynamic(move || {
+            if asking.get() {
+                view()
+                    .flex_row()
+                    .child(button("取消", false, move || asking.set(false)))
+                    .child(button("确认删除", false, delete))
+            } else {
+                tool(
+                    "删除",
+                    "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
+                    move || asking.set(true),
+                )
+            }
+        }))
+        .label(label.to_owned())
+}
+pub fn snippets(s: Studio) -> View {
+    let t = theme();
+    let search = signal(String::new());
+    let test = signal(String::new());
+    let items = computed(move || s.prefs.with(|p| p.snippets.clone()));
+    view()
+        .gap(px(8.))
+        .child(pref(s, "启用快捷短语", |p| &mut p.snippets_enabled))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    editor(
+                        "搜索短语",
+                        "搜索短语",
+                        32.,
+                        move || search.get(),
+                        move |v| search.set(v.into()),
+                    )
+                    .flex_1(),
+                )
+                .child(button("新增短语", true, move || {
+                    s.modal.set(Some((Page::Dictation, 0)))
+                })),
+        )
+        .child(dynamic(move || {
+            let filter = search.get();
+            view().children(
+                items
+                    .get()
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.trigger.contains(&filter) || v.content.contains(&filter))
+                    .map(move |(i, item)| {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(8.))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(line(item.trigger, 13.5, t.fg))
+                                    .child(line(item.content, 12., t.muted).truncate()),
+                            )
+                            .child(tool("编辑", EDIT, move || {
+                                s.modal.set(Some((Page::Dictation, i + 1)))
+                            }))
+                            .child(remove("删除短语", move || {
+                                s.prefs.update(|p| {
+                                    p.snippets.remove(i);
+                                })
+                            }))
+                    }),
+            )
+        }))
+        .child(group("匹配测试"))
+        .child(editor(
+            "测试短语",
+            "输入识别结果",
+            34.,
+            move || test.get(),
+            move |v| test.set(v.into()),
+        ))
+        .child(
+            text(move || {
+                let value = test.get();
+                if value.is_empty() {
+                    String::new()
+                } else {
+                    s.prefs
+                        .with(|p| p.snippet(&value))
+                        .unwrap_or_else(|| "未匹配".into())
+                }
+            })
+            .font_family(FONT)
+            .text_color(rgb(t.muted))
+            .text_size(px(13.)),
+        )
+}
+pub fn snippet_form(s: Studio, tab: usize) -> View {
+    let index = tab.checked_sub(1);
+    let current = index.and_then(|i| s.prefs.with_untracked(|p| p.snippets.get(i).cloned()));
+    let trigger = signal(
+        current
+            .as_ref()
+            .map(|v| v.trigger.clone())
+            .unwrap_or_default(),
+    );
+    let content = signal(current.map(|v| v.content).unwrap_or_default());
+    let error = signal(String::new());
+    let save = move || {
+        let trigger = trigger.get_untracked().trim().to_owned();
+        if s.prefs.with_untracked(|p| {
+            p.snippets
+                .iter()
+                .enumerate()
+                .any(|(i, v)| Some(i) != index && v.trigger == trigger)
+        }) {
+            error.set("触发词已存在".into());
+            return;
+        }
+        let item = crate::application::Snippet {
+            trigger,
+            content: content.get_untracked(),
+        };
+        s.prefs.update(|p| {
+            if let Some(i) = index {
+                p.snippets[i] = item
+            } else {
+                p.snippets.push(item)
+            }
+        });
+        s.modal.set(None)
+    };
+    view()
+        .gap(px(10.))
+        .child(group("触发词"))
+        .child(editor(
+            "触发词",
+            "说出此词时插入短语",
+            34.,
+            move || trigger.get(),
+            move |v| trigger.set(v.into()),
+        ))
+        .child(group("短语内容"))
+        .child(editor(
+            "短语内容",
+            "输入完整内容",
+            156.,
+            move || content.get(),
+            move |v| content.set(v.into()),
+        ))
+        .child(
+            text(move || error.get())
+                .text_color(rgb(RED))
+                .font_family(FONT),
+        )
+        .child(button("保存", true, save).disabled(move || {
+            trigger.with(|v| v.trim().is_empty()) || content.with(|v| v.trim().is_empty())
+        }))
+}
+fn profiles(s: Studio) -> View {
+    let name = signal(String::new());
+    let items = computed(move || s.prefs.with(|p| p.profiles.clone()));
+    let save = move || {
+        let value = name.get_untracked().trim().to_owned();
+        if items.with_untracked(|list| list.iter().any(|v| v.name == value)) {
+            s.message.set("方案名称已存在".into());
+            return;
+        }
+        s.prefs.update(|p| {
+            p.profiles.push(crate::application::Profile {
+                name: value,
+                polish: p.polish,
+                level: p.level,
+                digits: p.digits,
+                rules: p.rules,
+                context: p.context.clone(),
+            })
+        });
+        name.set(String::new())
+    };
+    view()
+        .gap(px(12.))
+        .child(
+            view()
+                .flex_row()
+                .gap(px(10.))
+                .child(
+                    editor(
+                        "方案名称",
+                        "方案名称",
+                        32.,
+                        move || name.get(),
+                        move |v| name.set(v.into()),
+                    )
+                    .flex_1(),
+                )
+                .child(
+                    button("保存当前方案", true, save)
+                        .disabled(move || name.with(|v| v.trim().is_empty())),
+                ),
+        )
+        .child(line(
+            "应用方案会切换智能润色、整理程度、中文数字转写、本地规则开关及上下文。",
+            12.,
+            theme().muted,
+        ))
+        .child(dynamic(move || {
+            view().children(
+                items
+                    .get()
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(i, profile)| {
+                        let apply = move || {
+                            s.prefs.update(|p| {
+                                p.polish = profile.polish;
+                                p.rules = profile.rules;
+                                p.level = profile.level.min(2);
+                                p.digits = profile.digits;
+                                p.context = profile.context.clone();
+                            })
+                        };
+                        row(
+                            &profile.name,
+                            view()
+                                .flex_row()
+                                .child(button("应用", false, apply))
+                                .child(remove("删除方案", move || {
+                                    s.prefs.update(|p| {
+                                        p.profiles.remove(i);
+                                    })
+                                })),
+                        )
+                    }),
+            )
+        }))
+}
+
+fn vocabulary(s: Studio) -> View {
+    let words = computed(move || s.prefs.with(|p| p.vocabulary.clone()));
+    let draft = signal(String::new());
+    let save = move || {
+        let mut entries = words
+            .get_untracked()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for word in draft
+            .get_untracked()
+            .split(['，', ',', '、', '\n'])
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if !entries.iter().any(|v| v == word) {
+                entries.push(word.to_owned())
+            }
+        }
+        if entries.len() > 500 {
+            s.message.set("热词最多 500 个".into());
+            return;
+        }
+        s.prefs.update(|p| p.vocabulary = entries.join("\n"));
+        draft.set(String::new())
+    };
+    view()
+        .child(
+            view()
+                .flex_row()
+                .gap(px(8.))
+                .child(
+                    editor(
+                        "添加热词",
+                        "输入热词，回车添加（人名、品牌、专业术语）",
+                        30.,
+                        move || draft.get(),
+                        move |v| draft.set(v.into()),
+                    )
+                    .flex_1()
+                    .on_submit(move |_: &str| save()),
+                )
+                .child(
+                    button("＋ 添加", true, save)
+                        .disabled(move || draft.with(|v| v.trim().is_empty())),
+                ),
+        )
+        .child(dynamic(move || {
+            let t = theme();
+            let terms = words.get();
+            if terms.is_empty() {
+                return view().items_center().py(px(42.)).child(line(
+                    "还没有热词，在上方输入常用人名、品牌名或术语即可添加。",
+                    12.5,
+                    t.muted,
+                ));
+            }
+            view()
+                .flex_row()
+                .flex_wrap()
+                .pt(px(16.))
+                .gap(px(8.))
+                .children(terms.lines().enumerate().map(|(i, term)| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(rgb(t.surface))
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .pl(px(8.))
+                        .child(line(term, 13., t.fg))
+                        .child(remove("删除热词", move || {
+                            s.prefs.update(|p| {
+                                p.vocabulary = p
+                                    .vocabulary
+                                    .lines()
+                                    .enumerate()
+                                    .filter_map(|(n, v)| (n != i).then_some(v))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                        }))
+                }))
+        }))
 }
