@@ -9,23 +9,23 @@
       "upstreamRepo": "https://github.com/rime/weasel",
       "upstreamCommit": "78ca35b4d2bacd8066ac4379b8ba5b2182b5ada7",
       "sourceRepo": "https://github.com/henjicc/sayit-weasel",
-      "sourceCommit": "60ef016d98751201a7e4fc22f75097b42f2f3078",
-      "version": "0.1.8",
-      "releaseUrl": "https://github.com/henjicc/sayit-weasel/releases/tag/v0.1.8",
+      "sourceCommit": "fecd37dc8760f8458e37c6d92987a8567384e391",
+      "version": "0.1.9",
+      "releaseUrl": "https://github.com/henjicc/sayit-weasel/releases/tag/v0.1.9",
       "files": [
         {
           "arch": "x64",
           "filename": "sayit-tsf-x64.dll",
-          "url": "https://github.com/henjicc/sayit-weasel/releases/download/v0.1.8/sayit-tsf-x64.dll",
-          "sha256": "e6e620af1facecad1977c16809d9d019a3297a0a31f4c5be6d830539b958cf38",
+          "url": "https://github.com/henjicc/sayit-weasel/releases/download/v0.1.9/sayit-tsf-x64.dll",
+          "sha256": "bae97d906688059c3509c6b3e3217a93cd912962370f6054864ef6884a72e426",
           "size": 947712
         },
         {
           "arch": "x86",
           "filename": "sayit-tsf-x86.dll",
-          "url": "https://github.com/henjicc/sayit-weasel/releases/download/v0.1.8/sayit-tsf-x86.dll",
-          "sha256": "f3de7511282486b305a6647ff170108a322aa9ab284b244e4bc5cf9c8fd0f354",
-          "size": 878080
+          "url": "https://github.com/henjicc/sayit-weasel/releases/download/v0.1.9/sayit-tsf-x86.dll",
+          "sha256": "fd46245ef0771d43a4a95fff8247e992ad7445dfa0ad3d87c54e9e90cc6b7c69",
+          "size": 878592
         }
       ]
     },
