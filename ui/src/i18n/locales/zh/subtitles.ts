@@ -302,4 +302,8 @@ export const zhSubtitles = {
   "subtitles.preview.modeGroupAria": "字幕预览方式",
   "subtitles.preview.quickMode": "快速预览",
   "subtitles.preview.realMode": "真实预览",
+
+  // Live subtitle export
+  "subtitles.live.exportDefaultName": "实时字幕",
+  "subtitles.live.exportEmpty": "暂无可导出的实时字幕记录",
 } as const;

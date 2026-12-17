@@ -304,4 +304,8 @@ export const enSubtitles: Record<keyof typeof zhSubtitles, string> = {
   "subtitles.preview.modeGroupAria": "Subtitle preview mode",
   "subtitles.preview.quickMode": "Quick Preview",
   "subtitles.preview.realMode": "Desktop Preview",
+
+  // Live subtitle export
+  "subtitles.live.exportDefaultName": "live-subtitles",
+  "subtitles.live.exportEmpty": "No live subtitle records to export yet",
 };

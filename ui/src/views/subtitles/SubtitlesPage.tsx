@@ -4,10 +4,20 @@ import { useT } from "@/i18n";
 import { Button } from "@/components/ui/Button";
 import { Group } from "@/components/ui/Group";
 import { InspectorBody, InspectorHeader, MasterDetail, NodeList, type NodeItem } from "@/components/layout/MasterDetail";
+import { ExportMenuButton } from "@/components/transcription/ExportMenuButton";
 import { cn } from "@/lib/cn";
-import { hideSubtitlePreview, showSubtitlePreview, syncSubtitleIndicator, toggleSubtitles } from "@/features/subtitles/controller";
+import {
+  exportLiveSubtitles,
+  hideSubtitlePreview,
+  LIVE_SUBTITLE_EXPORT_FORMATS,
+  showSubtitlePreview,
+  syncSubtitleIndicator,
+  toggleSubtitles,
+} from "@/features/subtitles/controller";
+import type { ExportFormat } from "@/features/transcription/subtitles";
 import { useSubtitleStore } from "@/store/useSubtitleStore";
 import { useSubtitleFilterStore } from "@/store/useSubtitleFilterStore";
+import { notify, notifyError } from "@/store/useToastStore";
 import { useUiStore, type SubtitleNodeKey } from "@/store/useUiStore";
 import { SubtitleFilterPanel } from "@/views/SubtitleFilterPanel";
 import { SubtitleStylePanel } from "@/views/SubtitleStylePanel";
@@ -63,7 +73,17 @@ export function SubtitlesPage() {
   const prefs = useSubtitleStore((s) => s.prefs);
   const running = useSubtitleStore((s) => s.running);
   const previewActive = useSubtitleStore((s) => s.previewActive);
+  const recordCount = useSubtitleStore((s) => s.recordCount);
   const filterEnabled = useSubtitleFilterStore((s) => s.config.enabled);
+
+  const handleLiveExport = async (format: ExportFormat) => {
+    try {
+      const path = await exportLiveSubtitles(format);
+      if (path) notify(t("subtitles.hub.exported"));
+    } catch (error) {
+      notifyError(t("subtitles.hub.exportFailed", { error: String(error) }));
+    }
+  };
   const loadFilter = useSubtitleFilterStore((s) => s.load);
 
   useEffect(() => {
@@ -110,6 +130,13 @@ export function SubtitlesPage() {
       <InspectorHeader
         title={titles[node]}
         right={!fileNode && <>
+          {recordCount > 0 && (
+            <ExportMenuButton
+              variant="ghost"
+              formats={LIVE_SUBTITLE_EXPORT_FORMATS}
+              onSelect={(format) => void handleLiveExport(format)}
+            />
+          )}
           <Button
             size="sm"
             aria-pressed={previewActive}

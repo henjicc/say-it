@@ -32,7 +32,13 @@ import { cn } from "@/lib/cn";
 import { CMD, cmd } from "@/lib/tauri";
 import { supportsAlignmentTimestamps } from "@/features/asr/modelOptions";
 import { useModelCatalogRevision } from "@/features/asr/modelRegistry";
-import { hideSubtitlePreview, showSubtitlePreview, toggleSubtitles } from "@/features/subtitles/controller";
+import {
+  exportLiveSubtitles,
+  hideSubtitlePreview,
+  LIVE_SUBTITLE_EXPORT_FORMATS,
+  showSubtitlePreview,
+  toggleSubtitles,
+} from "@/features/subtitles/controller";
 import {
   cancelAlignment,
   cancelTranscription,
@@ -217,7 +223,17 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
   const subPrefs = useSubtitleStore((s) => s.prefs);
   const subRunning = useSubtitleStore((s) => s.running);
   const previewActive = useSubtitleStore((s) => s.previewActive);
+  const recordCount = useSubtitleStore((s) => s.recordCount);
   const shortcutLabel = useSubtitleStore((s) => s.shortcutLabel);
+
+  const handleLiveExport = async (format: ExportFormat) => {
+    try {
+      const path = await exportLiveSubtitles(format);
+      if (path) notify(t("subtitles.hub.exported"));
+    } catch (error) {
+      notifyError(t("subtitles.hub.exportFailed", { error: String(error) }));
+    }
+  };
   const patchSubPrefs = useSubtitleStore((s) => s.patch);
   const filterConfig = useSubtitleFilterStore((s) => s.config);
   const loadFilter = useSubtitleFilterStore((s) => s.load);
@@ -908,6 +924,16 @@ export function SimpleSubtitlesHub({ active = true }: { active?: boolean } = {})
                   previewActive={previewActive}
                   onSwitchQuick={switchToQuick}
                   onSwitchReal={switchToReal}
+                  extraAction={
+                    recordCount > 0 ? (
+                      <ExportMenuButton
+                        variant="ghost"
+                        placement="top"
+                        formats={LIVE_SUBTITLE_EXPORT_FORMATS}
+                        onSelect={(format) => void handleLiveExport(format)}
+                      />
+                    ) : undefined
+                  }
                 />
               </div>
             )}

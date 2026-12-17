@@ -304,4 +304,8 @@ export const zhHantSubtitles: Record<keyof typeof zhSubtitles, string> = {
   "subtitles.preview.modeGroupAria": "字幕預覽方式",
   "subtitles.preview.quickMode": "快速預覽",
   "subtitles.preview.realMode": "真實預覽",
+
+  // Live subtitle export
+  "subtitles.live.exportDefaultName": "即時字幕",
+  "subtitles.live.exportEmpty": "暫無可匯出的即時字幕記錄",
 };

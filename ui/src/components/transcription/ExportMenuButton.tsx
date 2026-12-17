@@ -27,11 +27,13 @@ export function ExportMenuButton({
   disabled = false,
   variant = "primary",
   formats = EXPORT_FORMATS.map((item) => item.key),
+  placement = "bottom",
 }: {
   onSelect: (format: ExportFormat) => void;
   disabled?: boolean;
   variant?: "primary" | "ghost";
   formats?: readonly ExportFormat[];
+  placement?: "bottom" | "top";
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -110,7 +112,10 @@ export function ExportMenuButton({
           onAnimationEnd={() => {
             if (!open) setRendered(false);
           }}
-          className="dropdown-menu-panel absolute top-[calc(100%+6px)] right-0 z-[var(--z-popover)] w-44 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1 shadow-[var(--shadow-popover)]"
+          className={cn(
+            "dropdown-menu-panel absolute right-0 z-[var(--z-popover)] w-44 rounded-[var(--radius-md)] border border-[var(--color-line-strong)] bg-[var(--color-overlay)] p-1 shadow-[var(--shadow-popover)]",
+            placement === "top" ? "bottom-[calc(100%+6px)]" : "top-[calc(100%+6px)]",
+          )}
         >
           {items.map((item) => {
             const isDefault = item.key === "srt";

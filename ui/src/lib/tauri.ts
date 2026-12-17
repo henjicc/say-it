@@ -62,6 +62,8 @@ export const CMD = {
   getSubtitleShortcut: "get_subtitle_shortcut",
   setSubtitleShortcut: "set_subtitle_shortcut",
   getSubtitleRuntime: "get_subtitle_runtime",
+  getSubtitleTranscript: "get_subtitle_transcript",
+  clearSubtitleTranscript: "clear_subtitle_transcript",
   subtitleToggle: "subtitle_toggle",
   subtitleStop: "subtitle_stop",
   syncSubtitlePresentation: "sync_subtitle_presentation",

@@ -25,12 +25,14 @@ use tokio_util::sync::CancellationToken;
 mod preview;
 mod reconnect;
 mod retention;
+mod transcript;
 mod translation_queue;
 mod translation_work;
 pub(crate) mod word_filter;
 #[cfg(test)]
 mod delivery_tests;
 pub(crate) use preview::{hide_subtitle_preview, show_subtitle_preview};
+pub(crate) use transcript::SubtitleTranscriptEntry;
 
 const DOMAIN_EVENT: &str = "domain-event";
 pub(crate) const SUBTITLE_PREFS_CHANGED_EVENT: &str = "subtitle-prefs-changed-externally";
@@ -516,6 +518,7 @@ impl Session {
 
 pub(crate) struct SubtitleRuntime {
     session: Arc<Mutex<Session>>,
+    transcript: Mutex<transcript::SubtitleTranscript>,
     preview: Mutex<Option<preview::Preview>>,
     operation: Arc<tokio::sync::Mutex<()>>,
     epochs: AtomicU64,
@@ -526,6 +529,7 @@ impl Default for SubtitleRuntime {
     fn default() -> Self {
         Self {
             session: Arc::new(Mutex::new(Session::default())),
+            transcript: Mutex::new(transcript::SubtitleTranscript::default()),
             preview: Mutex::new(None),
             operation: Arc::new(tokio::sync::Mutex::new(())),
             epochs: AtomicU64::new(0),
@@ -548,6 +552,11 @@ impl SubtitleRuntime {
             return Ok(false);
         }
         drop(session);
+        if error.is_none() {
+            if let Ok(mut transcript) = self.transcript.lock() {
+                transcript.update_translation(seq, text);
+            }
+        }
         // 状态先提交，通知只表示“有更新”；慢渲染合并通知，不丢失最终状态或累积载荷。
         self.translation_changed.notify_one();
         Ok(true)
@@ -563,6 +572,7 @@ pub(crate) struct SubtitleSnapshot {
     original_text: String,
     translation_text: String,
     obs_output_active: bool,
+    record_count: usize,
     error: Option<String>,
     translation_error: Option<String>,
 }
@@ -630,6 +640,35 @@ pub(crate) fn get_subtitle_runtime(
     state: tauri::State<'_, RuntimeState>,
 ) -> Result<SubtitleSnapshot, String> {
     filtered_snapshot(&app, &state)
+}
+
+#[tauri::command]
+pub(crate) fn get_subtitle_transcript(
+    app: AppHandle,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<Vec<SubtitleTranscriptEntry>, String> {
+    let filter = word_filter::current_filter(&app);
+    let transcript = state
+        .subtitle_runtime
+        .transcript
+        .lock()
+        .map_err(|_| "字幕记录锁失败")?;
+    Ok(transcript.snapshot_filtered(&filter))
+}
+
+#[tauri::command]
+pub(crate) fn clear_subtitle_transcript(
+    app: AppHandle,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<(), String> {
+    state
+        .subtitle_runtime
+        .transcript
+        .lock()
+        .map_err(|_| "字幕记录锁失败")?
+        .clear();
+    publish_state(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1006,6 +1045,9 @@ async fn start(app: AppHandle) -> Result<(), String> {
             ..Session::default()
         };
     }
+    if let Ok(mut transcript) = state.subtitle_runtime.transcript.lock() {
+        transcript.start(Instant::now());
+    }
     let raw_rx = match match source {
         SourceKind::Mic => attach_backend_mic_raw_inner(&state, crate::state::AsrPreroll::Enabled),
         SourceKind::System => attach_backend_system_audio_raw_inner(&state),
@@ -1084,7 +1126,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
 async fn stop_locked(app: AppHandle) -> Result<(), String> {
     preview::stop_locked(&app)?;
     let state = app.state::<RuntimeState>();
-    let (source, asr, lease, translation_cancellation) = {
+    let (source, asr, lease, translation_cancellation, pending_entry) = {
         let mut session = state
             .subtitle_runtime
             .session
@@ -1094,13 +1136,26 @@ async fn stop_locked(app: AppHandle) -> Result<(), String> {
             return Ok(());
         }
         session.phase = SubtitlePhase::Stopping;
+        let pending = (!session.document.current.trim().is_empty()).then(|| {
+            (
+                session.document.current.clone(),
+                session.translation.current_group.clone(),
+                session.translation.values.clone(),
+            )
+        });
         (
             session.source,
             session.asr_session_id.take(),
             session.lease.take(),
             session.translation_cancellation.clone(),
+            pending,
         )
     };
+    if let Some((text, seqs, values)) = pending_entry {
+        if let Ok(mut transcript) = state.subtitle_runtime.transcript.lock() {
+            transcript.commit(&text, seqs, &values, Instant::now());
+        }
+    }
     translation_cancellation.cancel();
     publish_state(&app);
     if let Some(id) = asr {
@@ -1334,6 +1389,8 @@ async fn handle_backend_event(app: AppHandle, event: Arc<BackendEvent>) {
 async fn handle_asr(app: AppHandle, session_id: &str, kind: &str, payload: &Value) {
     let mut translate = vec![];
     let mut reconnect = None;
+    let mut transcript_partial: Option<(String, Instant)> = None;
+    let mut transcript_commit: Option<(String, Vec<u64>, BTreeMap<u64, String>, Instant)> = None;
     let epoch;
     {
         let state = app.state::<RuntimeState>();
@@ -1352,6 +1409,7 @@ async fn handle_asr(app: AppHandle, session_id: &str, kind: &str, payload: &Valu
                     let now = Instant::now();
                     let mode = session.prefs.mode.clone();
                     session.document.on_partial(text.to_string(), &mode, now);
+                    transcript_partial = Some((text.to_string(), now));
                     if session.prefs.translation_enabled() {
                         translate = session.translation.dispatch(text, final_result);
                     }
@@ -1359,8 +1417,12 @@ async fn handle_asr(app: AppHandle, session_id: &str, kind: &str, payload: &Valu
                         // 续接与否由 `on_partial` 在本句开头就定下来，这里只是读取，
                         // 不能拿 final 时刻的 `now` 重算。
                         let continuing = session.document.replace_continuing;
+                        let committed_text = session.document.current.clone();
+                        let translation_seqs = session.translation.current_group.clone();
+                        let translation_values = session.translation.values.clone();
                         session.document.commit(&mode, now);
                         session.translation.commit(&mode, continuing);
+                        transcript_commit = Some((committed_text, translation_seqs, translation_values, now));
                     }
                 }
             }
@@ -1378,6 +1440,17 @@ async fn handle_asr(app: AppHandle, session_id: &str, kind: &str, payload: &Valu
             _ => {}
         }
         session.cancel_obsolete_translations();
+    }
+    if transcript_partial.is_some() || transcript_commit.is_some() {
+        let state = app.state::<RuntimeState>();
+        if let Ok(mut transcript) = state.subtitle_runtime.transcript.lock() {
+            if let Some((text, now)) = transcript_partial {
+                transcript.on_partial(&text, now);
+            }
+            if let Some((text, seqs, values, now)) = transcript_commit {
+                transcript.commit(&text, seqs, &values, now);
+            }
+        };
     }
     render(&app);
     for (seq, text) in translate {
@@ -1795,6 +1868,12 @@ fn spawn_obs_monitor(app: AppHandle, epoch: u64) {
 }
 
 fn filtered_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<SubtitleSnapshot, String> {
+    let record_count = state
+        .subtitle_runtime
+        .transcript
+        .lock()
+        .map(|transcript| transcript.len())
+        .unwrap_or(0);
     let (mut snap, orig_partial, trans_partial) = {
         let session = state
             .subtitle_runtime
@@ -1811,6 +1890,7 @@ fn filtered_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<SubtitleSn
             original_text: session.document.display(&session.prefs),
             translation_text: session.translation.display(&session.prefs),
             obs_output_active: session.obs_active,
+            record_count,
             error: session.error.clone(),
             translation_error: session.translation_error.clone(),
         };

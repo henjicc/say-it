@@ -361,6 +361,7 @@ export function SubtitleLivePreview({
   previewActive,
   onSwitchQuick,
   onSwitchReal,
+  extraAction,
 }: {
   active?: boolean;
   prefs: SubtitlePrefs;
@@ -368,6 +369,7 @@ export function SubtitleLivePreview({
   previewActive: boolean;
   onSwitchQuick: () => void;
   onSwitchReal: () => void;
+  extraAction?: React.ReactNode;
 }) {
   const { t, locale } = useI18n();
   const filterConfig = useSubtitleFilterStore((s) => s.config);
@@ -581,38 +583,41 @@ export function SubtitleLivePreview({
         </CrossSlide>
       </div>
 
-      <div
-        role="group"
-        aria-label={t("subtitles.preview.modeGroupAria")}
-        className="inline-flex h-[30px] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
-      >
-        <button
-          type="button"
-          aria-pressed={!realPreviewActive}
-          disabled={running}
-          onClick={onSwitchQuick}
-          className={cn(
-            "inline-flex h-full cursor-pointer items-center rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-base)] disabled:cursor-not-allowed disabled:opacity-45",
-            !realPreviewActive
-              ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
-              : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
-          )}
+      <div className="flex items-center justify-center gap-2.5">
+        <div
+          role="group"
+          aria-label={t("subtitles.preview.modeGroupAria")}
+          className="inline-flex h-[30px] items-center gap-0.5 rounded-[7px] border border-[var(--color-line)] bg-[var(--color-track)] p-[2px]"
         >
-          {t("subtitles.preview.quickMode")}
-        </button>
-        <button
-          type="button"
-          aria-pressed={realPreviewActive}
-          onClick={onSwitchReal}
-          className={cn(
-            "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-base)]",
-            realPreviewActive
-              ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
-              : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
-          )}
-        >
-          {t("subtitles.preview.realMode")}
-        </button>
+          <button
+            type="button"
+            aria-pressed={!realPreviewActive}
+            disabled={running}
+            onClick={onSwitchQuick}
+            className={cn(
+              "inline-flex h-full cursor-pointer items-center rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-base)] disabled:cursor-not-allowed disabled:opacity-45",
+              !realPreviewActive
+                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
+                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+            )}
+          >
+            {t("subtitles.preview.quickMode")}
+          </button>
+          <button
+            type="button"
+            aria-pressed={realPreviewActive}
+            onClick={onSwitchReal}
+            className={cn(
+              "inline-flex h-full cursor-pointer items-center gap-1.5 rounded-[5px] border px-3 text-xs transition-colors duration-[var(--dur-base)]",
+              realPreviewActive
+                ? "border-[var(--color-line-strong)] bg-[var(--color-seg-active)] font-medium text-[var(--color-seg-active-fg)] shadow-[var(--shadow-sm)]"
+                : "border-transparent text-[var(--color-fg-muted)] hover:text-[var(--color-fg)]",
+            )}
+          >
+            {t("subtitles.preview.realMode")}
+          </button>
+        </div>
+        {extraAction}
       </div>
     </div>
   );

@@ -8,7 +8,13 @@ vi.mock("@/lib/tauri", async (original) => ({
 }));
 
 const { useSubtitleStore } = await import("@/store/useSubtitleStore");
-const { showSubtitlePreview, hideSubtitlePreview, syncSubtitleIndicator, applySubtitleRuntime } = await import("./controller");
+const {
+  showSubtitlePreview,
+  hideSubtitlePreview,
+  syncSubtitleIndicator,
+  applySubtitleRuntime,
+  transcriptEntriesToCues,
+} = await import("./controller");
 
 const idle = {
   phase: "idle" as const, originalText: "", translationText: "", obsOutputActive: false,
@@ -59,5 +65,33 @@ describe("本地字幕预览", () => {
     expect(useSubtitleStore.getState().previewActive).toBe(false);
     expect(useSubtitleStore.getState().statusTone).toBe("err");
     expect(useSubtitleStore.getState().statusText).toContain("窗口创建失败");
+  });
+
+  it("按双语显示设置将实时字幕记录转换为可导出条目并同步条数", () => {
+    applySubtitleRuntime({ ...idle, recordCount: 2 });
+    expect(useSubtitleStore.getState().recordCount).toBe(2);
+
+    const entries = [
+      { id: 1, beginMs: 500, endMs: 1800, original: "你好世界", translation: "Hello world" },
+      { id: 2, beginMs: 2000, endMs: 2100, original: "再见", translation: "" },
+    ];
+    expect(transcriptEntriesToCues(entries, {
+      translationEnabled: false,
+      translationLayout: "bilingual",
+      translationOrder: "translationFirst",
+    })).toEqual([
+      { id: "live-1", beginMs: 500, endMs: 1800, text: "你好世界" },
+      { id: "live-2", beginMs: 2000, endMs: 2300, text: "再见" },
+    ]);
+    expect(transcriptEntriesToCues(entries, {
+      translationEnabled: true,
+      translationLayout: "bilingual",
+      translationOrder: "translationFirst",
+    })[0].text).toBe("Hello world\n你好世界");
+    expect(transcriptEntriesToCues(entries, {
+      translationEnabled: true,
+      translationLayout: "translationOnly",
+      translationOrder: "sourceFirst",
+    })[0].text).toBe("Hello world");
   });
 });

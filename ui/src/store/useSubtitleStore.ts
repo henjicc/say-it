@@ -96,12 +96,14 @@ interface SubtitleState {
   shortcutLabel: string;
   /** 字幕当前是否实际输出到 OBS（连接就绪且"输出到 OBS"开关打开），用于界面隐藏不适用的样式项。 */
   obsOutputActive: boolean;
+  /** 当前或最近一次实时字幕会话记录的条数，用于控制导出入口。 */
+  recordCount: number;
   patch: (partial: Partial<SubtitlePrefs>) => void;
   setRuntime: (
     partial: Partial<
       Pick<
         SubtitleState,
-        "running" | "previewActive" | "statusText" | "statusTone" | "latestText" | "shortcut" | "shortcutLabel" | "obsOutputActive"
+        "running" | "previewActive" | "statusText" | "statusTone" | "latestText" | "shortcut" | "shortcutLabel" | "obsOutputActive" | "recordCount"
       >
     >,
   ) => void;
@@ -264,6 +266,7 @@ export const useSubtitleStore = create<SubtitleState>((set, get) => ({
   shortcut: { ...EMPTY_SHORTCUT },
   shortcutLabel: "",
   obsOutputActive: false,
+  recordCount: 0,
   patch: (partial) => {
     const normalizedPartial: Partial<SubtitlePrefs> = { ...partial };
     if ("outputMode" in partial && partial.outputMode) {
