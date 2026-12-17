@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { BookOpen, Copy, Radio, Square, Trash2, Upload, Volume2 } from "lucide-react";
+import { BookOpen, Copy, Radio, Square, Trash2, Upload, Volume2, VolumeX } from "lucide-react";
 import { InspectorBody } from "@/components/layout/MasterDetail";
 import { Button } from "@/components/ui/Button";
-import { Group, Reveal, Row, ROW_CONTROL_W } from "@/components/ui/Group";
+import { Group, Reveal, Row, ROW_CONTROL_W, SubRows } from "@/components/ui/Group";
 import { IconButton } from "@/components/ui/IconButton";
 import { Input, Select } from "@/components/ui/Input";
 import { InputAffixButton } from "@/components/ui/InputAffixButton";
@@ -442,6 +442,7 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
   const [obsModalOpen, setObsModalOpen] = useState(false);
 
   const running = runtime.phase === "running" || runtime.phase === "starting" || runtime.phase === "stopping";
+  const audioOutputEnabled = prefs.audioOutputMode !== "none";
   const needsObsAudio = prefs.audioOutputMode === "obsAudio" || prefs.audioOutputMode === "both";
   const needsDeviceAudio = prefs.audioOutputMode === "device" || prefs.audioOutputMode === "both";
 
@@ -488,6 +489,7 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
     { value: "obsAudio", label: t("assistant.liveInterpret.audioOutput.obsAudio") },
     { value: "device", label: t("assistant.liveInterpret.audioOutput.device") },
     { value: "both", label: t("assistant.liveInterpret.audioOutput.both") },
+    { value: "none", label: t("assistant.liveInterpret.audioOutput.none") },
   ];
 
   const copyObsAudioUrl = async () => {
@@ -595,34 +597,38 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
                 ))}
               </Select>
             </Row>
-            <Row
-              label={t("assistant.liveInterpret.voiceModeLabel")}
-              hint={t("assistant.liveInterpret.voiceModeHint")}
-            >
-              <Select
-                className={ROW_CONTROL_W}
-                disabled={running}
-                value={prefs.voiceMode}
-                onChange={(e) => void patch({ voiceMode: e.target.value as LiveInterpretVoiceMode })}
-              >
-                {voiceModeOptions.map((item) => (
-                  <option key={item.value} value={item.value}>{item.label}</option>
-                ))}
-              </Select>
-            </Row>
-            <Reveal open={prefs.voiceMode === "preset"}>
-              <Row label={t("assistant.liveInterpret.presetVoiceLabel")}>
-                <Select
-                  className={ROW_CONTROL_W}
-                  disabled={running}
-                  value={prefs.presetVoice}
-                  onChange={(e) => void patch({ presetVoice: e.target.value })}
+            <Reveal open={audioOutputEnabled}>
+              <SubRows>
+                <Row
+                  label={t("assistant.liveInterpret.voiceModeLabel")}
+                  hint={t("assistant.liveInterpret.voiceModeHint")}
                 >
-                  {PRESET_VOICES.map((item) => (
-                    <option key={item.value} value={item.value}>{item.label}</option>
-                  ))}
-                </Select>
-              </Row>
+                  <Select
+                    className={ROW_CONTROL_W}
+                    disabled={running}
+                    value={prefs.voiceMode}
+                    onChange={(e) => void patch({ voiceMode: e.target.value as LiveInterpretVoiceMode })}
+                  >
+                    {voiceModeOptions.map((item) => (
+                      <option key={item.value} value={item.value}>{item.label}</option>
+                    ))}
+                  </Select>
+                </Row>
+                <Reveal open={prefs.voiceMode === "preset"}>
+                  <Row label={t("assistant.liveInterpret.presetVoiceLabel")}>
+                    <Select
+                      className={ROW_CONTROL_W}
+                      disabled={running}
+                      value={prefs.presetVoice}
+                      onChange={(e) => void patch({ presetVoice: e.target.value })}
+                    >
+                      {PRESET_VOICES.map((item) => (
+                        <option key={item.value} value={item.value}>{item.label}</option>
+                      ))}
+                    </Select>
+                  </Row>
+                </Reveal>
+              </SubRows>
             </Reveal>
           </Group>
 
@@ -696,29 +702,33 @@ export function LiveInterpretControls({ simple = false }: { simple?: boolean } =
               </Row>
             </Reveal>
 
-            <Row
-              label={t("assistant.liveInterpret.monitorLabel")}
-              hint={t("assistant.liveInterpret.monitorHint")}
-            >
-              <Switch
-                disabled={running}
-                checked={prefs.monitorEnabled}
-                onChange={(checked) => void patch({ monitorEnabled: checked })}
-              />
-            </Row>
-            <Reveal open={prefs.monitorEnabled}>
-              <Row label={t("assistant.liveInterpret.monitorDeviceLabel")}>
-                <Select
-                  className={ROW_CONTROL_W}
-                  disabled={running}
-                  value={prefs.monitorDevice}
-                  onChange={(e) => void patch({ monitorDevice: e.target.value })}
+            <Reveal open={audioOutputEnabled}>
+              <SubRows>
+                <Row
+                  label={t("assistant.liveInterpret.monitorLabel")}
+                  hint={t("assistant.liveInterpret.monitorHint")}
                 >
-                  {outputDeviceOptions.map((item) => (
-                    <option key={item.value} value={item.value}>{item.label}</option>
-                  ))}
-                </Select>
-              </Row>
+                  <Switch
+                    disabled={running}
+                    checked={prefs.monitorEnabled}
+                    onChange={(checked) => void patch({ monitorEnabled: checked })}
+                  />
+                </Row>
+                <Reveal open={prefs.monitorEnabled}>
+                  <Row label={t("assistant.liveInterpret.monitorDeviceLabel")}>
+                    <Select
+                      className={ROW_CONTROL_W}
+                      disabled={running}
+                      value={prefs.monitorDevice}
+                      onChange={(e) => void patch({ monitorDevice: e.target.value })}
+                    >
+                      {outputDeviceOptions.map((item) => (
+                        <option key={item.value} value={item.value}>{item.label}</option>
+                      ))}
+                    </Select>
+                  </Row>
+                </Reveal>
+              </SubRows>
             </Reveal>
           </Group>
 
@@ -1006,13 +1016,19 @@ export function LiveInterpretStage({ compact = false }: { compact?: boolean } = 
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <div className="mr-1 flex items-center gap-1.5 text-xs text-[var(--color-fg-subtle)]">
-              <Volume2 className="h-3.5 w-3.5" aria-hidden />
+              {prefs.audioOutputMode === "none" ? (
+                <VolumeX className="h-3.5 w-3.5" aria-hidden />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" aria-hidden />
+              )}
               <span>
-                {prefs.audioOutputMode === "obsAudio"
-                  ? t("assistant.liveInterpret.audioOutput.obsAudioShort")
-                  : prefs.audioOutputMode === "both"
-                    ? t("assistant.liveInterpret.audioOutput.bothShort")
-                    : t("assistant.liveInterpret.audioOutput.deviceShort")}
+                {prefs.audioOutputMode === "none"
+                  ? t("assistant.liveInterpret.audioOutput.noneShort")
+                  : prefs.audioOutputMode === "obsAudio"
+                    ? t("assistant.liveInterpret.audioOutput.obsAudioShort")
+                    : prefs.audioOutputMode === "both"
+                      ? t("assistant.liveInterpret.audioOutput.bothShort")
+                      : t("assistant.liveInterpret.audioOutput.deviceShort")}
               </span>
             </div>
             <Tooltip content={t("assistant.liveInterpret.copyTranscriptTooltip")}>
@@ -1078,7 +1094,9 @@ export function LiveInterpretStage({ compact = false }: { compact?: boolean } = 
                 {t("assistant.liveInterpret.stageEmptyTitle")}
               </p>
               <p className="mt-1 max-w-[360px] text-xs leading-relaxed text-[var(--color-fg-subtle)]">
-                {t("assistant.liveInterpret.stageEmptyDesc")}
+                {prefs.audioOutputMode === "none"
+                  ? t("assistant.liveInterpret.stageEmptyDescTextOnly")
+                  : t("assistant.liveInterpret.stageEmptyDesc")}
               </p>
             </div>
           )}

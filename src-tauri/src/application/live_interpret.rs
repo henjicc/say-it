@@ -66,7 +66,7 @@ pub(crate) struct LiveInterpretPrefs {
     /// `"once"`（单人实时复刻）| `"always"`（多人动态复刻）| `"preset"`（预设音色）
     pub(crate) voice_mode: String,
     pub(crate) preset_voice: String,
-    /// `"obsAudio"` | `"device"` | `"both"`
+    /// `"none"`（仅文字与字幕）| `"obsAudio"` | `"device"` | `"both"`
     pub(crate) audio_output_mode: String,
     /// `"default"` 或具体播放设备名称（如 `CABLE Input` / `BlackHole 2ch`）
     pub(crate) output_device: String,
@@ -112,11 +112,35 @@ impl LiveInterpretPrefs {
 
     fn normalized_audio_output_mode(&self) -> &'static str {
         match self.audio_output_mode.trim() {
+            "none" => "none",
             "device" => "device",
             "both" => "both",
             _ => "obsAudio",
         }
     }
+
+    fn audio_output_enabled(&self) -> bool {
+        self.normalized_audio_output_mode() != "none"
+    }
+}
+
+fn build_realtime_start_payload(
+    profile: &ProviderProfile,
+    model_id: &str,
+    prefs: &LiveInterpretPrefs,
+    customization: &crate::providers::RequestCustomization,
+) -> Value {
+    let mut start_payload = serde_json::Map::new();
+    start_payload.insert("providerId".into(), json!(profile.id));
+    start_payload.insert("model".into(), json!(model_id));
+    start_payload.insert("sampleRate".into(), json!(OUTPUT_RATE));
+    start_payload.insert("targetLanguage".into(), json!(prefs.target_language));
+    start_payload.insert("outputAudio".into(), json!(prefs.audio_output_enabled()));
+    start_payload.insert("voiceMode".into(), json!(prefs.normalized_voice_mode()));
+    start_payload.insert("presetVoice".into(), json!(prefs.preset_voice));
+    start_payload.insert("config".into(), profile.config.clone());
+    customization.write_into(&mut start_payload);
+    Value::Object(start_payload)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -519,6 +543,7 @@ pub(crate) async fn start_live_interpret(
 
     // 预检本地输出设备存在性；`Option<Option<String>>` 外层表示是否启用，内层 `None` 表示系统默认设备。
     let output_mode = prefs.normalized_audio_output_mode();
+    let audio_output_enabled = prefs.audio_output_enabled();
     let main_device_target: Option<Option<String>> = if output_mode == "device" || output_mode == "both" {
         match StreamingAudioPlayer::validate_device(Some(&prefs.output_device)) {
             Ok(target) => Some(target),
@@ -531,7 +556,7 @@ pub(crate) async fn start_live_interpret(
         None
     };
 
-    let monitor_device_target: Option<Option<String>> = if prefs.monitor_enabled {
+    let monitor_device_target: Option<Option<String>> = if audio_output_enabled && prefs.monitor_enabled {
         match StreamingAudioPlayer::validate_device(Some(&prefs.monitor_device)) {
             Ok(target) => {
                 if main_device_target.as_ref() == Some(&target) {
@@ -776,19 +801,11 @@ fn run_live_interpret_worker(
         }
     };
 
-    let mut start_payload = serde_json::Map::new();
-    start_payload.insert("providerId".into(), json!(profile.id));
-    start_payload.insert("model".into(), json!(model_info.id));
-    start_payload.insert("sampleRate".into(), json!(OUTPUT_RATE));
-    start_payload.insert("targetLanguage".into(), json!(prefs.target_language));
-    start_payload.insert("voiceMode".into(), json!(prefs.normalized_voice_mode()));
-    start_payload.insert("presetVoice".into(), json!(prefs.preset_voice));
-    start_payload.insert("config".into(), profile.config.clone());
-    customization.write_into(&mut start_payload);
+    let start_payload = build_realtime_start_payload(&profile, &model_info.id, &prefs, &customization);
 
     if let Err(error) = runtime.call(
         "realtimeStart",
-        &Value::Object(start_payload),
+        &start_payload,
         RUNTIME_INIT_TIMEOUT,
     ) {
         drop(runtime);
@@ -808,6 +825,7 @@ fn run_live_interpret_worker(
 
     let mut dsp = StreamDsp::new(DspParams::default(), input_sample_rate);
     let output_mode = prefs.normalized_audio_output_mode();
+    let audio_output_enabled = prefs.audio_output_enabled();
     let send_to_obs_audio = output_mode == "obsAudio" || output_mode == "both";
 
     crate::application::diagnostics::event(
@@ -818,6 +836,7 @@ fn run_live_interpret_worker(
             "targetLanguage": prefs.target_language,
             "voiceMode": prefs.normalized_voice_mode(),
             "audioOutputMode": output_mode,
+            "outputAudio": audio_output_enabled,
             "inputSampleRate": input_sample_rate,
             "mainDevice": main_player.as_ref().map(|p| json!({
                 "name": p.device_name(),
@@ -1015,6 +1034,10 @@ fn run_live_interpret_worker(
                     }
                 }
                 "audio" => {
+                    // 关闭声音输出时即便旧版插件仍回传音频帧也直接丢弃，保证不出声、不推 OBS、不录临时音轨。
+                    if !audio_output_enabled {
+                        continue;
+                    }
                     if let Some(b64) = event.get("dataBase64").and_then(Value::as_str) {
                         if let Ok(pcm) = STANDARD.decode(b64) {
                             if pcm.is_empty() {
@@ -1914,5 +1937,46 @@ mod tests {
         assert!(srt.contains("00:00:01,250 --> 00:00:02,750"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn none_audio_output_mode_disables_audio_in_start_payload() {
+        let profile = ProviderProfile {
+            keep_loaded: false,
+            id: "bailian-livetranslate".into(),
+            display_name: "阿里云百炼同声传译".into(),
+            kind: "plugin:official.bailian-livetranslate".into(),
+            enabled: true,
+            capabilities: vec!["speech-translation".into()],
+            auth_kind: "shared-builtin".into(),
+            config: json!({}),
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        };
+        let customization = crate::providers::RequestCustomization::default();
+
+        let mut prefs = LiveInterpretPrefs {
+            audio_output_mode: "none".into(),
+            ..LiveInterpretPrefs::default()
+        };
+        assert_eq!(prefs.normalized_audio_output_mode(), "none");
+        assert!(!prefs.audio_output_enabled());
+        let text_only = build_realtime_start_payload(
+            &profile,
+            "qwen3.8-livetranslate-flash-realtime",
+            &prefs,
+            &customization,
+        );
+        assert_eq!(text_only["outputAudio"], json!(false));
+
+        prefs.audio_output_mode = "obsAudio".into();
+        assert!(prefs.audio_output_enabled());
+        let with_audio = build_realtime_start_payload(
+            &profile,
+            "qwen3.8-livetranslate-flash-realtime",
+            &prefs,
+            &customization,
+        );
+        assert_eq!(with_audio["outputAudio"], json!(true));
     }
 }

@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { CMD, cmd } from "@/lib/tauri";
 
 export type LiveInterpretVoiceMode = "once" | "always" | "preset";
-export type LiveInterpretAudioOutputMode = "obsAudio" | "device" | "both";
+export type LiveInterpretAudioOutputMode = "none" | "obsAudio" | "device" | "both";
 export type LiveInterpretPhase = "idle" | "starting" | "running" | "stopping" | "failed";
 
 export interface LiveInterpretPrefs {
@@ -83,7 +83,9 @@ function sanitizePrefs(raw?: Record<string, unknown>): LiveInterpretPrefs {
   if (!raw || typeof raw !== "object") return { ...DEFAULT_LIVE_INTERPRET_PREFS };
   const voiceMode = raw.voiceMode === "always" || raw.voiceMode === "preset" ? raw.voiceMode : "once";
   const audioOutputMode =
-    raw.audioOutputMode === "device" || raw.audioOutputMode === "both" ? raw.audioOutputMode : "obsAudio";
+    raw.audioOutputMode === "none" || raw.audioOutputMode === "device" || raw.audioOutputMode === "both"
+      ? raw.audioOutputMode
+      : "obsAudio";
   return {
     model: typeof raw.model === "string" ? raw.model : DEFAULT_LIVE_INTERPRET_PREFS.model,
     source: typeof raw.source === "string" && raw.source ? raw.source : DEFAULT_LIVE_INTERPRET_PREFS.source,
