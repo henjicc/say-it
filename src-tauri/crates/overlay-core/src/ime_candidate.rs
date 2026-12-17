@@ -21,8 +21,7 @@ const CAND_ROW_H: f32 = 28.0;
 const CAND_GAP: f32 = 4.0;
 const CAND_PAD_X: f32 = 7.0;
 const MIN_CARD_W: f32 = 160.0;
-const MAX_CARD_W: f32 = 680.0;
-const MAX_ITEM_TEXT_W: f32 = 220.0;
+const PREFERRED_CARD_W: f32 = 680.0;
 const MAX_COMMENT_W: f32 = 72.0;
 const PAGER_BTN_SIZE: f32 = 20.0;
 const PAGER_GAP: f32 = 2.0;
@@ -284,6 +283,7 @@ struct ItemSlot {
     rect: Rect,
     label_rect: Rect,
     text_rect: Rect,
+    wrap: bool,
     badge_rect: Option<Rect>,
     comment_rect: Option<Rect>,
 }
@@ -334,6 +334,7 @@ fn compute_layout<T: TextEngine>(
     view: &ImeCandidateViewModel,
     engine: &T,
     locale: crate::look::Locale,
+    work_width: f32,
 ) -> Layout {
     let preedit_style = text_style(12.5, 500);
     let label_style = text_style(11.5, 500);
@@ -352,8 +353,7 @@ fn compute_layout<T: TextEngine>(
     };
 
     // 1. 计算第一行（preedit + 可选 AI 提示 / Tab 续写预览 + 翻页按钮）所需宽度
-    let preedit_w = (measure_width(engine, &view.preedit, &preedit_style, 280.0).ceil() + 2.0)
-        .min(280.0);
+    let preedit_w = measure_width(engine, &view.preedit, &preedit_style, work_width).ceil() + 2.0;
     let mut top_extra_w = 0.0;
     let mut ghost_w = 0.0;
     let mut tab_cap_w = 0.0;
@@ -398,8 +398,8 @@ fn compute_layout<T: TextEngine>(
             item.label.clone()
         };
         let label_w = (measure_width(engine, &lbl, &label_style, 24.0).ceil() + 1.0).max(9.0);
-        let text_w = (measure_width(engine, &item.text, &cand_style, MAX_ITEM_TEXT_W).ceil() + 3.0)
-            .clamp(14.0, MAX_ITEM_TEXT_W);
+        let text_w = (measure_width(engine, &item.text, &cand_style, work_width).ceil() + 3.0)
+            .max(14.0);
         let badge_w = badge_label(item.badge, locale)
             .map(|b| measure_width(engine, b, &badge_style, 32.0).ceil() + 10.0)
             .unwrap_or(0.0);
@@ -428,22 +428,15 @@ fn compute_layout<T: TextEngine>(
         + (measured.len().saturating_sub(1) as f32) * CAND_GAP;
     let cand_row_needed = CARD_PAD_X * 2.0 + items_sum_w;
 
-    let has_cands = !view.candidates.is_empty();
-    let card_w = top_row_needed
-        .max(cand_row_needed)
-        .clamp(MIN_CARD_W, MAX_CARD_W)
-        .ceil();
-    let card_h = if has_cands {
-        CARD_PAD_Y * 2.0 + PREEDIT_ROW_H + ROW_GAP + CAND_ROW_H
-    } else {
-        CARD_PAD_Y * 2.0 + PREEDIT_ROW_H
-    };
-
-    let card = Rect::new(
+    // 一般候选在常规宽度内折到下一行。单项更长时允许整条扩展至当前屏幕工作区。
+    let longest = measured.iter().map(|m| m.total_w).fold(0.0, f32::max);
+    let limit = PREFERRED_CARD_W.max(longest + CARD_PAD_X * 2.0).min(work_width);
+    let card_w = top_row_needed.max(cand_row_needed).max(MIN_CARD_W).ceil().min(limit);
+    let mut card = Rect::new(
         SHADOW_PAD,
         SHADOW_PAD,
         SHADOW_PAD + card_w,
-        SHADOW_PAD + card_h,
+        SHADOW_PAD + CARD_PAD_Y * 2.0 + PREEDIT_ROW_H,
     );
 
     // 3. 摆放第一行元素
@@ -473,7 +466,9 @@ fn compute_layout<T: TextEngine>(
     };
 
     let preedit_left = card.left + CARD_PAD_X + 2.0;
-    let preedit_right = (preedit_left + preedit_w).min(row1_right_limit);
+    let preedit_right = (preedit_left + preedit_w)
+        .min((row1_right_limit - top_extra_w).max(preedit_left + 32.0))
+        .min(row1_right_limit);
     let preedit_rect = Rect::new(preedit_left, row1_top, preedit_right, row1_bottom);
 
     let caret_x = if !view.preedit.is_empty() {
@@ -519,65 +514,50 @@ fn compute_layout<T: TextEngine>(
         _ => {}
     }
 
-    // 4. 摆放第二行横向候选项（超出 MAX_CARD_W 时优雅裁切宽度，绝不溢出卡片边界）
-    let row2_top = row1_bottom + ROW_GAP;
-    let row2_bottom = row2_top + CAND_ROW_H;
+    // 候选框同时用作绘制和命中区域，换行不改变页内编号。
+    let left = card.left + CARD_PAD_X;
     let inner_right = card.right - CARD_PAD_X;
-    let mut cursor_x = card.left + CARD_PAD_X;
+    let mut x = left;
+    let mut y = row1_bottom + ROW_GAP;
     let mut items = Vec::with_capacity(measured.len());
 
     for (idx, m) in measured.into_iter().enumerate() {
-        let remaining = inner_right - cursor_x;
-        if remaining < 36.0 {
-            break;
+        if x > left && x + m.total_w > inner_right {
+            x = left;
+            y = card.bottom - CARD_PAD_Y + ROW_GAP;
         }
-        let item_w = m.total_w.min(remaining);
-        let item_rect = Rect::new(cursor_x, row2_top, cursor_x + item_w, row2_bottom);
-        let label_left = item_rect.left + CAND_PAD_X;
-        let label_rect = Rect::new(label_left, row2_top, label_left + m.label_w, row2_bottom);
-        let text_left = label_rect.right + 4.0;
-        let trailing_reserve = if m.badge_w > 0.0 && item_w >= m.total_w - 0.5 {
-            4.0 + m.badge_w
-        } else if m.comment_w > 0.0 && item_w >= m.total_w - 0.5 {
-            4.0 + m.comment_w
+        let right = (x + m.total_w).min(inner_right);
+        let label_left = x + CAND_PAD_X;
+        let text_left = label_left + m.label_w + 4.0;
+        let suffix = m.badge_w.max(m.comment_w);
+        let text_right = right - CAND_PAD_X - if suffix > 0.0 { 4.0 + suffix } else { 0.0 };
+        let wrap = m.total_w > inner_right - left || view.candidates[idx].text.contains('\n');
+        let height = if wrap {
+            let style = TextStyle { wrap: true, ..cand_style };
+            engine.layout(&view.candidates[idx].text, &style, text_right - text_left, 65536.0)
+                .map(|l| (engine.metrics(&l).height.ceil() + 8.0).max(CAND_ROW_H))
+                .unwrap_or(CAND_ROW_H)
         } else {
-            0.0
+            CAND_ROW_H
         };
-        let text_right = (item_rect.right - CAND_PAD_X - trailing_reserve).max(text_left + 8.0);
-        let text_rect = Rect::new(text_left, row2_top, text_right, row2_bottom);
-
-        let badge_rect = if m.badge_w > 0.0 && trailing_reserve > 0.0 {
-            let b_left = text_rect.right + 4.0;
-            Some(Rect::new(
-                b_left,
-                row2_top + 6.0,
-                (b_left + m.badge_w).min(item_rect.right - CAND_PAD_X),
-                row2_bottom - 6.0,
-            ))
-        } else {
-            None
-        };
-        let comment_rect = if m.comment_w > 0.0 && badge_rect.is_none() && trailing_reserve > 0.0 {
-            let c_left = text_rect.right + 4.0;
-            Some(Rect::new(
-                c_left,
-                row2_top,
-                (c_left + m.comment_w).min(item_rect.right - CAND_PAD_X),
-                row2_bottom,
-            ))
-        } else {
-            None
-        };
-
+        let bottom = y + height;
+        let suffix_left = text_right + 4.0;
+        let badge_top = y + (height - CAND_ROW_H) * 0.5 + 6.0;
         items.push(ItemSlot {
             index: idx,
-            rect: item_rect,
-            label_rect,
-            text_rect,
-            badge_rect,
-            comment_rect,
+            rect: Rect::new(x, y, right, bottom),
+            label_rect: Rect::new(label_left, y, label_left + m.label_w, bottom),
+            text_rect: Rect::new(text_left, y, text_right, bottom),
+            wrap,
+            badge_rect: (m.badge_w > 0.0).then(|| Rect::new(
+                suffix_left, badge_top, suffix_left + m.badge_w, badge_top + CAND_ROW_H - 12.0,
+            )),
+            comment_rect: (m.comment_w > 0.0).then(|| Rect::new(
+                suffix_left, y, suffix_left + m.comment_w, bottom,
+            )),
         });
-        cursor_x = item_rect.right + CAND_GAP;
+        card.bottom = card.bottom.max(bottom + CARD_PAD_Y);
+        x = right + CAND_GAP;
     }
 
     Layout {
@@ -643,7 +623,12 @@ impl ImeCandidate {
     }
 
     fn relayout<T: TextEngine>(&mut self, engine: &T) {
-        self.layout = compute_layout(&self.view, engine, self.look.locale);
+        let width = if self.work.width > 0 {
+            (self.work.width as f32 / self.scale()).floor()
+        } else {
+            PREFERRED_CARD_W
+        };
+        self.layout = compute_layout(&self.view, engine, self.look.locale, width);
     }
 
     fn draw_chevron<C: Canvas>(canvas: &mut C, icon: &SvgIcon, rect: Rect, color: Color) {
@@ -667,6 +652,7 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
     type Pointer = UiPointer<CandidateAction>;
 
     fn apply(&mut self, command: CandidateCommand, cx: &Cx<'_, T>) -> Ops<CandidateAction> {
+        let old_dpi = self.dpi;
         if cx.dpi != 0 {
             self.dpi = cx.dpi;
         }
@@ -750,8 +736,12 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
                     self.dpi = d;
                 }
                 self.caret = caret;
+                let resize = self.work.width != work.width || old_dpi != self.dpi;
                 self.work = work;
                 if self.visible {
+                    if resize {
+                        self.relayout(cx.text);
+                    }
                     vec![WindowOp::SetBounds(self.bounds()), WindowOp::Redraw]
                 } else {
                     Vec::new()
@@ -861,7 +851,7 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
         }
         if self.locale_dirty {
             self.locale_dirty = false;
-            self.layout = compute_layout(&self.view, cx.text, self.look.locale);
+            self.relayout(cx.text);
         }
         Some(FrameSpec {
             bounds: self.bounds(),
@@ -1079,7 +1069,10 @@ impl<T: TextEngine> OverlayModel<T> for ImeCandidate {
             paint::label(
                 canvas,
                 &item.text,
-                &text_style(13.5, if is_highlighted { 600 } else { 400 }),
+                &TextStyle {
+                    wrap: slot.wrap,
+                    ..text_style(13.5, if is_highlighted { 600 } else { 400 })
+                },
                 slot.text_rect,
                 if is_highlighted {
                     palette.accent_text
@@ -1337,6 +1330,32 @@ mod tests {
     }
 
     #[test]
+    fn long_candidates_expand_then_wrap_on_narrow_high_dpi_monitors() {
+        let mut view = sample_view();
+        view.candidates[0].text = "示例长句".repeat(24);
+        let text = FakeText;
+        let area = PxRect::new(0, 0, 1920, 1040);
+        let caret = PxRect::new(400, 200, 2, 20);
+        let cx = Cx { now: Instant::now(), dpi: 96, area, text: &text };
+        let mut model = ImeCandidate::new(96, &Look::WINDOWS_LEGACY);
+        model.apply(CandidateCommand::Show { view, caret, work: area, monitor_dpi: Some(96) }, &cx);
+        let first = model.layout.items[0];
+        assert!(first.text_rect.width() > PREFERRED_CARD_W && !first.wrap);
+        assert!(model.layout.items[1].rect.top > first.rect.bottom);
+        let work = PxRect::new(0, 0, 720, 900);
+        model.apply(CandidateCommand::MoveCaret { caret, work, monitor_dpi: Some(144) }, &cx);
+        assert_eq!(model.layout.items.len(), 3);
+        let first = model.layout.items[0];
+        assert!(first.wrap && first.rect.height() > CAND_ROW_H);
+        assert!(model.layout.card.width() * model.scale() <= work.width as f32);
+        assert!(model.layout.items[1].rect.top > first.rect.bottom);
+        let mut canvas = RecordingCanvas::new(144);
+        model.draw(&mut canvas, Instant::now());
+        assert!(canvas.calls.iter().any(|call| matches!(call,
+            crate::testing::Draw::Text(text, ..) if text == &model.view.candidates[0].text)));
+    }
+
+    #[test]
     fn highlighted_short_item_with_badge_keeps_enough_width_for_bold_text() {
         // 模拟 600 字重比 400 字重宽 15% 的真实字体差异，确保高亮短词带微标不会触发省略号。
         struct BoldWiderText;
@@ -1394,8 +1413,8 @@ mod tests {
             highlighted: 0,
             ..Default::default()
         };
-        let layout = compute_layout(&view, &engine, crate::look::Locale::ZhHans);
-        let bold_w = measure_width(&engine, "VS", &text_style(13.5, 600), MAX_ITEM_TEXT_W);
+        let layout = compute_layout(&view, &engine, crate::look::Locale::ZhHans, 1920.0);
+        let bold_w = measure_width(&engine, "VS", &text_style(13.5, 600), PREFERRED_CARD_W);
         assert!(
             layout.items[0].text_rect.width() >= bold_w + 1.0,
             "高亮候选宽度 {} 应大于 600 字重宽度 {}",
