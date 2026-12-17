@@ -1,4 +1,4 @@
-use crate::application::{Cue, Export, Layout, Page, Preferences};
+use crate::application::{Cue, Export, Layout, Page, Preferences, Recognition};
 use crate::engine::{Event as Update, Job, Source, Task};
 use nsh_core::prelude::*;
 use std::sync::{
@@ -8,7 +8,9 @@ use std::sync::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Activity {
+    Preparing,
     Mic,
+    Saving,
     File,
     Processing,
 }
@@ -191,6 +193,7 @@ pub struct Studio {
     pub busy: Signal<Option<(Page, Activity)>>,
     pub elapsed: Signal<u64>,
     pub peaks: Signal<[f32; 32]>,
+    pub meters: Signal<[Option<[f32; 4]>; 2]>,
     pub cues: Stored<Vec<Cue>>,
     pub history: Signal<Vec<Record>>,
     pub history_kind: Signal<usize>,
@@ -299,6 +302,7 @@ impl Studio {
             busy: signal(None),
             elapsed: signal(0),
             peaks: signal([0.; 32]),
+            meters: signal([Some([0.; 4]); 2]),
             cues: stored(Vec::new()),
             history: signal(Vec::new()),
             history_kind: signal(0),
@@ -440,7 +444,18 @@ impl Studio {
             }
         }
     }
+    pub fn meetings_dir(self) -> Option<std::path::PathBuf> {
+        let dir = nsh_core::element::data_dir().map(|root| root.join("meetings"));
+        if dir.is_none() {
+            self.message.set("找不到测试版数据目录".into())
+        }
+        dir
+    }
+
     pub fn start(self, page: Page, source: Source) {
+        if self.preview {
+            return;
+        }
         if page == Page::Captions && !self.finish_caption() {
             return;
         }
@@ -454,14 +469,24 @@ impl Studio {
                 return;
             }
             Source::Text(..) => Activity::Processing,
+            Source::Live if page == Page::Transcript => Activity::Preparing,
             Source::Live => Activity::Mic,
-            Source::File(_) => Activity::File,
+            Source::File(..) => Activity::File,
+        };
+        let meeting = if activity == Activity::Preparing {
+            self.meters.set([Some([0.; 4]); 2]);
+            let Some(dir) = self.meetings_dir() else {
+                return;
+            };
+            Some(dir)
+        } else {
+            None
         };
         if page == Page::Assistant {
             self.job_tab.replace(self.tab.get_untracked());
         }
         self.source_file
-            .replace(if let Source::File(path) = &source {
+            .replace(if let Source::File(path, _) = &source {
                 Some(path.clone())
             } else {
                 None
@@ -506,8 +531,14 @@ impl Studio {
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
             .spawn(move || {
-                let result = job.run();
-                let _ = job.tx.send(Update::Complete(result));
+                let event = match meeting {
+                    Some(dir) => match job.record_meeting(&dir) {
+                        Ok((path, warning)) => Update::Recorded(path, warning),
+                        Err(e) => Update::Complete(Err(e)),
+                    },
+                    None => Update::Complete(job.run()),
+                };
+                let _ = job.tx.send(event);
             });
         if let Err(e) = result {
             self.receive(Update::Complete(Err(e.to_string())))
@@ -570,7 +601,12 @@ impl Studio {
             self.cancel.get().store(true, Ordering::Release);
         }
         self.stop.get().store(true, Ordering::Release);
-        self.status.set("正在结束".into());
+        if self.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
+            self.busy.set(Some((Page::Transcript, Activity::Saving)));
+            self.status.set("正在保存录音…".into());
+        } else {
+            self.status.set("正在结束".into());
+        }
     }
 
     fn show_caption(self, update: impl FnOnce(&mut CaptionBuffer)) {
@@ -600,6 +636,27 @@ impl Studio {
             self.document(page)
         };
         match event {
+            Update::Recording => {
+                self.busy.set(Some((page, Activity::Mic)));
+                self.status.set("正在录制会议".into());
+            }
+            Update::Saving => {
+                self.busy.set(Some((page, Activity::Saving)));
+                self.status.set("正在保存录音…".into());
+            }
+            Update::MeetingLevel(levels, ms) => {
+                self.elapsed.set(ms);
+                self.meters.update(|meters| {
+                    for (bars, level) in meters.iter_mut().zip(levels) {
+                        *bars = level.map(|rms| {
+                            let mut bars = bars.unwrap_or_default();
+                            bars.rotate_left(1);
+                            bars[3] = (rms.sqrt() * 1.8).min(1.);
+                            bars
+                        });
+                    }
+                })
+            }
             Update::Notice(message) => self.message.set(message),
             Update::Status(label) => self.status.set(label.into()),
             Update::Processing => {
@@ -655,7 +712,23 @@ impl Studio {
                 });
                 self.cues.with(|v| v.push(cue));
             }
-            Update::Complete(_) if self.exiting.get() => nsh_core::element::desktop::quit(),
+            Update::Recorded(..) | Update::Complete(_) if self.exiting.get() => {
+                nsh_core::element::desktop::quit()
+            }
+            Update::Recorded(path, warning) => {
+                self.busy.set(None);
+                self.media(page).set(Some(path.clone()));
+                if self.page.get_untracked() == page
+                    && self.layout.get_untracked() == Layout::Pro
+                    && self.tab.get_untracked() == 1
+                {
+                    self.tab.set(0);
+                }
+                self.start(page, Source::File(path, Recognition::Recording));
+                if !warning.is_empty() {
+                    self.message.set(warning)
+                }
+            }
             Update::Complete(result) => {
                 if page == Page::Captions && activity == Activity::Mic {
                     self.floating.set(self.preview_before_mic.get());

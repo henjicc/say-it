@@ -85,6 +85,24 @@ fn Preview() -> impl IntoElement {
         return mobile::home(false, expanded());
     }
     let s = Studio::new(false);
+    if std::env::args_os().nth(3).is_some_and(|v| v == "recorder") {
+        s.elapsed.set(75200);
+        s.meters.set([
+            Some([0.31, 0.78, 0.47, 0.16]),
+            if expanded() {
+                None
+            } else {
+                Some([0.12, 0.22, 0.47, 0.85])
+            },
+        ]);
+        return view()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .bg(rgb(theme().bg))
+            .child(workspace::recorder(s))
+            .into_element();
+    }
     let mut args = std::env::args().skip(3);
     let pro = args.next().as_deref() == Some("pro");
     let page = match args.next().as_deref() {
@@ -234,6 +252,7 @@ pub fn render_snapshot() -> Result<(), Box<dyn Error>> {
     let size = match std::env::args().nth(3).as_deref() {
         Some("phone" | "narrow") => (390, 844),
         Some("pro" | "simple") | None => (1060, 720),
+        Some("recorder") => (260, 160),
         Some("compact") => (720, 600),
         _ => return Err("无效的预览模式".into()),
     };

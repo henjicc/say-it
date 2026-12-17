@@ -256,7 +256,16 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                             .when(work, |v| {
                                 v.child(dynamic(move || {
                                     let idle = s.busy.get().is_none();
-                                    if page == Dictation && idle
+                                    if page == Transcript
+                                        && selected == 1
+                                        && !matches!(
+                                            s.busy.get(),
+                                            Some((
+                                                Transcript,
+                                                Activity::File | Activity::Processing
+                                            ))
+                                        )
+                                        || page == Dictation && idle
                                         || page == Transcript
                                             && selected == 0
                                             && idle
@@ -340,7 +349,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 let id = tab.get();
                 if pro
                     && (page == Dictation
-                        || page == Transcript && id == 2
+                        || page == Transcript && (id == 1 || id == 2)
                         || page == Assistant && id == 3
                         || page == Captions && id == 5)
                 {
@@ -535,15 +544,18 @@ fn notice(s: Studio) -> AnyElement {
                                 .text_color(rgb(t.fg)),
                         )
                         .when(kind != Activity::Processing, |v| v.child(elapsed(s)))
-                        .child(button(
-                            if kind == Activity::Mic {
-                                "结束"
-                            } else {
-                                "取消"
-                            },
-                            false,
-                            move || s.stop(),
-                        )),
+                        .child(
+                            button(
+                                if kind == Activity::Mic {
+                                    "结束"
+                                } else {
+                                    "取消"
+                                },
+                                false,
+                                move || s.stop(),
+                            )
+                            .disabled(matches!(kind, Activity::Preparing | Activity::Saving)),
+                        ),
                 )
             })
     })
@@ -901,17 +913,158 @@ pub fn caption(s: Studio) -> View {
     }))
 }
 
+pub fn recorder(s: Studio) -> View {
+    const WARN: u32 = 0xd9a441;
+    const ERROR: u32 = 0xe5726c;
+    const FG: u32 = 0xf1f5f9;
+    let meter = move |track: usize, icon: &'static str| {
+        let lost = computed(move || s.meters.with(|m| m[track].is_none()));
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(3.))
+            .child(dynamic(move || {
+                glyph(icon, if lost.get() { WARN } else { FG }, 14.)
+            }))
+            .child(
+                view()
+                    .w(px(16.))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .children((0..4).map(move |i| {
+                        view()
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(move || -> AdaptiveColor {
+                                rgb(if lost.get() { WARN } else { FG }).into()
+                            })
+                            .h(move || {
+                                Length::from(px(16.
+                                    * s.meters.with(|m| m[track].unwrap_or_default()[i].max(0.12))))
+                            })
+                    })),
+            )
+    };
+    let face = view()
+        .w(px(208.))
+        .h(px(36.))
+        .flex_row()
+        .items_center()
+        .window_drag(true)
+        .px(px(10.))
+        .gap(px(8.))
+        .rounded_full()
+        .bg(rgb(0x181b22))
+        .child(
+            view()
+                .w(px(8.))
+                .h(px(8.))
+                .rounded_full()
+                .bg(move || -> AdaptiveColor {
+                    rgb(
+                        if s.meters
+                            .with(|m| m[0].is_none() || cfg!(windows) && m[1].is_none())
+                        {
+                            WARN
+                        } else {
+                            ERROR
+                        },
+                    )
+                    .into()
+                }),
+        )
+        .child(
+            text(move || application::short_clock(s.elapsed.get()))
+                .font_family(FONT)
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(FG))
+                .flex_1(),
+        )
+        .child(meter(0, icon_path(Dictation)))
+        .when(cfg!(windows), |v| {
+            v.child(meter(
+                1,
+                "M11 5L6 9H2v6h4l5 4V5M15.54 8.46a5 5 0 0 1 0 7.07",
+            ))
+        })
+        .child(
+            action("停止录制", move || {
+                if s.busy.get_untracked() == Some((Transcript, Activity::Mic)) {
+                    s.stop()
+                }
+            })
+            .px(px(0.))
+            .w(px(24.))
+            .h(px(24.))
+            .hover(|v| v.bg(rgba(0xffffff20)))
+            .child(view().w(px(10.)).h(px(10.)).rounded(px(2.5)).bg(rgb(ERROR))),
+        );
+    slide(face, 0., false, 180.)
+}
+
+fn meeting_bar(s: Studio) -> View {
+    let t = theme();
+    let pulse = demo::timeline(s, 2000., 0.)
+        .interpolate(&[0., 25., 50., 75., 100.], &[1., 0.75, 0.5, 0.75, 1.]);
+    view()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .h(px(64.))
+        .gap(px(10.))
+        .px(px(20.))
+        .border_t_1()
+        .border_color(rgb(t.line))
+        .bg(rgb(t.stage))
+        .child(
+            view()
+                .flex_none()
+                .w(px(10.))
+                .h(px(10.))
+                .rounded_full()
+                .bg(rgb(REC))
+                .bind_opacity(&pulse),
+        )
+        .child(
+            text(move || application::short_clock(s.elapsed.get()))
+                .font_family("Consolas, monospace")
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(t.fg)),
+        )
+        .child(
+            line(
+                format!("正在录制（{}）", panels::MEETING_AUDIO),
+                12.,
+                t.subtle,
+            )
+            .flex_1()
+            .min_w(px(0.))
+            .truncate(),
+        )
+        .child(stop_button("停止并转写", 28., move || s.stop()))
+}
+
 fn empty_media(s: Studio, page: Page, tab: usize) -> View {
     let t = theme();
     let edit = page == Captions && tab == 2;
+    let recording = page == Transcript && s.busy.get() == Some((page, Activity::Mic));
     let hint = match (page, tab) {
         (Captions, 2) => "导入已有 SRT / VTT 字幕直接精修",
         (Captions, _) => "选择音视频后即可生成带时间轴的 SRT / VTT 字幕",
-        _ => "上传会议/电话录音或开始实时录制，转写完成后可生成 AI 纪要",
+        _ if recording && cfg!(windows) => {
+            "正在录制会议音频（麦克风 + 系统音频），停止后将自动转写并呈现对话稿"
+        }
+        _ if recording => "正在录制会议音频（麦克风），停止后将自动转写并呈现对话稿",
+        _ => "上传会议/电话录音或开始实时录制，转写完成后可声文同步回听并生成 AI 纪要",
     };
     view()
         .flex_1()
         .min_h(px(160.))
+        .when(page == Transcript, |v| v.px(px(32.)))
         .items_center()
         .justify_center()
         .gap(px(if edit { 12. } else { 10. }))
@@ -976,7 +1129,26 @@ fn stage(s: Studio, page: Page, inline: bool) -> View {
     view().flex_1().child(dynamic(move || {
         let tab = s.tab.get();
         let live = page == Captions && matches!(tab, 1 | 5 | 6);
-        if s.busy.get() == Some((page, Activity::File)) && tab == 0 {
+        if page == Transcript
+            && matches!(
+                s.busy.get(),
+                Some((Transcript, Activity::Preparing | Activity::Saving))
+            )
+        {
+            return view().flex_1().items_center().justify_center().child(line(
+                s.status.get(),
+                13.,
+                theme().subtle,
+            ));
+        }
+        if page == Transcript && s.busy.get() == Some((page, Activity::Mic)) {
+            return view()
+                .flex_1()
+                .flex_col()
+                .child(empty_media(s, page, tab))
+                .child(meeting_bar(s));
+        }
+        if s.busy.get() == Some((page, Activity::File)) && (tab == 0 || page == Transcript) {
             return demo::weave(s, "正在转写录音…");
         }
         if page == Transcript

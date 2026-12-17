@@ -7,6 +7,17 @@ use crate::{
 };
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
 
+pub const MEETING_AUDIO: &str = if cfg!(windows) {
+    "麦克风 + 系统音频"
+} else {
+    "麦克风"
+};
+const MEETING_HINT: &str = if cfg!(windows) {
+    "同时录下麦克风和电脑播放的声音，建议戴耳机避免回声。停止录制后自动保存 WAV 并转写。"
+} else {
+    "录下麦克风的声音。停止录制后自动保存 WAV 并转写。"
+};
+
 pub fn tabs(page: Page) -> &'static [&'static str] {
     match page {
         Page::Dictation => &["按键听写", "智能润色", "悬浮球"],
@@ -1087,9 +1098,75 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             .child(dropdown(s, Picker::Usage(Task::Summary)))
             .child(summary_style(s)),
         (Page::Transcript, _) => body
-            .child(group("实时会议录音"))
-            .child(dropdown(s, Picker::Asr(Recognition::Recording)))
-            .child(dropdown(s, Picker::Microphone)),
+            .when(!pro, |v| {
+                v.child(group("实时会议录音").pt(px(2.)))
+                    .child(
+                        row("录制方式", line(MEETING_AUDIO, 12., t.muted)).tooltip(line(
+                            MEETING_HINT,
+                            12.,
+                            t.fg,
+                        )),
+                    )
+                    .child(dropdown(s, Picker::Asr(Recognition::Recording)))
+            })
+            .when(pro, |v| {
+                v.child(
+                    row(
+                        "录制会议",
+                        dynamic(move || match s.busy.get() {
+                            Some((Page::Transcript, Activity::Mic)) => view()
+                                .flex_row()
+                                .gap(px(10.))
+                                .items_center()
+                                .child(
+                                    text(move || crate::application::short_clock(s.elapsed.get()))
+                                        .text_size(px(13.))
+                                        .text_color(rgb(t.muted)),
+                                )
+                                .child(stop_button("停止录制", 28., move || s.stop())),
+                            Some((Page::Transcript, Activity::Preparing | Activity::Saving)) => {
+                                view().child(line(s.status.get(), 12., t.muted))
+                            }
+                            busy => button("开始录制", true, move || {
+                                s.start(Page::Transcript, Source::Live)
+                            })
+                            .h(px(28.))
+                            .disabled(busy.is_some()),
+                        }),
+                    )
+                    .tooltip(line(MEETING_HINT, 12., t.fg)),
+                )
+            })
+            .child(row(
+                if pro {
+                    "会议录音"
+                } else {
+                    "录音文件夹"
+                },
+                {
+                    let label = if pro { "打开文件夹" } else { "打开" };
+                    action(label, move || {
+                        let Some(dir) = s.meetings_dir() else { return };
+                        spawn(async move {
+                            if let Err(e) = std::fs::create_dir_all(&dir) {
+                                s.message.set(format!("无法打开录音文件夹：{e}"));
+                                return;
+                            }
+                            if let Err(e) = nsh_core::element::open_path(dir).await {
+                                s.message.set(e)
+                            }
+                        });
+                    })
+                    .when(!pro, |v| {
+                        v.child(glyph(
+                            "M3 8V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v2M3 8v11l4-8h16l-4 9H3Z",
+                            t.muted,
+                            14.,
+                        ))
+                    })
+                    .child(line(label, 12., t.muted))
+                },
+            )),
         (Page::Assistant, 3) => body
             .gap(px(12.))
             .child(group("尚未安装同声传译插件"))
@@ -1301,30 +1378,33 @@ pub fn mode_switch(s: Studio) -> View {
 pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
     dynamic(move || {
         let pro = s.layout.get() == Layout::Pro;
-        let height = if pro { 30. } else { 36. };
+        let height = if pro {
+            30.
+        } else if page == Page::Transcript {
+            38.
+        } else {
+            36.
+        };
         if let Some((owner, activity)) = s.busy.get() {
             if owner != page {
                 return view();
             }
             let label = match activity {
+                Activity::Preparing | Activity::Saving => {
+                    return view()
+                        .h(px(height))
+                        .items_center()
+                        .justify_center()
+                        .child(line(s.status.get(), 13., theme().muted));
+                }
                 Activity::Mic if owner == Page::Captions => "结束字幕",
                 Activity::Mic if owner == Page::Dictation => "结束听写",
                 Activity::Processing => "取消处理",
+                Activity::Mic if owner == Page::Transcript => "停止录制并转写",
                 Activity::Mic => "结束录音",
                 Activity::File => "取消转写",
             };
-            return action(label, move || s.stop())
-                .h(px(height))
-                .bg(rgb(RED))
-                .hover(|v| v.bg(rgb(0xb83240)))
-                .child(
-                    view()
-                        .w(px(10.))
-                        .h(px(10.))
-                        .rounded(px(2.))
-                        .bg(rgb(0xffffff)),
-                )
-                .child(line(label, 13., 0xffffff));
+            return stop_button(label, height, move || s.stop());
         }
         let task = Task::assistant(tab);
         if page == Page::Assistant && task.is_none()
@@ -1360,7 +1440,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             _ if editing => s.save_captions(),
             _ if file => {
                 if let Some(path) = s.media(page).get_untracked() {
-                    s.start(page, Source::File(path))
+                    s.start(page, Source::File(path, Recognition::File))
                 }
             }
             Page::Assistant => s.start(
@@ -1385,9 +1465,16 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             .h(px(height))
             .disabled(disabled)
             .gap(px(7.))
-            .when(page == Page::Dictation, |v| {
-                v.child(icon(page, 0xffffff, 16.))
-            })
+            .when(
+                page == Page::Dictation || page == Page::Transcript && !file,
+                |v| {
+                    v.child(icon(
+                        Page::Dictation,
+                        0xffffff,
+                        if page == Page::Transcript { 14. } else { 16. },
+                    ))
+                },
+            )
             .child(
                 line(label, 13.5, if disabled { t.faint } else { 0xffffff })
                     .font_weight(FontWeight::MEDIUM),

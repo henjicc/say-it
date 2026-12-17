@@ -2,7 +2,7 @@
 param(
     [switch]$Tray,
     [string]$Screenshot,
-    [ValidateSet('simple','pro','compact','narrow','phone')][string]$Mode = 'simple',
+    [ValidateSet('simple','pro','compact','narrow','phone','recorder')][string]$Mode = 'simple',
     [ValidateSet('dictation','captions','assistant','transcript','settings','models','history','lexicon')][string]$Page = 'dictation',
     [ValidateRange(0,7)][int]$Tab = 0,
     [ValidateRange(0,100)][int]$Frame = 45,

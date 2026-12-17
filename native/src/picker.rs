@@ -270,7 +270,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     };
     let category = move |v: &str| match kind {
         Picker::Asr(usage)
-            if usage == Recognition::File && v == SpeechModel::SenseVoice.title(usage) =>
+            if usage.uses_file_audio() && v == SpeechModel::SenseVoice.title(usage) =>
         {
             2
         }

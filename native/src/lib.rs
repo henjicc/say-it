@@ -58,7 +58,10 @@ fn studio_window(s: Studio) {
         .restore_bounds(true)
         .attributes(attrs)
         .on_close_press(move |_| {
-            if matches!(s.busy.get_untracked(), Some((_, Activity::Mic))) {
+            if matches!(
+                s.busy.get_untracked(),
+                Some((_, Activity::Mic | Activity::Preparing))
+            ) {
                 s.stop()
             }
         })
@@ -145,6 +148,35 @@ fn desktop_app() -> AnyElement {
         .open(s.floating)
         .on_open_change(move |e| s.floating.set(e.open))
         .content(move || workspace::caption(s));
+    let position = desk::displays()
+        .into_iter()
+        .find(|d| d.primary)
+        .map(|d| {
+            let b = d.visible_bounds;
+            nsh_core::desktop::WindowPosition::At(point(
+                b.origin.x + px((b.size.width.0 - 208.) / 2.),
+                b.origin.y + px(24.),
+            ))
+        })
+        .unwrap_or(nsh_core::desktop::WindowPosition::Center);
+    let mut recorder_panel = panel.clone();
+    recorder_panel.min_size = Some(Some(size(px(208.), px(36.))));
+    recorder_panel.max_size = recorder_panel.min_size;
+    let recorder = desk::window()
+        .id("meeting-recorder")
+        .title("会议录制 · 测试版")
+        .kind(WindowKind::Panel)
+        .attributes(recorder_panel)
+        .default_size(size(px(208.), px(36.)))
+        .default_position(position)
+        .restore_bounds(true)
+        .open(move || s.busy.get() == Some((Page::Transcript, Activity::Mic)))
+        .on_open_change(move |e| {
+            if !e.open && s.busy.get_untracked() == Some((Page::Transcript, Activity::Mic)) {
+                s.stop()
+            }
+        })
+        .content(move || workspace::recorder(s));
     let orb = desk::window()
         .id("orb")
         .title("说吧！悬浮球 · 测试版")
@@ -196,5 +228,9 @@ fn desktop_app() -> AnyElement {
                     .child(icon(Page::Dictation, 0xffffff, side * 0.48))
             })
         });
-    view().child(caption).child(orb).into_element()
+    view()
+        .child(caption)
+        .child(recorder)
+        .child(orb)
+        .into_element()
 }

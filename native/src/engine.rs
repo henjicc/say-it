@@ -1,4 +1,5 @@
 use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
+mod meeting;
 mod recognition;
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample,
@@ -84,7 +85,7 @@ impl Task {
 
 pub enum Source {
     Live,
-    File(PathBuf),
+    File(PathBuf, Recognition),
     Text(Task, String),
 }
 
@@ -97,6 +98,10 @@ pub enum Event {
     Translation(u64, String),
     TranslationError(String),
     Notice(String),
+    Recording,
+    Saving,
+    MeetingLevel([Option<f32>; 2], u64),
+    Recorded(PathBuf, String),
     Complete(Result<String, String>),
 }
 
@@ -187,7 +192,38 @@ fn unique_device<T>(mut found: impl Iterator<Item = T>) -> Result<Option<T>, Str
     Ok(first)
 }
 
+struct Chunk {
+    at: std::time::Instant,
+    samples: Vec<f32>,
+}
+struct Capture {
+    converter: MonoResampler,
+    rx: mpsc::Receiver<Result<Chunk, String>>,
+    overrun: Arc<AtomicBool>,
+}
 impl Device {
+    fn capture(&self) -> Result<(cpal::Stream, Capture), String> {
+        let (device, fmt) = self.config()?;
+        let converter = MonoResampler::new(fmt.sample_rate().0)?;
+        let settings = fmt.config();
+        let (tx, rx) = mpsc::sync_channel(100);
+        let overrun = Arc::new(AtomicBool::new(false));
+        let stream = match fmt.sample_format() {
+            SampleFormat::F32 => capture::<f32>,
+            SampleFormat::I16 => capture::<i16>,
+            SampleFormat::U16 => capture::<u16>,
+            SampleFormat::I32 => capture::<i32>,
+            _ => return Err("声音来源的采样格式不受支持".into()),
+        }(&device, &settings, tx, overrun.clone())?;
+        Ok((
+            stream,
+            Capture {
+                converter,
+                rx,
+                overrun,
+            },
+        ))
+    }
     pub fn check_choice(&self, choices: &[Self]) -> Result<(), String> {
         unique_device(choices.iter().filter(|v| *v == self)).map(|_| ())
     }
@@ -310,29 +346,31 @@ impl Job {
         )>,
     ) -> Result<String, String> {
         self.send(Event::Status("载入本地识别模型"))?;
-        let usage = Recognition::for_source(self.page, matches!(self.source, Source::File(_)));
+        let usage = match &self.source {
+            Source::File(_, usage) => *usage,
+            _ => Recognition::for_source(self.page, false),
+        };
         let model = self.settings.speech_model(usage);
         let mut session = recognition::Session::new(&self.settings, usage)?;
         let mut samples = 0u64;
         let mut lines = Vec::new();
         let filter = self.settings.subtitle_rules();
         let format = (self.page == Page::Captions
-            && matches!(self.source, Source::File(_))
+            && matches!(self.source, Source::File(..))
             && !self.settings.disable_caption_format)
             .then(|| crate::application::Typography::new(&self.settings.vocabulary));
         let render = |text: String, partial: bool| {
-            let text = if self.settings.media_rules
-                && !partial
-                && matches!(self.source, Source::File(_))
-            {
-                let value = self.settings.apply_rules(&text)?;
-                if value.trim().is_empty() || value.contains(['\n', '\r']) {
-                    return Err("本地规则处理后出现空行或多行，请调整规则以保留时间轴".into());
-                }
-                value
-            } else {
-                text
-            };
+            let text =
+                if self.settings.media_rules && !partial && matches!(self.source, Source::File(..))
+                {
+                    let value = self.settings.apply_rules(&text)?;
+                    if value.trim().is_empty() || value.contains(['\n', '\r']) {
+                        return Err("本地规则处理后出现空行或多行，请调整规则以保留时间轴".into());
+                    }
+                    value
+                } else {
+                    text
+                };
             let filter_text = |text: String| {
                 if self.page == Page::Captions && !filter.is_empty() {
                     crate::application::caption_text(&text, &filter, partial)
@@ -391,7 +429,7 @@ impl Job {
             receive(session.accept(pcm, elapsed, &self.stop)?)
         };
         match &self.source {
-            Source::File(path) => {
+            Source::File(path, _) => {
                 self.send(Event::Status("正在转写"))?;
                 decode::decode_with_symphonia(
                     path.to_str().ok_or("文件路径不是有效的 Unicode")?,
@@ -441,18 +479,14 @@ impl Job {
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
         }
-        let (device, fmt) = Device::selected(&self.settings, self.page).config()?;
-        let mut converter = MonoResampler::new(fmt.sample_rate().0)?;
-        let settings = fmt.config();
-        let (tx, rx) = mpsc::sync_channel(100);
-        let overrun = Arc::new(AtomicBool::new(false));
-        let stream = match fmt.sample_format() {
-            SampleFormat::F32 => capture::<f32>,
-            SampleFormat::I16 => capture::<i16>,
-            SampleFormat::U16 => capture::<u16>,
-            SampleFormat::I32 => capture::<i32>,
-            _ => return Err("声音来源的采样格式不受支持".into()),
-        }(&device, &settings, tx, overrun.clone())?;
+        let (
+            stream,
+            Capture {
+                mut converter,
+                rx,
+                overrun,
+            },
+        ) = Device::selected(&self.settings, self.page).capture()?;
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
         }
@@ -469,7 +503,7 @@ impl Job {
                 return Err("识别速度跟不上录音，已中止以避免丢字".into());
             }
             match rx.recv_timeout(Duration::from_millis(80)) {
-                Ok(chunk) => converter.push(&chunk?, feed)?,
+                Ok(chunk) => converter.push(&chunk?.samples, feed)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => return Err("声音来源已断开".into()),
             }
@@ -479,7 +513,7 @@ impl Job {
         drop(mute);
         self.send(Event::Status("正在收尾"))?;
         for chunk in rx.try_iter() {
-            converter.push(&chunk?, feed)?;
+            converter.push(&chunk?.samples, feed)?;
         }
         converter.finish(feed)?;
         Ok(())
@@ -757,30 +791,40 @@ impl<'a> LocalModel<'a> {
 fn capture<T: SizedSample>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    tx: mpsc::SyncSender<Result<Vec<f32>, String>>,
+    tx: mpsc::SyncSender<Result<Chunk, String>>,
     overflow: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String>
 where
     f32: FromSample<T>,
 {
     let errors = tx.clone();
+    let error_overflow = overflow.clone();
     let channels = config.channels as usize;
     device
         .build_input_stream(
             config,
-            move |data: &[T], _| {
+            move |data: &[T], info| {
+                let stamp = info.timestamp();
+                let now = std::time::Instant::now();
+                let delay = stamp
+                    .callback
+                    .duration_since(&stamp.capture)
+                    .unwrap_or_default();
+                let at = now.checked_sub(delay).unwrap_or(now);
                 let mono = data
                     .chunks_exact(channels)
                     .map(|frame| {
                         frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32
                     })
                     .collect();
-                if tx.try_send(Ok(mono)).is_err() {
+                if tx.try_send(Ok(Chunk { at, samples: mono })).is_err() {
                     overflow.store(true, Ordering::Release)
                 }
             },
             move |err| {
-                let _ = errors.try_send(Err(err.to_string()));
+                if errors.try_send(Err(err.to_string())).is_err() {
+                    error_overflow.store(true, Ordering::Release)
+                }
             },
             None,
         )
@@ -869,7 +913,7 @@ mod tests {
             page: Page::Transcript,
             command: String::new(),
             credentials: None,
-            source: Source::File(path.clone()),
+            source: Source::File(path.clone(), Recognition::File),
             settings: Preferences::default(),
             stop: Arc::default(),
             cancel: Arc::default(),

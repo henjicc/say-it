@@ -4,7 +4,7 @@ use nsh_core::{TransformKind, platform::Lifecycle};
 const PHRASE: &str = "下午三点开会，记得带周报";
 const SEND: &str = "M12 20V4m-7 7 7-7 7 7";
 
-fn timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
+pub(crate) fn timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
     #[cfg(windows)]
     if s.preview {
         if let Some(frame) = screenshot::frame() {

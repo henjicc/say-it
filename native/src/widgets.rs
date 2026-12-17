@@ -41,6 +41,7 @@ fn blend(a: u32, b: u32, mix: u32) -> u32 {
         |n: u32| ((((a >> n) & 255) * (100 - mix) + ((b >> n) & 255) * mix + 50) / 100) << n;
     channel(0) | channel(8) | channel(16)
 }
+pub const REC: u32 = 0xef4444;
 pub const RED: u32 = 0xd03e48;
 pub const PAD: f32 = 22.;
 pub fn theme() -> Theme {
@@ -189,6 +190,23 @@ pub fn action(label: &str, f: impl Fn() + 'static) -> View {
         .disabled_style(|v| v.opacity(0.45))
         .on_press(move || f())
 }
+pub fn stop_button(label: &str, height: f32, f: impl Fn() + 'static) -> View {
+    let t = theme();
+    let color = if dark() { 0xf87171 } else { 0xb91c1c };
+    action(label, f)
+        .h(px(height))
+        .rounded(px(if height > 32. { 7. } else { 6. }))
+        .bg(rgb(blend(t.bg, REC, 14)))
+        .border_1()
+        .border_color(rgb(blend(t.bg, REC, 32)))
+        .hover(move |v| v.bg(rgb(blend(t.bg, REC, 22))))
+        .child(view().w(px(10.)).h(px(10.)).rounded(px(1.)).bg(rgb(color)))
+        .child(
+            line(label, if height > 32. { 13.5 } else { 12. }, color)
+                .font_weight(FontWeight::MEDIUM),
+        )
+}
+
 pub fn primary_face(v: View) -> View {
     let base = accent();
     v.bg(rgb(base))
@@ -497,7 +515,9 @@ pub fn icon_path(page: Page) -> &'static str {
         Page::Captions => {
             "M5 4h14q3 0 3 3v10q0 3-3 3H5q-3 0-3-3V7q0-3 3-3 M6 12h1m4 0h7M6 16h7m4 0h1"
         }
-        Page::Transcript => "M5 3h9l5 5v13H5z M14 3v6h5 M8 14v2m4-4v6m4-4v2",
+        Page::Transcript => {
+            "M4 7V4q0-2 2-2h8l6 6v12q0 2-2 2h-.5M14 2v5q0 1 1 1h5M2 19a2 2 0 0 1 4 0v1a2 2 0 0 1-4 0v-4a6 6 0 0 1 12 0v4a2 2 0 0 1-4 0v-1a2 2 0 0 1 4 0"
+        }
         Page::Assistant => "M10 4q1 8 9 9-8 1-9 9-1-8-8-9 7-1 8-9z M18 2v6m-3-3h6",
         Page::Models => "M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10M7 5l9 5",
         Page::Lexicon => {

@@ -210,6 +210,9 @@ pub enum SpeechModel {
 }
 
 impl Recognition {
+    pub fn uses_file_audio(self) -> bool {
+        matches!(self, Self::File | Self::Recording)
+    }
     pub fn for_source(page: Page, file: bool) -> Self {
         if file {
             return Self::File;
@@ -233,7 +236,7 @@ impl SpeechModel {
     pub fn title(self, usage: Recognition) -> &'static str {
         match self {
             Self::Paraformer => "Paraformer Online",
-            Self::SenseVoice if usage == Recognition::File => "SenseVoice Small 文件识别 INT8",
+            Self::SenseVoice if usage.uses_file_audio() => "SenseVoice Small 文件识别 INT8",
             Self::SenseVoice => "SenseVoice Small 整句 INT8",
         }
     }

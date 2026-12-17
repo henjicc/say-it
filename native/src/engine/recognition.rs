@@ -182,7 +182,7 @@ impl Session {
             }
             SpeechModel::SenseVoice => Ok(Self::Sentence(Sentence::new(
                 pack,
-                usage != Recognition::File,
+                !usage.uses_file_audio(),
             )?)),
         }
     }
