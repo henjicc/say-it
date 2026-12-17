@@ -44,7 +44,7 @@ fn envelope(clock: AnimatedValue, start: f32, end: f32) -> AnimatedNode {
 fn wave(clock: AnimatedValue, small: bool) -> View {
     let t = theme();
     let bars: &[f32] = if small {
-        &[6., 12., 17., 11., 6.]
+        &[6., 12., 16., 10., 5.]
     } else {
         &[6., 10., 14., 8., 18., 12., 22., 16., 10., 20., 12., 8., 4.]
     };
@@ -54,11 +54,19 @@ fn wave(clock: AnimatedValue, small: bool) -> View {
         .items_center()
         .justify_center()
         .children(bars.iter().enumerate().map(|(i, h)| {
-            let period = [10., 8., 12., 9.][i % 4];
-            let phase = clock.add(i as f32 * 3.).modulo(period);
+            let (period, offset) = if small {
+                (32., 0.)
+            } else if (i + 1) % 3 == 0 {
+                (27.5, 7.5)
+            } else if (i + 1) % 2 == 0 {
+                (17.5, 3.75)
+            } else {
+                (22.5, 0.)
+            };
+            let phase = clock.add(offset).modulo(period);
             let y = phase.interpolate(
                 &[0., period * 0.25, period * 0.5, period * 0.75, period],
-                &[0.35, 0.63, 1., 0.63, 0.35],
+                &[0.30, 0.65, 1., 0.65, 0.30],
             );
             view()
                 .w(px(2.))
@@ -76,17 +84,18 @@ fn wave(clock: AnimatedValue, small: bool) -> View {
 fn capsule(clock: AnimatedValue) -> View {
     let t = theme();
     let sound = envelope(clock, 15., 57.);
-    let processing = envelope(clock, 54., 66.);
+    let processing = envelope(clock, 55., 66.);
     view()
         .relative()
         .items_center()
         .justify_center()
         .w(px(96.))
         .h(px(32.))
-        .bind_opacity(&envelope(clock, 14., 67.))
-        .bind_translate_y(
-            &clock.interpolate(&[0., 14., 18., 63., 67., 100.], &[8., 8., 0., 0., 8., 8.]),
-        )
+        .bind_opacity(&envelope(clock, 15., 67.))
+        .bind_translate_y(&clock.interpolate(
+            &[0., 15., 19., 63., 67., 100.],
+            &[10., 10., 0., 0., 10., 10.],
+        ))
         .child(
             view()
                 .absolute()
@@ -95,7 +104,10 @@ fn capsule(clock: AnimatedValue) -> View {
                 .bg(rgb(t.surface))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bind_transform(TransformKind::ScaleX, &processing.mul(-0.14).add(1.)),
+                .bind_transform(
+                    TransformKind::ScaleX,
+                    &clock.interpolate(&[0., 55., 59., 100.], &[1., 1., 0.875, 0.875]),
+                ),
         )
         .child(wave(clock, false).bind_opacity(&sound))
         .child(
@@ -136,7 +148,13 @@ fn words(clock: AnimatedValue, phrase: &str, from: f32, to: f32, color: u32, siz
                 )
         }))
 }
-fn steps(clock: AnimatedValue, labels: [&str; 3], tab: usize, compact: bool) -> View {
+fn steps(
+    clock: AnimatedValue,
+    labels: [&str; 3],
+    tab: usize,
+    compact: bool,
+    current: Option<usize>,
+) -> View {
     let t = theme();
     let (first, second) = match tab {
         1 => (12., 53.),
@@ -157,10 +175,11 @@ fn steps(clock: AnimatedValue, labels: [&str; 3], tab: usize, compact: bool) -> 
                     _ => [0., 0., 0., 0., 1., 1., 0.],
                 },
             );
+            let done = current.is_some_and(|index| i < index);
             let color = |a, b| step.interpolate_colors(&[0., 1.], &[rgb(a), rgb(b)]);
             view()
                 .flex_row()
-                .gap(px(5.))
+                .gap(px(6.))
                 .items_center()
                 .child(
                     view()
@@ -169,15 +188,21 @@ fn steps(clock: AnimatedValue, labels: [&str; 3], tab: usize, compact: bool) -> 
                         .h(px(18.))
                         .items_center()
                         .justify_center()
-                        .bind_background(&color(t.line, BLUE))
-                        .child(
-                            line((i + 1).to_string(), 11., t.muted)
-                                .bind_color(&color(t.faint, 0xffffff)),
-                        ),
+                        .when(done, |v| {
+                            v.bg(rgba((t.success << 8) | 46))
+                                .child(glyph(CHECK, t.success, 12.))
+                        })
+                        .when(!done, |v| {
+                            v.bind_background(&color(t.line, BLUE)).child(
+                                line((i + 1).to_string(), 11., t.muted)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bind_color(&color(t.faint, 0xffffff)),
+                            )
+                        }),
                 )
                 .child(
                     line(label, if compact { 12. } else { 13. }, t.muted)
-                        .bind_color(&color(t.faint, t.fg)),
+                        .bind_color(&color(if done { t.muted } else { t.faint }, t.fg)),
                 )
         }))
 }
@@ -497,6 +522,78 @@ fn polished(s: Studio, clock: AnimatedValue) -> View {
     )
 }
 
+fn live_capsule(s: Studio) -> View {
+    let t = theme();
+    let processing = s.busy.get() == Some((Page::Dictation, Activity::Processing));
+    let shell = view().absolute().top(px(118.)).items_center().w_full();
+    let capsule = view()
+        .h(px(32.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(t.edge))
+        .bg(rgb(t.surface))
+        .items_center()
+        .justify_center();
+    if processing {
+        let clock = timeline(s, 1200., 45.);
+        return shell.child(
+            capsule
+                .w(px(84.))
+                .flex_row()
+                .gap(px(5.))
+                .children((0..7).map(|i| {
+                    let phase = clock.add(100. - 10. * i as f32).modulo(100.);
+                    view()
+                        .w(px(3.))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(rgb(t.fg))
+                        .bind_opacity(&phase.interpolate(&[0., 30., 100.], &[0.25, 1., 0.25]))
+                })),
+        );
+    }
+    // 引擎每 80ms 发一次峰值，两次取样对应滚动条的一格。
+    let tick = computed(move || s.elapsed.get() / 160);
+    let levels = computed(move || {
+        tick.get();
+        s.peaks.with_untracked(|peaks| {
+            let mut prev = 0.;
+            std::array::from_fn::<_, 15, _>(|i| {
+                let j = i * 2 + 2;
+                let level = |v: f32| (v / 0.25).min(1.).powf(0.8);
+                let current = (level(peaks[j]) + level(peaks[j + 1])) * 0.5;
+                prev = prev * 0.35 + current * 0.65;
+                prev
+            })
+        })
+    });
+    let shift = timeline(s, 160., 0.);
+    shell.child(
+        capsule.w(px(96.)).child(
+            view()
+                .w(px(80.))
+                .h_full()
+                .justify_center()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .bind_translate_x(&shift.mul(-0.06))
+                        .children((0..15).map(|i| {
+                            view()
+                                .flex_none()
+                                .w(px(2.))
+                                .rounded_full()
+                                .bg(rgb(t.fg))
+                                .opacity((0.48 + 0.13 * i as f32).min(1.))
+                                .h(move || Length::from(px(2. + 20. * levels.get()[i])))
+                        })),
+                ),
+        ),
+    )
+}
 fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
     let t = theme();
     let busy = move || s.busy.get().is_some_and(|v| v.0 == Page::Dictation);
@@ -556,33 +653,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
                 }),
         )
         .when(tab != 2, |v| v.child(shortcut(s, clock, true)))
-        .child(when(busy, move || {
-            view()
-                .absolute()
-                .top(px(118.))
-                .items_center()
-                .w_full()
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(2.))
-                        .items_center()
-                        .justify_center()
-                        .w(px(96.))
-                        .h(px(32.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(rgb(t.edge))
-                        .bg(rgb(t.surface))
-                        .children((0..19).map(|i| {
-                            view().w(px(2.)).rounded_full().bg(rgb(t.fg)).h(move || {
-                                Length::from(px(
-                                    3. + 19. * s.peaks.with(|p| p[i + 13]).sqrt().min(1.)
-                                ))
-                            })
-                        })),
-                )
-        }))
+        .child(when(busy, move || dynamic(move || live_capsule(s))))
         .child(when(
             move || tab == 0 && busy() && s.partial.with(|v| !v.is_empty()),
             move || {
@@ -591,13 +662,30 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
                     .top(px(72.))
                     .items_center()
                     .w_full()
-                    .child(
-                        nsh_core::element::text(move || s.partial.get())
-                            .font_family(FONT)
-                            .text_size(px(13.5))
-                            .text_color(rgb(t.fg))
-                            .truncate(),
-                    )
+                    .child({
+                        let phase =
+                            animated_value(if s.preview || reduce_motion() { 1. } else { 0. });
+                        let _ =
+                            phase.timing(1., duration(180.), Easing::Bezier(0.22, 1., 0.36, 1.));
+                        view()
+                            .max_w(px(380.))
+                            .px(px(12.))
+                            .h(px(32.))
+                            .justify_center()
+                            .border_1()
+                            .border_color(rgb(t.edge))
+                            .rounded(px(6.))
+                            .bg(rgb(t.overlay))
+                            .bind_opacity(&phase)
+                            .bind_translate_y(&phase.mul(-4.).add(4.))
+                            .child(
+                                nsh_core::element::text(move || s.partial.get())
+                                    .font_family(FONT)
+                                    .text_size(px(13.5))
+                                    .text_color(rgb(t.fg))
+                                    .truncate(),
+                            )
+                    })
             },
         ))
 }
@@ -605,7 +693,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
 pub fn scene(s: Studio) -> AnyElement {
     let layout = signal((1., 44.));
     let last = stored(s.tab.get_untracked());
-    let filled = computed(move || s.draft.text.with(|v| !v.is_empty()));
+    let filled = computed(move || s.draft.text.with(|v| !v.trim().is_empty()));
     view()
         .w_full()
         .h(px(292.))
@@ -631,13 +719,17 @@ pub fn scene(s: Studio) -> AnyElement {
             let clock = if live {
                 let clock = animated_value(0.);
                 effect(move || {
-                    clock.set(if matches!(s.busy.get(), Some((Page::Dictation, _))) {
-                        50.
-                    } else if filled.get() {
-                        80.
-                    } else {
-                        0.
-                    })
+                    clock.set(
+                        if matches!(s.busy.get(), Some((Page::Dictation, Activity::Processing))) {
+                            52.
+                        } else if matches!(s.busy.get(), Some((Page::Dictation, _))) {
+                            50.
+                        } else if filled.get() {
+                            80.
+                        } else {
+                            0.
+                        },
+                    )
                 });
                 clock
             } else {
@@ -662,6 +754,7 @@ pub fn scene(s: Studio) -> AnyElement {
                 2 => ["点悬浮球", "说话，再点一下", "文字出现在输入框"],
                 _ => [first.as_str(), end, "文字出现在输入框"],
             };
+            let labels = labels.map(str::to_owned);
             let (scale, y) = layout.get();
             let content = view()
                 .w_full()
@@ -681,7 +774,27 @@ pub fn scene(s: Studio) -> AnyElement {
                         .child(field),
                 )
                 .child(
-                    steps(clock, labels, tab, scale <= 1.)
+                    view()
+                        .child(dynamic(move || {
+                            let current = if live {
+                                Some(if s.busy.get().is_some_and(|v| v.0 == Page::Dictation) {
+                                    1
+                                } else if filled.get() {
+                                    2
+                                } else {
+                                    0
+                                })
+                            } else {
+                                None
+                            };
+                            steps(
+                                clock,
+                                labels.each_ref().map(String::as_str),
+                                tab,
+                                scale <= 1.,
+                                current,
+                            )
+                        }))
                         .absolute()
                         .bottom(px(12.))
                         .flex_none()

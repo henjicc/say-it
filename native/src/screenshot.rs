@@ -136,6 +136,14 @@ fn Preview() -> impl IntoElement {
         Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
         Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),
         Some("try") => s.trying.set(true),
+        Some("processing") => {
+            s.trying.set(true);
+            s.busy.set(Some((page, Activity::Processing)))
+        }
+        Some("result") => {
+            s.trying.set(true);
+            s.document(page).replace("下午三点开会，记得带周报".into())
+        }
         _ => {}
     }
     workspace::workspace(s).into_element()
