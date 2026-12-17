@@ -236,7 +236,7 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                             .mb(px(20.))
                             .child(heading(panels::title(page, selected, true)))
                             .when(page == History, |v| {
-                                v.child(button("历史设置", false, move || {
+                                v.child(secondary("历史设置", move || {
                                     if s.try_go(Settings) {
                                         s.tab.set(4)
                                     }
@@ -288,6 +288,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                         v.child(dynamic(move || panels::readiness(s)))
                             .child(group("触发"))
                             .child(demo::scene(s))
+                    })
+                    .when(page == Dictation && selected == 2, |v| {
+                        v.child(demo::scene(s))
                     })
                     .when(page == Assistant && selected < 3, |v| {
                         v.child(demo::assistant(s, selected))

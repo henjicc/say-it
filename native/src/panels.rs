@@ -196,7 +196,9 @@ fn ai(s: Studio) -> View {
                     .child(intensity(s))
             },
         ))
-        .child(pref(s, "中文数字转写", |p| &mut p.digits))
+        .when(s.layout.get_untracked() != Layout::Pro, |v| {
+            v.child(pref(s, "中文数字转写", |p| &mut p.digits))
+        })
         .child(group("个性化与规则"))
         .child(row(
             "快捷短语",
@@ -492,10 +494,7 @@ fn translation(s: Studio, pro: bool) -> View {
             switch(
                 "双语翻译",
                 move || s.prefs.with(|p| p.style.translate),
-                move || {
-                    reveal();
-                    s.prefs.update(|p| p.style.translate = !p.style.translate)
-                },
+                move || s.prefs.update(|p| p.style.translate = !p.style.translate),
             )
             .disabled(active),
         ))
@@ -648,7 +647,7 @@ fn dropzone(s: Studio, page: Page, edit: bool) -> View {
             } else if let Some(file) = path.get() {
                 return row(
                     &file.file_name().unwrap_or_default().to_string_lossy(),
-                    button("更换", false, pick),
+                    secondary("更换", pick),
                 );
             }
             let title = if edit {
@@ -714,36 +713,141 @@ fn dropzone(s: Studio, page: Page, edit: bool) -> View {
         }))
 }
 
+fn trigger(s: Studio) -> View {
+    let t = theme();
+    let polish = computed(move || s.prefs.with(|p| p.polish));
+    let usable = computed(move || polish.get() && s.available.get().1 == Model::Current);
+    view()
+        .child(crate::shortcuts::rows(s))
+        .child(row(
+            "自动识别意图",
+            switch(
+                "自动识别意图",
+                move || usable.get() && s.prefs.with(|p| p.auto_intent),
+                move || s.prefs.update(|p| p.auto_intent = !p.auto_intent),
+            )
+            .disabled(move || !usable.get()),
+        ))
+        .child(dynamic(move || {
+            if !usable.get() {
+                let (message, label) = if polish.get() {
+                    ("需要本地 SayIt Polish v2.2。", "去配置")
+                } else {
+                    ("开启智能润色后可用。", "去开启")
+                };
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(line(message, 12., t.subtle))
+                    .child(
+                        action(label, move || {
+                            if polish.get_untracked() {
+                                s.go(Page::Models)
+                            } else {
+                                s.tab.set(1)
+                            }
+                        })
+                        .h(px(20.))
+                        .px(px(0.))
+                        .child(line(label, 12., t.accent)),
+                    )
+            } else if s.prefs.with(|p| p.auto_intent) {
+                view()
+                    .child(line("自动识别听写和口述翻译。", 12., t.subtle))
+                    .child(dropdown(s, Picker::Language))
+            } else {
+                view()
+            }
+        }))
+}
+
+fn orb_options(s: Studio, pro: bool) -> View {
+    let defaults = crate::application::OrbAppearance::default();
+    view()
+        .child(toggle(
+            if pro {
+                "启用悬浮球"
+            } else {
+                "常驻桌面悬浮球"
+            },
+            move || s.orb.get(),
+            move || s.orb.update(|v| *v = !*v),
+        ))
+        .child(when(
+            move || s.orb.get(),
+            move || {
+                view()
+                    .child(slider(
+                        "大小",
+                        (25, 80, 1),
+                        defaults.size,
+                        move || s.prefs.with(|p| p.orb.size),
+                        move |n| s.prefs.update(|p| p.orb.size = n),
+                        |n| format!("{:.1}%", n as f32 / 10.),
+                    ))
+                    .child(slider(
+                        "不透明度",
+                        (40, 100, 1),
+                        defaults.opacity,
+                        move || s.prefs.with(|p| p.orb.opacity),
+                        move |n| s.prefs.update(|p| p.orb.opacity = n),
+                        |n| format!("{n}%"),
+                    ))
+            },
+        ))
+}
+
 pub fn controls(s: Studio, page: Page, tab: usize) -> View {
     let t = theme();
     let body = view().flex_col();
     let pro = s.layout.get_untracked() == Layout::Pro && s.modal.get_untracked().is_none();
     match (page, tab) {
-        (Page::Dictation, 0) if s.layout.get_untracked() != Layout::Pro => body
-            .child(crate::shortcuts::rows(s))
-            .child(dropdown(s, Picker::Asr))
-            .child(dropdown(s, Picker::Microphone)),
         (Page::Dictation, 0) => body
-            .child(crate::shortcuts::rows(s))
-            .child(group("识别"))
+            .child(trigger(s))
+            .when(pro, |v| v.child(group("识别")))
+            .when(!pro, |v| v.child(dropdown(s, Picker::Asr)))
             .child(dropdown(s, Picker::Microphone))
-            .child(dropdown(s, Picker::Asr))
-            .child(group("语音处理"))
-            .child(pref(s, "智能润色", |p| &mut p.polish))
-            .child(pref(s, "本地规则", |p| &mut p.rules))
-            .child(row(
-                "热词与上下文",
-                value("编辑词库", NEXT, move || s.go(Page::Lexicon)),
-            )),
+            .when(cfg!(windows), |v| {
+                v.child(
+                    pref(s, "识别时静音电脑", |p| &mut p.mute_system_audio).tooltip(line(
+                        "听写录音期间临时静音电脑，停止或取消后恢复。原本已静音时保持静音。",
+                        12.,
+                        t.fg,
+                    )),
+                )
+            })
+            .when(pro, |v| {
+                v.child(dropdown(s, Picker::Asr))
+                    .child(pref(s, "数字规范化（ITN）", |p| &mut p.digits))
+                    .child(row(
+                        "热词与上下文",
+                        dynamic(move || {
+                            let count = s.prefs.with(|p| {
+                                p.vocabulary
+                                    .lines()
+                                    .filter(|w| !w.trim().is_empty())
+                                    .count()
+                            });
+                            let label = if count == 0 {
+                                "去词库添加".to_string()
+                            } else {
+                                format!("{count} 个热词")
+                            };
+                            action(&label, move || {
+                                if s.try_go(Page::Lexicon) {
+                                    s.tab.set(0)
+                                }
+                            })
+                            .child(line(label.clone(), 13., t.accent))
+                        }),
+                    ))
+            }),
         (Page::Dictation, 1) => ai(s),
         (Page::Dictation, 3) => rules(s),
         (Page::Dictation, 4) => snippets(s),
         (Page::Dictation, 5) => profiles(s),
-        (Page::Dictation, _) => body.child(toggle(
-            "常驻桌面悬浮球",
-            move || s.orb.get(),
-            move || s.orb.update(|x| *x = !*x),
-        )),
+        (Page::Dictation, _) => orb_options(s, pro),
 
         (Page::Transcript, 0) if pro => dropzone(s, page, false),
         (Page::Captions, 0) | (Page::Transcript, 0) => body
@@ -1091,10 +1195,13 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                     value("管理", NEXT, move || s.go(Page::Models)),
                 ))
             }),
-        (Page::Settings, 1) => dropdown(s, Picker::Microphone),
+        (Page::Settings, 1) => body
+            .child(dropdown(s, Picker::Microphone))
+            .when(!pro, |v| v.child(crate::shortcuts::global(s))),
         (Page::Settings, 3) => body
             .child(group("语音输入"))
             .child(crate::shortcuts::rows(s))
+            .child(crate::shortcuts::global(s))
             .child(group("智能助手"))
             .children(
                 (0..3)
@@ -1248,28 +1355,32 @@ pub fn readiness(s: Studio) -> View {
     let t = theme();
     let (asr, llm) = s.available.get();
     let ok = asr && (!s.prefs.with(|p| p.polish) || llm != Model::Missing);
+    if ok {
+        return view();
+    }
     view()
-        .h(px(24.))
+        .h(px(if s.layout.get_untracked() == Layout::Pro {
+            48.
+        } else {
+            28.
+        }))
+        .when(s.layout.get_untracked() == Layout::Pro, |v| {
+            v.bg(rgb(t.surface))
+                .px(px(14.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(t.edge))
+        })
         .flex_row()
         .gap(px(8.))
         .items_center()
-        .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(if ok {
-            t.success
-        } else {
-            0xd97706
-        })))
-        .child(line(
-            if ok {
-                "已就绪"
-            } else {
-                "缺少本地模型"
-            },
-            12.,
-            t.subtle,
+        .child(glyph(
+            "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M12 7v6m0 3v1",
+            0xd97706,
+            16.,
         ))
-        .when(!ok, |v| {
-            v.child(button("查看", false, move || s.go(Page::Models)))
-        })
+        .child(line("缺少本地模型", 13., t.fg).flex_1())
+        .child(secondary("查看", move || s.go(Page::Models)))
 }
 
 pub fn more(s: Studio) -> View {

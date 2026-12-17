@@ -197,9 +197,25 @@ pub fn primary_face(v: View) -> View {
 }
 pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
     let t = theme();
-    action(label, f).when(primary, primary_face).child(
-        line(label, 13., if primary { 0xffffff } else { t.accent }).font_weight(FontWeight::MEDIUM),
-    )
+    action(label, f)
+        .h(px(if primary { 32. } else { 28. }))
+        .when(primary, primary_face)
+        .child(if primary {
+            line(label, 13., 0xffffff).font_weight(FontWeight::MEDIUM)
+        } else {
+            line(label, 12., t.muted)
+        })
+}
+
+pub fn secondary(label: &str, f: impl Fn() + 'static) -> View {
+    let t = theme();
+    action(label, f)
+        .h(px(28.))
+        .border_1()
+        .border_color(rgb(t.edge))
+        .bg(rgb(t.surface))
+        .shadow_sm()
+        .child(line(label, 12., t.fg))
 }
 pub fn tool(label: &str, path: &str, f: impl Fn() + 'static) -> View {
     action(label, f)

@@ -55,6 +55,9 @@ pub struct Preferences {
     pub context: String,
     pub level: usize,
     pub polish: bool,
+    pub auto_intent: bool,
+    pub mute_system_audio: bool,
+    pub orb: OrbAppearance,
     pub language: usize,
     #[serde(rename = "caption_size", skip_serializing)]
     pub legacy_size: Option<usize>,
@@ -74,6 +77,20 @@ pub struct Preferences {
     pub caption_bilingual: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OrbAppearance {
+    pub size: i32,
+    pub opacity: i32,
+}
+impl Default for OrbAppearance {
+    fn default() -> Self {
+        Self {
+            size: 30,
+            opacity: 100,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CaptionStyle {

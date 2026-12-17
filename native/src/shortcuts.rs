@@ -424,7 +424,7 @@ pub fn rows(s: Studio) -> View {
         )
         .child(row(
             "备用快捷键",
-            button("＋  添加备用快捷键", false, move || {
+            secondary("＋  添加备用快捷键", move || {
                 reveal();
                 s.prefs.update(|p| {
                     let hold = p.shortcuts.0[0].hold;
@@ -434,10 +434,6 @@ pub fn rows(s: Studio) -> View {
                     })
                 })
             })
-            .border_1()
-            .border_color(rgb(theme().line))
-            .bg(rgb(theme().surface))
-            .shadow_sm()
             .disabled(move || count.get() >= Shortcuts::LIMIT),
         ))
         .child(dynamic(move || {
@@ -477,22 +473,23 @@ pub fn rows(s: Studio) -> View {
                     ))
             }))
         }))
-        .child(
-            toggle(
-                "全局听写",
-                move || s.global_key.get(),
-                move || {
-                    if s.prefs
-                        .with_untracked(|p| p.shortcuts.0.iter().all(|k| k.key.is_empty()))
-                    {
-                        s.message.set("请先设置听写快捷键".into());
-                        return;
-                    }
-                    s.global_key.update(|v| *v = !*v)
-                },
-            )
-            .tooltip(line("仅本次运行有效，结果保留在试说区", 12., theme().fg)),
-        )
+}
+
+pub fn global(s: Studio) -> View {
+    toggle(
+        "全局听写",
+        move || s.global_key.get(),
+        move || {
+            if s.prefs
+                .with_untracked(|p| p.shortcuts.0.iter().all(|k| k.key.is_empty()))
+            {
+                s.message.set("请先设置听写快捷键".into());
+                return;
+            }
+            s.global_key.update(|v| *v = !*v)
+        },
+    )
+    .tooltip(line("仅本次运行有效，结果保留在试说区", 12., theme().fg))
 }
 
 #[cfg(test)]

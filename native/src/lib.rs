@@ -2,11 +2,16 @@ use nsh_core::prelude::*;
 
 pub const ID: &str = "com.henjicc.sayit.nshbeta";
 pub mod application;
+#[cfg(windows)]
+pub(crate) use std::eprintln as dlog;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/cancellation.rs"]
 pub mod cancellation;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod engine;
+#[cfg(windows)]
+#[path = "../../src-tauri/src/desktop/system_mute.rs"]
+mod system_mute;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod demo;
@@ -98,6 +103,8 @@ pub fn SayIt() -> impl IntoElement {
 #[cfg(any(windows, target_os = "macos"))]
 fn desktop_app() -> AnyElement {
     let s = Studio::new(true);
+    #[cfg(windows)]
+    cleanup(system_mute::restore_system_mute_if_active);
     shortcuts::bind(s, true);
     desk::set_quit_mode(QuitMode::Explicit);
     desk::set_tray(
@@ -148,19 +155,45 @@ fn desktop_app() -> AnyElement {
         .restore_bounds(true)
         .on_open_change(move |e| s.orb.set(e.open))
         .content(move || {
+            let display = computed(move || desk::window_state().and_then(|w| w.display));
+            let extent = computed(move || {
+                let short = display
+                    .get()
+                    .and_then(desk::display)
+                    .map(|d| d.bounds.size.width.0.min(d.bounds.size.height.0))
+                    .unwrap_or(1080.);
+                (short * s.prefs.with(|p| p.orb.size) as f32 / 1000.)
+                    .clamp(28., 72.)
+                    .round()
+            });
+            effect(move || {
+                let side = extent.get();
+                desk::current_window().set_bounds(nsh_core::desktop::WindowFrame {
+                    x: None,
+                    y: None,
+                    width: Some(px(side)),
+                    height: Some(px(side)),
+                    animated: Some(false),
+                });
+            });
             dynamic(move || {
+                let side = extent.get();
                 let active = matches!(s.busy.get(), Some((Page::Dictation, Activity::Mic)));
+                let face = if active {
+                    RED
+                } else {
+                    s.prefs.with(|p| ACCENTS[p.accent])
+                };
                 action("开始或结束听写", move || toggle_dictation(s))
-                    .w(px(48.))
-                    .h(px(48.))
-                    .rounded_full()
+                    .px(px(0.))
+                    .w(px(side))
+                    .h(px(side))
                     .window_drag(true)
-                    .bg(rgb(if active {
-                        RED
-                    } else {
-                        s.prefs.with(|p| ACCENTS[p.accent])
-                    }))
-                    .child(icon(Page::Dictation, 0xffffff, 22.))
+                    .rounded_full()
+                    .bg(rgb(face))
+                    .hover(move |v| v.bg(rgb(face)))
+                    .opacity(s.prefs.with(|p| p.orb.opacity) as f32 / 100.)
+                    .child(icon(Page::Dictation, 0xffffff, side * 0.48))
             })
         });
     view().child(caption).child(orb).into_element()

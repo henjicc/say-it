@@ -27,6 +27,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
     prefs.theme = prefs.theme.min(2);
     prefs.language = prefs.language.min(crate::application::LANGUAGES.len() - 1);
     prefs.level = prefs.level.min(2);
+    prefs.orb.size = prefs.orb.size.clamp(25, 80);
+    prefs.orb.opacity = prefs.orb.opacity.clamp(40, 100);
     if let Some(old) = prefs.legacy_size.take() {
         prefs.style.size = [26, 34, 42][old.min(2)]
     }

@@ -141,6 +141,9 @@ fn Preview() -> impl IntoElement {
     if page == Page::Assistant {
         s.more.set(tab != 0)
     }
+    if page == Page::Dictation && tab == 2 && expanded {
+        s.orb.set(true)
+    }
     match std::env::args().nth(11).as_deref() {
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some("bilingual") => s.prefs.update(|p| p.style.translate = true),

@@ -487,6 +487,12 @@ impl Job {
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
         }
+        #[cfg(windows)]
+        let mute = if self.page == Page::Dictation && self.settings.mute_system_audio {
+            crate::system_mute::acquire_system_mute()
+        } else {
+            None
+        };
         stream.play().map_err(|e| e.to_string())?;
         self.send(Event::Status("正在录音"))?;
         while !self.stop.load(Ordering::Acquire) {
@@ -500,6 +506,8 @@ impl Job {
             }
         }
         drop(stream);
+        #[cfg(windows)]
+        drop(mute);
         self.send(Event::Status("正在收尾"))?;
         for chunk in rx.try_iter() {
             converter.push(&chunk?, feed)?;
@@ -541,6 +549,12 @@ impl Job {
     fn local_text(&self, task: Task, text: &str) -> Result<String, String> {
         use prompt::*;
         let p = &self.settings;
+        let (model, kind) = llm_model(p)?;
+        let automatic = task == Task::Polish
+            && self.page == Page::Dictation
+            && matches!(self.source, Source::Live)
+            && p.auto_intent
+            && kind == Model::Current;
         let hotwords: Vec<_> = p
             .vocabulary
             .split(['\n', '，', ',', '、'])
@@ -565,11 +579,15 @@ impl Job {
                     hotwords,
                     note: p.context.clone(),
                     screen: String::new(),
-                    intent: editing.then(|| IntentInput {
+                    intent: (editing || automatic).then(|| IntentInput {
                         editable: true,
-                        selection: text.to_owned(),
+                        selection: if editing {
+                            text.to_owned()
+                        } else {
+                            String::new()
+                        },
                         target_lang: LANGUAGES[p.language],
-                        forced: Some(Intent::Edit),
+                        forced: editing.then_some(Intent::Edit),
                     }),
                     text: if editing {
                         self.command.clone()
@@ -578,22 +596,19 @@ impl Job {
                     },
                 }
                 .prompt();
-                (
-                    head,
-                    body,
-                    format!(
-                        "{V12_FORCED_TAIL}{}",
-                        (if editing {
-                            Intent::Edit
-                        } else {
-                            Intent::Dictate
-                        })
-                        .tag()
-                    ),
-                )
+                let tail = if automatic {
+                    "</text><|im_end|>\n<|im_start|>assistant\n<think>\n".to_string()
+                } else {
+                    let intent = if editing {
+                        Intent::Edit
+                    } else {
+                        Intent::Dictate
+                    };
+                    format!("{V12_FORCED_TAIL}{}", intent.tag())
+                };
+                (head, body, tail)
             }
         };
-        let (model, kind) = llm_model(p)?;
         if kind == Model::Legacy && task != Task::Polish {
             return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
         }
@@ -601,6 +616,21 @@ impl Job {
         let runtime = local_runtime()?;
         runtime.block_on(async {
             let mut client = LocalModel::open(model, &self.cancel).await?;
+            if automatic {
+                let response = client.generate(text, &head, &body, &tail).await?;
+                if let Some(output) = dictated_output(&response) {
+                    return Ok(output.to_string());
+                }
+                // 未选择文字时只允许直接听写和口述翻译。其他意图重新执行固定听写，不触发外部服务。
+                return client
+                    .generate(
+                        text,
+                        &head,
+                        &body,
+                        &format!("{V12_FORCED_TAIL}{}", Intent::Dictate.tag()),
+                    )
+                    .await;
+            }
             if self.page != Page::Captions || task != Task::Translate {
                 return client.generate(text, &head, &body, &tail).await;
             }
@@ -652,6 +682,17 @@ impl Job {
             )));
         }
     }
+}
+
+fn dictated_output(response: &str) -> Option<&str> {
+    use prompt::Intent;
+    let (_, body) = response.split_once("</think>")?;
+    let (intent, text) = prompt::INTENT_TAGS.iter().find_map(|(intent, tag)| {
+        body.trim_start()
+            .strip_prefix(tag)
+            .map(|v| (*intent, v.trim()))
+    })?;
+    (matches!(intent, Intent::Dictate | Intent::Translate) && !text.is_empty()).then_some(text)
 }
 
 fn local_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -780,6 +821,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_intent_only_emits_completed_dictation_and_translation() {
+        assert_eq!(
+            dictated_output("内部文字\n</think>\n<translate> Hello!"),
+            Some("Hello!")
+        );
+        assert_eq!(dictated_output("</think>\n<dictate>明天见"), Some("明天见"));
+        assert_eq!(dictated_output("</think><ask>提问"), None);
+        assert_eq!(dictated_output("</think><translate>"), None);
+        assert_eq!(dictated_output("未完成"), None);
+    }
     #[test]
     fn ambiguous_devices_are_not_routed_to_the_first_match() {
         let input = Device::Input("同名设备".into());
