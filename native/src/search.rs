@@ -129,6 +129,22 @@ const ITEMS: &[Hit] = &[
     ),
     hit(
         Settings,
+        0,
+        "环境状态",
+        "使用引导",
+        "使用引导",
+        "麦克风 权限 检查 运行环境 setup status environment",
+    ),
+    hit(
+        Settings,
+        2,
+        "导出诊断包",
+        "诊断日志",
+        "导出诊断包",
+        "日志 导出 diagnostic logs export",
+    ),
+    hit(
+        Settings,
         4,
         "本地历史",
         "本地历史",

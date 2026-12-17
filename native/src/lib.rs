@@ -14,6 +14,8 @@ pub mod engine;
 mod system_mute;
 
 #[cfg(any(windows, target_os = "macos"))]
+mod about;
+#[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/application/learning/correction.rs"]
 mod correction;
 #[cfg(any(windows, target_os = "macos"))]

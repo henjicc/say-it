@@ -661,10 +661,9 @@ fn orb_options(s: Studio, pro: bool) -> View {
         ))
 }
 
-pub fn controls(s: Studio, page: Page, tab: usize) -> View {
+pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
     let t = theme();
     let body = view().flex_col();
-    let pro = s.layout.get_untracked() == Layout::Pro && s.modal.get_untracked().is_none();
     match (page, tab) {
         (Page::Dictation, 0) => body
             .child(trigger(s))
@@ -1147,6 +1146,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                             })
                     })),
             ))
+            .when(pro, |v| v.child(crate::about::guide(s, true)))
             .when(!pro, |v| v.child(crate::history::settings(s, false)))
             .when(s.layout.get_untracked() == Layout::Single, |v| {
                 v.child(row(
@@ -1170,23 +1170,8 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             "听写历史",
             value("查看", NEXT, move || s.go(Page::History)),
         )),
-        (Page::Settings, _) => body
-            .gap(px(12.))
-            .pt(px(18.))
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(10.))
-                    .items_center()
-                    .child(icon(Page::Dictation, t.accent, 24.))
-                    .child(heading("说吧！测试版"))
-                    .child(line(
-                        format!("v{}", env!("CARGO_PKG_VERSION")),
-                        12.,
-                        t.muted,
-                    )),
-            )
-            .child(line("偏好和听写历史独立于正式版。", 13., t.muted)),
+        (Page::Settings, _) if pro => crate::about::diagnostics(s),
+        (Page::Settings, _) => crate::about::guide(s, false),
     }
 }
 

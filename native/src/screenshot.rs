@@ -175,6 +175,9 @@ fn Preview() -> impl IntoElement {
             p.recognition
                 .insert(usage, application::SpeechModel::SenseVoice);
         }),
+        Some("about") => s.modal.set(Some((Page::Settings, 0))),
+        Some("environment") => s.modal.set(Some((Page::Settings, 1))),
+        Some("developer") => s.developer.set(true),
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some("bilingual") => s.prefs.update(|p| p.style.translate = true),
         Some("records") => {

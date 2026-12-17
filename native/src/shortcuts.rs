@@ -114,7 +114,7 @@ fn label(key: &str) -> String {
         Err(_) => "请重新设置".into(),
     }
 }
-fn primary(s: Studio) -> Option<Binding> {
+pub fn primary(s: Studio) -> Option<Binding> {
     s.prefs.with(|p| {
         p.shortcuts
             .0

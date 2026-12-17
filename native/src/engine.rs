@@ -203,6 +203,9 @@ struct Capture {
     overrun: Arc<AtomicBool>,
 }
 impl Device {
+    pub fn check_input(&self) -> Result<(), String> {
+        self.config().map(|_| ())
+    }
     fn capture(&self) -> Result<(cpal::Stream, Capture), String> {
         let (device, fmt) = self.config()?;
         let converter = MonoResampler::new(fmt.sample_rate().0)?;

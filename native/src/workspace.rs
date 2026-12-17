@@ -6,7 +6,7 @@ use panels::{controls, primary, tabs};
 pub fn workspace(s: Studio) -> View {
     shortcuts::bind(s, false);
     effect(move || {
-        if s.recording_key.get().is_some() {
+        if s.recording_key.get().is_some() || s.modal.get().is_some() {
             return;
         }
         on_key("mod+shift+m", move |_| s.prefs.update(|p| p.pro = !p.pro));
@@ -317,9 +317,9 @@ fn workspace_body(
                     .when(page == Assistant && selected < 3, |v| {
                         v.child(demo::assistant(s, selected))
                     })
-                    .child(controls(s, page, selected))
+                    .child(controls(s, page, selected, pro))
             } else {
-                controls(s, page, selected)
+                controls(s, page, selected, pro)
             };
             if last == selected {
                 content
@@ -840,6 +840,17 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                 ),
             ),
     )
+    .when(page == Settings, |v| {
+        v.child(
+            action("关于", move || s.modal.set(Some((Settings, 0))))
+                .justify_start()
+                .h(px(34.))
+                .mb(px(12.))
+                .gap(px(10.))
+                .child(glyph(INFO, t.subtle, 16.))
+                .child(line("关于", 13., t.subtle)),
+        )
+    })
 }
 fn settings_nav(s: Studio, page: Page) -> View {
     let t = theme();
@@ -1401,7 +1412,9 @@ fn dialog(s: Studio) -> AnyElement {
         };
         let t = theme();
         let close = move || s.modal.set(None);
+        let about = page == Settings && tab == 0;
         let title = match (page, tab) {
+            (Settings, 1) => "环境状态",
             (Captions, 4) => "实时字幕词语过滤",
             (Captions, _) => "文稿对齐",
             (Lexicon, 3) => "快捷短语",
@@ -1428,10 +1441,12 @@ fn dialog(s: Studio) -> AnyElement {
             .items_center()
             .justify_center()
             .p(px(24.))
+            .when(about, |v| v.pt(px(66.)))
             .child(
                 view()
                     .absolute()
                     .inset(px(0.))
+                    .when(about, |v| v.top(px(42.)))
                     .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
                     .bind_opacity(&phase)
                     .on_press(close),
@@ -1439,15 +1454,27 @@ fn dialog(s: Studio) -> AnyElement {
             .child(
                 view()
                     .w_full()
-                    .max_w(px(if page == Models {
+                    .max_w(px(if about {
+                        340.
+                    } else if page == Settings || page == Models {
                         576.
                     } else if page == History {
                         920.
                     } else {
                         768.
                     }))
-                    .h(relative(0.8))
-                    .max_h(px(if page == Models { 458. } else { 720. }))
+                    .h(relative(if about { 1. } else { 0.8 }))
+                    .max_h(move || {
+                        Length::from(px(if about {
+                            if s.developer.get() { 456. } else { 414. }
+                        } else if page == Settings {
+                            446.
+                        } else if page == Models {
+                            458.
+                        } else {
+                            720.
+                        }))
+                    })
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(t.edge))
@@ -1456,40 +1483,48 @@ fn dialog(s: Studio) -> AnyElement {
                     .bind_opacity(&phase)
                     .bind_scale(&phase.mul(0.025).add(0.975))
                     .bind_translate_y(&phase.mul(-8.).add(8.))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px(px(20.))
-                            .py(px(14.))
-                            .border_b_1()
-                            .border_color(rgb(t.line))
-                            .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
-                            .when(page == History, |v| {
-                                v.child(view().flex_1()).child(secondary(
-                                    "历史设置",
-                                    move || {
-                                        if s.try_go(Settings) {
-                                            s.tab.set(0)
-                                        }
-                                    },
-                                ))
-                            })
-                            .child(tool("关闭", CLOSE, close)),
-                    )
-                    .child(scroll_fade(
-                        s.preview,
-                        view().p(px(20.)).child(if page == Lexicon && tab == 3 {
-                            panels::snippets(s)
-                        } else if page == Models {
-                            services::form(s)
-                        } else if page == Dictation {
-                            panels::snippet_form(s, tab)
-                        } else {
-                            controls(s, page, tab)
-                        }),
-                    )),
+                    .when(about, |v| v.child(scroll_fade(s.preview, about::about(s))))
+                    .when(!about, |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(20.))
+                                .py(px(14.))
+                                .border_b_1()
+                                .border_color(rgb(t.line))
+                                .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD))
+                                .when(page == History, |v| {
+                                    v.child(view().flex_1()).child(secondary(
+                                        "历史设置",
+                                        move || {
+                                            if s.try_go(Settings) {
+                                                s.tab.set(0)
+                                            }
+                                        },
+                                    ))
+                                })
+                                .child(tool("关闭", CLOSE, close)),
+                        )
+                        .child(scroll_fade(
+                            s.preview,
+                            view()
+                                .px(px(20.))
+                                .py(px(if page == Settings { 4. } else { 20. }))
+                                .child(if page == Settings {
+                                    about::environment(s)
+                                } else if page == Lexicon && tab == 3 {
+                                    panels::snippets(s)
+                                } else if page == Models {
+                                    services::form(s)
+                                } else if page == Dictation {
+                                    panels::snippet_form(s, tab)
+                                } else {
+                                    controls(s, page, tab, false)
+                                }),
+                        ))
+                    }),
             )
             .into_element()
     })
