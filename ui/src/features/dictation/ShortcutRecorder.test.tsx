@@ -155,16 +155,19 @@ describe("快捷键设置组件", () => {
     expect(isCapturing()).toBe(false);
   });
 
-  it("右侧按钮重新录制而不清除，Esc 保留原值", () => {
+  it("点击右侧清除按钮可清空快捷键，录制中点击可取消并保留原值", () => {
     const onChange = vi.fn();
     const onClear = vi.fn();
     render(<ShortcutRecorder value={saved} onChange={onChange} onClear={onClear} />);
-    fireEvent.click(screen.getByRole("button", { name: "重新录制快捷键" }));
+    fireEvent.click(screen.getByRole("button", { name: "清除快捷键" }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    expect(isCapturing()).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：Caps Lock" }));
     expect(isCapturing()).toBe(true);
-    fireEvent.keyDown(window, { code: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "取消录制快捷键" }));
     expect(screen.getByRole("button", { name: "快捷键：Caps Lock" })).toBeVisible();
     expect(onChange).not.toHaveBeenCalled();
-    expect(onClear).not.toHaveBeenCalled();
     expect(isCapturing()).toBe(false);
   });
 
@@ -183,13 +186,14 @@ describe("快捷键设置组件", () => {
 
   it("录制中切换到禁用或卸载时释放热键捕获", () => {
     const onChange = vi.fn();
-    const { rerender, unmount } = render(<ShortcutRecorder value={saved} onChange={onChange} />);
-    fireEvent.click(screen.getByRole("button", { name: "重新录制快捷键" }));
-    rerender(<ShortcutRecorder value={saved} onChange={onChange} disabled />);
+    const onClear = vi.fn();
+    const { rerender, unmount } = render(<ShortcutRecorder value={saved} onChange={onChange} onClear={onClear} />);
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：Caps Lock" }));
+    rerender(<ShortcutRecorder value={saved} onChange={onChange} onClear={onClear} disabled />);
     expect(isCapturing()).toBe(false);
-    expect(screen.getByRole("button", { name: "重新录制快捷键" })).toBeDisabled();
-    rerender(<ShortcutRecorder value={saved} onChange={onChange} />);
-    fireEvent.click(screen.getByRole("button", { name: "重新录制快捷键" }));
+    expect(screen.getByRole("button", { name: "清除快捷键" })).toBeDisabled();
+    rerender(<ShortcutRecorder value={saved} onChange={onChange} onClear={onClear} />);
+    fireEvent.click(screen.getByRole("button", { name: "快捷键：Caps Lock" }));
     unmount();
     expect(isCapturing()).toBe(false);
     fireEvent.keyDown(window, { code: "KeyK" });

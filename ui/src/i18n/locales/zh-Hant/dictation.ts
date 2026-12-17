@@ -54,7 +54,7 @@ export const zhHantDictation: Record<keyof typeof zhDictation, string> = {
   "dictation.shortcutRecorder.pressKeys": "請按下按鍵…",
   "dictation.shortcutRecorder.clickToSet": "點擊設定",
   "dictation.shortcutRecorder.cancelCapture": "取消錄製{label}",
-  "dictation.shortcutRecorder.reRecord": "重新錄製{label}",
+  "dictation.shortcutRecorder.clear": "清除{label}",
 
   // controller.ts
   "dictation.controller.status.idle": "速記就緒",

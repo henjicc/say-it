@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelPicker, type ModelPickerOption } from "./ModelPicker";
 import { FOLLOW_DEFAULT_LLM_OPTION, llmModelPickerOptions, localPolishModelOptions, unavailableLlmLabel } from "./llmModelOptions";
 import { LOCAL_SOURCE_KEY, useProviderOrderStore } from "./providerOrder";
-import type { ProviderProfile } from "@/store/useProviderStore";
+import { useUsageIssue } from "./usage";
+import { useProviderStore, type ProviderProfile } from "@/store/useProviderStore";
+import { useUiStore } from "@/store/useUiStore";
 
 const asrOptions: ModelPickerOption[] = [
   { value: "apple", label: "Apple 系统本地识别", providerId: "apple", providerLabel: "Apple", filterProviderId: "local", filterProviderLabel: "本地", mode: "realtime" },
@@ -311,5 +313,38 @@ describe("ModelPicker", () => {
     const asrCombobox = screen.getByRole("combobox", { name: "识别模型" });
     expect(asrCombobox).toHaveTextContent("Qwen Realtime");
     expect(asrCombobox.querySelector("[data-provider-icon]")).not.toBeNull();
+  });
+
+  it("resolves default LLM provider in useUsageIssue and links to provider settings when API key is missing", () => {
+    const prevProviders = useProviderStore.getState();
+    const prevUi = useUiStore.getState();
+    const groqProfile: ProviderProfile = {
+      id: "llm-groq",
+      kind: "llm:groq",
+      displayName: "Groq",
+      authKind: "api-key",
+      capabilities: ["llm"],
+      enabled: true,
+      configFields: [{ key: "apiKey", label: "API Key", fieldType: "password", secret: true, capability: "llm" }],
+      config: {},
+      status: { configured: false, hasApiKey: false, configuredSecrets: [] },
+    };
+    useProviderStore.setState({
+      profiles: [groqProfile],
+      defaults: { ...prevProviders.defaults, llm: "llm-groq" },
+    });
+    function Probe() {
+      const issue = useUsageIssue("default", true, "llm");
+      return <div>{issue}</div>;
+    }
+    try {
+      render(<Probe />);
+      expect(screen.getByRole("status")).toHaveTextContent("Groq");
+      fireEvent.click(screen.getByRole("button", { name: "去填写" }));
+      expect(useUiStore.getState().modelsSection).toBe("provider:llm-groq");
+    } finally {
+      useProviderStore.setState({ profiles: prevProviders.profiles, defaults: prevProviders.defaults });
+      useUiStore.setState({ view: prevUi.view, modelsSection: prevUi.modelsSection, simpleSettingsSection: prevUi.simpleSettingsSection });
+    }
   });
 });

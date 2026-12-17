@@ -715,10 +715,10 @@ pub fn llm_api_key_field(profile: &ProviderProfile) -> String {
     llm_key_field(profile).map_or_else(|| "apiKey".to_string(), |field| field.key)
 }
 
-/// 缺少大模型密钥时的提示：「请先为 火山引擎 设置 方舟 API Key」。
+/// 缺少大模型密钥时的提示：「请先在「设置 → 模型与服务 → 火山引擎」填写 方舟 API Key」。
 pub fn missing_llm_api_key_message(profile: &ProviderProfile) -> String {
     let label = llm_key_field(profile).map_or_else(|| "API Key".to_string(), |field| field.label);
-    format!("请先为 {} 设置 {label}", profile.display_name)
+    format!("请先在「设置 → 模型与服务 → {}」填写 {label}", profile.display_name)
 }
 
 /// 供应商模型列表里主动隐藏的模型（含 SDK 已退市/下线的旧模型，以及 DeepSeek 主界面隐藏的 V4 Pro）。

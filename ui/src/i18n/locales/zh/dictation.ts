@@ -52,7 +52,7 @@ export const zhDictation = {
   "dictation.shortcutRecorder.pressKeys": "请按下按键…",
   "dictation.shortcutRecorder.clickToSet": "点击设置",
   "dictation.shortcutRecorder.cancelCapture": "取消录制{label}",
-  "dictation.shortcutRecorder.reRecord": "重新录制{label}",
+  "dictation.shortcutRecorder.clear": "清除{label}",
 
   // controller.ts
   "dictation.controller.status.idle": "速记就绪",

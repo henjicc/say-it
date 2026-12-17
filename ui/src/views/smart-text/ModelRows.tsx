@@ -39,7 +39,7 @@ export function SmartLlmRow({ label }: { label?: string } = {}) {
     selected,
   });
   const local = localOptions.some((option) => option.value === selected);
-  const usageIssue = useUsageIssue(prefs.smartLlmProviderId === "default" ? undefined : prefs.smartLlmProviderId, true, "llm");
+  const usageIssue = useUsageIssue(prefs.smartLlmProviderId, true, "llm");
   const issue = local && !LOCAL_POLISH_TEMPLATES.includes(prefs.smartTemplateId)
     ? <span role="status" className="text-[var(--color-err)]">{t("dictation.modelRows.localTemplateOnly")}</span>
     : usageIssue;

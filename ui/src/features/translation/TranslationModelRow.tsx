@@ -64,7 +64,7 @@ export function TranslationModelRow({ label, hint }: { label?: string; hint?: st
     ? unavailableLlmLabel(prefs.llmProviderId, prefs.llmModel, allProfiles)
     : undefined;
   const usageIssue = useUsageIssue(
-    prefs.engine === "dedicated" ? selected?.providerId : prefs.llmProviderId === "default" ? undefined : prefs.llmProviderId,
+    prefs.engine === "dedicated" ? selected?.providerId : prefs.llmProviderId,
     Boolean(selected),
     prefs.engine === "dedicated" ? "translation" : "llm",
   );

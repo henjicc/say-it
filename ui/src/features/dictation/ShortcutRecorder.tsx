@@ -60,6 +60,7 @@ export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel
   };
 
   const label = shortcutLabel(value);
+  const showAffix = capturing || (Boolean(label) && Boolean(onClear));
   return (
     <div
       className="relative min-w-0"
@@ -87,7 +88,7 @@ export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel
         onClick={() => { if (!capturing) toggleCapture(); }}
         className={cn(
           "ui-value-control w-full justify-start text-left",
-          (label || capturing) && "pr-10",
+          showAffix && "pr-10",
           capturing && "border-[var(--accent-ring)] text-[var(--color-accent-text)]",
           !capturing && !label && "text-[var(--color-fg-subtle)]",
         )}
@@ -98,14 +99,17 @@ export function ShortcutRecorder({ value, onChange, onClear, disabled, ariaLabel
             : label || t("dictation.shortcutRecorder.clickToSet")}
         </span>
       </Button>
-      {(capturing || label) && (
+      {showAffix && (
         <InputAffixButton
           label={capturing
             ? t("dictation.shortcutRecorder.cancelCapture", { label: resolvedAriaLabel })
-            : t("dictation.shortcutRecorder.reRecord", { label: resolvedAriaLabel })}
+            : t("dictation.shortcutRecorder.clear", { label: resolvedAriaLabel })}
           title=""
           disabled={disabled}
-          onClick={toggleCapture}
+          onClick={() => {
+            if (capturing) toggleCapture();
+            else void onClear?.();
+          }}
         >
           <ClearIcon />
         </InputAffixButton>

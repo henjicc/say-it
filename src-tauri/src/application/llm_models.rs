@@ -384,7 +384,7 @@ mod tests {
         profile.config = serde_json::json!({"apiKey": "speech-key"});
         assert_eq!(
             sdk_discovery_target(&profile).unwrap_err(),
-            "请先为 火山引擎 设置 方舟 API Key"
+            "请先在「设置 → 模型与服务 → 火山引擎」填写 方舟 API Key"
         );
         profile.config["arkApiKey"] = "ark-key".into();
         assert!(sdk_discovery_target(&profile).is_ok());

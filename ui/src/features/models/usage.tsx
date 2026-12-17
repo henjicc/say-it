@@ -125,10 +125,12 @@ export function useUsageIssue(
   capability?: ProviderCapability,
 ): React.ReactNode {
   const t = useT();
-  const profile = useProviderStore((state) => state.profiles.find((item) => item.id === providerId));
+  const defaultLlmId = useProviderStore((state) => state.defaults.llm);
+  const resolvedProviderId = providerId === "default" ? (defaultLlmId || undefined) : providerId;
+  const profile = useProviderStore((state) => state.profiles.find((item) => item.id === resolvedProviderId));
   const mode = useExecutionModeStore((state) => state.mode);
   if (mode === "local") {
-    const isLocal = Boolean(providerId && isLocalProviderTarget(profile ?? providerId));
+    const isLocal = Boolean(resolvedProviderId && isLocalProviderTarget(profile ?? resolvedProviderId));
     if (!isLocal) {
       return (
         <span role="status" className="text-[var(--color-fg-subtle)]">
@@ -145,7 +147,7 @@ export function useUsageIssue(
     }
   }
   const providerName = profile ? localizeProviderName(profile.id, profile.displayName) : "";
-  if (providerId && providerId !== "default") {
+  if (resolvedProviderId) {
     if (profile && !profile.enabled) {
       if (profile.capabilities.includes("polish")) {
         return (
@@ -165,7 +167,7 @@ export function useUsageIssue(
         return <span role="status" className="text-[var(--color-fg-subtle)]">{t("models.usage.providerDisabled", { name: providerName })}</span>;
       }
     }
-    if (!profile && providerId.startsWith("local-")) {
+    if (!profile && resolvedProviderId.startsWith("local-")) {
       return (
         <span role="status" className="text-[var(--color-fg-subtle)]">
           {t("models.usage.localMissing")}

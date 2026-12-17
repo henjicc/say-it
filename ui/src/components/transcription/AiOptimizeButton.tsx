@@ -195,7 +195,7 @@ export function SubtitleOptimizeModelRow({ label }: { label?: string } = {}) {
   const { selectedValue, options } = useOnlineLlmOptions();
   const fallbackLabel = unavailableLlmLabel(aiOptimize.providerId, aiOptimize.model, allProfiles);
   const issue = useUsageIssue(
-    aiOptimize.providerId === "default" ? undefined : aiOptimize.providerId,
+    aiOptimize.providerId,
     true,
     "llm",
   );

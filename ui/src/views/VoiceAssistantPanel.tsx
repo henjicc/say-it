@@ -634,9 +634,7 @@ function TranslateSpeechModelRow({ prefs, save }: {
     ? prefs.translateSpeech.llmProviderId
     : sharedPrefs.engine === "dedicated"
       ? selected?.providerId
-      : sharedPrefs.llmProviderId === "default"
-        ? undefined
-        : sharedPrefs.llmProviderId;
+      : sharedPrefs.llmProviderId;
   const activeModel = explicitAcp ? prefs.translateSpeech.llmModel : sharedPrefs.llmModel;
   const fallbackLabel = explicitAcp || sharedPrefs.engine === "llm"
     ? unavailableLlmLabel(activeProviderId ?? "default", activeModel, allProfiles)
@@ -733,7 +731,7 @@ export function AssistantModelRow({ action, label, prefs, save }: {
     localOptions,
     selected: selectedLlm,
   });
-  const rawIssue = useUsageIssue(feature.llmProviderId === "default" ? undefined : feature.llmProviderId, true, "llm");
+  const rawIssue = useUsageIssue(feature.llmProviderId, true, "llm");
   const llmIssue = executionMode === "local" && action === "ask"
     ? <span role="status" className="text-[var(--color-fg-subtle)]">{t("assistant.model.localModePaused")}</span>
     : rawIssue;

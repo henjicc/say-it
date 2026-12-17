@@ -54,7 +54,7 @@ export const enDictation: Record<keyof typeof zhDictation, string> = {
   "dictation.shortcutRecorder.pressKeys": "Press keys…",
   "dictation.shortcutRecorder.clickToSet": "Click to set",
   "dictation.shortcutRecorder.cancelCapture": "Cancel recording {label}",
-  "dictation.shortcutRecorder.reRecord": "Re-record {label}",
+  "dictation.shortcutRecorder.clear": "Clear {label}",
 
   // controller.ts
   "dictation.controller.status.idle": "Dictation ready",
