@@ -14,7 +14,16 @@ pub enum Activity {
 }
 
 #[derive(Clone, PartialEq)]
+pub struct CueEdit {
+    pub index: usize,
+    pub start: String,
+    pub end: String,
+    pub text: String,
+}
+
+#[derive(Clone, PartialEq)]
 struct Draft {
+    edit: Option<CueEdit>,
     text: String,
     original: String,
     track: Vec<Cue>,
@@ -23,6 +32,8 @@ struct Draft {
 
 #[derive(Clone, PartialEq, Default)]
 pub struct Recording {
+    pub subtitle_file: Option<std::path::PathBuf>,
+    pub offset_ms: i64,
     pub file: Option<std::path::PathBuf>,
     pub peaks: Vec<f32>,
     pub duration: u64,
@@ -32,6 +43,7 @@ pub struct Recording {
 
 #[derive(Clone, Copy)]
 pub struct Document {
+    pub edit: Signal<Option<CueEdit>>,
     pub text: Signal<String>,
     pub original: Signal<String>,
     track: Signal<Vec<Cue>>,
@@ -42,6 +54,7 @@ pub struct Document {
 impl Document {
     fn new() -> Self {
         Self {
+            edit: signal(None),
             text: signal(String::new()),
             original: signal(String::new()),
             track: signal(Vec::new()),
@@ -53,6 +66,7 @@ impl Document {
     // 只在任务真正产出第一段时接管编辑器。字幕时间轴必须跟着稿件一起切换。
     fn snapshot(self) -> Draft {
         Draft {
+            edit: self.edit.get_untracked(),
             text: self.text.get_untracked(),
             original: self.original.get_untracked(),
             track: self.track.get_untracked(),
@@ -60,6 +74,39 @@ impl Document {
         }
     }
 
+    pub fn commit_cue(self, change: crate::application::Change, message: Signal<String>) -> bool {
+        let Some(edit) = self.edit.get_untracked() else {
+            return true;
+        };
+        let result = crate::application::edited_track(
+            &self.track.get_untracked(),
+            &self.text.get_untracked(),
+        )
+        .and_then(|cues| {
+            if edit.index >= cues.len() {
+                return Err("当前字幕已更改，请重新选择".into());
+            }
+            crate::application::change_cue(
+                cues,
+                edit.index,
+                &edit.start,
+                &edit.end,
+                &edit.text,
+                change,
+            )
+        });
+        match result {
+            Ok(cues) => {
+                self.edit.set(None);
+                self.edit_track(cues);
+                true
+            }
+            Err(e) => {
+                message.set(e);
+                false
+            }
+        }
+    }
     pub fn track(self) -> Vec<Cue> {
         self.track.get()
     }
@@ -83,6 +130,7 @@ impl Document {
         if !old.text.is_empty() || !old.original.is_empty() {
             self.previous.set(Some(old))
         }
+        self.edit.set(None);
         self.recording.set(Recording::default());
         self.track.set(Vec::new());
         self.original.set(text.clone());
@@ -94,6 +142,7 @@ impl Document {
     pub fn swap(self) {
         if let Some(draft) = self.previous.get_untracked() {
             self.previous.set(Some(self.snapshot()));
+            self.edit.set(draft.edit);
             self.text.set(draft.text);
             self.original.set(draft.original);
             self.track.set(draft.track);
@@ -327,6 +376,12 @@ impl Studio {
     }
 
     pub fn go(self, page: Page) {
+        self.try_go(page);
+    }
+    pub fn try_go(self, page: Page) -> bool {
+        if self.page.get_untracked() == Page::Captions && !self.finish_caption() {
+            return false;
+        }
         self.modal.set(None);
         self.more.set(false);
         if self.page.get_untracked() != page {
@@ -340,6 +395,7 @@ impl Studio {
             self.trying.set(false);
         }
         self.page.set(page);
+        true
     }
 
     pub fn document(self, page: Page) -> Document {
@@ -355,13 +411,16 @@ impl Studio {
         }
     }
 
-    pub fn assistant_input(self, text: String) {
+    pub fn assistant_input(self, text: String) -> bool {
+        if !self.try_go(Page::Assistant) {
+            return false;
+        }
         if self.assistant.text.with_untracked(|v| v != &text) {
             self.assistant.replace(text)
         }
-        self.go(Page::Assistant);
         self.tab.set(0);
         self.more.set(true);
+        true
     }
 
     pub fn voice_input(self, tab: usize) {
@@ -369,7 +428,9 @@ impl Studio {
             Some((Page::Assistant, Activity::Mic)) => self.stop(),
             Some(_) => self.message.set("请先结束当前任务".into()),
             None => {
-                self.go(Page::Assistant);
+                if !self.try_go(Page::Assistant) {
+                    return;
+                }
                 self.tab.set(tab);
                 self.more.set(true);
                 self.voice.replace(Some(tab));
@@ -378,6 +439,9 @@ impl Studio {
         }
     }
     pub fn start(self, page: Page, source: Source) {
+        if page == Page::Captions && !self.finish_caption() {
+            return;
+        }
         if self.busy.get_untracked().is_some() {
             self.message.set("请先结束当前任务".into());
             return;
@@ -687,7 +751,9 @@ impl Studio {
             self.message.set("请先输入文本".into());
             return;
         }
-        self.assistant_input(text.clone());
+        if !self.assistant_input(text.clone()) {
+            return;
+        }
         self.tab.set(match task {
             Task::Translate => 0,
             Task::Edit => 1,
@@ -711,28 +777,32 @@ impl Studio {
         }
     }
 
+    pub fn finish_caption(self) -> bool {
+        self.captions
+            .commit_cue(crate::application::Change::Save, self.message)
+    }
     pub fn offset(self, ms: i64) {
+        if !self.finish_caption() {
+            return;
+        }
         let doc = self.captions;
         match crate::application::edited_track(&doc.track(), &doc.text.get_untracked()) {
             Ok(mut cues) => {
-                for cue in &mut cues {
-                    let Some(a) = cue.start.checked_add_signed(ms) else {
-                        self.message.set("偏移后开始时间早于零".into());
-                        return;
-                    };
-                    let Some(b) = cue.end.checked_add_signed(ms).filter(|v| *v < 360000000) else {
-                        self.message.set("偏移后时间超出范围".into());
-                        return;
-                    };
-                    cue.start = a;
-                    cue.end = b;
+                let delta = crate::application::shift_track(&mut cues, ms);
+                if delta == 0 {
+                    self.message.set("已到达时间轴边界".into());
+                    return;
                 }
-                doc.edit_track(cues)
+                doc.edit_track(cues);
+                doc.recording.update(|r| r.offset_ms += delta)
             }
             Err(e) => self.message.set(e),
         }
     }
     pub fn translate_track(self) {
+        if !self.finish_caption() {
+            return;
+        }
         let source = self.captions.text.get_untracked();
         if source.lines().any(|v| v.trim().is_empty()) {
             self.message.set("请先移除空行".into());
@@ -741,6 +811,9 @@ impl Studio {
         self.start(Page::Captions, Source::Text(Task::Translate, source))
     }
     pub fn align(self) {
+        if !self.finish_caption() {
+            return;
+        }
         let doc = self.captions;
         let before = doc.snapshot();
         let script = self.script.get_untracked();
@@ -766,26 +839,83 @@ impl Studio {
             }
         });
     }
-    pub fn clean_captions(self) {
-        let prefs = self.prefs.get_untracked();
-        let result = self.captions.text.with_untracked(|value| {
-            value
-                .lines()
-                .map(|line| {
-                    let text = prefs.process(line)?;
-                    if text.trim().is_empty() || text.contains('\n') {
-                        return Err("清理后有空行或多行，无法保留时间轴，请调整本地规则".to_owned());
-                    }
-                    Ok(text)
-                })
-                .collect::<Result<Vec<_>, String>>()
-        });
-        match result {
-            Ok(lines) => self.captions.text.set(lines.join("\n")),
-            Err(e) => self.message.set(e),
+    pub fn adjust_captions(self, typography: bool) {
+        if !self.finish_caption() {
+            return;
         }
+        let prefs = self.prefs.get_untracked();
+        let fmt = typography.then(|| crate::application::Typography::new(&prefs.vocabulary));
+        let doc = self.captions;
+        let result = crate::application::edited_track(&doc.track(), &doc.text.get_untracked())
+            .and_then(|mut cues| {
+                let mut changed = 0;
+                for cue in &mut cues {
+                    let text = match &fmt {
+                        Some(f) => cue
+                            .text
+                            .split('\u{2028}')
+                            .map(|s| f.format(s))
+                            .collect::<Vec<_>>()
+                            .join("\u{2028}"),
+                        None => prefs.apply_rules(&cue.text)?,
+                    };
+                    if text.trim().is_empty() || text.contains(['\n', '\r']) {
+                        return Err("清理后有空行或多行，无法保留时间轴，请调整本地规则".into());
+                    }
+                    if text != cue.text {
+                        changed += 1;
+                        cue.text = text;
+                    }
+                }
+                if changed > 0 {
+                    doc.edit_track(cues)
+                }
+                Ok(if typography {
+                    "已应用智能排版".to_string()
+                } else if changed == 0 {
+                    "本地规则：未发现需要清理的内容".to_string()
+                } else {
+                    format!("本地规则优化完成：调整 {changed} 条")
+                })
+            });
+        self.message.set(result.unwrap_or_else(|e| e));
     }
-
+    pub fn link_media(self) {
+        if !self.finish_caption() {
+            return;
+        }
+        let doc = self.captions;
+        let before = doc.snapshot();
+        spawn(async move {
+            let file = match pick_paths(nsh_core::file_dialog::OpenDialog::files()).await {
+                Ok(Some(files)) => files.into_iter().next(),
+                Ok(None) => None,
+                Err(e) => {
+                    self.message.set(e);
+                    return;
+                }
+            };
+            let Some(file) = file else { return };
+            let result = nsh_core::element::blocking(move || {
+                crate::engine::waveform(&file).map(|(peaks, duration)| (file, peaks, duration))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|v| v);
+            if self.busy.get_untracked().is_some() || doc.snapshot() != before {
+                self.message.set("字幕正在处理或已更改，请重新关联".into());
+                return;
+            }
+            match result {
+                Ok((file, peaks, duration)) => doc.recording.update(|r| {
+                    r.file = Some(file);
+                    r.peaks = peaks;
+                    r.duration = duration;
+                }),
+                Err(e) => self.message.set(format!("关联音视频失败：{e}")),
+            }
+        });
+    }
     pub fn import_captions(self) {
         use nsh_core::file_dialog::{FileFilter, OpenDialog};
         spawn(async move {
@@ -801,13 +931,30 @@ impl Studio {
             let Some(file) = files.into_iter().next() else {
                 return;
             };
-            if self.busy.get_untracked().is_some() {
-                self.message.set("请先结束当前任务".into());
-                return;
-            }
-            let before = self.captions.snapshot();
+            self.open_captions(file)
+        });
+    }
+    pub fn open_captions(self, file: std::path::PathBuf) {
+        if !self.finish_caption() {
+            return;
+        }
+        if self.busy.get_untracked().is_some() {
+            self.message.set("请先结束当前任务".into());
+            return;
+        }
+        if !file
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("srt") || s.eq_ignore_ascii_case("vtt"))
+        {
+            self.message.set("请导入 SRT 或 VTT 字幕文件".into());
+            return;
+        }
+        let before = self.captions.snapshot();
+        spawn(async move {
+            let path = file.clone();
             let result = nsh_core::element::blocking(move || {
-                std::fs::read_to_string(file)
+                std::fs::read_to_string(path)
                     .map_err(|e| format!("读取字幕失败：{e}"))
                     .and_then(|text| crate::application::parse_subtitles(&text))
             })
@@ -821,6 +968,9 @@ impl Studio {
             match result {
                 Ok(cues) => {
                     self.captions.replace_track(cues);
+                    self.captions
+                        .recording
+                        .update(|r| r.subtitle_file = Some(file));
                 }
                 Err(e) => self.message.set(e),
             }
@@ -841,7 +991,43 @@ impl Studio {
         });
     }
 
+    pub fn save_captions(self) {
+        let Some(path) = self
+            .captions
+            .recording
+            .with_untracked(|r| r.subtitle_file.clone())
+        else {
+            return;
+        };
+        let format = if path
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("vtt"))
+        {
+            Export::Vtt
+        } else {
+            Export::Srt
+        };
+        self.export_file(
+            Page::Captions,
+            format,
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
     pub fn export(self, page: Page, format: Export) {
+        let name = match format {
+            Export::Srt => "字幕.srt",
+            Export::Vtt => "字幕.vtt",
+            Export::Text => "转写.txt",
+        };
+        self.export_file(page, format, name.into());
+    }
+    fn export_file(self, page: Page, format: Export, name: String) {
+        if page == Page::Captions && !self.finish_caption() {
+            return;
+        }
         if self.busy.get_untracked().is_some_and(|v| v.0 == page) {
             self.message.set("请在任务结束后导出".into());
             return;
@@ -863,12 +1049,7 @@ impl Studio {
             self.message.set("请先转写音频".into());
             return;
         }
-        let name = match format {
-            Export::Srt => "字幕.srt",
-            Export::Vtt => "字幕.vtt",
-            Export::Text => "转写.txt",
-        };
-        self.save_text(name.to_owned(), data);
+        self.save_text(name, data);
     }
     pub fn save_text(self, name: String, data: String) {
         spawn(async move {
@@ -907,6 +1088,35 @@ mod tests {
         assert_eq!(b.visible(1, false).1, "Second");
     }
 
+    #[test]
+    fn batch_actions_commit_unapplied_cue_edits_and_reject_invalid_times() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _guard = runtime.enter();
+        let (owner, ()) = nsh_core::element::create_root(|| {
+            let doc = Document::new();
+            let message = signal(String::new());
+            doc.replace_track(vec![Cue {
+                start: 10,
+                end: 900,
+                text: "原文".into(),
+            }]);
+            doc.edit.set(Some(CueEdit {
+                index: 0,
+                start: "1100".into(),
+                end: "900".into(),
+                text: "校对稿".into(),
+            }));
+            assert!(!doc.commit_cue(crate::application::Change::Save, message));
+            assert_eq!(doc.text.get(), "原文");
+            doc.edit
+                .update(|e| e.as_mut().unwrap().start = "100".into());
+            assert!(doc.commit_cue(crate::application::Change::Save, message));
+            assert_eq!(doc.text.get(), "校对稿");
+            assert_eq!(doc.track()[0].start, 100);
+            assert!(doc.edit.get().is_none());
+        });
+        owner.dispose();
+    }
     #[test]
     fn switching_drafts_keeps_edits_and_the_matching_timeline() {
         let runtime = nsh_core::element::Runtime::default();

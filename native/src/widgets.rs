@@ -542,6 +542,19 @@ pub fn scroll_fade(_preview: bool, content: impl IntoElement + 'static) -> View 
     let offset = signal(0f32);
     let height = signal(0f32);
     let extent = signal(0f32);
+    #[cfg(windows)]
+    if _preview
+        && std::env::args()
+            .nth(11)
+            .is_some_and(|s| matches!(s.as_str(), "palette" | "color"))
+    {
+        effect(move || {
+            let end = extent.get() - height.get();
+            if height.get() > 0. && end > 0. {
+                reference.scroll_to(point(px(0.), px(end)), false)
+            }
+        });
+    }
     let above = computed(move || offset.get() > 4. && extent.get() > height.get() + 4.);
     let below =
         computed(move || height.get() > 0. && offset.get() + height.get() < extent.get() - 4.);

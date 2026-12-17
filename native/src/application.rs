@@ -48,6 +48,7 @@ pub struct Preferences {
     pub accent: usize,
     pub digits: bool,
     pub media_rules: bool,
+    pub disable_caption_format: bool,
     pub rules: bool,
     pub substitutions: String,
     pub vocabulary: String,
@@ -311,6 +312,167 @@ pub struct Cue {
     pub text: String,
 }
 
+// 与转写页的 KNOWN_TERM_CASING 对齐，热词可以覆盖默认拼写。
+pub struct Typography {
+    words: std::collections::HashMap<String, String>,
+    phrases: Vec<String>,
+}
+impl Typography {
+    pub fn new(vocabulary: &str) -> Self {
+        let mut words = std::collections::HashMap::new();
+        for word in [
+            "App",
+            "Apps",
+            "UI",
+            "UX",
+            "AI",
+            "API",
+            "APIs",
+            "SDK",
+            "IDE",
+            "CLI",
+            "iOS",
+            "macOS",
+            "iPhone",
+            "iPad",
+            "ChatGPT",
+            "OpenAI",
+            "Codex",
+            "Claude",
+            "Cursor",
+            "GitHub",
+            "GitLab",
+            "Xcode",
+            "Docker",
+            "FFmpeg",
+            "Figma",
+            "TypeScript",
+            "JavaScript",
+            "Python",
+            "Rust",
+            "Tauri",
+            "React",
+            "Vue",
+            "Next.js",
+            "Node.js",
+            "DeepSeek",
+            "Qwen",
+            "Gemini",
+            "vivo",
+            "OPPO",
+            "Huawei",
+            "Xiaomi",
+            "SRT",
+            "VTT",
+            "LRC",
+            "PDF",
+            "Spec",
+            "MCP",
+            "LLM",
+            "OCR",
+            "ASR",
+            "GPU",
+            "CPU",
+            "URL",
+            "HTTP",
+            "HTTPS",
+            "JSON",
+            "HTML",
+            "CSS",
+            "SQL",
+            "PPT",
+            "Excel",
+            "Word",
+            "WeChat",
+            "Mac",
+            "Windows",
+            "Linux",
+            "Android",
+            "OK",
+        ] {
+            words.insert(word.to_ascii_lowercase(), word.to_owned());
+        }
+        for (key, name) in [
+            ("vscode", "VS Code"),
+            ("vs code", "VS Code"),
+            ("nodejs", "Node.js"),
+            ("nextjs", "Next.js"),
+        ] {
+            words.insert(key.into(), name.into());
+        }
+        for word in vocabulary.lines().map(str::trim) {
+            if word.bytes().any(|b| b.is_ascii_alphabetic()) {
+                words.insert(word.to_ascii_lowercase(), word.to_owned());
+            }
+        }
+
+        let mut phrases: Vec<_> = words
+            .iter()
+            .filter(|(key, _)| key.contains(' '))
+            .map(|(_, name)| name.clone())
+            .collect();
+        phrases.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        Self { words, phrases }
+    }
+    pub fn format(&self, text: &str) -> String {
+        let cjk = |c| matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}');
+        let mut spaced = String::new();
+        let mut prev = ' ';
+        for c in text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+        {
+            if cjk(prev) && c.is_ascii_alphanumeric() || prev.is_ascii_alphanumeric() && cjk(c) {
+                spaced.push(' ')
+            }
+            spaced.push(c);
+            prev = c;
+        }
+        let mut rest = spaced
+            .trim_end_matches(['，', ',', '。', '．', '、', '；', ';'])
+            .trim_end();
+        if rest.is_empty() {
+            return spaced;
+        }
+        let mut result = String::new();
+        let mut boundary = true;
+        while let Some(c) = rest.chars().next() {
+            let mut len = c.len_utf8();
+            let mut token = &rest[..len];
+            if boundary
+                && let Some(phrase) = self.phrases.iter().find(|s| {
+                    rest.get(..s.len())
+                        .is_some_and(|part| part.eq_ignore_ascii_case(s))
+                        && !rest
+                            .as_bytes()
+                            .get(s.len())
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                })
+            {
+                len = phrase.len();
+                token = phrase;
+            } else if boundary && c.is_ascii_alphabetic() {
+                len = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+                    .count();
+                len = rest[..len].trim_end_matches('.').len();
+                let word = &rest[..len];
+                token = self
+                    .words
+                    .get(&word.to_ascii_lowercase())
+                    .map_or(word, String::as_str);
+            }
+            result.push_str(token);
+            boundary = !rest.as_bytes()[len - 1].is_ascii_alphanumeric();
+            rest = &rest[len..];
+        }
+        result
+    }
+}
+
 pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
     fn stamp(value: &str) -> Option<u64> {
         let (clock, frac) = value.split_once([',', '.'])?;
@@ -333,30 +495,42 @@ pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    let cues = normalized
-        .split("\n\n")
-        .filter_map(|block| {
-            let mut lines = block.trim().lines().map(str::trim);
-            let first = lines.next()?;
-            if first.starts_with("NOTE") || first.starts_with("WEBVTT") {
-                return None;
-            }
-            let time = if first.contains("-->") {
-                first
-            } else {
-                lines.next()?
-            };
-            let (start, end) = time.split_once("-->")?;
-            let start = stamp(start.trim())?;
-            let end = stamp(end.split_whitespace().next()?)?;
-            if end <= start {
-                return None;
-            }
-            // 编辑器用换行分隔条目，条目内换行保留为 Unicode 行分隔符。
-            let text = lines.collect::<Vec<_>>().join("\u{2028}");
-            (!text.is_empty()).then_some(Cue { start, end, text })
-        })
-        .collect::<Vec<_>>();
+    fn parse_block(block: &str) -> Option<Cue> {
+        let mut lines = block.trim().lines().map(str::trim);
+        let first = lines.next()?;
+        let time = if first.contains("-->") {
+            first
+        } else {
+            lines.next()?
+        };
+        let (start, end) = time.split_once("-->")?;
+        let start = stamp(start.trim())?;
+        let end = stamp(end.split_whitespace().next()?)?;
+        if end <= start {
+            return None;
+        }
+        // 编辑器用换行分隔条目，条目内换行保留为 Unicode 行分隔符。
+        let text = lines.collect::<Vec<_>>().join("\u{2028}");
+        (!text.is_empty() && !text.contains("-->")).then_some(Cue { start, end, text })
+    }
+    let mut cues = Vec::new();
+    for (i, block) in normalized.split("\n\n").map(str::trim).enumerate() {
+        if block.is_empty() {
+            continue;
+        }
+        if !block.contains("-->")
+            && matches!(
+                block.split_whitespace().next(),
+                Some("WEBVTT" | "NOTE" | "REGION" | "STYLE")
+            )
+        {
+            continue;
+        }
+        cues.push(
+            parse_block(block)
+                .ok_or_else(|| format!("第 {} 个字幕块格式错误，未导入文件", i + 1))?,
+        );
+    }
     if cues.is_empty() {
         return Err("未在该文件中解析出有效字幕条目，请确认是标准 SRT 或 VTT 格式".into());
     }
@@ -365,6 +539,18 @@ pub fn parse_subtitles(input: &str) -> Result<Vec<Cue>, String> {
 
 #[path = "../../src-tauri/src/text_align/mod.rs"]
 mod text_align;
+
+// 统一限制整轨的位移，避免逐条截断使相邻的短字幕互相覆盖。
+pub fn shift_track(cues: &mut [Cue], ms: i64) -> i64 {
+    let delta = cues.iter().fold(ms, |n, cue| {
+        n.clamp(-(cue.start as i64), 359999999 - cue.end as i64)
+    });
+    for cue in cues {
+        cue.start = cue.start.saturating_add_signed(delta);
+        cue.end = cue.end.saturating_add_signed(delta);
+    }
+    delta
+}
 
 pub fn edited_track(track: &[Cue], edited: &str) -> Result<Vec<Cue>, String> {
     let lines: Vec<_> = edited.lines().collect();
@@ -585,6 +771,23 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
 mod tests {
     use super::*;
     #[test]
+    fn caption_typography_respects_terms_and_boundaries() {
+        let terms = Typography::new("SayIt\nOpen Studio\nApp");
+        assert_eq!(
+            terms.format("  使用sayit和vscode测试3次，。"),
+            "使用 SayIt 和 VS Code 测试 3 次"
+        );
+        assert_eq!(
+            terms.format("open studio   myapp api？"),
+            "Open Studio myapp API？"
+        );
+        assert_eq!(terms.format("……"), "……");
+        assert_eq!(
+            Typography::new("vs CODE").format("VS Code 和 github."),
+            "vs CODE 和 GitHub."
+        );
+    }
+    #[test]
     fn caption_font_names_survive_reordering_the_system_list() {
         let old: CaptionStyle = serde_json::from_str(r#"{"font":1}"#).unwrap();
         assert_eq!(old.font, COMMON_FONTS[1]);
@@ -644,6 +847,23 @@ mod tests {
         }
         assert_eq!(mode.resolve(1024., false, true), Split);
         assert_eq!(mode.resolve(1024., true, false), Single);
+    }
+    #[test]
+    fn shifting_short_cues_preserves_duration_and_spacing_at_zero() {
+        let mut track =
+            parse_subtitles("00:00.050 --> 00:00.110\n甲\n\n00:00.110 --> 00:00.300\n乙").unwrap();
+        let original = track.clone();
+        assert_eq!(shift_track(&mut track, -100), -50);
+        assert_eq!(track[0].end, 60);
+        assert_eq!(track[1].start, 60);
+        assert_eq!(shift_track(&mut track, 50), 50);
+        assert_eq!(track, original);
+    }
+    #[test]
+    fn import_reports_invalid_blocks_instead_of_silently_losing_subtitles() {
+        let text =
+            "1\n00:00:01,000 --> 00:00:02,000\n有效\n\n2\n00:00:12,000 --> 00:00:02,000\n错误";
+        assert!(parse_subtitles(text).is_err());
     }
     #[test]
     fn imported_cues_preserve_multiline_text_and_short_vtt_timestamps() {

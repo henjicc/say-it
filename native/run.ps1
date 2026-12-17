@@ -7,7 +7,7 @@ param(
     [ValidateRange(0,7)][int]$Tab = 0,
     [ValidateRange(0,100)][int]$Frame = 45,
     [ValidateRange(0,10000)][int]$SampleMs = 0,
-    [ValidateSet('none','microphone','language','model','real','shortcut','backup','history','rules','persona','try','processing','result','detail','provider','track','cloud','type','status','records','font','snippet','dialogue','export','summary','bilingual','anchor','motion','fade')][string]$Popup = 'none',
+    [ValidateSet('none','microphone','language','model','real','shortcut','backup','history','rules','persona','try','processing','result','detail','provider','track','cloud','type','status','records','font','snippet','dialogue','export','summary','bilingual','anchor','motion','fade','filter','color','palette')][string]$Popup = 'none',
     [switch]$Expanded,
     [switch]$Busy,
     [switch]$Dark

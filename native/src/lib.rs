@@ -69,7 +69,9 @@ fn toggle_dictation(s: Studio) {
         Some((Page::Dictation, Activity::Mic)) => s.stop(),
         Some(_) => studio_window(s),
         None => {
-            s.go(Page::Dictation);
+            if !s.try_go(Page::Dictation) {
+                return;
+            }
             studio_window(s);
             s.start(Page::Dictation, engine::Source::Live)
         }

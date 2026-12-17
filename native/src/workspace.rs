@@ -91,6 +91,9 @@ pub fn workspace(s: Studio) -> View {
 }
 
 fn select_tab(s: Studio, tab: usize) {
+    if s.page.get_untracked() == Captions && !s.finish_caption() {
+        return;
+    }
     if s.busy.get_untracked().is_none() {
         s.trying.set(false)
     }
@@ -234,8 +237,9 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                             .child(heading(panels::title(page, selected, true)))
                             .when(page == History, |v| {
                                 v.child(button("历史设置", false, move || {
-                                    s.go(Settings);
-                                    s.tab.set(4)
+                                    if s.try_go(Settings) {
+                                        s.tab.set(4)
+                                    }
                                 }))
                             })
                             .when(page == Lexicon && selected == 0, |v| {
@@ -396,7 +400,16 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                 view()
                     .flex_1()
                     .min_w(px(0.))
-                    .bg(rgb(if page == Transcript { t.bg } else { t.stage }))
+                    .bg(move || -> AdaptiveColor {
+                        rgb(
+                            if page == Transcript || page == Captions && tab.get() != 1 {
+                                t.bg
+                            } else {
+                                t.stage
+                            },
+                        )
+                        .into()
+                    })
                     .on_layout(move |b: &Bounds<Points>| available.set(b.size.height.0))
                     .child(
                         scroll().flex_1().child(
@@ -841,8 +854,9 @@ fn settings_nav(s: Studio, page: Page) -> View {
                                 active,
                                 glyph(art, if active { t.accent } else { t.muted }, 16.),
                                 move || {
-                                    s.go(to);
-                                    select_tab(s, i)
+                                    if s.try_go(to) {
+                                        select_tab(s, i)
+                                    }
                                 },
                             )
                         })
@@ -905,7 +919,15 @@ fn empty_media(s: Studio, page: Page, tab: usize) -> View {
         })
         .child(line(hint, 13., if edit { t.muted } else { t.subtle }).text_center())
         .when(edit, |v| {
-            v.child(button("导入字幕文件", true, move || {
+            v.child(
+                line(
+                    "支持改字、微调时间轴、拆分合并、整体偏移，可选挂载音视频边听边校",
+                    12.,
+                    t.subtle,
+                )
+                .text_center(),
+            )
+            .child(button("导入字幕文件", true, move || {
                 s.import_captions()
             }))
         })
@@ -1207,6 +1229,7 @@ fn dialog(s: Studio) -> AnyElement {
         let t = theme();
         let close = move || s.modal.set(None);
         let title = match (page, tab) {
+            (Captions, 4) => "实时字幕词语过滤",
             (Captions, _) => "文稿对齐",
             (Lexicon, 3) => "快捷短语",
             (Models, _) => "添加大模型服务",
@@ -1291,8 +1314,11 @@ fn dialog(s: Studio) -> AnyElement {
 
 fn timeline_editor(s: Studio) -> View {
     let t = theme();
-    let index = signal(0usize);
     let doc = s.captions;
+    let index = signal(
+        doc.edit
+            .with_untracked(|e| e.as_ref().map_or(0, |e| e.index)),
+    );
     let raw = signal(false);
     let player = transcript::Transport::new(s, doc);
     use application::Change;
@@ -1307,43 +1333,37 @@ fn timeline_editor(s: Studio) -> View {
     });
     effect(move || {
         if let Ok(cues) = current.get() {
-            let cue = &cues[position.get().min(cues.len() - 1)];
-            value.set(cue.text.replace('\u{2028}', "\n"));
-            start.set(cue.start.to_string());
-            end.set(cue.end.to_string());
+            let i = position.get().min(cues.len() - 1);
+            if let Some(edit) = doc.edit.get_untracked()
+                && edit.index == i
+            {
+                value.set(edit.text);
+                start.set(edit.start);
+                end.set(edit.end);
+            } else {
+                let cue = &cues[i];
+                value.set(cue.text.replace('\u{2028}', "\n"));
+                start.set(cue.start.to_string());
+                end.set(cue.end.to_string());
+            }
         }
     });
+    let pending = move || {
+        doc.edit.set(Some(state::CueEdit {
+            index: position.get_untracked(),
+            text: value.get_untracked(),
+            start: start.get_untracked(),
+            end: end.get_untracked(),
+        }))
+    };
     let commit = move |change| {
         if raw.get_untracked() {
             return true;
         }
-        let Ok(cues) = current.get_untracked() else {
-            return true;
-        };
-        let i = position.get_untracked();
-        let cue = &cues[i];
-        let (a, b, text) = (
-            start.get_untracked(),
-            end.get_untracked(),
-            value.get_untracked(),
-        );
-        if change == Change::Save
-            && a == cue.start.to_string()
-            && b == cue.end.to_string()
-            && text == cue.text.replace('\u{2028}', "\n")
-        {
-            return true;
+        if change != Change::Save {
+            pending()
         }
-        match application::change_cue(cues, i, &a, &b, &text, change) {
-            Ok(track) => {
-                doc.edit_track(track);
-                true
-            }
-            Err(e) => {
-                s.message.set(e);
-                false
-            }
-        }
+        doc.commit_cue(change, s.message)
     };
     view()
         .gap(px(12.))
@@ -1370,7 +1390,13 @@ fn timeline_editor(s: Studio) -> View {
                         .flex_row()
                         .child(when(
                             move || doc.has_previous(),
-                            move || tool("切换至上一份草稿", UNDO, move || doc.swap()),
+                            move || {
+                                tool("切换至上一份草稿", UNDO, move || {
+                                    if commit(Change::Save) {
+                                        doc.swap()
+                                    }
+                                })
+                            },
                         ))
                         .child(button("SRT", false, move || {
                             if commit(Change::Save) {
@@ -1418,7 +1444,10 @@ fn timeline_editor(s: Studio) -> View {
                         "毫秒",
                         32.,
                         move || number.get(),
-                        move |v| number.set(v.into()),
+                        move |v| {
+                            number.set(v.into());
+                            pending()
+                        },
                     ))
             };
             view()
@@ -1467,7 +1496,10 @@ fn timeline_editor(s: Studio) -> View {
                     "字幕内容",
                     108.,
                     move || value.get(),
-                    move |v| value.set(v.into()),
+                    move |v| {
+                        value.set(v.into());
+                        pending()
+                    },
                 ))
                 .child(
                     view()
@@ -1489,4 +1521,14 @@ fn timeline_editor(s: Studio) -> View {
                 )
         }))
         .when_some(player, |v, p| v.child(p.bar(doc)))
+        .when(player.is_none(), |v| {
+            v.child(
+                line(
+                    "纯字幕编辑模式 · 关联对应音视频后将自动启用底部波形播放器",
+                    12.,
+                    t.subtle,
+                )
+                .text_center(),
+            )
+        })
 }

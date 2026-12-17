@@ -166,8 +166,10 @@ fn rules(s: Studio) -> View {
                                 .process(&s.draft.text.get_untracked())
                             {
                                 Ok(text) => {
+                                    if !s.try_go(Page::Dictation) {
+                                        return;
+                                    }
                                     s.draft.text.set(text);
-                                    s.go(Page::Dictation);
                                     s.trying.set(true)
                                 }
                                 Err(e) => s.message.set(e),
@@ -407,7 +409,7 @@ fn history(s: Studio) -> View {
                                 .when(!original.is_empty(), |v| {
                                     v.child(tool("编辑", EDIT, move || editing.set(true)))
                                         .child(button("交给助手", false, move || {
-                                            s.assistant_input(value.get_untracked())
+                                            s.assistant_input(value.get_untracked());
                                         }))
                                         .child(copy_button(
                                             move || value.get_untracked(),
@@ -481,7 +483,7 @@ fn history(s: Studio) -> View {
         }))
 }
 
-fn translation(s: Studio) -> View {
+fn translation(s: Studio, pro: bool) -> View {
     let t = theme();
     let active = move || s.busy.get() == Some((Page::Captions, Activity::Mic));
     view()
@@ -490,7 +492,10 @@ fn translation(s: Studio) -> View {
             switch(
                 "双语翻译",
                 move || s.prefs.with(|p| p.style.translate),
-                move || s.prefs.update(|p| p.style.translate = !p.style.translate),
+                move || {
+                    reveal();
+                    s.prefs.update(|p| p.style.translate = !p.style.translate)
+                },
             )
             .disabled(active),
         ))
@@ -498,22 +503,29 @@ fn translation(s: Studio) -> View {
             move || s.prefs.with(|p| p.style.translate),
             move || {
                 view()
+                    .child(dynamic(move || {
+                        row(
+                            "翻译模型",
+                            value(
+                                if s.available.get().1 == Model::Current {
+                                    "SayIt Polish · 4B"
+                                } else {
+                                    "需要本地 Polish v2.2"
+                                },
+                                NEXT,
+                                move || s.go(Page::Models),
+                            ),
+                        )
+                    }))
                     .child(dropdown(s, Picker::Language))
-                    .child(select(
-                        s,
-                        "显示方式",
-                        &["译文在上", "原文在上", "仅译文"],
-                        |p| &mut p.style.translation_layout,
-                    ))
-                    .child(when(
-                        move || s.available.get().1 != Model::Current,
-                        move || {
-                            row(
-                                "需要本地 Polish v2.2",
-                                value("管理模型", NEXT, move || s.go(Page::Models)),
-                            )
-                        },
-                    ))
+                    .when(pro, |v| {
+                        v.child(select(
+                            s,
+                            "显示方式",
+                            &["译文在上", "原文在上", "仅译文"],
+                            |p| &mut p.style.translation_layout,
+                        ))
+                    })
                     .child(when(active, move || {
                         line("下次开始字幕时应用新语言。", 12., t.muted)
                     }))
@@ -521,33 +533,62 @@ fn translation(s: Studio) -> View {
         ))
 }
 
+fn filter_row(s: Studio) -> View {
+    row(
+        "词语过滤",
+        view()
+            .flex_row()
+            .items_center()
+            .child(dynamic(move || {
+                let n = s.prefs.with(|p| {
+                    p.filtered_words
+                        .lines()
+                        .filter(|w| !w.trim().is_empty())
+                        .count()
+                });
+                button(
+                    &if n == 0 {
+                        "管理".into()
+                    } else {
+                        format!("管理 ({n})")
+                    },
+                    false,
+                    move || s.modal.set(Some((Page::Captions, 4))),
+                )
+            }))
+            .child(switch(
+                "词语过滤",
+                move || s.prefs.with(|p| p.filter_captions),
+                move || s.prefs.update(|p| p.filter_captions = !p.filter_captions),
+            )),
+    )
+}
 fn filters(s: Studio) -> View {
-    let t = theme();
     view()
-        .child(pref(s, "词语过滤", |p| &mut p.filter_captions))
-        .child(when(
-            move || s.prefs.with(|p| p.filter_captions),
-            move || {
-                view()
-                    .gap(px(8.))
-                    .pt(px(6.))
-                    .child(setting(
-                        s,
-                        "过滤词",
-                        "每行一个词，匹配后显示为星号",
-                        145.,
-                        |p| &mut p.filtered_words,
-                    ))
-                    .child(line("下次开始字幕时生效。", 12., t.muted))
-            },
+        .child(group("过滤设置"))
+        .child(pref(s, "启用词语过滤", |p| &mut p.filter_captions))
+        .child(group("过滤词"))
+        .child(setting(
+            s,
+            "过滤词",
+            "每行一个词，匹配后显示为星号",
+            145.,
+            |p| &mut p.filtered_words,
         ))
+        .child(line("下次开始字幕时生效。", 12., theme().muted).mt(px(8.)))
 }
 
-fn dropzone(s: Studio, page: Page) -> View {
+fn dropzone(s: Studio, page: Page, edit: bool) -> View {
     let t = theme();
     let path = s.media(page);
     let hover = signal(false);
-    let pick = move || s.file(page);
+    let pick = move || {
+        if edit {
+            s.import_captions()
+        } else {
+            s.file(page)
+        }
+    };
     view()
         .on_file_drag_enter(move |_: &FileDragEvent| hover.set(true))
         .on_file_drag_leave(move || hover.set(false))
@@ -558,19 +599,61 @@ fn dropzone(s: Studio, page: Page) -> View {
                 .first()
                 .and_then(|url| nsh_core::access::file_url_path(url))
             {
-                path.set(Some(file))
+                if edit {
+                    s.open_captions(file)
+                } else {
+                    path.set(Some(file))
+                }
             } else {
                 s.message.set("无法读取拖入的文件".into())
             }
         })
         .child(dynamic(move || {
-            if let Some(file) = path.get() {
+            if edit {
+                if let Some(file) = s.captions.recording.with(|r| r.subtitle_file.clone()) {
+                    let format = file
+                        .extension()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_ascii_uppercase();
+                    let count = s.captions.track().len();
+                    return action("导入字幕文件", pick)
+                        .px(px(14.))
+                        .h(px(70.))
+                        .gap(px(10.))
+                        .bg(rgb(t.surface))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .child(glyph(
+                            "M14 2H5v20h14V7l-5-5v5h5M8 12h8M8 16h8",
+                            t.accent,
+                            16.,
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    line(
+                                        file.file_name().unwrap_or_default().to_string_lossy(),
+                                        13.,
+                                        t.fg,
+                                    )
+                                    .truncate(),
+                                )
+                                .child(line(format!("{format} · {count} 条字幕"), 11.5, t.subtle)),
+                        )
+                        .child(line("导入", 12., t.accent));
+                }
+            } else if let Some(file) = path.get() {
                 return row(
                     &file.file_name().unwrap_or_default().to_string_lossy(),
                     button("更换", false, pick),
                 );
             }
-            let title = if s.layout.get_untracked() == Layout::Pro {
+            let title = if edit {
+                "导入已有字幕文件"
+            } else if s.layout.get_untracked() == Layout::Pro {
                 "选择或拖放音视频文件"
             } else if page == Page::Transcript {
                 "选择或拖入录音文件"
@@ -604,12 +687,22 @@ fn dropzone(s: Studio, page: Page) -> View {
                                 .h(px(46.))
                                 .mb(px(6.))
                         })
-                        .child(glyph("M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5", t.muted, 18.)),
+                        .child(glyph(
+                            if edit {
+                                "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"
+                            } else {
+                                UPLOAD
+                            },
+                            t.muted,
+                            if edit { 16. } else { 18. },
+                        )),
                 )
                 .child(line(title, 13., t.fg).font_weight(FontWeight::MEDIUM))
                 .when(s.layout.get_untracked() != Layout::Pro, |v| {
                     v.child(line(
-                        if page == Page::Transcript {
+                        if edit {
+                            "支持 SRT · WebVTT 直接打开精修"
+                        } else if page == Page::Transcript {
                             "会议 · 电话 · 访谈 · MP3 / M4A / WAV"
                         } else {
                             "MP4 · MOV · MP3 · WAV · M4A"
@@ -652,9 +745,9 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             move || s.orb.update(|x| *x = !*x),
         )),
 
-        (Page::Transcript, 0) if pro => dropzone(s, page),
+        (Page::Transcript, 0) if pro => dropzone(s, page, false),
         (Page::Captions, 0) | (Page::Transcript, 0) => body
-            .child(dropzone(s, page))
+            .child(dropzone(s, page, false))
             .child(group(if page == Page::Captions {
                 "生成设置"
             } else {
@@ -667,6 +760,14 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                     value("编辑", EDIT, move || {
                         s.modal.set(Some((Page::Captions, 7)))
                     }),
+                ))
+                .child(toggle(
+                    "智能排版",
+                    move || s.prefs.with(|p| !p.disable_caption_format),
+                    move || {
+                        s.prefs
+                            .update(|p| p.disable_caption_format = !p.disable_caption_format)
+                    },
                 ))
             })
             .child(row(
@@ -688,13 +789,13 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
             .child(dropdown(s, Picker::CaptionSource))
             .child(dropdown(s, Picker::Asr))
             .when(!pro, |v| {
-                v.child(translation(s))
-                    .child(filters(s))
+                v.child(translation(s, pro))
+                    .child(filter_row(s))
                     .child(group("样式"))
                     .child(style(s))
             }),
         (Page::Captions, 3) => body
-            .child(translation(s))
+            .child(translation(s, pro))
             .child(group("已有字幕"))
             .child(when(
                 move || !s.prefs.with(|p| p.style.translate),
@@ -752,37 +853,85 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 12.,
                 t.muted,
             )),
-        (Page::Captions, _) => body
-            .child(button("导入已有字幕文件", false, move || {
-                s.import_captions()
-            }))
-            .child(group("批量调整"))
-            .child(row(
-                "全局偏移",
-                view()
-                    .flex_row()
-                    .gap(px(4.))
-                    .children([-500, -100, 100, 500].map(move |ms| {
-                        button(&format!("{ms:+}"), false, move || s.offset(ms)).disabled(
-                            move || {
-                                s.busy.get().is_some() || s.captions.text.with(String::is_empty)
-                            },
+        (Page::Captions, _) => {
+            let doc = s.captions;
+            let disabled = move || s.busy.get().is_some() || doc.text.with(String::is_empty);
+            body.child(dropzone(s, page, true))
+                .child(group("配对与批量调整"))
+                .child(row(
+                    "关联音视频",
+                    dynamic(move || {
+                        if let Some(path) = doc.recording.with(|r| r.file.clone()) {
+                            let name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    line(name.clone(), 12., t.muted)
+                                        .max_w(px(116.))
+                                        .truncate()
+                                        .tooltip(line(name, 12., t.fg)),
+                                )
+                                .child(
+                                    button("移除", false, move || {
+                                        doc.recording.update(|r| {
+                                            r.file = None;
+                                            r.peaks.clear();
+                                            r.duration = 0;
+                                        })
+                                    })
+                                    .disabled(move || s.busy.get().is_some()),
+                                )
+                        } else {
+                            button("选择文件", false, move || s.link_media()).disabled(disabled)
+                        }
+                    }),
+                ))
+                .child(row(
+                    "整体时间偏移",
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            tool("提前 100 毫秒", "M5 12h14", move || s.offset(-100))
+                                .disabled(disabled),
                         )
-                    })),
-            ))
-            .child(row(
-                "本地规则",
-                button("配置", false, move || {
-                    s.modal.set(Some((Page::Lexicon, 1)))
-                }),
-            ))
-            .child(
-                button("应用本地规则", false, move || s.clean_captions()).disabled(move || {
-                    s.busy.get().is_some()
-                        || !s.prefs.with(|p| p.rules)
-                        || s.captions.text.with(String::is_empty)
-                }),
-            ),
+                        .child(
+                            text(move || doc.recording.with(|r| format!("{:+}ms", r.offset_ms)))
+                                .text_size(px(12.))
+                                .text_color(rgb(t.muted))
+                                .text_center()
+                                .w(px(64.)),
+                        )
+                        .child(
+                            tool("延后 100 毫秒", "M5 12h14M12 5v14", move || {
+                                s.offset(100)
+                            })
+                            .disabled(disabled),
+                        ),
+                ))
+                .child(row(
+                    "智能排版",
+                    button("应用", false, move || s.adjust_captions(true)).disabled(disabled),
+                ))
+                .child(row(
+                    "本地规则清理",
+                    view()
+                        .flex_row()
+                        .child(button("管理", false, move || {
+                            s.modal.set(Some((Page::Lexicon, 1)))
+                        }))
+                        .child(
+                            button("清理", false, move || s.adjust_captions(false))
+                                .disabled(disabled),
+                        ),
+                ))
+        }
         (Page::Transcript, 2) => body
             .child(dropdown(s, Picker::Asr))
             .child(dropdown(s, Picker::Microphone))
@@ -1045,12 +1194,11 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
                 .child(icon(Page::Models, 0xffffff, 16.))
                 .child(line("配置模型", 13., 0xffffff));
         }
-        if page == Page::Captions && tab == 2 {
-            return view();
-        }
+        let editing = page == Page::Captions && tab == 2;
         let file = tab == 0 && matches!(page, Page::Captions | Page::Transcript);
         let label = match page {
             Page::Transcript if file => "开始转写",
+            Page::Captions if editing => "保存字幕修改",
             Page::Captions if file => "生成字幕",
             Page::Assistant => ["开始翻译", "应用修改", "提问", "", "开始润色", "生成纪要"][tab],
             Page::Dictation => "开始听写",
@@ -1058,6 +1206,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             _ => "开始录制会议",
         };
         let start = move || match page {
+            _ if editing => s.save_captions(),
             _ if file => {
                 if let Some(path) = s.media(page).get_untracked() {
                     s.start(page, Source::File(path))
@@ -1069,7 +1218,10 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             ),
             _ => s.start(page, Source::Live),
         };
-        let disabled = (file && s.media(page).with(Option::is_none))
+        let disabled = (editing
+            && (s.captions.recording.with(|r| r.subtitle_file.is_none())
+                || s.captions.text.with(String::is_empty)))
+            || (file && s.media(page).with(Option::is_none))
             || (page == Page::Assistant && tab == 1 && s.command.with(|v| v.trim().is_empty()))
             || (page == Page::Assistant && s.assistant.text.with(|v| v.trim().is_empty()));
         let t = theme();
@@ -1308,8 +1460,10 @@ fn style(s: Studio) -> View {
             |p| &mut p.size,
             |v| format!("{:.1}%", v as f32 / 10.),
         ))
-        .child(color_row(s, "字体颜色", |p| &mut p.ink))
-        .when(pro, |v| v.child(group("字幕框")))
+        .when(pro, |v| {
+            v.child(color_row(s, "字体颜色", |p| &mut p.ink))
+                .child(group("字幕框"))
+        })
         .child(range(
             s,
             "字幕宽度",
@@ -1317,8 +1471,10 @@ fn style(s: Studio) -> View {
             |p| &mut p.width,
             |v| format!("{v}%"),
         ))
-        .when(pro, |v| v.child(line_count()))
-        .child(color_row(s, "背景颜色", |p| &mut p.back))
+        .when(pro, |v| {
+            v.child(line_count())
+                .child(color_row(s, "背景颜色", |p| &mut p.back))
+        })
         .child(range(
             s,
             "背景不透明",
@@ -1333,8 +1489,12 @@ fn style(s: Studio) -> View {
             |p| &mut p.radius,
             |v| format!("{v}px"),
         ))
-        .when(pro, |v| v.child(group("位置")).child(placement()))
-        .child(group("动画"))
+        .when(!pro, |v| v.child(presets(s)))
+        .when(pro, |v| {
+            v.child(group("位置"))
+                .child(placement())
+                .child(group("动画"))
+        })
         .child(pref(s, "位移动画", |p| &mut p.style.motion))
         .when(pro, |v| {
             v.child(range(
@@ -1366,11 +1526,29 @@ fn range(
     key: fn(&mut crate::application::CaptionStyle) -> &mut i32,
     format: fn(i32) -> String,
 ) -> View {
+    slider(
+        name,
+        (min, max, step),
+        *key(&mut Default::default()),
+        move || s.prefs.with(|p| *key(&mut p.style.clone())),
+        move |n| s.prefs.update(|p| *key(&mut p.style) = n),
+        format,
+    )
+}
+
+fn slider(
+    name: &'static str,
+    (min, max, step): (i32, i32, i32),
+    reset: i32,
+    read: impl Fn() -> i32 + 'static,
+    write: impl Fn(i32) + Copy + 'static,
+    format: fn(i32) -> String,
+) -> View {
     let t = theme();
-    let current = computed(move || s.prefs.with(|p| *key(&mut p.style.clone())));
+    let current = computed(read);
     let ratio = move || (current.get() - min) as f32 / (max - min) as f32;
     let width = signal(164f32);
-    let set = move |n: i32| s.prefs.update(|p| *key(&mut p.style) = n.clamp(min, max));
+    let set = move |n: i32| write(n.clamp(min, max));
     let seek = move |x: f32| {
         set(min
             + (((x - 6.) / (width.get_untracked() - 12.).max(1.) * ((max - min) / step) as f32)
@@ -1403,7 +1581,7 @@ fn range(
                     .on_responder_move(move |e: &ResponderEvent| seek(e.location.x.0))
                     .on_press(move |e: &PressEvent| {
                         if e.clicks == 2 {
-                            set(*key(&mut Default::default()))
+                            set(reset)
                         } else if e.clicks == 1 {
                             seek(e.position.x.0)
                         }
@@ -1448,58 +1626,185 @@ fn range(
     )
 }
 
-fn color_row(
-    s: Studio,
-    name: &'static str,
-    key: fn(&mut crate::application::CaptionStyle) -> &mut u32,
-) -> View {
-    let value = move || s.prefs.with(|p| *key(&mut p.style.clone()));
-    let field = signal(format!("#{:06x}", value()));
-    row(
-        name,
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                view()
-                    .rounded(px(6.))
-                    .w(px(32.))
-                    .h(px(32.))
-                    .p(px(4.))
+type ColorKey = fn(&mut crate::application::CaptionStyle) -> &mut u32;
+
+fn presets(s: Studio) -> View {
+    let t = theme();
+    let swatches = [
+        ("纯黑高对比", 0x05070a, 0xffffff),
+        ("深蓝灰", 0x0f172a, 0xf8fafc),
+        ("浅色底", 0xffffff, 0x0f172a),
+        ("黑底黄字", 0x05070a, 0xfde047),
+    ];
+    view()
+        .child(row(
+            "配色预设",
+            view()
+                .flex_row()
+                .gap(px(6.))
+                .children(swatches.map(move |(label, back, ink)| {
+                    let selected =
+                        move || s.prefs.with(|p| p.style.back == back && p.style.ink == ink);
+                    action(label, move || {
+                        s.prefs.update(|p| {
+                            p.style.ink = ink;
+                            p.style.back = back
+                        })
+                    })
+                    .tooltip(line(label, 12., t.fg))
+                    .w(px(28.))
+                    .h(px(24.))
+                    .px(px(0.))
+                    .rounded(px(5.))
+                    .bg(rgb(back))
+                    .hover(move |v| v.bg(rgb(back)).opacity(0.84))
                     .border_1()
-                    .border_color(rgb(theme().edge))
-                    .bg(rgb(theme().surface))
-                    .child(
-                        view()
-                            .flex_1()
-                            .rounded(px(2.))
-                            .border_1()
-                            .border_color(rgb(theme().edge))
-                            .bg(move || -> AdaptiveColor { rgb(value()).into() }),
-                    ),
-            )
-            .child(
-                editor(
-                    name,
-                    "#ffffff",
-                    32.,
-                    move || field.get(),
-                    move |v| {
-                        field.set(v.into());
-                        let raw = v.trim().trim_start_matches('#');
-                        if raw.len() == 6
-                            && let Ok(color) = u32::from_str_radix(raw, 16)
-                        {
-                            s.prefs.update(|p| *key(&mut p.style) = color)
+                    .border_color(rgb(t.edge))
+                    .outline(px(1.5))
+                    .outline_offset(px(1.))
+                    .outline_color(move || -> AdaptiveColor {
+                        if selected() {
+                            rgb(t.accent).into()
+                        } else {
+                            rgba(0).into()
                         }
-                    },
-                )
-                .w(px(112.))
-                .on_blur(move || field.set(format!("#{:06x}", value()))),
-            ),
-    )
+                    })
+                    .child(line("A", 12., ink).font_weight(FontWeight::SEMIBOLD))
+                })),
+        ))
+        .child(row(
+            "自定义颜色",
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(line("字体", 12., t.muted))
+                .child(color_control(s, "字体颜色", |p| &mut p.ink, true))
+                .child(line("背景", 12., t.muted).ml(px(6.)))
+                .child(color_control(s, "背景颜色", |p| &mut p.back, true)),
+        ))
 }
+
+fn color_row(s: Studio, name: &'static str, key: ColorKey) -> View {
+    row(name, color_control(s, name, key, false))
+}
+
+fn color_control(s: Studio, name: &'static str, key: ColorKey, small: bool) -> View {
+    use nsh_core::overlay::{Align, Placement};
+    let t = theme();
+    let anchor = element_ref();
+    let opened = signal(
+        s.preview && name == "字体颜色" && std::env::args().nth(11).as_deref() == Some("color"),
+    );
+    let value = computed(move || s.prefs.with(|p| *key(&mut p.style.clone())));
+    let hex = move || {
+        let field = signal(format!("#{:06x}", value.get_untracked()));
+        effect(move || {
+            let current = value.get();
+            if u32::from_str_radix(field.get_untracked().trim_start_matches('#'), 16) != Ok(current)
+            {
+                field.set(format!("#{current:06x}"))
+            }
+        });
+        editor(
+            name,
+            "#ffffff",
+            32.,
+            move || field.get(),
+            move |v| {
+                field.set(v.into());
+                let raw = v.trim().strip_prefix('#').unwrap_or(v.trim());
+                if raw.len() == 6
+                    && raw.bytes().all(|b| b.is_ascii_hexdigit())
+                    && let Ok(color) = u32::from_str_radix(raw, 16)
+                {
+                    s.prefs.update(|p| *key(&mut p.style) = color)
+                }
+            },
+        )
+        .w(px(112.))
+        .on_blur(move || field.set(format!("#{:06x}", value.get_untracked())))
+    };
+    let size = if small { 24. } else { 32. };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            action(name, move || opened.update(|v| *v = !*v))
+                .element_ref(&anchor)
+                .tooltip(line(name, 12., t.fg))
+                .w(px(size))
+                .h(px(size))
+                .p(px(if small { 2. } else { 4. }))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(t.edge))
+                .bg(rgb(t.surface))
+                .child(
+                    view()
+                        .flex_1()
+                        .h_full()
+                        .rounded(px(2.))
+                        .border_1()
+                        .border_color(rgb(t.edge))
+                        .bg(move || -> AdaptiveColor { rgb(value.get()).into() }),
+                ),
+        )
+        .when(!small, |v| v.child(hex()))
+        .child(dynamic(move || {
+            if !opened.get() {
+                return view().into_element();
+            }
+            let panel = view()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(rgb(t.edge))
+                .bg(rgb(t.overlay))
+                .shadow(menu_shadow())
+                .p(px(14.))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(line(name, 13., t.fg))
+                        .child(hex()),
+                )
+                .children(
+                    [("红", 16), ("绿", 8), ("蓝", 0)].map(move |(channel, shift)| {
+                        slider(
+                            channel,
+                            (0, 255, 1),
+                            ((*key(&mut Default::default()) >> shift) & 255) as i32,
+                            move || ((value.get() >> shift) & 255) as i32,
+                            move |v| {
+                                s.prefs.update(|p| {
+                                    let color = key(&mut p.style);
+                                    *color = (*color & !(255u32 << shift)) | ((v as u32) << shift);
+                                })
+                            },
+                            |v| v.to_string(),
+                        )
+                    }),
+                );
+            overlay()
+                .anchor(&anchor)
+                .placement(Placement::Bottom)
+                .align(Align::End)
+                .offset(px(6.))
+                .margin(px(8.))
+                .w(px(282.))
+                .on_press_outside(move |_: &Point<Points>| opened.set(false))
+                .on_cancel(move || {
+                    opened.set(false);
+                    anchor.focus()
+                })
+                .child(slide(panel, -4., true, 150.))
+                .into_element()
+        }))
+}
+
 fn remove(label: &str, delete: impl Fn() + 'static + Copy) -> View {
     let asking = signal(false);
     view()

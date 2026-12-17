@@ -26,6 +26,30 @@ mod resampler;
 use resampler::MonoResampler;
 const TARGET_SAMPLE_RATE: u32 = online::SAMPLE_RATE as u32;
 
+pub fn waveform(path: &Path) -> Result<(Vec<f32>, u64), String> {
+    let mut count = 0usize;
+    let mut peaks = Vec::new();
+    let bucket = TARGET_SAMPLE_RATE as usize / 10;
+    decode::decode_with_symphonia(
+        path.to_str().ok_or("文件路径不是有效的 Unicode")?,
+        &mut || Ok(()),
+        &mut |pcm| {
+            for &v in pcm {
+                if count % bucket == 0 {
+                    peaks.push(0f32)
+                }
+                peaks[count / bucket] = peaks[count / bucket].max(v.abs());
+                count += 1;
+            }
+            Ok(())
+        },
+    )?;
+    if count == 0 {
+        return Err("没有可播放的音频".into());
+    }
+    Ok((peaks, count as u64 * 1000 / TARGET_SAMPLE_RATE as u64))
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Task {
     Polish,
@@ -329,6 +353,10 @@ impl Job {
         let mut start = 0;
         let mut lines = Vec::new();
         let filter = self.settings.subtitle_rules();
+        let format = (self.page == Page::Captions
+            && matches!(self.source, Source::File(_))
+            && !self.settings.disable_caption_format)
+            .then(|| crate::application::Typography::new(&self.settings.vocabulary));
         let render = |text: String, partial: bool| {
             let text = if self.settings.media_rules
                 && !partial
@@ -342,10 +370,24 @@ impl Job {
             } else {
                 text
             };
-            if self.page == Page::Captions && !filter.is_empty() {
-                crate::application::caption_text(&text, &filter, partial)
-            } else {
-                Ok(text)
+            let filter_text = |text: String| {
+                if self.page == Page::Captions && !filter.is_empty() {
+                    crate::application::caption_text(&text, &filter, partial)
+                } else {
+                    Ok(text)
+                }
+            };
+            let text = filter_text(text)?;
+            match &format {
+                Some(fmt) if !partial => {
+                    let formatted = fmt.format(&text);
+                    if formatted != text {
+                        filter_text(formatted)
+                    } else {
+                        Ok(text)
+                    }
+                }
+                _ => Ok(text),
             }
         };
         let mut receive = |out: online::LocalAsrOutput, end: u64| -> Result<(), String> {
@@ -812,6 +854,9 @@ mod tests {
             cancel: Arc::default(),
             tx,
         };
+        let (peaks, duration) = waveform(&path).unwrap();
+        assert_eq!(duration, 1000);
+        assert_eq!(peaks, vec![0.; 10]);
         let result = job.run();
         std::fs::remove_file(path).unwrap();
         assert_eq!(result.unwrap_err(), "没有识别到语音");
