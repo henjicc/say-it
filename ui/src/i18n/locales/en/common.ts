@@ -111,6 +111,8 @@ export const enCommon: Record<keyof typeof zhCommon, string> = {
   "common.secret.show": "Show key",
   "common.secret.hide": "Hide key",
   "common.tabs.defaultAria": "Page options",
+  "common.split.resizeAria": "Resize split panels",
+  "common.split.resizeTitle": "Drag to resize, double-click to reset",
   "common.toast.dismiss": "Dismiss notification",
 
   // Microphone & audio lab

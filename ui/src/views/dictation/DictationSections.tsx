@@ -154,7 +154,7 @@ export function ShortcutRows() {
                     {t("dictation.sections.triggerHold")}
                   </option>
                 </Select>
-                <div className="min-w-0 max-w-[11rem] flex-initial">
+                <div className="min-w-0 flex-initial">
                   <ShortcutRecorder
                     value={extra}
                     ariaLabel={t("dictation.sections.extraRecorderAria", { index: index + 1 })}

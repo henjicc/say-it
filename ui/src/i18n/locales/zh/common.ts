@@ -109,6 +109,8 @@ export const zhCommon = {
   "common.secret.show": "显示密钥",
   "common.secret.hide": "隐藏密钥",
   "common.tabs.defaultAria": "页面选项",
+  "common.split.resizeAria": "调整左右分栏宽度",
+  "common.split.resizeTitle": "拖动调整宽度，双击恢复默认",
   "common.toast.dismiss": "关闭提示",
 
   // 麦克风与音频调校

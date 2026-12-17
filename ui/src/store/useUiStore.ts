@@ -29,6 +29,25 @@ export interface SessionStatus {
 }
 
 const LAYOUT_PREF_KEY = "sayItLayoutMode";
+const SIMPLE_SPLIT_WIDTH_KEY = "sayItSimpleSplitWidth";
+
+export const SIMPLE_SPLIT_DEFAULT_WIDTH = 420;
+export const SIMPLE_SPLIT_MIN_LEFT = 340;
+export const SIMPLE_SPLIT_MIN_RIGHT = 380;
+export const SIMPLE_SPLIT_DIVIDER_WIDTH = 1;
+
+/** 按容器可用宽度把简单模式左栏宽度收敛到「左栏最小值 ~ 右栏保留最小值」区间内。 */
+export function clampSimpleSplitWidth(desired: number, containerWidth: number): number {
+  const base = Number.isFinite(desired) ? Math.round(desired) : SIMPLE_SPLIT_DEFAULT_WIDTH;
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return Math.max(SIMPLE_SPLIT_MIN_LEFT, base);
+  }
+  const maxLeft = Math.max(
+    SIMPLE_SPLIT_MIN_LEFT,
+    Math.floor(containerWidth - SIMPLE_SPLIT_MIN_RIGHT - SIMPLE_SPLIT_DIVIDER_WIDTH),
+  );
+  return Math.min(maxLeft, Math.max(SIMPLE_SPLIT_MIN_LEFT, base));
+}
 
 function readPreferredLayoutMode(): LayoutMode {
   try {
@@ -48,6 +67,29 @@ function persistLayoutMode(mode: LayoutMode) {
   }
 }
 
+function readSimpleSplitWidth(): number {
+  try {
+    const raw = localStorage.getItem(SIMPLE_SPLIT_WIDTH_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.max(SIMPLE_SPLIT_MIN_LEFT, Math.round(parsed));
+      }
+    }
+  } catch {
+    /* noop */
+  }
+  return SIMPLE_SPLIT_DEFAULT_WIDTH;
+}
+
+function persistSimpleSplitWidth(width: number) {
+  try {
+    localStorage.setItem(SIMPLE_SPLIT_WIDTH_KEY, String(width));
+  } catch {
+    /* noop */
+  }
+}
+
 interface UiState {
   view: ViewKey;
   setView: (view: ViewKey) => void;
@@ -55,6 +97,9 @@ interface UiState {
   preferredLayoutMode: LayoutMode;
   setLayoutMode: (mode: LayoutMode) => void;
   switchLayoutMode: (mode: LayoutMode) => void;
+  /** 简单模式左右分栏中左栏的目标宽度（px），渲染时会按当前容器宽做双向最小值收敛。 */
+  simpleSplitWidth: number;
+  setSimpleSplitWidth: (width: number) => void;
   dictationNode: DictationNodeKey;
   setDictationNode: (node: DictationNodeKey) => void;
   subtitleNode: SubtitleNodeKey;
@@ -91,6 +136,7 @@ interface UiState {
 
 export const useUiStore = create<UiState>((set) => {
   const initialMode = readPreferredLayoutMode();
+  const initialSimpleSplitWidth = readSimpleSplitWidth();
   return {
   view: "dictation",
   setView: (view) => set((state) => ({ view, proModeTipOpen: view === "settings" ? false : state.proModeTipOpen })),
@@ -100,6 +146,12 @@ export const useUiStore = create<UiState>((set) => {
   switchLayoutMode: (mode) => {
     persistLayoutMode(mode);
     set({ preferredLayoutMode: mode, layoutMode: mode, proModeTipOpen: false });
+  },
+  simpleSplitWidth: initialSimpleSplitWidth,
+  setSimpleSplitWidth: (width) => {
+    const next = Math.max(SIMPLE_SPLIT_MIN_LEFT, Math.round(width));
+    persistSimpleSplitWidth(next);
+    set({ simpleSplitWidth: next });
   },
   dictationNode: "basics",
   setDictationNode: (dictationNode) => set({ dictationNode }),

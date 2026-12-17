@@ -111,6 +111,8 @@ export const zhHantCommon: Record<keyof typeof zhCommon, string> = {
   "common.secret.show": "顯示金鑰",
   "common.secret.hide": "隱藏金鑰",
   "common.tabs.defaultAria": "頁面選項",
+  "common.split.resizeAria": "調整左右分欄寬度",
+  "common.split.resizeTitle": "拖曳調整寬度，按兩下恢復預設",
   "common.toast.dismiss": "關閉提示",
 
   // 麥克風與音訊調校

@@ -154,7 +154,7 @@ function SimpleReadinessFoot() {
   );
 }
 
-/** 1. 语音输入：左 368px 顶对齐配置 + 底就绪状态 | 右纯净单一演示动画（可点击气泡原地试说）。 */
+/** 1. 语音输入：左栏可调宽顶对齐配置 + 底就绪状态 | 右纯净单一演示动画（可点击气泡原地试说）。 */
 export function SimpleDictation() {
   const t = useT();
   const [feature, setFeature] = useState<SimpleDictFeature>("dictate");
