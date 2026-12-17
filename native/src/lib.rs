@@ -18,6 +18,8 @@ mod panels;
 mod picker;
 mod settings;
 #[cfg(any(windows, target_os = "macos"))]
+mod shortcuts;
+#[cfg(any(windows, target_os = "macos"))]
 mod state;
 mod widgets;
 
@@ -90,18 +92,7 @@ pub fn SayIt() -> impl IntoElement {
 #[cfg(any(windows, target_os = "macos"))]
 fn desktop_app() -> AnyElement {
     let s = Studio::new(true);
-    effect(move || {
-        if s.global_key.get() {
-            let answer = desk::register_global_shortcut("mod+shift+d", move || toggle_dictation(s));
-            spawn(async move {
-                if !answer.await {
-                    s.global_key.set(false);
-                    s.message
-                        .set("全局听写快捷键不可用，可能已被其他程序占用".into());
-                }
-            });
-        }
-    });
+    shortcuts::bind(s, true);
     desk::set_quit_mode(QuitMode::Explicit);
     desk::set_tray(
         desk::tray()

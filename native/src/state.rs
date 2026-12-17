@@ -100,6 +100,9 @@ pub struct Studio {
     pub available: Signal<(bool, crate::engine::Model)>,
     pub exiting: Stored<bool>,
     pub global_key: Signal<bool>,
+    #[cfg(windows)]
+    pub held: Signal<Option<(u16, bool)>>,
+    pub recording_key: Signal<Option<usize>>,
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
     stop: Stored<Arc<AtomicBool>>,
@@ -146,6 +149,9 @@ impl Studio {
 
             exiting: stored(false),
             global_key: signal(false),
+            #[cfg(windows)]
+            held: signal(None),
+            recording_key: signal(None),
             available: signal((false, crate::engine::Model::Missing)),
 
             tx: stored(tx),
@@ -183,6 +189,12 @@ impl Studio {
                 crate::engine::asr_available(&p),
                 crate::engine::polish_available(&p),
             ));
+        });
+        #[cfg(windows)]
+        effect(move || {
+            if let Some((key, paired)) = s.held.get() {
+                s.press(key, paired)
+            }
         });
         cleanup(move || {
             s.stop.get().store(true, Ordering::Release);
@@ -275,6 +287,43 @@ impl Studio {
         self.stop();
     }
 
+    #[cfg(windows)]
+    fn press(self, key: u16, paired: bool) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let started = std::time::Instant::now();
+        let delay = if paired { 260 } else { 15 };
+        // 仅在已绑定的按键触发后确认该键的松开。任务完成时清空 held，结束对应的轮询。
+        spawn(async move {
+            let mut recording = self.busy.get_untracked() == Some((Page::Dictation, Activity::Mic));
+            loop {
+                if !recording
+                    && (self.recording_key.get_untracked().is_some()
+                        || self.busy.get_untracked().is_some())
+                {
+                    self.held.set(None);
+                    break;
+                }
+                let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+                if !down {
+                    if recording
+                        && self.busy.get_untracked() == Some((Page::Dictation, Activity::Mic))
+                    {
+                        self.stop()
+                    } else if !recording && paired && self.busy.get_untracked().is_none() {
+                        crate::toggle_dictation(self)
+                    }
+                    self.held.set(None);
+                    break;
+                }
+                if !recording && started.elapsed().as_millis() >= delay {
+                    crate::toggle_dictation(self);
+                    recording = true;
+                }
+                timer(std::time::Duration::from_millis(8)).await;
+            }
+        });
+    }
+
     pub fn stop(self) {
         if self
             .busy
@@ -331,6 +380,8 @@ impl Studio {
             Update::Complete(result) => {
                 self.live_caption.set(String::new());
                 self.busy.set(None);
+                #[cfg(windows)]
+                self.held.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
                 match result {

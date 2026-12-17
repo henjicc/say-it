@@ -151,12 +151,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
         close();
         anchor.focus();
     };
-    let down = move |e: &KeyEvent| {
-        let forward = match e.key.as_ref() {
-            "ArrowDown" => true,
-            "ArrowUp" => false,
-            _ => return,
-        };
+    let advance = move |forward: bool| {
         if !opened.get_untracked() {
             open();
             return;
@@ -234,7 +229,11 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
             has_popup: true,
             ..Default::default()
         })
-        .on_key_down(down)
+        .on_key_down(move |e: &KeyEvent| match e.key.as_ref() {
+            "ArrowDown" => advance(true),
+            "ArrowUp" => advance(false),
+            _ => {}
+        })
         .on_layout(move |_: &Bounds<Points>| {
             if opened.get_untracked() {
                 size_menu()
@@ -305,6 +304,22 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                 }
             });
             let search = searchable.get();
+            if search {
+                for (key, forward) in [("down", true), ("up", false)] {
+                    on_key_with(
+                        key,
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            if opened.get_untracked() {
+                                advance(forward)
+                            }
+                        },
+                    );
+                }
+            }
             let list = view()
                 .flex_col()
                 .p(px(if model { 8. } else { 4. }))
@@ -438,7 +453,6 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
                                     .auto_focus(!s.preview)
                                     .value(move || query.get())
                                     .on_change(move |v: &str| query.set(v.into()))
-                                    .on_key_down(down)
                                     .on_submit(move |_: &str| {
                                         let ids = visible.get_untracked();
                                         if let Some(&first) = ids.first() {

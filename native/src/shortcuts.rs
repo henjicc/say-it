@@ -1,0 +1,439 @@
+use super::*;
+use application::{Binding, Shortcuts};
+use nsh_core::keymap::{Key, Keystroke, When};
+use nsh_core::platform::Os;
+
+pub const NAVIGATION: [(&str, Page); 5] = [
+    ("mod+1", Page::Dictation),
+    ("mod+2", Page::Captions),
+    ("mod+3", Page::Transcript),
+    ("mod+4", Page::Assistant),
+    ("mod+,", Page::Settings),
+];
+
+fn parse(key: &str, platform: Os) -> Result<Keystroke, String> {
+    let k = Keystroke::parse(key, platform).map_err(|_| "无法识别这个组合键")?;
+    if k.reserved(platform).is_some()
+        || ["mod+shift+h", "mod+shift+m"]
+            .into_iter()
+            .chain(NAVIGATION.map(|(name, _)| name))
+            .any(|name| Keystroke::parse(name, platform).ok() == Some(k))
+    {
+        return Err("这个快捷键已用于系统或窗口操作".into());
+    }
+    if !matches!(k.key, Key::F(_))
+        && (!matches!(k.key, Key::Char(_))
+            || !(k.modifiers.ctrl || k.modifiers.alt || k.modifiers.cmd))
+    {
+        return Err("请使用功能键，或搭配 Ctrl、Alt 或 Command 的组合键".into());
+    }
+    Ok(k)
+}
+
+#[derive(Default)]
+struct Triggers {
+    tap: bool,
+    hold: bool,
+}
+
+fn bindings(entries: &Shortcuts, platform: Os) -> Result<Vec<(Keystroke, Triggers)>, String> {
+    let mut groups: Vec<(Keystroke, Triggers)> = Vec::new();
+    for entry in &entries.0 {
+        if entry.key.is_empty() {
+            continue;
+        }
+        let key = parse(&entry.key, platform)?;
+        let idx = groups
+            .iter()
+            .position(|(k, _)| *k == key)
+            .unwrap_or_else(|| {
+                groups.push((key, Triggers::default()));
+                groups.len() - 1
+            });
+        let mode = &mut groups[idx].1;
+        let flag = if entry.hold {
+            &mut mode.hold
+        } else {
+            &mut mode.tap
+        };
+        if *flag {
+            return Err("该组合键已使用相同触发方式".into());
+        }
+        *flag = true;
+    }
+    Ok(groups)
+}
+
+fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
+    let mut next = s.prefs.with_untracked(|p| p.shortcuts.clone());
+    update(&mut next.0[i]);
+    match bindings(&next, os()) {
+        Ok(keys) => {
+            if keys.is_empty() {
+                s.global_key.set(false)
+            }
+            s.prefs.update(|p| p.shortcuts = next);
+            s.message.set(String::new());
+            true
+        }
+        Err(message) => {
+            s.message.set(message);
+            false
+        }
+    }
+}
+
+fn label(key: &str) -> String {
+    if key.is_empty() {
+        return "点击设置".into();
+    }
+    match parse(key, os()) {
+        Ok(k) => k.label(os(), cfg!(target_os = "macos")).replace('+', " + "),
+        Err(_) => "请重新设置".into(),
+    }
+}
+fn primary(s: Studio) -> Option<Binding> {
+    s.prefs.with(|p| {
+        p.shortcuts
+            .0
+            .iter()
+            .find(|b| !b.key.is_empty() && (cfg!(windows) || !b.hold))
+            .cloned()
+    })
+}
+pub fn key_label(s: Studio) -> String {
+    primary(s).map_or_else(|| "未设置".into(), |entry| label(&entry.key))
+}
+pub fn hold(s: Studio) -> bool {
+    primary(s).is_some_and(|b| b.hold)
+}
+pub fn prompt(s: Studio) -> String {
+    if primary(s).is_none() {
+        return "请先设置快捷键".into();
+    }
+    format!(
+        "{} {}",
+        if hold(s) { "按住" } else { "按一下" },
+        key_label(s)
+    )
+}
+
+pub fn bind(s: Studio, global: bool) {
+    let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
+    effect(move || {
+        if global != s.global_key.get() || s.recording_key.get().is_some() {
+            return;
+        }
+        let groups = match bindings(&keys.get(), os()) {
+            Ok(groups) => groups,
+            Err(err) => {
+                s.message.set(err);
+                return;
+            }
+        };
+        for (key, mode) in groups {
+            let name = key.to_string();
+            #[cfg(not(windows))]
+            if mode.hold {
+                s.message
+                    .set("此平台暂不支持按住听写，请重新设置触发方式".into());
+                if !mode.tap {
+                    continue;
+                }
+            }
+            let press = move || {
+                if s.recording_key.get_untracked().is_some() {
+                    return;
+                }
+                #[cfg(windows)]
+                if mode.hold {
+                    if let Some(vk) = key.key.virtual_key() {
+                        if s.held.get_untracked().is_none()
+                            && matches!(
+                                s.busy.get_untracked(),
+                                None | Some((Page::Dictation, Activity::Mic))
+                            )
+                        {
+                            s.held.set(Some((vk, mode.tap)));
+                        }
+                    }
+                    return;
+                }
+                toggle_dictation(s)
+            };
+            if global {
+                let result = desk::register_global_shortcut(&name, press);
+                spawn(async move {
+                    if !result.await {
+                        s.global_key.set(false);
+                        s.message
+                            .set("全局听写快捷键不可用，可能已被其他程序占用".into());
+                    }
+                });
+            } else {
+                on_key_with(
+                    &name,
+                    KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    },
+                    move |_| press(),
+                );
+            }
+        }
+    });
+}
+
+fn recorder(s: Studio, i: usize) -> View {
+    let t = theme();
+    let anchor = element_ref();
+    let active = computed(move || s.recording_key.get() == Some(i));
+    let preview = signal(String::new());
+    let cancel = move || {
+        if s.recording_key.get_untracked() == Some(i) {
+            s.recording_key.set(None)
+        }
+        preview.set(String::new());
+    };
+    cleanup(move || {
+        if s.recording_key.try_get() == Some(Some(i)) {
+            s.recording_key.set(None)
+        }
+    });
+    let save = move |key: String| {
+        if set_binding(s, i, |b| b.key = key) {
+            cancel()
+        }
+    };
+    effect(move || {
+        if !s.preview && active.get() && desk::window_state().is_some_and(|w| !w.focused) {
+            cancel()
+        }
+    });
+    let down = move |e: &KeyEvent| {
+        if e.repeat || e.modifiers.alt_graph {
+            return;
+        }
+        let key = e.key.as_ref();
+        if !active.get_untracked() {
+            if matches!(key, "Delete" | "Backspace") && e.modifiers == Default::default() {
+                save(String::new())
+            }
+            return;
+        }
+        if key == "Escape" {
+            cancel();
+            return;
+        }
+        let m = e.modifiers;
+        let mut parts = Vec::new();
+        for (held, name) in [
+            (m.ctrl, "ctrl"),
+            (m.alt, "alt"),
+            (m.shift, "shift"),
+            (m.cmd, "cmd"),
+        ] {
+            if held {
+                parts.push(name)
+            }
+        }
+        if matches!(key, "Control" | "Meta" | "Shift" | "Alt") {
+            preview.set(
+                parts
+                    .into_iter()
+                    .map(|v| match v {
+                        "ctrl" => "Ctrl",
+                        "alt" => "Alt",
+                        "cmd" => "Cmd",
+                        _ => "Shift",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+                    + " + …",
+            );
+            return;
+        }
+        let key = e
+            .code
+            .strip_prefix("Key")
+            .or_else(|| e.code.strip_prefix("Digit"))
+            .unwrap_or(if key == " " { "space" } else { key });
+        parts.push(key);
+        save(parts.join("+").to_ascii_lowercase())
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .max_w(relative(if i == 0 { 0.68 } else { 1. }))
+        .min_w(px(0.))
+        .child(
+            action("录制快捷键", move || {
+                anchor.focus();
+                s.recording_key.set(Some(i))
+            })
+            .element_ref(&anchor)
+            .on_key_down(down)
+            .on_blur(cancel)
+            .min_w(px(0.))
+            .border_1()
+            .border_color(move || -> AdaptiveColor {
+                if active.get() {
+                    rgb(t.accent).into()
+                } else {
+                    rgba(0).into()
+                }
+            })
+            .child(
+                text(move || {
+                    if active.get() {
+                        let v = preview.get();
+                        if v.is_empty() {
+                            "请按下按键…".into()
+                        } else {
+                            v
+                        }
+                    } else {
+                        s.prefs.with(|p| {
+                            p.shortcuts
+                                .0
+                                .get(i)
+                                .map_or(String::new(), |b| label(&b.key))
+                        })
+                    }
+                })
+                .font_family(FONT)
+                .text_size(px(13.))
+                .min_w(px(0.))
+                .truncate()
+                .text_color(move || -> AdaptiveColor {
+                    rgb(if active.get() { t.accent } else { t.fg }).into()
+                }),
+            ),
+        )
+        .child(when(
+            move || {
+                !active.get()
+                    && s.prefs
+                        .with(|p| p.shortcuts.0.get(i).is_some_and(|b| !b.key.is_empty()))
+            },
+            move || tool("清除快捷键", CLOSE, move || save(String::new())).w(px(24.)),
+        ))
+}
+fn mode(s: Studio, i: usize) -> View {
+    segments(
+        &["按一下", "按住"],
+        move || {
+            s.prefs
+                .with(|p| usize::from(p.shortcuts.0.get(i).is_some_and(|b| b.hold)))
+        },
+        move |value| {
+            if !cfg!(windows) && value == 1 {
+                s.message.set("此平台暂不支持按住听写".into());
+                return;
+            }
+            set_binding(s, i, |b| b.hold = value == 1);
+        },
+    )
+    .w(px(114.))
+}
+
+pub fn rows(s: Studio) -> View {
+    let count = computed(move || s.prefs.with(|p| p.shortcuts.0.len()));
+    view()
+        .child(row("快捷键", recorder(s, 0)))
+        .when(
+            cfg!(windows) || s.prefs.with_untracked(|p| p.shortcuts.0[0].hold),
+            |v| v.child(row("触发方式", mode(s, 0))),
+        )
+        .child(row(
+            "备用快捷键",
+            button("＋  新增备用快捷键", false, move || {
+                reveal();
+                s.prefs.update(|p| {
+                    let hold = p.shortcuts.0[0].hold;
+                    p.shortcuts.0.push(Binding {
+                        key: String::new(),
+                        hold,
+                    })
+                })
+            })
+            .disabled(move || count.get() >= Shortcuts::LIMIT),
+        ))
+        .child(dynamic(move || {
+            view().children((1..count.get()).map(move |i| {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .min_h(px(42.))
+                    .gap(px(4.))
+                    .child(line(format!("备用 {i}"), 12., theme().muted))
+                    .when(
+                        cfg!(windows) || s.prefs.with_untracked(|p| p.shortcuts.0[i].hold),
+                        |v| v.child(mode(s, i)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .items_end()
+                            .child(recorder(s, i)),
+                    )
+                    .child(tool(
+                        "删除备用快捷键",
+                        "M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17",
+                        move || {
+                            s.recording_key.set(None);
+                            reveal();
+                            s.prefs.update(|p| {
+                                p.shortcuts.0.remove(i);
+                            });
+                            if s.prefs
+                                .with_untracked(|p| p.shortcuts.0.iter().all(|b| b.key.is_empty()))
+                            {
+                                s.global_key.set(false)
+                            }
+                        },
+                    ))
+            }))
+        }))
+        .child(
+            toggle(
+                "全局听写",
+                move || s.global_key.get(),
+                move || {
+                    if s.prefs
+                        .with_untracked(|p| p.shortcuts.0.iter().all(|k| k.key.is_empty()))
+                    {
+                        s.message.set("请先设置听写快捷键".into());
+                        return;
+                    }
+                    s.global_key.update(|v| *v = !*v)
+                },
+            )
+            .tooltip(line("仅本次运行有效，结果保留在试说区", 12., theme().fg)),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shortcuts_keep_the_default_for_existing_preferences_and_reject_conflicts() {
+        assert!(serde_json::from_str::<application::Preferences>(r#"{"shortcuts":[]}"#).is_err());
+        let mut p: application::Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.shortcuts.0[0].key, "mod+shift+d");
+        p.shortcuts.0.push(Binding {
+            key: "ctrl+shift+d".into(),
+            hold: true,
+        });
+        let groups = bindings(&p.shortcuts, Os::Windows).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].1.hold && groups[0].1.tap);
+        p.shortcuts.0[1].hold = false;
+        assert!(bindings(&p.shortcuts, Os::Windows).is_err());
+        assert!(parse("ctrl+shift+m", Os::Windows).is_err());
+        assert!(parse("d", Os::Windows).is_err());
+        p.shortcuts.0[1].key = "ctrl+alt+k".into();
+        assert!(bindings(&p.shortcuts, Os::Windows).is_ok());
+    }
+}

@@ -125,6 +125,13 @@ fn Preview() -> impl IntoElement {
     match std::env::args().nth(11).as_deref() {
         Some("model") if page == Page::Assistant => s.more.set(true),
         Some("real") if page == Page::Captions => s.floating.set(true),
+        Some("shortcut") => s.recording_key.set(Some(0)),
+        Some("backup") => s.prefs.update(|p| {
+            p.shortcuts.0.push(application::Binding {
+                key: "ctrl+alt+k".into(),
+                hold: cfg!(windows),
+            })
+        }),
         Some("history") => s.modal.set(Some((Page::History, 0))),
         Some("rules") => s.modal.set(Some((Page::Lexicon, 1))),
         Some("persona") => s.modal.set(Some((Page::Lexicon, 0))),

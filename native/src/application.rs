@@ -9,10 +9,40 @@ pub mod local_rules_schema;
 use local_rules_engine::{ApplyOptions, apply_local_rules, validate_local_rule};
 use local_rules_schema::LocalRule;
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Binding {
+    pub key: String,
+    pub hold: bool,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "Vec<Binding>")]
+pub struct Shortcuts(pub Vec<Binding>);
+impl Shortcuts {
+    pub const LIMIT: usize = 5;
+}
+impl TryFrom<Vec<Binding>> for Shortcuts {
+    type Error = &'static str;
+    fn try_from(keys: Vec<Binding>) -> Result<Self, Self::Error> {
+        if !(1..=Self::LIMIT).contains(&keys.len()) {
+            return Err("听写快捷键数量无效");
+        }
+        Ok(Self(keys))
+    }
+}
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self(vec![Binding {
+            key: "mod+shift+d".into(),
+            hold: false,
+        }])
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub pro: bool,
+    pub shortcuts: Shortcuts,
     pub theme: usize,
     pub digits: bool,
     pub rules: bool,

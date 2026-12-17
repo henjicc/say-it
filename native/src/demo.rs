@@ -226,9 +226,11 @@ fn orb(clock: AnimatedValue) -> View {
         )
 }
 
-fn shortcut(clock: AnimatedValue, live: bool) -> View {
+fn shortcut(s: Studio, clock: AnimatedValue, live: bool) -> View {
     let t = theme();
-    let pressed = if live {
+    let pressed = if !live && shortcuts::hold(s) {
+        clock.interpolate(&[0., 8., 10., 54., 56., 100.], &[0., 0., 1., 1., 0., 0.])
+    } else if live {
         clock.interpolate(&[0., 49., 50., 51., 100.], &[0., 0., 1., 0., 0.])
     } else {
         clock.interpolate(
@@ -250,7 +252,9 @@ fn shortcut(clock: AnimatedValue, live: bool) -> View {
         .bind_translate_y(&pressed.mul(2.))
         .bind_background(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.strong), rgb(BLUE)]))
         .child(
-            line(SHORTCUT, 12., t.fg)
+            line(shortcuts::key_label(s), 12., t.fg)
+                .max_w(px(130.))
+                .truncate()
                 .bind_color(&pressed.interpolate_colors(&[0., 1.], &[rgb(t.fg), rgb(0xffffff)])),
         )
 }
@@ -387,7 +391,7 @@ fn spoken(s: Studio, clock: AnimatedValue, tab: usize) -> View {
                 .child(send(delivered)),
         )
         .when(!ball, |v| {
-            v.child(shortcut(clock, false))
+            v.child(shortcut(s, clock, false))
                 .child(
                     view()
                         .absolute()
@@ -497,16 +501,25 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
     let t = theme();
     let busy = move || s.busy.get().is_some_and(|v| v.0 == Page::Dictation);
     let text = s.draft.text;
+    let prompt = shortcuts::prompt(s);
     let hint = match tab {
-        1 => format!("按一下 {SHORTCUT}，带口头语随口说一句试试润色…"),
+        1 => format!("{prompt}，带口头语随口说一句试试润色…"),
         2 => "点桌面悬浮球开始说话…".to_owned(),
-        _ => format!("按一下 {SHORTCUT}，直接开始说话…"),
+        _ => format!("{prompt}，直接开始说话…"),
     };
     let exit = move || {
         if !busy() {
             s.trying.set(false)
         }
     };
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| exit(),
+    );
     view()
         .w_full()
         .h_full()
@@ -526,12 +539,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
                         .value(move || text.get())
                         .on_change(move |value: &str| text.set(value.into()))
                         .readonly(busy)
-                        .on_blur(exit)
-                        .on_key_down(move |e: &KeyEvent| {
-                            if e.key.as_ref() == "Escape" {
-                                exit()
-                            }
-                        }),
+                        .on_blur(exit),
                 )
                 .when(tab != 1, |v| {
                     v.child(dynamic(move || {
@@ -547,7 +555,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
                     }))
                 }),
         )
-        .when(tab != 2, |v| v.child(shortcut(clock, true)))
+        .when(tab != 2, |v| v.child(shortcut(s, clock, true)))
         .child(when(busy, move || {
             view()
                 .absolute()
@@ -642,16 +650,17 @@ pub fn scene(s: Studio) -> AnyElement {
             } else {
                 spoken(s, clock, tab)
             };
-            let first = format!("按一下 {SHORTCUT}");
+            let first = shortcuts::prompt(s);
+            let end = if shortcuts::hold(s) {
+                "说话，松开结束"
+            } else {
+                "说话，再按一下结束"
+            };
             let labels = match tab {
-                1 if live => [
-                    first.as_str(),
-                    "随口说一句，再按一下结束",
-                    "润色后的文字出现在框内",
-                ],
+                1 if live => [first.as_str(), end, "润色后的文字出现在框内"],
                 1 => ["口语原话", "删掉口头语、改写措辞", "整理好的文字"],
                 2 => ["点悬浮球", "说话，再点一下", "文字出现在输入框"],
-                _ => [first.as_str(), "说话，再按一下结束", "文字出现在输入框"],
+                _ => [first.as_str(), end, "文字出现在输入框"],
             };
             let (scale, y) = layout.get();
             let content = view()

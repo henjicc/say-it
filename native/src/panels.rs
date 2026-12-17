@@ -363,15 +363,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
     let body = view().flex_col();
     match (page, tab) {
         (Page::Dictation, 0) if s.layout.get_untracked() != Layout::Pro => body
-            .child(row("快捷键", keycaps()))
-            .child(
-                toggle(
-                    "全局听写",
-                    move || s.global_key.get(),
-                    move || s.global_key.update(|v| *v = !*v),
-                )
-                .tooltip(line("仅本次运行有效，结果保留在试说区", 12., t.fg)),
-            )
+            .child(crate::shortcuts::rows(s))
             .child(dropdown(s, Picker::Asr))
             .child(dropdown(s, Picker::Microphone)),
         (Page::Dictation, 0) => body
@@ -385,15 +377,7 @@ pub fn controls(s: Studio, page: Page, tab: usize) -> View {
                 value("编辑词库", NEXT, move || s.go(Page::Lexicon)),
             ))
             .child(group("快捷键"))
-            .child(row("按键听写", keycaps()))
-            .child(
-                toggle(
-                    "全局听写",
-                    move || s.global_key.get(),
-                    move || s.global_key.update(|v| *v = !*v),
-                )
-                .tooltip(line("仅本次运行有效，结果保留在试说区", 12., t.fg)),
-            ),
+            .child(crate::shortcuts::rows(s)),
         (Page::Dictation, 1) => ai(s),
         (Page::Dictation, _) => body.child(toggle(
             "常驻桌面悬浮球",

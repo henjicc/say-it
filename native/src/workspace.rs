@@ -4,22 +4,17 @@ use application::Export;
 use panels::{controls, primary, tabs};
 
 pub fn workspace(s: Studio) -> View {
-    on_key("mod+shift+m", move |_| s.prefs.update(|p| p.pro = !p.pro));
-    on_key("mod+shift+d", move |_| {
-        if !s.global_key.get_untracked() {
-            toggle_dictation(s)
+    shortcuts::bind(s, false);
+    effect(move || {
+        if s.recording_key.get().is_some() {
+            return;
+        }
+        on_key("mod+shift+m", move |_| s.prefs.update(|p| p.pro = !p.pro));
+        on_key("mod+shift+h", move |_| show_history(s));
+        for (key, page) in shortcuts::NAVIGATION {
+            on_key(key, move |_| s.go(page))
         }
     });
-    on_key("mod+shift+h", move |_| show_history(s));
-    for (key, page) in [
-        ("mod+1", Dictation),
-        ("mod+2", Captions),
-        ("mod+3", Transcript),
-        ("mod+4", Assistant),
-        ("mod+,", Settings),
-    ] {
-        on_key(key, move |_| s.go(page));
-    }
     let split = signal(420.);
     let previous = stored((s.layout.get_untracked(), s.page.get_untracked()));
     let short = computed(move || s.width.get() < 820.);
@@ -845,8 +840,7 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
                 ),
         );
     let hint = match page {
-        Dictation if cfg!(target_os = "macos") => "按 ⌘ ⇧ D，试着说一句话…",
-        Dictation => "按 Ctrl + Shift + D，试着说一句话…",
+        Dictation => "试着说一句话…",
         Captions => "开始字幕后，识别到的文字会逐行显示",
         Transcript => "转写完成后，可以在这里校对和编辑",
         _ => "处理后的文本会显示在这里",
@@ -898,7 +892,11 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
                             if busy() {
                                 String::new()
                             } else {
-                                hint.to_owned()
+                                if page == Dictation {
+                                    format!("{}，{hint}", shortcuts::prompt(s))
+                                } else {
+                                    hint.to_owned()
+                                }
                             }
                         },
                         box_height,

@@ -462,32 +462,6 @@ pub fn glyph(path: &str, color: u32, size: f32) -> impl IntoElement {
     ));
     svg(src).w(px(size)).h(px(size))
 }
-pub fn keycaps() -> View {
-    let t = theme();
-    let keys = if cfg!(target_os = "macos") {
-        ["⌘", "⇧", "D"]
-    } else {
-        ["Ctrl", "Shift", "D"]
-    };
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(4.))
-        .children(keys.map(|name| {
-            view()
-                .items_center()
-                .justify_center()
-                .min_w(px(23.))
-                .h(px(23.))
-                .px(px(6.))
-                .rounded(px(4.))
-                .bg(rgb(t.surface))
-                .border_1()
-                .border_b(px(2.))
-                .border_color(rgb(t.edge))
-                .child(line(name, 12., t.muted))
-        }))
-}
 
 pub fn menu_shadow() -> Vec<nsh_core::BoxShadow> {
     let layer = |y, blur, spread, color| nsh_core::BoxShadow {
@@ -511,8 +485,3 @@ pub fn menu_shadow() -> Vec<nsh_core::BoxShadow> {
 pub const GRID: &str = "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z";
 pub const VOLUME: &str = "M3 9v6h4l5 5V4L7 9zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14";
 pub const INFO: &str = "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.1";
-pub const SHORTCUT: &str = if cfg!(target_os = "macos") {
-    "⌘ ⇧ D"
-} else {
-    "Ctrl + Shift + D"
-};
