@@ -260,25 +260,8 @@ fn resample_to_48k(input: &[f32], in_rate: u32) -> Vec<f32> {
     resample_linear(input, in_rate, RATE_48K)
 }
 
-/// 冻结的离线线性重采样参考，用于分块实现的等价回归。
 #[cfg(test)]
-pub(crate) fn resample_linear(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
-    if in_rate == out_rate || input.is_empty() {
-        return input.to_vec();
-    }
-    let ratio = out_rate as f64 / in_rate as f64;
-    let out_len = ((input.len() as f64) * ratio).round() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for k in 0..out_len {
-        let pos = k as f64 / ratio;
-        let i = pos.floor() as usize;
-        let frac = (pos - i as f64) as f32;
-        let a = input[i.min(input.len() - 1)];
-        let b = input[(i + 1).min(input.len() - 1)];
-        out.push(a + (b - a) * frac);
-    }
-    out
-}
+pub(crate) use crate::audio_prep::resample_linear;
 
 fn peak(samples: &[f32]) -> f32 {
     samples.iter().fold(0f32, |m, &x| m.max(x.abs()))

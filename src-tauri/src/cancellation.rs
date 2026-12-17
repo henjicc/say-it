@@ -62,4 +62,5 @@ impl Drop for CancelOnDrop {
 }
 
 #[cfg(test)]
+#[path = "cancellation/tests.rs"]
 mod tests;

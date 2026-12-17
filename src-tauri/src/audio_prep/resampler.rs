@@ -76,7 +76,7 @@ impl MonoResampler {
     ) -> Result<(), String> {
         let length = (self.input_count as f64 * self.ratio).round() as usize;
         while self.output_count < length {
-            // 运算顺序与 audio_dsp::resample_linear 一致，避免分包后累积相位误差。
+            // 运算顺序与 resample_linear 一致，避免分包后累积相位误差。
             let position = self.output_count as f64 / self.ratio;
             let index = position.floor() as usize;
             if !finished && index + 1 >= self.input_count {
@@ -100,6 +100,26 @@ impl MonoResampler {
     }
 }
 
+/// 冻结的离线线性重采样参考，用于分块实现的等价回归。
+#[cfg(test)]
+pub(crate) fn resample_linear(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
+    if in_rate == out_rate || input.is_empty() {
+        return input.to_vec();
+    }
+    let ratio = out_rate as f64 / in_rate as f64;
+    let out_len = ((input.len() as f64) * ratio).round() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for k in 0..out_len {
+        let pos = k as f64 / ratio;
+        let i = pos.floor() as usize;
+        let frac = (pos - i as f64) as f32;
+        let a = input[i.min(input.len() - 1)];
+        let b = input[(i + 1).min(input.len() - 1)];
+        out.push(a + (b - a) * frac);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,7 +131,7 @@ mod tests {
                 let input: Vec<f32> = (0..length)
                     .map(|i| ((i * 1777 % 65535) as f32 - 32767.0) / 32768.0)
                     .collect();
-                let reference = crate::audio_dsp::resample_linear(&input, rate, TARGET_SAMPLE_RATE);
+                let reference = resample_linear(&input, rate, TARGET_SAMPLE_RATE);
                 for packet_size in [1, 3, 479, 512, 4096] {
                     let mut output = Vec::new();
                     let mut consume = |part: &[f32]| {
