@@ -1,7 +1,11 @@
 use serde::Deserialize;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use crate::ocr::{NormalizedRegion, OcrTextBlock};
@@ -203,6 +207,7 @@ pub(crate) type MouseMonitorCallback =
     unsafe extern "C" fn(*mut c_void, f64, f64, bool, bool, bool, u8);
 pub(crate) type FinalDraftObserverCallback = unsafe extern "C" fn(*mut c_void, i32, *const c_char);
 pub(crate) type ThemeChangedCallback = unsafe extern "C" fn(*mut c_void);
+pub(crate) type PermissionGrantedCallback = unsafe extern "C" fn(*mut c_void, u32);
 
 unsafe extern "C" {
     fn sayit_macos_free_string(value: *mut c_char);
@@ -222,6 +227,8 @@ unsafe extern "C" {
     fn sayit_macos_input_monitoring_granted() -> bool;
     fn sayit_macos_request_input_monitoring();
     fn sayit_macos_request_screen_capture();
+    fn sayit_macos_main_bundle_identifier() -> *mut c_char;
+    fn sayit_macos_running_from_translocated_or_volume() -> bool;
     fn sayit_macos_show_permission_helper(
         kind: u32,
         title: *const c_char,
@@ -231,6 +238,10 @@ unsafe extern "C" {
         reveal_label: *const c_char,
         waiting_label: *const c_char,
         granted_label: *const c_char,
+    );
+    fn sayit_macos_set_permission_granted_callback(
+        callback: PermissionGrantedCallback,
+        context: *mut c_void,
     );
     fn sayit_macos_hide_permission_helper();
     fn sayit_macos_system_is_dark() -> bool;
@@ -698,6 +709,72 @@ pub(crate) fn prepare_accessibility_permission(request: bool) -> Result<(), Stri
     }
 }
 
+pub(crate) fn main_bundle_identifier() -> Option<String> {
+    unsafe { take_string(sayit_macos_main_bundle_identifier()) }
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+pub(crate) fn running_from_translocated_or_volume() -> bool {
+    unsafe { sayit_macos_running_from_translocated_or_volume() }
+}
+
+fn is_valid_tcc_bundle_id(bundle_id: &str) -> bool {
+    !bundle_id.is_empty()
+        && bundle_id.as_bytes()[0].is_ascii_alphanumeric()
+        && bundle_id.contains('.')
+        && !bundle_id.ends_with('.')
+        && bundle_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// 正式版采用免费 ad-hoc 签名，版本升级后 cdhash 变更会让 TCC 留下「开关仍开着但 AXIsProcessTrusted 为 false」的僵尸记录。
+/// 仅在当前进程确实未获辅助功能授权且拿得到合法 Bundle ID 时清理本应用的旧记录，再由调用方重新注册新 cdhash。
+pub(crate) fn reset_stale_accessibility_tcc() {
+    if unsafe { sayit_macos_accessibility_permission(false) } {
+        return;
+    }
+    let Some(bundle_id) = main_bundle_identifier() else {
+        return;
+    };
+    if !is_valid_tcc_bundle_id(&bundle_id) {
+        return;
+    }
+    let mut child = match Command::new("/usr/bin/tccutil")
+        .args(["reset", "Accessibility", &bundle_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            crate::dlog!("[macos-permission] 启动 tccutil 清理失效辅助功能记录失败：{error}");
+            return;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    crate::dlog!("[macos-permission] tccutil 清理失效辅助功能记录超时");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                crate::dlog!("[macos-permission] 等待 tccutil 退出失败：{error}");
+                return;
+            }
+        }
+    }
+}
+
 pub(crate) fn system_font_families() -> Result<Vec<String>, String> {
     let mut error = ptr::null_mut();
     let value = unsafe { sayit_macos_system_fonts_json(&mut error) };
@@ -773,9 +850,9 @@ fn permission_helper_copy(kind: MacPermissionHelperKind) -> PermissionHelperCopy
                 "Enable Accessibility",
             ),
             tr3(
-                "列表里已有说吧!时直接打开开关；若找不到，把下方图标拖进系统设置列表。",
-                "清單中已有說吧!時直接開啟開關；若找不到，將下方圖示拖進系統設定清單。",
-                "Toggle SayIt on if listed; otherwise drag the app icon below into the list.",
+                "打开开关即可；若开关已开仍提示未授权，请先选中点左下角「−」移除，再把下方图标拖入。",
+                "開啟開關即可；若開關已開仍提示未授權，請先選取點左下角「−」移除，再將下方圖示拖入。",
+                "Toggle SayIt on. If already on after an update, select it, click “−” to remove, then drag below in.",
             ),
         ),
         MacPermissionHelperKind::InputMonitoring => (
@@ -785,9 +862,9 @@ fn permission_helper_copy(kind: MacPermissionHelperKind) -> PermissionHelperCopy
                 "Enable Input Monitoring",
             ),
             tr3(
-                "列表里已有说吧!时直接打开开关；若找不到，把下方图标拖进系统设置列表。",
-                "清單中已有說吧!時直接開啟開關；若找不到，將下方圖示拖進系統設定清單。",
-                "Toggle SayIt on if listed; otherwise drag the app icon below into the list.",
+                "打开开关即可；若更新后开关已开仍无效，请先选中点左下角「−」移除，再把下方图标拖入。",
+                "開啟開關即可；若更新後開關已開仍無效，請先選取點左下角「−」移除，再將下方圖示拖入。",
+                "Toggle SayIt on. If already on after an update, select it, click “−” to remove, then drag below in.",
             ),
         ),
         MacPermissionHelperKind::ScreenRecording => (
@@ -797,9 +874,9 @@ fn permission_helper_copy(kind: MacPermissionHelperKind) -> PermissionHelperCopy
                 "Enable Screen Recording",
             ),
             tr3(
-                "列表里已有说吧!时打开开关并重启；若找不到，把下方图标拖进系统设置列表。",
-                "清單中已有說吧!時開啟開關並重啟；若找不到，將下方圖示拖進系統設定清單。",
-                "Toggle SayIt on and restart; if missing, drag the app icon below into the list.",
+                "打开开关并重启；若更新后开关已开仍无效，请先选中点左下角「−」移除，再把下方图标拖入。",
+                "開啟開關並重啟；若更新後開關已開仍無效，請先選取點左下角「−」移除，再將下方圖示拖入。",
+                "Toggle on and restart. If already on after an update, select it, click “−” to remove, then drag below in.",
             ),
         ),
     };
@@ -814,8 +891,32 @@ fn permission_helper_copy(kind: MacPermissionHelperKind) -> PermissionHelperCopy
     }
 }
 
+static PERMISSION_HELPER_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+unsafe extern "C" fn on_permission_granted(_context: *mut c_void, kind: u32) {
+    let Some(app) = PERMISSION_HELPER_APP.get() else {
+        return;
+    };
+    if kind == MacPermissionHelperKind::Accessibility as u32
+        || kind == MacPermissionHelperKind::InputMonitoring as u32
+    {
+        if let Err(error) = crate::hotkey::refresh_keyboard_tap() {
+            eprintln!("[hotkey] 授权后启动键盘监听失败：{error}");
+        }
+    }
+    if kind == MacPermissionHelperKind::Accessibility as u32 {
+        crate::desktop::mouse_gesture::refresh_after_permission_change(app);
+    }
+    let _ = app.emit("macos-permissions-changed", kind);
+}
+
 /// 在系统设置窗口旁显示非激活悬浮拖拽小窗，方便用户直接把应用拖进权限列表。
-pub(crate) fn show_permission_drag_helper(kind: MacPermissionHelperKind) {
+pub(crate) fn show_permission_drag_helper(app: &tauri::AppHandle, kind: MacPermissionHelperKind) {
+    if PERMISSION_HELPER_APP.set(app.clone()).is_ok() {
+        unsafe {
+            sayit_macos_set_permission_granted_callback(on_permission_granted, ptr::null_mut());
+        }
+    }
     let copy = permission_helper_copy(kind);
     let Ok(title) = CString::new(copy.title) else { return };
     let Ok(subtitle) = CString::new(copy.subtitle) else { return };
@@ -1321,6 +1422,18 @@ mod tests {
     fn text_injection_rejects_embedded_null_before_native_call() {
         assert_eq!(type_text("前\0后").unwrap_err(), "待输入文本包含空字符");
         assert_eq!(paste_text("前\0后").unwrap_err(), "待粘贴文本包含空字符");
+    }
+
+    #[test]
+    fn valid_tcc_bundle_id_guards_against_empty_or_malformed_ids() {
+        assert!(is_valid_tcc_bundle_id("com.henjicc.sayit"));
+        assert!(is_valid_tcc_bundle_id("com.henjicc.sayit.dev"));
+        assert!(!is_valid_tcc_bundle_id(""));
+        assert!(!is_valid_tcc_bundle_id("sayit"));
+        assert!(!is_valid_tcc_bundle_id("-com.henjicc.sayit"));
+        assert!(!is_valid_tcc_bundle_id(".com.henjicc.sayit"));
+        assert!(!is_valid_tcc_bundle_id("com.henjicc.sayit."));
+        assert!(!is_valid_tcc_bundle_id("com.henjicc.sayit extra"));
     }
 
     #[test]

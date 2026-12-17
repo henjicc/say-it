@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { WindowDragStrip } from "@/components/layout/WindowDragStrip";
 import { Button } from "@/components/ui/Button";
 import { setupStatusQuery } from "@/features/app/pageQueries";
+import { useMacPermissionAutoRefresh } from "@/features/onboarding/permissions";
 import { fetchQuery, useQueryData } from "@/hooks/useCachedQuery";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
@@ -28,15 +29,14 @@ export function MacPermissionBanner({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
 
+  const refresh = useCallback(() => {
+    void fetchQuery(setupStatusQuery, true).catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (!isMacOS || suppressed) return;
-    const refresh = () => {
-      void fetchQuery(setupStatusQuery, true).catch(() => {});
-    };
     refresh();
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
-  }, [suppressed]);
+  }, [refresh, suppressed]);
 
   const accessibilityBlocked = Boolean(
     isMacOS && !suppressed && status?.checks?.some(
@@ -49,6 +49,8 @@ export function MacPermissionBanner({
     ),
   );
   const visible = accessibilityBlocked || micDenied;
+
+  useMacPermissionAutoRefresh(visible, refresh, !suppressed);
 
   useEffect(() => {
     onVisibleChange?.(visible);

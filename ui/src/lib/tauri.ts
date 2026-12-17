@@ -404,6 +404,7 @@ export const EVT = {
   localeChanged: "app-locale-changed",
   floatingOrbConfig: "floating-orb-config",
   updaterStateChanged: "updater-state-changed",
+  macosPermissionsChanged: "macos-permissions-changed",
   officialModelCatalogUpdated: "official-model-catalog-updated",
   officialPluginCatalogUpdated: "official-plugin-catalog-updated",
   liveInterpretState: "live-interpret-state",

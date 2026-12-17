@@ -2,10 +2,11 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
-const { invoke, initializeSettings, state, platform } = vi.hoisted(() => ({
+const { invoke, initializeSettings, state, platform, onMock } = vi.hoisted(() => ({
   invoke: vi.fn(),
   initializeSettings: vi.fn(),
   platform: { isMacOS: false },
+  onMock: vi.fn().mockResolvedValue(() => {}),
   state: {
     view: "dictation", layoutMode: "pro", setLayoutMode: vi.fn(), aboutOpen: false, closeAbout: vi.fn(), setSession: vi.fn(), setView: vi.fn(),
     theme: {}, settings: { glassEnabled: false, glassTint: "" },
@@ -36,10 +37,11 @@ vi.mock("@/lib/tauri", () => ({
     openMainView: "open-main-view",
     dictationPrefsChangedExternally: "dictation-prefs-changed-externally",
     subtitlePrefsChangedExternally: "subtitle-prefs-changed-externally",
+    macosPermissionsChanged: "macos-permissions-changed",
   },
   IME_STATUS_CHANGED_EVENT: "ime-status-changed",
   cmd: invoke,
-  on: vi.fn().mockResolvedValue(() => {}),
+  on: onMock,
 }));
 vi.mock("@/hooks/useTauriBridge", () => ({ useTauriBridge: () => true }));
 vi.mock("@/features/settings/settingsBridge", () => ({ initializeSettings }));
@@ -174,6 +176,7 @@ describe("macOS 权限缺失常驻横幅", () => {
   afterEach(() => {
     cleanup();
     platform.isMacOS = false;
+    onMock.mockReset().mockResolvedValue(() => {});
   });
 
   it("macOS 缺少辅助功能权限时展示顶部提醒并支持一键授权", async () => {
@@ -197,6 +200,40 @@ describe("macOS 权限缺失常驻横幅", () => {
     expect(await screen.findByText(/缺少「辅助功能」权限/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "授予权限" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("request_setup_permissions"));
+  });
+
+  it("原生授权小窗发出 macos-permissions-changed 后无需切焦点即可自动收起横幅", async () => {
+    platform.isMacOS = true;
+    initializeSettings.mockReset().mockResolvedValue(undefined);
+    const listeners = new Map<string, () => void>();
+    onMock.mockImplementation(async (event: string, handler: () => void) => {
+      listeners.set(event, handler);
+      return () => {
+        if (listeners.get(event) === handler) listeners.delete(event);
+      };
+    });
+    let accessibilityStatus: "blocked" | "ready" = "blocked";
+    invoke.mockReset().mockImplementation(async (name: string) => {
+      if (name === "get_setup_status") {
+        return {
+          onboardingVersion: 1,
+          requiredVersion: 1,
+          complete: accessibilityStatus === "ready",
+          checks: [
+            { id: "permissions", title: "辅助功能", message: "", status: accessibilityStatus, action: "permissions" },
+          ],
+        };
+      }
+      return {};
+    });
+
+    render(<App />);
+    expect(await screen.findByText(/缺少「辅助功能」权限/)).toBeInTheDocument();
+    await waitFor(() => expect(listeners.has("macos-permissions-changed")).toBe(true));
+
+    accessibilityStatus = "ready";
+    listeners.get("macos-permissions-changed")?.();
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
   });
 
   it("macOS 无物理麦克风设备（action=audio）不误报麦克风权限被拒绝横幅", async () => {

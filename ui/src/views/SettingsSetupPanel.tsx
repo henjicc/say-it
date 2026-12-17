@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Group, Row } from "@/components/ui/Group";
 import { Modal } from "@/components/ui/Modal";
+import { useMacPermissionAutoRefresh } from "@/features/onboarding/permissions";
 import { useI18n, useT } from "@/i18n";
+import { isMacOS } from "@/lib/platform";
 import { useLocaleStore } from "@/store/useLocaleStore";
 import { CMD, cmd, type SetupStatus } from "@/lib/tauri";
 import { fetchQuery, useQueryData } from "@/hooks/useCachedQuery";
@@ -38,14 +40,18 @@ export function EnvironmentStatus() {
     return () => { active = false; };
   }, [revision]);
 
-  // 权限在系统设置里改，切回软件时重新检查。
-  useEffect(() => {
-    const refresh = () => setRevision((current) => current + 1);
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
+  const pending = status?.checks.filter((check) => check.status !== "ready").length ?? 0;
+  const triggerRefresh = useCallback(() => {
+    setRevision((current) => current + 1);
   }, []);
 
-  const pending = status?.checks.filter((check) => check.status !== "ready").length ?? 0;
+  // 权限在系统设置里改，切回软件或授权生效后自动重新检查。
+  useMacPermissionAutoRefresh(pending > 0, triggerRefresh);
+  useEffect(() => {
+    if (isMacOS) return;
+    window.addEventListener("focus", triggerRefresh);
+    return () => window.removeEventListener("focus", triggerRefresh);
+  }, [triggerRefresh]);
   const runAction = (command: string, args?: Record<string, unknown>) => {
     setError("");
     void cmd(command, args).then(() => setRevision((current) => current + 1)).catch((cause) => setError(String(cause)));

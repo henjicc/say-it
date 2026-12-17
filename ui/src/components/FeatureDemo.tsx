@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { setupStatusQuery } from "@/features/app/pageQueries";
 import { PermissionCallout } from "@/features/onboarding/PermissionCallout";
+import { useMacPermissionAutoRefresh } from "@/features/onboarding/permissions";
 import { setQueryData } from "@/hooks/useCachedQuery";
 import { useT } from "@/i18n";
 import { cn } from "@/lib/cn";
@@ -242,12 +243,17 @@ export function FeatureDemo({
     }
   }, []);
 
+  const refreshMissingPermissions = useCallback(() => {
+    void recheckPermissions();
+  }, [recheckPermissions]);
+
+  useMacPermissionAutoRefresh(Boolean(missingPerm), refreshMissingPermissions, Boolean(missingPerm));
+
   useEffect(() => {
-    if (!missingPerm) return;
-    const onFocus = () => void recheckPermissions();
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [missingPerm, recheckPermissions]);
+    if (!missingPerm || isMacOS) return;
+    window.addEventListener("focus", refreshMissingPermissions);
+    return () => window.removeEventListener("focus", refreshMissingPermissions);
+  }, [missingPerm, refreshMissingPermissions]);
 
   const isRecording = phase === "waitingForVoice" || phase === "recording";
   const isProcessing = phase === "finishing" || phase === "processingFile" || phase === "injecting";

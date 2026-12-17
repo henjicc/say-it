@@ -37,6 +37,7 @@ typedef bool (*SayItMouseSideCallback)(void *context, uint16_t vk, bool pressed,
 typedef void (*SayItAudioCallback)(void *context, const float *samples, size_t count);
 typedef void (*SayItAudioErrorCallback)(void *context, const char *message);
 typedef void (*SayItThemeChangedCallback)(void *context);
+typedef void (*SayItPermissionGrantedCallback)(void *context, uint32_t kind);
 typedef void (*SayItFinalDraftObserverCallback)(void *context, int32_t eventType, const char *value);
 typedef void (*SayItMouseMonitorCallback)(
     void *context,
@@ -4107,6 +4108,31 @@ static NSString *SayItResolveAppBundlePath(void) {
     return execPath ?: bundlePath ?: @"";
 }
 
+char *sayit_macos_main_bundle_identifier(void) {
+    @autoreleasepool {
+        NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+        if (bundlePath.length == 0 || ![bundlePath.lowercaseString hasSuffix:@".app"]) {
+            return NULL;
+        }
+        NSString *bundleId = NSBundle.mainBundle.bundleIdentifier;
+        if (bundleId.length == 0) {
+            return NULL;
+        }
+        return SayItCopyString(bundleId);
+    }
+}
+
+bool sayit_macos_running_from_translocated_or_volume(void) {
+    @autoreleasepool {
+        NSString *bundlePath = SayItResolveAppBundlePath();
+        if (bundlePath.length == 0) {
+            return false;
+        }
+        return [bundlePath containsString:@"/AppTranslocation/"]
+            || [bundlePath hasPrefix:@"/Volumes/"];
+    }
+}
+
 static NSString *SayItResolveAppDisplayName(NSString *bundlePath) {
     NSDictionary *info = NSBundle.mainBundle.localizedInfoDictionary ?: NSBundle.mainBundle.infoDictionary;
     NSString *displayName = info[@"CFBundleDisplayName"];
@@ -4414,6 +4440,8 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @property(nonatomic, assign) BOOL sawSettingsWindow;
 @property(nonatomic, assign) CFAbsoluteTime shownAt;
 @property(nonatomic, assign) BOOL observersInstalled;
+@property(nonatomic, assign) SayItPermissionGrantedCallback grantedCallback;
+@property(nonatomic, assign) void *grantedCallbackContext;
 @end
 
 @implementation SayItPermissionHelperController
@@ -4431,7 +4459,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     if (self.panel != nil) return;
 
     const CGFloat width = 288.0;
-    const CGFloat height = 242.0;
+    const CGFloat height = 250.0;
     NSRect frame = NSMakeRect(0, 0, width, height);
 
     SayItPermissionHelperPanel *panel = [[SayItPermissionHelperPanel alloc]
@@ -4484,7 +4512,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     [host addSubview:closeButton];
 
     NSTextField *subtitleLabel = [NSTextField wrappingLabelWithString:@""];
-    subtitleLabel.frame = NSMakeRect(16, 41, width - 32, 40);
+    subtitleLabel.frame = NSMakeRect(16, 41, width - 32, 48);
     subtitleLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
     subtitleLabel.textColor = NSColor.secondaryLabelColor;
     subtitleLabel.maximumNumberOfLines = 3;
@@ -4493,12 +4521,12 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     self.bundlePath = SayItResolveAppBundlePath();
     NSString *displayName = SayItResolveAppDisplayName(self.bundlePath);
     SayItPermissionDragView *dragView = [[SayItPermissionDragView alloc]
-        initWithFrame:NSMakeRect(16, 92, width - 32, 88)
+        initWithFrame:NSMakeRect(16, 100, width - 32, 88)
            bundlePath:self.bundlePath
           displayName:displayName];
     [host addSubview:dragView];
 
-    NSButton *revealButton = [[NSButton alloc] initWithFrame:NSMakeRect(14, 196, 136, 26)];
+    NSButton *revealButton = [[NSButton alloc] initWithFrame:NSMakeRect(14, 204, 136, 26)];
     revealButton.bordered = NO;
     revealButton.alignment = NSTextAlignmentLeft;
     revealButton.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
@@ -4514,7 +4542,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     [host addSubview:revealButton];
 
     NSTextField *statusLabel = [NSTextField labelWithString:@""];
-    statusLabel.frame = NSMakeRect(width - 134, 200, 118, 18);
+    statusLabel.frame = NSMakeRect(width - 134, 208, 118, 18);
     statusLabel.alignment = NSTextAlignmentRight;
     statusLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     statusLabel.textColor = NSColor.tertiaryLabelColor;
@@ -4651,6 +4679,14 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
             strongSelf.statusLabel.textColor = NSColor.systemGreenColor;
             [strongSelf.pollTimer invalidate];
             strongSelf.pollTimer = nil;
+            if (strongSelf.grantedCallback != NULL) {
+                SayItPermissionGrantedCallback cb = strongSelf.grantedCallback;
+                void *ctx = strongSelf.grantedCallbackContext;
+                uint32_t grantedKind = strongSelf.kind;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    cb(ctx, grantedKind);
+                });
+            }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(850 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 [strongSelf hide];
             });
@@ -4742,6 +4778,17 @@ void sayit_macos_show_permission_helper(
                                                       grantedLabel:nsGranted];
         });
     }
+}
+
+void sayit_macos_set_permission_granted_callback(
+    SayItPermissionGrantedCallback callback,
+    void *context
+) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SayItPermissionHelperController *controller = [SayItPermissionHelperController shared];
+        controller.grantedCallback = callback;
+        controller.grantedCallbackContext = context;
+    });
 }
 
 void sayit_macos_hide_permission_helper(void) {

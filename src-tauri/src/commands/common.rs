@@ -371,13 +371,18 @@ pub(crate) fn microphone_permission_denied() -> bool {
 }
 
 /// 打开系统设置里对应的隐私授权页：accessibility、microphone、screen-recording、input-monitoring。
-#[tauri::command]
-pub(crate) fn open_privacy_settings(app: tauri::AppHandle, kind: String) -> Result<(), String> {
+pub(crate) fn open_privacy_settings_inner(app: &tauri::AppHandle, kind: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let (pane, helper_kind) = match kind.as_str() {
+        let (pane, helper_kind) = match kind {
             "microphone" => ("Privacy_Microphone", None),
             "accessibility" => {
+                if crate::macos_native::prepare_accessibility_permission(false).is_ok() {
+                    crate::macos_native::hide_permission_drag_helper();
+                    return Ok(());
+                }
+                // 先清掉升级后可能残留的旧 cdhash 僵尸授权，再把当前二进制重新注册进系统设置列表。
+                crate::macos_native::reset_stale_accessibility_tcc();
                 let granted = crate::macos_native::prepare_accessibility_permission(true).is_ok();
                 (
                     "Privacy_Accessibility",
@@ -409,7 +414,7 @@ pub(crate) fn open_privacy_settings(app: tauri::AppHandle, kind: String) -> Resu
             )
             .map_err(|err| format!("打开系统设置失败：{err}"))?;
         if let Some(helper) = helper_kind {
-            crate::macos_native::show_permission_drag_helper(helper);
+            crate::macos_native::show_permission_drag_helper(app, helper);
         } else {
             crate::macos_native::hide_permission_drag_helper();
         }
@@ -429,6 +434,11 @@ pub(crate) fn open_privacy_settings(app: tauri::AppHandle, kind: String) -> Resu
         let _ = (app, kind);
         Err("当前平台没有单独的隐私设置页".into())
     }
+}
+
+#[tauri::command(async)]
+pub(crate) fn open_privacy_settings(app: tauri::AppHandle, kind: String) -> Result<(), String> {
+    open_privacy_settings_inner(&app, &kind)
 }
 
 fn open_external_url(app: &tauri::AppHandle, url: &str) -> Result<(), String> {

@@ -1,9 +1,61 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { setupStatusQuery } from "@/features/app/pageQueries";
 import { setQueryData } from "@/hooks/useCachedQuery";
 import { t } from "@/i18n";
 import { isMacOS } from "@/lib/platform";
-import { CMD, cmd, type SetupCheckResult, type SetupStatus } from "@/lib/tauri";
+import { CMD, EVT, cmd, on, type SetupCheckResult, type SetupStatus } from "@/lib/tauri";
+
+const MAC_PERMISSION_POLL_MS = 1500;
+
+/**
+ * macOS 系统权限状态自动刷新：
+ * - 切回窗口（focus / visibilitychange）与原生授权小窗检测到授权通过（macos-permissions-changed）时立即刷新；
+ * - 仅在权限处于缺失/待授权态（pollActive）且窗口可见时低频轮询，避免系统设置与主窗口并排显示时界面一直卡在未授权提示。
+ */
+export function useMacPermissionAutoRefresh(
+  pollActive: boolean,
+  refresh: () => void,
+  enabled = true,
+) {
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
+  useEffect(() => {
+    if (!isMacOS || !enabled) return;
+    let active = true;
+    const trigger = () => refreshRef.current();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") trigger();
+    };
+    window.addEventListener("focus", trigger);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    let unlisten: (() => void) | null = null;
+    if (EVT.macosPermissionsChanged) {
+      void on(EVT.macosPermissionsChanged, trigger)
+        .then((fn) => {
+          if (active) unlisten = fn;
+          else fn();
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+      window.removeEventListener("focus", trigger);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unlisten?.();
+    };
+  }, [enabled]);
+
+  useEffect(() => {
+    if (!isMacOS || !enabled || !pollActive) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") {
+        refreshRef.current();
+      }
+    }, MAC_PERMISSION_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [enabled, pollActive]);
+}
 
 /**
  * Mac 引导与界面内按需处理的系统权限状态：
@@ -39,11 +91,16 @@ export function useSetupPermissions(enabled = true) {
   useEffect(() => {
     if (!enabled) return;
     refresh();
-    if (!isMacOS) return;
-    // 授权在系统设置里完成，回到软件时重新读取。
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
   }, [enabled, refresh]);
+
+  const check = (id: string) => checks.find((item) => item.id === id);
+  const textInputReady = !isMacOS || check("permissions")?.status === "ready";
+  const inputMonitoringReady = !isMacOS || check("inputMonitoring")?.status === "ready";
+  const screenRecordingReady = !isMacOS || check("screenRecording")?.status === "ready";
+  const microphoneDenied = check("microphone")?.status === "blocked" && check("microphone")?.action === "privacy:microphone";
+  const anyPending = !textInputReady || !inputMonitoringReady || !screenRecordingReady || microphoneDenied;
+
+  useMacPermissionAutoRefresh(anyPending, refresh, enabled);
 
   const requestTextInput = async () => {
     setRequesting(true);
@@ -67,15 +124,13 @@ export function useSetupPermissions(enabled = true) {
       .catch((reason) => setError(id, t("onboarding.perm.error.openSettings", { reason: String(reason) })));
   };
 
-  const check = (id: string) => checks.find((item) => item.id === id);
-
   return {
     needed: isMacOS,
     loaded,
-    textInputReady: !isMacOS || check("permissions")?.status === "ready",
-    inputMonitoringReady: !isMacOS || check("inputMonitoring")?.status === "ready",
-    screenRecordingReady: !isMacOS || check("screenRecording")?.status === "ready",
-    microphoneDenied: check("microphone")?.status === "blocked" && check("microphone")?.action === "privacy:microphone",
+    textInputReady,
+    inputMonitoringReady,
+    screenRecordingReady,
+    microphoneDenied,
     check,
     errors,
     requesting,

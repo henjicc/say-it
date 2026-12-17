@@ -134,14 +134,22 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
             }
             crate::desktop::mouse_gesture::refresh_after_permission_change(app);
         }
-        let message = match permissions.accessibility {
-            true => tr3("文字输入权限已授予", "文字輸入權限已授與", "Accessibility permission granted").to_string(),
-            false => tr3(
+        let message = if permissions.accessibility {
+            tr3("文字输入权限已授予", "文字輸入權限已授與", "Accessibility permission granted").to_string()
+        } else if crate::macos_native::running_from_translocated_or_volume() {
+            tr3(
+                "当前从安装包或临时目录运行，请先将「说吧!」拖入「应用程序」文件夹后打开再授权",
+                "目前從安裝檔或暫存目錄執行，請先將「說吧!」拖入「應用程式」資料夾後開啟再授權",
+                "Running from a disk image or temporary folder; move SayIt to Applications before granting Accessibility",
+            )
+            .to_string()
+        } else {
+            tr3(
                 "需要辅助功能权限，才能把识别文字输入其他软件",
                 "需要輔助使用權限，才能將辨識文字輸入到其他應用程式",
                 "Accessibility permission is required to type dictated text into other apps",
             )
-            .to_string(),
+            .to_string()
         };
         return check(
             "permissions",
@@ -457,7 +465,7 @@ pub(crate) fn run_setup_check(
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn request_setup_permissions(
     app: AppHandle,
     state: State<'_, RuntimeState>,
@@ -465,10 +473,10 @@ pub(crate) fn request_setup_permissions(
     #[cfg(target_os = "macos")]
     {
         if crate::macos_native::prepare_accessibility_permission(false).is_err() {
-            // 先触发系统辅助功能注册，再打开辅助功能列表页并在旁侧显示可拖拽小窗。
-            if let Err(error) = crate::commands::common::open_privacy_settings(
-                app.clone(),
-                "accessibility".to_string(),
+            // 先清理失效旧 TCC 记录并触发系统辅助功能注册，再打开辅助功能列表页并在旁侧显示可拖拽小窗。
+            if let Err(error) = crate::commands::common::open_privacy_settings_inner(
+                &app,
+                "accessibility",
             ) {
                 eprintln!("[setup] 打开辅助功能系统设置失败：{error}");
             }
