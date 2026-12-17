@@ -27,7 +27,7 @@ test("常规 Rust + 前端功能改动只跑受影响模块，不跑无关子 cr
   const commands = steps.map((s) => `${s.command} ${s.args.join(" ")}`);
   assert.equal(steps.length, 3);
   assert.equal(commands[0], "npm run typecheck");
-  assert.match(commands[1], /^npx vitest run --related .*ui\/src\/i18n\/i18n\.test\.tsx.*--passWithNoTests$/);
+  assert.match(commands[1], /^npx vitest related .*ui\/src\/i18n\/i18n\.test\.tsx.*--run --passWithNoTests$/);
   // desktop/mod.rs 应被同目录的 desktop/system_mute.rs 收敛，不扩大到整个 desktop::；
   // macOS 专属文件在 Windows 上不参与过滤。
   assert.equal(

@@ -104,7 +104,7 @@ export function planChecks(rawFiles, { platform = process.platform, rootDir = pr
       steps.push({
         label: "受影响的前端单测",
         command: "npx",
-        args: ["vitest", "run", "--related", ...Array.from(vitestTargets), "--passWithNoTests"],
+        args: ["vitest", "related", ...Array.from(vitestTargets), "--run", "--passWithNoTests"],
       });
     }
   }
