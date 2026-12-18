@@ -1,5 +1,6 @@
 use crate::application::{Cue, LANGUAGES, Page, Preferences, Recognition, SpeechModel};
 mod meeting;
+pub(crate) mod mic;
 mod recognition;
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample,
@@ -28,6 +29,40 @@ mod prompt;
 mod resampler;
 use resampler::MonoResampler;
 const TARGET_SAMPLE_RATE: u32 = online::SAMPLE_RATE as u32;
+
+pub(crate) fn import_sound(file: &Path) -> Result<Vec<u8>, String> {
+    if std::fs::metadata(file).map_err(|e| e.to_string())?.len() > 2 * 1024 * 1024 {
+        return Err("自定义提示音文件不能超过 2 MB".into());
+    }
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut buf,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: TARGET_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    decode::decode_with_symphonia(
+        file.to_str().ok_or("文件路径不是有效的 Unicode")?,
+        &mut || Ok(()),
+        &mut |samples| {
+            if writer.len() as usize + samples.len() > TARGET_SAMPLE_RATE as usize * 60 {
+                return Err("提示音长度不能超过 1 分钟".into());
+            }
+            for sample in samples {
+                writer
+                    .write_sample((sample * 32767.) as i16)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        },
+    )?;
+    writer.finalize().map_err(|e| e.to_string())?;
+    Ok(buf.into_inner())
+}
 
 pub fn waveform(path: &Path) -> Result<(Vec<f32>, u64), String> {
     let mut count = 0usize;
@@ -126,6 +161,8 @@ pub struct Job {
     pub(crate) corrections: Vec<(String, String)>,
     pub page: Page,
     pub command: String,
+    pub(crate) cue_dir: Option<PathBuf>,
+    pub(crate) mic: mic::Input,
     pub credentials: Option<PathBuf>,
     pub source: Source,
     pub settings: Preferences,
@@ -215,6 +252,7 @@ struct Chunk {
     samples: Vec<f32>,
 }
 struct Capture {
+    rate: u32,
     converter: MonoResampler,
     rx: mpsc::Receiver<Result<Chunk, String>>,
     overrun: Arc<AtomicBool>,
@@ -225,6 +263,12 @@ impl Device {
     }
     fn capture(&self) -> Result<(cpal::Stream, Capture), String> {
         let (device, fmt) = self.config()?;
+        Self::open_stream(&device, fmt)
+    }
+    fn open_stream(
+        device: &cpal::Device,
+        fmt: cpal::SupportedStreamConfig,
+    ) -> Result<(cpal::Stream, Capture), String> {
         let converter = MonoResampler::new(fmt.sample_rate().0)?;
         let settings = fmt.config();
         let (tx, rx) = mpsc::sync_channel(100);
@@ -235,10 +279,11 @@ impl Device {
             SampleFormat::U16 => capture::<u16>,
             SampleFormat::I32 => capture::<i32>,
             _ => return Err("声音来源的采样格式不受支持".into()),
-        }(&device, &settings, tx, overrun.clone())?;
+        }(device, &settings, tx, overrun.clone())?;
         Ok((
             stream,
             Capture {
+                rate: settings.sample_rate.0,
                 converter,
                 rx,
                 overrun,
@@ -506,26 +551,52 @@ impl Job {
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
         }
-        let (
-            stream,
-            Capture {
-                mut converter,
-                rx,
-                overrun,
-            },
-        ) = Device::selected(&self.settings, self.page).capture()?;
+        let dictation = self.page == Page::Dictation;
+        let cues = &self.settings.cues;
+        if dictation && cues.enabled && cues.tones.iter().any(|id| id != "none") {
+            crate::cues::warm();
+        }
+        let (stream, session, input) = if dictation {
+            let (session, capture) = self.mic.record(self.settings.mic.clone())?;
+            (None, Some(session), capture)
+        } else {
+            let (stream, capture) = Device::selected(&self.settings, self.page).capture()?;
+            stream.play().map_err(|e| e.to_string())?;
+            (Some(stream), None, capture)
+        };
+        let Capture {
+            mut converter,
+            rx,
+            overrun,
+            ..
+        } = input;
         if self.stop.load(Ordering::Acquire) {
             return Err("已取消录音".into());
         }
-        #[cfg(windows)]
-        let mute = if self.page == Page::Dictation && self.settings.mute_system_audio {
-            crate::system_mute::acquire_system_mute()
-        } else {
-            None
+        let play = |slot: usize| {
+            if !dictation || !cues.enabled {
+                return None;
+            }
+            match crate::cues::play(self.cue_dir.as_deref(), &cues.tones[slot], slot) {
+                Ok(started) => started,
+                Err(e) => {
+                    let _ = self.send(Event::Notice(e));
+                    None
+                }
+            }
         };
-        stream.play().map_err(|e| e.to_string())?;
+        let started = play(0);
+        #[cfg(windows)]
+        let mut mute = (dictation && self.settings.mute_system_audio)
+            .then(|| crate::cues::DelayedMute::new(started));
+        #[cfg(not(windows))]
+        drop(started);
         self.send(Event::Status("正在录音"))?;
         while !self.stop.load(Ordering::Acquire) {
+            #[cfg(windows)]
+            if let Some(mute) = &mut mute {
+                mute.poll();
+            }
             if overrun.load(Ordering::Acquire) {
                 return Err("识别速度跟不上录音，已中止以避免丢字".into());
             }
@@ -536,11 +607,16 @@ impl Job {
             }
         }
         drop(stream);
+        drop(session);
         #[cfg(windows)]
         drop(mute);
+        drop(play(1));
         self.send(Event::Status("正在收尾"))?;
-        for chunk in rx.try_iter() {
+        for chunk in rx {
             converter.push(&chunk?.samples, feed)?;
+        }
+        if overrun.load(Ordering::Acquire) {
+            return Err("识别速度跟不上录音，已中止以避免丢字".into());
         }
         converter.finish(feed)?;
         Ok(())
@@ -931,6 +1007,8 @@ mod tests {
             corrections: Vec::new(),
             page: Page::Captions,
             command: String::new(),
+            cue_dir: None,
+            mic: Default::default(),
             credentials: None,
             source: Source::Live,
             settings,
@@ -959,6 +1037,8 @@ mod tests {
             corrections: Vec::new(),
             page: Page::Transcript,
             command: String::new(),
+            cue_dir: None,
+            mic: Default::default(),
             credentials: None,
             source: Source::File(path.clone(), Recognition::File),
             settings: Preferences::default(),

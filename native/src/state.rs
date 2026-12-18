@@ -174,6 +174,7 @@ pub struct Studio {
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
     pub preview: bool,
+    pub input: Stored<crate::engine::mic::Input>,
     pub can_save: bool,
     pub live_caption: Signal<String>,
     pub translated: Signal<String>,
@@ -288,6 +289,14 @@ impl Studio {
             waveform: stored(Vec::new()),
             developer: signal(false),
             preview: !persist,
+            input: stored(if persist {
+                crate::engine::mic::Input::new().unwrap_or_else(|e| {
+                    message.set(e);
+                    Default::default()
+                })
+            } else {
+                Default::default()
+            }),
             can_save,
             live_caption: signal(String::new()),
             translated: signal(String::new()),
@@ -539,6 +548,8 @@ impl Studio {
             page,
             command: self.command.get_untracked(),
             credentials: crate::services::directory(),
+            cue_dir: crate::cues::directory(),
+            mic: self.input.get(),
             cancel,
             settings: self.prefs.get_untracked(),
             source,

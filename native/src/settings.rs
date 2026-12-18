@@ -23,6 +23,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
             history: true,
             ..Default::default()
         });
+    #[cfg(any(windows, target_os = "macos"))]
+    crate::cues::normalize(&mut prefs.cues);
     prefs.theme = prefs.theme.min(2);
     prefs.language = prefs.language.min(crate::application::LANGUAGES.len() - 1);
     prefs.level = prefs.level.min(2);

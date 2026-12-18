@@ -158,7 +158,7 @@ fn workspace_body(
         .when(directory, |v| {
             v.child(dynamic(move || {
                 heading(if page == Settings {
-                    ["通用与外观", "麦克风与提示音", "引导与关于"][tab.get()]
+                    tabs(Settings)[tab.get()]
                 } else if page == Models {
                     "模型与服务"
                 } else {
@@ -1411,10 +1411,15 @@ fn dialog(s: Studio) -> AnyElement {
             return view().h(px(0.)).into_element();
         };
         let t = theme();
-        let close = move || s.modal.set(None);
+        let close = move || {
+            let parent = page == Settings && tab == 2 && s.layout.get_untracked() != Layout::Pro;
+            s.modal.set(parent.then_some((Settings, 3)));
+        };
         let about = page == Settings && tab == 0;
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
+            (Settings, 2) => "选择提示音",
+            (Settings, 3) => "音频与提示音设置",
             (Captions, 4) => "实时字幕词语过滤",
             (Captions, _) => "文稿对齐",
             (Lexicon, 3) => "快捷短语",
@@ -1463,12 +1468,20 @@ fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if about { 1. } else { 0.8 }))
+                    .h(relative(if about || page == Settings && tab == 2 {
+                        1.
+                    } else {
+                        0.8
+                    }))
                     .max_h(move || {
                         Length::from(px(if about {
                             if s.developer.get() { 456. } else { 414. }
                         } else if page == Settings {
-                            446.
+                            match tab {
+                                2 => 534.,
+                                3 => 348.,
+                                _ => 446.,
+                            }
                         } else if page == Models {
                             458.
                         } else {
@@ -1505,14 +1518,22 @@ fn dialog(s: Studio) -> AnyElement {
                                         },
                                     ))
                                 })
-                                .child(tool("关闭", CLOSE, close)),
+                                .child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.))),
                         )
                         .child(scroll_fade(
                             s.preview,
                             view()
                                 .px(px(20.))
-                                .py(px(if page == Settings { 4. } else { 20. }))
-                                .child(if page == Settings {
+                                .py(px(match (page, tab) {
+                                    (Settings, 2) => 16.,
+                                    (Settings, _) => 4.,
+                                    _ => 20.,
+                                }))
+                                .child(if page == Settings && tab == 2 {
+                                    crate::cues::picker(s)
+                                } else if page == Settings && tab == 3 {
+                                    crate::cues::sound(s, true)
+                                } else if page == Settings {
                                     about::environment(s)
                                 } else if page == Lexicon && tab == 3 {
                                     panels::snippets(s)

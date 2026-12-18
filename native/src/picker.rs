@@ -63,6 +63,8 @@ fn matches(entries: &[String], query: &str) -> Vec<usize> {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Picker {
     Microphone,
+    CueHold,
+    MicHold,
     CaptionSource,
     Motion,
     Fade,
@@ -122,6 +124,8 @@ impl Picker {
     fn title(self) -> &'static str {
         match self {
             Self::Microphone => "麦克风",
+            Self::CueHold => "保持时长",
+            Self::MicHold => "麦克风保活",
             Self::CaptionSource => "声音来源",
             Self::Motion => "位移曲线",
             Self::Fade => "淡入曲线",
@@ -137,6 +141,10 @@ impl Picker {
     }
     fn current(self, s: Studio) -> String {
         match self {
+            Self::CueHold => s
+                .prefs
+                .with(|p| crate::cues::hold_label(p.cues.minutes).into()),
+            Self::MicHold => s.prefs.with(|p| p.mic_hold.label().into()),
             Self::Microphone => s.prefs.with(|p| p.mic.clone()),
             Self::CaptionSource => s
                 .prefs
@@ -174,6 +182,12 @@ impl Picker {
     }
     fn options(self, s: Studio) -> Result<Vec<String>, String> {
         match self {
+            Self::CueHold => Ok(crate::cues::HOLD
+                .map(|(_, label)| label.to_owned())
+                .to_vec()),
+            Self::MicHold => Ok(application::MicHold::ALL
+                .map(|v| v.label().to_owned())
+                .to_vec()),
             Self::Microphone | Self::CaptionSource | Self::Font => {
                 unreachable!("系统设备和字体由后台加载")
             }
@@ -224,6 +238,12 @@ impl Picker {
                     Err(e) => s.message.set(e),
                 }
             }),
+            Self::CueHold => s
+                .prefs
+                .update(|p| p.cues.minutes = crate::cues::HOLD[index].0),
+            Self::MicHold => s
+                .prefs
+                .update(|p| p.mic_hold = application::MicHold::ALL[index]),
             Self::Motion => s.prefs.update(|p| p.style.motion_curve = index),
             Self::Fade => s.prefs.update(|p| p.style.fade_curve = index),
             Self::HistoryType => s.history_kind.set(index),
@@ -260,6 +280,12 @@ impl Picker {
 
 pub fn dropdown(s: Studio, kind: Picker) -> View {
     let name = match kind {
+        Picker::Microphone
+            if s.page.get_untracked() == Page::Settings
+                && s.layout.get_untracked() == Layout::Pro =>
+        {
+            "输入设备"
+        }
         Picker::Asr(usage) if s.page.get_untracked() == Page::Models => usage.title(),
         Picker::Asr(Recognition::File)
             if s.page.get_untracked() == Page::Transcript && s.tab.get_untracked() == 2 =>
@@ -288,6 +314,7 @@ pub fn dropdown(s: Studio, kind: Picker) -> View {
     let loading = signal(false);
     let disabled = move || {
         loading.get()
+            || kind == Picker::CueHold && !s.prefs.with(|p| p.cues.hold)
             || matches!(kind, Picker::CaptionSource | Picker::Asr(_))
                 && s.busy.get() == Some((Page::Captions, Activity::Mic))
     };

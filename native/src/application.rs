@@ -60,6 +60,8 @@ pub struct Preferences {
     pub polish: bool,
     pub auto_intent: bool,
     pub mute_system_audio: bool,
+    pub cues: CueSettings,
+    pub mic_hold: MicHold,
     pub orb: OrbAppearance,
     pub language: usize,
     #[serde(rename = "caption_size", skip_serializing)]
@@ -79,6 +81,37 @@ pub struct Preferences {
     pub snippets_enabled: bool,
     pub profiles: Vec<Profile>,
     pub caption_bilingual: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum MicHold {
+    Off,
+    Minute,
+    FiveMinutes,
+    #[default]
+    TenMinutes,
+    HalfHour,
+    Hour,
+    Always,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CueSettings {
+    pub enabled: bool,
+    pub hold: bool,
+    pub minutes: u8,
+    pub tones: [String; 2],
+}
+impl Default for CueSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hold: true,
+            minutes: 10,
+            tones: ["beep-up".into(), "beep-down".into()],
+        }
+    }
 }
 
 pub const ACCENTS: [u32; 5] = [0x2563eb, 0x7c3aed, 0x059669, 0xea580c, 0xe11d48];

@@ -47,6 +47,8 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     use picker::Picker::*;
     let key = match kind {
         Microphone | CaptionSource => "microphone",
+        CueHold => "hold",
+        MicHold => "keepalive",
         Motion => "motion",
         Fade => "fade",
         Language => "language",
@@ -179,6 +181,8 @@ fn Preview() -> impl IntoElement {
             p.colors.accent = 0xffe560;
             p.colors.background = Some(if dark { 0x161323 } else { 0xfff8ef })
         }),
+        Some("cues") => s.modal.set(Some((Page::Settings, 2))),
+        Some("sound") => s.modal.set(Some((Page::Settings, 3))),
         Some("about") => s.modal.set(Some((Page::Settings, 0))),
         Some("environment") => s.modal.set(Some((Page::Settings, 1))),
         Some("developer") => s.developer.set(true),

@@ -1,5 +1,6 @@
 #[path = "../../src-tauri/src/providers/credential_vault.rs"]
 mod credential_vault;
+pub(crate) use credential_vault::write_private_file_atomically;
 
 use super::*;
 use application::{Preferences, Service};
@@ -381,6 +382,8 @@ mod tests {
             source: engine::Source::Text(Task::Polish, "测试输入".into()),
             settings,
             command: String::new(),
+            cue_dir: None,
+            mic: Default::default(),
             credentials: Some(dir.clone()),
             stop: Default::default(),
             cancel: Default::default(),

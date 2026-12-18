@@ -2,7 +2,9 @@ use nsh_core::prelude::*;
 
 pub const ID: &str = "com.henjicc.sayit.nshbeta";
 pub mod application;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+mod cues;
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use std::eprintln as dlog;
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "../../src-tauri/src/cancellation.rs"]
@@ -119,6 +121,14 @@ fn desktop_app() -> AnyElement {
     let s = Studio::new(true);
     #[cfg(windows)]
     cleanup(system_mute::restore_system_mute_if_active);
+    cues::configure(s);
+    let microphone = computed(move || s.prefs.with(|p| (p.mic.clone(), p.mic_hold)));
+    effect(move || {
+        let (name, hold) = microphone.get();
+        if let Err(e) = s.input.get().configure(name, hold) {
+            s.message.set(e)
+        }
+    });
     shortcuts::bind(s, true);
     desk::set_quit_mode(QuitMode::Explicit);
     desk::set_tray(

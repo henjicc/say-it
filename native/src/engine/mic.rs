@@ -1,0 +1,295 @@
+//! 采集流留在所属线程。电平订阅只接收数值，预录只在听写结束后、保活期间保留。
+use super::*;
+use crate::application::MicHold;
+use std::{collections::VecDeque, time::Instant};
+use tokio::sync::watch;
+
+impl MicHold {
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Minute,
+        Self::FiveMinutes,
+        Self::TenMinutes,
+        Self::HalfHour,
+        Self::Hour,
+        Self::Always,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "用完即关",
+            Self::Minute => "1 分钟",
+            Self::FiveMinutes => "5 分钟",
+            Self::TenMinutes => "10 分钟",
+            Self::HalfHour => "30 分钟",
+            Self::Hour => "1 小时",
+            Self::Always => "一直保持（常开）",
+        }
+    }
+    fn active(self, idle: Duration) -> bool {
+        idle < Duration::from_secs(
+            60 * match self {
+                Self::Off => 0,
+                Self::Minute => 1,
+                Self::FiveMinutes => 5,
+                Self::TenMinutes => 10,
+                Self::HalfHour => 30,
+                Self::Hour => 60,
+                Self::Always => return true,
+            },
+        )
+    }
+}
+type Meter = watch::Sender<Result<f32, String>>;
+enum Command {
+    Configure(String, MicHold),
+    Meter(String, Meter),
+    Begin(String, mpsc::Sender<Result<Capture, String>>),
+    End,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Input(Option<mpsc::Sender<Command>>);
+pub(super) struct Session(mpsc::Sender<Command>);
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.0.send(Command::End);
+    }
+}
+impl Input {
+    pub fn new() -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("dictation-input".into())
+            .spawn(move || run(rx))
+            .map_err(|e| format!("无法启动麦克风：{e}"))?;
+        Ok(Self(Some(tx)))
+    }
+    fn channel(&self) -> Result<&mpsc::Sender<Command>, String> {
+        self.0.as_ref().ok_or_else(|| "麦克风不可用".into())
+    }
+    pub fn configure(&self, name: String, hold: MicHold) -> Result<(), String> {
+        self.channel()?
+            .send(Command::Configure(name, hold))
+            .map_err(|_| "麦克风线程已退出".into())
+    }
+    pub fn meter(&self, name: String) -> Result<watch::Receiver<Result<f32, String>>, String> {
+        let (tx, rx) = watch::channel(Ok(0.));
+        self.channel()?
+            .send(Command::Meter(name, tx))
+            .map_err(|_| "无法监听输入电平")?;
+        Ok(rx)
+    }
+    pub(super) fn record(&self, name: String) -> Result<(Session, Capture), String> {
+        let channel = self.channel()?;
+        let (tx, rx) = mpsc::channel();
+        channel
+            .send(Command::Begin(name, tx))
+            .map_err(|_| "无法开始录音")?;
+        let session = Session(channel.clone());
+        Ok((session, rx.recv().map_err(|_| "麦克风线程已退出")??))
+    }
+}
+
+struct Live {
+    name: String,
+    device: cpal::Device,
+    _stream: cpal::Stream,
+    capture: Capture,
+    sink: Option<mpsc::SyncSender<Result<Chunk, String>>>,
+    meter: Option<Meter>,
+    idle: Option<Instant>,
+    buffer: VecDeque<f32>,
+    last_level: Instant,
+}
+impl Live {
+    fn open(name: String) -> Result<Self, String> {
+        let (device, fmt) = Device::Input(name.clone()).config()?;
+        let (stream, capture) = Device::open_stream(&device, fmt)?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Self {
+            name,
+            device,
+            _stream: stream,
+            capture,
+            sink: None,
+            meter: None,
+            idle: None,
+            buffer: VecDeque::new(),
+            last_level: Instant::now(),
+        })
+    }
+    fn matches_input(&self, name: &str) -> bool {
+        if self.name != name {
+            return false;
+        }
+        if !name.is_empty() {
+            return true;
+        }
+        let Some(default) = cpal::default_host().default_input_device() else {
+            return false;
+        };
+        #[cfg(target_os = "macos")]
+        use cpal::platform::DeviceInner::CoreAudio as Inner;
+        #[cfg(windows)]
+        use cpal::platform::DeviceInner::Wasapi as Inner;
+        matches!((self.device.as_inner(),default.as_inner()), (Inner(previous),Inner(current)) if previous==current)
+    }
+    fn begin(&mut self) -> Result<Capture, String> {
+        let rate = self.capture.rate;
+        let converter = MonoResampler::new(rate)?;
+        let (tx, rx) = mpsc::sync_channel(100);
+        if !self.buffer.is_empty() {
+            let samples = self.buffer.drain(..).collect();
+            tx.send(Ok(Chunk {
+                at: Instant::now(),
+                samples,
+            }))
+            .map_err(|_| "预录传送失败")?;
+        }
+        self.idle = None;
+        self.sink = Some(tx);
+        Ok(Capture {
+            rate,
+            converter,
+            rx,
+            overrun: self.capture.overrun.clone(),
+        })
+    }
+    fn read(&mut self) -> Result<(), String> {
+        if self.capture.overrun.load(Ordering::Acquire) {
+            return Err("麦克风输入缓冲已满".into());
+        }
+        while let Some(chunk) = match self.capture.rx.try_recv() {
+            Ok(chunk) => Some(chunk?),
+            Err(mpsc::TryRecvError::Disconnected) => return Err("麦克风已断开".into()),
+            Err(mpsc::TryRecvError::Empty) => None,
+        } {
+            if let Some(meter) = &self.meter
+                && self.last_level.elapsed() >= Duration::from_millis(45)
+            {
+                let power = chunk.samples.iter().map(|x| x * x).sum::<f32>()
+                    / chunk.samples.len().max(1) as f32;
+                let _ = meter.send(Ok((power.sqrt().sqrt() * 1.8).min(1.)));
+                self.last_level = Instant::now();
+            }
+            if let Some(sink) = &self.sink {
+                if let Err(mpsc::TrySendError::Full(_)) = sink.try_send(Ok(chunk)) {
+                    self.capture.overrun.store(true, Ordering::Release);
+                    return Err("识别速度跟不上录音，已中止以避免丢字".into());
+                }
+            } else if self.idle.is_some() {
+                retain_tail(&mut self.buffer, chunk.samples, self.capture.rate);
+            }
+        }
+        Ok(())
+    }
+}
+fn retain_tail(buffer: &mut VecDeque<f32>, samples: Vec<f32>, rate: u32) {
+    buffer.extend(samples);
+    buffer.drain(..buffer.len().saturating_sub(rate as usize * 300 / 1000));
+}
+fn run(commands: mpsc::Receiver<Command>) {
+    let mut live = None::<Live>;
+    let mut hold = MicHold::Off;
+    let mut selected = String::new();
+    loop {
+        let cmd = if live.is_some() {
+            match commands.recv_timeout(Duration::from_millis(10)) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(_) => return,
+            }
+        } else {
+            let Ok(c) = commands.recv() else { return };
+            Some(c)
+        };
+        if let Some(cmd) = cmd {
+            match cmd {
+                Command::Configure(name, next) => {
+                    selected = name;
+                    hold = next;
+                }
+                Command::End => {
+                    if let Some(v) = &mut live {
+                        if let Err(e) = v.read() {
+                            if let Some(s) = &v.sink {
+                                let _ = s.try_send(Err(e));
+                            }
+                            live = None;
+                            continue;
+                        }
+                        v.sink = None;
+                        v.idle = Some(Instant::now());
+                    }
+                }
+                Command::Meter(ref name, _) | Command::Begin(ref name, _) => {
+                    if live
+                        .as_ref()
+                        .is_some_and(|v| v.sink.is_none() && !v.matches_input(name))
+                    {
+                        live = None;
+                    }
+                    if live.is_none() {
+                        match Live::open(name.clone()) {
+                            Ok(v) => live = Some(v),
+                            Err(e) => {
+                                match cmd {
+                                    Command::Meter(_, tx) => {
+                                        let _ = tx.send(Err(e));
+                                    }
+                                    Command::Begin(_, tx) => {
+                                        let _ = tx.send(Err(e));
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let v = live.as_mut().unwrap();
+                    match cmd {
+                        Command::Meter(_, tx) => v.meter = Some(tx),
+                        Command::Begin(_, tx) => {
+                            let _ = tx.send(v.begin());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        let Some(v) = &mut live else { continue };
+        if v.meter.as_ref().is_some_and(|m| m.is_closed()) {
+            v.meter = None;
+        }
+        if v.idle
+            .is_some_and(|i| !hold.active(i.elapsed()) || selected != v.name)
+        {
+            v.idle = None;
+            v.buffer.clear();
+        }
+        if v.sink.is_none() && (selected != v.name || (v.meter.is_none() && v.idle.is_none())) {
+            live = None;
+        } else if let Err(e) = v.read() {
+            if let Some(m) = &v.meter {
+                let _ = m.send(Err(e.clone()));
+            }
+            if let Some(s) = &v.sink {
+                let _ = s.try_send(Err(e));
+            }
+            live = None;
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn standby_keeps_only_the_last_300ms_across_packets() {
+        let mut buf = VecDeque::new();
+        retain_tail(&mut buf, vec![1.; 250], 1000);
+        retain_tail(&mut buf, vec![2.; 200], 1000);
+        assert_eq!(buf.len(), 300);
+        assert_eq!((buf[99], buf[100]), (1., 2.));
+        assert!(!MicHold::Off.active(Duration::ZERO));
+        assert!(!MicHold::TenMinutes.active(Duration::from_secs(600)));
+    }
+}

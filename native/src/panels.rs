@@ -34,7 +34,7 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
         Page::Models => &["用途", "本地模型", "大模型服务"],
         Page::Lexicon => &["热词与上下文", "本地规则"],
         Page::History => &["本次运行"],
-        Page::Settings => &["基础", "麦克风", "关于"],
+        Page::Settings => &["通用与外观", "麦克风与提示音", "引导与关于"],
     }
 }
 
@@ -1218,7 +1218,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 ))
             }),
         (Page::Settings, 1) => body
-            .child(dropdown(s, Picker::Microphone))
+            .child(crate::cues::panel(s, pro))
             .when(!pro, |v| v.child(crate::shortcuts::global(s))),
         (Page::Settings, 3) => body
             .child(group("语音输入"))
