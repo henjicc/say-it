@@ -34,7 +34,7 @@ pub struct Control {
     pub bg: u32,
     pub fg: u32,
     hover: u32,
-    pressed: u32,
+    pub pressed: u32,
 }
 pub fn accent() -> u32 {
     theme().control.bg
@@ -227,9 +227,6 @@ pub fn entrance(v: View, dx: f32) -> View {
 // 退场由原生视图树保留上一帧，避免为了淡出重复挂载输入框、快捷键和设备订阅。
 pub fn cross_slide(v: View, offset: f32, vertical: bool, main_tab: bool) -> View {
     let (enter, leave) = if main_tab { (320., 260.) } else { (280., 230.) };
-    cross_slide_timed(v, offset, vertical, enter, leave)
-}
-pub fn cross_slide_timed(v: View, offset: f32, vertical: bool, enter: f32, leave: f32) -> View {
     if reduce_motion() {
         return v;
     }

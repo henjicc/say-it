@@ -714,6 +714,266 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
         ))
 }
 
+pub fn trigger_guide(s: Studio) -> View {
+    let t = theme();
+    let phase = signal(1usize);
+    let binding = computed(move || s.prefs.with(|p| p.shortcuts.0[0].clone()));
+    effect(move || {
+        let _ = binding.get();
+        #[cfg(windows)]
+        if s.preview
+            && let Some(frame) = screenshot::frame()
+        {
+            phase.set((1 + (frame / 25.) as usize) % 4);
+            return;
+        }
+        if reduce_motion()
+            || !s.preview
+                && (lifecycle() == Lifecycle::Background
+                    || desk::window_state().is_some_and(|w| !w.visible))
+        {
+            phase.set(2);
+            return;
+        }
+        phase.set(1);
+        spawn(async move {
+            loop {
+                timer(std::time::Duration::from_millis(1550)).await;
+                phase.update(|p| *p = (*p + 1) % 4);
+            }
+        });
+    });
+    let pressed = computed(move || phase.get() == 1 || phase.get() == 2 && binding.get().hold);
+    let lit = computed(move || matches!(phase.get(), 1 | 2));
+    let caret = timeline(s, 950., 0.);
+    let wave = timeline(s, 680., 50.);
+    let cap = move || shortcuts::guide_key(&binding.get().key);
+    let face = move || {
+        if pressed.get() {
+            t.control.bg
+        } else {
+            t.surface
+        }
+    };
+    view()
+        .items_center()
+        .gap(px(20.))
+        .py(px(4.))
+        .child(
+            view()
+                .w_full()
+                .max_w(px(440.))
+                .h(px(40.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(t.line))
+                .bg(rgb(t.surface))
+                .flex_row()
+                .items_center()
+                .pl(px(14.))
+                .pr(px(3.))
+                .gap(px(8.))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .child(dynamic(move || {
+                            match phase.get() {
+                                2 => line("下午三点开会，记得带…", 13., t.muted),
+                                3 => line("下午三点开会，记得带周报。", 13., t.fg),
+                                _ => line("光标所在输入框…", 13., t.faint),
+                            }
+                            .min_w(px(0.))
+                            .truncate()
+                        }))
+                        .child(
+                            view()
+                                .ml(px(2.))
+                                .w(px(1.5))
+                                .h(px(13.))
+                                .bg(rgb(t.accent))
+                                .bind_opacity(
+                                    &caret.interpolate(&[0., 49., 50., 100.], &[1., 1., 0., 0.]),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .rounded(px(4.))
+                        .justify_center()
+                        .items_center()
+                        .bg(move || {
+                            rgb(if phase.get() == 3 {
+                                t.control.bg
+                            } else {
+                                t.line
+                            })
+                        })
+                        .transition_colors()
+                        .duration(duration(120.))
+                        .child(dynamic(move || {
+                            glyph(
+                                SEND,
+                                if phase.get() == 3 {
+                                    t.control.fg
+                                } else {
+                                    t.faint
+                                },
+                                14.,
+                            )
+                        })),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(24.))
+                .py(px(4.))
+                .child(
+                    view()
+                        .rounded(px(8.))
+                        .pb(px(3.))
+                        .bg(move || {
+                            rgb(if pressed.get() {
+                                t.control.pressed
+                            } else {
+                                t.edge
+                            })
+                        })
+                        .child(
+                            action("切换演示步骤", move || {
+                                phase.update(|p| *p = *p % 3 + 1)
+                            })
+                            .min_w(px(112.))
+                            .px(px(18.))
+                            .h(px(44.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(move || {
+                                rgb(if pressed.get() { t.control.bg } else { t.edge })
+                            })
+                            .bg(move || rgb(face()))
+                            .hover(move |v| v.border_color(rgb(t.accent)))
+                            .translate_y(move || -> DefiniteLength {
+                                px(if pressed.get() { 2.5 } else { 0. }).into()
+                            })
+                            .duration(duration(110.))
+                            .child(
+                                text(cap)
+                                    .font_family(FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(13.))
+                                    .text_color(move || {
+                                        rgb(if pressed.get() { t.control.fg } else { t.fg })
+                                    }),
+                            ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(14.))
+                        .h(px(36.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .bg(rgb(t.surface))
+                        .opacity(move || if lit.get() { 1_f32 } else { 0.24 })
+                        .translate_y(move || -> DefiniteLength {
+                            px(if lit.get() { 0. } else { 4. }).into()
+                        })
+                        .transition()
+                        .duration(duration(200.))
+                        .child(view().rounded_full().w(px(6.)).h(px(6.)).bg(rgb(t.accent)))
+                        .child(view().flex_row().gap(px(3.)).items_center().children(
+                            [8., 14., 16., 10., 15., 9.].into_iter().enumerate().map(
+                                move |(i, h)| {
+                                    let p = wave.add(100. - 110. * i as f32 / 6.8).modulo(100.);
+                                    view()
+                                        .w(px(2.5))
+                                        .h(px(h))
+                                        .bg(rgb(t.accent))
+                                        .rounded_full()
+                                        .bind_transform(
+                                            TransformKind::ScaleY,
+                                            &p.interpolate(
+                                                &[0., 12.5, 25., 37.5, 50., 62.5, 75., 87.5, 100.],
+                                                &[
+                                                    0.32, 0.41, 0.66, 0.91, 1., 0.91, 0.66, 0.41,
+                                                    0.32,
+                                                ],
+                                            ),
+                                        )
+                                },
+                            ),
+                        ))
+                        .child(line("聆听中", 12., t.muted).font_weight(FontWeight::MEDIUM)),
+                ),
+        )
+        .child(dynamic(move || {
+            let hold = binding.get().hold;
+            let active = phase.get();
+            let first = format!("{} {}", if hold { "按住" } else { "按一下" }, cap());
+            view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_wrap()
+                .gap_x(px(24.))
+                .gap_y(px(8.))
+                .children(
+                    [
+                        first.as_str(),
+                        if hold {
+                            "说话，松开结束"
+                        } else {
+                            "说话，再按一下结束"
+                        },
+                        "文字直接输入",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        let on = i + 1 == active;
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                view()
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgb(if on { t.control.bg } else { t.line }))
+                                    .child(
+                                        line(
+                                            (i + 1).to_string(),
+                                            10.,
+                                            if on { t.control.fg } else { t.muted },
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    ),
+                            )
+                            .child(
+                                line(label, 12., if on { t.accent } else { t.muted })
+                                    .when(on, |v| v.font_weight(FontWeight::SEMIBOLD)),
+                            )
+                    }),
+                )
+        }))
+}
+
 pub fn scene(s: Studio) -> AnyElement {
     let layout = signal((1., 44.));
     let pro = s.layout.get_untracked() == Layout::Pro;

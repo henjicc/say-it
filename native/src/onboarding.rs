@@ -174,7 +174,7 @@ impl Guide {
                     .child(
                         cell(s).child(card().child(dropdown(s, Picker::Microphone)).child(
                             dynamic(move || {
-                                if listen.get() {
+                                if listen.get() && self.step.get() == 1 {
                                     view().child(crate::cues::meter(s)).child(button(
                                         "停止收音测试",
                                         false,
@@ -423,9 +423,20 @@ impl Guide {
             3 => self.plan(),
             4 => self.preferences(),
             5 => view()
-                .child(title("设置你的唤起快捷键", "可以随时录成其他键。"))
-                .child(demo::scene(self.nested))
-                .child(shortcuts::rows(s)),
+                .child(
+                    title(
+                        "设置你的唤起快捷键",
+                        &format!(
+                            "默认单击 {} 即可开始说话，也可随时录成其他键。",
+                            shortcuts::guide_key(
+                                &crate::application::Shortcuts::default().0[0].key
+                            )
+                        ),
+                    )
+                    .mb(px(16.)),
+                )
+                .child(demo::trigger_guide(s))
+                .child(shortcuts::guide(s).mt(px(16.))),
             _ => view()
                 .child(title("智能助手", "说出问题，用选择的模型回答"))
                 .child(demo::assistant(self.nested, 2))
@@ -498,96 +509,172 @@ impl Guide {
         }
         self.step.set(step + 1);
     }
-    fn footer(self) -> View {
+    fn panes(self, h: Signal<f32>) -> AnyElement {
+        let step = self.step;
+        let last = stored(step.get_untracked());
+        let visible = signal(vec![last.get()]);
+        effect(move || {
+            let next = step.get();
+            let from = last.replace(next);
+            if from == next || reduce_motion() {
+                visible.set(vec![next]);
+                return;
+            }
+            visible.set(vec![from, next]);
+            // 切换时取消上一步的计时，快速前进再返回时沿用仍在场的面板。
+            spawn(async move {
+                timer(std::time::Duration::from_millis(380)).await;
+                visible.set(vec![next]);
+            });
+        });
+        each(
+            visible,
+            |i| *i,
+            move |item, _| {
+                let i = item.get_untracked();
+                let from = visible.with_untracked(|v| v[0]);
+                let start = if from == i {
+                    0.
+                } else if from < i {
+                    48.
+                } else {
+                    -48.
+                };
+                let x = animated_value(start);
+                let opacity = animated_value(if from == i { 1. } else { 0. });
+                effect(move || {
+                    let active = step.get();
+                    let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+                    let ms = duration(if active == i { 380. } else { 340. });
+                    let exit = if active > i { -48. } else { 48. };
+                    let _ = x.timing(if active == i { 0. } else { exit }, ms, ease);
+                    let _ = opacity.timing(if active == i { 1. } else { 0. }, ms, ease);
+                });
+                view()
+                    .absolute()
+                    .inset(px(0.))
+                    .bg(rgb(theme().bg))
+                    .pointer_events(move || {
+                        if step.get() == i {
+                            nsh_core::PointerEvents::Auto
+                        } else {
+                            nsh_core::PointerEvents::None
+                        }
+                    })
+                    .bind_translate_x(&x)
+                    .bind_opacity(&opacity)
+                    .child(scroll_fade(
+                        self.s.preview,
+                        view()
+                            .w_full()
+                            .min_h(move || Length::from(px(h.get())))
+                            .when(i <= 1, |v| v.justify_center())
+                            .px(px(4.))
+                            .py(px(8.))
+                            .child(self.page(i)),
+                    ))
+            },
+        )
+    }
+    fn footer(self, compact: bool) -> View {
         let s = self.s;
         let t = theme();
         let step = self.step;
         let missing = computed(move || step.get() == 3 && !self.ready());
-        view()
-            .flex_row()
-            .items_center()
-            .pt(px(20.))
-            .child(view().flex_1().items_start().child(when(
-                move || step.get() > 0,
-                move || {
-                    button("← 上一步", false, move || {
-                        step.update(|i| *i = i.saturating_sub(1))
+        let dots = || {
+            view()
+                .flex_row()
+                .items_center()
+                .children(STEPS.into_iter().enumerate().map(move |(i, label)| {
+                    action(label, move || {
+                        if i < step.get_untracked() {
+                            s.recording_key.set(None);
+                            step.set(i)
+                        }
                     })
-                },
-            )))
+                    .px(px(4.))
+                    .h(px(20.))
+                    .disabled(move || i > step.get())
+                    .disabled_style(|v| v.opacity(1.))
+                    .tooltip(line(label, 12., t.fg))
+                    .child(
+                        view()
+                            .h(px(6.))
+                            .rounded_full()
+                            .w(move || Length::from(px(if i == step.get() { 28. } else { 8. })))
+                            .bg(move || rgb(if i <= step.get() { t.accent } else { t.edge }))
+                            .opacity(move || if i < step.get() { 0.45_f32 } else { 1. })
+                            .transition()
+                            .duration(duration(300.)),
+                    )
+                }))
+        };
+        view()
+            .pt(px(20.))
+            .gap(px(8.))
+            .when(compact, |v| v.child(view().items_center().child(dots())))
             .child(
                 view()
                     .flex_row()
                     .items_center()
-                    .children(STEPS.into_iter().enumerate().map(move |(i, label)| {
-                        action(label, move || {
-                            if i < step.get_untracked() {
-                                step.set(i)
-                            }
-                        })
-                        .px(px(4.))
-                        .h(px(20.))
-                        .disabled(move || i > step.get())
-                        .disabled_style(|v| v.opacity(1.))
-                        .tooltip(line(label, 12., t.fg))
-                        .child(
-                            view()
-                                .h(px(6.))
-                                .rounded_full()
-                                .w(
-                                    move || {
-                                        Length::from(px(if i == step.get() { 28. } else { 8. }))
+                    .child(
+                        view()
+                            .when(!compact, |v| v.flex_1())
+                            .items_start()
+                            .child(when(
+                                move || step.get() > 0,
+                                move || {
+                                    button("← 上一步", false, move || {
+                                        s.recording_key.set(None);
+                                        step.update(|i| *i = i.saturating_sub(1))
+                                    })
+                                },
+                            )),
+                    )
+                    .when(!compact, |v| v.child(dots()))
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_row()
+                            .justify_end()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(when(
+                                move || missing.get(),
+                                move || {
+                                    button("跳过下载", false, move || self.next())
+                                        .disabled(move || s.downloads.progress.get().is_some())
+                                },
+                            ))
+                            .child(when(
+                                move || step.get() == 6,
+                                move || button("暂不启用", false, move || self.finish(false)),
+                            ))
+                            .child(dynamic(move || {
+                                let finish = step.get() == 6;
+                                button(
+                                    if finish {
+                                        "启用并开始使用"
+                                    } else {
+                                        "下一步 →"
                                     },
+                                    true,
+                                    move || self.next(),
                                 )
-                                .bg(move || rgb(if i <= step.get() { t.accent } else { t.edge }))
-                                .opacity(move || if i < step.get() { 0.45_f32 } else { 1. })
-                                .transition()
-                                .duration(duration(300.)),
-                        )
-                    })),
-            )
-            .child(
-                view()
-                    .flex_1()
-                    .flex_row()
-                    .justify_end()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(when(
-                        move || missing.get(),
-                        move || {
-                            button("跳过下载", false, move || self.next())
-                                .disabled(move || s.downloads.progress.get().is_some())
-                        },
-                    ))
-                    .child(when(
-                        move || step.get() == 6,
-                        move || button("暂不启用", false, move || self.finish(false)),
-                    ))
-                    .child(dynamic(move || {
-                        let finish = step.get() == 6;
-                        button(
-                            if finish {
-                                "启用并开始使用"
-                            } else {
-                                "下一步 →"
-                            },
-                            true,
-                            move || self.next(),
-                        )
-                        .h(px(36.))
-                        .px(px(20.))
-                        .disabled(move || {
-                            missing.get()
-                                || s.recording_key.get().is_some()
-                                || (finish
-                                    && self
-                                        .assistant
-                                        .prefs
-                                        .with(|p| p.service(Task::Ask).is_none()))
-                        })
-                    })),
+                                .h(px(36.))
+                                .px(px(if compact { 10. } else { 20. }))
+                                .disabled(move || {
+                                    missing.get()
+                                        || s.recording_key.get().is_some()
+                                        || (finish
+                                            && self
+                                                .assistant
+                                                .prefs
+                                                .with(|p| p.service(Task::Ask).is_none()))
+                                })
+                            })),
+                    ),
             )
     }
 }
@@ -647,7 +734,7 @@ pub fn show(s: Studio) -> AnyElement {
         context: signal(p.context),
         level: signal(p.level),
     };
-    let last = stored(step.get_untracked());
+    let compact = computed(move || s.width.get() < 552.);
     let narrow = computed(move || s.width.get() < 755.);
     let close = move || {
         if s.recording_key.get_untracked().is_some() {
@@ -671,7 +758,13 @@ pub fn show(s: Studio) -> AnyElement {
                 .flex_row()
                 .justify_end()
                 .items_center()
-                .h(px(36.))
+                .h(px(if cfg!(target_os = "macos") {
+                    40.
+                } else if required {
+                    0.
+                } else {
+                    36.
+                }))
                 .px(px(24.))
                 .when(!required, |v| v.child(button("关闭", false, close))),
         )
@@ -699,30 +792,7 @@ pub fn show(s: Studio) -> AnyElement {
                                 .on_layout(move |b: &Bounds<Points>| h.set(b.size.height.0))
                                 .child(dynamic(move || {
                                     let _ = narrow.get();
-                                    let i = step.get();
-                                    let before = last.replace(i);
-                                    let body = view().flex_1().min_h(px(0.)).bg(rgb(t.bg)).child(
-                                        scroll_fade(
-                                            s.preview,
-                                            view()
-                                                .w_full()
-                                                .min_h(move || Length::from(px(h.get())))
-                                                .when(i <= 1, |v| v.justify_center())
-                                                .px(px(4.))
-                                                .py(px(8.))
-                                                .child(g.page(i)),
-                                        ),
-                                    );
-                                    if i == before {
-                                        return body;
-                                    }
-                                    cross_slide_timed(
-                                        body,
-                                        if before < i { 48. } else { -48. },
-                                        false,
-                                        380.,
-                                        340.,
-                                    )
+                                    g.panes(h)
                                 })),
                         )
                         .child(dynamic(move || {
@@ -731,7 +801,7 @@ pub fn show(s: Studio) -> AnyElement {
                                 v.child(line(message, 12., t.muted).truncate())
                             })
                         }))
-                        .child(g.footer()),
+                        .child(dynamic(move || g.footer(compact.get()))),
                 ),
         )
         .child(crate::workspace::dialog(g.nested))

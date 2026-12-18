@@ -258,9 +258,102 @@ pub fn assistant_label(s: Studio, index: usize) -> Option<String> {
     })
 }
 pub fn assistant_row(s: Studio, index: usize, title: &str) -> View {
-    row(title, recorder(s, Shortcuts::LIMIT + index))
+    row(title, recorder(s, Shortcuts::LIMIT + index, false))
 }
-fn recorder(s: Studio, i: usize) -> View {
+pub fn guide_key(key: &str) -> String {
+    if key.is_empty() {
+        "未设置".into()
+    } else {
+        label(key)
+    }
+}
+fn presets() -> [String; 3] {
+    [
+        Shortcuts::default().0[0].key.clone(),
+        "alt+space".into(),
+        "ctrl+space".into(),
+    ]
+}
+pub fn guide(s: Studio) -> View {
+    let t = theme();
+    let selected = computed(move || s.prefs.with(|p| p.shortcuts.0[0].key.clone()));
+    view()
+        .py(px(16.))
+        .gap(px(14.))
+        .border_t_1()
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(12.))
+                .items_center()
+                .justify_between()
+                .child(line("选择或自定义按键", 13., t.fg).font_weight(FontWeight::MEDIUM))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .items_center()
+                        .max_w(relative(1.))
+                        .children(presets().map(move |key| {
+                            let caption = label(&key);
+                            let name = caption.clone();
+                            let selected = computed(move || {
+                                s.recording_key.get().is_none() && label(&selected.get()) == name
+                            });
+                            action(&caption, move || {
+                                set_binding(s, 0, |b| b.key = key.clone());
+                            })
+                            .h(px(28.))
+                            .rounded(px(5.))
+                            .px(px(12.))
+                            .border_1()
+                            .border_color(move || {
+                                rgb(if selected.get() { t.control.bg } else { t.edge })
+                            })
+                            .bg(move || {
+                                rgb(if selected.get() {
+                                    t.control.bg
+                                } else {
+                                    t.surface
+                                })
+                            })
+                            .hover(move |v| v.border_color(rgb(t.accent)))
+                            .child(
+                                text(caption)
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .text_color(move || {
+                                        rgb(if selected.get() {
+                                            t.control.fg
+                                        } else {
+                                            t.muted
+                                        })
+                                    }),
+                            )
+                        }))
+                        .child(recorder(s, 0, true).flex_none()),
+                ),
+        )
+        .when(cfg!(windows), |v| {
+            v.child(
+                view()
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .pt(px(14.))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(line("触发方式", 13., t.fg).font_weight(FontWeight::MEDIUM))
+                    .child(mode(s, 0, true)),
+            )
+        })
+}
+
+fn recorder(s: Studio, i: usize, guide: bool) -> View {
     let t = theme();
     let anchor = element_ref();
     let active = computed(move || s.recording_key.get() == Some(i));
@@ -354,21 +447,28 @@ fn recorder(s: Studio, i: usize) -> View {
     view()
         .flex_row()
         .items_center()
-        .max_w(relative(if i == 0 { 0.68 } else { 1. }))
+        .max_w(relative(if !guide && i == 0 { 0.68 } else { 1. }))
         .min_w(px(0.))
         .child(
             action("录制快捷键", move || {
+                if active.get_untracked() {
+                    cancel();
+                    return;
+                }
                 anchor.focus();
                 s.recording_key.set(Some(i))
             })
             .element_ref(&anchor)
             .on_key_down(down)
             .on_blur(cancel)
+            .when(guide, |v| v.h(px(28.)).bg(rgb(t.surface)).rounded(px(5.)))
             .min_w(px(0.))
             .border_1()
             .border_color(move || -> AdaptiveColor {
                 if active.get() {
                     rgb(t.accent).into()
+                } else if guide {
+                    rgb(t.edge).into()
                 } else {
                     rgba(0).into()
                 }
@@ -382,6 +482,15 @@ fn recorder(s: Studio, i: usize) -> View {
                         } else {
                             v
                         }
+                    } else if guide {
+                        s.prefs.with(|p| {
+                            let key = &p.shortcuts.0[0].key;
+                            if key.is_empty() || presets().iter().any(|k| label(k) == label(key)) {
+                                "自定义录制".into()
+                            } else {
+                                format!("{}（重录）", label(key))
+                            }
+                        })
                     } else if i >= Shortcuts::LIMIT {
                         assistant_label(s, i - Shortcuts::LIMIT)
                             .unwrap_or_else(|| "点击设置".into())
@@ -405,7 +514,8 @@ fn recorder(s: Studio, i: usize) -> View {
         )
         .child(when(
             move || {
-                !active.get()
+                !guide
+                    && !active.get()
                     && if i >= Shortcuts::LIMIT {
                         assistant_label(s, i - Shortcuts::LIMIT).is_some()
                     } else {
@@ -416,9 +526,9 @@ fn recorder(s: Studio, i: usize) -> View {
             move || tool("清除快捷键", CLOSE, move || save(String::new())).w(px(24.)),
         ))
 }
-fn mode(s: Studio, i: usize) -> View {
+fn mode(s: Studio, i: usize, guide: bool) -> View {
     segments(
-        &["按一下", "按住"],
+        &["按一下", if guide { "按住说话" } else { "按住" }],
         move || {
             s.prefs
                 .with(|p| usize::from(p.shortcuts.0.get(i).is_some_and(|b| b.hold)))
@@ -431,16 +541,16 @@ fn mode(s: Studio, i: usize) -> View {
             set_binding(s, i, |b| b.hold = value == 1);
         },
     )
-    .w(px(114.))
+    .w(px(if guide { 146. } else { 114. }))
 }
 
 pub fn rows(s: Studio) -> View {
     let count = computed(move || s.prefs.with(|p| p.shortcuts.0.len()));
     view()
-        .child(row("快捷键", recorder(s, 0)))
+        .child(row("快捷键", recorder(s, 0, false)))
         .when(
             cfg!(windows) || s.prefs.with_untracked(|p| p.shortcuts.0[0].hold),
-            |v| v.child(row("触发方式", mode(s, 0))),
+            |v| v.child(row("触发方式", mode(s, 0, false))),
         )
         .child(row(
             "备用快捷键",
@@ -466,14 +576,14 @@ pub fn rows(s: Studio) -> View {
                     .child(line(format!("备用 {i}"), 12., theme().muted))
                     .when(
                         cfg!(windows) || s.prefs.with_untracked(|p| p.shortcuts.0[i].hold),
-                        |v| v.child(mode(s, i)),
+                        |v| v.child(mode(s, i, false)),
                     )
                     .child(
                         view()
                             .flex_1()
                             .min_w(px(0.))
                             .items_end()
-                            .child(recorder(s, i)),
+                            .child(recorder(s, i, false)),
                     )
                     .child(tool(
                         "删除备用快捷键",
