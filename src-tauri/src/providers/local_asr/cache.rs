@@ -61,9 +61,9 @@ struct Entry<T> {
     state: Mutex<LoadState<T>>,
 }
 
-/// 没开常驻的模型从一次实时会话开始起继续留在内存里的时长：连续听写不必每次重新加载，
-/// 这么久没有新的会话用到它就释放。
-const LINGER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// 没开常驻的模型从一次实时会话开始起继续留在内存里的时长：与本地整理模型一致保持 10 分钟，
+/// 避免日常短暂间隔后立刻卸载并触发冷重载。
+const LINGER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 struct Lingering<T> {
     value: Arc<T>,
@@ -243,11 +243,27 @@ pub fn supports_residency(engine: &str) -> bool {
 fn load(spec: &LocalModelSpec) -> Result<Recognizer, String> {
     let started = std::time::Instant::now();
     let recognizer = load_engine(spec)?;
-    crate::application::diagnostics::event(
-        "debug",
-        "localAsr.loaded",
-        serde_json::json!({ "pluginId": spec.plugin_id, "engine": spec.engine, "loadMs": started.elapsed().as_millis() as u64 }),
-    );
+    let mut payload = serde_json::json!({
+        "pluginId": spec.plugin_id,
+        "engine": spec.engine,
+        "loadMs": started.elapsed().as_millis() as u64,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        match &recognizer {
+            Recognizer::Segment(super::SegmentRecognizer::Transcribe(transcribe)) => {
+                obj.insert("gpu".into(), transcribe.on_gpu().into());
+                if !transcribe.device_name().is_empty() {
+                    obj.insert("device".into(), transcribe.device_name().into());
+                }
+                obj.insert("loadModelMs".into(), transcribe.load_model_ms().into());
+                obj.insert("warmupMs".into(), transcribe.warmup_ms().into());
+            }
+            _ => {
+                obj.insert("gpu".into(), false.into());
+            }
+        }
+    }
+    crate::application::diagnostics::event("debug", "localAsr.loaded", payload);
     Ok(recognizer)
 }
 

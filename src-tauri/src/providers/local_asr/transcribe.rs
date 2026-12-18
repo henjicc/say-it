@@ -37,6 +37,9 @@ pub struct TranscribeRecognizer {
     cancel: CancelToken,
     language: Option<String>,
     on_gpu: bool,
+    device_name: String,
+    load_model_ms: u64,
+    warmup_ms: u64,
     cpu_preview: bool,
     supports_vocabulary: bool,
     supports_context: bool,
@@ -73,6 +76,7 @@ pub(super) fn create_recognizer(spec: &LocalModelSpec) -> Result<TranscribeRecog
 }
 
 fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer, String> {
+    let load_started = std::time::Instant::now();
     let options = ModelOptions {
         backend,
         ..Default::default()
@@ -83,6 +87,7 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
         .device()
         .map_err(|error| format!("读取本地推理设备失败：{error}"))?;
     let on_gpu = matches!(device.device_type, DeviceType::Gpu | DeviceType::Igpu);
+    let device_name = device.name.clone();
     let supports_vocabulary = model.supports(Feature::Vocabulary);
     let supports_context = model.supports(Feature::ContextPrompt);
     let supports_transcript_style = model.supports(Feature::TranscriptStyle);
@@ -98,14 +103,18 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
             ..Default::default()
         })
         .map_err(|error| format!("创建本地识别会话失败：{error}"))?;
+    let load_model_ms = load_started.elapsed().as_millis() as u64;
     let cancel = CancelToken::new();
     session.set_cancel_token(&cancel);
     let language = Some(string_param(&spec.params, "language", "auto")).filter(|v| v != "auto");
-    let recognizer = TranscribeRecognizer {
+    let mut recognizer = TranscribeRecognizer {
         session: Mutex::new(session),
         cancel,
         language,
         on_gpu,
+        device_name,
+        load_model_ms,
+        warmup_ms: 0,
         cpu_preview: bool_param(&spec.params, "cpuPreview", false),
         supports_vocabulary,
         supports_context,
@@ -125,6 +134,7 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
     // GPU 后端在第一次推理时编译着色器，新装显卡驱动后首次可达十秒。放在加载阶段做，
     // 与用户说话的时间重叠，而不是压在松开快捷键之后。
     // 预热静音固定走 auto 语种与无时间戳，避免小参数多语模型在显式语种下对纯静音产生复读。
+    let warmup_started = std::time::Instant::now();
     {
         let mut session = recognizer.session.lock().map_err(|_| "本地识别器锁失败")?;
         let warmup_options = RunOptions {
@@ -139,10 +149,26 @@ fn open(spec: &LocalModelSpec, backend: Backend) -> Result<TranscribeRecognizer,
             None,
         )?;
     }
+    recognizer.warmup_ms = warmup_started.elapsed().as_millis() as u64;
     Ok(recognizer)
 }
 
 impl TranscribeRecognizer {
+    pub(super) fn on_gpu(&self) -> bool {
+        self.on_gpu
+    }
+
+    pub(super) fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub(super) fn load_model_ms(&self) -> u64 {
+        self.load_model_ms
+    }
+
+    pub(super) fn warmup_ms(&self) -> u64 {
+        self.warmup_ms
+    }
     /// 整句识别只要几百毫秒，可以在说话过程中反复识别当前这句话来给出预览。
     pub(super) fn fast_enough_for_preview(&self) -> bool {
         self.on_gpu || self.cpu_preview

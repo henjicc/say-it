@@ -1379,7 +1379,16 @@ async fn start_session(
             ),
         );
     }
-    let effective_smart_prewarm = effective.smart_processing_enabled && assistant_request.is_none();
+    let smart_is_local = crate::application::smart_text::is_local_polish_provider(
+        &state,
+        &prefs.smart_llm_provider_id,
+    );
+    let effective_smart_prewarm = should_prewarm_smart_eagerly(
+        effective.smart_processing_enabled,
+        effective.smart_processing_min_chars,
+        smart_is_local,
+        assistant_request.is_none(),
+    );
     // 软件上下文（截图、OCR）等录音启动之后再开始，见下方 trace.recordingReady 之后。
     // 语音问答在开启软件上下文时一并采集当前窗口内容（Windows 另含动态上下文），让无视觉模型或关截图时有回退。
     let needs_context = match &assistant_request {
@@ -2237,14 +2246,29 @@ async fn open_asr(app: AppHandle, epoch: u64) -> Result<(), String> {
     let prewarm = (!s.smart_prewarmed
         && s.assistant_request.is_none()
         && s.effective.as_ref().is_some_and(|effective| effective.smart_processing_enabled))
-    .then(|| s.prefs.clone());
-    s.smart_prewarmed |= prewarm.is_some();
+    .then(|| {
+        (
+            s.prefs.clone(),
+            s.effective.as_ref().map_or(0, |effective| effective.smart_processing_min_chars),
+        )
+    });
     drop(s);
     sync_local_asr_screen_vocab(&state, epoch);
     response.start()?;
     // 排在识别会话开始建立之后：本地整理模型的预载要等识别模型加载完。
-    if let Some(prefs) = prewarm {
-        spawn_smart_prewarm(&app, &prefs);
+    if let Some((prefs, min_chars)) = prewarm {
+        let smart_is_local = crate::application::smart_text::is_local_polish_provider(
+            &state,
+            &prefs.smart_llm_provider_id,
+        );
+        if should_prewarm_smart_eagerly(true, min_chars, smart_is_local, true) {
+            if let Ok(mut s) = state.dictation_runtime.session.lock() {
+                if s.epoch == epoch {
+                    s.smart_prewarmed = true;
+                }
+            }
+            spawn_smart_prewarm(&app, &prefs);
+        }
     }
     publish_state(&app, None);
     Ok(())
@@ -2271,6 +2295,29 @@ fn disconnect_silent_asr(app: AppHandle, epoch: u64) {
         let _ = stop_asr_stream_inner(&id, &state);
     }
     publish_state(&app, None);
+}
+
+/// 云端智能处理预热仅做轻量 TLS 预连，可提前触发；本地整理模型加载需数 GB 显存与较长耗时，
+/// 设了最少整理字数门槛时不在文本尚未达标前抢先拉起，避免短句白白触发加载并争抢算力。
+fn should_prewarm_smart_eagerly(
+    smart_processing_enabled: bool,
+    smart_processing_min_chars: u32,
+    smart_is_local: bool,
+    is_plain_dictation: bool,
+) -> bool {
+    is_plain_dictation
+        && smart_processing_enabled
+        && !(smart_is_local && smart_processing_min_chars > 0)
+}
+
+fn should_prewarm_smart_at_stop(
+    smart_processing_enabled: bool,
+    smart_processing_min_chars: u32,
+    smart_is_local: bool,
+    text_meets_threshold: bool,
+) -> bool {
+    smart_processing_enabled
+        && (!smart_is_local || smart_processing_min_chars == 0 || text_meets_threshold)
 }
 
 fn should_prewarm_smart_at_start(
@@ -2310,7 +2357,7 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
-    let (epoch, mode, session_id, prefs, raw_done, lease, mute_guard, inline_follow_up, cursor_capsule, trigger, inline_demo, save_history_audio, mid_speech) = {
+    let (epoch, mode, session_id, prefs, raw_done, lease, mute_guard, inline_follow_up, cursor_capsule, trigger, inline_demo, save_history_audio, mid_speech, stop_prewarm) = {
         let mut s = state
             .dictation_runtime
             .session
@@ -2338,13 +2385,26 @@ async fn stop(app: AppHandle) -> Result<(), String> {
         if let Some(context) = s.active_app_context.as_ref() {
             context.stop_watching();
         }
-        if s.assistant_request.is_none()
+        let stop_prewarm = (s.assistant_request.is_none()
             && s.effective
                 .as_ref()
-                .is_some_and(|effective| effective.smart_processing_enabled)
-        {
-            spawn_smart_prewarm(&app, &s.prefs);
-        }
+                .is_some_and(|effective| effective.smart_processing_enabled))
+        .then(|| {
+            let effective = s.effective.as_ref().unwrap();
+            let text = format!("{}{}", s.committed, s.segment);
+            let intent = s
+                .intent_context
+                .as_ref()
+                .and_then(|rx| rx.borrow().clone());
+            let allow_ask = !s.inline_demo;
+            let text_meets_threshold = should_run_smart_processing_with_intent(
+                effective,
+                &text,
+                intent.as_ref(),
+                allow_ask,
+            );
+            (effective.smart_processing_min_chars, text_meets_threshold)
+        });
         (
             s.epoch,
             s.mode,
@@ -2361,8 +2421,18 @@ async fn stop(app: AppHandle) -> Result<(), String> {
             s.inline_demo,
             s.save_history_audio,
             mid_speech,
+            stop_prewarm,
         )
     };
+    if let Some((min_chars, text_meets_threshold)) = stop_prewarm {
+        let smart_is_local = crate::application::smart_text::is_local_polish_provider(
+            &state,
+            &prefs.smart_llm_provider_id,
+        );
+        if should_prewarm_smart_at_stop(true, min_chars, smart_is_local, text_meets_threshold) {
+            spawn_smart_prewarm(&app, &prefs);
+        }
+    }
     let audio_generation = lease.as_ref().map(|v| v.generation).unwrap_or(0);
     // 人常常在最后一个字的尾音还没落下或刚落下、音频驱动缓冲还没吐完时就按停止；
     // 话音刚落时多录 300ms，其余情况也保留 140ms 排空驱动尾帧，免得尾字被截掉。
@@ -2785,7 +2855,10 @@ fn dispatch_local_speculation(app: &AppHandle, warm_head: bool) {
     };
     let text = format!("{}{}", session.committed, session.segment);
     let wanted = if warm_head {
-        !session.smart_head_warmed && text.is_empty() && effective.smart_processing_enabled
+        !session.smart_head_warmed
+            && text.is_empty()
+            && effective.smart_processing_enabled
+            && effective.smart_processing_min_chars == 0
     } else {
         should_run_smart_processing(effective, &text)
     };
@@ -6483,6 +6556,17 @@ mod tests {
         assert!(should_prewarm_smart_at_start(DictationMode::Realtime, true, true));
         assert!(!should_prewarm_smart_at_start(DictationMode::Realtime, false, true));
         assert!(!should_prewarm_smart_at_start(DictationMode::Realtime, true, false));
+    }
+
+    #[test]
+    fn local_smart_prewarm_respects_min_chars_threshold() {
+        // 本地整理模型设了最少字数门槛时，不抢先加载，松手时只有达标才预热。
+        assert!(!should_prewarm_smart_eagerly(true, 140, true, true));
+        assert!(should_prewarm_smart_eagerly(true, 0, true, true));
+        assert!(should_prewarm_smart_eagerly(true, 140, false, true));
+        assert!(!should_prewarm_smart_at_stop(true, 140, true, false));
+        assert!(should_prewarm_smart_at_stop(true, 140, true, true));
+        assert!(should_prewarm_smart_at_stop(true, 140, false, false));
     }
 
     #[test]
