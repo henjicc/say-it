@@ -295,24 +295,68 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                 .items_center()
                                 .mb(px(20.))
                                 .child(search::mark(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(12.))
-                                        .when(page == Models, |v| {
-                                            if let Some((id, _)) =
-                                                crate::provider::provider(selected)
-                                            {
-                                                v.child(crate::provider::brand(id, 18.))
-                                            } else {
-                                                v
-                                            }
-                                        })
-                                        .child(heading(panels::title(page, selected, true))),
+                                    if page == Models && selected == crate::provider::CUSTOM_TAB {
+                                        view().child(dynamic(move || {
+                                            let current = s.active_custom_provider.get().and_then(|cid| {
+                                                s.prefs.with(|p| {
+                                                    p.custom_providers
+                                                        .iter()
+                                                        .find(|c| c.id == cid)
+                                                        .cloned()
+                                                })
+                                            });
+                                            let (icon_key, name) = match current {
+                                                Some(cp) => (cp.kind, cp.display_name),
+                                                None => ("llm-custom".into(), "模型来源".into()),
+                                            };
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(12.))
+                                                .child(crate::provider::brand(&icon_key, 18.))
+                                                .child(heading(&name))
+                                        }))
+                                    } else {
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(12.))
+                                            .when(page == Models, |v| {
+                                                if let Some((id, _)) =
+                                                    crate::provider::provider(selected)
+                                                {
+                                                    v.child(crate::provider::brand(id, 18.))
+                                                } else {
+                                                    v
+                                                }
+                                            })
+                                            .child(heading(panels::title(page, selected, true)))
+                                    },
                                     panels::title(page, selected, true),
                                 ))
                                 .child(view().flex_1())
                                 .gap(px(8.))
+                                .when(page == Models && selected == crate::provider::CUSTOM_TAB, |v| {
+                                    v.child(when(
+                                        move || s.active_custom_provider.with(Option::is_some),
+                                        move || {
+                                            tool(
+                                                "删除供应商",
+                                                "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+                                                move || {
+                                                    if let Some(cid) =
+                                                        s.active_custom_provider.get_untracked()
+                                                    {
+                                                        s.pending_remove_provider.set(Some(cid));
+                                                        s.modal.set(Some(
+                                                            crate::provider::REMOVE_DIALOG,
+                                                        ));
+                                                    }
+                                                },
+                                            )
+                                        },
+                                    ))
+                                })
                                 .when(page == Dictation && selected == 3, |v| {
                                     v.child(switch("本地规则",move||s.prefs.with(|p|p.rules),move||s.prefs.update(|p|p.rules=!p.rules)))
                                 })
@@ -989,7 +1033,9 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                 if page == Models
                                     && id == 2
                                     && !active
-                                    && s.prefs.with(|p| p.services.is_empty())
+                                    && s.prefs.with(|p| {
+                                        !p.services.iter().any(|svc| svc.provider_id.is_none())
+                                    })
                                 {
                                     return view();
                                 }
@@ -1002,7 +1048,42 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                         |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
                                     )
                                     .when(page == Models && id == crate::plugins::TAB, |v| {
-                                        v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line)))
+                                        let custom_list =
+                                            s.prefs.with(|p| p.custom_providers.clone());
+                                        let active_cid = s.active_custom_provider.get();
+                                        let on_custom = s.tab.get() == crate::provider::CUSTOM_TAB;
+                                        v.children(custom_list.into_iter().map(move |cp| {
+                                            let is_active = on_custom
+                                                && active_cid.as_deref() == Some(cp.id.as_str());
+                                            let ready = s
+                                                .prefs
+                                                .with(|p| p.provider_llm_ready(&cp.id));
+                                            let cid_go = cp.id.clone();
+                                            node(
+                                                &cp.display_name,
+                                                is_active,
+                                                crate::provider::brand(&cp.kind, 15.),
+                                                move || {
+                                                    s.active_custom_provider
+                                                        .set(Some(cid_go.clone()));
+                                                    select_tab(s, crate::provider::CUSTOM_TAB);
+                                                },
+                                            )
+                                            .child(view().flex_1())
+                                            .child(
+                                                view()
+                                                    .size(px(8.))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgb(if ready {
+                                                        t.success
+                                                    } else {
+                                                        t.faint
+                                                    }))
+                                                    .when(ready, |v| v.bg(rgb(t.success))),
+                                            )
+                                        }))
+                                        .child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line)))
                                     })
                                     .when(page == Models && id == 1, |v| {
                                         v.child(
@@ -1014,9 +1095,9 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                                 .justify_between()
                                                 .child(line("模型来源", 12., t.faint))
                                                 .child(tool(
-                                                    "添加供应商",
+                                                    "添加大模型服务",
                                                     "M12 5v14M5 12h14",
-                                                    move || s.modal.set(Some((Models, 2))),
+                                                    move || s.modal.set(Some((Models, 0))),
                                                 )),
                                         )
                                     })
@@ -1063,8 +1144,12 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                             |v| {
                                                 let (key, _) =
                                                     crate::provider::provider(id).unwrap();
-                                                let ready =
-                                                    s.prefs.with(|p| p.asr_keys.contains(key));
+                                                let ready = s.prefs.with(|p| {
+                                                    p.asr_keys.contains(key)
+                                                        || (key == "volcengine"
+                                                            && p.asr_keys
+                                                                .contains("volcengine:arkApiKey"))
+                                                });
                                                 v.child(view().flex_1()).child(
                                                     view()
                                                         .size(px(8.))
@@ -1709,6 +1794,8 @@ pub fn dialog(s: Studio) -> AnyElement {
         let close = move || {
             s.pending_vision_switch.set(None);
             s.renaming_speaker.set(None);
+            s.pending_remove_provider.set(None);
+            s.llm_picker_provider.set(None);
             let parent = page == Settings && tab == 2 && s.layout.get_untracked() != Layout::Pro;
             s.modal.set(parent.then_some((Settings, 3)));
         };
@@ -1718,6 +1805,11 @@ pub fn dialog(s: Studio) -> AnyElement {
             guide && s.preview && std::env::args().nth(11).as_deref() == Some("interpreten"),
         ));
         let remove_plugin = (page, tab) == (Models, 3) && crate::plugins::removing(s);
+        let confirm_plugin_action =
+            (page, tab) == (Models, 3) && crate::plugins::confirming_action(s);
+        let custom_provider_modal = (page, tab) == crate::provider::CUSTOM_DIALOG;
+        let remove_provider_modal = (page, tab) == crate::provider::REMOVE_DIALOG;
+        let llm_picker_modal = (page, tab) == crate::provider::LLM_PICKER_DIALOG;
         let position = (page, tab) == (Captions, 6);
         let script = (page, tab) == (Captions, 7);
         let persona = (page, tab) == (Lexicon, 0);
@@ -1743,7 +1835,11 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Models, 1) => "模型目录",
             (Models, 2) => "添加供应商",
             (Models, 3) if remove_plugin => "确认卸载插件",
+            (Models, 3) if confirm_plugin_action => "确认执行插件操作",
             (Models, 3) => "安装 .sayit 包",
+            crate::provider::CUSTOM_DIALOG => "供应商配置",
+            crate::provider::REMOVE_DIALOG => "确认删除供应商",
+            crate::provider::LLM_PICKER_DIALOG => "添加大模型",
             (Models, i) if i >= crate::provider::FIRST + engine::cloud::PROVIDERS.len() => {
                 "添加识别模型"
             }
@@ -1835,7 +1931,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || vision_notice{472.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if remove_plugin || confirm_plugin_action || remove_provider_modal{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1866,7 +1962,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 _ => 446.,
                             }
                         } else if page == Models {
-                            if remove_plugin { 210. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else { 458. }
+                            if remove_plugin || confirm_plugin_action || remove_provider_modal { 210. } else if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if tab == 0 { 476. } else { 458. }
                         } else {
                             720.
                         }))
@@ -1890,7 +1986,27 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 .py(px(14.))
                                 .border_b_1()
                                 .border_color(rgb(t.line))
-                                .child(dynamic(move||line(if guide && lang.get()==1 {"Live Interpretation Quick Guide"} else {title},15.,t.fg).font_weight(FontWeight::SEMIBOLD).flex_1().min_w(px(0.)).truncate()))
+                                .child(dynamic(move || {
+                                    let heading_text = if guide && lang.get() == 1 {
+                                        "Live Interpretation Quick Guide".to_owned()
+                                    } else if llm_picker_modal {
+                                        if let Some(pid) = s.llm_picker_provider.get() {
+                                            let name = s.prefs.with(|p| {
+                                                crate::provider::provider_display_name(p, &pid)
+                                            });
+                                            format!("{name} · 添加大模型")
+                                        } else {
+                                            title.to_owned()
+                                        }
+                                    } else {
+                                        title.to_owned()
+                                    };
+                                    line(heading_text, 15., t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                }))
                                 .when(page == History, |v| {
                                     v.child(view().flex_1()).child(secondary(
                                         "历史设置",
@@ -1911,7 +2027,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                         .when(templates,|v|v.child(crate::polish_panel::dialog(s)))
                         .when(intent,|v|v.child(crate::intent_panel::dialog(s)))
                         .when(persona, |v| v.child(crate::lexicon_panel::persona_modal(s)))
-                        .when(!script && !scenes && !templates && !intent && !persona, |v| {
+                        .when(llm_picker_modal, |v| v.child(crate::provider::llm_picker_dialog(s)))
+                        .when(!script && !scenes && !templates && !intent && !persona && !llm_picker_modal, |v| {
                             v.child(scroll_fade(
                                 s.preview,
                                 view()
@@ -1943,6 +2060,10 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::template_panel::manage(s, tab, true)
                                     } else if page == Lexicon && tab == 3 {
                                         crate::snippet_panel::panel(s, true)
+                                    } else if custom_provider_modal {
+                                        crate::provider::custom_panel(s, true)
+                                    } else if remove_provider_modal {
+                                        crate::provider::remove_provider_dialog(s)
                                     } else if page == Models && tab == 3 {
                                         crate::plugins::dialog(s)
                                     } else if page == Models && tab == 2 {

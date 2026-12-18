@@ -26,12 +26,14 @@ impl Job {
             let terms = terms.join("、");
             for chunk in chunks {
                 let user = subtitle::build_user_prompt(&chunk, &terms);
-                let response = bench::cloud(
+                let response = bench::cloud_with_options(
                     service,
                     self.credentials.clone(),
                     &system,
                     &user,
                     services::Thinking::Off,
+                    false,
+                    services::bailian_workspace(p),
                     |_, _, _| {},
                 );
                 let result = tokio::select! {

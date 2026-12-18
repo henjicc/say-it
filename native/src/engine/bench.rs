@@ -135,6 +135,41 @@ impl Stream {
             if event.get("error").is_some_and(|e| !e.is_null()) {
                 return Err("模型服务中断了请求".into());
             }
+            if let Some(kind) = event["type"].as_str() {
+                match kind {
+                    "content_block_delta" => {
+                        let delta = &event["delta"];
+                        if let Some(text) = delta["text"].as_str() {
+                            if !text.is_empty() {
+                                self.sample.first.get_or_insert(ms);
+                                self.sample.total = Some(ms);
+                                self.sample.output.push_str(text);
+                            }
+                        } else if let Some(thought) = delta["thinking"].as_str() {
+                            if !thought.is_empty() {
+                                self.sample.first.get_or_insert(ms);
+                                self.sample.total = Some(ms);
+                                self.notes.push_str(thought);
+                            }
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(reason) = event["delta"]["stop_reason"].as_str()
+                            && !matches!(reason, "end_turn" | "stop_sequence")
+                        {
+                            return Err("模型未完整输出".into());
+                        }
+                        if let Some(tokens) = event["usage"]["output_tokens"].as_f64() {
+                            self.usage = Some(tokens);
+                        }
+                    }
+                    "message_stop" => {
+                        self.finished = true;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let choice = &event["choices"][0];
             self.sample
                 .content(&choice["delta"], Some(ms), &mut self.notes);
@@ -175,23 +210,31 @@ pub(super) async fn cloud(
     thinking: services::Thinking,
     progress: impl FnMut(Measurement, &str, &str),
 ) -> Result<Measurement, String> {
-    cloud_with_web(service, dir, system, text, thinking, false, progress).await
+    cloud_with_options(service, dir, system, text, thinking, false, None, progress).await
 }
 
-pub(super) async fn cloud_with_web(
+pub(super) async fn cloud_with_options(
     service: &Service,
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
     thinking: services::Thinking,
     web_search: bool,
+    workspace_id: Option<&str>,
     mut progress: impl FnMut(Measurement, &str, &str),
 ) -> Result<Measurement, String> {
     let start = Instant::now();
     let elapsed = || start.elapsed().as_millis() as u64;
-    let mut response =
-        services::chat_with_options(service, dir, system, text, Some(thinking), web_search)
-            .await?;
+    let mut response = services::chat_with_full_options(
+        service,
+        dir,
+        system,
+        text,
+        Some(thinking),
+        web_search,
+        workspace_id,
+    )
+    .await?;
     if response
         .headers()
         .get("content-type")
@@ -199,14 +242,21 @@ pub(super) async fn cloud_with_web(
         .is_some_and(|v| v.contains("application/json"))
     {
         let value = services::read_response(&mut response).await?;
-        services::response_text(&value)?;
+        let text_out = services::response_text(&value)?;
         let mut sample = Measurement::default();
         let mut notes = String::new();
-        sample.content(&value["choices"][0]["message"], None, &mut notes);
+        if value.get("content").and_then(Value::as_array).is_some() {
+            sample.output = text_out;
+        } else {
+            sample.content(&value["choices"][0]["message"], None, &mut notes);
+        }
         if !notes.is_empty() {
             progress(Measurement::default(), "", &notes);
         }
-        sample.count(value["usage"]["completion_tokens"].as_f64(), elapsed());
+        let tokens = value["usage"]["completion_tokens"]
+            .as_f64()
+            .or_else(|| value["usage"]["output_tokens"].as_f64());
+        sample.count(tokens, elapsed());
         sample.finished = true;
         return Ok(sample);
     }
@@ -386,6 +436,7 @@ mod tests {
             id: "demo".into(),
             model: "demo".into(),
             endpoint: "https://example.org".into(),
+            ..Default::default()
         });
         let job = Job {
             page: Page::Developer,

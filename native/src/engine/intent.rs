@@ -362,6 +362,7 @@ mod tests {
             id: "test".into(),
             model: "sample".into(),
             endpoint: "https://example.org".into(),
+            ..Default::default()
         };
         p.selection
             .routes

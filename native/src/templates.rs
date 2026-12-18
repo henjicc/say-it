@@ -379,6 +379,7 @@ mod tests {
                 id: "s1".into(),
                 endpoint: endpoint.into(),
                 model: model.into(),
+                ..Default::default()
             };
             let native_web = crate::services::supports_native_web_search(&service);
             let mut p = crate::application::Preferences {

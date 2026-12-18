@@ -1077,13 +1077,19 @@ impl Job {
                         if self.page==Page::Dictation {
                             let prompt=p.render_dictation(text,service,screen)?;
                             let (system,prompt)=route.online_prompt(prompt,p.dictation_scene.unwrap_or("通用"));
-                            let raw=crate::services::complete(service,self.credentials.clone(),&system,&prompt).await?;
+                            let raw=crate::services::complete_with_workspace(
+                                service,
+                                self.credentials.clone(),
+                                &system,
+                                &prompt,
+                                crate::services::bailian_workspace(p),
+                            ).await?;
                             route.online(raw,text)
                         }else if task==Task::Ask && p.assistant.reasoning!=crate::services::Thinking::Model{
                             let web_search = p.assistant.web_search_enabled
                                 && crate::services::supports_native_web_search(service);
                             let system=p.assistant.system_with_web(task,&self.command,web_search);
-                            let reply=bench::cloud_with_web(service,self.credentials.clone(),&system,text,p.assistant.reasoning,web_search,|_,delta,notes|{
+                            let reply=bench::cloud_with_options(service,self.credentials.clone(),&system,text,p.assistant.reasoning,web_search,crate::services::bailian_workspace(p),|_,delta,notes|{
                                 if !delta.is_empty() || !notes.is_empty(){
                                     let _=self.tx.send(Event::AnswerDelta{delta:delta.into(),notes:notes.into()});
                                 }

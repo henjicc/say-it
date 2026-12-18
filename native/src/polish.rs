@@ -136,8 +136,11 @@ impl Preferences {
     }
 
     pub fn share_vocabulary(&self) -> bool {
-        self.dictation_service()
-            .is_some_and(|service| self.polish_consent.as_ref() == Some(service))
+        self.dictation_service().is_some_and(|service| {
+            self.polish_consent
+                .as_ref()
+                .is_some_and(|consent| consent.same_target(service))
+        })
     }
 
     pub fn render_dictation(
@@ -147,7 +150,10 @@ impl Preferences {
         screen: &str,
     ) -> Result<String, String> {
         let item = self.polish_templates.current();
-        let share = self.share_vocabulary() && self.dictation_service() == Some(service);
+        let share = self.share_vocabulary()
+            && self
+                .dictation_service()
+                .is_some_and(|current| current.same_target(service));
         let words = if share && item.prompt.contains(HOTWORDS_PLACEHOLDER) {
             self.hotwords().collect::<Vec<_>>().join("、")
         } else {
@@ -216,6 +222,7 @@ mod tests {
             id: "demo".into(),
             model: "test".into(),
             endpoint: "https://example.invalid/v1".into(),
+            ..Default::default()
         };
         p.services.push(service.clone());
         p.selection

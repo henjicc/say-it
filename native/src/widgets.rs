@@ -536,7 +536,7 @@ pub fn toggle(
     row(label, switch(label, checked, flip))
 }
 pub fn switch(
-    label: &'static str,
+    label: &str,
     checked: impl Fn() -> bool + 'static,
     flip: impl Fn() + 'static,
 ) -> View {

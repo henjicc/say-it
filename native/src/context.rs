@@ -26,7 +26,9 @@ impl Preferences {
             Permission::Local => {
                 self.execution != ExecutionMode::Cloud && self.dictation_route().is_none()
             }
-            Permission::Online(service) => self.dictation_service() == Some(service),
+            Permission::Online(service) => self
+                .dictation_service()
+                .is_some_and(|current| current.same_target(service)),
         }
     }
     pub fn clear_context_access(&mut self) {
@@ -110,6 +112,7 @@ mod tests {
             id: "sample".into(),
             model: "example".into(),
             endpoint: "https://example.invalid".into(),
+            ..Default::default()
         };
         p.services.push(service.clone());
         p.selection

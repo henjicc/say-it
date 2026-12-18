@@ -61,6 +61,20 @@ fn endpoint(value: &str) -> Result<Url, String> {
     if !(url.scheme() == "https" || local && url.scheme() == "http") || url.host().is_none() {
         return Err("远程服务必须使用 HTTPS".into());
     }
+    let host_lower = url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if host_matches(&host_lower, "anthropic.com")
+        && (url.path().ends_with("/v1/messages") || url.path().ends_with("/v1/messages/"))
+    {
+        if url.path().ends_with("/v1/messages/") {
+            url.path_segments_mut()
+                .map_err(|_| "服务地址不正确")?
+                .pop_if_empty();
+        }
+        return Ok(url);
+    }
     if url.path().ends_with("/chat/completions/") {
         url.path_segments_mut()
             .map_err(|_| "服务地址不正确")?
@@ -75,28 +89,107 @@ fn endpoint(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+pub(crate) fn endpoint_url(value: &str) -> Result<String, String> {
+    endpoint(value).map(Into::into)
+}
+
+pub(crate) fn official_llm_endpoint(adapter: &str) -> Option<&'static str> {
+    match adapter {
+        "bailian" => Some("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"),
+        "volcengine" => Some("https://ark.cn-beijing.volces.com/api/v3/chat/completions"),
+        "siliconflow" => Some("https://api.siliconflow.cn/v1/chat/completions"),
+        "groq" => Some("https://api.groq.com/openai/v1/chat/completions"),
+        "deepseek" => Some("https://api.deepseek.com/v1/chat/completions"),
+        "mimo" => Some("https://api.xiaomimimo.com/v1/chat/completions"),
+        "bigmodel" => Some("https://open.bigmodel.cn/api/paas/v4/chat/completions"),
+        "minimax" => Some("https://api.minimax.cn/v1/chat/completions"),
+        "gemini" => Some("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+        "openai" => Some("https://api.openai.com/v1/chat/completions"),
+        "anthropic" => Some("https://api.anthropic.com/v1/messages"),
+        "kimi" => Some("https://api.moonshot.cn/v1/chat/completions"),
+        "ppio" => Some("https://api.ppio.com/openai/chat/completions"),
+        "open_router" => Some("https://openrouter.ai/api/v1/chat/completions"),
+        _ => None,
+    }
+}
+
+pub(crate) fn provider_adapter(id: &str) -> Option<&str> {
+    match id {
+        "bailian" => Some("bailian"),
+        "volcengine" => Some("volcengine"),
+        "siliconflow" => Some("siliconflow"),
+        "llm-groq" => Some("groq"),
+        "llm-deepseek" => Some("deepseek"),
+        "llm-mimo" => Some("mimo"),
+        "llm-bigmodel" => Some("bigmodel"),
+        "llm-minimax" => Some("minimax"),
+        "llm-gemini" => Some("gemini"),
+        other => other.strip_prefix("llm-").and_then(|rest| {
+            // 自定义添加的供应商 ID 形如 llm-openai-xxxx 或 llm-open_router-xxxx。
+            [
+                "open_router",
+                "openai",
+                "anthropic",
+                "kimi",
+                "ppio",
+                "custom",
+                "deepseek",
+                "mimo",
+                "bigmodel",
+                "minimax",
+                "gemini",
+            ]
+            .into_iter()
+            .find(|prefix| rest == *prefix || rest.starts_with(&format!("{prefix}-")))
+        }),
+    }
+}
+
+pub(crate) fn custom_endpoint_account(provider_id: &str, endpoint: &str) -> String {
+    format!("provider:{}:{}:{}", provider_id.len(), provider_id, endpoint)
+}
+
 pub fn directory() -> Option<PathBuf> {
     nsh_core::element::data_dir().map(|v| v.join("credentials"))
 }
 
 impl Service {
-    fn account(&self) -> String {
+    pub(crate) fn account(&self) -> String {
+        if let Some(pid) = self.provider_id.as_deref() {
+            if pid == "volcengine"
+                && official_llm_endpoint("volcengine") == Some(self.endpoint.as_str())
+            {
+                return engine::cloud::account_field("volcengine", "arkApiKey");
+            }
+            if let Some(adapter) = provider_adapter(pid)
+                && official_llm_endpoint(adapter) == Some(self.endpoint.as_str())
+            {
+                return engine::cloud::account(pid);
+            }
+            // 自定义接口密钥必须与保存时的目标地址绑定，改写普通偏好地址不能重定向凭据。
+            return custom_endpoint_account(pid, &self.endpoint);
+        }
         // 密钥与保存时的请求目标绑定，更改普通偏好中的地址不能重定向凭据。
         format!("{}:{}:{}", self.id.len(), self.id, self.endpoint)
     }
     pub fn title(&self) -> String {
+        let display = self
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.model);
         if let Some(agent) = self.endpoint.strip_prefix("acp:") {
             let label = if agent.is_empty() { "ACP" } else { agent };
-            return format!("{} · {}", self.model, label);
+            return format!("{display} · {label}");
         }
         let host = Url::parse(&self.endpoint)
             .ok()
             .and_then(|v| v.host_str().map(str::to_owned))
             .unwrap_or_default();
         if host.is_empty() {
-            self.model.clone()
+            display.to_owned()
         } else {
-            format!("{} · {}", self.model, host)
+            format!("{display} · {host}")
         }
     }
 }
@@ -146,7 +239,10 @@ fn service_adapter(service: &Service) -> &'static str {
         "bigmodel"
     } else if host_matches(&host, "xiaomimimo.com") {
         "mimo"
-    } else if host_matches(&host, "minimaxi.com") || host_matches(&host, "minimax.chat") {
+    } else if host_matches(&host, "minimaxi.com")
+        || host_matches(&host, "minimax.chat")
+        || host_matches(&host, "minimax.cn")
+    {
         "minimax"
     } else {
         "custom"
@@ -284,7 +380,12 @@ impl Preferences {
         let before = self.caption_service_id().map(str::to_owned);
         let dictation = self.dictation_service().cloned();
         change(self);
-        if self.dictation_service() != dictation.as_ref() {
+        let same_dictation = match (self.dictation_service(), dictation.as_ref()) {
+            (Some(a), Some(b)) => a.same_target(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_dictation {
             self.clear_polish_access();
             if self.dictation_service().is_some() {
                 self.polish = false;
@@ -438,13 +539,17 @@ impl Preferences {
         }
         self.services.iter().find(|v| v.id == id)
     }
-    fn remove_service(&mut self, id: &str) {
+    pub(crate) fn remove_service(&mut self, id: &str) {
         #[cfg(windows)]
         if self.assistant.auto_speak.as_deref() == Some(id) {
             self.assistant.auto_speak = None;
         }
         if self.dictation_service().is_some_and(|s| s.id == id) {
+            self.clear_polish_access();
             self.polish = false;
+        }
+        if self.style.translate && self.caption_service_id() == Some(id) {
+            self.style.translate = false;
         }
         for choices in std::iter::once(&mut self.selection).chain(self.saved_choices.values_mut()) {
             let default = choices.routes.get(DEFAULT_MODEL).is_some_and(|v| v == id);
@@ -453,6 +558,168 @@ impl Preferences {
                 .retain(|_, v| v != id && !(default && v == FOLLOW));
         }
         self.services.retain(|v| v.id != id);
+    }
+
+    pub(crate) fn llm_visibility_key(provider_id: &str, model: &str) -> String {
+        format!("llm:{provider_id}:{model}")
+    }
+
+    pub(crate) fn llm_key_owner(provider_id: &str) -> String {
+        if provider_id == "volcengine" {
+            "volcengine:arkApiKey".into()
+        } else {
+            provider_id.to_owned()
+        }
+    }
+
+    pub(crate) fn provider_llm_ready(&self, provider_id: &str) -> bool {
+        if let Some(cp) = self.custom_providers.iter().find(|c| c.id == provider_id) {
+            if cp.is_acp() {
+                return cp.acp.as_ref().is_some_and(|a| a.ready);
+            }
+            if cp.kind == "llm:custom" {
+                return endpoint(&cp.endpoint).is_ok() && self.asr_keys.contains(provider_id);
+            }
+            return self.asr_keys.contains(provider_id);
+        }
+        self.asr_keys.contains(&Self::llm_key_owner(provider_id))
+    }
+
+    /// 把所有已配置供应商中开启的大模型同步到 `services`（保留用户独立旧服务），避免假开关。
+    pub(crate) fn sync_provider_services(&mut self) {
+        let mut generated: Vec<Service> = Vec::new();
+        let mut push_provider = |pid: &str,
+                                 adapter: &str,
+                                 endpoint_str: &str,
+                                 ready: bool,
+                                 acp_models: Option<&[engine::cloud::wire::AcpModelInfo]>| {
+            if !ready || endpoint_str.is_empty() {
+                return;
+            }
+            let mut seen = std::collections::HashSet::new();
+            if let Some(list) = acp_models {
+                for m in list {
+                    if !seen.insert(m.id.clone()) {
+                        continue;
+                    }
+                    let vis_key = Self::llm_visibility_key(pid, &m.id);
+                    if !self.asr_visibility.get(&vis_key).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    let thinking = self
+                        .llm_thinking
+                        .get(&vis_key)
+                        .cloned()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!m.default_reasoning.is_empty()).then(|| m.default_reasoning.clone()));
+                    generated.push(Service {
+                        id: format!("provider:{pid}:{}", m.id),
+                        endpoint: endpoint_str.to_owned(),
+                        model: m.id.clone(),
+                        provider_id: Some(pid.to_owned()),
+                        thinking,
+                        label: (!m.label.is_empty() && m.label != m.id).then(|| m.label.clone()),
+                    });
+                }
+            } else {
+                for rec in crate::provider::recommended_llm_models(adapter) {
+                    if !seen.insert(rec.id.clone()) {
+                        continue;
+                    }
+                    let vis_key = Self::llm_visibility_key(pid, &rec.id);
+                    let default_shown = rec.shown_by_default.unwrap_or(true);
+                    if !self
+                        .asr_visibility
+                        .get(&vis_key)
+                        .copied()
+                        .unwrap_or(default_shown)
+                    {
+                        continue;
+                    }
+                    generated.push(Service {
+                        id: format!("provider:{pid}:{}", rec.id),
+                        endpoint: endpoint_str.to_owned(),
+                        model: rec.id.clone(),
+                        provider_id: Some(pid.to_owned()),
+                        thinking: self.llm_thinking.get(&vis_key).cloned(),
+                        label: Some(rec.label.clone()),
+                    });
+                }
+            }
+            if let Some(manual) = self.provider_models.get(pid) {
+                for model_id in manual {
+                    let trimmed = model_id.trim();
+                    if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                        continue;
+                    }
+                    let vis_key = Self::llm_visibility_key(pid, trimmed);
+                    if !self.asr_visibility.get(&vis_key).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    generated.push(Service {
+                        id: format!("provider:{pid}:{trimmed}"),
+                        endpoint: endpoint_str.to_owned(),
+                        model: trimmed.to_owned(),
+                        provider_id: Some(pid.to_owned()),
+                        thinking: self.llm_thinking.get(&vis_key).cloned(),
+                        label: None,
+                    });
+                }
+            }
+        };
+
+        for (pid, _) in engine::cloud::PROVIDERS {
+            let ready = self.provider_llm_ready(pid);
+            if let Some(adapter) = provider_adapter(pid)
+                && let Some(ep) = official_llm_endpoint(adapter)
+            {
+                push_provider(pid, adapter, ep, ready, None);
+            }
+        }
+
+        let custom_snapshot = self.custom_providers.clone();
+        for cp in &custom_snapshot {
+            let ready = self.provider_llm_ready(&cp.id);
+            if cp.is_acp() {
+                let ep = format!("acp:{}", cp.display_name);
+                let models = cp
+                    .acp
+                    .as_ref()
+                    .map(|a| a.models.as_slice())
+                    .unwrap_or(&[]);
+                push_provider(&cp.id, cp.adapter(), &ep, ready, Some(models));
+            } else if cp.kind == "llm:custom" {
+                if let Ok(url) = endpoint(&cp.endpoint) {
+                    push_provider(&cp.id, "custom", url.as_str(), ready, None);
+                }
+            } else if let Some(ep) = official_llm_endpoint(cp.adapter()) {
+                push_provider(&cp.id, cp.adapter(), ep, ready, None);
+            }
+        }
+
+        let manual_legacy: Vec<Service> = self
+            .services
+            .iter()
+            .filter(|s| s.provider_id.is_none())
+            .cloned()
+            .collect();
+        let next_ids: std::collections::HashSet<String> = manual_legacy
+            .iter()
+            .chain(&generated)
+            .map(|s| s.id.clone())
+            .collect();
+        let removed: Vec<String> = self
+            .services
+            .iter()
+            .filter(|s| s.provider_id.is_some() && !next_ids.contains(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        for id in &removed {
+            self.remove_service(id);
+        }
+        let mut next_services = manual_legacy;
+        next_services.extend(generated);
+        self.services = next_services;
     }
 }
 
@@ -508,6 +775,51 @@ impl Thinking {
     }
 }
 
+pub(crate) fn update_models_and_delete_credential(
+    s: Studio,
+    account: Option<&str>,
+    change: impl FnOnce(&mut Preferences),
+) -> Result<(), String> {
+    if s.preview {
+        s.update_models(change);
+        return Ok(());
+    }
+    let was_enabled = s.prefs.with_untracked(|p| p.polish);
+    let mut next = s.prefs.get_untracked();
+    let captions = next.change_models(change);
+    let dictation = was_enabled && !next.polish;
+    if let Some(acc) = account {
+        save_credential(s, next, acc, "")?;
+    } else {
+        s.prefs.set(next);
+    }
+    let message = match (dictation, captions) {
+        (true, true) => Some("模型已更换，请分别重新开启智能润色和双语翻译。"),
+        (true, false) => Some("听写模型已更换。要发送听写文字，请在语音输入中重新开启智能润色。"),
+        (false, true) => Some("翻译服务已更换。要逐句发送字幕，请在实时字幕中重新开启双语翻译。"),
+        _ => None,
+    };
+    if let Some(msg) = message {
+        s.message.set(msg.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn bailian_workspace(p: &Preferences) -> Option<&str> {
+    p.provider_config
+        .get("bailian")
+        .and_then(|m| m.get("workspaceId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+}
+
+fn is_anthropic_messages(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|h| host_matches(&h.to_ascii_lowercase(), "anthropic.com"))
+        && url.path().ends_with("/v1/messages")
+}
+
 pub async fn request(
     service: &Service,
     dir: Option<PathBuf>,
@@ -528,7 +840,7 @@ pub async fn request(
         Task::Polish => polish_prompt(p),
         Task::Optimize => return Err("请从字幕编辑器启动 AI 优化".into()),
     };
-    complete_with_web(service, dir, &system, text, web_search).await
+    complete_with_options(service, dir, &system, text, web_search, bailian_workspace(p)).await
 }
 
 pub async fn complete(
@@ -537,39 +849,57 @@ pub async fn complete(
     system: &str,
     text: &str,
 ) -> Result<String, String> {
-    complete_with_web(service, dir, system, text, false).await
+    complete_with_options(service, dir, system, text, false, None).await
 }
 
-async fn complete_with_web(
+pub(crate) async fn complete_with_workspace(
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    workspace_id: Option<&str>,
+) -> Result<String, String> {
+    complete_with_options(service, dir, system, text, false, workspace_id).await
+}
+
+async fn complete_with_options(
     service: &Service,
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
     web_search: bool,
+    workspace_id: Option<&str>,
 ) -> Result<String, String> {
-    let mut response = chat_with_options(service, dir, system, text, None, web_search).await?;
+    let mut response =
+        chat_with_full_options(service, dir, system, text, None, web_search, workspace_id).await?;
     let value = read_response(&mut response).await?;
     response_text(&value)
 }
 
-pub(crate) async fn chat(
-    service: &Service,
-    dir: Option<PathBuf>,
-    system: &str,
-    text: &str,
-    stream: Option<Thinking>,
-) -> Result<reqwest::Response, String> {
-    chat_with_options(service, dir, system, text, stream, false).await
+fn openai_model_effort(thinking: Option<&str>) -> Option<&'static str> {
+    // 仅显式指定思考档位时下发 reasoning_effort；"zero"/空值不发 "none"，避免不支持该参数的兼容接口 HTTP 400。
+    match thinking?.trim() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
 }
 
-pub(crate) async fn chat_with_options(
+pub(crate) async fn chat_with_full_options(
     service: &Service,
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
     stream: Option<Thinking>,
     web_search: bool,
+    workspace_id: Option<&str>,
 ) -> Result<reqwest::Response, String> {
+    if service.endpoint.starts_with("acp:") {
+        return Err("ACP 本地 Agent 实时对话需要正式版 ACP 会话引擎，请切换云端模型或在正式版中使用".into());
+    }
     let url = endpoint(&service.endpoint)?;
     let vault = LocalCredentialVault::open(dir.ok_or("无法定位测试版凭据目录")?)?;
     let key = Zeroizing::new(vault.get(&service.account())?.ok_or("请重新填写 API Key")?);
@@ -579,23 +909,50 @@ pub(crate) async fn chat_with_options(
         .timeout(std::time::Duration::from_secs(90))
         .build()
         .map_err(|_| "无法初始化模型服务")?;
-    let mut request = serde_json::json!({
-        "model":service.model,"messages":[{"role":"system","content":system},{"role":"user","content":text}]
-    });
-    if web_search && supports_native_web_search(service) {
-        request["enable_search"] = true.into();
-    }
-    if let Some(effort) = stream {
-        request["stream"] = true.into();
-        request["stream_options"] = serde_json::json!({"include_usage":true});
-        if let Some(value) = effort.effort() {
+    let req_builder = if is_anthropic_messages(&url) {
+        let mut request = serde_json::json!({
+            "model": service.model,
+            "max_tokens": 4096,
+            "system": system,
+            "messages": [{"role": "user", "content": text}]
+        });
+        if stream.is_some() {
+            request["stream"] = true.into();
+        }
+        client
+            .post(url)
+            .header("x-api-key", key.as_str())
+            .header("anthropic-version", "2023-06-01")
+            .json(&request)
+    } else {
+        let mut request = serde_json::json!({
+            "model": service.model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]
+        });
+        if web_search && supports_native_web_search(service) {
+            request["enable_search"] = true.into();
+        }
+        let model_effort = openai_model_effort(service.thinking.as_deref());
+        if let Some(effort) = stream {
+            request["stream"] = true.into();
+            request["stream_options"] = serde_json::json!({"include_usage": true});
+            if let Some(value) = effort.effort().or(model_effort) {
+                request["reasoning_effort"] = value.into();
+            }
+        } else if let Some(value) = model_effort {
             request["reasoning_effort"] = value.into();
         }
-    }
-    let response = client
-        .post(url)
-        .bearer_auth(key.as_str())
-        .json(&request)
+        let mut builder = client.post(url).bearer_auth(key.as_str());
+        if service_adapter(service) == "bailian"
+            && let Some(ws) = workspace_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            builder = builder.header("X-DashScope-WorkSpace", ws);
+        }
+        builder.json(&request)
+    };
+    let response = req_builder
         .send()
         .await
         .map_err(|e| {
@@ -630,6 +987,27 @@ pub(crate) async fn read_response(
 }
 
 pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String> {
+    if let Some(blocks) = value.get("content").and_then(|c| c.as_array()) {
+        if value["stop_reason"]
+            .as_str()
+            .is_some_and(|reason| !matches!(reason, "end_turn" | "stop_sequence"))
+        {
+            return Err("模型未完整输出".into());
+        }
+        let mut out = String::new();
+        for block in blocks {
+            if block["type"].as_str() == Some("text")
+                && let Some(chunk) = block["text"].as_str()
+            {
+                out.push_str(chunk);
+            }
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            return Err("模型未返回文本".into());
+        }
+        return Ok(trimmed.to_owned());
+    }
     if value["choices"][0]["finish_reason"]
         .as_str()
         .is_some_and(|reason| reason != "stop")
@@ -644,102 +1022,808 @@ pub(crate) fn response_text(value: &serde_json::Value) -> Result<String, String>
         .ok_or("模型未返回文本".into())
 }
 
+struct CloudPreset {
+    adapter: &'static str,
+    name: &'static str,
+    default_model: &'static str,
+    key_url: Option<&'static str>,
+}
+
+const CLOUD_PRESETS: [CloudPreset; 11] = [
+    CloudPreset {
+        adapter: "openai",
+        name: "OpenAI",
+        default_model: "gpt-4o-mini",
+        key_url: Some("https://platform.openai.com/api-keys"),
+    },
+    CloudPreset {
+        adapter: "anthropic",
+        name: "Anthropic",
+        default_model: "claude-haiku-5-5",
+        key_url: Some("https://platform.claude.com/settings/keys"),
+    },
+    CloudPreset {
+        adapter: "gemini",
+        name: "Google Gemini",
+        default_model: "gemini-3.5-flash-lite",
+        key_url: Some("https://aistudio.google.com/app/apikey"),
+    },
+    CloudPreset {
+        adapter: "kimi",
+        name: "Kimi",
+        default_model: "kimi-k3.1-pro",
+        key_url: Some("https://platform.kimi.com/console/api-keys"),
+    },
+    CloudPreset {
+        adapter: "bigmodel",
+        name: "智谱 GLM",
+        default_model: "glm-5.3-flash",
+        key_url: Some("https://open.bigmodel.cn/usercenter/apikeys"),
+    },
+    CloudPreset {
+        adapter: "deepseek",
+        name: "DeepSeek",
+        default_model: "deepseek-flash",
+        key_url: Some("https://platform.deepseek.com/api_keys"),
+    },
+    CloudPreset {
+        adapter: "mimo",
+        name: "小米 MiMo",
+        default_model: "mimo-v2.6-flash",
+        key_url: Some("https://platform.xiaomimimo.com/"),
+    },
+    CloudPreset {
+        adapter: "minimax",
+        name: "MiniMax",
+        default_model: "MiniMax-M3.1-Flash",
+        key_url: Some("https://platform.minimaxi.com/console/access?tab=api-keys"),
+    },
+    CloudPreset {
+        adapter: "ppio",
+        name: "派欧云",
+        default_model: "deepseek/deepseek-v4.1-flash",
+        key_url: Some("https://ppio.com/settings/key-management"),
+    },
+    CloudPreset {
+        adapter: "open_router",
+        name: "OpenRouter",
+        default_model: "deepseek/deepseek-v4.1-flash",
+        key_url: Some("https://openrouter.ai/settings/keys"),
+    },
+    CloudPreset {
+        adapter: "custom",
+        name: "自定义 OpenAI 兼容接口",
+        default_model: "",
+        key_url: None,
+    },
+];
+
+fn fallback_acp_presets(preview: bool) -> Vec<engine::cloud::wire::AcpPresetInfo> {
+    use engine::cloud::wire::AcpPresetInfo;
+    vec![
+        AcpPresetInfo {
+            id: "codex".into(),
+            name: "Codex".into(),
+            detected: preview,
+            runtime_label: if preview { "codex-acp".into() } else { String::new() },
+            missing_hint: "需安装 Node.js（npx）或全局安装 codex-acp".into(),
+            needs_node: true,
+            compliance_warning: false,
+            compliance_note: String::new(),
+        },
+        AcpPresetInfo {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            detected: preview,
+            runtime_label: if preview {
+                "agy acp（原生二进制）".into()
+            } else {
+                String::new()
+            },
+            missing_hint: "需安装 Antigravity CLI（agy）并完成登录".into(),
+            needs_node: false,
+            compliance_warning: false,
+            compliance_note: String::new(),
+        },
+        AcpPresetInfo {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            detected: false,
+            runtime_label: String::new(),
+            missing_hint: "需安装官方 Claude Code CLI 与 Node.js".into(),
+            needs_node: true,
+            compliance_warning: true,
+            compliance_note: "Anthropic 对第三方客户端走个人订阅风控较严；本通道仅直连未修改官方适配器，如受限建议改用 API Key。".into(),
+        },
+        AcpPresetInfo {
+            id: "custom".into(),
+            name: "自定义 Agent".into(),
+            detected: true,
+            runtime_label: "ACP v1 stdio".into(),
+            missing_hint: String::new(),
+            needs_node: false,
+            compliance_warning: false,
+            compliance_note: String::new(),
+        },
+    ]
+}
+
 pub fn form(s: Studio) -> View {
-    let addr = signal(String::new());
-    let model = signal(String::new());
-    let secret = signal(String::new());
-    let error = signal(String::new());
+    use nsh_core::overlay::{Align, Placement};
     let t = theme();
-    let save = move || -> Result<(), String> {
-        let url = endpoint(&addr.get_untracked())?;
-        let model = model.get_untracked().trim().to_owned();
-        let key = Zeroizing::new(secret.get_untracked());
-        if model.is_empty() || key.trim().is_empty() {
-            return Err("请填写模型 ID 和 API Key".into());
-        }
-        let mut service = Service {
-            id: uuid::Uuid::new_v4().to_string(),
-            endpoint: url.into(),
-            model,
-        };
-        if let Some(existing) = s.prefs.with_untracked(|p| {
-            p.services
-                .iter()
-                .find(|v| v.title() == service.title())
-                .cloned()
-        }) {
-            if existing.endpoint != service.endpoint {
-                return Err("同名模型已使用其他服务路径".into());
+    let initial_agent = s.preview
+        && matches!(
+            std::env::args().nth(11).as_deref(),
+            Some("addagent" | "addagentclaude" | "addagentcustom")
+        );
+    let tab = signal(usize::from(initial_agent));
+    let preset_idx = signal(
+        if s.preview && std::env::args().nth(11).as_deref() == Some("addcustom") {
+            CLOUD_PRESETS.len() - 1
+        } else {
+            0usize
+        },
+    );
+    let menu_open = signal(false);
+    let menu_anchor = element_ref();
+    let addr = signal(String::new());
+    let custom_model = signal(String::new());
+    let secret = signal(String::new());
+    let show_secret = signal(false);
+
+    let acp_presets = signal(fallback_acp_presets(s.preview));
+    let acp_loaded = signal(s.preview);
+    let acp_id = signal(match std::env::args().nth(11).as_deref() {
+        Some("addagentclaude") if s.preview => "claude".to_owned(),
+        Some("addagentcustom") if s.preview => "custom".to_owned(),
+        _ => "codex".to_owned(),
+    });
+    let custom_name = signal(String::new());
+    let custom_command = signal(String::new());
+    let custom_args = signal(String::new());
+    let error = signal(String::new());
+
+    if !s.preview {
+        spawn(async move {
+            let detected = nsh_core::element::blocking(|| {
+                engine::cloud::acp_request(engine::cloud::wire::AcpRequest::DetectPresets)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            if let Some(engine::cloud::wire::AcpReply::Presets(list)) = detected
+                && !list.is_empty()
+            {
+                acp_presets.set(list);
             }
-            service.id = existing.id;
-        }
-        let mut next = s.prefs.get_untracked();
-        let account = service.account();
-        if !next.services.contains(&service) {
-            next.services.push(service)
-        }
-        save_credential(s, next, &account, key.trim())?;
-        secret.set(String::new());
+            acp_loaded.set(true);
+        });
+    }
+
+    let select_added = move |builtin_tab: Option<usize>, custom_id: Option<String>| {
         s.modal.set(None);
+        if s.layout.get_untracked() == application::Layout::Pro {
+            s.go(Page::Models);
+            if let Some(tab_id) = builtin_tab {
+                s.active_custom_provider.set(None);
+                s.tab.set(tab_id);
+            } else if let Some(cid) = custom_id {
+                s.active_custom_provider.set(Some(cid));
+                s.tab.set(crate::provider::CUSTOM_TAB);
+            }
+        }
+    };
+
+    let submit_cloud = move || -> Result<(), String> {
+        let preset = &CLOUD_PRESETS[preset_idx.get_untracked()];
+        let key = Zeroizing::new(secret.get_untracked());
+        if key.trim().is_empty() {
+            return Err("请填写 API Key".into());
+        }
+        // 已在内置列表里的 5 家云端供应商（DeepSeek/MiMo/智谱/MiniMax/Gemini）直接复用内置条目，避免侧栏重复。
+        let builtin_id = format!("llm-{}", preset.adapter);
+        if let Some(pos) = engine::cloud::PROVIDERS
+            .iter()
+            .position(|(id, _)| *id == builtin_id)
+        {
+            let mut next = s.prefs.get_untracked();
+            next.asr_keys.insert(builtin_id.clone());
+            next.sync_provider_services();
+            let acc = engine::cloud::account(&builtin_id);
+            save_credential(s, next, &acc, key.trim())?;
+            secret.set(String::new());
+            select_added(Some(crate::provider::FIRST + pos), None);
+            return Ok(());
+        }
+
+        let (endpoint_str, account_key, display_name) = if preset.adapter == "custom" {
+            let url = endpoint(&addr.get_untracked())?;
+            let url_str: String = url.into();
+            let host = Url::parse(&url_str)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| "自定义接口".into());
+            let id = format!(
+                "llm-custom-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
+            let acc = custom_endpoint_account(&id, &url_str);
+            let mut next = s.prefs.get_untracked();
+            next.custom_providers.push(application::CustomProvider {
+                id: id.clone(),
+                kind: "llm:custom".into(),
+                display_name: host,
+                endpoint: url_str,
+                keep_loaded: false,
+                command: String::new(),
+                args: Vec::new(),
+                acp: None,
+            });
+            let init_model = custom_model.get_untracked().trim().to_owned();
+            if !init_model.is_empty() {
+                next.provider_models
+                    .entry(id.clone())
+                    .or_default()
+                    .push(init_model);
+            }
+            next.asr_keys.insert(id.clone());
+            next.sync_provider_services();
+            save_credential(s, next, &acc, key.trim())?;
+            secret.set(String::new());
+            select_added(None, Some(id));
+            return Ok(());
+        } else {
+            let expected_kind = format!("llm:{}", preset.adapter);
+            if let Some(existing_id) = s.prefs.with_untracked(|p| {
+                p.custom_providers
+                    .iter()
+                    .find(|c| c.kind == expected_kind)
+                    .map(|c| c.id.clone())
+            }) {
+                let mut next = s.prefs.get_untracked();
+                next.asr_keys.insert(existing_id.clone());
+                next.sync_provider_services();
+                let acc = engine::cloud::account(&existing_id);
+                save_credential(s, next, &acc, key.trim())?;
+                secret.set(String::new());
+                select_added(None, Some(existing_id));
+                return Ok(());
+            }
+            let ep = official_llm_endpoint(preset.adapter)
+                .ok_or_else(|| format!("不支持的服务类型：{}", preset.adapter))?;
+            let id = format!(
+                "llm-{}-{}",
+                preset.adapter,
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
+            (ep.to_owned(), engine::cloud::account(&id), (id, preset.name.to_owned()))
+        };
+
+        let (id, display_name) = display_name;
+        let mut next = s.prefs.get_untracked();
+        next.custom_providers.push(application::CustomProvider {
+            id: id.clone(),
+            kind: format!("llm:{}", preset.adapter),
+            display_name,
+            endpoint: endpoint_str,
+            keep_loaded: false,
+            command: String::new(),
+            args: Vec::new(),
+            acp: None,
+        });
+        if !preset.default_model.is_empty()
+            && crate::provider::recommended_llm_models(preset.adapter).is_empty()
+        {
+            next.provider_models
+                .entry(id.clone())
+                .or_default()
+                .push(preset.default_model.to_owned());
+        }
+        next.asr_keys.insert(id.clone());
+        next.sync_provider_services();
+        save_credential(s, next, &account_key, key.trim())?;
+        secret.set(String::new());
+        select_added(None, Some(id));
         Ok(())
     };
+
+    let submit_agent = move || {
+        let chosen_id = acp_id.get_untracked();
+        let presets = acp_presets.get_untracked();
+        let selected = presets
+            .iter()
+            .find(|item| item.id == chosen_id)
+            .cloned()
+            .unwrap_or_else(|| presets[0].clone());
+        let cmd_str = custom_command.get_untracked().trim().to_owned();
+        if chosen_id == "custom" && cmd_str.is_empty() {
+            error.set("请先填写自定义 ACP Agent 的启动命令".into());
+            return;
+        }
+        if chosen_id != "custom" {
+            let expected_kind = format!("acp:{chosen_id}");
+            if let Some(existing_id) = s.prefs.with_untracked(|p| {
+                p.custom_providers
+                    .iter()
+                    .find(|c| c.kind == expected_kind)
+                    .map(|c| c.id.clone())
+            }) {
+                select_added(None, Some(existing_id.clone()));
+                if !s.preview {
+                    crate::provider::start_probe_acp(s, existing_id);
+                }
+                return;
+            }
+        }
+        let name = if chosen_id == "custom" {
+            let trimmed = custom_name.get_untracked().trim().to_owned();
+            if trimmed.is_empty() {
+                "自定义 Agent".into()
+            } else {
+                trimmed
+            }
+        } else {
+            selected.name.clone()
+        };
+        let args = if chosen_id == "custom" {
+            application::parse_cli_args(&custom_args.get_untracked())
+        } else {
+            Vec::new()
+        };
+        let id = format!(
+            "acp-{}-{}",
+            chosen_id,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let cp = application::CustomProvider {
+            id: id.clone(),
+            kind: format!("acp:{chosen_id}"),
+            display_name: name,
+            endpoint: String::new(),
+            keep_loaded: true,
+            command: if chosen_id == "custom" {
+                cmd_str
+            } else {
+                String::new()
+            },
+            args,
+            acp: None,
+        };
+        s.prefs.update(|p| {
+            p.custom_providers.push(cp.clone());
+            p.sync_provider_services();
+        });
+        select_added(None, Some(id.clone()));
+        if !s.preview {
+            crate::provider::start_probe_acp(s, id);
+        }
+    };
+
+    let can_submit = move || {
+        if tab.get() == 0 {
+            let p = &CLOUD_PRESETS[preset_idx.get()];
+            let endpoint_ok = p.adapter != "custom" || endpoint(&addr.get()).is_ok();
+            !secret.with(|v| v.trim().is_empty()) && endpoint_ok
+        } else {
+            acp_id.with(|id| id != "custom") || !custom_command.with(|c| c.trim().is_empty())
+        }
+    };
+
     view()
-        .gap(px(10.))
-        .child(line("服务地址 · OpenAI 兼容", 13., t.fg))
-        .child(editor(
-            "服务地址",
-            "https://example.com/v1/",
-            34.,
-            move || addr.get(),
-            move |v| addr.set(v.into()),
-        ))
-        .child(line("模型 ID", 13., t.fg))
-        .child(editor(
-            "模型 ID",
-            "输入模型 ID",
-            34.,
-            move || model.get(),
-            move |v| model.set(v.into()),
-        ))
-        .child(line("API Key", 13., t.fg))
+        .gap(px(14.))
         .child(
-            editor(
-                "API Key",
-                "输入 API Key",
-                34.,
-                move || secret.get(),
-                move |v| secret.set(v.into()),
-            )
-            .masked(true),
+            view().w(px(184.)).child(segments(
+                &["云端 API", "Agent"],
+                move || tab.get(),
+                move |i| {
+                    tab.set(i);
+                    menu_open.set(false);
+                    error.set(String::new());
+                },
+            )),
         )
-        .child(line(
-            "同一服务与模型再次保存会更新密钥。助手在提交时发送文本，开启云端实时翻译后会逐句发送字幕。服务商可能收费。",
-            12.,
-            t.muted,
+        .child(dynamic(move || {
+            if tab.get() == 0 {
+                let idx = preset_idx.get();
+                let preset = &CLOUD_PRESETS[idx];
+                let brand_id = format!("llm-{}", preset.adapter);
+                view()
+                    .gap(px(12.))
+                    .child(
+                        view()
+                            .gap(px(6.))
+                            .child(line("服务", 13., t.fg))
+                            .child(
+                                action("选择服务", move || menu_open.update(|v| *v = !*v))
+                                    .element_ref(&menu_anchor)
+                                    .h(px(34.))
+                                    .w_full()
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(t.edge))
+                                    .bg(rgb(t.surface))
+                                    .justify_between()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .min_w(px(0.))
+                                            .flex_1()
+                                            .child(crate::provider::brand(&brand_id, 16.))
+                                            .child(line(preset.name, 13., t.fg).truncate()),
+                                    )
+                                    .child(glyph("M6 9l6 6 6-6", t.muted, 14.)),
+                            )
+                            .child(
+                                overlay()
+                                    .anchor(&menu_anchor)
+                                    .placement(Placement::Bottom)
+                                    .align(Align::Start)
+                                    .offset(px(4.))
+                                    .on_cancel(move || menu_open.set(false))
+                                    .child(dynamic(move || {
+                                        if !menu_open.get() || outgoing() {
+                                            return view().into_element();
+                                        }
+                                        view()
+                                            .w(px(340.))
+                                            .max_h(px(280.))
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(rgb(t.edge))
+                                            .bg(rgb(t.overlay))
+                                            .shadow(menu_shadow())
+                                            .p(px(4.))
+                                            .child(
+                                                scroll().max_h(px(270.)).child(
+                                                    view().children(
+                                                        CLOUD_PRESETS.iter().enumerate().map(
+                                                            move |(i, item)| {
+                                                                let active = preset_idx.get() == i;
+                                                                let icon_key =
+                                                                    format!("llm-{}", item.adapter);
+                                                                action(item.name, move || {
+                                                                    preset_idx.set(i);
+                                                                    addr.set(String::new());
+                                                                    error.set(String::new());
+                                                                    menu_open.set(false);
+                                                                })
+                                                                .h(px(32.))
+                                                                .w_full()
+                                                                .px(px(8.))
+                                                                .rounded(px(5.))
+                                                                .justify_start()
+                                                                .gap(px(8.))
+                                                                .bg(rgb(if active {
+                                                                    t.soft
+                                                                } else {
+                                                                    t.overlay
+                                                                }))
+                                                                .hover(move |v| v.bg(rgb(t.hover)))
+                                                                .child(crate::provider::brand(
+                                                                    &icon_key, 15.,
+                                                                ))
+                                                                .child(line(
+                                                                    item.name,
+                                                                    13.,
+                                                                    if active { t.accent } else { t.fg },
+                                                                ))
+                                                            },
+                                                        ),
+                                                    ),
+                                                ),
+                                            )
+                                            .into_element()
+                                    })),
+                            ),
+                    )
+                    .when(preset.adapter == "custom", |v| {
+                        v.child(
+                            view()
+                                .gap(px(6.))
+                                .child(line("接口地址", 13., t.fg))
+                                .child(editor(
+                                    "接口地址",
+                                    "https://example.com/v1/",
+                                    34.,
+                                    move || addr.get(),
+                                    move |val| addr.set(val.into()),
+                                ))
+                                .child(line(
+                                    "填写服务商提供的服务地址（需支持 OpenAI 格式）",
+                                    11.5,
+                                    t.subtle,
+                                )),
+                        )
+                        .child(
+                            view()
+                                .gap(px(6.))
+                                .child(line("初始模型 ID（可选）", 13., t.fg))
+                                .child(editor(
+                                    "初始模型 ID",
+                                    "例如：gpt-4o-mini（添加后也可在模型列表新增）",
+                                    34.,
+                                    move || custom_model.get(),
+                                    move |val| custom_model.set(val.into()),
+                                )),
+                        )
+                    })
+                    .child(
+                        view()
+                            .gap(px(6.))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(line("API Key", 13., t.fg))
+                                    .when_some(preset.key_url, |v, link| {
+                                        let label = format!("获取 {} API Key", preset.name);
+                                        v.child(
+                                            action(&label, move || {
+                                                spawn(async move {
+                                                    if !nsh_core::element::open_url(link).await {
+                                                        error.set("打开密钥页面失败".into());
+                                                    }
+                                                });
+                                            })
+                                            .px(px(3.))
+                                            .child(line(format!("{label} ↗"), 12., t.accent)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                view()
+                                    .relative()
+                                    .justify_center()
+                                    .child(
+                                        editor(
+                                            "API Key",
+                                            "输入 API Key",
+                                            34.,
+                                            move || secret.get(),
+                                            move |val| secret.set(val.into()),
+                                        )
+                                        .masked(move || !show_secret.get())
+                                        .pr(px(38.)),
+                                    )
+                                    .child(
+                                        tool(
+                                            "显示或隐藏密钥",
+                                            "M2 12Q6 4 12 4T22 12Q18 20 12 20T2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+                                            move || show_secret.update(|v| *v = !*v),
+                                        )
+                                        .absolute()
+                                        .right(px(5.)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(line("需要更多语音或翻译服务商？可前往", 12., t.subtle))
+                            .child(
+                                action("前往插件", move || {
+                                    s.modal.set(None);
+                                    if s.try_go(Page::Models) {
+                                        let dest = if s.layout.get_untracked()
+                                            == application::Layout::Pro
+                                        {
+                                            crate::plugins::TAB
+                                        } else {
+                                            3
+                                        };
+                                        s.tab.set(dest);
+                                    }
+                                })
+                                .px(px(2.))
+                                .h(px(20.))
+                                .child(
+                                    line("插件", 12., t.accent).font_weight(FontWeight::MEDIUM),
+                                ),
+                            )
+                            .child(line("一键安装官方扩展。", 12., t.subtle)),
+                    )
+            } else {
+                let presets = acp_presets.get();
+                let loaded = acp_loaded.get();
+                let current_id = acp_id.get();
+                let selected = presets
+                    .iter()
+                    .find(|item| item.id == current_id)
+                    .cloned()
+                    .unwrap_or_else(|| presets[0].clone());
+                let is_custom_acp = current_id == "custom";
+                view()
+                    .gap(px(10.))
+                    .child(view().gap(px(6.)).children(presets.into_iter().map(move |item| {
+                        let id_for_click = item.id.clone();
+                        let active = current_id == item.id;
+                        let display_name = if item.id == "custom" {
+                            "自定义 Agent".to_owned()
+                        } else {
+                            item.name.clone()
+                        };
+                        let subtitle = if item.id == "custom" {
+                            "任意支持 ACP 协议的 stdio 可执行命令".to_owned()
+                        } else if loaded && !item.detected {
+                            if item.missing_hint.is_empty() {
+                                "未检测到对应 CLI，添加后可按引导安装或登录".to_owned()
+                            } else {
+                                item.missing_hint.clone()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let kind = format!("acp:{}", item.id);
+                        action(&display_name, move || {
+                            acp_id.set(id_for_click.clone());
+                            error.set(String::new());
+                        })
+                        .w_full()
+                        .min_h(px(46.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(if active { t.accent } else { t.line }))
+                        .bg(rgb(if active { t.soft } else { t.surface }))
+                        .hover(move |v| v.bg(rgb(if active { t.soft } else { t.hover })))
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .min_w(px(0.))
+                                .flex_1()
+                                .child(crate::provider::brand(&kind, 18.))
+                                .child(
+                                    view()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .gap(px(2.))
+                                        .child(
+                                            line(display_name, 13., t.fg)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .truncate(),
+                                        )
+                                        .when(!subtitle.is_empty(), |v| {
+                                            v.child(line(subtitle, 11.5, t.subtle).truncate())
+                                        }),
+                                ),
+                        )
+                        .when(item.id != "custom" && loaded, |v| {
+                            v.child(
+                                view()
+                                    .flex_none()
+                                    .rounded(px(4.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .bg(rgb(if item.detected { t.soft } else { t.well }))
+                                    .child(line(
+                                        if item.detected { "已安装" } else { "未检测到" },
+                                        11.,
+                                        if item.detected { t.success } else { t.subtle },
+                                    )),
+                            )
+                        })
+                    })))
+                    .when(
+                        selected.compliance_warning && !selected.compliance_note.is_empty(),
+                        |v| {
+                            v.child(
+                                text(selected.compliance_note.clone())
+                                    .font_family(FONT)
+                                    .text_size(px(12.))
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5))
+                                    .text_color(rgb(0xd97706)),
+                            )
+                        },
+                    )
+                    .when(is_custom_acp, |v| {
+                        v.child(
+                            view()
+                                .gap(px(10.))
+                                .pt(px(4.))
+                                .child(
+                                    view()
+                                        .gap(px(4.))
+                                        .child(line("显示名称", 13., t.fg))
+                                        .child(editor(
+                                            "显示名称",
+                                            "例如：My ACP Agent",
+                                            34.,
+                                            move || custom_name.get(),
+                                            move |val| custom_name.set(val.into()),
+                                        )),
+                                )
+                                .child(
+                                    view()
+                                        .gap(px(4.))
+                                        .child(line("启动命令", 13., t.fg))
+                                        .child(editor(
+                                            "启动命令",
+                                            "npx",
+                                            34.,
+                                            move || custom_command.get(),
+                                            move |val| custom_command.set(val.into()),
+                                        ))
+                                        .child(line(
+                                            "可执行文件名或绝对路径（留空则使用预设官方命令）",
+                                            11.5,
+                                            t.subtle,
+                                        )),
+                                )
+                                .child(
+                                    view()
+                                        .gap(px(4.))
+                                        .child(line("启动参数", 13., t.fg))
+                                        .child(editor(
+                                            "启动参数",
+                                            "@example/my-agent-acp --acp",
+                                            34.,
+                                            move || custom_args.get(),
+                                            move |val| custom_args.set(val.into()),
+                                        )),
+                                ),
+                        )
+                    })
+            }
+        }))
+        .child(when(
+            move || !error.with(String::is_empty),
+            move || {
+                text(move || error.get())
+                    .font_family(FONT)
+                    .text_size(px(12.))
+                    .text_color(rgb(RED))
+            },
         ))
-        .child(
-            text(move || error.get())
-                .font_family(FONT)
-                .text_size(px(12.))
-                .text_color(rgb(RED)),
-        )
         .child(
             view()
                 .flex_row()
                 .justify_end()
                 .gap(px(8.))
+                .pt(px(4.))
                 .child(button("取消", false, move || s.modal.set(None)))
                 .child(
-                    button("保存", true, move || {
-                        if let Err(e) = save() {
-                            error.set(e)
+                    action("提交添加", move || {
+                        if !untracked(can_submit) {
+                            return;
+                        }
+                        if tab.get_untracked() == 0 {
+                            if let Err(e) = submit_cloud() {
+                                error.set(e);
+                            }
+                        } else {
+                            submit_agent();
                         }
                     })
-                    .disabled(move || {
-                        addr.with(|v| v.trim().is_empty())
-                            || model.with(|v| v.trim().is_empty())
-                            || secret.with(|v| v.trim().is_empty())
-                    }),
+                    .h(px(30.))
+                    .px(px(14.))
+                    .rounded(px(6.))
+                    .bg(rgb(t.accent))
+                    .disabled(move || !can_submit())
+                    .opacity(move || if can_submit() { 1.0_f32 } else { 0.45 })
+                    .child(
+                        text(move || {
+                            if tab.get() == 1 {
+                                "添加并连接".to_owned()
+                            } else {
+                                "添加".to_owned()
+                            }
+                        })
+                        .font_family(FONT)
+                        .text_size(px(13.))
+                        .text_color(rgb(on_accent())),
+                    ),
                 ),
         )
 }
@@ -754,51 +1838,95 @@ pub fn list(s: Studio) -> View {
             }),
         ))
         .child(dynamic(move || {
-            view().children(
-                s.prefs
-                    .with(|p| p.services.clone())
-                    .into_iter()
-                    .map(move |service| {
-                        let title = service.title();
-                        let confirming = signal(false);
-                        let id = service.id.clone();
-                        let account = service.account();
-                        let remove = move || {
-                            if !confirming.get_untracked() {
-                                confirming.set(true);
-                                return;
-                            }
-                            let mut next = s.prefs.get_untracked();
-                            next.remove_service(&id);
-                            if let Err(e) = save_credential(s, next, &account, "") {
-                                s.message.set(e)
-                            }
-                        };
-                        row(
-                            &title,
-                            view()
-                                .flex_row()
-                                .child(when(
-                                    move || confirming.get(),
-                                    move || button("取消", false, move || confirming.set(false)),
-                                ))
-                                .child(
-                                    action("移除服务", remove).child(
-                                        text(move || {
-                                            if confirming.get() {
-                                                "确认移除密钥"
-                                            } else {
-                                                "移除"
-                                            }
-                                        })
-                                        .font_family(FONT)
-                                        .text_color(rgb(RED))
-                                        .text_size(px(13.)),
-                                    ),
+            let custom = s.prefs.with(|p| p.custom_providers.clone());
+            let legacy: Vec<Service> = s.prefs.with(|p| {
+                p.services
+                    .iter()
+                    .filter(|svc| svc.provider_id.is_none())
+                    .cloned()
+                    .collect()
+            });
+            view()
+                .children(custom.into_iter().map(move |cp| {
+                    let cid = cp.id.clone();
+                    let cid_del = cp.id.clone();
+                    let status = if cp.is_acp() {
+                        if cp.acp.as_ref().is_some_and(|a| a.ready) {
+                            "已就绪"
+                        } else {
+                            "未连接"
+                        }
+                    } else if s.prefs.with(|p| p.provider_llm_ready(&cp.id)) {
+                        "已配置"
+                    } else {
+                        "未配置"
+                    };
+                    row(
+                        &cp.display_name,
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(line(status, 12., theme().muted))
+                            .child(button("配置", false, move || {
+                                s.active_custom_provider.set(Some(cid.clone()));
+                                if s.layout.get_untracked() == application::Layout::Pro {
+                                    s.modal.set(None);
+                                    s.go(Page::Models);
+                                    s.tab.set(crate::provider::CUSTOM_TAB);
+                                } else {
+                                    s.modal.set(Some(crate::provider::CUSTOM_DIALOG));
+                                }
+                            }))
+                            .child(
+                                action("删除供应商", move || {
+                                    s.pending_remove_provider.set(Some(cid_del.clone()));
+                                    s.modal.set(Some(crate::provider::REMOVE_DIALOG));
+                                })
+                                .child(line("删除", 12.5, RED)),
+                            ),
+                    )
+                }))
+                .children(legacy.into_iter().map(move |service| {
+                    let title = service.title();
+                    let confirming = signal(false);
+                    let id = service.id.clone();
+                    let account = service.account();
+                    let remove = move || {
+                        if !confirming.get_untracked() {
+                            confirming.set(true);
+                            return;
+                        }
+                        let mut next = s.prefs.get_untracked();
+                        next.remove_service(&id);
+                        if let Err(e) = save_credential(s, next, &account, "") {
+                            s.message.set(e)
+                        }
+                    };
+                    row(
+                        &title,
+                        view()
+                            .flex_row()
+                            .child(when(
+                                move || confirming.get(),
+                                move || button("取消", false, move || confirming.set(false)),
+                            ))
+                            .child(
+                                action("移除服务", remove).child(
+                                    text(move || {
+                                        if confirming.get() {
+                                            "确认移除密钥"
+                                        } else {
+                                            "移除"
+                                        }
+                                    })
+                                    .font_family(FONT)
+                                    .text_color(rgb(RED))
+                                    .text_size(px(13.)),
                                 ),
-                        )
-                    }),
-            )
+                            ),
+                    )
+                }))
         }))
 }
 
@@ -854,6 +1982,7 @@ pub(crate) mod tests {
             id: "mock".into(),
             model: "test".into(),
             endpoint: "https://example.org".into(),
+            ..Default::default()
         });
         p.switch_execution(ExecutionMode::Local, INSTALLED);
         assert_eq!(p.speech_model(Recognition::Dictation), SpeechModel::FunAsr);
@@ -893,6 +2022,7 @@ pub(crate) mod tests {
             id: "test".into(),
             model: "fixture".into(),
             endpoint: "https://api.deepseek.com.example.org/v1/chat/completions".into(),
+            ..Default::default()
         });
         assert!(p.voice().is_none());
         p.services[0].endpoint = "https://api.deepseek.com/v1/chat/completions".into();
@@ -933,6 +2063,7 @@ pub(crate) mod tests {
             id: "a".into(),
             endpoint: "https://example.com".into(),
             model: "demo".into(),
+            ..Default::default()
         };
         let first = service.account();
         service.endpoint = "https://example.org".into();
@@ -946,6 +2077,7 @@ pub(crate) mod tests {
             id: "mock".into(),
             model: "test".into(),
             endpoint: "https://example.org".into(),
+            ..Default::default()
         });
         p.selection
             .routes
@@ -975,6 +2107,7 @@ pub(crate) mod tests {
                 id: id.into(),
                 endpoint: "https://example.org".into(),
                 model: id.into(),
+                ..Default::default()
             });
         }
         p.selection
@@ -1010,6 +2143,7 @@ pub(crate) mod tests {
             id: "mock".into(),
             endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
             model: "sample".into(),
+            ..Default::default()
         };
         let dir = std::env::temp_dir().join(format!("sayit-mock-{}", uuid::Uuid::new_v4()));
         LocalCredentialVault::open(dir.clone())
@@ -1149,5 +2283,140 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(result.unwrap(), "示例");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn provider_backed_service_pins_official_endpoint_and_isolates_custom_url() {
+        // 火山引擎方舟大模型走独立 arkApiKey，篡改 endpoint 绝不能命中官方凭据。
+        let mut volc = Service {
+            id: "provider:volcengine:doubao-seed-2-1-lite-260915".into(),
+            endpoint: official_llm_endpoint("volcengine").unwrap().into(),
+            model: "doubao-seed-2-1-lite-260915".into(),
+            provider_id: Some("volcengine".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            volc.account(),
+            engine::cloud::account_field("volcengine", "arkApiKey")
+        );
+        volc.endpoint = "https://evil.example.org/v1/chat/completions".into();
+        assert_ne!(
+            volc.account(),
+            engine::cloud::account_field("volcengine", "arkApiKey")
+        );
+
+        // 自定义 Base URL 改地址后必须换凭据键，防止重定向泄露。
+        let mut custom = Service {
+            id: "provider:llm-custom-1:m".into(),
+            endpoint: "https://a.example.org/v1/chat/completions".into(),
+            model: "m".into(),
+            provider_id: Some("llm-custom-1".into()),
+            ..Default::default()
+        };
+        let acc_a = custom.account();
+        custom.endpoint = "https://b.example.org/v1/chat/completions".into();
+        assert_ne!(acc_a, custom.account());
+    }
+
+    #[test]
+    fn sync_provider_services_tracks_visibility_and_cleans_removed_routes() {
+        let mut p = Preferences::default();
+        // 火山引擎只配语音 Key 时不解锁方舟大模型。
+        p.asr_keys.insert("volcengine".into());
+        p.sync_provider_services();
+        assert!(p.services.is_empty());
+
+        // 配上方舟 API Key 后自动同步主力推荐模型。
+        p.asr_keys.insert("volcengine:arkApiKey".into());
+        p.sync_provider_services();
+        let first_id = p
+            .services
+            .iter()
+            .find(|s| s.provider_id.as_deref() == Some("volcengine"))
+            .unwrap()
+            .id
+            .clone();
+        p.selection
+            .routes
+            .insert(DEFAULT_MODEL.into(), first_id.clone());
+        assert!(p.default_service().is_some());
+
+        // 隐藏该模型后同步清理失效路由。
+        let model_name = p
+            .services
+            .iter()
+            .find(|s| s.id == first_id)
+            .unwrap()
+            .model
+            .clone();
+        p.asr_visibility.insert(
+            Preferences::llm_visibility_key("volcengine", &model_name),
+            false,
+        );
+        p.sync_provider_services();
+        assert!(!p.services.iter().any(|s| s.id == first_id));
+        assert!(p.default_service().is_none());
+    }
+
+    #[test]
+    fn anthropic_messages_endpoint_response_and_minimax_cn_adapter_work() {
+        let ep = official_llm_endpoint("anthropic").unwrap();
+        assert_eq!(ep, "https://api.anthropic.com/v1/messages");
+        assert_eq!(endpoint(ep).unwrap().as_str(), ep);
+        assert_eq!(
+            endpoint("https://api.anthropic.com/v1/messages/").unwrap().as_str(),
+            ep
+        );
+        let reply = serde_json::json!({
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "你好，世界"}]
+        });
+        assert_eq!(response_text(&reply).unwrap(), "你好，世界");
+        let truncated = serde_json::json!({
+            "stop_reason": "max_tokens",
+            "content": [{"type": "text", "text": "半截"}]
+        });
+        assert!(response_text(&truncated).is_err());
+
+        let minimax_svc = Service {
+            id: "mm".into(),
+            endpoint: official_llm_endpoint("minimax").unwrap().into(),
+            model: "MiniMax-M3.1-Flash".into(),
+            ..Default::default()
+        };
+        assert_eq!(service_adapter(&minimax_svc), "minimax");
+        assert_eq!(openai_model_effort(Some("zero")), None);
+        assert_eq!(openai_model_effort(Some("low")), Some("low"));
+    }
+
+    #[test]
+    fn changing_thinking_preserves_dictation_polish_consent_and_remove_clears_it() {
+        let mut p = Preferences::default();
+        p.asr_keys.insert("bailian".into());
+        p.sync_provider_services();
+        let svc_id = p.services[0].id.clone();
+        let model = p.services[0].model.clone();
+        p.selection
+            .routes
+            .insert(DICTATION_POLISH.into(), svc_id.clone());
+        p.polish = true;
+        p.polish_consent = p.dictation_service().cloned();
+        p.read_context = context::Permission::Online(p.dictation_service().cloned().unwrap());
+
+        // 仅调整 thinking 档位不应清空已授权润色/上下文。
+        p.change_models(|p| {
+            p.llm_thinking
+                .insert(Preferences::llm_visibility_key("bailian", &model), "high".into());
+            p.sync_provider_services();
+        });
+        assert!(p.polish);
+        assert!(p.polish_consent.is_some());
+        assert!(p.context_enabled());
+
+        // 移除当前听写服务时必须清空 polish_consent 与 read_context。
+        p.remove_service(&svc_id);
+        assert!(!p.polish);
+        assert!(p.polish_consent.is_none());
+        assert!(!p.context_enabled());
     }
 }

@@ -144,6 +144,19 @@ pub struct Preferences {
     pub(crate) extensions: Vec<crate::engine::cloud::wire::Extension>,
     pub asr_keys: std::collections::BTreeSet<String>,
     pub asr_visibility: std::collections::BTreeMap<String, bool>,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(default)]
+    pub provider_config:
+        std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(default)]
+    pub custom_providers: Vec<CustomProvider>,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(default)]
+    pub provider_models: std::collections::BTreeMap<String, Vec<String>>,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(default)]
+    pub llm_thinking: std::collections::BTreeMap<String, String>,
     #[serde(flatten)]
     pub selection: ModelChoices,
     pub saved_choices: std::collections::BTreeMap<ExecutionMode, ModelChoices>,
@@ -380,11 +393,130 @@ impl Default for CaptionStyle {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Service {
     pub id: String,
     pub endpoint: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl Service {
+    /// 服务身份比对：仅比较目标 ID、端点与模型，调整思考程度或显示名不使已有授权失效。
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.id == other.id && self.endpoint == other.endpoint && self.model == other.model
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AcpSnapshot {
+    pub ready: bool,
+    pub auth_required: bool,
+    pub agent_name: String,
+    pub agent_title: String,
+    pub agent_version: String,
+    pub detected_runtime: String,
+    pub supports_image: bool,
+    pub auth_hint: String,
+    pub last_error: String,
+    pub models: Vec<crate::engine::cloud::wire::AcpModelInfo>,
+    pub fetched_at: Option<u64>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CustomProvider {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub endpoint: String,
+    pub keep_loaded: bool,
+    pub command: String,
+    pub args: Vec<String>,
+    pub acp: Option<AcpSnapshot>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl CustomProvider {
+    pub fn is_acp(&self) -> bool {
+        self.kind.starts_with("acp:")
+    }
+    pub fn adapter(&self) -> &str {
+        self.kind
+            .strip_prefix("llm:")
+            .or_else(|| self.kind.strip_prefix("acp:"))
+            .unwrap_or(&self.kind)
+    }
+}
+
+/// 解析空格分隔的 CLI 启动参数，支持单/双引号与反斜杠转义（与原版 providerModels.ts 一致）。
+pub fn parse_cli_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    let mut had_token = false;
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\') {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push(ch);
+                        }
+                    } else {
+                        current.push(ch);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if had_token {
+                        out.push(std::mem::take(&mut current));
+                        had_token = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    had_token = true;
+                } else {
+                    current.push(ch);
+                    had_token = true;
+                }
+            }
+        }
+    }
+    if had_token {
+        out.push(current);
+    }
+    out
+}
+
+/// 将 CLI 参数数组格式化为空格分隔的字符串，含空白或引号的参数加双引号包裹。
+pub fn format_cli_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"') {
+                format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn default_true() -> bool {

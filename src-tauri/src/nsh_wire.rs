@@ -25,12 +25,28 @@ pub(crate) static QWEN_MT: std::sync::LazyLock<Vec<Preset>> = std::sync::LazyLoc
 });
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ExtensionField {
+    pub key: String,
+    pub label: String,
+    pub field_type: String,
+    pub secret: bool,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Extension {
     pub id: String,
     pub digest: String,
     pub provider: String,
     pub credential_provider: Option<String>,
     pub secret: Option<String>,
+    #[serde(default)]
+    pub secret_fields: Vec<String>,
+    #[serde(default)]
+    pub config_fields: Vec<ExtensionField>,
+    #[serde(default)]
+    pub actions: Vec<String>,
+    #[serde(default)]
+    pub browser_session: bool,
     pub models: Vec<ExtensionModel>,
 }
 
@@ -66,6 +82,16 @@ pub(crate) enum Packages {
         version: String,
         enabled: bool,
     },
+    RunAction {
+        id: String,
+        digest: String,
+        provider: String,
+        action: String,
+        #[serde(default)]
+        config: serde_json::Map<String, serde_json::Value>,
+        #[serde(default)]
+        secrets: std::collections::BTreeMap<String, String>,
+    },
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -98,6 +124,77 @@ pub(crate) enum PackageResult {
     Catalog(Vec<Connector>),
     Installed(Vec<Connector>, Vec<String>),
     Preview(Inspection),
+    Action(serde_json::Value),
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AcpWireProfile {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub keep_loaded: bool,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AcpPresetInfo {
+    pub id: String,
+    pub name: String,
+    pub detected: bool,
+    pub runtime_label: String,
+    pub missing_hint: String,
+    pub needs_node: bool,
+    pub compliance_warning: bool,
+    pub compliance_note: String,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcpModelOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcpModelInfo {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub default_reasoning: String,
+    #[serde(default)]
+    pub reasoning_options: Vec<AcpModelOption>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AcpProbeInfo {
+    pub ready: bool,
+    pub auth_required: bool,
+    pub agent_name: String,
+    pub agent_title: String,
+    pub agent_version: String,
+    pub detected_runtime: String,
+    pub supports_image: bool,
+    pub auth_hint: String,
+    pub last_error: String,
+    #[serde(default)]
+    pub models: Vec<AcpModelInfo>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum AcpRequest {
+    DetectPresets,
+    Probe(AcpWireProfile),
+    LaunchLogin(AcpWireProfile),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum AcpReply {
+    Presets(Vec<AcpPresetInfo>),
+    Probe(AcpProbeInfo),
+    Login(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum VoiceProvider {
@@ -169,6 +266,10 @@ pub(crate) struct Request {
     pub model: String,
     pub provider: String,
     pub key: String,
+    #[serde(default)]
+    pub extra_secrets: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub provider_config: serde_json::Map<String, serde_json::Value>,
     pub audio: Option<std::path::PathBuf>,
     #[serde(default)]
     pub weighted_terms: Vec<(String, i32)>,
@@ -188,6 +289,7 @@ pub(crate) struct Request {
 pub(crate) enum Reply {
     Packages(PackageResult),
     Customization(CustomizationResult),
+    Acp(AcpReply),
     Ready,
     Interpreted(Interpreted),
     Partial(String),

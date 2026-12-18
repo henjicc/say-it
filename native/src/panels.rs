@@ -142,10 +142,13 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
 }
 
 pub fn title(page: Page, id: usize, pro: bool) -> &'static str {
+    if pro && page == Page::Models && id == crate::provider::CUSTOM_TAB {
+        return "大模型服务";
+    }
     if pro && let Some((_, name, _)) = sections(page).into_iter().find(|v| v.0 == id) {
         return name;
     }
-    tabs(page)[id]
+    tabs(page).get(id).copied().unwrap_or(page.name())
 }
 
 pub(crate) fn pref(s: Studio, name: &'static str, key: fn(&mut Preferences) -> &mut bool) -> View {
@@ -1595,6 +1598,9 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(crate::model_list::list(s, pro)),
         (Page::Models, 3) if pro => crate::comparison::panel(s),
         (Page::Models, 3 | crate::plugins::TAB) => crate::plugins::panel(s, pro),
+        (Page::Models, crate::provider::CUSTOM_TAB) if pro => {
+            crate::provider::custom_panel(s, false)
+        }
         (Page::Models, id) if pro && crate::provider::provider(id).is_some() => {
             crate::provider::panel(s, id, false)
         }

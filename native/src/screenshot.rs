@@ -350,8 +350,102 @@ fn Preview() -> impl IntoElement {
         }
         Some("filter") => s.modal.set(Some((Page::Captions, 4))),
         Some(
-            mode @ ("plugins" | "plugininstall" | "pluginremove" | "pluginpicker" | "pluginkey"),
+            mode @ ("plugins" | "plugininstall" | "pluginremove" | "pluginpicker" | "pluginkey"
+            | "pluginactions"),
         ) => crate::plugins::sample(s, mode),
+        Some(
+            mode @ ("volckeys" | "addcloud" | "addcustom" | "addagent" | "addagentclaude"
+            | "acpready" | "acpclaude" | "llmpicker"),
+        ) => {
+            s.prefs.update(|p| {
+                p.asr_keys.insert("bailian".into());
+                p.asr_keys.insert("volcengine".into());
+                p.asr_keys.insert("volcengine:arkApiKey".into());
+                p.custom_providers.push(application::CustomProvider {
+                    id: "acp-codex-demo".into(),
+                    kind: "acp:codex".into(),
+                    display_name: "Codex".into(),
+                    endpoint: String::new(),
+                    keep_loaded: true,
+                    command: String::new(),
+                    args: Vec::new(),
+                    acp: Some(application::AcpSnapshot {
+                        ready: true,
+                        auth_required: false,
+                        agent_name: "codex".into(),
+                        agent_title: "Codex".into(),
+                        agent_version: "0.42.0".into(),
+                        detected_runtime: "codex-acp（本机已安装）".into(),
+                        supports_image: true,
+                        auth_hint: String::new(),
+                        last_error: String::new(),
+                        models: vec![
+                            engine::cloud::wire::AcpModelInfo {
+                                id: "gpt-5-codex".into(),
+                                label: "GPT-5 Codex".into(),
+                                default_reasoning: "medium".into(),
+                                reasoning_options: vec![
+                                    engine::cloud::wire::AcpModelOption {
+                                        value: "low".into(),
+                                        label: "Low".into(),
+                                    },
+                                    engine::cloud::wire::AcpModelOption {
+                                        value: "medium".into(),
+                                        label: "Medium".into(),
+                                    },
+                                    engine::cloud::wire::AcpModelOption {
+                                        value: "high".into(),
+                                        label: "High".into(),
+                                    },
+                                ],
+                            },
+                            engine::cloud::wire::AcpModelInfo {
+                                id: "o4-mini".into(),
+                                label: "o4-mini".into(),
+                                default_reasoning: String::new(),
+                                reasoning_options: vec![],
+                            },
+                        ],
+                        fetched_at: Some(1_735_689_600_000),
+                    }),
+                });
+                p.custom_providers.push(application::CustomProvider {
+                    id: "acp-claude-demo".into(),
+                    kind: "acp:claude".into(),
+                    display_name: "Claude Code".into(),
+                    endpoint: String::new(),
+                    keep_loaded: false,
+                    command: String::new(),
+                    args: Vec::new(),
+                    acp: Some(application::AcpSnapshot {
+                        ready: false,
+                        auth_required: true,
+                        detected_runtime: "Claude CLI + npx".into(),
+                        auth_hint: "请点击「登录」完成 Claude Code 账号认证".into(),
+                        ..Default::default()
+                    }),
+                });
+                p.sync_provider_services();
+            });
+            match mode {
+                "addcloud" | "addcustom" | "addagent" | "addagentclaude" => {
+                    s.modal.set(Some((Page::Models, 0)));
+                }
+                "acpready" => {
+                    s.active_custom_provider.set(Some("acp-codex-demo".into()));
+                    s.tab.set(crate::provider::CUSTOM_TAB);
+                }
+                "acpclaude" => {
+                    s.active_custom_provider.set(Some("acp-claude-demo".into()));
+                    s.tab.set(crate::provider::CUSTOM_TAB);
+                }
+                "llmpicker" => {
+                    s.llm_picker_provider.set(Some("volcengine".into()));
+                    s.modal.set(Some(crate::provider::LLM_PICKER_DIALOG));
+                }
+                _ => {}
+            }
+        }
         Some(mode @ ("source" | "language" | "bilingual" | "translatedonly" | "unsupported"))
             if page == Page::Captions =>
         {
@@ -386,6 +480,7 @@ fn Preview() -> impl IntoElement {
                     id: "preview".into(),
                     endpoint: "https://example.com/v1".into(),
                     model: "测试模型".into(),
+                    ..Default::default()
                 });
                 p.selection
                     .routes
@@ -400,6 +495,7 @@ fn Preview() -> impl IntoElement {
                     id: "preview".into(),
                     endpoint: "https://example.org/v1/chat/completions".into(),
                     model: "示例模型".into(),
+                    ..Default::default()
                 });
                 p.selection
                     .routes
@@ -421,6 +517,7 @@ fn Preview() -> impl IntoElement {
                 id: "preview".into(),
                 endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
                 model: "示例问答模型".into(),
+                ..Default::default()
             });
             p.selection
                 .routes
@@ -441,6 +538,7 @@ fn Preview() -> impl IntoElement {
                     id: "preview".into(),
                     endpoint: endpoint.into(),
                     model: model.into(),
+                    ..Default::default()
                 });
                 p.selection
                     .routes
@@ -460,6 +558,7 @@ fn Preview() -> impl IntoElement {
                 id: "preview".into(),
                 endpoint: "https://example.com/v1/chat/completions".into(),
                 model: "示例模型".into(),
+                ..Default::default()
             })
         }),
         Some(

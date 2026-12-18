@@ -16,11 +16,15 @@ pub const ICON: &str = "M4.8 3.2h3.8a1.6 1.6 0 0 1 1.6 1.6v3.8a1.6 1.6 0 0 1-1.6
 const DIALOG: (Page, usize) = (Page::Models, 3);
 
 fn request(
-    op: Packages,
+    mut op: Packages,
     cancel: Option<Arc<crate::cancellation::CancellationFlag>>,
 ) -> Result<PackageResult, String> {
-    let mut input = serde_json::to_vec(&op).map_err(|e| e.to_string())?;
-    input.push(b'\n');
+    let input = zeroize::Zeroizing::new(serde_json::to_vec(&op).map_err(|e| e.to_string())?);
+    if let Packages::RunAction { secrets, .. } = &mut op {
+        for v in secrets.values_mut() {
+            zeroize::Zeroize::zeroize(v);
+        }
+    }
     let response = crate::engine::local_runtime()?.block_on(async {
         let mut child = tokio::process::Command::from(cloud::command()?)
             .kill_on_drop(true)
@@ -28,7 +32,9 @@ fn request(
             .map_err(|e| format!("启动插件管理失败：{e}"))?;
         let mut stdin = child.stdin.take().expect("已创建输入管道");
         stdin.write_all(&input).await.map_err(|e| e.to_string())?;
+        stdin.write_all(b"\n").await.map_err(|e| e.to_string())?;
         drop(stdin);
+        drop(input);
         let output = if let Some(cancel) = cancel {
             tokio::select! {
                 _ = cancel.cancelled()=>return Err("已取消目录刷新".to_owned()),
@@ -53,6 +59,62 @@ fn request(
 enum Pending {
     Install(PathBuf, Inspection),
     Remove(Connector),
+    Action {
+        ext: cloud::wire::Extension,
+        action: String,
+    },
+}
+
+fn action_label(code: &str) -> Option<&'static str> {
+    match code {
+        "openLogin" => Some("打开登录窗口"),
+        "syncSession" => Some("获取并保护登录会话"),
+        "clearSession" => Some("清除登录会话"),
+        "diagnose" => Some("运行诊断"),
+        _ => None,
+    }
+}
+
+fn build_action_op(
+    s: Studio,
+    ext: &cloud::wire::Extension,
+    action: String,
+) -> Result<Packages, String> {
+    let mut config = serde_json::Map::new();
+    s.prefs.with_untracked(|p| {
+        if let Some(base) = ext.credential_provider.as_deref()
+            && let Some(base_cfg) = p.provider_config.get(base)
+        {
+            for (k, v) in base_cfg {
+                config.insert(k.clone(), v.clone());
+            }
+        }
+        let config_key = format!("plugin:{}", ext.id);
+        if let Some(plugin_cfg) = p.provider_config.get(&config_key) {
+            for (k, v) in plugin_cfg {
+                config.insert(k.clone(), v.clone());
+            }
+        }
+    });
+    let mut secrets = std::collections::BTreeMap::new();
+    if !s.preview {
+        for field in ext.secret_field_keys() {
+            let acc = ext.account_for(&field);
+            if let Some(val) = crate::services::credential(crate::services::directory(), &acc)?
+                && !val.trim().is_empty()
+            {
+                secrets.insert(field, val);
+            }
+        }
+    }
+    Ok(Packages::RunAction {
+        id: ext.id.clone(),
+        digest: ext.digest.clone(),
+        provider: ext.provider.clone(),
+        action,
+        config,
+        secrets,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -179,6 +241,10 @@ impl Manager {
                 id = key.clone();
                 "正在卸载…"
             }
+            Packages::RunAction { id: key, .. } => {
+                id = key.clone();
+                "正在执行插件操作…"
+            }
         };
         self.active.set(id);
         self.status.set(label);
@@ -212,6 +278,16 @@ impl Manager {
                 {
                     self.open(s, Pending::Install(file, info));
                 }
+            }
+            Ok(PackageResult::Action(val)) => {
+                let msg = val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| val.get("status").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("操作完成");
+                s.message.set(msg.to_owned());
             }
 
             Err(e) => self.errors.set(vec![e]),
@@ -417,30 +493,134 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                 }),
         )
         .when(installed && plugin.enabled, |v| {
-            if plugin.extension.is_none() {
+            let Some(ext) = &plugin.extension else {
                 return v.child(line("测试版暂不支持此插件的登录方式", 12., t.muted));
-            }
-            if let Some(ext) = &plugin.extension
-                && !ext.models.is_empty()
-            {
-                if let Some(id) = &ext.credential_provider {
-                    return v.child(line(
-                        format!(
-                            "使用{}已保存的密钥",
-                            cloud::PROVIDERS
-                                .iter()
-                                .find(|(key, _)| key == id)
-                                .map_or(id.as_str(), |(_, name)| *name)
-                        ),
-                        12.,
-                        t.muted,
+            };
+            let mut section = v.gap(px(4.));
+            let config_key = format!("plugin:{}", ext.id);
+            if let Some(id) = &ext.credential_provider {
+                section = section.child(line(
+                    format!(
+                        "使用{}已保存的密钥",
+                        cloud::PROVIDERS
+                            .iter()
+                            .find(|(key, _)| key == id)
+                            .map_or(id.as_str(), |(_, name)| *name)
+                    ),
+                    12.,
+                    t.muted,
+                ));
+                for field in &ext.config_fields {
+                    if field.secret || field.key == "model" {
+                        continue;
+                    }
+                    let label = if field.label.trim().is_empty() {
+                        field.key.clone()
+                    } else {
+                        field.label.clone()
+                    };
+                    section = section.child(crate::provider::config_field(
+                        s,
+                        config_key.clone(),
+                        field.key.clone(),
+                        label,
+                        field.field_type.clone(),
+                        String::new(),
                     ));
                 }
-                if let (Some(id), Some(account)) = (ext.credential_id(), ext.account()) {
-                    return v.child(crate::provider::api_key(s, id, account, None));
+            } else if !ext.config_fields.is_empty() {
+                for field in &ext.config_fields {
+                    if field.key == "model" {
+                        continue;
+                    }
+                    let label = if field.label.trim().is_empty() {
+                        field.key.clone()
+                    } else {
+                        field.label.clone()
+                    };
+                    if field.secret {
+                        let acc = stored(ext.account_for(&field.key));
+                        section = section.child(crate::provider::secret_field(
+                            s,
+                            label,
+                            ext.credential_id_for(&field.key),
+                            move || acc.get(),
+                            None,
+                        ));
+                    } else {
+                        section = section.child(crate::provider::config_field(
+                            s,
+                            config_key.clone(),
+                            field.key.clone(),
+                            label,
+                            field.field_type.clone(),
+                            String::new(),
+                        ));
+                    }
+                }
+            } else {
+                for field in ext.secret_field_keys() {
+                    let label = if field == "apiKey" {
+                        "API Key".to_owned()
+                    } else {
+                        field.clone()
+                    };
+                    let acc = stored(ext.account_for(&field));
+                    section = section.child(crate::provider::secret_field(
+                        s,
+                        label,
+                        ext.credential_id_for(&field),
+                        move || acc.get(),
+                        None,
+                    ));
                 }
             }
-            v
+            let declared_actions: Vec<(String, &'static str)> = ext
+                .actions
+                .iter()
+                .filter_map(|code| action_label(code).map(|lbl| (code.clone(), lbl)))
+                .collect();
+            if !declared_actions.is_empty() {
+                let ext_for_actions = ext.clone();
+                section = section.child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .pt(px(6.))
+                        .children(declared_actions.into_iter().map(move |(code, lbl)| {
+                            let e_clone = ext_for_actions.clone();
+                            secondary(lbl, move || {
+                                if matches!(code.as_str(), "openLogin" | "syncSession") {
+                                    s.message.set(
+                                        "原生测试版暂未内置插件浏览器登录窗口，请使用 API Key 方式或在正式版中完成浏览器登录"
+                                            .into(),
+                                    );
+                                } else if code == "clearSession" {
+                                    manager.open(
+                                        s,
+                                        Pending::Action {
+                                            ext: e_clone.clone(),
+                                            action: code.clone(),
+                                        },
+                                    );
+                                } else if e_clone.browser_session {
+                                    s.message.set(
+                                        "该插件依赖浏览器登录会话，原生测试版暂不支持运行此操作，请在正式版中使用"
+                                            .into(),
+                                    );
+                                } else if !s.preview {
+                                    match build_action_op(s, &e_clone, code.clone()) {
+                                        Ok(op) => manager.dispatch(op),
+                                        Err(err) => s.message.set(err),
+                                    }
+                                }
+                            })
+                            .disabled(disabled)
+                        })),
+                );
+            }
+            section
         })
         .child(when(active, move || {
             line(manager.status.get(), 12., t.muted)
@@ -545,27 +725,60 @@ fn trust(state: &str) -> &'static str {
 
 #[cfg(windows)]
 pub fn sample(s: Studio, mode: &str) {
-    let extension = matches!(mode, "pluginpicker" | "pluginkey").then(|| cloud::wire::Extension {
-        id: "example".into(),
-        provider: "example".into(),
-        digest: "sample".into(),
-        secret: Some("apiKey".into()),
-        models: vec![
-            cloud::wire::ExtensionModel {
-                id: "rt".into(),
-                label: "示例语音服务".into(),
-                category: "realtime".into(),
-                scenes: vec!["dictationRealtime".into(), "subtitles".into()],
-                ..Default::default()
-            },
-            cloud::wire::ExtensionModel {
-                id: "mt".into(),
-                label: "示例翻译服务".into(),
-                category: "translation".into(),
-                ..Default::default()
-            },
-        ],
-        ..Default::default()
+    let extension = matches!(mode, "pluginpicker" | "pluginkey" | "pluginactions").then(|| {
+        let mut ext = cloud::wire::Extension {
+            id: "example".into(),
+            provider: "example".into(),
+            digest: "sample".into(),
+            secret: Some("apiKey".into()),
+            secret_fields: vec!["apiKey".into()],
+            models: vec![
+                cloud::wire::ExtensionModel {
+                    id: "rt".into(),
+                    label: "示例语音服务".into(),
+                    category: "realtime".into(),
+                    scenes: vec!["dictationRealtime".into(), "subtitles".into()],
+                    ..Default::default()
+                },
+                cloud::wire::ExtensionModel {
+                    id: "mt".into(),
+                    label: "示例翻译服务".into(),
+                    category: "translation".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        if mode == "pluginactions" {
+            ext.secret_fields = vec!["apiKey".into(), "appSecret".into()];
+            ext.config_fields = vec![
+                cloud::wire::ExtensionField {
+                    key: "apiKey".into(),
+                    label: "API Key".into(),
+                    field_type: "password".into(),
+                    secret: true,
+                },
+                cloud::wire::ExtensionField {
+                    key: "appSecret".into(),
+                    label: "App Secret".into(),
+                    field_type: "password".into(),
+                    secret: true,
+                },
+                cloud::wire::ExtensionField {
+                    key: "region".into(),
+                    label: "服务区域".into(),
+                    field_type: "text".into(),
+                    secret: false,
+                },
+            ];
+            ext.actions = vec![
+                "openLogin".into(),
+                "syncSession".into(),
+                "clearSession".into(),
+                "diagnose".into(),
+            ];
+        }
+        ext
     });
     if let Some(ext) = &extension {
         s.prefs.update(|p| {
@@ -625,6 +838,12 @@ pub fn removing(s: Studio) -> bool {
         .with(|p| matches!(p, Some(Pending::Remove(_))))
 }
 
+pub fn confirming_action(s: Studio) -> bool {
+    s.plugins
+        .pending
+        .with(|p| matches!(p, Some(Pending::Action { .. })))
+}
+
 pub fn dialog(s: Studio) -> View {
     let t = theme();
     let manager = s.plugins;
@@ -634,16 +853,40 @@ pub fn dialog(s: Studio) -> View {
     let Some(pending) = manager.pending.get() else {
         return body;
     };
-    let (label, op, consent) = match pending {
+    enum SubmitAction {
+        Ready(Packages),
+        DeferredAction(cloud::wire::Extension, String),
+    }
+    let (label, action_to_run, consent, danger, remove) = match pending {
+        Pending::Action { ext, action } => {
+            let act_name = action_label(&action).unwrap_or(&action);
+            let danger = action == "clearSession";
+            body = body.child(
+                text(format!("插件将执行“{act_name}”。是否继续？"))
+                    .font_family(FONT)
+                    .text_size(px(14.))
+                    .line_height(nsh_core::LineHeight::Multiple(1.625))
+                    .text_color(rgb(t.muted)),
+            );
+            (
+                "继续",
+                SubmitAction::DeferredAction(ext, action),
+                false,
+                danger,
+                false,
+            )
+        }
         Pending::Remove(plugin) => {
             body = body.child(text(format!("确认卸载“{}”吗？插件代码和插件数据会被删除，非敏感配置和本地加密凭据会保留，重新安装后可继续使用。",plugin.name)).font_family(FONT).text_size(px(14.)).line_height(nsh_core::LineHeight::Multiple(1.625)).text_color(rgb(t.muted)));
             (
                 "卸载",
-                Packages::Remove {
+                SubmitAction::Ready(Packages::Remove {
                     id: plugin.id,
                     version: plugin.version,
-                },
+                }),
                 false,
+                true,
+                true,
             )
         }
         Pending::Install(file, inspection) => {
@@ -710,21 +953,30 @@ pub fn dialog(s: Studio) -> View {
             }
             (
                 "安装",
-                Packages::Install {
+                SubmitAction::Ready(Packages::Install {
                     file,
                     digest: inspection.digest,
                     trust: p.trust,
-                },
+                }),
                 consent,
+                false,
+                false,
             )
         }
     };
-    let remove = matches!(op, Packages::Remove { .. });
-    let op = stored(Some(op));
+    let op = stored(Some(action_to_run));
     let submit = move || {
-        if let Some(op) = op.replace(None) {
+        if let Some(pending_op) = op.replace(None) {
             close();
-            manager.dispatch(op);
+            if !s.preview {
+                match pending_op {
+                    SubmitAction::Ready(pkg) => manager.dispatch(pkg),
+                    SubmitAction::DeferredAction(ext, act) => match build_action_op(s, &ext, act) {
+                        Ok(pkg) => manager.dispatch(pkg),
+                        Err(err) => s.message.set(err),
+                    },
+                }
+            }
         }
     };
     let disabled =
@@ -743,6 +995,18 @@ pub fn dialog(s: Studio) -> View {
                     .disabled(disabled),
             )
             .child(button("取消", true, close))
+    } else if danger {
+        footer
+            .child(secondary("取消", close))
+            .child(
+                action(label, submit)
+                    .h(px(30.))
+                    .px(px(14.))
+                    .rounded(px(6.))
+                    .bg(rgb(RED))
+                    .disabled(disabled)
+                    .child(line(label, 13., 0xffffff)),
+            )
     } else {
         footer
             .child(secondary("取消", close))

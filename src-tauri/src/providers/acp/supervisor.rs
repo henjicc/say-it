@@ -773,11 +773,23 @@ impl AcpRuntime {
 
     /// 配置变更或删除供应商时清理对应常驻子进程与绑定会话。
     pub fn invalidate_provider(&self, provider_id: &str) {
+        for worker in self.take_provider_workers(provider_id) {
+            worker.conn.kill_nonblocking();
+        }
+    }
+
+    /// 同步终止该供应商的全部子进程树（用于短命探测进程退出前，避免异步杀树线程被截断泄漏孤儿孙进程）。
+    pub fn invalidate_provider_blocking(&self, provider_id: &str) {
+        for worker in self.take_provider_workers(provider_id) {
+            worker.conn.kill_immediately();
+        }
+    }
+
+    fn take_provider_workers(&self, provider_id: &str) -> Vec<Arc<PooledWorker>> {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.retain(|_, s| s.worker_key.provider_id != provider_id);
         }
-        let victims: Vec<Arc<PooledWorker>> = self
-            .workers
+        self.workers
             .lock()
             .ok()
             .map(|mut map| {
@@ -788,10 +800,7 @@ impl AcpRuntime {
                     .collect();
                 keys.into_iter().filter_map(|k| map.remove(&k)).collect()
             })
-            .unwrap_or_default();
-        for worker in victims {
-            worker.conn.kill_nonblocking();
-        }
+            .unwrap_or_default()
     }
 
     /// 更新常驻保活开关，不打断进行中的轮次；关闭后在空闲回收时自动退出。

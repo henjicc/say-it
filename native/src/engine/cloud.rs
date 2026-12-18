@@ -31,7 +31,10 @@ pub(crate) const PROVIDERS: [(&str, &str); 9] = [
 ];
 
 pub(crate) fn account(id: &str) -> String {
-    format!("credential:v1:provider:{id}:apiKey")
+    account_field(id, "apiKey")
+}
+pub(crate) fn account_field(id: &str, field: &str) -> String {
+    format!("credential:v1:provider:{id}:{field}")
 }
 pub(crate) fn models() -> impl Iterator<Item = &'static registry::ModelInfo> {
     registry::models().iter().filter(|m| {
@@ -45,24 +48,47 @@ pub(crate) fn by_label(label: &str) -> Option<&'static registry::ModelInfo> {
     models().find(|m| m.label == label)
 }
 impl wire::Extension {
-    pub(crate) fn credential_id(&self) -> Option<String> {
-        let field = self.secret.as_deref()?;
+    pub(crate) fn secret_field_keys(&self) -> Vec<String> {
+        if !self.secret_fields.is_empty() {
+            return self.secret_fields.clone();
+        }
+        self.secret.iter().cloned().collect()
+    }
+    pub(crate) fn credential_id_for(&self, field: &str) -> String {
         if let Some(builtin) = &self.credential_provider {
-            return Some(builtin.clone());
+            if field == "apiKey" {
+                return builtin.clone();
+            }
+            return format!("{builtin}:{field}");
         }
         // 重新安装同名但内容不同的连接器不能沿用旧密钥。
-        Some(format!(
-            "plugin:{}:{}:{}:{}",
-            self.id, self.digest, self.provider, field
-        ))
+        format!("plugin:{}:{}:{}:{}", self.id, self.digest, self.provider, field)
     }
-    pub(crate) fn account(&self) -> Option<String> {
-        let id = self.credential_id()?;
-        Some(if self.credential_provider.is_some() {
-            account(&id)
+    pub(crate) fn account_for(&self, field: &str) -> String {
+        let id = self.credential_id_for(field);
+        if let Some(builtin) = &self.credential_provider {
+            account_field(builtin, field)
         } else {
             format!("credential:v1:{id}")
-        })
+        }
+    }
+    pub(crate) fn credential_id(&self) -> Option<String> {
+        let field = self.secret_field_keys().into_iter().next()?;
+        Some(self.credential_id_for(&field))
+    }
+    pub(crate) fn account(&self) -> Option<String> {
+        let field = self.secret_field_keys().into_iter().next()?;
+        Some(self.account_for(&field))
+    }
+    pub(crate) fn all_keys_saved(&self, asr_keys: &std::collections::BTreeSet<String>) -> bool {
+        // 原生测试版暂不支持浏览器会话续期，带 browserSession 的插件不进入在线执行候选。
+        if self.browser_session {
+            return false;
+        }
+        let fields = self.secret_field_keys();
+        fields
+            .iter()
+            .all(|field| asr_keys.contains(&self.credential_id_for(field)))
     }
 }
 
@@ -74,7 +100,9 @@ pub(crate) struct Choice {
     provider: String,
     model: String,
     extension: Option<(String, String)>,
+    credential_provider: Option<String>,
     account: Option<String>,
+    extra_accounts: Vec<(String, String)>,
 }
 impl Choice {
     fn builtin(id: &str, label: &str, provider: &str, category: &str, alignment: bool) -> Self {
@@ -86,7 +114,9 @@ impl Choice {
             provider: provider.into(),
             model: id.into(),
             extension: None,
+            credential_provider: None,
             account: Some(account(provider)),
+            extra_accounts: Vec::new(),
         }
     }
     fn key(&self, job: &Job) -> Result<String, String> {
@@ -96,6 +126,33 @@ impl Choice {
         crate::services::credential(job.credentials.clone(), id)?
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "无法读取该供应商的 API Key".into())
+    }
+    fn extra_secrets(&self, job: &Job) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let mut map = std::collections::BTreeMap::new();
+        for (field, acc) in &self.extra_accounts {
+            let value = crate::services::credential(job.credentials.clone(), acc)?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("无法读取插件密钥字段：{field}"))?;
+            map.insert(field.clone(), value);
+        }
+        Ok(map)
+    }
+    fn provider_config(&self, job: &Job) -> serde_json::Map<String, serde_json::Value> {
+        let mut merged = serde_json::Map::new();
+        if let Some(base) = &self.credential_provider
+            && let Some(map) = job.settings.provider_config.get(base)
+        {
+            merged.extend(map.clone());
+        }
+        let key = self
+            .extension
+            .as_ref()
+            .map(|(id, _)| format!("plugin:{id}"))
+            .unwrap_or_else(|| self.provider.clone());
+        if let Some(map) = job.settings.provider_config.get(&key) {
+            merged.extend(map.clone());
+        }
+        merged
     }
 }
 fn scene_matches(scenes: &[String], usage: Recognition) -> bool {
@@ -128,12 +185,18 @@ impl Preferences {
         self.extensions
             .iter()
             .filter(|ext| {
-                self.execution != ExecutionMode::Local
-                    && ext
-                        .credential_id()
-                        .is_none_or(|id| self.asr_keys.contains(&id))
+                self.execution != ExecutionMode::Local && ext.all_keys_saved(&self.asr_keys)
             })
             .flat_map(move |ext| {
+                let extra_accounts: Vec<(String, String)> = ext
+                    .secret_field_keys()
+                    .into_iter()
+                    .skip(1)
+                    .map(|field| {
+                        let acc = ext.account_for(&field);
+                        (field, acc)
+                    })
+                    .collect();
                 ext.models
                     .iter()
                     .filter(move |m| eligible(m))
@@ -145,7 +208,9 @@ impl Preferences {
                         provider: ext.provider.clone(),
                         model: m.id.clone(),
                         extension: Some((ext.id.clone(), ext.digest.clone())),
+                        credential_provider: ext.credential_provider.clone(),
                         account: ext.account(),
+                        extra_accounts: extra_accounts.clone(),
                     })
             })
     }
@@ -243,12 +308,14 @@ impl Process {
         };
         let header = Self::encode(&request);
         zeroize::Zeroize::zeroize(&mut request.key);
+        for v in request.extra_secrets.values_mut() {
+            zeroize::Zeroize::zeroize(v);
+        }
         Self::launch(task, header?)
     }
 
-    fn launch(task: &'static str, mut header: Zeroizing<Vec<u8>>) -> Result<Self, String> {
-        header.push(b'\n');
-        if header.len() as u64 >= wire::MAX_HEADER {
+    fn launch(task: &'static str, header: Zeroizing<Vec<u8>>) -> Result<Self, String> {
+        if header.len() as u64 + 1 >= wire::MAX_HEADER {
             return Err(format!("{task}内容过长"));
         }
         let child = command()?
@@ -267,7 +334,8 @@ impl Process {
         std::thread::Builder::new()
             .name("sdk-write".into())
             .spawn(move || {
-                if writer.write_all(&header).is_err() {
+                // 不对含明文的 Zeroizing<Vec<u8>> 做 push 扩容，分两次写出避免旧堆块残留明文。
+                if writer.write_all(&header).is_err() || writer.write_all(b"\n").is_err() {
                     return;
                 }
                 drop(header);
@@ -379,6 +447,21 @@ pub(crate) fn customization_sync(
     }
 }
 
+pub(crate) fn acp_request(op: wire::AcpRequest) -> Result<wire::AcpReply, String> {
+    let timeout = match &op {
+        wire::AcpRequest::DetectPresets => Duration::from_secs(15),
+        wire::AcpRequest::Probe(_) => Duration::from_secs(60),
+        wire::AcpRequest::LaunchLogin(_) => Duration::from_secs(15),
+    };
+    let header = Process::encode(&op)?;
+    let process = Process::launch("ACP Agent", header)?;
+    let never = crate::cancellation::CancellationFlag::new(false);
+    match process.next(&never, Instant::now() + timeout)? {
+        Reply::Acp(reply) => Ok(reply),
+        _ => Err("无效的 ACP 响应".into()),
+    }
+}
+
 enum Input {
     Live(Process),
     Wave(
@@ -400,6 +483,8 @@ impl Process {
     ) -> Result<Self, String> {
         let worker = Self::start(Request {
             key: m.key(job)?,
+            extra_secrets: m.extra_secrets(job)?,
+            provider_config: m.provider_config(job),
             model: m.model,
             provider: m.provider,
             extension: m.extension,
@@ -454,6 +539,8 @@ impl Session {
             model: m.model.clone(),
             provider: m.provider.clone(),
             key: m.key(job)?,
+            extra_secrets: m.extra_secrets(job)?,
+            provider_config: m.provider_config(job),
             audio: None,
             weighted_terms: p.asr_hotwords_weighted(),
             context: p.render_context_preview(),
@@ -759,6 +846,8 @@ impl<'a> Translator<'a> {
                 target: languages.target.clone(),
             };
             let key = model.key(job)?;
+            let extra_secrets = model.extra_secrets(job)?;
+            let provider_config = model.provider_config(job);
             let worker = Process::start(Request {
                 extension: model.extension,
                 interpret: None,
@@ -766,6 +855,8 @@ impl<'a> Translator<'a> {
                 model: model.model,
                 provider: model.provider,
                 key,
+                extra_secrets,
+                provider_config,
                 audio: None,
                 weighted_terms: vec![],
                 context: String::new(),

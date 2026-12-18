@@ -17,13 +17,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-struct SingleKey(CredentialKey, Zeroizing<String>);
-impl CredentialStore for SingleKey {
+struct ScopedKeys(Vec<(CredentialKey, Zeroizing<String>)>);
+impl CredentialStore for ScopedKeys {
     fn get(&self, key: &CredentialKey) -> Result<Option<String>, String> {
-        if key != &self.0 {
-            return Err("凭据范围不匹配".into());
+        if let Some((_, secret)) = self.0.iter().find(|(k, _)| k == key) {
+            return Ok(Some(secret.to_string()));
         }
-        Ok(Some(self.1.to_string()))
+        Err("凭据范围不匹配".into())
     }
     fn set(&self, _: &CredentialKey, _: &str) -> Result<(), String> {
         Err("只读凭据".into())
@@ -76,9 +76,8 @@ fn credentials(id: &str, key: Zeroizing<String>) -> Result<CredentialStoreHandle
     if key.trim().is_empty() {
         return Err("请填写 API Key".into());
     }
-    Ok(CredentialStoreHandle::from_store(Arc::new(SingleKey(
-        CredentialKey::provider(id, "apiKey")?,
-        key,
+    Ok(CredentialStoreHandle::from_store(Arc::new(ScopedKeys(
+        vec![(CredentialKey::provider(id, "apiKey")?, key)],
     ))))
 }
 
@@ -380,6 +379,144 @@ fn customization_op(task: crate::nsh_wire::CustomizationRequest) -> Result<(), S
     send(Reply::Customization(result))
 }
 
+fn acp_wire_to_profile(wire: crate::nsh_wire::AcpWireProfile) -> Result<ProviderProfile, String> {
+    let preset = providers::acp::presets::acp_preset_from_kind(&wire.kind)
+        .ok_or_else(|| format!("无效的 ACP 供应商类型：{}", wire.kind))?;
+    let id = if wire.id.trim().is_empty() {
+        format!("acp-{}", preset.as_str())
+    } else {
+        wire.id.trim().to_owned()
+    };
+    let display_name = if wire.display_name.trim().is_empty() {
+        preset.default_display_name().to_owned()
+    } else {
+        wire.display_name.trim().to_owned()
+    };
+    let mut cfg = serde_json::Map::new();
+    let command = wire.command.trim();
+    if !command.is_empty() {
+        cfg.insert("command".into(), serde_json::json!(command));
+    }
+    if !wire.args.is_empty() {
+        cfg.insert("args".into(), serde_json::json!(wire.args));
+    }
+    Ok(ProviderProfile {
+        id,
+        kind: preset.kind().into(),
+        display_name,
+        auth_kind: "external".into(),
+        capabilities: vec!["llm".into()],
+        enabled: true,
+        keep_loaded: wire.keep_loaded,
+        config: serde_json::Value::Object(cfg),
+        config_fields: Vec::new(),
+        actions: Vec::new(),
+    })
+}
+
+fn acp_op(op: crate::nsh_wire::AcpRequest) -> Result<(), String> {
+    use crate::nsh_wire::{
+        AcpModelInfo, AcpModelOption, AcpPresetInfo, AcpProbeInfo, AcpReply, AcpRequest,
+    };
+    match op {
+        AcpRequest::DetectPresets => {
+            let presets = providers::acp::detect_acp_presets()
+                .into_iter()
+                .map(|p| AcpPresetInfo {
+                    id: p.id,
+                    name: p.name,
+                    detected: p.detected,
+                    runtime_label: p.runtime_label,
+                    missing_hint: p.missing_hint,
+                    needs_node: p.needs_node,
+                    compliance_warning: p.compliance_warning,
+                    compliance_note: p.compliance_note,
+                })
+                .collect();
+            send(Reply::Acp(AcpReply::Presets(presets)))
+        }
+        AcpRequest::Probe(wire) => {
+            let profile = acp_wire_to_profile(wire)?;
+            let runtime = providers::acp::AcpRuntime::default();
+            let result = tauri::async_runtime::block_on(async {
+                match tokio::time::timeout(
+                    Duration::from_secs(55),
+                    runtime.probe_profile(&profile),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err("ACP Agent 连接探测超时".into()),
+                }
+            });
+            // 在写出响应与退出进程之前同步终结整棵子进程树，避免 npx 孙进程孤儿泄漏。
+            runtime.invalidate_provider_blocking(&profile.id);
+            let probe = result?;
+            let models = probe
+                .models
+                .into_iter()
+                .map(|m| {
+                    let meta = probe.snapshot.model_reasoning.get(&m.id);
+                    AcpModelInfo {
+                        label: m.label.unwrap_or_else(|| m.id.clone()),
+                        default_reasoning: meta
+                            .and_then(|x| x.default_value.clone())
+                            .unwrap_or_default(),
+                        reasoning_options: meta
+                            .map(|x| {
+                                x.options
+                                    .iter()
+                                    .map(|o| AcpModelOption {
+                                        value: o.value.clone(),
+                                        label: o.label.clone(),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        id: m.id,
+                    }
+                })
+                .collect();
+            send(Reply::Acp(AcpReply::Probe(AcpProbeInfo {
+                ready: probe.snapshot.ready,
+                auth_required: probe.snapshot.auth_required,
+                agent_name: probe.snapshot.agent_name,
+                agent_title: probe.snapshot.agent_title,
+                agent_version: probe.snapshot.agent_version,
+                detected_runtime: probe.snapshot.detected_runtime,
+                supports_image: probe.snapshot.supports_image,
+                auth_hint: probe.snapshot.auth_hint,
+                last_error: probe.snapshot.last_error,
+                models,
+            })))
+        }
+        AcpRequest::LaunchLogin(wire) => {
+            let profile = acp_wire_to_profile(wire)?;
+            let message = providers::acp::launch_acp_login(&profile)?;
+            send(Reply::Acp(AcpReply::Login(message)))
+        }
+    }
+}
+
+fn merge_non_sensitive_config(
+    target: &mut serde_json::Value,
+    extra: serde_json::Map<String, serde_json::Value>,
+) {
+    if extra.is_empty() {
+        return;
+    }
+    if !target.is_object() {
+        *target = serde_json::json!({});
+    }
+    if let Some(obj) = target.as_object_mut() {
+        for (k, v) in extra {
+            if !providers::is_sensitive_config_key(&k) {
+                obj.insert(k, v);
+            }
+        }
+    }
+}
+
 fn dispatch() -> Result<(), String> {
     let mut header = Zeroizing::new(Vec::new());
     io::stdin()
@@ -393,6 +530,7 @@ fn dispatch() -> Result<(), String> {
         Speech(Request),
         ReadAloud(crate::nsh_wire::ReadAloud),
         Customization(crate::nsh_wire::CustomizationRequest),
+        Acp(crate::nsh_wire::AcpRequest),
         Packages(crate::nsh_wire::Packages),
     }
     let mut request = match serde_json::from_slice(&header).map_err(|_| "无效的工作任务")? {
@@ -405,12 +543,23 @@ fn dispatch() -> Result<(), String> {
             drop(header);
             return customization_op(task);
         }
+        Command::Acp(op) => {
+            drop(header);
+            return acp_op(op);
+        }
         Command::Packages(op) => {
-            return send(Reply::Packages(providers::plugin_package::native::run(op)?))
+            drop(header);
+            return send(Reply::Packages(providers::plugin_package::native::run(op)?));
         }
     };
     drop(header);
     let key = Zeroizing::new(std::mem::take(&mut request.key));
+    let extra_secrets: std::collections::BTreeMap<String, Zeroizing<String>> =
+        std::mem::take(&mut request.extra_secrets)
+            .into_iter()
+            .map(|(k, v)| (k, Zeroizing::new(v)))
+            .collect();
+    let provider_config = std::mem::take(&mut request.provider_config);
     let active = request
         .extension
         .as_ref()
@@ -455,24 +604,45 @@ fn dispatch() -> Result<(), String> {
     };
     let (keys, spec) = if let Some(plugin) = &active {
         let spec = plugin.spec.clone();
-        let field = spec
+        let primary_field = spec
             .secret_fields
             .first()
             .map(String::as_str)
             .unwrap_or("apiKey");
-        if !spec.secret_fields.is_empty() && key.trim().is_empty() {
+        if !spec.secret_fields.is_empty()
+            && key.trim().is_empty()
+            && !extra_secrets
+                .get(primary_field)
+                .is_some_and(|v| !v.trim().is_empty())
+        {
             return Err("请先配置插件密钥".into());
         }
-        let scope = match &spec.credential_provider_id {
-            Some(shared) if spec.official_signed => CredentialKey::provider(shared, field)?,
-            Some(_) => return Err("插件不能使用内置供应商密钥".into()),
-            None => CredentialKey::plugin(&spec.plugin_id, &request.provider, field)?,
+        let mut scoped = Vec::new();
+        let make_key = |field: &str| -> Result<CredentialKey, String> {
+            match &spec.credential_provider_id {
+                Some(shared) if spec.official_signed => CredentialKey::provider(shared, field),
+                Some(_) => Err("插件不能使用内置供应商密钥".into()),
+                None => CredentialKey::plugin(&spec.plugin_id, &request.provider, field),
+            }
         };
-        let keys = CredentialStoreHandle::from_store(Arc::new(SingleKey(scope, key)));
+        if !key.trim().is_empty() {
+            scoped.push((make_key(primary_field)?, key));
+        }
+        for (field, secret) in extra_secrets {
+            if secret.trim().is_empty() || !spec.secret_fields.iter().any(|f| f == &field) {
+                continue;
+            }
+            let ck = make_key(&field)?;
+            if !scoped.iter().any(|(existing, _)| existing == &ck) {
+                scoped.push((ck, secret));
+            }
+        }
+        let keys = CredentialStoreHandle::from_store(Arc::new(ScopedKeys(scoped)));
         (keys.clone(), Some(spec.bind_credentials(keys)))
     } else {
         (credentials(&profile.id, key)?, None)
     };
+    merge_non_sensitive_config(&mut profile.config, provider_config.clone());
 
     if let Some(pair) = request.translation {
         let service = providers::capabilities::translation_for_with_plugin(&profile, spec, keys)
@@ -497,6 +667,7 @@ fn dispatch() -> Result<(), String> {
                 );
             }
         }
+        merge_non_sensitive_config(&mut cfg, provider_config);
         profile.config = cfg;
     }
     let Request {
@@ -938,6 +1109,8 @@ mod tests {
             model: registry::default_realtime_model().into(),
             provider: "bailian".into(),
             key: String::new(),
+            extra_secrets: Default::default(),
+            provider_config: Default::default(),
             audio: None,
             weighted_terms: vec![],
             context: String::new(),
@@ -953,6 +1126,49 @@ mod tests {
         r.audio = None;
         r.provider = "siliconflow".into();
         assert!(profile_for(&r).is_err());
+    }
+
+    #[test]
+    fn scoped_keys_and_non_sensitive_config_enforce_isolation() {
+        let k1 = CredentialKey::plugin("demo", "demo", "apiKey").unwrap();
+        let k2 = CredentialKey::plugin("demo", "demo", "appSecret").unwrap();
+        let other = CredentialKey::provider("bailian", "apiKey").unwrap();
+        let store = ScopedKeys(vec![
+            (k1.clone(), Zeroizing::new("s1".into())),
+            (k2.clone(), Zeroizing::new("s2".into())),
+        ]);
+        assert_eq!(store.get(&k1).unwrap().as_deref(), Some("s1"));
+        assert_eq!(store.get(&k2).unwrap().as_deref(), Some("s2"));
+        assert!(store.get(&other).is_err());
+
+        let mut cfg = serde_json::json!({});
+        let mut extra = serde_json::Map::new();
+        extra.insert("workspaceId".into(), serde_json::json!("ws-123"));
+        extra.insert("apiKey".into(), serde_json::json!("leaked"));
+        extra.insert("accessToken".into(), serde_json::json!("leaked-2"));
+        merge_non_sensitive_config(&mut cfg, extra);
+        assert_eq!(cfg["workspaceId"], "ws-123");
+        assert!(cfg.get("apiKey").is_none());
+        assert!(cfg.get("accessToken").is_none());
+
+        assert!(acp_wire_to_profile(crate::nsh_wire::AcpWireProfile {
+            id: "acp-codex".into(),
+            kind: "acp:codex".into(),
+            display_name: "Codex".into(),
+            keep_loaded: true,
+            command: String::new(),
+            args: vec![],
+        })
+        .is_ok());
+        assert!(acp_wire_to_profile(crate::nsh_wire::AcpWireProfile {
+            id: "bad".into(),
+            kind: "llm:openai".into(),
+            display_name: "Bad".into(),
+            keep_loaded: false,
+            command: String::new(),
+            args: vec![],
+        })
+        .is_err());
     }
 
     #[test]

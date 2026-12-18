@@ -600,6 +600,7 @@ pub fn sample(s: Studio, compare: bool) {
             id: "demo".into(),
             model: "测试模型".into(),
             endpoint: "https://example.org/v1".into(),
+            ..Default::default()
         }]
     });
     panel.selected.set(vec!["demo".into()]);

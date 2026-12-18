@@ -29,7 +29,9 @@ pub(crate) fn run(op: Packages) -> Result<PackageResult, String> {
     let root = home()?;
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let lock = lock_file(&root)?;
-    if matches!(op, Packages::Scan) {
+    let shared = matches!(op, Packages::Scan)
+        || matches!(&op, Packages::RunAction { action, .. } if action != "clearSession");
+    if shared {
         fs2::FileExt::try_lock_shared(&lock)
     } else {
         fs2::FileExt::try_lock_exclusive(&lock)
@@ -61,7 +63,28 @@ fn lock_file(root: &Path) -> Result<fs::File, String> {
         .map_err(|e| e.to_string())
 }
 
-use crate::nsh_wire::{Extension, ExtensionModel};
+use crate::nsh_wire::{Extension, ExtensionField, ExtensionModel};
+use crate::providers::credential_store::{CredentialKey, CredentialStore, CredentialStoreHandle};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+struct PluginScopedCredentials(Vec<(CredentialKey, Zeroizing<String>)>);
+
+impl CredentialStore for PluginScopedCredentials {
+    fn get(&self, key: &CredentialKey) -> Result<Option<String>, String> {
+        if let Some((_, secret)) = self.0.iter().find(|(k, _)| k == key) {
+            return Ok(Some(secret.to_string()));
+        }
+        Err("凭据范围不匹配".into())
+    }
+    fn set(&self, _: &CredentialKey, _: &str) -> Result<(), String> {
+        Err("只读凭据".into())
+    }
+    fn delete(&self, _: &CredentialKey) -> Result<(), String> {
+        Err("只读凭据".into())
+    }
+}
+
 fn connector_spec(
     registry: &plugin::PluginRegistry,
     id: &str,
@@ -69,17 +92,12 @@ fn connector_spec(
     let Some((provider, Some(mut spec))) = registry.runtime_for_provider_id_by_plugin(id)? else {
         return Ok(None);
     };
-    if spec.browser_session.is_some() {
-        return Ok(None);
-    }
     if spec.credential_provider_id.is_some() {
         // 合并的内置配置可能还包含仅供大模型使用的密钥。
         if !spec.official_signed || !spec.secret_fields.iter().any(|field| field == "apiKey") {
             return Ok(None);
         }
         spec.secret_fields = vec!["apiKey".into()];
-    } else if spec.secret_fields.len() > 1 {
-        return Ok(None);
     }
     Ok(Some((provider, spec)))
 }
@@ -88,6 +106,30 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
     let Some((provider, spec)) = connector_spec(registry, id)? else {
         return Ok(None);
     };
+    let mut settings = crate::providers::ProviderSettings::default();
+    registry.merge_provider_profiles(&mut settings);
+    let profile = settings
+        .profiles
+        .iter()
+        .find(|p| p.id == provider && p.kind == format!("plugin:{id}"));
+    let config_fields = profile
+        .map(|p| {
+            crate::providers::config_fields_for(p)
+                .into_iter()
+                .map(|f| ExtensionField {
+                    key: f.key,
+                    label: f.label,
+                    field_type: f.field_type,
+                    secret: f.secret,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let actions = profile
+        .map(crate::providers::actions_for)
+        .unwrap_or_default();
+    let browser_session = spec.browser_session.is_some();
+    let secret_fields = spec.secret_fields.clone();
     let models = registry
         .models()
         .filter(|m| {
@@ -110,7 +152,11 @@ fn extension(registry: &plugin::PluginRegistry, id: &str) -> Result<Option<Exten
         digest: fingerprint(&spec.root)?,
         provider,
         credential_provider: spec.credential_provider_id,
-        secret: spec.secret_fields.into_iter().next(),
+        secret: secret_fields.first().cloned(),
+        secret_fields,
+        config_fields,
+        actions,
+        browser_session,
         models,
     }))
 }
@@ -244,6 +290,17 @@ fn execute(root: &Path, op: Packages) -> Result<PackageResult, String> {
                 fs::remove_dir_all(data).map_err(|e| format!("未能清理插件数据：{e}"))?;
             }
         }
+        Packages::RunAction {
+            id,
+            digest,
+            provider,
+            action,
+            config,
+            secrets,
+        } => {
+            return run_action(root, &id, &digest, &provider, &action, config, secrets)
+                .map(PackageResult::Action);
+        }
         Packages::Scan => {}
     }
     let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
@@ -276,6 +333,109 @@ fn clear_disabled(root: &Path, id: &str) -> Result<(), String> {
     match fs::remove_file(root.join(format!("disabled-{id}"))) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
+    }
+}
+
+fn run_action(
+    root: &Path,
+    id: &str,
+    digest: &str,
+    provider: &str,
+    action: &str,
+    config: serde_json::Map<String, Value>,
+    secrets: std::collections::BTreeMap<String, String>,
+) -> Result<Value, String> {
+    // 入口立即将全部密钥纳入 Zeroizing 托管，任何提前返回分支都会自动清零。
+    let secrets: Vec<(String, Zeroizing<String>)> = secrets
+        .into_iter()
+        .map(|(k, v)| (k, Zeroizing::new(v)))
+        .collect();
+    plugin::validate_id("插件", id)?;
+    if root
+        .join(format!("disabled-{id}"))
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err("所选插件已停用".into());
+    }
+    let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+    let registry = plugin::load_registry_from_with_trust(&root.join("plugins"), &keys)?;
+    let (actual, mut spec) =
+        connector_spec(&registry, id)?.ok_or("插件不可用，请重新扫描后重试")?;
+    if actual != provider || fingerprint(&spec.root)? != digest {
+        return Err("插件已变化，请重新扫描后重试".into());
+    }
+    if spec.trust == "signed-untrusted" {
+        return Err("插件签名密钥尚未受信任，请先确认发布者".into());
+    }
+    let mut settings = crate::providers::ProviderSettings::default();
+    registry.merge_provider_profiles(&mut settings);
+    let mut profile = settings
+        .profiles
+        .into_iter()
+        .find(|p| p.id == provider && p.kind == format!("plugin:{id}"))
+        .ok_or("未找到插件服务")?;
+    if !profile.actions.iter().any(|declared| declared == action) {
+        return Err(format!("插件未声明操作：{action}"));
+    }
+    if let Some(target) = profile.config.as_object_mut() {
+        for (k, v) in config {
+            if !crate::providers::is_sensitive_config_key(&k) {
+                target.insert(k, v);
+            }
+        }
+    }
+    let mut scoped = Vec::new();
+    for (field, raw) in secrets {
+        if raw.trim().is_empty() || !spec.secret_fields.iter().any(|f| f == &field) {
+            continue;
+        }
+        let key = match &spec.credential_provider_id {
+            Some(shared) if spec.official_signed => CredentialKey::provider(shared, &field)?,
+            Some(_) => return Err("插件不能使用内置供应商密钥".into()),
+            None => CredentialKey::plugin(&spec.plugin_id, provider, &field)?,
+        };
+        scoped.push((key, raw));
+    }
+    let creds = CredentialStoreHandle::from_store(Arc::new(PluginScopedCredentials(scoped)));
+    spec = spec.bind_credentials(creds);
+    spec.data_dir = root.join("plugin-data").join(id);
+
+    match action {
+        "clearSession" => {
+            // 仅清理浏览器会话目录与会话缓存文件，不删除插件其余持久化数据。
+            let webview_dir = root.join("plugin-webviews").join(id);
+            if webview_dir.exists() {
+                fs::remove_dir_all(&webview_dir)
+                    .map_err(|e| format!("清理插件浏览器数据失败：{e}"))?;
+            }
+            for name in ["session.json", "cookies.json", "browser-session.json"] {
+                let file = spec.data_dir.join(name);
+                if file.is_file() {
+                    fs::remove_file(&file).map_err(|e| format!("清理插件会话文件失败：{e}"))?;
+                }
+            }
+            Ok(serde_json::json!({ "status": "cleared", "message": "已清除插件会话数据" }))
+        }
+        "openLogin" | "syncSession" => {
+            if spec.browser_session.is_none() {
+                return Err("该插件没有声明 browserSession".into());
+            }
+            Err("原生测试版暂未内置插件浏览器登录窗口，请使用 API Key 方式或在正式版中完成浏览器登录".into())
+        }
+        other => {
+            if spec.browser_session.is_some() {
+                return Err("原生测试版暂不支持浏览器会话插件的在线操作，请在正式版中使用".into());
+            }
+            tauri::async_runtime::block_on(crate::providers::plugin_runtime::invoke(
+                &spec,
+                &profile,
+                "action",
+                serde_json::json!({ "action": other }),
+                crate::providers::plugin_runtime::DEFAULT_INVOKE_TIMEOUT,
+                |_| {},
+            ))
+        }
     }
 }
 

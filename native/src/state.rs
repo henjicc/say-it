@@ -384,6 +384,10 @@ pub struct Studio {
     pub trial: Signal<Option<usize>>,
     pub pending_vision_switch: Signal<Option<(String, String, String)>>,
     pub renaming_speaker: Signal<Option<String>>,
+    pub active_custom_provider: Signal<Option<String>>,
+    pub pending_remove_provider: Signal<Option<String>>,
+    pub llm_picker_provider: Signal<Option<String>>,
+    pub acp_probing: Signal<std::collections::BTreeSet<String>>,
     source_file: Stored<Option<std::path::PathBuf>>,
     waveform: Stored<Vec<f32>>,
     pub developer: Signal<bool>,
@@ -632,6 +636,10 @@ impl Studio {
             trial: signal(None),
             pending_vision_switch: signal(None),
             renaming_speaker: signal(None),
+            active_custom_provider: signal(None),
+            pending_remove_provider: signal(None),
+            llm_picker_provider: signal(None),
+            acp_probing: signal(std::collections::BTreeSet::new()),
             source_file: stored(None),
             waveform: stored(Vec::new()),
             developer: signal(false),
@@ -2179,6 +2187,7 @@ mod tests {
                     id: "example".into(),
                     endpoint: "https://example.org".into(),
                     model: "example".into(),
+                    ..Default::default()
                 });
                 p.selection
                     .routes
