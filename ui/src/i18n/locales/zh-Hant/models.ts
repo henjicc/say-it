@@ -322,6 +322,8 @@ export const zhHantModels: Record<keyof typeof zhModels, string> = {
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} 已安裝",
+  "models.pluginDrop.installedManifestDownloading": "已匯入 {name} 清單，正在下載模型權重",
+  "models.pluginDrop.manifestOnlyHint": "此檔案為模型清單套件，不含權重檔案；安裝後仍需連網下載約 {size}。純離線電腦請先在連網裝置下好模型，再複製資料目錄中的 plugins 與 models 資料夾。",
   "models.pluginDrop.installedLiveInterpret": "已新增同步口譯模型（{models}），已為您開啟「更多功能 → 同步口譯」",
   "models.pluginDrop.installedLiveInterpretShared": "已新增同步口譯模型（{models}），將自動共用「{provider}」API Key",
   "models.pluginDrop.selectedPlugin": "所選外掛",

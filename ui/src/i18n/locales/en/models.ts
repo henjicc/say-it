@@ -322,6 +322,8 @@ export const enModels: Record<keyof typeof zhModels, string> = {
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} installed",
+  "models.pluginDrop.installedManifestDownloading": "{name} manifest imported; downloading model weights",
+  "models.pluginDrop.manifestOnlyHint": "This is a manifest-only pack without model weights. About {size} must be downloaded online after installing. For completely offline machines, download the models on an online computer first and copy the plugins and models folders from the data directory.",
   "models.pluginDrop.installedLiveInterpret": "Added Live Interpretation model ({models}); opened More → Live Interpret",
   "models.pluginDrop.installedLiveInterpretShared": "Added Live Interpretation model ({models}); automatically shares your {provider} API Key",
   "models.pluginDrop.selectedPlugin": "Selected plugin",

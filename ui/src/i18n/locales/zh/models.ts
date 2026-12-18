@@ -320,6 +320,8 @@ export const zhModels = {
 
   // PluginDropInstaller
   "models.pluginDrop.installed": "{name} 已安装",
+  "models.pluginDrop.installedManifestDownloading": "已导入 {name} 清单，正在下载模型权重",
+  "models.pluginDrop.manifestOnlyHint": "此文件为模型清单包，不含权重文件；安装后仍需联网下载约 {size}。纯离线电脑请先在联网设备下好模型，再拷贝数据目录中的 plugins 与 models 文件夹。",
   "models.pluginDrop.installedLiveInterpret": "已新增同声传译模型（{models}），已为你打开「更多功能 → 同声传译」",
   "models.pluginDrop.installedLiveInterpretShared": "已新增同声传译模型（{models}），将自动复用「{provider}」API Key",
   "models.pluginDrop.selectedPlugin": "所选插件",
