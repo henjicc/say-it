@@ -536,10 +536,10 @@ fn polished(s: Studio, clock: AnimatedValue) -> View {
     )
 }
 
-fn live_capsule(s: Studio) -> View {
+pub fn live_capsule(s: Studio) -> View {
     let t = theme();
     let processing = s.busy.get() == Some((Page::Dictation, Activity::Processing));
-    let shell = view().absolute().top(px(118.)).items_center().w_full();
+    let shell = view().items_center();
     let capsule = view()
         .h(px(32.))
         .rounded_full()
@@ -549,21 +549,29 @@ fn live_capsule(s: Studio) -> View {
         .items_center()
         .justify_center();
     if processing {
-        let clock = timeline(s, 1200., 45.);
+        let clock = timeline(s, 1000., 45.);
         return shell.child(
-            capsule
-                .w(px(84.))
-                .flex_row()
-                .gap(px(5.))
-                .children((0..7).map(|i| {
-                    let phase = clock.add(100. - 10. * i as f32).modulo(100.);
-                    view()
-                        .w(px(3.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgb(t.fg))
-                        .bind_opacity(&phase.interpolate(&[0., 30., 100.], &[0.25, 1., 0.25]))
-                })),
+            capsule.w(px(96.)).flex_row().gap(px(4.)).children(
+                ["识别", "处理", "规则", "输出"]
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(i, label)| {
+                        dynamic(move || {
+                            let step = s.stage.get() as usize;
+                            view()
+                                .label(label)
+                                .rounded_full()
+                                .w(px(15.))
+                                .h(px(4.))
+                                .bg(rgb(if i <= step { t.accent } else { t.strong }))
+                                .when(i == step, |v| {
+                                    v.bind_opacity(
+                                        &clock.interpolate(&[0., 50., 100.], &[0.5, 1., 0.5]),
+                                    )
+                                })
+                        })
+                    }),
+            ),
         );
     }
     // 引擎每 80ms 发一次峰值，两次取样对应滚动条的一格。
@@ -667,7 +675,9 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue) -> View {
                 }),
         )
         .when(tab != 2, |v| v.child(shortcut(s, clock, true)))
-        .child(when(busy, move || dynamic(move || live_capsule(s))))
+        .child(when(busy, move || {
+            dynamic(move || live_capsule(s).absolute().top(px(118.)).w_full())
+        }))
         .child(when(
             move || tab == 0 && busy() && s.partial.with(|v| !v.is_empty()),
             move || {

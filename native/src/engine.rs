@@ -89,9 +89,26 @@ pub enum Source {
     Text(Task, String),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stage {
+    Recognize,
+    Process,
+    Rules,
+    Output,
+}
+impl Stage {
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Recognize => "正在识别",
+            Self::Process => "正在本地处理",
+            Self::Rules => "正在应用规则",
+            Self::Output => "正在输出",
+        }
+    }
+}
 pub enum Event {
     Status(&'static str),
-    Processing,
+    Processing(Stage),
     Level(f32, u64),
     Partial(String),
     Sentence(Cue),
@@ -450,6 +467,9 @@ impl Job {
             Source::Live => self.record(&mut feed)?,
             Source::Text(..) => unreachable!(),
         }
+        if self.page == Page::Dictation {
+            self.send(Event::Processing(Stage::Recognize))?;
+        }
         receive(session.finish(samples * 1000 / TARGET_SAMPLE_RATE as u64)?)?;
         if lines.is_empty() {
             return Err("没有识别到语音".into());
@@ -464,6 +484,7 @@ impl Job {
         let result = if self.settings.polish {
             self.transform(Task::Polish, &raw)
         } else {
+            self.send(Event::Processing(Stage::Process))?;
             let raw = if !self.settings.disable_punctuation && model == SpeechModel::Paraformer {
                 match recognition::punctuate(&self.settings, &raw) {
                     Ok(value) => value,
@@ -475,6 +496,7 @@ impl Job {
             } else {
                 raw
             };
+            self.send(Event::Processing(Stage::Rules))?;
             self.settings.process(&raw)
         }?;
         Ok(correct(&self.corrections, result))
@@ -548,6 +570,7 @@ impl Job {
             self.local_text(task, text)?
         };
         if task == Task::Polish {
+            self.send(Event::Processing(Stage::Rules))?;
             p.process(&output)
         } else {
             Ok(output)
@@ -620,7 +643,7 @@ impl Job {
         if kind == Model::Legacy && task != Task::Polish {
             return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
         }
-        self.send(Event::Processing)?;
+        self.send(Event::Processing(Stage::Process))?;
         let runtime = local_runtime()?;
         runtime.block_on(async {
             let mut client = LocalModel::open(model, &self.cancel).await?;

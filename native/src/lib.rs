@@ -96,6 +96,8 @@ fn toggle_dictation(s: Studio) {
 }
 
 #[cfg(windows)]
+mod delivery;
+#[cfg(windows)]
 mod screenshot;
 #[cfg(windows)]
 pub use screenshot::render_snapshot;
@@ -186,6 +188,37 @@ fn desktop_app() -> AnyElement {
             }
         })
         .content(move || workspace::recorder(s));
+    #[cfg(windows)]
+    let indicator = {
+        let mut attrs = panel.clone();
+        attrs.min_size = Some(Some(size(px(96.), px(32.))));
+        attrs.max_size = attrs.min_size;
+        let position = desk::displays()
+            .into_iter()
+            .find(|d| d.primary)
+            .map(|d| {
+                let b = d.visible_bounds;
+                nsh_core::desktop::WindowPosition::At(point(
+                    b.origin.x + px((b.size.width.0 - 96.) / 2.),
+                    b.origin.y + px(b.size.height.0 - 80.),
+                ))
+            })
+            .unwrap_or(nsh_core::desktop::WindowPosition::Center);
+        desk::window()
+            .id("dictation-indicator")
+            .title("听写 · 测试版")
+            .kind(WindowKind::Panel)
+            .attributes(attrs)
+            .default_size(size(px(96.), px(32.)))
+            .default_position(position)
+            .open(move || s.output.get().is_some())
+            .on_open_change(move |e| {
+                if !e.open && s.output.get_untracked().is_some() {
+                    s.stop()
+                }
+            })
+            .content(move || delivery::capsule(s))
+    };
     let orb = desk::window()
         .id("orb")
         .title("说吧！悬浮球 · 测试版")
@@ -238,7 +271,10 @@ fn desktop_app() -> AnyElement {
                     ))
             })
         });
-    view()
+    let windows = view();
+    #[cfg(windows)]
+    let windows = windows.child(indicator);
+    windows
         .child(caption)
         .child(recorder)
         .child(orb)

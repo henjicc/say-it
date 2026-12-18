@@ -187,9 +187,24 @@ pub fn bind(s: Studio, global: bool) {
                 }
             }
             let press = move || {
-                if s.recording_key.get_untracked().is_some() {
+                if s.recording_key.get_untracked().is_some()
+                    || global != s.global_key.get_untracked()
+                {
                     return;
                 }
+                #[cfg(windows)]
+                let target = if global && !s.preview {
+                    let target = delivery::Target::foreground();
+                    if target.is_none()
+                        && s.busy.get_untracked().is_none()
+                        && !delivery::local_window()
+                    {
+                        return;
+                    }
+                    target
+                } else {
+                    None
+                };
                 #[cfg(windows)]
                 if mode.hold {
                     if let Some(vk) = key.key.virtual_key() {
@@ -199,11 +214,14 @@ pub fn bind(s: Studio, global: bool) {
                                 None | Some((Page::Dictation, Activity::Mic))
                             )
                         {
-                            s.held.set(Some((vk, mode.tap)));
+                            s.held.set(Some((vk, mode.tap, target)));
                         }
                     }
                     return;
                 }
+                #[cfg(windows)]
+                delivery::trigger(s, target);
+                #[cfg(not(windows))]
                 toggle_dictation(s)
             };
             if global {
@@ -476,20 +494,32 @@ pub fn rows(s: Studio) -> View {
 }
 
 pub fn global(s: Studio) -> View {
-    toggle(
-        "全局听写",
-        move || s.global_key.get(),
-        move || {
-            if s.prefs
-                .with_untracked(|p| p.shortcuts.0.iter().all(|k| k.key.is_empty()))
-            {
-                s.message.set("请先设置听写快捷键".into());
-                return;
-            }
-            s.global_key.update(|v| *v = !*v)
-        },
+    let label = "全局听写";
+    row(
+        label,
+        switch(
+            label,
+            move || s.global_key.get(),
+            move || {
+                if s.prefs
+                    .with_untracked(|p| p.shortcuts.0.iter().all(|k| k.key.is_empty()))
+                {
+                    s.message.set("请先设置听写快捷键".into());
+                    return;
+                }
+                s.global_key.update(|v| *v = !*v)
+            },
+        )
+        .disabled(move || s.busy.get().is_some()),
     )
-    .tooltip(line("仅本次运行有效，结果保留在试说区", 12., theme().fg))
+    .tooltip(line("仅本次运行有效", 12., theme().fg))
+    .when(cfg!(windows), |v| {
+        view().child(v).child(line(
+            "仅本次运行有效。全局快捷键会将单行文字输入原输入框。无法确认目标时，请到试说区复制。",
+            12.,
+            theme().muted,
+        ))
+    })
 }
 
 #[cfg(test)]

@@ -181,6 +181,7 @@ pub struct Studio {
     preview_before_mic: Stored<bool>,
     recent: Stored<CaptionBuffer>,
     pub partial: Signal<String>,
+    pub stage: Signal<crate::engine::Stage>,
     pub status: Signal<String>,
     pub message: Signal<String>,
     pub busy: Signal<Option<(Page, Activity)>>,
@@ -205,7 +206,9 @@ pub struct Studio {
     pub exiting: Stored<bool>,
     pub global_key: Signal<bool>,
     #[cfg(windows)]
-    pub held: Signal<Option<(u16, bool)>>,
+    pub held: Signal<Option<(u16, bool, Option<crate::delivery::Target>)>>,
+    #[cfg(windows)]
+    pub output: Signal<Option<crate::delivery::Target>>,
     pub recording_key: Signal<Option<usize>>,
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
@@ -292,6 +295,7 @@ impl Studio {
             preview_before_mic: stored(false),
             recent: stored(CaptionBuffer::default()),
             partial: signal(String::new()),
+            stage: signal(crate::engine::Stage::Process),
             status: signal(String::new()),
             message,
             busy: signal(None),
@@ -316,6 +320,8 @@ impl Studio {
             global_key: signal(false),
             #[cfg(windows)]
             held: signal(None),
+            #[cfg(windows)]
+            output: signal(None),
             recording_key: signal(None),
             available: signal(crate::engine::Models {
                 paraformer: false,
@@ -366,8 +372,15 @@ impl Studio {
         });
         #[cfg(windows)]
         effect(move || {
-            if let Some((key, paired)) = s.held.get() {
-                s.press(key, paired)
+            if let Some((key, paired, target)) = s.held.get() {
+                s.press(key, paired, target)
+            }
+        });
+        #[cfg(windows)]
+        effect(move || {
+            if s.output.get().is_some() && !s.global_key.get() {
+                s.cancel.get().store(true, Ordering::Release);
+                s.stop();
             }
         });
         cleanup(move || {
@@ -532,6 +545,8 @@ impl Studio {
             stop,
             tx: self.tx.get(),
         };
+        #[cfg(windows)]
+        let output = self.output.get_untracked();
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
             .spawn(move || {
@@ -540,6 +555,12 @@ impl Studio {
                         Ok((path, warning)) => Update::Recorded(path, warning),
                         Err(e) => Update::Complete(Err(e)),
                     },
+                    #[cfg(windows)]
+                    None => Update::Complete(
+                        output
+                            .map_or_else(|| job.run(), |target| crate::delivery::run(&job, target)),
+                    ),
+                    #[cfg(not(windows))]
                     None => Update::Complete(job.run()),
                 };
                 let _ = job.tx.send(event);
@@ -560,14 +581,14 @@ impl Studio {
     }
 
     #[cfg(windows)]
-    fn press(self, key: u16, paired: bool) {
+    fn press(self, key: u16, paired: bool, target: Option<crate::delivery::Target>) {
         use windows_nsh::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         let started = std::time::Instant::now();
         let delay = if paired { 260 } else { 15 };
         // 仅在已绑定的按键触发后确认该键的松开。任务完成时清空 held，结束对应的轮询。
         spawn(async move {
             let mut recording = self.busy.get_untracked() == Some((Page::Dictation, Activity::Mic));
-            loop {
+            while self.held.get_untracked() == Some((key, paired, target)) {
                 if !recording
                     && (self.recording_key.get_untracked().is_some()
                         || self.busy.get_untracked().is_some())
@@ -582,13 +603,13 @@ impl Studio {
                     {
                         self.stop()
                     } else if !recording && paired && self.busy.get_untracked().is_none() {
-                        crate::toggle_dictation(self)
+                        crate::delivery::trigger(self, target)
                     }
                     self.held.set(None);
                     break;
                 }
                 if !recording && started.elapsed().as_millis() >= delay {
-                    crate::toggle_dictation(self);
+                    crate::delivery::trigger(self, target);
                     recording = true;
                 }
                 timer(std::time::Duration::from_millis(8)).await;
@@ -663,9 +684,10 @@ impl Studio {
             }
             Update::Notice(message) => self.message.set(message),
             Update::Status(label) => self.status.set(label.into()),
-            Update::Processing => {
+            Update::Processing(stage) => {
+                self.stage.set(stage);
                 self.busy.set(Some((page, Activity::Processing)));
-                self.status.set("正在本地处理".into())
+                self.status.set(stage.status().into())
             }
             Update::Level(peak, time) => {
                 if activity == Activity::File {
@@ -745,6 +767,10 @@ impl Studio {
                 self.held.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
+                #[cfg(windows)]
+                if page == Page::Dictation {
+                    self.output.set(None);
+                }
                 if let Some(tab) = self.voice.replace(None) {
                     match result {
                         Ok(text) if tab == 1 => self.command.set(text),

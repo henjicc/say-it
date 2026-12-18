@@ -250,6 +250,13 @@ fn Preview() -> impl IntoElement {
         }
         _ => {}
     }
+    if std::env::args_os().nth(3).is_some_and(|v| v == "indicator") {
+        return view()
+            .flex_1()
+            .bg(rgb(theme().stage))
+            .child(delivery::capsule(s))
+            .into_element();
+    }
     workspace::workspace(s).into_element()
 }
 
@@ -263,7 +270,7 @@ pub fn render_snapshot() -> Result<(), Box<dyn Error>> {
     let size = match std::env::args().nth(3).as_deref() {
         Some("phone" | "narrow") => (390, 844),
         Some("pro" | "simple") | None => (1060, 720),
-        Some("recorder") => (260, 160),
+        Some("recorder" | "indicator") => (260, 160),
         Some("compact") => (720, 600),
         _ => return Err("无效的预览模式".into()),
     };
