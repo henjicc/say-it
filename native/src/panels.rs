@@ -161,7 +161,10 @@ fn select(
         segments(
             options,
             move || *key(&mut s.prefs.get()),
-            move |i| s.prefs.update(|p| *key(p) = i),
+            move |i| {
+                reveal();
+                s.prefs.update(|p| *key(p) = i)
+            },
         )
         .w(px(width * options.len() as f32 + 4.)),
     )
@@ -784,6 +787,7 @@ fn orb_options(s: Studio, pro: bool) -> View {
                     defaults.size,
                     move || s.prefs.with(|p| p.orb.size),
                     move |n| s.prefs.update(|p| p.orb.size = n),
+                    10,
                     |n| format!("{:.1}%", n as f32 / 10.),
                 ))
                 .child(slider(
@@ -792,6 +796,7 @@ fn orb_options(s: Studio, pro: bool) -> View {
                     defaults.opacity,
                     move || s.prefs.with(|p| p.orb.opacity),
                     move |n| s.prefs.update(|p| p.orb.opacity = n),
+                    1,
                     |n| format!("{n}%"),
                 ))
                 .when(pro, |v| {
@@ -924,6 +929,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                         22,
                                         move || s.prefs.with(|p| p.line_width()),
                                         move |n| s.prefs.update(|p| p.caption_width = Some(n)),
+                                        1,
                                         |n| format!("{n} 字"),
                                     ))
                                     .child(toggle(
@@ -1721,11 +1727,13 @@ fn style(s: Studio) -> View {
         when(
             move || s.prefs.with(|p| p.style.scroll == 1),
             move || {
-                range(
-                    s,
+                slider(
                     "显示行数",
                     (1, 4, 1),
-                    |p| &mut p.lines,
+                    2,
+                    move || s.prefs.with(|p| p.style.lines),
+                    move |n| s.prefs.update(|p| p.style.lines = n),
+                    1,
                     |v| format!("{v} 行"),
                 )
             },
@@ -1798,6 +1806,7 @@ fn style(s: Studio) -> View {
                             s.prefs.update(|p| p.style.offset = v)
                         }
                     },
+                    2,
                     |v| format!("{:.1}%", v as f32 / 2.),
                 )
                 .opacity(move || if locked.get() { 0.5_f32 } else { 1. }),
@@ -1821,6 +1830,7 @@ fn style(s: Studio) -> View {
             "字号",
             (15, 60, 1),
             |p| &mut p.size,
+            10,
             |v| format!("{:.1}%", v as f32 / 10.),
         ))
         .when(pro, |v| {
@@ -1832,6 +1842,7 @@ fn style(s: Studio) -> View {
             "字幕宽度",
             (20, 70, 1),
             |p| &mut p.width,
+            1,
             |v| format!("{v}%"),
         ))
         .when(pro, |v| {
@@ -1843,6 +1854,7 @@ fn style(s: Studio) -> View {
             "背景不透明",
             (0, 100, 1),
             |p| &mut p.opacity,
+            1,
             |v| format!("{v}%"),
         ))
         .child(range(
@@ -1850,6 +1862,7 @@ fn style(s: Studio) -> View {
             "圆角",
             (0, 36, 1),
             |p| &mut p.radius,
+            1,
             |v| format!("{v}px"),
         ))
         .when(!pro, |v| v.child(presets(s)))
@@ -1872,6 +1885,7 @@ fn style(s: Studio) -> View {
                 "位移时长",
                 (60, 400, 10),
                 |p| &mut p.motion_ms,
+                1,
                 |v| format!("{v}ms"),
             ))
         })
@@ -1883,6 +1897,7 @@ fn style(s: Studio) -> View {
                 "淡入时长",
                 (60, 500, 10),
                 |p| &mut p.fade_ms,
+                1,
                 |v| format!("{v}ms"),
             ))
         })
@@ -1894,6 +1909,7 @@ fn range(
     name: &'static str,
     (min, max, step): (i32, i32, i32),
     key: fn(&mut crate::application::CaptionStyle) -> &mut i32,
+    units: i32,
     format: fn(i32) -> String,
 ) -> View {
     slider(
@@ -1902,6 +1918,7 @@ fn range(
         *key(&mut Default::default()),
         move || s.prefs.with(|p| *key(&mut p.style.clone())),
         move |n| s.prefs.update(|p| *key(&mut p.style) = n),
+        units,
         format,
     )
 }
@@ -1912,16 +1929,36 @@ pub(crate) fn slider(
     reset: i32,
     read: impl Fn() -> i32 + 'static,
     write: impl Fn(i32) + Copy + 'static,
+    units: i32,
     format: fn(i32) -> String,
 ) -> View {
     let t = theme();
     let current = computed(read);
     let ratio = move || (current.get() - min) as f32 / (max - min) as f32;
-    let width = signal(164f32);
+    let width = signal(196f32);
+    let hover = signal(false);
+    let editing = signal(false);
+    let draft = signal(String::new());
+    let commit = move || {
+        if !editing.get_untracked() {
+            return;
+        }
+        editing.set(false);
+        if let Some(next) = slider_value(&draft.get_untracked(), units, (min, max, step))
+            && current.get_untracked() != next
+        {
+            write(next)
+        }
+    };
+    let begin = move || {
+        draft.set((current.get_untracked() as f64 / units as f64).to_string());
+        editing.set(true);
+    };
+
     let set = move |n: i32| write(n.clamp(min, max));
     let seek = move |x: f32| {
         set(min
-            + (((x - 6.) / (width.get_untracked() - 12.).max(1.) * ((max - min) / step) as f32)
+            + (((x - 7.) / (width.get_untracked() - 14.).max(1.) * ((max - min) / step) as f32)
                 .round() as i32)
                 * step)
     };
@@ -1930,16 +1967,19 @@ pub(crate) fn slider(
         view()
             .flex_row()
             .items_center()
-            .w(px(248.))
-            .max_w(relative(0.68))
-            .gap(px(10.))
+            .w(px(256.))
+            .max_w(relative(0.74))
+            .gap(px(8.))
             .child(
                 view()
                     .flex_1()
                     .min_w(px(0.))
                     .relative()
-                    .h(px(28.))
-                    .px(px(6.))
+                    .h(px(20.))
+                    .px(px(7.))
+                    .tooltip(line("双击恢复默认值", 12., t.fg))
+                    .on_mouse_enter(move |_: &MouseEvent| hover.set(true))
+                    .on_mouse_leave(move |_: &MouseEvent| hover.set(false))
                     .justify_center()
                     .focusable(true)
                     .label(name)
@@ -1964,7 +2004,7 @@ pub(crate) fn slider(
                         _ => {}
                     })
                     .child(
-                        view().rounded_full().h(px(4.)).bg(rgb(t.line)).child(
+                        view().rounded_full().h(px(4.)).bg(rgb(t.strong)).child(
                             view()
                                 .h_full()
                                 .rounded_full()
@@ -1975,26 +2015,93 @@ pub(crate) fn slider(
                     .child(
                         view()
                             .absolute()
-                            .left(move || Length::from(px(ratio() * (width.get() - 12.))))
-                            .w(px(12.))
-                            .h(px(12.))
+                            .left(move || Length::from(px(ratio() * (width.get() - 14.))))
+                            .w(px(14.))
+                            .h(px(14.))
+                            .transition_transform()
+                            .duration(duration(FAST))
+                            .ease_out()
+                            .scale(move || if hover.get() { 1.12_f32 } else { 1. })
                             .rounded_full()
                             .border_1()
-                            .border_color(rgb(t.edge))
-                            .shadow_sm()
+                            .border_color(rgba(0x0f172a24))
+                            .shadow(vec![layer(1., 4., 0., 0x0000003d)])
                             .bg(rgb(0xffffff)),
                     ),
             )
-            .child(
-                text(move || format(current.get()))
-                    .min_w(px(58.))
+            .child(dynamic(move || {
+                if editing.get() {
+                    let input = element_ref();
+                    let select = input.clone();
+                    return editor(
+                        name,
+                        "",
+                        22.,
+                        move || draft.get(),
+                        move |v| draft.set(v.to_owned()),
+                    )
+                    .element_ref(&input)
+                    .auto_focus(true)
+                    .on_focus(move || select.select_all())
+                    .on_key_press(move |key: &str| {
+                        if key == "Escape" {
+                            editing.set(false)
+                        }
+                    })
+                    .on_blur(commit)
+                    .on_submit(move |_: &str| commit())
+                    .w(px(56.))
                     .flex_none()
-                    .font_family(FONT)
+                    .rounded(px(4.))
+                    .px(px(4.))
+                    .py(px(0.))
+                    .text_right()
                     .text_size(px(12.))
-                    .text_color(rgb(t.muted))
-                    .text_right(),
-            ),
+                    .border_color(rgb(t.accent))
+                    .into_element();
+                }
+                action(name, begin)
+                    .min_w(px(52.))
+                    .flex_none()
+                    .h(px(22.))
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .justify_end()
+                    .tooltip(line("点击输入数值", 12., t.fg))
+                    .child(
+                        text(move || format(current.get()))
+                            .font_family(FONT)
+                            .text_size(px(12.))
+                            .text_color(rgb(t.muted))
+                            .text_right(),
+                    )
+                    .into_element()
+            })),
     )
+}
+
+// 按显示单位输入，按存储刻度取整；先限幅，避免超长粘贴值在转整数后溢出。
+fn slider_value(draft: &str, units: i32, (min, max, step): (i32, i32, i32)) -> Option<i32> {
+    let raw = draft
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+        .collect::<String>()
+        .parse::<f64>()
+        .ok()?;
+    if !raw.is_finite() {
+        return None;
+    }
+    let value = (raw * units as f64).clamp(min as f64, max as f64);
+    Some(min + ((value - min as f64) / step as f64).round() as i32 * step)
+}
+
+#[test]
+fn slider_commits_display_units_with_step_and_bounds() {
+    assert_eq!(slider_value("2.6%", 10, (15, 60, 1)), Some(26));
+    assert_eq!(slider_value("-3.7 dB", 2, (-24, 24, 1)), Some(-7));
+    assert_eq!(slider_value("128ms", 1, (60, 400, 10)), Some(130));
+    assert_eq!(slider_value("600ms", 1, (60, 400, 10)), Some(400));
+    assert_eq!(slider_value("—", 1, (60, 400, 10)), None);
 }
 
 type ColorKey = fn(&mut crate::application::CaptionStyle) -> &mut u32;
@@ -2262,6 +2369,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                                 set((draft.get_untracked() & !(255 << shift))
                                     | ((v as u32) << shift))
                             },
+                            1,
                             |v| v.to_string(),
                         )
                     },

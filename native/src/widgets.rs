@@ -779,7 +779,7 @@ pub fn glyph(path: &str, color: u32, size: f32) -> impl IntoElement {
     svg(src).w(px(size)).h(px(size))
 }
 
-fn layer(y: f32, blur: f32, spread: f32, color: u32) -> nsh_core::BoxShadow {
+pub(crate) fn layer(y: f32, blur: f32, spread: f32, color: u32) -> nsh_core::BoxShadow {
     nsh_core::BoxShadow {
         offset_x: px(0.),
         offset_y: px(y),

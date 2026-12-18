@@ -417,6 +417,7 @@ pub fn controls(s: Studio, pro: bool) -> View {
                     50,
                     move || opt.get().sensitivity as i32,
                     move |n| opt.update(|v| v.sensitivity = n as u8),
+                    1,
                     |v| format!("{v}%"),
                 )
                 .tooltip(tip("数值越低越不容易误触发。"))

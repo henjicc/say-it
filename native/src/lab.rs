@@ -221,6 +221,7 @@ pub fn panel(s: Studio) -> View {
             read(Default::default()),
             move || s.prefs.with(|v| read(v.dsp.clone())),
             move |n| s.prefs.update(|v| *(p.field)(&mut v.dsp) = n as f32 / 2.),
+            2,
             p.format,
         )
         .tooltip(line(p.hint, 12., t.fg))
