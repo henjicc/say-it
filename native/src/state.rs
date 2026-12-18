@@ -364,6 +364,8 @@ pub struct Studio {
     pub live: Document,
     pub transcript: Document,
     pub command: Signal<String>,
+    pending_input: Stored<bool>,
+    pending_command: Stored<bool>,
     voice: Stored<Option<usize>>,
     pub script: Signal<String>,
     align_file: Stored<Option<String>>,
@@ -588,6 +590,8 @@ impl Studio {
             optimization: stored(None),
             voice: stored(None),
             command: signal(String::new()),
+            pending_input: stored(false),
+            pending_command: stored(false),
             assistant: Document::new(),
             responses: std::array::from_fn(|_| Document::new()),
             job_tab: stored(0),
@@ -807,12 +811,24 @@ impl Studio {
         }
     }
 
+    pub fn edit_command(self, text: String) {
+        self.pending_command.replace(!text.trim().is_empty());
+        self.command.set(text);
+    }
+    pub fn edited_assistant(self) {
+        self.pending_input
+            .replace(self.assistant.text.with_untracked(|v| !v.trim().is_empty()));
+    }
+    fn assistant_draft(self, text: String) {
+        self.assistant.replace(text);
+        self.edited_assistant();
+    }
     pub fn assistant_input(self, text: String) -> bool {
         if !self.try_go(Page::Assistant) {
             return false;
         }
         if self.assistant.text.with_untracked(|v| v != &text) {
-            self.assistant.replace(text)
+            self.assistant_draft(text)
         }
         self.tab.set(0);
         self.composing.set(true);
@@ -930,6 +946,12 @@ impl Studio {
                 _ => tab,
             };
             self.job_tab.replace(tab);
+            if trial.is_none() && matches!(source, Source::Text(..)) {
+                self.pending_input.replace(false);
+                if tab == 1 {
+                    self.pending_command.replace(false);
+                }
+            }
         }
         self.optimization.replace(
             matches!(source, Source::Text(Task::Optimize, _)).then(|| self.captions.snapshot()),
@@ -1031,12 +1053,10 @@ impl Studio {
                             crate::delivery::assistant(job, target, tab, previous, remember)
                                 .unwrap_or_else(|error| Update::Complete(Err(error)))
                         }
-                        Some((target, origin)) => Update::Complete(crate::delivery::run(
-                            job,
-                            target,
-                            enter && origin != crate::delivery::Origin::Shortcut,
-                            remember,
-                        )),
+                        Some((target, origin)) => {
+                            crate::delivery::run(job, target, origin, enter, remember)
+                                .unwrap_or_else(|e| Update::Complete(Err(e)))
+                        }
                         None => Update::Complete(job.run()),
                     },
                     #[cfg(not(windows))]
@@ -1182,8 +1202,14 @@ impl Studio {
                 }
             }
             #[cfg(windows)]
-            Update::AssistantDraft { text, command } => {
-                self.tools.finish("待确认");
+            Update::Assistant(reply) => {
+                use crate::engine::intent::AssistantOutput;
+                self.cues.with(Vec::clear);
+                self.held.set(None);
+                self.tools.finish(match reply {
+                    AssistantOutput::Definition(_) => "成功",
+                    AssistantOutput::Review { .. } => "待确认",
+                });
                 self.busy.set(None);
                 self.output.set(None);
                 self.partial.set(String::new());
@@ -1195,20 +1221,38 @@ impl Studio {
                 if self.cancel.get().load(Ordering::Acquire) {
                     return;
                 }
-                let tab = self.job_tab.get();
-                self.assistant.replace(text);
-                self.composing.set(true);
-                if tab == 1 {
-                    self.command.set(command);
-                }
-                if self.try_go(Page::Assistant) {
-                    self.tab.set(tab);
-                    self.more.set(true);
-                    self.message
-                        .set("请检查草稿，文本尚未提交给助手模型。".into());
-                } else {
-                    self.message
-                        .update(|msg| msg.push_str("；助手草稿已保留，文本尚未提交给助手模型。"));
+                match reply {
+                    AssistantOutput::Definition(answer) => {
+                        self.responses[2].replace(answer);
+                        if self.try_go(Page::Assistant) {
+                            self.tab.set(2);
+                            self.more.set(true);
+                            self.message.set("本地查词".into());
+                        }
+                    }
+                    AssistantOutput::Review { tab, text, command } => {
+                        if self.pending_input.get() || (tab == 1 && self.pending_command.get()) {
+                            self.message
+                                .set("助手中已有未提交的内容，已保留原草稿并取消本次操作。".into());
+                            crate::studio_window(self);
+                            return;
+                        }
+                        self.assistant_draft(text);
+                        self.composing.set(true);
+                        if tab == 1 {
+                            self.edit_command(command);
+                        }
+                        if self.try_go(Page::Assistant) {
+                            self.tab.set(tab);
+                            self.more.set(true);
+                            self.message
+                                .set("请检查草稿，文本尚未提交给助手模型。".into());
+                        } else {
+                            self.message.update(|msg| {
+                                msg.push_str("；助手草稿已保留，文本尚未提交给助手模型。")
+                            });
+                        }
+                    }
                 }
                 crate::studio_window(self);
             }
@@ -1402,11 +1446,18 @@ impl Studio {
                 }
                 if let Some(tab) = self.voice.replace(None) {
                     match result {
-                        Ok(text) if tab == 1 => self.command.set(text),
-                        Ok(text) => self.assistant.replace(text),
+                        Ok(text) if tab == 1 => self.edit_command(text),
+                        Ok(text) => self.assistant_draft(text),
                         Err(e) => self.message.set(e),
                     }
                     return;
+                }
+                if page == Page::Assistant && activity == Activity::Processing && result.is_err() {
+                    self.edited_assistant();
+                    if self.job_tab.get() == 1 {
+                        self.pending_command
+                            .replace(self.command.with_untracked(|c| !c.trim().is_empty()));
+                    }
                 }
                 if let Some(before) = self.optimization.replace(None) {
                     let result = if cancelled {
@@ -1927,6 +1978,45 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn intent_draft_keeps_unsent_text_and_discards_the_capture_cues() {
+        #[component]
+        fn DraftProbe() -> impl IntoElement {
+            use crate::engine::intent::AssistantOutput;
+            let s = Studio::new(false);
+            let review = |text: &str| {
+                s.busy.set(Some((Page::Dictation, Activity::Mic)));
+                s.receive(Update::Sentence(
+                    Cue {
+                        start: 0,
+                        end: 400,
+                        text: "简化".into(),
+                    },
+                    vec![],
+                ));
+                s.receive(Update::Assistant(AssistantOutput::Review {
+                    tab: 1,
+                    text: text.into(),
+                    command: "简化".into(),
+                }));
+                assert!(s.cues.with(|v| v.is_empty()));
+            };
+            review("草稿");
+            review("不应替换");
+            assert_eq!(s.assistant.text.get_untracked(), "草稿");
+            s.assistant.text.set(String::new());
+            s.edited_assistant();
+            s.edit_command(String::new());
+            review("新选区");
+            assert_eq!(s.assistant.text.get_untracked(), "新选区");
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<DraftProbe>(|| ()));
+        core.commit().expect("渲染测试结果");
+    }
+
     #[test]
     fn mode_switch_keeps_the_active_assistant_result() {
         let mut memory = Default::default();

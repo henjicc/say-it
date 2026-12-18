@@ -287,10 +287,14 @@ pub fn assistant(
     let (text, command) = task.input(source.text.clone(), spoken);
     // 云端任务必须回到助手检查实际文本和费用提示，再由用户手动提交。
     if task == Task::Ask || job.settings.uses_service(task) {
-        return Ok(Event::AssistantDraft { text, command });
+        return Ok(Event::Assistant(engine::intent::AssistantOutput::Review {
+            tab,
+            text,
+            command,
+        }));
     }
     job.command = command;
-    let result = job.local_text(task, &text, "")?;
+    let result = job.transform(task, &text)?;
     job.tx
         .send(Event::Processing(engine::Stage::Output))
         .map_err(|e| e.to_string())?;
@@ -392,7 +396,15 @@ fn visible_text(field: &IUIAutomationElement, budget: usize) -> Option<String> {
     }
 }
 
-pub fn run(mut job: Job, target: Target, auto_enter: bool, track: bool) -> Result<String, String> {
+pub fn run(
+    mut job: Job,
+    target: Target,
+    origin: Origin,
+    auto_enter: bool,
+    track: bool,
+) -> Result<Event, String> {
+    let auto_enter = auto_enter && origin != Origin::Shortcut;
+    job.settings.auto_intent &= origin != Origin::Orb && job.settings.intent_scope.active();
     let initial = inspect(target);
     let same_target = Target::foreground() == Some(target);
     let initial = initial.filter(|_| same_target);
@@ -402,7 +414,12 @@ pub fn run(mut job: Job, target: Target, auto_enter: bool, track: bool) -> Resul
         None
     };
     if let Some(name) = &app {
-        job.settings.apply_scene(name)
+        job.settings.apply_scene(name);
+        if job.settings.intent_scope.ignores(name) || crate::context::sensitive(name) {
+            job.settings.auto_intent = false;
+        }
+    } else {
+        job.settings.auto_intent = false;
     }
     let job = &job;
     let empty = auto_enter
@@ -428,27 +445,55 @@ pub fn run(mut job: Job, target: Target, auto_enter: bool, track: bool) -> Resul
     if job.cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
-    let context = || {
-        crate::context::window_text(
-            &job.settings,
-            app.as_deref().unwrap_or_default(),
-            |budget| {
-                let selected = selection.as_ref()?;
-                let valid = || {
-                    let field = matched()?;
-                    (Target::foreground() == Some(target)
-                        && selected.unchanged(&field)
-                        && !job.cancel.load(Ordering::Acquire))
-                    .then_some(field)
-                };
-                let field = valid()?;
-                let text = visible_text(&field, budget)?;
-                valid()?;
-                Some(text)
-            },
-        )
+    let context = |normal: bool| {
+        let valid = || {
+            let field = matched()?;
+            (Target::foreground() == Some(target)
+                && selection.as_ref()?.unchanged(&field)
+                && !job.cancel.load(Ordering::Acquire))
+            .then_some(field)
+        };
+        let selected = selection
+            .as_ref()
+            .filter(|s| job.settings.auto_intent && !s.text.trim().is_empty());
+        if selected.is_some() && valid().is_none() {
+            return Err("输入焦点或选区已改变，已保留原文。".into());
+        }
+        let screen = if normal || (selected.is_some() && job.settings.dictation_service().is_some())
+        {
+            crate::context::window_text(
+                &job.settings,
+                app.as_deref().unwrap_or_default(),
+                |budget| {
+                    let text = visible_text(&valid()?, budget)?;
+                    valid()?;
+                    Some(text)
+                },
+            )
+        } else {
+            String::new()
+        };
+        Ok(engine::intent::Focus {
+            screen,
+            selection: selected.map(|s| s.text.clone()).unwrap_or_default(),
+            editable: initial.is_some(),
+        })
     };
-    let text = job.run_with_context(Some(&context))?;
+    let text = match job.external(&context)? {
+        engine::intent::Output::Text(text) => text,
+        engine::intent::Output::Assistant(result) => {
+            if job.cancel.load(Ordering::Acquire)
+                || Target::foreground() != Some(target)
+                || initial.is_some()
+                    && !matched().is_some_and(|field| {
+                        selection.as_ref().is_some_and(|v| v.unchanged(&field))
+                    })
+            {
+                return Err("输入焦点或选区已改变，已取消助手操作".into());
+            }
+            return Ok(Event::Assistant(result));
+        }
+    };
     job.tx
         .send(Event::Processing(engine::Stage::Output))
         .map_err(|e| e.to_string())?;
@@ -483,7 +528,7 @@ pub fn run(mut job: Job, target: Target, auto_enter: bool, track: bool) -> Resul
     } else {
         remember(job, anchor, &text)?;
     }
-    Ok(text)
+    Ok(Event::Complete(Ok(text)))
 }
 use windows_nsh::Win32::UI::{
     Input::KeyboardAndMouse::{

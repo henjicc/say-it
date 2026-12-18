@@ -1,0 +1,385 @@
+use super::{
+    Task,
+    prompt::{self, Intent},
+};
+use crate::application::Preferences;
+
+#[path = "../../../src-tauri/src/application/online_intent.rs"]
+mod online_intent;
+use online_intent::*;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Scope {
+    pub edit: bool,
+    pub translate: bool,
+    pub define: bool,
+    pub ask: bool,
+    pub ignored: Vec<String>,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self {
+            edit: true,
+            translate: true,
+            define: true,
+            ask: false,
+            ignored: Vec::new(),
+        }
+    }
+}
+impl Scope {
+    pub fn ignore(&mut self, name: &str) -> Result<(), &'static str> {
+        let value = name.trim().to_lowercase();
+        if value.is_empty() || self.ignores(&value) {
+            return Ok(());
+        }
+        if self.ignored.len() >= 100 {
+            return Err("最多可忽略 100 个软件");
+        }
+        self.ignored.push(value);
+        Ok(())
+    }
+    pub fn active(&self) -> bool {
+        self.edit || self.translate || self.ask || self.define
+    }
+
+    pub fn ignores(&self, app: &str) -> bool {
+        use crate::scene_settings::identity;
+        let (key, label) = identity(app);
+        self.ignored
+            .iter()
+            .any(|item| identity(item).0 == key || item.eq_ignore_ascii_case(&label))
+    }
+}
+
+// 只在识别工作线程使用。选区、输入框和模型答复不写入偏好。
+pub(crate) struct Focus {
+    pub screen: String,
+    pub selection: String,
+    pub editable: bool,
+}
+
+impl Focus {
+    pub(super) fn bypass_min(&self, scope: &Scope) -> bool {
+        !self.selection.is_empty() || (!self.editable && scope.ask)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Output {
+    Text(String),
+    Assistant(AssistantOutput),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum AssistantOutput {
+    Definition(String),
+    Review {
+        tab: usize,
+        text: String,
+        command: String,
+    },
+}
+impl Output {
+    pub(super) fn text(self) -> Result<String, String> {
+        match self {
+            Self::Text(s) => Ok(s),
+            Self::Assistant(_) => Err("此操作需要在助手中确认".into()),
+        }
+    }
+}
+
+pub(super) struct Routing<'a> {
+    plan: OnlineIntentPlan,
+    selection: &'a str,
+    language: &'static str,
+}
+impl<'a> Routing<'a> {
+    pub fn new(p: &Preferences, focus: Option<&'a Focus>, automatic: bool) -> Self {
+        let scope = &p.intent_scope;
+        let online = p.dictation_service().is_some();
+        let mut selection = "";
+        let mut plan = OnlineIntentPlan::PlainDictation;
+        if automatic && p.auto_intent && (focus.is_some() || !online) {
+            // 只允许在线模型看到本次已授权、经脱敏且会随模板发送的输入框文字。
+            if let Some(f) = focus
+                && (!online || (p.wants_window_text() && f.screen.contains(&f.selection)))
+            {
+                selection = f.selection.trim();
+            }
+            plan = plan_online_intent(
+                focus.is_none_or(|f| f.editable),
+                selection,
+                OnlineIntentAllowlist {
+                    edit: scope.edit,
+                    translate: scope.translate,
+                    define: scope.define,
+                    ask: scope.ask,
+                },
+            );
+        }
+        Self {
+            plan,
+            selection,
+            language: match p.assistant.target.as_str() {
+                "ja" => "日文",
+                "ko" => "韩文",
+                "fr" => "法文",
+                "de" => "德文",
+                "es" => "西班牙文",
+                _ => "英文",
+            },
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.selection.is_empty()
+    }
+    pub fn direct(&self, spoken: &str) -> Option<Output> {
+        if let OnlineIntentPlan::Direct(action) = self.plan {
+            Some(self.review(action, spoken))
+        } else {
+            None
+        }
+    }
+    pub fn classify(&self) -> bool {
+        matches!(self.plan, OnlineIntentPlan::Classify { .. })
+    }
+    pub fn online_prompt(&self, polish: String, scene: &str) -> (String, String) {
+        if let OnlineIntentPlan::Classify {
+            candidates,
+            editable,
+            fallback,
+        } = &self.plan
+        {
+            (
+                build_online_intent_system_prompt(
+                    candidates,
+                    *fallback,
+                    !self.selection.is_empty(),
+                ),
+                build_online_intent_user_prompt(
+                    &polish,
+                    scene,
+                    *editable,
+                    self.selection,
+                    self.language,
+                ),
+            )
+        } else {
+            (crate::smart_prompt::SYSTEM_PROMPT.into(), polish)
+        }
+    }
+
+    pub fn online(&self, raw: String, spoken: &str) -> Result<Output, String> {
+        let OnlineIntentPlan::Classify {
+            candidates,
+            fallback,
+            ..
+        } = &self.plan
+        else {
+            return Ok(Output::Text(raw));
+        };
+        let (action, text) = parse_online_intent_output(&raw, *fallback)?;
+        if !candidates.contains(&action) {
+            return Err("模型返回了触发范围以外的操作".into());
+        }
+        Ok(if action == Intent::Dictate {
+            Output::Text(text)
+        } else {
+            self.review(action, spoken)
+        })
+    }
+
+    pub fn local_input(&self) -> prompt::IntentInput {
+        prompt::IntentInput {
+            editable: !matches!(
+                self.plan,
+                OnlineIntentPlan::Classify {
+                    editable: false,
+                    ..
+                }
+            ),
+            selection: self.selection.into(),
+            target_lang: self.language,
+            forced: None,
+        }
+    }
+    pub fn local(&self, raw: &str, spoken: &str) -> Option<Output> {
+        let OnlineIntentPlan::Classify { candidates, .. } = &self.plan else {
+            return None;
+        };
+        let (_, body) = raw.split_once("</think>")?;
+        let (intent, text) = prompt::INTENT_TAGS.iter().find_map(|(action, tag)| {
+            body.trim_start()
+                .strip_prefix(tag)
+                .map(|v| (*action, v.trim()))
+        })?;
+        if !candidates.contains(&intent) {
+            return None;
+        }
+        match intent {
+            Intent::Define if !text.is_empty() => {
+                Some(Output::Assistant(AssistantOutput::Definition(text.into())))
+            }
+            Intent::Ask | Intent::Define => Some(self.review(intent, spoken)),
+            Intent::Edit | Intent::Translate if text.is_empty() => {
+                Some(self.review(intent, spoken))
+            }
+            _ if text.is_empty() => None,
+            _ => Some(Output::Text(text.into())),
+        }
+    }
+    fn review(&self, action: Intent, spoken: &str) -> Output {
+        let (tab, text, command) = match action {
+            Intent::Edit => (1, self.selection.into(), spoken.into()),
+            Intent::Translate if !self.selection.is_empty() => {
+                (1, self.selection.into(), spoken.into())
+            }
+            Intent::Translate => (0, spoken.into(), String::new()),
+            Intent::Define => (
+                2,
+                format!("请解释下列词语的含义和用法：\n{}", self.selection),
+                String::new(),
+            ),
+            Intent::Ask => {
+                let (text, command) = Task::Ask.input(self.selection.into(), spoken.into());
+                (2, text, command)
+            }
+            Intent::Dictate => unreachable!(),
+        };
+        Output::Assistant(AssistantOutput::Review { tab, text, command })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intent_scope_ignores_process_aliases_and_keeps_assistant_opt_in() {
+        let mut p: Preferences = serde_json::from_str(r#"{"auto_intent":true}"#).unwrap();
+        assert!(!p.intent_scope.ask);
+        p.intent_scope.ignore(" Chrome.exe ").unwrap();
+        p.intent_scope.ignore("chrome").unwrap();
+        let encoded = serde_json::to_string(&p).unwrap();
+        let saved: Preferences = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved.intent_scope.ignored, ["chrome.exe"]);
+        assert!(saved.intent_scope.ignores("CHROME"));
+        assert!(!saved.intent_scope.ignores("other.exe"));
+    }
+
+    #[test]
+    fn intent_routes_respect_selection_and_never_insert_assistant_replies() {
+        let mut p = Preferences {
+            auto_intent: true,
+            ..Default::default()
+        };
+        p.intent_scope.translate = false;
+        let focus = Focus {
+            screen: String::new(),
+            selection: "Example".into(),
+            editable: true,
+        };
+        let r = Routing::new(&p, Some(&focus), true);
+        assert_eq!(
+            r.local("</think><edit>New", "短一点"),
+            Some(Output::Text("New".into()))
+        );
+        assert_eq!(r.local("</think><translate>New", "翻译"), None);
+        assert_eq!(r.local("</think><ask>New", "提问"), None);
+        assert!(matches!(
+            r.local("</think><define>New", "查词"),
+            Some(Output::Assistant(AssistantOutput::Definition(ref s))) if s=="New"
+        ));
+        assert!(
+            matches!(r.online("<edit>New".into(),"短一点").unwrap(),Output::Assistant(AssistantOutput::Review{tab:1,text,..}) if text=="Example")
+        );
+        assert!(r.online("<translate>".into(), "翻译").is_err());
+        p.intent_scope.ask = true;
+        let readonly = Focus {
+            editable: false,
+            selection: String::new(),
+            ..focus
+        };
+        assert!(matches!(
+            Routing::new(&p, Some(&readonly), true).direct("问题"),
+            Some(Output::Assistant(AssistantOutput::Review { tab: 2, .. }))
+        ));
+    }
+
+    #[test]
+    fn intent_translates_selection_with_spoken_instructions_and_assistant_language() {
+        let mut p = Preferences {
+            auto_intent: true,
+            ..Default::default()
+        };
+        p.assistant.target = "ja".into();
+        let mut focus = Focus {
+            selection: "示例".into(),
+            screen: String::new(),
+            editable: true,
+        };
+        let route = Routing::new(&p, Some(&focus), true);
+        assert_eq!(route.local_input().target_lang, "日文");
+        assert!(
+            matches!(route.online("<translate>".into(),"译成德文").unwrap(),
+            Output::Assistant(AssistantOutput::Review{tab:1,text,command}) if text=="示例" && command=="译成德文")
+        );
+        focus.selection.clear();
+        assert!(matches!(
+            Routing::new(&p, Some(&focus), true).local("</think><translate>", "翻译示例"),
+            Some(Output::Assistant(AssistantOutput::Review { tab: 0, .. }))
+        ));
+    }
+
+    #[test]
+    fn intent_short_commands_require_selection_or_readonly_question() {
+        let mut f = Focus {
+            editable: true,
+            screen: String::new(),
+            selection: "保留原文".into(),
+        };
+        let mut scope = Scope::default();
+        assert!(f.bypass_min(&scope));
+        f.selection.clear();
+        assert!(!f.bypass_min(&scope));
+        f.editable = false;
+        assert!(!f.bypass_min(&scope));
+        scope.ask = true;
+        assert!(f.bypass_min(&scope));
+    }
+
+    #[test]
+    fn intent_online_prompt_keeps_unshared_selection_private() {
+        let mut p = Preferences {
+            auto_intent: true,
+            ..Default::default()
+        };
+        let service = crate::application::Service {
+            id: "test".into(),
+            model: "sample".into(),
+            endpoint: "https://example.org".into(),
+        };
+        p.selection
+            .routes
+            .insert(crate::services::DICTATION_POLISH.into(), service.id.clone());
+        p.services.push(service);
+        assert!(p.dictation_service().is_some());
+        let focus = Focus {
+            editable: true,
+            screen: "hidden-selection".into(),
+            selection: "hidden-selection".into(),
+        };
+        let route = Routing::new(&p, Some(&focus), true);
+        let (system, user) = route.online_prompt("test".into(), "通用");
+        assert!(!user.contains("hidden-selection"));
+        assert!(!system.contains("<edit>"));
+        assert!(matches!(
+            route.online("<translate>".into(), "翻译示例").unwrap(),
+            Output::Assistant(AssistantOutput::Review { tab: 0, .. })
+        ));
+    }
+}

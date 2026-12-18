@@ -62,6 +62,7 @@ fn matches(entries: &[String], query: &str) -> Vec<usize> {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Picker {
+    Ignored(Signal<Vec<String>>, Signal<String>),
     PolishTiming,
     PolishTemplate,
     Microphone,
@@ -166,6 +167,7 @@ impl Picker {
     fn title(self) -> &'static str {
         match self {
             Self::Microphone => "麦克风",
+            Self::Ignored(..) => "从运行中或本地软件添加",
             Self::PolishTiming => "处理时机",
             Self::PolishTemplate => "润色模板",
             Self::CueHold => "保持时长",
@@ -218,6 +220,7 @@ impl Picker {
             Self::CueHold => s
                 .prefs
                 .with(|p| crate::cues::hold_label(p.cues.minutes).into()),
+            Self::Ignored(..) => "选择要忽略的软件…".into(),
             Self::PolishTemplate => s.prefs.with(|p| p.polish_templates.current().label()),
             Self::PolishTiming => s
                 .prefs
@@ -341,6 +344,7 @@ impl Picker {
             Self::PolishTemplate => Ok(s
                 .prefs
                 .with_untracked(|p| p.polish_templates.items.iter().map(|t| t.label()).collect())),
+            Self::Ignored(apps, _) => Ok(apps.get_untracked()),
             Self::PolishTiming => Ok(Self::TIMING.map(str::to_owned).to_vec()),
             Self::MicHold => Ok(application::MicHold::ALL
                 .map(|v| v.label().to_owned())
@@ -468,6 +472,9 @@ impl Picker {
             Self::MicHold => s
                 .prefs
                 .update(|p| p.mic_hold = application::MicHold::ALL[index]),
+            Self::Ignored(_, error) => {
+                entries.with_untracked(|v| crate::intent_panel::add(s, error, &v[index]))
+            }
             Self::PolishTemplate => s.prefs.update(|p| p.polish_templates.active = index),
             Self::PolishTiming => {
                 reveal();
@@ -673,7 +680,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let standalone = compare
         || matches!(
             kind,
-            Picker::HistoryType | Picker::HistoryStatus | Picker::Run
+            Picker::HistoryType | Picker::HistoryStatus | Picker::Run | Picker::Ignored(..)
         );
     let model = matches!(
         kind,
@@ -806,6 +813,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let visible = computed(move || count(provider.get()));
     let searchable = computed(move || {
         kind == Picker::Font
+            || matches!(kind, Picker::Ignored(..))
             || matches!(kind, Picker::Microphone | Picker::CaptionSource)
                 && entries.with(|items| {
                     items.len()
@@ -1171,6 +1179,12 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .max_w(relative(1.))
                 .h(px(32.))
                 .justify_between()
+        } else if matches!(kind, Picker::Ignored(..)) {
+            trigger
+                .w_full()
+                .max_w(relative(1.))
+                .h(px(32.))
+                .justify_between()
         } else if inline {
             trigger.max_w(relative(1.))
         } else if standalone {
@@ -1421,12 +1435,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             .when(!pos.up, |v| v.border_b_1())
                             .child(
                                 input()
-                                    .label(if kind == Picker::Font {
+                                    .label(if matches!(kind, Picker::Ignored(..)) {
+                                        "搜索软件"
+                                    } else if kind == Picker::Font {
                                         "搜索字体"
                                     } else {
                                         "搜索设备"
                                     })
                                     .placeholder(match kind {
+                                        Picker::Ignored(..) => "搜索软件…",
                                         Picker::Font => "搜索字体…",
                                         Picker::CaptionSource => "搜索设备…",
                                         _ => "搜索麦克风…",

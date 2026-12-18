@@ -148,7 +148,7 @@ pub fn title(page: Page, id: usize, pro: bool) -> &'static str {
     tabs(page)[id]
 }
 
-fn pref(s: Studio, name: &'static str, key: fn(&mut Preferences) -> &mut bool) -> View {
+pub(crate) fn pref(s: Studio, name: &'static str, key: fn(&mut Preferences) -> &mut bool) -> View {
     toggle(
         name,
         move || *key(&mut s.prefs.get()),
@@ -284,7 +284,7 @@ fn ai(s: Studio, pro: bool) -> View {
                         row("最少文本长度", control).tooltip(
                             text(move || {
                                 format!(
-                                    "少于 {} 个字符时跳过智能处理，仍会执行本地处理。",
+                                    "少于 {} 个字符时只做本地处理。自动识别选区指令或在非输入区域提问时不受此限制。",
                                     minimum()
                                 )
                             })
@@ -778,35 +778,46 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
         }))
 }
 
-fn trigger(s: Studio) -> View {
+fn trigger(s: Studio, pro: bool) -> View {
     let t = theme();
     let polish = computed(move || s.prefs.with(|p| p.polish));
     let usable = computed(move || {
         polish.get()
-            && s.prefs
-                .with(|p| p.dictation_route().is_none() && p.supports_polish_template())
-            && s.local_status(None) == Model::Current
+            && s.prefs.with(|p| {
+                p.dictation_service().is_some()
+                    || (p.dictation_route().is_none()
+                        && p.supports_polish_template()
+                        && s.local_status(None) == Model::Current)
+            })
     });
     view()
         .child(crate::shortcuts::rows(s))
-        .child(row(
-            "自动识别意图",
-            switch(
+        .child(row("自动识别意图",view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(when(
+                move||usable.get() && s.prefs.with(|p|p.auto_intent),
+                move||button(if pro {"配置"} else {"触发范围"},false,move||s.modal.set(Some(crate::intent_panel::DIALOG)))
+            ))
+            .child(switch(
                 "自动识别意图",
                 move || usable.get() && s.prefs.with(|p| p.auto_intent),
                 move || s.prefs.update(|p| p.auto_intent = !p.auto_intent),
-            )
-            .disabled(move || !usable.get()),
-        ))
+            ).disabled(move || !usable.get())),
+        ).tooltip(line(
+            "开启后，语音输入快捷键会按你说的话自动触发允许的助手能力（默认不包含智能助手，避免误触发）。关闭时只做听写。",
+            12.,t.fg
+        )))
         .child(dynamic(move || {
             if !usable.get() {
                 let template = polish.get()
                     && s.prefs
                         .with(|p| p.dictation_route().is_none() && !p.supports_polish_template());
                 let (message, label) = if template {
-                    ("请选择本地整理模型支持的润色模板。", "去选择")
+                    ("本地模型需使用内置润色模板后可用。", "去调整")
                 } else if polish.get() {
-                    ("需要本地 SayIt Polish v2.2。", "去配置")
+                    ("需先配置可用的智能模型后可用。", "去配置")
                 } else {
                     ("开启智能润色后可用。", "去开启")
                 };
@@ -818,20 +829,14 @@ fn trigger(s: Studio) -> View {
                     .child(line(message, 12., t.subtle))
                     .child(
                         action(label, move || {
-                            if !template && polish.get_untracked() {
-                                s.go(Page::Models)
-                            } else {
-                                s.tab.set(1)
-                            }
+                            s.tab.set(1)
                         })
                         .h(px(20.))
                         .px(px(0.))
                         .child(line(label, 12., t.accent)),
                     )
-            } else if s.prefs.with(|p| p.auto_intent) {
-                view()
-                    .child(line("自动识别听写和口述翻译。", 12., t.subtle))
-                    .child(dropdown(s, Picker::Language))
+            } else if s.prefs.with(|p| p.auto_intent && p.dictation_service().is_some()) {
+                view().pb(px(6.)).child(line("选区指令不受最少字数限制。仅使用已授权的可见文字，在线处理可能收费。",12.,t.muted))
             } else {
                 view()
             }
@@ -913,7 +918,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
     let body = view().flex_col();
     match (page, tab) {
         (Page::Dictation, 0) => body
-            .child(trigger(s))
+            .child(trigger(s, pro))
             .when(pro, |v| v.child(group("识别").pt(px(34.)).pb(px(10.))))
             .when(!pro, |v| {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
@@ -1346,7 +1351,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                     "例如，改得正式一点",
                                     36.,
                                     move || s.command.get(),
-                                    move |v| s.command.set(v.into()),
+                                    move |v| s.edit_command(v.into()),
                                 ))
                             })
                             .child(
@@ -1363,7 +1368,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                         move || s.assistant.has_previous(),
                                         move || {
                                             button("切换草稿", false, move || {
-                                                s.assistant.swap()
+                                                s.assistant.swap();
+                                                s.edited_assistant()
                                             })
                                         },
                                     )),
@@ -1373,7 +1379,10 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 "输入或粘贴文本",
                                 144.,
                                 move || s.assistant.text.get(),
-                                move |v| s.assistant.text.set(v.into()),
+                                move |v| {
+                                    s.assistant.text.set(v.into());
+                                    s.edited_assistant()
+                                },
                             ))
                             .child(when(
                                 move || s.prefs.with(|p| p.online_label(task).is_some()),
@@ -2758,6 +2767,7 @@ fn profiles(s: Studio) -> View {
                 paste: cfg!(windows).then_some(p.paste),
                 polish: p.polish,
                 polish_min_chars: Some(p.polish_min_chars),
+                auto_intent: Some(p.auto_intent),
                 level: p.level,
                 app_levels: p.app_levels,
                 digits: p.digits,
@@ -2822,6 +2832,7 @@ fn profiles(s: Studio) -> View {
                                 } else {
                                     p.polish = profile.polish;
                                 }
+                                if let Some(enabled)=profile.auto_intent {p.auto_intent=enabled;}
                                 p.rules = profile.rules;
                                 p.level = profile.level.min(2);
                                 p.app_levels = profile.app_levels;

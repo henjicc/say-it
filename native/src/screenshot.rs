@@ -55,6 +55,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
     let key = match kind {
         Microphone | CaptionSource => "microphone",
         PolishTiming => "timing",
+        Ignored(..) => "intentpicker",
         PolishTemplate => "polishtemplate",
         CueHold => "hold",
         MicHold => "keepalive",
@@ -379,6 +380,34 @@ fn Preview() -> impl IntoElement {
                 model: "示例模型".into(),
             })
         }),
+        Some(
+            op @ ("intent" | "intentpicker" | "intentlist" | "intentrow" | "intentopen"
+            | "intentclose"),
+        ) => {
+            s.prefs.update(|p| {
+                p.polish = true;
+                p.auto_intent = true;
+                if op == "intentlist" {
+                    p.intent_scope.ignored = vec!["terminal.exe".into(), "editor.exe".into()];
+                }
+            });
+            effect(move || {
+                s.available.update(|models| {
+                    models.text_engine = true;
+                    models.polish[application::Polish::Balanced as usize] = engine::Model::Current;
+                })
+            });
+            if !matches!(op, "intentrow" | "intentopen") {
+                s.modal.set(Some(crate::intent_panel::DIALOG));
+            }
+            if matches!(op, "intentopen" | "intentclose") {
+                let opening = op == "intentopen";
+                spawn(async move {
+                    transition().await;
+                    s.modal.set(opening.then_some(crate::intent_panel::DIALOG));
+                });
+            }
+        }
         Some("sceneapps" | "scenelist") => s.modal.set(Some(crate::scenes::DIALOG)),
         Some(op @ ("polishmanage" | "polishtrash" | "polishcopy")) => {
             if op != "polishmanage" {
@@ -645,7 +674,7 @@ fn render(size: (i32, i32)) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
     let sample = sample_time();
     let timed_transition = matches!(
         std::env::args().nth(11).as_deref(),
-        Some("navigate" | "switchtab" | "guideslide" | "switchmode")
+        Some("navigate" | "switchtab" | "guideslide" | "switchmode" | "intentopen" | "intentclose")
     );
     let deadline = start + sample.unwrap_or_default() + Duration::from_secs(6);
     let mut previous = None;

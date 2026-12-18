@@ -40,8 +40,10 @@ mod words;
 fn transcribe_event(level: &str, name: &str, _details: Value) {
     eprintln!("[{level}] {name}");
 }
+pub mod intent;
 #[path = "../../src-tauri/src/providers/local_llm/prompt.rs"]
 mod prompt;
+use intent::{Focus, Output, Routing};
 #[path = "../../src-tauri/src/audio_prep/resampler.rs"]
 mod resampler;
 use resampler::MonoResampler;
@@ -240,10 +242,7 @@ pub enum Event {
     #[cfg(windows)]
     Delivered(Option<crate::delivery::Previous>),
     #[cfg(windows)]
-    AssistantDraft {
-        text: String,
-        command: String,
-    },
+    Assistant(intent::AssistantOutput),
     NextReplay,
     Measured(usize, usize, bench::Measurement),
     CompareDuration(u64),
@@ -518,12 +517,6 @@ impl Job {
     }
 
     pub fn run(&self) -> Result<String, String> {
-        self.run_with_context(None)
-    }
-    pub(crate) fn run_with_context(
-        &self,
-        context: Option<&dyn Fn() -> String>,
-    ) -> Result<String, String> {
         self.settings.check_source(self.page, &self.source)?;
         if self.page == Page::Models {
             return self.compare().map(|_| String::new());
@@ -568,13 +561,25 @@ impl Job {
                     .name("sayit-caption-translation".into())
                     .spawn_scoped(scope, move || self.translate_live(rx))
                     .map_err(|e| e.to_string())?;
-                let result = self.recognize(Some(tx), None, None, None);
+                let result = self
+                    .recognize(Some(tx), None, None, None)
+                    .and_then(Output::text);
                 cancel.store(true, Ordering::Release);
                 translator.join().map_err(|_| "字幕翻译线程异常退出")?;
                 result
             });
         }
-        self.recognize(None, None, None, context)
+        self.recognize(None, None, None, None)
+            .and_then(Output::text)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn external(
+        &self,
+        context: &dyn Fn(bool) -> Result<Focus, String>,
+    ) -> Result<Output, String> {
+        self.settings.check_source(self.page, &self.source)?;
+        self.recognize(None, None, None, Some(context))
     }
 
     fn recognize(
@@ -582,8 +587,8 @@ impl Job {
         mut translate: Option<tokio::sync::mpsc::Sender<(u64, String)>>,
         recording: Option<&mut trace::Recording>,
         original: Option<&mut String>,
-        context: Option<&dyn Fn() -> String>,
-    ) -> Result<String, String> {
+        context: Option<&dyn Fn(bool) -> Result<Focus, String>>,
+    ) -> Result<Output, String> {
         let usage = match &self.source {
             Source::File(_, usage) => *usage,
             _ => Recognition::for_source(self.page, false),
@@ -686,16 +691,27 @@ impl Job {
             return Err("没有识别到语音".into());
         }
         if self.page != Page::Dictation {
-            return Ok(lines.join("\n"));
+            return Ok(Output::Text(lines.join("\n")));
         }
         let raw = lines.join(" ");
         if let Some(snippet) = self.settings.snippet(&raw) {
-            return Ok(snippet);
+            return Ok(Output::Text(snippet));
         }
         if let Some(original) = original {
             original.clone_from(&raw);
         }
-        let polish = self.settings.should_polish(&raw);
+        let normal = self.settings.should_polish(&raw);
+        let automatic = self.settings.auto_intent && self.settings.polish && !raw.trim().is_empty();
+        let focus = if (normal || automatic) && !self.cancel.load(Ordering::Acquire) {
+            context.map(|capture| capture(normal)).transpose()?
+        } else {
+            None
+        };
+        let polish = normal
+            || (automatic
+                && focus
+                    .as_ref()
+                    .is_some_and(|f| f.bypass_min(&self.settings.intent_scope)));
         let unsupported = polish && !self.settings.supports_polish_template();
         if unsupported {
             self.send(Event::Notice(
@@ -706,15 +722,17 @@ impl Job {
             if self.cancel.load(Ordering::Acquire) {
                 return Err("已取消处理".into());
             }
-            let screen = context.map(|capture| capture()).unwrap_or_default();
-            self.transform_with_context(Task::Polish, &raw, &screen)
+            match self.transform_with_context(Task::Polish, &raw, focus.as_ref())? {
+                Output::Text(s) => Ok(s),
+                draft => return Ok(draft),
+            }
         } else {
             self.send(Event::Processing(Stage::Process))?;
             let raw = self.with_punctuation(&raw)?;
             self.send(Event::Processing(Stage::Rules))?;
             self.settings.process(&raw)
         }?;
-        Ok(correct(&self.corrections, result))
+        Ok(Output::Text(correct(&self.corrections, result)))
     }
 
     fn with_punctuation(&self, raw: &str) -> Result<String, String> {
@@ -917,16 +935,18 @@ impl Job {
         Ok(())
     }
 
-    fn transform(&self, task: Task, text: &str) -> Result<String, String> {
-        self.transform_with_context(task, text, "")
+    pub(crate) fn transform(&self, task: Task, text: &str) -> Result<String, String> {
+        self.transform_with_context(task, text, None)
+            .and_then(Output::text)
     }
     fn transform_with_context(
         &self,
         task: Task,
         text: &str,
-        screen: &str,
-    ) -> Result<String, String> {
+        focus: Option<&Focus>,
+    ) -> Result<Output, String> {
         let p = &self.settings;
+        let screen = focus.map_or("", |f| f.screen.as_str());
         if text.trim().is_empty() {
             return Err("请先输入文本".into());
         }
@@ -937,27 +957,36 @@ impl Job {
             self.send(Event::Status("正在翻译"))?;
             let translator = cloud::Translator::open(self, &self.cancel)?;
             if self.page == Page::Assistant {
-                return translator.translate(text, &self.cancel);
+                return translator.translate(text, &self.cancel).map(Output::Text);
             }
             let mut lines = Vec::new();
             for source in text.lines() {
                 let value = translator.translate(source, &self.cancel)?;
                 lines.push(self.translated_line(source, &value));
             }
-            return Ok(lines.join("\n"));
+            return Ok(Output::Text(lines.join("\n")));
         }
-        let online = if self.page == Page::Assistant && p.uses_service(task) {
-            Some(p.service(task).ok_or("请重新选择模型")?)
-        } else if self.page == Page::Dictation
+        let live = self.page == Page::Dictation
             && matches!(self.source, Source::Live)
             && task == Task::Polish
-            && p.polish
-        {
+            && p.polish;
+        let online = if self.page == Page::Assistant && p.uses_service(task) {
+            Some(p.service(task).ok_or("请重新选择模型")?)
+        } else if live {
             p.dictation_service()
         } else {
             None
         };
+        let route = Routing::new(p, focus, live);
         let output = if let Some(service) = online {
+            if focus.is_some_and(|f| !f.selection.is_empty()) && !route.has_selection() {
+                return Err(
+                    "选区未授权发送或含有受保护的内容，已保留原文。请使用助手手动提交。".into(),
+                );
+            }
+            if let Some(review) = route.direct(text) {
+                return Ok(review);
+            }
             if self.page == Page::Dictation {
                 self.send(Event::Processing(Stage::Process))?;
             }
@@ -970,37 +999,47 @@ impl Job {
                     response = async {
                         if self.page==Page::Dictation {
                             let prompt=p.render_dictation(text,service,screen)?;
-                            crate::services::complete(service,self.credentials.clone(),crate::smart_prompt::SYSTEM_PROMPT,&prompt).await
+                            let (system,prompt)=route.online_prompt(prompt,p.dictation_scene.unwrap_or("通用"));
+                            let raw=crate::services::complete(service,self.credentials.clone(),&system,&prompt).await?;
+                            route.online(raw,text)
                         }else{
-                            crate::services::request(service, self.credentials.clone(), task, text, &self.command,p).await
+                            crate::services::request(service, self.credentials.clone(), task, text, &self.command,p).await.map(Output::Text)
                         }
                     } => response
                 }
             });
             match response {
-                Err(e) if self.page == Page::Dictation && !self.cancel.load(Ordering::Acquire) => {
+                Err(e)
+                    if self.page == Page::Dictation
+                        && !self.cancel.load(Ordering::Acquire)
+                        && !focus.is_some_and(|f| !f.selection.is_empty()) =>
+                {
                     self.send(Event::Notice(format!("在线润色失败，已使用识别结果：{e}")))?;
-                    self.with_punctuation(text)?
+                    Output::Text(self.with_punctuation(text)?)
                 }
                 result => result?,
             }
         } else {
-            self.local_text(task, text, screen)?
+            self.local_text(task, text, screen, &route)?
+        };
+        let Output::Text(output) = output else {
+            return Ok(output);
         };
         if task == Task::Polish {
             self.send(Event::Processing(Stage::Rules))?;
-            p.process(&output)
+            p.process(&output).map(Output::Text)
         } else {
-            Ok(output)
+            Ok(Output::Text(output))
         }
     }
 
-    pub(crate) fn local_text(
+    fn local_text(
         &self,
         task: Task,
         text: &str,
         screen: &str,
-    ) -> Result<String, String> {
+        route: &Routing,
+    ) -> Result<Output, String> {
         use prompt::*;
         let p = &self.settings;
         let selected = if self.page == Page::Captions && task == Task::Translate {
@@ -1009,11 +1048,12 @@ impl Job {
             p.local_model((self.page == Page::Assistant || task == Task::Summary).then_some(task))
         };
         let (model, kind) = llm_model(p, selected)?;
-        let automatic = task == Task::Polish
-            && self.page == Page::Dictation
-            && matches!(self.source, Source::Live)
-            && p.auto_intent
-            && kind == Model::Current;
+        if kind == Model::Current
+            && let Some(review) = route.direct(text)
+        {
+            return Ok(review);
+        }
+        let automatic = route.classify() && kind == Model::Current;
         let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
         let (head, body, tail) = match task {
             Task::Summary => summarize_prompt(
@@ -1040,16 +1080,16 @@ impl Job {
                         p.context.clone()
                     },
                     screen: screen.into(),
-                    intent: (editing || automatic).then(|| IntentInput {
-                        editable: true,
-                        selection: if editing {
-                            text.to_owned()
-                        } else {
-                            String::new()
-                        },
-                        target_lang: LANGUAGES[p.language],
-                        forced: editing.then_some(Intent::Edit),
-                    }),
+                    intent: if editing {
+                        Some(IntentInput {
+                            editable: true,
+                            selection: text.into(),
+                            target_lang: LANGUAGES[p.language],
+                            forced: Some(Intent::Edit),
+                        })
+                    } else {
+                        automatic.then(|| route.local_input())
+                    },
                     text: if editing {
                         self.command.clone()
                     } else {
@@ -1079,10 +1119,10 @@ impl Job {
             let mut client = LocalModel::open(model, &self.cancel).await?;
             if automatic {
                 let response = client.generate(text, &head, &body, &tail).await?;
-                if let Some(output) = dictated_output(&response) {
-                    return Ok(output.to_string());
+                if let Some(output) = route.local(&response, text) {
+                    return Ok(output);
                 }
-                // 未选择文字时只允许直接听写和口述翻译。其他意图重新执行固定听写，不触发外部服务。
+                // 标签不完整或超出本次允许的范围时，使用固定听写重新生成。
                 return client
                     .generate(
                         text,
@@ -1090,17 +1130,21 @@ impl Job {
                         &body,
                         &format!("{V12_FORCED_TAIL}{}", Intent::Dictate.tag()),
                     )
-                    .await;
+                    .await
+                    .map(Output::Text);
             }
             if self.page != Page::Captions || task != Task::Translate {
-                return client.generate(text, &head, &body, &tail).await;
+                return client
+                    .generate(text, &head, &body, &tail)
+                    .await
+                    .map(Output::Text);
             }
             let mut output = Vec::new();
             for part in text.lines() {
                 let translated = client.generate(part, &head, &plain(part), &tail).await?;
                 output.push(self.translated_line(part, &translated));
             }
-            Ok(output.join("\n"))
+            Ok(Output::Text(output.join("\n")))
         })
     }
 
@@ -1156,17 +1200,6 @@ impl Job {
             )));
         }
     }
-}
-
-fn dictated_output(response: &str) -> Option<&str> {
-    use prompt::Intent;
-    let (_, body) = response.split_once("</think>")?;
-    let (intent, text) = prompt::INTENT_TAGS.iter().find_map(|(intent, tag)| {
-        body.trim_start()
-            .strip_prefix(tag)
-            .map(|v| (*intent, v.trim()))
-    })?;
-    (matches!(intent, Intent::Dictate | Intent::Translate) && !text.is_empty()).then_some(text)
 }
 
 pub(crate) fn local_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -1404,11 +1437,20 @@ mod tests {
     }
     #[test]
     fn local_intent_only_emits_completed_dictation_and_translation() {
+        let settings = Preferences {
+            auto_intent: true,
+            ..Default::default()
+        };
+        let route = Routing::new(&settings, None, true);
+        let dictated_output = |s: &str| route.local(s, "示例").and_then(|v| v.text().ok());
         assert_eq!(
-            dictated_output("内部文字\n</think>\n<translate> Hello!"),
+            dictated_output("内部文字\n</think>\n<translate> Hello!").as_deref(),
             Some("Hello!")
         );
-        assert_eq!(dictated_output("</think>\n<dictate>明天见"), Some("明天见"));
+        assert_eq!(
+            dictated_output("</think>\n<dictate>明天见").as_deref(),
+            Some("明天见")
+        );
         assert_eq!(dictated_output("</think><ask>提问"), None);
         assert_eq!(dictated_output("</think><translate>"), None);
         assert_eq!(dictated_output("未完成"), None);

@@ -13,8 +13,8 @@ use std::collections::HashSet;
 pub const DIALOG: (Page, usize) = (Page::Dictation, usize::MAX);
 const GRIP: &str = "M9 5h.1M9 12h.1M9 19h.1M15 5h.1M15 12h.1M15 19h.1";
 const PLUS: &str = "M12 5v14M5 12h14";
-const FOLDER: &str = "M3 19V5h6l2 3h8v3M3 19l4-8h15l-4 8z";
-const REFRESH: &str = "M20 11a8 8 0 0 0-14-4L4 10m0-6v6h6M4 13a8 8 0 0 0 14 4l2-3m0 6v-6h-6";
+pub const FOLDER: &str = "M3 19V5h6l2 3h8v3M3 19l4-8h15l-4 8z";
+pub const REFRESH: &str = "M20 11a8 8 0 0 0-14-4L4 10m0-6v6h6M4 13a8 8 0 0 0 14 4l2-3m0 6v-6h-6";
 
 pub fn levels(s: Studio) -> View {
     let t = theme();
@@ -75,6 +75,60 @@ struct Editor {
     target: Signal<Option<Group>>,
 }
 
+pub fn refresh_apps(
+    s: Studio,
+    loading: Signal<bool>,
+    error: Signal<String>,
+    apply: impl FnOnce(Vec<String>) + 'static,
+) {
+    if s.preview {
+        apply(
+            ["Code.exe", "WeChat.exe", "Chrome.exe"]
+                .map(str::to_owned)
+                .into(),
+        );
+        return;
+    }
+    #[cfg(windows)]
+    {
+        loading.set(true);
+        error.set(String::new());
+        spawn(async move {
+            let result = nsh_core::element::blocking(crate::scene_settings::running_apps).await;
+            loading.set(false);
+            match result {
+                Ok(Ok(names)) => apply(names),
+                Ok(Err(e)) => error.set(e),
+                Err(e) => error.set(format!("读取正在运行的软件失败：{e:?}")),
+            }
+        });
+    }
+}
+
+pub fn browse_app(s: Studio, error: Signal<String>, apply: impl FnOnce(&str) + 'static) {
+    if s.preview {
+        return;
+    }
+    let owner = s.modal.get_untracked();
+    spawn(async move {
+        let ext = if cfg!(windows) { "exe" } else { "app" };
+        let dialog = OpenDialog::files().filter(FileFilter::new("应用程序", [ext]));
+        match pick_paths(dialog).await {
+            Ok(Some(files)) if s.modal.get_untracked() == owner => {
+                if let Some(name) = files
+                    .first()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                {
+                    apply(name.strip_suffix(".app").unwrap_or(name));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => error.set(format!("选择软件失败：{e}")),
+        }
+    });
+}
+
 impl Editor {
     fn assign(self, key: &str, group: Group) {
         self.studio.prefs.update(|p| p.assign_app(key, group));
@@ -82,68 +136,29 @@ impl Editor {
     }
 
     fn refresh(self) {
-        if self.studio.preview {
-            self.running
-                .set(["Code", "WeChat", "Chrome"].map(identity).into());
-            return;
-        }
-        #[cfg(windows)]
-        {
-            self.loading.set(true);
-            self.error.set(String::new());
-            spawn(async move {
-                let result = nsh_core::element::blocking(crate::scene_settings::running_apps).await;
-                self.loading.set(false);
-                match result {
-                    Ok(Ok(names)) => {
-                        let mut seen = HashSet::new();
-                        self.running.set(
-                            names
-                                .iter()
-                                .map(|name| identity(name))
-                                .filter(|(key, _)| seen.insert(key.clone()))
-                                .collect(),
-                        );
-                    }
-                    Ok(Err(e)) => self.error.set(e),
-                    Err(e) => self.error.set(format!("读取正在运行的软件失败：{e:?}")),
+        refresh_apps(self.studio, self.loading, self.error, move |names| {
+            let mut seen = HashSet::new();
+            self.running.set(
+                names
+                    .iter()
+                    .map(|name| identity(name))
+                    .filter(|(key, _)| seen.insert(key.clone()))
+                    .collect(),
+            );
+        });
+    }
+    fn browse(self) {
+        browse_app(self.studio, self.error, move |stem| {
+            let (key, label) = identity(stem);
+            if key.is_empty() {
+                return;
+            }
+            self.running.update(|apps| {
+                if !apps.iter().any(|(k, _)| k == &key) {
+                    apps.insert(0, (key.clone(), label))
                 }
             });
-        }
-    }
-
-    fn browse(self) {
-        if self.studio.preview {
-            return;
-        }
-        spawn(async move {
-            let ext = if cfg!(windows) { "exe" } else { "app" };
-            let dialog = OpenDialog::files().filter(FileFilter::new("应用程序", [ext]));
-            match pick_paths(dialog).await {
-                Ok(Some(files)) => {
-                    if self.studio.modal.get_untracked() != Some(DIALOG) {
-                        return;
-                    }
-                    if let Some(stem) = files
-                        .first()
-                        .and_then(|p| p.file_stem())
-                        .and_then(|s| s.to_str())
-                    {
-                        let (key, label) = identity(stem);
-                        if key.is_empty() {
-                            return;
-                        }
-                        self.running.update(|apps| {
-                            if !apps.iter().any(|(k, _)| k == &key) {
-                                apps.insert(0, (key.clone(), label))
-                            }
-                        });
-                        self.picker.set(key);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => self.error.set(format!("选择软件失败：{e}")),
-            }
+            self.picker.set(key);
         });
     }
 

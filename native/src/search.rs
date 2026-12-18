@@ -30,6 +30,14 @@ const fn hit(
 }
 
 const ITEMS: &[Hit] = &[
+    hit(
+        Dictation,
+        0,
+        "自动识别意图",
+        "基础",
+        "自动识别意图",
+        "选区改写 翻译 查词 智能助手 触发范围 允许自动触发 忽略软件名单 intent",
+    ),
     #[cfg(windows)]
     hit(
         Dictation,

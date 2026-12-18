@@ -52,12 +52,17 @@ impl Preferences {
 }
 
 #[cfg(windows)]
+pub(crate) fn sensitive(app: &str) -> bool {
+    app.trim().is_empty() || blocked::is_blocked_app_name(app, &[])
+}
+
+#[cfg(windows)]
 pub(crate) fn window_text(
     p: &Preferences,
     app: &str,
     read: impl FnOnce(usize) -> Option<String>,
 ) -> String {
-    if !p.wants_window_text() || app.trim().is_empty() || blocked::is_blocked_app_name(app, &[]) {
+    if !p.wants_window_text() || sensitive(app) {
         return String::new();
     }
     let Some(text) = read(blocked::DEFAULT_MAX_CHARS) else {

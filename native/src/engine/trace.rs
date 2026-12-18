@@ -97,7 +97,9 @@ impl Job {
         }
         let mut record = trace.audio.then(Recording::default);
         let mut raw = String::new();
-        let result = self.recognize(None, record.as_mut(), Some(&mut raw), None);
+        let result = self
+            .recognize(None, record.as_mut(), Some(&mut raw), None)
+            .and_then(super::Output::text);
         let active =
             || trace.active.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire);
         if !active() {

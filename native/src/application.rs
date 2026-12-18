@@ -94,6 +94,8 @@ pub struct Preferences {
     pub polish: bool,
     pub polish_min_chars: u32,
     pub auto_intent: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub intent_scope: crate::engine::intent::Scope,
     pub mute_system_audio: bool,
     pub paste: bool,
     pub cues: CueSettings,
@@ -375,6 +377,8 @@ pub struct Profile {
     pub paste: Option<bool>,
     #[serde(default)]
     pub polish_min_chars: Option<u32>,
+    #[serde(default)]
+    pub auto_intent: Option<bool>,
     pub polish: bool,
     pub level: usize,
     #[serde(default)]

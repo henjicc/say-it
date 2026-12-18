@@ -42,6 +42,8 @@ mod developer;
 #[cfg(any(windows, target_os = "macos"))]
 mod history;
 #[cfg(any(windows, target_os = "macos"))]
+mod intent_panel;
+#[cfg(any(windows, target_os = "macos"))]
 mod interpret;
 #[cfg(any(windows, target_os = "macos"))]
 mod lab;
@@ -116,6 +118,9 @@ use widgets::*;
 
 #[cfg(any(windows, target_os = "macos"))]
 fn studio_window(s: Studio) {
+    if s.preview {
+        return;
+    }
     let mut attrs = WindowAttributes::default();
     let mut title = nsh_core::desktop::TitleBarOptions::default();
     title.style = nsh_core::desktop::TitleBarStyle::Hidden;

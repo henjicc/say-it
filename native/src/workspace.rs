@@ -1708,6 +1708,8 @@ pub fn dialog(s: Studio) -> AnyElement {
         let remove_plugin = (page, tab) == (Models, 3) && crate::plugins::removing(s);
         let position = (page, tab) == (Captions, 6);
         let script = (page, tab) == (Captions, 7);
+        let intent = (page, tab) == crate::intent_panel::DIALOG;
+        let detailed = intent && s.layout.get_untracked() == Layout::Pro;
         let scenes = (page, tab) == crate::scenes::DIALOG;
         let templates = (page, tab) == crate::polish_panel::DIALOG;
         let notice = matches!(
@@ -1733,6 +1735,13 @@ pub fn dialog(s: Studio) -> AnyElement {
                 crate::provider::provider(i).unwrap().1
             }
             (Models, _) => "添加大模型服务",
+            crate::intent_panel::DIALOG => {
+                if detailed {
+                    "自动识别意图配置"
+                } else {
+                    "自动识别触发范围"
+                }
+            }
             crate::scenes::DIALOG => "软件场景名单",
             crate::polish_panel::DIALOG => "管理模板",
             crate::context_panel::NOTICE => {
@@ -1753,14 +1762,28 @@ pub fn dialog(s: Studio) -> AnyElement {
             (Lexicon, 0) => "个性设定",
             _ => "本地规则",
         };
-        let phase = animated_value(if s.preview { 1. } else { 0. });
+        let still = s.preview;
+        #[cfg(windows)]
+        let still = still && crate::screenshot::frame().is_some();
+        let start = if still || reduce_motion() { 1. } else { 0. };
+        let scrim = animated_value(start);
+        let phase = animated_value(start);
+        let scale = animated_value(0.975 + 0.025 * start);
+        let offset = animated_value((1. - start) * 8.);
         effect(move || {
-            if s.modal.get().is_some() {
-                let _ = phase.timing(1., duration(180.), Easing::Bezier(0.22, 1., 0.36, 1.));
+            let open = s.modal.get().is_some();
+            let (opacity, zoom, dy, ms, easing) = if open {
+                (1., 1., 0., 180., Easing::Bezier(0.22, 1., 0.36, 1.))
             } else {
-                let _ = phase.timing(0., duration(140.), Easing::Bezier(0.42, 0., 1., 1.));
-            }
+                (0., 0.985, 5., 140., Easing::Bezier(0.42, 0., 1., 1.))
+            };
+            let _ = scrim.timing(opacity, duration(if open { 160. } else { ms }), easing);
+            let _ = phase.timing(opacity, duration(ms), easing);
+            let _ = scale.timing(zoom, duration(ms), easing);
+            let _ = offset.timing(dy, duration(ms), easing);
         });
+        let close_button = element_ref();
+        let pending_focus = stored(intent);
         overlay()
             .absolute()
             .inset(px(0.))
@@ -1776,7 +1799,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .inset(px(0.))
                     .when(about, |v| v.top(px(42.)))
                     .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
-                    .bind_opacity(&phase)
+                    .bind_opacity(&scrim)
                     .on_press(close),
             )
             .child(
@@ -1784,7 +1807,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if intent{512.}else if notice{472.}else if templates{980.}else if scenes{820.}else if remove_plugin{430.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         340.
@@ -1795,7 +1818,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .h(relative(if templates{0.82}else if guide { 0.92 } else if script {
+                    .h(relative(if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
                         0.68
                     } else if about || page == Settings && tab == 2 {
                         1.
@@ -1803,7 +1826,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         0.8
                     }))
                     .max_h(move || {
-                        Length::from(px(if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
+                        Length::from(px(if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{if (page,tab)==crate::context_panel::REDACTION {212.} else {238.}}else if position{216.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 456. } else { 414. }
@@ -1826,8 +1849,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .bg(rgb(t.overlay))
                     .shadow(menu_shadow())
                     .bind_opacity(&phase)
-                    .bind_scale(&phase.mul(0.025).add(0.975))
-                    .bind_translate_y(&phase.mul(-8.).add(8.))
+                    .bind_scale(&scale)
+                    .bind_translate_y(&offset)
                     .when(about, |v| v.child(scroll_fade(s.preview, about::about(s))))
                     .when(!about, |v| {
                         v.child(
@@ -1850,12 +1873,16 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         },
                                     ))
                                 })
-                                .when(!position && !remove_plugin,|v|v.child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.)))),
+                                .when(!position && !remove_plugin,|v|v.child(tool("关闭", CLOSE, close).w(px(26.)).h(px(26.)).element_ref(&close_button)
+                        .on_layout(move|_:&Bounds<Points>|{
+                            if pending_focus.replace(false) && s.modal.get_untracked()==Some((page,tab)){close_button.focus()}
+                        }))),
                         )
                         .when(script, |v| v.child(crate::script::form(s, true)))
                         .when(scenes, |v|v.child(crate::scenes::dialog(s)))
                         .when(templates,|v|v.child(crate::polish_panel::dialog(s)))
-                        .when(!script && !scenes && !templates, |v| {
+                        .when(intent,|v|v.child(crate::intent_panel::dialog(s)))
+                        .when(!script && !scenes && !templates && !intent, |v| {
                             v.child(scroll_fade(
                                 s.preview,
                                 view()
