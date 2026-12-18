@@ -237,7 +237,7 @@ impl Document {
         self.track
             .update(|v| inverse.cues = v.splice(range.clone(), cues).collect());
         self.recording.update(|r| {
-            if !r.words.is_empty() {
+            if !r.words.is_empty() || !words.is_empty() {
                 inverse.words = r.words.splice(range, words).collect()
             }
             inverse.offset = std::mem::replace(&mut r.offset_ms, offset);
@@ -1867,46 +1867,17 @@ impl Studio {
             }
         });
     }
-    pub fn adjust_captions(self, typography: bool) {
-        if !self.finish_caption() {
-            return;
+    pub fn adjust_captions(self, action:crate::rules::Adjustment) {
+        if !self.finish_caption(){return}
+        let doc=self.caption_document(self.tab.get_untracked());
+        let mut cues=doc.track();
+        match self.prefs.with_untracked(|p|crate::rules::adjust(&mut cues,p,action)){
+            Ok(note)=>{
+                doc.revise(cues);
+                self.message.set(note);
+            }
+            Err(e)=>self.message.set(e),
         }
-        let prefs = self.prefs.get_untracked();
-        let fmt = typography.then(|| prefs.typography());
-        let doc = self.caption_document(self.tab.get_untracked());
-        let result = crate::application::edited_track(&doc.track(), &doc.text.get_untracked())
-            .and_then(|mut cues| {
-                let mut changed = 0;
-                for cue in &mut cues {
-                    let text = match &fmt {
-                        Some(f) => cue
-                            .text
-                            .split('\u{2028}')
-                            .map(|s| f.format(s))
-                            .collect::<Vec<_>>()
-                            .join("\u{2028}"),
-                        None => prefs.apply_rules(&cue.text)?,
-                    };
-                    if text.trim().is_empty() || text.contains(['\n', '\r']) {
-                        return Err("清理后有空行或多行，无法保留时间轴，请调整本地规则".into());
-                    }
-                    if text != cue.text {
-                        changed += 1;
-                        cue.text = text;
-                    }
-                }
-                if changed > 0 {
-                    doc.revise(cues)
-                }
-                Ok(if typography {
-                    "已应用智能排版".to_string()
-                } else if changed == 0 {
-                    "本地规则：未发现需要清理的内容".to_string()
-                } else {
-                    format!("本地规则优化完成：调整 {changed} 条")
-                })
-            });
-        self.message.set(result.unwrap_or_else(|e| e));
     }
     pub fn link_media(self) {
         if !self.finish_caption() {
@@ -2367,6 +2338,24 @@ mod tests {
             doc.select_alignment(0, message);
             assert_eq!(doc.text.get(), "修改");
             assert!(doc.edit.get().is_some());
+        });
+        owner.dispose();
+    }
+    #[test]
+    fn undoing_all_filler_cleanup_restores_the_entire_word_track(){
+        let runtime=nsh_core::element::Runtime::default();
+        let _guard=runtime.enter();
+        let(owner,())=nsh_core::element::create_root(||{
+            let doc=Document::new();
+            let cue=Cue{start:0,end:800,text:"嗯".into()};
+            doc.replace_track(vec![cue.clone()]);
+            doc.recording.update(|r|r.words=vec![vec![cue.clone()]]);
+            doc.revise(vec![]);
+            assert!(doc.can_revert(false));
+            doc.revert(false);
+            assert_eq!(doc.recording.get().words,vec![vec![cue]]);
+            doc.revert(true);
+            assert!(doc.track().is_empty());
         });
         owner.dispose();
     }

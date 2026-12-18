@@ -87,6 +87,8 @@ pub struct Preferences {
     pub keep_caption_punctuation: bool,
     pub rules: bool,
     pub substitutions: String,
+    #[cfg(any(windows,target_os="macos"))]
+    pub rule_table:Vec<LocalRule>,
     pub vocabulary: String,
     pub context: String,
     pub level: usize,
@@ -576,6 +578,13 @@ impl Preferences {
         self.apply_rules(&text)
     }
     pub fn apply_rules(&self, text: &str) -> Result<String, String> {
+        #[cfg(any(windows,target_os="macos"))]
+        if self.substitutions.trim().is_empty(){
+            return apply_local_rules(text, &self.rule_table, &ApplyOptions::dictation())
+        }
+        apply_local_rules(text, &self.text_rules()?, &ApplyOptions::dictation())
+    }
+    pub(crate) fn text_rules(&self)->Result<Vec<LocalRule>,String>{
         let mut rules = Vec::new();
         for (i, line) in self.substitutions.lines().enumerate() {
             if line.trim().is_empty() {
@@ -598,6 +607,13 @@ impl Preferences {
                 }
                 rule.mode = "regex".into();
                 rule.pattern = pattern.to_owned();
+                let mut chars = pattern.chars();
+                let head: String = chars.by_ref().take(24).collect();
+                rule.name = if chars.next().is_some() {
+                    format!("{head}…")
+                } else {
+                    head
+                };
             } else {
                 rule.mode = "find".into();
                 rule.find = from.to_owned();
@@ -605,7 +621,7 @@ impl Preferences {
             validate_local_rule(&rule).map_err(|e| format!("第 {} 行　{e}", i + 1))?;
             rules.push(rule);
         }
-        apply_local_rules(text, &rules, &ApplyOptions::dictation())
+        Ok(rules)
     }
 }
 

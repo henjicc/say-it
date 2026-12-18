@@ -33,6 +33,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
             prefs.style.source_first = layout == 1;
         }
         prefs.caption_languages.normalize();
+        crate::rules::upgrade(&mut prefs);
         Ok(prefs)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -98,6 +99,8 @@ pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preference
         .unwrap_or(Preferences {
             #[cfg(any(windows, target_os = "macos"))]
             needs_setup: persist && loaded.is_ok(),
+            #[cfg(any(windows, target_os = "macos"))]
+            rule_table:crate::rules::CATALOG.defaults.clone(),
             // 已保存偏好缺少此字段时沿用每次处理，首次设置采用桌面端的长度门槛。
             polish_min_chars: Preferences::DEFAULT_POLISH_MIN,
             app_levels: Some([0, 1]),

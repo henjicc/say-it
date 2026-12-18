@@ -102,6 +102,10 @@ mod widgets;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod script;
+#[cfg(any(windows, target_os="macos"))]
+mod rules;
+#[cfg(any(windows, target_os="macos"))]
+mod rule_panel;
 #[cfg(any(windows, target_os = "macos"))]
 mod template_panel;
 #[cfg(any(windows, target_os = "macos"))]

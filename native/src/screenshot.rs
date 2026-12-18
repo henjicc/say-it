@@ -196,6 +196,9 @@ fn Preview() -> impl IntoElement {
         }
         p.filter_captions = expanded;
         p.rules = expanded;
+        if std::env::args().nth(11).as_deref()==Some("rulefind"){
+            p.rule_table.extend(crate::rules::parse("示列, 事例 = 示例 ! 事例分析",true).expect("示例规则"));
+        }
         p.pro = pro;
         p.theme = if dark { 2 } else { 1 }
     });
@@ -509,7 +512,7 @@ fn Preview() -> impl IntoElement {
             s.prefs
                 .update(|p| p.broadcast.mode = if spout { 2 } else { 1 });
         }
-        Some("track" | "captionexport" | "cueedit" | "cueinsert" | "cuewave") => {
+        Some("track" | "presets" | "captionexport" | "cueedit" | "cueinsert" | "cuewave") => {
             let doc = s.caption_document(s.tab.get_untracked());
             doc.replace_track(application::parse_subtitles("1\n00:00:01,250 --> 00:00:03,600\n第一段测试字幕\n\n2\n00:00:04,000 --> 00:00:06,500\n第二段测试字幕").expect("字幕预览样本"));
             let preview = std::env::args().nth(11);

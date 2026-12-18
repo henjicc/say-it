@@ -9,7 +9,11 @@ fn main() {
     ) {
         return;
     }
+    for file in ["rules.mjs","../shared/builtin-punctuation-rule.json","../ui/src/features/dictation/localRulesEngine.ts","../ui/src/features/transcription/localOptimize.ts","../ui/src/i18n/locales/zh/transcription.ts"]{
+        println!("cargo:rerun-if-changed={file}");
+    }
     let icons=Command::new("node").args(["--input-type=module","-e",r#"
+        import './rules.mjs'
         import {VOLCENGINE_MT_LANGUAGES} from '@henjicc/ai-sdk/capabilities/translation/volcengine'
         import {readFileSync,writeFileSync} from 'node:fs'
         import {findProviderIcon,renderBrandIconSvg} from '@henjicc/ai-sdk/icons'
@@ -26,7 +30,7 @@ fn main() {
     "#]).output().expect("需要 Node.js 生成供应商图标");
     assert!(
         icons.status.success(),
-        "生成供应商图标失败：{}",
+        "生成本地规则和供应商图标失败：{}",
         String::from_utf8_lossy(&icons.stderr)
     );
     fs::write(

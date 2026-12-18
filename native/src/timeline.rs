@@ -29,10 +29,9 @@ fn parse_clock(value: &str) -> Option<u64> {
 const SCALE: f32 = 60.;
 const ZOOM: [f32; 6] = [0.5, 0.75, 1., 1.5, 2., 3.];
 
-pub fn exports(s: Studio, live: bool, above: bool) -> View {
-    let t = theme();
-    let anchor = element_ref();
-    let shown = signal(s.preview && std::env::args().nth(11).as_deref() == Some("captionexport"));
+pub fn menu(s:Studio, shown:Signal<bool>, trigger:View, above:bool, width:f32, body:impl Fn()->View+'static)->View{
+    let t=theme();
+    let anchor=element_ref();
     let mounted = signal(shown.get_untracked());
     let close = move || shown.set(false);
     effect(move || {
@@ -47,12 +46,7 @@ pub fn exports(s: Studio, live: bool, above: bool) -> View {
             });
         }
     });
-    let color = if live { t.muted } else { on_accent() };
-    view().flex_none().child(action("导出",move||shown.update(|v|*v=!*v))
-        .element_ref(&anchor).h(px(28.)).gap(px(6.)).when(!live,primary_face)
-        .disabled(move||s.busy.get().is_some_and(|(p,_)|p==Captions))
-        .child(glyph(panels::UPLOAD,color,14.)).child(line("导出",12.,color))
-        .child(view().transition_transform().duration(duration(FAST)).rotate(move||deg(if shown.get(){180.}else{0.})).child(glyph(DOWN,color,12.))))
+    view().flex_none().child(trigger.element_ref(&anchor))
     .child(dynamic(move||{
         if !mounted.get()||outgoing(){return view().into_element()}
         let phase=animated_value(if s.preview||reduce_motion(){1.}else{0.});
@@ -61,7 +55,24 @@ pub fn exports(s: Studio, live: bool, above: bool) -> View {
             else {let _=phase.timing(0.,duration(125.),Easing::Bezier(0.4,0.,1.,1.));}
         });
         let panel=view().p(px(4.)).bg(rgb(t.overlay)).border_1().border_color(rgb(t.edge)).rounded(px(8.)).shadow(menu_shadow())
-            .bind_opacity(&phase).children([
+            .bind_opacity(&phase).child(body());
+        overlay().anchor(&anchor).align(Align::End).placement(if above{Placement::Top}else{Placement::Bottom})
+            .offset(px(6.)).margin(px(8.)).w(px(width)).closing(move||!shown.get())
+            .on_press_outside(move|_:&Point<Points>|close()).on_cancel(move||{close();anchor.focus()}).child(panel).into_element()
+    }))
+}
+
+pub fn exports(s: Studio, live: bool, above: bool) -> View {
+    let t = theme();
+    let shown = signal(s.preview && std::env::args().nth(11).as_deref() == Some("captionexport"));
+    let close=move||shown.set(false);
+    let color = if live { t.muted } else { on_accent() };
+    let trigger=action("导出",move||shown.update(|v|*v=!*v))
+        .h(px(28.)).gap(px(6.)).when(!live,primary_face)
+        .disabled(move||s.busy.get().is_some_and(|(p,_)|p==Captions))
+        .child(glyph(panels::UPLOAD,color,14.)).child(line("导出",12.,color))
+        .child(view().transition_transform().duration(duration(FAST)).rotate(move||deg(if shown.get(){180.}else{0.})).child(glyph(DOWN,color,12.)));
+    menu(s,shown,trigger,above,176.,move||view().children([
                 (Export::Srt,"SRT 字幕",".srt",icon_path(Captions)),
                 (Export::Vtt,"WebVTT 字幕",".vtt","M5 2h10l5 5v15H5zM10 11l-3 3 3 3m4-6 3 3-3 3"),
                 (Export::Text,"TXT 纯文本",".txt",icon_path(Page::Transcript)),
@@ -71,11 +82,7 @@ pub fn exports(s: Studio, live: bool, above: bool) -> View {
                 action(name,move||{close();s.export(Captions,k)}).h(px(30.)).gap(px(8.))
                     .when(k==Export::Srt,|v|v.bg(rgb(t.soft)))
                     .child(glyph(path,c,14.)).child(line(name,12.,c).flex_1()).child(line(suffix,11.,t.subtle))
-            }));
-        overlay().anchor(&anchor).align(Align::End).placement(if above{Placement::Top}else{Placement::Bottom})
-            .offset(px(6.)).margin(px(8.)).w(px(176.)).closing(move||!shown.get())
-            .on_press_outside(move|_:&Point<Points>|close()).on_cancel(move||{close();anchor.focus()}).child(panel).into_element()
-    }))
+            })))
 }
 
 #[derive(Clone, Copy)]
@@ -1291,19 +1298,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                 view()
                     .flex_row()
                     .items_center()
-                    .child(
-                        action("本地优化", move || s.adjust_captions(false))
-                            .px(px(6.))
-                            .h(px(28.))
-                            .child(glyph(icon_path(Page::Lexicon), t.muted, 14.))
-                            .child(line("本地优化", 12., t.fg)),
-                    )
-                    .child(
-                        tool("管理本地规则", DOWN, move || {
-                            s.modal.set(Some((Page::Lexicon, 1)))
-                        })
-                        .w(px(22.)),
-                    )
+                    .child(crate::rule_panel::optimize(s, doc))
                     .child(crate::picker::optimize(s))
             },
         ))

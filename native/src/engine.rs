@@ -640,6 +640,9 @@ impl Job {
             for (mut cue, mut words) in out.finals {
                 if self.settings.media_rules && matches!(self.source, Source::File(..)) {
                     let value = self.settings.apply_rules(&cue.text)?;
+                    if value.trim().is_empty() && matches!(self.page, Page::Captions | Page::Transcript) {
+                        continue;
+                    }
                     if value.trim().is_empty() || value.contains(['\n', '\r']) {
                         return Err("本地规则处理后出现空行或多行，请调整规则以保留时间轴".into());
                     }

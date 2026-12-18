@@ -198,48 +198,6 @@ fn setting(
     )
 }
 
-fn rules(s: Studio) -> View {
-    view()
-        .flex_col()
-        .gap(px(8.))
-        .child(pref(s, "本地规则", |p| &mut p.rules))
-        .child(when(
-            move || s.prefs.with(|p| p.rules),
-            move || {
-                view()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(setting(
-                        s,
-                        "查找替换",
-                        "每行一条　查找 → 替换\n正则:表达式 → 替换",
-                        150.,
-                        |p| &mut p.substitutions,
-                    ))
-                    .child(
-                        button("在听写文本上应用", false, move || {
-                            match s
-                                .prefs
-                                .get_untracked()
-                                .process(&s.draft.text.get_untracked())
-                            {
-                                Ok(text) => {
-                                    if !s.try_go(Page::Dictation) {
-                                        return;
-                                    }
-                                    s.draft.text.set(text);
-                                    s.trying.set(true)
-                                }
-                                Err(e) => s.message.set(e),
-                            }
-                        })
-                        .disabled(move || {
-                            s.draft.text.with(String::is_empty) || s.busy.get().is_some()
-                        }),
-                    )
-            },
-        ))
-}
 
 pub fn polish_switch(s: Studio) -> View {
     switch(
@@ -1098,7 +1056,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 )
             }),
         (Page::Dictation, 1) => ai(s, pro),
-        (Page::Dictation, 3) => rules(s),
+        (Page::Dictation, 3) => crate::rule_panel::panel(s,true),
         (Page::Dictation, 4) => snippets(s),
         (Page::Dictation, 5) => profiles(s),
         #[cfg(windows)]
@@ -1266,7 +1224,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 ))
                 .child(row(
                     "智能排版",
-                    button("应用", false, move || s.adjust_captions(true)).disabled(disabled),
+                    button("应用", false, move || s.adjust_captions(crate::rules::Adjustment::Typography)).disabled(disabled),
                 ))
                 .child(row(
                     "本地规则清理",
@@ -1276,7 +1234,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             s.modal.set(Some((Page::Lexicon, 1)))
                         }))
                         .child(
-                            button("清理", false, move || s.adjust_captions(false))
+                            button("清理", false, move || s.adjust_captions(crate::rules::Adjustment::Enabled))
                                 .disabled(disabled),
                         ),
                 ))
@@ -1484,7 +1442,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Models, _) => view()
             .when(!pro, |v| v.child(crate::provider::directory(s)))
             .child(crate::services::list(s)),
-        (Page::Lexicon, 1) => rules(s),
+        (Page::Lexicon, 1) => crate::rule_panel::panel(s, s.page.get_untracked() == Page::Dictation),
         (Page::Lexicon, 0) if pro => vocabulary(s),
         (Page::Lexicon, _) => body
             .gap(px(8.))
