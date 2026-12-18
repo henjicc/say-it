@@ -331,6 +331,19 @@ fn workspace_body(s: Studio, page: Page, mode: Layout, split: Signal<f32>) -> Vi
                                                 }
                                             })
                                             .child(heading(panels::title(page, selected, true)))
+                                            .when(
+                                                cfg!(windows) && page == Dictation && selected == 7,
+                                                |v| {
+                                                    #[cfg(windows)]
+                                                    {
+                                                        v.child(crate::ime_panel::beta_pill())
+                                                    }
+                                                    #[cfg(not(windows))]
+                                                    {
+                                                        v
+                                                    }
+                                                },
+                                            )
                                     },
                                     panels::title(page, selected, true),
                                 ))
@@ -1042,7 +1055,8 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                 let color = if active { t.accent } else { t.muted };
                                 view()
                                     .when(
-                                        page == Dictation && (id == 1 || id == 5)
+                                        page == Dictation
+                                            && (id == 1 || id == 5 || (cfg!(windows) && id == 7))
                                             || page == Assistant && id == 3
                                             || page == Developer && id == 3,
                                         |v| v.child(view().h(px(1.)).my(px(8.)).bg(rgb(t.line))),
@@ -1164,12 +1178,23 @@ fn nodes(s: Studio, page: Page, target: search::Target) -> View {
                                                 )
                                             },
                                         )
+                                        .when(cfg!(windows) && page == Dictation && id == 7, |v| {
+                                            #[cfg(windows)]
+                                            {
+                                                v.child(crate::ime_panel::beta_pill())
+                                            }
+                                            #[cfg(not(windows))]
+                                            {
+                                                v
+                                            }
+                                        })
                                         .when_some(
                                             s.prefs.with(|p| {
                                                 let off = match (page, id) {
                                                     (Dictation, 1) => !p.polish,
                                                     (Dictation, 3) => !p.rules,
                                                     (Dictation, 4) => !p.snippets_enabled,
+                                                    (Dictation, 7) if cfg!(windows) => !p.ime.enabled,
                                                     (Captions, 3) => !p.style.translate,
                                                     (Captions, 4) => !p.subtitle_filter.enabled,
                                                     _ => false,

@@ -68,6 +68,9 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         SourceLanguage(_) => "source",
         ClickCount => "clicks",
         GestureMode => "gesture",
+        ImeScheme => "imescheme",
+        ImePageSize => "imepagesize",
+        ImeRanking => "imeranking",
         Template(_) => "template",
         Reasoning => "reasoning",
         Font => "font",
@@ -708,6 +711,13 @@ fn Preview() -> impl IntoElement {
                 s.renaming_speaker.set(Some("2".into()));
                 s.modal.set(Some(crate::transcript::RENAME_SPEAKER));
             }
+        }
+        Some("imeon") => {
+            s.prefs.update(|p| {
+                p.ime.enabled = true;
+                p.ime.shuangpin_scheme = Some("double_pinyin_flypy".into());
+                p.ime.ranking_mode = "hybrid".into();
+            });
         }
         Some("script" | "aligned") => {
             s.script.set("第一段测试字幕\n第二段测试字幕".into());

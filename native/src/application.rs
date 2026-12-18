@@ -166,6 +166,7 @@ pub struct Preferences {
     pub snippets_homophone_match: bool,
     pub profiles: Vec<Profile>,
     pub caption_bilingual: bool,
+    pub ime: ImeSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -601,6 +602,86 @@ impl Default for Snippet {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ImeSettings {
+    pub enabled: bool,
+    pub schema_id: String,
+    pub shuangpin_scheme: Option<String>,
+    pub learning_enabled: bool,
+    pub autocorrect_enabled: bool,
+    pub fuzzy_pinyin: bool,
+    pub shift_toggle_en: bool,
+    pub page_size: u8,
+    pub screen_hotwords_enabled: bool,
+    pub ranking_mode: String,
+    pub ai_correction_enabled: bool,
+}
+
+impl Default for ImeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            schema_id: "rime_ice".into(),
+            shuangpin_scheme: None,
+            learning_enabled: true,
+            autocorrect_enabled: true,
+            fuzzy_pinyin: false,
+            shift_toggle_en: true,
+            page_size: 7,
+            screen_hotwords_enabled: true,
+            ranking_mode: "msime".into(),
+            ai_correction_enabled: true,
+        }
+    }
+}
+
+impl ImeSettings {
+    pub fn scheme_key(&self) -> &'static str {
+        let sp = self
+            .shuangpin_scheme
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match sp.as_str() {
+            "" => "full",
+            "flypy" | "xiaohe" | "double_pinyin_flypy" => "double_pinyin_flypy",
+            "zrm" | "natural" | "ziranma" | "double_pinyin" => "double_pinyin",
+            "mspy" | "microsoft" | "double_pinyin_mspy" => "double_pinyin_mspy",
+            "sogou" | "double_pinyin_sogou" => "double_pinyin_sogou",
+            "abc" | "double_pinyin_abc" => "double_pinyin_abc",
+            "ziguang" | "double_pinyin_ziguang" => "double_pinyin_ziguang",
+            "jiajia" | "double_pinyin_jiajia" => "double_pinyin_jiajia",
+            _ => "full",
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        let trimmed = self.schema_id.trim();
+        self.schema_id = if trimmed.is_empty() {
+            "rime_ice".into()
+        } else {
+            trimmed.to_owned()
+        };
+        self.shuangpin_scheme = match self.scheme_key() {
+            "full" => None,
+            other => Some(other.to_owned()),
+        };
+        if self.page_size == 0 {
+            self.page_size = 7;
+        } else {
+            self.page_size = self.page_size.clamp(3, 9);
+        }
+        if !matches!(
+            self.ranking_mode.as_str(),
+            "basic" | "msime" | "sayit" | "hybrid"
+        ) {
+            self.ranking_mode = "msime".into();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     pub name: String,

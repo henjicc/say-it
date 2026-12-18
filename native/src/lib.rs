@@ -43,6 +43,8 @@ mod demo;
 mod developer;
 #[cfg(any(windows, target_os = "macos"))]
 mod history;
+#[cfg(windows)]
+mod ime_panel;
 #[cfg(any(windows, target_os = "macos"))]
 mod intent_panel;
 #[cfg(any(windows, target_os = "macos"))]

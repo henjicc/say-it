@@ -69,6 +69,8 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             (3, "本地规则", icon_path(Lexicon)),
             (4, "快捷短语", "M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"),
             (5, "听写方案", GRID),
+            #[cfg(windows)]
+            (crate::ime_panel::TAB, "输入法", crate::ime_panel::ICON),
         ],
         Captions => vec![
             (1, "基础", icon_path(Settings)),
@@ -1068,6 +1070,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             move || s.gestures.get().active() || s.auto_enter.get(),
             move || auto_enter(s, true),
         )),
+        #[cfg(windows)]
+        (Page::Dictation, crate::ime_panel::TAB) => crate::ime_panel::panel(s),
         (Page::Dictation, _) => orb_options(s, pro),
 
         (Page::Transcript, 0) if pro => dropzone(s, page, false),

@@ -38,6 +38,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
         prefs.upgrade_hotwords(has_hotwords);
         prefs.normalize_transcription();
+        prefs.ime.normalize();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         crate::rules::upgrade(&mut prefs);
         prefs.sync_provider_services();
@@ -49,6 +50,7 @@ fn decode(value: &str) -> serde_json::Result<Preferences> {
         prefs.upgrade_subtitle_filter(has_subtitle_filter);
         prefs.upgrade_hotwords(has_hotwords);
         prefs.normalize_transcription();
+        prefs.ime.normalize();
         prefs.snippets = crate::snippets::normalize_snippets(std::mem::take(&mut prefs.snippets));
         Ok(prefs)
     }
@@ -202,6 +204,39 @@ fn transcription_diarization_settings_sanitize_and_roundtrip() {
     assert_eq!(saved.diarization_enabled, true);
     assert_eq!(saved.speaker_count, Some(4));
     assert_eq!(saved.transcription_language_hints, vec!["en"]);
+}
+
+#[cfg(test)]
+#[test]
+fn ime_settings_decode_defaults_normalize_and_roundtrip() {
+    let empty = decode("{}").unwrap();
+    assert!(!empty.ime.enabled);
+    assert_eq!(empty.ime.schema_id, "rime_ice");
+    assert_eq!(empty.ime.shuangpin_scheme, None);
+    assert_eq!(empty.ime.page_size, 7);
+    assert!(empty.ime.learning_enabled);
+    assert!(empty.ime.autocorrect_enabled);
+    assert!(!empty.ime.fuzzy_pinyin);
+    assert!(empty.ime.shift_toggle_en);
+    assert!(empty.ime.screen_hotwords_enabled);
+    assert_eq!(empty.ime.ranking_mode, "msime");
+    assert!(empty.ime.ai_correction_enabled);
+
+    let partial = decode(
+        r#"{"ime":{"enabled":true,"schema_id":" rime_ice ","shuangpin_scheme":"xiaohe","page_size":99,"ranking_mode":"invalid"}}"#,
+    )
+    .unwrap();
+    assert!(partial.ime.enabled);
+    assert_eq!(partial.ime.schema_id, "rime_ice");
+    assert_eq!(
+        partial.ime.shuangpin_scheme.as_deref(),
+        Some("double_pinyin_flypy")
+    );
+    assert_eq!(partial.ime.page_size, 9);
+    assert_eq!(partial.ime.ranking_mode, "msime");
+
+    let roundtrip = decode(&serde_json::to_string(&partial).unwrap()).unwrap();
+    assert_eq!(roundtrip.ime, partial.ime);
 }
 
 pub fn preferences(persist: bool, message: Signal<String>) -> (Signal<Preferences>, bool) {

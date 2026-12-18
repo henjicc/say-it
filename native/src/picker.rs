@@ -88,6 +88,12 @@ pub enum Picker {
     ClickCount,
     #[cfg(windows)]
     GestureMode,
+    #[cfg(windows)]
+    ImeScheme,
+    #[cfg(windows)]
+    ImePageSize,
+    #[cfg(windows)]
+    ImeRanking,
     Font,
     Anchor,
     HistoryType,
@@ -192,6 +198,12 @@ impl Picker {
             Self::ClickCount => "连击次数",
             #[cfg(windows)]
             Self::GestureMode => "唤出后",
+            #[cfg(windows)]
+            Self::ImeScheme => "拼音方案",
+            #[cfg(windows)]
+            Self::ImePageSize => "每页候选词数量",
+            #[cfg(windows)]
+            Self::ImeRanking => "候选排序",
             Self::Template(_) => "当前模板",
             Self::Reasoning => "深度思考",
             Self::Font => "字体",
@@ -281,6 +293,14 @@ impl Picker {
             Self::ClickCount => format!("连击 {} 次", s.gestures.get().count),
             #[cfg(windows)]
             Self::GestureMode => gestures::MODES[s.gestures.get().direct as usize].into(),
+            #[cfg(windows)]
+            Self::ImeScheme => s.prefs.with(|p| crate::ime_panel::scheme_label(&p.ime).into()),
+            #[cfg(windows)]
+            Self::ImePageSize => s.prefs.with(|p| format!("{} 个", p.ime.page_size)),
+            #[cfg(windows)]
+            Self::ImeRanking => s
+                .prefs
+                .with(|p| crate::ime_panel::ranking_label(&p.ime).into()),
             Self::Reasoning => s.prefs.with(|p| p.assistant.reasoning.label().into()),
             Self::Template(tab) => s.prefs.with(|p| {
                 let c = &p.assistant.templates[tab];
@@ -410,6 +430,21 @@ impl Picker {
                 .collect()),
             #[cfg(windows)]
             Self::GestureMode => Ok(gestures::MODES.map(String::from).to_vec()),
+            #[cfg(windows)]
+            Self::ImeScheme => Ok(crate::ime_panel::PINYIN_SCHEMES
+                .iter()
+                .map(|o| o.label.to_owned())
+                .collect()),
+            #[cfg(windows)]
+            Self::ImePageSize => Ok(crate::ime_panel::PAGE_SIZES
+                .iter()
+                .map(|n| format!("{n} 个"))
+                .collect()),
+            #[cfg(windows)]
+            Self::ImeRanking => Ok(crate::ime_panel::RANKING_MODES
+                .iter()
+                .map(|(_, l)| (*l).to_owned())
+                .collect()),
             Self::Reasoning => Ok(services::Thinking::LEVELS
                 .map(|v| v.label().into())
                 .to_vec()),
@@ -537,6 +572,24 @@ impl Picker {
                 .update(|v| v.count = index as u8 + gestures::MIN_MOUSE_RAPID_CLICK_COUNT),
             #[cfg(windows)]
             Self::GestureMode => s.gestures.update(|v| v.direct = index == 1),
+            #[cfg(windows)]
+            Self::ImeScheme => {
+                let option = &crate::ime_panel::PINYIN_SCHEMES[index];
+                s.prefs.update(|p| {
+                    p.ime.schema_id = "rime_ice".into();
+                    p.ime.shuangpin_scheme = option.shuangpin.map(str::to_owned);
+                });
+            }
+            #[cfg(windows)]
+            Self::ImePageSize => {
+                let size = crate::ime_panel::PAGE_SIZES[index];
+                s.prefs.update(|p| p.ime.page_size = size);
+            }
+            #[cfg(windows)]
+            Self::ImeRanking => {
+                let mode = crate::ime_panel::RANKING_MODES[index].0;
+                s.prefs.update(|p| p.ime.ranking_mode = mode.into());
+            }
             Self::Reasoning => s
                 .prefs
                 .update(|p| p.assistant.reasoning = services::Thinking::LEVELS[index]),

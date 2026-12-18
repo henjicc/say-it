@@ -112,6 +112,15 @@ const ITEMS: &[Hit] = &[
         "处理时机",
         "润色模型 智能润色 每次语音输入 达到指定长度 最少文本长度 门槛 polish timing",
     ),
+    #[cfg(windows)]
+    hit(
+        Dictation,
+        crate::ime_panel::TAB,
+        "说吧输入法",
+        "输入法",
+        "输入法",
+        "输入法 TSF 拼音 双拼 小鹤 自然码 模糊音 候选排序 水杉 屏幕热词 错拼纠错 ime beta",
+    ),
     hit(
         Transcript,
         2,
